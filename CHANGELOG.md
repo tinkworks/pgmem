@@ -52,6 +52,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - `ALTER COLUMN ... DROP IDENTITY`, `SET` of sequence options, `TYPE`, and `LIKE ... INCLUDING IDENTITY` use the identity's own sequence. They took the first by name, so `DROP IDENTITY` could drop the wrong one.
   - `ALTER SEQUENCE ... OWNED BY` on an identity's own sequence fails with `0A000`.
 - `INSERT ... ON CONFLICT` checks the proposed row's `NOT NULL` and `CHECK` constraints, and a partition's bounds, before it looks for a conflict (#492). A row that broke one was skipped, or updated the row it clashed with; it now fails with `23502` or `23514`.
+- `SET (v) = ROW (x)`, a list of one column, stores `x` (#493), in `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE`. It stored the row's text, `(x)`, or failed with `42804`. A row of another length fails with `42601`, and a source that is neither a row nor a sub-`SELECT` with PostgreSQL's `0A000` message.
 - The NOTICEs of `IF [NOT] EXISTS` (#456) carry PostgreSQL's SQLSTATE: `42P07` for a relation that already exists, `42P06` for a schema, `42710` for an extension or statistics object. They had `00000`. `DROP DATABASE IF EXISTS` sends `00000`, not `42P06`.
   - `ALTER TABLE ... DROP COLUMN IF EXISTS`, `DROP CONSTRAINT IF EXISTS` and `ALTER COLUMN ... DROP EXPRESSION IF EXISTS` send their NOTICE. They sent none.
   - `DROP COLUMN` of a system column fails with `0A000`, also with `IF EXISTS`.

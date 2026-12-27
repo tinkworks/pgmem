@@ -780,6 +780,20 @@ fn bind_on_conflict(
     })
 }
 
+/// `transformMultiAssignRef`: the source of `SET (a, ...) = source` is a sub-SELECT, whose width is
+/// checked once it is bound, or a row with a value for each column.
+pub(crate) fn check_assignment_source(a: &ir::Assignment) -> SqlResult<()> {
+    if a.columns.len() == 1 && !a.parenthesized {
+        return Ok(());
+    }
+    match &a.value {
+        ir::Expr::Subquery(_) => Ok(()),
+        ir::Expr::Row(values) if values.len() == a.columns.len() => Ok(()),
+        ir::Expr::Row(_) => Err(SqlError::syntax("number of columns does not match number of values")),
+        _ => Err(SqlError::feature_not_supported("source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression")),
+    }
+}
+
 pub(crate) fn bind_assignments(
     b: &Binder,
     table: &TableDef,
@@ -790,6 +804,7 @@ pub(crate) fn bind_assignments(
     // Columns assigned in part, which may be assigned in part again.
     let mut partly = Vec::new();
     for a in assignments {
+        check_assignment_source(a)?;
         if a.columns.len() > 1
             && let ir::Expr::Subquery(q) = &a.value
         {
@@ -809,10 +824,7 @@ pub(crate) fn bind_assignments(
             }
         } else if a.columns.len() > 1 {
             // SET (a, b) = (x, y)
-            let ir::Expr::Row(values) = &a.value else { return Err(super::feature("SET (columns) = (this expression)")) };
-            if values.len() != a.columns.len() {
-                return Err(SqlError::syntax("number of columns does not match number of values"));
-            }
+            let ir::Expr::Row(values) = &a.value else { return Err(SqlError::internal("SET list without a row")) };
             for (c, v) in a.columns.iter().zip(values) {
                 bind_one_assignment(b, table, c, v, ctx, &mut out, &mut partly)?;
             }

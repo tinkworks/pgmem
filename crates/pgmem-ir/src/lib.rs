@@ -1204,6 +1204,9 @@ pub struct Assignment {
     /// by composite field names (`SET addr.zip = ...` is `["addr", "zip"]`).
     pub columns: Vec<Vec<String>>,
     pub value: Expr,
+    /// `SET (a) = value`: one target in parentheses, whose value must be a sub-SELECT or a row of one
+    /// (the parser makes `SET a = x` of `SET (a) = ROW(x)`). Never set for several targets.
+    pub parenthesized: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
