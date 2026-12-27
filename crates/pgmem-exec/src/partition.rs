@@ -864,7 +864,7 @@ pub(crate) fn create_partition(
     let name = ct.name.base().to_owned();
     if catalog.relation(&schema, &name).is_some() {
         if ct.if_not_exists {
-            return Ok(crate::ddl::notice("CREATE TABLE", format!("relation \"{name}\" already exists, skipping")));
+            return Ok(crate::ddl::notice("CREATE TABLE", code::DUPLICATE_TABLE, format!("relation \"{name}\" already exists, skipping")));
         }
         return Err(SqlError::new(code::DUPLICATE_TABLE, format!("relation \"{name}\" already exists")));
     }

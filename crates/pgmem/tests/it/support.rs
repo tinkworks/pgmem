@@ -190,6 +190,8 @@ pub struct RawReply {
     pub notifications: Vec<(String, String)>,
     /// NoticeResponse messages, each followed by its DETAIL lines (after a newline) if any.
     pub notices: Vec<String>,
+    /// NoticeResponse SQLSTATEs.
+    pub notice_codes: Vec<String>,
     /// DataRow first-column values (text format).
     pub values: Vec<Option<String>>,
     /// RowDescription column names, one list per message.
@@ -293,6 +295,7 @@ impl RawConn {
                         n.push_str(&d);
                     }
                     r.notices.push(n);
+                    r.notice_codes.extend(field(b'C'));
                 }
                 b'A' => {
                     let s = cstrs(&body[4..]);

@@ -1238,6 +1238,14 @@ pub enum Validation {
     },
 }
 
+/// An action its `IF [NOT] EXISTS` turns into a NOTICE (none in a CASCADE's own drops).
+fn skip_action(state: &crate::eval::StatementState, code: &'static str, message: String) -> AlterOutcome {
+    if !state.quiet_skips.get() {
+        state.notices.borrow_mut().push(crate::session::Notice { severity: "NOTICE", code, message });
+    }
+    AlterOutcome::Nothing
+}
+
 /// `ALTER TABLE ... ADD COLUMN`.
 fn add_column_action(
     b: &Binder,
@@ -1250,12 +1258,8 @@ fn add_column_action(
     let tname = table.name.clone();
     if def.column_index(&column.name).is_some() {
         if if_not_exists {
-            state.notices.borrow_mut().push(crate::session::Notice {
-                severity: "NOTICE",
-                code: code::DUPLICATE_COLUMN,
-                message: format!("column \"{}\" of relation \"{tname}\" already exists, skipping", column.name),
-            });
-            return Ok(AlterOutcome::Nothing);
+            let message = format!("column \"{}\" of relation \"{tname}\" already exists, skipping", column.name);
+            return Ok(skip_action(state, code::DUPLICATE_COLUMN, message));
         }
         return Err(SqlError::new(code::DUPLICATE_COLUMN, format!("column \"{}\" of relation \"{tname}\" already exists", column.name)));
     }
@@ -1399,8 +1403,12 @@ pub fn bind_alter_table(
         ir::AlterTableAction::AddColumn { if_not_exists, column } => add_column_action(b, table, def, *if_not_exists, column, state),
         ir::AlterTableAction::DropColumn { name, if_exists, cascade } => {
             let Some(slot) = def.column_index(name) else {
+                if super::SYSTEM_COLUMNS.iter().any(|(n, _)| n == name) {
+                    return Err(SqlError::feature_not_supported(format!("cannot drop system column \"{name}\"")));
+                }
                 if *if_exists {
-                    return Ok(AlterOutcome::Nothing);
+                    let message = format!("column \"{name}\" of relation \"{tname}\" does not exist, skipping");
+                    return Ok(skip_action(state, "00000", message));
                 }
                 return Err(not_found(name));
             };
@@ -1469,7 +1477,8 @@ pub fn bind_alter_table(
             let slot = def.column_index(column).ok_or_else(|| not_found(column))?;
             if def.columns[slot].generated.is_none() {
                 if *if_exists {
-                    return Ok(AlterOutcome::Nothing);
+                    let message = format!("column \"{column}\" of relation \"{tname}\" is not a generated column, skipping");
+                    return Ok(skip_action(state, "00000", message));
                 }
                 return Err(SqlError::new(
                     code::OBJECT_NOT_IN_PREREQUISITE_STATE,
@@ -1811,7 +1820,8 @@ pub fn bind_alter_table(
             }
             if !def.has_constraint(name) {
                 if *if_exists {
-                    return Ok(AlterOutcome::Nothing);
+                    let message = format!("constraint \"{name}\" of relation \"{tname}\" does not exist, skipping");
+                    return Ok(skip_action(state, "00000", message));
                 }
                 return Err(SqlError::new(code::UNDEFINED_OBJECT, format!("constraint \"{name}\" of relation \"{tname}\" does not exist")));
             }

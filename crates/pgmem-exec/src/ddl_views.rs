@@ -172,7 +172,11 @@ pub(crate) fn create_table_as(
         if ct.if_not_exists {
             return Ok(QueryResult {
                 tag: "CREATE TABLE AS".into(),
-                notices: vec![crate::session::Notice { severity: "NOTICE", code: "00000", message: format!("{msg}, skipping") }],
+                notices: vec![crate::session::Notice {
+                    severity: "NOTICE",
+                    code: code::DUPLICATE_TABLE,
+                    message: format!("{msg}, skipping"),
+                }],
                 ..Default::default()
             });
         }

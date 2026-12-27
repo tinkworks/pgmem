@@ -11,10 +11,6 @@ use pgmem_ir as ir;
 use pgmem_storage::Txn;
 use pgmem_types::{SqlError, SqlResult, Type, code};
 
-fn notice(tag: &str, message: String) -> QueryResult {
-    QueryResult { tag: tag.to_owned(), notices: vec![Notice { severity: "NOTICE", code: "00000", message }], ..Default::default() }
-}
-
 /// The builtin types extensions provide: (extension, `pg_type.typname`, OID). Their array types
 /// are `_typname` with the OID after it.
 pub(crate) const EXTENSION_TYPES: &[(&str, &str, u32)] =
@@ -284,7 +280,11 @@ pub(crate) fn create_extension(
     };
     if name == "plpgsql" || txn.catalog().extension(name).is_some() {
         if if_not_exists {
-            return Ok(notice("CREATE EXTENSION", format!("extension \"{name}\" already exists, skipping")));
+            return Ok(crate::ddl::notice(
+                "CREATE EXTENSION",
+                code::DUPLICATE_OBJECT,
+                format!("extension \"{name}\" already exists, skipping"),
+            ));
         }
         return Err(SqlError::new(code::DUPLICATE_OBJECT, format!("extension \"{name}\" already exists")));
     }

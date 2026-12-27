@@ -528,12 +528,12 @@ pub(crate) fn drop_user(
     match user {
         FieldUser::Check { table, name, .. } => {
             let action = ir::AlterTableAction::DropConstraint { name, if_exists: true, cascade: true };
-            crate::ddl::alter_table_action(txn, &table, &action, true, env, state)?;
+            crate::ddl::drop_dependent(txn, &table, &action, env, state)?;
         }
         FieldUser::Generated { table, column, .. } => {
             dropped.extend(crate::column_drop::cascade(txn, &table, &column, &[], dropping, env, state)?);
             let action = ir::AlterTableAction::DropColumn { name: column, if_exists: true, cascade: true };
-            crate::ddl::alter_table_action(txn, &table, &action, true, env, state)?;
+            crate::ddl::drop_dependent(txn, &table, &action, env, state)?;
         }
         FieldUser::Index { table, name, .. } => {
             crate::ddl::drop_objects(&drop_cascade(ir::ObjectType::Index, QualName::new(&table.schema, &name)), txn, env, state)?;
