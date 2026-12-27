@@ -47,7 +47,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
-- Printed definitions follow PostgreSQL in more places (part of #413); a tool that compares them saw false changes:
+- Printed definitions follow PostgreSQL in more places (#413); a tool that compares them saw false changes:
   - `- (-5)` prints `5` (it printed `'--5'::numeric`, which does not run), and `ROW(a, b)::text` keeps its cast.
   - A value of a domain prints the cast to its base type where an operator or function takes that type (`((d)::text = 'x'::text)`), a literal cast to a domain prints both types (`('x'::text)::dtext`), and a domain column's default prints the base type (`'x'::text`).
   - `float8 ^ numeric` prints a cast to `double precision` (it printed one to `numeric`, which changes the result's type), and `jsonb || text` no longer prints casts to `jsonb`.
@@ -55,6 +55,9 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - `substring(s, 1, 2)` and `SUBSTRING(s FROM 1 FOR 2)`, `btrim(s)` and `TRIM(s)`, `overlay` likewise, print as they were written; `TRIM(LEADING ...)` and `TRIM(TRAILING ...)` no longer print as `ltrim` and `rtrim`.
   - `pg_get_expr(expr, relation, true)` drops the parentheses pretty mode leaves out, and keeps the ones around an operator whose result is converted: `DEFAULT 1 + 2` prints `1 + 2` for an `int` column and `(1 + 2)` for a `bigint` one. The operands of `AT TIME ZONE` keep the parentheses they need there, also in views, CHECK constraints and index expressions.
   - `width_bucket(numeric, int[])` prints the cast of the thresholds to `numeric[]` (it printed none).
+  - The default of a function parameter prints coerced to the parameter's type, on one line, in `pg_get_function_arguments` and `pg_get_functiondef`: `a text DEFAULT 'x'::text` (it printed `DEFAULT false`), and the base type for a parameter of a domain.
+  - `pg_proc.proargdefaults` is filled for functions with defaults, and `pg_get_expr(proargdefaults, 0)` prints them (it was NULL).
+  - Pretty-printing a long chain of casts is fast again: 50 times `::text::int` took 160 ms.
 - Operators bind as in PostgreSQL's grammar (part of #413), which changes results: `- 2 ^ 2` is `4` (it was `-4`) and `~ 1 + 1` is `-3` (it was `-1`), likewise `@`, `|/`, `||/` and `!!`. `a = b = c` and other chained comparisons are a syntax error.
 - `$n` in the `ON CONFLICT` or `RETURNING` of an `INSERT` into a partitioned table is the statement's parameter. It was the nth value of the rows stored in the partition (#387).
 - Errors of the rows `COPY FROM` inserts carry PostgreSQL's CONTEXT (#392): `COPY t, line N: "<line>"` for NOT NULL, CHECK, default, generated column, BEFORE ROW trigger and partition routing errors, `COPY t, line N` for unique and exclusion constraints (with the line's text when PostgreSQL inserts row by row: BEFORE ROW triggers, volatile defaults or `WHERE`) and for binary input, `COPY t, line N, column c: "value"` for domain constraints and type modifiers. Foreign keys, AFTER triggers and deferrable constraints have none, as in PostgreSQL.

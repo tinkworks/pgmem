@@ -228,6 +228,11 @@ impl<'a> Printer<'a> {
         }
     }
 
+    /// The same printer without line breaks and indentation.
+    pub fn on_one_line(self) -> Printer<'a> {
+        Printer { lines: false, ..self }
+    }
+
     /// A printer for the SQL-standard body of `function`, on one line unless `lines`.
     pub fn for_body(catalog: &'a Catalog, def_path: &'a [String], function: FunctionNames<'a>, lines: bool) -> Printer<'a> {
         Printer { lines, pretty: false, function: Some(function), ..Printer::new(true, catalog, Some(def_path)) }
