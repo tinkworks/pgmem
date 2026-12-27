@@ -248,7 +248,10 @@ impl Node {
             Node::Const { typmod, .. } | Node::Var { typmod, .. } | Node::Coerce { typmod, .. } | Node::Field { typmod, .. } => *typmod,
             Node::Case { whens, default, ty, .. } => common_typmod(ty, whens.iter().map(|(_, then)| then).chain([&**default])),
             Node::Coalesce { args, ty } | Node::MinMax { args, ty, .. } => common_typmod(ty, args),
-            Node::Array { elems, ty: Type::Array(element) } => common_typmod(element, elems),
+            // An array of arrays has elements of its own type.
+            Node::Array { elems, ty: ty @ Type::Array(element) } => {
+                common_typmod(if elems.iter().any(|e| e.ty() == *ty) { ty } else { element }, elems)
+            }
             Node::NullIf { left: arg, .. } | Node::Subscript { arg, .. } | Node::Collate { arg, .. } => arg.typmod(),
             Node::SubLink { kind: SubLinkKind::Expr | SubLinkKind::Array, query, .. } => query.columns.first().map_or(-1, |c| c.typmod),
             _ => -1,
@@ -366,6 +369,16 @@ pub(super) fn coerce(n: Node, to: &Type, typmod: i32, explicit: bool) -> Node {
         return n;
     }
     Node::Coerce { arg: Box::new(n), ty: to.clone(), typmod, implicit: !explicit }
+}
+
+/// `coerce` for a cast that is written: one to the type without a modifier takes the modifier away
+/// (`applyRelabelType`).
+fn explicit(n: Node, to: &Type, typmod: i32) -> Node {
+    let n = coerce(n, to, typmod, true);
+    if typmod < 0 && n.typmod() >= 0 && !matches!(n, Node::Const { .. }) {
+        return Node::Coerce { arg: Box::new(n), ty: to.clone(), typmod, implicit: false };
+    }
+    n
 }
 
 fn implicit(n: Node, to: &Type) -> Node {
@@ -551,7 +564,8 @@ impl Analyzer<'_> {
                 let elems: Vec<Node> = items.iter().map(|i| self.expr(i)).collect();
                 let t = pg::common_type(&elems.iter().map(Node::ty).collect::<Vec<_>>());
                 let elems = elems.into_iter().map(|n| implicit(n, &t)).collect();
-                Node::Array { elems, ty: Type::array_of(t) }
+                let ty = if matches!(t, Type::Array(_)) { t } else { Type::array_of(t) };
+                Node::Array { elems, ty }
             }
             ir::Expr::Subscript { expr, index } => {
                 let arg = self.expr(expr);
@@ -807,17 +821,28 @@ impl Analyzer<'_> {
             let text = format!("({})::{}", super::print::expr_text(self.catalog, &inner), ty.name);
             return Node::Raw { text, ty: Type::Unknown };
         };
-        // A cast applied to ARRAY[...] is pushed down to the elements (`transformArrayExpr`).
-        if let (ir::Expr::Array(items), Type::Array(elem)) = (expr, &t) {
-            let elems = items.iter().map(|i| coerce(self.expr(i), elem, -1, true)).collect();
-            return Node::Array { elems, ty: t.clone() };
-        }
-        let n = coerce(self.expr(expr), &t, typmod, true);
-        // A cast to the type without a modifier takes the modifier away (`applyRelabelType`).
-        if typmod < 0 && n.typmod() >= 0 && !matches!(n, Node::Const { .. }) {
-            return Node::Coerce { arg: Box::new(n), ty: t, typmod, implicit: false };
-        }
-        n
+        self.cast_to(expr, &t, typmod)
+    }
+
+    /// `expr::ty`, with the type looked up.
+    fn cast_to(&mut self, expr: &ir::Expr, ty: &Type, typmod: i32) -> Node {
+        let n = match (expr, ty) {
+            // A cast applied to ARRAY[...] is pushed down to the elements (`transformArrayExpr`). Those
+            // that are arrays have the type of the whole.
+            (ir::Expr::Array(items), Type::Array(elem)) => {
+                let item = |i: &ir::Expr| {
+                    if matches!(i, ir::Expr::Array(_)) {
+                        return self.cast_to(i, ty, typmod);
+                    }
+                    let n = self.expr(i);
+                    let to = if matches!(n.ty().base(), Type::Array(_)) { ty } else { &**elem };
+                    explicit(n, to, typmod)
+                };
+                Node::Array { elems: items.iter().map(item).collect(), ty: ty.clone() }
+            }
+            _ => self.expr(expr),
+        };
+        explicit(n, ty, typmod)
     }
 
     pub fn function(&mut self, f: &ir::FunctionCall) -> Node {

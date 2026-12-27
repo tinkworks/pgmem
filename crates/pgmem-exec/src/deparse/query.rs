@@ -609,33 +609,31 @@ impl Analyzer<'_> {
                 }
             }
         }
+        // The merged columns, one side's own where that has their type and modifier. The others are
+        // join columns (a cast or COALESCE(l, r)), printed unqualified: a join without an alias has
+        // no refname, even when a USING alias names it.
         let mut star: Vec<(usize, usize)> = Vec::new();
+        let mut joined: Vec<ScopeCol> = Vec::new();
+        let joined_rte = self.level_ref().rtes.len();
         for u in &using {
-            if let Some(&s) = l.star.iter().find(|&&s| col_name(self, s) == *u) {
-                star.push(s);
+            let find = |star: &[(usize, usize)]| star.iter().copied().find(|&s| col_name(self, s) == *u);
+            let (Some(left), Some(right)) = (find(&l.star), find(&r.star)) else { continue };
+            let (col, side) = self.merged_column(left, right, kind);
+            self.level().rtes[left.0].cols[left.1].hidden = true;
+            if let Some((rte, col)) = side {
+                self.level().rtes[rte].cols[col].hidden = false;
+                star.push((rte, col));
+            } else {
+                star.push((joined_rte, joined.len()));
+                joined.push(col);
             }
         }
-        if kind == ir::JoinKind::Full && !using.is_empty() {
-            // The merged columns are COALESCE(l, r): join columns, printed unqualified (an
-            // unnamed join has no refname), or under the USING alias.
-            let merged = |&(rte, col): &(usize, usize)| {
-                let mut c = self.level_ref().rtes[rte].cols[col].clone();
-                let right = r.star.iter().map(|&(rte, col)| &self.level_ref().rtes[rte].cols[col]).find(|r| r.name == c.name);
-                if right.is_some_and(|r| r.ty != c.ty || r.typmod != c.typmod) {
-                    c.typmod = -1;
-                }
-                c
-            };
-            let cols: Vec<ScopeCol> = star.iter().map(merged).collect();
-            for &(rte, col) in &star {
-                self.level().rtes[rte].cols[col].hidden = true;
-            }
-            let qualifier = using_alias.map_or_else(|| HIDDEN_QUALIFIER.to_owned(), str::to_owned);
-            let (_, merged) = self.push_rte(qualifier, using_alias.unwrap_or_default().to_owned(), cols);
-            star = merged;
-        } else if let Some(ua) = using_alias {
-            // `j.k` names the left input's column (ruleutils looks through the join alias var).
-            for &(rte, col) in &star {
+        if !joined.is_empty() {
+            self.push_rte(using_alias.unwrap_or(HIDDEN_QUALIFIER).to_owned(), String::new(), joined);
+        }
+        if let Some(ua) = using_alias {
+            // `j.k` names the input's column (ruleutils looks through the join alias var).
+            for &(rte, col) in star.iter().filter(|s| s.0 != joined_rte) {
                 let target = &self.level_ref().rtes[rte];
                 let mut c = target.cols[col].clone();
                 c.hidden = true;
@@ -653,6 +651,23 @@ impl Analyzer<'_> {
         let using_alias = using_alias.map(str::to_owned);
         let item = FromItem::Join { left: Box::new(l.item), right: Box::new(r.item), kind, on, using, using_alias, alias: None };
         Built { item, star, rtes: l.rtes + r.rtes + 1 }
+    }
+
+    /// `buildMergedJoinVar`: the column `USING` makes of `left` and `right`, and which of the two it is
+    /// if it isn't one of the join's own. It has a type modifier only if both have the same.
+    fn merged_column(&self, left: (usize, usize), right: (usize, usize), kind: ir::JoinKind) -> (ScopeCol, Option<(usize, usize)>) {
+        let column = |(rte, col): (usize, usize)| &self.level_ref().rtes[rte].cols[col];
+        let (l, r) = (column(left), column(right));
+        let ty = if l.ty == r.ty { l.ty.clone() } else { super::pg::common_type(&[l.ty.clone(), r.ty.clone()]) };
+        let typmod = if l.ty == r.ty && l.typmod == r.typmod { l.typmod } else { -1 };
+        let sides: &[(usize, usize)] = match kind {
+            ir::JoinKind::Full => &[],
+            ir::JoinKind::Left => &[left],
+            ir::JoinKind::Right => &[right],
+            ir::JoinKind::Inner | ir::JoinKind::Cross => &[left, right],
+        };
+        let side = sides.iter().copied().find(|&s| column(s).ty == ty && column(s).typmod == typmod);
+        (ScopeCol { name: l.name.clone(), ty, typmod, hidden: false }, side)
     }
 
     /// `(a JOIN b) AS j(x, ...)`: the join's columns are addressable only through `j`, and

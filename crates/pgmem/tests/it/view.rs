@@ -193,3 +193,82 @@ fn definitions_keep_a_cast_that_drops_the_length_or_precision() {
     assert_eq!(definitions[1], " SELECT p::numeric AS p,\n    n::character varying AS n,\n    p AS same\n   FROM t;");
     assert_eq!(definitions[2], "CHECK (((p)::numeric > (0)::numeric))");
 }
+
+#[test]
+fn using_columns_have_a_length_or_precision_only_if_both_sides_have_it() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE a (k varchar(3), n numeric(10,2), s varchar(3), i int);
+         CREATE TABLE b (k varchar(10), n numeric(12,4), s varchar(3), i bigint);
+         INSERT INTO a VALUES ('abc', 1.23, 'a', 1);
+         INSERT INTO b VALUES ('abc', 1.23, 'b', 1), ('abcdefgh', 1.2345, 'b', 2);
+         CREATE VIEW replaced AS SELECT k::varchar AS k, n::numeric AS n FROM a;",
+    )
+    .expect("setup");
+    // The columns of `USING (k)` and `USING (n)` are neither side's; that of `USING (s)` is one side's
+    // but for FULL JOIN.
+    for (join, s, i) in [("JOIN", "a.s", "b.i"), ("LEFT JOIN", "a.s", "i"), ("RIGHT JOIN", "b.s", "b.i"), ("FULL JOIN", "s", "i")] {
+        c.batch_execute(&format!(
+            "CREATE VIEW vk AS SELECT k FROM a {join} b USING (k);
+             CREATE VIEW vn AS SELECT n FROM a {join} b USING (n);
+             CREATE VIEW vs AS SELECT s FROM a {join} b USING (s);
+             CREATE VIEW vi AS SELECT i FROM a {join} b USING (i);
+             CREATE VIEW natural_k AS SELECT k FROM a NATURAL {join} (SELECT k FROM b) q;
+             CREATE TABLE copy AS SELECT vk.k, vn.n FROM vk FULL JOIN vn ON false;
+             UPDATE copy SET k = k, n = n;
+             CREATE OR REPLACE VIEW replaced AS SELECT k, q.n::numeric AS n FROM a {join} b USING (k) CROSS JOIN (SELECT n FROM a) q;"
+        ))
+        .expect(join);
+        for (view, ty, column) in [
+            ("vk", "character varying", "k"),
+            ("vn", "numeric", "n"),
+            ("vs", "character varying(3)", s),
+            ("vi", "bigint", i),
+            ("natural_k", "character varying", "k"),
+        ] {
+            let row = c
+                .query_one(
+                    "SELECT format_type(atttypid, atttypmod), split_part(pg_get_viewdef(attrelid), E'\n', 1)
+                     FROM pg_attribute WHERE attrelid = ($1::text)::regclass AND attnum = 1",
+                    &[&view],
+                )
+                .expect(view);
+            assert_eq!((row.get(0), row.get(1)), (ty, format!(" SELECT {column}").as_str()), "{view} with {join}");
+        }
+        c.batch_execute("DROP TABLE copy; DROP VIEW vk, vn, vs, vi, natural_k").expect("drop");
+    }
+}
+
+#[test]
+fn a_cast_of_an_array_constructor_gives_its_elements_the_length_or_precision() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE t (n numeric(10,2), k varchar(3), ns numeric(10,2)[], raws numeric[]);
+         CREATE VIEW replaced AS SELECT ARRAY[n]::numeric[] AS x FROM t;
+         CREATE OR REPLACE VIEW replaced AS SELECT raws AS x FROM t;",
+    )
+    .expect("setup");
+    for (query, ty, definition) in [
+        ("ARRAY[n]", "numeric(10,2)[]", "ARRAY[n]"),
+        ("ARRAY[n]::numeric[]", "numeric[]", "ARRAY[(n)::numeric]"),
+        ("ARRAY[n]::numeric(10,2)[]", "numeric(10,2)[]", "ARRAY[n]"),
+        ("ARRAY[n, 1]::numeric(6,1)[]", "numeric(6,1)[]", "ARRAY[(n)::numeric(6,1), (1)::numeric(6,1)]"),
+        ("ARRAY[k]::varchar[]", "character varying[]", "ARRAY[(k)::character varying]"),
+        ("ARRAY[ARRAY[n]]", "numeric(10,2)[]", "ARRAY[ARRAY[n]]"),
+        ("ARRAY[ARRAY[n]]::numeric[]", "numeric[]", "ARRAY[ARRAY[(n)::numeric]]"),
+        ("ARRAY[ARRAY[n]]::numeric(6,1)[]", "numeric(6,1)[]", "ARRAY[ARRAY[(n)::numeric(6,1)]]"),
+        ("ARRAY[ns]::numeric[]", "numeric[]", "ARRAY[(ns)::numeric[]]"),
+        ("ARRAY[]::numeric(10,2)[]", "numeric(10,2)[]", "(ARRAY[]::numeric[])::numeric(10,2)[]"),
+    ] {
+        c.batch_execute(&format!("CREATE VIEW v AS SELECT {query} AS x FROM t")).expect(query);
+        let row = c
+            .query_one(
+                "SELECT format_type(atttypid, atttypmod), split_part(pg_get_viewdef(attrelid), E'\n', 1)
+                 FROM pg_attribute WHERE attrelid = 'v'::regclass AND attnum = 1",
+                &[],
+            )
+            .expect(query);
+        assert_eq!((row.get(0), row.get(1)), (ty, format!(" SELECT {definition} AS x").as_str()), "{query}");
+        c.batch_execute("DROP VIEW v").expect("drop");
+    }
+}
