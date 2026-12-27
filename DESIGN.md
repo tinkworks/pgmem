@@ -307,6 +307,11 @@ where Postgres commits both.
   other is `text`) or both columns are of one domain: the comparison then has the COALESCE under
   a `RelabelType`, which `reconsider_full_join_clause` does not match, so Postgres and pgmem
   prune neither table (`Member::Relabeled`).
+  `USING` two columns of one type with different modifiers (`numeric(10,2)` and `numeric`) also
+  relabels a side, which the join's own clause does not. Written casts of a column that keep its
+  value are told apart the same way (`Relabel`): none at all (to its own type), one that operators
+  add anyway (varchar to text, a domain to its base type), or one that only drops a modifier.
+  A condition's operand loses any of them, a partition key that is nothing else matches no condition.
   Postgres removes a useless outer join before it expands partitions: its nullable side is one table
   with a unique index on columns the ON condition fixes, and nothing else names that table.
   `partition_prune/joins/removal.rs` finds these and locks no partition of the table; the join still

@@ -98,7 +98,7 @@ impl PruneHint {
     }
 }
 
-/// The columns of a table (name, type and collation), for resolving the column references of
+/// The columns of a table (name, type, modifier and collation), for resolving the column references of
 /// conditions.
 fn columns_of(catalog: &Catalog, name: &ir::ObjectName) -> Option<Vec<joins::Column>> {
     match catalog.find_relation(name) {
@@ -106,7 +106,7 @@ fn columns_of(catalog: &Catalog, name: &ir::ObjectName) -> Option<Vec<joins::Col
             t.columns
                 .iter()
                 .filter(|c| !c.dropped)
-                .map(|c| (c.name.clone(), c.ty.clone(), crate::bind::ddl::column_collation_oid(&c.ty, c.collation)))
+                .map(|c| (c.name.clone(), c.ty.clone(), c.typmod, crate::bind::ddl::column_collation_oid(&c.ty, c.collation)))
                 .collect(),
         ),
         _ => None,
@@ -267,29 +267,93 @@ fn same_on_every_path(catalog: &Catalog, e: &Expr) -> bool {
     same
 }
 
-/// Whether a cast from `from` to `to` does nothing (a `RelabelType`, which pruning looks through):
-/// varchar to text, a domain to the type it is over, or a type to itself (no node at all).
-fn relabels(from: &Type, to: &Type, typmod: i32) -> bool {
-    let text = *to == Type::Text && matches!(from.base(), Type::Text | Type::Varchar);
-    text || (typmod == -1 && (from == to || from.base() == *to))
+/// A cast that leaves a column's value as it is, by what PostgreSQL's parser makes of it.
+#[derive(Clone, Copy, PartialEq)]
+enum Relabel {
+    /// To the column's own type and modifier: no node, the column itself.
+    Same,
+    /// A `RelabelType` that operators and functions put on the column anyway, or that theirs
+    /// absorbs: between text and varchar without a length.
+    Implied,
+    /// A domain to its base type: implied too, also where `COALESCE` finds a common type.
+    Domain,
+    /// A `RelabelType` that only drops the modifier: `numeric(10,2)` to `numeric`. Within an
+    /// expression it is another expression than the column.
+    Bare,
 }
 
-/// Takes the casts of `parent`'s columns that do nothing ([`relabels`]) off, the columns read as
-/// `qualifier` or without one.
-fn without_relabels(catalog: &Catalog, parent: &TableDef, qualifier: &str, e: &mut Expr) {
-    e.walk_mut(&mut |x| {
-        let Expr::Cast { expr, ty } = &*x else { return };
-        let Expr::Column(column) = &**expr else { return };
-        let (own, name) = match column.as_slice() {
-            [name] => (true, name),
-            [q, name] => (q == qualifier, name),
-            _ => return,
+/// What the cast of a column of type `from` (with its modifier) to `to` is. None: it computes a value.
+fn relabel((from, from_mod): (&Type, i32), (to, to_mod): (&Type, i32)) -> Option<Relabel> {
+    if from == to {
+        return match (from_mod == to_mod, to_mod) {
+            (true, _) => Some(Relabel::Same),
+            (false, -1) if *to == Type::Varchar => Some(Relabel::Implied),
+            (false, -1) => Some(Relabel::Bare),
+            _ => None,
         };
-        let Some(c) = parent.columns.iter().find(|c| own && !c.dropped && c.name == *name) else { return };
-        if crate::bind::resolve_type_name(catalog, ty).is_ok_and(|(to, typmod)| relabels(&c.ty, &to, typmod)) {
-            *x = Expr::Column(column.clone());
+    }
+    if to_mod != -1 {
+        return None;
+    }
+    let text = |t: &Type| matches!(t, Type::Text | Type::Varchar);
+    match from.base() {
+        base if base == *to => Some(Relabel::Domain),
+        base if text(&base) && text(to) => Some(Relabel::Implied),
+        _ => None,
+    }
+}
+
+/// Takes the casts off `e` that make no difference to its tree: `Same` ones, and `Implied` and
+/// `Domain` ones where an operator or function takes the column. `IS NULL` takes it as it is, and so
+/// does `COALESCE`, but for a domain beside a constant, whose common type is the domain's base type.
+/// `kind`: what a cast of a column is.
+fn without_relabels(e: &mut Expr, kind: &dyn Fn(&Expr) -> Option<Relabel>) {
+    let take = |x: &mut Expr, also: &[Relabel]| {
+        if kind(x).is_some_and(|k| k == Relabel::Same || also.contains(&k))
+            && let Expr::Cast { expr, .. } = x
+        {
+            *x = (**expr).clone();
+        }
+    };
+    let implied = &[Relabel::Implied, Relabel::Domain];
+    e.walk_mut(&mut |x| {
+        take(x, &[]);
+        match x {
+            Expr::Binary { left, right, .. } => {
+                take(left, implied);
+                take(right, implied);
+            }
+            Expr::Function(f) => match f.name.base() {
+                "nullif" => {}
+                "coalesce" | "greatest" | "least" => {
+                    if f.args.iter().any(|a| matches!(a, Expr::Literal(_))) {
+                        f.args.iter_mut().for_each(|a| take(a, &[Relabel::Domain]));
+                    }
+                }
+                _ => f.args.iter_mut().for_each(|a| take(a, implied)),
+            },
+            Expr::Unary { expr, .. }
+            | Expr::Cast { expr, .. }
+            | Expr::InList { expr, .. }
+            | Expr::Between { expr, .. }
+            | Expr::AnyAll { left: expr, .. } => take(expr, implied),
+            _ => {}
         }
     });
+}
+
+/// What the cast `x` is of a column of `parent`, read as `qualifier` or without one.
+fn column_relabel(catalog: &Catalog, parent: &TableDef, qualifier: &str, x: &Expr) -> Option<Relabel> {
+    let Expr::Cast { expr, ty } = x else { return None };
+    let Expr::Column(path) = &**expr else { return None };
+    let name = match path.as_slice() {
+        [name] => name,
+        [q, name] if q == qualifier => name,
+        _ => return None,
+    };
+    let c = parent.columns.iter().find(|c| !c.dropped && c.name == *name)?;
+    let (to, to_mod) = crate::bind::resolve_type_name(catalog, ty).ok()?;
+    relabel((&c.ty, c.typmod), (&to, to_mod))
 }
 
 impl<'a> Keys<'a> {
@@ -306,10 +370,11 @@ impl<'a> Keys<'a> {
         }
         let binder = crate::bind::Binder::new(catalog, &[]);
         let mut keys = Keys { cols: Vec::new(), selection: Cow::Borrowed(selection) };
+        let relabel_of = |x: &Expr| column_relabel(catalog, parent, qualifier, x);
         let mut casts = false;
         selection.walk(&mut |x| casts |= matches!(x, Expr::Cast { expr, .. } if matches!(**expr, Expr::Column(_))));
         if casts {
-            without_relabels(catalog, parent, qualifier, keys.selection.to_mut());
+            without_relabels(keys.selection.to_mut(), &relabel_of);
         }
         let mut types = None;
         for (i, part) in key.parts.iter().enumerate() {
@@ -320,7 +385,16 @@ impl<'a> Keys<'a> {
                 }
                 PartitionKeyPart::Expr(e) => {
                     let mut e = e.clone();
-                    without_relabels(catalog, parent, qualifier, &mut e);
+                    // `((k::text))` over text is the plain column.
+                    if relabel_of(&e) == Some(Relabel::Same)
+                        && let Expr::Cast { expr, .. } = &e
+                        && let Expr::Column(path) = &**expr
+                        && let Some(c) = parent.columns.iter().find(|c| !c.dropped && path.last() == Some(&c.name))
+                    {
+                        keys.cols.push(Cow::Borrowed(c));
+                        continue;
+                    }
+                    without_relabels(&mut e, &relabel_of);
                     e
                 }
             };
@@ -354,12 +428,9 @@ impl<'a> Keys<'a> {
             };
             // Whether `k` is NULL has nothing to do with the collation of the key `k COLLATE "C"`.
             let uncollated = if let Expr::Collate { expr, .. } = &e { Some(&**expr) } else { None };
-            // A key that is only such a cast, `((k::int))` over a domain, matches no condition:
+            // A key that is only a relabeled column, `((k::int))` over a domain, matches no condition:
             // `match_clause_to_partition_key` takes the cast off the condition, not off the key.
-            // A cast to the column's own type is no cast: that key is the plain column.
-            if let Expr::Column(path) = &e
-                && !parent.columns.iter().any(|c| !c.dropped && path.last() == Some(&c.name) && c.ty == col.ty)
-            {
+            if relabel_of(&e).is_some() {
                 keys.cols.push(Cow::Owned(col));
                 continue;
             }
@@ -380,6 +451,16 @@ impl<'a> Keys<'a> {
                 }
             });
             keys.cols.push(Cow::Owned(col));
+        }
+        // What a condition compares with a plain key loses its relabeling, whatever it is.
+        if casts {
+            keys.selection.to_mut().walk_mut(&mut |x| {
+                if relabel_of(x).is_some()
+                    && let Expr::Cast { expr, .. } = x
+                {
+                    *x = (**expr).clone();
+                }
+            });
         }
         Ok(Some(keys))
     }

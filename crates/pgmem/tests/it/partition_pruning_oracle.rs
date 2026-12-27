@@ -840,7 +840,9 @@ fn differential(f: &Fixture, stmts: &[Stmt]) {
 /// (`xl`), range (`xr`), hash (`xh`), beside a column (`xm`) and on two levels (`xs`); keys that cast a domain
 /// over int to int (`de`, `dr`, `dk`)
 /// or varchar to text (`vk`), a domain over text to text (`xk`, `xe`), or a column to its own type
-/// (`tk`, `ck`, `ik`, `tl`, `cl`, `ie`).
+/// (`tk`, `ck`, `ik`, `tl`, `cl`, `ie`); keys with a type modifier (`na` to `no`, `va` to `vh`)
+/// and a NULL test and `coalesce` of a domain (`di`, `dc`),
+/// and text to varchar (`tv`).
 const SHAPES: Fixture = Fixture {
     name: "shapes",
     setup: "CREATE DOMAIN dint AS int; CREATE DOMAIN dtxt AS text; \
@@ -951,7 +953,43 @@ const SHAPES: Fixture = Fixture {
         CREATE TABLE xk (k dtxt, v int) PARTITION BY LIST ((k::text)); CREATE TABLE xk1 PARTITION OF xk FOR VALUES IN ('a'); \
         CREATE TABLE xk2 PARTITION OF xk FOR VALUES IN ('b'); CREATE TABLE xkd PARTITION OF xk DEFAULT; INSERT INTO xk SELECT * FROM s; \
         CREATE TABLE xe (k dtxt, v int) PARTITION BY LIST (lower(k::text)); CREATE TABLE xe1 PARTITION OF xe FOR VALUES IN ('a'); \
-        CREATE TABLE xe2 PARTITION OF xe FOR VALUES IN ('b'); CREATE TABLE xed PARTITION OF xe DEFAULT; INSERT INTO xe SELECT * FROM s",
+        CREATE TABLE xe2 PARTITION OF xe FOR VALUES IN ('b'); CREATE TABLE xed PARTITION OF xe DEFAULT; INSERT INTO xe SELECT * FROM s; \
+        CREATE TABLE na (k numeric(10,2), v int) PARTITION BY LIST (k); CREATE TABLE na1 PARTITION OF na FOR VALUES IN (1); \
+        CREATE TABLE na2 PARTITION OF na FOR VALUES IN (2); CREATE TABLE nad PARTITION OF na DEFAULT; INSERT INTO na SELECT * FROM t; \
+        CREATE TABLE nb (k numeric, v int) PARTITION BY LIST (k); CREATE TABLE nb1 PARTITION OF nb FOR VALUES IN (1); \
+        CREATE TABLE nb2 PARTITION OF nb FOR VALUES IN (2); CREATE TABLE nbd PARTITION OF nb DEFAULT; INSERT INTO nb SELECT * FROM t; \
+        CREATE TABLE nc (k numeric(12,3), v int) PARTITION BY LIST (k); CREATE TABLE nc1 PARTITION OF nc FOR VALUES IN (1); \
+        CREATE TABLE nc2 PARTITION OF nc FOR VALUES IN (2); CREATE TABLE ncd PARTITION OF nc DEFAULT; INSERT INTO nc SELECT * FROM t; \
+        CREATE TABLE ne (k numeric(10,2), v int) PARTITION BY LIST (k); CREATE TABLE ne1 PARTITION OF ne FOR VALUES IN (1); \
+        CREATE TABLE ne2 PARTITION OF ne FOR VALUES IN (2); CREATE TABLE ned PARTITION OF ne DEFAULT; INSERT INTO ne SELECT * FROM t; \
+        CREATE TABLE nk (k numeric(10,2), v int) PARTITION BY LIST ((k::numeric)); CREATE TABLE nk1 PARTITION OF nk FOR VALUES IN (1); \
+        CREATE TABLE nk2 PARTITION OF nk FOR VALUES IN (2); CREATE TABLE nkd PARTITION OF nk DEFAULT; INSERT INTO nk SELECT * FROM t; \
+        CREATE TABLE ns (k numeric(10,2), v int) PARTITION BY LIST ((k::numeric(10,2))); CREATE TABLE ns1 PARTITION OF ns FOR VALUES IN (1); \
+        CREATE TABLE ns2 PARTITION OF ns FOR VALUES IN (2); CREATE TABLE nsd PARTITION OF ns DEFAULT; INSERT INTO ns SELECT * FROM t; \
+        CREATE TABLE nm (k numeric(10,2), v int) PARTITION BY LIST ((k::numeric % 4)); CREATE TABLE nm1 PARTITION OF nm FOR VALUES IN (1); \
+        CREATE TABLE nm2 PARTITION OF nm FOR VALUES IN (2); CREATE TABLE nmd PARTITION OF nm DEFAULT; INSERT INTO nm SELECT * FROM t; \
+        CREATE TABLE no (k numeric(10,2), v int) PARTITION BY LIST ((k % 4)); CREATE TABLE no1 PARTITION OF no FOR VALUES IN (1); \
+        CREATE TABLE no2 PARTITION OF no FOR VALUES IN (2); CREATE TABLE nod PARTITION OF no DEFAULT; INSERT INTO no SELECT * FROM t; \
+        CREATE TABLE va (k varchar(10), v int) PARTITION BY LIST (k); CREATE TABLE va1 PARTITION OF va FOR VALUES IN ('a'); \
+        CREATE TABLE va2 PARTITION OF va FOR VALUES IN ('b'); CREATE TABLE vad PARTITION OF va DEFAULT; INSERT INTO va SELECT * FROM v; \
+        CREATE TABLE vb (k varchar(10), v int) PARTITION BY LIST ((k::varchar)); CREATE TABLE vb1 PARTITION OF vb FOR VALUES IN ('a'); \
+        CREATE TABLE vb2 PARTITION OF vb FOR VALUES IN ('b'); CREATE TABLE vbd PARTITION OF vb DEFAULT; INSERT INTO vb SELECT * FROM v; \
+        CREATE TABLE vc (k varchar(10), v int) PARTITION BY LIST ((k::varchar(10))); CREATE TABLE vc1 PARTITION OF vc FOR VALUES IN ('a'); \
+        CREATE TABLE vc2 PARTITION OF vc FOR VALUES IN ('b'); CREATE TABLE vcd PARTITION OF vc DEFAULT; INSERT INTO vc SELECT * FROM v; \
+        CREATE TABLE ve (k varchar(10), v int) PARTITION BY LIST (lower(k)); CREATE TABLE ve1 PARTITION OF ve FOR VALUES IN ('a'); \
+        CREATE TABLE ve2 PARTITION OF ve FOR VALUES IN ('b'); CREATE TABLE ved PARTITION OF ve DEFAULT; INSERT INTO ve SELECT * FROM v; \
+        CREATE TABLE vf (k varchar(10), v int) PARTITION BY LIST (lower(k::varchar)); CREATE TABLE vf1 PARTITION OF vf FOR VALUES IN ('a'); \
+        CREATE TABLE vf2 PARTITION OF vf FOR VALUES IN ('b'); CREATE TABLE vfd PARTITION OF vf DEFAULT; INSERT INTO vf SELECT * FROM v; \
+        CREATE TABLE vg (k varchar(10), v int) PARTITION BY LIST (coalesce(k, 'a')); CREATE TABLE vg1 PARTITION OF vg FOR VALUES IN ('a'); \
+        CREATE TABLE vg2 PARTITION OF vg FOR VALUES IN ('b'); CREATE TABLE vgd PARTITION OF vg DEFAULT; INSERT INTO vg SELECT * FROM v; \
+        CREATE TABLE vh (k varchar(10), v int) PARTITION BY LIST (coalesce(k::varchar, 'a')); CREATE TABLE vh1 PARTITION OF vh FOR VALUES IN ('a'); \
+        CREATE TABLE vh2 PARTITION OF vh FOR VALUES IN ('b'); CREATE TABLE vhd PARTITION OF vh DEFAULT; INSERT INTO vh SELECT * FROM v; \
+        CREATE TABLE di (k dint, v int) PARTITION BY LIST (((k IS NULL)::int)); CREATE TABLE di1 PARTITION OF di FOR VALUES IN (0); \
+        CREATE TABLE di2 PARTITION OF di FOR VALUES IN (1); CREATE TABLE did PARTITION OF di DEFAULT; INSERT INTO di SELECT * FROM t; \
+        CREATE TABLE dc (k dtxt, v int) PARTITION BY LIST (coalesce(k, 'b')); CREATE TABLE dc1 PARTITION OF dc FOR VALUES IN ('a'); \
+        CREATE TABLE dc2 PARTITION OF dc FOR VALUES IN ('b'); CREATE TABLE dcd PARTITION OF dc DEFAULT; INSERT INTO dc SELECT * FROM s; \
+        CREATE TABLE tv (k text, v int) PARTITION BY LIST ((k::varchar)); CREATE TABLE tv1 PARTITION OF tv FOR VALUES IN ('a'); \
+        CREATE TABLE tv2 PARTITION OF tv FOR VALUES IN ('b'); CREATE TABLE tvd PARTITION OF tv DEFAULT; INSERT INTO tv SELECT * FROM s",
     leaves: &[
         ("t1", "t"),
         ("t2", "t"),
@@ -1053,6 +1091,60 @@ const SHAPES: Fixture = Fixture {
         ("xe1", "xe"),
         ("xe2", "xe"),
         ("xed", "xe"),
+        ("na1", "na"),
+        ("na2", "na"),
+        ("nad", "na"),
+        ("nb1", "nb"),
+        ("nb2", "nb"),
+        ("nbd", "nb"),
+        ("nc1", "nc"),
+        ("nc2", "nc"),
+        ("ncd", "nc"),
+        ("ne1", "ne"),
+        ("ne2", "ne"),
+        ("ned", "ne"),
+        ("nk1", "nk"),
+        ("nk2", "nk"),
+        ("nkd", "nk"),
+        ("ns1", "ns"),
+        ("ns2", "ns"),
+        ("nsd", "ns"),
+        ("nm1", "nm"),
+        ("nm2", "nm"),
+        ("nmd", "nm"),
+        ("no1", "no"),
+        ("no2", "no"),
+        ("nod", "no"),
+        ("va1", "va"),
+        ("va2", "va"),
+        ("vad", "va"),
+        ("vb1", "vb"),
+        ("vb2", "vb"),
+        ("vbd", "vb"),
+        ("vc1", "vc"),
+        ("vc2", "vc"),
+        ("vcd", "vc"),
+        ("ve1", "ve"),
+        ("ve2", "ve"),
+        ("ved", "ve"),
+        ("vf1", "vf"),
+        ("vf2", "vf"),
+        ("vfd", "vf"),
+        ("vg1", "vg"),
+        ("vg2", "vg"),
+        ("vgd", "vg"),
+        ("vh1", "vh"),
+        ("vh2", "vh"),
+        ("vhd", "vh"),
+        ("di1", "di"),
+        ("di2", "di"),
+        ("did", "di"),
+        ("dc1", "dc"),
+        ("dc2", "dc"),
+        ("dcd", "dc"),
+        ("tv1", "tv"),
+        ("tv2", "tv"),
+        ("tvd", "tv"),
     ],
     snapshot: include_str!("partition_locks_shapes.pg18.txt"),
     path: concat!(env!("CARGO_MANIFEST_DIR"), "/tests/it/partition_locks_shapes.pg18.txt"),

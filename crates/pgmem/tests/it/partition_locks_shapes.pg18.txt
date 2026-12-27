@@ -390,3 +390,122 @@ SELECT * FROM xe WHERE lower(k::text) = 'a'	rows 1	xe1
 SELECT * FROM xe WHERE lower(k::text) = $1 | a	rows 1	xe1
 DELETE FROM xe WHERE lower(k) = 'a'	rows 0	xe1
 SELECT * FROM xe WHERE lower(k) IS NULL	rows 1	xed
+SELECT * FROM na WHERE k = 1	rows 1	na1
+SELECT * FROM na WHERE k::numeric = 1	rows 1	na1
+SELECT * FROM na WHERE k::numeric(10,2) = 1	rows 1	na1
+SELECT * FROM na WHERE k::numeric > 1	rows 2	na2,nad
+SELECT * FROM na WHERE k::numeric IN (1, 2)	rows 2	na1,na2
+SELECT * FROM na WHERE k::numeric IS NULL	rows 1	nad
+SELECT * FROM na WHERE k::numeric = $1 | 1	rows 1	na1
+DELETE FROM na WHERE k::numeric = 1	rows 0	na1
+SELECT * FROM nk WHERE k = 1	rows 1	nk1,nk2,nkd
+SELECT * FROM nk WHERE k::numeric = 1	rows 1	nk1,nk2,nkd
+SELECT * FROM nk WHERE k::numeric(10,2) = 1	rows 1	nk1,nk2,nkd
+SELECT * FROM nk WHERE k::numeric > 1	rows 2	nk1,nk2,nkd
+SELECT * FROM nk WHERE k::numeric IN (1, 2)	rows 2	nk1,nk2,nkd
+SELECT * FROM nk WHERE k::numeric IS NULL	rows 1	nk1,nk2,nkd
+SELECT * FROM nk WHERE k::numeric = $1 | 1	rows 1	nk1,nk2,nkd
+DELETE FROM nk WHERE k::numeric = 1	rows 0	nk1,nk2,nkd
+SELECT * FROM ns WHERE k = 1	rows 1	ns1
+SELECT * FROM ns WHERE k::numeric = 1	rows 1	ns1
+SELECT * FROM ns WHERE k::numeric(10,2) = 1	rows 1	ns1
+SELECT * FROM ns WHERE k::numeric > 1	rows 2	ns2,nsd
+SELECT * FROM ns WHERE k::numeric IN (1, 2)	rows 2	ns1,ns2
+SELECT * FROM ns WHERE k::numeric IS NULL	rows 1	nsd
+SELECT * FROM ns WHERE k::numeric = $1 | 1	rows 1	ns1
+DELETE FROM ns WHERE k::numeric = 1	rows 0	ns1
+SELECT * FROM nm WHERE k % 4 = 1	rows 1	nm1,nm2,nmd
+SELECT * FROM nm WHERE k::numeric % 4 = 1	rows 1	nm1
+SELECT * FROM nm WHERE k::numeric(10,2) % 4 = 1	rows 1	nm1,nm2,nmd
+SELECT * FROM nm WHERE k % 4 IS NULL	rows 1	nm1,nm2,nmd
+DELETE FROM nm WHERE k::numeric % 4 = 1	rows 0	nm1
+SELECT * FROM no WHERE k % 4 = 1	rows 1	no1
+SELECT * FROM no WHERE k::numeric % 4 = 1	rows 1	no1,no2,nod
+SELECT * FROM no WHERE k::numeric(10,2) % 4 = 1	rows 1	no1
+SELECT * FROM no WHERE k % 4 IS NULL	rows 1	nod
+DELETE FROM no WHERE k::numeric % 4 = 1	rows 0	no1,no2,nod
+SELECT * FROM va WHERE k = 'a'	rows 1	va1
+SELECT * FROM va WHERE k::varchar = 'a'	rows 1	va1
+SELECT * FROM va WHERE k::text = 'a'	rows 1	va1
+SELECT * FROM va WHERE k::varchar(10) = 'a'	rows 1	va1
+SELECT * FROM va WHERE k::varchar IS NULL	rows 1	vad
+SELECT * FROM vb WHERE k = 'a'	rows 1	vb1,vb2,vbd
+SELECT * FROM vb WHERE k::varchar = 'a'	rows 1	vb1,vb2,vbd
+SELECT * FROM vb WHERE k::text = 'a'	rows 1	vb1,vb2,vbd
+SELECT * FROM vb WHERE k::varchar(10) = 'a'	rows 1	vb1,vb2,vbd
+SELECT * FROM vb WHERE k::varchar IS NULL	rows 1	vb1,vb2,vbd
+SELECT * FROM vc WHERE k = 'a'	rows 1	vc1
+SELECT * FROM vc WHERE k::varchar = 'a'	rows 1	vc1
+SELECT * FROM vc WHERE k::text = 'a'	rows 1	vc1
+SELECT * FROM vc WHERE k::varchar(10) = 'a'	rows 1	vc1
+SELECT * FROM vc WHERE k::varchar IS NULL	rows 1	vcd
+SELECT * FROM ve WHERE lower(k) = 'a'	rows 1	ve1
+SELECT * FROM ve WHERE lower(k::varchar) = 'a'	rows 1	ve1
+SELECT * FROM ve WHERE lower(k::text) = 'a'	rows 1	ve1
+SELECT * FROM vf WHERE lower(k) = 'a'	rows 1	vf1
+SELECT * FROM vf WHERE lower(k::varchar) = 'a'	rows 1	vf1
+SELECT * FROM vf WHERE lower(k::text) = 'a'	rows 1	vf1
+SELECT * FROM vg WHERE coalesce(k, 'a') = 'b'	rows 1	vg2
+SELECT * FROM vg WHERE coalesce(k::varchar, 'a') = 'b'	rows 1	vg1,vg2,vgd
+SELECT * FROM vg WHERE coalesce(k::text, 'a') = 'b'	rows 1	vg1,vg2,vgd
+SELECT * FROM vh WHERE coalesce(k, 'a') = 'b'	rows 1	vh1,vh2,vhd
+SELECT * FROM vh WHERE coalesce(k::varchar, 'a') = 'b'	rows 1	vh2
+SELECT * FROM vh WHERE coalesce(k::text, 'a') = 'b'	rows 1	vh1,vh2,vhd
+SELECT * FROM di WHERE (k IS NULL)::int = 1	rows 1	di2
+SELECT * FROM di WHERE (k::int IS NULL)::int = 1	rows 1	di1,di2,did
+SELECT * FROM na FULL JOIN nb USING (k) WHERE k = 1	rows 1	na1,na2,nad,nb1,nb2,nbd
+SELECT * FROM na LEFT JOIN nb USING (k) WHERE k = 1	rows 1	na1,nb1,nb2,nbd
+SELECT * FROM na RIGHT JOIN nb USING (k) WHERE k = 1	rows 1	na1,nb1
+SELECT * FROM na JOIN nb USING (k) WHERE k = 1	rows 1	na1,nb1
+SELECT * FROM na FULL JOIN nb ON na.k = nb.k WHERE COALESCE(na.k, nb.k) = 1	rows 1	na1,nb1
+SELECT * FROM na LEFT JOIN nb ON na.k = nb.k WHERE na.k::numeric = 1	rows 1	na1,nb1,nb2,nbd
+SELECT * FROM na JOIN nb ON na.k = nb.k WHERE na.k::numeric = 1	rows 1	na1,nb1,nb2,nbd
+SELECT * FROM nb FULL JOIN na USING (k) WHERE k = 1	rows 1	na1,na2,nad,nb1,nb2,nbd
+SELECT * FROM nb LEFT JOIN na USING (k) WHERE k = 1	rows 1	na1,nb1
+SELECT * FROM nb RIGHT JOIN na USING (k) WHERE k = 1	rows 1	na1,nb1,nb2,nbd
+SELECT * FROM nb JOIN na USING (k) WHERE k = 1	rows 1	na1,nb1
+SELECT * FROM nb FULL JOIN na ON nb.k = na.k WHERE COALESCE(nb.k, na.k) = 1	rows 1	na1,nb1
+SELECT * FROM nb LEFT JOIN na ON nb.k = na.k WHERE nb.k::numeric = 1	rows 1	na1,nb1
+SELECT * FROM nb JOIN na ON nb.k = na.k WHERE nb.k::numeric = 1	rows 1	na1,nb1
+SELECT * FROM na FULL JOIN nc USING (k) WHERE k = 1	rows 1	na1,na2,nad,nc1,nc2,ncd
+SELECT * FROM na LEFT JOIN nc USING (k) WHERE k = 1	rows 1	na1,nc1,nc2,ncd
+SELECT * FROM na RIGHT JOIN nc USING (k) WHERE k = 1	rows 1	na1,na2,nad,nc1
+SELECT * FROM na JOIN nc USING (k) WHERE k = 1	rows 1	na1,nc1,nc2,ncd
+SELECT * FROM na FULL JOIN nc ON na.k = nc.k WHERE COALESCE(na.k, nc.k) = 1	rows 1	na1,nc1
+SELECT * FROM na LEFT JOIN nc ON na.k = nc.k WHERE na.k::numeric = 1	rows 1	na1,nc1,nc2,ncd
+SELECT * FROM na JOIN nc ON na.k = nc.k WHERE na.k::numeric = 1	rows 1	na1,nc1,nc2,ncd
+SELECT * FROM na FULL JOIN ne USING (k) WHERE k = 1	rows 1	na1,ne1
+SELECT * FROM na LEFT JOIN ne USING (k) WHERE k = 1	rows 1	na1,ne1
+SELECT * FROM na RIGHT JOIN ne USING (k) WHERE k = 1	rows 1	na1,ne1
+SELECT * FROM na JOIN ne USING (k) WHERE k = 1	rows 1	na1,ne1
+SELECT * FROM na FULL JOIN ne ON na.k = ne.k WHERE COALESCE(na.k, ne.k) = 1	rows 1	na1,ne1
+SELECT * FROM na LEFT JOIN ne ON na.k = ne.k WHERE na.k::numeric = 1	rows 1	na1,ne1,ne2,ned
+SELECT * FROM na JOIN ne ON na.k = ne.k WHERE na.k::numeric = 1	rows 1	na1,ne1,ne2,ned
+SELECT * FROM na FULL JOIN nb ON na.k = nb.k WHERE COALESCE(na.k::numeric, nb.k) = 1	rows 1	na1,na2,nad,nb1,nb2,nbd
+SELECT * FROM na FULL JOIN nb ON na.k::numeric = nb.k WHERE COALESCE(na.k::numeric, nb.k) = 1	rows 1	na1,nb1
+SELECT * FROM na FULL JOIN nb ON na.k::numeric = nb.k WHERE COALESCE(na.k, nb.k) = 1	rows 1	na1,na2,nad,nb1,nb2,nbd
+SELECT * FROM (na FULL JOIN ne USING (k)) FULL JOIN nb USING (k) WHERE k = 1	rows 1	na1,na2,nad,nb1,nb2,nbd,ne1,ne2,ned
+SELECT * FROM (na FULL JOIN ne USING (k)) LEFT JOIN nb USING (k) WHERE k = 1	rows 1	na1,na2,nad,nb1,nb2,nbd,ne1,ne2,ned
+SELECT * FROM nb FULL JOIN (na FULL JOIN ne USING (k)) USING (k) WHERE k = 1	rows 1	na1,na2,nad,nb1,nb2,nbd,ne1,ne2,ned
+SELECT * FROM (na JOIN nb USING (k)) FULL JOIN ne USING (k) WHERE k = 1	rows 1	na1,na2,nad,nb1,nb2,nbd,ne1,ne2,ned
+SELECT * FROM (na LEFT JOIN nb USING (k)) LEFT JOIN ne USING (k) WHERE k = 1	rows 1	na1,nb1,nb2,nbd,ne1
+SELECT * FROM s FULL JOIN va USING (k) WHERE k = 'a'	rows 1	s1,va1
+SELECT * FROM va FULL JOIN v USING (k) WHERE k = 'a'	rows 1	v1,v2,va1,va2,vad,vd
+SELECT * FROM va LEFT JOIN v USING (k) WHERE k = 'a'	rows 1	v1,va1
+SELECT * FROM va LEFT JOIN v ON va.k = v.k WHERE va.k::varchar = 'a'	rows 1	v1,va1
+SELECT * FROM v JOIN va USING (k) WHERE k = 'a'	rows 1	v1,va1
+SELECT * FROM t FULL JOIN b ON t.k = b.k WHERE COALESCE(t.k, b.k) = 2	rows 1	b1,b2,bd,t1,t2,td
+SELECT * FROM b FULL JOIN t ON b.k = t.k WHERE COALESCE(b.k, t.k) = 2	rows 1	b1,b2,bd,t1,t2,td
+SELECT * FROM km FULL JOIN b ON km.k = b.k WHERE COALESCE(km.k, b.k) = 2	rows 1	b1,b2,bd,km1,km2,kmd
+SELECT * FROM t FULL JOIN km ON t.k = km.k WHERE COALESCE(t.k, km.k) = 2	rows 1	km2,t2
+SELECT * FROM t JOIN na USING (k) WHERE k = 1	rows 1	na1,t1,t2,td
+SELECT * FROM km JOIN na USING (k) WHERE k = 1	rows 1	km1,km2,kmd,na1
+SELECT * FROM na JOIN t USING (k) WHERE k = 1	rows 1	na1,t1,t2,td
+SELECT * FROM s WHERE k::varchar = 'a'	rows 1	s1
+SELECT * FROM s WHERE k::varchar IS NULL	rows 1	sd
+SELECT * FROM tl WHERE lower(k::varchar) = 'a'	rows 1	tl1
+SELECT * FROM s LEFT JOIN v ON s.k = v.k WHERE s.k::varchar = 'a'	rows 1	s1,v1
+SELECT * FROM dc WHERE coalesce(k, 'b') = 'a'	rows 1	dc1
+SELECT * FROM dc WHERE coalesce(k::text, 'b') = 'a'	rows 1	dc1
+SELECT * FROM tv WHERE k::varchar = 'a'	rows 1	tv1,tv2,tvd
+SELECT * FROM tv WHERE k = 'a'	rows 1	tv1,tv2,tvd
