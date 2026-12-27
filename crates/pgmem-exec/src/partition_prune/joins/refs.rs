@@ -159,7 +159,7 @@ impl Walk<'_> {
     }
 
     /// What an item of FROM names of the ones before it, or of the queries around, and what the
-    /// subqueries in its join conditions do.
+    /// subqueries in the join conditions of the query itself do.
     fn references(&mut self, t: &ir::TableRef) -> Option<()> {
         match t {
             ir::TableRef::Table { .. } => Some(()),
@@ -167,7 +167,10 @@ impl Walk<'_> {
             ir::TableRef::Subquery { query, .. } => self.query(query),
             ir::TableRef::Function { call, .. } => call.args.iter().try_for_each(|a| self.expr(a)),
             ir::TableRef::Join { left, right, constraint, .. } => {
-                if let ir::JoinConstraint::On(e) = constraint {
+                // In a subquery, `conditions` walks them.
+                if let ir::JoinConstraint::On(e) = constraint
+                    && !self.nested
+                {
                     let mut queries = Vec::new();
                     e.walk(&mut |x| queries.extend(subquery(x).cloned()));
                     queries.iter().try_for_each(|q| self.query(q))?;

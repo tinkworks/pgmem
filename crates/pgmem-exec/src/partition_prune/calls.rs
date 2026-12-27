@@ -113,7 +113,7 @@ pub(super) fn known(catalog: &Catalog, name: &ir::ObjectName) -> Option<Arc<Func
 }
 
 /// The function a bound expression calls.
-fn called<'c>(catalog: &'c Catalog, func: &plan::Func, args: &[plan::Expr]) -> Option<&'c Arc<FunctionDef>> {
+pub(crate) fn called<'c>(catalog: &'c Catalog, func: &plan::Func, args: &[plan::Expr]) -> Option<&'c Arc<FunctionDef>> {
     match args.first() {
         Some(plan::Expr::Const(Value::Oid(oid))) if func.name == USER_FUNCTION => catalog.function_by_oid(*oid),
         _ => None,
@@ -333,12 +333,20 @@ pub(super) fn level_key<'c>(fold: Fold<'c>, parent: &TableDef) -> Option<Cow<'c,
     };
     for part in &mut key.parts {
         if let PartitionKeyPart::Expr(e) = part {
-            // One that is younger than the table took the name of the key's function.
-            let mut older = true;
-            e.walk(&mut |x| older &= !matches!(x, Expr::Function(f) if known(fold.catalog, &f.name).is_some_and(|d| d.oid > parent.oid)));
-            if older {
+            // Another one took the name of the key's function, which was dropped.
+            let mut own = true;
+            e.walk(&mut |x| {
+                own &= !matches!(x, Expr::Function(f) if known(fold.catalog, &f.name).is_some_and(|d| !key.functions.contains(&d.oid)));
+            });
+            if own {
                 qualify_calls(fold.catalog, e);
                 *e = fold.inlined(e, &column).into_owned();
+                // What an inlined body calls is found by its name whenever it runs.
+                e.walk(&mut |x| {
+                    if let Expr::Function(f) = x {
+                        key.functions.extend(known(fold.catalog, &f.name).map(|d| d.oid));
+                    }
+                });
             }
         }
     }

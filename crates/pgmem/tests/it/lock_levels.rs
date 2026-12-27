@@ -1574,6 +1574,58 @@ fn functions_of_negative_zero_and_zero_keep_their_values() {
     }
 }
 
+/// A partition key keeps its functions when they are renamed or moved: another one that takes the name
+/// decides neither where rows go nor which partitions a statement runs on.
+#[test]
+fn partition_keys_follow_renamed_functions() {
+    let (db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA s2; \
+         CREATE FUNCTION up(text) RETURNS text IMMUTABLE LANGUAGE sql AS 'select upper($1)'; \
+         CREATE FUNCTION lo(text) RETURNS text IMMUTABLE LANGUAGE sql AS 'select lower($1)'; \
+         CREATE FUNCTION lo(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'select $1'; \
+         CREATE TABLE t (k text) PARTITION BY LIST (lo(k)); CREATE TABLE t1 PARTITION OF t FOR VALUES IN ('a'); \
+         CREATE TABLE td PARTITION OF t DEFAULT; INSERT INTO t VALUES ('a'), ('b'); \
+         CREATE TABLE r (k text, n int) PARTITION BY RANGE (lo(k), (lo(n) + 1)); CREATE TABLE r1 PARTITION OF r DEFAULT; \
+         ALTER FUNCTION lo(text) RENAME TO lo_old",
+    )
+    .expect("setup");
+    let texts = |c: &mut Client, sql: &str| -> Vec<String> {
+        let mut rows: Vec<String> = c.query(sql, &[]).expect(sql).iter().map(|r| r.get(0)).collect();
+        rows.sort_unstable();
+        rows
+    };
+    let keys = "SELECT pg_get_partkeydef(o::regclass) FROM unnest(ARRAY['public.r', 'public.t']) o";
+    assert_eq!(texts(&mut c, keys), ["LIST (lo_old(k))", "RANGE (lo_old(k), ((lo(n) + 1)))"]);
+    c.batch_execute("INSERT INTO t VALUES ('A')").expect("a row after the rename");
+    assert_eq!(texts(&mut c, "SELECT k FROM t1"), ["A", "a"]);
+
+    c.batch_execute("ALTER FUNCTION up(text) RENAME TO lo").expect("the name again");
+    for statement in ["DELETE FROM t", "UPDATE t SET k = k"] {
+        c.batch_execute("BEGIN").expect("BEGIN");
+        assert_eq!(texts(&mut c, &format!("{statement} WHERE lo(k) = 'A' RETURNING k")), ["A", "a"], "{statement}");
+        c.batch_execute("ROLLBACK").expect("ROLLBACK");
+    }
+    assert_eq!(texts(&mut c, "SELECT k FROM t WHERE lo_old(k) = 'a'"), ["A", "a"]);
+
+    c.batch_execute("ALTER FUNCTION lo_old(text) SET SCHEMA s2; INSERT INTO t VALUES ('a')").expect("move");
+    assert_eq!(texts(&mut c, keys), ["LIST (s2.lo_old(k))", "RANGE (s2.lo_old(k), ((lo(n) + 1)))"]);
+    c.batch_execute("ALTER SCHEMA s2 RENAME TO s3; INSERT INTO t VALUES ('a'); SET search_path = s3").expect("rename the schema");
+    assert_eq!(texts(&mut c, keys), ["LIST (lo_old(k))", "RANGE (lo_old(k), ((public.lo(n) + 1)))"]);
+    c.batch_execute("INSERT INTO public.t VALUES ('A'); RESET search_path").expect("on another search_path");
+    assert_eq!(texts(&mut c, "SELECT k FROM t1"), ["A", "A", "a", "a", "a"]);
+
+    // PostgreSQL refuses to drop a key's function, pgmem does not: the key is not pruned by the next one
+    // of its name.
+    if !db.is_real_postgres() {
+        c.batch_execute(
+            "DROP FUNCTION s3.lo_old(text); ALTER FUNCTION lo(text) RENAME TO lo_old; ALTER FUNCTION lo_old(text) SET SCHEMA s3",
+        )
+        .expect("replace");
+        assert_eq!(texts(&mut c, "DELETE FROM t WHERE s3.lo_old(k) = 'A' RETURNING k"), ["A", "A", "a", "a", "a"]);
+    }
+}
+
 /// A SQL function is not replaced by its body inside that body: planning a condition that calls a
 /// recursive one ends.
 #[test]
@@ -1650,6 +1702,25 @@ fn nested_views_with_outer_joins_are_planned_in_time() {
     // Milliseconds; minutes when it doubles.
     let took = start.elapsed();
     assert!(took < std::time::Duration::from_secs(10), "planned in {took:?}");
+}
+
+/// The same for subqueries in the `ON` conditions of each other.
+#[test]
+fn subqueries_nested_in_join_conditions_are_planned_in_time() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE t (id int PRIMARY KEY); INSERT INTO t VALUES (1), (2)").expect("setup");
+    let mut query = "SELECT a.id FROM t a LEFT JOIN t b ON b.id = a.id".to_owned();
+    // Near the deepest a debug build has the stack for.
+    for _ in 0..15 {
+        query = format!("SELECT a.id FROM t a LEFT JOIN t b ON b.id = a.id AND EXISTS ({query})");
+    }
+    let start = std::time::Instant::now();
+    for _ in 0..20 {
+        assert_eq!(ints(&mut c, &format!("{query} ORDER BY 1")), [1, 2]);
+    }
+    // Milliseconds each; half a second and more when it doubles.
+    let took = start.elapsed();
+    assert!(took < std::time::Duration::from_secs(5), "planned in {took:?}");
 }
 
 /// Tables a statement does not name, whose rows it changes or checks.

@@ -329,7 +329,9 @@ where Postgres commits both.
   database with the session's settings (`partition_prune/calls.rs`), and again with the statement, so
   its value counts only when it cannot differ then: a function marked immutable that reads a table, or
   calls a volatile or a stable built-in function, folds to nothing. SQL functions of one expression are
-  inlined (`inline_function`), but not in their own bodies, in conditions and in partition keys. A comparison prunes only if it is in the operator family and the collation of the key:
+  inlined (`inline_function`), but not in their own bodies, in conditions and in partition keys. A key
+  keeps its functions by their full names, which follow `ALTER FUNCTION` and `ALTER SCHEMA`
+  (`partition::follow_function`), and by OID: it is not pruned when another function has the name. A comparison prunes only if it is in the operator family and the collation of the key:
   a `character(n)` key is not pruned by a `text` value, nor a key by a value with another
   `COLLATE`, and equivalence classes keep their collation. Timestamps are not
   pruned. An expression key is pruned like a column where the

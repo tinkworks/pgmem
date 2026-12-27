@@ -89,6 +89,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - Still waiting where PostgreSQL does not: a condition outside a view, subquery or `WITH` query does not reach the partitions read in it.
 - `real` with integers or numerics in one `IN` list, `ARRAY[...]`, `CASE`, `COALESCE`, `GREATEST`, `VALUES`, `UNION` or `JOIN ... USING` gives `real`, as in PostgreSQL. It gave `double precision`, so `r IN (0.1, 7)` did not find a `real` `0.1`.
 - `CREATE TABLE ... PARTITION OF ... FOR VALUES IN ('a  ')` is refused with `42P17` when another partition of the `character(n)` key has `'a'`.
+- A partition key follows its functions through `ALTER FUNCTION ... RENAME TO` and `SET SCHEMA`, and does not depend on the `search_path`. `INSERT` failed with `function lo(text) does not exist`, or used another function that had taken the name.
 - `character(n)` partition keys ignore trailing spaces. With `PARTITION BY LIST (k)` and a partition `FOR VALUES IN ('a')`, a `character(3)` `'a'` failed with `23514` or went to the default partition.
 - An `UPDATE` or `DELETE` on a partitioned table no longer misses rows when a `character` parameter with trailing spaces is cast or compared with a constant (`WHERE k = $1::text`, `$1 = 'a'`): the partition of those rows was left out.
 - Statements inside functions, procedures, triggers and `DO` blocks take relation locks and wait for others', as in PostgreSQL (#404). They took none, so `ALTER TABLE ... ADD CHECK` could commit over a row a function was writing, and break the constraint.

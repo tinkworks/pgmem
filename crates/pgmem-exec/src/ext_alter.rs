@@ -157,6 +157,7 @@ fn move_member(m: &ExtMember, target: &str, txn: &mut Txn) -> SqlResult<()> {
             if let Some(f) = txn.catalog().function_by_oid(m.oid).cloned() {
                 let mut moved = (*f).clone();
                 moved.schema = target.to_owned();
+                crate::partition::follow_function(txn, &f, &moved);
                 txn.catalog_mut().put_function(moved);
                 crate::body_moves::follow_function(txn, &f, target);
             }

@@ -568,6 +568,7 @@ pub(crate) fn alter_function(
     }
     let oid = def.oid;
     let schema = def.schema.clone();
+    crate::partition::follow_function(txn, &f, &def);
     txn.catalog_mut().put_function(def);
     if schema != f.schema {
         crate::body_moves::follow_function(txn, &f, &schema);

@@ -28,7 +28,7 @@ mod joins;
 mod multi;
 mod steps;
 
-pub(crate) use calls::{Calls, Memo, check_call, check_query};
+pub(crate) use calls::{Calls, Memo, called, check_call, check_query};
 pub(crate) use steps::Fold;
 
 use crate::partition::KeyOrder;
@@ -224,11 +224,12 @@ struct Keys<'a> {
     selection: Cow<'a, Expr>,
 }
 
-/// Whether an expression means the same whatever the session's `search_path` is. A key keeps the
+/// Whether an expression of a key means the same whatever the session's `search_path` is, `functions`
+/// being the user functions it was created with (and those of inlined bodies). A key keeps the
 /// functions and types it was created with, but is stored here by their names, as written: one that a
 /// user function or type has too may be another in a condition, or not be found. A user function
 /// that alone has its name is that one everywhere.
-fn same_on_every_path(catalog: &Catalog, table: &TableDef, e: &Expr) -> bool {
+fn same_on_every_path(catalog: &Catalog, functions: &[pgmem_catalog::Oid], e: &Expr) -> bool {
     let builtin_schema = |s: Option<&str>| s.is_none_or(|s| s == pgmem_catalog::PG_CATALOG);
     let builtin_type = |t: &ir::TypeName| {
         builtin_schema(t.schema.as_deref()) && Type::from_sql_name(&t.name).is_some() && !catalog.types().any(|u| u.name == t.name)
@@ -240,8 +241,8 @@ fn same_on_every_path(catalog: &Catalog, table: &TableDef, e: &Expr) -> bool {
             Expr::And(..) | Expr::Or(..) | Expr::Not(_) | Expr::IsNull { .. } | Expr::Case { .. } => true,
             Expr::Cast { ty, .. } | Expr::TypedString { ty, .. } => builtin_type(ty),
             Expr::Function(f) if builtin_schema(f.name.schema()) && !catalog.functions().any(|u| u.name == f.name.base()) => true,
-            // A younger one is not the function the key was created with.
-            Expr::Function(f) => calls::known(catalog, &f.name).is_some_and(|u| u.oid < table.oid && u.volatility == 'i'),
+            // Another one may have the name of the function the key was created with.
+            Expr::Function(f) => calls::known(catalog, &f.name).is_some_and(|u| functions.contains(&u.oid) && u.volatility == 'i'),
             // Of the key as a whole (`k COLLATE "C"`): it orders the bounds, and a condition with it
             // compares in that order.
             Expr::Collate { collation, .. } => {
@@ -286,7 +287,7 @@ impl<'a> Keys<'a> {
         selection: &'a Expr,
     ) -> SqlResult<Option<Keys<'a>>> {
         let expressions = || key.parts.iter().filter_map(|p| if let PartitionKeyPart::Expr(e) = p { Some(e) } else { None });
-        if expressions().any(|e| !same_on_every_path(catalog, parent, e)) {
+        if expressions().any(|e| !same_on_every_path(catalog, &key.functions, e)) {
             return Ok(None);
         }
         let binder = crate::bind::Binder::new(catalog, &[]);
