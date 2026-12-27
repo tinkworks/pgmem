@@ -560,30 +560,3 @@ fn store(mut def: FunctionDef, replace: bool, cat: &Catalog, txn: &mut Txn, env:
 pub(crate) fn using(cat: &Catalog, function: Oid) -> impl Iterator<Item = &Arc<FunctionDef>> {
     cat.functions().filter(move |f| f.aggregate.as_ref().is_some_and(|a| a.functions().contains(&function)))
 }
-
-/// Whether `oid` is an aggregate or a function that one calls.
-pub(crate) fn involved(cat: &Catalog, oid: Oid) -> bool {
-    cat.function_by_oid(oid).is_some_and(|f| f.aggregate.is_some() || using(cat, oid).next().is_some())
-}
-
-/// Drops `f`, an aggregate or a function that aggregates call, with what depends on it (returned as
-/// the notice names it) if `cascade`.
-pub(crate) fn drop_with_dependents(
-    f: &FunctionDef,
-    cascade: bool,
-    txn: &mut Txn,
-    env: &SessionEnv,
-    state: &crate::eval::StatementState,
-) -> SqlResult<Vec<String>> {
-    use crate::catalog_views::{Dependent, PROC_CLASS_OID, dependents_of};
-    let users = dependents_of(txn.catalog(), env, PROC_CLASS_OID, &[f.oid]);
-    if !users.is_empty() && !cascade {
-        let lines: Vec<String> = users.iter().map(Dependent::line).collect();
-        let shown = crate::functions::qualified_signature(txn.catalog(), f);
-        return Err(crate::ddl::dependents_error("function", &shown, lines.join("\n")));
-    }
-    crate::collation::drop_with_users(&[], &users, txn, env, state)?;
-    txn.catalog_mut().drop_comments(f.oid);
-    txn.catalog_mut().drop_function(f.oid);
-    Ok(users.into_iter().map(|u| u.label).collect())
-}
