@@ -127,3 +127,24 @@ fn drop_owned_lists_users_of_functions() {
     );
     assert_dependents(setup, "DROP OWNED BY fd_role", &[("default value for column i of table u", own), ("view v", "table ot")]);
 }
+
+/// Functions marked `DEPENDS ON EXTENSION` go with it, and what uses them needs CASCADE.
+#[test]
+fn drop_extension_lists_users_of_marked_functions() {
+    let (to_c, f) = ("function to_c(integer)", "function f(integer)");
+    assert_dependents(
+        "CREATE EXTENSION hstore; ALTER FUNCTION f(int) DEPENDS ON EXTENSION hstore; \
+         CREATE TYPE c AS (x int); CREATE FUNCTION to_c(int) RETURNS c LANGUAGE sql IMMUTABLE AS 'SELECT ROW($1)::c'; \
+         CREATE CAST (int AS c) WITH FUNCTION to_c(int) AS ASSIGNMENT; ALTER FUNCTION to_c(int) DEPENDS ON EXTENSION hstore; \
+         CREATE TABLE t (i int DEFAULT f(1), d c DEFAULT 1); CREATE VIEW v AS SELECT 1::c AS c; \
+         CREATE MATERIALIZED VIEW mv AS SELECT f(1) AS x",
+        "DROP EXTENSION hstore",
+        &[
+            ("default value for column i of table t", f),
+            ("materialized view mv", f),
+            ("cast from integer to c", to_c),
+            ("default value for column d of table t", to_c),
+            ("view v", to_c),
+        ],
+    );
+}
