@@ -464,6 +464,9 @@ pub struct Binder<'a> {
     pub(crate) purpose: Cell<Purpose>,
     /// Set to learn which types an expression's string constants are read as.
     pub(crate) constant_types: Option<crate::enum_labels::ConstantTypes>,
+    /// Set to learn the types that untyped string constants are read as, outside of the views that
+    /// are read.
+    pub(crate) constants_read: RefCell<Option<Vec<Type>>>,
     /// Set to have the constants among the rows of a set operation converted while it binds, to learn
     /// whether they are valid. Otherwise that happens when it runs.
     pub(crate) checks_constants: bool,
@@ -554,6 +557,7 @@ impl<'a> Binder<'a> {
             collation: Cell::new(collate::Collation::None),
             last_collation: Cell::new(collate::Collation::None),
             constant_types: None,
+            constants_read: RefCell::new(None),
             checks_constants: false,
             attributes: RefCell::new(None),
             purpose: Cell::new(Purpose::Run),
@@ -794,6 +798,11 @@ impl<'a> Binder<'a> {
 
     /// The text of a string constant that is read as `ty`.
     fn constant_text<'t>(&'t self, s: &'t str, ty: &Type) -> &'t str {
+        if let (0, Some(read)) = (self.quiet.get(), self.constants_read.borrow_mut().as_mut())
+            && !read.contains(ty)
+        {
+            read.push(ty.clone());
+        }
         self.constant_types.as_ref().map_or(s, |c| c.read(s, ty))
     }
 

@@ -3,9 +3,13 @@
 //! references to the select list, set operations and CTEs.
 
 use super::node::{Analyzer, CteScope, Level, Node, Rte, ScopeCol, Sort, WinSpec, coerce};
+use crate::catalog_views::FromRelation;
 use pgmem_ir as ir;
 use pgmem_types::Type;
 use std::collections::VecDeque;
+
+/// The name of the range-table entry of a VALUES list.
+const VALUES_NAME: &str = "*VALUES*";
 
 /// The qualifier of range-table entries that no reference can name (the inputs of an aliased
 /// join, an unnamed join's merged columns).
@@ -72,7 +76,7 @@ impl Query {
     pub fn has_relations(&self) -> bool {
         match &self.body {
             Body::Select(s) => !s.from.is_empty() || !s.group_by.is_empty(),
-            Body::SetOp(_) | Body::Values(_) | Body::Dml(_) => true,
+            Body::SetOp(_) | Body::Values { .. } | Body::Dml(_) => true,
         }
     }
 
@@ -82,6 +86,7 @@ impl Query {
             || !self.order_by.is_empty()
             || self.limit.is_some()
             || self.offset.is_some()
+            || !self.locks.is_empty()
             || matches!(self.body, Body::SetOp(_))
     }
 }
@@ -90,7 +95,13 @@ impl Query {
 pub(super) enum Body {
     Select(Box<Select>),
     SetOp(Box<SetTree>),
-    Values(Vec<Vec<Node>>),
+    Values {
+        rows: Vec<Vec<Node>>,
+        /// The name of its range-table entry (`"*VALUES*"`).
+        refname: String,
+        /// ORDER BY has a key that is not one of the columns.
+        extra_keys: bool,
+    },
     Dml(Box<super::dml::Dml>),
 }
 
@@ -164,6 +175,8 @@ pub(super) struct Select {
     pub from: Vec<FromItem>,
     pub selection: Option<Node>,
     pub group_by: Vec<Node>,
+    /// The GROUP BY list over `group_by`, when it has grouping sets.
+    pub group_items: Vec<ir::GroupItem>,
     pub having: Option<Node>,
     pub windows: Vec<(String, WinSpec)>,
 }
@@ -179,6 +192,12 @@ pub(super) enum FromItem {
         colaliases: Vec<String>,
         /// `ONLY name`.
         only: bool,
+        sample: Option<Sample>,
+    },
+    /// `(VALUES ...) "*VALUES*"`.
+    Values {
+        rows: Vec<Vec<Node>>,
+        refname: String,
     },
     Sub {
         query: Box<Query>,
@@ -203,6 +222,14 @@ pub(super) enum FromItem {
         /// `(... JOIN ...) alias(cols)`.
         alias: Option<(String, Vec<String>)>,
     },
+}
+
+/// `TABLESAMPLE method (percent) REPEATABLE (seed)`.
+#[derive(Clone, Debug)]
+pub(super) struct Sample {
+    pub method: String,
+    pub percent: Node,
+    pub repeatable: Option<Node>,
 }
 
 /// A FROM item's analysis result: the item, its `*` columns (rte index, column index) and the
@@ -275,17 +302,13 @@ impl Analyzer<'_> {
         let mut out = match &q.body {
             ir::SetExpr::Select(s) => self.select_query(s, q, names),
             ir::SetExpr::SetOp { .. } => self.setop_query(&q.body, q),
-            ir::SetExpr::Values(rows) => self.values_query(rows),
+            ir::SetExpr::Values(rows) => self.values_with_options(rows, q),
             // Handled above.
             ir::SetExpr::Dml(_) => self.values_query(&[]),
             ir::SetExpr::Query(inner) => {
+                // Only an operand of a set operation is one: the parser gives any other its clauses.
                 self.levels.pop();
-                let mut inner = self.query(inner, has_parent);
-                if !q.order_by.is_empty() || q.limit.is_some() || q.offset.is_some() {
-                    inner.limit = q.limit.as_ref().map(|l| self.limit_expr(l)).or(inner.limit);
-                    inner.offset = q.offset.as_ref().map(|l| self.limit_expr(l)).or(inner.offset);
-                }
-                return inner;
+                return self.query(inner, has_parent);
             }
         };
         out.ctes = ctes;
@@ -410,12 +433,12 @@ impl Analyzer<'_> {
             ir::Distinct::On(exprs) => DistinctKind::On(exprs.iter().map(|e| self.sort_key(e, &targets)).collect()),
         };
         let windows = s.windows.iter().map(|w| (w.name.clone(), self.window_spec(&w.spec))).collect();
-        let order_by =
-            q.order_by.iter().map(|o| Sort { expr: self.sort_key(&o.expr, &targets), desc: o.desc, nulls_first: o.nulls_first }).collect();
+        let order_by = q.order_by.iter().map(|o| self.query_sort(o, &targets)).collect();
         let limit = q.limit.as_ref().map(|l| self.limit_expr(l));
         let offset = q.offset.as_ref().map(|o| self.limit_expr(o));
         let columns = targets.iter().map(|t| OutCol { name: t.resname.clone(), ty: t.expr.ty(), typmod: t.expr.typmod() }).collect();
-        let select = Select { distinct, targets, from, selection, group_by, having, windows };
+        let group_items = s.group_items.clone();
+        let select = Select { distinct, targets, from, selection, group_by, group_items, having, windows };
         let body = Body::Select(Box::new(select));
         Query { order_by, limit, with_ties: q.with_ties, offset, locks, varprefix: rtes != 1, columns, ..Query::new(body) }
     }
@@ -442,7 +465,12 @@ impl Analyzer<'_> {
                     }
                     other => super::print::expr_text(self.catalog, &self.expr(other)),
                 };
-                Sort { expr: Node::Raw { text: colno, ty: Type::Unknown }, desc: o.desc, nulls_first: o.nulls_first }
+                Sort {
+                    expr: Node::Raw { text: colno, ty: Type::Unknown },
+                    desc: o.desc,
+                    using: o.using.clone(),
+                    nulls_first: o.nulls_first,
+                }
             })
             .collect();
         let limit = q.limit.as_ref().map(|l| self.limit_expr(l));
@@ -464,6 +492,28 @@ impl Analyzer<'_> {
         }
     }
 
+    fn query_sort(&mut self, o: &ir::OrderByExpr, targets: &[Target]) -> Sort {
+        Sort { expr: self.sort_key(&o.expr, targets), desc: o.desc, using: o.using.clone(), nulls_first: o.nulls_first }
+    }
+
+    /// `VALUES ... ORDER BY ... LIMIT ...`: a query of the columns of `"*VALUES*"`.
+    fn values_with_options(&mut self, rows: &[Vec<ir::Expr>], q: &ir::Query) -> Query {
+        let refname = self.unique_name(VALUES_NAME);
+        let mut out = self.values_query(rows);
+        let cols = out.columns.iter().map(|c| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), typmod: c.typmod, hidden: false });
+        let (_, star) = self.push_rte(VALUES_NAME.to_owned(), refname.clone(), cols.collect());
+        let targets = self.targets(&[ir::SelectItem::Wildcard], &star);
+        out.order_by = q.order_by.iter().map(|o| self.query_sort(o, &targets)).collect();
+        out.limit = q.limit.as_ref().map(|l| self.limit_expr(l));
+        out.with_ties = q.with_ties;
+        out.offset = q.offset.as_ref().map(|o| self.limit_expr(o));
+        let junk = out.order_by.iter().any(|s| !matches!(&s.expr, Node::Var { refname: r, .. } if *r == refname));
+        if let Body::Values { refname: name, extra_keys, .. } = &mut out.body {
+            (*name, *extra_keys) = (refname, junk);
+        }
+        out
+    }
+
     fn values_query(&mut self, rows: &[Vec<ir::Expr>]) -> Query {
         let mut rows: Vec<Vec<Node>> = rows.iter().map(|r| r.iter().map(|e| self.expr(e)).collect()).collect();
         let width = rows.first().map_or(0, Vec::len);
@@ -479,7 +529,7 @@ impl Analyzer<'_> {
             }
             columns.push(OutCol { name: format!("column{}", i + 1), ty: t, typmod: -1 });
         }
-        Query { columns, ..Query::new(Body::Values(rows)) }
+        Query { columns, ..Query::new(Body::Values { rows, refname: VALUES_NAME.to_owned(), extra_keys: false }) }
     }
 
     pub(super) fn push_rte(&mut self, qualifier: String, refname: String, cols: Vec<ScopeCol>) -> (usize, Vec<(usize, usize)>) {
@@ -511,19 +561,27 @@ impl Analyzer<'_> {
 
     pub(super) fn build_from_item(&mut self, t: &ir::TableRef, names: &mut VecDeque<String>) -> Built {
         match t {
-            ir::TableRef::Table { name, alias, only } => {
+            ir::TableRef::Table { name, alias, only, sample } => {
                 let refname = names.pop_front().unwrap_or_default();
                 let only = *only;
                 let relname = name.base().to_owned();
                 let schema = self.relation_schema(name);
                 let mut cols = self.relation_columns(name);
-                let colaliases = alias.as_ref().map(|a| a.columns.clone()).unwrap_or_default();
-                rename(&mut cols, &colaliases);
+                let aliases = alias.as_ref().map(|a| a.columns.as_slice()).unwrap_or_default();
+                // One new name prints them all.
+                let changed = aliases.iter().zip(&cols).any(|(a, c)| *a != c.name);
+                rename(&mut cols, aliases);
+                let colaliases = if changed { cols.iter().map(|c| c.name.clone()).collect() } else { Vec::new() };
+                let sample = sample.as_ref().map(|s| Sample {
+                    method: s.method.clone(),
+                    percent: coerce(self.expr(&s.percent), &Type::Float4, -1, false),
+                    repeatable: s.repeatable.as_ref().map(|e| coerce(self.expr(e), &Type::Float8, -1, false)),
+                });
                 let qualifier = alias.as_ref().map_or_else(|| relname.clone(), |a| a.name.clone());
                 let print_alias = alias.is_some() || refname != relname;
                 let (rte, star) = self.push_rte(qualifier, refname.clone(), cols);
                 self.level().rtes[rte].row_type = self.relation_row_type(name);
-                Built { item: FromItem::Rel { schema, relname, refname, print_alias, colaliases, only }, star, rtes: 1 }
+                Built { item: FromItem::Rel { schema, relname, refname, print_alias, colaliases, only, sample }, star, rtes: 1 }
             }
             ir::TableRef::Subquery { query, alias, lateral } => {
                 let refname = names.pop_front().unwrap_or_default();
@@ -573,8 +631,8 @@ impl Analyzer<'_> {
         using_alias: Option<&str>,
         names: &mut VecDeque<String>,
     ) -> Built {
+        let first = self.level().rtes.len();
         let l = self.build_from_item(left, names);
-        let first_right = self.level().rtes.len();
         let r = self.build_from_item(right, names);
         let col_name = |a: &Self, (rte, col): (usize, usize)| a.level_ref().rtes[rte].cols[col].name.clone();
         let using: Vec<String> = match c {
@@ -585,39 +643,31 @@ impl Analyzer<'_> {
             }
             _ => Vec::new(),
         };
-        // The right-hand copies of USING columns are only addressable qualified.
-        let level = self.level();
-        for rte in &mut level.rtes[first_right..] {
-            for col in &mut rte.cols {
-                if using.contains(&col.name) {
-                    col.hidden = true;
-                }
-            }
-        }
         let mut star: Vec<(usize, usize)> = Vec::new();
         for u in &using {
-            if let Some(&s) = l.star.iter().find(|&&s| col_name(self, s) == *u) {
-                star.push(s);
-            }
-        }
-        if kind == ir::JoinKind::Full && !using.is_empty() {
-            // The merged columns are COALESCE(l, r): join columns, printed unqualified (an
-            // unnamed join has no refname), or under the USING alias.
-            let cols: Vec<ScopeCol> = star.iter().map(|&(rte, col)| self.level_ref().rtes[rte].cols[col].clone()).collect();
-            for &(rte, col) in &star {
-                self.level().rtes[rte].cols[col].hidden = true;
-            }
-            let qualifier = using_alias.map_or_else(|| HIDDEN_QUALIFIER.to_owned(), str::to_owned);
-            let (_, merged) = self.push_rte(qualifier, using_alias.unwrap_or_default().to_owned(), cols);
-            star = merged;
-        } else if let Some(ua) = using_alias {
-            // `j.k` names the left input's column (ruleutils looks through the join alias var).
-            for &(rte, col) in &star {
-                let target = &self.level_ref().rtes[rte];
-                let mut c = target.cols[col].clone();
-                c.hidden = true;
-                let refname = target.refname.clone();
-                self.push_rte(ua.to_owned(), refname, vec![c]);
+            let find = |a: &Self, star: &[(usize, usize)]| star.iter().copied().find(|&s| col_name(a, s) == *u);
+            let (Some(lat), Some(rat)) = (find(self, &l.star), find(self, &r.star)) else { continue };
+            let column = |a: &Self, (rte, col): (usize, usize)| a.level_ref().rtes[rte].cols[col].clone();
+            let (lc, rc) = (column(self, lat), column(self, rat));
+            let (source, merged) = merged_column(kind, (lat, lc), (rat, rc));
+            // The columns it merges are only addressable qualified.
+            let level = self.level();
+            level.rtes[first..].iter_mut().flat_map(|r| &mut r.cols).filter(|c| c.name == *u).for_each(|c| c.hidden = true);
+            match (source, using_alias) {
+                (Some((rte, col)), alias) => {
+                    level.rtes[rte].cols[col].hidden = false;
+                    star.push((rte, col));
+                    if let Some(alias) = alias {
+                        // `j.k` names the input's column (ruleutils looks through the join alias var).
+                        let refname = level.rtes[rte].refname.clone();
+                        self.push_rte(alias.to_owned(), refname, vec![ScopeCol { hidden: true, ..merged }]);
+                    }
+                }
+                // A join column, printed unqualified (an unnamed join has no refname).
+                (None, alias) => {
+                    let qualifier = alias.unwrap_or(HIDDEN_QUALIFIER).to_owned();
+                    star.extend(self.push_rte(qualifier, String::new(), vec![merged]).1);
+                }
             }
         }
         star.extend(l.star.iter().copied().filter(|&s| !using.contains(&col_name(self, s))));
@@ -661,13 +711,15 @@ impl Analyzer<'_> {
     }
 
     /// The schema a FROM relation prints with, if the display search path doesn't find it by
-    /// name alone (CTEs and system relations never print qualified).
+    /// name alone (a CTE never prints qualified).
     pub(super) fn relation_schema(&self, name: &ir::ObjectName) -> Option<String> {
         if self.is_cte(name) {
             return None;
         }
-        let rel = self.catalog.lookup_relation(name).ok().flatten()?;
-        let schema = rel.schema().to_owned();
+        let schema = match crate::catalog_views::from_relation(self.catalog, name).ok().flatten()? {
+            FromRelation::System(schema) => schema.to_owned(),
+            FromRelation::User(rel) => rel.schema().to_owned(),
+        };
         let visible = match &self.display_path {
             Some(path) => pgmem_types::context::with_search_path(path, || crate::reg::relation_visible(self.catalog, &schema, name.base())),
             None => crate::reg::relation_visible(self.catalog, &schema, name.base()),
@@ -691,7 +743,14 @@ impl Analyzer<'_> {
         {
             return cte.cols.clone();
         }
-        let rel = self.catalog.lookup_relation(name).ok().flatten();
+        let rel = match crate::catalog_views::from_relation(self.catalog, name).ok().flatten() {
+            Some(FromRelation::System(schema)) => {
+                let columns = crate::catalog_views::lookup(schema, name.base()).map(|v| v.columns).unwrap_or_default();
+                return columns.into_iter().map(|(n, ty)| ScopeCol { name: n.to_string(), ty, typmod: -1, hidden: false }).collect();
+            }
+            Some(FromRelation::User(rel)) => Some(rel),
+            None => None,
+        };
         if let Some(pgmem_catalog::Relation::Table(t)) = &rel {
             return t
                 .live_columns()
@@ -726,10 +785,9 @@ impl Analyzer<'_> {
                 }
                 ir::SelectItem::QualifiedWildcard(name) => {
                     let level = self.level_ref();
-                    if let Some(rte) = level.rtes.iter().position(|r| r.qualifier == name.base()) {
-                        for col in 0..level.rtes[rte].cols.len() {
-                            out.push(self.var_target(rte, col));
-                        }
+                    // The columns under a USING alias are entries of their own.
+                    for (rte, r) in level.rtes.iter().enumerate().filter(|(_, r)| r.qualifier == name.base()) {
+                        out.extend((0..r.cols.len()).map(|col| self.var_target(rte, col)));
                     }
                 }
                 ir::SelectItem::FieldStar(expr) => {
@@ -818,6 +876,22 @@ impl Analyzer<'_> {
         };
         targets.iter().find(same).map(|t| t.expr.clone()).unwrap_or(n)
     }
+}
+
+/// `buildMergedJoinVar`: the column a USING column of a join reads, if it is just one of its
+/// inputs', and the merged column. It is neither input when they are coalesced or converted.
+fn merged_column<At>(kind: ir::JoinKind, (lat, l): (At, ScopeCol), (rat, r): (At, ScopeCol)) -> (Option<At>, ScopeCol) {
+    let ty = super::pg::common_type(&[l.ty.clone(), r.ty.clone()]);
+    let typmod = if l.ty == ty && r.ty == ty && l.typmod == r.typmod { l.typmod } else { -1 };
+    let as_is = |c: &ScopeCol| c.ty == ty && c.typmod == typmod;
+    let source = match kind {
+        ir::JoinKind::Full => None,
+        ir::JoinKind::Right => as_is(&r).then_some(rat),
+        ir::JoinKind::Left => as_is(&l).then_some(lat),
+        ir::JoinKind::Inner | ir::JoinKind::Cross if as_is(&l) => Some(lat),
+        ir::JoinKind::Inner | ir::JoinKind::Cross => as_is(&r).then_some(rat),
+    };
+    (source, ScopeCol { name: l.name, ty, typmod, hidden: false })
 }
 
 /// The columns of a query level as the binder's scope.

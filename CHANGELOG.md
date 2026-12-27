@@ -48,6 +48,16 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- `pg_get_viewdef` prints more of the clauses that change what a view returns (#482). Two views that differed in one of them printed the same.
+  - `ROLLUP`, `CUBE`, `GROUPING SETS`, `GROUPING(...)`, `TABLESAMPLE` (every row is still read), `ORDER BY ... USING`, and `ORDER BY`, `LIMIT` and `WITH` around a parenthesized `SELECT` or after `VALUES`.
+  - The precision of a cast of `ARRAY[...]` (`ARRAY[price]::numeric(5,1)[]`), and `COLLATE` around a converted value (`((v)::text COLLATE "C")`).
+  - A column merged by `USING` prints as the input it is read from: `u.id` for `t RIGHT JOIN u USING (id)`, and `id` when the inputs' types differ.
+  - System relations print with their schema where it is needed (`information_schema.tables`), and `*` over one prints its columns.
+  - `VALUES` under other column names prints as a `SELECT` from it, and a partial list of column aliases prints in full.
+- `ORDER BY ... USING >` sorts in descending order; it sorted in ascending order. An operator that does not order fails with `42809`.
+- `GROUP BY ()` returns one row for an empty table. It returned none.
+- A second `ORDER BY`, `LIMIT`, `OFFSET` or `WITH` around a parenthesized query that has one fails with `42601`, and `FOR UPDATE` after one is accepted. A view with `TABLESAMPLE` is not automatically updatable.
+- `pg_depend` names the function that a view, constraint or default calls, by the types of the arguments (#482), not a user function that shares the name of a built-in one. It also has the enum or other user type that an untyped constant of a view or constraint is read as (`mood = 'sad'`), so `DROP TYPE` is refused.
 - Wrong answers found by comparing generated statements with PostgreSQL 18 (#439):
   - Arrays: `ANY` / `ALL` take an array with explicit lower bounds, arrays of different dimensions compare as in `array_cmp` instead of failing, `(a[1:2])[1]` is an element of the slice (and prints that way in views, where `a[1][2]` no longer gains parentheses), and `array_replace` keeps lower bounds.
   - Dates and timestamps: arithmetic near the ends of the date range fails with `22008` instead of closing the connection. Infinite dates stay infinite under `+` and `-` an integer. `extract`, `date_part`, `date_trunc` and `to_char` take infinite timestamps, dates and intervals. `extract(week FROM interval)` works.

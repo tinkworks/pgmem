@@ -44,7 +44,7 @@ fn no_cursor(name: &str) -> SqlError {
 /// them; a query without FROM (a bare Result node) does not.
 fn default_scrollable(q: &ir::Query) -> bool {
     match &q.body {
-        ir::SetExpr::Select(s) => !s.from.is_empty() && s.group_by.is_empty(),
+        ir::SetExpr::Select(s) => !s.from.is_empty() && !s.has_group_by(),
         ir::SetExpr::Values(_) => true,
         _ => false,
     }
@@ -408,7 +408,7 @@ impl Session {
             let simple_scan = q.order_by.is_empty() && q.limit.is_none() && q.offset.is_none();
             (simple_scan || !q.locking.is_empty())
                 && matches!(&q.body, ir::SetExpr::Select(s)
-                if s.distinct == ir::Distinct::All && s.group_by.is_empty() && s.having.is_none()
+                if s.distinct == ir::Distinct::All && !s.has_group_by() && s.having.is_none()
                     && matches!(s.from.as_slice(), [ir::TableRef::Table { .. }]))
         };
         if plain(q) {
