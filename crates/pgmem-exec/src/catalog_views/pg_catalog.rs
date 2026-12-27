@@ -9,7 +9,7 @@ use crate::eval::EvalCtx;
 use crate::plan::Row;
 use pgmem_catalog::{GrantObject, Oid, PG_CATALOG_NAMESPACE_OID, PG_TOAST_NAMESPACE_OID, PUBLIC_NAMESPACE_OID};
 use pgmem_types::{RegKind, SqlResult, Type, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 const PG_TYPE_DATA: &str = include_str!("pg_type.tsv");
@@ -397,6 +397,12 @@ impl BuiltinType<'_> {
     }
     pub fn storage(&self) -> char {
         self.field(16).chars().next().unwrap_or('x')
+    }
+    pub fn category(&self) -> char {
+        self.field(5).chars().next().unwrap_or('U')
+    }
+    pub fn is_preferred(&self) -> bool {
+        self.field(6) == "t"
     }
     pub fn collation(&self) -> u32 {
         self.field(17).parse().unwrap_or(0)
@@ -2103,6 +2109,20 @@ fn builtin_casts() -> &'static HashMap<(u32, u32), (u32, char)> {
             })
             .collect()
     })
+}
+
+/// Whether pg_catalog casts type OID `source` to `target` implicitly (`castcontext = 'i'`).
+pub fn builtin_implicit_cast(source: u32, target: u32) -> bool {
+    static IMPLICIT: OnceLock<HashSet<(u32, u32)>> = OnceLock::new();
+    let implicit = IMPLICIT.get_or_init(|| {
+        let row = |l: &str| {
+            let f: Vec<&str> = l.split('\t').collect();
+            let [_, source, target, _, "i", _] = f[..] else { return None };
+            Some((source.parse().ok()?, target.parse().ok()?))
+        };
+        PG_CAST_DATA.lines().filter_map(row).collect()
+    });
+    implicit.contains(&(source, target))
 }
 
 /// The builtin `pg_cast` row OID from type OID `source` to `target`.

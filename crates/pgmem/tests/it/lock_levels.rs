@@ -811,6 +811,37 @@ fn a_prepared_query_with_limit_keeps_locking_every_partition_from_the_sixth_exec
     run(|c, s| c.query(s, &[&2_i32]).map(|_| vec![]));
 }
 
+/// A known difference (DESIGN.md, partitions): once ANALYZE has told PostgreSQL that the partitions
+/// are tiny, scanning them all costs less than planning again, so it keeps the generic plan and
+/// locks every partition after the sixth execution too. pgmem has no statistics and prunes again.
+#[test]
+fn a_prepared_query_on_tiny_analyzed_partitions_prunes_again_only_in_pgmem() {
+    type Run = fn(&mut Client, &postgres::Statement) -> Result<Vec<i32>, postgres::Error>;
+    let run = |execute: Run| {
+        let (db, mut a) = setup();
+        partitioned(&mut a);
+        a.batch_execute("ANALYZE t").expect("ANALYZE");
+        let mut b = db.connect();
+        b.batch_execute("PREPARE p(int) AS SELECT v FROM t WHERE k = $1").expect("PREPARE");
+        let s = b.prepare("SELECT v FROM t WHERE k = $1").expect("prepare");
+        for _ in 0..6 {
+            execute(&mut b, &s).expect("one of the first six executions");
+        }
+        a.batch_execute("BEGIN; TRUNCATE t1").expect("holder");
+        let w = crate::row_lock_waits::spawn_with(b, "", move |c, _| execute(c, &s));
+        if db.is_real_postgres() {
+            w.assert_waiting(&db);
+            a.batch_execute("ROLLBACK").expect("ROLLBACK");
+            w.outcome().expect("seventh execution");
+        } else {
+            w.outcome().expect("seventh execution");
+            a.batch_execute("ROLLBACK").expect("ROLLBACK");
+        }
+    };
+    run(|c, _| c.simple_query("EXECUTE p(2)").map(|_| vec![]));
+    run(|c, s| c.query(s, &[&2_i32]).map(|_| vec![]));
+}
+
 /// `h` hashed on `k` into three partitions, `hm` on `(a, b)` into two.
 fn hashed(c: &mut Client) {
     c.batch_execute(
