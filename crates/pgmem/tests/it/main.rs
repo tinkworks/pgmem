@@ -191,6 +191,7 @@ mod text_search;
 mod time_zones;
 mod timestamptz;
 mod transactions;
+mod transition_tables;
 mod trigger_metadata;
 mod trim_length;
 mod truncate;

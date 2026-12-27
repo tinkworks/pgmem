@@ -11,11 +11,11 @@ one that closes or finds a gap edits the list below.
 | Metric | Value | How it is checked |
 |---|---|---|
 | pgmem-go parity | **565 / 565** Go tests ported | `scripts/parity.py check` ([PARITY.md](PARITY.md); CI `parity`) |
-| Integration suite | **1732** tests, the same on pgmem and on PostgreSQL 18 (3 benchmarks are ignored) | `cargo nextest run -p pgmem --test it` (CI `rust`); with `PGMEM_TEST_DSN` (CI `postgres-fidelity`) |
+| Integration suite | **1737** tests, the same on pgmem and on PostgreSQL 18 (3 benchmarks are ignored) | `cargo nextest run -p pgmem --test it` (CI `rust`); with `PGMEM_TEST_DSN` (CI `postgres-fidelity`) |
 | Go pgx example suites (sqlc) against the `pgmem` binary | **28** tests | `make examples` (CI `pgx-examples`) |
 | psql | **4** scripts print exactly what they print on PostgreSQL | `clients/psql/compare.sh` (CI `clients`) |
 | Client test functions, run on pgmem and on PostgreSQL | tokio-postgres **6**, sqlx **3**, node-postgres **18**, psycopg 3 **16**, pgjdbc **27** | `clients/` (CI `clients`) |
-| **SQL conformance corpus** | **11928 / 11928** records in 10 areas pass on pgmem; all pass on PostgreSQL 18 | `cargo run -p pgmem-conformance` ([CONFORMANCE.md](CONFORMANCE.md); CI `conformance`, `postgres-fidelity`) |
+| **SQL conformance corpus** | **11999 / 11999** records in 10 areas pass on pgmem; all pass on PostgreSQL 18 | `cargo run -p pgmem-conformance` ([CONFORMANCE.md](CONFORMANCE.md); CI `conformance`, `postgres-fidelity`) |
 
 <!-- /metrics -->
 
@@ -194,7 +194,7 @@ one that closes or finds a gap edits the list below.
   PERFORM, EXECUTE ... USING / INTO, GET DIAGNOSTICS, FOUND, RAISE (levels, `%` formatting,
   USING options, conditions), ASSERT, and EXCEPTION handlers (condition names, SQLSTATE,
   SQLSTATE / SQLERRM, the block's changes undone); triggers BEFORE / AFTER / INSTEAD OF, row and
-  statement level, `UPDATE OF`, WHEN, TG_* variables, NEW / OLD, ENABLE / DISABLE; `pg_proc`,
+  statement level, `UPDATE OF`, WHEN, TG_* variables, NEW / OLD, transition tables, ENABLE / DISABLE; `pg_proc`,
   `pg_trigger`, `information_schema.routines` / `parameters` / `triggers`,
   `pg_get_function_arguments` / `_result` / `_identity_arguments`, `pg_get_functiondef`,
   `pg_get_triggerdef`.
@@ -285,10 +285,10 @@ Each gap was run against `main` on 2026-12-27, except the list of ICU locales. I
   (*no issue yet*). PL/pgSQL has no cursors, nor is there a type `refcursor` (*no issue yet*). COMMIT and
   ROLLBACK in a procedure fail with 2D000 (*no issue yet*). Polymorphic arguments and results
   (`anyelement`) do not exist (*no issue yet*).
-- **Triggers**: a trigger function cannot read the transition tables of `REFERENCING OLD / NEW TABLE` (42P01)
-  (#407). The rows that a foreign key's `CASCADE`, `SET NULL` or `SET DEFAULT` changes fire no triggers
-  (*no issue yet*). `ALTER TABLE`, `TRUNCATE`, `DROP TABLE` and `CREATE INDEX` are refused (55006) while a
+- **Triggers**: `ALTER TABLE`, `TRUNCATE`, `DROP TABLE` and `CREATE INDEX` are refused (55006) while a
   constraint trigger is pending on the table, but not while only a deferred foreign key is (*no issue yet*).
+  The actions of foreign keys run before the statement's own AFTER ROW triggers; PostgreSQL alternates them row
+  by row (*no issue yet*).
 - **Event triggers** are stored but never fire (*no issue yet*).
 - **Aggregates**: user-defined ones take no polymorphic arguments and no `internal` state, ordered-set and
   hypothetical-set ones are stored but calls of them fail (0A000), and so do calls of an aggregate over a

@@ -3,6 +3,7 @@
 //! enforcement, DDL), the builtin function library, and the per-connection [`Session`].
 
 pub mod acl;
+mod after_triggers;
 mod agg;
 mod aggregates;
 mod alter_table;
@@ -70,6 +71,7 @@ pub mod settings;
 mod statement;
 pub mod statistics;
 mod stored_exprs;
+mod transition;
 mod triggers;
 mod tsearch;
 mod typeattrs;

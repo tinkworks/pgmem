@@ -12,6 +12,7 @@ use pgmem_types::{SqlError, SqlResult, Type, Value, code, usertype};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::tokenizer::{Token, Tokenizer};
+use std::rc::Rc;
 
 /// A variable: a scalar, or a row (record / `%ROWTYPE` / NEW / OLD) with named fields.
 #[derive(Clone, Debug)]
@@ -85,6 +86,8 @@ pub enum Flow {
 
 pub struct Interp<'x, 'b, 'a> {
     exec: &'x mut Exec<'b, 'a>,
+    /// The transition tables a trigger function's statements may read.
+    pub transitions: crate::transition::TransitionTables,
     vars: Vec<Var>,
     /// The function returns a set (RETURN NEXT / RETURN QUERY accumulate here).
     pub set: Vec<Row>,
@@ -547,7 +550,17 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
     pub fn new(exec: &'x mut Exec<'b, 'a>, vars: Vec<Var>) -> Self {
         let mut vars = vars;
         vars.push(Var::scalar("found", Type::Bool, Value::Bool(false)));
-        Interp { exec, vars, set: Vec::new(), result: None, result_row: None, row_count: 0, current_error: Vec::new(), savepoints: 0 }
+        Interp {
+            exec,
+            transitions: Rc::new([]),
+            vars,
+            set: Vec::new(),
+            result: None,
+            result_row: None,
+            row_count: 0,
+            current_error: Vec::new(),
+            savepoints: 0,
+        }
     }
 
     fn var_index(&self, name: &str) -> Option<usize> {
@@ -691,7 +704,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
             return Err(SqlError::syntax(format!("syntax error at or near \"{sql}\"")));
         }
         let stmt = stmts.remove(0);
-        let r = self.exec.statement(&stmt, &types, &values)?;
+        let r = self.exec.trigger_statement(Rc::clone(&self.transitions), &stmt, &types, &values)?;
         self.row_count = row_count(&r);
         Ok(r)
     }
@@ -1278,7 +1291,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
         if stmts.len() != 1 {
             return Err(SqlError::syntax("cannot insert multiple commands into a prepared statement"));
         }
-        let r = self.exec.statement(&stmts.remove(0), &types, &values)?;
+        let r = self.exec.trigger_statement(Rc::clone(&self.transitions), &stmts.remove(0), &types, &values)?;
         self.row_count = row_count(&r);
         Ok(r)
     }

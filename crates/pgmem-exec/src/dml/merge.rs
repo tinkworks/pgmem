@@ -24,6 +24,7 @@ use super::{
     Checks, DmlResult, apply_generated, check_checks, check_foreign_keys, check_not_null, check_option_violation, identity_always_error,
     pad, referential_actions, returning_row, system_values, update_lock_mode,
 };
+use crate::after_triggers::{self, Origin};
 use crate::bind::dml::RowRules;
 use crate::bind::merge::{MergeActionPlan, MergeClausePlan, MergePlan};
 use crate::bind::{Binder, SYSTEM_COLUMNS};
@@ -105,31 +106,20 @@ impl MergeTriggers {
         }
         for event in events {
             let list = self.load(txn, table, event, when, false, env);
-            if !list.is_empty() {
-                triggers::fire_statement(&list, table, event, &mut Exec::Write { txn, env, state })?;
-            }
+            triggers::statement(list, table, event, when, &Origin::default(), txn, env, state)?;
         }
         Ok(())
     }
 
-    /// Fires the AFTER row triggers of each applied change (rows in their leaf's layout).
-    fn after_rows(
-        &self,
-        changes: Vec<AfterRow>,
-        target: &Arc<TableDef>,
-        txn: &mut Txn,
-        env: &SessionEnv,
-        state: &StatementState,
-    ) -> SqlResult<()> {
+    /// Queues the AFTER row triggers of each applied change (rows in their leaf's layout).
+    fn after_rows(&self, changes: Vec<AfterRow>, target: &Arc<TableDef>, txn: &Txn, env: &SessionEnv, state: &StatementState) {
         for (leaf, event, new, old) in changes {
             let list = self.row(txn, target, leaf, event, TriggerTiming::After, env);
-            if list.is_empty() {
-                continue;
+            if !list.is_empty() {
+                let rows = std::iter::once((new.as_ref(), old.as_ref()));
+                after_triggers::queue_rows(state, &list, &leaf_def(txn, target, leaf), event, rows, &Origin::default());
             }
-            let def = leaf_def(txn, target, leaf);
-            triggers::fire_row(&list, &def, event, new, old.as_ref(), &mut Exec::Write { txn, env, state })?;
         }
-        Ok(())
     }
 }
 
@@ -755,6 +745,23 @@ pub fn exec_merge(plan: &MergePlan, txn: &mut Txn, params: &[Value], env: &Sessi
     // Rows moved between partitions: an update of the target's row (its layout).
     let (mut moved_old, mut moved_new) = (Vec::new(), Vec::new());
     let mut after: Vec<AfterRow> = Vec::new();
+    if after_triggers::collects(txn, &table) {
+        let collect = |stored: Oid, event, new: Option<&Row>, old: Option<&Row>| {
+            after_triggers::collect(txn, state, &table, &leaf_def(txn, &table, stored), event, std::iter::once((new, old)));
+        };
+        for e in &effects {
+            match e {
+                Effect::Insert { new, .. } => collect(table.oid, Event::Insert, Some(new), None),
+                Effect::Update { of, old, new, .. } => collect(*of, Event::Update, Some(new), Some(old)),
+                Effect::Delete(oid, _, old) => collect(*oid, Event::Delete, None, Some(old)),
+                // Unlike an UPDATE's, for PostgreSQL.
+                Effect::Move { old, new, .. } => {
+                    collect(table.oid, Event::Delete, None, Some(old));
+                    collect(table.oid, Event::Insert, Some(new), None);
+                }
+            }
+        }
+    }
     for e in effects {
         match e {
             Effect::Insert { to: oid, new_id, new: row } => {
@@ -793,11 +800,11 @@ pub fn exec_merge(plan: &MergePlan, txn: &mut Txn, params: &[Value], env: &Sessi
         let written: Vec<(Option<&Row>, &Row)> =
             lc.inserted.iter().map(|r| (None, r)).chain(lc.updated_old.iter().map(Some).zip(&lc.updated_new)).collect();
         check_foreign_keys(&leaf, &written, txn, None, ck)?;
-        referential_actions(txn, &leaf, &lc.updated_old, &lc.updated_new, false, 0, ck)?;
-        referential_actions(txn, &leaf, &lc.deleted, &[], true, 0, ck)?;
+        referential_actions(txn, &leaf, &lc.updated_old, &lc.updated_new, false, ck)?;
+        referential_actions(txn, &leaf, &lc.deleted, &[], true, ck)?;
     }
-    referential_actions(txn, &table, &moved_old, &moved_new, false, 0, ck)?;
-    trig.after_rows(after, &table, txn, env, state)?;
+    referential_actions(txn, &table, &moved_old, &moved_new, false, ck)?;
+    trig.after_rows(after, &table, txn, env, state);
     trig.statement(TriggerTiming::After, &table, txn, env, state)?;
     Ok(DmlResult { count, rows: returning })
 }

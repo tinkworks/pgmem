@@ -557,7 +557,7 @@ pub(crate) fn exec_update(
     let set_columns: Vec<String> =
         u.assignments.iter().flat_map(|a| a.columns.iter().filter_map(|c| target.base_column(c.first()?).map(str::to_owned))).collect();
     crate::triggers::root_statement(txn, root, Event::Update, TriggerTiming::Before, Some(&set_columns), env, state)?;
-    let results = crate::triggers::defer_after_rows(txn, env, state, |txn| {
+    let results = crate::after_triggers::on_leaves(state, root, || {
         let mut results = Vec::new();
         for t in targets(txn, root) {
             let mut tu = u.clone();
@@ -596,7 +596,7 @@ pub(crate) fn exec_delete(
     let columns = if d.returning.is_empty() { Vec::new() } else { crate::bind::bind_delete(binder, d, ctx)?.returning_cols };
     let alias = d.alias.clone().unwrap_or_else(|| target.name.clone());
     crate::triggers::root_statement(txn, root, Event::Delete, TriggerTiming::Before, None, env, state)?;
-    let results = crate::triggers::defer_after_rows(txn, env, state, |txn| {
+    let results = crate::after_triggers::on_leaves(state, root, || {
         let mut results = Vec::new();
         for t in targets(txn, root) {
             let mut td = d.clone();
