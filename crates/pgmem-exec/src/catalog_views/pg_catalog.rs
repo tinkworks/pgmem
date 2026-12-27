@@ -1368,7 +1368,8 @@ fn pg_constraint(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                 ("conrelid", oid(c.table.oid)),
                 ("conindid", oid(c.conindid)),
                 ("conparentid", oid(c.parent)),
-                ("conkey", int2_array(&c.conkey)),
+                // A CHECK may use no column.
+                ("conkey", if c.conkey.is_empty() { Value::Null } else { int2_array(&c.conkey) }),
             ];
             let (islocal, inhcount, noinherit) = crate::inherit::constraint_flags(m.catalog, c.table.oid, c.oid, c.contype, &c.conkey);
             vals.extend([("conislocal", boolean(islocal)), ("coninhcount", Value::Int2(inhcount)), ("connoinherit", boolean(noinherit))]);

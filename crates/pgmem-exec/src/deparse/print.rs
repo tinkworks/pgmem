@@ -596,8 +596,8 @@ impl<'a> Printer<'a> {
                 }
             }
             Node::Agg(a) => self.agg(a),
-            Node::Subscript { arg, lower, upper, slice, .. } => {
-                let parens = !matches!(arg.as_ref(), Node::Var { .. } | Node::Field { .. });
+            Node::Subscript { arg, lower, upper, slice, chained, .. } => {
+                let parens = !*chained && !matches!(arg.as_ref(), Node::Var { .. } | Node::Field { .. });
                 if parens {
                     self.push("(");
                 }

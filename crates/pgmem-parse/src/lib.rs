@@ -1014,6 +1014,34 @@ fn matching_paren(tokens: &[sqlparser::tokenizer::Token], sig: &[usize], k: usiz
     None
 }
 
+/// `ROLLUP ((a)::text, b)` → `ROLLUP (((a)::text), b)`, also for CUBE and GROUPING SETS: sqlparser
+/// takes a parenthesis that starts an element for the parentheses around all of it.
+fn rewrite_grouping_elements(tokens: &Tokens, sig: &[usize], k: usize, insert_after: &mut std::collections::HashMap<usize, String>) {
+    use sqlparser::tokenizer::Token;
+    let word = |k: usize, w: &str| {
+        sig.get(k).is_some_and(|&j| matches!(&tokens[j], Token::Word(x) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case(w)))
+    };
+    let is = |k: usize, t: &Token| sig.get(k).is_some_and(|&j| tokens[j] == *t);
+    let list = word(k, "ROLLUP") || word(k, "CUBE") || (word(k, "SETS") && k > 0 && word(k - 1, "GROUPING"));
+    if !list || !is(k + 1, &Token::LParen) {
+        return;
+    }
+    let Some(close) = matching_paren(tokens, sig, k + 1) else { return };
+    let mut start = k + 2;
+    while start < close {
+        let mut end = start;
+        while end < close && !is(end, &Token::Comma) {
+            end = if is(end, &Token::LParen) { matching_paren(tokens, sig, end).unwrap_or(close) } else { end } + 1;
+        }
+        if is(start, &Token::LParen) && matching_paren(tokens, sig, start).is_some_and(|c| c + 1 < end) {
+            insert_after.entry(sig[start - 1]).or_default().push('(');
+            // Before what an element inside this one, which ends here too, has added.
+            insert_after.entry(sig[end - 1]).or_default().insert(0, ')');
+        }
+        start = end + 1;
+    }
+}
+
 type Tokens = [sqlparser::tokenizer::Token];
 
 /// Whether `sig[k]` opens parentheses around one expression.
@@ -1813,6 +1841,7 @@ fn rewrite_unsupported(sql: &str) -> Option<String> {
         if rewrite_returning_with(&tokens, &sig, k, &mut drop, &mut insert_after) || rewrite_search_cycle(&tokens, &sig, k, &mut drop) {
             continue;
         }
+        rewrite_grouping_elements(&tokens, &sig, k, &mut insert_after);
         rewrite_operator_any(&tokens, &sig, k, &mut drop);
         rewrite_whole_row(&tokens, &sig, k, &mut replace);
         rewrite_frame_exclude(&tokens, &sig, k, &mut drop, &mut insert_after);

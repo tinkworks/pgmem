@@ -865,7 +865,11 @@ pub fn add_constraint(
             });
         }
         ir::TableConstraintKind::ForeignKey { columns, references } => {
-            let local = columns.iter().map(|c| col_index(table, c)).collect::<SqlResult<Vec<_>>>()?;
+            let missing = |c: &str| {
+                SqlError::undefined_column(&format!("\"{c}\" referenced in foreign key constraint"))
+                    .about(pgmem_types::ErrorRef::Target(c.to_owned()))
+            };
+            let local = columns.iter().map(|c| table.column_index(c).ok_or_else(|| missing(c))).collect::<SqlResult<Vec<_>>>()?;
             if local.iter().any(|&i| is_virtual_generated(&table.columns[i])) {
                 return Err(SqlError::feature_not_supported("foreign key constraints on virtual generated columns are not supported"));
             }
@@ -890,9 +894,9 @@ pub fn add_constraint(
                     .columns
                     .iter()
                     .map(|c| {
-                        parent.column_index(c).ok_or_else(|| {
-                            SqlError::undefined_column(&format!("\"{c}\" referenced in foreign key constraint does not exist"))
-                        })
+                        parent
+                            .column_index(c)
+                            .ok_or_else(|| SqlError::undefined_column(&format!("\"{c}\" referenced in foreign key constraint")))
                     })
                     .collect::<SqlResult<Vec<_>>>()?
             };
@@ -1388,6 +1392,20 @@ fn add_column_action(
     Ok(AlterOutcome::Replace { def: Box::new(def), rename_from: None, sequences, validate })
 }
 
+/// SET / DROP DEFAULT are not for a column whose value comes from elsewhere (`ATExecColumnDefault`).
+fn check_no_other_default(column: &pgmem_catalog::ColumnDef, table: &str, set: bool) -> SqlResult<()> {
+    let refuse = |what: &str| SqlError::syntax(format!("column \"{}\" of relation \"{table}\" is {what} column", column.name));
+    let hint = |e: SqlError, action: &str| e.with_hint(format!("Use ALTER TABLE ... ALTER COLUMN ... {action} instead."));
+    if column.identity.is_some() {
+        let e = refuse("an identity");
+        return Err(if set { e } else { hint(e, "DROP IDENTITY") });
+    }
+    if column.generated.is_some() {
+        return Err(hint(refuse("a generated"), if set { "SET EXPRESSION" } else { "DROP EXPRESSION" }));
+    }
+    Ok(())
+}
+
 pub fn bind_alter_table(
     b: &Binder,
     table: &TableDef,
@@ -1553,11 +1571,11 @@ pub fn bind_alter_table(
         }
         ir::AlterTableAction::DropNotNull { column } => {
             let slot = def.column_index(column).ok_or_else(|| not_found(column))?;
-            if def.primary_key().is_some_and(|pk| pk.contains(&slot)) {
-                return Err(SqlError::new(code::INVALID_TABLE_DEFINITION, format!("column \"{column}\" is in a primary key")));
-            }
             if def.columns[slot].identity.is_some() {
                 return Err(SqlError::syntax(format!("column \"{column}\" of relation \"{tname}\" is an identity column")));
+            }
+            if def.primary_key().is_some_and(|pk| pk.contains(&slot)) {
+                return Err(SqlError::new(code::INVALID_TABLE_DEFINITION, format!("column \"{column}\" is in a primary key")));
             }
             def.columns[slot].not_null = false;
             def.columns[slot].not_null_name = None;
@@ -1567,6 +1585,7 @@ pub fn bind_alter_table(
         }
         ir::AlterTableAction::SetDefault { column, expr } => {
             let slot = def.column_index(column).ok_or_else(|| not_found(column))?;
+            check_no_other_default(&def.columns[slot], &tname, true)?;
             check_default_binds(b, &def.columns[slot], expr)?;
             let mut expr = expr.clone();
             qualify_regclass_literals(b.catalog, &def.columns[slot].ty, &mut expr);
@@ -1575,11 +1594,18 @@ pub fn bind_alter_table(
         }
         ir::AlterTableAction::DropDefault { column } => {
             let slot = def.column_index(column).ok_or_else(|| not_found(column))?;
+            check_no_other_default(&def.columns[slot], &tname, false)?;
             def.columns[slot].default = None;
             Ok(AlterOutcome::Replace { def: Box::new(def), rename_from: None, sequences: vec![], validate: Validation::None })
         }
         ir::AlterTableAction::AlterType { column, ty, collation, using } => {
             let slot = def.column_index(column).ok_or_else(|| not_found(column))?;
+            if crate::column_drop::in_partition_key(b.catalog, table, slot) {
+                return Err(SqlError::new(
+                    code::INVALID_TABLE_DEFINITION,
+                    format!("cannot alter column \"{column}\" because it is part of the partition key of relation \"{tname}\""),
+                ));
+            }
             let (t, typmod) = resolve_type_name(b.catalog, ty).map_err(|e| pseudo_type_column(column, ty, e))?;
             if def.columns[slot].identity.is_some() && !matches!(t, Type::Int2 | Type::Int4 | Type::Int8) {
                 return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, "identity column type must be smallint, integer, or bigint"));
@@ -1587,21 +1613,26 @@ pub fn bind_alter_table(
             if def.columns[slot].generated.is_some() && using.is_some() {
                 return Err(SqlError::new(code::INVALID_COLUMN_DEFINITION, "cannot specify USING when altering type of generated column"));
             }
+            let explicit_only =
+                |from: &Type| matches!(crate::cast::cast_context(from, &t), None | Some(crate::cast::CoercionContext::Explicit));
             if let Some(g) = &def.columns[slot].generated {
+                let no_cast = |what: &str| {
+                    SqlError::datatype_mismatch(format!("{what}column \"{column}\" cannot be cast automatically to type {}", t.name()))
+                };
+                // A stored column's values are converted; a virtual one has none, only its expression.
+                if def.columns[slot].generated_kind != pgmem_ir::GeneratedKind::Virtual && explicit_only(&def.columns[slot].ty) {
+                    return Err(no_cast(""));
+                }
                 let level = Level::new(physical_scope(&def, &def.name));
                 let ctx = Ctx::new(&level).with_clause(Clause::Check);
                 let (_, gty) = b.bind_expr(g, &ctx)?;
-                if matches!(crate::cast::cast_context(&gty, &t), None | Some(crate::cast::CoercionContext::Explicit)) {
-                    return Err(SqlError::datatype_mismatch(format!(
-                        "generation expression for column \"{}\" cannot be cast automatically to type {}",
-                        def.columns[slot].name,
-                        t.name()
-                    )));
+                if explicit_only(&gty) {
+                    return Err(no_cast("generation expression for "));
                 }
             }
             let collation = collation.as_ref().map(|c| crate::collation::resolve_for_column(b.catalog, &t, c)).transpose()?.flatten();
             let old = &def.columns[slot].ty;
-            if using.is_none() && matches!(crate::cast::cast_context(old, &t), None | Some(crate::cast::CoercionContext::Explicit)) {
+            if using.is_none() && explicit_only(old) {
                 return Err(SqlError::datatype_mismatch(format!("column \"{column}\" cannot be cast automatically to type {}", t.name()))
                     .with_hint(format!("You might need to specify \"USING {column}::{}\".", t.name())));
             }

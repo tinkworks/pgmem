@@ -48,6 +48,12 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- Wrong answers found by comparing generated statements with PostgreSQL 18 (#439):
+  - Arrays: `ANY` / `ALL` take an array with explicit lower bounds, arrays of different dimensions compare as in `array_cmp` instead of failing, `(a[1:2])[1]` is an element of the slice (and prints that way in views, where `a[1][2]` no longer gains parentheses), and `array_replace` keeps lower bounds.
+  - Dates and timestamps: arithmetic near the ends of the date range fails with `22008` instead of closing the connection. Infinite dates stay infinite under `+` and `-` an integer. `extract`, `date_part`, `date_trunc` and `to_char` take infinite timestamps, dates and intervals. `extract(week FROM interval)` works.
+  - `jsonb -> 0`, `-> -1` and `->> 0` read a scalar as an array of one element. `chr` of a negative number fails with `22023`, and `sqrt(0::numeric)` has PostgreSQL's scale.
+  - `ROLLUP`, `CUBE` and `GROUPING SETS` take an element that starts with a parenthesis, such as `ROLLUP ((a)::text)`.
+  - `ALTER COLUMN ... SET / DROP DEFAULT` is refused for identity and generated columns, and `ALTER COLUMN ... TYPE` for partition key columns and columns a generated column uses. `pg_constraint.conkey` is NULL for a `CHECK` that uses no column. Messages about missing foreign key columns follow PostgreSQL.
 - A sequence that `OWNED BY` ties to an identity column is no longer taken for the identity's own (#477). `pg_depend.deptype` is `a` for it, not `i`, and `information_schema.sequences` lists it.
   - `ALTER COLUMN ... DROP IDENTITY`, `SET` of sequence options, `TYPE`, and `LIKE ... INCLUDING IDENTITY` use the identity's own sequence. They took the first by name, so `DROP IDENTITY` could drop the wrong one.
   - `LIKE ... INCLUDING IDENTITY` of a partition copies the options of the partitioned table's sequence. It failed with `XX000`.
