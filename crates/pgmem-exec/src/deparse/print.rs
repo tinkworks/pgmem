@@ -138,6 +138,10 @@ fn steps(catalog: &Catalog, arg: &Node, ty: &Type, typmod: i32) -> Vec<Step> {
     if converts {
         steps.push(if method == Some('f') && !is_array { Step::Function } else { Step::Transparent });
     }
+    if steps.is_empty() {
+        // The type stays, and only the modifier goes.
+        steps.push(Step::Transparent);
+    }
     steps
 }
 

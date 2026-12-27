@@ -2,7 +2,7 @@
 //! (`set_rtable_names`: unique across enclosing levels), `*` expansion, GROUP BY / ORDER BY
 //! references to the select list, set operations and CTEs.
 
-use super::node::{Analyzer, CteScope, Level, Node, Rte, ScopeCol, Sort, WinSpec, coerce};
+use super::node::{Analyzer, CteScope, Level, Node, Rte, ScopeCol, Sort, WinSpec, coerce, common_typmod};
 use pgmem_ir as ir;
 use pgmem_types::Type;
 use std::collections::VecDeque;
@@ -98,6 +98,15 @@ pub(super) enum Body {
 pub(super) enum SetTree {
     Leaf(Box<Query>),
     Op { op: ir::SetOperator, all: bool, left: Box<SetTree>, right: Box<SetTree> },
+}
+
+impl SetTree {
+    fn all_leaves(&self, f: &impl Fn(&Query) -> bool) -> bool {
+        match self {
+            SetTree::Leaf(q) => f(q),
+            SetTree::Op { left, right, .. } => left.all_leaves(f) && right.all_leaves(f),
+        }
+    }
 }
 
 /// `transformSetOperationTree`: a select-list item that is just a string literal takes the type
@@ -427,10 +436,15 @@ impl Analyzer<'_> {
         while let SetTree::Op { left, .. } = first {
             first = left;
         }
-        let columns = match first {
+        let mut columns = match first {
             SetTree::Leaf(l) => l.columns.clone(),
             SetTree::Op { .. } => Vec::new(),
         };
+        for (i, c) in columns.iter_mut().enumerate() {
+            if !tree.all_leaves(&|q| q.columns.get(i).is_some_and(|o| o.ty == c.ty && o.typmod == c.typmod)) {
+                c.typmod = -1;
+            }
+        }
         let order_by = q
             .order_by
             .iter()
@@ -477,7 +491,8 @@ impl Analyzer<'_> {
                     *slot = coerce(n, &t, -1, false);
                 }
             }
-            columns.push(OutCol { name: format!("column{}", i + 1), ty: t, typmod: -1 });
+            let typmod = common_typmod(&t, rows.iter().filter_map(|r| r.get(i)));
+            columns.push(OutCol { name: format!("column{}", i + 1), ty: t, typmod });
         }
         Query { columns, ..Query::new(Body::Values(rows)) }
     }
@@ -603,7 +618,15 @@ impl Analyzer<'_> {
         if kind == ir::JoinKind::Full && !using.is_empty() {
             // The merged columns are COALESCE(l, r): join columns, printed unqualified (an
             // unnamed join has no refname), or under the USING alias.
-            let cols: Vec<ScopeCol> = star.iter().map(|&(rte, col)| self.level_ref().rtes[rte].cols[col].clone()).collect();
+            let merged = |&(rte, col): &(usize, usize)| {
+                let mut c = self.level_ref().rtes[rte].cols[col].clone();
+                let right = r.star.iter().map(|&(rte, col)| &self.level_ref().rtes[rte].cols[col]).find(|r| r.name == c.name);
+                if right.is_some_and(|r| r.ty != c.ty || r.typmod != c.typmod) {
+                    c.typmod = -1;
+                }
+                c
+            };
+            let cols: Vec<ScopeCol> = star.iter().map(merged).collect();
             for &(rte, col) in &star {
                 self.level().rtes[rte].cols[col].hidden = true;
             }

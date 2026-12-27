@@ -1014,11 +1014,16 @@ pub fn bind_create_view(b: &Binder, cv: &ir::CreateView) -> SqlResult<ViewDef> {
     }
     let reloptions = crate::reloptions::create(crate::reloptions::Target::View, &opts)?;
     let check_option = reloptions.iter().any(|o| o.starts_with("check_option="));
-    let column_type = |c: &crate::plan::OutCol| (if c.ty == Type::Unknown { Type::Text } else { c.ty.clone() }, c.typmod);
-    let column_types = bound.columns.iter().map(column_type).collect();
     let columns_seen = crate::catalog_views::columns_seen(b.catalog, &cv.query, &search_path);
     let mut query = (*cv.query).clone();
     crate::fielddeps::expand_stars(b.catalog, &mut query);
+    let analyzed = crate::deparse::view_column_types(b.catalog, &query, &search_path);
+    let column_type = |(i, c): (usize, &crate::plan::OutCol)| {
+        let ty = if c.ty == Type::Unknown { Type::Text } else { c.ty.clone() };
+        let typmod = analyzed.get(i).filter(|(t, _)| *t == ty && analyzed.len() == bound.columns.len()).map_or(c.typmod, |(_, m)| *m);
+        (ty, typmod)
+    };
+    let column_types = bound.columns.iter().enumerate().map(column_type).collect();
     let constants = crate::enum_labels::store_reg_constants(b.catalog, &mut query)?;
     let def =
         ViewDef { oid: 0, schema, name, columns, column_types, query, constants, search_path, columns_seen, check_option, reloptions };

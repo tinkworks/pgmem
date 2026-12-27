@@ -25,7 +25,7 @@ pub(crate) fn create_view(cv: &ir::CreateView, txn: &mut Txn, binder: &Binder, e
             if def.columns.len() < old.columns.len() {
                 return Err(SqlError::new(code::INVALID_TABLE_DEFINITION, "cannot drop columns from view"));
             }
-            for (i, (old_name, (old_ty, _))) in old.columns.iter().zip(&old.column_types).enumerate() {
+            for (i, (old_name, old_type)) in old.columns.iter().zip(&old.column_types).enumerate() {
                 if def.columns[i] != *old_name {
                     return Err(SqlError::new(
                         code::INVALID_TABLE_DEFINITION,
@@ -33,12 +33,13 @@ pub(crate) fn create_view(cv: &ir::CreateView, txn: &mut Txn, binder: &Binder, e
                     )
                     .with_hint("Use ALTER VIEW ... RENAME COLUMN ... to change name of view column instead."));
                 }
-                if let Some((new_ty, _)) = def.column_types.get(i)
-                    && new_ty != old_ty
+                if let Some(new_type) = def.column_types.get(i)
+                    && new_type != old_type
                 {
+                    let name = |(ty, typmod): &(pgmem_types::Type, i32)| crate::deparse::format_type(ty, *typmod);
                     return Err(SqlError::new(
                         code::INVALID_TABLE_DEFINITION,
-                        format!("cannot change data type of view column \"{old_name}\" from {} to {}", old_ty.name(), new_ty.name()),
+                        format!("cannot change data type of view column \"{old_name}\" from {} to {}", name(old_type), name(new_type)),
                     ));
                 }
             }

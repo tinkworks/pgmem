@@ -242,9 +242,15 @@ impl Node {
         }
     }
 
+    /// `exprTypmod`.
     pub fn typmod(&self) -> i32 {
         match self {
             Node::Const { typmod, .. } | Node::Var { typmod, .. } | Node::Coerce { typmod, .. } | Node::Field { typmod, .. } => *typmod,
+            Node::Case { whens, default, ty, .. } => common_typmod(ty, whens.iter().map(|(_, then)| then).chain([&**default])),
+            Node::Coalesce { args, ty } | Node::MinMax { args, ty, .. } => common_typmod(ty, args),
+            Node::Array { elems, ty: Type::Array(element) } => common_typmod(element, elems),
+            Node::NullIf { left: arg, .. } | Node::Subscript { arg, .. } | Node::Collate { arg, .. } => arg.typmod(),
+            Node::SubLink { kind: SubLinkKind::Expr | SubLinkKind::Array, query, .. } => query.columns.first().map_or(-1, |c| c.typmod),
             _ => -1,
         }
     }
@@ -283,6 +289,13 @@ impl Node {
             }
         }
     }
+}
+
+/// The type modifier all of `nodes` have, if they are of type `ty`; otherwise -1.
+pub(super) fn common_typmod<'a>(ty: &Type, nodes: impl IntoIterator<Item = &'a Node>) -> i32 {
+    let mut typmods = nodes.into_iter().map(|n| if n.ty() == *ty { n.typmod() } else { -1 });
+    let first = typmods.next().unwrap_or(-1);
+    if typmods.all(|t| t == first) { first } else { -1 }
 }
 
 /// Output text of an untyped literal once typed as `ty` (the value Postgres stores in the
@@ -799,7 +812,12 @@ impl Analyzer<'_> {
             let elems = items.iter().map(|i| coerce(self.expr(i), elem, -1, true)).collect();
             return Node::Array { elems, ty: t.clone() };
         }
-        coerce(self.expr(expr), &t, typmod, true)
+        let n = coerce(self.expr(expr), &t, typmod, true);
+        // A cast to the type without a modifier takes the modifier away (`applyRelabelType`).
+        if typmod < 0 && n.typmod() >= 0 && !matches!(n, Node::Const { .. }) {
+            return Node::Coerce { arg: Box::new(n), ty: t, typmod, implicit: false };
+        }
+        n
     }
 
     pub fn function(&mut self, f: &ir::FunctionCall) -> Node {

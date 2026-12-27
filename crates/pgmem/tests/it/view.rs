@@ -128,3 +128,68 @@ fn definition_of_a_view_over_a_view_with_another_search_path() {
     assert_eq!(definition("w"), " SELECT COALESCE(name, 'q'::character varying) AS n FROM app.v WHERE (price > (3)::numeric);");
     assert_eq!(definition("x"), " SELECT id FROM app.v WHERE (((name)::text = 'a'::text) AND (price > (3)::numeric));");
 }
+
+#[test]
+fn replacing_a_view_keeps_the_length_and_precision_of_its_columns() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE t (price numeric(10,2), raw numeric, name varchar(3), long text);
+         INSERT INTO t VALUES (1.23, 1.23456, 'abc', 'abcdefgh');
+         CREATE VIEW v AS SELECT price, name FROM t;
+         CREATE VIEW vv AS SELECT price, name FROM v;",
+    )
+    .expect("setup");
+    for (query, message) in [
+        ("SELECT raw AS price, name FROM t", "cannot change data type of view column \"price\" from numeric(10,2) to numeric"),
+        ("SELECT price::numeric, name FROM t", "cannot change data type of view column \"price\" from numeric(10,2) to numeric"),
+        (
+            "SELECT COALESCE(price, 0) AS price, name FROM t",
+            "cannot change data type of view column \"price\" from numeric(10,2) to numeric",
+        ),
+        (
+            "SELECT price, name FROM t UNION SELECT raw, name FROM t",
+            "cannot change data type of view column \"price\" from numeric(10,2) to numeric",
+        ),
+        (
+            "SELECT price, long::varchar(10) AS name FROM t",
+            "cannot change data type of view column \"name\" from character varying(3) to character varying(10)",
+        ),
+    ] {
+        let err = c.batch_execute(&format!("CREATE OR REPLACE VIEW v AS {query}")).expect_err(query);
+        let err = err.as_db_error().expect("database error");
+        assert_eq!((err.code().code(), err.message()), ("42P16", message), "{query}");
+    }
+    for query in [
+        "SELECT raw::numeric(10,2) AS price, long::varchar(3) AS name FROM t",
+        "SELECT price, name FROM (SELECT * FROM t) x",
+        "WITH x AS (SELECT * FROM t) SELECT price, name FROM x",
+        "SELECT price, name FROM t UNION ALL SELECT price, name FROM t",
+        "SELECT (SELECT price FROM t LIMIT 1) AS price, COALESCE(name, name) AS name FROM t",
+        "SELECT CASE WHEN raw > 1 THEN price ELSE raw::numeric(10,2) END AS price, name FROM t",
+        "SELECT NULLIF(price, 1) AS price, name FROM t",
+    ] {
+        c.batch_execute(&format!("CREATE OR REPLACE VIEW v AS {query}")).expect(query);
+        c.batch_execute("CREATE TABLE k AS SELECT * FROM vv; UPDATE k SET price = price, name = name; DROP TABLE k").expect(query);
+    }
+}
+
+#[test]
+fn definitions_keep_a_cast_that_drops_the_length_or_precision() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE t (p numeric(10,2) CHECK (p::numeric > 0), n varchar(7));
+         CREATE VIEW v AS SELECT p::numeric AS p, n::varchar AS n, p::numeric(10,2) AS same FROM t;",
+    )
+    .expect("setup");
+    let row = c
+        .query_one(
+            "SELECT pg_get_viewdef('v'::regclass), pg_get_viewdef('v'::regclass, true),
+                    (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 't'::regclass AND contype = 'c')",
+            &[],
+        )
+        .expect("definitions");
+    let definitions: Vec<String> = (0..3).map(|i| row.get(i)).collect();
+    assert_eq!(definitions[0], " SELECT (p)::numeric AS p,\n    (n)::character varying AS n,\n    p AS same\n   FROM t;");
+    assert_eq!(definitions[1], " SELECT p::numeric AS p,\n    n::character varying AS n,\n    p AS same\n   FROM t;");
+    assert_eq!(definitions[2], "CHECK (((p)::numeric > (0)::numeric))");
+}
