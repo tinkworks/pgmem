@@ -934,8 +934,8 @@ impl Rel {
 pub struct CtePlan {
     pub id: BindId,
     pub plan: Rel,
-    /// `AS MATERIALIZED`: computed as written, however it is used.
-    pub materialized: bool,
+    /// `AS MATERIALIZED` (computed as written, however it is used) or `AS NOT MATERIALIZED`.
+    pub materialized: Option<bool>,
     /// For `WITH RECURSIVE`: the recursive term (reading `CteScan { id }` as the working
     /// table) and whether it is UNION ALL.
     pub recursive: Option<(Rel, bool)>,

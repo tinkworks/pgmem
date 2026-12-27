@@ -9,6 +9,7 @@
 //! Expressions are folded in about the order `subquery_planner` takes them, which decides which of
 //! two failures is reported: the select list, the conditions of joins and WHERE, HAVING, LIMIT.
 
+use crate::bind::SYSTEM_COLUMNS;
 use crate::bind::dml::{DeletePlan, InsertPlan, InsertRows, UpdatePlan};
 use crate::bind::expr::USER_FUNCTION;
 use crate::bind::merge::{MergeActionPlan, MergePlan};
@@ -18,13 +19,14 @@ use crate::plan::{
     WinCall,
 };
 use crate::session::SessionEnv;
+use pgmem_catalog::TableDef;
 use pgmem_storage::{Database, Isolation, Txn};
 use pgmem_types::{SqlResult, Type, Value, code};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 /// The columns of a relation that something reads; None: all of them.
-type Live = Option<BTreeSet<usize>>;
+pub(crate) type Live = Option<BTreeSet<usize>>;
 
 /// The constant each column of a relation is, for those that are one. Columns past the end are none.
 type Constants = Vec<Option<Value>>;
@@ -34,11 +36,15 @@ struct Cte {
     scans: usize,
     live: Live,
     constants: Constants,
+    /// It becomes a subquery where it is read.
+    inlined: bool,
 }
 
 struct Folder<'a, 'c> {
     ctx: &'a EvalCtx<'c>,
     ctes: HashMap<usize, Cte>,
+    /// What is folded was folded before, without the constants now known.
+    again: bool,
 }
 
 /// `rel` as the planner leaves it, or the error of a constant expression in it.
@@ -46,9 +52,9 @@ pub(crate) fn query(rel: Rel, ctx: &EvalCtx) -> SqlResult<Rel> {
     Folder::new(ctx).rel(rel, None)
 }
 
-/// [`query`] for a WITH query that is computed on its own.
-pub(crate) fn cte(cte: CtePlan, ctx: &EvalCtx) -> SqlResult<CtePlan> {
-    Folder::new(ctx).cte(cte, None)
+/// [`query`] for a WITH query that is computed on its own, of whose columns only `live` are read.
+pub(crate) fn cte(cte: CtePlan, live: Live, ctx: &EvalCtx) -> SqlResult<CtePlan> {
+    Folder::new(ctx).cte(cte, live)
 }
 
 /// An expression stored with a table (a CHECK constraint, an index key), as the planner leaves it when
@@ -76,60 +82,69 @@ pub(crate) fn check_stored(e: &Expr) -> SqlResult<Expr> {
     })
 }
 
-/// Folds the expressions of an INSERT: its rows, RETURNING, then ON CONFLICT.
 pub(crate) fn insert(plan: &mut InsertPlan, ctx: &EvalCtx) -> SqlResult<()> {
-    let mut f = Folder::new(ctx);
-    match &mut plan.rows {
-        InsertRows::DefaultValues => {}
-        InsertRows::Values(rows) => {
-            for e in rows.iter_mut().flatten().flatten() {
-                f.fold(e)?;
-            }
-        }
-        InsertRows::Query(rel) => take_rel(rel, |r| f.rel(r, None))?,
-    }
-    f.fold_all(&mut plan.returning)?;
-    if let Some(update) = plan.on_conflict.as_mut().and_then(|c| c.update.as_mut()) {
-        f.assignments(&mut update.assignments)?;
-        update.filter.iter_mut().try_for_each(|e| f.fold(e))?;
-    }
-    Ok(())
+    Folder::new(ctx).insert(plan)
 }
 
 pub(crate) fn update(plan: &mut UpdatePlan, ctx: &EvalCtx) -> SqlResult<()> {
-    let mut f = Folder::new(ctx);
-    f.assignments(&mut plan.assignments)?;
-    f.fold_all(&mut plan.returning)?;
-    if let Some((rel, _)) = &mut plan.from {
-        take_rel(rel, |r| f.rel(r, None))?;
-    }
-    plan.filter.iter_mut().try_for_each(|e| f.fold(e))
+    Folder::new(ctx).update(plan)
 }
 
 pub(crate) fn delete(plan: &mut DeletePlan, ctx: &EvalCtx) -> SqlResult<()> {
-    let mut f = Folder::new(ctx);
-    f.fold_all(&mut plan.returning)?;
-    if let Some((rel, _)) = &mut plan.using {
-        take_rel(rel, |r| f.rel(r, None))?;
-    }
-    plan.filter.iter_mut().try_for_each(|e| f.fold(e))
+    Folder::new(ctx).delete(plan)
 }
 
 pub(crate) fn merge(plan: &mut MergePlan, ctx: &EvalCtx) -> SqlResult<()> {
+    Folder::new(ctx).merge(plan)
+}
+
+/// A bound statement, or one that is a WITH query of another.
+pub(crate) enum Part {
+    /// Nothing is planned: a rule takes its place.
+    Nothing,
+    Query(Box<Rel>),
+    Insert(Box<InsertPlan>),
+    Update(Box<UpdatePlan>),
+    Delete(Box<DeletePlan>),
+    Merge(Box<MergePlan>),
+}
+
+/// A WITH query of a statement.
+pub(crate) enum WithPart {
+    Select(Box<CtePlan>),
+    Modify(Part),
+}
+
+/// Plans a whole statement for the errors of its planner. The result says for each of its WITH
+/// queries which columns something reads.
+pub(crate) fn statement(with: Vec<WithPart>, mut body: Part, ctx: &EvalCtx) -> SqlResult<Vec<Live>> {
     let mut f = Folder::new(ctx);
-    f.fold_all(&mut plan.returning)?;
-    for clause in &mut plan.clauses {
-        match &mut clause.action {
-            MergeActionPlan::Update(assignments) => f.assignments(assignments)?,
-            MergeActionPlan::Insert { values, .. } => {
-                values.iter_mut().flatten().flatten().try_for_each(|e| f.fold(e))?;
-            }
-            MergeActionPlan::Delete | MergeActionPlan::DoNothing => {}
+    for w in &with {
+        if let WithPart::Select(c) = w {
+            f.announce(c);
         }
-        clause.condition.iter_mut().try_for_each(|e| f.fold(e))?;
     }
-    f.fold(&mut plan.on)?;
-    take_rel(&mut plan.source, |r| f.rel(r, None))
+    f.part(&mut body)?;
+    let mut reads = Vec::with_capacity(with.len());
+    let mut constants = false;
+    for w in with.into_iter().rev() {
+        reads.push(match w {
+            WithPart::Select(c) => {
+                let (planned, live) = f.with_query(*c)?;
+                constants |= planned.is_some_and(|(_, constants)| constants);
+                live
+            }
+            WithPart::Modify(mut part) => {
+                f.part(&mut part)?;
+                None
+            }
+        });
+    }
+    if constants {
+        f.repeat(|f| f.part(&mut body))?;
+    }
+    reads.reverse();
+    Ok(reads)
 }
 
 fn take_rel(rel: &mut Rel, f: impl FnOnce(Rel) -> SqlResult<Rel>) -> SqlResult<()> {
@@ -165,6 +180,13 @@ fn columns_of<'e>(exprs: impl IntoIterator<Item = &'e Expr>) -> Live {
     live
 }
 
+fn union(a: Live, b: Live) -> Live {
+    a.zip(b).map(|(mut a, b)| {
+        a.extend(b);
+        a
+    })
+}
+
 fn is_live(live: &Live, column: usize) -> bool {
     live.as_ref().is_none_or(|l| l.contains(&column))
 }
@@ -187,7 +209,108 @@ fn is_simple(rel: &Rel) -> bool {
 
 impl<'a, 'c> Folder<'a, 'c> {
     fn new(ctx: &'a EvalCtx<'c>) -> Folder<'a, 'c> {
-        Folder { ctx, ctes: HashMap::new() }
+        Folder { ctx, ctes: HashMap::new(), again: false }
+    }
+
+    fn part(&mut self, part: &mut Part) -> SqlResult<()> {
+        match part {
+            Part::Nothing => Ok(()),
+            Part::Query(rel) => take_rel(rel, |r| self.rel(r, None)),
+            Part::Insert(plan) => {
+                self.insert(plan)?;
+                plan.check_arbiter()
+            }
+            Part::Update(plan) => self.update(plan),
+            Part::Delete(plan) => self.delete(plan),
+            Part::Merge(plan) => self.merge(plan),
+        }
+    }
+
+    /// Folds the expressions of an INSERT: its rows, RETURNING, then ON CONFLICT.
+    fn insert(&mut self, plan: &mut InsertPlan) -> SqlResult<()> {
+        match &mut plan.rows {
+            InsertRows::DefaultValues => {}
+            InsertRows::Values(rows) => {
+                for e in rows.iter_mut().flatten().flatten() {
+                    self.fold(e)?;
+                }
+            }
+            InsertRows::Query(rel) => take_rel(rel, |r| self.rel(r, None))?,
+        }
+        self.fold_all(&mut plan.returning)?;
+        if let Some(update) = plan.on_conflict.as_mut().and_then(|c| c.update.as_mut()) {
+            self.assignments(&mut update.assignments)?;
+            update.filter.iter_mut().try_for_each(|e| self.fold(e))?;
+        }
+        Ok(())
+    }
+
+    fn update(&mut self, plan: &mut UpdatePlan) -> SqlResult<()> {
+        self.assignments(&mut plan.assignments)?;
+        self.fold_all(&mut plan.returning)?;
+        let table = &plan.rules.table;
+        let set = columns_of(plan.assignments.iter().filter_map(|(_, e)| e.as_ref()));
+        let returning = (&*plan.returning, plan.returning_root.as_ref().unwrap_or(table));
+        self.fold_from_and_filter(plan.from.as_mut(), &mut plan.filter, table, set, returning)
+    }
+
+    fn delete(&mut self, plan: &mut DeletePlan) -> SqlResult<()> {
+        self.fold_all(&mut plan.returning)?;
+        let returning = (&*plan.returning, plan.returning_root.as_ref().unwrap_or(&plan.table));
+        self.fold_from_and_filter(plan.using.as_mut(), &mut plan.filter, &plan.table, Some(BTreeSet::new()), returning)
+    }
+
+    /// Folds the FROM (with its width) and WHERE of an UPDATE or DELETE. The WHERE, and `read` (the
+    /// columns SET reads), are over the row of `table`, its system columns, then the FROM row.
+    /// `returning` is over the same with its own table's row first.
+    fn fold_from_and_filter(
+        &mut self,
+        from: Option<&mut (Rel, usize)>,
+        filter: &mut Option<Expr>,
+        table: &TableDef,
+        mut read: Live,
+        returning: (&[Expr], &Arc<TableDef>),
+    ) -> SqlResult<()> {
+        // The conditions of the joins in FROM come first.
+        let folded = filter.take().map(|e| self.simplify(e)).transpose();
+        if let Some((rel, width)) = from {
+            let from_row = |live: Live, table: &TableDef| {
+                let start = table.columns.len().saturating_add(SYSTEM_COLUMNS.len());
+                part(&live, start, start.saturating_add(*width))
+            };
+            folded.iter().flatten().for_each(|e| note_columns(e, &mut read));
+            let returned = columns_of(returning.0);
+            let live = union(from_row(read, table), from_row(returned, returning.1));
+            take_rel(rel, |r| self.rel(r, live))?;
+        }
+        *filter = folded?.map(|e| self.subqueries(e)).transpose()?;
+        Ok(())
+    }
+
+    fn merge(&mut self, plan: &mut MergePlan) -> SqlResult<()> {
+        self.fold_all(&mut plan.returning)?;
+        for clause in &mut plan.clauses {
+            match &mut clause.action {
+                MergeActionPlan::Update(assignments) => self.assignments(assignments)?,
+                MergeActionPlan::Insert { values, .. } => {
+                    values.iter_mut().flatten().flatten().try_for_each(|e| self.fold(e))?;
+                }
+                MergeActionPlan::Delete | MergeActionPlan::DoNothing => {}
+            }
+            clause.condition.iter_mut().try_for_each(|e| self.fold(e))?;
+        }
+        self.fold(&mut plan.on)?;
+        let clauses = plan.clauses.iter().flat_map(|c| {
+            let (set, values) = match &c.action {
+                MergeActionPlan::Update(assignments) => (assignments.as_slice(), &[][..]),
+                MergeActionPlan::Insert { values, .. } => (&[][..], values.as_deref().unwrap_or_default()),
+                MergeActionPlan::Delete | MergeActionPlan::DoNothing => (&[][..], &[][..]),
+            };
+            set.iter().filter_map(|(_, e)| e.as_ref()).chain(values.iter().flatten()).chain(&c.condition)
+        });
+        let read = columns_of(clauses.chain(&plan.returning).chain([&plan.on]));
+        let live = part(&read, plan.target_width, plan.target_width.saturating_add(plan.source_width));
+        take_rel(&mut plan.source, |r| self.rel(r, live))
     }
 
     /// Folds `e` and the subqueries in it.
@@ -302,10 +425,7 @@ impl<'a, 'c> Folder<'a, 'c> {
             Rel::CteScan { id } => {
                 if let Some(cte) = self.ctes.get_mut(&id.0) {
                     cte.scans += 1;
-                    cte.live = cte.live.take().zip(live).map(|(mut a, b)| {
-                        a.extend(b);
-                        a
-                    });
+                    cte.live = union(cte.live.take(), live);
                 }
                 Rel::CteScan { id }
             }
@@ -323,7 +443,10 @@ impl<'a, 'c> Folder<'a, 'c> {
             let unread = !is_live(live, i) && !matches!(e, Expr::Const(_) | Expr::Col(_)) && !self.is_volatile(&e);
             out.push(if unread { Expr::null() } else { self.simplify(e)? });
         }
-        let input = self.rel(input, columns_of(&out))?;
+        // A column passed on that nothing reads is no use of it.
+        let used = out.iter().enumerate().filter(|(i, e)| is_live(live, *i) || !matches!(e, Expr::Col(_)));
+        let below = columns_of(used.map(|(_, e)| e));
+        let input = self.rel(input, below)?;
         let constants = if is_simple(&input) { self.constants(&input) } else { Vec::new() };
         for e in &mut out {
             if self.substitute(e, &constants)? {
@@ -335,38 +458,102 @@ impl<'a, 'c> Folder<'a, 'c> {
         Ok(Rel::Project { input: Box::new(input), exprs })
     }
 
-    /// WITH queries, once what reads them is known. One that a single place reads becomes a
-    /// subquery there (`inline_cte`); one that nothing reads is not planned, nor run.
+    /// WITH queries, once what reads them is known. One that is inlined becomes a subquery where it
+    /// is read (`inline_cte`); one that nothing reads is not planned, nor run.
     fn with(&mut self, ctes: Vec<CtePlan>, body: Rel, live: Live) -> SqlResult<Rel> {
-        for c in &ctes {
-            self.ctes.insert(c.id.0, Cte { scans: 0, live: Some(BTreeSet::new()), constants: Vec::new() });
+        if self.again {
+            return self.with_again(ctes, body, live);
         }
+        ctes.iter().for_each(|c| self.announce(c));
         let mut body = self.rel(body, live.clone())?;
         let mut folded = Vec::with_capacity(ctes.len());
         let mut constants = false;
         // Each can read those before it.
         for c in ctes.into_iter().rev() {
-            let id = c.id.0;
-            let (scans, live) = self.ctes.get_mut(&id).map_or((0, None), |u| (u.scans, u.live.take()));
-            if scans == 0 {
-                continue;
+            if let (Some((c, known)), _) = self.with_query(c)? {
+                constants |= known;
+                folded.push(c);
             }
-            let inlined = scans == 1 && !c.materialized && c.recursive.is_none() && !self.has_volatile(&c.plan);
-            let c = self.cte(c, if inlined { live } else { None })?;
-            if inlined && is_simple(&c.plan) {
-                let known = self.constants(&c.plan);
-                constants |= known.iter().any(Option::is_some);
-                if let Some(cte) = self.ctes.get_mut(&id) {
-                    cte.constants = known;
-                }
-            }
-            folded.push(c);
         }
         if constants {
-            body = self.rel(body, live)?;
+            body = self.repeat(|f| f.rel(body, live))?;
         }
         folded.reverse();
         Ok(Rel::With { ctes: folded, body: Box::new(body) })
+    }
+
+    /// [`Self::with`] for one it has folded: which queries are inlined is known, and the columns
+    /// nothing reads are gone. Folding the body once keeps nested WITHs from doubling the work at
+    /// each level.
+    fn with_again(&mut self, ctes: Vec<CtePlan>, body: Rel, live: Live) -> SqlResult<Rel> {
+        let mut folded = Vec::with_capacity(ctes.len());
+        for c in ctes {
+            let c = self.cte(c, None)?;
+            self.note_constants(&c);
+            folded.push(c);
+        }
+        Ok(Rel::With { ctes: folded, body: Box::new(self.rel(body, live)?) })
+    }
+
+    /// Starts to count what reads the WITH query `c`.
+    fn announce(&mut self, c: &CtePlan) {
+        self.ctes.insert(c.id.0, Cte { scans: 0, live: Some(BTreeSet::new()), constants: Vec::new(), inlined: false });
+    }
+
+    /// Folds a WITH query, once all that can read it is folded: with whether it has constants for
+    /// those, or None if nothing reads it. Also the columns that are read.
+    fn with_query(&mut self, c: CtePlan) -> SqlResult<(Option<(CtePlan, bool)>, Live)> {
+        let (scans, live) = self.ctes.get_mut(&c.id.0).map_or((0, None), |u| (u.scans, u.live.take()));
+        if scans == 0 {
+            return Ok((None, Some(BTreeSet::new())));
+        }
+        // `SS_process_ctes`
+        let wanted = match c.materialized {
+            Some(materialized) => !materialized,
+            None => scans == 1,
+        };
+        let inlined = wanted && c.recursive.is_none() && !self.has_volatile(&c.plan);
+        if let Some(cte) = self.ctes.get_mut(&c.id.0) {
+            cte.inlined = inlined;
+        }
+        let live = if inlined { live } else { None };
+        let c = self.cte(c, live.clone())?;
+        let constants = self.note_constants(&c);
+        Ok((Some((c, constants)), live))
+    }
+
+    /// Lets what reads the folded WITH query `c` know its constants; whether it has any.
+    fn note_constants(&mut self, c: &CtePlan) -> bool {
+        if !self.ctes.get(&c.id.0).is_some_and(|cte| cte.inlined) || !is_simple(&c.plan) {
+            return false;
+        }
+        let known = self.constants(&c.plan);
+        let any = known.iter().any(Option::is_some);
+        if let Some(cte) = self.ctes.get_mut(&c.id.0) {
+            cte.constants = known;
+        }
+        any
+    }
+
+    /// Runs `f`, which folds again what was folded.
+    fn repeat<T>(&mut self, f: impl FnOnce(&mut Self) -> SqlResult<T>) -> SqlResult<T> {
+        let outer = std::mem::replace(&mut self.again, true);
+        let folded = self.uncounted(f);
+        self.again = outer;
+        folded
+    }
+
+    /// Runs `f`, which folds expressions whose reads of WITH queries are counted already.
+    fn uncounted<T>(&mut self, f: impl FnOnce(&mut Self) -> SqlResult<T>) -> SqlResult<T> {
+        let counted: Vec<(usize, usize, Live)> = self.ctes.iter().map(|(id, c)| (*id, c.scans, c.live.clone())).collect();
+        let folded = f(self)?;
+        for (id, scans, live) in counted {
+            if let Some(cte) = self.ctes.get_mut(&id) {
+                cte.scans = scans;
+                cte.live = live;
+            }
+        }
+        Ok(folded)
     }
 
     fn cte(&mut self, c: CtePlan, live: Live) -> SqlResult<CtePlan> {
@@ -444,28 +631,24 @@ impl<'a, 'c> Folder<'a, 'c> {
     fn frame(&mut self, frame: &mut Frame) -> SqlResult<()> {
         self.fold_all(&mut frame.range_offsets)?;
         let range = frame.units == FrameUnits::Range;
-        // The bounds of a RANGE repeat its key and offsets, which are read once as written.
-        let scans: Vec<(usize, usize)> = if range { self.ctes.iter().map(|(id, c)| (*id, c.scans)).collect() } else { Vec::new() };
         let bounds = [&mut frame.start, &mut frame.end].into_iter().filter_map(|b| match b {
             FrameBound::Preceding(e) | FrameBound::Following(e) => Some(e),
             FrameBound::UnboundedPreceding | FrameBound::CurrentRow | FrameBound::UnboundedFollowing => None,
         });
-        for e in bounds.chain(&mut frame.range_key) {
-            if range {
+        let mut exprs = bounds.chain(&mut frame.range_key);
+        if !range {
+            return exprs.try_for_each(|e| self.fold(e));
+        }
+        // The bounds of a RANGE repeat its key and offsets, which are read once as written.
+        self.uncounted(|f| {
+            exprs.try_for_each(|e| {
                 // The key plus the offset is not an expression of the query: a row may fail on it.
-                *e = self.simplify(e.clone()).unwrap_or_else(|_| e.clone());
+                *e = f.simplify(e.clone()).unwrap_or_else(|_| e.clone());
                 let taken = std::mem::replace(e, Expr::null());
-                *e = self.subqueries(taken)?;
-            } else {
-                self.fold(e)?;
-            }
-        }
-        for (id, scans) in scans {
-            if let Some(cte) = self.ctes.get_mut(&id) {
-                cte.scans = scans;
-            }
-        }
-        Ok(())
+                *e = f.subqueries(taken)?;
+                Ok(())
+            })
+        })
     }
 
     /// Folds the subqueries in the expression `e`.

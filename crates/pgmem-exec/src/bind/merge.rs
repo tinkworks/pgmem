@@ -42,6 +42,8 @@ pub struct MergePlan {
     pub view: Option<MergeView>,
     /// `ONLY`: the target's inheritance children are not merged into.
     pub only: bool,
+    /// The columns before the source's in the row the expressions read.
+    pub target_width: usize,
     pub source: Rel,
     pub source_width: usize,
     pub on: Expr,
@@ -190,6 +192,7 @@ fn bind_actions(b: &Binder, m: &ir::Merge, table: &Arc<TableDef>, view: Option<&
         instead_of: None,
         view: None,
         only,
+        target_width: width,
         source,
         source_width,
         on,

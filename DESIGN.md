@@ -59,8 +59,9 @@ without any row, drops the branches that constants decide, and leaves out the co
 nothing reads. The constants of a subquery that PostgreSQL would pull up are substituted where they are
 used. Only immutable functions, operators and conversions fold (`Func::immutable`,
 `catalog_views::cast_immutable`, from the recorded `pg_proc` and `pg_cast`). `$n` parameters count as
-constants, as in PostgreSQL's custom plans; pgmem never switches to a generic plan. Describing a
-statement does not fold it. The binder leaves a constant's conversion that fails in the expression for
+constants, as in PostgreSQL's custom plans; pgmem never runs a generic plan, but `EXPLAIN EXECUTE`
+folds no parameters where PostgreSQL would show one. Describing a statement does not fold it; `EXPLAIN`
+does (`statement::plan_statement`). The binder leaves a constant's conversion that fails in the expression for
 this step to find.
 
 ### Lookups by key

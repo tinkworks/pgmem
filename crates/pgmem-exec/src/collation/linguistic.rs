@@ -135,7 +135,7 @@ impl Linguistic {
     /// The bound `e` as an expression that compares in the collation's order. Whatever also
     /// needs the value of `e` takes [`Self::args`] instead: `e` may be volatile.
     pub(crate) fn wrap(self, e: Expr) -> Expr {
-        let func = Func { name: "__pgmem_collation_key", f: collation_key, strict: true, immutable: None };
+        let func = Func { name: "__pgmem_collation_key", f: collation_key, strict: true, immutable: Some(true) };
         let [oid, padded] = self.args();
         Expr::Call { func, args: vec![e, oid, padded] }
     }
