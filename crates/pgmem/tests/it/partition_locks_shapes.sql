@@ -364,3 +364,46 @@ SELECT * FROM vk WHERE k::text = 'a'
 SELECT * FROM vk WHERE k::text = $1 | a
 SELECT * FROM vk WHERE k::text IS NULL
 DELETE FROM vk WHERE k::text = 'a'
+-- Keys that cast a column to its own type, or a domain over text to text
+SELECT * FROM tk WHERE k = 'a'
+SELECT * FROM tk WHERE k::text = 'a'
+SELECT * FROM tk WHERE k::text = $1 | a
+DELETE FROM tk WHERE k = 'a'
+SELECT * FROM tk WHERE k IS NULL
+SELECT * FROM ck WHERE k = 'a'
+SELECT * FROM ck WHERE k::varchar = 'a'
+SELECT * FROM ck WHERE k::text = 'a'
+SELECT * FROM ck WHERE k::varchar = $1 | a
+DELETE FROM ck WHERE k = 'a'
+SELECT * FROM ck WHERE k IS NULL
+SELECT * FROM ik WHERE k = 1
+SELECT * FROM ik WHERE k::int = 1
+SELECT * FROM ik WHERE k::int = $1 | 1
+DELETE FROM ik WHERE k = 1
+SELECT * FROM ik WHERE k IS NULL
+SELECT * FROM tl WHERE lower(k) = 'a'
+SELECT * FROM tl WHERE lower(k::text) = 'a'
+SELECT * FROM tl WHERE lower(k::text) = $1 | a
+DELETE FROM tl WHERE lower(k) = 'a'
+SELECT * FROM tl WHERE lower(k) IS NULL
+SELECT * FROM cl WHERE lower(k) = 'a'
+SELECT * FROM cl WHERE lower(k::varchar) = 'a'
+SELECT * FROM cl WHERE lower(k::text) = 'a'
+SELECT * FROM cl WHERE lower(k::varchar) = $1 | a
+DELETE FROM cl WHERE lower(k) = 'a'
+SELECT * FROM cl WHERE lower(k) IS NULL
+SELECT * FROM ie WHERE k % 4 = 1
+SELECT * FROM ie WHERE k::int % 4 = 1
+SELECT * FROM ie WHERE k::int % 4 = $1 | 1
+DELETE FROM ie WHERE k % 4 = 1
+SELECT * FROM ie WHERE k % 4 IS NULL
+SELECT * FROM xk WHERE k = 'a'
+SELECT * FROM xk WHERE k::text = 'a'
+SELECT * FROM xk WHERE k::text = $1 | a
+DELETE FROM xk WHERE k = 'a'
+SELECT * FROM xk WHERE k IS NULL
+SELECT * FROM xe WHERE lower(k) = 'a'
+SELECT * FROM xe WHERE lower(k::text) = 'a'
+SELECT * FROM xe WHERE lower(k::text) = $1 | a
+DELETE FROM xe WHERE lower(k) = 'a'
+SELECT * FROM xe WHERE lower(k) IS NULL

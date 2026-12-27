@@ -348,3 +348,45 @@ SELECT * FROM vk WHERE k::text = 'a'	rows 1	vk1,vk2,vkd
 SELECT * FROM vk WHERE k::text = $1 | a	rows 1	vk1,vk2,vkd
 SELECT * FROM vk WHERE k::text IS NULL	rows 1	vk1,vk2,vkd
 DELETE FROM vk WHERE k::text = 'a'	rows 0	vk1,vk2,vkd
+SELECT * FROM tk WHERE k = 'a'	rows 1	tk1
+SELECT * FROM tk WHERE k::text = 'a'	rows 1	tk1
+SELECT * FROM tk WHERE k::text = $1 | a	rows 1	tk1
+DELETE FROM tk WHERE k = 'a'	rows 0	tk1
+SELECT * FROM tk WHERE k IS NULL	rows 1	tkd
+SELECT * FROM ck WHERE k = 'a'	rows 1	ck1
+SELECT * FROM ck WHERE k::varchar = 'a'	rows 1	ck1
+SELECT * FROM ck WHERE k::text = 'a'	rows 1	ck1
+SELECT * FROM ck WHERE k::varchar = $1 | a	rows 1	ck1
+DELETE FROM ck WHERE k = 'a'	rows 0	ck1
+SELECT * FROM ck WHERE k IS NULL	rows 1	ckd
+SELECT * FROM ik WHERE k = 1	rows 1	ik1
+SELECT * FROM ik WHERE k::int = 1	rows 1	ik1
+SELECT * FROM ik WHERE k::int = $1 | 1	rows 1	ik1
+DELETE FROM ik WHERE k = 1	rows 0	ik1
+SELECT * FROM ik WHERE k IS NULL	rows 1	ikd
+SELECT * FROM tl WHERE lower(k) = 'a'	rows 1	tl1
+SELECT * FROM tl WHERE lower(k::text) = 'a'	rows 1	tl1
+SELECT * FROM tl WHERE lower(k::text) = $1 | a	rows 1	tl1
+DELETE FROM tl WHERE lower(k) = 'a'	rows 0	tl1
+SELECT * FROM tl WHERE lower(k) IS NULL	rows 1	tld
+SELECT * FROM cl WHERE lower(k) = 'a'	rows 1	cl1
+SELECT * FROM cl WHERE lower(k::varchar) = 'a'	rows 1	cl1
+SELECT * FROM cl WHERE lower(k::text) = 'a'	rows 1	cl1
+SELECT * FROM cl WHERE lower(k::varchar) = $1 | a	rows 1	cl1
+DELETE FROM cl WHERE lower(k) = 'a'	rows 0	cl1
+SELECT * FROM cl WHERE lower(k) IS NULL	rows 1	cld
+SELECT * FROM ie WHERE k % 4 = 1	rows 1	ie1
+SELECT * FROM ie WHERE k::int % 4 = 1	rows 1	ie1
+SELECT * FROM ie WHERE k::int % 4 = $1 | 1	rows 1	ie1
+DELETE FROM ie WHERE k % 4 = 1	rows 0	ie1
+SELECT * FROM ie WHERE k % 4 IS NULL	rows 1	ied
+SELECT * FROM xk WHERE k = 'a'	rows 1	xk1,xk2,xkd
+SELECT * FROM xk WHERE k::text = 'a'	rows 1	xk1,xk2,xkd
+SELECT * FROM xk WHERE k::text = $1 | a	rows 1	xk1,xk2,xkd
+DELETE FROM xk WHERE k = 'a'	rows 0	xk1,xk2,xkd
+SELECT * FROM xk WHERE k IS NULL	rows 1	xk1,xk2,xkd
+SELECT * FROM xe WHERE lower(k) = 'a'	rows 1	xe1
+SELECT * FROM xe WHERE lower(k::text) = 'a'	rows 1	xe1
+SELECT * FROM xe WHERE lower(k::text) = $1 | a	rows 1	xe1
+DELETE FROM xe WHERE lower(k) = 'a'	rows 0	xe1
+SELECT * FROM xe WHERE lower(k) IS NULL	rows 1	xed

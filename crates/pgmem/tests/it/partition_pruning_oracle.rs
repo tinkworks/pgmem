@@ -839,7 +839,8 @@ fn differential(f: &Fixture, stmts: &[Stmt]) {
 /// with a sub-partition by range; uuid keys by list (`ku`) and hash (`hu`); expression keys by list
 /// (`xl`), range (`xr`), hash (`xh`), beside a column (`xm`) and on two levels (`xs`); keys that cast a domain
 /// over int to int (`de`, `dr`, `dk`)
-/// or varchar to text (`vk`).
+/// or varchar to text (`vk`), a domain over text to text (`xk`, `xe`), or a column to its own type
+/// (`tk`, `ck`, `ik`, `tl`, `cl`, `ie`).
 const SHAPES: Fixture = Fixture {
     name: "shapes",
     setup: "CREATE DOMAIN dint AS int; CREATE DOMAIN dtxt AS text; \
@@ -934,7 +935,23 @@ const SHAPES: Fixture = Fixture {
         CREATE TABLE dk2 PARTITION OF dk FOR VALUES IN (2); CREATE TABLE dkd PARTITION OF dk DEFAULT; \
         INSERT INTO dk VALUES (1, 1), (2, 2), (7, 7), (NULL, 0); \
         CREATE TABLE vk (k varchar, v int) PARTITION BY LIST ((k::text)); CREATE TABLE vk1 PARTITION OF vk FOR VALUES IN ('a'); \
-        CREATE TABLE vk2 PARTITION OF vk FOR VALUES IN ('b'); CREATE TABLE vkd PARTITION OF vk DEFAULT; INSERT INTO vk SELECT * FROM v",
+        CREATE TABLE vk2 PARTITION OF vk FOR VALUES IN ('b'); CREATE TABLE vkd PARTITION OF vk DEFAULT; INSERT INTO vk SELECT * FROM v; \
+        CREATE TABLE tk (k text, v int) PARTITION BY LIST ((k::text)); CREATE TABLE tk1 PARTITION OF tk FOR VALUES IN ('a'); \
+        CREATE TABLE tk2 PARTITION OF tk FOR VALUES IN ('b'); CREATE TABLE tkd PARTITION OF tk DEFAULT; INSERT INTO tk SELECT * FROM s; \
+        CREATE TABLE ck (k varchar, v int) PARTITION BY LIST ((k::varchar)); CREATE TABLE ck1 PARTITION OF ck FOR VALUES IN ('a'); \
+        CREATE TABLE ck2 PARTITION OF ck FOR VALUES IN ('b'); CREATE TABLE ckd PARTITION OF ck DEFAULT; INSERT INTO ck SELECT * FROM v; \
+        CREATE TABLE ik (k int, v int) PARTITION BY LIST ((k::int)); CREATE TABLE ik1 PARTITION OF ik FOR VALUES IN (1); \
+        CREATE TABLE ik2 PARTITION OF ik FOR VALUES IN (2); CREATE TABLE ikd PARTITION OF ik DEFAULT; INSERT INTO ik SELECT * FROM t; \
+        CREATE TABLE tl (k text, v int) PARTITION BY LIST (lower(k::text)); CREATE TABLE tl1 PARTITION OF tl FOR VALUES IN ('a'); \
+        CREATE TABLE tl2 PARTITION OF tl FOR VALUES IN ('b'); CREATE TABLE tld PARTITION OF tl DEFAULT; INSERT INTO tl SELECT * FROM s; \
+        CREATE TABLE cl (k varchar, v int) PARTITION BY LIST (lower(k::varchar)); CREATE TABLE cl1 PARTITION OF cl FOR VALUES IN ('a'); \
+        CREATE TABLE cl2 PARTITION OF cl FOR VALUES IN ('b'); CREATE TABLE cld PARTITION OF cl DEFAULT; INSERT INTO cl SELECT * FROM v; \
+        CREATE TABLE ie (k int, v int) PARTITION BY LIST ((k::int % 4)); CREATE TABLE ie1 PARTITION OF ie FOR VALUES IN (1); \
+        CREATE TABLE ie2 PARTITION OF ie FOR VALUES IN (2); CREATE TABLE ied PARTITION OF ie DEFAULT; INSERT INTO ie SELECT * FROM t; \
+        CREATE TABLE xk (k dtxt, v int) PARTITION BY LIST ((k::text)); CREATE TABLE xk1 PARTITION OF xk FOR VALUES IN ('a'); \
+        CREATE TABLE xk2 PARTITION OF xk FOR VALUES IN ('b'); CREATE TABLE xkd PARTITION OF xk DEFAULT; INSERT INTO xk SELECT * FROM s; \
+        CREATE TABLE xe (k dtxt, v int) PARTITION BY LIST (lower(k::text)); CREATE TABLE xe1 PARTITION OF xe FOR VALUES IN ('a'); \
+        CREATE TABLE xe2 PARTITION OF xe FOR VALUES IN ('b'); CREATE TABLE xed PARTITION OF xe DEFAULT; INSERT INTO xe SELECT * FROM s",
     leaves: &[
         ("t1", "t"),
         ("t2", "t"),
@@ -1012,6 +1029,30 @@ const SHAPES: Fixture = Fixture {
         ("vk1", "vk"),
         ("vk2", "vk"),
         ("vkd", "vk"),
+        ("tk1", "tk"),
+        ("tk2", "tk"),
+        ("tkd", "tk"),
+        ("ck1", "ck"),
+        ("ck2", "ck"),
+        ("ckd", "ck"),
+        ("ik1", "ik"),
+        ("ik2", "ik"),
+        ("ikd", "ik"),
+        ("tl1", "tl"),
+        ("tl2", "tl"),
+        ("tld", "tl"),
+        ("cl1", "cl"),
+        ("cl2", "cl"),
+        ("cld", "cl"),
+        ("ie1", "ie"),
+        ("ie2", "ie"),
+        ("ied", "ie"),
+        ("xk1", "xk"),
+        ("xk2", "xk"),
+        ("xkd", "xk"),
+        ("xe1", "xe"),
+        ("xe2", "xe"),
+        ("xed", "xe"),
     ],
     snapshot: include_str!("partition_locks_shapes.pg18.txt"),
     path: concat!(env!("CARGO_MANIFEST_DIR"), "/tests/it/partition_locks_shapes.pg18.txt"),

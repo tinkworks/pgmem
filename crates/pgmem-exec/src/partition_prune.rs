@@ -268,10 +268,10 @@ fn same_on_every_path(catalog: &Catalog, e: &Expr) -> bool {
 }
 
 /// Whether a cast from `from` to `to` does nothing (a `RelabelType`, which pruning looks through):
-/// varchar to text, or a domain to the type it is over.
+/// varchar to text, a domain to the type it is over, or a type to itself (no node at all).
 fn relabels(from: &Type, to: &Type, typmod: i32) -> bool {
     let text = *to == Type::Text && matches!(from.base(), Type::Text | Type::Varchar);
-    text || (from != to && from.base() == *to && typmod == -1)
+    text || (typmod == -1 && (from == to || from.base() == *to))
 }
 
 /// Takes the casts of `parent`'s columns that do nothing ([`relabels`]) off, the columns read as
@@ -356,7 +356,10 @@ impl<'a> Keys<'a> {
             let uncollated = if let Expr::Collate { expr, .. } = &e { Some(&**expr) } else { None };
             // A key that is only such a cast, `((k::int))` over a domain, matches no condition:
             // `match_clause_to_partition_key` takes the cast off the condition, not off the key.
-            if matches!(e, Expr::Column(_)) {
+            // A cast to the column's own type is no cast: that key is the plain column.
+            if let Expr::Column(path) = &e
+                && !parent.columns.iter().any(|c| !c.dropped && path.last() == Some(&c.name) && c.ty == col.ty)
+            {
                 keys.cols.push(Cow::Owned(col));
                 continue;
             }
