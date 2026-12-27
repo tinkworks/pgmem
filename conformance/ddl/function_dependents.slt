@@ -447,3 +447,101 @@ DROP OWNED BY fd_owner3
 
 statement ok
 DROP ROLE fd_owner3, fd_other3
+
+# A function named like one of PostgreSQL's is the same one in a definition that is merged with a stored one
+statement ok
+CREATE FUNCTION reverse(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1'; CREATE TABLE mp (i int, CONSTRAINT c CHECK (reverse(i) > 0))
+
+statement ok
+CREATE TABLE mc1 (i int, CONSTRAINT c CHECK (reverse(i) > 0)) INHERITS (mp)
+
+statement ok
+CREATE TABLE mc2 (i int CONSTRAINT c CHECK (public.reverse(i) > 0)) INHERITS (mp)
+
+statement ok
+CREATE TABLE mc3 () INHERITS (mp)
+
+statement ok
+ALTER TABLE mc3 ADD CONSTRAINT c CHECK (reverse(i) > 0)
+
+statement error 42710 constraint "c" for relation "mc3" already exists
+ALTER TABLE mc3 ADD CONSTRAINT c CHECK (reverse(i) > 0)
+
+statement error 42710 constraint "c" for relation "mc4" already exists
+CREATE TABLE mc4 (CONSTRAINT c CHECK (reverse(i) > 1)) INHERITS (mp)
+
+statement ok
+CREATE TABLE mc5 (i int); ALTER TABLE mc5 ADD CONSTRAINT c CHECK (reverse(i) > 0), INHERIT mp
+
+statement ok
+ALTER TABLE mc1 ADD CONSTRAINT c2 CHECK (reverse(i) < 9)
+
+statement ok
+ALTER TABLE mp ADD CONSTRAINT c2 CHECK (reverse(i) < 9)
+
+query rowsort
+SELECT conrelid::regclass AS t, conname, conislocal, coninhcount, pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conrelid::regclass::text LIKE 'mc%' AND contype = 'c'
+----
+t:regclass | conname:name | conislocal:bool | coninhcount:int2 | def:text
+mc1 | c | t | 1 | CHECK ((reverse(i) > 0))
+mc2 | c | t | 1 | CHECK ((reverse(i) > 0))
+mc3 | c | t | 1 | CHECK ((reverse(i) > 0))
+mc5 | c | t | 1 | CHECK ((reverse(i) > 0))
+mc1 | c2 | t | 1 | CHECK ((reverse(i) < 9))
+mc2 | c2 | f | 1 | CHECK ((reverse(i) < 9))
+mc3 | c2 | f | 1 | CHECK ((reverse(i) < 9))
+mc5 | c2 | f | 1 | CHECK ((reverse(i) < 9))
+
+# In the name's schema the function is another one: not the same constraint
+statement ok
+CREATE SCHEMA other; CREATE FUNCTION other.reverse(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1'; SET search_path = other, public
+
+statement error 42710 constraint "c" for relation "mc6" already exists
+CREATE TABLE mc6 (CONSTRAINT c CHECK (reverse(i) > 0)) INHERITS (public.mp)
+
+statement ok
+RESET search_path
+
+# A partition's index that matches is attached
+statement ok
+CREATE TABLE ip (i int) PARTITION BY RANGE (i); CREATE TABLE ip1 PARTITION OF ip FOR VALUES FROM (0) TO (10); CREATE TABLE ip2 PARTITION OF ip FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (i); CREATE TABLE ip21 PARTITION OF ip2 FOR VALUES FROM (10) TO (20)
+
+statement ok
+CREATE INDEX ip1_own ON ip1 (reverse(i)); CREATE INDEX ip21_own ON ip21 (reverse(i)); CREATE INDEX ip1_part ON ip1 (i) WHERE reverse(i) > 0; CREATE INDEX ip1_other ON ip1 (other.reverse(i))
+
+statement ok
+CREATE INDEX ip_ix ON ip (reverse(i))
+
+statement ok
+CREATE INDEX ip_part ON ip (i) WHERE reverse(i) > 0
+
+query rowsort
+SELECT i.indexrelid::regclass AS ix, h.inhparent::regclass AS parent, i.indisvalid FROM pg_index i LEFT JOIN pg_inherits h ON h.inhrelid = i.indexrelid WHERE i.indrelid::regclass::text LIKE 'ip%'
+----
+ix:regclass | parent:regclass | indisvalid:bool
+ip1_own | ip_ix | t
+ip2_reverse_idx | ip_ix | t
+ip21_own | ip2_reverse_idx | t
+ip1_part | ip_part | t
+ip2_i_idx | ip_part | t
+ip21_i_idx | ip2_i_idx | t
+ip1_other | NULL | t
+ip_ix | NULL | t
+ip_part | NULL | t
+
+# So is the index of a partition's own exclusion constraint
+statement ok
+CREATE TABLE xp (i int) PARTITION BY LIST (i); CREATE TABLE xp1 PARTITION OF xp FOR VALUES IN (1); ALTER TABLE xp1 ADD CONSTRAINT xp1_own EXCLUDE USING btree (i WITH =) WHERE (reverse(i) > 0)
+
+statement ok
+ALTER TABLE xp ADD CONSTRAINT xp_ex EXCLUDE USING btree (i WITH =) WHERE (reverse(i) > 0)
+
+query rowsort
+SELECT i.indexrelid::regclass AS ix, h.inhparent::regclass AS parent FROM pg_index i LEFT JOIN pg_inherits h ON h.inhrelid = i.indexrelid WHERE i.indrelid::regclass::text LIKE 'xp%'
+----
+ix:regclass | parent:regclass
+xp1_own | xp_ex
+xp_ex | NULL
+
+statement ok
+DROP TABLE mp, ip, xp CASCADE; DROP SCHEMA other CASCADE; DROP FUNCTION reverse(int)

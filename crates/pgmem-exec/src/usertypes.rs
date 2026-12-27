@@ -210,6 +210,21 @@ pub(crate) fn qualify_shared_functions(txn: &mut pgmem_storage::Txn) {
     crate::stored_exprs::store(txn, changes);
 }
 
+/// [`qualify_shared_functions`] for the table `oid` alone, while the statement that changed it still
+/// runs: what it compares with this table's expressions was stored with the schemas.
+pub(crate) fn qualify_shared_in_table(txn: &mut pgmem_storage::Txn, oid: u32) {
+    let Some(table) = txn.catalog().table_by_oid(oid).filter(|t| t.matview.is_none()).cloned() else { return };
+    let def = crate::stored_exprs::rewrite_table(&table, &QualifyShared { catalog: txn.catalog() });
+    if def != *table {
+        txn.catalog_mut().replace_table(&table.qualified(), def);
+    }
+}
+
+/// `expr`, a statement's expression over the columns of `table`, as it would be stored.
+pub(crate) fn qualify_shared_in_expr(expr: &pgmem_ir::Expr, table: &pgmem_catalog::TableDef, catalog: &Catalog) -> pgmem_ir::Expr {
+    crate::stored_exprs::rewrite_over_table(expr, table, &QualifyShared { catalog })
+}
+
 struct QualifyShared<'a> {
     catalog: &'a Catalog,
 }

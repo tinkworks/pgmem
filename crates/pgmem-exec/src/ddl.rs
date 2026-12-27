@@ -502,6 +502,7 @@ pub(crate) fn alter_table_action(
             }
             let table_rename = rename_from.as_ref().map(|old| (old.clone(), def.name.clone()));
             txn.catalog_mut().replace_table(rename_from.as_ref().unwrap_or(current), def);
+            crate::usertypes::qualify_shared_in_table(txn, oid);
             checks.finish(txn, env, state)?;
             if let Some((old, new_name)) = table_rename {
                 crate::typeddl::rewrite_type_refs(txn, &old.schema, &old.name, &old.schema, &new_name);

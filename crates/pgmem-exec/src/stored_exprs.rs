@@ -143,6 +143,18 @@ impl<R: Rewriter> Visitor<'_, R> {
     }
 }
 
+/// What `rewriter` makes of the expressions of `table`.
+pub(crate) fn rewrite_table<R: Rewriter>(table: &TableDef, rewriter: &R) -> TableDef {
+    Visitor { rewriter }.table(table)
+}
+
+/// What `rewriter` makes of `expr`, an expression over the columns of `table`.
+pub(crate) fn rewrite_over_table<R: Rewriter>(expr: &Expr, table: &TableDef, rewriter: &R) -> Expr {
+    let mut expr = expr.clone();
+    Visitor { rewriter }.over_table(&mut expr, table, None);
+    expr
+}
+
 /// What `rewriter` makes of the expressions `catalog` stores.
 pub(crate) fn changes<R: Rewriter>(catalog: &Catalog, rewriter: &R) -> Vec<Change> {
     let r = Visitor { rewriter };
