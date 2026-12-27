@@ -1245,7 +1245,7 @@ impl Refs {
             note!(exprs, given, f.extensions, f.aggregate, f.sql_body);
         }
         for (_, t) in changed(&base.triggers, &side.triggers) {
-            note!(exprs, t.table, t.when, t.function, t.parent, t.constr_rel);
+            note!(exprs, t.table, t.when, t.when_functions, t.function, t.parent, t.constr_rel);
         }
         for (_, s) in changed(&base.statistics, &side.statistics) {
             schemas.insert(s.schema.clone());

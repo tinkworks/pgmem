@@ -614,3 +614,218 @@ DROP TABLE lk_a, lk_b
 
 statement ok
 DROP FUNCTION lk_f()
+
+# A WHEN depends on the overload its argument types choose, not on others of that name.
+statement ok
+CREATE FUNCTION ov_f() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN new; END$$
+
+statement ok
+CREATE FUNCTION ov_ok(text) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT true'
+
+statement ok
+CREATE FUNCTION ov_ok(bigint) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT $1 > 0'
+
+statement ok
+CREATE TABLE ov (id int, s text)
+
+statement ok
+CREATE TRIGGER ov_one BEFORE INSERT ON ov FOR EACH ROW WHEN (ov_ok(new.id)) EXECUTE FUNCTION ov_f()
+
+statement ok
+CREATE FUNCTION ov_ok(int) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT $1 > 0'
+
+query
+SELECT pg_describe_object(refclassid, refobjid, 0) AS ref FROM pg_depend WHERE classid = 'pg_trigger'::regclass AND refclassid = 'pg_proc'::regclass AND objid = (SELECT oid FROM pg_trigger WHERE tgname = 'ov_one') ORDER BY 1
+----
+ref:text
+function ov_f()
+function ov_ok(bigint)
+
+statement ok
+DROP FUNCTION ov_ok(int)
+
+statement ok
+DROP FUNCTION ov_ok(text)
+
+statement error 2BP01 cannot drop function ov_ok(bigint) because other objects depend on it
+DROP FUNCTION ov_ok(bigint)
+
+statement ok
+CREATE FUNCTION ov_ok(text) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT true'
+
+statement ok
+CREATE TRIGGER ov_two BEFORE INSERT ON ov FOR EACH ROW WHEN (ov_ok(new.id) AND ov_ok(new.s)) EXECUTE FUNCTION ov_f()
+
+query
+SELECT pg_describe_object(refclassid, refobjid, 0) AS ref FROM pg_depend WHERE classid = 'pg_trigger'::regclass AND refclassid = 'pg_proc'::regclass AND objid = (SELECT oid FROM pg_trigger WHERE tgname = 'ov_two') ORDER BY 1
+----
+ref:text
+function ov_f()
+function ov_ok(bigint)
+function ov_ok(text)
+
+statement error 2BP01 cannot drop function ov_ok(text) because other objects depend on it
+DROP FUNCTION ov_ok(text)
+
+statement ok
+DROP FUNCTION ov_ok(text) CASCADE
+
+query
+SELECT tgname FROM pg_trigger WHERE tgname LIKE 'ov\_%' ORDER BY 1
+----
+tgname:name
+ov_one
+
+statement ok
+CREATE FUNCTION ov_row(ov) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT true'
+
+statement ok
+CREATE FUNCTION ov_row(int) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT true'
+
+statement ok
+CREATE TRIGGER ov_whole BEFORE UPDATE ON ov FOR EACH ROW WHEN (old.* IS DISTINCT FROM new.* AND ov_row(new)) EXECUTE FUNCTION ov_f()
+
+statement ok
+DROP FUNCTION ov_row(int)
+
+statement error 2BP01 cannot drop function ov_row(ov) because other objects depend on it
+DROP FUNCTION ov_row(ov)
+
+statement ok
+DROP TABLE ov CASCADE
+
+statement ok
+DROP FUNCTION ov_ok(bigint), ov_f()
+
+# Row triggers with transition tables and inheritance.
+statement ok
+CREATE FUNCTION inh_f() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN new; END$$
+
+statement ok
+CREATE TABLE inh_p (id int)
+
+statement ok
+CREATE TABLE inh_c () INHERITS (inh_p)
+
+statement error 0A000 ROW triggers with transition tables are not supported on inheritance children
+CREATE TRIGGER inh_t AFTER INSERT ON inh_c REFERENCING NEW TABLE AS n FOR EACH ROW EXECUTE FUNCTION inh_f()
+
+statement ok
+CREATE TRIGGER inh_t AFTER INSERT ON inh_c REFERENCING NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION inh_f()
+
+statement ok
+CREATE TRIGGER inh_t AFTER INSERT ON inh_p REFERENCING NEW TABLE AS n FOR EACH ROW EXECUTE FUNCTION inh_f()
+
+statement ok
+CREATE TABLE inh_l (id int)
+
+statement ok
+CREATE TRIGGER inh_a AFTER INSERT ON inh_l REFERENCING NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION inh_f()
+
+statement ok
+CREATE TRIGGER inh_z AFTER INSERT ON inh_l REFERENCING NEW TABLE AS n FOR EACH ROW EXECUTE FUNCTION inh_f()
+
+statement ok
+CREATE TRIGGER inh_b AFTER DELETE ON inh_l REFERENCING OLD TABLE AS o FOR EACH ROW EXECUTE FUNCTION inh_f()
+
+statement error 0A000 trigger "inh_b" prevents table "inh_l" from becoming an inheritance child
+ALTER TABLE inh_l INHERIT inh_p
+
+statement ok
+CREATE TABLE inh_pt (id int, k int) PARTITION BY LIST (id)
+
+statement error 0A000 trigger "inh_b" prevents table "inh_l" from becoming a partition
+ALTER TABLE inh_pt ATTACH PARTITION inh_l FOR VALUES IN (1)
+
+statement ok
+ALTER TABLE inh_l ADD COLUMN extra int
+
+statement error 42804 table "inh_l" contains column "extra" not found in parent "inh_pt"
+ALTER TABLE inh_pt ATTACH PARTITION inh_l FOR VALUES IN (1)
+
+statement ok
+DROP TRIGGER inh_b ON inh_l
+
+statement ok
+DROP TRIGGER inh_z ON inh_l
+
+statement ok
+ALTER TABLE inh_l INHERIT inh_p
+
+statement ok
+DROP TABLE inh_p, inh_c, inh_l, inh_pt
+
+statement ok
+DROP FUNCTION inh_f()
+
+# CREATE OR REPLACE on a partitioned table does not replace a partition's constraint trigger.
+statement ok
+CREATE FUNCTION rp_f() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN new; END$$
+
+statement ok
+CREATE TABLE rp (id int) PARTITION BY LIST (id)
+
+statement ok
+CREATE TABLE rp1 PARTITION OF rp FOR VALUES IN (1)
+
+statement ok
+CREATE CONSTRAINT TRIGGER rp_t AFTER INSERT ON rp1 FOR EACH ROW EXECUTE FUNCTION rp_f()
+
+statement error 42710 trigger "rp_t" for relation "rp1" is a constraint trigger
+CREATE OR REPLACE TRIGGER rp_t AFTER INSERT ON rp FOR EACH ROW EXECUTE FUNCTION rp_f()
+
+query
+SELECT tgrelid::regclass::text AS rel, tgconstraint <> 0 AS con FROM pg_trigger WHERE tgname = 'rp_t' ORDER BY 1
+----
+rel:text | con:bool
+rp1 | t
+
+statement ok
+CREATE CONSTRAINT TRIGGER rp_c AFTER INSERT ON rp FOR EACH ROW EXECUTE FUNCTION rp_f()
+
+statement error 42710 trigger "rp_c" for relation "rp1" is an internal or a child trigger
+CREATE OR REPLACE TRIGGER rp_c AFTER INSERT ON rp1 FOR EACH ROW EXECUTE FUNCTION rp_f()
+
+statement error 42710 trigger "rp_c" for relation "rp" is a constraint trigger
+CREATE OR REPLACE TRIGGER rp_c AFTER INSERT ON rp FOR EACH ROW EXECUTE FUNCTION rp_f()
+
+# COMMENT ON CONSTRAINT finds a constraint trigger's constraint, which keeps its name.
+statement ok
+COMMENT ON CONSTRAINT rp_t ON rp1 IS 'first'
+
+statement ok
+COMMENT ON CONSTRAINT rp_c ON rp1 IS 'clone'
+
+statement ok
+ALTER TRIGGER rp_t ON rp1 RENAME TO rp_new
+
+statement ok
+COMMENT ON CONSTRAINT rp_t ON rp1 IS 'second'
+
+statement error 42704 constraint "rp_new" for table "rp1" does not exist
+COMMENT ON CONSTRAINT rp_new ON rp1 IS 'x'
+
+query
+SELECT c.conname, d.description FROM pg_description d JOIN pg_constraint c ON c.oid = d.objoid WHERE d.classoid = 'pg_constraint'::regclass AND c.conname LIKE 'rp\_%' ORDER BY 1, 2
+----
+conname:name | description:text
+rp_c | clone
+rp_t | second
+
+statement ok
+DROP TRIGGER rp_new ON rp1
+
+statement ok
+DROP TRIGGER rp_c ON rp
+
+query
+SELECT count(*) FROM pg_description WHERE description IN ('second', 'clone')
+----
+count:int8
+0
+
+statement ok
+DROP TABLE rp
+
+statement ok
+DROP FUNCTION rp_f()

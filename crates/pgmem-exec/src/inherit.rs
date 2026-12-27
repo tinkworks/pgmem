@@ -1402,6 +1402,7 @@ fn add_parent(txn: &mut Txn, child: &TableDef, name: &ir::ObjectName) -> SqlResu
         return Err(SqlError::new(code::DUPLICATE_TABLE, "circular inheritance not allowed")
             .with_detail(format!("\"{}\" is already a child of \"{}\".", parent.name, child.name)));
     }
+    crate::triggers::check_inheritable(catalog, child)?;
     if catalog.inherit_parents(child.oid).contains(&parent.oid) {
         return Err(SqlError::new(code::DUPLICATE_TABLE, format!("relation \"{}\" would be inherited from more than once", parent.name)));
     }

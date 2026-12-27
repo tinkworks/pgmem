@@ -2,6 +2,8 @@
 //! triggers around INSERT, UPDATE, DELETE and TRUNCATE (`trigger.c`). Trigger functions see the live
 //! columns of the row as NEW / OLD.
 
+use crate::bind::dml::physical_scope;
+use crate::bind::{Binder, Clause, Ctx, Level, Scope};
 use crate::eval::{EvalCtx, StatementState};
 use crate::functions::Exec;
 use crate::plan::Row;
@@ -92,6 +94,7 @@ pub(crate) fn create_trigger(ct: &ir::CreateTrigger, txn: &mut Txn) -> SqlResult
     };
     let constraint = if ct.constraint { txn.catalog_mut().alloc_oid() } else { 0 };
     let when = ct.when.as_deref().map(|w| parse_when(&catalog, w)).transpose()?;
+    let when_functions = when.as_ref().and_then(|w| when_functions(&catalog, rel.oid(), w));
     let def = TriggerDef {
         oid: 0,
         name: ct.name.clone(),
@@ -103,6 +106,7 @@ pub(crate) fn create_trigger(ct: &ir::CreateTrigger, txn: &mut Txn) -> SqlResult
         update: ct.update.clone(),
         for_each_row: ct.for_each_row,
         when,
+        when_functions,
         function: func.oid,
         args: ct.args.clone(),
         enabled: 'O',
@@ -136,6 +140,9 @@ fn transition_names(ct: &ir::CreateTrigger, catalog: &Catalog, rel: &Relation) -
     }
     if ct.for_each_row && catalog.partition_of(rel.oid()).is_some() {
         return Err(SqlError::feature_not_supported("ROW triggers with transition tables are not supported on partitions"));
+    }
+    if ct.for_each_row && !catalog.inherit_parents(rel.oid()).is_empty() {
+        return Err(SqlError::feature_not_supported("ROW triggers with transition tables are not supported on inheritance children"));
     }
     if ct.timing != ir::TriggerTiming::After {
         return Err(definition("transition table name can only be specified for an AFTER trigger"));
@@ -189,6 +196,49 @@ fn parse_when(catalog: &Catalog, when: &str) -> SqlResult<ir::Expr> {
     Ok(expr)
 }
 
+/// The user functions the WHEN condition of a trigger on relation `rel` calls, each overload chosen
+/// by its argument types. None when the condition does not bind.
+fn when_functions(catalog: &Catalog, rel: Oid, when: &ir::Expr) -> Option<Vec<Oid>> {
+    let mut scope = Scope::default();
+    if let Some(table) = catalog.table_by_oid(rel) {
+        scope = physical_scope(table, "new");
+        scope.cols.extend(physical_scope(table, "old").cols);
+    }
+    let b = Binder::new(catalog, &[]);
+    let level = Level::new(scope);
+    b.bind_expr(when, &Ctx::new(&level).with_clause(Clause::Check)).ok()?;
+    let mut functions = Vec::new();
+    for (_, f) in b.function_names() {
+        if !functions.contains(&f) {
+            functions.push(f);
+        }
+    }
+    Some(functions)
+}
+
+/// The first row trigger of `table`, by name, that has transition tables: it keeps the table from
+/// becoming a partition or an inheritance child (`FindTriggerIncompatibleWithInheritance`).
+fn incompatible_with_inheritance(catalog: &Catalog, table: Oid) -> Option<Arc<TriggerDef>> {
+    catalog.table_triggers(table).into_iter().find(|t| t.for_each_row && (t.old_table.is_some() || t.new_table.is_some()))
+}
+
+/// ATTACH PARTITION's check of the triggers of the table being attached.
+pub(crate) fn check_attachable(catalog: &Catalog, part: &TableDef) -> SqlResult<()> {
+    let Some(t) = incompatible_with_inheritance(catalog, part.oid) else { return Ok(()) };
+    Err(SqlError::feature_not_supported(format!("trigger \"{}\" prevents table \"{}\" from becoming a partition", t.name, part.name))
+        .with_detail("ROW triggers with transition tables are not supported on partitions."))
+}
+
+/// INHERIT's check of the triggers of the new child.
+pub(crate) fn check_inheritable(catalog: &Catalog, child: &TableDef) -> SqlResult<()> {
+    let Some(t) = incompatible_with_inheritance(catalog, child.oid) else { return Ok(()) };
+    Err(SqlError::feature_not_supported(format!(
+        "trigger \"{}\" prevents table \"{}\" from becoming an inheritance child",
+        t.name, child.name
+    ))
+    .with_detail("ROW triggers with transition tables are not supported in inheritance hierarchies."))
+}
+
 /// Adds `def` to relation `rel_name` (replacing a same-name trigger with OR REPLACE) and, for a
 /// row trigger on a partitioned table, clones it to every partition (`CreateTriggerFiringOn`).
 /// Clones (`in_partition`) and the partitioned table's trigger share name, function, events and
@@ -203,16 +253,17 @@ fn install(txn: &mut Txn, mut def: TriggerDef, rel_name: &str, or_replace: bool,
                 format!("trigger \"{}\" for relation \"{rel_name}\" already exists", def.name),
             ));
         }
-        Some(t) if t.constraint != 0 && !in_partition => {
-            return Err(SqlError::new(
-                code::DUPLICATE_OBJECT,
-                format!("trigger \"{}\" for relation \"{rel_name}\" is a constraint trigger", def.name),
-            ));
-        }
+        // The partitioned table's own trigger was checked for its clones.
         Some(t) if t.parent != 0 && !in_partition => {
             return Err(SqlError::new(
                 code::DUPLICATE_OBJECT,
                 format!("trigger \"{}\" for relation \"{rel_name}\" is an internal or a child trigger", def.name),
+            ));
+        }
+        Some(t) if t.constraint != 0 => {
+            return Err(SqlError::new(
+                code::DUPLICATE_OBJECT,
+                format!("trigger \"{}\" for relation \"{rel_name}\" is a constraint trigger", def.name),
             ));
         }
         Some(t) => t.oid,

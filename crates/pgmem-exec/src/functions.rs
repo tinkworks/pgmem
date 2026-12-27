@@ -747,7 +747,6 @@ impl FunctionDependents {
             let table = txn.catalog().relation_by_oid(t.table).map(|r| r.name().to_owned()).unwrap_or_default();
             dropped.push(format!("trigger {} on table {table}", t.name));
             let cat = txn.catalog_mut();
-            cat.drop_comments(t.oid);
             cat.drop_trigger(t.oid);
             crate::triggers::drop_clones_of(txn, t.oid);
         }
