@@ -48,6 +48,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- `TRUNCATE ... CASCADE` sends its `truncate cascades to table` notices, and locks and empties the tables, in PostgreSQL's order (#457): the tables that reference the named ones, by OID, then those that reference these, and so on. It took them by name. Without `CASCADE`, the error names the first referencing table by OID too.
 - Malformed input that ended more than its statement (#440), found by fuzzing:
   - An array parameter in binary format that claims more elements than it holds could abort the whole process (`memory allocation of ... bytes failed`). Arrays past PostgreSQL's size limit fail with `54000`, and one with an empty dimension is `{}`.
   - `''::jsonpath`, and a path of only blanks or only a mode, closed the connection. They fail with `22P02` and `42601`. A path that ends early is reported `at end of jsonpath input`, not at its last token.
