@@ -2089,24 +2089,30 @@ pub fn builtin_cast_by_oid(o: u32) -> Option<(u32, u32)> {
     })
 }
 
+/// OID and `castmethod` of the builtin casts by (source, target) type OID. The deparser looks one
+/// up for every cast it prints, so scanning the text each time is too slow.
+fn builtin_casts() -> &'static HashMap<(u32, u32), (u32, char)> {
+    static CASTS: OnceLock<HashMap<(u32, u32), (u32, char)>> = OnceLock::new();
+    CASTS.get_or_init(|| {
+        PG_CAST_DATA
+            .lines()
+            .filter_map(|l| {
+                let f: Vec<&str> = l.split('\t').collect();
+                let [oid, source, target, _, _, method] = f[..] else { return None };
+                Some(((source.parse().ok()?, target.parse().ok()?), (oid.parse().ok()?, method.chars().next()?)))
+            })
+            .collect()
+    })
+}
+
 /// The builtin `pg_cast` row OID from type OID `source` to `target`.
 pub fn builtin_cast_oid(source: u32, target: u32) -> Option<u32> {
-    PG_CAST_DATA.lines().find_map(|l| {
-        let mut f = l.split('\t');
-        let oid = f.next()?.parse::<u32>().ok()?;
-        let s = f.next()?.parse::<u32>().ok()?;
-        let t = f.next()?.parse::<u32>().ok()?;
-        (s == source && t == target).then_some(oid)
-    })
+    builtin_casts().get(&(source, target)).map(|(oid, _)| *oid)
 }
 
 /// `castmethod` of the builtin cast from type OID `source` to `target`.
 pub fn builtin_cast_method(source: u32, target: u32) -> Option<char> {
-    PG_CAST_DATA.lines().find_map(|l| {
-        let f: Vec<&str> = l.split('\t').collect();
-        let [_, s, t, _, _, method] = f[..] else { return None };
-        (s.parse() == Ok(source) && t.parse() == Ok(target)).then(|| method.chars().next())?
-    })
+    builtin_casts().get(&(source, target)).map(|(_, method)| *method)
 }
 
 /// Whether Postgres has a builtin `pg_cast` row from type OID `source` to `target`.

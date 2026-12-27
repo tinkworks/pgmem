@@ -233,6 +233,57 @@ pub fn deparse_default(catalog: &Catalog, table: &TableDef, column: &ColumnDef) 
     })
 }
 
+/// What the text of a `pg_proc.proargdefaults` of a user function starts with.
+const ARGUMENT_DEFAULTS: &str = "{ARGDEFAULTS ";
+
+/// `pg_proc.proargdefaults` of function `oid`, whose defaults print as `text`. It names the
+/// function so that pretty mode can print the defaults again (see [`column_expr_tree`]).
+pub fn argument_defaults_tree(oid: u32, text: &str) -> String {
+    format!("{ARGUMENT_DEFAULTS}{oid} {text}}}")
+}
+
+/// The function's OID and the text of an [`argument_defaults_tree`].
+pub fn parse_argument_defaults_tree(tree: &str) -> Option<(u32, &str)> {
+    let (oid, text) = tree.strip_prefix(ARGUMENT_DEFAULTS)?.strip_suffix('}')?.split_once(' ')?;
+    Some((oid.parse().ok()?, text))
+}
+
+/// The default of a parameter of `f` coerced to the parameter's type, as `interpret_function_parameter_list`
+/// stores it.
+fn argument_default(catalog: &Catalog, f: &FunctionDef, ty: &Type, default: &ir::Expr) -> Node {
+    column_expr(catalog, &TableDef::empty(&f.schema, ""), &ColumnDef::new("", ty.clone()), default)
+}
+
+/// The default of a parameter of type `ty` of `f`, as `pg_get_function_arguments` prints it: on
+/// one line, and never in pretty mode.
+pub fn deparse_argument_default(catalog: &Catalog, f: &FunctionDef, ty: &Type, default: &ir::Expr) -> SqlResult<String> {
+    guarded(|| {
+        let n = argument_default(catalog, f, ty, default);
+        Ok(with_pretty(false, || {
+            let mut p = Printer::new(false, catalog, None).on_one_line();
+            p.expr(&n, false);
+            p.buf
+        }))
+    })
+}
+
+/// The defaults of `f`'s parameters, as `pg_get_expr(proargdefaults, 0)` prints them. `None` if
+/// it has none.
+pub fn deparse_argument_defaults(catalog: &Catalog, f: &FunctionDef) -> SqlResult<Option<String>> {
+    guarded(|| {
+        let mut p = Printer::new(false, catalog, None);
+        let mut any = false;
+        for (ty, default) in f.args.iter().filter_map(|a| Some((&a.ty, a.default.as_ref()?))) {
+            if any {
+                p.buf.push_str(", ");
+            }
+            p.expr(&argument_default(catalog, f, ty, default), false);
+            any = true;
+        }
+        Ok(any.then_some(p.buf))
+    })
+}
+
 /// A domain default as `pg_type.typdefault` and `information_schema.domains.domain_default`
 /// print it: the expression coerced to the domain's ultimate base type, deparsed under the
 /// current search path.
