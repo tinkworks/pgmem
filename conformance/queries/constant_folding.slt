@@ -492,3 +492,170 @@ delete from parts where 1/0 = 1
 
 statement error 42P10 there is no unique or exclusion constraint matching the ON CONFLICT specification
 insert into parts values (1, 1) on conflict (id) do nothing
+
+# The bounds of a window frame are folded, and what they read is planned.
+statement ok
+create table w(x int)
+
+statement ok
+insert into w values (1), (2), (3), (4)
+
+query rowsort
+with c as (select 1 as n) select x, sum(x) over (order by x rows (select n from c) preceding) from w
+----
+x:int4 | sum:int8
+1 | 1
+2 | 3
+3 | 5
+4 | 7
+
+query rowsort
+with c as (select 1 as n, 2 as m) select x, sum(x) over (order by x rows between (select n from c) preceding and (select m from c) following) from w
+----
+x:int4 | sum:int8
+1 | 6
+2 | 10
+3 | 9
+4 | 7
+
+query rowsort
+with c as (select 1 as n) select x, count(*) over (order by x groups between current row and (select n from c) following) from w
+----
+x:int4 | count:int8
+1 | 2
+2 | 2
+3 | 2
+4 | 1
+
+query rowsort
+with c as (select 1 as n) select x, sum(x) over (order by x range (select n from c) preceding) from w
+----
+x:int4 | sum:int8
+1 | 1
+2 | 3
+3 | 5
+4 | 7
+
+query rowsort
+with c as (select 1 as n, 1 / 0 as unread) select x, sum(x) over (order by x range between (select n from c) preceding and current row) from w
+----
+x:int4 | sum:int8
+1 | 1
+2 | 3
+3 | 5
+4 | 7
+
+query rowsort
+with c as (select 1 as n, 1 / 0 as unread) select x, sum(x) over (order by x rows (select n from c) preceding) from w
+----
+x:int4 | sum:int8
+1 | 1
+2 | 3
+3 | 5
+4 | 7
+
+statement error 22012 division by zero
+select sum(x) over (order by x rows 1 / 0 preceding) from w where x < 0
+
+statement error 22012 division by zero
+select sum(id) over (order by id rows between 1 / 0 preceding and current row) from t
+
+statement error 22012 division by zero
+select sum(id) over (order by id groups between current row and 1 / 0 following) from t
+
+statement error 22012 division by zero
+select sum(id) over (order by id range 1 / 0 preceding) from t
+
+query rowsort
+select sum(id) over (order by id rows (case when false then 1 / 0 else 1 end) preceding) from t
+----
+sum:int8
+
+statement error 22003 integer out of range
+select sum(id) over (order by id rows 10000000000::int preceding) from t
+
+statement error 22012 division by zero
+select sum(id) over (order by id rows 1 / 0 preceding) from t limit 'x'::text::int
+
+statement error 22P02 invalid input syntax for type integer: "x"
+select sum(id) over (order by id rows 1 / 0 preceding) from t where 'x'::text::int = 1
+
+query rowsort
+select x, sum(x) over (order by 2147483647 range between 1 preceding and 1 following) from w where x < 0
+----
+x:int4 | sum:int8
+
+# A WITH query that calls a volatile function is not inlined: all its columns are planned.
+statement error 22012 division by zero
+with q as (select random() as r, 1 / 0 as x from t) select r from q
+
+query rowsort
+with q as (select id, 1 / 0 as x from t) select id from q
+----
+id:int4
+
+statement error 22012 division by zero
+with q as (select id, 1 / 0 as x from t where random() < 2) select id from q
+
+statement error 22012 division by zero
+with q as (select id, 1 / 0 as x from t order by random()) select id from q
+
+statement error 22012 division by zero
+with q as (select id, 1 / 0 as x from (select id, random() as r from t) s) select id from q
+
+statement error 22012 division by zero
+with q as (select id, 1 / 0 as x from t where id = (select random()::int)) select id from q
+
+query rowsort
+with q as (select id, now() as n, 1 / 0 as x from t) select id from q
+----
+id:int4
+
+query rowsort
+with q as (select id, generate_series(1, 2) as g, 1 / 0 as x from t) select g from q
+----
+g:int4
+
+query rowsort
+with v as (select random() as r from t), q as (select 1 as id, 1 / 0 as x from v) select id from q
+----
+id:int4
+
+statement ok
+create function vf(int) returns int language plpgsql volatile as 'begin return $1; end'
+
+statement ok
+create function sf(int) returns int language plpgsql stable as 'begin return $1; end'
+
+statement ok
+create function vset(int) returns setof int language plpgsql volatile as 'begin return next $1; end'
+
+statement ok
+create function sset(int) returns setof int language plpgsql stable as 'begin return next $1; end'
+
+statement error 22012 division by zero
+with q as (select vf(id) as f, 1 / 0 as x from t) select f from q
+
+query rowsort
+with q as (select sf(id) as f, 1 / 0 as x from t) select f from q
+----
+f:int4
+
+statement error 22012 division by zero
+with q as (select f, 1 / 0 as x from vset(1) f where f > 1) select f from q
+
+query rowsort
+with q as (select f, 1 / 0 as x from sset(1) f where f > 1) select f from q
+----
+f:int4
+
+statement error 22012 division by zero
+with q as (select sum(vf(id)) over () as f, 1 / 0 as x from t) select f from q
+
+query rowsort
+with q as (select 0 as z, random() as r from w) select 10 / z from q where r > 2
+----
+?column?:int4
+
+statement error 22012 division by zero
+with q as (select 0 as z, x from w) select 10 / z from q where x > 9

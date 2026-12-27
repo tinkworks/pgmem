@@ -1318,6 +1318,9 @@ pub fn call_scalar(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
     Ok(rows.into_iter().next().and_then(|r| r.into_iter().next()).unwrap_or(Value::Null))
 }
 
+/// A set-returning user function: argument 0 is its OID.
+pub(crate) const USER_SRF: crate::plan::Srf = crate::plan::Srf { name: "user function", f: call_set };
+
 /// Function-scan implementation of a set-returning user function (argument 0 is its OID).
 pub fn call_set(a: &[Value], ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let def = function_of(ctx, a)?;

@@ -13,7 +13,10 @@ use crate::bind::dml::{DeletePlan, InsertPlan, InsertRows, UpdatePlan};
 use crate::bind::expr::USER_FUNCTION;
 use crate::bind::merge::{MergeActionPlan, MergePlan};
 use crate::eval::{EvalCtx, StatementState, eval};
-use crate::plan::{AggCall, CtePlan, Expr, Func, JoinKind, Rel, SortKey, StoreStep, SubqueryKind, SubscriptPart, WinCall};
+use crate::plan::{
+    AggCall, CtePlan, Expr, Frame, FrameBound, FrameUnits, Func, JoinKind, Rel, SortKey, Srf, StoreStep, SubqueryKind, SubscriptPart,
+    WinCall,
+};
 use crate::session::SessionEnv;
 use pgmem_storage::{Database, Isolation, Txn};
 use pgmem_types::{SqlResult, Type, Value, code};
@@ -266,8 +269,10 @@ impl<'a, 'c> Folder<'a, 'c> {
                 Rel::Aggregate { input: self.boxed(input, below)?, group, aggs, sets }
             }
             Rel::Window { input, calls } => {
-                let calls = calls.into_iter().map(|c| self.window(c)).collect::<SqlResult<_>>()?;
-                Rel::Window { input: self.boxed(input, None)?, calls }
+                let mut calls = calls.into_iter().map(|c| self.window(c)).collect::<SqlResult<Vec<_>>>()?;
+                let input = self.boxed(input, None)?;
+                calls.iter_mut().try_for_each(|c| self.frame(&mut c.frame))?;
+                Rel::Window { input, calls }
             }
             Rel::Sort { input, keys } => {
                 let keys = self.keys(keys)?;
@@ -346,7 +351,7 @@ impl<'a, 'c> Folder<'a, 'c> {
             if scans == 0 {
                 continue;
             }
-            let inlined = scans == 1 && !c.materialized && c.recursive.is_none();
+            let inlined = scans == 1 && !c.materialized && c.recursive.is_none() && !self.has_volatile(&c.plan);
             let c = self.cte(c, if inlined { live } else { None })?;
             if inlined && is_simple(&c.plan) {
                 let known = self.constants(&c.plan);
@@ -435,6 +440,34 @@ impl<'a, 'c> Folder<'a, 'c> {
         Ok(w)
     }
 
+    /// The bounds of a window's frame, which the planner folds after the conditions.
+    fn frame(&mut self, frame: &mut Frame) -> SqlResult<()> {
+        self.fold_all(&mut frame.range_offsets)?;
+        let range = frame.units == FrameUnits::Range;
+        // The bounds of a RANGE repeat its key and offsets, which are read once as written.
+        let scans: Vec<(usize, usize)> = if range { self.ctes.iter().map(|(id, c)| (*id, c.scans)).collect() } else { Vec::new() };
+        let bounds = [&mut frame.start, &mut frame.end].into_iter().filter_map(|b| match b {
+            FrameBound::Preceding(e) | FrameBound::Following(e) => Some(e),
+            FrameBound::UnboundedPreceding | FrameBound::CurrentRow | FrameBound::UnboundedFollowing => None,
+        });
+        for e in bounds.chain(&mut frame.range_key) {
+            if range {
+                // The key plus the offset is not an expression of the query: a row may fail on it.
+                *e = self.simplify(e.clone()).unwrap_or_else(|_| e.clone());
+                let taken = std::mem::replace(e, Expr::null());
+                *e = self.subqueries(taken)?;
+            } else {
+                self.fold(e)?;
+            }
+        }
+        for (id, scans) in scans {
+            if let Some(cte) = self.ctes.get_mut(&id) {
+                cte.scans = scans;
+            }
+        }
+        Ok(())
+    }
+
     /// Folds the subqueries in the expression `e`.
     fn subqueries(&mut self, e: Expr) -> SqlResult<Expr> {
         let mut any = false;
@@ -462,17 +495,56 @@ impl<'a, 'c> Folder<'a, 'c> {
         }
     }
 
+    fn calls_volatile(&self, func: &Func, args: &[Expr]) -> bool {
+        if func.name == USER_FUNCTION {
+            return self.user_volatility(args) == 'v';
+        }
+        func.immutable != Some(true) && (func.name.starts_with("__pgmem") || crate::catalog_views::builtin_function_volatile(func.name))
+    }
+
+    fn set_volatile(&self, srf: &Srf, args: &[Expr]) -> bool {
+        if *srf == crate::functions::USER_SRF {
+            return self.user_volatility(args) == 'v';
+        }
+        crate::catalog_views::builtin_function_volatile(srf.name)
+    }
+
+    /// Whether `rel` calls a volatile function anywhere, also in its subqueries
+    /// (`contain_volatile_functions`).
+    fn has_volatile(&self, rel: &Rel) -> bool {
+        // Too deep to tell: folding it fails for the same reason.
+        if pgmem_types::stack::check().is_err() {
+            return true;
+        }
+        let sets = match rel {
+            Rel::FuncScan { srf, args, .. } => self.set_volatile(srf, args),
+            Rel::ProjectSet { srfs, .. } => srfs.iter().any(|(srf, args, _)| self.set_volatile(srf, args)),
+            _ => false,
+        };
+        let (rels, exprs) = rel.parts();
+        let calls = |e: &Expr| {
+            let mut volatile = false;
+            e.walk(&mut |x| {
+                volatile = volatile
+                    || match x {
+                        Expr::Call { func, args } => self.calls_volatile(func, args),
+                        Expr::SrfCall { srf, args, .. } => self.set_volatile(srf, args),
+                        Expr::Subquery { plan, .. } => self.has_volatile(plan),
+                        _ => false,
+                    };
+            });
+            volatile
+        };
+        sets || exprs.into_iter().any(calls) || rels.into_iter().any(|r| self.has_volatile(r))
+    }
+
     /// Whether `e` calls a volatile function, returns a set or has a subquery: it is computed even
     /// if nothing reads it.
     fn is_volatile(&self, e: &Expr) -> bool {
         let mut volatile = false;
         e.walk(&mut |x| {
             volatile |= match x {
-                Expr::Call { func, args } if func.name == USER_FUNCTION => self.user_volatility(args) == 'v',
-                Expr::Call { func, .. } => {
-                    func.immutable != Some(true)
-                        && (func.name.starts_with("__pgmem") || crate::catalog_views::builtin_function_volatile(func.name))
-                }
+                Expr::Call { func, args } => self.calls_volatile(func, args),
                 Expr::SrfCall { .. } | Expr::AggCall(_) | Expr::WindowCall(_) => true,
                 Expr::Subquery { .. } => true,
                 _ => false,

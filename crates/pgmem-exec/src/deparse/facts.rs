@@ -3,7 +3,7 @@
 
 use super::node::Node;
 use super::table_analyzer;
-use crate::catalog_views::{builtin_call_immutable, cast_immutable, operator_immutable};
+use crate::catalog_views::{builtin_call_immutable, cast_immutable_in, operator_immutable};
 use pgmem_catalog::{Catalog, TableDef};
 use pgmem_ir as ir;
 use pgmem_types::Type;
@@ -73,32 +73,40 @@ impl Node {
         }
     }
 
-    /// Whether it calls a builtin function that is not immutable, once planned.
-    fn is_mutable(&self) -> bool {
-        !self.folds_to_null() && (self.calls_mutable() || self.children().into_iter().any(Node::is_mutable))
+    /// Whether it calls a builtin function or a conversion that is not immutable, once planned.
+    fn is_mutable(&self, catalog: &Catalog) -> bool {
+        !self.folds_to_null() && (self.calls_mutable(catalog) || self.children().into_iter().any(|n| n.is_mutable(catalog)))
     }
 
-    /// Whether this node itself, not one below it, calls a builtin function that is not immutable.
-    fn calls_mutable(&self) -> bool {
+    /// Whether this node itself, not one below it, calls a builtin function or a conversion that is not
+    /// immutable.
+    fn calls_mutable(&self, catalog: &Catalog) -> bool {
         match self {
             Node::SqlValue { .. } => true,
             Node::Func { name, user: None, args, .. } => {
                 let types: Vec<Type> = args.iter().map(|a| a.ty().base()).collect();
                 builtin_call_immutable(name, &types) == Some(false)
             }
-            Node::Coerce { arg, ty, .. } => !cast_immutable(&arg.ty(), ty),
+            Node::Coerce { arg, ty, .. } => !cast_immutable_in(catalog, &arg.ty(), ty),
             Node::Op { op, left: Some(left), right, .. } => {
                 let (l, r) = (left.ty().base(), right.ty().base());
                 match (op.as_str(), l.is_string(), r.is_string()) {
                     // `textanycat` is a SQL function, planned as its body: `$1 || $2::text`.
-                    ("||", true, false) if r.element().is_none() => !cast_immutable(&r, &Type::Text),
-                    ("||", false, true) if l.element().is_none() => !cast_immutable(&l, &Type::Text),
+                    ("||", true, false) if r.element().is_none() => !concatenates_immutably(catalog, &r),
+                    ("||", false, true) if l.element().is_none() => !concatenates_immutably(catalog, &l),
                     _ => operator_immutable(op, &l, &r) == Some(false),
                 }
             }
             _ => false,
         }
     }
+}
+
+/// Whether `text || value` for a value of type `ty` is immutable: the cast to text is. `textanycat` is
+/// stable and strict, so it is planned as its body only if the function of a user's cast is strict too.
+fn concatenates_immutably(catalog: &Catalog, ty: &Type) -> bool {
+    let function = catalog.find_cast(&ty.base(), &Type::Text).and_then(|c| c.function).and_then(|f| catalog.function_by_oid(f));
+    function.is_none_or(|f| f.strict) && cast_immutable_in(catalog, ty, &Type::Text)
 }
 
 /// The columns of `table` that `e`, stored with it, reads: slots, each where it first appears
@@ -140,5 +148,5 @@ pub fn reread(catalog: &Catalog, table: &TableDef, e: &ir::Expr) -> Option<ir::E
 /// Whether `e`, an expression over the columns of `table`, calls a builtin function, operator or
 /// conversion that is not immutable (`contain_mutable_functions`).
 pub fn calls_mutable_builtin(catalog: &Catalog, table: &TableDef, e: &ir::Expr) -> bool {
-    table_analyzer(catalog, table).expr(e).is_mutable()
+    table_analyzer(catalog, table).expr(e).is_mutable(catalog)
 }

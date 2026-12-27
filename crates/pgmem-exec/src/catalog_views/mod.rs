@@ -274,28 +274,56 @@ pub fn operator_immutable(op: &str, left: &Type, right: &Type) -> Option<bool> {
 }
 
 /// Whether converting a value from one type to another reads no setting: the cast's function is
-/// immutable, or for a conversion through text the output and the input function are.
+/// immutable, or for a conversion through text the output and the input function are. The casts of
+/// users are not looked at ([`cast_immutable_in`] does).
 pub fn cast_immutable(from: &Type, to: &Type) -> bool {
+    conversion_immutable(None, from, to)
+}
+
+/// [`cast_immutable`], where the casts created in `catalog` come before the builtin ones.
+pub fn cast_immutable_in(catalog: &Catalog, from: &Type, to: &Type) -> bool {
+    conversion_immutable(Some(catalog), from, to)
+}
+
+fn conversion_immutable(catalog: Option<&Catalog>, from: &Type, to: &Type) -> bool {
     let (from, to) = (from.base(), to.base());
     if from == to || from == Type::Unknown {
         return true;
     }
-    if let (Some(a), Some(b)) = (from.element(), to.element()) {
-        return cast_immutable(a, b);
+    if let Some((catalog, cast)) = catalog.and_then(|c| Some((c, c.find_cast(&from, &to)?))) {
+        return match (cast.function, cast.method) {
+            (Some(function), _) => catalog.function_by_oid(function).is_some_and(|f| f.volatility == 'i'),
+            // WITH INOUT.
+            (None, 'i') => io_immutable(&from, &to),
+            // WITHOUT FUNCTION: the types are stored alike.
+            (None, _) => true,
+        };
     }
-    let immutable = |oid: u32| builtin_proc(oid).is_none_or(|p| p.volatility() == 'i');
+    if let (Some(a), Some(b)) = (from.element(), to.element()) {
+        return conversion_immutable(catalog, a, b);
+    }
+    // citext is stored as text is, has its input and output functions, and casts like it.
+    let as_text = |t: Type| if t == Type::CiText { Type::Text } else { t };
+    let (from, to) = (as_text(from), as_text(to));
+    if from == to {
+        return true;
+    }
     match pg_catalog::builtin_cast_function(from.oid(), to.oid()) {
         // The types are stored alike.
         Some(0) => true,
-        Some(function) => immutable(function),
-        // An enum, composite or range, or an array: `enum_out`, `record_out`, `range_out`, `array_out`.
-        None => {
-            let io = |t: &Type, f: for<'t> fn(&'t pg_catalog::BuiltinType) -> &'t str| {
-                pg_catalog::builtin_type(t.oid()).is_some_and(|t| builtin_function_immutable(f(t)))
-            };
-            io(&from, |t| t.output_function()) && io(&to, |t| t.input_function())
-        }
+        Some(function) => builtin_proc(function).is_none_or(|p| p.volatility() == 'i'),
+        None => io_immutable(&from, &to),
     }
+}
+
+/// Whether the output function of `from` and the input function of `to` are immutable. Those of an enum,
+/// a composite, a range and an array are not (`enum_out`, `record_out`, `range_out`, `array_out`).
+fn io_immutable(from: &Type, to: &Type) -> bool {
+    let io = |t: &Type, f: for<'t> fn(&'t pg_catalog::BuiltinType) -> &'t str| {
+        // Those of both extension types are (`citextin`, `hstore_in`, ...).
+        matches!(t, Type::CiText | Type::HStore) || pg_catalog::builtin_type(t.oid()).is_some_and(|t| builtin_function_immutable(f(t)))
+    };
+    io(from, |t| t.output_function()) && io(to, |t| t.input_function())
 }
 
 /// Whether pg_catalog has functions `name` of `args` arguments, and all of them are strict

@@ -736,6 +736,15 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// Its bounds, its offsets and its key.
+    fn exprs(&self) -> impl Iterator<Item = &Expr> {
+        let bounds = [&self.start, &self.end].into_iter().filter_map(|b| match b {
+            FrameBound::Preceding(e) | FrameBound::Following(e) => Some(e),
+            FrameBound::UnboundedPreceding | FrameBound::CurrentRow | FrameBound::UnboundedFollowing => None,
+        });
+        bounds.chain(&self.range_offsets).chain(&self.range_key)
+    }
+
     /// The SQL default: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW.
     pub fn default_frame() -> Frame {
         Frame {
@@ -879,6 +888,46 @@ pub enum Rel {
         ctes: Vec<CtePlan>,
         body: Box<Rel>,
     },
+}
+
+impl Rel {
+    /// The relations directly below this one and the expressions of this one itself.
+    pub(crate) fn parts(&self) -> (Vec<&Rel>, Vec<&Expr>) {
+        fn keys(keys: &[SortKey]) -> impl Iterator<Item = &Expr> {
+            keys.iter().map(|k| &k.expr)
+        }
+        fn agg(a: &AggCall) -> impl Iterator<Item = &Expr> {
+            a.args.iter().chain(&a.filter).chain(keys(&a.order_by))
+        }
+        match self {
+            Rel::Virtual { .. } | Rel::Scan { .. } | Rel::CteScan { .. } => (Vec::new(), Vec::new()),
+            Rel::Values { rows } => (Vec::new(), rows.iter().flatten().collect()),
+            Rel::ProjectSet { input, srfs } => (vec![input], srfs.iter().flat_map(|(_, args, _)| args).collect()),
+            Rel::FuncScan { args, .. } => (Vec::new(), args.iter().collect()),
+            Rel::Filter { input, pred } => (vec![input], vec![pred]),
+            Rel::Project { input, exprs } => (vec![input], exprs.iter().collect()),
+            Rel::Join { left, right, on, .. } => (vec![left, right], on.iter().collect()),
+            Rel::Aggregate { input, group, aggs, .. } => (vec![input], group.iter().chain(aggs.iter().flat_map(agg)).collect()),
+            Rel::Window { input, calls } => {
+                fn call(w: &WinCall) -> Vec<&Expr> {
+                    let parts = w.args.iter().chain(w.agg.iter().flat_map(agg)).chain(&w.partition_by).chain(keys(&w.order_by));
+                    parts.chain(w.frame.exprs()).collect()
+                }
+                (vec![input], calls.iter().flat_map(call).collect())
+            }
+            Rel::Sort { input, keys: k } => (vec![input], keys(k).collect()),
+            Rel::Limit { input, limit, offset, ties } => {
+                (vec![input], limit.iter().chain(offset).chain(ties.iter().flat_map(|k| keys(k))).collect())
+            }
+            Rel::Distinct { input, on } => (vec![input], on.iter().flatten().collect()),
+            Rel::SetOp { left, right, .. } => (vec![left, right], Vec::new()),
+            Rel::LockRows { input, limit, offset, .. } => (vec![input], limit.iter().chain(offset).collect()),
+            Rel::With { ctes, body } => {
+                let steps = ctes.iter().flat_map(|c| std::iter::once(&c.plan).chain(c.recursive.iter().map(|(step, _)| step)));
+                (steps.chain([&**body]).collect(), Vec::new())
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
