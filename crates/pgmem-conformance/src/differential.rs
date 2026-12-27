@@ -563,6 +563,12 @@ mod tests {
         assert_eq!(entry("SELECT x.j FROM t x WHERE (x.j @> '[]'::jsonb)", &yes, &no), None);
         assert_eq!(entry("SELECT jsonb_strip_nulls(x.j) FROM t x", &yes, &no), None);
 
+        let sql = "SELECT (x.j ->> 0) FROM t x";
+        let (a, none) = (rows("j:text", &["a"]), rows("j:text", &["NULL"]));
+        assert!(entry(sql, &a, &none).is_some_and(|t| t.contains("->> 0")));
+        assert_eq!(entry(sql, &error("22003", "integer out of range"), &none), None);
+        assert_eq!(entry(sql, &error("42601", "column \"a\" is a generated column"), &none), None);
+
         let typed = |columns: &str| rows(columns, &["x | 1"]);
         let sql = "SELECT max(x.note), x.id FROM c x";
         assert!(entry(sql, &typed("max:text | id:int4"), &typed("max:varchar | id:int4")).is_some());

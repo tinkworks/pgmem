@@ -35,6 +35,7 @@
   pgmem: ^error \(client\) connection closed
 #439 jsonb -> 0, -> -1 and ->> 0 of a scalar are NULL
   sql: ->>? (0|-1)\)
+  postgres: rows|^error 23
   pgmem: rows
 #439 array_replace drops explicit lower bounds
   sql: array_replace.*\[0:1\]|array_replace.*arr
