@@ -352,13 +352,66 @@ fn regression_nested_parentheses_and_subqueries_parse_on_a_small_stack() {
             assert_eq!(answer(&mut s, &format!("select {}true", rep("not ", n))), Ok(vec![vec![Some(not.into())]]), "not {n}");
         }
         // Deeper than sqlparser's recursion limit: an error, not an abort.
-        for n in [1_000, 5_000] {
+        for n in [3_000, 5_000] {
             for sql in [format!("select {}1{}", rep("(select ", n), rep(")", n)), format!("select {}1{}", rep("abs(", n), rep(")", n))] {
                 let code = answer(&mut s, &sql).expect_err("too deep");
-                assert!(["54001", "42601"].contains(&code.as_str()), "{n}: {code}");
+                assert_eq!(code, "54001", "{n}");
             }
         }
     });
+}
+
+#[test]
+fn nested_expressions_and_subqueries_answer_at_1000_levels() {
+    let (db, mut c) = setup();
+    // sqlparser's recursion limit refused these at 50 levels, then at 250 to 500.
+    let shapes: [(&str, &str, &str, &str); 11] = [
+        ("(", "1", ")", "1"),
+        ("(0 + ", "1", ")", "1"),
+        ("(", "1", ")::int", "1"),
+        ("not ", "true", "", "t"),
+        ("not (", "true", ")", "t"),
+        ("case when true then ", "1", " end", "1"),
+        ("case when false then 0 else ", "1", " end", "1"),
+        ("case when ", "true", " then true end", "t"),
+        ("(select ", "1", ")", "1"),
+        ("exists (select 1 where ", "true", ")", "t"),
+        ("1 in (select 1 where ", "true", ")", "t"),
+    ];
+    for (open, inner, close, want) in shapes {
+        let sql = |n: usize| format!("select {}{inner}{}", open.repeat(n), close.repeat(n));
+        assert_eq!(text_value(&mut c, &sql(1_000)).as_deref(), Some(want), "{open}");
+        // PostgreSQL's frames are smaller, and its grammar has a limit of its own.
+        if !db.is_real_postgres() {
+            too_deep(&mut c, &sql(5_000));
+        }
+    }
+    let from = |n: usize| format!("select * from {}(select 1) t{}", "(select * from ".repeat(n), ") t".repeat(n));
+    assert_eq!(text_value(&mut c, &from(1_000)).as_deref(), Some("1"));
+    if !db.is_real_postgres() {
+        too_deep(&mut c, &from(5_000));
+    }
+}
+
+#[test]
+fn regression_deeply_nested_joins_do_not_overflow_the_stack() {
+    let (db, mut c) = setup();
+    // sqlparser's frames for a join are twice those of an expression: 450 of these aborted a
+    // debug build of the server.
+    let sql = |n: usize| {
+        let open: String = (0..n).map(|i| format!("(select 1) t{i} join (")).collect();
+        format!("select 1 from {open}(select 1) y join (select 1) z on true{}", ") on true".repeat(n))
+    };
+    assert_eq!(text_value(&mut c, &sql(100)).as_deref(), Some("1"));
+    if db.is_real_postgres() {
+        return; // Its planner takes long over more.
+    }
+    for n in [450, 1_000, 2_000, 2_300, 5_000] {
+        if let Err(e) = c.simple_query(&sql(n)) {
+            assert_eq!(e.code().map(postgres::error::SqlState::code), Some("54001"), "{n}: {e}");
+        }
+    }
+    assert_eq!(text_value(&mut c, "select 1").as_deref(), Some("1"));
 }
 
 /// `1` in `n` nested row constructors.
