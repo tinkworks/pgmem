@@ -376,11 +376,12 @@ pub(super) fn coerce(n: Node, to: &Type, typmod: i32, explicit: bool) -> Node {
 /// `coerce` for a cast that is written: one to the type without a modifier takes the modifier away
 /// (`applyRelabelType`).
 fn explicit(n: Node, to: &Type, typmod: i32) -> Node {
-    let n = coerce(n, to, typmod, true);
-    if typmod < 0 && n.typmod() >= 0 && !matches!(n, Node::Const { .. }) {
-        return Node::Coerce { arg: Box::new(n), ty: to.clone(), typmod, implicit: false };
+    match coerce(n, to, typmod, true) {
+        // Only an interval constant has a modifier.
+        Node::Const { ty, value, .. } if typmod < 0 => Node::Const { ty, typmod, value },
+        n if typmod < 0 && n.typmod() >= 0 => Node::Coerce { arg: Box::new(n), ty: to.clone(), typmod, implicit: false },
+        n => n,
     }
-    n
 }
 
 fn implicit(n: Node, to: &Type) -> Node {

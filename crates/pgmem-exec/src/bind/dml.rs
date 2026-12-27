@@ -495,9 +495,7 @@ impl Binder<'_> {
                     if let Expr::Col(i) = &e
                         && let Some(c) = scope.cols.get(*i)
                     {
-                        col.table_oid = c.table_oid;
-                        col.attnum = c.attnum;
-                        col.typmod = c.typmod;
+                        col.read_from(c, expr);
                     }
                     exprs.push(e);
                     cols.push(col);

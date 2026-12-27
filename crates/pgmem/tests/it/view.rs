@@ -272,3 +272,100 @@ fn a_cast_of_an_array_constructor_gives_its_elements_the_length_or_precision() {
         c.batch_execute("DROP VIEW v").expect("drop");
     }
 }
+
+/// `format_type` of the first column of `relation`.
+fn first_column_type(c: &mut Client, relation: &str) -> String {
+    let sql = "SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = ($1::text)::regclass AND attnum = 1";
+    c.query_one(sql, &[&relation]).expect(relation).get(0)
+}
+
+#[test]
+fn a_table_made_from_a_join_of_views_has_a_length_only_if_both_sides_have_it() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE a (k varchar(3), n numeric(10,2));
+         CREATE TABLE b (k varchar(10), n numeric(12,4));
+         INSERT INTO a VALUES ('abc', 1.23);
+         INSERT INTO b VALUES ('abcdefgh', 1.2345), ('abc', 1.23);
+         CREATE VIEW va AS SELECT * FROM a;
+         CREATE VIEW vb AS SELECT * FROM b;",
+    )
+    .expect("setup");
+    for join in ["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"] {
+        for (from, ty) in [
+            (format!("va {join} vb USING (k)"), "character varying"),
+            (format!("vb {join} va USING (k)"), "character varying"),
+            (format!("a {join} b USING (k)"), "character varying"),
+            (format!("va {join} vb USING (k) {join} (SELECT k FROM a) q USING (k)"), "character varying"),
+            (format!("(SELECT k FROM va) q NATURAL {join} (SELECT k FROM vb) r"), "character varying"),
+            (format!("va {join} a USING (k)"), "character varying(3)"),
+            (format!("a {join} (SELECT k FROM va) q USING (k)"), "character varying(3)"),
+        ] {
+            c.batch_execute(&format!(
+                "CREATE TABLE copy AS SELECT k FROM {from};
+                 CREATE MATERIALIZED VIEW m AS SELECT k FROM {from};
+                 UPDATE copy SET k = k;"
+            ))
+            .expect(&from);
+            assert_eq!(first_column_type(&mut c, "copy"), ty, "table from {from}");
+            assert_eq!(first_column_type(&mut c, "m"), ty, "materialized view from {from}");
+            c.batch_execute("DROP TABLE copy; DROP MATERIALIZED VIEW m").expect("drop");
+        }
+        c.batch_execute(&format!(
+            "CREATE TABLE copy AS SELECT n FROM va {join} vb USING (n);
+             UPDATE copy SET n = n;
+             CREATE TABLE from_with AS WITH q AS (SELECT k FROM va) SELECT k FROM a {join} q USING (k);"
+        ))
+        .expect(join);
+        assert_eq!(first_column_type(&mut c, "copy"), "numeric", "{join}");
+        assert_eq!(first_column_type(&mut c, "from_with"), "character varying(3)", "{join}");
+        c.batch_execute("DROP TABLE copy, from_with").expect("drop");
+    }
+}
+
+#[test]
+fn a_table_made_from_a_cast_that_drops_the_length_or_precision_has_none() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE a (k varchar(3), n numeric(10,2));
+         INSERT INTO a VALUES ('abc', 1.23);
+         CREATE VIEW va AS SELECT * FROM a;",
+    )
+    .expect("setup");
+    for (query, ty) in [
+        ("SELECT k::varchar FROM va", "character varying"),
+        ("SELECT k::varchar::varchar FROM va", "character varying"),
+        ("SELECT k::varchar COLLATE \"C\" FROM va", "character varying"),
+        ("SELECT CAST(k AS varchar) FROM a", "character varying"),
+        ("SELECT k FROM (SELECT k::varchar FROM va) q", "character varying"),
+        ("SELECT k::varchar FROM va GROUP BY k::varchar", "character varying"),
+        ("SELECT n::numeric FROM va", "numeric"),
+        ("SELECT k FROM va", "character varying(3)"),
+        ("SELECT k COLLATE \"C\" FROM va", "character varying(3)"),
+    ] {
+        c.batch_execute(&format!("CREATE TABLE copy AS {query}; CREATE MATERIALIZED VIEW m AS {query}")).expect(query);
+        assert_eq!(first_column_type(&mut c, "copy"), ty, "table from {query}");
+        assert_eq!(first_column_type(&mut c, "m"), ty, "materialized view from {query}");
+        c.batch_execute("DROP TABLE copy; DROP MATERIALIZED VIEW m").expect("drop");
+    }
+    c.batch_execute("CREATE TABLE copy AS SELECT k::varchar FROM va; INSERT INTO copy VALUES ('abcdefgh')").expect("longer value");
+}
+
+#[test]
+fn a_cast_of_an_interval_constant_to_interval_drops_its_precision() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE t (p interval, ps interval[])").expect("setup");
+    for (query, ty, definition, column) in [
+        ("'1 day'::interval(0)::interval", "interval", "'1 day'::interval", "p"),
+        ("(interval(0) '1 day')::interval", "interval", "'1 day'::interval", "p"),
+        ("ARRAY['1 day'::interval(0)]::interval[]", "interval[]", "ARRAY['1 day'::interval]", "ps"),
+        ("'1 day'::interval(0)", "interval(0)", "'1 day'::interval(0)", "p::interval(0)"),
+    ] {
+        c.batch_execute(&format!("CREATE VIEW v AS SELECT {query} AS x")).expect(query);
+        assert_eq!(first_column_type(&mut c, "v"), ty, "{query}");
+        let sql = "SELECT split_part(pg_get_viewdef('v'::regclass), E'\n', 1)";
+        let printed: String = c.query_one(sql, &[]).expect(query).get(0);
+        assert_eq!(printed.trim_end_matches(';'), format!(" SELECT {definition} AS x"), "{query}");
+        c.batch_execute(&format!("CREATE OR REPLACE VIEW v AS SELECT {column} AS x FROM t; DROP VIEW v")).expect(query);
+    }
+}

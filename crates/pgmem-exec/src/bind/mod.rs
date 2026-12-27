@@ -25,11 +25,29 @@ pub(crate) use dml::{TargetStep, target_steps};
 pub use select::BoundQuery;
 pub(crate) use select::{dml_not_top_level, rename_columns};
 
-use crate::plan::{Expr, WinCall};
+use crate::plan::{Expr, OutCol, WinCall};
 use pgmem_catalog::{Catalog, Oid};
 use pgmem_types::{SqlError, SqlResult, Type, code};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+
+impl OutCol {
+    /// Describes the output `expr`, which bound to the column `c`. A cast written over a column with a
+    /// length or precision takes that away, and is not the column itself (`applyRelabelType`), though
+    /// it has nothing to convert.
+    fn read_from(&mut self, c: &ScopeCol, expr: &pgmem_ir::Expr) {
+        let mut inner = expr;
+        while let pgmem_ir::Expr::Collate { expr, .. } = inner {
+            inner = expr;
+        }
+        if matches!(inner, pgmem_ir::Expr::Cast { .. }) && c.typmod >= 0 {
+            return;
+        }
+        self.table_oid = c.table_oid;
+        self.attnum = c.attnum;
+        self.typmod = c.typmod;
+    }
+}
 
 /// One column visible in a FROM scope. Its position in the scope is its position in the row.
 #[derive(Clone, Debug)]
@@ -151,6 +169,8 @@ pub struct CteBinding {
     pub columns: Vec<(String, Type)>,
     /// The columns' collations (see [`ScopeCol::collation`]).
     pub collations: Vec<Option<Oid>>,
+    /// The columns' type modifiers.
+    pub typmods: Vec<i32>,
     /// A data-modifying WITH query without RETURNING (it cannot be read).
     pub no_returning: bool,
 }
