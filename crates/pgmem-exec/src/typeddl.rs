@@ -289,7 +289,7 @@ pub(crate) fn rewrite_collation_refs(txn: &mut Txn, old: (&str, &str), new: (&st
 pub(crate) fn rewrite_schema_refs(txn: &mut Txn, old_schema: &str, new_schema: &str) {
     txn.catalog_mut().rewrite_names(&mut |leaf| match leaf {
         ir::Leaf::Type(ty) if ty.schema.as_deref() == Some(old_schema) => ty.schema = Some(new_schema.to_owned()),
-        ir::Leaf::Collation(name) | ir::Leaf::Relation(name) | ir::Leaf::Target(name) | ir::Leaf::Function(name)
+        ir::Leaf::Collation(name) | ir::Leaf::Relation(name) | ir::Leaf::Target(name) | ir::Leaf::Function(name, _)
             if name.schema() == Some(old_schema) =>
         {
             new_schema.clone_into(&mut name.0[0]);

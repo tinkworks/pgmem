@@ -9,6 +9,8 @@
 //! lowerings: `EXTRACT(f FROM x)` is `extract('f', x)`, `POSITION(a IN b)` is `position(a, b)`,
 //! `SUBSTRING(x FROM a FOR b)` is `substring(x, a, b)`, `TRIM(BOTH c FROM x)` is `btrim(x, c)`.
 
+use std::borrow::Cow;
+
 /// The builtin aggregate functions, by name (the binder's `aggregate_kind` is checked against
 /// this list in `pgmem-exec`): what a lowering needs to tell a column inside an aggregate call
 /// from one outside it.
@@ -67,6 +69,20 @@ pub const AGGREGATE_FUNCTIONS: &[&str] = &[
 pub fn is_aggregate_function(name: &str) -> bool {
     AGGREGATE_FUNCTIONS.contains(&name)
 }
+
+/// Whether pgmem added the schema to a name written without one, so that the stored expression keeps
+/// its meaning. Errors show the name as written, and `Debug`, which error positions are found by,
+/// is that of the written node. Two nodes are equal however their names were written.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SchemaAdded(pub bool);
+
+impl PartialEq for SchemaAdded {
+    fn eq(&self, _: &SchemaAdded) -> bool {
+        true
+    }
+}
+
+impl Eq for SchemaAdded {}
 
 /// A possibly schema-qualified name (`public.users` → `["public", "users"]`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
@@ -831,7 +847,7 @@ pub enum Literal {
     String(String),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TypeName {
     /// Lower-cased base type name as written (`int4`, `varchar`, `double precision`, ...).
     pub name: String,
@@ -841,11 +857,24 @@ pub struct TypeName {
     pub array_dims: usize,
     /// The schema of a qualified type name (`app.mood`, `pg_catalog.int4`).
     pub schema: Option<String>,
+    pub schema_added: SchemaAdded,
+}
+
+impl std::fmt::Debug for TypeName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let TypeName { name, modifiers, array_dims, schema, schema_added } = self;
+        f.debug_struct("TypeName")
+            .field("name", name)
+            .field("modifiers", modifiers)
+            .field("array_dims", array_dims)
+            .field("schema", if schema_added.0 { &None::<String> } else { schema })
+            .finish()
+    }
 }
 
 impl TypeName {
     pub fn simple(name: impl Into<String>) -> TypeName {
-        TypeName { name: name.into(), modifiers: Vec::new(), array_dims: 0, schema: None }
+        TypeName { name: name.into(), modifiers: Vec::new(), array_dims: 0, schema: None, schema_added: SchemaAdded(false) }
     }
 
     /// `pg_attribute.attndims` of a column declared with this type.
@@ -874,7 +903,8 @@ pub enum Leaf<'a> {
     Relation(&'a mut ObjectName),
     /// The table a data-modifying statement writes, never a WITH query.
     Target(&'a mut ObjectName),
-    Function(&'a mut ObjectName),
+    /// The function a call names, and whether its schema was added to the name.
+    Function(&'a mut ObjectName, &'a mut SchemaAdded),
     /// The schema and table a column reference (`s.t.c`) or `s.t.*` is qualified with.
     ColumnTable(&'a mut [String]),
     /// From here on this WITH query is in scope.
@@ -1049,9 +1079,10 @@ impl UnaryOp {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct FunctionCall {
     pub name: ObjectName,
+    pub schema_added: SchemaAdded,
     pub args: Vec<Expr>,
     /// `count(*)`.
     pub star: bool,
@@ -1085,10 +1116,34 @@ impl PartialEq for CallForm {
     }
 }
 
+impl std::fmt::Debug for FunctionCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let FunctionCall { name: _, schema_added: _, args, star, distinct, order_by, filter, over, within_group, variadic, form } = self;
+        f.debug_struct("FunctionCall")
+            .field("name", &self.written_name())
+            .field("args", args)
+            .field("star", star)
+            .field("distinct", distinct)
+            .field("order_by", order_by)
+            .field("filter", filter)
+            .field("over", over)
+            .field("within_group", within_group)
+            .field("variadic", variadic)
+            .field("form", form)
+            .finish()
+    }
+}
+
 impl FunctionCall {
+    /// The name as the statement has it, for messages.
+    pub fn written_name(&self) -> Cow<'_, ObjectName> {
+        if self.schema_added.0 { Cow::Owned(ObjectName::simple(self.name.base())) } else { Cow::Borrowed(&self.name) }
+    }
+
     pub fn new(name: &str, args: Vec<Expr>) -> FunctionCall {
         FunctionCall {
             name: ObjectName::simple(name),
+            schema_added: SchemaAdded(false),
             args,
             star: false,
             distinct: false,
@@ -2672,7 +2727,7 @@ impl Expr {
 
 impl FunctionCall {
     fn walk_leaves_mut(&mut self, f: &mut dyn FnMut(Leaf)) {
-        f(Leaf::Function(&mut self.name));
+        f(Leaf::Function(&mut self.name, &mut self.schema_added));
         self.args.iter_mut().for_each(|e| e.walk_leaves_mut(f));
         self.order_by.iter_mut().for_each(|o| o.expr.walk_leaves_mut(f));
         if let Some(filter) = &mut self.filter {

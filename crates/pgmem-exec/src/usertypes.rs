@@ -157,14 +157,14 @@ pub(crate) fn qualify_names(stmt: &mut pgmem_ir::Statement, catalog: &Catalog) {
         Leaf::EndCtes(n) => ctes.truncate(ctes.len().saturating_sub(n)),
         Leaf::Relation(name) if name.0.len() == 1 && ctes.iter().any(|c| c == name.base()) => {}
         Leaf::Relation(name) | Leaf::Target(name) => qualify(name),
-        Leaf::Function(name) => qualify_function(name, catalog),
+        Leaf::Function(name, added) => qualify_function(name, added, catalog),
         _ => {}
     });
 }
 
 /// Schema-qualifies an unqualified name of user functions. A name PostgreSQL or an extension has too
 /// stays as it is: the arguments tell which one is called.
-fn qualify_function(name: &mut pgmem_ir::ObjectName, catalog: &Catalog) {
+fn qualify_function(name: &mut pgmem_ir::ObjectName, added: &mut pgmem_ir::SchemaAdded, catalog: &Catalog) {
     let shared = |n: &str| {
         crate::catalog_views::builtin_procs().iter().any(|p| p.name == n)
             || crate::extensions::extension_procs().iter().any(|p| p.name == n)
@@ -174,6 +174,7 @@ fn qualify_function(name: &mut pgmem_ir::ObjectName, catalog: &Catalog) {
         && let Some(f) = catalog.find_functions(name).first()
     {
         *name = pgmem_ir::ObjectName(vec![f.schema.clone(), f.name.clone()]);
+        added.0 = true;
     }
 }
 
@@ -191,8 +192,8 @@ pub(crate) fn qualify_stored_functions(stmt: &mut pgmem_ir::Statement, catalog: 
     };
     if stores {
         stmt.walk_leaves_mut(&mut |leaf| {
-            if let pgmem_ir::Leaf::Function(name) = leaf {
-                qualify_function(name, catalog);
+            if let pgmem_ir::Leaf::Function(name, added) = leaf {
+                qualify_function(name, added, catalog);
             }
         });
     }
@@ -201,8 +202,8 @@ pub(crate) fn qualify_stored_functions(stmt: &mut pgmem_ir::Statement, catalog: 
 /// [`qualify_stored_functions`] of one expression.
 pub(crate) fn qualify_expr_functions(expr: &mut pgmem_ir::Expr, catalog: &Catalog) {
     expr.walk_leaves_mut(&mut |leaf| {
-        if let pgmem_ir::Leaf::Function(name) = leaf {
-            qualify_function(name, catalog);
+        if let pgmem_ir::Leaf::Function(name, added) = leaf {
+            qualify_function(name, added, catalog);
         }
     });
 }
@@ -214,6 +215,7 @@ pub(crate) fn canonicalize_expr_type_names(expr: &mut pgmem_ir::Expr, catalog: &
 fn canonicalize_type_name(ty: &mut pgmem_ir::TypeName, catalog: &Catalog) {
     let Ok((resolved, _)) = crate::bind::resolve_type_name(catalog, ty) else { return };
     let Some(schema) = user_type_schema(catalog, &resolved) else { return };
+    ty.schema_added.0 |= ty.schema.is_none();
     ty.schema = Some(schema);
 }
 

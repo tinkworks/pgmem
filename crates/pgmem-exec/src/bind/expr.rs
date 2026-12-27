@@ -707,7 +707,7 @@ impl Binder<'_> {
             ir::Expr::Cast { expr, ty } => self.bind_cast(expr, ty, ctx),
             ir::Expr::Function(f) => self.bind_function(f, ctx).map_err(|e| {
                 super::about(e, &[code::UNDEFINED_FUNCTION, code::AMBIGUOUS_FUNCTION, code::GROUPING_ERROR, code::WINDOWING_ERROR], || {
-                    let name = ErrorRef::Function(f.name.0.join("."));
+                    let name = ErrorRef::Function(f.written_name().to_string());
                     match pgmem_types::node_key(f.as_ref()) {
                         Some(key) => ErrorRef::Keyed(Box::new(name), key),
                         None => name,
@@ -1349,6 +1349,8 @@ impl Binder<'_> {
         }
         let name = match f.name.0.as_slice() {
             [n] => n.as_str(),
+            // Bound as it was written; the user function is then looked up in the schema.
+            [_, n] if f.schema_added.0 => n.as_str(),
             [s, n] if s == "pg_catalog" => n.as_str(),
             [s, n] if s == "information_schema" && n == funcs::array::EXPAND_ARRAY => {
                 let bound = f.args.iter().map(|a| self.bind_expr(a, ctx)).collect::<SqlResult<Vec<_>>>()?;
@@ -1369,7 +1371,7 @@ impl Binder<'_> {
                     unqualified.name = ir::ObjectName(vec![name.clone()]);
                     return self.bind_function(&unqualified, ctx);
                 }
-                return Err(funcs::no_function(&f.name.to_string(), &types));
+                return Err(funcs::no_function(&f.written_name().to_string(), &types));
             }
         };
         if name == "grouping" && f.name.0.len() == 1 {
@@ -1783,13 +1785,13 @@ impl Binder<'_> {
             return Ok(true);
         }
         if candidates.iter().all(|c| c.aggregate.is_some()) && !crate::aggregates::call::shares_name(&f.name) {
-            return Err(funcs::no_function(&f.name.to_string(), &types));
+            return Err(funcs::no_function(&f.written_name().to_string(), &types));
         }
         Ok(false)
     }
 
     fn make_user_agg(&self, f: &ir::FunctionCall, ctx: &Ctx) -> SqlResult<AggCall> {
-        let shown = f.name.to_string();
+        let shown = f.written_name().to_string();
         let sorted = f.within_group.iter().map(|o| self.bind_expr(&o.expr, ctx)).collect::<SqlResult<Vec<_>>>()?;
         let (bound, collations): (Vec<Bound>, Vec<Collation>) = self.bind_collated_agg_args(f, ctx)?.into_iter().unzip();
         let types: Vec<Type> = bound.iter().chain(&sorted).map(|(_, t)| t.clone()).collect();
@@ -2288,7 +2290,7 @@ impl Binder<'_> {
     fn bind_expand_array(&self, f: &ir::FunctionCall, mut bound: Vec<Bound>, ctx: &Ctx) -> SqlResult<Bound> {
         let types: Vec<Type> = bound.iter().map(|(_, t)| t.clone()).collect();
         let Some((outs, mut targets)) = funcs::array::expand_array_types(&types) else {
-            return Err(funcs::no_function(&f.name.to_string(), &types));
+            return Err(funcs::no_function(&f.written_name().to_string(), &types));
         };
         let fields = funcs::array::EXPAND_ARRAY_COLUMNS.iter().zip(outs).map(|(n, ty)| record_field(n, ty));
         let oid = pgmem_types::usertype::bless(fields.collect());
@@ -2513,7 +2515,7 @@ fn agg_home(up: usize, ctx: &Ctx, what: &str, f: &ir::FunctionCall) -> SqlResult
         } else {
             // Postgres points at the call, where the clause it is not allowed in is the
             // one the message names.
-            let call = super::call_ref(f).unwrap_or_else(|| ErrorRef::Function(f.name.0.join(".")));
+            let call = super::call_ref(f).unwrap_or_else(|| ErrorRef::Function(f.written_name().to_string()));
             agg_misuse(clause, what).about(ErrorRef::InClause(clause.name(), Box::new(call)))
         }
     };

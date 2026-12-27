@@ -81,7 +81,7 @@ impl Rewriter for Follow<'_> {
         let mut numbered = stored.clone();
         let mut stand_ins: Vec<Vec<String>> = Vec::new();
         numbered.leaves(&mut |leaf| {
-            if let Leaf::Function(name) = leaf
+            if let Leaf::Function(name, _) = leaf
                 && is_old(name)
             {
                 name.0[0] = format!("\u{1}{}", stand_ins.len());
@@ -104,7 +104,7 @@ impl Rewriter for Follow<'_> {
         });
         let mut n = 0;
         stored.leaves(&mut |leaf| {
-            if let Leaf::Function(name) = leaf
+            if let Leaf::Function(name, _) = leaf
                 && is_old(name)
             {
                 if called.as_ref().is_none_or(|c| c.iter().any(|(s, oid)| *s == stand_ins[n] && *oid == self.oid)) {
@@ -153,7 +153,7 @@ fn move_name(parts: &mut [String], old: &QualName, schema: &str) {
 /// Visits the names of the calls in `s` that are written `function`.
 fn each_call(s: &mut Statement, function: &QualName, mut f: impl FnMut(&mut ObjectName)) {
     s.walk_leaves_mut(&mut |leaf| {
-        if let Leaf::Function(name) = leaf
+        if let Leaf::Function(name, _) = leaf
             && matches!(name.0.as_slice(), [s, base] if *s == function.schema && *base == function.name)
         {
             f(name);
