@@ -487,8 +487,12 @@ fn decode_array(b: &[u8], elem: &Type, ty: &Type) -> SqlResult<(Vec<i32>, Vec<Va
         dims.push(usize::try_from(r.i32()?).map_err(|_| bad(ty, "negative dimension"))?);
         lower.push(r.i32()?);
     }
-    let total: usize = dims.iter().product();
-    let mut flat = Vec::with_capacity(total);
+    let total = array_items(&dims, &lower)?;
+    if total == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    // The message may claim more elements than it holds: each takes at least its length's 4 bytes.
+    let mut flat = Vec::with_capacity(total.min(b.len() / 4));
     for _ in 0..total {
         let n = r.i32()?;
         if n < 0 {
@@ -499,6 +503,32 @@ fn decode_array(b: &[u8], elem: &Type, ty: &Type) -> SqlResult<(Vec<i32>, Vec<Va
         }
     }
     Ok((lower, nest(&mut flat.into_iter(), &dims)))
+}
+
+/// `ArrayGetNItems` and `ArrayCheckBounds`: how many elements an array of these dimensions has.
+fn array_items(dims: &[usize], lower: &[i32]) -> SqlResult<usize> {
+    /// Postgres' `MaxArraySize`: 1 GB of 8-byte datums.
+    const MAX: usize = 134_217_727;
+    let too_large = |message: String| SqlError::new(code::PROGRAM_LIMIT_EXCEEDED, message);
+    let mut total = 1usize;
+    for d in dims {
+        total = total.saturating_mul(*d);
+        if total == 0 {
+            break;
+        }
+        if total > i32::MAX as usize {
+            return Err(too_large(format!("array size exceeds the maximum allowed ({MAX})")));
+        }
+    }
+    if total > MAX {
+        return Err(too_large(format!("array size exceeds the maximum allowed ({MAX})")));
+    }
+    for (d, lb) in dims.iter().zip(lower) {
+        if i32::try_from(*d).ok().and_then(|d| lb.checked_add(d)).is_none() {
+            return Err(too_large(format!("array lower bound is too large: {lb}")));
+        }
+    }
+    Ok(total)
 }
 
 /// Rebuilds nested arrays from row-major elements.

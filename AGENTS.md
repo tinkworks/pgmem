@@ -33,6 +33,10 @@ pgmem began as pgmem-go; the Go implementation was removed once every Go test ha
   entry that no longer differs: delete the entry with the fix. A statement PostgreSQL gives no single
   right answer (row order, plan-dependent errors) is a bug in the generator. The nightly `Generated SQL`
   workflow runs a random seed.
+- No input may abort the process: `--fuzz` (`crates/pgmem-conformance/src/fuzz.rs`) sends mutated input to
+  the wire protocol, the parser and `execute_batch`; CI `conformance` runs a fixed seed, and the `Fuzz`
+  workflow, started by hand, a random one. Fix what it finds with a named regression test, and add the
+  statement to `fuzz/` (each file there is run as it is, then mutated).
 - `parity/go_tests.tsv` maps every pgmem-go test to its Rust port; `scripts/parity.py check` must
   pass. Deviations (where pgmem-go was not Postgres-accurate) need a note.
 
@@ -51,6 +55,7 @@ python3 scripts/progress.py check    # PROGRESS.md's metrics (`update` after add
 cargo run -p pgmem-conformance       # corpus vs pgmem (--update after fixes; -v shows failures)
 cargo run -p pgmem-conformance -- --dsn "host=127.0.0.1 port=5432 user=postgres" [--record] [area/]
 cargo run -p pgmem-conformance -- --generate --dsn "host=127.0.0.1 port=5432 user=postgres" [--seed N|random] [--cases N] [--case N]
+cargo run -p pgmem-conformance -- --fuzz [wire|parse|execute] [--seed N|random] [--cases N] [--case N]
 (cd examples && go test ./...)       # pgx suites against target/release/pgmem
 clients/psql/compare.sh target/release/pgmem postgres://postgres@127.0.0.1:5432/postgres  # psql output vs PG
 cargo test --manifest-path clients/rust/Cargo.toml   # tokio-postgres + sqlx (PGMEM_CLIENT_DSN=<PG URL> for PG)
@@ -134,7 +139,7 @@ under the released version. Merging a pull request never releases anything.
 - `crates/pgmem-wire` — protocol v3 server (startup, simple and extended query).
 - `crates/pgmem` — public `Server` API, the `pgmem` binary, integration tests.
 - `crates/pgmem-conformance` — corpus runner (records from Postgres, ratchets pgmem's pass
-  rate), and the seeded statement generator that compares pgmem with a running Postgres.
+  rate), the seeded statement generator that compares pgmem with a running Postgres, and the fuzzer.
 - `examples/` — Go sqlc + pgx projects; `examples/internal/pgmemtest` starts the Rust binary.
 - `clients/` — client matrix (CI job `clients`): psql scripts whose output must equal PostgreSQL's,
   and tokio-postgres / sqlx suites in a crate outside the workspace (its own lockfile; the
