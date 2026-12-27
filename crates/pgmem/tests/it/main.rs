@@ -98,6 +98,7 @@ mod insert_default_values;
 mod insert_returning;
 mod insert_select;
 mod inspect_scaling;
+mod inspect_schema;
 mod interval;
 mod interval_codec;
 mod is_distinct;
