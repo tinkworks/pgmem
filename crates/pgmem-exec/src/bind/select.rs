@@ -873,7 +873,6 @@ impl Binder<'_> {
                     None => Ok((rel, scope, false)),
                     // An aliased join exposes only its output columns, under the alias.
                     Some(a) => {
-                        let exprs: Vec<Expr> = scope.star.iter().map(|&i| Expr::Col(i)).collect();
                         let mut cols: Vec<ScopeCol> = scope
                             .star
                             .iter()
@@ -890,6 +889,8 @@ impl Binder<'_> {
                             })
                             .collect();
                         apply_column_aliases(&mut cols, &a.columns, &a.name)?;
+                        let shown = carry_merged(&scope, &mut cols)?;
+                        let exprs = shown.into_iter().map(Expr::Col).collect();
                         Ok((Rel::Project { input: Box::new(rel), exprs }, Scope::from_cols(cols), false))
                     }
                 }
@@ -1009,8 +1010,18 @@ impl Binder<'_> {
                 scope.star[n] = keep;
                 continue;
             }
-            let side = |i: usize, ty: &Type| super::coerce(self, self.column_expr(scope, i, 0)?, ty, common, CoercionContext::Implicit);
-            let merged = if kind == JoinKind::Full { Expr::Coalesce(vec![side(li, lt)?, side(ri, rt)?]) } else { side(keep, ty)? };
+            let side = |i: usize, ty: &Type, typmod: Option<i32>| {
+                let e = self.column_expr(scope, i, 0)?;
+                if ty == common && !same && typmod.is_some_and(|m| m >= 0) {
+                    return Ok(super::expr::without_typmod(e, ty));
+                }
+                super::coerce(self, e, ty, common, CoercionContext::Implicit)
+            };
+            let merged = if kind == JoinKind::Full {
+                Expr::Coalesce(vec![side(li, lt, typmods[0])?, side(ri, rt, typmods[1])?])
+            } else {
+                side(keep, ty, typmod)?
+            };
             let mut col = ScopeCol::new(using_alias.map(str::to_owned), using[n].clone(), common.clone());
             if lt == rt {
                 let common = common_typmod(typmods);
@@ -1727,6 +1738,37 @@ fn join_scopes(l: Scope, r: Scope, using: &[String], kind: JoinKind) -> SqlResul
     star.extend(l.star.iter().copied().filter(|i| !merged_l.contains(i)));
     star.extend(r.star.iter().map(|i| i + lw).filter(|i| !merged_r.contains(i)));
     Ok(Scope { cols, star })
+}
+
+/// Gives `cols`, the columns an aliased join shows of `scope`, the expressions of its merged columns. The
+/// columns those read and the join doesn't show are added as dropped ones, which no name or `*` finds.
+/// Returns the position in `scope` of each column.
+fn carry_merged(scope: &Scope, cols: &mut Vec<ScopeCol>) -> SqlResult<Vec<usize>> {
+    let mut shown = scope.star.clone();
+    let mut n = 0;
+    while n < shown.len() {
+        if let Some(merged) = &scope.cols[shown[n]].merged {
+            let renumbered = map_columns((**merged).clone(), &mut |i| {
+                let at = shown.iter().position(|&s| s == i).unwrap_or_else(|| {
+                    let qualifier = cols.first().and_then(|c| c.qualifier.clone());
+                    cols.push(ScopeCol {
+                        qualifier,
+                        dropped: true,
+                        system: false,
+                        whole_item: false,
+                        merged: None,
+                        ..scope.cols[i].clone()
+                    });
+                    shown.push(i);
+                    shown.len() - 1
+                });
+                Ok(Expr::Col(at))
+            })?;
+            cols[n].merged = Some(Box::new(renumbered));
+        }
+        n += 1;
+    }
+    Ok(shown)
 }
 
 /// `e` with each column it reads replaced by what `f` makes of it. For an expression without subqueries.

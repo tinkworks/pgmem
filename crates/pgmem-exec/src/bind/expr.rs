@@ -160,6 +160,32 @@ fn coerce_inner(b: &Binder, mut e: Expr, from: &Type, to: &Type, typmod: i32, co
     Ok(Expr::Cast { expr: Box::new(e), to: to.clone(), typmod, explicit, total })
 }
 
+/// `e`, of type `ty` with a length or precision, without that (`applyRelabelType`): the same value, but not
+/// the same expression.
+pub(super) fn without_typmod(e: Expr, ty: &Type) -> Expr {
+    Expr::Cast { expr: Box::new(e), to: ty.clone(), typmod: -1, explicit: true, total: true }
+}
+
+/// What a written cast to `ty` bound to, `e`, or the merged USING column that is this cast of one side's
+/// column: a query grouped by the one may read the other. A cast that only takes the length or precision
+/// away has bound to its operand, which is another expression than the cast.
+fn merged_column(e: Expr, ty: &Type, ctx: &Ctx) -> Expr {
+    let is_cast = |merged: &Expr| match merged {
+        Expr::Col(_) | Expr::Const(_) => false,
+        Expr::Cast { expr, to, typmod: -1, .. } if to == ty && **expr == e => true,
+        _ => *merged == e,
+    };
+    let cols = &ctx.current().scope.cols;
+    if let Some(i) = cols.iter().position(|c| c.ty == *ty && c.merged.as_deref().is_some_and(is_cast)) {
+        return Expr::Col(i);
+    }
+    // Grouping by the cast is not grouping by the column, which another merged column may read.
+    match e {
+        Expr::Col(i) if cols[i].known_typmod().is_some_and(|m| m >= 0) && cols.iter().any(|c| c.merged.is_some()) => without_typmod(e, ty),
+        e => e,
+    }
+}
+
 /// The constant `v` converted now, or by the row that needs it when that fails and the binder
 /// defers conversions.
 fn convert_const(b: &Binder, v: Value, to: &Type, typmod: i32, explicit: bool) -> SqlResult<Expr> {
@@ -1335,7 +1361,7 @@ impl Binder<'_> {
         }
         let out = coerce_inner(self, e, &et, &t, typmod, CoercionContext::Explicit, true)?;
         // A cast always produces the target type even when no conversion was needed.
-        Ok((out, t))
+        Ok((if typmod < 0 { merged_column(out, &t, ctx) } else { out }, t))
     }
 
     /// `ARRAY[items]::element[]`: each item is cast to the element type on its own

@@ -1061,6 +1061,7 @@ pub(crate) fn bind_update_on(b: &Binder, upd: &ir::Update, outer: &Ctx, child: O
         let empty = Level::new(Scope::default());
         let fctx = outer.from_item(&[&empty]);
         let (rel, fscope) = b.with_prune(from_hints, || b.bind_from(&upd.from, &fctx))?;
+        let fscope = fscope.without_merged();
         let fw = fscope.width();
         let mut cols = target_scope.cols.clone();
         cols.extend(fscope.cols.iter().cloned());
@@ -1137,6 +1138,7 @@ pub(crate) fn bind_delete_on(b: &Binder, del: &ir::Delete, outer: &Ctx, child: O
         let empty = Level::new(Scope::default());
         let fctx = outer.from_item(&[&empty]);
         let (rel, uscope) = b.with_prune(using_hints, || b.bind_from(&del.using, &fctx))?;
+        let uscope = uscope.without_merged();
         let uw = uscope.width();
         let mut cols = target_scope.cols.clone();
         cols.extend(uscope.cols.iter().cloned());

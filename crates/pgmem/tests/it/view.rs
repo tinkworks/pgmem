@@ -552,3 +552,78 @@ fn a_merged_using_column_is_grouped_with_the_columns_it_is_made_of() {
         assert_eq!(message, format!("column \"{column}\" must appear in the GROUP BY clause or be used in an aggregate function"));
     }
 }
+
+#[test]
+fn a_join_s_alias_keeps_what_its_using_columns_are_made_of() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE a (id int PRIMARY KEY, k varchar(3), n numeric(5,2), name text);
+         CREATE TABLE b (id int, k varchar(10), n numeric(8,2), more int);
+         CREATE TABLE plain (id int PRIMARY KEY, k varchar);
+         CREATE TABLE target (id int, k text);
+         INSERT INTO a VALUES (1, 'abc', 1.25, 'x');
+         INSERT INTO b VALUES (1, 'abc', 1.25, 5);
+         INSERT INTO plain VALUES (1, 'abc');
+         INSERT INTO target VALUES (1, 'old');",
+    )
+    .expect("setup");
+    for query in [
+        "SELECT z.k FROM (a JOIN b USING (id, k)) AS z GROUP BY z.id",
+        "SELECT k, count(*) FROM (a LEFT JOIN b USING (id, k)) AS z GROUP BY id",
+        "SELECT k FROM (SELECT z.* FROM (a NATURAL JOIN b) AS z GROUP BY z.id) s",
+        "SELECT z.k FROM (b RIGHT JOIN a USING (id, k)) AS z GROUP BY z.id HAVING z.k > 'a' ORDER BY z.k",
+        "SELECT z.name FROM (a JOIN b USING (id, k)) AS z(i, name) GROUP BY z.i",
+        "SELECT (SELECT z.k) FROM (a JOIN b USING (id, k)) AS z GROUP BY z.id",
+        // The alias is joined again, on either side, or has an alias around it.
+        "SELECT z.k FROM plain CROSS JOIN (a JOIN b USING (id, k)) AS z GROUP BY z.id",
+        "SELECT z.k FROM (a JOIN b USING (id, k)) AS z JOIN plain USING (id) GROUP BY z.id",
+        "SELECT y.k FROM ((a JOIN b USING (id, k)) AS z JOIN plain p USING (id)) AS y GROUP BY y.id",
+    ] {
+        let rows = c.query(query, &[]).expect(query);
+        assert_eq!(rows.iter().map(|r| r.get(0)).collect::<Vec<&str>>(), ["abc"], "{query}");
+    }
+    // No name or `*` finds the columns the alias doesn't show.
+    let row = c.query_one("SELECT * FROM (a JOIN b USING (id, k)) AS z(id, key)", &[]).expect("star");
+    assert_eq!(row.columns().iter().map(postgres::Column::name).collect::<Vec<_>>(), ["id", "key", "n", "name", "n", "more"]);
+    expect_code(c.query("SELECT k FROM (a JOIN b USING (id, k)) AS z(id, key)", &[]), "42703");
+    expect_code(c.query("SELECT a.k FROM (a JOIN b USING (id, k)) AS z", &[]), "42P01");
+    // `id` is no table's own column here, and `more` determines nothing.
+    expect_code(c.query("SELECT z.k FROM (a FULL JOIN b USING (id, k)) AS z GROUP BY z.id", &[]), "42803");
+    expect_code(c.query("SELECT z.k FROM (a JOIN b USING (id, k)) AS z GROUP BY z.more", &[]), "42803");
+    // An UPDATE's row has the target's columns before the join's.
+    let update = "UPDATE target SET k = z.k::varchar FROM (a JOIN b USING (id, k)) AS z WHERE z.id = target.id RETURNING target.k";
+    assert_eq!(c.query_one(update, &[]).expect(update).get::<_, &str>(0), "abc");
+    let update = "UPDATE target SET k = a.k::varchar || a.name FROM a JOIN b USING (id, k) WHERE a.id = target.id RETURNING target.k";
+    assert_eq!(c.query_one(update, &[]).expect(update).get::<_, &str>(0), "abcx");
+}
+
+#[test]
+fn a_cast_that_takes_the_length_away_is_the_merged_using_column() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE a (k varchar(3), n numeric(5,2), i int);
+         CREATE TABLE b (k varchar(10), n numeric(8,2), i bigint);
+         INSERT INTO a VALUES ('abc', 1.25, 7);
+         INSERT INTO b VALUES ('abc', 1.25, 7);",
+    )
+    .expect("setup");
+    for (query, value) in [
+        ("SELECT (a.k::varchar)::text, count(*) FROM a JOIN b USING (k) GROUP BY k", "abc"),
+        ("SELECT k::text, count(*) FROM a JOIN b USING (k) GROUP BY a.k::varchar", "abc"),
+        ("SELECT (a.k::varchar)::text FROM a JOIN b USING (k) GROUP BY a.k", "abc"),
+        ("SELECT (b.k::varchar)::text FROM a RIGHT JOIN b USING (k) GROUP BY k", "abc"),
+        ("SELECT (a.n::numeric)::text FROM a LEFT JOIN b USING (n) GROUP BY n", "1.25"),
+        ("SELECT (a.i::bigint)::text FROM a JOIN b USING (i) GROUP BY i", "7"),
+        ("SELECT max(k) FROM a JOIN b USING (k) GROUP BY k HAVING a.k::varchar = 'abc' ORDER BY a.k::varchar", "abc"),
+    ] {
+        assert_eq!(c.query_one(query, &[]).expect(query).get::<_, &str>(0), value, "{query}");
+    }
+    for query in [
+        "SELECT a.k FROM a JOIN b USING (k) GROUP BY k",
+        "SELECT a.k FROM a JOIN b USING (k) GROUP BY a.k::varchar",
+        "SELECT b.k::varchar FROM a JOIN b USING (k) GROUP BY k",
+        "SELECT a.k::varchar FROM a FULL JOIN b USING (k) GROUP BY k",
+    ] {
+        expect_code(c.query(query, &[]), "42803");
+    }
+}

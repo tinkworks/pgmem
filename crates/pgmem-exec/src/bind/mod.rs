@@ -185,6 +185,13 @@ impl Scope {
         self.cols.len()
     }
 
+    /// For the row of a statement that puts its target's columns before these: the numbers in
+    /// [`ScopeCol::merged`] would be wrong there, and only a grouped query needs it.
+    fn without_merged(mut self) -> Scope {
+        self.cols.iter_mut().for_each(|c| c.merged = None);
+        self
+    }
+
     /// Positions of `qualifier.*`.
     pub fn qualified_star(&self, qualifier: &str) -> Vec<usize> {
         self.cols
