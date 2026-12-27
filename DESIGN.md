@@ -513,3 +513,8 @@ column names and types, text values, SQLSTATEs and messages — are recorded fro
 and re-verified against it in CI. The corpus deliberately covers what pgmem does not support
 yet; the records pgmem fails are listed in `conformance/known_failures.txt`, and CI fails on any
 change to that set, so the pass rate ([CONFORMANCE.md](CONFORMANCE.md)) only ratchets up.
+
+One aborted process takes every test of a consumer's suite with it, so the same tool also fuzzes
+(`--fuzz`): seeded mutations of the corpus' statements and of protocol messages go to the server,
+the parser and `execute_batch` in worker processes. A stack overflow, an uncaught panic or more than
+1 GB of memory fails the case that caused it.

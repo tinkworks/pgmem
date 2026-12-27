@@ -613,6 +613,8 @@ name = "pgmem-conformance"
 version = "0.2.4"
 dependencies = [
  "pgmem",
+ "pgmem-parse",
+ "pgmem-types",
  "postgres",
  "regex",
 ]

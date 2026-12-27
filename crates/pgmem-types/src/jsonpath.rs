@@ -511,6 +511,7 @@ impl Parser {
     }
 
     fn accessor_expr(&mut self) -> SqlResult<Expr> {
+        let at = self.i;
         let primary = match self.next() {
             Tok::Punct("$") => Primary::Root,
             Tok::Punct("@") => Primary::Current,
@@ -527,7 +528,7 @@ impl Parser {
                 Primary::Paren(e)
             }
             _ => {
-                self.i -= 1;
+                self.i = at;
                 return Err(self.unexpected());
             }
         };
@@ -535,6 +536,7 @@ impl Parser {
         loop {
             if self.is_punct(".") {
                 self.next();
+                let at = self.i;
                 match self.next() {
                     Tok::Punct("*") => accessors.push(Accessor::AnyKey),
                     Tok::Punct("**") => accessors.push(self.any_level()?),
@@ -548,7 +550,7 @@ impl Parser {
                         }
                     }
                     _ => {
-                        self.i -= 1;
+                        self.i = at;
                         return Err(self.unexpected());
                     }
                 }
@@ -683,6 +685,9 @@ fn parse_number(n: &str) -> SqlResult<Number> {
 /// Parses jsonpath text.
 pub fn parse(src: &str) -> SqlResult<JsonPath> {
     let mut toks = lex(src)?;
+    if toks.first() == Some(&Tok::End) {
+        return Err(SqlError::new(crate::code::INVALID_TEXT_REPRESENTATION, format!("invalid input syntax for type jsonpath: \"{src}\"")));
+    }
     let mut strict = false;
     if let Some(Tok::Ident(w)) = toks.first() {
         if w == "strict" {
