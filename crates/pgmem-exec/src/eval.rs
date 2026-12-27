@@ -358,7 +358,7 @@ pub fn eval(expr: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
         Expr::AnyAll { left, array, cmp, all } => {
             let l = eval(left, row, ctx)?;
             let arr = eval(array, row, ctx)?;
-            let items = match arr {
+            let items = match arr.unbounded() {
                 Value::Null => return Ok(Value::Null),
                 // Every element counts, whatever the dimensions.
                 Value::Array(items) => pgmem_types::binary::array_flatten(&items).into_iter().cloned().collect::<Vec<_>>(),
@@ -492,6 +492,7 @@ const BOUND_AWARE: &[&str] = &[
     "array_dims",
     "array_eq",
     "array_lower",
+    "array_replace",
     "array_upper",
     "greatest",
     "least",

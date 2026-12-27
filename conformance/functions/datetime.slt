@@ -567,3 +567,109 @@ interval:interval | interval:interval
 
 statement ok
 SET IntervalStyle = 'postgres'
+
+# fields of infinite values
+query
+SELECT f, date_part(f, 'infinity'::timestamp), date_part(f, '-infinity'::timestamptz) FROM unnest(ARRAY['microseconds', 'hour', 'day', 'month', 'week', 'dow', 'doy', 'timezone', 'year', 'decade', 'century', 'millennium', 'isoyear', 'julian', 'epoch']) f
+----
+f:text | date_part:float8 | date_part:float8
+microseconds | NULL | NULL
+hour | NULL | NULL
+day | NULL | NULL
+month | NULL | NULL
+week | NULL | NULL
+dow | NULL | NULL
+doy | NULL | NULL
+timezone | NULL | NULL
+year | Infinity | -Infinity
+decade | Infinity | -Infinity
+century | Infinity | -Infinity
+millennium | Infinity | -Infinity
+isoyear | Infinity | -Infinity
+julian | Infinity | -Infinity
+epoch | Infinity | -Infinity
+
+query
+SELECT f, date_part(f, 'infinity'::interval), date_part(f, '-infinity'::interval) FROM unnest(ARRAY['microseconds', 'second', 'minute', 'hour', 'day', 'week', 'month', 'quarter', 'year', 'epoch']) f
+----
+f:text | date_part:float8 | date_part:float8
+microseconds | NULL | NULL
+second | NULL | NULL
+minute | NULL | NULL
+hour | Infinity | -Infinity
+day | Infinity | -Infinity
+week | NULL | NULL
+month | NULL | NULL
+quarter | NULL | NULL
+year | Infinity | -Infinity
+epoch | Infinity | -Infinity
+
+query
+SELECT extract(year FROM 'infinity'::date), extract(month FROM '-infinity'::date), extract(epoch FROM '-infinity'::date), extract(week FROM interval '15 days')
+----
+extract:numeric | extract:numeric | extract:numeric | extract:numeric
+Infinity | NULL | -Infinity | 2
+
+statement error 0A000 unit "hour" not supported for type date
+SELECT extract(hour FROM 'infinity'::date)
+
+statement error 22023 unit "foo" not recognized for type timestamp without time zone
+SELECT extract(foo FROM 'infinity'::timestamp)
+
+query
+SELECT to_char('infinity'::timestamp, 'YYYY'), to_char('-infinity'::timestamptz, 'YYYY'), to_char('infinity'::interval, 'YYYY')
+----
+to_char:text | to_char:text | to_char:text
+NULL | NULL | NULL
+
+query
+SELECT date_trunc('day', 'infinity'::timestamp), date_trunc('month', '-infinity'::date), date_trunc('day', 'infinity'::interval)
+----
+date_trunc:timestamp | date_trunc:timestamptz | date_trunc:interval
+infinity | -infinity | infinity
+
+statement error 22023 unit "foo" not recognized for type timestamp without time zone
+SELECT date_trunc('foo', 'infinity'::timestamp)
+
+statement error 0A000 unit "timezone" not supported for type timestamp with time zone
+SELECT date_trunc('timezone', '-infinity'::timestamptz)
+
+# date arithmetic at the ends of the range: dates go further than timestamps
+query
+SELECT 'infinity'::date + 1, 'infinity'::date - 1, '-infinity'::date - 2147483647, 1 + '-infinity'::date, 'infinity'::date + time '01:00'
+----
+?column?:date | ?column?:date | ?column?:date | ?column?:date | ?column?:timestamp
+infinity | infinity | -infinity | -infinity | infinity
+
+query
+SELECT extract(epoch FROM '5874897-12-31'::date), extract(year FROM '5874897-12-31'::date), extract(julian FROM '5874897-12-31'::date), extract(year FROM '4714-11-24 BC'::date)
+----
+extract:numeric | extract:numeric | extract:numeric | extract:numeric
+185331706992000 | 5874897 | 2147483493 | -4714
+
+statement error 22008 cannot subtract infinite dates
+SELECT 'infinity'::date - '2020-01-01'::date
+
+statement error 22008 date out of range
+SELECT '5874897-12-31'::date + 1
+
+statement error 22008 date out of range
+SELECT '4714-11-24 BC'::date - 1
+
+statement error 22008 date out of range
+SELECT '2020-01-01'::date - (-2147483647)
+
+statement error 22008 date out of range for timestamp
+SELECT '5874897-12-31'::date::timestamp
+
+statement error 22008 date out of range for timestamp
+SELECT '5874897-12-31'::date::timestamptz
+
+statement error 22008 date out of range for timestamp
+SELECT '5874897-12-31'::date + interval '1 day'
+
+statement error 22008 date out of range for timestamp
+SELECT '5874897-12-31'::date + time '01:00'
+
+statement error 22008 date out of range for timestamp
+SELECT date_trunc('day', '5874897-12-31'::date)

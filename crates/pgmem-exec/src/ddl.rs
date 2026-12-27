@@ -604,6 +604,16 @@ fn column_view_dependencies(txn: &mut Txn, table: &TableDef, action: &ir::AlterT
             txn.catalog_mut().drop_grants(|g| g.object == column);
             Ok(())
         }
+        // `RememberAllDependentForRebuilding`: also when the type stays the same.
+        ir::AlterTableAction::AlterType { column, .. }
+            if let Some(g) = table
+                .live_columns()
+                .map(|(_, c)| c)
+                .find(|c| c.name != *column && c.generated.as_ref().is_some_and(|g| g.referenced_columns().contains(column))) =>
+        {
+            Err(SqlError::feature_not_supported("cannot alter type of a column used by a generated column")
+                .with_detail(format!("Column \"{column}\" is used by generated column \"{}\".", g.name)))
+        }
         ir::AlterTableAction::AlterType { column, .. }
             if let Some(p) = crate::rls::column_dependents(txn.catalog(), table, column).first() =>
         {

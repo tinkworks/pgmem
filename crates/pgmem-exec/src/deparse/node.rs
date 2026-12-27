@@ -190,6 +190,8 @@ pub(super) enum Node {
         lower: Option<Box<Node>>,
         upper: Option<Box<Node>>,
         slice: bool,
+        /// `arg` is the subscript before this one, of the same array.
+        chained: bool,
         ty: Type,
     },
     /// `(composite).field` (`FieldSelect`).
@@ -540,21 +542,35 @@ impl Analyzer<'_> {
                 let elems = elems.into_iter().map(|n| implicit(n, &t)).collect();
                 Node::Array { elems, ty: Type::array_of(t) }
             }
-            ir::Expr::Subscript { expr, index } => {
-                let arg = self.expr(expr);
-                let at = arg.ty().base();
-                let int = |a: &mut Self, e: &ir::Expr| Box::new(implicit(a.expr(e), &Type::Int4));
-                match index {
-                    ir::Subscript::Index(i) => {
-                        let ty = at.element().cloned().unwrap_or(Type::Unknown);
-                        Node::Subscript { arg: Box::new(arg), lower: None, upper: Some(int(self, i)), slice: false, ty }
-                    }
-                    ir::Subscript::Slice { lower, upper } => {
-                        let lower = lower.as_ref().map(|l| int(self, l));
-                        let upper = upper.as_ref().map(|u| int(self, u));
-                        Node::Subscript { arg: Box::new(arg), lower, upper, slice: true, ty: at }
+            ir::Expr::Subscript { .. } => {
+                let mut chain = Vec::new();
+                let mut base = e;
+                while let ir::Expr::Subscript { expr, index, nested } = base {
+                    chain.push(index);
+                    base = expr;
+                    if *nested {
+                        break;
                     }
                 }
+                let mut node = self.expr(base);
+                let at = node.ty().base();
+                let sliced = chain.iter().any(|i| matches!(i, ir::Subscript::Slice { .. }));
+                let ty = if sliced { at } else { at.element().cloned().unwrap_or(Type::Unknown) };
+                let int = |a: &mut Self, e: &ir::Expr| Box::new(implicit(a.expr(e), &Type::Int4));
+                for (i, index) in chain.into_iter().rev().enumerate() {
+                    let (lower, upper) = match index {
+                        // Among slices `[n]` is `[1:n]`.
+                        ir::Subscript::Index(n) => {
+                            let one = ir::Expr::Literal(ir::Literal::Integer("1".into()));
+                            (sliced.then(|| int(self, &one)), Some(int(self, n)))
+                        }
+                        ir::Subscript::Slice { lower, upper } => {
+                            (lower.as_ref().map(|l| int(self, l)), upper.as_ref().map(|u| int(self, u)))
+                        }
+                    };
+                    node = Node::Subscript { arg: Box::new(node), lower, upper, slice: sliced, chained: i > 0, ty: ty.clone() };
+                }
+                node
             }
             ir::Expr::Row(items) => {
                 let field = |i: &ir::Expr| match crate::fielddeps::is_added_field(i) {

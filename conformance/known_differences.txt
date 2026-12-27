@@ -6,69 +6,20 @@
 # fix. A new difference needs its own issue before it is listed. Keep the patterns as narrow as the
 # bug: what an entry matches by accident is a bug nobody hears of.
 
-#439 A comparison or ANY over an array with explicit lower bounds, or of several dimensions, fails
-  postgres: .
-  pgmem: ^error XX000 ANY/ALL over non-array array
-#439 Array comparison fails when one side is multidimensional
-  sql: \{|arr
-  pgmem: ^error 42883 operator does not exist: (array|integer) (=|<>) (array|integer)$
-#439 An element of an array slice has the array's type
-  sql: \)\[1:2\]\)
-  pgmem: ^error (42(883|804|846) .*integer\[\]|22000 argument must be empty or one-dim)
-#439 to_char and date_trunc of an infinite timestamp fail
-  sql: to_char|date_trunc
-  pgmem: ^error 22008 timestamp out of range
-#439 Date arithmetic on an infinite date fails
-  sql: [+-]
-  pgmem: ^error 22008 date out of range
-#439 extract from an infinite timestamp is not supported
-  sql: extract
-  pgmem: ^error 0A000 extract from infinite timestamps
-#439 An element of an array slice is the slice
-  sql: \)\[1:2\]\)\[
-  pgmem: rows
-#439 Date arithmetic on an infinite date gives a finite one
-  postgres: infinity
-  pgmem: 5881\d\d\d-|58776\d\d-.* BC
-#439 A server task panics on date arithmetic or a cast near the ends of the date range
-  sql: (::date|\bd)\)* [+-] \d
-  pgmem: ^error \(client\) connection closed
-#439 jsonb -> 0, -> -1 and ->> 0 of a scalar are NULL
-  sql: ->>? (0|-1)\)
-  postgres: rows|^error 23
-  pgmem: rows
-#439 array_replace drops explicit lower bounds
-  sql: array_replace.*\[0:1\]|array_replace.*arr
-  postgres: rows
-  pgmem: rows
-#439 conkey of a CHECK is an empty array when it uses no column, not NULL
-  sql: conkey
-  postgres: \| c \| [tf] \| NULL \|
-  pgmem: \| c \| [tf] \| \{\} \|
 #439 varchar or text: the result type of min, max, CASE, COALESCE, NULLIF and set operations
   postgres: ^\d+ rows\n    \S+:(text|varchar)( \| \S+:(text|varchar))*$
   pgmem: ^\d+ rows\n    \S+:(text|varchar)( \| \S+:(text|varchar))*$
-#439 sqrt of a numeric zero has another scale
-  sql: sqrt
-  postgres: 0\.0+
-  pgmem: 0\.0+
 #465 Jsonb ordering, in a sort: an empty top-level array sorts before null
   sql: ORDER BY .*\((\w+\.j|jsonb_strip_nulls\(\w+\.j\))\)::text
-  postgres: in another order|\[\]|\bnull\b
+  postgres: rows
   pgmem: in another order|\[\]|\bnull\b
 #465 Jsonb ordering, in a comparison: an empty top-level array sorts before null
   sql: (::jsonb|\bj) (NOT )?(BETWEEN|[<>]=?) |( [<>]=?|BETWEEN) ('[^']*'::jsonb|\w+\.j\b)| [<>]=? '(1\.50|\[\]|null)'
   postgres: rows
   pgmem: rows
-#439 ROLLUP and CUBE don't take an expression that starts with a parenthesis
-  sql: (ROLLUP|CUBE) \(.*\(
-  pgmem: ^error 42601 syntax error at or near
 #439 make_interval(days => ...) in a view definition prints every argument
   postgres: make_interval\(days =>
   pgmem: make_interval\(0, 0, 0,
-#439 chr of a negative number fails with 54000, not 22023
-  postgres: ^error 22023 character number must be positive
-  pgmem: ^error 54000 requested character too large
 #439 INSERT ... SELECT and MERGE into a generated or GENERATED ALWAYS identity column succeed when no row is inserted
   sql: ^(INSERT|MERGE) INTO g .* (SELECT|WHEN NOT MATCHED)
   postgres: ^error 428C9 cannot insert a non-DEFAULT value
@@ -81,10 +32,6 @@
   sql: ^(INSERT INTO|UPDATE) g
   postgres: ^error 428C9
   pgmem: ^error 428C9
-#439 ALTER COLUMN SET DEFAULT is accepted on an identity or generated column
-  sql: ALTER COLUMN \w+ SET DEFAULT
-  postgres: ^error 42601 column .* is an? (identity|generated) column
-  pgmem: ^ok
 #439 A foreign key between types without an equality operator in the index is accepted
   sql: ^ALTER TABLE
   postgres: ^error 42804 foreign key constraint .* cannot be implemented
@@ -93,18 +40,6 @@
   sql: ^CREATE (UNIQUE )?INDEX
   postgres: ^error 42P17 functions in index (expression|predicate) must be marked IMMUTABLE
   pgmem: ^(ok|error 23505)
-#439 ALTER COLUMN TYPE of a partition key column is accepted, or fails on the cast first
-  postgres: ^error 42P16 cannot alter column .* because it is part of the partition key
-  pgmem: ^(ok|error 42804)
-#439 ALTER COLUMN TYPE of a generated column: the message calls the column a generation expression
-  postgres: ^error 42804 column .* cannot be cast automatically
-  pgmem: ^error 42804 generation expression for column
-#439 ALTER COLUMN TYPE to the same type is accepted for a column a generated column uses
-  postgres: ^error 0A000 cannot alter type of a column used by a generated column
-  pgmem: ^ok
-#439 A missing column in ADD FOREIGN KEY: the message ends in "does not exist does not exist"
-  sql: FOREIGN KEY
-  pgmem: does not exist does not exist$
 #439 ON DELETE SET DEFAULT with a default that has no parent row: the message is the parent's
   sql: ^DELETE FROM p
   postgres: ^error 23503 insert or update on table "c"
@@ -117,6 +52,10 @@
   sql: 2147483647|::integer|ln\(|chr\(|extract\(|/ 0|\% 0
   postgres: ^error (22|54)
   pgmem: ^(ok|\d+ rows)
+#439 A constant expression that fails is evaluated only once an earlier row has failed
+  sql: ^INSERT .* VALUES .*substring\([^()]*, \(-\d+\)\)
+  postgres: ^error 22011 negative substring length not allowed
+  pgmem: ^error 22001 value too long for type
 #439 A constant expression that fails is evaluated where PostgreSQL drops the branch, or no row needs it
   sql: ::integer|::interval
   postgres: ^(ok|\d+ rows)

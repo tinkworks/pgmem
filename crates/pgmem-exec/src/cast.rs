@@ -1,14 +1,32 @@
 //! Casts and coercion rules (`pg_cast`).
 
-use pgmem_types::datetime::{DATE_INFINITY, DATE_NEG_INFINITY, TS_INFINITY, TS_NEG_INFINITY, USECS_PER_DAY};
+use pgmem_types::datetime::{DATE_INFINITY, DATE_NEG_INFINITY, END_TIMESTAMP, MIN_TIMESTAMP, TS_INFINITY, TS_NEG_INFINITY, USECS_PER_DAY};
 use pgmem_types::{Numeric, RegKind, SqlError, SqlResult, Type, Value, code, text, zone};
 
-pub fn date_to_micros(d: i32) -> i64 {
+/// Midnight of a date (`date2timestamp`): dates go further than timestamps do.
+pub fn date_to_micros(d: i32) -> SqlResult<i64> {
     match d {
-        DATE_INFINITY => TS_INFINITY,
-        DATE_NEG_INFINITY => TS_NEG_INFINITY,
-        _ => i64::from(d) * USECS_PER_DAY,
+        DATE_INFINITY => Ok(TS_INFINITY),
+        DATE_NEG_INFINITY => Ok(TS_NEG_INFINITY),
+        _ => i64::from(d).checked_mul(USECS_PER_DAY).filter(|t| in_range(*t)).ok_or_else(date_out_of_range),
     }
+}
+
+/// Midnight of a date in the session's time zone (`date2timestamptz`).
+fn date_to_utc(d: i32) -> SqlResult<i64> {
+    let local = date_to_micros(d)?;
+    if matches!(local, TS_INFINITY | TS_NEG_INFINITY) {
+        return Ok(local);
+    }
+    Some(zone::from_local(local)).filter(|t| in_range(*t)).ok_or_else(date_out_of_range)
+}
+
+fn in_range(t: i64) -> bool {
+    (MIN_TIMESTAMP..END_TIMESTAMP).contains(&t)
+}
+
+fn date_out_of_range() -> SqlError {
+    SqlError::new(code::DATETIME_FIELD_OVERFLOW, "date out of range for timestamp")
 }
 
 pub fn micros_to_date(t: i64) -> i32 {
@@ -314,9 +332,9 @@ fn convert(v: Value, to: &Type) -> SqlResult<Value> {
         #[allow(clippy::cast_possible_truncation)]
         (V::Numeric(n), Type::Float4) => V::Float4(n.to_f64() as f32),
         (V::Bool(b), Type::Int4) => V::Int4(i32::from(b)),
-        (V::Date(d), Type::Timestamp) => V::Timestamp(date_to_micros(d)),
+        (V::Date(d), Type::Timestamp) => V::Timestamp(date_to_micros(d)?),
         // timestamptz ↔ local types go through the session time zone.
-        (V::Date(d), Type::Timestamptz) => V::Timestamptz(zone::from_local(date_to_micros(d))),
+        (V::Date(d), Type::Timestamptz) => V::Timestamptz(date_to_utc(d)?),
         (V::Timestamp(t), Type::Timestamptz) => V::Timestamptz(zone::from_local(t)),
         (V::Timestamptz(t), Type::Timestamp) => V::Timestamp(zone::to_local(t)),
         (V::Timestamp(t), Type::Date) => V::Date(micros_to_date(t)),

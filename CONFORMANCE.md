@@ -7,16 +7,16 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **11542 / 11542 records (100.0%)**.
+pgmem passes **11606 / 11606 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
-| catalog | 825 | 825 | 100.0% |
-| constraints | 331 | 331 | 100.0% |
-| ddl | 3972 | 3972 | 100.0% |
+| catalog | 827 | 827 | 100.0% |
+| constraints | 334 | 334 | 100.0% |
+| ddl | 3991 | 3991 | 100.0% |
 | dml | 580 | 580 | 100.0% |
-| functions | 1206 | 1206 | 100.0% |
-| queries | 1110 | 1110 | 100.0% |
+| functions | 1243 | 1243 | 100.0% |
+| queries | 1113 | 1113 | 100.0% |
 | session | 1940 | 1940 | 100.0% |
 | smoke | 7 | 7 | 100.0% |
 | transactions | 569 | 569 | 100.0% |
@@ -39,7 +39,7 @@ pgmem passes **11542 / 11542 records (100.0%)**.
 | catalog/orm_reflection.slt | 35 | 35 | 100.0% |
 | catalog/partition_inheritance.slt | 29 | 29 | 100.0% |
 | catalog/pg_cast.slt | 20 | 20 | 100.0% |
-| catalog/pg_catalog.slt | 58 | 58 | 100.0% |
+| catalog/pg_catalog.slt | 60 | 60 | 100.0% |
 | catalog/psql_describe.slt | 22 | 22 | 100.0% |
 | catalog/public_schema_comment.slt | 18 | 18 | 100.0% |
 | catalog/reg_storage.slt | 27 | 27 | 100.0% |
@@ -53,12 +53,12 @@ pgmem passes **11542 / 11542 records (100.0%)**.
 | constraints/deferrable.slt | 38 | 38 | 100.0% |
 | constraints/exclude.slt | 20 | 20 | 100.0% |
 | constraints/fk_dependencies.slt | 42 | 42 | 100.0% |
-| constraints/foreign_keys.slt | 46 | 46 | 100.0% |
+| constraints/foreign_keys.slt | 49 | 49 | 100.0% |
 | constraints/include.slt | 16 | 16 | 100.0% |
 | constraints/keys_unique.slt | 32 | 32 | 100.0% |
 | constraints/not_null_names.slt | 48 | 48 | 100.0% |
 | ddl/aggregates.slt | 210 | 210 | 100.0% |
-| ddl/alter_table.slt | 46 | 46 | 100.0% |
+| ddl/alter_table.slt | 65 | 65 | 100.0% |
 | ddl/alter_table_attrs.slt | 39 | 39 | 100.0% |
 | ddl/alter_table_combined.slt | 142 | 142 | 100.0% |
 | ddl/argument_defaults.slt | 21 | 21 | 100.0% |
@@ -130,16 +130,16 @@ pgmem passes **11542 / 11542 records (100.0%)**.
 | dml/truncate.slt | 37 | 37 | 100.0% |
 | dml/update.slt | 48 | 48 | 100.0% |
 | dml/writable_cte.slt | 21 | 21 | 100.0% |
-| functions/arrays.slt | 49 | 49 | 100.0% |
+| functions/arrays.slt | 60 | 60 | 100.0% |
 | functions/call_output.slt | 31 | 31 | 100.0% |
 | functions/collation_for.slt | 40 | 40 | 100.0% |
 | functions/conditional_misc.slt | 49 | 49 | 100.0% |
-| functions/datetime.slt | 99 | 99 | 100.0% |
+| functions/datetime.slt | 119 | 119 | 100.0% |
 | functions/function_attributes.slt | 34 | 34 | 100.0% |
 | functions/function_writes.slt | 19 | 19 | 100.0% |
 | functions/function_writes_guards.slt | 36 | 36 | 100.0% |
-| functions/json.slt | 85 | 85 | 100.0% |
-| functions/math.slt | 61 | 61 | 100.0% |
+| functions/json.slt | 86 | 86 | 100.0% |
+| functions/math.slt | 62 | 62 | 100.0% |
 | functions/plpgsql_rows.slt | 183 | 183 | 100.0% |
 | functions/regex.slt | 34 | 34 | 100.0% |
 | functions/security_definer.slt | 46 | 46 | 100.0% |
@@ -148,10 +148,10 @@ pgmem passes **11542 / 11542 records (100.0%)**.
 | functions/sql_standard_bodies_moved.slt | 51 | 51 | 100.0% |
 | functions/sql_standard_bodies_partitions.slt | 31 | 31 | 100.0% |
 | functions/sql_standard_bodies_views.slt | 97 | 97 | 100.0% |
-| functions/string.slt | 68 | 68 | 100.0% |
+| functions/string.slt | 72 | 72 | 100.0% |
 | functions/text_search.slt | 41 | 41 | 100.0% |
 | queries/aggregate_misuse.slt | 26 | 26 | 100.0% |
-| queries/aggregates.slt | 53 | 53 | 100.0% |
+| queries/aggregates.slt | 56 | 56 | 100.0% |
 | queries/collation_order.slt | 203 | 203 | 100.0% |
 | queries/correlated_subqueries.slt | 45 | 45 | 100.0% |
 | queries/cte.slt | 36 | 36 | 100.0% |
