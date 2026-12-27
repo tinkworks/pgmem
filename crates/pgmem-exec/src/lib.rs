@@ -34,6 +34,7 @@ mod fielddeps;
 mod fk_deps;
 mod fold;
 pub mod funcs;
+mod function_deps;
 pub mod functions;
 mod hashorder;
 mod inherit;

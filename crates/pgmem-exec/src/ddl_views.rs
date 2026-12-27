@@ -311,6 +311,7 @@ pub(crate) fn rename_view(
             if txn.catalog().relation(&v.schema, new_name).is_some() {
                 return Err(SqlError::new(code::DUPLICATE_TABLE, format!("relation \"{new_name}\" already exists")));
             }
+            txn.catalog().ensure_type_name_free(&v.schema, new_name)?;
             let mut def = (*v).clone();
             def.name = new_name.to_owned();
             crate::rls::rename_relation(txn.catalog_mut(), def.oid, new_name);
@@ -323,6 +324,7 @@ pub(crate) fn rename_view(
             if txn.catalog().relation(&t.schema, new_name).is_some() {
                 return Err(SqlError::new(code::DUPLICATE_TABLE, format!("relation \"{new_name}\" already exists")));
             }
+            txn.catalog().ensure_type_name_free(&t.schema, new_name)?;
             let old = t.qualified();
             let mut def = (*t).clone();
             def.name = new_name.to_owned();

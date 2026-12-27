@@ -12,7 +12,7 @@ use crate::cast::{CoercionContext, can_coerce};
 use crate::eval::{EvalCtx, StatementState};
 use crate::plan::{Expr, Row};
 use crate::session::{QueryResult, SessionEnv};
-use pgmem_catalog::{ArgMode, Catalog, FuncArg, FuncReturn, FunctionDef, INTERNAL_LANGUAGE, SqlBody};
+use pgmem_catalog::{ArgMode, Catalog, FuncArg, FuncReturn, FunctionDef, INTERNAL_LANGUAGE, QualName, SqlBody};
 use pgmem_ir as ir;
 use pgmem_storage::{Locker, Txn};
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
@@ -137,16 +137,19 @@ pub(crate) fn already_exists(old: &FunctionDef) -> SqlError {
     SqlError::new(code::DUPLICATE_FUNCTION, format!("{} \"{}\" already exists with same argument types", kind_word(old), old.name))
 }
 
-/// The error for `CREATE OR REPLACE` with another kind of routine than `old`.
-pub(crate) fn wrong_kind(old: &FunctionDef) -> SqlError {
-    let kind = if old.aggregate.is_some() {
-        "an aggregate function"
-    } else if old.procedure {
-        "a procedure"
-    } else {
-        "a function"
+/// 42723 for a function renamed or moved to the name and arguments of another.
+pub(crate) fn exists_in_schema(name: &str, inputs: &[Type], schema: &str) -> SqlError {
+    SqlError::new(code::DUPLICATE_FUNCTION, format!("function {} already exists in schema \"{schema}\"", signature(name, inputs)))
+}
+
+/// The error for `CREATE OR REPLACE` with another kind of routine than `name`, of kind `prokind`.
+pub(crate) fn wrong_kind(name: &str, prokind: char) -> SqlError {
+    let kind = match prokind {
+        'a' => "an aggregate function",
+        'p' => "a procedure",
+        _ => "a function",
     };
-    SqlError::new(code::WRONG_OBJECT_TYPE, "cannot change routine kind").with_detail(format!("\"{}\" is {kind}.", old.name))
+    SqlError::new(code::WRONG_OBJECT_TYPE, "cannot change routine kind").with_detail(format!("\"{name}\" is {kind}."))
 }
 
 /// 42809 for a statement about functions that names an aggregate.
@@ -272,6 +275,10 @@ pub(crate) fn create_function(cf: &ir::CreateFunction, txn: &mut Txn, env: &Sess
     def.sql_body = cf.standard_body.as_ref().map(|b| standard_body(b, &def, &catalog)).transpose()?.map(Arc::new);
     let inputs = def.input_types();
     let existing = catalog.functions().find(|f| f.schema == schema && f.name == name && f.input_types() == inputs).cloned();
+    // One an installed extension provides: a replacement takes its OID and stays the extension's.
+    let provided = crate::extensions::provided_function(&catalog, &schema, &name, &inputs);
+    let old_kind = existing.as_ref().map(|f| f.kind()).or(provided.map(|p| p.kind));
+    let existing = existing.or_else(|| provided.map(|p| Arc::new(p.definition(&schema))));
     let new = existing.is_none();
     match existing {
         Some(old) if !cf.or_replace => {
@@ -279,8 +286,8 @@ pub(crate) fn create_function(cf: &ir::CreateFunction, txn: &mut Txn, env: &Sess
         }
         Some(old) => {
             crate::ownership::check_replace_function(&catalog, env, &old)?;
-            if old.kind() != def.kind() {
-                return Err(wrong_kind(&old));
+            if let Some(kind) = old_kind.filter(|k| *k != def.kind()) {
+                return Err(wrong_kind(&old.name, kind));
             }
             check_replacement(&old, &def)?;
             def.oid = old.oid;
@@ -299,6 +306,9 @@ pub(crate) fn create_function(cf: &ir::CreateFunction, txn: &mut Txn, env: &Sess
     }
     let oid = def.oid;
     txn.catalog_mut().put_function(def);
+    if let Some(ext) = provided.and_then(|p| catalog.extension(p.extension)) {
+        txn.catalog_mut().add_extension_member(ext.oid, pgmem_catalog::ExtMemberClass::Function, oid);
+    }
     // A new function is owned by the role that creates it and gets its default privileges.
     if new {
         crate::roles::own_new(txn, env, oid);
@@ -527,14 +537,12 @@ pub(crate) fn alter_function(
                 if matches!(a, A::SetSchema(_)) && catalog.schema(&schema).is_none() {
                     return Err(pgmem_catalog::undefined_schema(&schema));
                 }
-                let clash = catalog
-                    .functions()
-                    .any(|g| g.oid != def.oid && g.schema == schema && g.name == base && g.input_types() == def.input_types());
+                let inputs = def.input_types();
+                let clash =
+                    catalog.functions().any(|g| g.oid != def.oid && g.schema == schema && g.name == base && g.input_types() == inputs)
+                        || crate::extensions::provided_function(&catalog, &schema, &base, &inputs).is_some();
                 if clash {
-                    return Err(SqlError::new(
-                        code::DUPLICATE_FUNCTION,
-                        format!("function {} already exists in schema \"{schema}\"", signature(&base, &def.input_types())),
-                    ));
+                    return Err(exists_in_schema(&base, &inputs, &schema));
                 }
                 def.schema = schema;
                 def.name = base;
@@ -568,7 +576,11 @@ pub(crate) fn alter_function(
     }
     let oid = def.oid;
     let schema = def.schema.clone();
+    let new = QualName::new(&def.schema, &def.name);
     txn.catalog_mut().put_function(def);
+    if new != QualName::new(&f.schema, &f.name) {
+        crate::body_moves::follow_in_expressions(txn, &f, &new);
+    }
     if schema != f.schema {
         crate::body_moves::follow_function(txn, &f, &schema);
     }
@@ -640,137 +652,6 @@ pub(crate) fn find_for_drop(
     };
     let want = types.iter().map(|t| resolve_type(catalog, t)).collect::<SqlResult<Vec<_>>>()?;
     Ok(cands.into_iter().find(|f| f.input_types() == want))
-}
-
-/// What depends on a function: column defaults that call it and triggers that run it.
-#[derive(Default)]
-pub(crate) struct FunctionDependents {
-    /// DETAIL lines (`default value for column c of table t depends on function f()`).
-    lines: Vec<String>,
-    defaults: Vec<(pgmem_catalog::QualName, usize)>,
-    triggers: Vec<Arc<pgmem_catalog::TriggerDef>>,
-    /// Casts using the function (`cast from a to b`); `drop_function` removes them.
-    casts: Vec<String>,
-    /// Event triggers running it; `drop_function` removes them.
-    event_triggers: Vec<String>,
-    /// Row-level security policies whose expressions call it.
-    policies: Vec<Arc<pgmem_catalog::PolicyDef>>,
-    /// Rules whose condition or actions call it.
-    rules: Vec<Arc<pgmem_catalog::RuleDef>>,
-    /// Range types whose `subtype_diff` it is.
-    types: Vec<Arc<pgmem_catalog::TypeDef>>,
-}
-
-impl FunctionDependents {
-    pub(crate) fn of(catalog: &Catalog, f: &FunctionDef) -> FunctionDependents {
-        let defaults = crate::deps::defaults_using_function(catalog, f);
-        // Triggers that run it, and triggers whose WHEN condition calls it. A partition's clone goes
-        // with the trigger it was cloned from.
-        let triggers: Vec<_> = catalog
-            .triggers()
-            .filter(|t| t.parent == 0)
-            .filter(|t| t.function == f.oid || crate::catalog_views::trigger_when_users(catalog, t).0.contains(&f.oid))
-            .cloned()
-            .collect();
-        let sig = qualified_signature(catalog, f);
-        let mut lines: Vec<String> = defaults
-            .iter()
-            .map(|(t, slot)| {
-                let column = catalog.table_q(t).map(|d| d.columns[*slot].name.clone()).unwrap_or_default();
-                format!("default value for column {column} of table {} depends on function {sig}", t.name)
-            })
-            .collect();
-        for t in &triggers {
-            let table = catalog.relation_by_oid(t.table).map(|r| r.name().to_owned()).unwrap_or_default();
-            lines.push(format!("trigger {} on table {table} depends on function {sig}", t.name));
-        }
-        let casts: Vec<String> =
-            catalog.casts().filter(|c| c.function == Some(f.oid)).map(|c| crate::usercast::describe(catalog, c)).collect();
-        lines.extend(casts.iter().map(|c| format!("{c} depends on function {sig}")));
-        let event_triggers: Vec<String> = crate::event_triggers::running(catalog, f.oid).collect();
-        lines.extend(event_triggers.iter().map(|t| format!("{t} depends on function {sig}")));
-        let policies = catalog.policies_calling(f.oid);
-        lines.extend(policies.iter().map(|p| format!("{} depends on function {sig}", crate::rls::describe(catalog, p))));
-        let rules = catalog.rules_calling(f.oid);
-        lines.extend(rules.iter().map(|r| format!("{} depends on function {sig}", crate::rules::describe(catalog, r))));
-        let uses = |t: &pgmem_catalog::TypeDef| matches!(&t.kind, pgmem_catalog::TypeDefKind::Range { subdiff: Some(pgmem_catalog::SubtypeDiff::User(o)), .. } if *o == f.oid);
-        let mut types: Vec<_> = catalog.types().filter(|t| uses(t)).cloned().collect();
-        types.sort_by_key(|t| t.oid);
-        for t in &types {
-            lines.push(format!("type {} depends on function {sig}", t.as_type().name()));
-            crate::typeddl::dependent_lines(catalog, t.oid, &t.name, &[], &mut lines);
-        }
-        FunctionDependents { lines, defaults, triggers, casts, event_triggers, policies, rules, types }
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.lines.is_empty()
-    }
-
-    /// Appends another function's dependents.
-    pub(crate) fn extend(&mut self, other: FunctionDependents) {
-        self.lines.extend(other.lines);
-        self.defaults.extend(other.defaults);
-        self.triggers.extend(other.triggers);
-        self.casts.extend(other.casts);
-        self.event_triggers.extend(other.event_triggers);
-        self.policies.extend(other.policies);
-        self.rules.extend(other.rules);
-        self.types.extend(other.types);
-    }
-
-    /// 2BP01 `cannot drop <what> because other objects depend on it`, the dependents as DETAIL.
-    pub(crate) fn error(&self, what: &str) -> SqlError {
-        SqlError::new(code::DEPENDENT_OBJECTS_STILL_EXIST, format!("cannot drop {what} because other objects depend on it"))
-            .with_detail(self.lines.join("\n"))
-            .with_hint("Use DROP ... CASCADE to drop the dependent objects too.")
-    }
-
-    /// DROP ... CASCADE: the defaults are removed, the triggers and policies dropped; casts are
-    /// removed with the function. Range types go with what depends on them. Returns what went,
-    /// for the notice.
-    pub(crate) fn drop(self, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<Vec<String>> {
-        let mut dropped = Vec::new();
-        for (t, slot) in self.defaults {
-            if let Some(def) = txn.catalog().table_q(&t).cloned() {
-                let mut def = (*def).clone();
-                dropped.push(format!("default value for column {} of table {}", def.columns[slot].name, t.name));
-                def.columns[slot].default = None;
-                txn.catalog_mut().replace_table(&t, def);
-            }
-        }
-        for t in self.triggers {
-            // A trigger that uses several of the functions is listed once.
-            if !txn.catalog().triggers().any(|o| o.oid == t.oid) {
-                continue;
-            }
-            let table = txn.catalog().relation_by_oid(t.table).map(|r| r.name().to_owned()).unwrap_or_default();
-            dropped.push(format!("trigger {} on table {table}", t.name));
-            let cat = txn.catalog_mut();
-            cat.drop_trigger(t.oid);
-            crate::triggers::drop_clones_of(txn, t.oid);
-        }
-        dropped.extend(self.casts);
-        dropped.extend(self.event_triggers);
-        for p in self.policies {
-            // A policy that calls several of the functions is listed once.
-            if txn.catalog().policy_by_oid(p.oid).is_some() {
-                dropped.push(crate::rls::describe(txn.catalog(), &p));
-                txn.catalog_mut().drop_policy(p.oid);
-            }
-        }
-        for r in self.rules {
-            if txn.catalog().rule_by_oid(r.oid).is_some() {
-                dropped.push(crate::rules::describe(txn.catalog(), &r));
-                txn.catalog_mut().drop_rule(r.oid);
-            }
-        }
-        for t in self.types {
-            dropped.push(format!("type {}", t.as_type().name()));
-            crate::typeddl::drop_one(txn, &t, true, &[], &mut dropped, env, state)?;
-        }
-        Ok(dropped)
-    }
 }
 
 const USE_DROP_AGGREGATE: &str = "Use DROP AGGREGATE to drop aggregate functions.";
@@ -848,7 +729,7 @@ pub(crate) fn drop_function(
             dropped.extend(crate::aggregates::drop_with_dependents(&f, cascade, txn, env, state)?);
             continue;
         }
-        let deps = FunctionDependents::of(&catalog, &f);
+        let deps = crate::function_deps::FunctionDependents::of(&catalog, &f);
         if !deps.is_empty() && !cascade {
             let sig = qualified_signature(&catalog, &f);
             return Err(deps.error(&format!("function {sig}")));

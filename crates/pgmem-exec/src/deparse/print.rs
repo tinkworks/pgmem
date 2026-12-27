@@ -484,7 +484,9 @@ impl<'a> Printer<'a> {
                 self.paren(&args[0], false, n, false);
                 self.push(")");
             }
-            Node::Func { name, user, args, syntax, variadic, .. } => self.func(name, user.as_deref(), args, *syntax, *variadic),
+            Node::Func { name, schema, user, args, syntax, variadic, .. } => {
+                self.func(schema.as_deref(), name, user.as_deref(), args, *syntax, *variadic)
+            }
             Node::Coerce { arg, ty, typmod, implicit } => {
                 // A row and its type are one node in Postgres, which names the type of an explicit cast only.
                 let row = matches!((arg.as_ref(), ty), (Node::Row(_), Type::Composite(_)));
@@ -675,7 +677,15 @@ impl<'a> Printer<'a> {
         }
     }
 
-    fn func(&mut self, name: &str, user: Option<&pgmem_catalog::FunctionDef>, args: &[Node], syntax: Syntax, variadic: bool) {
+    fn func(
+        &mut self,
+        schema: Option<&str>,
+        name: &str,
+        user: Option<&pgmem_catalog::FunctionDef>,
+        args: &[Node],
+        syntax: Syntax,
+        variadic: bool,
+    ) {
         match (syntax, args) {
             (Syntax::Extract, [Node::Const { value: Some(field), .. }, src]) => {
                 self.push(&format!("EXTRACT({} FROM ", quote_ident(field)));
@@ -737,7 +747,10 @@ impl<'a> Printer<'a> {
                 if name == crate::funcs::array::EXPAND_ARRAY {
                     self.push("information_schema.");
                 }
-                self.call_name(name, user, args);
+                match schema {
+                    Some(s) => self.push(&format!("{}.{}", quote_ident(s), quote_ident(name))),
+                    None => self.call_name(name, user, args),
+                }
                 self.push("(");
                 self.arguments(args, variadic);
                 self.push(")");
