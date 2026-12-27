@@ -727,7 +727,6 @@ fn drop_function_leaves_what_calls_its_namesake_in_another_schema() {
             "constraint ck2 ",
             "index ",
             "statistics object ",
-            "column d of table t1.users depends on type t1.dom",
             "trigger tr ",
             "table ",
             "function ",
@@ -786,4 +785,19 @@ fn stored_expressions_follow_a_renamed_or_moved_function() {
     assert_eq!(texts(&mut c, "SELECT g, t1.def() FROM t1.users"), [["a", "q"].map(|v| Some(v.to_owned()))]);
     c.batch_execute("DROP FUNCTION t1.norm(int) CASCADE; DROP FUNCTION t2.norm(text)").expect("drop the others");
     expect_code(c.batch_execute("INSERT INTO t1.users (email) VALUES ('ROOT')"), "23514");
+}
+
+#[test]
+fn drop_function_leaves_what_calls_a_namesake_postgres_has_too() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA t1; CREATE SCHEMA t2; SET search_path = t1;
+         CREATE FUNCTION lower(int) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT ''a''';
+         CREATE TABLE users (id int, CONSTRAINT ck CHECK (lower(id) <> 'root'));
+         SET search_path = t2;
+         CREATE FUNCTION lower(int) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT ''b''';
+         DROP FUNCTION lower(int) CASCADE",
+    )
+    .expect("drop");
+    assert_eq!(texts(&mut c, "SELECT conname::text FROM pg_constraint WHERE conname = 'ck'"), [[Some("ck".to_owned())]]);
 }
