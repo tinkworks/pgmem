@@ -5,11 +5,19 @@
 //! pgmem-conformance --update                # rewrite known_failures.txt and CONFORMANCE.md
 //! pgmem-conformance --dsn "host=... user=postgres"           # strict: every record passes on PG
 //! pgmem-conformance --dsn "host=... user=postgres" --record  # re-record expected results from PG
+//! pgmem-conformance --generate --dsn "host=... user=postgres"  # generated statements on both
 //! ```
+//!
+//! `--generate` compares pgmem with PostgreSQL on seeded, generated statements instead of the
+//! corpus (`differential.rs`) and fails on a difference that `conformance/known_differences.txt`
+//! doesn't list, or, with the default seed, on an entry that no longer matches one. `--seed N`,
+//! `--seed random`, `--cases N` and `--case N` run other statements.
 //!
 //! Positional arguments filter files by substring. `-v` prints every failure.
 
 mod corpus;
+mod differential;
+mod generate;
 mod runner;
 
 use corpus::{Chunk, CorpusFile, Expect};
@@ -27,6 +35,19 @@ struct Args {
     verbose: bool,
     root: PathBuf,
     filters: Vec<String>,
+    generate: bool,
+    seed: Option<u64>,
+    cases: Option<u64>,
+    case: Option<u64>,
+}
+
+fn number(option: &str, value: Option<String>) -> Result<u64, String> {
+    value.and_then(|v| v.parse().ok()).ok_or_else(|| format!("{option} needs a number"))
+}
+
+/// A seed no earlier run had: the standard library keys each hasher randomly.
+fn random_seed() -> u64 {
+    std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 0_u8)
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -37,18 +58,38 @@ fn parse_args() -> Result<Args, String> {
         verbose: false,
         root: PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../conformance")),
         filters: Vec::new(),
+        generate: false,
+        seed: None,
+        cases: None,
+        case: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
             "--dsn" => args.dsn = Some(it.next().ok_or("--dsn needs a value")?),
             "--root" => args.root = PathBuf::from(it.next().ok_or("--root needs a value")?),
+            "--generate" => args.generate = true,
+            "--seed" => {
+                let v = it.next().ok_or("--seed needs a number or `random`")?;
+                args.seed = Some(if v == "random" { random_seed() } else { number("--seed", Some(v))? });
+            }
+            "--cases" => args.cases = Some(number("--cases", it.next())?),
+            "--case" => args.case = Some(number("--case", it.next())?),
             "--record" => args.record = true,
             "--update" => args.update = true,
             "-v" | "--verbose" => args.verbose = true,
             s if s.starts_with('-') => return Err(format!("unknown option {s}")),
             _ => args.filters.push(a),
         }
+    }
+    if args.generate {
+        if args.dsn.is_none() || args.record || args.update || !args.filters.is_empty() {
+            return Err("--generate needs --dsn, and takes no --record, --update or filters".into());
+        }
+        return Ok(args);
+    }
+    if args.seed.is_some() || args.cases.is_some() || args.case.is_some() {
+        return Err("--seed, --cases and --case need --generate".into());
     }
     if args.record && args.dsn.is_none() {
         return Err("--record needs --dsn: expected results come from real PostgreSQL".into());
@@ -206,6 +247,10 @@ fn check_baseline(args: &Args, results: &[FileResult]) -> Result<bool, String> {
 fn main_inner() -> Result<bool, String> {
     let args = parse_args()?;
     let target = args.dsn.clone().map_or(Target::Pgmem, Target::Postgres);
+    if args.generate {
+        let options = differential::Options { seed: args.seed, cases: args.cases, case: args.case, verbose: args.verbose };
+        return differential::run(&target, &args.root, &options);
+    }
     let mut files = corpus::discover(&args.root)?;
     files.retain(|f| args.filters.is_empty() || args.filters.iter().any(|p| f.name.contains(p.as_str())));
     let mut results = Vec::new();

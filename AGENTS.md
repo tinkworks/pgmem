@@ -27,6 +27,12 @@ pgmem began as pgmem-go; the Go implementation was removed once every Go test ha
   `conformance/known_failures.txt`; CI job `conformance` fails on any change to that set, so after
   fixing something run `cargo run -p pgmem-conformance -- --update` and commit the result
   (it also regenerates CONFORMANCE.md).
+- Generated statements (`crates/pgmem-conformance/src/generate.rs`, `--generate`) must get the same
+  answer from pgmem and PostgreSQL 18. `conformance/known_differences.txt` lists the bugs already
+  found, each with its issue; CI `postgres-fidelity` fails on a difference it doesn't cover and on an
+  entry that no longer differs: delete the entry with the fix. A statement PostgreSQL gives no single
+  right answer (row order, plan-dependent errors) is a bug in the generator. The nightly `Generated SQL`
+  workflow runs a random seed.
 - `parity/go_tests.tsv` maps every pgmem-go test to its Rust port; `scripts/parity.py check` must
   pass. Deviations (where pgmem-go was not Postgres-accurate) need a note.
 
@@ -43,6 +49,7 @@ python3 scripts/parity.py check
 cargo bench -p pgmem                # time and peak memory (DESIGN.md, Benchmarks; -- --short: the CI check)
 cargo run -p pgmem-conformance       # corpus vs pgmem (--update after fixes; -v shows failures)
 cargo run -p pgmem-conformance -- --dsn "host=127.0.0.1 port=5432 user=postgres" [--record] [area/]
+cargo run -p pgmem-conformance -- --generate --dsn "host=127.0.0.1 port=5432 user=postgres" [--seed N|random] [--cases N] [--case N]
 (cd examples && go test ./...)       # pgx suites against target/release/pgmem
 clients/psql/compare.sh target/release/pgmem postgres://postgres@127.0.0.1:5432/postgres  # psql output vs PG
 cargo test --manifest-path clients/rust/Cargo.toml   # tokio-postgres + sqlx (PGMEM_CLIENT_DSN=<PG URL> for PG)
@@ -125,7 +132,8 @@ under the released version. Merging a pull request never releases anything.
   (ruleutils-compatible SQL for defaults, CHECKs, indexes, views).
 - `crates/pgmem-wire` — protocol v3 server (startup, simple and extended query).
 - `crates/pgmem` — public `Server` API, the `pgmem` binary, integration tests.
-- `crates/pgmem-conformance` — corpus runner (records from Postgres, ratchets pgmem's pass rate).
+- `crates/pgmem-conformance` — corpus runner (records from Postgres, ratchets pgmem's pass
+  rate), and the seeded statement generator that compares pgmem with a running Postgres.
 - `examples/` — Go sqlc + pgx projects; `examples/internal/pgmemtest` starts the Rust binary.
 - `clients/` — client matrix (CI job `clients`): psql scripts whose output must equal PostgreSQL's,
   and tokio-postgres / sqlx suites in a crate outside the workspace (its own lockfile; the

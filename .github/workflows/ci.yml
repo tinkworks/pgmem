@@ -331,6 +331,9 @@ jobs:
           PGMEM_TEST_DSN: host=127.0.0.1 port=5432 user=postgres
       # The conformance corpus must describe real PostgreSQL exactly: every record passes.
       - run: cargo run --locked --profile ci -p pgmem-conformance -- --dsn "host=127.0.0.1 port=5432 user=postgres"
+      # Generated statements (a fixed seed) on pgmem and PostgreSQL: every difference is in
+      # conformance/known_differences.txt, and every entry there still differs.
+      - run: cargo run --locked --profile ci -p pgmem-conformance -- --generate --dsn "host=127.0.0.1 port=5432 user=postgres"
 
   # The conformance corpus against pgmem. Fails on a regression (a record outside
   # conformance/known_failures.txt fails) and on an unrecorded improvement (a known failure
