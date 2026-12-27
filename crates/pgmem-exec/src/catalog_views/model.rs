@@ -2,7 +2,6 @@
 //! constraints Postgres 18 records (including one NOT NULL constraint per non-null column),
 //! index keys, and the definition strings `pg_get_constraintdef` / `pg_get_indexdef` print.
 
-use crate::bind::{Binder, Ctx, Level, Scope};
 use crate::funcs::string::quote_ident;
 use crate::session::SessionEnv;
 use pgmem_catalog::{Catalog, ColumnDef, ConstraintKind, FkAction, Identity, IndexDef, Oid, SequenceDef, TableDef, ViewDef};
@@ -15,18 +14,15 @@ pub const CONSTRAINT_CLASS_OID: Oid = 2606;
 pub const NAMESPACE_CLASS_OID: Oid = 2615;
 pub const PROC_CLASS_OID: Oid = 1255;
 pub const TRIGGER_CLASS_OID: Oid = 2620;
-/// information_schema's namespace OID differs between Postgres builds; any fixed value works.
-pub const INFORMATION_SCHEMA_NAMESPACE_OID: Oid = 13_000;
+pub use pgmem_catalog::INFORMATION_SCHEMA_NAMESPACE_OID;
 /// The bootstrap superuser every pgmem session runs as.
 pub const SUPERUSER_OID: Oid = 10;
-pub const PG_DATABASE_OWNER_OID: Oid = 6171;
 pub const DEFAULT_COLLATION_OID: Oid = 100;
 pub const C_COLLATION_OID: Oid = 950;
 
 // Objects pgmem doesn't store separately get OIDs derived from their table's OID.
 const NOT_NULL_OID_BASE: Oid = 0x4000_0000;
 const ATTRDEF_OID_BASE: Oid = 0x5000_0000;
-const ROWTYPE_OID_BASE: Oid = 0x6000_0000;
 const ROWTYPE_ARRAY_OID_BASE: Oid = 0x6800_0000;
 const PER_TABLE: Oid = 1700;
 
@@ -40,7 +36,7 @@ pub fn attrdef_oid(table: Oid, attnum: usize) -> Oid {
 
 /// The OID of a table's composite row type.
 pub fn rowtype_oid(table: Oid) -> Oid {
-    ROWTYPE_OID_BASE.wrapping_add(table)
+    pgmem_catalog::rowtype_oid(table)
 }
 
 /// The OID of the array type of a relation's row type.
@@ -54,8 +50,8 @@ pub fn rowtype_array_oid(relation: Oid) -> Oid {
 pub fn rowtype_relid(type_oid: Oid) -> Option<(Oid, bool)> {
     if type_oid >= ROWTYPE_ARRAY_OID_BASE {
         Some((type_oid - ROWTYPE_ARRAY_OID_BASE, true))
-    } else if type_oid >= ROWTYPE_OID_BASE {
-        Some((type_oid - ROWTYPE_OID_BASE, false))
+    } else if type_oid >= pgmem_catalog::ROWTYPE_OID_BASE {
+        Some((type_oid - pgmem_catalog::ROWTYPE_OID_BASE, false))
     } else {
         None
     }
@@ -77,6 +73,8 @@ pub struct Att<'a> {
     pub name: String,
     pub ty: Type,
     pub typmod: i32,
+    /// `attndims`.
+    pub ndims: i16,
     pub not_null: bool,
     pub dropped: bool,
     /// The column definition, for table columns.
@@ -95,6 +93,8 @@ pub struct Con<'a> {
     pub confkey: Vec<usize>,
     /// The index enforcing (or, for a foreign key, referenced by) the constraint.
     pub conindid: Oid,
+    /// The constraint of the partitioned parent this partition's one belongs to, or 0.
+    pub parent: Oid,
     pub on_update: char,
     pub on_delete: char,
     pub kind: Option<&'a ConstraintKind>,
@@ -159,6 +159,7 @@ impl<'a> Model<'a> {
                 name: if c.dropped { format!("........pg.dropped.{}........", i + 1) } else { c.name.clone() },
                 ty: c.ty.clone(),
                 typmod: c.typmod,
+                ndims: c.ndims,
                 not_null: c.not_null && !c.dropped,
                 dropped: c.dropped,
                 column: Some(c),
@@ -168,16 +169,19 @@ impl<'a> Model<'a> {
 
     /// A view's output columns, typed by binding its query against the current catalog.
     pub fn view_atts(&self, v: &ViewDef) -> Vec<Att<'a>> {
-        let binder = Binder::new(self.catalog, &[]);
-        let top = Level::new(Scope::default());
-        let ctx = Ctx::new(&top);
-        let cols = binder.bind_query(&v.query, &ctx).map(|b| b.columns).unwrap_or_default();
         v.columns
             .iter()
+            .zip(&v.column_types)
             .enumerate()
-            .map(|(i, name)| {
-                let (ty, typmod) = cols.get(i).map_or((Type::Text, -1), |c| (c.ty.clone(), c.typmod));
-                Att { attnum: i + 1, name: name.clone(), ty, typmod, not_null: false, dropped: false, column: None }
+            .map(|(i, (name, (ty, typmod)))| Att {
+                attnum: i + 1,
+                name: name.clone(),
+                ty: ty.clone(),
+                typmod: *typmod,
+                ndims: 0,
+                not_null: false,
+                dropped: false,
+                column: None,
             })
             .collect()
     }
@@ -193,38 +197,37 @@ impl<'a> Model<'a> {
                 name: c.name.clone(),
                 ty: c.ty.clone(),
                 typmod: c.typmod,
+                ndims: c.ndims,
                 not_null: false,
                 dropped: false,
                 column: None,
             })
             .collect();
         for e in &idx.exprs {
-            let name = match e {
-                pgmem_ir::Expr::Function(f) => f.name.base().to_owned(),
-                _ => "expr".to_owned(),
+            // A mixed index keeps its plain columns among the expressions.
+            let column = match e {
+                pgmem_ir::Expr::Column(parts) => parts.last().and_then(|n| t.column(n)),
+                _ => None,
             };
-            out.push(Att { attnum: 0, name, ty: Type::Text, typmod: -1, not_null: false, dropped: false, column: None });
+            let (ty, typmod, ndims) = column.map_or((Type::Text, -1, 0), |c| (c.ty.clone(), c.typmod, c.ndims));
+            let name = crate::bind::like::index_key_name(e);
+            out.push(Att { attnum: 0, name, ty, typmod, ndims, not_null: false, dropped: false, column: None });
         }
         out.extend(idx.include.iter().filter_map(|&c| t.columns.get(c)).map(|c| Att {
             attnum: 0,
             name: c.name.clone(),
             ty: c.ty.clone(),
             typmod: c.typmod,
+            ndims: c.ndims,
             not_null: false,
             dropped: false,
             column: None,
         }));
         // Postgres disambiguates repeated names (`expr`, `expr1`, ...).
-        let mut seen: Vec<String> = Vec::new();
-        for (i, a) in out.iter_mut().enumerate() {
+        let names = pgmem_catalog::choose_index_column_names(out.iter().map(|a| a.name.clone()));
+        for (i, (a, name)) in out.iter_mut().zip(names).enumerate() {
             a.attnum = i + 1;
-            let base = a.name.clone();
-            let mut n = 0;
-            while seen.contains(&a.name) {
-                n += 1;
-                a.name = format!("{base}{n}");
-            }
-            seen.push(a.name.clone());
+            a.name = name;
         }
         out
     }
@@ -234,7 +237,16 @@ impl<'a> Model<'a> {
         [("last_value", Type::Int8), ("log_cnt", Type::Int8), ("is_called", Type::Bool)]
             .into_iter()
             .enumerate()
-            .map(|(i, (n, t))| Att { attnum: i + 1, name: n.to_owned(), ty: t, typmod: -1, not_null: true, dropped: false, column: None })
+            .map(|(i, (n, t))| Att {
+                attnum: i + 1,
+                name: n.to_owned(),
+                ty: t,
+                typmod: -1,
+                ndims: 0,
+                not_null: true,
+                dropped: false,
+                column: None,
+            })
             .collect()
     }
 
@@ -259,6 +271,7 @@ impl<'a> Model<'a> {
             confrelid: 0,
             confkey: vec![],
             conindid: 0,
+            parent: 0,
             on_update: ' ',
             on_delete: ' ',
             kind: None,
@@ -277,6 +290,7 @@ impl<'a> Model<'a> {
             confrelid: 0,
             confkey: vec![],
             conindid: 0,
+            parent: self.catalog.constraint_parent(t, c).unwrap_or(0),
             on_update: ' ',
             on_delete: ' ',
             kind: Some(&c.kind),
@@ -293,12 +307,12 @@ impl<'a> Model<'a> {
                 con.conkey = elements.iter().flat_map(|(e, _)| check_columns(t, e)).collect();
                 con.conindid = index_named(&c.name);
             }
-            ConstraintKind::ForeignKey { columns, ref_table, ref_columns, on_delete, on_update, .. } => {
+            ConstraintKind::ForeignKey { columns, ref_table, ref_columns, on_delete, on_update, ref_index, .. } => {
                 con.conkey = attnums(columns);
                 con.confkey = attnums(ref_columns);
                 if let Some(rt) = self.catalog.table_q(ref_table) {
                     con.confrelid = rt.oid;
-                    con.conindid = rt.fk_index(ref_columns).map_or(0, |i| i.oid);
+                    con.conindid = *ref_index;
                 }
                 con.on_update = on_update.code();
                 con.on_delete = on_delete.code();

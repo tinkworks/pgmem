@@ -15,17 +15,17 @@ fn tag(t: &str) -> QueryResult {
 
 /// CREATE [OR REPLACE] VIEW. Replacing keeps the view's OID and may only add columns at the
 /// end: the existing ones keep their names and types (42P16).
-pub(crate) fn create_view(cv: &ir::CreateView, txn: &mut Txn, binder: &Binder) -> SqlResult<QueryResult> {
+pub(crate) fn create_view(cv: &ir::CreateView, txn: &mut Txn, binder: &Binder, env: &SessionEnv) -> SqlResult<QueryResult> {
     let mut def = bind::bind_create_view(binder, cv)?;
+    let top = Level::new(Scope::default());
+    crate::ownership::check_column_types(binder.catalog, env, &binder.bind_query(&cv.query, &Ctx::new(&top))?.columns)?;
     let existing = txn.catalog().view(&def.schema, &def.name).cloned();
     match existing {
         Some(old) if cv.or_replace => {
-            let old_types = view_column_types(binder, &old)?;
-            let new_bound = bind_query_types(binder, &cv.query)?;
             if def.columns.len() < old.columns.len() {
                 return Err(SqlError::new(code::INVALID_TABLE_DEFINITION, "cannot drop columns from view"));
             }
-            for (i, (old_name, old_ty)) in old.columns.iter().zip(&old_types).enumerate() {
+            for (i, (old_name, (old_ty, _))) in old.columns.iter().zip(&old.column_types).enumerate() {
                 if def.columns[i] != *old_name {
                     return Err(SqlError::new(
                         code::INVALID_TABLE_DEFINITION,
@@ -33,7 +33,7 @@ pub(crate) fn create_view(cv: &ir::CreateView, txn: &mut Txn, binder: &Binder) -
                     )
                     .with_hint("Use ALTER VIEW ... RENAME COLUMN ... to change name of view column instead."));
                 }
-                if let Some(new_ty) = new_bound.get(i)
+                if let Some((new_ty, _)) = def.column_types.get(i)
                     && new_ty != old_ty
                 {
                     return Err(SqlError::new(
@@ -43,20 +43,20 @@ pub(crate) fn create_view(cv: &ir::CreateView, txn: &mut Txn, binder: &Binder) -
                 }
             }
             def.oid = old.oid;
+            let row_type = crate::catalog_views::rowtype_oid_of(def.oid);
+            let added = def.column_types.iter().skip(old.columns.len());
+            if added.clone().any(|(ty, _)| crate::rowtype_deps::contains_rowtype(txn.catalog(), ty, row_type)) {
+                return Err(crate::rowtype_deps::self_member(&def.name));
+            }
+            // Stored values of the view's row type get a NULL for each new column.
+            for _ in added {
+                crate::rowtype_deps::rewrite_stored(txn, row_type, crate::rowtype_deps::FieldChange::Append)?;
+            }
         }
         _ => def.oid = txn.catalog_mut().alloc_oid(),
     }
     txn.catalog_mut().create_view(def, cv.or_replace)?;
     Ok(tag("CREATE VIEW"))
-}
-
-fn bind_query_types(binder: &Binder, q: &ir::Query) -> SqlResult<Vec<pgmem_types::Type>> {
-    let top = Level::new(Scope::default());
-    Ok(binder.bind_query(q, &Ctx::new(&top))?.columns.into_iter().map(|c| c.ty).collect())
-}
-
-fn view_column_types(binder: &Binder, v: &pgmem_catalog::ViewDef) -> SqlResult<Vec<pgmem_types::Type>> {
-    pgmem_types::context::with_search_path(&v.search_path, || bind_query_types(binder, &v.query))
 }
 
 /// The columns a CREATE TABLE AS / materialized view gets from its query: named by `names`
@@ -99,10 +99,18 @@ fn create_from_query(
     let top = Level::new(Scope::default());
     let bound = binder.bind_query(query, &Ctx::new(&top))?;
     let columns = query_columns(names, &bound.columns)?;
+    crate::ownership::check_column_types(binder.catalog, env, &bound.columns)?;
     let rows = if with_data { run(&bound.rel, &EvalCtx::new(txn, &[], env, state))? } else { Vec::new() };
     let oid = txn.catalog_mut().alloc_oid();
-    let matview = matview
-        .then(|| Box::new(MatView { query: query.clone(), search_path: binder.catalog.resolved_search_path(), populated: with_data }));
+    let matview = if matview {
+        let search_path = binder.catalog.resolved_search_path();
+        let columns_seen = crate::catalog_views::columns_seen(binder.catalog, query, &search_path);
+        let mut query = query.clone();
+        let constants = crate::enum_labels::store_reg_constants(binder.catalog, &mut query)?;
+        Some(Box::new(MatView { query, constants, search_path, columns_seen, populated: with_data }))
+    } else {
+        None
+    };
     let has_toast_relation = columns.iter().any(crate::reloptions::column_needs_toast);
     let def = TableDef {
         oid,
@@ -217,9 +225,7 @@ pub(crate) fn refresh_matview(
         let catalog = txn.catalog().clone();
         let binder = Binder::new(&catalog, &[]);
         // The query runs as the materialized view's owner, under the owner's policies.
-        let user = crate::rls::RlsUser::from_env(env);
-        let owner = catalog.owner(def.oid).unwrap_or(&user.bootstrap).to_owned();
-        binder.set_rls(crate::rls::RlsUser { role: owner, ..user });
+        binder.set_rls(crate::rls::RlsUser::from_env(&catalog, env).as_owner_of(&catalog, def.oid));
         let top = Level::new(Scope::default());
         let bound = pgmem_types::context::with_search_path(&mv.search_path, || binder.bind_query(&mv.query, &Ctx::new(&top)))?;
         run(&bound.rel, &EvalCtx::new(txn, &[], env, state))?
@@ -263,7 +269,10 @@ pub(crate) fn rename_view(
             }
             let mut def = (*v).clone();
             def.name = new_name.to_owned();
+            crate::rls::rename_relation(txn.catalog_mut(), def.oid, new_name);
+            crate::rules::rename_relation(txn.catalog_mut(), def.oid, new_name);
             txn.catalog_mut().replace_view(&QualName::new(&v.schema, &v.name), def);
+            crate::typeddl::rewrite_type_refs(txn, &v.schema, &v.name, &v.schema, new_name);
             Ok(tag(what))
         }
         Some(Relation::Table(t)) if materialized && t.matview.is_some() => {
@@ -273,6 +282,8 @@ pub(crate) fn rename_view(
             let old = t.qualified();
             let mut def = (*t).clone();
             def.name = new_name.to_owned();
+            crate::rls::rename_relation(txn.catalog_mut(), def.oid, new_name);
+            crate::rules::rename_relation(txn.catalog_mut(), def.oid, new_name);
             txn.catalog_mut().replace_table(&old, def);
             crate::typeddl::rewrite_type_refs(txn, &old.schema, &old.name, &old.schema, new_name);
             Ok(tag(what))

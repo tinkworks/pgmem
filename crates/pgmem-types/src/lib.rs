@@ -2,6 +2,7 @@
 //! and `ParameterDescription` match what drivers expect), runtime [`Value`]s, [`SqlError`]s
 //! carrying SQLSTATEs, and the text and binary wire codecs for every supported type.
 
+pub mod acl;
 pub mod binary;
 pub mod calendar;
 pub mod context;
@@ -18,7 +19,11 @@ pub mod jsonval;
 pub mod netbits;
 pub mod numeric;
 pub mod range;
+pub mod stack;
 pub mod text;
+mod text_size;
+pub mod tsquery;
+pub mod tsvector;
 pub mod usertype;
 mod value;
 pub mod zone;
@@ -56,6 +61,11 @@ pub enum Type {
     Jsonb,
     /// `jsonpath`: an SQL/JSON path expression, kept in its canonical text form.
     JsonPath,
+    /// `tsvector` and `tsquery`: a searchable document and a full-text search query.
+    TsVector,
+    TsQuery,
+    /// `aclitem`: an entry of an access control list, kept in its canonical text form.
+    AclItem,
     /// `character varying`: text with an optional length limit (the typmod).
     Varchar,
     /// `character` (`bpchar`): blank-padded to its length; trailing spaces are insignificant.
@@ -105,10 +115,11 @@ pub enum Type {
     CiText,
     /// The `hstore` extension's key/value map.
     HStore,
-    /// A builtin range type over its subtype (`int4range`, `tstzrange`, ...).
-    Range(Box<Type>),
-    /// A builtin multirange type over its range's subtype (`int4multirange`, ...).
-    Multirange(Box<Type>),
+    /// A range type by OID: builtin (`int4range`, `tstzrange`, ...) or `CREATE TYPE ... AS
+    /// RANGE`. See [`range::subtype`].
+    Range(u32),
+    /// A multirange type by its own OID (`int4multirange`, ...).
+    Multirange(u32),
 }
 
 /// OIDs pgmem gives the extension types (Postgres assigns them at CREATE EXTENSION); each
@@ -126,6 +137,15 @@ pub enum RegKind {
     Role,
     /// `regprocedure`: a function with its argument types.
     Procedure,
+    /// `regoper`: an operator by name.
+    Oper,
+    /// `regoperator`: an operator with its operand types.
+    Operator,
+    Collation,
+    /// `regconfig`: a text search configuration.
+    Config,
+    /// `regdictionary`: a text search dictionary.
+    Dictionary,
 }
 
 impl RegKind {
@@ -137,6 +157,11 @@ impl RegKind {
             RegKind::Namespace => "regnamespace",
             RegKind::Role => "regrole",
             RegKind::Procedure => "regprocedure",
+            RegKind::Oper => "regoper",
+            RegKind::Operator => "regoperator",
+            RegKind::Collation => "regcollation",
+            RegKind::Config => "regconfig",
+            RegKind::Dictionary => "regdictionary",
         }
     }
 }
@@ -168,6 +193,9 @@ impl Type {
             Type::Uuid => 2950,
             Type::Jsonb => 3802,
             Type::JsonPath => 4072,
+            Type::TsVector => 3614,
+            Type::TsQuery => 3615,
+            Type::AclItem => 1033,
             Type::Varchar => 1043,
             Type::Bpchar => 1042,
             Type::Name => 19,
@@ -183,10 +211,15 @@ impl Type {
             Type::Reg(RegKind::Namespace) => 4089,
             Type::Reg(RegKind::Role) => 4096,
             Type::Reg(RegKind::Procedure) => 2202,
+            Type::Reg(RegKind::Oper) => 2203,
+            Type::Reg(RegKind::Operator) => 2204,
+            Type::Reg(RegKind::Collation) => 4191,
+            Type::Reg(RegKind::Config) => 3734,
+            Type::Reg(RegKind::Dictionary) => 3769,
             Type::Void => 2278,
             Type::Int2Vector => 22,
             Type::OidVector => 30,
-            Type::Enum(o) | Type::Domain(o) | Type::Composite(o) => *o,
+            Type::Enum(o) | Type::Domain(o) | Type::Composite(o) | Type::Range(o) | Type::Multirange(o) => *o,
             Type::Record => usertype::RECORD_OID,
             Type::Bit => 1560,
             Type::VarBit => 1562,
@@ -197,8 +230,6 @@ impl Type {
             Type::MacAddr8 => 774,
             Type::CiText => CITEXT_OID,
             Type::HStore => HSTORE_OID,
-            Type::Range(s) => range::entry(s).map_or(0, |e| e.1),
-            Type::Multirange(s) => range::entry(s).map_or(0, |e| e.2),
             Type::Array(elem) => match elem.as_ref() {
                 Type::Bool => 1000,
                 Type::Bytea => 1001,
@@ -218,6 +249,9 @@ impl Type {
                 Type::Uuid => 2951,
                 Type::Jsonb => 3807,
                 Type::JsonPath => 4073,
+                Type::TsVector => 3643,
+                Type::TsQuery => 3645,
+                Type::AclItem => 1034,
                 Type::Varchar => 1015,
                 Type::Bpchar => 1014,
                 Type::Name => 1003,
@@ -233,6 +267,11 @@ impl Type {
                 Type::Reg(RegKind::Namespace) => 4090,
                 Type::Reg(RegKind::Role) => 4097,
                 Type::Reg(RegKind::Procedure) => 2207,
+                Type::Reg(RegKind::Oper) => 2208,
+                Type::Reg(RegKind::Operator) => 2209,
+                Type::Reg(RegKind::Collation) => 4192,
+                Type::Reg(RegKind::Config) => 3735,
+                Type::Reg(RegKind::Dictionary) => 3770,
                 Type::Enum(o) | Type::Domain(o) | Type::Composite(o) => usertype::array_oid(*o),
                 Type::Record => usertype::RECORD_ARRAY_OID,
                 Type::Bit => 1561,
@@ -244,8 +283,8 @@ impl Type {
                 Type::MacAddr8 => 775,
                 Type::CiText => CITEXT_OID + 1,
                 Type::HStore => HSTORE_OID + 1,
-                Type::Range(s) => range::entry(s).map_or(0, |e| e.3),
-                Type::Multirange(s) => range::entry(s).map_or(0, |e| e.4),
+                Type::Range(o) => range::entry(*o).map_or_else(|| usertype::array_oid(*o), |e| e.3),
+                Type::Multirange(o) => range::entry(*o).map_or_else(|| usertype::array_oid(*o), |e| e.4),
                 _ => 0,
             },
         }
@@ -275,6 +314,11 @@ impl Type {
             4089 => Some(Type::Reg(RegKind::Namespace)),
             4096 => Some(Type::Reg(RegKind::Role)),
             2202 => Some(Type::Reg(RegKind::Procedure)),
+            2203 => Some(Type::Reg(RegKind::Oper)),
+            2204 => Some(Type::Reg(RegKind::Operator)),
+            4191 => Some(Type::Reg(RegKind::Collation)),
+            3734 => Some(Type::Reg(RegKind::Config)),
+            3769 => Some(Type::Reg(RegKind::Dictionary)),
             2278 => Some(Type::Void),
             22 => Some(Type::Int2Vector),
             30 => Some(Type::OidVector),
@@ -290,6 +334,9 @@ impl Type {
             2950 => Some(Type::Uuid),
             3802 => Some(Type::Jsonb),
             4072 => Some(Type::JsonPath),
+            3614 => Some(Type::TsVector),
+            3615 => Some(Type::TsQuery),
+            1033 => Some(Type::AclItem),
             705 => Some(Type::Unknown),
             usertype::RECORD_OID => Some(Type::Record),
             1560 => Some(Type::Bit),
@@ -306,11 +353,11 @@ impl Type {
         if let Some(t) = scalar(oid) {
             return Some(t);
         }
-        for (sub, r, m, ra, ma, _, _) in range::RANGES {
+        for (_, r, m, ra, ma, _, _) in range::RANGES {
             let t = if oid == *r || oid == *ra {
-                Type::Range(Box::new(sub.clone()))
+                Type::Range(*r)
             } else if oid == *m || oid == *ma {
-                Type::Multirange(Box::new(sub.clone()))
+                Type::Multirange(*m)
             } else {
                 continue;
             };
@@ -337,6 +384,11 @@ impl Type {
             4090 => Type::Reg(RegKind::Namespace),
             4097 => Type::Reg(RegKind::Role),
             2207 => Type::Reg(RegKind::Procedure),
+            2208 => Type::Reg(RegKind::Oper),
+            2209 => Type::Reg(RegKind::Operator),
+            4192 => Type::Reg(RegKind::Collation),
+            3735 => Type::Reg(RegKind::Config),
+            3770 => Type::Reg(RegKind::Dictionary),
             1016 => Type::Int8,
             1021 => Type::Float4,
             1022 => Type::Float8,
@@ -350,6 +402,9 @@ impl Type {
             2951 => Type::Uuid,
             3807 => Type::Jsonb,
             4073 => Type::JsonPath,
+            3643 => Type::TsVector,
+            3645 => Type::TsQuery,
+            1034 => Type::AclItem,
             usertype::RECORD_ARRAY_OID => Type::Record,
             1561 => Type::Bit,
             1563 => Type::VarBit,
@@ -375,7 +430,7 @@ impl Type {
             Type::Tid => 6,
             Type::Int8 | Type::Float8 | Type::Timestamptz | Type::Timestamp | Type::Time => 8,
             Type::TimeTz => 12,
-            Type::Interval | Type::Uuid => 16,
+            Type::Interval | Type::Uuid | Type::AclItem => 16,
             Type::Money | Type::MacAddr8 => 8,
             Type::MacAddr => 6,
             Type::Bit | Type::VarBit | Type::Inet | Type::Cidr | Type::CiText | Type::HStore => -1,
@@ -389,6 +444,8 @@ impl Type {
             | Type::Bytea
             | Type::Jsonb
             | Type::JsonPath
+            | Type::TsVector
+            | Type::TsQuery
             | Type::Array(_)
             | Type::Range(_)
             | Type::Multirange(_)
@@ -405,7 +462,10 @@ impl Type {
             Type::Enum(o) | Type::Domain(o) | Type::Composite(o) => usertype::type_name(*o),
             Type::CiText => usertype::extension_type_name("citext"),
             Type::HStore => usertype::extension_type_name("hstore"),
-            Type::Range(_) | Type::Multirange(_) => self.typname(),
+            Type::Range(o) | Type::Multirange(o) => match range::entry(*o) {
+                Some(_) => self.typname(),
+                None => usertype::type_name(*o),
+            },
             other => other.scalar_name().to_owned(),
         }
     }
@@ -431,6 +491,9 @@ impl Type {
             Type::Interval => "interval",
             Type::Jsonb => "jsonb",
             Type::JsonPath => "jsonpath",
+            Type::TsVector => "tsvector",
+            Type::TsQuery => "tsquery",
+            Type::AclItem => "aclitem",
             Type::Varchar => "character varying",
             Type::Bpchar => "character",
             Type::Name => "name",
@@ -481,6 +544,9 @@ impl Type {
             Type::Interval => "interval".into(),
             Type::Jsonb => "jsonb".into(),
             Type::JsonPath => "jsonpath".into(),
+            Type::TsVector => "tsvector".into(),
+            Type::TsQuery => "tsquery".into(),
+            Type::AclItem => "aclitem".into(),
             Type::Varchar => "varchar".into(),
             Type::Bpchar => "bpchar".into(),
             Type::Name => "name".into(),
@@ -506,8 +572,8 @@ impl Type {
             Type::CiText => "citext".into(),
             Type::HStore => "hstore".into(),
             Type::Enum(o) | Type::Domain(o) | Type::Composite(o) => usertype::raw_type_name(*o),
-            Type::Range(s) => range::entry(s).map_or("anyrange", |e| e.5).into(),
-            Type::Multirange(s) => range::entry(s).map_or("anymultirange", |e| e.6).into(),
+            Type::Range(o) => range::entry(*o).map_or_else(|| usertype::raw_type_name(*o), |e| e.5.into()),
+            Type::Multirange(o) => range::entry(*o).map_or_else(|| usertype::raw_type_name(*o), |e| e.6.into()),
         }
     }
 
@@ -559,6 +625,11 @@ impl Type {
             "regnamespace" => Type::Reg(RegKind::Namespace),
             "regrole" => Type::Reg(RegKind::Role),
             "regprocedure" => Type::Reg(RegKind::Procedure),
+            "regoper" => Type::Reg(RegKind::Oper),
+            "regoperator" => Type::Reg(RegKind::Operator),
+            "regcollation" => Type::Reg(RegKind::Collation),
+            "regconfig" => Type::Reg(RegKind::Config),
+            "regdictionary" => Type::Reg(RegKind::Dictionary),
             "void" => Type::Void,
             "int2vector" => Type::Int2Vector,
             "oidvector" => Type::OidVector,
@@ -572,6 +643,9 @@ impl Type {
             "interval" => Type::Interval,
             "jsonb" => Type::Jsonb,
             "jsonpath" => Type::JsonPath,
+            "tsvector" => Type::TsVector,
+            "tsquery" => Type::TsQuery,
+            "aclitem" => Type::AclItem,
             "unknown" => Type::Unknown,
             "bit" => Type::Bit,
             "varbit" | "bit varying" => Type::VarBit,
@@ -584,8 +658,7 @@ impl Type {
             other if other.starts_with('_') && other.len() > 1 => return Type::from_sql_name(&other[1..]).map(Type::array_of),
             other => {
                 let e = range::RANGES.iter().find(|e| e.5 == other || e.6 == other)?;
-                let sub = Box::new(e.0.clone());
-                if e.5 == other { Type::Range(sub) } else { Type::Multirange(sub) }
+                if e.5 == other { Type::Range(e.1) } else { Type::Multirange(e.2) }
             }
         };
         Some(t)
@@ -650,7 +723,8 @@ impl Type {
             Type::Inet | Type::Cidr => 'I',
             Type::MacAddr | Type::MacAddr8 => 'U',
             Type::Domain(_) => self.base().category(),
-            Type::Bytea | Type::Uuid | Type::Jsonb | Type::JsonPath | Type::Tid | Type::Xid | Type::Cid => 'U',
+            Type::Bytea | Type::Uuid | Type::Jsonb | Type::JsonPath | Type::AclItem | Type::Tid | Type::Xid | Type::Cid => 'U',
+            Type::TsVector | Type::TsQuery => 'U',
         }
     }
 }
@@ -726,6 +800,10 @@ mod tests {
             Type::Timestamptz,
             Type::Interval,
             Type::Jsonb,
+            Type::TsVector,
+            Type::TsQuery,
+            Type::array_of(Type::TsVector),
+            Type::array_of(Type::TsQuery),
             Type::Varchar,
             Type::Bpchar,
             Type::Name,
@@ -734,6 +812,13 @@ mod tests {
             Type::Oid,
             Type::Reg(RegKind::Class),
             Type::Reg(RegKind::Type),
+            Type::Reg(RegKind::Oper),
+            Type::Reg(RegKind::Operator),
+            Type::Reg(RegKind::Collation),
+            Type::Reg(RegKind::Config),
+            Type::Reg(RegKind::Dictionary),
+            Type::array_of(Type::Reg(RegKind::Operator)),
+            Type::array_of(Type::Reg(RegKind::Config)),
             Type::array_of(Type::Varchar),
             Type::array_of(Type::Int4),
             Type::array_of(Type::Text),

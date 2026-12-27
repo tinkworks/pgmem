@@ -1,4 +1,4 @@
-//! A table's row type (and its array type) used by other objects: columns of other tables,
+//! A table's or view's row type (and its array type) used by other objects: columns of other tables,
 //! domains, attributes of composite types. They block DROP TABLE (CASCADE drops them), block
 //! ALTER TABLE actions that would rewrite the table (`find_composite_type_dependencies`), and
 //! follow ADD / DROP COLUMN in the values stored with the row type.
@@ -49,7 +49,9 @@ fn needs_rewrite(cat: &Catalog, column: &ir::ColumnDef) -> bool {
 fn domain_has_constraints(cat: &Catalog, ty: &Type) -> bool {
     let Type::Domain(oid) = ty else { return false };
     match cat.type_by_oid(*oid).map(|t| &t.kind) {
-        Some(TypeDefKind::Domain { base, not_null, checks, .. }) => *not_null || !checks.is_empty() || domain_has_constraints(cat, base),
+        Some(TypeDefKind::Domain { base, not_null, checks, .. }) => {
+            not_null.is_some() || !checks.is_empty() || domain_has_constraints(cat, base)
+        }
         _ => false,
     }
 }
@@ -59,17 +61,23 @@ fn domain_has_constraints(cat: &Catalog, ty: &Type) -> bool {
 pub(crate) fn first_user(cat: &Catalog, oid: Oid) -> Option<(String, String)> {
     dependents(cat, oid).into_iter().find_map(|(dep, _)| match dep {
         Dependent::Column { table, column, .. } => Some((table.name, column)),
-        Dependent::Domain { oid, .. } | Dependent::Attribute { oid, .. } => first_user(cat, oid),
-        Dependent::Cast { .. } => None,
+        Dependent::Type { oid, .. } | Dependent::Attribute { oid, .. } => first_user(cat, oid),
+        Dependent::Default { .. } | Dependent::Cast { .. } | Dependent::Rule { .. } => None,
     })
 }
 
-/// DETAIL lines for DROP of relation `rel`: the objects using its row type, those of tables in
-/// `dropping` (dropped by the same statement) aside.
-pub(crate) fn drop_lines(cat: &Catalog, rel: &TableDef, dropping: &[QualName]) -> Vec<String> {
+/// DETAIL lines for DROP of the relation `oid` called `name`: the objects using its row type,
+/// those of tables in `dropping` (dropped by the same statement) aside.
+pub(crate) fn drop_lines(cat: &Catalog, oid: Oid, name: &str, dropping: &[QualName]) -> Vec<String> {
     let mut lines = Vec::new();
-    crate::typeddl::dependent_lines(cat, rowtype_oid_of(rel.oid), &rel.name, dropping, &mut lines);
+    let row_type = rowtype_oid_of(oid);
+    crate::typeddl::dependent_lines(cat, row_type, &crate::typeddl::display(row_type, name), dropping, &mut lines);
     lines
+}
+
+/// A row type given a column of itself, directly or inside another type.
+pub(crate) fn self_member(name: &str) -> SqlError {
+    SqlError::new(code::INVALID_TABLE_DEFINITION, format!("composite type {name} cannot be made a member of itself"))
 }
 
 /// How ADD / DROP COLUMN changes the values of a row type.
@@ -81,23 +89,31 @@ pub(crate) enum FieldChange {
     Remove(usize),
 }
 
-/// Rewrites the values of row type `rowtype` stored in other tables' columns (directly, in
-/// arrays, domains or other composite values) after `change`.
-pub(crate) fn rewrite_stored(txn: &mut pgmem_storage::Txn, rowtype: Oid, change: FieldChange) {
-    let users: Vec<(Oid, Vec<(usize, Type)>)> = txn
-        .catalog()
-        .tables()
+/// The lock [`rewrite_stored`] needs on a table: no other transaction may be writing to it. Postgres
+/// takes none, as it leaves the stored values alone and reads them by the new definition. Readers
+/// don't wait: they see the old rows with the old type, or both new.
+pub(crate) const REWRITE_LOCK: pgmem_storage::locks::TableLockMode = crate::lock_levels::SHARE_ROW_EXCLUSIVE;
+
+/// The tables that store values of row type `rowtype` (directly, in arrays, domains or other
+/// composite values), with the columns that do.
+pub(crate) fn stored_in(cat: &Catalog, rowtype: Oid) -> Vec<(Oid, Vec<(usize, Type)>)> {
+    cat.tables()
         .map(|t| {
-            let slots = t
-                .live_columns()
-                .filter(|(_, c)| contains(txn.catalog(), &c.ty, rowtype, 0))
-                .map(|(slot, c)| (slot, c.ty.clone()))
-                .collect::<Vec<_>>();
-            (t.oid, slots)
+            let slots = t.live_columns().filter(|(_, c)| contains(cat, &c.ty, rowtype, 0)).map(|(slot, c)| (slot, c.ty.clone()));
+            (t.oid, slots.collect::<Vec<_>>())
         })
         .filter(|(_, slots)| !slots.is_empty())
-        .collect();
-    for (table, slots) in users {
+        .collect()
+}
+
+/// Rewrites the values of row type `rowtype` stored in other tables' columns ([`stored_in`]) after
+/// `change`. A statement that names the type or its table locked them before it started
+/// (`lock_levels::ddl_locks`), as `DROP TYPE` and `DROP COLLATION ... CASCADE` do. Another `CASCADE`
+/// that gets here locks them now; if it has to wait for rows it did not see, its COMMIT fails
+/// (`Txn::rewrite`).
+pub(crate) fn rewrite_stored(txn: &mut pgmem_storage::Txn, rowtype: Oid, change: FieldChange) -> SqlResult<()> {
+    for (table, slots) in stored_in(txn.catalog(), rowtype) {
+        txn.lock_relation(table, REWRITE_LOCK)?;
         let cat = txn.catalog().clone();
         txn.rewrite(table, |row| {
             for (slot, ty) in &slots {
@@ -107,6 +123,7 @@ pub(crate) fn rewrite_stored(txn: &mut pgmem_storage::Txn, rowtype: Oid, change:
             }
         });
     }
+    Ok(())
 }
 
 /// True if values of `ty` can hold values of row type `rowtype`.

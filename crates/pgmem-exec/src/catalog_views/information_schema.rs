@@ -72,8 +72,12 @@ pub(super) const ROUTINES: &str = "specific_catalog:name, specific_schema:name, 
     result_cast_type_udt_name:name, result_cast_scope_catalog:name, result_cast_scope_schema:name, \
     result_cast_scope_name:name, result_cast_maximum_cardinality:int4, result_cast_dtd_identifier:name";
 pub(super) const PARAMETERS: &str = "specific_catalog:name, specific_schema:name, specific_name:name, ordinal_position:int4, \
-    parameter_mode:varchar, is_result:varchar, as_locator:varchar, parameter_name:name, data_type:varchar, udt_name:name, \
-    parameter_default:varchar";
+    parameter_mode:varchar, is_result:varchar, as_locator:varchar, parameter_name:name, data_type:varchar, \
+    character_maximum_length:int4, character_octet_length:int4, character_set_catalog:name, character_set_schema:name, \
+    character_set_name:name, collation_catalog:name, collation_schema:name, collation_name:name, numeric_precision:int4, \
+    numeric_precision_radix:int4, numeric_scale:int4, datetime_precision:int4, interval_type:varchar, interval_precision:int4, \
+    udt_catalog:name, udt_schema:name, udt_name:name, scope_catalog:name, scope_schema:name, scope_name:name, \
+    maximum_cardinality:int4, dtd_identifier:name, parameter_default:varchar";
 pub(super) const TRIGGERS: &str = "trigger_catalog:name, trigger_schema:name, trigger_name:name, event_manipulation:varchar, \
     event_object_catalog:name, event_object_schema:name, event_object_table:name, action_order:int4, action_condition:varchar, \
     action_statement:varchar, action_orientation:varchar, action_timing:varchar, action_reference_old_table:name, \
@@ -95,33 +99,33 @@ const DOMAIN_CONSTRAINTS: &str = "constraint_catalog:name, constraint_schema:nam
 
 macro_rules! def {
     ($name:literal, $oid:expr, $spec:expr, $rows:expr) => {
-        Def { schema: "information_schema", name: $name, oid: $oid, kind: 'v', spec: $spec, rows: $rows, fixed: true }
+        Def { schema: "information_schema", name: $name, oid: $oid, kind: 'v', spec: $spec, rows: $rows, fixed: true, keyed: None }
     };
 }
 
 pub static DEFS: &[Def] = &[
-    def!("schemata", 13_100, SCHEMATA, schemata),
-    def!("tables", 13_101, TABLES, tables),
-    def!("columns", 13_102, COLUMNS, columns),
-    def!("table_constraints", 13_103, TABLE_CONSTRAINTS, table_constraints),
-    def!("key_column_usage", 13_104, KEY_COLUMN_USAGE, key_column_usage),
-    def!("referential_constraints", 13_105, REFERENTIAL_CONSTRAINTS, referential_constraints),
-    def!("constraint_column_usage", 13_106, CONSTRAINT_COLUMN_USAGE, constraint_column_usage),
-    def!("check_constraints", 13_107, CHECK_CONSTRAINTS, check_constraints),
-    def!("views", 13_108, VIEWS, views),
-    def!("sequences", 13_109, SEQUENCES, sequences),
-    def!("table_privileges", 13_110, TABLE_PRIVILEGES, table_privileges),
-    def!("role_table_grants", 13_111, TABLE_PRIVILEGES, role_table_grants),
-    def!("column_privileges", 13_112, COLUMN_PRIVILEGES, column_privileges),
-    def!("enabled_roles", 13_113, ENABLED_ROLES, enabled_roles),
-    def!("applicable_roles", 13_114, APPLICABLE_ROLES, empty),
-    def!("routines", 13_115, ROUTINES, super::routines::is_routines),
-    def!("parameters", 13_116, PARAMETERS, super::routines::is_parameters),
-    def!("triggers", 13_117, TRIGGERS, super::routines::is_triggers),
-    def!("domains", 13_118, DOMAINS, domains),
-    def!("domain_constraints", 13_119, DOMAIN_CONSTRAINTS, domain_constraints),
-    def!("element_types", 13_120, ELEMENT_TYPES, element_types),
-    def!("role_column_grants", 13_121, COLUMN_PRIVILEGES, role_column_grants),
+    def!("schemata", 13_447, SCHEMATA, schemata),
+    def!("tables", 13_490, TABLES, tables),
+    def!("columns", 13_361, COLUMNS, columns),
+    def!("table_constraints", 13_476, TABLE_CONSTRAINTS, table_constraints),
+    def!("key_column_usage", 13_394, KEY_COLUMN_USAGE, key_column_usage),
+    def!("referential_constraints", 13_404, REFERENTIAL_CONSTRAINTS, referential_constraints),
+    def!("constraint_column_usage", 13_366, CONSTRAINT_COLUMN_USAGE, constraint_column_usage),
+    def!("check_constraints", 13_326, CHECK_CONSTRAINTS, check_constraints),
+    def!("views", 13_548, VIEWS, views),
+    def!("sequences", 13_451, SEQUENCES, sequences),
+    def!("table_privileges", 13_481, TABLE_PRIVILEGES, table_privileges),
+    def!("role_table_grants", 13_486, TABLE_PRIVILEGES, role_table_grants),
+    def!("column_privileges", 13_351, COLUMN_PRIVILEGES, column_privileges),
+    def!("enabled_roles", 13_390, ENABLED_ROLES, enabled_roles),
+    def!("applicable_roles", 13_302, APPLICABLE_ROLES, empty),
+    def!("routines", 13_442, ROUTINES, super::routines::is_routines),
+    def!("parameters", 13_399, PARAMETERS, super::routines::is_parameters),
+    def!("triggers", 13_505, TRIGGERS, super::routines::is_triggers),
+    def!("domains", 13_385, DOMAINS, domains),
+    def!("domain_constraints", 13_376, DOMAIN_CONSTRAINTS, domain_constraints),
+    def!("element_types", 13_558, ELEMENT_TYPES, element_types),
+    def!("role_column_grants", 13_409, COLUMN_PRIVILEGES, role_column_grants),
 ];
 
 /// `element_types`: the element type of each array-typed column, domain and routine
@@ -201,9 +205,7 @@ fn domains(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
             vals.retain(|(k, _)| *k != "data_type");
             vals.push(("data_type", txt(data_type)));
         }
-        if let Some(coll) = crate::bind::ddl::collation_name(*collation) {
-            vals.extend([("collation_catalog", cat.clone()), ("collation_schema", name("pg_catalog")), ("collation_name", name(coll))]);
-        }
+        vals.extend(collation_columns(m.catalog, &cat, *collation));
         // The view selects `t.typdefault`, the text stored when the default was set (not
         // deparsed under the reading session's search_path).
         vals.extend([
@@ -245,7 +247,10 @@ fn domain_constraints(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
 pub(super) fn type_schema(t: &Type) -> String {
     match t {
         Type::Array(e) => type_schema(e),
-        Type::Enum(o) | Type::Domain(o) | Type::Composite(o) => pgmem_types::usertype::schema_of(*o).unwrap_or_else(|| "public".to_owned()),
+        Type::Range(o) | Type::Multirange(o) if pgmem_types::range::entry(*o).is_some() => "pg_catalog".to_owned(),
+        Type::Enum(o) | Type::Domain(o) | Type::Composite(o) | Type::Range(o) | Type::Multirange(o) => {
+            pgmem_types::usertype::schema_of(*o).unwrap_or_else(|| "public".to_owned())
+        }
         _ => "pg_catalog".to_owned(),
     }
 }
@@ -265,8 +270,7 @@ fn schemata(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let mut schemas: Vec<(String, String)> =
         ["information_schema", "pg_catalog", "pg_toast"].into_iter().map(|n| (n.to_owned(), ctx.env.user.clone())).collect();
     for sc in m.catalog.schemas() {
-        let owner = if sc.name == "public" { "pg_database_owner".to_owned() } else { sc.owner.clone() };
-        schemas.push((sc.name.clone(), owner));
+        schemas.push((sc.name.clone(), sc.owner.clone()));
     }
     Ok(schemas
         .into_iter()
@@ -308,9 +312,28 @@ fn tables(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
 pub(super) fn data_type_name(ty: &Type) -> String {
     match ty {
         Type::Array(_) => "ARRAY".to_owned(),
-        Type::Enum(_) | Type::Composite(_) => "USER-DEFINED".to_owned(),
+        t if user_defined(t) => "USER-DEFINED".to_owned(),
         Type::Domain(_) => ty.base().name(),
         other => other.name(),
+    }
+}
+
+/// Whether `information_schema` calls the type `USER-DEFINED`.
+fn user_defined(t: &Type) -> bool {
+    match t {
+        Type::Enum(_) | Type::Composite(_) => true,
+        Type::Range(o) | Type::Multirange(o) => pgmem_types::range::entry(*o).is_none(),
+        _ => false,
+    }
+}
+
+/// The `collation_*` columns of an object with collation `oid`: none for the database default.
+fn collation_columns(catalog: &pgmem_catalog::Catalog, database: &Value, oid: u32) -> Vec<(&'static str, Value)> {
+    match crate::collation::names(catalog, oid) {
+        Some((schema, coll)) if oid != crate::collation::DEFAULT_COLLATION => {
+            vec![("collation_catalog", database.clone()), ("collation_schema", name(&schema)), ("collation_name", name(&coll))]
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -324,7 +347,7 @@ fn type_columns(ty: &Type, typmod: i32, catalog: &Value) -> Vec<(&'static str, V
         out.extend([("domain_catalog", catalog.clone()), ("domain_schema", name(&type_schema(ty))), ("domain_name", name(&ty.typname()))]);
         return out;
     }
-    let user = |t: &Type| matches!(t, Type::Enum(_) | Type::Composite(_));
+    let user = user_defined;
     let data_type = match ty {
         Type::Array(_) => "ARRAY".to_owned(),
         t if user(t) => "USER-DEFINED".to_owned(),
@@ -392,10 +415,8 @@ fn column_row(ctx: &EvalCtx, m: &Model, s: &Spec, schema: &str, rel: &str, table
     ];
     vals.extend(type_columns(&a.ty, a.typmod, &catalog_name(ctx)));
     // attcollation: the column's COLLATE, else its type's (a domain's own collation).
-    let own = a.column.and_then(|c| c.collation.as_deref());
-    if let Some(coll) = crate::bind::ddl::collation_name(crate::bind::ddl::column_collation_oid(&a.ty, own)) {
-        vals.extend([("collation_catalog", catalog_name(ctx)), ("collation_schema", name("pg_catalog")), ("collation_name", name(coll))]);
-    }
+    let own = a.column.and_then(|c| c.collation);
+    vals.extend(collation_columns(m.catalog, &catalog_name(ctx), crate::bind::ddl::column_collation_oid(&a.ty, own)));
     if let (Some(t), Some(c)) = (table, a.column) {
         if c.generated.is_none()
             && let Ok(Some(d)) = crate::deparse::deparse_default(m.catalog, t, c)
@@ -712,21 +733,19 @@ fn table_privilege_rows(ctx: &EvalCtx, public_visible: bool) -> SqlResult<Vec<Ro
     };
     let mut rows = Vec::new();
     for (oid, schema, rel) in rels {
-        // The owner holds every privilege, grantable.
+        // What the owner holds is grantable.
         let owner = crate::roles::owner_of(m.catalog, ctx.env, oid);
-        if visible(&owner, &owner) {
-            for p in ["INSERT", "SELECT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"] {
-                rows.push(row(&owner, &owner, &schema, &rel, p, true));
-            }
-        }
-        for g in m
-            .catalog
-            .grants()
-            .iter()
-            .filter(|g| g.object == pgmem_catalog::GrantObject::Relation(oid) && g.grantee != owner && visible(&g.grantor, &g.grantee))
-        {
+        let entries = crate::roles::effective_acl(m.catalog, ctx.env, &pgmem_catalog::GrantObject::Relation(oid));
+        for g in entries.iter().filter(|g| visible(&g.grantor, &g.grantee)) {
             for c in "arwdDxt".chars().filter(|c| g.privileges.contains(c)) {
-                rows.push(row(&g.grantor, &g.grantee, &schema, &rel, crate::roles::privilege_name(c), g.grantable.contains(&c)));
+                rows.push(row(
+                    &g.grantor,
+                    &g.grantee,
+                    &schema,
+                    &rel,
+                    crate::roles::privilege_name(c),
+                    g.grantee == owner || g.grantable.contains(&c),
+                ));
             }
         }
     }
@@ -772,12 +791,9 @@ fn column_privilege_rows(ctx: &EvalCtx, public_visible: bool) -> SqlResult<Vec<R
                 entries.push(e);
             }
         };
-        for (_, col) in &columns {
-            for p in "arwx".chars() {
-                push((owner.clone(), owner.clone(), col.clone(), p, true));
-            }
-        }
-        for g in m.catalog.grants().iter().filter(|g| g.grantee != owner && g.object.relation_oid() == Some(oid)) {
+        let mut acl = crate::roles::effective_acl(m.catalog, ctx.env, &GrantObject::Relation(oid));
+        acl.extend(m.catalog.grants().iter().filter(|g| matches!(g.object, GrantObject::Column(o, _) if o == oid)).cloned());
+        for g in &acl {
             let cols: Vec<&String> = match g.object {
                 GrantObject::Relation(_) => columns.iter().map(|(_, c)| c).collect(),
                 GrantObject::Column(_, attnum) => columns.iter().filter(|(a, _)| *a == attnum).map(|(_, c)| c).collect(),
@@ -785,7 +801,7 @@ fn column_privilege_rows(ctx: &EvalCtx, public_visible: bool) -> SqlResult<Vec<R
             };
             for col in cols {
                 for p in "arwx".chars().filter(|p| g.privileges.contains(p)) {
-                    push((g.grantor.clone(), g.grantee.clone(), col.clone(), p, g.grantable.contains(&p)));
+                    push((g.grantor.clone(), g.grantee.clone(), col.clone(), p, g.grantee == owner || g.grantable.contains(&p)));
                 }
             }
         }

@@ -1,4 +1,5 @@
-//! `CREATE DOMAIN`, `ALTER DOMAIN`, `DROP DOMAIN` and `ALTER TYPE`, parsed here because
+//! `CREATE DOMAIN`, `ALTER DOMAIN`, `DROP DOMAIN`, `DROP TYPE`, `ALTER TYPE` and `CREATE TYPE ... AS RANGE`,
+//! parsed here because
 //! sqlparser covers them only partly (no `NOT NULL` domain constraints, no `ALTER DOMAIN`, no
 //! `ALTER TYPE ... ATTRIBUTE`). The statement structure follows Postgres' grammar (gram.y
 //! `CreateDomainStmt`, `AlterDomainStmt`, `AlterEnumStmt`, `AlterCompositeTypeStmt`); the
@@ -8,13 +9,16 @@
 use crate::expr::{lower_expr, lower_type};
 use crate::{ident, object_name};
 use pgmem_ir::{
-    AlterDomain, AlterDomainAction, AlterType, AlterTypeAction, CreateDomain, Drop, ObjectType, Statement, TypeAttributeAction,
+    AlterDomain, AlterDomainAction, AlterType, AlterTypeAction, CreateDomain, CreateType, CreateTypeKind, DomainNotNull, Drop, ObjectType,
+    RangeAttribute, Statement, TypeAttributeAction,
 };
 use pgmem_types::SqlResult;
 use sqlparser::ast as sq;
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::Token;
+
+const REDUNDANT_NOT_NULL: &str = "redundant NOT NULL constraint definition";
 
 /// A statement parsed here, with its sqlparser pieces not yet lowered.
 pub(crate) enum TypeDdl {
@@ -23,11 +27,12 @@ pub(crate) enum TypeDdl {
         ty: sq::DataType,
         default: Option<sq::Expr>,
         collation: Option<sq::ObjectName>,
-        not_null: bool,
+        /// The constraint's name and how many CHECKs come before it.
+        not_null: Option<(Option<sq::Ident>, usize)>,
         checks: Vec<(Option<sq::Ident>, sq::Expr)>,
         /// A constraint marked NO INHERIT on a domain: (is_check, declaration start).
         no_inherit: Option<(bool, sqlparser::tokenizer::Location)>,
-        /// A grammar-level conflict Postgres reports after parsing (42601).
+        /// A grammar-level conflict Postgres reports after parsing: message and position.
         conflict: Option<(&'static str, sqlparser::tokenizer::Location)>,
         /// Where the base type starts.
         ty_at: sqlparser::tokenizer::Location,
@@ -36,14 +41,20 @@ pub(crate) enum TypeDdl {
         name: sq::ObjectName,
         action: DomainAction,
     },
-    DropDomain {
-        names: Vec<sq::ObjectName>,
+    /// `DROP {TYPE|DOMAIN}`: each name, and whether it is written as an array type.
+    Drop {
+        object_type: ObjectType,
+        names: Vec<(sq::ObjectName, bool)>,
         if_exists: bool,
         cascade: bool,
     },
     AlterType {
         name: sq::ObjectName,
         action: TypeAction,
+    },
+    CreateRange {
+        name: sq::ObjectName,
+        attributes: Vec<(sq::Ident, RangeValue)>,
     },
     /// `ALTER {TABLE|VIEW|SEQUENCE|TYPE|DOMAIN} [IF EXISTS] name SET SCHEMA new_schema`.
     SetSchema {
@@ -54,13 +65,23 @@ pub(crate) enum TypeDdl {
     },
 }
 
+/// The value of a `CREATE TYPE ... AS RANGE` attribute.
+pub(crate) enum RangeValue {
+    Type(sq::DataType),
+    Name(sq::ObjectName),
+    /// A quoted name (`subtype = 'int4'`).
+    Text(String),
+    Number,
+    Missing,
+}
+
 pub(crate) enum DomainAction {
     SetDefault(sq::Expr),
     DropDefault,
     SetNotNull,
     DropNotNull,
     AddCheck { name: Option<sq::Ident>, expr: sq::Expr, not_valid: bool },
-    AddNotNull,
+    AddNotNull(Option<sq::Ident>),
     BadAddNotNull { message: &'static str, at: sqlparser::tokenizer::Location },
     DropConstraint { name: sq::Ident, if_exists: bool },
     RenameConstraint { from: sq::Ident, to: sq::Ident },
@@ -175,6 +196,50 @@ fn set_schema_ahead(p: &Parser) -> Option<(pgmem_ir::ObjectType, usize)> {
     (is_word(p, i, Keyword::SET) && is_word(p, i + 1, Keyword::SCHEMA)).then_some((kind, start))
 }
 
+/// Whether the statement ahead is `CREATE TYPE name AS RANGE`.
+fn create_range_ahead(p: &Parser) -> bool {
+    if !is_word(p, 0, Keyword::CREATE) || !is_word(p, 1, Keyword::TYPE) {
+        return false;
+    }
+    let mut i = 2;
+    while matches!(&p.peek_nth_token(i).token, Token::Word(_)) {
+        i += 1;
+        if p.peek_nth_token(i).token != Token::Period {
+            return is_word(p, i, Keyword::AS) && is_word(p, i + 1, Keyword::RANGE);
+        }
+        i += 1;
+    }
+    false
+}
+
+/// `CREATE TYPE name AS RANGE (attribute = value, ...)`, positioned at the name.
+fn create_range(p: &mut Parser) -> Result<TypeDdl, ParserError> {
+    let name = p.parse_object_name(false)?;
+    p.expect_keywords(&[Keyword::AS, Keyword::RANGE])?;
+    p.expect_token(&Token::LParen)?;
+    let attributes = p.parse_comma_separated(|p| {
+        let attribute = p.parse_identifier()?;
+        if !p.consume_token(&Token::Eq) {
+            return Ok((attribute, RangeValue::Missing));
+        }
+        let value = match p.peek_token().token {
+            Token::SingleQuotedString(s) => {
+                p.next_token();
+                RangeValue::Text(s)
+            }
+            Token::Number(..) => {
+                p.next_token();
+                RangeValue::Number
+            }
+            _ if ident(&attribute) == "subtype" => RangeValue::Type(p.parse_data_type()?),
+            _ => RangeValue::Name(p.parse_object_name(false)?),
+        };
+        Ok((attribute, value))
+    })?;
+    p.expect_token(&Token::RParen)?;
+    Ok(TypeDdl::CreateRange { name, attributes })
+}
+
 pub(crate) fn try_parse(p: &mut Parser) -> Result<Option<TypeDdl>, ParserError> {
     if let Some((object_type, skip)) = set_schema_ahead(p) {
         for _ in 0..skip {
@@ -199,11 +264,19 @@ pub(crate) fn try_parse(p: &mut Parser) -> Result<Option<TypeDdl>, ParserError> 
     } else if is_word(p, 0, Keyword::DROP) && domain {
         p.next_token();
         p.next_token();
-        drop_domain(p)?
+        drop_types(p, ObjectType::Domain)?
+    } else if is_word(p, 0, Keyword::DROP) && is_word(p, 1, Keyword::TYPE) {
+        p.next_token();
+        p.next_token();
+        drop_types(p, ObjectType::Type)?
     } else if is_word(p, 0, Keyword::ALTER) && is_word(p, 1, Keyword::TYPE) {
         p.next_token();
         p.next_token();
         alter_type(p)?
+    } else if create_range_ahead(p) {
+        p.next_token();
+        p.next_token();
+        create_range(p)?
     } else {
         return Ok(None);
     };
@@ -217,11 +290,11 @@ fn create_domain(p: &mut Parser) -> Result<TypeDdl, ParserError> {
     let ty = p.parse_data_type()?;
     let mut default = None;
     let mut collation = None;
-    let mut not_null = false;
+    let mut not_null = None;
     let mut checks = Vec::new();
     let mut no_inherit = None;
     let mut conflict = None;
-    let (mut saw_null, mut saw_not_null) = (false, false);
+    let mut saw_null = false;
     loop {
         let decl_at = p.peek_token().span.start;
         let at = decl_at;
@@ -242,17 +315,18 @@ fn create_domain(p: &mut Parser) -> Result<TypeDdl, ParserError> {
         let constraint_name = if p.parse_keyword(Keyword::CONSTRAINT) { Some(p.parse_identifier()?) } else { None };
         let at = p.peek_token().span.start;
         if p.parse_keywords(&[Keyword::NOT, Keyword::NULL]) {
-            not_null = true;
-            saw_not_null = true;
             if saw_null {
                 conflict = conflict.or(Some(("conflicting NULL/NOT NULL constraints", at)));
+            } else if not_null.is_some() {
+                conflict = conflict.or(Some((REDUNDANT_NOT_NULL, decl_at)));
             }
+            not_null = Some((constraint_name, checks.len()));
             if p.parse_keywords(&[Keyword::NO, Keyword::INHERIT]) {
                 no_inherit = no_inherit.or(Some((false, decl_at)));
             }
         } else if p.parse_keyword(Keyword::NULL) {
             saw_null = true;
-            if saw_not_null {
+            if not_null.is_some() {
                 conflict = conflict.or(Some(("conflicting NULL/NOT NULL constraints", at)));
             }
         } else if p.parse_keyword(Keyword::CHECK) {
@@ -312,7 +386,7 @@ fn alter_domain(p: &mut Parser) -> Result<TypeDdl, ParserError> {
             } else if let Some(at) = no_inherit_at {
                 DomainAction::BadAddNotNull { message: "NOT NULL constraints cannot be marked NO INHERIT", at }
             } else {
-                DomainAction::AddNotNull
+                DomainAction::AddNotNull(cname)
             }
         } else {
             p.expect_keyword(Keyword::CHECK)?;
@@ -353,11 +427,23 @@ fn alter_domain(p: &mut Parser) -> Result<TypeDdl, ParserError> {
     Ok(TypeDdl::AlterDomain { name, action })
 }
 
-fn drop_domain(p: &mut Parser) -> Result<TypeDdl, ParserError> {
+fn drop_types(p: &mut Parser, object_type: ObjectType) -> Result<TypeDdl, ParserError> {
     let if_exists = p.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
-    let names = p.parse_comma_separated(|p| p.parse_object_name(false))?;
+    let names = p.parse_comma_separated(|p| {
+        let name = p.parse_object_name(false)?;
+        // `[]`, `[3]`, `[][]` and `ARRAY` all name the one array type.
+        let mut array = p.parse_keyword(Keyword::ARRAY);
+        while p.consume_token(&Token::LBracket) {
+            if !p.consume_token(&Token::RBracket) {
+                p.parse_literal_uint()?;
+                p.expect_token(&Token::RBracket)?;
+            }
+            array = true;
+        }
+        Ok((name, array))
+    })?;
     let cascade = matches!(p.parse_one_of_keywords(&[Keyword::RESTRICT, Keyword::CASCADE]), Some(Keyword::CASCADE));
-    Ok(TypeDdl::DropDomain { names, if_exists, cascade })
+    Ok(TypeDdl::Drop { object_type, names, if_exists, cascade })
 }
 
 fn alter_type(p: &mut Parser) -> Result<TypeDdl, ParserError> {
@@ -409,8 +495,33 @@ pub(crate) fn lower(stmt: TypeDdl) -> SqlResult<Statement> {
         TypeDdl::SetSchema { object_type, name, if_exists, schema } => {
             Statement::SetSchema { object_type, name: object_name(&name)?, if_exists, schema: ident(&schema) }
         }
+        TypeDdl::CreateRange { name, attributes } => {
+            let mut lowered: Vec<(String, RangeAttribute)> = Vec::with_capacity(attributes.len());
+            for (attribute, value) in attributes {
+                let n = ident(&attribute);
+                if lowered.iter().any(|(seen, _)| *seen == n) {
+                    let e = pgmem_types::SqlError::syntax("conflicting or redundant options");
+                    return Err(match crate::position_in_parsed(attribute.span.start) {
+                        Some(p) => e.with_position(p),
+                        None => e,
+                    });
+                }
+                let value = match value {
+                    RangeValue::Type(ty) => RangeAttribute::Type(crate::quietly(crate::QUIET_TYPES, || lower_type(&ty))?),
+                    RangeValue::Text(s) if n == "subtype" => RangeAttribute::Type(pgmem_ir::TypeName::simple(s)),
+                    RangeValue::Text(s) => RangeAttribute::Name(pgmem_ir::ObjectName(vec![s])),
+                    RangeValue::Name(o) => RangeAttribute::Name(object_name(&o)?),
+                    RangeValue::Number => RangeAttribute::Number,
+                    RangeValue::Missing => RangeAttribute::Missing,
+                };
+                lowered.push((n, value));
+            }
+            Statement::CreateType(Box::new(CreateType { name: object_name(&name)?, kind: CreateTypeKind::Range(lowered) }))
+        }
         TypeDdl::CreateDomain { conflict: Some((message, at)), .. } => {
-            let e = pgmem_types::SqlError::syntax(message);
+            let code =
+                if message == REDUNDANT_NOT_NULL { pgmem_types::code::INVALID_OBJECT_DEFINITION } else { pgmem_types::code::SYNTAX_ERROR };
+            let e = pgmem_types::SqlError::new(code, message);
             return Err(match crate::position_in_parsed(at) {
                 Some(p) => e.with_position(p),
                 None => e,
@@ -438,7 +549,7 @@ pub(crate) fn lower(stmt: TypeDdl) -> SqlResult<Statement> {
                 ty,
                 default: default.map(lower_expr).transpose()?,
                 collation: collation.as_ref().map(object_name).transpose()?,
-                not_null,
+                not_null: not_null.map(|(name, after_checks)| DomainNotNull { name: name.as_ref().map(ident), after_checks }),
                 checks: checks
                     .into_iter()
                     .map(|(n, e)| Ok((n.as_ref().map(ident), crate::quietly(crate::QUIET_EXPRS, || lower_expr(e))?)))
@@ -449,7 +560,8 @@ pub(crate) fn lower(stmt: TypeDdl) -> SqlResult<Statement> {
             let action = match action {
                 DomainAction::SetDefault(e) => AlterDomainAction::SetDefault(crate::quietly(crate::QUIET_EXPRS, || lower_expr(e))?),
                 DomainAction::DropDefault => AlterDomainAction::DropDefault,
-                DomainAction::SetNotNull | DomainAction::AddNotNull => AlterDomainAction::SetNotNull,
+                DomainAction::SetNotNull => AlterDomainAction::SetNotNull { name: None },
+                DomainAction::AddNotNull(name) => AlterDomainAction::SetNotNull { name: name.as_ref().map(ident) },
                 DomainAction::BadAddNotNull { message, at } => {
                     let e = pgmem_types::SqlError::feature_not_supported(message);
                     return Err(match crate::position_in_parsed(at) {
@@ -471,9 +583,10 @@ pub(crate) fn lower(stmt: TypeDdl) -> SqlResult<Statement> {
             };
             Statement::AlterDomain(Box::new(AlterDomain { name: object_name(&name)?, action }))
         }
-        TypeDdl::DropDomain { names, if_exists, cascade } => Statement::Drop(Box::new(Drop {
-            object_type: ObjectType::Domain,
-            names: names.iter().map(object_name).collect::<SqlResult<Vec<_>>>()?,
+        TypeDdl::Drop { object_type, names, if_exists, cascade } => Statement::Drop(Box::new(Drop {
+            object_type,
+            arrays: if names.iter().any(|(_, array)| *array) { names.iter().map(|(_, array)| *array).collect() } else { Vec::new() },
+            names: names.iter().map(|(name, _)| object_name(name)).collect::<SqlResult<Vec<_>>>()?,
             if_exists,
             cascade,
             concurrently: false,

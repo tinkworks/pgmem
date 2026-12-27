@@ -112,6 +112,13 @@ fn align(original: &str, rewritten: &str) -> Option<HashMap<u32, u32>> {
         }
         // Out of step: the nearest place both texts agree again (fewest tokens skipped).
         let agree = |di: usize, dj: usize| {
+            // A string constant is telling enough on its own.
+            if let (Some(x), Some(y)) = (a.get(i + di), b.get(j + dj))
+                && matches!(x.token, Token::SingleQuotedString(_))
+                && x.token == y.token
+            {
+                return true;
+            }
             (0..AGREE).all(|k| match (a.get(i + di + k), b.get(j + dj + k)) {
                 (Some(x), Some(y)) => x.token == y.token,
                 (None, None) => true,

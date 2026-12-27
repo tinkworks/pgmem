@@ -50,7 +50,7 @@ pub(crate) fn spawn_simple(c: Client, sql: &'static str) -> Waiter {
     })
 }
 
-fn spawn_with(
+pub(crate) fn spawn_with(
     mut c: Client,
     sql: &'static str,
     run: impl FnOnce(&mut Client, &'static str) -> Result<Vec<i32>, postgres::Error> + Send + 'static,
@@ -177,6 +177,214 @@ fn a_waiting_delete_proceeds_when_the_holder_rolls_back() {
     a.batch_execute("ROLLBACK").expect("ROLLBACK");
     assert_eq!(w.outcome(), Ok(vec![1]));
     w.join();
+}
+
+/// #224: MERGE locks the rows it changes, works on their new versions and leaves the rest alone.
+#[test]
+fn a_waiting_merge_works_on_the_new_version() {
+    const MERGE: &str = "MERGE INTO item USING (VALUES (1), (2)) s (i) ON id = i
+         WHEN MATCHED AND state = 'free' THEN UPDATE SET n = item.n * 2 WHEN MATCHED THEN DELETE
+         WHEN NOT MATCHED THEN INSERT VALUES (i, -1) RETURNING n";
+    // Changed, changed so that another clause applies, deleted.
+    for (change, left) in [
+        ("UPDATE item SET n = 50 WHERE id = 1", vec![100, 4]),
+        ("UPDATE item SET state = 'taken' WHERE id = 1", vec![4]),
+        ("DELETE FROM item WHERE id = 1", vec![-1, 4]),
+    ] {
+        let (db, mut a) = setup();
+        item_table(&mut a);
+        a.batch_execute(&format!("BEGIN; {change}")).expect(change);
+        let w = spawn(db.connect(), MERGE);
+        w.assert_waiting(&db);
+        a.batch_execute("COMMIT").expect("COMMIT");
+        assert_eq!(w.outcome().map(|rows| rows.len()), Ok(2), "{change}");
+        w.join();
+        assert_eq!(ints(&mut a, "SELECT n FROM item ORDER BY id"), left, "{change}");
+    }
+}
+
+#[test]
+fn a_merge_locks_only_the_rows_it_changes() {
+    let (db, mut a) = setup();
+    item_table(&mut a);
+    a.batch_execute(
+        "BEGIN; MERGE INTO item USING (VALUES (1), (2)) s (i) ON id = i
+         WHEN MATCHED AND i = 1 THEN UPDATE SET n = 5 WHEN MATCHED THEN DO NOTHING",
+    )
+    .expect("MERGE");
+    let mut b = db.connect();
+    assert_eq!(ints(&mut b, "SELECT id FROM item ORDER BY id FOR UPDATE SKIP LOCKED"), [2]);
+    assert_eq!(ints(&mut b, "SELECT id FROM item ORDER BY id FOR KEY SHARE SKIP LOCKED"), [1, 2]);
+    expect_code(b.query("SELECT id FROM item WHERE id = 1 FOR UPDATE NOWAIT", &[]), "55P03");
+}
+
+/// #478: sessions that wait for one row get it in the order they came.
+#[test]
+fn a_freed_row_goes_to_its_waiters_in_order() {
+    let (db, mut holder) = setup();
+    item_table(&mut holder);
+    holder.batch_execute("BEGIN; SELECT id FROM item WHERE id = 1 FOR UPDATE").expect("holder");
+    let mut line: std::collections::VecDeque<Waiter> = (0..5)
+        .map(|_| {
+            let mut c = db.connect();
+            c.batch_execute("BEGIN").expect("BEGIN");
+            let w = spawn(c, "SELECT id FROM item WHERE id = 1 FOR UPDATE");
+            w.assert_waiting(&db);
+            w
+        })
+        .collect();
+    while let Some(next) = line.pop_front() {
+        holder.batch_execute("COMMIT").expect("COMMIT");
+        assert_eq!(next.outcome(), Ok(vec![1]));
+        line.iter().for_each(|w| w.assert_waiting(&db));
+        holder = next.join();
+    }
+    holder.batch_execute("COMMIT").expect("COMMIT");
+}
+
+/// Row 1 of `item`, which `change` changes in an open transaction while `b` and then `c` wait to
+/// update it, each in a transaction (`c` at `isolation`) that stays open. Then the change is committed.
+fn two_waiters_after(change: &str, isolation: &str) -> (TestDb, Waiter, Waiter) {
+    let (db, mut a) = setup();
+    item_table(&mut a);
+    let (mut b, mut c) = (db.connect(), db.connect());
+    b.batch_execute("BEGIN").expect("BEGIN");
+    c.batch_execute(&format!("BEGIN ISOLATION LEVEL {isolation}")).expect("BEGIN");
+    assert_eq!(ints(&mut c, "SELECT id FROM item WHERE id = 1"), [1]);
+    a.batch_execute("BEGIN").expect("BEGIN");
+    a.batch_execute(change).expect(change);
+    let b = spawn(b, "UPDATE item SET n = n + 1 WHERE id = 1 RETURNING n");
+    b.assert_waiting(&db);
+    let c = spawn(c, "UPDATE item SET n = n + 1 WHERE id = 1 RETURNING n");
+    c.assert_waiting(&db);
+    a.batch_execute("COMMIT").expect("COMMIT");
+    (db, b, c)
+}
+
+/// #484 review: a waiter behind another one doesn't wait for that one when the holder replaced the
+/// row: at REPEATABLE READ it fails at once.
+#[test]
+fn a_replaced_row_fails_a_later_repeatable_read_waiter_at_once() {
+    let (_db, b, c) = two_waiters_after("UPDATE item SET n = 7 WHERE id = 1", "REPEATABLE READ");
+    assert_eq!(b.outcome(), Ok(vec![8]));
+    assert_eq!(c.outcome(), Err("40001".to_owned()));
+    b.join().batch_execute("COMMIT").expect("COMMIT");
+    c.join().batch_execute("ROLLBACK").expect("ROLLBACK");
+}
+
+/// ... at READ COMMITTED both go on to the new version. The first one is ahead, but nothing keeps
+/// the other from being faster, in Postgres either. Who comes second waits for the first there.
+#[test]
+fn a_replaced_row_moves_every_read_committed_waiter_to_the_new_version() {
+    let (db, b, c) = two_waiters_after("UPDATE item SET n = 7 WHERE id = 1", "READ COMMITTED");
+    let start = std::time::Instant::now();
+    let (outcome, first, second) = loop {
+        if let Some(r) = b.outcome_within(Duration::from_millis(5)) {
+            break (r, b, c);
+        }
+        if let Some(r) = c.outcome_within(Duration::from_millis(5)) {
+            break (r, c, b);
+        }
+        assert!(start.elapsed() < RELEASED, "neither got the row");
+    };
+    assert_eq!(outcome, Ok(vec![8]));
+    second.assert_waiting(&db);
+    first.join().batch_execute("ROLLBACK").expect("ROLLBACK");
+    assert_eq!(second.outcome(), Ok(vec![8]), "from the version the first left as it was");
+    second.join().batch_execute("COMMIT").expect("COMMIT");
+}
+
+/// ... and nobody waits for a deleted row.
+#[test]
+fn a_deleted_row_ends_the_wait_of_a_later_waiter_at_once() {
+    for (isolation, outcome) in [("READ COMMITTED", Ok(vec![])), ("REPEATABLE READ", Err("40001".to_owned()))] {
+        let (_db, b, c) = two_waiters_after("DELETE FROM item WHERE id = 1", isolation);
+        assert_eq!(b.outcome(), Ok(vec![]), "{isolation}");
+        assert_eq!(c.outcome(), outcome, "{isolation}");
+        b.join().batch_execute("COMMIT").expect("COMMIT");
+        c.join().batch_execute("ROLLBACK").expect("ROLLBACK");
+    }
+}
+
+/// #484 review: the same when the row is replaced first and deleted then. Three sessions delete a
+/// row whose update they waited for: one gets it, and the others end when that one commits.
+#[test]
+fn a_deleted_row_ends_the_waits_that_followed_it() {
+    let (db, mut a) = setup();
+    item_table(&mut a);
+    a.batch_execute("BEGIN; UPDATE item SET n = 7 WHERE id = 1").expect("A");
+    let mut waiters: Vec<Waiter> = (0..3)
+        .map(|_| {
+            let mut c = db.connect();
+            c.batch_execute("BEGIN").expect("BEGIN");
+            let w = spawn(c, "DELETE FROM item WHERE id = 1 RETURNING n");
+            w.assert_waiting(&db);
+            w
+        })
+        .collect();
+    a.batch_execute("COMMIT").expect("COMMIT");
+    let start = std::time::Instant::now();
+    let (first, outcome) = loop {
+        if let Some(found) = waiters.iter().enumerate().find_map(|(i, w)| Some((i, w.outcome_within(Duration::from_millis(5))?))) {
+            break found;
+        }
+        assert!(start.elapsed() < RELEASED, "nobody got the row");
+    };
+    assert_eq!(outcome, Ok(vec![7]));
+    let mut first = waiters.remove(first).join();
+    waiters.iter().for_each(|w| w.assert_waiting(&db));
+    first.batch_execute("COMMIT").expect("COMMIT");
+    // Both, while neither transaction ends.
+    waiters.iter().for_each(|w| assert_eq!(w.outcome(), Ok(vec![])));
+    for w in waiters {
+        w.join().batch_execute("COMMIT").expect("COMMIT");
+    }
+}
+
+/// NOWAIT and SKIP LOCKED at REPEATABLE READ fail with 40001 on a version that was replaced, even
+/// when a session that had waited for it goes on in its transaction.
+#[test]
+fn nowait_and_skip_locked_fail_with_40001_on_a_replaced_version() {
+    let (db, mut a) = setup();
+    item_table(&mut a);
+    let mut readers = ["NOWAIT", "SKIP LOCKED"].map(|option| {
+        let mut c = db.connect();
+        c.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ").expect("BEGIN");
+        assert_eq!(ints(&mut c, "SELECT n FROM item WHERE id = 1"), [1]);
+        (c, option)
+    });
+    a.batch_execute("BEGIN; UPDATE item SET n = 7 WHERE id = 1").expect("A");
+    let mut b = db.connect();
+    b.batch_execute("BEGIN").expect("BEGIN");
+    let b = spawn(b, "UPDATE item SET n = n + 1 WHERE id = 1 RETURNING n");
+    b.assert_waiting(&db);
+    a.batch_execute("COMMIT").expect("COMMIT");
+    assert_eq!(b.outcome(), Ok(vec![8]));
+    for (c, option) in &mut readers {
+        expect_code(c.batch_execute(&format!("SELECT id FROM item WHERE id = 1 FOR UPDATE {option}")), "40001");
+    }
+    // The new version is b's.
+    expect_code(a.batch_execute("SELECT id FROM item WHERE id = 1 FOR UPDATE NOWAIT"), "55P03");
+    assert_eq!(ints(&mut a, "SELECT id FROM item FOR UPDATE SKIP LOCKED"), [2]);
+    b.join().batch_execute("COMMIT").expect("COMMIT");
+}
+
+/// An UPDATE that waited locks the new version before it checks its WHERE again, and keeps the
+/// lock when the row no longer matches.
+#[test]
+fn a_waiter_locks_the_new_version_even_if_its_where_no_longer_matches() {
+    let (db, mut a) = setup();
+    item_table(&mut a);
+    a.batch_execute("BEGIN; UPDATE item SET state = 'taken' WHERE id = 1").expect("A");
+    let mut b = db.connect();
+    b.batch_execute("BEGIN").expect("BEGIN");
+    let b = spawn(b, "UPDATE item SET n = 0 WHERE id = 1 AND state = 'free' RETURNING n");
+    b.assert_waiting(&db);
+    a.batch_execute("COMMIT").expect("COMMIT");
+    assert_eq!(b.outcome(), Ok(vec![]));
+    expect_code(a.batch_execute("SELECT id FROM item WHERE id = 1 FOR UPDATE NOWAIT"), "55P03");
+    b.join().batch_execute("COMMIT").expect("COMMIT");
+    assert_eq!(ints(&mut a, "SELECT id FROM item WHERE id = 1 FOR UPDATE NOWAIT"), [1]);
 }
 
 /// #208: `FOR UPDATE` blocks a second `FOR UPDATE` of the row; `FOR SHARE` blocks an UPDATE
@@ -701,6 +909,18 @@ fn a_locking_cursor_reads_the_snapshot_of_its_declare() {
     c.batch_execute("COMMIT").expect("COMMIT");
 }
 
+/// The same with DDL committed since DECLARE.
+#[test]
+fn a_locking_cursor_keeps_its_snapshot_after_ddl() {
+    let (db, mut c) = setup();
+    c.batch_execute("CREATE TABLE t (id int PRIMARY KEY, v int NOT NULL); INSERT INTO t VALUES (1, 0), (2, 0)").expect("setup");
+    c.batch_execute("BEGIN; DECLARE c CURSOR FOR SELECT id FROM t ORDER BY id FOR UPDATE").expect("DECLARE");
+    let mut other = db.connect();
+    other.batch_execute("INSERT INTO t VALUES (4, 0); CREATE TABLE unrelated (i int)").expect("committed after DECLARE");
+    assert_eq!(ints(&mut c, "FETCH ALL FROM c"), [1, 2]);
+    c.batch_execute("COMMIT").expect("COMMIT");
+}
+
 /// Tables `p` and `ch` (a deferred foreign key to `p`) and `t` (rows 1 and 2), for the
 /// statements that follow a FETCH from a FOR UPDATE cursor.
 fn fk_tables(c: &mut Client) {
@@ -924,4 +1144,133 @@ fn a_locking_cursor_waits_at_fetch_and_reports_a_timeout_once() {
     b.batch_execute("BEGIN; DECLARE c CURSOR FOR SELECT id FROM item WHERE id = 1 FOR UPDATE").expect("DECLARE");
     assert_eq!(ints(&mut b, "FETCH 1 FROM c"), [1]);
     b.batch_execute("COMMIT").expect("COMMIT");
+}
+
+#[test]
+fn key_share_locks_a_row_whose_committed_update_kept_the_key() {
+    let (db, mut a) = setup();
+    item_table(&mut a);
+    let mut b = db.connect();
+    b.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM item").expect("snapshot");
+    a.batch_execute("UPDATE item SET n = 10 WHERE id = 1").expect("update");
+    a.batch_execute("BEGIN; UPDATE item SET n = 11 WHERE id = 1; UPDATE item SET n = 12 WHERE id = 1; COMMIT").expect("updates");
+    // The version the snapshot shows; the lock is on the latest one too.
+    assert_eq!(ints(&mut b, "SELECT n FROM item WHERE id = 1 FOR KEY SHARE"), [1]);
+    assert_eq!(ints(&mut b, "SELECT n FROM item WHERE id = 1 FOR KEY SHARE NOWAIT"), [1]);
+    a.batch_execute("UPDATE item SET n = 13 WHERE id = 1").expect("an update that keeps the key doesn't wait");
+    let w = spawn(db.connect(), "DELETE FROM item WHERE id = 1 RETURNING n");
+    w.assert_waiting(&db);
+    // The stronger modes need the latest version.
+    expect_code(b.query("SELECT n FROM item WHERE id = 1 FOR SHARE", &[]), "40001");
+    b.batch_execute("ROLLBACK").expect("ROLLBACK");
+    assert_eq!(w.outcome(), Ok(vec![13]));
+    w.join();
+}
+
+#[test]
+fn key_share_fails_at_repeatable_read_when_the_key_did_not_stay() {
+    for change in [
+        "UPDATE item SET id = 3 WHERE id = 1",
+        "UPDATE item SET n = 10 WHERE id = 1; UPDATE item SET id = 3 WHERE id = 1",
+        "BEGIN; UPDATE item SET n = 10 WHERE id = 1; UPDATE item SET id = 3 WHERE id = 1; UPDATE item SET n = 11 WHERE id = 3; COMMIT",
+        "UPDATE item SET n = 10 WHERE id = 1; DELETE FROM item WHERE id = 1; INSERT INTO item (id, n) VALUES (1, 1)",
+        "BEGIN; SAVEPOINT s; UPDATE item SET n = 10 WHERE id = 1; ROLLBACK TO s; DELETE FROM item WHERE id = 1; COMMIT",
+        // An update after the transaction's own FOR UPDATE counts as one of the key.
+        "BEGIN; SELECT 1 FROM item WHERE id = 1 FOR UPDATE; UPDATE item SET n = 10 WHERE id = 1; COMMIT",
+    ] {
+        let (db, mut a) = setup();
+        item_table(&mut a);
+        let mut b = db.connect();
+        b.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM item").expect("snapshot");
+        a.batch_execute(change).expect(change);
+        expect_code(b.query("SELECT n FROM item WHERE id = 1 FOR KEY SHARE", &[]), "40001");
+    }
+}
+
+/// NOWAIT and SKIP LOCKED are for the version the statement read; at a later one they wait too.
+#[test]
+fn key_share_waits_for_a_key_change_after_a_committed_update() {
+    for sql in [
+        "SELECT n FROM item WHERE id = 1 FOR KEY SHARE",
+        "SELECT n FROM item WHERE id = 1 FOR KEY SHARE NOWAIT",
+        "SELECT n FROM item WHERE id = 1 FOR KEY SHARE SKIP LOCKED",
+    ] {
+        let (db, mut a) = setup();
+        item_table(&mut a);
+        for (end, want) in [("ROLLBACK", Ok(vec![1])), ("COMMIT", Err("40001".to_owned()))] {
+            let mut b = db.connect();
+            a.batch_execute("UPDATE item SET n = 1 WHERE id = 1").expect("reset");
+            b.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM item").expect("snapshot");
+            a.batch_execute("UPDATE item SET n = 10 WHERE id = 1").expect("update");
+            a.batch_execute("BEGIN; UPDATE item SET id = 3 WHERE id = 1").expect("key change");
+            let w = spawn(b, sql);
+            w.assert_waiting(&db);
+            a.batch_execute(end).expect(end);
+            assert_eq!(w.outcome(), want, "{sql}: {end}");
+            w.join().batch_execute("ROLLBACK").expect("ROLLBACK");
+        }
+    }
+}
+
+/// The latest version is reached through a committed update, and an open one replaces it in turn:
+/// neither changes the key, so nothing is in the way (`heap_lock_updated_tuple`).
+#[test]
+fn key_share_does_not_wait_for_a_second_open_update_that_keeps_the_key() {
+    for lock in ["FOR KEY SHARE", "FOR KEY SHARE NOWAIT", "FOR KEY SHARE SKIP LOCKED"] {
+        let (db, mut a) = setup();
+        item_table(&mut a);
+        let mut b = db.connect();
+        b.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; SET LOCAL lock_timeout = '5s'; SELECT count(*) FROM item")
+            .expect("snapshot");
+        a.batch_execute("UPDATE item SET n = 10 WHERE id = 1").expect("update");
+        a.batch_execute("BEGIN; UPDATE item SET n = 11 WHERE id = 1").expect("open update");
+        assert_eq!(ints(&mut b, &format!("SELECT n FROM item WHERE id = 1 {lock}")), [1], "{lock}");
+        a.batch_execute("COMMIT").expect("COMMIT");
+        // The lock is on the version that was not committed yet, too.
+        let w = spawn(db.connect(), "DELETE FROM item WHERE id = 1 RETURNING n");
+        w.assert_waiting(&db);
+        b.batch_execute("COMMIT").expect("COMMIT");
+        assert_eq!(w.outcome(), Ok(vec![11]), "{lock}");
+        w.join();
+    }
+}
+
+/// The same at READ COMMITTED: the statement's snapshot is from before both updates, because it
+/// waited at another row.
+#[test]
+fn a_key_share_scan_that_waited_does_not_wait_for_an_open_update_that_keeps_the_key() {
+    let (db, mut x) = setup();
+    item_table(&mut x);
+    x.batch_execute("BEGIN; SELECT 1 FROM item WHERE id = 1 FOR UPDATE").expect("X");
+    let mut b = db.connect();
+    b.batch_execute("SET lock_timeout = '5s'").expect("SET");
+    let w = spawn(b, "SELECT n FROM item FOR KEY SHARE");
+    w.assert_waiting(&db);
+    let mut c = db.connect();
+    c.batch_execute("UPDATE item SET n = 21 WHERE id = 2").expect("update");
+    c.batch_execute("BEGIN; UPDATE item SET n = 22 WHERE id = 2").expect("open update");
+    x.batch_execute("COMMIT").expect("COMMIT");
+    assert_eq!(w.outcome(), Ok(vec![1, 2]));
+    w.join();
+    c.batch_execute("COMMIT").expect("COMMIT");
+}
+
+/// ROLLBACK TO undoes an update of a version the transaction made: the one before it is the
+/// latest, whether or not the undone one changed the key.
+#[test]
+fn key_share_locks_a_row_whose_later_update_was_rolled_back_to_a_savepoint() {
+    for undone in ["UPDATE item SET n = 11 WHERE id = 1", "UPDATE item SET id = 3 WHERE id = 1", "DELETE FROM item WHERE id = 1"] {
+        let (db, mut a) = setup();
+        item_table(&mut a);
+        let mut b = db.connect();
+        b.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM item").expect("snapshot");
+        a.batch_execute(&format!("BEGIN; UPDATE item SET n = 10 WHERE id = 1; SAVEPOINT s; {undone}; ROLLBACK TO s; COMMIT"))
+            .expect(undone);
+        assert_eq!(ints(&mut b, "SELECT n FROM item WHERE id = 1 FOR KEY SHARE"), [1], "{undone}");
+        let w = spawn(db.connect(), "DELETE FROM item WHERE id = 1 RETURNING n");
+        w.assert_waiting(&db);
+        b.batch_execute("COMMIT").expect("COMMIT");
+        assert_eq!(w.outcome(), Ok(vec![10]), "{undone}");
+        w.join();
+    }
 }

@@ -22,7 +22,7 @@ fn fk_action(a: ir::ReferentialAction) -> FkAction {
 }
 
 /// Serial pseudo-types: (column type, sequence max).
-fn serial_type(name: &str) -> Option<(Type, i64)> {
+pub(crate) fn serial_type(name: &str) -> Option<(Type, i64)> {
     match name {
         "serial" | "serial4" => Some((Type::Int4, i64::from(i32::MAX))),
         "bigserial" | "serial8" => Some((Type::Int8, i64::MAX)),
@@ -38,10 +38,10 @@ pub fn nextval_default(schema: &str, seq: &str) -> ir::Expr {
     ir::Expr::Function(Box::new(nextval_call(schema, seq)))
 }
 
-/// A stored default with its `regclass` constants (`'seq'::regclass`, the sequence argument of
-/// `nextval` / `currval` / `setval`) resolved to schema-qualified names. Postgres resolves them
-/// when the default is stored and keeps the OID; the name written here must keep finding the
-/// same relation whatever the search path is later, and prints per the path in force then.
+/// A stored expression with its `regclass` constants resolved as Postgres does when it stores
+/// one: to the relation's OID (`'16384'::regclass`), which prints as the name it has when read.
+/// The sequence argument of `nextval` / `currval` / `setval` becomes a schema-qualified name
+/// instead, by which the sequence's defaults are found when it is renamed or dropped.
 ///
 /// `column` is the type the default is coerced to: a bare string literal read as a `regclass`
 /// column's value is one of those constants too.
@@ -52,20 +52,35 @@ pub(crate) fn qualify_regclass_literals(catalog: &Catalog, column: &Type, e: &mu
             *s = format!("{}.{}", quote(rel.schema()), quote(rel.name()));
         }
     };
+    let store = |s: &mut String| {
+        if let Some(oid) = crate::reg::const_oids(&Type::Reg(RegKind::Class), s, catalog, "") {
+            *s = oid;
+        }
+    };
     let is_regclass = |ty: &ir::TypeName| ty.array_dims == 0 && ty.name == "regclass";
     if let (Type::Reg(RegKind::Class), ir::Expr::Literal(ir::Literal::String(s))) = (column, &mut *e) {
-        qualify(s);
+        store(s);
     }
     e.walk_mut(&mut |x| match x {
         ir::Expr::Cast { expr, ty } if is_regclass(ty) => {
             if let ir::Expr::Literal(ir::Literal::String(s)) = expr.as_mut() {
-                qualify(s);
+                store(s);
             }
         }
-        ir::Expr::TypedString { ty, value } if is_regclass(ty) => qualify(value),
+        ir::Expr::TypedString { ty, value } if is_regclass(ty) => store(value),
         ir::Expr::Function(f) if matches!(f.name.base(), "nextval" | "currval" | "setval") => {
-            if let Some(ir::Expr::Literal(ir::Literal::String(s))) = f.args.first_mut() {
-                qualify(s);
+            let Some(arg) = f.args.first_mut() else { return };
+            let name = match arg {
+                ir::Expr::Literal(ir::Literal::String(s)) | ir::Expr::TypedString { value: s, .. } => Some(s.clone()),
+                ir::Expr::Cast { expr, ty } if is_regclass(ty) => match expr.as_ref() {
+                    ir::Expr::Literal(ir::Literal::String(s)) => Some(s.clone()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(mut s) = name {
+                qualify(&mut s);
+                *arg = ir::Expr::Literal(ir::Literal::String(s));
             }
         }
         _ => {}
@@ -89,6 +104,8 @@ pub struct CreateTablePlan {
     pub sequences: Vec<SequenceDef>,
     /// Column comments copied by `LIKE ... INCLUDING COMMENTS`: (column, text).
     pub comments: Vec<(String, String)>,
+    /// Statistics objects copied by `LIKE ... INCLUDING STATISTICS`.
+    pub statistics: Vec<super::like::ClonedStatistics>,
     /// `INHERITS` parents and what the table inherits; `NO INHERIT` constraints.
     pub inherit: crate::inherit::InheritPlan,
 }
@@ -120,6 +137,10 @@ pub(crate) fn bind_catalog_expr(b: &Binder, table: &TableDef, e: &ir::Expr, what
 }
 
 pub(crate) fn check_default_binds(b: &Binder, col: &ColumnDef, e: &ir::Expr) -> SqlResult<()> {
+    b.deferring_conversions(|| check_default_binds_inner(b, col, e))
+}
+
+fn check_default_binds_inner(b: &Binder, col: &ColumnDef, e: &ir::Expr) -> SqlResult<()> {
     let empty = Level::new(Scope::default());
     let ctx = Ctx::new(&empty).with_clause(Clause::Default);
     let (bound, t) = b.bind_expr(e, &ctx).map_err(|err| {
@@ -159,7 +180,7 @@ fn merge_not_null_decl(col: &mut ColumnDef, name: Option<String>, no_inherit: bo
 
 /// Whether a constraint name is used anywhere in `schema`: `ChooseConstraintName` avoids
 /// every name in the schema's `pg_constraint` namespace, not just the relation's own.
-fn constraint_name_in_schema(catalog: &Catalog, schema: &str, name: &str) -> bool {
+pub(crate) fn constraint_name_in_schema(catalog: &Catalog, schema: &str, name: &str) -> bool {
     for t in catalog.tables() {
         if t.schema != schema {
             continue;
@@ -179,7 +200,7 @@ fn constraint_name_in_schema(catalog: &Catalog, schema: &str, name: &str) -> boo
             if checks.iter().any(|c| c.name == name) {
                 return true;
             }
-            if *not_null && pgmem_catalog::default_constraint_name(&t.name, &[], "not_null") == name {
+            if not_null.as_deref() == Some(name) {
                 return true;
             }
         }
@@ -278,9 +299,10 @@ pub fn bind_create_table(
             col.default = Some(nextval_default(&schema, &seq));
             col
         } else {
-            let (ty, typmod) = resolve_type_name(catalog, &c.ty)?;
+            let (ty, typmod) = resolve_type_name(catalog, &c.ty).map_err(|e| pseudo_type_column(&c.name, &c.ty, e))?;
             let mut col = ColumnDef::new(c.name.clone(), ty);
             col.typmod = typmod;
+            col.ndims = c.ty.attndims();
             col
         };
         let mut saw_null = false;
@@ -326,7 +348,7 @@ pub fn bind_create_table(
                 ir::ColumnConstraintKind::Compression(method) => {
                     col.compression = crate::ddl_attrs::compression_code(&col.ty, col.typmod, method)?;
                 }
-                ir::ColumnConstraintKind::Collate(n) => col.collation = resolve_column_collation(catalog, &col.ty, n)?,
+                ir::ColumnConstraintKind::Collate(n) => col.collation = crate::collation::resolve_for_column(catalog, &col.ty, n)?,
                 ir::ColumnConstraintKind::Identity { always, options } => {
                     if col.default.is_some() && serial_type(&c.ty.name).is_some() {
                         return Err(SqlError::syntax(format!(
@@ -381,8 +403,7 @@ pub fn bind_create_table(
         }
     }
     // Constraints, column-level first (in column order), then table-level.
-    type Pending<'a> = (Option<String>, ir::TableConstraintKind, bool, ir::ConstraintTiming, &'a [ir::RelOption], &'a [String]);
-    let mut pending: Vec<Pending> = Vec::new();
+    let mut pending: Vec<ir::TableConstraint> = Vec::new();
     for c in &ct.columns {
         for con in &c.constraints {
             let kind = match &con.kind {
@@ -396,27 +417,35 @@ pub fn bind_create_table(
                 }
                 _ => continue,
             };
-            pending.push((con.name.clone(), kind, true, con.timing, &con.reloptions, &[]));
+            pending.push(column_constraint(con, kind));
         }
     }
     for con in &ct.constraints {
         if matches!(con.kind, ir::TableConstraintKind::NotNull(_)) {
             continue;
         }
-        pending.push((con.name.clone(), con.kind.clone(), false, con.timing, &con.reloptions, &con.include));
+        pending.push(con.clone());
     }
-    for (name, kind, timing) in likes.constraints {
-        pending.push((name, kind, false, timing, &[], &[]));
-    }
+    // LIKE adds its keys after the statement's own, whatever those are.
+    let liked = |(name, kind, timing)| ir::TableConstraint { name, kind, timing, reloptions: Vec::new(), include: Vec::new() };
+    let (like_checks, like_keys): (Vec<_>, Vec<_>) =
+        likes.constraints.into_iter().map(liked).partition(|c| matches!(c.kind, ir::TableConstraintKind::Check(_)));
+    pending.extend(like_checks);
+    let mut pending = super::keys::merge_keys(pending);
+    let foreign_keys = pending.iter().position(|c| matches!(c.kind, ir::TableConstraintKind::ForeignKey { .. })).unwrap_or(pending.len());
+    pending.splice(foreign_keys..foreign_keys, like_keys);
     if resolve_not_null {
         let mut occupied: Vec<String> = table.constraints.iter().map(|c| c.name.clone()).collect();
         occupied.extend(table.live_columns().filter(|(_, c)| c.not_null).filter_map(|(_, c)| c.not_null_name.clone()));
-        occupied.extend(pending.iter().filter_map(|p| p.0.clone()));
+        occupied.extend(pending.iter().filter_map(|c| c.name.clone()));
         resolve_not_null_names(catalog, &mut table, &mut occupied);
     } else {
         check_not_null_names(&table)?;
     }
     // Validate expressions now that every column is known.
+    let own_type = super::own_type::enter(ct, catalog, &mut table)?;
+    let with_own_type = own_type.as_ref().map(|(catalog, _)| Binder::new(catalog, &[]));
+    let b = with_own_type.as_ref().unwrap_or(b);
     for (slot, col) in table.columns.iter().enumerate() {
         if col.generated.is_some() {
             check_generated(b, &table, slot)?;
@@ -427,12 +456,12 @@ pub fn bind_create_table(
             check_default_binds(b, col, d)?;
         }
     }
-    for (cname, kind, column_level, timing, reloptions, include) in pending {
+    for ir::TableConstraint { name: cname, kind, timing, reloptions, include } in pending {
         if crate::inherit::merge_local_check(&table, &mut inherit, cname.as_deref(), &kind, timing.no_inherit, state)? {
             continue;
         }
         let n = table.constraints.len();
-        add_constraint(b, &mut table, cname, &kind, column_level, &mut taken, (timing, reloptions, include))?;
+        add_constraint(b, &mut table, cname, &kind, false, &mut taken, (timing, &reloptions, &include))?;
         if timing.no_inherit && table.constraints.len() > n {
             if ct.options.partition_by.is_some() {
                 return Err(crate::inherit::no_inherit_on_partitioned(&table.name));
@@ -454,7 +483,12 @@ pub fn bind_create_table(
     if !table.has_toast_relation {
         table.toast_reloptions.clear();
     }
-    Ok(Some(CreateTablePlan { table, sequences, comments: likes.comments, inherit }))
+    Ok(Some(CreateTablePlan { table, sequences, comments: likes.comments, statistics: likes.statistics, inherit }))
+}
+
+/// A column constraint of kind `kind`, as a table constraint.
+fn column_constraint(con: &ir::ColumnConstraint, kind: ir::TableConstraintKind) -> ir::TableConstraint {
+    ir::TableConstraint { name: con.name.clone(), kind, timing: con.timing, reloptions: con.reloptions.clone(), include: Vec::new() }
 }
 
 /// Functions whose result is not immutable: a generation expression may not call them.
@@ -488,7 +522,30 @@ const NOT_IMMUTABLE: &[&str] = &[
     "inet_server_port",
     "inet_client_addr",
     "inet_client_port",
+    "get_current_ts_config",
 ];
+
+/// Whether an expression, bound in `ctx` as `bound`, is not immutable.
+fn is_not_immutable(b: &Binder, expr: &ir::Expr, bound: &crate::plan::Expr, ctx: &Ctx) -> bool {
+    expr_calls_non_immutable_builtin(expr) || bound_expr_calls_non_immutable(b, bound) || casts_text_to_reg(b, expr, ctx)
+}
+
+/// Whether an expression casts text to a `reg*` type, which looks the name up when it runs. A
+/// constant is looked up once, and an OID needs no lookup.
+fn casts_text_to_reg(b: &Binder, expr: &ir::Expr, ctx: &Ctx) -> bool {
+    let element = |t: Type| t.element().cloned().unwrap_or(t);
+    let mut found = false;
+    expr.walk(&mut |e| {
+        let ir::Expr::Cast { expr: inner, ty } = e else { return };
+        let to_reg = super::resolve_cast_type(b.catalog, ty).is_ok_and(|(t, _)| matches!(element(t.base()), Type::Reg(_)));
+        if found || !to_reg {
+            return;
+        }
+        let Ok((value, from)) = b.quietly(|| b.bind_expr(inner, ctx)) else { return };
+        found = !matches!(value, crate::plan::Expr::Const(_)) && element(from.base()).category() == 'S';
+    });
+    found
+}
 
 fn expr_calls_non_immutable_builtin(expr: &ir::Expr) -> bool {
     let mut non_immutable = false;
@@ -501,13 +558,15 @@ fn expr_calls_non_immutable_builtin(expr: &ir::Expr) -> bool {
     non_immutable
 }
 
-/// Resolved user functions must be IMMUTABLE. PostgreSQL checks after inlining simple SQL functions;
+/// Resolved user functions must be IMMUTABLE, and so must the builtin ones that only some
+/// arguments make so: `to_tsvector(text)` reads a setting. PostgreSQL checks after inlining simple SQL functions;
 /// pgmem does not inline here, so it rejects inlinable STABLE SQL functions PostgreSQL accepts.
-fn bound_expr_calls_non_immutable_user(b: &Binder, expr: &crate::plan::Expr) -> bool {
+fn bound_expr_calls_non_immutable(b: &Binder, expr: &crate::plan::Expr) -> bool {
     let call_scalar: crate::plan::ScalarFn = crate::functions::call_scalar;
     let mut non_immutable = false;
     expr.walk(&mut |e| {
         let crate::plan::Expr::Call { func, args } = e else { return };
+        non_immutable |= crate::funcs::tsearch::uses_default_config(func);
         if func.name != "user function" || !std::ptr::fn_addr_eq(func.f, call_scalar) {
             return;
         }
@@ -539,7 +598,7 @@ pub(crate) fn check_generated(b: &Binder, table: &TableDef, slot: usize) -> SqlR
             .with_detail("A generated column cannot reference another generated column."));
         }
     }
-    if expr_calls_non_immutable_builtin(g) || bound_expr_calls_non_immutable_user(b, &bound) {
+    if is_not_immutable(b, g, &bound, &ctx) {
         return Err(SqlError::new(code::INVALID_OBJECT_DEFINITION, "generation expression is not immutable"));
     }
     Ok(())
@@ -572,6 +631,40 @@ pub(crate) fn normalize_generated_expr(table: &str, e: &mut ir::Expr) {
 
 fn expr_mentions(e: &ir::Expr, column: &str) -> bool {
     e.referenced_columns().iter().any(|c| c == column)
+}
+
+/// The position in `table.indexes` of the index that `USING INDEX` names, or the error when it
+/// can't back a primary key or unique constraint (`transformIndexConstraint`).
+pub(crate) fn constraint_index(table: &TableDef, index: &str) -> SqlResult<usize> {
+    let pos = table
+        .indexes
+        .iter()
+        .position(|i| i.name == index)
+        .ok_or_else(|| SqlError::new(code::UNDEFINED_OBJECT, format!("index \"{index}\" does not exist")))?;
+    if table.constraints.iter().any(|c| c.name == index) {
+        return Err(SqlError::new(
+            code::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            format!("index \"{index}\" is already associated with a constraint"),
+        ));
+    }
+    let idx = &table.indexes[pos];
+    if !idx.valid {
+        return Err(SqlError::new(code::OBJECT_NOT_IN_PREREQUISITE_STATE, format!("index \"{index}\" is not valid")));
+    }
+    let unusable = if !idx.unique {
+        Some(format!("\"{index}\" is not a unique index"))
+    } else if idx.predicate.is_some() {
+        Some(format!("\"{index}\" is a partial index"))
+    } else if !idx.exprs.is_empty() {
+        Some(format!("index \"{index}\" contains expressions"))
+    } else {
+        None
+    };
+    if let Some(msg) = unusable {
+        return Err(SqlError::new(code::WRONG_OBJECT_TYPE, msg)
+            .with_detail("Cannot create a primary key or unique constraint using such an index."));
+    }
+    Ok(pos)
 }
 
 /// Adds one constraint (and its backing index) to `table`. `rows` lets ALTER TABLE validate
@@ -649,34 +742,8 @@ pub fn add_constraint(
             return Err(SqlError::internal("NOT NULL constraints are handled before add_constraint"));
         }
         ir::TableConstraintKind::UsingIndex { primary, index } => {
-            let pos = table
-                .indexes
-                .iter()
-                .position(|i| &i.name == index)
-                .ok_or_else(|| SqlError::new(code::UNDEFINED_OBJECT, format!("index \"{index}\" does not exist")))?;
-            if table.constraints.iter().any(|c| &c.name == index) {
-                return Err(SqlError::new(
-                    code::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                    format!("index \"{index}\" is already associated with a constraint"),
-                ));
-            }
+            let pos = constraint_index(table, index)?;
             let idx = &table.indexes[pos];
-            if !idx.valid {
-                return Err(SqlError::new(code::OBJECT_NOT_IN_PREREQUISITE_STATE, format!("index \"{index}\" is not valid")));
-            }
-            let unusable = if !idx.unique {
-                Some(format!("\"{index}\" is not a unique index"))
-            } else if idx.predicate.is_some() {
-                Some(format!("\"{index}\" is a partial index"))
-            } else if !idx.exprs.is_empty() {
-                Some(format!("index \"{index}\" contains expressions"))
-            } else {
-                None
-            };
-            if let Some(msg) = unusable {
-                return Err(SqlError::new(code::WRONG_OBJECT_TYPE, msg)
-                    .with_detail("Cannot create a primary key or unique constraint using such an index."));
-            }
             if *primary && table.primary_key().is_some() {
                 return Err(SqlError::new(
                     code::INVALID_TABLE_DEFINITION,
@@ -720,16 +787,6 @@ pub fn add_constraint(
             }
             let include_cols = include.iter().map(|c| col_index(table, c)).collect::<SqlResult<Vec<_>>>()?;
             let nulls_not_distinct = matches!(kind, ir::TableConstraintKind::Unique { nulls_not_distinct: true, .. });
-            // Identical unique constraints are merged, as Postgres does.
-            if !primary
-                && table
-                    .indexes
-                    .iter()
-                    .any(|i| i.unique && i.exprs.is_empty() && i.columns == idx_cols && i.include == include_cols && i.predicate.is_none())
-                && cname.is_none()
-            {
-                return Ok(());
-            }
             if primary {
                 for &i in &idx_cols {
                     table.columns[i].not_null = true;
@@ -756,6 +813,7 @@ pub fn add_constraint(
                 nulls_not_distinct,
                 predicate: None,
                 clustered: false,
+                stattargets: Vec::new(),
                 replica: false,
                 reloptions: crate::reloptions::create(crate::reloptions::Target::Index(Some("btree")), reloptions)?,
                 valid: true,
@@ -787,10 +845,12 @@ pub fn add_constraint(
             };
             let name = cname.unwrap_or_else(|| choose_name(catalog, &schema, &used, &tname, &only, "check"));
             taken.push(name.clone());
+            let mut expr = e.clone();
+            qualify_regclass_literals(catalog, &Type::Bool, &mut expr);
             table.constraints.push(Constraint {
                 oid: 0,
                 name,
-                kind: ConstraintKind::Check { expr: e.clone() },
+                kind: ConstraintKind::Check { expr },
                 deferrable: false,
                 initially_deferred: false,
                 validated: !timing.not_valid,
@@ -812,8 +872,10 @@ pub fn add_constraint(
             let ref_name = parent.name.clone();
             let ref_q = QualName::new(&parent.schema, &parent.name);
             let ref_cols = if references.columns.is_empty() {
-                parent.primary_key().map(<[usize]>::to_vec).ok_or_else(|| {
-                    SqlError::new(code::INVALID_FOREIGN_KEY, format!("there is no primary key for referenced table \"{ref_name}\""))
+                // Not that of a partitioned table with partitions that lack it.
+                let unusable = parent.indexes.iter().any(|i| i.primary && !i.valid);
+                parent.primary_key().filter(|_| !unusable).map(<[usize]>::to_vec).ok_or_else(|| {
+                    SqlError::new(code::UNDEFINED_OBJECT, format!("there is no primary key for referenced table \"{ref_name}\""))
                 })?
             } else {
                 references
@@ -826,19 +888,23 @@ pub fn add_constraint(
                     })
                     .collect::<SqlResult<Vec<_>>>()?
             };
-            let mut sorted = ref_cols.clone();
-            sorted.sort_unstable();
-            let has_unique = parent.indexes.iter().any(|i| {
-                let mut c = i.columns.clone();
-                c.sort_unstable();
-                i.unique && i.valid && i.exprs.is_empty() && i.predicate.is_none() && c == sorted
-            });
-            if !has_unique {
+            if ref_cols.iter().enumerate().any(|(i, c)| ref_cols[..i].contains(c)) {
+                return Err(SqlError::new(code::INVALID_FOREIGN_KEY, "foreign key referenced-columns list must not contain duplicates"));
+            }
+            let primary = references.columns.is_empty();
+            if parent.fk_key_deferrable(&ref_cols, primary) {
+                let what = if primary { "primary key" } else { "unique constraint" };
+                return Err(SqlError::new(
+                    code::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    format!("cannot use a deferrable {what} for referenced table \"{ref_name}\""),
+                ));
+            }
+            let Some(ref_index) = parent.fk_index(&ref_cols, primary).map(|i| i.oid) else {
                 return Err(SqlError::new(
                     code::INVALID_FOREIGN_KEY,
                     format!("there is no unique constraint matching given keys for referenced table \"{ref_name}\""),
                 ));
-            }
+            };
             if ref_cols.len() != local.len() {
                 return Err(SqlError::new(
                     code::INVALID_FOREIGN_KEY,
@@ -846,7 +912,11 @@ pub fn add_constraint(
                 ));
             }
             let names: Vec<&str> = columns.iter().map(String::as_str).collect();
-            let name = cname.unwrap_or_else(|| choose_name(catalog, &schema, &used, &tname, &names, "fkey"));
+            let name = cname.unwrap_or_else(|| {
+                pgmem_catalog::choose_object_name(&tname, &names, "fkey", |n| {
+                    !used.iter().any(|u| u == n) && !constraint_name_in_schema(catalog, &schema, n)
+                })
+            });
             for (l, r) in local.iter().zip(&ref_cols) {
                 let (lt, rt) = (&table.columns[*l].ty, &parent.columns[*r].ty);
                 if crate::funcs::common_type(lt, rt).is_none() {
@@ -856,6 +926,23 @@ pub fn add_constraint(
                         parent.columns[*r].name,
                         lt.name(),
                         rt.name()
+                    )));
+                }
+                let collation = |t: &TableDef, slot: usize| column_collation_oid(&t.columns[slot].ty, t.columns[slot].collation);
+                let (lc, rc) = (collation(table, *l), collation(&parent, *r));
+                if lc != rc && [lc, rc].iter().any(|c| catalog.collation_by_oid(*c).is_some_and(|c| !c.deterministic)) {
+                    let shown = |oid| crate::collation::names(catalog, oid).map(|(_, n)| n).unwrap_or_default();
+                    return Err(SqlError::new(
+                        code::COLLATION_MISMATCH,
+                        format!("foreign key constraint \"{name}\" cannot be implemented"),
+                    )
+                    .with_detail(format!(
+                        "Key columns \"{}\" of the referencing table and \"{}\" of the referenced table have incompatible collations: \
+                         \"{}\" and \"{}\".  If either collation is nondeterministic, then both collations have to be the same.",
+                        table.columns[*l].name,
+                        parent.columns[*r].name,
+                        shown(lc),
+                        shown(rc)
                     )));
                 }
             }
@@ -883,6 +970,7 @@ pub fn add_constraint(
                     on_update: fk_action(references.on_update),
                     match_full: references.match_full,
                     delete_set_columns,
+                    ref_index,
                 },
                 deferrable: timing.deferrable,
                 initially_deferred: timing.initially_deferred,
@@ -918,7 +1006,13 @@ pub fn bind_create_view(b: &Binder, cv: &ir::CreateView) -> SqlResult<ViewDef> {
     }
     let reloptions = crate::reloptions::create(crate::reloptions::Target::View, &opts)?;
     let check_option = reloptions.iter().any(|o| o.starts_with("check_option="));
-    let def = ViewDef { oid: 0, schema, name, columns, query: (*cv.query).clone(), search_path, check_option, reloptions };
+    let column_type = |c: &crate::plan::OutCol| (if c.ty == Type::Unknown { Type::Text } else { c.ty.clone() }, c.typmod);
+    let column_types = bound.columns.iter().map(column_type).collect();
+    let columns_seen = crate::catalog_views::columns_seen(b.catalog, &cv.query, &search_path);
+    let mut query = (*cv.query).clone();
+    let constants = crate::enum_labels::store_reg_constants(b.catalog, &mut query)?;
+    let def =
+        ViewDef { oid: 0, schema, name, columns, column_types, query, constants, search_path, columns_seen, check_option, reloptions };
     if check_option {
         crate::views::check_option_allowed(b.catalog, &def)?;
     }
@@ -949,7 +1043,7 @@ pub fn bind_create_index(b: &Binder, ci: &ir::CreateIndex) -> SqlResult<Option<(
     let mut key_types = Vec::new();
     let mut key_options = Vec::new();
     let mut keys = Vec::new();
-    let mut bound_keys = Vec::new();
+    let mut immutable = true;
     for key in &ci.columns {
         // `key COLLATE name` is not part of the key: it sets the index's collation for it.
         let (inner, explicit) = split_collate(&key.expr);
@@ -963,34 +1057,27 @@ pub fn bind_create_index(b: &Binder, ci: &ir::CreateIndex) -> SqlResult<Option<(
             }
             e => {
                 let level = Level::new(physical_scope(&table, &table.name));
-                let (bound, ty) = b.bind_expr(e, &Ctx::new(&level).with_clause(Clause::Other))?;
-                if super::expr::contains_agg(&bound) {
-                    return Err(super::agg_misuse(Clause::Other, "aggregate functions"));
-                }
-                bound_keys.push(bound);
+                let ctx = Ctx::new(&level).with_clause(Clause::IndexKey);
+                let (bound, ty) = b.bind_expr(e, &ctx)?;
+                immutable &= !is_not_immutable(b, e, &bound, &ctx);
                 exprs.push(e.clone());
                 names.push(super::like::index_key_name(e));
                 ty
             }
         };
-        let inherent = key_collation(&table, &ty, inner);
+        let inherent = key_collation(b.catalog, &table, &ty, inner);
         let (collation, shown_collation) = match explicit {
             Some(name) => {
-                column_collation(&ty, name)?;
-                let oid = collation_oid(Some(name));
-                (oid, (oid != inherent).then(|| name.to_owned()))
+                crate::collation::resolve_for_column(b.catalog, &ty, name)?;
+                let oid = crate::collation::lookup(b.catalog, name)?;
+                (oid, oid != inherent)
             }
-            None => (inherent, None),
+            None => (inherent, false),
         };
         key_options.push(IndexKeyOptions { desc: key.desc, nulls_first: key.nulls_first.unwrap_or(key.desc), collation, shown_collation });
         key_types.push(ty);
     }
-    for key in &keys {
-        if !matches!(key, ir::Expr::Column(parts) if parts.len() == 1) && expr_calls_non_immutable_builtin(key) {
-            return Err(SqlError::new(code::INVALID_OBJECT_DEFINITION, "functions in index expression must be marked IMMUTABLE"));
-        }
-    }
-    if bound_keys.iter().any(|key| bound_expr_calls_non_immutable_user(b, key)) {
+    if !immutable {
         return Err(SqlError::new(code::INVALID_OBJECT_DEFINITION, "functions in index expression must be marked IMMUTABLE"));
     }
     let include = ci
@@ -1011,12 +1098,9 @@ pub fn bind_create_index(b: &Binder, ci: &ir::CreateIndex) -> SqlResult<Option<(
     }
     if let Some(p) = &ci.predicate {
         let level = Level::new(physical_scope(&table, &table.name));
-        let ctx = Ctx::new(&level).with_clause(Clause::Where);
+        let ctx = Ctx::new(&level).with_clause(Clause::IndexPredicate);
         let (bound, _) = b.bind_expr(p, &ctx)?;
-        if super::expr::contains_agg(&bound) {
-            return Err(super::agg_misuse(Clause::Where, "aggregate functions"));
-        }
-        if expr_calls_non_immutable_builtin(p) || bound_expr_calls_non_immutable_user(b, &bound) {
+        if is_not_immutable(b, p, &bound, &ctx) {
             return Err(SqlError::new(code::INVALID_OBJECT_DEFINITION, "functions in index predicate must be marked IMMUTABLE"));
         }
     }
@@ -1070,6 +1154,7 @@ pub fn bind_create_index(b: &Binder, ci: &ir::CreateIndex) -> SqlResult<Option<(
             nulls_not_distinct: ci.nulls_not_distinct,
             predicate: ci.predicate.clone(),
             clustered: false,
+            stattargets: Vec::new(),
             replica: false,
             reloptions,
             valid: true,
@@ -1151,12 +1236,16 @@ fn add_column_action(
     mut def: TableDef,
     if_not_exists: bool,
     column: &ir::ColumnDef,
-    has_rows: bool,
     state: &crate::eval::StatementState,
 ) -> SqlResult<AlterOutcome> {
     let tname = table.name.clone();
     if def.column_index(&column.name).is_some() {
         if if_not_exists {
+            state.notices.borrow_mut().push(crate::session::Notice {
+                severity: "NOTICE",
+                code: code::DUPLICATE_COLUMN,
+                message: format!("column \"{}\" of relation \"{tname}\" already exists, skipping", column.name),
+            });
             return Ok(AlterOutcome::Nothing);
         }
         return Err(SqlError::new(code::DUPLICATE_COLUMN, format!("column \"{}\" of relation \"{tname}\" already exists", column.name)));
@@ -1245,12 +1334,6 @@ fn add_column_action(
             col.missing = v;
         }
     }
-    if col.not_null && col.missing.is_null() && has_rows && !needs_rewrite {
-        return Err(SqlError::new(
-            code::NOT_NULL_VIOLATION,
-            format!("column \"{}\" of relation \"{tname}\" contains null values", col.name),
-        ));
-    }
     if crate::reloptions::column_needs_toast(&col) && !b.catalog.is_partitioned(def.oid) {
         def.has_toast_relation = true;
     }
@@ -1258,6 +1341,7 @@ fn add_column_action(
     let slot = def.columns.len() - 1;
     check_generated(b, &def, slot)?;
     let mut taken = Vec::new();
+    let mut constraints = Vec::new();
     for con in &column.constraints {
         let kind = match &con.kind {
             ir::ColumnConstraintKind::PrimaryKey => ir::TableConstraintKind::PrimaryKey(vec![column.name.clone()]),
@@ -1270,10 +1354,18 @@ fn add_column_action(
             }
             _ => continue,
         };
-        add_constraint(b, &mut def, con.name.clone(), &kind, true, &mut taken, (con.timing, &con.reloptions, &[]))?;
+        constraints.push(column_constraint(con, kind));
     }
-    let validate =
-        if needs_rewrite { Validation::ConvertColumn { slot, using: generated.map(|(expr, _)| expr) } } else { Validation::None };
+    for con in super::keys::merge_keys(constraints) {
+        add_constraint(b, &mut def, con.name, &con.kind, true, &mut taken, (con.timing, &con.reloptions, &con.include))?;
+    }
+    let validate = if needs_rewrite {
+        Validation::ConvertColumn { slot, using: generated.map(|(expr, _)| expr) }
+    } else if def.columns[slot].not_null {
+        Validation::NotNull(slot)
+    } else {
+        Validation::None
+    };
     Ok(AlterOutcome::Replace { def: Box::new(def), rename_from: None, sequences, validate })
 }
 
@@ -1281,7 +1373,6 @@ pub fn bind_alter_table(
     b: &Binder,
     table: &TableDef,
     action: &ir::AlterTableAction,
-    has_rows: bool,
     state: &crate::eval::StatementState,
 ) -> SqlResult<AlterOutcome> {
     let tname = table.name.clone();
@@ -1295,9 +1386,7 @@ pub fn bind_alter_table(
         | ir::AlterTableAction::RelOptions { .. } => {
             Err(SqlError::internal("ATTACH / DETACH PARTITION, [NO] INHERIT and SET / RESET are applied by the executor"))
         }
-        ir::AlterTableAction::AddColumn { if_not_exists, column } => {
-            add_column_action(b, table, def, *if_not_exists, column, has_rows, state)
-        }
+        ir::AlterTableAction::AddColumn { if_not_exists, column } => add_column_action(b, table, def, *if_not_exists, column, state),
         ir::AlterTableAction::DropColumn { name, if_exists, cascade } => {
             let Some(slot) = def.column_index(name) else {
                 if *if_exists {
@@ -1335,6 +1424,7 @@ pub fn bind_alter_table(
         | ir::AlterTableAction::SetIdentity { .. }
         | ir::AlterTableAction::DropIdentity { .. }
         | ir::AlterTableAction::EnableTrigger { .. }
+        | ir::AlterTableAction::EnableRule { .. }
         | ir::AlterTableAction::OwnerTo(_)
         | ir::AlterTableAction::SetStatistics { .. }
         | ir::AlterTableAction::SetStorage { .. }
@@ -1465,7 +1555,7 @@ pub fn bind_alter_table(
         }
         ir::AlterTableAction::AlterType { column, ty, collation, using } => {
             let slot = def.column_index(column).ok_or_else(|| not_found(column))?;
-            let (t, typmod) = resolve_type_name(b.catalog, ty)?;
+            let (t, typmod) = resolve_type_name(b.catalog, ty).map_err(|e| pseudo_type_column(column, ty, e))?;
             if def.columns[slot].identity.is_some() && !matches!(t, Type::Int2 | Type::Int4 | Type::Int8) {
                 return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, "identity column type must be smallint, integer, or bigint"));
             }
@@ -1484,7 +1574,7 @@ pub fn bind_alter_table(
                     )));
                 }
             }
-            let collation = collation.as_ref().map(|c| resolve_column_collation(b.catalog, &t, c)).transpose()?.flatten();
+            let collation = collation.as_ref().map(|c| crate::collation::resolve_for_column(b.catalog, &t, c)).transpose()?.flatten();
             let old = &def.columns[slot].ty;
             if using.is_none() && matches!(crate::cast::cast_context(old, &t), None | Some(crate::cast::CoercionContext::Explicit)) {
                 return Err(SqlError::datatype_mismatch(format!("column \"{column}\" cannot be cast automatically to type {}", t.name()))
@@ -1523,8 +1613,10 @@ pub fn bind_alter_table(
                 }
                 super::coerce_assignment(b, e, &ut, &t, typmod, column)?;
             }
+            convert_column_default(b, &mut def.columns[slot], &t)?;
             def.columns[slot].ty = t;
             def.columns[slot].typmod = typmod;
+            def.columns[slot].ndims = ty.attndims();
             def.columns[slot].collation = collation;
             // The column takes the new type's storage and compression defaults.
             def.columns[slot].storage = None;
@@ -1534,6 +1626,11 @@ pub fn bind_alter_table(
                 def.toast_reloptions.clear();
             }
             update_index_collations(b, &mut def, slot)?;
+            // Postgres rebuilds the column's indexes from their definitions, which do not
+            // include statistics targets.
+            for i in def.indexes.iter_mut().filter(|i| index_uses(i, slot, column)) {
+                i.stattargets.clear();
+            }
             let validate = if def.columns[slot].generated_kind == pgmem_ir::GeneratedKind::Virtual {
                 Validation::None
             } else {
@@ -1617,6 +1714,14 @@ pub fn bind_alter_table(
             let mut taken = Vec::new();
             let before = def.constraints.len();
             add_constraint(b, &mut def, con.name.clone(), &con.kind, false, &mut taken, (con.timing, &con.reloptions, &con.include))?;
+            // The columns of `ADD PRIMARY KEY` that were nullable (only with ONLY: see `alter_table`).
+            let mut occupied: Vec<String> = def.constraints.iter().map(|c| c.name.clone()).collect();
+            for (slot, old) in table.columns.iter().enumerate() {
+                if def.columns[slot].not_null && !old.not_null {
+                    let name = choose_not_null_name(b.catalog, &def.schema, &def.name, &old.name, &mut occupied);
+                    def.columns[slot].not_null_name = Some(name);
+                }
+            }
             // NOT VALID skips the existing rows (new ones are checked).
             let validate = match def.constraints.get(before) {
                 Some(c) if !con.timing.not_valid => Validation::Constraint(c.name.clone()),
@@ -1708,7 +1813,7 @@ pub fn bind_alter_table(
 
 /// Whether an index reads the column: as a key, an INCLUDE column, inside a key expression
 /// or in its partial-index predicate. Postgres drops such an index with the column.
-fn index_uses(i: &IndexDef, slot: usize, name: &str) -> bool {
+pub(crate) fn index_uses(i: &IndexDef, slot: usize, name: &str) -> bool {
     i.columns.contains(&slot) || i.include.contains(&slot) || i.exprs.iter().chain(i.predicate.iter()).any(|e| expr_mentions(e, name))
 }
 
@@ -1816,6 +1921,7 @@ fn add_exclusion(
         nulls_not_distinct: false,
         predicate: predicate.clone(),
         clustered: false,
+        stattargets: Vec::new(),
         replica: false,
         reloptions: index_reloptions,
         valid: true,
@@ -1832,6 +1938,72 @@ fn add_exclusion(
     Ok(())
 }
 
+/// Before `ALTER COLUMN ... TYPE new`: Postgres keeps the column's default (or generation
+/// expression) as an expression of the old type, without the coercion to it, and has it
+/// converted to the new one as an assignment converts it. Only a bare string constant took its
+/// type from the column, so it gets the old type written on it.
+fn convert_column_default(b: &Binder, col: &mut ColumnDef, new: &Type) -> SqlResult<()> {
+    let old = col.ty.base();
+    if col.identity.is_some() || old == new.base() {
+        return Ok(());
+    }
+    if let Some(d) = &col.default {
+        let from = match d {
+            ir::Expr::Literal(ir::Literal::Null) => return Ok(()),
+            ir::Expr::Literal(ir::Literal::String(_)) => old.clone(),
+            _ => {
+                let empty = Level::new(Scope::default());
+                b.deferring_conversions(|| b.bind_expr(d, &Ctx::new(&empty).with_clause(Clause::Default)))?.1
+            }
+        };
+        if crate::cast::cast_context(&from, new).is_none_or(|c| c > crate::cast::CoercionContext::Assignment)
+            && crate::usercast::find(b.catalog, &from, new, crate::cast::CoercionContext::Assignment).is_none()
+        {
+            return Err(SqlError::datatype_mismatch(format!(
+                "default for column \"{}\" cannot be cast automatically to type {}",
+                col.name,
+                new.name()
+            )));
+        }
+    }
+    for e in [&mut col.default, &mut col.generated].into_iter().flatten() {
+        if let ir::Expr::Literal(ir::Literal::String(_)) = e
+            && let Some(mut ty) = crate::usertypes::type_name_of(b.catalog, &old)
+        {
+            // The input function of interval alone also applies the modifier.
+            if old == Type::Interval && col.typmod >= 0 {
+                ty.modifiers = vec![i64::from(col.typmod)];
+            }
+            *e = ir::Expr::Cast { expr: Box::new(std::mem::replace(e, ir::Expr::Default)), ty };
+        }
+    }
+    Ok(())
+}
+
+/// Whether a default calls a volatile function (`contain_volatile_functions`).
+pub(crate) fn expr_is_volatile(catalog: &Catalog, e: &ir::Expr) -> bool {
+    calls_volatile(catalog, e, |_| true)
+}
+
+/// Whether it calls a volatile function other than `nextval`
+/// (`contain_volatile_functions_not_nextval`).
+pub(crate) fn expr_is_volatile_not_nextval(catalog: &Catalog, e: &ir::Expr) -> bool {
+    calls_volatile(catalog, e, |name| name != "nextval")
+}
+
+fn calls_volatile(catalog: &Catalog, e: &ir::Expr, counts: impl Fn(&str) -> bool) -> bool {
+    let mut volatile = false;
+    e.walk(&mut |e| {
+        if let ir::Expr::Function(f) = e {
+            let name = f.name.base();
+            volatile |= counts(name)
+                && (crate::catalog_views::builtin_function_volatile(name)
+                    || catalog.functions().any(|def| def.name == name && def.volatility == 'v'));
+        }
+    });
+    volatile
+}
+
 /// True for literal-only expressions (no function calls), which can serve as fast defaults.
 fn is_constant_expr(e: &ir::Expr) -> bool {
     match e {
@@ -1843,9 +2015,24 @@ fn is_constant_expr(e: &ir::Expr) -> bool {
     }
 }
 
+/// The error for column `column` of a type pgmem does not find: `CheckAttributeType`'s when the
+/// name is a trigger pseudo-type.
+fn pseudo_type_column(column: &str, ty: &ir::TypeName, e: SqlError) -> SqlError {
+    if e.code != code::UNDEFINED_OBJECT
+        || ty.schema.is_some()
+        || ty.array_dims != 0
+        || !matches!(ty.name.as_str(), "trigger" | "event_trigger")
+    {
+        return e;
+    }
+    SqlError::new(code::INVALID_TABLE_DEFINITION, format!("column \"{column}\" has pseudo-type {}", ty.name))
+}
+
 /// The collations pgmem knows (Postgres' builtin ones): name and OID.
-const DEFAULT_COLLATION: u32 = 100;
-pub const COLLATIONS: &[(&str, u32)] = &[("default", 100), ("C", 950), ("POSIX", 951), ("ucs_basic", 962), ("pg_c_utf8", 811)];
+pub(crate) const DEFAULT_COLLATION: u32 = 100;
+pub(crate) const C_COLLATION: u32 = 950;
+pub const COLLATIONS: &[(&str, u32)] =
+    &[("default", 100), ("C", 950), ("POSIX", 951), ("ucs_basic", 962), ("pg_c_utf8", 811), ("unicode", 963), ("pg_unicode_fast", 6411)];
 
 fn key_column_missing(name: &str) -> SqlError {
     SqlError::new(code::UNDEFINED_COLUMN, format!("column \"{name}\" named in key does not exist"))
@@ -1855,61 +2042,52 @@ fn key_column_missing(name: &str) -> SqlError {
 /// The column names of an index's default name (`ChooseIndexColumnNames`): the key columns,
 /// then the `INCLUDE` ones, each repeat of a name getting a number (`a`, `a1`).
 pub fn index_name_columns(keys: impl IntoIterator<Item = String>, include: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for base in keys.into_iter().chain(include.iter().cloned()) {
-        let mut name = base.clone();
-        let mut n = 0;
-        while out.contains(&name) {
-            n += 1;
-            name = format!("{base}{n}");
-        }
-        out.push(name);
-    }
-    out
+    pgmem_catalog::choose_index_column_names(keys.into_iter().chain(include.iter().cloned()))
 }
 
 /// Whether values of `ty` have a collation (strings, `citext`, and arrays of them).
-fn collatable(ty: &Type) -> bool {
+pub(crate) fn collatable(ty: &Type) -> bool {
     let base = ty.base();
-    let elem = base.element().cloned().unwrap_or(base);
+    let elem = base.element().map_or_else(|| base.clone(), Type::base);
     elem.is_string() || elem == Type::CiText || elem == Type::Name
-}
-
-/// `pg_collation.oid` of a collation name; None is the default collation.
-pub fn collation_oid(name: Option<&str>) -> u32 {
-    let name = name.unwrap_or("default");
-    COLLATIONS.iter().find(|(n, _)| *n == name).map_or(DEFAULT_COLLATION, |(_, oid)| *oid)
 }
 
 /// A column's effective collation OID: its own `COLLATE`, else its type's (a domain's
 /// `typcollation`, 100 for plain strings, 0 when the type has none).
-pub fn column_collation_oid(ty: &Type, own: Option<&str>) -> u32 {
-    match own {
-        Some(name) => collation_oid(Some(name)),
-        None => crate::catalog_views::type_storage(ty).4,
-    }
+pub fn column_collation_oid(ty: &Type, own: Option<u32>) -> u32 {
+    own.unwrap_or_else(|| crate::catalog_views::type_storage(ty).4)
 }
 
 /// The collation an index key sorts with when it has no `COLLATE` of its own
-/// (`exprCollation`): that of the column it is, or of the first column with a collation that an
-/// expression reads; 0 for a type without collations.
-fn key_collation(table: &TableDef, ty: &Type, key: &ir::Expr) -> u32 {
+/// (`exprCollation`): one a `COLLATE` inside the expression gives, else that of the column it is,
+/// or of the first column with a collation that an expression reads; 0 for a type without
+/// collations.
+pub(crate) fn key_collation(cat: &Catalog, table: &TableDef, ty: &Type, key: &ir::Expr) -> u32 {
     if !collatable(ty) {
         return 0;
+    }
+    let mut explicit = None;
+    key.walk(&mut |e| {
+        if let ir::Expr::Collate { collation, .. } = e {
+            explicit = explicit.or_else(|| crate::collation::find(cat, collation).ok().flatten());
+        }
+    });
+    if let Some(oid) = explicit {
+        return oid;
     }
     let column = key.referenced_columns().into_iter().find_map(|n| {
         table.column_index(&n).and_then(|i| {
             let col = &table.columns[i];
-            let oid = column_collation_oid(&col.ty, col.collation.as_deref());
+            let oid = column_collation_oid(&col.ty, col.collation);
             (oid != 0).then_some(oid)
         })
     });
-    column.unwrap_or(DEFAULT_COLLATION)
+    column.unwrap_or(crate::collation::DEFAULT_COLLATION)
 }
 
 /// The key and collation of `expr COLLATE name` (the outermost `COLLATE` wins); `expr` itself
 /// when there is none.
-fn split_collate(expr: &ir::Expr) -> (&ir::Expr, Option<&str>) {
+fn split_collate(expr: &ir::Expr) -> (&ir::Expr, Option<&ir::ObjectName>) {
     match expr {
         ir::Expr::Collate { expr: inner, collation } => {
             let (inner, _) = split_collate(inner);
@@ -1917,12 +2095,6 @@ fn split_collate(expr: &ir::Expr) -> (&ir::Expr, Option<&str>) {
         }
         e => (e, None),
     }
-}
-
-/// The name `information_schema` shows for a collation OID: None for no collation and for the
-/// database default.
-pub fn collation_name(oid: u32) -> Option<&'static str> {
-    COLLATIONS.iter().find(|(_, o)| *o == oid && *o != DEFAULT_COLLATION).map(|(n, _)| *n)
 }
 
 /// After a column's type or collation changed, its indexes are rebuilt by the type change:
@@ -1938,7 +2110,7 @@ fn update_index_collations(b: &Binder, def: &mut TableDef, slot: usize) -> SqlRe
             for (k, &c) in idx.columns.iter().enumerate() {
                 if c == slot {
                     let col = &def.columns[slot];
-                    updates.push((i, k, column_collation_oid(&col.ty, col.collation.as_deref()), col.ty.clone()));
+                    updates.push((i, k, column_collation_oid(&col.ty, col.collation), col.ty.clone()));
                 }
             }
             continue;
@@ -1957,66 +2129,26 @@ fn update_index_collations(b: &Binder, def: &mut TableDef, slot: usize) -> SqlRe
                 });
                 let b2 = Binder::new(catalog, &[]);
                 let level = Level::new(physical_scope(def, &def.name));
-                let (_, ty) = b2.bind_expr(key, &Ctx::new(&level).with_clause(Clause::Other))?;
+                let (_, ty) = b2.bind_expr(key, &Ctx::new(&level).with_clause(Clause::IndexKey))?;
                 ty
             };
-            let inherent = key_collation(def, &key_ty, key);
+            let inherent = key_collation(b.catalog, def, &key_ty, key);
             updates.push((i, k, inherent, key_ty));
         }
     }
     for (i, k, inherent, key_ty) in updates {
         let Some(options) = def.indexes[i].key_options.get_mut(k) else { continue };
         if inherent == 0 {
-            if options.shown_collation.is_some() {
+            if options.shown_collation {
                 return Err(SqlError::datatype_mismatch(format!("collations are not supported by type {}", key_ty.name())));
             }
             options.collation = 0;
-            options.shown_collation = None;
-        } else if options.shown_collation.is_some() && options.collation == inherent {
-            options.shown_collation = None;
-        } else if options.shown_collation.is_none() {
+            options.shown_collation = false;
+        } else if options.shown_collation && options.collation == inherent {
+            options.shown_collation = false;
+        } else if !options.shown_collation {
             options.collation = inherent;
         }
     }
     Ok(())
-}
-
-/// Validates `COLLATE schema.name` on a column of type `ty`: None for a plain type's default
-/// collation, Some("default") when an explicit DEFAULT overrides a domain's other collation.
-pub fn resolve_column_collation(cat: &Catalog, ty: &Type, name: &ir::ObjectName) -> SqlResult<Option<String>> {
-    let base = name.base();
-    if let Some(schema) = name.schema() {
-        if !cat.schema_exists(schema) {
-            return Err(pgmem_catalog::undefined_schema(schema));
-        }
-        if schema != "pg_catalog" {
-            return Err(SqlError::new(
-                code::UNDEFINED_OBJECT,
-                format!("collation \"{schema}.{base}\" for encoding \"UTF8\" does not exist"),
-            ));
-        }
-    }
-    check_collation(ty, name.schema(), base)
-}
-
-fn check_collation(ty: &Type, schema: Option<&str>, collation: &str) -> SqlResult<Option<String>> {
-    let shown = match schema {
-        Some(schema) => format!("{schema}.{collation}"),
-        None => collation.to_owned(),
-    };
-    if !COLLATIONS.iter().any(|(n, _)| *n == collation) {
-        return Err(SqlError::new(code::UNDEFINED_OBJECT, format!("collation \"{shown}\" for encoding \"UTF8\" does not exist")));
-    }
-    if !collatable(ty) {
-        return Err(SqlError::datatype_mismatch(format!("collations are not supported by type {}", ty.name())));
-    }
-    if collation == "default" && column_collation_oid(ty, None) != DEFAULT_COLLATION {
-        return Ok(Some("default".to_owned()));
-    }
-    Ok((collation != "default").then(|| collation.to_owned()))
-}
-
-/// Validates an unqualified `COLLATE name` on a column of type `ty`.
-pub fn column_collation(ty: &Type, collation: &str) -> SqlResult<Option<String>> {
-    check_collation(ty, None, collation)
 }

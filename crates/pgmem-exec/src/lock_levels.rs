@@ -17,12 +17,20 @@ pub const SHARE_ROW_EXCLUSIVE: TableLockMode = 6;
 pub const EXCLUSIVE: TableLockMode = 7;
 pub const ACCESS_EXCLUSIVE: TableLockMode = 8;
 
-/// A table and, as the planner opens them, its indexes; a partitioned table with every
-/// partition below it (pgmem does not prune partitions at plan time).
-pub fn table_with_indexes(catalog: &Catalog, table: &TableDef, mode: TableLockMode, out: &mut Vec<(Oid, TableLockMode)>) {
+/// A table and, as the planner opens them, its indexes; a partitioned table with the
+/// partitions below it that `reachable` names (`partition_prune`: those its WHERE clause does
+/// not rule out), every one without it.
+pub fn table_with_indexes(
+    catalog: &Catalog,
+    table: &TableDef,
+    mode: TableLockMode,
+    reachable: Option<&[std::sync::Arc<TableDef>]>,
+    out: &mut Vec<(Oid, TableLockMode)>,
+) {
     out.push((table.oid, mode));
     out.extend(table.indexes.iter().map(|i| (i.oid, mode)));
-    for part in catalog.partition_descendants(table.oid) {
+    let partitions = reachable.map_or_else(|| catalog.partition_descendants(table.oid), <[_]>::to_vec);
+    for part in partitions {
         out.push((part.oid, mode));
         out.extend(part.indexes.iter().map(|i| (i.oid, mode)));
     }
@@ -77,10 +85,41 @@ fn cannot_lock(name: &str, what: &str) -> SqlError {
         .with_detail(format!("This operation is not supported for {what}."))
 }
 
-/// The lock level of one ALTER TABLE subcommand on the altered table (`AlterTableGetLockLevel`).
+/// Storage parameters that need ACCESS EXCLUSIVE to change (`reloptions.c`, PostgreSQL 18:
+/// every other parameter is set at SHARE UPDATE EXCLUSIVE).
+const ACCESS_EXCLUSIVE_OPTIONS: [&str; 9] = [
+    "autosummarize",
+    "user_catalog_table",
+    "fastupdate",
+    "security_barrier",
+    "security_invoker",
+    "pages_per_range",
+    "gin_pending_list_limit",
+    "buffering",
+    "check_option",
+];
+
+/// The lock level of `SET (...)` / `RESET (...)` (`AlterTableGetRelOptionsLockLevel`): the
+/// strongest of the parameters', ACCESS EXCLUSIVE for an empty list.
+fn relopts_level(options: &[ir::RelOption]) -> TableLockMode {
+    if options.is_empty() || options.iter().any(|o| ACCESS_EXCLUSIVE_OPTIONS.contains(&o.name.as_str())) {
+        ACCESS_EXCLUSIVE
+    } else {
+        SHARE_UPDATE_EXCLUSIVE
+    }
+}
+
+/// The lock level of one ALTER TABLE subcommand on the altered table (`AlterTableGetLockLevel`
+/// of PostgreSQL 18, checked against a running server's `pg_locks`). Subcommands not listed
+/// are ACCESS EXCLUSIVE, as in PostgreSQL; the statement's level is the strongest of them,
+/// at least SHARE UPDATE EXCLUSIVE.
 fn alter_action_level(a: &AlterTableAction) -> TableLockMode {
     match a {
-        AlterTableAction::ValidateConstraint { .. } | AlterTableAction::AttachPartition { .. } => SHARE_UPDATE_EXCLUSIVE,
+        AlterTableAction::ValidateConstraint { .. }
+        | AlterTableAction::AttachPartition { .. }
+        | AlterTableAction::SetStatistics { .. }
+        | AlterTableAction::ClusterOn(_) => SHARE_UPDATE_EXCLUSIVE,
+        AlterTableAction::RelOptions { options, .. } => relopts_level(options),
         AlterTableAction::EnableTrigger { .. } => SHARE_ROW_EXCLUSIVE,
         AlterTableAction::AddConstraint(c) if is_foreign_key(c) => SHARE_ROW_EXCLUSIVE,
         _ => ACCESS_EXCLUSIVE,
@@ -98,6 +137,85 @@ fn foreign_table(c: &ir::TableConstraint) -> Option<&ir::ObjectName> {
     }
 }
 
+/// The tables a column's `REFERENCES` name.
+fn column_references(column: &ir::ColumnDef) -> impl Iterator<Item = &ir::ObjectName> {
+    column.constraints.iter().filter_map(|c| match &c.kind {
+        ir::ColumnConstraintKind::References(r) => Some(&r.table),
+        _ => None,
+    })
+}
+
+/// The tables below the altered one that an ALTER TABLE subcommand without `ONLY` changes too, and so
+/// locks as it locks that one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Reach {
+    Table,
+    Partitions,
+    /// Partitions and inheritance children.
+    Children,
+}
+
+/// How far a subcommand reaches (`ATPrepCmd` of PostgreSQL 18, checked against a running server's
+/// `pg_locks`). Every ADD CONSTRAINT locks the children, whether they get the constraint or not.
+fn reach(catalog: &Catalog, table: &TableDef, a: &AlterTableAction) -> Reach {
+    use AlterTableAction as A;
+    let children_if = |yes: bool| if yes { Reach::Children } else { Reach::Table };
+    match a {
+        A::AddColumn { .. }
+        | A::DropColumn { .. }
+        | A::RenameColumn { .. }
+        | A::AddConstraint(_)
+        | A::SetDefault { .. }
+        | A::DropDefault { .. }
+        | A::AlterType { .. }
+        | A::SetExpression { .. }
+        | A::DropExpression { .. }
+        | A::SetStatistics { .. }
+        | A::SetStorage { .. } => Reach::Children,
+        A::SetNotNull { column } => children_if(!table.column(column).is_some_and(|c| c.not_null && c.not_null_validated)),
+        A::DropNotNull { column } => children_if(table.column(column).is_some_and(|c| c.not_null && !c.not_null_no_inherit)),
+        A::DropConstraint { name, .. } if !crate::inherit::renames_children(catalog, table, name) => Reach::Partitions,
+        A::DropConstraint { .. } => Reach::Children,
+        A::RenameConstraint { old, .. } => children_if(crate::inherit::renames_children(catalog, table, old)),
+        A::ValidateConstraint { name } if is_validated(table, name) => Reach::Table,
+        A::ValidateConstraint { name } if crate::inherit::renames_children(catalog, table, name) => Reach::Children,
+        A::ValidateConstraint { .. } => Reach::Partitions,
+        A::EnableTrigger { name, internal, .. } if toggles_row_trigger(catalog, table, name.as_deref(), *internal) => Reach::Partitions,
+        A::AlterConstraint { .. } | A::AddIdentity { .. } | A::SetIdentity { .. } | A::DropIdentity { .. } => Reach::Partitions,
+        _ => Reach::Table,
+    }
+}
+
+/// Whether `{ENABLE | DISABLE} TRIGGER {name | ALL | USER}` changes a row trigger, whose clones on
+/// the partitions follow (`EnableDisableTrigger`). `ALL` (`internal`) includes those of foreign keys,
+/// on both tables, and of deferrable unique and exclusion constraints.
+fn toggles_row_trigger(catalog: &Catalog, table: &TableDef, name: Option<&str>, internal: bool) -> bool {
+    use pgmem_catalog::ConstraintKind as K;
+    catalog.table_triggers(table.oid).iter().any(|t| t.for_each_row && name.is_none_or(|n| n == t.name))
+        || internal
+            && (table.constraints.iter().any(|c| match c.kind {
+                K::ForeignKey { .. } => true,
+                K::Check { .. } => false,
+                _ => c.deferrable,
+            }) || is_referenced(catalog, table))
+}
+
+/// Whether a foreign key refers to `table`, or to a table it is a partition of (`addFkRecurseReferenced`).
+fn is_referenced(catalog: &Catalog, table: &TableDef) -> bool {
+    let mut names = vec![table.qualified()];
+    names.extend(catalog.partition_ancestors(table.oid).into_iter().filter_map(|a| catalog.table_by_oid(a)).map(|t| t.qualified()));
+    let refers = |c: &pgmem_catalog::Constraint| matches!(&c.kind, pgmem_catalog::ConstraintKind::ForeignKey { ref_table, .. } if names.contains(ref_table));
+    catalog.tables().any(|t| t.constraints.iter().any(refers))
+}
+
+/// Whether the constraint `name` of `table` holds for every row already.
+fn is_validated(table: &TableDef, name: &str) -> bool {
+    match table.constraints.iter().find(|c| c.name == name) {
+        Some(c) => c.validated,
+        None => table.live_columns().all(|(_, c)| c.not_null_validated || crate::inherit::not_null_name(table, c) != name),
+    }
+}
+
 fn relation_oid(catalog: &Catalog, name: &ir::ObjectName) -> Option<Oid> {
     catalog.find_relation(name).ok().flatten().map(|r| r.oid())
 }
@@ -109,19 +227,40 @@ fn table_of(catalog: &Catalog, name: &ir::ObjectName) -> Option<std::sync::Arc<T
     }
 }
 
+/// Those of [`ddl_locks`] a `CREATE TABLE` has when it waits for its name: the parents' and `LIKE`
+/// tables'. Postgres locks the default partition and the tables of foreign keys later.
+pub fn locks_before_name(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode)> {
+    let mut l = Locks { catalog, out: Vec::new() };
+    if let Statement::CreateTable(ct) = stmt {
+        l.parents(ct);
+    }
+    l.out
+}
+
 /// The locks a DDL statement takes on relations that exist before it runs.
 pub fn ddl_locks(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode)> {
     let mut l = Locks { catalog, out: Vec::new() };
     match stmt {
         Statement::AlterTable(at) => l.alter_table(at),
-        Statement::CreateIndex(ci) => l.on(&ci.table, if ci.concurrently { SHARE_UPDATE_EXCLUSIVE } else { SHARE }),
-        Statement::CreateTrigger(ct) => l.on(&ct.table, SHARE_ROW_EXCLUSIVE),
-        Statement::DropTrigger { table, .. } => {
+        Statement::CreateTable(ct) => l.create_table(ct),
+        Statement::AlterDomain(ad) => l.alter_domain(ad),
+        Statement::AlterType(at) => l.alter_type(at),
+        Statement::CreateStatistics(cs) => cs.tables.iter().for_each(|t| l.on(t, SHARE_UPDATE_EXCLUSIVE)),
+        Statement::CreatePolicy(cp) => l.on(&cp.table, ACCESS_EXCLUSIVE),
+        Statement::AlterPolicy(ap) => l.on(&ap.table, ACCESS_EXCLUSIVE),
+        Statement::DropPolicy { table, .. } => l.on(table, ACCESS_EXCLUSIVE),
+        Statement::CreateIndex(ci) => l.create_index(ci),
+        // A row trigger is cloned to the partitions (`CreateTriggerFiringOn`).
+        Statement::CreateTrigger(ct) => l.trigger(&ct.table, SHARE_ROW_EXCLUSIVE, ct.for_each_row),
+        Statement::DropTrigger { name, table, .. } => l.drop_trigger(name, table),
+        // `renametrig` locks every partition, also for a statement trigger, which has no clones.
+        Statement::RenameTrigger { table, .. } => l.trigger(table, ACCESS_EXCLUSIVE, true),
+        Statement::RenameRule { table, .. } | Statement::DropRule { table, .. } => {
             l.on(table, ACCESS_EXCLUSIVE);
-            l.on(table, ACCESS_SHARE);
         }
-        Statement::RenameTrigger { table, .. } => l.on(table, ACCESS_EXCLUSIVE),
+        Statement::CreateRule(cr) => l.create_rule(cr),
         Statement::Comment { target, name, .. } => l.comment(target, name),
+        Statement::AlterRelOptions { name, options, .. } => l.on(name, relopts_level(options)),
         Statement::RenameIndex { name, .. } => l.on(name, SHARE_UPDATE_EXCLUSIVE),
         Statement::RenameView { name, .. } | Statement::SetSchema { name, .. } => l.on(name, ACCESS_EXCLUSIVE),
         Statement::AlterOwner {
@@ -138,14 +277,31 @@ pub fn ddl_locks(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode
         Statement::Truncate(t) => {
             for (i, n) in t.tables.iter().enumerate() {
                 if let Some(def) = table_of(catalog, n) {
-                    table_with_indexes(catalog, &def, ACCESS_EXCLUSIVE, &mut l.out);
+                    table_with_indexes(catalog, &def, ACCESS_EXCLUSIVE, None, &mut l.out);
                     if !t.only.get(i).copied().unwrap_or(false) {
                         inherit_children(catalog, def.oid, ACCESS_EXCLUSIVE, &mut l.out);
                     }
                 }
             }
+            if t.cascade {
+                for def in crate::ddl::truncate_cascade(catalog, t) {
+                    table_with_indexes(catalog, &def, ACCESS_EXCLUSIVE, Some(&[]), &mut l.out);
+                }
+            }
+        }
+        Statement::Drop(d) if matches!(d.object_type, ir::ObjectType::Type | ir::ObjectType::Domain) => {
+            if d.cascade {
+                let types: Vec<Oid> = d.names.iter().filter_map(|n| catalog.lookup_type(n).ok().flatten()).map(|t| t.oid).collect();
+                l.drop_types(&types);
+            }
         }
         Statement::Drop(d) => l.drop(&d.names, d.concurrently),
+        Statement::DropCollation { names, cascade: true, .. } => l.drop_collations(names),
+        Statement::Cluster { table, .. } => {
+            if let Some(def) = table_of(catalog, table) {
+                table_with_indexes(catalog, &def, ACCESS_EXCLUSIVE, None, &mut l.out);
+            }
+        }
         // Parse analysis of a view's query locks the relations it reads.
         Statement::CreateView(cv) if !cv.materialized => {
             for n in crate::views::referenced_relations(&cv.query) {
@@ -153,6 +309,9 @@ pub fn ddl_locks(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode
             }
             if cv.or_replace {
                 l.on(&cv.name, ACCESS_EXCLUSIVE);
+                if let Some(view) = relation_oid(catalog, &cv.name) {
+                    l.stored_rows(view);
+                }
             }
         }
         _ => {}
@@ -172,25 +331,59 @@ impl Locks<'_> {
         }
     }
 
+    /// The table of a trigger, with its partitions when they have clones of the trigger.
+    fn trigger(&mut self, table: &ir::ObjectName, mode: TableLockMode, cloned: bool) {
+        self.on(table, mode);
+        if let (true, Some(t)) = (cloned, table_of(self.catalog, table)) {
+            self.partitions(t.oid, mode);
+        }
+    }
+
+    /// The table is opened to look for the trigger; only one that exists takes the stronger lock.
+    fn drop_trigger(&mut self, name: &str, table: &ir::ObjectName) {
+        let triggers = relation_oid(self.catalog, table).map(|t| self.catalog.table_triggers(t)).unwrap_or_default();
+        if let Some(t) = triggers.iter().find(|t| t.name == name) {
+            self.trigger(table, ACCESS_EXCLUSIVE, t.for_each_row);
+        }
+        self.on(table, ACCESS_SHARE);
+    }
+
     /// The strongest subcommand's level on the table, plus the other tables subcommands lock.
     fn alter_table(&mut self, at: &ir::AlterTable) {
         if let Some(level) = at.actions.iter().map(alter_action_level).max() {
             self.on(&at.name, level);
+            if let (false, Some(t)) = (at.only, table_of(self.catalog, &at.name)) {
+                self.altered_children(&t, &at.actions, level);
+            }
+        }
+        if at.actions.iter().any(|a| matches!(a, AlterTableAction::AddColumn { .. } | AlterTableAction::DropColumn { .. }))
+            && let Some(t) = table_of(self.catalog, &at.name)
+        {
+            self.stored_rows(t.oid);
+            if !at.only {
+                self.catalog.inherit_descendants(t.oid).iter().for_each(|c| self.stored_rows(c.oid));
+                self.catalog.partition_descendants(t.oid).iter().for_each(|p| self.stored_rows(p.oid));
+            }
         }
         for a in &at.actions {
             match a {
                 AlterTableAction::AddConstraint(c) => {
                     if let Some(ft) = foreign_table(c) {
                         self.on(&at.name, ACCESS_SHARE);
-                        self.on(ft, SHARE_ROW_EXCLUSIVE);
-                        self.on(ft, ACCESS_SHARE);
-                        if let Some(t) = table_of(self.catalog, ft) {
-                            self.out.extend(t.indexes.iter().filter(|i| i.primary).map(|i| (i.oid, ACCESS_SHARE)));
-                        }
+                        self.referenced(ft);
                     }
+                }
+                AlterTableAction::AddColumn { column, .. } => {
+                    column_references(column).for_each(|ft| self.referenced(ft));
                 }
                 AlterTableAction::AttachPartition { partition, .. } => {
                     self.on(partition, ACCESS_EXCLUSIVE);
+                    // Its partitions' rows are checked against the bound too.
+                    if let Some(t) = table_of(self.catalog, partition) {
+                        self.out.extend(self.catalog.partition_descendants(t.oid).iter().map(|d| (d.oid, ACCESS_EXCLUSIVE)));
+                    }
+                    self.default_partition(&at.name);
+                    self.foreign_keys_of(&at.name);
                     // Attaching the partition's indexes to the parent's.
                     if let Some(t) = table_of(self.catalog, &at.name) {
                         self.out.extend(t.indexes.iter().map(|i| (i.oid, SHARE_UPDATE_EXCLUSIVE)));
@@ -199,6 +392,177 @@ impl Locks<'_> {
                 AlterTableAction::DetachPartition { partition } => self.on(partition, ACCESS_EXCLUSIVE),
                 _ => {}
             }
+        }
+    }
+
+    /// The children of `table` that `actions` change too, at the statement's `level`.
+    fn altered_children(&mut self, table: &TableDef, actions: &[AlterTableAction], level: TableLockMode) {
+        let reach = actions.iter().map(|a| reach(self.catalog, table, a)).max().unwrap_or(Reach::Table);
+        if reach == Reach::Children {
+            self.out.extend(self.catalog.inherit_descendants(table.oid).iter().map(|c| (c.oid, level)));
+        }
+        if reach >= Reach::Partitions {
+            self.partitions(table.oid, level);
+        }
+    }
+
+    fn partitions(&mut self, parent: Oid, mode: TableLockMode) {
+        self.out.extend(self.catalog.partition_descendants(parent).iter().map(|p| (p.oid, mode)));
+    }
+
+    /// The table a new foreign key refers to, with its partitions: their rows must stay.
+    fn referenced(&mut self, name: &ir::ObjectName) {
+        if let Some(t) = table_of(self.catalog, name) {
+            self.out.extend([(t.oid, SHARE_ROW_EXCLUSIVE), (t.oid, ACCESS_SHARE)]);
+            self.out.extend(t.indexes.iter().filter(|i| i.primary).map(|i| (i.oid, ACCESS_SHARE)));
+            self.partitions(t.oid, SHARE_ROW_EXCLUSIVE);
+        }
+    }
+
+    /// The tables the foreign keys of `parent` refer to, which a new partition of it gets too
+    /// (`CloneFkReferencing`).
+    fn foreign_keys_of(&mut self, parent: &ir::ObjectName) {
+        let Some(parent) = table_of(self.catalog, parent) else { return };
+        for c in &parent.constraints {
+            if let pgmem_catalog::ConstraintKind::ForeignKey { ref_table, .. } = &c.kind
+                && let Some(t) = self.catalog.table_q(ref_table)
+            {
+                self.out.push((t.oid, SHARE_ROW_EXCLUSIVE));
+                self.partitions(t.oid, SHARE_ROW_EXCLUSIVE);
+            }
+        }
+    }
+
+    /// The tables that store values of a composite or row type whose fields are to change.
+    fn stored_values(&mut self, rowtype: Oid) {
+        let tables = crate::rowtype_deps::stored_in(self.catalog, rowtype);
+        self.out.extend(tables.into_iter().map(|(t, _)| (t, crate::rowtype_deps::REWRITE_LOCK)));
+    }
+
+    fn stored_rows(&mut self, relation: Oid) {
+        self.stored_values(crate::catalog_views::rowtype_oid_of(relation));
+    }
+
+    /// The tables whose values of the type gain or lose an attribute.
+    fn alter_type(&mut self, at: &ir::AlterType) {
+        use ir::TypeAttributeAction as A;
+        if let ir::AlterTypeAction::Attributes(actions) = &at.action
+            && actions.iter().any(|a| matches!(a, A::Add { .. } | A::Drop { .. }))
+            && let Ok(Some(ty)) = self.catalog.lookup_type(&at.name)
+        {
+            self.stored_values(ty.oid);
+        }
+    }
+
+    /// What `DROP TYPE ... CASCADE` takes columns and attributes from: the tables, and those that store
+    /// values of their row types or of the composite types.
+    fn drop_types(&mut self, types: &[Oid]) {
+        let mut listed = Vec::new();
+        types.iter().for_each(|t| crate::typeddl::listed_objects(self.catalog, *t, &[], &mut listed));
+        for (oid, _) in listed.into_iter().filter(|(_, column)| *column != 0) {
+            self.lose_field(oid);
+        }
+    }
+
+    /// The table or composite type's relation `oid` loses a column or attribute.
+    fn lose_field(&mut self, oid: Oid) {
+        if let Some(ty) = self.catalog.composite_by_relid(oid) {
+            self.stored_values(ty.oid);
+        } else if self.catalog.table_by_oid(oid).is_some() {
+            self.out.push((oid, ACCESS_EXCLUSIVE));
+            self.stored_rows(oid);
+        }
+    }
+
+    /// [`Locks::drop_types`] for `DROP COLLATION ... CASCADE`: columns and attributes with the collation
+    /// go, and domains and ranges over it with what uses them.
+    fn drop_collations(&mut self, names: &[ir::ObjectName]) {
+        use pgmem_catalog::TypeDefKind as K;
+        let dropped: Vec<Oid> = names.iter().filter_map(|n| crate::collation::find(self.catalog, n).ok().flatten()).collect();
+        let uses = |c: &Oid| dropped.contains(c);
+        let tables: Vec<Oid> = self
+            .catalog
+            .tables()
+            .filter(|t| t.live_columns().any(|(_, c)| c.collation.as_ref().is_some_and(uses)))
+            .map(|t| t.oid)
+            .collect();
+        let (mut types, mut composites) = (Vec::new(), Vec::new());
+        for t in self.catalog.types() {
+            match &t.kind {
+                K::Domain { collation, .. } | K::Range { collation, .. } if uses(collation) => types.push(t.oid),
+                K::Composite { fields, relid } if fields.iter().any(|f| f.collation.as_ref().is_some_and(uses)) => composites.push(*relid),
+                _ => {}
+            }
+        }
+        self.drop_types(&types);
+        tables.into_iter().chain(composites).for_each(|oid| self.lose_field(oid));
+    }
+
+    /// The table, and what parse analysis of the rule's condition and actions locks.
+    fn create_rule(&mut self, cr: &ir::CreateRule) {
+        self.on(&cr.table, ACCESS_EXCLUSIVE);
+        let Some(table) = relation_oid(self.catalog, &cr.table).and_then(|t| crate::rules::event_table(self.catalog, t)) else { return };
+        let body = crate::policy_refs::RuleBody { event: cr.event, condition: cr.condition.clone(), actions: cr.actions.clone() };
+        let uses = body.uses(self.catalog, &table);
+        self.out.extend(uses.into_iter().map(|(r, written)| (r, if written { ROW_EXCLUSIVE } else { ACCESS_SHARE })));
+    }
+
+    /// The table, and the partitions that get an index of their own.
+    fn create_index(&mut self, ci: &ir::CreateIndex) {
+        let mode = if ci.concurrently { SHARE_UPDATE_EXCLUSIVE } else { SHARE };
+        self.on(&ci.table, mode);
+        if let (false, Some(t)) = (ci.only, table_of(self.catalog, &ci.table)) {
+            self.partitions(t.oid, mode);
+        }
+    }
+
+    /// ACCESS EXCLUSIVE on the default partition of `parent` and what is below it: a new partition
+    /// takes over part of its rows, and must find none.
+    fn default_partition(&mut self, parent: &ir::ObjectName) {
+        let Some(parent) = table_of(self.catalog, parent) else { return };
+        for (t, of) in self.catalog.partitions(parent.oid) {
+            if of.bound == pgmem_catalog::PartitionBound::Default {
+                self.out.push((t.oid, ACCESS_EXCLUSIVE));
+                self.out.extend(self.catalog.partition_descendants(t.oid).iter().map(|d| (d.oid, ACCESS_EXCLUSIVE)));
+            }
+        }
+    }
+
+    /// SHARE on the tables whose rows a constraint added to a domain is checked against.
+    fn alter_domain(&mut self, ad: &ir::AlterDomain) {
+        use ir::AlterDomainAction as A;
+        if !matches!(ad.action, A::SetNotNull { .. } | A::AddCheck { not_valid: false, .. } | A::ValidateConstraint(_)) {
+            return;
+        }
+        if let Ok(Some(domain)) = self.catalog.lookup_type(&ad.name) {
+            self.out.extend(crate::typeddl::tables_of_domain(self.catalog, domain.oid).into_iter().map(|t| (t, SHARE)));
+        }
+    }
+
+    /// The tables a new one refers to: foreign keys, parents and `LIKE`.
+    fn create_table(&mut self, ct: &ir::CreateTable) {
+        for name in ct.columns.iter().flat_map(column_references).chain(ct.constraints.iter().filter_map(foreign_table)) {
+            self.on(name, SHARE_ROW_EXCLUSIVE);
+            if let Some(t) = table_of(self.catalog, name) {
+                self.partitions(t.oid, SHARE_ROW_EXCLUSIVE);
+            }
+        }
+        self.parents(ct);
+        if let Some((parent, _)) = &ct.options.partition_of {
+            self.default_partition(parent);
+            self.foreign_keys_of(parent);
+        }
+    }
+
+    fn parents(&mut self, ct: &ir::CreateTable) {
+        for t in &ct.options.inherits {
+            self.on(t, SHARE_UPDATE_EXCLUSIVE);
+        }
+        if let Some((parent, _)) = &ct.options.partition_of {
+            self.on(parent, ACCESS_EXCLUSIVE);
+        }
+        for l in &ct.options.likes {
+            self.on(&l.table, ACCESS_SHARE);
         }
     }
 

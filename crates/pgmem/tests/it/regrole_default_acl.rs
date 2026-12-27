@@ -1,7 +1,7 @@
 //! `regrole`, `pg_default_acl` (ALTER DEFAULT PRIVILEGES stored and applied) and `pg_policies`.
 //! Roles are cluster-wide on PostgreSQL: names are unique to this module and dropped at the end.
 
-use crate::support::{expect_code, message, setup, text_value, texts};
+use crate::support::{TestDb, expect_code, message, setup, text_value, texts};
 
 /// Roles are cluster-wide: the tests of this module run one at a time.
 static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -10,6 +10,10 @@ static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn rows(c: &mut postgres::Client, sql: &str) -> Vec<Vec<String>> {
     let me = text_value(c, "SELECT current_user").unwrap_or_default();
     texts(c, sql).into_iter().map(|r| r.into_iter().map(|v| v.unwrap_or_else(|| "NULL".into()).replace(&me, "ME")).collect()).collect()
+}
+
+fn detail(e: &postgres::Error) -> String {
+    e.as_db_error().and_then(|d| d.detail()).unwrap_or_default().to_owned()
 }
 
 fn cleanup(c: &mut postgres::Client) {
@@ -159,6 +163,257 @@ fn default_acl_is_applied_to_new_objects() {
         ]
     );
     cleanup(&mut c);
+}
+
+/// Default privileges on functions, types and schemas, and an owner's own revoked ones, reach
+/// new objects, and the owners show in the catalogs (#201). The corpus has the details
+/// (`conformance/catalog/default_privileges.slt`).
+#[test]
+fn default_acl_is_applied_to_functions_types_and_schemas() {
+    let _lock = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_db, mut c) = setup();
+    cleanup(&mut c);
+    c.batch_execute(
+        "CREATE ROLE itr_a; CREATE ROLE itr_c; CREATE SCHEMA itr_s AUTHORIZATION itr_a; GRANT USAGE ON SCHEMA itr_s TO itr_c;
+         ALTER DEFAULT PRIVILEGES FOR ROLE itr_a REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+         ALTER DEFAULT PRIVILEGES FOR ROLE itr_a REVOKE USAGE ON TYPES FROM PUBLIC;
+         ALTER DEFAULT PRIVILEGES FOR ROLE itr_a REVOKE INSERT ON TABLES FROM itr_a;
+         SET ROLE itr_a;
+         CREATE FUNCTION itr_s.f() RETURNS int LANGUAGE sql AS 'select 1';
+         CREATE TYPE itr_s.e AS ENUM ('x');
+         CREATE TABLE itr_s.t (a int);
+         CREATE TYPE itr_s.before AS (a int);
+         RESET ROLE",
+    )
+    .expect("setup");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT p.proowner::regrole, p.proacl, t.typowner::regrole, t.typacl, n.nspowner::regrole, n.nspacl
+             FROM pg_proc p, pg_type t, pg_namespace n WHERE p.proname = 'f' AND p.pronamespace = n.oid
+             AND t.typname = 'e' AND t.typnamespace = n.oid AND n.nspname = 'itr_s'"
+        ),
+        [["itr_a", "{itr_a=X/itr_a}", "itr_a", "{itr_a=U/itr_a}", "itr_a", "{itr_a=UC/itr_a,itr_c=U/itr_a}"]]
+    );
+    for (role, sql, message_text) in [
+        ("itr_c", "SELECT itr_s.f()", "permission denied for function f"),
+        ("itr_c", "CREATE TEMP TABLE x (a itr_s.e)", "permission denied for type itr_s.e"),
+        ("itr_a", "INSERT INTO itr_s.t VALUES (1)", "permission denied for table t"),
+    ] {
+        c.batch_execute(&format!("SET ROLE {role}")).expect("set role");
+        let e = expect_code(c.batch_execute(sql), "42501");
+        assert_eq!(message(&e), message_text, "{sql}");
+    }
+    c.batch_execute("RESET ROLE; GRANT USAGE ON TYPE itr_s.e TO itr_c").expect("grant");
+    c.batch_execute("SET ROLE itr_c; CREATE TEMP TABLE x (a itr_s.e); DROP TABLE x; RESET ROLE").expect("granted type");
+    // The owner's own ACL entries are not dependencies; its types and schemas are.
+    let e = expect_code(c.batch_execute("DROP ROLE itr_c"), "2BP01");
+    assert_eq!(detail(&e), "privileges for schema itr_s\nprivileges for type itr_s.e");
+    c.batch_execute(
+        "ALTER DEFAULT PRIVILEGES FOR ROLE itr_a GRANT EXECUTE ON FUNCTIONS TO PUBLIC;
+         ALTER DEFAULT PRIVILEGES FOR ROLE itr_a GRANT USAGE ON TYPES TO PUBLIC;
+         ALTER DEFAULT PRIVILEGES FOR ROLE itr_a GRANT INSERT ON TABLES TO itr_a",
+    )
+    .expect("defaults again");
+    let e = expect_code(c.batch_execute("DROP ROLE itr_a"), "2BP01");
+    assert_eq!(
+        detail(&e),
+        "owner of schema itr_s\nowner of function itr_s.f()\nowner of type itr_s.e\nowner of table itr_s.t\nowner of type itr_s.before"
+    );
+    // DROP OWNED drops them, unless something it does not drop depends on them.
+    c.batch_execute("CREATE TABLE itr_s.other (a int)").expect("another owner's table");
+    let e = expect_code(c.batch_execute("DROP OWNED BY itr_a"), "2BP01");
+    assert_eq!(message(&e), "cannot drop desired object(s) because other objects depend on them");
+    assert_eq!(detail(&e), "table itr_s.other depends on schema itr_s");
+    c.batch_execute("DROP OWNED BY itr_a CASCADE; DROP ROLE itr_a").expect("drop owned");
+    assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_namespace WHERE nspname = 'itr_s'"), [["0"]]);
+    cleanup(&mut c);
+}
+
+fn login(db: &TestDb, role: &str) -> postgres::Client {
+    let mut cfg: postgres::Config = db.conninfo().parse().expect("conninfo");
+    cfg.user(role).connect(postgres::NoTls).expect("connect as the role")
+}
+
+const LOGIN_ROLES: &[&str] = &["itr_app", "itr_admin", "itr_aud"];
+
+fn drop_login_roles(c: &mut postgres::Client) {
+    let _ = c.batch_execute("RESET ROLE; DROP SCHEMA IF EXISTS itr_l CASCADE; DROP SCHEMA IF EXISTS itr_l2 CASCADE");
+    for r in LOGIN_ROLES {
+        let _ = c.batch_execute(&format!("DROP OWNED BY {r} CASCADE"));
+        let _ = c.batch_execute(&format!("DROP ROLE IF EXISTS {r}"));
+    }
+}
+
+/// A role that logs in itself is neither the database's owner nor that of others' objects.
+#[test]
+fn direct_login_owns_only_its_objects() {
+    let _lock = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (db, mut c) = setup();
+    drop_login_roles(&mut c);
+    c.batch_execute(
+        "CREATE ROLE itr_app LOGIN; CREATE ROLE itr_aud; CREATE SCHEMA itr_l; GRANT USAGE, CREATE ON SCHEMA itr_l TO itr_app;
+         CREATE TABLE itr_l.secrets (a int); INSERT INTO itr_l.secrets VALUES (7);
+         DO $$ BEGIN CREATE TABLE itr_l.in_do (a int); END $$;
+         CREATE TYPE itr_l.mood AS ENUM ('a'); REVOKE USAGE ON TYPE itr_l.mood FROM PUBLIC;
+         CREATE FUNCTION itr_l.peek() RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT a FROM itr_l.secrets'",
+    )
+    .expect("setup");
+    let mut app = login(&db, "itr_app");
+    let e = expect_code(app.batch_execute("CREATE SCHEMA itr_l2"), "42501");
+    assert!(message(&e).starts_with("permission denied for database "), "{}", message(&e));
+    let refused = [
+        ("SELECT * FROM itr_l.secrets", "permission denied for table secrets"),
+        ("SELECT * FROM itr_l.in_do", "permission denied for table in_do"),
+        ("ALTER TABLE itr_l.secrets ADD COLUMN b int", "must be owner of table secrets"),
+        ("CREATE TYPE itr_l.moods AS RANGE (subtype = itr_l.mood)", "permission denied for type itr_l.mood"),
+    ];
+    for (sql, want) in refused {
+        let e = expect_code(app.batch_execute(sql), "42501");
+        assert_eq!(message(&e), want, "{sql}");
+    }
+    // A SECURITY DEFINER function runs as the role that created it, before and after the
+    // table has an ACL.
+    assert_eq!(rows(&mut app, "SELECT itr_l.peek()"), [["7"]]);
+    c.batch_execute("GRANT SELECT ON itr_l.secrets TO itr_aud").expect("grant");
+    assert_eq!(rows(&mut app, "SELECT itr_l.peek()"), [["7"]]);
+    // Its own objects stay its own, in every session.
+    app.batch_execute(
+        "CREATE TABLE itr_l.own (a int); ALTER TABLE itr_l.own ADD COLUMN b serial; INSERT INTO itr_l.own (a) VALUES (1);
+         GRANT SELECT ON itr_l.own TO itr_aud; SELECT * FROM itr_l.own",
+    )
+    .expect("own table");
+    assert_eq!(
+        rows(&mut c, "SELECT relname, relowner::regrole FROM pg_class WHERE relname IN ('own', 'own_b_seq') ORDER BY 1"),
+        [["own", "itr_app"], ["own_b_seq", "itr_app"]]
+    );
+    assert_eq!(rows(&mut c, "SELECT relacl FROM pg_class WHERE relname = 'own'"), [["{itr_app=arwdDxtm/itr_app,itr_aud=r/itr_app}"]]);
+    drop(app);
+    drop_login_roles(&mut c);
+}
+
+/// A view and a SECURITY DEFINER function of the bootstrap superuser skip row-level security
+/// for a role that logs in itself.
+#[test]
+fn direct_login_reads_policies_as_the_owner() {
+    let _lock = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (db, mut c) = setup();
+    drop_login_roles(&mut c);
+    c.batch_execute(
+        "CREATE ROLE itr_app LOGIN; CREATE ROLE itr_aud; CREATE SCHEMA itr_l; GRANT USAGE ON SCHEMA itr_l TO itr_app;
+         CREATE TABLE itr_l.t (a int); INSERT INTO itr_l.t VALUES (1), (2);
+         ALTER TABLE itr_l.t OWNER TO itr_aud; ALTER TABLE itr_l.t ENABLE ROW LEVEL SECURITY;
+         CREATE VIEW itr_l.v AS SELECT * FROM itr_l.t; GRANT SELECT ON itr_l.v TO itr_app;
+         CREATE FUNCTION itr_l.n() RETURNS bigint LANGUAGE sql SECURITY DEFINER AS 'SELECT count(*) FROM itr_l.t'",
+    )
+    .expect("setup");
+    let mut app = login(&db, "itr_app");
+    assert_eq!(rows(&mut app, "SELECT count(*), itr_l.n() FROM itr_l.v"), [["2", "2"]]);
+    drop(app);
+    drop_login_roles(&mut c);
+}
+
+/// OWNER TO by another superuser than the one that created the object rewrites its ACL.
+#[test]
+fn another_superuser_changes_the_owner() {
+    let _lock = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (db, mut c) = setup();
+    drop_login_roles(&mut c);
+    c.batch_execute(
+        "CREATE ROLE itr_app LOGIN; CREATE ROLE itr_admin LOGIN SUPERUSER; CREATE ROLE itr_aud; CREATE SCHEMA itr_l;
+         GRANT USAGE ON SCHEMA itr_l TO itr_app; CREATE TABLE itr_l.t (a int); GRANT SELECT ON itr_l.t TO itr_aud",
+    )
+    .expect("setup");
+    let mut admin = login(&db, "itr_admin");
+    admin.batch_execute("ALTER TABLE itr_l.t OWNER TO itr_app").expect("owner to");
+    drop(admin);
+    assert_eq!(rows(&mut c, "SELECT relacl FROM pg_class WHERE relname = 't'"), [["{itr_app=arwdDxtm/itr_app,itr_aud=r/itr_app}"]]);
+    let mut app = login(&db, "itr_app");
+    app.batch_execute("INSERT INTO itr_l.t VALUES (1); SELECT * FROM itr_l.t").expect("the new owner");
+    drop(app);
+    let me = text_value(&mut c, "SELECT current_user").unwrap_or_default();
+    for (sql, what) in [("DROP OWNED BY CURRENT_USER", "drop"), ("REASSIGN OWNED BY CURRENT_USER TO itr_aud", "reassign ownership of")] {
+        let e = expect_code(c.batch_execute(sql), "2BP01");
+        assert_eq!(
+            message(&e),
+            format!("cannot {what} objects owned by role {me} because they are required by the database system"),
+            "{sql}"
+        );
+    }
+    drop_login_roles(&mut c);
+}
+
+/// The elements of CREATE SCHEMA ... AUTHORIZATION are created by the schema's owner.
+#[test]
+fn schema_elements_belong_to_the_authorized_role() {
+    let _lock = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_db, mut c) = setup();
+    drop_login_roles(&mut c);
+    c.batch_execute(
+        "CREATE ROLE itr_app; CREATE ROLE itr_aud; ALTER DEFAULT PRIVILEGES FOR ROLE itr_app GRANT SELECT ON TABLES TO itr_aud;
+         CREATE TYPE mood AS ENUM ('a'); REVOKE USAGE ON TYPE mood FROM PUBLIC;
+         CREATE SCHEMA itr_l AUTHORIZATION itr_app CREATE TABLE t (a serial) CREATE VIEW v AS SELECT 1 AS x",
+    )
+    .expect("schema with elements");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT relname, relowner::regrole, relacl FROM pg_class WHERE relnamespace = 'itr_l'::regnamespace AND relkind <> 'i' ORDER BY 1"
+        ),
+        [
+            ["t", "itr_app", "{itr_app=arwdDxtm/itr_app,itr_aud=r/itr_app}"],
+            ["t_a_seq", "itr_app", "NULL"],
+            ["v", "itr_app", "{itr_app=arwdDxtm/itr_app,itr_aud=r/itr_app}"],
+        ]
+    );
+    let e = expect_code(c.batch_execute("CREATE SCHEMA itr_l2 AUTHORIZATION itr_app CREATE TABLE t (m public.mood)"), "42501");
+    assert_eq!(message(&e), "permission denied for type mood");
+    assert_eq!(rows(&mut c, "SELECT current_user"), [["ME"]]);
+    c.batch_execute("DROP TYPE mood").expect("drop type");
+    drop_login_roles(&mut c);
+}
+
+/// `DROP OWNED` names what outside the role's own objects keeps its types, all of it at once,
+/// and a range type counts as one object with its multirange type.
+#[test]
+fn drop_owned_takes_types_together() {
+    let _lock = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_db, mut c) = setup();
+    cleanup(&mut c);
+    c.batch_execute(
+        "CREATE ROLE itr_a; CREATE SCHEMA itr_s; GRANT ALL ON SCHEMA itr_s TO itr_a; SET ROLE itr_a;
+         CREATE TYPE itr_s.floatrange AS RANGE (subtype = float8); RESET ROLE; CREATE TABLE itr_s.ext (b itr_s.floatmultirange)",
+    )
+    .expect("setup");
+    let e = expect_code(c.batch_execute("DROP ROLE itr_a"), "2BP01");
+    assert_eq!(detail(&e), "privileges for schema itr_s\nowner of type itr_s.floatrange");
+    c.batch_execute("SET search_path = itr_s").expect("search_path");
+    let e = expect_code(c.batch_execute("DROP OWNED BY itr_a"), "2BP01");
+    assert_eq!(message(&e), "cannot drop type floatrange because other objects depend on it");
+    assert_eq!(detail(&e), "column b of table ext depends on type floatmultirange");
+    c.batch_execute(
+        "SET ROLE itr_a; CREATE TYPE mood AS ENUM ('a'); CREATE TYPE person AS (m mood); CREATE DOMAIN happy AS mood; RESET ROLE;
+         DROP TABLE ext; CREATE TABLE ext (p person, h happy)",
+    )
+    .expect("types over types");
+    let e = expect_code(c.batch_execute("DROP OWNED BY itr_a"), "2BP01");
+    assert_eq!(message(&e), "cannot drop desired object(s) because other objects depend on them");
+    assert_eq!(detail(&e), "column p of table ext depends on type person\ncolumn h of table ext depends on type happy");
+    c.batch_execute("DROP TABLE ext; DROP OWNED BY itr_a; DROP ROLE itr_a").expect("drop owned");
+    assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_type WHERE typnamespace = 'itr_s'::regnamespace"), [["0"]]);
+    c.batch_execute("RESET search_path").expect("reset");
+    cleanup(&mut c);
+}
+
+/// ACL columns are `aclitem[]` on the wire; the type has no binary format.
+#[test]
+fn aclitem_on_the_wire() {
+    let (_db, mut c) = setup();
+    let stmt = c.prepare("SELECT relacl, relacl[1] FROM pg_class").expect("prepare");
+    let oids: Vec<u32> = stmt.columns().iter().map(|col| col.type_().oid()).collect();
+    assert_eq!(oids, [1034, 1033]);
+    let e = expect_code(c.query("SELECT acldefault('n', 10)", &[]), "42883");
+    assert_eq!(message(&e), "no binary output function available for type aclitem");
 }
 
 #[test]

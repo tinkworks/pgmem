@@ -9,8 +9,15 @@ use crate::json::Jsonb;
 use crate::{SqlError, SqlResult, Type, Value, code};
 use std::fmt::Write as _;
 
-/// Renders a non-null value as Postgres text output for `ty`.
+/// Renders a non-null value as Postgres text output for `ty`. A record nested in others is
+/// measured first: its text doubles with every level.
 pub fn encode(v: &Value, ty: &Type) -> SqlResult<String> {
+    crate::text_size::check(v, ty)?;
+    render(v, ty)
+}
+
+/// [`encode`] for a value whose size has been checked.
+pub(crate) fn render(v: &Value, ty: &Type) -> SqlResult<String> {
     Ok(match (v, ty) {
         (Value::Null, _) => return Err(SqlError::internal("text encode of NULL")),
         (Value::Bool(b), _) => (if *b { "t" } else { "f" }).to_owned(),
@@ -34,8 +41,10 @@ pub fn encode(v: &Value, ty: &Type) -> SqlResult<String> {
         (Value::Json(s), _) => s.clone(),
         (Value::Oid(o), _) => o.to_string(),
         (Value::Tid(block, item), _) => format!("({block},{item})"),
-        (Value::Reg(_, _, name), _) => name.clone(),
+        (Value::Reg(kind, oid, name), _) => crate::context::reg_name(*kind, *oid).unwrap_or_else(|| name.clone()),
         (Value::Enum(t, label), _) => crate::usertype::enum_label(*t, *label)?,
+        (Value::TsVector(v), _) => v.to_string(),
+        (Value::TsQuery(q), _) => q.text()?,
         (Value::Record(t, fields), _) => crate::usertype::format_record(*t, fields)?,
         (Value::Bit(b), _) => b.clone(),
         (Value::CiText(s), _) => s.clone(),
@@ -55,18 +64,13 @@ pub fn encode(v: &Value, ty: &Type) -> SqlResult<String> {
             items.iter().map(|i| encode(i, &i.natural_type())).collect::<SqlResult<Vec<_>>>()?.join(" ")
         }
         (Value::BoundedArray(lb, items), ty) => {
-            let elem_ty = ty.element().cloned().unwrap_or_else(|| v.natural_type().element().cloned().unwrap_or(Type::Text));
-            let dims = crate::binary::array_dims(items);
-            let mut out = String::new();
-            for (l, d) in lb.iter().zip(&dims) {
-                let _ = write!(out, "[{l}:{}]", i64::from(*l) + i64::try_from(*d).unwrap_or(0) - 1);
-            }
-            out.push('=');
+            let elem_ty = element_type(v, ty);
+            let mut out = array_bounds(lb, items);
             out.push_str(&format_array(items, &elem_ty)?);
             out
         }
         (Value::Array(items), ty) => {
-            let elem_ty = ty.element().cloned().unwrap_or_else(|| v.natural_type().element().cloned().unwrap_or(Type::Text));
+            let elem_ty = element_type(v, ty);
             format_array(items, &elem_ty)?
         }
     })
@@ -93,17 +97,11 @@ pub fn decode(s: &str, ty: &Type) -> SqlResult<Value> {
         Type::Oid => parse_oid(s).map(Value::Oid),
         Type::Xid | Type::Cid => parse_oid(s).map(|n| Value::Int8(i64::from(n))),
         Type::Tid => parse_tid(s),
-        // reg* input needs the catalog; the executor resolves names (see pgmem-exec `reg`).
-        Type::Reg(_) => parse_oid(s).map(|o| {
-            Value::Reg(
-                match ty {
-                    Type::Reg(k) => *k,
-                    _ => crate::RegKind::Class,
-                },
-                o,
-                o.to_string(),
-            )
-        }),
+        // reg* input reads the session's catalog; outside a session only an OID means something.
+        Type::Reg(kind) => match crate::context::read_reg(*kind, s) {
+            Some(v) => v,
+            None => parse_oid(s).map(|o| Value::Reg(*kind, o, o.to_string())),
+        },
         Type::Bool => parse_bool(s).map(Value::Bool),
         Type::Int2 => parse_int(s, "smallint").and_then(|n| i16::try_from(n).map_err(|_| out_of_range(s, "smallint"))).map(Value::Int2),
         Type::Int4 => parse_int(s, "integer").and_then(|n| i32::try_from(n).map_err(|_| out_of_range(s, "integer"))).map(Value::Int4),
@@ -121,13 +119,19 @@ pub fn decode(s: &str, ty: &Type) -> SqlResult<Value> {
         Type::Interval => parse_interval(s).map(Value::Interval),
         Type::Jsonb => Jsonb::parse(s).map(Value::Jsonb),
         Type::JsonPath => crate::jsonpath::normalize(s).map(Value::Text),
+        Type::TsVector => crate::tsvector::TsVector::parse(s).map(Value::TsVector),
+        Type::TsQuery => crate::tsquery::TsQuery::parse(s).map(Value::TsQuery),
+        Type::AclItem => crate::acl::AclItem::parse(s).map(|i| Value::Text(i.to_string())),
         Type::Array(elem) => parse_bounded_array(s, elem),
         Type::Enum(oid) => crate::usertype::parse_enum(s, *oid),
         Type::Composite(oid) => crate::usertype::parse_record(s, *oid),
         // Domain input is the base type's; the executor checks the constraints.
         Type::Domain(_) => decode(s, &ty.base()),
         Type::Record => Err(SqlError::feature_not_supported("input of anonymous composite types is not implemented")),
-        Type::Range(sub) => crate::range::parse(s, sub, &|b| decode(b, sub)).map(|r| Value::Range(Box::new(r))),
+        Type::Range(o) => {
+            let sub = crate::range::subtype(*o);
+            crate::range::parse(s, *o, &|b| decode(b, &sub)).map(|r| Value::Range(Box::new(r)))
+        }
         Type::Bit | Type::VarBit => crate::netbits::parse_bits(s).map(Value::Bit),
         Type::CiText => Ok(Value::CiText(s.to_owned())),
         Type::HStore => crate::hstore::parse(s).map(Value::HStore),
@@ -135,16 +139,19 @@ pub fn decode(s: &str, ty: &Type) -> SqlResult<Value> {
         Type::Inet | Type::Cidr => crate::netbits::parse_inet(s, *ty == Type::Cidr).map(|(ip, b)| Value::Inet(ip, b)),
         Type::MacAddr => crate::netbits::parse_mac(s, 6).map(Value::MacAddr),
         Type::MacAddr8 => crate::netbits::parse_mac(s, 8).map(Value::MacAddr),
-        Type::Multirange(sub) => crate::range::parse_multi(s, sub, &|b| decode(b, sub)).map(|rs| Value::Multirange((**sub).clone(), rs)),
+        Type::Multirange(o) => {
+            let sub = crate::range::subtype(*o);
+            crate::range::parse_multi(s, crate::range::range_of(*o), &|b| decode(b, &sub)).map(|rs| Value::Multirange(*o, rs))
+        }
     }
 }
 
 /// The subtype a range value's bounds print as.
 fn range_subtype(ty: &Type, v: &Value) -> Type {
     match ty {
-        Type::Range(s) | Type::Multirange(s) => (**s).clone(),
+        Type::Range(o) | Type::Multirange(o) => crate::range::subtype(*o),
         _ => match v.natural_type() {
-            Type::Range(s) | Type::Multirange(s) => *s,
+            Type::Range(o) | Type::Multirange(o) => crate::range::subtype(o),
             _ => Type::Text,
         },
     }
@@ -497,7 +504,7 @@ fn write_array(out: &mut String, items: &[Value], elem: &Type) -> SqlResult<()> 
             Value::Null => out.push_str("NULL"),
             Value::Array(inner) if !matches!(elem, Type::Array(_)) => write_array(out, inner, elem)?,
             _ => {
-                let s = encode(item, elem)?;
+                let s = render(item, elem)?;
                 if array_elem_needs_quotes(&s) {
                     out.push('"');
                     for c in s.chars() {
@@ -517,7 +524,22 @@ fn write_array(out: &mut String, items: &[Value], elem: &Type) -> SqlResult<()> 
     Ok(())
 }
 
-fn array_elem_needs_quotes(s: &str) -> bool {
+/// The `[2:4]=` before an array whose bounds are not the default.
+pub(crate) fn array_bounds(lb: &[i32], items: &[Value]) -> String {
+    let mut out = String::new();
+    for (l, d) in lb.iter().zip(&crate::binary::array_dims(items)) {
+        let _ = write!(out, "[{l}:{}]", i64::from(*l) + i64::try_from(*d).unwrap_or(0) - 1);
+    }
+    out.push('=');
+    out
+}
+
+/// The type an array's elements are printed as.
+pub(crate) fn element_type(v: &Value, ty: &Type) -> Type {
+    ty.element().cloned().unwrap_or_else(|| v.natural_type().element().cloned().unwrap_or(Type::Text))
+}
+
+pub(crate) fn array_elem_needs_quotes(s: &str) -> bool {
     s.is_empty()
         || s.eq_ignore_ascii_case("null")
         || s.chars().any(|c| matches!(c, '{' | '}' | ',' | '"' | '\\') || c.is_ascii_whitespace())

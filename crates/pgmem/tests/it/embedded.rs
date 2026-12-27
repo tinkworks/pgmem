@@ -277,3 +277,77 @@ fn to_pg_text_renders_values_like_postgres() {
         assert_eq!(pgmem::to_pg_text(&v).expect("encode").as_deref(), want, "{v:?}");
     }
 }
+
+/// One row, one column, as text.
+fn one(s: &mut pgmem::EmbeddedSession, sql: &str) -> Option<String> {
+    let rows = s.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}")).rows;
+    assert_eq!(rows.len(), 1, "{sql}: {rows:?}");
+    rows[0][0].clone()
+}
+
+/// A session's statements run on its own thread; its state stays the same whichever thread
+/// calls it next.
+#[test]
+fn a_session_keeps_its_state_across_calling_threads() {
+    let e = Embedded::new();
+    let mut s = e.session();
+    s.execute_batch("set search_path = public; create temp table tt (x int); prepare p as select count(*) from tt; begin");
+    assert_eq!(s.transaction_status(), 'T');
+    let mut s = std::thread::spawn(move || {
+        s.query("insert into tt values (1), (2)").expect("insert");
+        s.query("set application_name = 'moved'").expect("set");
+        s
+    })
+    .join()
+    .expect("thread");
+    assert_eq!(s.transaction_status(), 'T');
+    assert_eq!(s.setting("application_name"), Some("moved"));
+    assert_eq!(one(&mut s, "execute p").as_deref(), Some("2"));
+    s.query("commit").expect("commit");
+    assert_eq!(s.transaction_status(), 'I');
+}
+
+/// Dropping a session ends it at once, on whatever thread drops it: its temporary objects and
+/// its `pg_stat_activity` row are gone when `drop` returns.
+#[test]
+fn dropping_a_session_ends_it_before_drop_returns() {
+    let e = Embedded::new();
+    let mut watcher = e.session();
+    let sessions = |w: &mut pgmem::EmbeddedSession| one(w, "select count(*) from pg_stat_activity where backend_type = 'client backend'");
+    let before = sessions(&mut watcher);
+    let mut s = e.session();
+    s.query("create temp table gone (x int); begin; create table never (x int)").expect("setup");
+    assert_ne!(sessions(&mut watcher), before);
+    std::thread::spawn(move || drop(s)).join().expect("drop");
+    assert_eq!(sessions(&mut watcher), before);
+    assert_eq!(one(&mut watcher, "select count(*) from pg_class where relname in ('gone', 'never')").as_deref(), Some("0"));
+}
+
+/// `pg_cancel_backend` from another session ends a session's lock wait with 57014, and the
+/// session serves the next statement.
+#[test]
+fn pg_cancel_backend_ends_an_embedded_lock_wait() {
+    let e = Embedded::new();
+    let mut holder = e.session();
+    holder.query("create table t (x int)").expect("create");
+    holder.query("begin; lock table t in access exclusive mode").expect("holder");
+    let mut waiter = e.session();
+    let pid = one(&mut waiter, "select pg_backend_pid()").expect("pid");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let r = waiter.query("select count(*) from t").map(|o| o.rows).map_err(|e| e.code().to_owned());
+        tx.send(r).expect("send");
+        waiter
+    });
+    let mut observer = e.session();
+    let start = std::time::Instant::now();
+    while one(&mut observer, &format!("select count(*) from pg_locks where pid = {pid} and not granted")).as_deref() != Some("1") {
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "the waiter never waited");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(one(&mut observer, &format!("select pg_cancel_backend({pid})")).as_deref(), Some("t"));
+    assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the wait ends"), Err("57014".to_owned()));
+    let mut waiter = handle.join().expect("waiter");
+    holder.query("rollback").expect("rollback");
+    assert_eq!(one(&mut waiter, "select count(*) from t").as_deref(), Some("0"));
+}

@@ -32,6 +32,12 @@ fn rows() -> &'static [Opclass] {
     })
 }
 
+/// The operator family of a built-in operator class, by name: classes that differ only in the
+/// type they are declared for (`varchar_ops`, `text_ops`) share one.
+pub fn family(oid: u32) -> Option<String> {
+    rows().iter().find(|o| o.oid == oid).map(|o| o.name.replace("varchar_", "text_").replace("cidr_", "inet_"))
+}
+
 /// `pg_am.oid` of an index access method.
 pub fn method_oid(name: &str) -> Option<u32> {
     Some(match name {
@@ -84,7 +90,10 @@ pub fn resolve(method: &str, ty: &Type, explicit: Option<&str>, lenient: bool) -
     let Some(name) = explicit else {
         return match default {
             Some(d) => Ok(IndexOpclass { oid: d.oid, shown: None }),
-            None if lenient || (matches!(method, "btree" | "hash") && !matches!(ty.base(), Type::Json)) => {
+            None if lenient
+                || (matches!(method, "btree" | "hash")
+                    && !matches!(ty.base(), Type::Json | Type::AclItem | Type::TsVector | Type::TsQuery)) =>
+            {
                 Ok(IndexOpclass { oid: 0, shown: None })
             }
             None => Err(SqlError::new(

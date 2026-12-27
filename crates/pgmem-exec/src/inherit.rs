@@ -10,7 +10,7 @@ use crate::plan::Row;
 use crate::session::{Notice, QueryResult, SessionEnv};
 use crate::triggers::{Event, routed};
 use pgmem_catalog::{Catalog, ColumnDef, Constraint, ConstraintKind, Inherited, Oid, QualName, Relation, TableDef, TriggerTiming};
-use pgmem_ir::{self as ir, AlterTableAction as A, Statement};
+use pgmem_ir::{self as ir, AlterTableAction as A};
 use pgmem_storage::{RowId, Txn};
 use pgmem_types::{SqlError, SqlResult, Value, code};
 use std::sync::Arc;
@@ -69,8 +69,9 @@ fn type_text(catalog: &Catalog, c: &ColumnDef) -> String {
     crate::funcs::catalog::format_type(c.ty.oid(), c.typmod, catalog).unwrap_or_else(|| c.ty.to_string())
 }
 
-fn collation_text(c: &ColumnDef) -> String {
-    format!("\"{}\"", c.collation.as_deref().unwrap_or("default"))
+fn collation_text(catalog: &Catalog, c: &ColumnDef) -> String {
+    let name = c.collation.and_then(|oid| crate::collation::names(catalog, oid)).map_or_else(|| "default".to_owned(), |(_, n)| n);
+    format!("\"{name}\"")
 }
 
 fn is_temp(t: &TableDef) -> bool {
@@ -127,7 +128,7 @@ fn resolve_parents(catalog: &Catalog, ct: &ir::CreateTable) -> SqlResult<Vec<Arc
         parents.push(t);
     }
     if ct.options.partition_by.is_some() {
-        return Err(SqlError::new(code::WRONG_OBJECT_TYPE, "cannot create partitioned table as inheritance child"));
+        return Err(SqlError::new(code::INVALID_OBJECT_DEFINITION, "cannot create partitioned table as inheritance child"));
     }
     Ok(parents)
 }
@@ -138,6 +139,8 @@ struct InhCol {
     count: i16,
     not_nulls: i16,
     default_conflict: bool,
+    /// The parents' generation expressions differ (a local one settles it).
+    generation_conflict: bool,
     local: bool,
     local_not_null: bool,
 }
@@ -151,7 +154,7 @@ fn add_parent_column(
 ) -> SqlResult<()> {
     let inheritable_nn = pc.not_null && !pc.not_null_no_inherit;
     let Some(e) = inh.iter_mut().find(|e| e.col.name == pc.name) else {
-        let mut col = pc.clone();
+        let mut col = ColumnDef { ndims: 0, ..pc.clone() };
         if col.identity.take().is_some() {
             col.default = None;
         }
@@ -166,6 +169,7 @@ fn add_parent_column(
             count: 1,
             not_nulls: i16::from(inheritable_nn),
             default_conflict: false,
+            generation_conflict: false,
             local: false,
             local_not_null: false,
         });
@@ -181,8 +185,13 @@ fn add_parent_column(
     }
     if e.col.collation != pc.collation {
         return Err(SqlError::new(code::COLLATION_MISMATCH, format!("inherited column \"{}\" has a collation conflict", pc.name))
-            .with_detail(format!("{} versus {}", collation_text(&e.col), collation_text(pc))));
+            .with_detail(format!("{} versus {}", collation_text(catalog, &e.col), collation_text(catalog, pc))));
     }
+    let kind = |c: &ColumnDef| c.generated.is_some().then_some(c.generated_kind);
+    if kind(&e.col) != kind(pc) {
+        return Err(mismatch(format!("inherited column \"{}\" has a generation conflict", pc.name)));
+    }
+    e.generation_conflict |= e.col.generated != pc.generated;
     e.count += 1;
     if inheritable_nn {
         e.not_nulls += 1;
@@ -200,6 +209,28 @@ fn add_parent_column(
     Ok(())
 }
 
+/// `parent`'s column and `child`'s column of the same name must both be generated, the same way,
+/// or neither (`MergeAttributesIntoExisting`).
+pub(crate) fn check_generated_match(child: &ColumnDef, parent: &ColumnDef) -> SqlResult<()> {
+    match (&parent.generated, &child.generated) {
+        (Some(_), None) => Err(mismatch(format!("column \"{}\" in child table must be a generated column", parent.name))),
+        (None, Some(_)) => Err(mismatch(format!("column \"{}\" in child table must not be a generated column", parent.name))),
+        (Some(_), Some(_)) if parent.generated_kind != child.generated_kind => {
+            Err(mismatch(different_kind(child)).with_detail(kinds(child, parent)))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn different_kind(child: &ColumnDef) -> String {
+    format!("column \"{}\" inherits from generated column of different kind", child.name)
+}
+
+fn kinds(child: &ColumnDef, parent: &ColumnDef) -> String {
+    let kind = |c: &ColumnDef| if c.generated_kind == ir::GeneratedKind::Virtual { "VIRTUAL" } else { "STORED" };
+    format!("Parent column is {}, child column is {}.", kind(parent), kind(child))
+}
+
 /// Merges a locally declared column into the inherited one of the same name.
 fn merge_local_column(catalog: &Catalog, e: &mut InhCol, local: ColumnDef) -> SqlResult<()> {
     if e.col.ty != local.ty || e.col.typmod != local.typmod {
@@ -211,7 +242,7 @@ fn merge_local_column(catalog: &Catalog, e: &mut InhCol, local: ColumnDef) -> Sq
     }
     if local.collation.is_some() && e.col.collation != local.collation {
         return Err(SqlError::new(code::COLLATION_MISMATCH, format!("column \"{}\" has a collation conflict", local.name))
-            .with_detail(format!("{} versus {}", collation_text(&e.col), collation_text(&local))));
+            .with_detail(format!("{} versus {}", collation_text(catalog, &e.col), collation_text(catalog, &local))));
     }
     e.local = true;
     if local.not_null {
@@ -226,13 +257,30 @@ fn merge_local_column(catalog: &Catalog, e: &mut InhCol, local: ColumnDef) -> Sq
         e.col.not_null_name.clone_from(&local.not_null_name);
         e.col.not_null_no_inherit = local.not_null_no_inherit;
     }
+    let invalid = |msg: String| SqlError::new(code::INVALID_COLUMN_DEFINITION, msg);
+    match (&e.col.generated, &local.generated) {
+        (Some(_), None) if local.identity.is_some() => {
+            return Err(invalid(format!("column \"{}\" inherits from generated column but specifies identity", local.name)));
+        }
+        (Some(_), None) if local.default.is_some() => {
+            return Err(invalid(format!("column \"{}\" inherits from generated column but specifies default", local.name)));
+        }
+        (None, Some(_)) => {
+            return Err(invalid(format!("child column \"{}\" specifies generation expression", local.name))
+                .with_hint("A child table column cannot be generated unless its parent column is."));
+        }
+        (Some(_), Some(_)) if e.col.generated_kind != local.generated_kind => {
+            return Err(invalid(different_kind(&local)).with_detail(kinds(&local, &e.col)));
+        }
+        _ => {}
+    }
     if local.default.is_some() {
         e.col.default = local.default;
         e.default_conflict = false;
     }
     if local.generated.is_some() {
         e.col.generated = local.generated;
-        e.col.generated_kind = local.generated_kind;
+        e.generation_conflict = false;
     }
     if local.identity.is_some() {
         e.col.identity = local.identity;
@@ -299,6 +347,13 @@ pub(crate) fn merge_columns(b: &Binder, ct: &ir::CreateTable, table: &mut TableD
         merge_local_column(catalog, &mut inh[pos], local)?;
     }
     for (slot, e) in inh.into_iter().enumerate() {
+        if e.generation_conflict {
+            return Err(SqlError::new(
+                code::INVALID_COLUMN_DEFINITION,
+                format!("column \"{}\" inherits conflicting generation expressions", e.col.name),
+            )
+            .with_hint("To resolve the conflict, specify a generation expression explicitly."));
+        }
         if e.default_conflict {
             return Err(SqlError::new(
                 code::INVALID_COLUMN_DEFINITION,
@@ -392,11 +447,70 @@ pub(crate) fn scan(txn: &Txn, table: Oid) -> Option<Vec<(Oid, RowId, Row)>> {
     Some(out)
 }
 
-/// The inheritance parent an UPDATE / DELETE without ONLY targets, if it has children.
-pub(crate) fn target(catalog: &Catalog, name: &ir::ObjectName) -> Option<Arc<TableDef>> {
+/// What an UPDATE or DELETE that reaches inheritance children names: the parent, or an
+/// automatically updatable view of it.
+pub(crate) struct Target {
+    root: Arc<TableDef>,
+    /// The name its columns are qualified with, without an alias.
+    name: String,
+    /// The base column of each view column (a view).
+    view_columns: Option<Vec<(String, Option<String>)>>,
+}
+
+impl Target {
+    /// The parent's column a target column names.
+    fn base_column<'a>(&'a self, name: &'a str) -> Option<&'a str> {
+        match &self.view_columns {
+            Some(columns) => columns.iter().find(|(n, _)| n == name)?.1.as_deref(),
+            None => Some(name),
+        }
+    }
+}
+
+/// The inheritance parent (or view of one) an UPDATE / DELETE targets, if it has children the
+/// statement reaches. As in Postgres, ONLY before a view's name changes nothing: the view's own
+/// FROM says whether it includes them.
+pub(crate) fn target(catalog: &Catalog, name: &ir::ObjectName, only: bool) -> Option<Target> {
+    let has_children = |t: &TableDef| !catalog.inherit_children(t.oid).is_empty();
     match catalog.find_relation(name).ok()?? {
-        Relation::Table(t) if !catalog.inherit_children(t.oid).is_empty() => Some(t),
+        Relation::Table(t) if !only && has_children(&t) => Some(Target { name: t.name.clone(), root: t, view_columns: None }),
+        Relation::View(v) => {
+            let u = crate::views::resolve(catalog, &v).ok()?.ok()?;
+            match catalog.find_relation(&u.base).ok()?? {
+                Relation::Table(t) if !u.only && has_children(&t) => {
+                    Some(Target { root: t, name: v.name.clone(), view_columns: Some(u.columns) })
+                }
+                _ => None,
+            }
+        }
         _ => None,
+    }
+}
+
+/// `SET column = DEFAULT` on a table below `root` means the root's default: `assignments` with
+/// it written out where `child`'s own differs. `base` names the root's column a target sets.
+pub(crate) fn root_defaults<'a>(
+    assignments: &'a mut [ir::Assignment],
+    root: &TableDef,
+    child: &TableDef,
+    base: &dyn Fn(&'a str) -> Option<&'a str>,
+) {
+    for a in assignments {
+        let values: Vec<&mut ir::Expr> = match (&mut a.value, a.columns.len()) {
+            (ir::Expr::Row(items), n) if n > 1 => items.iter_mut().collect(),
+            (value, _) => vec![value],
+        };
+        for (target, value) in a.columns.iter().zip(values) {
+            let [column] = target.as_slice() else { continue };
+            if !matches!(value, ir::Expr::Default) {
+                continue;
+            }
+            let Some(column) = base(column) else { continue };
+            let (Some(r), Some(c)) = (root.column(column), child.column(column)) else { continue };
+            if r.default != c.default && r.generated.is_none() && r.identity.is_none() {
+                *value = r.default.clone().unwrap_or(ir::Expr::Literal(ir::Literal::Null));
+            }
+        }
     }
 }
 
@@ -424,12 +538,12 @@ fn targets(txn: &Txn, root: &Arc<TableDef>) -> Vec<Arc<TableDef>> {
     out
 }
 
-/// UPDATE of an inheritance parent: runs on the parent and on each table below it
-/// (`ONLY`), firing statement-level triggers of the parent only.
+/// UPDATE of an inheritance parent or a view of it: runs on the parent and on each table below
+/// it, firing statement-level triggers of the parent only.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn exec_update(
     u: &ir::Update,
-    root: &Arc<TableDef>,
+    target: &Target,
     binder: &Binder,
     ctx: &Ctx,
     txn: &mut Txn,
@@ -437,32 +551,40 @@ pub(crate) fn exec_update(
     env: &SessionEnv,
     state: &StatementState,
 ) -> SqlResult<QueryResult> {
+    let root = &target.root;
     let columns = if u.returning.is_empty() { Vec::new() } else { crate::bind::bind_update(binder, u, ctx)?.returning_cols };
-    let alias = u.alias.clone().unwrap_or_else(|| root.name.clone());
-    let set_columns: Vec<String> = u.assignments.iter().flat_map(|a| a.columns.iter().filter_map(|c| c.first().cloned())).collect();
+    let alias = u.alias.clone().unwrap_or_else(|| target.name.clone());
+    let set_columns: Vec<String> =
+        u.assignments.iter().flat_map(|a| a.columns.iter().filter_map(|c| target.base_column(c.first()?).map(str::to_owned))).collect();
     crate::triggers::root_statement(txn, root, Event::Update, TriggerTiming::Before, Some(&set_columns), env, state)?;
-    let mut results = Vec::new();
-    for t in targets(txn, root) {
-        let mut tu = u.clone();
-        tu.table = crate::partition::leaf_name(&t);
-        tu.alias = Some(alias.clone());
-        tu.only = true;
-        tu.returning = returning_for(&u.returning, root, &alias);
-        let stmt = Statement::Update(Box::new(tu));
-        // The rows of every table below the parent take the parent's policies.
-        results.push(binder.with_policy_root(root, || {
-            routed(state, t.oid, || crate::statement::exec_statement(&stmt, binder, ctx, txn, params, env, state))
-        })?);
-    }
+    let results = crate::triggers::defer_after_rows(txn, env, state, |txn| {
+        let mut results = Vec::new();
+        for t in targets(txn, root) {
+            let mut tu = u.clone();
+            tu.alias = Some(alias.clone());
+            tu.returning = returning_for(&u.returning, root, &alias);
+            root_defaults(&mut tu.assignments, root, &t, &|c| target.base_column(c));
+            // The rows of every table below the parent take the parent's policies.
+            results.push(binder.with_policy_root(root, || {
+                routed(state, t.oid, || {
+                    let plan = crate::bind::dml::bind_update_on(binder, &tu, ctx, Some(&crate::partition::leaf_name(&t)))?;
+                    let r = crate::dml::exec_update(&plan, txn, params, env, state)?;
+                    Ok(crate::statement::dml_result(format!("UPDATE {}", r.count), plan.returning_cols, r))
+                })
+            })?);
+        }
+        Ok(results)
+    })?;
     crate::triggers::root_statement(txn, root, Event::Update, TriggerTiming::After, Some(&set_columns), env, state)?;
     Ok(crate::partition::combine(results, "UPDATE", columns))
 }
 
-/// DELETE from an inheritance parent: runs on the parent and on each table below it.
+/// DELETE from an inheritance parent or a view of it: runs on the parent and on each table
+/// below it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn exec_delete(
     d: &ir::Delete,
-    root: &Arc<TableDef>,
+    target: &Target,
     binder: &Binder,
     ctx: &Ctx,
     txn: &mut Txn,
@@ -470,52 +592,29 @@ pub(crate) fn exec_delete(
     env: &SessionEnv,
     state: &StatementState,
 ) -> SqlResult<QueryResult> {
+    let root = &target.root;
     let columns = if d.returning.is_empty() { Vec::new() } else { crate::bind::bind_delete(binder, d, ctx)?.returning_cols };
-    let alias = d.alias.clone().unwrap_or_else(|| root.name.clone());
+    let alias = d.alias.clone().unwrap_or_else(|| target.name.clone());
     crate::triggers::root_statement(txn, root, Event::Delete, TriggerTiming::Before, None, env, state)?;
-    let mut results = Vec::new();
-    for t in targets(txn, root) {
-        let mut td = d.clone();
-        td.table = crate::partition::leaf_name(&t);
-        td.alias = Some(alias.clone());
-        td.only = true;
-        td.returning = returning_for(&d.returning, root, &alias);
-        let stmt = Statement::Delete(Box::new(td));
-        // The rows of every table below the parent take the parent's policies.
-        results.push(binder.with_policy_root(root, || {
-            routed(state, t.oid, || crate::statement::exec_statement(&stmt, binder, ctx, txn, params, env, state))
-        })?);
-    }
+    let results = crate::triggers::defer_after_rows(txn, env, state, |txn| {
+        let mut results = Vec::new();
+        for t in targets(txn, root) {
+            let mut td = d.clone();
+            td.alias = Some(alias.clone());
+            td.returning = returning_for(&d.returning, root, &alias);
+            // The rows of every table below the parent take the parent's policies.
+            results.push(binder.with_policy_root(root, || {
+                routed(state, t.oid, || {
+                    let plan = crate::bind::dml::bind_delete_on(binder, &td, ctx, Some(&crate::partition::leaf_name(&t)))?;
+                    let r = crate::dml::exec_delete(&plan, txn, params, env, state)?;
+                    Ok(crate::statement::dml_result(format!("DELETE {}", r.count), plan.returning_cols, r))
+                })
+            })?);
+        }
+        Ok(results)
+    })?;
     crate::triggers::root_statement(txn, root, Event::Delete, TriggerTiming::After, None, env, state)?;
     Ok(crate::partition::combine(results, "DELETE", columns))
-}
-
-// ---------------------------------------------------------------------------------------------
-// DROP TABLE
-
-/// The tables that must go with `table` (its inheritance descendants), each with the parent it
-/// depends on, for DROP's dependency report.
-pub(crate) fn dependents(catalog: &Catalog, table: &TableDef) -> Vec<(Arc<TableDef>, String)> {
-    let mut seen = vec![table.oid];
-    let mut out: Vec<(Arc<TableDef>, String)> = Vec::new();
-    let mut i = 0;
-    let mut queue = vec![table.oid];
-    while i < queue.len() {
-        let parent = queue[i];
-        let pname = catalog.table_by_oid(parent).map(|t| t.name.clone()).unwrap_or_default();
-        for c in catalog.inherit_children(parent) {
-            if seen.contains(&c) {
-                continue;
-            }
-            seen.push(c);
-            queue.push(c);
-            if let Some(t) = catalog.table_by_oid(c) {
-                out.push((Arc::clone(t), pname.clone()));
-            }
-        }
-        i += 1;
-    }
-    out
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -552,8 +651,51 @@ pub(crate) fn alter(
             return Ok(current.clone());
         }
     }
-    check_inherited(txn.catalog(), &table, action)?;
+    if matches!(action, A::AddColumn { .. }) && txn.catalog().partition_of(table.oid).is_some() {
+        return Err(SqlError::new(code::WRONG_OBJECT_TYPE, "cannot add column to a partition"));
+    }
+    if let A::AlterConstraint { name, .. } = action {
+        crate::partition_fk::check_alter(txn.catalog(), &table, name)?;
+        if only && !txn.catalog().partitions(table.oid).is_empty() {
+            return Err(table_def_error("constraint must be altered in child tables too").with_hint("Do not specify the ONLY keyword."));
+        }
+    }
+    if let A::AddColumn { column, .. } = action
+        && !only
+        && column.constraints.iter().any(|c| matches!(c.kind, ir::ColumnConstraintKind::Identity { .. }))
+        && !txn.catalog().inherit_children(table.oid).is_empty()
+    {
+        return Err(table_def_error("cannot recursively add identity column to table that has child tables"));
+    }
+    if let A::AddColumn { if_not_exists: true, column } = action
+        && table.column_index(&column.name).is_some()
+    {
+        // Skipped with its NOTICE, for the children too.
+        return crate::ddl::alter_table_action(txn, current, action, false, env, state);
+    }
+    if only
+        && let A::AddConstraint(ir::TableConstraint { kind: ir::TableConstraintKind::ForeignKey { references, .. }, .. }) = action
+        && txn.catalog().is_partitioned(table.oid)
+    {
+        let target = txn.catalog().lookup_table(&references.table)?;
+        return Err(SqlError::new(
+            code::WRONG_OBJECT_TYPE,
+            format!("cannot use ONLY for foreign key on partitioned table \"{}\" referencing relation \"{}\"", table.name, target.name),
+        ));
+    }
     let has_children = !txn.catalog().inherit_children(table.oid).is_empty() || !txn.catalog().partitions(table.oid).is_empty();
+    if only && has_children && matches!(action, A::DropExpression { .. }) {
+        return Err(SqlError::feature_not_supported("ALTER TABLE / DROP EXPRESSION must be applied to child tables too"));
+    }
+    check_inherited(txn.catalog(), &table, action)?;
+    if let A::DropColumn { name, .. } = action
+        && only
+        && table.column_index(name).is_some()
+        && !txn.catalog().partitions(table.oid).is_empty()
+    {
+        return Err(table_def_error("cannot drop column from only the partitioned table when partitions exist")
+            .with_hint("Do not specify the ONLY keyword."));
+    }
     if only {
         if let A::ValidateConstraint { name } = action {
             if validate_only_needs_children(txn.catalog(), &table, name) {
@@ -567,12 +709,24 @@ pub(crate) fn alter(
                 let snapshot = txn.catalog().clone();
                 let table = snapshot.table_q(current).cloned().ok_or_else(|| SqlError::undefined_table(&current.name))?;
                 let b = Binder::new(&snapshot, &[]);
-                crate::bind::bind_alter_table(&b, &table, action, false, state)?;
+                crate::bind::bind_alter_table(&b, &table, action, state)?;
             }
-            check_only(action)?;
+            // Only CHECK and NOT NULL constraints have the same name on the children.
+            if !matches!(action, A::RenameConstraint { old, .. } if !renames_children(txn.catalog(), &table, old)) {
+                check_only(action)?;
+            }
         }
     }
+    if let A::DropColumn { name, cascade, .. } = action {
+        crate::column_drop::prepare(txn, &table, name, !only, *cascade, env, state)?;
+    }
     alter_tree(txn, current, action, !only, env, state)
+}
+
+/// Whether renaming constraint `name` renames its copies on the children too.
+pub(crate) fn renames_children(catalog: &Catalog, table: &TableDef, name: &str) -> bool {
+    inheritable_checks(catalog, table).any(|c| c.name == name)
+        || table.live_columns().any(|(_, c)| c.not_null && !c.not_null_no_inherit && not_null_name(table, c) == name)
 }
 
 /// Whether `ALTER TABLE ONLY ... VALIDATE CONSTRAINT` would skip inherited CHECK or NOT NULL
@@ -657,7 +811,12 @@ fn check_inherited(catalog: &Catalog, table: &TableDef, action: &A) -> SqlResult
     match action {
         A::DropColumn { name, .. } if inherited_col(name) => Err(table_def_error(format!("cannot drop inherited column \"{name}\""))),
         A::RenameColumn { old, .. } if inherited_col(old) => Err(table_def_error(format!("cannot rename inherited column \"{old}\""))),
-        A::AlterType { column, .. } if inherited_col(column) => Err(table_def_error(format!("cannot alter inherited column \"{column}\""))),
+        A::AlterType { column, .. } if inherited_col(column) => {
+            Err(table_def_error(format!("cannot alter inherited column \"{column}\"")).about(pgmem_types::ErrorRef::Target(column.clone())))
+        }
+        A::DropExpression { column, .. } if inherited_col(column) => {
+            Err(table_def_error("cannot drop generation expression from inherited column"))
+        }
         A::DropConstraint { name, .. } if inherited_con(name, false) => {
             Err(table_def_error(format!("cannot drop inherited constraint \"{name}\" of relation \"{}\"", table.name)))
         }
@@ -823,6 +982,8 @@ fn propagate(txn: &mut Txn, s: &Step, action: &A, env: &SessionEnv, state: &Stat
         | A::DropDefault { .. }
         | A::SetStatistics { .. }
         | A::SetStorage { .. }
+        | A::SetExpression { .. }
+        | A::DropExpression { .. }
             if s.recurse =>
         {
             alter_tree(txn, &q, action, true, env, state).map(|_| ())
@@ -895,6 +1056,13 @@ fn add_column(txn: &mut Txn, s: &Step, column: &ir::ColumnDef, env: &SessionEnv,
         let existing = &s.child.columns[slot];
         if existing.ty != added.ty || existing.typmod != added.typmod {
             return Err(mismatch(format!("child table \"{}\" has different type for column \"{}\"", s.child.name, column.name)));
+        }
+        if existing.collation != added.collation {
+            return Err(SqlError::new(
+                code::COLLATION_MISMATCH,
+                format!("child table \"{}\" has different collation for column \"{}\"", s.child.name, column.name),
+            )
+            .with_detail(format!("{} versus {}", collation_text(catalog, added), collation_text(catalog, existing))));
         }
         let mut inh = catalog.column_inheritance(s.child.oid, slot);
         inh.count += 1;
@@ -1148,11 +1316,25 @@ fn check_compatible(catalog: &Catalog, child: &TableDef, parent: &TableDef) -> S
                 return Err(conflicts_with_non_inherited(&not_null_name(child, c), "child table", &child.name));
             }
         }
+        check_generated_match(c, p)?;
     }
-    for pc in inheritable_checks(catalog, parent) {
+    check_inheritable_checks(catalog, child, parent)
+}
+
+/// `MergeConstraintsIntoExisting`: the child must already have the parent's inheritable CHECK
+/// constraints, with the same names and expressions.
+pub(crate) fn check_inheritable_checks(catalog: &Catalog, child: &TableDef, parent: &TableDef) -> SqlResult<()> {
+    let same = |c: &Constraint, pc: &Constraint| {
+        let text = |t: &TableDef, c: &Constraint| check_expr(c).and_then(|e| crate::deparse::deparse_predicate(catalog, t, e).ok());
+        check_expr(c) == check_expr(pc) || text(child, c).is_some_and(|x| text(parent, pc) == Some(x))
+    };
+    // The first one missing by name is reported, as PostgreSQL reads them through that index.
+    let mut checks: Vec<&Constraint> = inheritable_checks(catalog, parent).collect();
+    checks.sort_by(|a, b| a.name.cmp(&b.name));
+    for pc in checks {
         match child.constraints.iter().find(|c| c.name == pc.name) {
             None => return Err(mismatch(format!("child table is missing constraint \"{}\"", pc.name))),
-            Some(c) if check_expr(c) != check_expr(pc) => {
+            Some(c) if !same(c, pc) => {
                 return Err(mismatch(format!(
                     "child table \"{}\" has different definition for check constraint \"{}\"",
                     child.name, pc.name

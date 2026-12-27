@@ -192,6 +192,68 @@ fn grouping_errors_point_at_the_column_or_aggregate() {
     at(&mut c, "SELECT sum(count(a)) FROM pt", "42803", Some(12));
 }
 
+/// Checks that `sql` fails with `code` where the `^` in it (not sent) stands.
+#[track_caller]
+fn marked(c: &mut Client, sql: &str, code: &str) {
+    let mark = u32::try_from(sql.split('^').next().expect("a first part").chars().count() + 1).expect("short");
+    assert!(sql.contains('^'), "{sql}");
+    at(c, &sql.replace('^', ""), code, Some(mark));
+}
+
+#[test]
+fn grouping_errors_point_at_whole_rows_stars_and_grouping_arguments() {
+    let (_db, mut c) = with_tables();
+    for sql in [
+        "SELECT count(*), ^pt FROM pt",
+        "SELECT (SELECT ^pt FROM pu LIMIT 1) FROM pt GROUP BY a",
+        "SELECT (SELECT to_json(^pt.*) FROM pu LIMIT 1) FROM pt GROUP BY a",
+        "SELECT count(*), (SELECT ^pt.a) FROM pt",
+        "SELECT ^* FROM pt GROUP BY a",
+        "SELECT a, ^pt.* FROM pt GROUP BY a",
+        "SELECT grouping(^a) FROM pt",
+        "SELECT a, (SELECT grouping(pt.a, ^pt.b)) FROM pt GROUP BY a",
+        "SELECT a FROM pt ORDER BY (SELECT grouping(^pt.a))",
+        "SELECT sum(^grouping(a)) FROM pt GROUP BY a",
+        "SELECT sum(^row_number() OVER ()) FROM pt",
+    ] {
+        marked(&mut c, sql, "42803");
+    }
+}
+
+#[test]
+fn distinct_errors_point_at_the_order_by_or_distinct_on_expression() {
+    let (_db, mut c) = with_tables();
+    for sql in [
+        "SELECT DISTINCT a FROM pt ORDER BY ^b",
+        "SELECT DISTINCT a + 1 FROM pt ORDER BY ^a",
+        "SELECT DISTINCT ON (^a) a FROM pt ORDER BY b, a",
+        "SELECT DISTINCT ON (a, ^b) a FROM pt ORDER BY a + 1, b, a",
+        "SELECT DISTINCT ON (a, ^b) a FROM pt ORDER BY a, a + 1, a",
+        "SELECT DISTINCT (SELECT 1 FROM pu WHERE pt.a = 1 LIMIT 1) FROM pt ORDER BY ^(SELECT 2 FROM pu WHERE pt.a = 1 LIMIT 1)",
+    ] {
+        marked(&mut c, sql, "42P10");
+    }
+}
+
+#[test]
+fn aggregates_outside_queries_point_at_the_call() {
+    let (_db, mut c) = with_tables();
+    for sql in [
+        "UPDATE pt SET a = ^sum(a)",
+        // The one in SET, not the one in the subquery's select list.
+        "UPDATE pt SET a = (SELECT sum(x) FROM (SELECT 1 AS x) q) + ^sum(a)",
+        "UPDATE pt SET a = max(^sum(a))",
+        "SELECT a FROM pt LIMIT ^max(1)",
+        "SELECT max(1) FROM pt OFFSET ^max(1)",
+        "MERGE INTO pt USING pu ON pt.a = 1 WHEN MATCHED AND ^sum(pt.a) > 1 THEN DELETE",
+        "CREATE INDEX ON pt (^sum(a))",
+        "CREATE INDEX ON pt (a) WHERE ^sum(a) > 1",
+        "SELECT a FROM pt WHERE (SELECT ^grouping(pt.a)) = 0",
+    ] {
+        marked(&mut c, sql, "42803");
+    }
+}
+
 #[test]
 fn misplaced_aggregates_and_window_calls_point_at_the_call() {
     let (_db, mut c) = with_tables();
@@ -304,6 +366,19 @@ fn alter_column_type_using_carries_positions() {
 }
 
 #[test]
+fn altering_an_inherited_columns_type_points_at_the_column() {
+    let (_db, mut c) = with_tables();
+    c.batch_execute(
+        "CREATE TABLE ip (a int, x int) PARTITION BY RANGE (a); CREATE TABLE ip1 PARTITION OF ip FOR VALUES FROM (0) TO (10);
+         CREATE TABLE ii (x int); CREATE TABLE ij () INHERITS (ii)",
+    )
+    .expect("tables");
+    at(&mut c, "ALTER TABLE ip1 ALTER COLUMN x TYPE bigint", "42P16", Some(30));
+    at(&mut c, "ALTER TABLE ip1 ALTER x TYPE bigint USING x::bigint", "42P16", Some(23));
+    at(&mut c, "ALTER TABLE ij ALTER x TYPE bigint", "42P16", Some(22));
+}
+
+#[test]
 fn alter_column_type_using_incompatible_type_and_constant_errors() {
     let (_db, mut c) = with_tables();
     let e = expect_code(c.simple_query("ALTER TABLE pt ALTER COLUMN a TYPE int USING b"), "42804");
@@ -382,6 +457,7 @@ fn constraint_and_domain_grammar_errors_have_positions() {
     at(&mut c, "CREATE TABLE k4 (a int) PARTITION BY RANGE (zz)", "42703", Some(45));
     // Conflicting domain clauses: at the one that conflicts.
     at(&mut c, "CREATE DOMAIN dm AS int NOT NULL NULL", "42601", Some(34));
+    at(&mut c, "CREATE DOMAIN dm AS int NOT NULL CONSTRAINT n NOT NULL", "42P17", Some(34));
     at(&mut c, "CREATE DOMAIN dm AS int DEFAULT 1 DEFAULT 2", "42601", Some(35));
     at(&mut c, "CREATE DOMAIN dm AS int COLLATE \"C\" COLLATE \"C\"", "42601", Some(37));
     at(&mut c, "CREATE DOMAIN dm AS int COLLATE \"C\"", "42804", Some(21));

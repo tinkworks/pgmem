@@ -1,4 +1,4 @@
-//! User-defined types: enums, domains and composite types (including table row types).
+//! User-defined types: enums, domains, ranges and composite types (including table row types).
 //!
 //! [`Type`] and [`Value`] identify a user type by OID only, so they stay small and their
 //! identity survives `ALTER TYPE`. The definitions live in a [`Registry`] built from the
@@ -27,11 +27,16 @@ pub struct EnumLabel {
 /// One attribute of a composite type.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Field {
+    /// Tells the attribute from every other one its type has or had, whatever they are called (what
+    /// `attnum` does in PostgreSQL). 0 in a record.
+    pub id: u32,
     pub name: String,
     pub ty: Type,
     pub typmod: i32,
-    /// `COLLATE name` when not the type's default collation (`attcollation`).
-    pub collation: Option<String>,
+    /// The collation's OID when `COLLATE` names another than the type's default (`attcollation`).
+    pub collation: Option<u32>,
+    /// The array dimensions the attribute was declared with (`attndims`).
+    pub ndims: i16,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -45,6 +50,10 @@ pub enum UserKind {
     /// `relid` is the table a row type belongs to, or the `pg_class` entry (relkind `c`) of a
     /// `CREATE TYPE ... AS (...)` type.
     Composite { fields: Vec<Field>, relid: u32 },
+    /// `CREATE TYPE ... AS RANGE`; `multirange` is the OID of its multirange type.
+    Range { subtype: Type, multirange: u32 },
+    /// The multirange type of the range type `range`.
+    Multirange { subtype: Type, range: u32 },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -79,6 +88,8 @@ impl UserType {
             UserKind::Enum { .. } => Type::Enum(self.oid),
             UserKind::Domain { .. } => Type::Domain(self.oid),
             UserKind::Composite { .. } => Type::Composite(self.oid),
+            UserKind::Range { .. } => Type::Range(self.oid),
+            UserKind::Multirange { .. } => Type::Multirange(self.oid),
         }
     }
 }
@@ -94,6 +105,8 @@ pub struct Registry {
     uncommitted_enum_values: HashSet<u32>,
     /// Where the installed extensions that provide a builtin type keep it: `typname` → schema.
     extension_types: HashMap<&'static str, String>,
+    /// Row type OID → the row types of the table's direct parents (inheritance, partitions).
+    row_parents: HashMap<u32, Vec<u32>>,
 }
 
 impl Registry {
@@ -106,6 +119,14 @@ impl Registry {
             r.types.insert(t.oid, t);
         }
         r
+    }
+
+    /// Adds a type, for a statement that uses it before the catalog has it.
+    #[must_use]
+    pub fn with_type(mut self, t: UserType) -> Registry {
+        self.arrays.insert(t.array_oid, t.oid);
+        self.types.insert(t.oid, Arc::new(t));
+        self
     }
 
     /// Marks these enum label OIDs as added by the running transaction and not yet usable.
@@ -122,6 +143,20 @@ impl Registry {
         self
     }
 
+    /// Records (child, parent) row type pairs, for [`inherits_from`].
+    #[must_use]
+    pub fn with_row_parents(mut self, links: impl IntoIterator<Item = (u32, u32)>) -> Registry {
+        for (child, parent) in links {
+            self.row_parents.entry(child).or_default().push(parent);
+        }
+        self
+    }
+
+    fn inherits_from(&self, child: u32, parent: u32) -> bool {
+        let direct = self.row_parents.get(&child).map_or(&[][..], Vec::as_slice);
+        direct.iter().any(|p| *p == parent || self.inherits_from(*p, parent))
+    }
+
     pub fn get(&self, oid: u32) -> Option<&Arc<UserType>> {
         self.types.get(&oid)
     }
@@ -136,12 +171,27 @@ impl Registry {
     }
 }
 
+/// The row types of the system relations, the same for every statement: kept apart so a
+/// statement's registry is not built with them.
+static SYSTEM: std::sync::OnceLock<Registry> = std::sync::OnceLock::new();
+
+/// Sets the types every statement can use besides its registry's (once; later calls do nothing).
+pub fn init_system_types(types: &[Arc<UserType>]) {
+    SYSTEM.get_or_init(|| Registry::new(types.iter().cloned()));
+}
+
 /// Looks a user type up in the current context's registry (or among blessed record shapes).
 pub fn lookup(oid: u32) -> Option<Arc<UserType>> {
     if is_blessed(oid) {
         return blessed(oid);
     }
-    crate::context::with_types(|r| r.get(oid).cloned())
+    crate::context::with_types(|r| r.get(oid).cloned()).or_else(|| SYSTEM.get()?.get(oid).cloned())
+}
+
+/// Whether the table of row type `child` inherits, directly or not, from that of row type
+/// `parent` (`typeInheritsFrom`).
+pub fn inherits_from(child: u32, parent: u32) -> bool {
+    crate::context::with_types(|r| r.inherits_from(child, parent))
 }
 
 /// Anonymous record types with field names are given OIDs from here up, like Postgres'
@@ -180,6 +230,9 @@ fn blessed(oid: u32) -> Option<Arc<UserType>> {
 /// `format_type`'s name for a user type: schema-qualified when the search path doesn't find
 /// it by name (`TypeIsVisible`).
 pub fn type_name(oid: u32) -> String {
+    if is_blessed(oid) {
+        return "record".to_owned();
+    }
     let Some(t) = lookup(oid) else { return "???".to_owned() };
     if type_visible(&t) { quote_ident(&t.name) } else { format!("{}.{}", quote_ident(&t.schema), quote_ident(&t.name)) }
 }
@@ -223,12 +276,16 @@ fn search_schemas() -> Vec<String> {
     schemas
 }
 
-fn type_visible(t: &UserType) -> bool {
+/// `TypeIsVisible`: whether the search path finds `t` by its bare name.
+pub fn type_visible(t: &UserType) -> bool {
     let schemas = search_schemas();
     crate::context::with_types(|reg| {
         for s in &schemas {
             if s == "pg_catalog" {
-                if crate::Type::from_sql_name(&t.name).is_some() {
+                if t.schema == *s {
+                    return true;
+                }
+                if crate::Type::from_sql_name(&t.name).is_some() || system_type_named(s, &t.name) {
                     return false;
                 }
                 continue;
@@ -239,6 +296,11 @@ fn type_visible(t: &UserType) -> bool {
         }
         false
     })
+}
+
+/// Whether a system relation `schema.name` has a row type.
+fn system_type_named(schema: &str, name: &str) -> bool {
+    name.starts_with("pg_") && SYSTEM.get().is_some_and(|r| r.types.values().any(|t| t.schema == schema && t.name == name))
 }
 
 /// A user type's `pg_type.typname`.
@@ -260,13 +322,14 @@ pub fn array_oid(oid: u32) -> u32 {
 
 /// A user type or a user type's array type, by OID (for Parse parameter OIDs).
 pub fn type_for_oid(oid: u32) -> Option<Type> {
-    crate::context::with_types(|r| {
+    let find = |r: &Registry| {
         if let Some(t) = r.get(oid) {
             return Some(t.as_type());
         }
         let elem = r.array_element(oid)?;
         r.get(elem).map(|t| Type::array_of(t.as_type()))
-    })
+    };
+    crate::context::with_types(find).or_else(|| find(SYSTEM.get()?))
 }
 
 /// A domain's base type and typmod, following domains over domains.
@@ -416,6 +479,15 @@ pub fn parse_record(s: &str, type_oid: u32) -> SqlResult<Value> {
     Ok(Value::Record(type_oid, values))
 }
 
+/// The type field `n` of a record is printed as.
+pub(crate) fn field_type(declared: Option<&UserType>, n: usize, v: &Value) -> Type {
+    declared.and_then(|t| t.fields().get(n).map(|f| f.ty.clone())).unwrap_or_else(|| v.natural_type())
+}
+
+pub(crate) fn record_field_needs_quotes(s: &str) -> bool {
+    s.is_empty() || s.chars().any(|c| matches!(c, '"' | '\\' | '(' | ')' | ',') || c.is_whitespace())
+}
+
 /// `record_out`: fields that are empty or contain quotes, backslashes, parentheses, commas or
 /// whitespace are double-quoted, with `"` and `\` doubled inside.
 pub fn format_record(type_oid: u32, values: &[Value]) -> SqlResult<String> {
@@ -428,10 +500,8 @@ pub fn format_record(type_oid: u32, values: &[Value]) -> SqlResult<String> {
         if v.is_null() {
             continue;
         }
-        let ty = declared.as_ref().and_then(|t| t.fields().get(n).map(|f| f.ty.clone())).unwrap_or_else(|| v.natural_type());
-        let text = crate::text::encode(v, &ty)?;
-        let quote = text.is_empty() || text.chars().any(|c| matches!(c, '"' | '\\' | '(' | ')' | ',') || c.is_whitespace());
-        if quote {
+        let text = crate::text::render(v, &field_type(declared.as_deref(), n, v))?;
+        if record_field_needs_quotes(&text) {
             out.push('"');
             for c in text.chars() {
                 if c == '"' || c == '\\' {
@@ -474,8 +544,8 @@ mod tests {
             schema: "public".into(),
             kind: UserKind::Composite {
                 fields: vec![
-                    Field { name: "street".into(), ty: Type::Text, typmod: -1, collation: None },
-                    Field { name: "zip".into(), ty: Type::Int4, typmod: -1, collation: None },
+                    Field { id: 1, name: "street".into(), ty: Type::Text, typmod: -1, collation: None, ndims: 0 },
+                    Field { id: 2, name: "zip".into(), ty: Type::Int4, typmod: -1, collation: None, ndims: 0 },
                 ],
                 relid: 0,
             },

@@ -12,6 +12,7 @@
 
 use crate::catalog_views::cache::{Index, Relation};
 use crate::eval::{EvalCtx, eval, eval_pred};
+use crate::keyscan::Scan;
 use crate::plan::{Expr, JoinKind, Rel, Row};
 use crate::run::run;
 use pgmem_types::{SqlResult, Type, Value};
@@ -55,6 +56,16 @@ pub struct Cond<'p> {
     pure: bool,
 }
 
+impl Cond<'_> {
+    pub(crate) fn expr(&self) -> &Expr {
+        &self.expr
+    }
+
+    pub(crate) fn is_pure(&self) -> bool {
+        self.pure
+    }
+}
+
 /// The conditions of a predicate, in order. Constant parts are evaluated once, here.
 pub fn conds<'p>(pred: &'p Expr, ctx: &EvalCtx) -> Vec<Cond<'p>> {
     let items = match pred {
@@ -88,13 +99,30 @@ fn pure(e: &Expr, ctx: &EvalCtx) -> Option<Expr> {
                 _ => return None,
             }
         }
-        Expr::Call { func, args } if crate::funcs::cannot_fail(func) => Expr::Call { func: *func, args: all(args)? },
+        Expr::Call { func, args } if crate::funcs::cannot_fail(func) => {
+            let call = Expr::Call { func: *func, args: all(args)? };
+            match &call {
+                // One value for the whole query (`c.oid = to_regclass('s.t')`), so a lookup can
+                // use it as a key (#427).
+                Expr::Call { args, .. } if args.iter().all(|a| matches!(a, Expr::Const(_))) => Expr::Const(eval(&call, &[], ctx).ok()?),
+                _ => call,
+            }
+        }
         Expr::And(v) => Expr::And(all(v)?),
         Expr::Or(v) => Expr::Or(all(v)?),
         Expr::Coalesce(v) => Expr::Coalesce(all(v)?),
         Expr::Not(x) => Expr::Not(one(x)?),
         Expr::IsNull { expr, negated } => Expr::IsNull { expr: one(expr)?, negated: *negated },
         Expr::IsDistinct { left, right, negated } => Expr::IsDistinct { left: one(left)?, right: one(right)?, negated: *negated },
+        // An element or slice out of range is NULL or empty, not an error.
+        Expr::Subscript { expr, subs, slice } => {
+            let bound = |b: &Option<Expr>| b.as_ref().map_or(Some(None), |x| pure(x, ctx).map(Some));
+            let subs = subs
+                .iter()
+                .map(|s| Some(crate::plan::SubscriptPart { lower: bound(&s.lower)?, upper: bound(&s.upper)?, range: s.range }))
+                .collect::<Option<Vec<_>>>()?;
+            Expr::Subscript { expr: one(expr)?, subs, slice: *slice }
+        }
         Expr::InList { probe, list, cmp, negated } if crate::funcs::cannot_fail(cmp) => {
             Expr::InList { probe: one(probe)?, list: all(list)?, cmp: *cmp, negated: *negated }
         }
@@ -137,7 +165,7 @@ fn on_right(e: &Expr, left_width: usize) -> SqlResult<Expr> {
     e.clone().transform(&mut |x| Ok(if let Expr::Col(i) = x { Expr::Col(i - left_width) } else { x }))
 }
 
-fn holds(conds: &[Cond], row: &[Value], ctx: &EvalCtx) -> SqlResult<bool> {
+pub(crate) fn holds(conds: &[Cond], row: &[Value], ctx: &EvalCtx) -> SqlResult<bool> {
     for c in conds {
         if !eval_pred(&c.expr, row, ctx)? {
             return Ok(false);
@@ -186,8 +214,20 @@ pub fn run_where<'p>(rel: &'p Rel, filters: Vec<Cond<'p>>, ctx: &EvalCtx) -> Sql
             join.run(on.as_ref(), filters, ctx)
         }
         Rel::Virtual { rows } if rows.fixed => {
+            if let Some(rows) = keyed(*rows, &filters, ctx)? {
+                return Ok(rows);
+            }
             let relation = ctx.catalog_cache.relation(*rows, ctx)?;
             matching(&relation, &filters, ctx)
+        }
+        Rel::Scan { .. } => {
+            let scan = Scan::of(rel);
+            let mut rows = match scan.and_then(|s| crate::keyscan::rows(&s, &filters, ctx)) {
+                Some(rows) => rows,
+                None => run(rel, ctx)?,
+            };
+            keep_where(&mut rows, &filters, ctx)?;
+            Ok(rows)
         }
         _ => {
             let mut rows = run(rel, ctx)?;
@@ -204,7 +244,9 @@ fn matching(relation: &Relation, filters: &[Cond], ctx: &EvalCtx) -> SqlResult<V
     for c in filters.iter().take_while(|c| c.pure) {
         let Some((a, b)) = equality(&c.expr) else { continue };
         let (col, key) = match (a, b) {
-            (Expr::Col(i), k @ Expr::Outer { .. }) | (k @ Expr::Outer { .. }, Expr::Col(i)) => (*i, k),
+            (Expr::Col(i), k @ (Expr::Outer { .. } | Expr::Const(_))) | (k @ (Expr::Outer { .. } | Expr::Const(_)), Expr::Col(i)) => {
+                (*i, k)
+            }
             _ => continue,
         };
         if let Some(index) = relation.index(col)
@@ -225,6 +267,51 @@ fn matching(relation: &Relation, filters: &[Cond], ctx: &EvalCtx) -> SqlResult<V
         None => relation.rows.iter().try_for_each(keep)?,
     }
     Ok(out)
+}
+
+/// The rows of a catalog relation that meet every condition, made only for the OIDs a pure
+/// equality on its `oid` column pins (`WHERE c.oid = to_regclass(...)`, or a correlated
+/// subquery's `c.oid = x.relid`): those of [`matching`] over the whole relation, without making
+/// the rest of it (#427). None when the relation cannot be made by OID, no condition pins one,
+/// or the query has made the whole relation or rows by OID of it already ([`crate::catalog_views::cache::CatalogCache::by_oid`]).
+fn keyed(source: crate::plan::VirtualRows, filters: &[Cond], ctx: &EvalCtx) -> SqlResult<Option<Vec<Row>>> {
+    #[cfg(test)]
+    if crate::catalog_views::keyed::disabled() {
+        return Ok(None);
+    }
+    let mut oids = None;
+    for c in filters.iter().take_while(|c| c.pure) {
+        let Some((a, b)) = equality(&c.expr) else { continue };
+        let key = match (a, b) {
+            (Expr::Col(0), k @ (Expr::Outer { .. } | Expr::Const(_))) | (k @ (Expr::Outer { .. } | Expr::Const(_)), Expr::Col(0)) => k,
+            _ => continue,
+        };
+        // As an index lookup: `=` is never true for NULL, and an OID only equals an OID. `oid` is
+        // never NULL, so on a row the lookup leaves out the condition is false and `AND` stops
+        // there; with a NULL key it is NULL, and a later condition that could fail is evaluated.
+        oids = match eval(key, &[], ctx)? {
+            Value::Null if filters.iter().all(|c| c.pure) => Some(Vec::new()),
+            Value::Null => return Ok(None),
+            Value::Oid(o) | Value::Reg(_, o, _) => Some(vec![o]),
+            _ => continue,
+        };
+        break;
+    }
+    let Some(oids) = oids else { return Ok(None) };
+    if !ctx.catalog_cache.by_oid(source) {
+        return Ok(None);
+    }
+    if oids.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let Some(rows) = source.compute_keyed(ctx, &oids) else { return Ok(None) };
+    let mut out = Vec::new();
+    for row in rows? {
+        if holds(filters, &row, ctx)? {
+            out.push(row);
+        }
+    }
+    Ok(Some(out))
 }
 
 struct Join<'p> {
@@ -314,6 +401,12 @@ impl<'p> Join<'p> {
             Rel::Virtual { rows } if rows.fixed && matches!(self.kind, JoinKind::Inner | JoinKind::Left) => Some(*rows),
             _ => None,
         };
+        if in_place.is_none()
+            && let Some(found) = self.keyed(&left, &right_where, on, ctx)?
+        {
+            let (right, found) = found;
+            return self.matched(&left, &right, &found, &right_where, on, after, ctx);
+        }
         let (right, right_where) = match in_place {
             Some(_) if left.is_empty() => return Ok(Vec::new()),
             Some(rows) => (RightRows::Catalog(ctx.catalog_cache.relation(rows, ctx)?), right_where),
@@ -328,6 +421,29 @@ impl<'p> Join<'p> {
                 self.nested(&left, Some(&rows), on, after, ctx)
             }
         }
+    }
+
+    /// The right rows of an inner or left join with a table, looked up by key for each left row
+    /// (#421) when pure equalities of `on` give the right side's key columns and its own
+    /// conditions do not already: the rows [`Join::lookups`] would match, without reading the
+    /// rest of the table.
+    fn keyed(&self, left: &[Row], right_where: &[Cond], on: &[Cond], ctx: &EvalCtx) -> SqlResult<Option<crate::keyscan::Matches>> {
+        let Some(scan) = Scan::of(self.right) else { return Ok(None) };
+        if !matches!(self.kind, JoinKind::Inner | JoinKind::Left) || crate::keyscan::keyed_by(&scan, right_where, ctx) {
+            return Ok(None);
+        }
+        let mut keys = Vec::new();
+        for c in on.iter().take_while(|c| c.pure) {
+            let Some((a, b)) = equality(&c.expr) else { continue };
+            match (a, b) {
+                (Expr::Col(j), l) | (l, Expr::Col(j)) if *j >= self.lw && side(l, self.lw) == Side::Left => keys.push((j - self.lw, l)),
+                _ => {}
+            }
+        }
+        if keys.is_empty() {
+            return Ok(None);
+        }
+        crate::keyscan::joined(&scan, left, &keys, ctx)
     }
 
     /// For each left row, the right rows an equality in `on` may match; None when there is no

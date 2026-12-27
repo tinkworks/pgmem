@@ -38,7 +38,7 @@ fn lower_assignments(items: Vec<sq::Assignment>) -> SqlResult<Vec<Assignment>> {
                 sq::AssignmentTarget::ColumnName(n) => vec![column_target(&n)?],
                 sq::AssignmentTarget::Tuple(names) => names.iter().map(column_target).collect::<SqlResult<Vec<_>>>()?,
             };
-            Ok(Assignment { columns, value: lower_expr(a.value)? })
+            Ok(Assignment { columns, value: in_clause("UPDATE", || lower_expr(a.value))? })
         })
         .collect()
 }
@@ -120,7 +120,7 @@ pub(crate) fn lower_insert(i: sq::Insert) -> SqlResult<Insert> {
                 sq::OnConflictAction::DoNothing => ConflictAction::Nothing,
                 sq::OnConflictAction::DoUpdate(du) => ConflictAction::Update {
                     assignments: lower_assignments(du.assignments)?,
-                    selection: du.selection.map(lower_expr).transpose()?,
+                    selection: du.selection.map(|e| in_clause("WHERE", || lower_expr(e))).transpose()?,
                 },
             },
         }),
@@ -221,8 +221,8 @@ pub(crate) const MERGE_DEFAULT_VALUES: &str = "__pgmem_default_values";
 
 pub(crate) fn lower_merge(m: sq::Merge) -> SqlResult<pgmem_ir::Merge> {
     use pgmem_ir::{MergeAction, MergeMatch, MergeWhen};
-    let (table, alias) = match crate::query::lower_table_factor(m.table)? {
-        TableRef::Table { name, alias, .. } => (name, alias.map(|a| a.name)),
+    let (table, alias, only) = match crate::query::lower_table_factor(m.table)? {
+        TableRef::Table { name, alias, only } => (name, alias.map(|a| a.name), only),
         _ => return Err(unsupported("this MERGE target")),
     };
     let source = crate::query::lower_table_factor(m.source)?;
@@ -248,7 +248,7 @@ pub(crate) fn lower_merge(m: sq::Merge) -> SqlResult<pgmem_ir::Merge> {
                         if rows.len() != 1 {
                             return Err(SqlError::syntax("syntax error at or near \",\""));
                         }
-                        let row = crate::expr::lower_exprs(rows.remove(0).content)?;
+                        let row = in_clause("VALUES", || crate::expr::row_items(crate::expr::lower_exprs(rows.remove(0).content)?))?;
                         let default_values =
                             matches!(row.as_slice(), [pgmem_ir::Expr::Function(f)] if f.name.base() == MERGE_DEFAULT_VALUES);
                         (!default_values).then_some(row)
@@ -258,22 +258,28 @@ pub(crate) fn lower_merge(m: sq::Merge) -> SqlResult<pgmem_ir::Merge> {
                 MergeAction::Insert { columns, values, overriding_system_value: false }
             }
         };
-        clauses.push(MergeWhen { kind, condition: c.predicate.map(lower_expr).transpose()?, action });
+        let condition = c.predicate.map(|e| in_clause("MERGE WHEN conditions", || lower_expr(e))).transpose()?;
+        clauses.push(MergeWhen { kind, condition, action });
     }
     let returning = match m.output {
         Some(sq::OutputClause::Returning { select_items, .. }) => lower_returning(Some(select_items))?,
         Some(sq::OutputClause::Output { .. }) => return Err(SqlError::syntax("syntax error at or near \"OUTPUT\"")),
         None => Vec::new(),
     };
-    Ok(pgmem_ir::Merge { with: None, table, alias, source, on: lower_expr(*m.on)?, clauses, returning })
+    Ok(pgmem_ir::Merge {
+        with: None,
+        table,
+        alias,
+        only,
+        source,
+        on: in_clause("JOIN conditions", || lower_expr(*m.on))?,
+        clauses,
+        returning,
+    })
 }
 
 /// An ON CONFLICT target element that is an expression (`lower(email)`, `(a + b)`).
 fn conflict_target_expr(text: &str) -> SqlResult<pgmem_ir::Expr> {
-    let dialect = sqlparser::dialect::PostgreSqlDialect {};
-    let e = sqlparser::parser::Parser::new(&dialect)
-        .try_with_sql(text)
-        .and_then(|mut p| p.parse_expr())
-        .map_err(|e| SqlError::syntax(e.to_string()))?;
+    let e = crate::depth::parser().try_with_sql(text).and_then(|mut p| p.parse_expr()).map_err(|e| SqlError::syntax(e.to_string()))?;
     lower_expr(e)
 }

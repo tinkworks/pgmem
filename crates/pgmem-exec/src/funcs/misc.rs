@@ -126,6 +126,9 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
             vec![Type::Oid],
             Type::Bool,
         ),
+        "pg_trigger_depth" if n == 0 => {
+            resolved(lenient("pg_trigger_depth", |_, c| Ok(Value::Int4(c.state.trigger_depth.get()))), vec![], Type::Int4)
+        }
         "pg_backend_pid" if n == 0 => resolved(lenient("pg_backend_pid", |_, c| Ok(Value::Int4(c.env.backend_pid))), vec![], Type::Int4),
         "nextval" if n == 1 => resolved(strict("nextval", nextval), vec![Type::Text], Type::Int8),
         "currval" if n == 1 => resolved(strict("currval", currval), vec![Type::Text], Type::Int8),
@@ -349,11 +352,13 @@ fn current_of(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
         let table_name = ctx.txn.catalog().table_by_oid(table).map(|t| t.name.clone()).unwrap_or_default();
         SqlError::new("24000", format!("cursor \"{name}\" is not a simply updatable scan of table \"{table_name}\""))
     };
-    if !cursor.updatable {
-        return Err(not_updatable());
-    }
+    // A cursor over a partitioned table or an inheritance parent is on a row of one of its
+    // tables, and on none of the others.
+    let below = cursor.tables.contains(&table);
     match &cursor.current {
+        _ if !cursor.updatable => Err(not_updatable()),
         Some((t, ctid)) if *t == table => Ok(Value::Bool(*ctid == a[1])),
+        Some(_) if below => Ok(Value::Bool(false)),
         Some(_) => Err(not_updatable()),
         None => Err(SqlError::new("24000", format!("cursor \"{name}\" is not positioned on a row"))),
     }
@@ -503,6 +508,9 @@ fn set_config(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
     let raw = a[1].as_str().map(str::to_owned);
     let local = a[2].as_bool().unwrap_or(false);
     let current = ctx.state.setting(ctx.env, &name);
+    if let Some(def) = crate::settings::lookup(&name) {
+        crate::roles::check_set_parameter(ctx.txn.catalog(), ctx.env, def)?;
+    }
     let stored = match raw {
         Some(raw) => crate::session::validate_setting(&name, &raw, current.as_deref())?,
         // A NULL value resets the parameter.
@@ -535,7 +543,14 @@ fn sequence(ctx: &EvalCtx, v: &Value) -> SqlResult<std::sync::Arc<pgmem_catalog:
     let catalog = ctx.txn.catalog();
     let rel = match v {
         Value::Reg(_, oid, _) | Value::Oid(oid) => catalog.relation_by_oid(*oid),
-        _ => crate::reg::relation_from_text(v.as_str().unwrap_or(""), catalog)?,
+        // All digits are an OID, as `regclassin` reads them.
+        _ => match v.as_str().and_then(|s| s.trim().parse::<u32>().ok()) {
+            Some(oid) => {
+                let rel = catalog.relation_by_oid(oid);
+                Some(rel.ok_or_else(|| SqlError::internal(format!("could not open relation with OID {oid}")))?)
+            }
+            None => crate::reg::relation_from_text(v.as_str().unwrap_or(""), catalog)?,
+        },
     };
     match rel {
         Some(pgmem_catalog::Relation::Sequence(s)) => Ok(s),
@@ -593,6 +608,12 @@ fn sequence_by_oid(ctx: &EvalCtx, v: &Value) -> SqlResult<std::sync::Arc<pgmem_c
 pub fn sequence_last_value(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
     let seq = sequence_by_oid(ctx, &a[0])?;
     Ok(Value::Int8(ctx.txn.database().sequence_state(&seq).0))
+}
+
+/// `SELECT log_cnt FROM seq`.
+pub fn sequence_log_count(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
+    let seq = sequence_by_oid(ctx, &a[0])?;
+    Ok(Value::Int8(ctx.txn.database().sequence_log_count(&seq)))
 }
 
 /// `SELECT is_called FROM seq`.
@@ -679,7 +700,7 @@ fn pg_sleep_until(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
 }
 
 /// Blocks the calling session for `secs` of wall time; zero, negative and NaN return at once.
-/// Query cancellation is not implemented, but `statement_timeout` is honoured (`57014`).
+/// `statement_timeout` and a cancel request end it with `57014`.
 fn sleep_for(secs: f64, ctx: &EvalCtx) -> SqlResult<Value> {
     use std::time::Duration;
     if secs.is_nan() || secs <= 0.0 {
@@ -689,14 +710,36 @@ fn sleep_for(secs: f64, ctx: &EvalCtx) -> SqlResult<Value> {
     let want = Duration::from_secs_f64(secs.min(1e9));
     let ms: u64 = ctx.state.setting(ctx.env, "statement_timeout").and_then(|v| v.trim().parse().ok()).unwrap_or(0);
     let timeout = (ms > 0).then(|| Duration::from_millis(ms));
-    match timeout {
-        Some(t) if t < want => {
-            std::thread::sleep(t);
-            Err(SqlError::new(code::QUERY_CANCELED, "canceling statement due to statement timeout"))
-        }
-        _ => {
-            std::thread::sleep(want);
-            Ok(Value::Text(String::new()))
+    ctx.txn.sleep(timeout.map_or(want, |t| t.min(want)))?;
+    if timeout.is_some_and(|t| t < want) {
+        return Err(SqlError::new(code::QUERY_CANCELED, "canceling statement due to statement timeout"));
+    }
+    Ok(Value::Text(String::new()))
+}
+
+/// GREATEST in the order of the collation in the first two arguments, ignoring NULLs.
+pub(crate) fn greatest_collated(args: &[Value], _: &EvalCtx) -> SqlResult<Value> {
+    best_collated(args, std::cmp::Ordering::Greater)
+}
+
+/// LEAST in the order of the collation in the first two arguments, ignoring NULLs.
+pub(crate) fn least_collated(args: &[Value], _: &EvalCtx) -> SqlResult<Value> {
+    best_collated(args, std::cmp::Ordering::Less)
+}
+
+fn best_collated(args: &[Value], wanted: std::cmp::Ordering) -> SqlResult<Value> {
+    let Some((collation, values)) = args.split_at_checked(2) else { return Ok(Value::Null) };
+    let Some(order) = crate::collation::Linguistic::from_args(collation) else { return Ok(Value::Null) };
+    let mut best: Option<(&Value, Value)> = None;
+    for v in values.iter().filter(|v| !v.is_null()) {
+        let key = order.key(v);
+        let better = match &best {
+            None => true,
+            Some((_, b)) => pgmem_types::compare_values(&key, b)? == wanted,
+        };
+        if better {
+            best = Some((v, key));
         }
     }
+    Ok(best.map_or(Value::Null, |(v, _)| v.clone()))
 }

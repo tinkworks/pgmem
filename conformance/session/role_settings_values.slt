@@ -1,0 +1,496 @@
+# ALTER ROLE ... SET: FROM CURRENT, one value per parameter, the spelling that is stored, who may
+# change what, and GRANT ... ON PARAMETER.
+
+statement ok
+CREATE ROLE slt_rsv_a
+
+statement ok
+CREATE ROLE slt_rsv_b
+
+# The spelling of a value and of a custom name is kept.
+statement ok
+ALTER ROLE slt_rsv_a SET enable_seqscan = f
+
+statement ok
+ALTER ROLE slt_rsv_a SET enable_hashjoin = 'TRUE'
+
+statement ok
+ALTER ROLE slt_rsv_a SET enable_sort = true
+
+statement ok
+ALTER ROLE slt_rsv_a SET enable_material = ON
+
+statement ok
+ALTER ROLE slt_rsv_a SET enable_nestloop = 1
+
+statement ok
+ALTER ROLE slt_rsv_a SET enable_tidscan = "On"
+
+statement ok
+ALTER ROLE slt_rsv_a SET seq_page_cost = 1.50
+
+statement ok
+ALTER ROLE slt_rsv_a SET statement_timeout = 0x10
+
+statement ok
+ALTER ROLE slt_rsv_a SET "Slt_Rsv"."Name" = TRUE
+
+statement ok
+ALTER ROLE slt_rsv_a SET SLT_RSV.Other = 'b'
+
+statement ok
+ALTER ROLE slt_rsv_a SET search_path = "a""b", 'c d', "$user", 'select', MiXed
+
+query
+SELECT unnest(rolconfig) FROM pg_roles WHERE rolname = 'slt_rsv_a'
+----
+unnest:text
+enable_seqscan=f
+enable_hashjoin=TRUE
+enable_sort=true
+enable_material=on
+enable_nestloop=1
+enable_tidscan=On
+seq_page_cost=1.50
+statement_timeout=16
+Slt_Rsv.Name=true
+slt_rsv.other=b
+search_path="a""b", "c d", "$user", "select", mixed
+
+statement ok
+ALTER ROLE slt_rsv_a RESET "Slt_Rsv"."Name"
+
+statement ok
+ALTER ROLE slt_rsv_a RESET ALL
+
+# RESET looks at the name only when there are settings.
+statement ok
+ALTER ROLE slt_rsv_a RESET slt_rsv_nosuch
+
+# FROM CURRENT stores what SHOW prints.
+statement ok
+SET work_mem = '8MB'
+
+statement ok
+SET search_path = "A b", "$user", public
+
+statement ok
+SET statement_timeout = 1500
+
+statement ok
+SET slt_rsv.x = 'q r'
+
+statement ok
+SET enable_seqscan = f
+
+statement ok
+ALTER ROLE slt_rsv_a SET work_mem FROM CURRENT
+
+statement ok
+ALTER ROLE slt_rsv_a SET search_path FROM CURRENT
+
+statement ok
+ALTER ROLE slt_rsv_a SET statement_timeout FROM CURRENT
+
+statement ok
+ALTER ROLE slt_rsv_a SET slt_rsv.x FROM CURRENT
+
+statement ok
+ALTER ROLE slt_rsv_a SET enable_seqscan FROM CURRENT
+
+statement ok
+ALTER ROLE slt_rsv_a SET datestyle FROM CURRENT
+
+statement ok
+ALTER ROLE slt_rsv_a SET role FROM CURRENT
+
+statement error 42704 unrecognized configuration parameter "slt_rsv.nosuch"
+ALTER ROLE slt_rsv_a SET slt_rsv.nosuch FROM CURRENT
+
+statement error 42704 unrecognized configuration parameter "slt_rsv_nosuch"
+ALTER ROLE slt_rsv_a SET slt_rsv_nosuch FROM CURRENT
+
+statement error 55P02 parameter "shared_buffers" cannot be changed without restarting the server
+ALTER ROLE slt_rsv_a SET shared_buffers FROM CURRENT
+
+statement error 55P02 parameter "is_superuser" cannot be changed
+ALTER ROLE slt_rsv_a SET is_superuser FROM CURRENT
+
+statement ok
+ALTER ROLE slt_rsv_a SET transaction_isolation FROM CURRENT
+
+query
+SELECT unnest(rolconfig) FROM pg_roles WHERE rolname = 'slt_rsv_a'
+----
+unnest:text
+work_mem=8MB
+search_path="A b", "$user", public
+statement_timeout=1500ms
+slt_rsv.x=q r
+enable_seqscan=off
+DateStyle=ISO, MDY
+role=none
+transaction_isolation=read committed
+
+statement ok
+ALTER ROLE slt_rsv_a RESET ALL
+
+statement ok
+RESET ALL
+
+# Only a list parameter takes several values.
+statement error 22023 SET slt_rsv.x takes only one argument
+SET slt_rsv.x = 'a', 'b'
+
+statement error 22023 SET work_mem takes only one argument
+SET work_mem = '1MB', '2MB'
+
+statement error 22023 SET shared_buffers takes only one argument
+SET shared_buffers = 1, 2
+
+statement error 22023 SET slt_rsv_nosuch takes only one argument
+SET slt_rsv_nosuch = 1, 2
+
+statement error 22023 SET enable_seqscan takes only one argument
+SET enable_seqscan = on, off
+
+statement error 22023 SET slt_rsv.x takes only one argument
+ALTER ROLE slt_rsv_a SET slt_rsv.x = 'a', 'b'
+
+statement error 22023 SET role takes only one argument
+ALTER ROLE slt_rsv_a SET role = slt_rsv_a, slt_rsv_b
+
+statement error 22023 SET work_mem takes only one argument
+CREATE FUNCTION slt_rsv_f() RETURNS int LANGUAGE sql SET work_mem = '1MB', '2MB' AS 'SELECT 1'
+
+statement ok
+SET datestyle = iso, dmy
+
+statement ok
+RESET datestyle
+
+# search_path is a list of identifiers.
+statement ok
+SET search_path = 'a b', 'c,d', E, 'E'
+
+query
+SHOW search_path
+----
+search_path:text
+"a b", "c,d", e, "E"
+
+statement ok
+SET search_path = ''
+
+query
+SHOW search_path
+----
+search_path:text
+""
+
+statement error 22023 invalid value for parameter "search_path": "a b,c"
+SELECT set_config('search_path', 'a b,c', false)
+
+statement error 22023 invalid value for parameter "search_path": "a,,b"
+SELECT set_config('search_path', 'a,,b', false)
+
+statement error 22023 invalid value for parameter "search_path": ""a"
+SELECT set_config('search_path', '"a', false)
+
+statement error 22023 invalid value for parameter "search_path": "a,"
+SELECT set_config('search_path', 'a,', false)
+
+query
+SELECT set_config('search_path', 'a, "b c"', false)
+----
+set_config:text
+a, "b c"
+
+statement ok
+RESET search_path
+
+# A placeholder is not listed in pg_settings.
+statement ok
+SET slt_rsv.x = 1
+
+query
+SHOW slt_rsv.x
+----
+slt_rsv.x:text
+1
+
+query
+SELECT count(*) FROM pg_settings WHERE name LIKE 'slt_rsv.%'
+----
+count:int8
+0
+
+# Who may change what.
+statement ok
+SET ROLE slt_rsv_a
+
+statement ok
+ALTER ROLE slt_rsv_a SET work_mem = '1MB'
+
+statement error 42501 permission denied to set parameter "log_statement"
+ALTER ROLE slt_rsv_a SET log_statement = 'all'
+
+statement error 42501 permission denied to alter role
+ALTER ROLE slt_rsv_b SET work_mem = '1MB'
+
+statement error 42501 permission denied to alter role
+ALTER ROLE slt_rsv_b RESET ALL
+
+statement error 42501 permission denied to alter setting
+ALTER ROLE ALL SET work_mem = '1MB'
+
+statement error 42501 must be owner of database template1
+ALTER ROLE ALL IN DATABASE template1 SET work_mem = '1MB'
+
+statement error 42501 must be owner of database template1
+ALTER DATABASE template1 SET work_mem = '1MB'
+
+statement error 42501 permission denied to set parameter "log_statement"
+SET log_statement = 'all'
+
+statement error 42501 permission denied to set parameter "log_statement"
+RESET log_statement
+
+statement error 42501 permission denied to set parameter "log_statement"
+SET log_statement TO DEFAULT
+
+statement error 42501 permission denied to set parameter "log_statement"
+SET LOCAL log_statement = 'all'
+
+statement error 42501 permission denied to set parameter "log_statement"
+SELECT set_config('log_statement', 'all', false)
+
+statement ok
+RESET ROLE
+
+statement error 42939 role name "pg_monitor" is reserved
+ALTER ROLE pg_monitor SET work_mem = '1MB'
+
+statement ok
+CREATE FUNCTION slt_rsv_f() RETURNS text LANGUAGE sql SET log_statement = 'all' AS $$SELECT current_setting('log_statement')$$
+
+statement ok
+CREATE FUNCTION slt_rsv_g() RETURNS text LANGUAGE sql SECURITY DEFINER SET log_statement = 'all' AS $$SELECT current_setting('log_statement')$$
+
+statement ok
+SET ROLE slt_rsv_a
+
+statement error 42501 permission denied to set parameter "log_statement"
+SELECT slt_rsv_f()
+
+query
+SELECT slt_rsv_g()
+----
+slt_rsv_g:text
+all
+
+statement ok
+RESET ROLE
+
+# Storing a custom parameter needs the privilege, SET and calling a function do not.
+statement ok
+ALTER ROLE slt_rsv_a RESET ALL
+
+statement ok
+ALTER ROLE slt_rsv_a SET slt_rsv.y = '1'
+
+statement ok
+CREATE FUNCTION slt_rsv_h() RETURNS int LANGUAGE sql SET slt_rsv.y = '1' SET log_statement = 'all' SET work_mem = '1MB' AS 'SELECT 1'
+
+statement ok
+ALTER FUNCTION slt_rsv_h() OWNER TO slt_rsv_a
+
+statement ok
+GRANT CREATE ON SCHEMA public TO slt_rsv_a
+
+statement ok
+SET ROLE slt_rsv_a
+
+statement ok
+SET slt_rsv.x = '2'
+
+statement error 42501 permission denied to set parameter "slt_rsv.x"
+ALTER ROLE slt_rsv_a SET slt_rsv.x = '1'
+
+statement error 42501 permission denied to set parameter "slt_rsv.x"
+ALTER ROLE slt_rsv_a SET slt_rsv.x FROM CURRENT
+
+statement error 42501 permission denied to set parameter "slt_rsv.y"
+ALTER ROLE slt_rsv_a RESET slt_rsv.y
+
+statement ok
+ALTER ROLE slt_rsv_a RESET ALL
+
+statement error 42501 permission denied to set parameter "slt_rsv.x"
+CREATE FUNCTION slt_rsv_i() RETURNS int LANGUAGE sql SET slt_rsv.x = '1' AS 'SELECT 1'
+
+statement error 42501 permission denied to set parameter "slt_rsv.y"
+ALTER FUNCTION slt_rsv_h() RESET slt_rsv.y
+
+statement error 42501 permission denied to set parameter "log_statement"
+ALTER FUNCTION slt_rsv_h() RESET log_statement
+
+statement ok
+ALTER FUNCTION slt_rsv_h() RESET work_mem
+
+statement error 42501 permission denied to set parameter "log_statement"
+SELECT slt_rsv_h()
+
+statement ok
+RESET ROLE
+
+query
+SELECT rolconfig FROM pg_roles WHERE rolname = 'slt_rsv_a'
+----
+rolconfig:_text
+{slt_rsv.y=1}
+
+query
+SELECT proconfig FROM pg_proc WHERE proname = 'slt_rsv_h'
+----
+proconfig:_text
+{slt_rsv.y=1,log_statement=all}
+
+statement ok
+GRANT SET ON PARAMETER slt_rsv.x TO slt_rsv_a
+
+statement ok
+SET ROLE slt_rsv_a
+
+statement ok
+ALTER ROLE slt_rsv_a SET slt_rsv.x = '1'
+
+statement ok
+ALTER ROLE slt_rsv_a RESET ALL
+
+statement ok
+CREATE FUNCTION slt_rsv_i() RETURNS text LANGUAGE sql SET slt_rsv.x = '1' AS $$SELECT current_setting('slt_rsv.x')$$
+
+statement ok
+RESET ROLE
+
+statement ok
+REVOKE SET ON PARAMETER slt_rsv.x FROM slt_rsv_a
+
+statement ok
+SET ROLE slt_rsv_a
+
+query
+SELECT slt_rsv_i()
+----
+slt_rsv_i:text
+1
+
+statement ok
+DROP FUNCTION slt_rsv_h()
+
+statement ok
+DROP FUNCTION slt_rsv_i()
+
+statement ok
+RESET ROLE
+
+statement ok
+REVOKE CREATE ON SCHEMA public FROM slt_rsv_a
+
+statement error 22023 role "NONE" does not exist
+SET role = 'NONE'
+
+statement error 3D000 database "slt_rsv_nosuch" does not exist
+ALTER DATABASE slt_rsv_nosuch OWNER TO slt_rsv_a
+
+statement error 42704 role "slt_rsv_nosuch" does not exist
+ALTER DATABASE template1 OWNER TO slt_rsv_nosuch
+
+# GRANT ... ON PARAMETER.
+statement ok
+GRANT SET ON PARAMETER log_statement TO slt_rsv_a
+
+statement ok
+GRANT SET, ALTER SYSTEM ON PARAMETER LOG_duration, slt_rsv.p TO slt_rsv_a WITH GRANT OPTION
+
+statement error 42704 unrecognized configuration parameter "slt_rsv_nosuch"
+GRANT SET ON PARAMETER slt_rsv_nosuch TO slt_rsv_a
+
+statement error 0LP01 invalid privilege type SELECT for parameter
+GRANT SELECT ON PARAMETER work_mem TO slt_rsv_a
+
+query
+SELECT parname, split_part(split_part(paracl::text, ',', 2), '/', 1) AS acl FROM pg_parameter_acl WHERE parname IN ('log_statement', 'log_duration', 'slt_rsv.p') ORDER BY 1
+----
+parname:text | acl:text
+log_duration | slt_rsv_a=s*A*
+log_statement | slt_rsv_a=s
+slt_rsv.p | slt_rsv_a=s*A*
+
+query
+SELECT has_parameter_privilege('slt_rsv_a', 'log_statement', 'set'), has_parameter_privilege('slt_rsv_a', 'LOG_statement', 'ALTER SYSTEM'), has_parameter_privilege('slt_rsv_a', 'log_min_messages', 'SET'), has_parameter_privilege('slt_rsv_a', 'log_statement', 'ALTER SYSTEM, SET')
+----
+has_parameter_privilege:bool | has_parameter_privilege:bool | has_parameter_privilege:bool | has_parameter_privilege:bool
+t | f | f | t
+
+statement error 22023 unrecognized privilege type: "select"
+SELECT has_parameter_privilege('slt_rsv_a', 'log_statement', 'select')
+
+statement ok
+SET ROLE slt_rsv_a
+
+statement ok
+SET log_statement = 'all'
+
+statement ok
+RESET log_statement
+
+statement ok
+GRANT SET ON PARAMETER log_duration TO slt_rsv_b
+
+statement error 42501 permission denied for parameter log_min_messages
+GRANT SET ON PARAMETER log_min_messages TO slt_rsv_b
+
+statement ok
+RESET ROLE
+
+query
+SELECT has_parameter_privilege('slt_rsv_b', 'log_duration', 'SET')
+----
+has_parameter_privilege:bool
+t
+
+statement error 2BP01 role "slt_rsv_b" cannot be dropped because some objects depend on it
+DROP ROLE slt_rsv_b
+
+statement ok
+REVOKE SET ON PARAMETER log_statement FROM slt_rsv_a
+
+query
+SELECT parname, split_part(split_part(paracl::text, ',', 2), '/', 1) AS acl FROM pg_parameter_acl WHERE parname IN ('log_statement', 'log_duration', 'slt_rsv.p') ORDER BY 1
+----
+parname:text | acl:text
+log_duration | slt_rsv_a=s*A*
+slt_rsv.p | slt_rsv_a=s*A*
+
+statement ok
+DROP FUNCTION slt_rsv_f()
+
+statement ok
+DROP FUNCTION slt_rsv_g()
+
+statement ok
+DROP OWNED BY slt_rsv_a, slt_rsv_b
+
+query
+SELECT parname, split_part(split_part(paracl::text, ',', 2), '/', 1) AS acl FROM pg_parameter_acl WHERE parname IN ('log_statement', 'log_duration', 'slt_rsv.p') ORDER BY 1
+----
+parname:text | acl:text
+
+statement ok
+DROP ROLE slt_rsv_a
+
+statement ok
+DROP ROLE slt_rsv_b
+

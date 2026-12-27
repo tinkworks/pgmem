@@ -2112,3 +2112,108 @@ fn drop_schema_cascade_lists_partitioned_tables_not_partitions() {
           drop cascades to table dt.b\ndrop cascades to view dt.vb1"]
     );
 }
+
+/// The trailing spaces of a `character(n)` key do not count: a row goes to the partition whose bound
+/// is the value without them.
+#[test]
+fn character_keys_ignore_trailing_spaces() {
+    let db = crate::support::TestDb::new();
+    let mut c = db.connect();
+    c.batch_execute(
+        "CREATE TABLE l (k char(3), v int) PARTITION BY LIST (k); CREATE TABLE l1 PARTITION OF l FOR VALUES IN ('a'); \
+         CREATE TABLE r (k char(3), v int) PARTITION BY RANGE (k); \
+         CREATE TABLE r1 PARTITION OF r FOR VALUES FROM (MINVALUE) TO ('m'); CREATE TABLE r2 PARTITION OF r FOR VALUES FROM ('m') TO (MAXVALUE); \
+         INSERT INTO l VALUES ('a', 1), ('a  ', 2); INSERT INTO l1 VALUES ('a', 3); \
+         INSERT INTO r VALUES ('m', 1), (E'm\\t', 2), ('l', 3)",
+    )
+    .expect("setup");
+    let rows = |c: &mut postgres::Client, sql: &str| -> Vec<(String, i32)> {
+        c.query(sql, &[]).expect(sql).iter().map(|r| (r.get(0), r.get(1))).collect()
+    };
+    let l = rows(&mut c, "SELECT tableoid::regclass::text, v FROM l ORDER BY v");
+    assert_eq!(l, [("l1".to_owned(), 1), ("l1".to_owned(), 2), ("l1".to_owned(), 3)]);
+    let r = rows(&mut c, "SELECT tableoid::regclass::text, v FROM r ORDER BY v");
+    assert_eq!(r, [("r2".to_owned(), 1), ("r2".to_owned(), 2), ("r1".to_owned(), 3)]);
+    // The default partition may not take what the partition of 'a' would.
+    let err = c.batch_execute("CREATE TABLE l0 PARTITION OF l DEFAULT; INSERT INTO l0 VALUES ('a', 4)").expect_err("wrong partition");
+    assert_eq!(err.code().map(postgres::error::SqlState::code), Some("23514"));
+}
+
+/// Two list partitions may not have bounds that are equal as the key compares them: `'a'` and `'a  '`
+/// of a `character`. Within one bound such a value counts once.
+#[test]
+fn list_bounds_overlap_as_the_key_compares_them() {
+    let db = crate::support::TestDb::new();
+    let mut c = db.connect();
+    c.batch_execute("CREATE TABLE l (k char(3)) PARTITION BY LIST (k); CREATE TABLE l1 PARTITION OF l FOR VALUES IN ('a')").expect("setup");
+    let err = c.batch_execute("CREATE TABLE l2 PARTITION OF l FOR VALUES IN ('b', 'a  ')").expect_err("overlap");
+    let err = err.as_db_error().expect("a server error");
+    assert_eq!((err.code().code(), err.message()), ("42P17", "partition \"l2\" would overlap partition \"l1\""));
+    c.batch_execute("CREATE TABLE l2 PARTITION OF l FOR VALUES IN ('b', 'b  ')").expect("one value twice");
+}
+
+/// A `character` parameter keeps the trailing spaces it is bound with, which count only where it is
+/// one: `length($1)`, `$1::text` and `$1 = 'a'` see it without them. Pruning folds these too, and an
+/// UPDATE or DELETE runs on the partitions it leaves only.
+#[test]
+fn padded_character_parameters_reach_the_partition_of_their_rows() {
+    let db = crate::support::TestDb::new();
+    let mut c = db.connect();
+    c.batch_execute(
+        "CREATE TABLE ch (k char(3), v int) PARTITION BY HASH (k); \
+         CREATE TABLE ch0 PARTITION OF ch FOR VALUES WITH (MODULUS 2, REMAINDER 0); \
+         CREATE TABLE ch1 PARTITION OF ch FOR VALUES WITH (MODULUS 2, REMAINDER 1); \
+         CREATE TABLE tx (k text, v int) PARTITION BY LIST (k); CREATE TABLE tx1 PARTITION OF tx FOR VALUES IN ('a'); \
+         CREATE TABLE txd PARTITION OF tx DEFAULT; \
+         CREATE TABLE vc (k varchar(9), v int) PARTITION BY LIST (k); CREATE TABLE vc1 PARTITION OF vc FOR VALUES IN ('a'); \
+         CREATE TABLE vcd PARTITION OF vc DEFAULT; \
+         INSERT INTO ch VALUES ('a', 1), ('b', 2); INSERT INTO tx VALUES ('a', 1), ('b', 2), ('a  ', 3); INSERT INTO vc SELECT * FROM tx; \
+         CREATE FUNCTION del(p bpchar) RETURNS SETOF int LANGUAGE plpgsql AS \
+         'BEGIN RETURN QUERY DELETE FROM tx WHERE k = p::text AND length(p) = 1 RETURNING v; END'",
+    )
+    .expect("setup");
+    let mut wrong = Vec::new();
+    let mut check = |ty: &str, value: &str, table: &str, condition: &str, expected: &[i32]| {
+        for (dml, from) in [("DELETE FROM", ""), ("UPDATE", " SET v = v")] {
+            let sql = format!("PREPARE p({ty}) AS {dml} {table}{from} WHERE {condition} RETURNING v");
+            c.batch_execute(&format!("BEGIN; {sql}")).expect(&sql);
+            let mut rows: Vec<i32> = c
+                .simple_query(&format!("EXECUTE p('{value}')"))
+                .expect(&sql)
+                .iter()
+                .filter_map(|m| if let postgres::SimpleQueryMessage::Row(r) = m { r.get(0)?.parse().ok() } else { None })
+                .collect();
+            rows.sort_unstable();
+            if rows != expected {
+                wrong.push(format!("{sql}: {rows:?}, not {expected:?}"));
+            }
+            c.batch_execute("ROLLBACK; DEALLOCATE p").expect("rollback");
+        }
+    };
+    for (table, condition, expected) in [
+        ("ch", "k = $1", &[1][..]),
+        ("ch", "k = $1 AND length($1) = 1", &[1]),
+        ("ch", "k = $1 AND length($1) = 3", &[]),
+        ("ch", "k = 'a' AND $1 = 'a'", &[1]),
+        ("ch", "k = 'a' AND $1 IN ('a', 'c')", &[1]),
+        ("tx", "k = $1", &[1]),
+        ("tx", "k = $1::text", &[1]),
+        ("tx", "k = $1::varchar::text", &[1]),
+        ("tx", "k = $1 || ''", &[1]),
+        ("tx", "k IN ($1::text, 'c')", &[1]),
+        ("tx", "k = ANY (ARRAY[$1::text])", &[1]),
+        ("tx", "k = 'a' AND $1 = 'a'", &[1]),
+        ("tx", "k = 'a' AND $1 <> 'a'", &[]),
+        ("tx", "k = 'a' AND $1::text = 'a  '", &[]),
+        ("tx", "k = 'a  ' AND length($1) = 1", &[3]),
+        ("vc", "k = $1::varchar", &[1]),
+        ("vc", "k = 'a' AND length($1) = 1", &[1]),
+    ] {
+        check("bpchar", "a  ", table, condition, expected);
+    }
+    // A text has its spaces everywhere.
+    check("text", "a  ", "tx", "k = $1 AND length($1) = 3", &[3]);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let deleted: Vec<i32> = c.query("SELECT * FROM del('a  ')", &[]).expect("function").iter().map(|r| r.get(0)).collect();
+    assert_eq!(deleted, [1]);
+}

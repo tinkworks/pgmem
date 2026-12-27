@@ -1,0 +1,73 @@
+# CREATE TABLE (LIKE source INCLUDING STATISTICS) copies extended statistics objects.
+
+statement ok
+CREATE TABLE t (a int, b text, c text, "D d" int); CREATE STATISTICS st1 ON a, b FROM t; CREATE STATISTICS st2 (ndistinct) ON (a + 1), b, "D d" FROM t; CREATE STATISTICS st3 ON (lower(c)) FROM t; CREATE STATISTICS st4 (mcv, dependencies) ON c, a FROM t; ALTER STATISTICS st1 SET STATISTICS 55; COMMENT ON STATISTICS st1 IS 'one'; ALTER TABLE t ALTER COLUMN a SET STATISTICS 7
+
+statement ok
+CREATE TABLE l (LIKE t INCLUDING STATISTICS)
+
+query
+SELECT stxrelid::regclass::text, stxname, stxkeys::text, stxstattarget, obj_description(oid, 'pg_statistic_ext'), pg_get_statisticsobjdef(oid) FROM pg_statistic_ext WHERE stxrelid = 'l'::regclass ORDER BY 2
+----
+stxrelid:text | stxname:name | stxkeys:text | stxstattarget:int2 | obj_description:text | pg_get_statisticsobjdef:text
+l | l_a_b_stat | 1 2 | NULL | NULL | CREATE STATISTICS public.l_a_b_stat ON a, b FROM l
+l | l_a_c_stat | 1 3 | NULL | NULL | CREATE STATISTICS public.l_a_c_stat (dependencies, mcv) ON a, c FROM l
+l | l_b_D d_expr_stat | 2 4 | NULL | NULL | CREATE STATISTICS public."l_b_D d_expr_stat" (ndistinct) ON b, "D d", (a + 1) FROM l
+l | l_expr_stat | (empty) | NULL | NULL | CREATE STATISTICS public.l_expr_stat ON lower(c) FROM l
+
+# Column targets are not copied.
+
+query
+SELECT attname, attstattarget FROM pg_attribute WHERE attrelid = 'l'::regclass AND attnum > 0 ORDER BY attnum
+----
+attname:name | attstattarget:int2
+a | NULL
+b | NULL
+c | NULL
+D d | NULL
+
+statement ok
+CREATE TABLE la (z int, LIKE t INCLUDING ALL)
+
+query
+SELECT stxrelid::regclass::text, stxname, stxkeys::text, stxstattarget, obj_description(oid, 'pg_statistic_ext'), pg_get_statisticsobjdef(oid) FROM pg_statistic_ext WHERE stxrelid = 'la'::regclass ORDER BY 2
+----
+stxrelid:text | stxname:name | stxkeys:text | stxstattarget:int2 | obj_description:text | pg_get_statisticsobjdef:text
+la | la_a_b_stat | 2 3 | NULL | one | CREATE STATISTICS public.la_a_b_stat ON a, b FROM la
+la | la_a_c_stat | 2 4 | NULL | NULL | CREATE STATISTICS public.la_a_c_stat (dependencies, mcv) ON a, c FROM la
+la | la_b_D d_expr_stat | 3 5 | NULL | NULL | CREATE STATISTICS public."la_b_D d_expr_stat" (ndistinct) ON b, "D d", (a + 1) FROM la
+la | la_expr_stat | (empty) | NULL | NULL | CREATE STATISTICS public.la_expr_stat ON lower(c) FROM la
+
+statement ok
+CREATE TABLE le (LIKE t INCLUDING ALL EXCLUDING STATISTICS)
+
+query
+SELECT stxrelid::regclass::text, stxname, stxkeys::text, stxstattarget, obj_description(oid, 'pg_statistic_ext'), pg_get_statisticsobjdef(oid) FROM pg_statistic_ext WHERE stxrelid = 'le'::regclass ORDER BY 2
+----
+stxrelid:text | stxname:name | stxkeys:text | stxstattarget:int2 | obj_description:text | pg_get_statisticsobjdef:text
+
+statement ok
+CREATE SCHEMA s2; CREATE TABLE s2.l (LIKE t INCLUDING STATISTICS)
+
+query
+SELECT stxrelid::regclass::text, stxname, stxkeys::text, stxstattarget, obj_description(oid, 'pg_statistic_ext'), pg_get_statisticsobjdef(oid) FROM pg_statistic_ext WHERE stxrelid = 's2.l'::regclass ORDER BY 2
+----
+stxrelid:text | stxname:name | stxkeys:text | stxstattarget:int2 | obj_description:text | pg_get_statisticsobjdef:text
+s2.l | l_a_b_stat | 1 2 | NULL | NULL | CREATE STATISTICS s2.l_a_b_stat ON a, b FROM s2.l
+s2.l | l_a_c_stat | 1 3 | NULL | NULL | CREATE STATISTICS s2.l_a_c_stat (dependencies, mcv) ON a, c FROM s2.l
+s2.l | l_b_D d_expr_stat | 2 4 | NULL | NULL | CREATE STATISTICS s2."l_b_D d_expr_stat" (ndistinct) ON b, "D d", (a + 1) FROM s2.l
+s2.l | l_expr_stat | (empty) | NULL | NULL | CREATE STATISTICS s2.l_expr_stat ON lower(c) FROM s2.l
+
+# The copy is its own.
+
+statement ok
+DROP TABLE l; DROP STATISTICS st1
+
+query
+SELECT stxrelid::regclass::text, stxname, stxkeys::text, stxstattarget, obj_description(oid, 'pg_statistic_ext'), pg_get_statisticsobjdef(oid) FROM pg_statistic_ext WHERE stxrelid = 'la'::regclass ORDER BY 2
+----
+stxrelid:text | stxname:name | stxkeys:text | stxstattarget:int2 | obj_description:text | pg_get_statisticsobjdef:text
+la | la_a_b_stat | 2 3 | NULL | one | CREATE STATISTICS public.la_a_b_stat ON a, b FROM la
+la | la_a_c_stat | 2 4 | NULL | NULL | CREATE STATISTICS public.la_a_c_stat (dependencies, mcv) ON a, c FROM la
+la | la_b_D d_expr_stat | 3 5 | NULL | NULL | CREATE STATISTICS public."la_b_D d_expr_stat" (ndistinct) ON b, "D d", (a + 1) FROM la
+la | la_expr_stat | (empty) | NULL | NULL | CREATE STATISTICS public.la_expr_stat ON lower(c) FROM la

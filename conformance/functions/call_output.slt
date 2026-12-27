@@ -1,0 +1,133 @@
+# CALL of procedures with OUT and INOUT parameters.
+
+# CALL returns one row with the OUT and INOUT arguments
+statement ok
+CREATE PROCEDURE pr(INOUT a int, b int) LANGUAGE plpgsql AS $$ BEGIN a := a + b; END $$
+
+query
+CALL pr(1,2)
+----
+a:int4
+3
+
+statement ok
+CREATE PROCEDURE ps(INOUT a int, INOUT c text DEFAULT 'x') LANGUAGE sql AS $$ SELECT a+1, c||'!' $$
+
+query
+CALL ps(1)
+----
+a:int4 | c:text
+2 | x!
+
+query
+CALL ps(1,'q')
+----
+a:int4 | c:text
+2 | q!
+
+statement ok
+CREATE PROCEDURE po(a int, OUT c text, OUT d int) LANGUAGE plpgsql AS $$ BEGIN c := a::text; END $$
+
+query
+CALL po(1,NULL,NULL)
+----
+c:text | d:int4
+1 | NULL
+
+statement ok
+CREATE PROCEDURE pn(a int) LANGUAGE plpgsql AS $$ BEGIN NULL; END $$
+
+query
+CALL pn(1)
+----
+
+
+statement ok
+DROP PROCEDURE pr, ps, po, pn
+
+statement ok
+CREATE PROCEDURE p1(INOUT a int, INOUT b text) LANGUAGE plpgsql AS $$ BEGIN a := a*2; b := b||a; END $$
+
+query
+CALL p1(1, NULL)
+----
+a:int4 | b:text
+2 | NULL
+
+query
+CALL p1(1, 'x')
+----
+a:int4 | b:text
+2 | x2
+
+statement ok
+CREATE PROCEDURE p2(INOUT int, INOUT int) LANGUAGE sql AS 'SELECT $1+1, $2+1'
+
+query
+CALL p2(1,2)
+----
+column1:int4 | column2:int4
+2 | 3
+
+statement ok
+CREATE PROCEDURE p3(INOUT a int) LANGUAGE sql AS 'SELECT 1 WHERE false'
+
+statement error XX000 procedure returned null record
+CALL p3(1)
+
+statement ok
+CREATE PROCEDURE p4(OUT a int, b int) LANGUAGE plpgsql AS 'BEGIN a := b; END'
+
+query
+CALL p4(NULL, 5)
+----
+a:int4
+5
+
+statement error 42883 procedure p4(integer) does not exist
+CALL p4(5)
+
+statement ok
+CREATE PROCEDURE p5(INOUT a numeric) LANGUAGE sql AS 'SELECT 1.5'
+
+query
+CALL p5(1)
+----
+a:numeric
+1.5
+
+query
+SELECT proname, prorettype FROM pg_proc WHERE proname IN ('p1','p2','pn') ORDER BY 1
+----
+proname:name | prorettype:oid
+p1 | 2249
+p2 | 2249
+
+# in PL/pgSQL they are assigned to the variables passed
+statement ok
+CREATE TABLE res (x int, y text)
+
+statement ok
+DO $$ DECLARE x int := 3; y text := 'k'; BEGIN CALL p1(x, y); INSERT INTO res VALUES (x, y); CALL p4(x, 9); INSERT INTO res VALUES (x, y); END $$
+
+query
+SELECT * FROM res
+----
+x:int4 | y:text
+6 | k6
+9 | k6
+
+statement error 42601 procedure parameter "b" is an output parameter but corresponding argument is not writable
+DO $$ DECLARE x int := 3; BEGIN CALL p1(x, 'lit'); END $$
+
+statement error 42601 procedure parameter "a" is an output parameter but corresponding argument is not writable
+DO $$ DECLARE x int := 3; y text; BEGIN CALL p1(x+1, y); END $$
+
+statement ok
+DROP TABLE res
+
+statement ok
+DROP PROCEDURE p1, p2, p3, p5
+
+statement ok
+DROP PROCEDURE p4(OUT int, int)

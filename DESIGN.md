@@ -51,6 +51,61 @@ never sees its own changes), then validates them against the table's final state
 CHECK, unique indexes (including partial and expression indexes), foreign keys in both directions
 with referential actions — and applies them.
 
+### Lookups by key
+
+A query reads only the rows a key can match where a condition pins the columns of one of the
+table's indexes (`keyscan.rs`, #421): `k = const`, `$1` or an enclosing query's column, `k IN
+(...)`, `k = ANY ($1)`, and the inner side of an inner or left join whose `ON` equates its key
+with the outer row's. The storage's hash indexes find the rows (a prefix of a multi-column index's
+columns finds every row with that prefix), in the scan's order, and the whole condition then runs
+on them as on a scan, so rows, order, errors and `FOR UPDATE` locks are the scan's. A lookup is
+skipped where it could be seen: a condition before the key one that could fail, or one after it
+when the key column is nullable (the scan would evaluate it on a NULL key); a type or collation
+whose `=` the hash does not follow (`numeric`, `COLLATE` columns). `keyscan/tests.rs` compares
+lookups with scans on generated queries and counts the rows read.
+
+Measured 2026-12-20 on Apple silicon, release build, other builds running (load average 6 to
+10), through `pgmem::Embedded` on `t (id serial PRIMARY KEY, k int, v text)` with an index on
+`k`, mean of 500 statements (200 for the join; `count(*)`: the total of 200), with
+`cargo nextest run -p pgmem --test it --release --run-ignored only -E 'test(select_by_key_benchmark)' --no-capture`:
+
+| Rows | | `SELECT v FROM t WHERE id = N` | `UPDATE ... WHERE id = N` | `... FOR UPDATE` | self-join on `id` | 200 `count(*) WHERE k = N` |
+| --: | --- | --: | --: | --: | --: | --: |
+| 1,000 | before | 0.266 ms | 0.050 ms | 0.267 ms | 0.555 ms | 54.8 ms |
+| 1,000 | after | 0.045 ms | 0.052 ms | 0.044 ms | 0.057 ms | 8.8 ms |
+| 16,000 | before | 3.599 ms | 0.050 ms | 3.607 ms | 7.450 ms | 708.9 ms |
+| 16,000 | after | 0.039 ms | 0.050 ms | 0.043 ms | 0.058 ms | 10.5 ms |
+
+### Catalog rows by OID
+
+A query computes each catalog relation it reads once (`catalog_views/cache.rs`) and joins it
+through hash indexes (`join.rs`). A schema tool also sends many small queries, each of which
+would make a whole relation for one row: pgmig resolves every column default's sequence with
+`... FROM pg_class c JOIN pg_namespace n ON ... WHERE c.oid = to_regclass('s.t_id_seq')`, so
+its `inspect` grew with the square of the schema (#427). `pg_class` can make only the rows of
+given OIDs (`Def::keyed`), in the whole relation's order; a pure `oid = ...` condition whose
+other side is a constant or an enclosing query's column uses it, once per query and relation
+(a correlated subquery's second lookup makes the whole relation and goes through its index).
+The `to_reg*` functions count as pure (pgmem answers NULL for any name they cannot resolve) and a
+pure call on constants is evaluated once, when the conditions are read, so its value can be the
+key. `catalog_views/keyed.rs` compares the answers with the whole relation's and counts the
+catalog rows made.
+
+Measured 2026-12-21 on Apple silicon, release build, other builds running (load average 2 to
+4), the issue's schema (`n` tables, each with a bigserial key, text, timestamptz and numeric
+columns, a foreign key to the table before it and an index), with
+`cargo nextest run -p pgmem --test it --release --run-ignored only -E 'test(inspect_scaling_benchmark)' --no-capture`:
+
+| Tables | | `CREATE` | `inspect`'s 26 queries | a sequence lookup (mean) | queries and lookups |
+| --: | --- | --: | --: | --: | --: |
+| 100 | before | 19 ms | 55 ms | 1.67 ms | 222 ms |
+| 100 | after | 20 ms | 54 ms | 0.20 ms | 74 ms |
+| 1,000 | before | 1,076 ms | 598 ms | 20.38 ms | 20,983 ms |
+| 1,000 | after | 1,071 ms | 588 ms | 1.21 ms | 1,795 ms |
+
+What a lookup still costs is the statement's: building the session's type registry, which grows
+with the tables, as the `CREATE` statements do.
+
 ### DML row order
 
 SQL leaves the order of `RETURNING` rows unspecified; Postgres returns them in the order its
@@ -83,41 +138,86 @@ of a scan as in a Postgres heap — plus a private catalog copy once it runs DDL
 transactional. COMMIT replays the overlay onto the latest committed state under a short lock.
 Every copy of a catalog shares one OID counter, so open transactions never give different
 objects the same OID (relation locks are keyed by OID); a rollback does not return OIDs, a fork
-gets a counter of its own. If another transaction committed DDL meanwhile (theirs) since this
-one's catalog copy (ours), COMMIT fails with `40001` "concurrent schema change", as it did before
-any merge existed, unless theirs only **added closed tables and sequences** (`Catalog::rebase`,
-`pgmem-catalog/src/merge.rs`; its header is the rule). The catalog does not record what a
-transaction read, so nothing is inferred from what ours or theirs mention: every difference
-between theirs and the base must be an allowed kind (a table with its indexes and constraints,
-in an existing schema or the session's own `pg_temp_N`; a sequence; their array type names,
-owners and grants), and every other field must equal the base. An added table is closed if its
-column types are built in (no enum, domain, composite or row type, `reg*`, extension type), its
-defaults, generated columns, CHECKs and index expressions are literals, its own columns,
-operators, casts to built-in types and calls of built-in functions (`nextval` only of a
-sequence added with it), its foreign keys reference added tables, and it is no partition,
-inheritance child or materialized view. Then ours is replayed onto theirs, provided neither side
-dropped anything, no object was changed by both, ours did not change role members or default
-privileges, and every name is still unique after the merge (relations with indexes, types with
-row and array types, functions by signature, statistics, casts, triggers, policies). Failing too
-often costs a test a retry; committing a catalog or rows no serial order could produce is worse,
-so a new kind of change, catalog field, type or expression does not compile until someone decides
-whether it is allowed. Two unrelated `CREATE TABLE`s (#403) merge; what else fails with `40001`
-although PostgreSQL commits both is listed in #404. Creating a table, view or sequence claims
-its name as an in-flight key (not when the statement's catalog already has it, so `IF NOT
-EXISTS` and `OR REPLACE` do not wait on it), so a second creator of the same name waits and then
-fails with `23505` as Postgres does on the `pg_type` / `pg_class` unique indexes; other kinds
-(types, functions, indexes, implicit serial sequences) meet the name check of the merge and fail
-at COMMIT with `40001` instead of waiting.
+gets a counter of its own.
+
+When other transactions commit DDL meanwhile (theirs), a READ COMMITTED transaction's own catalog
+copy (ours) is replayed onto the new catalog before each of its statements and once more at COMMIT
+(`Txn::refresh_catalog`, `Catalog::rebase` in `pgmem-catalog/src/merge.rs`; its header is the
+rule). So a statement reads the newest catalog, as Postgres' catalog reads do, and what may change
+between it and COMMIT is what the relation locks it took let change. The replay takes each object
+from the side that changed it, and fails with `40001` "concurrent schema change" when both changed
+one (except indexes added to one table, and comments), when one side dropped, renamed or redefined
+something the other's changes mention, or when a name is no longer unique. As a backstop it also fails
+when the transaction wrote rows to a table whose columns, constraints, triggers, rules, referring
+foreign keys, partition bounds, domains or composite types changed: the writers' relation locks keep
+others from changing most of these. A new catalog field does not compile until someone
+decides how it merges.
+
+REPEATABLE READ and SERIALIZABLE transactions keep the catalog of their snapshot. The catalog does
+not record what a transaction read, so theirs is merged into their DDL only if every commit since
+the snapshot just **added closed tables and sequences** (`Catalog::only_adds_closed_objects`,
+`DbState::changed_version`): built-in column types, expressions over their own columns and
+built-in functions, foreign keys among themselves. Everything else is `40001`.
+
+DDL also waits where Postgres waits on its system catalogs (`pgmem-exec/src/ddl_claims.rs`). The
+names a statement created (relations with indexes and implicit sequences, types, functions,
+schemas, roles, extensions, statistics, casts, collations, event triggers) are claimed as in-flight
+keys: a second creator waits, then fails with `23505` on the catalog's unique index. The rows it
+updated outside of any relation lock (functions, types, schemas, grants, default privileges, ...)
+are claimed too: the second of two `GRANT`s on one object waits, then fails with `XX000` "tuple
+concurrently updated". `DROP`, `ALTER TYPE` and `COMMENT` of such objects wait first and then start
+over, as does a `CREATE TABLE`, `VIEW` or `SEQUENCE` whose name another transaction gave up.
+A `CREATE TABLE` locks its parents and `LIKE` tables before it waits for its name. Generated
+names (`t_i_idx`, `t_id_seq`) avoid names in flight.
+
+Differences from Postgres: a statement that uses a function, type, schema or sequence another
+transaction is dropping (or a schema it is renaming) does not wait, and the later COMMIT fails with
+`40001` (Postgres fails the later statement); a new object that refers to a function or collation
+renamed meanwhile, or to a domain, composite or row type redefined meanwhile, fails with `40001`
+where Postgres commits both.
 
 - READ COMMITTED takes a fresh snapshot per statement; REPEATABLE READ and SERIALIZABLE keep the
   snapshot of their first statement.
 - Row locks block. UPDATE, DELETE, `ON CONFLICT DO UPDATE` and `SELECT ... FOR UPDATE / SHARE`
   lock their rows (Postgres' conflict matrix) and wait for a conflicting holder's transaction
-  to end; NOWAIT fails with `55P03`, SKIP LOCKED skips. A second inserter of a unique key
-  another transaction has not committed waits for it too (an in-flight key table, since other
-  transactions' inserts are invisible), then fails with `23505` at the INSERT or takes its ON
-  CONFLICT path. Waits block the session's thread (`block_in_place` on the wire server); on a
+  to end; NOWAIT fails with `55P03`, SKIP LOCKED skips. Waits block the session's thread (`block_in_place` on the wire server); on a
   current-thread runtime a wait fails at once (`0A000`) instead of hanging.
+- Constraint checks wait for what other transactions have written and not committed. Their
+  changes are invisible, so transactions publish them as claims (`locks::Claim`) until they end
+  or undo them (ROLLBACK TO, an error under a savepoint): each unique key inserted, each row
+  version deleted or replaced, each key written under an exclusion constraint. A unique check
+  (`dml/unique.rs`) that meets a row version another transaction is deleting or updating waits,
+  as `_bt_check_unique` does, also when the update leaves the key alone, but not for a row that
+  is only locked; then the row counts if it is still current, at every isolation level. It waits
+  for an in-flight inserter of the key, but holds no claim on the key while it waits for a
+  delete. Rows are locked, marked as deleted and their keys claimed one by one, so a statement
+  that waits at a later row holds what it did to the rows before, and has not locked the rows
+  after. INSERT, UPDATE and MERGE do not run again after such a wait (a duplicate fails with
+  `23505` even if `WHERE NOT EXISTS` would now skip it); ON CONFLICT reruns to see the new row,
+  and keeps its claims meanwhile. A row of INSERT ... ON CONFLICT claims all its arbiter keys and
+  exclusion entries together, without waiting, or none: while it waits it holds nothing, and a
+  row that is skipped leaves no claim. After claiming an exclusion entry it looks at the rows
+  committed to the table since it last read them, so commits that don't conflict don't make it
+  start over. Exclusion constraints (`dml/exclusion.rs`) wait the same way
+  and are checked row by row unless deferrable; `ON CONFLICT DO NOTHING` without a target skips
+  a row they refuse. A foreign key check locks the parent row FOR KEY SHARE and a referential
+  action locks the child rows it finds; both read the latest committed rows. A KEY SHARE lock
+  holds on the later versions of the row too, whether an update made them before or after, and
+  waits for a conflicting lock on any of them; ROLLBACK TO releases them all.
+  Differences from Postgres:
+  - A DEFERRABLE unique constraint does not wait for an in-flight insert of its key; the later
+    COMMIT fails with `23505`.
+  - A foreign key check that waited for its parent to be deleted and inserted again in one
+    transaction finds the new row, where Postgres fails with `23503`.
+  - MERGE runs again when a row it changes was changed meanwhile, as UPDATE and DELETE do;
+    Postgres checks only that row's conditions again. Sequences move on in the second run, so
+    `nextval` defaults of the rows it inserts skip values.
+  - `ON CONFLICT DO UPDATE ... WHERE` does not lock a row its condition leaves out.
+  - A BEFORE INSERT trigger that deletes the row with the new key does not see one committed
+    after the statement's snapshot: the insert fails with `23505`.
+  - `ON CONFLICT ON CONSTRAINT` does not accept an exclusion constraint (`42704`), and
+    `ON CONFLICT DO NOTHING` without a target accepts deferrable constraints, which Postgres
+    refuses (`55000`).
 - Relation locks block too: `LOCK TABLE` and the locks queries, DML and DDL take implicitly
   (`lock_levels`) wait for a conflicting lock in Postgres' conflict table, and in its queue
   order: a request also waits behind an earlier waiter it conflicts with (a waiting ACCESS
@@ -125,14 +225,193 @@ at COMMIT with `40001` instead of waiting.
   that conflicts with that waiter's request. Statements take their relation locks while they
   are analyzed, as Postgres does, so READ COMMITTED reruns a statement that waited for one
   (not counted against the restart cap): its catalog and snapshot
-  then start from what the holder committed. `LOCK TABLE` takes no snapshot. Partitions are
-  not pruned at plan time, so a lock on a partition a query would not touch in Postgres can
-  still block it (#208). Parse and Describe take no locks and never wait.
+  then start from what the holder committed. So does a statement whose lock keeps writers out
+  (SHARE and above) and that did not wait, when rows of the table were committed after it started.
+  `LOCK TABLE` takes no snapshot. Partitions:
+  Postgres locks a partitioned table and the partitions its planner keeps after pruning, so
+  a statement on one partition does not wait for DDL on another. pgmem scans every partition
+  and has no pruning of its own, but `partition_prune` decides the partitions to lock (and
+  the partitions `UPDATE` and `DELETE` run on) as the planner prunes them. Each table of a
+  FROM list, and the target and `FROM` / `USING` tables of `UPDATE` / `DELETE`, is pruned by
+  what Postgres puts in its `baserestrictinfo` before `add_other_rels_to_query` expands
+  partitions (`partition_prune::joins`): outer joins a strict condition above them rejects
+  NULLs for become inner joins (`reduce_outer_joins`); WHERE and inner join conditions
+  restrict the tables of their join domain, an outer join's ON condition its nullable side
+  when it names only that side; a condition without columns after folding restricts a table
+  only when the query reads that table alone; and equivalence classes give every member
+  `member = constant`, also through an outer join's `outer = inner` to the nullable side and
+  through a `FULL JOIN ... USING` merged column to both (`reconsider_outer_join_clauses`:
+  `COALESCE(l, r)` in the order of the join clause `l = r` as written, nested FULL JOINs
+  too). Column references are resolved through aliases and USING merges first; a merged
+  column is made as `buildMergedJoinVar` makes it, so an outer join's over columns of
+  different types is the preserved side coerced (`int8(t.k)`) and prunes neither table.
+  Only strict conditions reduce an outer join: `<> ALL` over an array that may be empty and
+  array `||` are not (`k || '{0}'` with `k` an int is `anytextcat`, strict: an unknown
+  literal takes the string type). A WHERE or ON condition is first what
+  `preprocess_expression` leaves: a parameter bound to NULL is a NULL constant, `NOT` is
+  pushed in (`NOT (k <> ALL ('{}'))` is `k = ANY ('{}')`, strict), and `canonicalize_qual`
+  drops a NULL or false OR argument and makes an AND with one false (`t.k IN (NULL) OR s.k
+  = 3` is `s.k = 3`). An inner join's merged USING column is the side of the common type
+  itself, so a domain side yields to a plain one (`dm JOIN r USING (k)` is `r.k`), and an
+  outer join's `outer = inner` carries a constant only within one btree family (`int` and
+  `numeric` compare `numeric(t.k)`, which no key matches).
+  `partition_prune::steps` follows `gen_partprune_steps` / `get_matching_partitions` for a
+  single-column list or range level: the key space is cut into cells (list values, spans
+  between range bounds, NULL); `=`, `<>` (list levels), `<`, `<=`, `>`, `>=`, `IN`, `NOT
+  IN`, `op ANY / ALL (array)`, `BETWEEN`, `IS [NOT] NULL` reach cells, `AND` intersects,
+  `OR` unites, `NOT` is pushed in as `negate_clause` does, NULL reaches nothing, and the
+  default partition is reached by uncovered spans, list values no partition holds, NULL
+  without a partition for it (from then on it is the default reached: `(k = 1 OR k IS NULL)
+  AND k <> 2` keeps it), and every range or `<>` on a list level; `IS NULL` with `IS NOT
+  NULL` or a strict comparison in one ANDed list reaches nothing. A partition that is itself
+  partitioned leaves out an OR argument without a step for its key when the argument refutes
+  its partition constraint, and with a default partition prunes everything when the whole
+  clause does (`predicate_refuted_by`): an ancestor's pruning leaving the partition out
+  proves it, and `op ANY` of an empty array, an OR of no arms, refutes anything. Keys of
+  `numeric` and of domains (as their base type) prune like integer keys.
+  `partition_prune::multi` ports the steps for hash levels (`=` or `IS NULL` on every key
+  column) and range keys of several columns (a prefix, `get_matching_range_bounds` with its
+  partial-key comparisons). Constants and the values bound for the execution count alike
+  (the binder gets the values with the locker), as Postgres plans a custom plan with them as
+  constants before it locks partitions, and folding fails as Postgres' does (`22003`), on
+  the levels below a partition left out too. Two constants of one class (`k = '1' AND k =
+  '01'`) are compared as the class's type, as `process_implied_equality` folds the `c1 = c2`
+  that `generate_base_implied_equalities_const` adds with the class's operator: each one
+  restricts the key as `k = constant`, which `steps` coerces to the key's type, and the pair
+  is false only when both coerce (integers, numeric, dates) and differ; never as text.
+  Leaving a partition out is safe because no row
+  of it can satisfy the conditions; the `partition_pruning_oracle` test compares generated
+  clauses' rows and locks to check it, and for joins empties each partition to see which
+  ones a result depends on. An `UPDATE` or `DELETE` runs only on the partitions it locks, so
+  a partition wrongly left out would change its rows: the test runs each statement again
+  with `enable_partition_pruning` off (every partition locked and written, after the same
+  constant folding, as Postgres does) and requires the same rows. It also compares the partitions each of the reviews' and a
+  generated set of statements locks with PostgreSQL 18's, recorded by CI's postgres-fidelity
+  job in `partition_locks_*.pg18.txt`: they must be the same partitions. An `UPDATE` that moves a row locks the partition it routes the
+  row to, with the partitioned tables on the way (`ExecFindPartition`). A generic plan locks
+  every partition a parameter decides (`AcquireExecutorLocks`): under `plan_cache_mode =
+  force_generic_plan`, and on a prepared statement's sixth execution with parameters, when
+  `choose_custom_plan` plans one to compare costs. pgmem has no cost model and prunes again
+  from the seventh, as Postgres does only when the generic plan costs at least the custom
+  plans' average, each with its planning charge of `1000 * cpu_operator_cost * (range
+  table entries + 1)` (`cached_plan_cost`). When the generic plan is cheaper, Postgres keeps
+  it from the sixth execution on and locks every partition on every execution. pgmem does
+  so too for a query of one table with `LIMIT` and no `ORDER BY` (`WHERE k = $1 LIMIT 1`:
+  the limit makes both plans cost about one row's fetch, the planning charge decides;
+  `keeps_generic_plan`). For partitions analyzed as so small that scanning the ones pruned
+  away costs less than that charge, pgmem, which has no statistics, locks less from the
+  seventh: a missing lock, not a wait (a known difference, which
+  `a_prepared_query_on_tiny_analyzed_partitions_prunes_again_only_in_pgmem` pins).
+  A constant compared with a `FULL JOIN`'s merged column, or with the same `COALESCE` written out,
+  prunes both sides, except when that column is a `varchar` (the type written first, when the
+  other is `text`) or both columns are of one domain: the comparison then has the COALESCE under
+  a `RelabelType`, which `reconsider_full_join_clause` does not match, so Postgres and pgmem
+  prune neither table (`Member::Relabeled`).
+  `USING` two columns of one type with different modifiers (`numeric(10,2)` and `numeric`) also
+  relabels a side, which the join's own clause does not. Written casts of a column that keep its
+  value are told apart the same way (`Relabel`): none at all (to its own type), one that operators
+  add anyway (varchar to text, a domain to its base type), or one that only drops a modifier.
+  A condition's operand loses any of them, a partition key that is nothing else matches no condition.
+  Within an expression, the type the operator, function or common type takes the column as decides
+  (`partition_prune/casts.rs`, with PostgreSQL's overload resolution over the recorded `pg_proc`,
+  `pg_operator` and `pg_cast`): `k % 4` relabels a domain over int as `k::int % 4` does, but
+  `floor(k)` converts the domain itself, so it is not `floor(k::int)`.
+  A key that is an `AND` or `OR` is matched only where the planner leaves it whole: under `IS NULL` and
+  `IS TRUE`, and as an operand of `<`, `<=`, `>`, `>=`, `BETWEEN`, `op ANY / ALL` and `IN` with several
+  values. By itself, or with `=` or `<>` to a constant, it becomes conditions on its arms.
+  Postgres removes a useless outer join before it expands partitions: its nullable side is one table
+  with a unique index on columns the ON condition fixes, and nothing else names that table.
+  `partition_prune/joins/removal.rs` finds these and locks no partition of the table; the join still
+  runs, so an error in its condition is still raised. It keeps the join where it cannot tell: with a
+  subquery outside FROM, a LATERAL item, renamed columns of a join, or a subquery as the nullable
+  side. Like Postgres, it keeps every join in an UPDATE, DELETE, MERGE or a query with FOR UPDATE /
+  SHARE. It does so in all their subqueries, also those Postgres plans by themselves
+  (`SET v = (SELECT ...)`), whose useless joins it removes. (Postgres removes no self-join of a partitioned table.) Both fold immutable built-in functions of
+  constants (`partition_prune/fold.rs` binds and runs them; `date` to text and the like depend on
+  settings and stay), but pgmem folds no user function, and none in an expression of more than 64
+  parts. A comparison prunes only if it is in the operator family and the collation of the key:
+  a `character(n)` key is not pruned by a `text` value, nor a key by a value with another
+  `COLLATE`, and equivalence classes keep their collation. Timestamps are not
+  pruned. An expression key is pruned like a column where the
+  conditions have the expression as the key does, but for casts of a varchar to text
+  (`partition_prune::Keys`), unless a function or
+  type in it shares its name with a user's: the key is stored by names, which `search_path` could
+  turn into others, so such a level is not pruned (`same_on_every_path`). An immutable
+  expression of one table's columns is a member of equivalence classes like a column
+  (`a.x + 1 = b.y`), so constants pass through it. Not through the equality of a `FULL JOIN` when the expression is
+  not strict: PostgreSQL 18 loses rows there (`a FULL JOIN b ON coalesce(a.x, 1) = b.y WHERE
+  coalesce(coalesce(a.x, 1), b.y) = 1` leaves out a `b` row of `y = 1` without a match), and
+  pgmem returns them. So a statement that Postgres prunes by those means waits for DDL on a
+  partition it cannot read (a known difference, #414); a wait on a partition the statement
+  can read is right and pinned.
+  Lock levels (`alter_action_level`) follow `AlterTableGetLockLevel` of
+  PostgreSQL 18, checked by running the statements on a server: a level above Postgres' makes
+  a statement wait that does not there. `INSERT` and `MERGE` lock the partitions
+  they route rows to. `ALTER TABLE` locks the partitions and inheritance children it changes at the
+  level of the parent (`reach`), `CREATE INDEX` on a partitioned table the partitions, a new
+  foreign key the partitions of the table it refers to, and `ATTACH PARTITION` the tables whose rows
+  it checks, with those the parent's foreign keys refer to. `TRUNCATE ... CASCADE` locks the tables it
+  empties, and a foreign key's `CASCADE`, `SET NULL` or `SET DEFAULT` the referencing table (ROW
+  EXCLUSIVE). `CREATE SCHEMA` takes the locks of all its elements before it creates the schema, while
+  it can still start over. `CREATE RULE` locks the relations its condition and actions use, as those
+  statements would (ROW EXCLUSIVE to write, ACCESS SHARE to read). A composite or row type that gains or loses a field (`ALTER TYPE ... ADD | DROP
+  ATTRIBUTE`, `ALTER TABLE ... ADD | DROP COLUMN`, `CREATE OR REPLACE VIEW`) has its stored values
+  rewritten here, so it takes SHARE ROW EXCLUSIVE on the tables that store them and waits for their
+  writers, where Postgres does not. When a `CASCADE` drops the attribute (`DROP TYPE`, `DROP
+  COLLATION`), that lock comes too late to start over: if it had to wait for new rows, COMMIT fails
+  with `40001`, as for every rewrite of a table whose rows changed since it read them
+  (`Txn::rewrite`). A row trigger created, dropped, enabled or disabled on a partitioned table
+  has clones on the partitions, which are locked at the same level; `ALTER TRIGGER ... RENAME` locks
+  them for every trigger. `{ENABLE | DISABLE} TRIGGER ALL` counts the triggers PostgreSQL has for
+  foreign keys and deferrable constraints. Parse and Describe take no locks and never wait.
 - One wait-for graph covers relation locks, row locks, in-flight keys and advisory locks. As in Postgres, a
-  waiter checks it once, `deadlock_timeout` after it started waiting, and fails with `40P01`
-  if it is in a cycle; any release (row lock, key or advisory lock) recomputes the waiters'
-  edges at once, so a check never sees a lock that is gone. Waiters show in `pg_locks` with `granted = false` and in `pg_stat_activity` with `wait_event_type = 'Lock'` (the view is read from a per-database session registry the sessions publish their state to, and from the lock tables for the wait event). `lock_timeout` (`55P03`) and `statement_timeout` (`57014`) bound a wait.
+  waiter checks it once per wait, `deadlock_timeout` after the wait started, and fails with `40P01`
+  if it is in a cycle that stays after the queue is rearranged (below). A session waits for the
+  holders it met; when all of them are gone and another one is in the way, that is a new wait,
+  with a check of its own. So the session whose wait closes a cycle always checks after that. Any
+  release (row lock, key or advisory lock) takes the holders that are gone out of the waiters'
+  edges at once, so a check never sees a lock that is gone, and a relation lock that is granted
+  becomes an edge of the requests queued behind it. A holder that joins the ones a session waits
+  for (a second `FOR KEY SHARE`) is not an edge until those are gone: Postgres, too, waits for
+  the transactions it found on the row before it looks again. Waiters show in `pg_locks` with `granted = false` and in `pg_stat_activity` with `wait_event_type = 'Lock'` (the view is read from a per-database session registry the sessions publish their state to, and from the lock tables for the wait event). `lock_timeout` (`55P03`) and `statement_timeout` (`57014`) bound a wait.
+  At a commit only `lock_timeout` does: Postgres switches `statement_timeout` off before it runs the deferred checks.
+  For rows and keys `lock_timeout` starts again when the wait moves on to another transaction; a relation or advisory lock has one limit until it is granted.
+  Sessions that wait for one row version stand in line, as Postgres' tuple lock makes them (`RowState::ahead`): only the first waits for the transactions that hold the row, and
+  it gets the row before the ones behind it. For those the time in line is one wait with one `lock_timeout`, however often that version changes hands; a new limit starts when they are first.
+  Two sessions whose lock modes don't conflict can both be first. As in Postgres, a transaction that already has a lock on the row doesn't get in line, and a session
+  that finds the row free takes it, even if the first in line was about to.
+  When a transaction that replaced or deleted the version commits, the line dissolves: the waiters leave it one after the other, and none waits for another's transaction there. At READ COMMITTED
+  each goes on to the new version, and from there to the next for as long as they are replaced (`Txn::lock_version`, as Postgres' `heapam_tuple_lock` does). Each is a new wait with a new `lock_timeout`. If a running transaction is replacing or deleting that one too,
+  it waits for that transaction outside any line; if the version is only locked, it gets in line there. So several can reach the new version in another order than they stood in, in Postgres too.
+  Once it has locked a version, the statement runs again (below). `ON CONFLICT DO UPDATE` looks for the conflicting row again instead of following it. The stricter levels fail with `40001` when they leave.
+  NOWAIT and SKIP LOCKED don't look at the line, and at a replaced version they do as the others do. When the holder rolls back, the version and its line stay.
+  **Known differences:** when several transactions hold the row from the start (`FOR SHARE`), Postgres waits for one after the other, each with its own `lock_timeout`; pgmem counts them as one wait.
+  `pg_locks` lists a row waiter's `tuple` and `transactionid` locks both as not granted; in Postgres the first in line has the `tuple` lock, and the others wait for that one alone (`wait_event` = `tuple`, where pgmem says `transactionid`).
+  A READ COMMITTED statement that comes to a version already replaced, without having waited for that version, runs again before it locks the new one, and then waits as if it had read that one from the start.
+  The deadlock check doesn't reorder the line for a row: Postgres can let a waiter pass one it only queues behind, so a rare mix of lock modes fails with `40P01` only in pgmem (pinned by `locks::model::a_cycle_through_the_line_for_a_row_is_a_deadlock`).
+  The relation lock queue lives in the graph (`wait.rs`), so the check can reorder it as
+  Postgres' `DeadLockCheck` does: an edge is hard (the waiter waits for a holder) or soft (it
+  queued behind an earlier waiter whose request conflicts, and holds nothing that conflicts
+  with that request). A cycle with soft edges is no deadlock when moving a waiter ahead of the
+  one it queued behind breaks it, which also needs no hard cycle through any waiter or blocker
+  of the new order (this is what makes Postgres fail the checker in some shapes where
+  reordering cannot help); the queue then stays reordered and its waiters are woken.
+  A cancel request (wire `CancelRequest` with the backend's key) or `pg_cancel_backend(pid)`
+  sets a flag on the waiting session's graph edge and wakes the lock waiters; the wait ends
+  with `57014` ("canceling statement due to user request"). A session that waits for nothing
+  is not cancelled: pgmem runs every other statement to completion. The exception is a statement,
+  or a constraint check in it, that has started over because of another transaction's change: a
+  cancel request that comes after that, or `statement_timeout`, ends it when it starts over
+  again (`Txn::start_over`). A client that goes away
+  while its statement waits keeps its session and locks until the wait ends, as Postgres does
+  with `client_connection_check_interval = 0`.
   An error releases the locks taken since the latest savepoint (all without one) at once.
+- FOR KEY SHARE keeps only the row's key, so it doesn't conflict with an update that keeps it, before or after that one
+  commits: the version the statement read is locked and returned, at every isolation level, with a lock on the latest version
+  too (Postgres' `heap_lock_updated_tuple`). When that one's key is being changed, it waits, with NOWAIT and SKIP LOCKED too. Every
+  committed state points to the versions the next commit replaced (`lineage.rs`), so a snapshot finds
+  the latest version of a row it shows, and the list lives only as long as a snapshot from before it.
+  An update counts as one of the key when its transaction held FOR UPDATE on the row, as in Postgres.
 - After waiting, REPEATABLE READ and SERIALIZABLE fail with `40001` if the holder committed a
   change to the row. READ COMMITTED reruns the statement instead: its row changes are undone
   (a per-statement undo log; its locks are kept) and it runs again on a fresh snapshot. This
@@ -143,7 +422,11 @@ at COMMIT with `40001` instead of waiting.
   `nextval` calls of the first run happen again. The rerun also gives up the unique keys the
   undone attempt claimed. A statement whose changes the log cannot undo (DDL, TRUNCATE,
   savepoints, writes made by functions it called) fails with `40001`, as does one rerun more
-  than 1000 times (`pgmem.max_statement_restarts`). A row the statement itself replaced or
+  than 1000 times (`pgmem.max_statement_restarts`). A statement in a function takes the same locks
+  and has an undo log of its own (`Txn::begin_nested`): after a wait only that statement runs again,
+  on a new snapshot, and not the one that called the function. A plain query of a volatile function
+  reruns the calling statement while that one can be undone, and otherwise runs on a snapshot of its
+  own; one of a stable or immutable function that waited for a lock keeps the caller's snapshot then. A row the statement itself replaced or
   deleted is skipped, as Postgres skips a self-modified row (before its BEFORE ROW triggers
   and unique checks); it is never taken for a concurrent change.
 - As in Postgres, a data-modifying WITH query that nothing else in the statement reads runs

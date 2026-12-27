@@ -1,7 +1,7 @@
 //! Casts and coercion rules (`pg_cast`).
 
 use pgmem_types::datetime::{DATE_INFINITY, DATE_NEG_INFINITY, TS_INFINITY, TS_NEG_INFINITY, USECS_PER_DAY};
-use pgmem_types::{Numeric, SqlError, SqlResult, Type, Value, code, text, zone};
+use pgmem_types::{Numeric, RegKind, SqlError, SqlResult, Type, Value, code, text, zone};
 
 pub fn date_to_micros(d: i32) -> i64 {
     match d {
@@ -58,6 +58,14 @@ pub fn cast_context(from: &Type, to: &Type) -> Option<CoercionContext> {
         (Char, Varchar | Bpchar) | (Text | Varchar | Bpchar, Char) => Assignment,
         (Char, Int4) | (Int4, Char) => Explicit,
         (Json, Jsonb) | (Jsonb, Json) => Assignment,
+        // Of the reg* types, only two that name the same kind of object convert to each other.
+        (Reg(a), Reg(b)) => match (a, b) {
+            (RegKind::Proc, RegKind::Procedure)
+            | (RegKind::Procedure, RegKind::Proc)
+            | (RegKind::Oper, RegKind::Operator)
+            | (RegKind::Operator, RegKind::Oper) => Implicit,
+            _ => return None,
+        },
         // OIDs: integers and oid convert to the reg* aliases implicitly, and back by
         // assignment; text and varchar name a relation implicitly (`'t'::regclass`).
         (Int2 | Int4 | Int8 | Oid | Reg(_), Oid | Reg(_)) => Implicit,
@@ -66,6 +74,9 @@ pub fn cast_context(from: &Type, to: &Type) -> Option<CoercionContext> {
         // and from one via its input function only when asked explicitly.
         (_, Text | Varchar | Bpchar | Name) => Assignment,
         (Text | Varchar | Bpchar | Name, _) => Explicit,
+        // A child table's row is a row of its parent, but not so arrays of them.
+        (Composite(a), Composite(b)) if pgmem_types::usertype::inherits_from(*a, *b) => Implicit,
+        (Array(a), Array(b)) if matches!((&**a, &**b), (Composite(_), Composite(_))) => return None,
         (Array(a), Array(b)) => cast_context(a, b)?,
         (Int2Vector, Array(b)) => cast_context(&Int2, b)?,
         (OidVector, Array(b)) => cast_context(&Oid, b)?,
@@ -75,7 +86,7 @@ pub fn cast_context(from: &Type, to: &Type) -> Option<CoercionContext> {
         // Row constructors convert to any composite type; every composite is a record.
         (Record, Composite(_)) | (Composite(_), Record) => Implicit,
         // A range converts to its multirange (`int4multirange(int4range)`) when asked.
-        (Range(a), Multirange(b)) if a == b => Explicit,
+        (Range(a), Multirange(b)) if pgmem_types::range::multirange_of(*a) == *b => Explicit,
         _ => return None,
     })
 }
@@ -127,8 +138,23 @@ pub fn cast_value_ctx(v: Value, to: &Type, typmod: i32, explicit: bool) -> SqlRe
         let bits: String = (0..width).rev().map(|i| if i < 64 && (n >> i) & 1 == 1 { '1' } else { '0' }).collect();
         return Ok(Value::Bit(bits));
     }
-    let out = convert(v.unbounded(), to)?;
-    apply_typmod(out, to, typmod, explicit)
+    // `ArrayCoerceExpr`: every element is converted, with the array's typmod. Inner dimensions
+    // are nested arrays of the same type.
+    let out = match (v.unbounded(), to) {
+        (Value::Array(items), Type::Array(elem)) => {
+            let element = |i| {
+                let inner = matches!(i, Value::Array(_)) && !matches!(**elem, Type::Array(_));
+                cast_value_ctx(i, if inner { to } else { elem }, typmod, explicit)
+            };
+            return Ok(Value::Array(items.into_iter().map(element).collect::<SqlResult<_>>()?));
+        }
+        (v, _) => convert(v, to)?,
+    };
+    match (out, to) {
+        // An array read from text.
+        (v @ (Value::Array(_) | Value::BoundedArray(..)), Type::Array(_)) if typmod >= 0 => cast_value_ctx(v, to, typmod, explicit),
+        (v, _) => apply_typmod(v, to, typmod, explicit),
+    }
 }
 
 fn int_out_of_range(to: &Type) -> SqlError {
@@ -203,7 +229,7 @@ fn convert(v: Value, to: &Type) -> SqlResult<Value> {
     }
     Ok(match (v, to) {
         (V::Text(s) | V::Json(s), t) => text::decode(&s, t)?,
-        (V::Range(r), Type::Multirange(sub)) => V::Multirange((**sub).clone(), pgmem_types::range::normalize(vec![*r])?),
+        (V::Range(r), Type::Multirange(o)) => V::Multirange(*o, pgmem_types::range::normalize(vec![*r])?),
         (V::Bit(b), Type::Bit | Type::VarBit) => V::Bit(b),
         (V::Bit(b), t @ (Type::Int4 | Type::Int8)) => {
             let width = if *t == Type::Int4 { 32 } else { 64 };
@@ -303,20 +329,11 @@ fn convert(v: Value, to: &Type) -> SqlResult<Value> {
         (V::Time(t), Type::Interval) => V::Interval(pgmem_types::Interval::from_micros(t)),
         (V::Interval(iv), Type::Time) => V::Time(iv.micros.rem_euclid(USECS_PER_DAY)),
         (V::Jsonb(j), t) => jsonb_to_scalar(&j, t)?,
-        (V::Array(items), Type::Array(elem)) => {
-            // Inner dimensions are nested arrays of the same type.
-            V::Array(
-                items
-                    .into_iter()
-                    .map(|i| {
-                        if matches!(i, V::Array(_)) && !matches!(**elem, Type::Array(_)) {
-                            cast_value(i, to, -1)
-                        } else {
-                            cast_value(i, elem, -1)
-                        }
-                    })
-                    .collect::<SqlResult<Vec<_>>>()?,
-            )
+        // `ConvertRowtypeExpr`: the parent's columns, by name.
+        (V::Record(from, items), Type::Composite(oid)) if pgmem_types::usertype::inherits_from(from, *oid) => {
+            let own = crate::usertypes::composite_fields(from);
+            let value = |name: &str| own.iter().position(|f| f.name == name).and_then(|i| items.get(i).cloned()).unwrap_or(V::Null);
+            V::Record(*oid, crate::usertypes::composite_fields(*oid).iter().map(|f| value(&f.name)).collect())
         }
         (V::Record(_, items), Type::Composite(oid)) => {
             let fields = crate::usertypes::composite_fields(*oid);
