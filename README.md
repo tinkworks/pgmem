@@ -8,6 +8,10 @@ boots in milliseconds, lives in memory, and disappears when dropped. Its goal is
 real PostgreSQL wherever a test can observe the difference: result types and formats, SQLSTATE
 error codes and messages, transaction semantics, constraint enforcement.
 
+Starting a server, connecting and getting the answer to a first query takes 2.6 ms in a new process, and
+0.6 ms (median) for the servers after it. Measured 2026-12-27 on a 4-vCPU cloud VM (Intel Xeon 2.30 GHz,
+Linux) with `cargo bench -p pgmem`; the other cases are in [DESIGN.md](DESIGN.md#benchmarks).
+
 > This repository started as **pgmem-go** (Go). It now holds the Rust rewrite, which ports every
 > pgmem-go test ([PARITY.md](PARITY.md)); the Go implementation has been removed. The Go
 > [`examples/`](examples/) remain as sqlc + pgx suites running against the Rust server.
