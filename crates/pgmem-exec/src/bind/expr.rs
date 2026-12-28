@@ -498,7 +498,7 @@ fn aggregate_types(kind: AggKind, name: &str, args: &[Type]) -> SqlResult<(Vec<T
     Ok(match kind {
         AggKind::User => return Err(err()),
         AggKind::CountStar => (vec![], Type::Int8),
-        AggKind::Count => (vec![if first == Type::Unknown { Type::Text } else { first }], Type::Int8),
+        AggKind::Count => (vec![first], Type::Int8),
         AggKind::Sum => {
             let t = numeric_arg(&first);
             let ret = match t {
@@ -560,8 +560,12 @@ fn aggregate_types(kind: AggKind, name: &str, args: &[Type]) -> SqlResult<(Vec<T
         }
         AggKind::JsonbObjectAgg | AggKind::JsonbObjectAggStrict | AggKind::JsonObjectAgg | AggKind::JsonObjectAggStrict => {
             let ret = if matches!(kind, AggKind::JsonObjectAgg | AggKind::JsonObjectAggStrict) { Type::Json } else { Type::Jsonb };
-            let v = args.get(1).cloned().unwrap_or(Type::Text);
-            (vec![if first == Type::Unknown { Type::Text } else { first }, if v == Type::Unknown { Type::Text } else { v }], ret)
+            let value = match args.get(1) {
+                // The value of JSON_OBJECTAGG is text when nothing says its type; other arguments get none.
+                Some(Type::Unknown) if name.starts_with("__pgmem_") => Type::Text,
+                v => v.cloned().unwrap_or(Type::Text),
+            };
+            (vec![first, value], ret)
         }
         AggKind::StddevSamp | AggKind::StddevPop | AggKind::VarSamp | AggKind::VarPop => {
             let t = numeric_arg(&first);
@@ -1567,6 +1571,7 @@ impl Binder<'_> {
             }
             "pg_typeof" if bound.len() == 1 => {
                 // Keep the argument in the tree (it may hold an aggregate) but return its type.
+                self.note_untyped_args(f, &bound, &[Type::Unknown]);
                 let (arg, t) = bound.into_iter().next().unwrap_or((Expr::null(), Type::Unknown));
                 // The row type of a call is known to pgmem alone: to clients it is `record`.
                 let oid = if t.oid() >= pgmem_types::usertype::BLESSED_BASE { RECORD_OID } else { t.oid() };
@@ -1608,6 +1613,7 @@ impl Binder<'_> {
         {
             *s = self.constant_text(s, &Type::Reg(RegKind::Class)).to_owned();
         }
+        self.note_untyped_args(f, &bound, &res.args);
         let mut args = bound
             .into_iter()
             .zip(&res.args)
@@ -1625,6 +1631,17 @@ impl Binder<'_> {
             return Ok((Expr::Call { func: res.func, args }, Type::Composite(oid)));
         }
         Ok((Expr::Call { func: res.func, args }, res.ret))
+    }
+
+    /// Notes the parameters among the arguments of `f` that its `targets` leave without a type.
+    fn note_untyped_args(&self, f: &ir::FunctionCall, bound: &[Bound], targets: &[Type]) {
+        for ((e, t), target) in bound.iter().zip(targets) {
+            if let (Expr::Param(i), Type::Unknown, Type::Unknown) = (e, t, target) {
+                let param = super::expr_ref(&ir::Expr::Param(i + 1));
+                let at = super::call_ref(f).zip(param).map(|(call, p)| ErrorRef::Within(Box::new(call), Box::new(p)));
+                self.note_untyped_arg(*i, at);
+            }
+        }
     }
 
     /// A call of a user function: its arguments coerced, omitted ones defaulted, the
@@ -1798,7 +1815,14 @@ impl Binder<'_> {
         if bound.len() != expected_args {
             return Err(funcs::no_function(name, &types));
         }
-        let (targets, ret) = aggregate_types(kind, name, &types)?;
+        let (mut targets, ret) = aggregate_types(kind, name, &types)?;
+        // An argument that is a sort key, as all are with DISTINCT, is text when its type is unknown.
+        for (target, arg) in targets.iter_mut().zip(&f.args) {
+            if *target == Type::Unknown && (f.distinct || f.order_by.iter().any(|o| o.expr == *arg)) {
+                *target = Type::Text;
+            }
+        }
+        self.note_untyped_args(f, &bound, &targets);
         let mut args = bound
             .into_iter()
             .zip(&targets)

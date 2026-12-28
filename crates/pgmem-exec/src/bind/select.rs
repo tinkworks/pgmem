@@ -404,6 +404,13 @@ impl Binder<'_> {
         Ok(Some(on))
     }
 
+    /// The rows of `rel` that a query's WHERE clause keeps.
+    fn bind_where(&self, rel: Rel, selection: Option<&ir::Expr>, sctx: &Ctx) -> SqlResult<Rel> {
+        let Some(w) = selection else { return Ok(rel) };
+        let pred = self.bind_predicate(w, "WHERE", &sctx.with_clause(Clause::Where))?;
+        Ok(Rel::Filter { input: Box::new(rel), pred })
+    }
+
     /// What restricts the tables of a query's FROM list, whose partitions are locked accordingly.
     fn prune_hints(&self, s: &ir::Select, order_by: &[ir::OrderByExpr]) -> Vec<PruneHint> {
         let types = self.params.borrow();
@@ -460,18 +467,8 @@ impl Binder<'_> {
         let mut sctx = ctx.nested_same_level(&level);
         sctx.windows = &s.windows;
         self.note_window_reads(&sctx);
-        // WHERE. An INSERT binds it after the select list, as Postgres always does: a parameter in
-        // the list is untyped there, whatever type the condition gives it.
-        let insert_source = ctx.clause == Clause::InsertSource;
-        let bind_where = |rel: Rel| -> SqlResult<Rel> {
-            let Some(w) = &s.selection else { return Ok(rel) };
-            let pred = self.bind_predicate(w, "WHERE", &sctx.with_clause(Clause::Where))?;
-            Ok(Rel::Filter { input: Box::new(rel), pred })
-        };
-        if !insert_source {
-            rel = bind_where(rel)?;
-        }
-        // Select list.
+        // Select list, before WHERE: a parameter gets its type from its first use.
+        let mut untyped_outputs = Vec::new();
         let list_ctx = sctx.with_clause(Clause::SelectList);
         let mut exprs = Vec::new();
         let mut columns: Vec<OutCol> = Vec::new();
@@ -539,7 +536,13 @@ impl Binder<'_> {
                         _ => false,
                     };
                     let (e, t) = if t == Type::Unknown && !keep {
-                        (super::coerce(self, e, &t, &Type::Text, CoercionContext::Implicit)?, Type::Text)
+                        if matches!(e, Expr::Param(_)) {
+                            // Text only after WHERE, which may read it as another type.
+                            untyped_outputs.push(e.clone());
+                            (e, Type::Text)
+                        } else {
+                            (super::coerce(self, e, &t, &Type::Text, CoercionContext::Implicit)?, Type::Text)
+                        }
                     } else {
                         (e, t)
                     };
@@ -558,14 +561,15 @@ impl Binder<'_> {
             }
             list_collations.extend(columns.iter().skip(list_collations.len()).map(collate::of_out_col));
         }
-        if insert_source {
-            rel = bind_where(rel)?;
-        }
         // What else tells two copies of a subquery apart: its range table and output names.
         for c in &level.scope.cols {
             self.hash_name(&(&c.qualifier, &c.name));
         }
         columns.iter().for_each(|c| self.hash_name(&c.name));
+        rel = self.bind_where(rel, s.selection.as_ref(), &sctx)?;
+        for param in untyped_outputs {
+            super::coerce(self, param, &Type::Unknown, &Type::Text, CoercionContext::Implicit)?;
+        }
         // GROUP BY
         let group = self.bind_group_by(&s.group_by, &exprs, &columns, &level.scope, &sctx)?;
         // HAVING
@@ -575,7 +579,7 @@ impl Binder<'_> {
         let mut order_keys = self.bind_order_by(order_by, &exprs, &columns, &octx)?;
         let mut distinct_on = self.bind_distinct_on(&s.distinct, &exprs, &columns, &octx)?;
         share_repeats(&exprs, &list_collations, &mut order_keys, distinct_on.as_deref_mut());
-        let untyped = if insert_source {
+        let untyped = if ctx.clause == Clause::InsertSource {
             self.text_keys(&exprs, &mut columns, |i| {
                 matches!(s.distinct, ir::Distinct::Distinct)
                     || group.iter().any(|(e, output)| output.map_or(*e == exprs[i], |o| o == i))
@@ -1809,6 +1813,15 @@ pub(crate) fn check_constants(b: &Binder, rel: &Rel, from: &[Type], to: &[Type])
     }
 }
 
+/// The parameter that is column `n` of `rel`, the operand of a set operation.
+fn output_param(rel: &Rel, n: usize) -> Option<&Expr> {
+    match rel {
+        Rel::Project { exprs, .. } => exprs.get(n).filter(|e| matches!(e, Expr::Param(_))),
+        Rel::Sort { input, .. } | Rel::Limit { input, .. } | Rel::Distinct { input, .. } => output_param(input, n),
+        _ => None,
+    }
+}
+
 /// Wraps a plan in a projection that casts columns to the target types where they differ.
 fn coerce_columns(b: &Binder, rel: Rel, from: &[Type], to: &[Type]) -> SqlResult<Rel> {
     if from == to {
@@ -1816,6 +1829,9 @@ fn coerce_columns(b: &Binder, rel: Rel, from: &[Type], to: &[Type]) -> SqlResult
     }
     for (n, (_, t)) in from.iter().zip(to).enumerate().filter(|(_, (f, _))| **f == Type::Unknown) {
         b.note_column_constants(&rel, n, t);
+        if let Some(param) = output_param(&rel, n) {
+            super::coerce(b, param.clone(), &Type::Unknown, t, CoercionContext::Implicit)?;
+        }
     }
     if b.checks_constants {
         check_constants(b, &rel, from, to)?;

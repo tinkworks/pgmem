@@ -93,6 +93,12 @@ pub fn no_function(name: &str, types: &[Type]) -> SqlError {
         .with_hint("No function matches the given name and argument types. You might need to add explicit type casts.")
 }
 
+/// No best candidate among the functions `name` that take `types`.
+pub fn ambiguous_function(name: &str, types: &[Type]) -> SqlError {
+    SqlError::new(code::AMBIGUOUS_FUNCTION, format!("function {name}({}) is not unique", type_list(types)))
+        .with_hint("Could not choose a best candidate function. You might need to add explicit type casts.")
+}
+
 pub fn no_operator(op: &str, l: Option<&Type>, r: &Type) -> SqlError {
     let text = match l {
         Some(l) => format!("operator does not exist: {} {op} {}", l.name(), r.name()),

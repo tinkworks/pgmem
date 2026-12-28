@@ -216,7 +216,15 @@ fn lower_expr_node(e: sq::Expr) -> SqlResult<Expr> {
         E::Cast { expr, data_type, .. } => Expr::Cast { expr: b(lower_expr(*expr)?), ty: lower_type(&data_type)? },
         E::AtTimeZone { timestamp, time_zone } => Expr::AtTimeZone { expr: b(lower_expr(*timestamp)?), zone: b(lower_expr(*time_zone)?) },
         E::Extract { field, expr, .. } => {
-            sql_syntax_call("extract", vec![Expr::Literal(Literal::String(datetime_field(&field))), lower_expr(*expr)?])
+            let at = crate::word_before("extract", expr.span().start);
+            let call = sql_syntax_call("extract", vec![Expr::Literal(Literal::String(datetime_field(&field))), lower_expr(*expr)?]);
+            // An error about the call points at EXTRACT.
+            if let (Some(at), Expr::Function(f)) = (at, &call)
+                && let Some(key) = pgmem_types::node_key(f.as_ref())
+            {
+                note_ref(ErrorRef::Keyed(Box::new(ErrorRef::Function("extract".into())), key), at);
+            }
+            call
         }
         E::Ceil { expr, field } => lower_ceil_floor("ceil", *expr, field)?,
         E::Floor { expr, field } => lower_ceil_floor("floor", *expr, field)?,
