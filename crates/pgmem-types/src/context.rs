@@ -105,6 +105,9 @@ pub struct Context {
     pub search_path: SearchPath,
     /// While a stored expression is analyzed: what some of its names stand for.
     pub pins: Option<Arc<Pins>>,
+    /// Functions under made-up names that no search path or stored expression has, while it is found out
+    /// which function each call in a definition is of.
+    pub stand_ins: Option<Arc<Pins>>,
     /// `None` outside a session: a `reg*` value prints the name it was made with.
     pub reg_names: Option<RegNames>,
 }
@@ -190,6 +193,7 @@ impl Default for Context {
             bytea_escape: false,
             search_path: SearchPath::default(),
             pins: None,
+            stand_ins: None,
             reg_names: None,
         }
     }
@@ -259,11 +263,19 @@ pub fn pinned_relation(name: &[String]) -> Option<u32> {
     })
 }
 
+/// Runs `f`, in which the names in `functions` stand for those functions, whatever stored expression is
+/// analyzed.
+pub fn with_stand_ins<R>(functions: Vec<(Vec<String>, u32)>, f: impl FnOnce() -> R) -> R {
+    let _g = enter(Context { stand_ins: Some(Arc::new(Pins { relations: Vec::new(), functions })), ..current() });
+    f()
+}
+
 /// The functions the stored expression being analyzed calls `name` (none: not pinned).
 pub fn pinned_functions(name: &[String]) -> Vec<u32> {
-    CURRENT.with(|c| match c.borrow().as_ref().and_then(|ctx| ctx.pins.as_ref()) {
-        Some(pins) => pins.functions.iter().filter(|(n, _)| n == name).map(|(_, oid)| *oid).collect(),
-        None => Vec::new(),
+    CURRENT.with(|c| {
+        let c = c.borrow();
+        let pins = c.iter().flat_map(|ctx| ctx.pins.iter().chain(&ctx.stand_ins));
+        pins.flat_map(|p| &p.functions).filter(|(n, _)| n == name).map(|(_, oid)| *oid).collect()
     })
 }
 

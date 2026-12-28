@@ -930,6 +930,8 @@ pub enum Leaf<'a> {
     Target(&'a mut ObjectName),
     /// The function a call names, and whether its schema was added to the name.
     Function(&'a mut ObjectName, &'a mut SchemaAdded),
+    /// A function in FROM and its alias, before the leaves of the call.
+    FromFunction(&'a FunctionCall, &'a mut Option<TableAlias>),
     /// The schema and table a column reference (`s.t.c`) or `s.t.*` is qualified with.
     ColumnTable(&'a mut [String]),
     /// From here on this WITH query is in scope.
@@ -2817,6 +2819,7 @@ impl TableRef {
                 }
             }
             TableRef::Function { call, alias, .. } => {
+                f(Leaf::FromFunction(call, alias));
                 call.walk_leaves_mut(f);
                 if let Some(a) = alias {
                     a.walk_leaves_mut(f);
