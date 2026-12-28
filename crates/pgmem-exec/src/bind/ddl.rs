@@ -188,7 +188,7 @@ pub(crate) fn constraint_name_in_schema(catalog: &Catalog, schema: &str, name: &
         if t.constraints.iter().any(|c| c.name == name) {
             return true;
         }
-        if t.live_columns().any(|(_, c)| c.not_null && crate::inherit::not_null_name(t, c) == name) {
+        if t.live_columns().any(|(_, c)| c.not_null && crate::inherit::is_not_null_name(t, c, name)) {
             return true;
         }
     }

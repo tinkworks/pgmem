@@ -1597,18 +1597,18 @@ impl Catalog {
             changed(base, side).map(|(k, v)| (k.clone(), v.clone())).collect()
         }
         let mut only = Catalog::new();
-        only.tables = new(&base.tables, &self.tables);
-        only.views = new(&base.views, &self.views);
-        only.types = new(&base.types, &self.types);
-        only.functions = new(&base.functions, &self.functions);
-        only.triggers = new(&base.triggers, &self.triggers);
-        only.statistics = new(&base.statistics, &self.statistics);
-        only.casts = new(&base.casts, &self.casts);
-        only.collations = new(&base.collations, &self.collations);
-        only.event_triggers = new(&base.event_triggers, &self.event_triggers);
-        only.rules = new(&base.rules, &self.rules);
-        only.policies = new(&base.policies, &self.policies);
-        only.partition_keys = new(&base.partition_keys, &self.partition_keys);
+        only.tables = new(&base.tables, &self.tables).into();
+        only.views = new(&base.views, &self.views).into();
+        only.types = new(&base.types, &self.types).into();
+        only.functions = new(&base.functions, &self.functions).into();
+        only.triggers = new(&base.triggers, &self.triggers).into();
+        only.statistics = new(&base.statistics, &self.statistics).into();
+        only.casts = new(&base.casts, &self.casts).into();
+        only.collations = new(&base.collations, &self.collations).into();
+        only.event_triggers = new(&base.event_triggers, &self.event_triggers).into();
+        only.rules = new(&base.rules, &self.rules).into();
+        only.policies = new(&base.policies, &self.policies).into();
+        only.partition_keys = new(&base.partition_keys, &self.partition_keys).into();
         only
     }
 

@@ -734,7 +734,7 @@ fn to_reg_fn(kind: RegKind) -> crate::plan::ScalarFn {
         ($($kind:ident),*) => {
             match kind {
                 $(RegKind::$kind => |a, ctx| {
-                    Ok(crate::reg::to_reg(a[0].clone(), RegKind::$kind, ctx.txn.catalog(), &ctx.env.user).unwrap_or(Value::Null))
+                    crate::reg::to_reg_or_null(a[0].clone(), RegKind::$kind, ctx.txn.catalog(), &ctx.env.user)
                 },)*
             }
         };

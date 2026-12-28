@@ -177,9 +177,38 @@ pub fn parse_qualified(s: &str) -> SqlResult<Vec<String>> {
     }
 }
 
+/// The schema, if any, and name of an object's written name (`DeconstructQualifiedName`): a
+/// database before them must be the session's.
+fn schema_and_name(mut parts: Vec<String>) -> SqlResult<Vec<String>> {
+    match parts.as_slice() {
+        [_] | [_, _] => {}
+        [database, _, _] if pgmem_types::context::is_current_database(database) => {
+            parts.remove(0);
+        }
+        [_, _, _] => {
+            return Err(SqlError::feature_not_supported(format!("cross-database references are not implemented: {}", parts.join("."))));
+        }
+        _ => return Err(SqlError::syntax(format!("improper qualified name (too many dotted names): {}", parts.join(".")))),
+    }
+    Ok(parts)
+}
+
+/// [`schema_and_name`] of a relation (`makeRangeVarFromNameList`, `RangeVarGetRelid`), whose errors
+/// are worded otherwise.
+fn relation_schema_and_name(s: &str) -> SqlResult<Vec<String>> {
+    let parts = parse_qualified(s)?;
+    let written = parts.join(".");
+    schema_and_name(parts).map_err(|e| match e.code {
+        code::FEATURE_NOT_SUPPORTED => {
+            SqlError::feature_not_supported(format!("cross-database references are not implemented: \"{written}\""))
+        }
+        _ => SqlError::syntax(format!("improper relation name (too many dotted names): {written}")),
+    })
+}
+
 /// Resolves a relation named in a string (`'app."My T"'`) through the search path.
 pub fn relation_from_text(s: &str, catalog: &Catalog) -> SqlResult<Option<pgmem_catalog::Relation>> {
-    let parts = parse_qualified(s)?;
+    let parts = relation_schema_and_name(s)?;
     catalog.lookup_relation(&pgmem_ir::ObjectName(parts))
 }
 
@@ -219,7 +248,7 @@ pub fn reg_name(kind: RegKind, oid: u32, catalog: &Catalog, user: &str) -> Strin
 }
 
 fn lookup_class(s: &str, catalog: &Catalog) -> SqlResult<Value> {
-    let parts = parse_qualified(s)?;
+    let parts = relation_schema_and_name(s)?;
     let missing = || SqlError::undefined_table(s.trim());
     let system = |d: &crate::catalog_views::Def| Value::Reg(RegKind::Class, d.oid, system_display(catalog, d));
     let user = |rel: &pgmem_catalog::Relation| Value::Reg(RegKind::Class, rel.oid(), class_display(catalog, rel));
@@ -305,8 +334,15 @@ fn lookup_type(s: &str, catalog: &Catalog) -> SqlResult<Value> {
             while let Some(base) = written.strip_suffix("[]") {
                 written = base.trim_end();
             }
-            let parts = parse_qualified(written)?;
-            crate::usertypes::lookup_type(catalog, &pgmem_ir::ObjectName(parts))?.ok_or_else(missing)?
+            let parts = schema_and_name(parse_qualified(written)?)?;
+            let builtin = match parts.as_slice() {
+                [schema, n] if schema == PG_CATALOG => Type::from_sql_name(n),
+                _ => None,
+            };
+            match builtin {
+                Some(t) => t,
+                None => crate::usertypes::lookup_type(catalog, &pgmem_ir::ObjectName(parts))?.ok_or_else(missing)?,
+            }
         }
     };
     for _ in 0..dims {
@@ -386,7 +422,7 @@ fn no_function(s: &str) -> SqlError {
 
 /// `regprocin`: a function name that must find exactly one function.
 fn lookup_proc(s: &str, catalog: &Catalog) -> SqlResult<Value> {
-    let parts = parse_qualified(s)?;
+    let parts = schema_and_name(parse_qualified(s)?)?;
     match functions_named(&parts, catalog).as_slice() {
         [] => Err(no_function(s)),
         [(oid, _)] => Ok(Value::Reg(RegKind::Proc, *oid, reg_name(RegKind::Proc, *oid, catalog, ""))),
@@ -395,19 +431,17 @@ fn lookup_proc(s: &str, catalog: &Catalog) -> SqlResult<Value> {
 }
 
 /// Whether the built-in object a (possibly qualified) name stands for can be looked up by its
-/// last part: the name has no schema or `pg_catalog` (`DeconstructQualifiedName`).
-fn names_builtin(parts: &[String], written: &str) -> SqlResult<bool> {
-    match parts {
-        [_] => Ok(true),
-        [schema, _] => Ok(schema == PG_CATALOG),
-        [_, _, _] => Err(SqlError::feature_not_supported(format!("cross-database references are not implemented: {written}"))),
-        _ => Err(SqlError::syntax(format!("improper qualified name (too many dotted names): {written}"))),
-    }
+/// last part: the name has no schema or `pg_catalog`.
+fn names_builtin(parts: Vec<String>) -> SqlResult<bool> {
+    Ok(match schema_and_name(parts)?.as_slice() {
+        [schema, _] => schema == PG_CATALOG,
+        _ => true,
+    })
 }
 
 /// `regcollationin`.
 fn lookup_collation(s: &str, catalog: &Catalog) -> SqlResult<Value> {
-    let oid = crate::collation::lookup(catalog, &pgmem_ir::ObjectName(parse_qualified(s)?))?;
+    let oid = crate::collation::lookup(catalog, &pgmem_ir::ObjectName(schema_and_name(parse_qualified(s)?)?))?;
     Ok(Value::Reg(RegKind::Collation, oid, crate::collation::display(catalog, oid).unwrap_or_default()))
 }
 
@@ -416,7 +450,7 @@ fn lookup_builtin(s: &str, kind: RegKind) -> SqlResult<Value> {
     let parts = parse_qualified(s)?;
     let written = parts.join(".");
     let name = parts.last().map_or("", String::as_str);
-    let found = names_builtin(&parts, &written)?.then(|| ts_objects(kind).find(|(_, n)| *n == name).map(|(oid, _)| oid)).flatten();
+    let found = names_builtin(parts.clone())?.then(|| ts_objects(kind).find(|(_, n)| *n == name).map(|(oid, _)| oid)).flatten();
     let oid = found.ok_or_else(|| {
         let missing = match kind {
             RegKind::Config => format!("text search configuration \"{written}\" does not exist"),
@@ -435,7 +469,7 @@ fn no_operator(s: &str) -> SqlError {
 fn lookup_oper(s: &str, catalog: &Catalog) -> SqlResult<Value> {
     let parts = parse_qualified(s)?;
     let name = parts.last().map_or("", String::as_str);
-    let mut found = names_builtin(&parts, &parts.join("."))?.then(|| operators_named(name)).into_iter().flatten();
+    let mut found = names_builtin(parts.clone())?.then(|| operators_named(name)).into_iter().flatten();
     let Some(op) = found.next() else { return Err(no_operator(s)) };
     if found.next().is_some() {
         return Err(SqlError::new(code::AMBIGUOUS_FUNCTION, format!("more than one operator named {s}")));
@@ -455,7 +489,7 @@ fn lookup_operator(s: &str, catalog: &Catalog) -> SqlResult<Value> {
         _ => return Err(SqlError::new("54023", "too many arguments").with_hint("Provide two argument types for operator.")),
     };
     let name = parts.last().map_or("", String::as_str);
-    let op = names_builtin(&parts, &parts.join("."))?
+    let op = names_builtin(parts.clone())?
         .then(|| operators_named(name).find(|o| o.left == left && o.right == right))
         .flatten()
         .ok_or_else(|| no_operator(s))?;
@@ -465,7 +499,7 @@ fn lookup_operator(s: &str, catalog: &Catalog) -> SqlResult<Value> {
 /// `regprocedurein`: `name(type, ...)`.
 fn lookup_procedure(s: &str, catalog: &Catalog) -> SqlResult<Value> {
     let (parts, args) = name_and_args(s, catalog, false)?;
-    let found = functions_named(&parts, catalog).into_iter().find(|(_, a)| *a == args).ok_or_else(|| no_function(s))?;
+    let found = functions_named(&schema_and_name(parts)?, catalog).into_iter().find(|(_, a)| *a == args).ok_or_else(|| no_function(s))?;
     Ok(Value::Reg(RegKind::Procedure, found.0, reg_name(RegKind::Procedure, found.0, catalog, "")))
 }
 
@@ -729,6 +763,15 @@ fn oids(v: Value) -> Value {
         Value::Array(a) => Value::Array(a.into_iter().map(oids).collect()),
         Value::BoundedArray(lower, a) => Value::BoundedArray(lower, a.into_iter().map(oids).collect()),
         other => other,
+    }
+}
+
+/// The `to_reg*` functions: [`to_reg`], NULL for a name that finds nothing or is not a name. A name
+/// of too many parts or in another database is an error, as PostgreSQL raises those hard.
+pub fn to_reg_or_null(v: Value, kind: RegKind, catalog: &Catalog, user: &str) -> SqlResult<Value> {
+    match to_reg(v, kind, catalog, user) {
+        Err(e) if !matches!(e.code, code::SYNTAX_ERROR | code::FEATURE_NOT_SUPPORTED) => Ok(Value::Null),
+        found => found,
     }
 }
 

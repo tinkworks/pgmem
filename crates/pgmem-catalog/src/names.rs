@@ -4,6 +4,7 @@
 
 use crate::merge::{extension_functions, extension_type_names};
 use crate::{Catalog, Grant, GrantObject, Oid, QualName, TypeDefKind};
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -42,16 +43,29 @@ fn differing<'a, K: Ord, V: PartialEq>(map: &'a BTreeMap<K, Arc<V>>, other: &'a 
 }
 
 /// The entries of `map` that `other` does not have or has otherwise, in one walk over both: most
-/// catalogs compared differ in a few entries.
+/// catalogs compared differ in a few entries. None at once for a map the two catalogs share.
 pub(crate) fn unlike<'a, K: Ord, V>(
     map: &'a BTreeMap<K, V>,
     other: &'a BTreeMap<K, V>,
     same: impl Fn(&V, &V) -> bool + 'a,
 ) -> impl Iterator<Item = (&'a K, &'a V)> {
+    let shared = std::ptr::eq(map, other);
     let mut others = other.iter().peekable();
-    map.iter().filter(move |(k, v)| {
-        while others.next_if(|(o, _)| o < k).is_some() {}
-        !others.next_if(|(o, _)| o == k).is_some_and(|(_, o)| same(v, o))
+    map.iter().take_while(move |_| !shared).filter(move |(k, v)| {
+        loop {
+            let Some((o, other)) = others.peek() else { return true };
+            match o.cmp(k) {
+                Ordering::Less => {
+                    others.next();
+                }
+                Ordering::Equal => {
+                    let unlike = !same(v, other);
+                    others.next();
+                    return unlike;
+                }
+                Ordering::Greater => return true,
+            }
+        }
     })
 }
 

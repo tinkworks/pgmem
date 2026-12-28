@@ -84,11 +84,11 @@ would make a whole relation for one row: pgmig resolves every column default's s
 `... FROM pg_class c JOIN pg_namespace n ON ... WHERE c.oid = to_regclass('s.t_id_seq')`, so
 its `inspect` grew with the square of the schema (#427). `pg_class` can make only the rows of
 given OIDs (`Def::keyed`), in the whole relation's order; a pure `oid = ...` condition whose
-other side is a constant or an enclosing query's column uses it, once per query and relation
-(a correlated subquery's second lookup makes the whole relation and goes through its index).
-The `to_reg*` functions count as pure (pgmem answers NULL for any name they cannot resolve) and a
-pure call on constants is evaluated once, when the conditions are read, so its value can be the
-key. `catalog_views/keyed.rs` compares the answers with the whole relation's and counts the
+other side is a constant or an enclosing query's column uses it, eight times per query and
+relation (`LOOKUPS_BY_OID`; a correlated subquery's later lookups make the whole relation and go
+through its index). A `to_reg*` call on constants is evaluated once, when the conditions are read, so
+its value can be the key. If it fails (a name of too many parts or in another database), or its
+argument is not constant, it is not pure, and runs where the query has it. `catalog_views/keyed.rs` compares the answers with the whole relation's and counts the
 catalog rows made.
 
 Measured 2026-12-21 on Apple silicon, release build, other builds running (load average 2 to
@@ -103,8 +103,19 @@ columns, a foreign key to the table before it and an index), with
 | 1,000 | before | 1,076 ms | 598 ms | 20.38 ms | 20,983 ms |
 | 1,000 | after | 1,071 ms | 588 ms | 1.21 ms | 1,795 ms |
 
-What a lookup still costs is the statement's: building the session's type registry, which grows
-with the tables, as the `CREATE` statements do.
+What a lookup still cost was the statement's (#435): every statement copied the whole catalog and
+made the type of every row of every table. Now copies of a catalog share its parts until one of them
+changes a part (`pgmem-catalog/src/shared.rs`), and a statement's type registry makes a type when it
+is looked up (`usertypes.rs`). A DDL statement still copies the parts it changes and compares them
+with what was there, so creating a schema is still quadratic, with a smaller factor. The same
+benchmark, two runs each, measured 2026-12-28 on a cloud VM (4 cores of a 2.1 GHz Xeon):
+
+| Tables | | `CREATE` | `inspect`'s 26 queries | a sequence lookup (mean) |
+| --: | --- | --: | --: | --: |
+| 100 | before | 43, 49 ms | 256, 242 ms | 0.64, 0.65 ms |
+| 100 | after | 28, 27 ms | 265, 265 ms | 0.30, 0.25 ms |
+| 1,000 | before | 7,497, 7,238 ms | 1,927, 1,919 ms | 5.40, 5.66 ms |
+| 1,000 | after | 1,163, 1,076 ms | 1,765, 1,797 ms | 0.46, 0.48 ms |
 
 ### Benchmarks
 
