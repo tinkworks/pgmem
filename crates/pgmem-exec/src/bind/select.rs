@@ -347,6 +347,22 @@ impl Binder<'_> {
         Ok(Some(on))
     }
 
+    /// The rows of `rel` that a query's WHERE clause keeps.
+    fn bind_where(&self, rel: Rel, selection: Option<&ir::Expr>, sctx: &Ctx) -> SqlResult<Rel> {
+        let Some(w) = selection else { return Ok(rel) };
+        let pred = self.bind_predicate(w, "WHERE", &sctx.with_clause(Clause::Where))?;
+        Ok(Rel::Filter { input: Box::new(rel), pred })
+    }
+
+    /// Types the output columns that are parameters (column, parameter) nothing had given a type
+    /// when they were bound: the type they got since, or text.
+    fn type_outputs(&self, untyped: &[(usize, usize)], columns: &mut [OutCol]) {
+        for &(output, param) in untyped {
+            self.set_param_type(param, &Type::Text);
+            columns[output].ty = self.param_type(param);
+        }
+    }
+
     /// What restricts the tables of a query's FROM list, whose partitions are locked accordingly.
     fn prune_hints(&self, s: &ir::Select, order_by: &[ir::OrderByExpr]) -> Vec<PruneHint> {
         let types = self.params.borrow();
@@ -497,15 +513,8 @@ impl Binder<'_> {
             self.hash_name(&(&c.qualifier, &c.name));
         }
         columns.iter().for_each(|c| self.hash_name(&c.name));
-        // WHERE
-        if let Some(w) = &s.selection {
-            let pred = self.bind_predicate(w, "WHERE", &sctx.with_clause(Clause::Where))?;
-            rel = Rel::Filter { input: Box::new(rel), pred };
-        }
-        for (output, param) in untyped_outputs {
-            self.set_param_type(param, &Type::Text);
-            columns[output].ty = self.param_type(param);
-        }
+        rel = self.bind_where(rel, s.selection.as_ref(), &sctx)?;
+        self.type_outputs(&untyped_outputs, &mut columns);
         // GROUP BY
         let group = self.bind_group_by(&s.group_by, &exprs, &columns, &level.scope, &sctx)?;
         // HAVING
