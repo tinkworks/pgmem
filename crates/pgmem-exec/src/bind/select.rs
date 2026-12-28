@@ -403,12 +403,8 @@ impl Binder<'_> {
         let mut sctx = ctx.nested_same_level(&level);
         sctx.windows = &s.windows;
         self.note_window_reads(&sctx);
-        // WHERE
-        if let Some(w) = &s.selection {
-            let pred = self.bind_predicate(w, "WHERE", &sctx.with_clause(Clause::Where))?;
-            rel = Rel::Filter { input: Box::new(rel), pred };
-        }
-        // Select list.
+        // Select list, before WHERE: a parameter gets its type from its first use.
+        let mut untyped_outputs: Vec<(usize, usize)> = Vec::new();
         let list_ctx = sctx.with_clause(Clause::SelectList);
         let mut exprs = Vec::new();
         let mut columns: Vec<OutCol> = Vec::new();
@@ -470,7 +466,13 @@ impl Binder<'_> {
                     let ((e, t), collation) = self.bind_with_collation(expr, &list_ctx)?;
                     // An untyped literal in the select list becomes text, as in Postgres (a set
                     // operation operand leaves it to the set operation).
-                    let (e, t) = if t == Type::Unknown && ctx.clause != Clause::SetOperand {
+                    let (e, t) = if let (Expr::Param(i), Type::Unknown) = (&e, &t)
+                        && ctx.clause != Clause::SetOperand
+                    {
+                        // WHERE may still say its type.
+                        untyped_outputs.push((columns.len(), *i));
+                        (e, Type::Text)
+                    } else if t == Type::Unknown && ctx.clause != Clause::SetOperand {
                         (super::coerce(self, e, &t, &Type::Text, CoercionContext::Implicit)?, Type::Text)
                     } else {
                         (e, t)
@@ -495,6 +497,15 @@ impl Binder<'_> {
             self.hash_name(&(&c.qualifier, &c.name));
         }
         columns.iter().for_each(|c| self.hash_name(&c.name));
+        // WHERE
+        if let Some(w) = &s.selection {
+            let pred = self.bind_predicate(w, "WHERE", &sctx.with_clause(Clause::Where))?;
+            rel = Rel::Filter { input: Box::new(rel), pred };
+        }
+        for (output, param) in untyped_outputs {
+            self.set_param_type(param, &Type::Text);
+            columns[output].ty = self.param_type(param);
+        }
         // GROUP BY
         let group = self.bind_group_by(&s.group_by, &exprs, &columns, &level.scope, &sctx)?;
         // HAVING

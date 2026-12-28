@@ -750,6 +750,7 @@ impl Session {
             }
             _ => None,
         };
+        binder.check_untyped_args()?;
         let params = binder.params.borrow().clone();
         Ok(Description { param_types: params, columns })
     }

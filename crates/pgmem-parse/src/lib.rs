@@ -314,6 +314,22 @@ pub(crate) fn token_before(at: sqlparser::tokenizer::Location) -> Option<sqlpars
     })
 }
 
+/// Where the last `word` (any case, unquoted) before `at` starts.
+pub(crate) fn word_before(word: &str, at: sqlparser::tokenizer::Location) -> Option<sqlparser::tokenizer::Location> {
+    use sqlparser::tokenizer::Token;
+    if !collecting() || at.line == 0 {
+        return None;
+    }
+    with_tokens(|tokens| {
+        tokens
+            .iter()
+            .take_while(|t| (t.span.start.line, t.span.start.column) < (at.line, at.column))
+            .filter(|t| matches!(&t.token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word)))
+            .last()
+            .map(|t| t.span.start)
+    })
+}
+
 /// Runs `f` over the tokens of the text being lowered (tokenized once per statement).
 fn with_tokens<T>(f: impl FnOnce(&[sqlparser::tokenizer::TokenWithSpan]) -> Option<T>) -> Option<T> {
     use sqlparser::tokenizer::Tokenizer;

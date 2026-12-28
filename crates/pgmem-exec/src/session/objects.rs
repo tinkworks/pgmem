@@ -221,12 +221,10 @@ impl Session {
             let _ctx = pgmem_types::context::enter(self.format_context());
             p.param_types.iter().map(|t| bind::resolve_type_name(&catalog, t).map(|(ty, _)| ty)).collect::<SqlResult<Vec<_>>>()?
         };
-        // Parameters whose type the statement leaves open are text, as in Postgres.
-        let desc = self.describe_lenient(&catalog, &p.statement, &declared)?;
-        let param_types = desc.param_types.into_iter().map(|t| if t == Type::Unknown { Type::Text } else { t }).collect();
+        let desc = self.describe_in(&catalog, &p.statement, &declared)?;
         let prepared = PreparedStatement {
             stmt: p.statement.clone(),
-            param_types,
+            param_types: desc.param_types,
             columns: desc.columns,
             text: p.text.clone(),
             from_sql: true,

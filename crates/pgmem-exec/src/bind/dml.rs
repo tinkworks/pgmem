@@ -687,14 +687,18 @@ pub fn bind_insert(b: &Binder, ins: &ir::Insert, outer: &Ctx) -> SqlResult<Inser
                 if row.len() < columns.len() {
                     return Err(SqlError::syntax("INSERT has more target columns than expressions"));
                 }
+                // The whole row is bound before a column gives a parameter its type.
+                let source = row
+                    .iter()
+                    .map(|e| if matches!(e, ir::Expr::Default) { Ok(None) } else { b.bind_expr(e, &vctx).map(Some) })
+                    .collect::<SqlResult<Vec<_>>>()?;
                 let mut bound = Vec::with_capacity(row.len());
-                for (e, &slot) in row.iter().zip(&columns) {
+                for ((e, source), &slot) in row.iter().zip(source).zip(&columns) {
                     let col = &table.columns[slot];
-                    if matches!(e, ir::Expr::Default) {
+                    let Some((x, t)) = source else {
                         bound.push(None);
                         continue;
-                    }
-                    let (x, t) = b.bind_expr(e, &vctx)?;
+                    };
                     let cast = coerce_assignment(b, x, &t, &col.ty, col.typmod, &col.name);
                     bound.push(Some(cast.map_err(|err| super::at_uncastable(err, e))?));
                 }
@@ -821,6 +825,9 @@ pub(crate) fn bind_assignments(
     let mut out: Vec<(usize, Option<Expr>)> = Vec::new();
     // Columns assigned in part, which may be assigned in part again.
     let mut partly = Vec::new();
+    // Assignments (positions in `out`) of a parameter without a type, which gets its column's only
+    // after every value is bound.
+    let mut untyped = Vec::new();
     for a in assignments {
         check_assignment_source(a)?;
         if a.columns.len() > 1
@@ -844,10 +851,17 @@ pub(crate) fn bind_assignments(
             // SET (a, b) = (x, y)
             let ir::Expr::Row(values) = &a.value else { return Err(SqlError::internal("SET list without a row")) };
             for (c, v) in a.columns.iter().zip(values) {
-                bind_one_assignment(b, table, c, v, ctx, &mut out, &mut partly)?;
+                bind_one_assignment(b, table, c, v, ctx, &mut out, &mut partly, &mut untyped)?;
             }
         } else {
-            bind_one_assignment(b, table, &a.columns[0], &a.value, ctx, &mut out, &mut partly)?;
+            bind_one_assignment(b, table, &a.columns[0], &a.value, ctx, &mut out, &mut partly, &mut untyped)?;
+        }
+    }
+    for i in untyped {
+        let (slot, value) = &mut out[i];
+        let col = &table.columns[*slot];
+        if let Some(e) = value.take() {
+            *value = Some(coerce_assignment(b, e, &Type::Unknown, &col.ty, col.typmod, &col.name)?);
         }
     }
     let mut seen = std::collections::HashSet::new();
@@ -862,6 +876,7 @@ pub(crate) fn bind_assignments(
 
 /// One SET target: `col`, or a part of it (`col.field`, `col[i].field`). A qualified target whose
 /// first part is not a column is an error, as in Postgres, which reads it as a field too.
+#[allow(clippy::too_many_arguments)]
 fn bind_one_assignment(
     b: &Binder,
     table: &TableDef,
@@ -870,6 +885,7 @@ fn bind_one_assignment(
     ctx: &Ctx,
     out: &mut Vec<(usize, Option<Expr>)>,
     partly: &mut Vec<usize>,
+    untyped: &mut Vec<usize>,
 ) -> SqlResult<()> {
     let column = target.first().map_or("", String::as_str);
     let slot = table.column_index(column).ok_or_else(|| {
@@ -892,6 +908,11 @@ fn bind_one_assignment(
     }
     if steps.is_empty() {
         let (e, t) = b.bind_expr(value, &ctx.with_clause(Clause::UpdateSet))?;
+        if matches!((&e, &t), (Expr::Param(_), Type::Unknown)) {
+            untyped.push(out.len());
+            out.push((slot, Some(e)));
+            return Ok(());
+        }
         let cast = coerce_assignment(b, e, &t, &col.ty, col.typmod, &col.name);
         out.push((slot, Some(cast.map_err(|err| super::at_uncastable(err, value))?)));
         return Ok(());
@@ -1090,9 +1111,10 @@ pub(crate) fn bind_update_on(b: &Binder, upd: &ir::Update, outer: &Ctx, child: O
     let ctx = outer.from_item(&[&level]);
     let returning_root = b.returning_root(&table);
     let ((assignments, filter, (returning, returning_cols)), reads) = b.tracking_target_reads(table.oid, || {
-        let assignments = bind_assignments(b, &table, &upd.assignments, &ctx)?;
+        // In PostgreSQL's order: a parameter gets its type from its first use.
         let filter = upd.selection.as_ref().map(|s| b.bind_predicate(s, "WHERE", &ctx.with_clause(Clause::Where))).transpose()?;
-        Ok((assignments, filter, bind_target_returning(b, &upd.returning, &level, &ctx, &table, returning_root.as_ref(), &qualifier)?))
+        let returning = bind_target_returning(b, &upd.returning, &level, &ctx, &table, returning_root.as_ref(), &qualifier)?;
+        Ok((bind_assignments(b, &table, &upd.assignments, &ctx)?, filter, returning))
     })?;
     let rls = b.rls_target(&table, 'w', reads)?;
     let filter = super::rls::and_first(rls.quals, filter);

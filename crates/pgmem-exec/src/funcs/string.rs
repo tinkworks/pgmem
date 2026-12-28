@@ -78,14 +78,11 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
             1 => text_fn(strict("rtrim", |a, _| Ok(Value::Text(trim(s(&a[0]), " ", false, true)))), 1, Type::Text),
             _ => text_fn(strict("rtrim", |a, _| Ok(Value::Text(trim(s(&a[0]), s(&a[1]), false, true)))), 2, Type::Text),
         },
-        // concat / concat_ws take "any" arguments, rendered with their output functions.
-        "concat" => resolved(
-            lenient("concat", concat),
-            args.iter().map(|t| if *t == Type::Unknown { Type::Text } else { t.clone() }).collect(),
-            Type::Text,
-        ),
+        // concat / concat_ws take "any" arguments, rendered with their output functions. Those of
+        // unknown type stay so: a constant is its text, a parameter has no type.
+        "concat" => resolved(lenient("concat", concat), args.to_vec(), Type::Text),
         "concat_ws" if n >= 1 => {
-            let mut targets: Vec<Type> = args.iter().map(|t| if *t == Type::Unknown { Type::Text } else { t.clone() }).collect();
+            let mut targets = args.to_vec();
             targets[0] = Type::Text;
             resolved(lenient("concat_ws", concat_ws), targets, Type::Text)
         }
@@ -192,7 +189,7 @@ fn resolve_more(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
     };
     match name {
         "format" if n >= 1 => {
-            let mut targets: Vec<Type> = args.iter().map(|t| if *t == Type::Unknown { Type::Text } else { t.clone() }).collect();
+            let mut targets = args.to_vec();
             targets[0] = Type::Text;
             resolved(lenient("format", format_fn), targets, Type::Text)
         }
