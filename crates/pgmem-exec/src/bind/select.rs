@@ -333,6 +333,53 @@ impl Binder<'_> {
         Ok(group)
     }
 
+    /// The ORDER BY keys of a query with these select-list expressions and output columns; `octx` is the
+    /// context they are bound in.
+    fn bind_order_by<'q>(
+        &self,
+        order_by: &'q [ir::OrderByExpr],
+        exprs: &[Expr],
+        columns: &[OutCol],
+        octx: &Ctx,
+    ) -> SqlResult<Vec<OrderKey<'q>>> {
+        let mut order_keys: Vec<OrderKey<'q>> = Vec::new();
+        for o in order_by {
+            let e = match ordinal(&o.expr) {
+                Some(n) if n >= 1 && n <= exprs.len() => OrderTarget::Output(n - 1),
+                Some(n) => {
+                    return Err(super::at_expr_in_clause(
+                        SqlError::new(code::INVALID_COLUMN_REFERENCE, format!("ORDER BY position {n} is not in select list")),
+                        "ORDER BY",
+                        &o.expr,
+                    ));
+                }
+                None => match bare_name(&o.expr)
+                    .map(|n| columns.iter().enumerate().filter(|(_, c)| c.name == n).map(|(i, _)| i).collect::<Vec<_>>())
+                {
+                    Some(matches) if matches.len() == 1 => OrderTarget::Output(matches[0]),
+                    Some(matches) if matches.len() > 1 && !matches.iter().all(|&m| exprs[m] == exprs[matches[0]]) => {
+                        return Err(SqlError::new(
+                            code::AMBIGUOUS_COLUMN,
+                            format!("ORDER BY \"{}\" is ambiguous", bare_name(&o.expr).unwrap_or_default()),
+                        ));
+                    }
+                    Some(matches) if !matches.is_empty() => OrderTarget::Output(matches[0]),
+                    _ => {
+                        let ((e, t), collation) = self.bind_with_collation(&o.expr, octx)?;
+                        OrderTarget::Expr(e, t, collation)
+                    }
+                },
+            };
+            let (expr, ty, collation, output) = match e {
+                OrderTarget::Output(i) => (exprs[i].clone(), columns[i].ty.clone(), collate::of_out_col(&columns[i]), Some(i)),
+                OrderTarget::Expr(e, t, collation) => (e, t, collation, None),
+            };
+            let nulls_first = o.nulls_first.unwrap_or(o.desc);
+            order_keys.push(OrderKey { expr, ty, collation, output, desc: o.desc, nulls_first, written: &o.expr });
+        }
+        Ok(order_keys)
+    }
+
     /// The DISTINCT ON expressions of a query with these select-list expressions and output columns;
     /// `octx` is the context its ORDER BY is bound in.
     fn bind_distinct_on(&self, distinct: &ir::Distinct, exprs: &[Expr], columns: &[OutCol], octx: &Ctx) -> SqlResult<Option<Vec<OnKey>>> {
@@ -525,41 +572,7 @@ impl Binder<'_> {
         let having = s.having.as_ref().map(|h| self.bind_predicate(h, "HAVING", &sctx.with_clause(Clause::Having))).transpose()?;
         // ORDER BY (bound against the input scope, or naming output columns).
         let octx = sctx.with_clause(Clause::OrderBy);
-        let mut order_keys: Vec<OrderKey> = Vec::new();
-        for o in order_by {
-            let e = match ordinal(&o.expr) {
-                Some(n) if n >= 1 && n <= exprs.len() => OrderTarget::Output(n - 1),
-                Some(n) => {
-                    return Err(super::at_expr_in_clause(
-                        SqlError::new(code::INVALID_COLUMN_REFERENCE, format!("ORDER BY position {n} is not in select list")),
-                        "ORDER BY",
-                        &o.expr,
-                    ));
-                }
-                None => match bare_name(&o.expr)
-                    .map(|n| columns.iter().enumerate().filter(|(_, c)| c.name == n).map(|(i, _)| i).collect::<Vec<_>>())
-                {
-                    Some(matches) if matches.len() == 1 => OrderTarget::Output(matches[0]),
-                    Some(matches) if matches.len() > 1 && !matches.iter().all(|&m| exprs[m] == exprs[matches[0]]) => {
-                        return Err(SqlError::new(
-                            code::AMBIGUOUS_COLUMN,
-                            format!("ORDER BY \"{}\" is ambiguous", bare_name(&o.expr).unwrap_or_default()),
-                        ));
-                    }
-                    Some(matches) if !matches.is_empty() => OrderTarget::Output(matches[0]),
-                    _ => {
-                        let ((e, t), collation) = self.bind_with_collation(&o.expr, &octx)?;
-                        OrderTarget::Expr(e, t, collation)
-                    }
-                },
-            };
-            let (expr, ty, collation, output) = match e {
-                OrderTarget::Output(i) => (exprs[i].clone(), columns[i].ty.clone(), collate::of_out_col(&columns[i]), Some(i)),
-                OrderTarget::Expr(e, t, collation) => (e, t, collation, None),
-            };
-            let nulls_first = o.nulls_first.unwrap_or(o.desc);
-            order_keys.push(OrderKey { expr, ty, collation, output, desc: o.desc, nulls_first, written: &o.expr });
-        }
+        let mut order_keys = self.bind_order_by(order_by, &exprs, &columns, &octx)?;
         let mut distinct_on = self.bind_distinct_on(&s.distinct, &exprs, &columns, &octx)?;
         share_repeats(&exprs, &list_collations, &mut order_keys, distinct_on.as_deref_mut());
         let untyped = if insert_source {
