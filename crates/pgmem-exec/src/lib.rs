@@ -59,6 +59,7 @@ mod readers;
 mod rebind;
 pub mod reg;
 mod reindex;
+mod relation_drop;
 mod reloptions;
 pub mod rls;
 pub mod roles;

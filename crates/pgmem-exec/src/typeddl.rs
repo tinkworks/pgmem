@@ -3,7 +3,7 @@
 
 use crate::bind::{Binder, Clause, Ctx, Level, Scope, resolve_type_name};
 use crate::column_drop::Node;
-use crate::ddl::{alter_table_action, rows_to_check};
+use crate::ddl::rows_to_check;
 use crate::eval::{EvalCtx, StatementState, eval};
 use crate::fielddeps::FieldUser;
 use crate::function_deps::{FunctionDependents, Known};
@@ -1487,9 +1487,7 @@ pub(crate) fn drop_dependents(
                 let action = ir::AlterTableAction::DropColumn { name: column, if_exists: true, cascade: true };
                 crate::ddl::drop_dependent(txn, &table, &action, env, state)?;
             }
-            Dependent::Default { table, column, .. } => {
-                alter_table_action(txn, &table, &ir::AlterTableAction::DropDefault { column }, false, env, state)?;
-            }
+            Dependent::Default { table, column, .. } => crate::column_drop::drop_default(txn, &table, &column),
             Dependent::Type { name, .. } => {
                 if let Some(inner) = txn.catalog().type_by_name(&name.schema, &name.name).cloned() {
                     drop_one(txn, &inner, true, dropping, dropped, env, state)?;

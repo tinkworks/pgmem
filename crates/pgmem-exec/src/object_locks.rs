@@ -121,9 +121,15 @@ pub(crate) fn before(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLock
                 let relations = named.flat_map(|oid| {
                     [oid].into_iter().chain(crate::readers::partitions(catalog, oid).into_iter().map(|p| p.oid)).collect::<Vec<_>>()
                 });
-                let mut out: Vec<Oid> = relations.filter_map(|oid| rowtype(catalog, oid)).collect();
+                let relations: Vec<Oid> = relations.collect();
+                let mut out: Vec<Oid> = relations.iter().filter_map(|oid| rowtype(catalog, *oid)).collect();
                 if d.cascade {
                     users(catalog, &mut out);
+                    let functions = out.iter().copied().filter(|oid| catalog.function_by_oid(*oid).is_some()).collect();
+                    let named = relations.len();
+                    let going = crate::relation_drop::Going::with(catalog, relations, functions);
+                    let more: Vec<Oid> = going.relations.into_iter().skip(named).filter_map(|oid| rowtype(catalog, oid)).collect();
+                    out.extend(more.into_iter().chain(going.functions));
                 }
                 out.into_iter().map(|oid| (oid, DROP)).collect()
             }
@@ -202,7 +208,8 @@ pub(crate) fn after(before: &Catalog, txn: &Txn) -> SqlResult<()> {
     // CREATE OR REPLACE locks the function too, once it has replaced it.
     let defs = now.definitions_since(before);
     for f in defs.functions() {
-        if base.function_by_oid(f.oid).is_some() && before.function_by_oid(f.oid).is_some_and(|b| b.body != f.body) {
+        let replaced = |b: &std::sync::Arc<pgmem_catalog::FunctionDef>| b.body != f.body || b.sql_body != f.sql_body;
+        if base.function_by_oid(f.oid).is_some() && before.function_by_oid(f.oid).is_some_and(replaced) {
             txn.lock_relation(f.oid, USE)?;
         }
     }
