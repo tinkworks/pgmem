@@ -160,3 +160,68 @@ fn a_set_operation_gives_its_operands_parameters_a_type() {
     }
     assert_eq!(param_types(&mut c, "SELECT $1 UNION SELECT $2"), [Type::TEXT, Type::TEXT]);
 }
+
+#[test]
+fn a_set_operation_gives_a_parenthesized_operands_parameters_a_type() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE up_p (id int PRIMARY KEY, s text); INSERT INTO up_p VALUES (7, 'x')").expect("create");
+    for sql in [
+        "(SELECT $1 FROM up_p) UNION ALL SELECT id FROM up_p",
+        "(SELECT $1 FROM up_p ORDER BY s) UNION ALL SELECT id FROM up_p",
+        "SELECT id FROM up_p UNION ALL (SELECT $1 FROM up_p ORDER BY s LIMIT 1)",
+        "((SELECT $1 FROM up_p ORDER BY s) LIMIT 1) UNION ALL SELECT id FROM up_p",
+        "(SELECT DISTINCT ON (s) $1 FROM up_p ORDER BY s, id) UNION ALL SELECT id FROM up_p",
+        "(SELECT $1 FROM up_p GROUP BY s ORDER BY count(*)) UNION ALL SELECT id FROM up_p",
+        "(WITH w AS (SELECT 1 AS a) SELECT $1 FROM w ORDER BY a) UNION ALL SELECT id FROM up_p",
+        "(SELECT $1 FROM up_p WHERE id = $1 ORDER BY s) UNION ALL SELECT id FROM up_p",
+    ] {
+        assert_eq!(param_types(&mut c, sql), [Type::INT4], "{sql}");
+        let rows = c.query(sql, &[&7]).expect(sql);
+        assert_eq!(rows.iter().map(|r| r.get::<_, i32>(0)).collect::<Vec<_>>(), [7, 7], "{sql}");
+    }
+    c.batch_execute("PREPARE a AS (SELECT $1 FROM up_p ORDER BY s) UNION ALL SELECT id FROM up_p").expect("PREPARE");
+    let sql = "(SELECT '5' FROM up_p ORDER BY s) UNION ALL SELECT id FROM up_p";
+    assert_eq!(c.query(sql, &[]).expect(sql).iter().map(|r| r.get::<_, i32>(0)).collect::<Vec<_>>(), [5, 7]);
+    let sql = "(SELECT $1 FROM up_p WHERE id = $1 ORDER BY s) UNION ALL SELECT s FROM up_p";
+    refused(&mut c, sql, "42P08", "inconsistent types deduced for parameter $1");
+}
+
+#[test]
+fn a_key_of_a_set_operations_operand_is_text() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE up_k (id int PRIMARY KEY, s text)").expect("create");
+    for operand in [
+        "SELECT DISTINCT $1 FROM up_k",
+        "SELECT $1 FROM up_k GROUP BY 1",
+        "(SELECT DISTINCT $1 FROM up_k)",
+        "(SELECT $1 FROM up_k GROUP BY 1)",
+        "(SELECT $1 FROM up_k ORDER BY 1)",
+        "(SELECT $1 AS a FROM up_k ORDER BY a)",
+        "(SELECT DISTINCT ON (1) $1 FROM up_k)",
+    ] {
+        let sql = format!("{operand} UNION ALL SELECT id FROM up_k");
+        refused(&mut c, &sql, "42804", "UNION types text and integer cannot be matched");
+        assert_eq!(param_types(&mut c, &format!("{operand} UNION ALL SELECT s FROM up_k")), [Type::TEXT], "{operand}");
+    }
+}
+
+#[test]
+fn a_recursive_terms_parameter_takes_the_type_of_the_column() {
+    let (_db, mut c) = setup();
+    for (step, rows) in [
+        ("SELECT $1 FROM r WHERE n < 2", vec![1, 7]),
+        ("(SELECT $1 FROM r WHERE n < 2)", vec![1, 7]),
+        ("SELECT $1 FROM r WHERE n < $1 AND n < 2", vec![1, 7]),
+    ] {
+        for op in ["UNION", "UNION ALL"] {
+            let sql = format!("WITH RECURSIVE r AS (SELECT 1 AS n {op} {step}) SELECT * FROM r");
+            assert_eq!(param_types(&mut c, &sql), [Type::INT4], "{sql}");
+            let got = c.query(&sql, &[&7]).expect(&sql);
+            assert_eq!(got.iter().map(|r| r.get::<_, i32>(0)).collect::<Vec<_>>(), rows, "{sql}");
+        }
+    }
+    c.batch_execute("PREPARE b AS WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT $1 FROM r WHERE n < 1) SELECT * FROM r")
+        .expect("PREPARE");
+    let sql = "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT DISTINCT $1 FROM r WHERE n < 1) SELECT * FROM r";
+    refused(&mut c, sql, "42804", "UNION types integer and text cannot be matched");
+}

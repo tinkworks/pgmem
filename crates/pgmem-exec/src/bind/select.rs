@@ -18,7 +18,8 @@ pub struct BoundQuery {
     pub rel: Rel,
     pub columns: Vec<OutCol>,
     /// The literals and parameters of the columns whose type is still unknown, by column: only the
-    /// query of an INSERT has them ([`Clause::InsertSource`]).
+    /// query of an INSERT ([`Clause::InsertSource`]) and the operands of a set operation
+    /// ([`Clause::SetOperand`]) have them.
     pub untyped: Vec<(usize, Expr)>,
 }
 
@@ -31,7 +32,7 @@ impl BoundQuery {
 impl Binder<'_> {
     pub fn bind_query(&self, q: &ir::Query, ctx: &Ctx) -> SqlResult<BoundQuery> {
         let inherited_lock = self.take_lock_next();
-        let clause = if ctx.clause == Clause::InsertSource { Clause::InsertSource } else { Clause::Other };
+        let clause = if keeps_untyped(ctx.clause) { ctx.clause } else { Clause::Other };
         let mut ctx = ctx.fresh(clause);
         let mut cte_plans = Vec::new();
         if let Some(with) = &q.with {
@@ -129,7 +130,7 @@ impl Binder<'_> {
                 transition: false,
             };
             inner_ctx.ctes.push(binding.clone());
-            let step = self.bind_set_expr(right, &inner_ctx)?;
+            let step = self.bind_set_expr(right, &inner_ctx.with_clause(Clause::SetOperand))?;
             if has_aggregate(&step.rel) {
                 return Err(SqlError::new(
                     code::INVALID_RECURSION,
@@ -155,6 +156,7 @@ impl Binder<'_> {
             let step_rel = coerce_columns(
                 self,
                 step.rel,
+                &step.untyped,
                 &step.columns.iter().map(|c| c.ty.clone()).collect::<Vec<_>>(),
                 &columns.iter().map(|c| c.1.clone()).collect::<Vec<_>>(),
             )?;
@@ -196,8 +198,8 @@ impl Binder<'_> {
                 for (a, b) in l.columns.iter().zip(&r.columns) {
                     types.push(common_of(&[a.ty.clone(), b.ty.clone()], name)?);
                 }
-                let lrel = coerce_columns(self, l.rel, &l.columns.iter().map(|c| c.ty.clone()).collect::<Vec<_>>(), &types)?;
-                let rrel = coerce_columns(self, r.rel, &r.columns.iter().map(|c| c.ty.clone()).collect::<Vec<_>>(), &types)?;
+                let lrel = coerce_columns(self, l.rel, &l.untyped, &l.columns.iter().map(|c| c.ty.clone()).collect::<Vec<_>>(), &types)?;
+                let rrel = coerce_columns(self, r.rel, &r.untyped, &r.columns.iter().map(|c| c.ty.clone()).collect::<Vec<_>>(), &types)?;
                 let column = |((l, r), t): ((&OutCol, &OutCol), &Type)| OutCol {
                     collation: collate::common([collate::of_out_col(l), collate::of_out_col(r)]),
                     ..OutCol::new(l.name.clone(), t.clone())
@@ -579,7 +581,7 @@ impl Binder<'_> {
         let mut order_keys = self.bind_order_by(order_by, &exprs, &columns, &octx)?;
         let mut distinct_on = self.bind_distinct_on(&s.distinct, &exprs, &columns, &octx)?;
         share_repeats(&exprs, &list_collations, &mut order_keys, distinct_on.as_deref_mut());
-        let untyped = if ctx.clause == Clause::InsertSource {
+        let untyped = if keeps_untyped(ctx.clause) {
             self.text_keys(&exprs, &mut columns, |i| {
                 matches!(s.distinct, ir::Distinct::Distinct)
                     || group.iter().any(|(e, output)| output.map_or(*e == exprs[i], |o| o == i))
@@ -1799,6 +1801,12 @@ pub(crate) fn rename_columns(columns: &mut [(String, Type)], names: &[String], c
     Ok(())
 }
 
+/// Whether a query bound for `clause` leaves the untyped literals and parameters in its select list
+/// to what encloses it.
+fn keeps_untyped(clause: Clause) -> bool {
+    matches!(clause, Clause::InsertSource | Clause::SetOperand)
+}
+
 /// Whether the strings and rows without a type of their own that `rel`, with columns of the types `from`,
 /// returns are valid as the types `to`.
 pub(crate) fn check_constants(b: &Binder, rel: &Rel, from: &[Type], to: &[Type]) -> SqlResult<()> {
@@ -1821,28 +1829,23 @@ pub(crate) fn check_constants(b: &Binder, rel: &Rel, from: &[Type], to: &[Type])
     }
 }
 
-/// The parameter that is column `n` of `rel`, the operand of a set operation.
-fn output_param(rel: &Rel, n: usize) -> Option<&Expr> {
-    match rel {
-        Rel::Project { exprs, .. } => exprs.get(n).filter(|e| matches!(e, Expr::Param(_))),
-        Rel::Sort { input, .. } | Rel::Limit { input, .. } | Rel::Distinct { input, .. } => output_param(input, n),
-        _ => None,
-    }
-}
-
 /// Wraps a plan in a projection that casts columns to the target types where they differ.
-fn coerce_columns(b: &Binder, rel: Rel, from: &[Type], to: &[Type]) -> SqlResult<Rel> {
+/// `untyped` are the literals and parameters behind its columns of unknown type ([`BoundQuery::untyped`]).
+fn coerce_columns(b: &Binder, rel: Rel, untyped: &[(usize, Expr)], from: &[Type], to: &[Type]) -> SqlResult<Rel> {
     if from == to {
         return Ok(rel);
     }
-    for (n, (_, t)) in from.iter().zip(to).enumerate().filter(|(_, (f, _))| **f == Type::Unknown) {
-        b.note_column_constants(&rel, n, t);
-        if let Some(param) = output_param(&rel, n) {
-            super::coerce(b, param.clone(), &Type::Unknown, t, CoercionContext::Implicit)?;
+    for (n, e) in untyped {
+        b.note_constant(e, &to[*n]);
+        if matches!(e, Expr::Param(_)) {
+            super::coerce(b, e.clone(), &Type::Unknown, &to[*n], CoercionContext::Implicit)?;
         }
     }
     if b.checks_constants {
         check_constants(b, &rel, from, to)?;
+        for (n, e) in untyped {
+            super::coerce(b, e.clone(), &Type::Unknown, &to[*n], CoercionContext::Assignment)?;
+        }
     }
     // VALUES rows can be coerced in place (so literals are parsed into the right type).
     if let Rel::Values { rows } = rel {
