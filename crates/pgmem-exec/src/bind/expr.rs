@@ -107,7 +107,8 @@ fn coerce_inner(b: &Binder, mut e: Expr, from: &Type, to: &Type, typmod: i32, co
     }
     // Into a domain: convert to its base type, then check its constraints.
     if let Type::Domain(oid) = to {
-        // A parameter's value is one of the domain already, checked when it was read.
+        // A parameter's value is one of the domain already: `Session::check_domain_params` (Bind) and
+        // EXECUTE's coercion of its arguments check it.
         if let (Expr::Param(i), Type::Unknown) = (&e, from) {
             deduce_param(b, *i, to)?;
             return Ok(e);

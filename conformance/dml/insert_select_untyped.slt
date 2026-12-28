@@ -195,6 +195,34 @@ id:int8 | v:varchar | d:int4 | m:mood | r:regclass | n:text
 100 | NULL | NULL | NULL | NULL | once
 NULL | abc | 5 | ok | pg_class | NULL
 
+# EXECUTE's arguments are values of the domain, not cast to it
+statement ok
+CREATE DOMAIN short AS varchar(3) NOT NULL
+
+statement ok
+CREATE TABLE d (v short)
+
+statement ok
+PREPARE v AS INSERT INTO d VALUES ($1)
+
+statement error 22001 value too long for type character varying(3)
+EXECUTE v('abcd')
+
+statement error 22001 value too long for type character varying(3)
+EXECUTE v('abcd'::text)
+
+statement error 23502 domain short does not allow null values
+EXECUTE v(NULL)
+
+statement ok
+EXECUTE v('abc')
+
+query
+SELECT v FROM d
+----
+v:varchar
+abc
+
 # Through views
 statement ok
 CREATE VIEW w AS SELECT id AS a, ts AS b FROM t

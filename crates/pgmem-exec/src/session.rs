@@ -790,7 +790,7 @@ impl Session {
     /// Marks an explicit transaction block failed when a statement returned an error before
     /// `run_in_txn`; releases locks as the regular error arm does. Implicit simple-query
     /// batches and pipelines are rolled back by their caller, so they are left alone.
-    fn abort_explicit_block(&mut self) {
+    pub(crate) fn abort_explicit_block(&mut self) {
         if self.implicit_block || self.pipeline || self.txn.is_none() || self.status != TxStatus::InBlock {
             return;
         }
