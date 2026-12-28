@@ -959,8 +959,11 @@ pub(crate) fn instead_of(
                         out
                     }
                     ir::InsertSource::Query(q) => {
-                        let bound = binder.bind_query(q, &ctx)?;
-                        crate::run::run(&bound.rel, &ectx)?
+                        let bound = binder.bind_query(q, &ctx.with_clause(crate::bind::Clause::InsertSource))?;
+                        // Without a column list, the query fills the leading columns.
+                        let given = if i.columns.is_empty() { bound.columns.len().min(width) } else { slots.len() };
+                        let rel = crate::bind::dml::assign_columns(&binder, bound, &table, &slots[..given])?;
+                        crate::run::run(&rel, &ectx)?
                     }
                 };
                 sources

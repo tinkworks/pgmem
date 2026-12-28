@@ -83,7 +83,7 @@ impl ErrorRef {
     /// Whether `self` is `old` pinned down: the same reference, told apart from look-alikes.
     fn refines(&self, old: &ErrorRef) -> bool {
         match self {
-            ErrorRef::Keyed(inner, _) | ErrorRef::InClause(_, inner) => inner.as_ref() == old,
+            ErrorRef::Keyed(inner, _) | ErrorRef::InClause(_, inner) | ErrorRef::Nth(inner, _) => inner.as_ref() == old,
             ErrorRef::Within(_, child) => child.as_ref() == old,
             ErrorRef::Operand(..) => matches!(old, ErrorRef::Expr(_)),
             _ => false,
