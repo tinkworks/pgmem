@@ -568,7 +568,7 @@ pub(crate) enum Dependent {
 }
 
 impl Dependent {
-    fn describe(&self, cat: &Catalog) -> String {
+    pub(crate) fn describe(&self, cat: &Catalog) -> String {
         let shown = |name: &QualName| crate::ddl::display_name(cat, name);
         match self {
             Dependent::Column { table, column, .. } => format!("column {column} of table {}", shown(table)),
@@ -738,17 +738,87 @@ pub(crate) fn all_dependents(cat: &Catalog, oid: Oid) -> Vec<(Dependent, Via)> {
     out
 }
 
+/// Finds a type in definitions. What finds it says whether through its array type; an expression that names
+/// both types is reached from the type itself.
+struct Names<'a> {
+    cat: &'a Catalog,
+    oid: Oid,
+    array: Option<Oid>,
+}
+
+impl Names<'_> {
+    fn of(cat: &Catalog, oid: Oid) -> Names<'_> {
+        let of_relation =
+            || crate::catalog_views::rowtype_relation(cat, oid).map(|(rel, _)| crate::catalog_views::rowtype_array_oid_of(rel));
+        let of_extension = || crate::extensions::type_by_oid(cat, oid).map(|_| oid + 1);
+        let array = cat.type_by_oid(oid).map(|t| t.array_oid).or_else(of_relation).or_else(of_extension);
+        Names { cat, oid, array }
+    }
+
+    fn ty(&self, t: &Type) -> Option<bool> {
+        match t {
+            Type::Array(e) if type_mentions(e, self.oid) => Some(true),
+            t if type_mentions(t, self.oid) => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Among the OIDs of types a definition uses.
+    fn oids(&self, oids: &[Oid]) -> Option<bool> {
+        if oids.contains(&self.oid) {
+            return Some(false);
+        }
+        self.array.is_some_and(|a| oids.contains(&a)).then_some(true)
+    }
+
+    /// In a type name or a `regtype` constant.
+    fn leaf(&self, leaf: &ir::Leaf) -> Option<bool> {
+        match leaf {
+            ir::Leaf::Type(ty) if ty.schema.is_some() => self.ty(&crate::bind::resolve_type_name(self.cat, ty).ok()?.0),
+            ir::Leaf::String(s) => self.oids(&[crate::reg::stored_type_oid(s)?]),
+            _ => None,
+        }
+    }
+
+    fn expr(&self, e: &ir::Expr) -> Option<bool> {
+        let mut found = Vec::new();
+        e.clone().walk_leaves_mut(&mut |leaf| found.extend(self.leaf(&leaf)));
+        found.into_iter().min()
+    }
+
+    fn statement(&self, s: &ir::Statement) -> Option<bool> {
+        let mut found = Vec::new();
+        s.clone().walk_leaves_mut(&mut |leaf| found.extend(self.leaf(&leaf)));
+        found.into_iter().min()
+    }
+
+    /// In the argument defaults or SQL-standard body of a function.
+    fn function_code(&self, f: &pgmem_catalog::FunctionDef) -> Option<bool> {
+        let defaults = f.args.iter().filter_map(|a| a.default.as_ref()).filter_map(|e| self.expr(e));
+        let body = f.sql_body.iter().flat_map(|b| &b.statements).filter_map(|s| self.statement(s));
+        defaults.chain(body).min()
+    }
+}
+
+/// Whether the default of a domain, or the argument defaults or body of a function, uses type `oid`.
+pub(crate) fn code_uses(cat: &Catalog, dependent: &Dependent, oid: Oid) -> bool {
+    let names = Names::of(cat, oid);
+    match dependent {
+        Dependent::Type { oid, .. } => matches!(
+            cat.type_by_oid(*oid).map(|t| &t.kind),
+            Some(TypeDefKind::Domain { default: Some(e), .. }) if names.expr(e).is_some()
+        ),
+        Dependent::Function { oid, .. } => cat.function_by_oid(*oid).is_some_and(|f| names.function_code(f).is_some()),
+        _ => false,
+    }
+}
+
 /// [`dependents`] on the type itself and its array type.
 fn own_dependents(cat: &Catalog, oid: Oid) -> Vec<(Dependent, Via)> {
     let mut via_array = Vec::new();
     let mut direct = Vec::new();
-    let mentions = |t: &Type| -> Option<bool> {
-        match t {
-            Type::Array(e) if type_mentions(e, oid) => Some(true),
-            t if type_mentions(t, oid) => Some(false),
-            _ => None,
-        }
-    };
+    let names = Names::of(cat, oid);
+    let mentions = |t: &Type| names.ty(t);
     // How a stored query names the type: through its array type, itself or not at all.
     let query_mentions = |q: &ir::Query, constants: &[Oid]| -> Option<bool> {
         let mut found = None;
@@ -759,7 +829,7 @@ fn own_dependents(cat: &Catalog, oid: Oid) -> Vec<(Dependent, Via)> {
                 found = found.or_else(|| mentions(&named));
             }
         });
-        found.or_else(|| constants.contains(&oid).then_some(false))
+        found.or_else(|| names.oids(constants))
     };
     for v in cat.views() {
         if let Some(arr) = query_mentions(&v.query, &v.constants) {
@@ -787,19 +857,9 @@ fn own_dependents(cat: &Catalog, oid: Oid) -> Vec<(Dependent, Via)> {
             if let Some(arr) = mentions(&c.ty) {
                 let d = Dependent::Column { table: t.qualified(), table_oid: t.oid, slot, column: c.name.clone() };
                 if arr { via_array.push((d, Via::Array)) } else { direct.push((d, Via::Direct)) }
-            } else if let Some(mut e) = c.default.clone() {
-                let mut found = None;
-                e.walk_types_mut(&mut |ty| {
-                    if ty.schema.is_some()
-                        && let Ok((named, _)) = crate::bind::resolve_type_name(cat, ty)
-                    {
-                        found = found.or_else(|| mentions(&named));
-                    }
-                });
-                if let Some(arr) = found {
-                    let d = Dependent::Default { table: t.qualified(), table_oid: t.oid, slot, column: c.name.clone() };
-                    if arr { via_array.push((d, Via::Array)) } else { direct.push((d, Via::Direct)) }
-                }
+            } else if let Some(arr) = c.default.as_ref().and_then(|e| names.expr(e)) {
+                let d = Dependent::Default { table: t.qualified(), table_oid: t.oid, slot, column: c.name.clone() };
+                if arr { via_array.push((d, Via::Array)) } else { direct.push((d, Via::Direct)) }
             }
         }
     }
@@ -825,7 +885,7 @@ fn own_dependents(cat: &Catalog, oid: Oid) -> Vec<(Dependent, Via)> {
     for c in cat.casts().filter(|c| (type_mentions(&c.source, oid) || type_mentions(&c.target, oid)) && !own_cast(c)) {
         direct.push((Dependent::Cast { oid: c.oid, label: crate::usercast::describe(cat, c) }, Via::Direct));
     }
-    let array = cat.type_by_oid(oid).map(|t| t.array_oid).or_else(|| crate::extensions::type_by_oid(cat, oid).map(|_| oid + 1));
+    let array = names.array;
     for r in cat.rules() {
         let types = crate::catalog_views::rule_types(cat, r);
         let Some(rel) = cat.relation_by_oid(r.table) else { continue };
@@ -837,31 +897,12 @@ fn own_dependents(cat: &Catalog, oid: Oid) -> Vec<(Dependent, Via)> {
         }
     }
     trigger_dependents(cat, oid, array, &mut via_array, &mut direct);
-    let name_mentions = |ty: &ir::TypeName| {
-        ty.schema.as_ref()?;
-        mentions(&crate::bind::resolve_type_name(cat, ty).ok()?.0)
-    };
-    let expression_mentions = |e: &ir::Expr| -> Option<bool> {
-        let mut found = Vec::new();
-        e.clone().walk_types_mut(&mut |ty| found.extend(name_mentions(ty)));
-        // One that names both types is reached from the type itself.
-        found.into_iter().min()
-    };
-    let statement_mentions = |s: &ir::Statement| -> Option<bool> {
-        let mut found = Vec::new();
-        s.clone().walk_leaves_mut(&mut |leaf| {
-            if let ir::Leaf::Type(ty) = leaf {
-                found.extend(name_mentions(ty));
-            }
-        });
-        found.into_iter().min()
-    };
     let own_type = |e: &pgmem_catalog::ExtensionDef| crate::extensions::types_of(cat, e.oid).iter().any(|t| t.oid() == oid);
     let ext = GOING.get().or_else(|| cat.extensions().find(|e| own_type(e)).map(|e| e.oid));
-    for (d, arr) in function_dependents(cat, ext, mentions, expression_mentions, statement_mentions) {
+    for (d, arr) in function_dependents(cat, ext, &names) {
         if arr { via_array.push((d, Via::Array)) } else { direct.push((d, Via::Direct)) }
     }
-    expression_dependents(cat, expression_mentions, &mut via_array, &mut direct);
+    expression_dependents(cat, |e| names.expr(e), &mut via_array, &mut direct);
     via_array.sort_by_key(|(d, _)| d.order());
     direct.sort_by_key(|(d, _)| d.order());
     via_array.extend(direct);
@@ -920,22 +961,14 @@ pub(crate) fn signature_types(f: &pgmem_catalog::FunctionDef) -> Vec<&Type> {
 
 /// The functions using a type in their signature, argument defaults or SQL-standard body, and whether
 /// each does through its array type. `ext` is the extension the type goes with, if any.
-fn function_dependents(
-    cat: &Catalog,
-    ext: Option<Oid>,
-    mentions: impl Fn(&Type) -> Option<bool>,
-    expression_mentions: impl Fn(&ir::Expr) -> Option<bool>,
-    statement_mentions: impl Fn(&ir::Statement) -> Option<bool>,
-) -> Vec<(Dependent, bool)> {
+fn function_dependents(cat: &Catalog, ext: Option<Oid>, names: &Names) -> Vec<(Dependent, bool)> {
     // Its own functions go with the extension, and a range type's constructors with the type.
     let members = ext.map(|e| cat.members_of_extension(e)).unwrap_or_default();
     let own = |f: Oid| members.iter().any(|m| m.class == ExtMemberClass::Function && m.oid == f) || cat.range_constructor(f).is_some();
     let mut out = Vec::new();
     for f in cat.functions().filter(|f| !own(f.oid)) {
-        let types = signature_types(f).into_iter().filter_map(&mentions);
-        let defaults = f.args.iter().filter_map(|a| a.default.as_ref()).filter_map(&expression_mentions);
-        let body = f.sql_body.iter().flat_map(|b| &b.statements).filter_map(&statement_mentions);
-        if let Some(arr) = types.chain(defaults).chain(body).min() {
+        let types = signature_types(f).into_iter().filter_map(|ty| names.ty(ty));
+        if let Some(arr) = types.chain(names.function_code(f)).min() {
             let label = format!("function {}", crate::functions::qualified_signature(cat, f));
             out.push((Dependent::Function { name: crate::functions::dropped_name(f), oid: f.oid, label }, arr));
         }

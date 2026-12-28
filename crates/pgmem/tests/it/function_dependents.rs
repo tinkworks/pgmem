@@ -311,6 +311,44 @@ fn drop_function_lists_what_uses_it_without_a_call() {
     );
 }
 
+#[test]
+fn drop_type_lists_regtype_constants() {
+    const TYPE: &str = "type rng";
+    assert_dependents(
+        "CREATE TYPE rng AS RANGE (subtype = int); \
+         CREATE TABLE t (m regtype DEFAULT 'rng_multirange', a regtype DEFAULT 'rng[]', r regtype DEFAULT 'rng', n regtype DEFAULT 'rng_multirange[]', \
+         s text DEFAULT 'rng', l regtype[] DEFAULT '{rng}', g bool GENERATED ALWAYS AS (r = 'rng'::regtype) STORED, CONSTRAINT c CHECK (r <> 'rng'::regtype)); \
+         CREATE INDEX i ON t (r) WHERE r = 'rng'::regtype; CREATE POLICY p ON t USING (r = 'rng'::regtype); \
+         CREATE STATISTICS st ON (r = 'rng'::regtype), s FROM t; CREATE DOMAIN d AS regtype DEFAULT 'rng'; \
+         CREATE FUNCTION f(r regtype DEFAULT 'rng') RETURNS regtype LANGUAGE sql RETURN r; \
+         CREATE FUNCTION g() RETURNS regtype LANGUAGE sql RETURN 'rng'::regtype; CREATE VIEW v AS SELECT g() AS g; \
+         CREATE VIEW w AS SELECT 'rng[]'::regtype AS t; CREATE TABLE pt (r regtype) PARTITION BY LIST ((r = 'rng'::regtype))",
+        "DROP TYPE rng",
+        &[
+            ("default value for column a of table t", "type rng[]"),
+            ("view w", "type rng[]"),
+            ("default value for column n of table t", "type rng_multirange[]"),
+            ("default value for column m of table t", "type rng_multirange"),
+            ("default value for column r of table t", TYPE),
+            ("column g of table t", TYPE),
+            ("constraint c on table t", TYPE),
+            ("index i", TYPE),
+            ("policy p on table t", TYPE),
+            ("statistics object st", TYPE),
+            ("type d", TYPE),
+            ("function f(regtype)", TYPE),
+            ("function g()", TYPE),
+            ("view v", "function g()"),
+            ("table pt", TYPE),
+        ],
+    );
+    assert_dependents(
+        "CREATE TABLE rel (i int); CREATE TABLE t (r regtype DEFAULT 'rel', a regtype DEFAULT 'rel[]')",
+        "DROP TABLE rel",
+        &[("default value for column a of table t", "type rel[]"), ("default value for column r of table t", "type rel")],
+    );
+}
+
 /// Each is found from the other, and the search ends (it did not).
 #[test]
 fn drop_of_types_and_functions_that_use_each_other_ends() {

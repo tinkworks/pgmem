@@ -136,6 +136,15 @@ fn is_type(catalog: &Catalog, oid: Oid) -> bool {
     catalog.type_by_oid(oid).is_some() || views::rowtype_relation(catalog, oid).is_some()
 }
 
+/// The type to lock for a use of type `oid`: the element type of an array type, which goes with it.
+fn locked_type(catalog: &Catalog, oid: Oid) -> Option<Oid> {
+    if let Some((relation, _)) = views::rowtype_relation(catalog, oid) {
+        return Some(views::rowtype_oid_of(relation));
+    }
+    // Found by the OID of its array type too.
+    catalog.type_by_oid(oid).map(|t| t.oid)
+}
+
 /// Adds the types and functions that a CASCADE drops with the types in `oids`.
 fn users(catalog: &Catalog, oids: &mut Vec<Oid>) {
     let mut listed = Vec::new();
@@ -231,11 +240,7 @@ impl Uses {
             crate::typeddl::signature_types(f).into_iter().for_each(|ty| out.ty(ty));
             f.args.iter().filter_map(|a| a.default.as_ref()).for_each(|e| out.expr(catalog, e));
             for mut statement in f.sql_body.iter().flat_map(|b| &b.statements).cloned() {
-                statement.walk_leaves_mut(&mut |leaf| {
-                    if let ir::Leaf::Type(name) = leaf {
-                        out.named(catalog, name);
-                    }
-                });
+                statement.walk_leaves_mut(&mut |leaf| out.leaf(catalog, &leaf));
             }
             out.oids(views::functions_of_function(catalog, f));
         }
@@ -253,6 +258,7 @@ impl Uses {
         }
         for t in defs.triggers().filter(|t| t.parent == 0) {
             let (functions, types) = trigger_when_users(catalog, t);
+            let types = types.into_iter().filter_map(|oid| locked_type(catalog, oid));
             out.oids(functions.into_iter().chain(types).chain([t.function]));
         }
         out.oids(defs.event_triggers().map(|t| t.function));
@@ -260,7 +266,8 @@ impl Uses {
             out.oids(p.exprs().flat_map(|e| e.pins.functions.iter().map(|(_, oid)| *oid)));
         }
         for r in defs.rules() {
-            out.oids(r.pins.functions.iter().map(|(_, oid)| *oid).chain(rule_types(catalog, r)));
+            let types = rule_types(catalog, r).into_iter().filter_map(|oid| locked_type(catalog, oid));
+            out.oids(r.pins.functions.iter().map(|(_, oid)| *oid).chain(types));
         }
         // CHECK constraints, indexes, generated columns, partition keys, statistics objects and policies.
         let exprs = std::cell::RefCell::new(&mut out);
@@ -287,22 +294,26 @@ impl Uses {
         }
     }
 
-    /// A type name in an expression.
-    fn named(&mut self, catalog: &Catalog, name: &ir::TypeName) {
-        if name.schema.is_some()
-            && let Ok((ty, _)) = crate::bind::resolve_type_name(catalog, name)
-        {
-            self.ty(&ty);
+    /// A type name or `regtype` constant in an expression.
+    fn leaf(&mut self, catalog: &Catalog, leaf: &ir::Leaf) {
+        match leaf {
+            ir::Leaf::Type(name) if name.schema.is_some() => {
+                if let Ok((ty, _)) = crate::bind::resolve_type_name(catalog, name) {
+                    self.ty(&ty);
+                }
+            }
+            ir::Leaf::String(s) => self.oids(crate::reg::stored_type_oid(s).and_then(|oid| locked_type(catalog, oid))),
+            _ => {}
         }
     }
 
     fn expr(&mut self, catalog: &Catalog, e: &ir::Expr) {
-        e.clone().walk_types_mut(&mut |name| self.named(catalog, name));
+        e.clone().walk_leaves_mut(&mut |leaf| self.leaf(catalog, &leaf));
     }
 
     fn query(&mut self, catalog: &Catalog, query: &ir::Query, constants: &[Oid]) {
-        query.clone().walk_types_mut(&mut |name| self.named(catalog, name));
-        self.oids(constants.iter().copied().filter(|oid| is_type(catalog, *oid)));
+        query.clone().walk_leaves_mut(&mut |leaf| self.leaf(catalog, &leaf));
+        self.oids(constants.iter().filter_map(|oid| locked_type(catalog, *oid)));
     }
 
     fn table(&mut self, catalog: &Catalog, t: &TableDef) {
