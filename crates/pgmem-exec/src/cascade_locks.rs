@@ -3,7 +3,7 @@
 //! A transaction that changes or uses one of these waits for the drop, or the drop for it.
 
 use crate::catalog_views::{self as views, Dependent};
-use crate::lock_levels::ACCESS_EXCLUSIVE;
+use crate::lock_levels::{ACCESS_EXCLUSIVE, SHARE_UPDATE_EXCLUSIVE};
 use crate::session::SessionEnv;
 use pgmem_catalog::{Catalog, Oid};
 use pgmem_ir::{self as ir, AlterTableAction, ObjectType, Statement};
@@ -14,9 +14,12 @@ pub(crate) fn locks(stmt: &Statement, cat: &Catalog, env: &SessionEnv) -> Vec<(O
     let users = going(stmt, cat, env);
     let mut objects: Vec<Oid> = Vec::new();
     let mut relations: Vec<Oid> = Vec::new();
+    let mut analyzed: Vec<Oid> = Vec::new();
     for u in &users {
         match u.class {
             views::TYPE_CLASS_OID | views::PROC_CLASS_OID => objects.push(u.oid),
+            // Its name is no relation's. `RemoveStatisticsById` locks the table as `ANALYZE` does.
+            crate::statistics::STATISTIC_EXT_CLASS_OID => analyzed.extend(cat.statistics_by_oid(u.oid).map(|s| s.table)),
             _ => {
                 let of = crate::ddl::container(cat, env, u).and_then(|name| cat.relation(&name.schema, &name.name));
                 relations.extend(of.map(|r| r.oid()));
@@ -27,7 +30,8 @@ pub(crate) fn locks(stmt: &Statement, cat: &Catalog, env: &SessionEnv) -> Vec<(O
             }
         }
     }
-    objects.into_iter().chain(relations).map(|oid| (oid, ACCESS_EXCLUSIVE)).collect()
+    let dropped = objects.into_iter().chain(relations).map(|oid| (oid, ACCESS_EXCLUSIVE));
+    dropped.chain(analyzed.into_iter().map(|oid| (oid, SHARE_UPDATE_EXCLUSIVE))).collect()
 }
 
 fn going(stmt: &Statement, cat: &Catalog, env: &SessionEnv) -> Vec<Dependent> {

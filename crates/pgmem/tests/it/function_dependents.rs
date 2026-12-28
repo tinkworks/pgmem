@@ -535,3 +535,27 @@ fn drop_attribute_lists_bodies_and_domains() {
         ],
     );
 }
+
+/// A type that only a column definition list, or a column of `JSON_TABLE`, names.
+#[test]
+fn drop_type_lists_column_definition_lists() {
+    assert_dependents(
+        "CREATE TYPE ty AS ENUM ('a'); CREATE TABLE r (a int); \
+         CREATE VIEW v AS SELECT count(*) AS n FROM json_to_recordset('[]') AS x(a int, b ty); CREATE VIEW w AS SELECT n FROM v; \
+         CREATE VIEW va AS SELECT count(*) AS n FROM json_to_recordset('[]') AS x(b ty[]); \
+         CREATE VIEW vj AS SELECT count(*) AS n FROM JSON_TABLE(jsonb '[]', '$[*]' COLUMNS (a int, b ty PATH '$')); \
+         CREATE MATERIALIZED VIEW mv AS SELECT count(*) AS n FROM json_to_recordset('[]') AS x(b ty); \
+         CREATE FUNCTION b() RETURNS bigint LANGUAGE sql RETURN (SELECT count(b) FROM json_to_recordset('[]') AS x(b ty)); \
+         CREATE POLICY po ON r USING (a = (SELECT count(*) FROM json_to_recordset('[]') AS x(b ty)))",
+        "DROP TYPE ty",
+        &[
+            ("view va", "type ty[]"),
+            ("view v", "type ty"),
+            ("view w", "view v"),
+            ("view vj", "type ty"),
+            ("materialized view mv", "type ty"),
+            ("function b()", "type ty"),
+            ("policy po on table r", "type ty"),
+        ],
+    );
+}

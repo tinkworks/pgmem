@@ -231,6 +231,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - A column renamed in one open transaction and a change of a view, materialized view or function that uses it in another both commit, at every isolation level. One of the two failed at COMMIT with `40001`.
 - `DROP TYPE` and `DROP DOMAIN` find everything that uses the type, as in PostgreSQL (#404).
   - SQL-standard function bodies and materialized views that read a column, table or view that goes with the type count, with what uses those in turn. They were left behind, and failed when used.
+  - So do the types in a column definition list (`json_to_recordset(...) AS x(a ty)`) and in the columns of `JSON_TABLE`; `pg_depend` lists them.
   - The `DETAIL` of the error and of the `CASCADE` notice list the objects in PostgreSQL's order.
   - `DROP TYPE`, `DROP DOMAIN`, `ALTER TABLE ... DROP COLUMN` and `ALTER TYPE ... DROP ATTRIBUTE` with `CASCADE` and a change or new use of a function, view or materialized view that goes along wait for each other's transaction. One of them failed at COMMIT with `40001`.
 - DDL in two open transactions no longer fails at COMMIT with `40001` because one drops, renames or moves an object that is called like a word pgmem uses inside, such as `ty`, `name`, `columns`, `default` or `kind` (#404). Any new table or view in the other transaction was enough.

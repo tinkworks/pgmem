@@ -520,6 +520,10 @@ impl<'a> Analyzer<'a> {
                 let mut levels = outer.to_vec();
                 levels.push(items.clone());
                 self.expr(&ir::Expr::Function(Box::new(call.clone())), &levels);
+                // Of a column definition list, or of the columns of `JSON_TABLE`.
+                for ty in alias.iter().flat_map(|a| &a.column_types) {
+                    self.cast(ty, None);
+                }
                 let alias_name = alias.as_ref().map_or_else(|| call.name.base().to_owned(), |a| a.name.clone());
                 let cols = self.function_columns(call, alias.as_ref(), *with_ordinality, &levels);
                 items.push(Item { alias: alias_name, rel: None, cols });

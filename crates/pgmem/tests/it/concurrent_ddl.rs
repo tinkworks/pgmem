@@ -4105,3 +4105,19 @@ fn pg_locks_lists_object_locks() {
         ]
     );
 }
+
+/// A statistics object that goes with an attribute locks its table, not a relation that has its name.
+#[test]
+fn a_dropped_statistics_object_locks_its_own_table() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TYPE co AS (k int, m text); CREATE TABLE ts (a int, r co); CREATE TABLE st (i int); \
+         CREATE STATISTICS st ON a, ((r).m) FROM ts",
+    )
+    .expect("setup");
+    c.batch_execute("BEGIN; ALTER TYPE co DROP ATTRIBUTE m CASCADE").expect("DDL");
+    // pgmem also takes ShareRowExclusiveLock, to rewrite the rows (`REWRITE_LOCK`).
+    let locks = "SELECT concat(relation::regclass, ' ', mode) FROM pg_locks WHERE locktype = 'relation' AND pid = pg_backend_pid() \
+        AND mode <> 'ShareRowExclusiveLock' AND relation IN ('ts'::regclass, 'st'::regclass)";
+    assert_eq!(texts(&mut c, locks), ["ts ShareUpdateExclusiveLock"]);
+}

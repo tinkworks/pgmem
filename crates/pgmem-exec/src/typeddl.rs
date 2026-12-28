@@ -1146,6 +1146,20 @@ pub fn drop_types(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state: &Stateme
         state.notices.borrow_mut().append(&mut notices);
         return Err(e);
     }
+    // `drop_together` takes what the search by name finds, so nothing that only it knows may go unannounced.
+    if users.is_empty() && !d.cascade {
+        let mut lines: Vec<String> = outside_dependents(txn.catalog(), &types).into_iter().rev().flat_map(|(_, lines)| lines).collect();
+        crate::ddl::keep_last_lines(&mut lines);
+        if !lines.is_empty() {
+            let shown = defs.first().map(|t| display(t.oid, &t.name)).unwrap_or_default();
+            let mut e = crate::ddl::dependents_error("type", &shown, lines.join("\n"));
+            if defs.len() > 1 {
+                "cannot drop desired object(s) because other objects depend on them".clone_into(&mut e.message);
+            }
+            state.notices.borrow_mut().append(&mut notices);
+            return Err(e);
+        }
+    }
     crate::collation::drop_with_users(&[], &users, txn, env, state)?;
     drop_together(txn, types, env, state)?;
     if !users.is_empty() {
