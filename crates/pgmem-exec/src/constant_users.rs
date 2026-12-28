@@ -2,8 +2,8 @@
 //! or a `COLLATE`: a quick look before the dependency graph is worked out, and what `CASCADE` locks. The quick
 //! look also finds what may name a relation.
 
-use crate::catalog_views::{rule_objects, trigger_when_users};
-use pgmem_catalog::{Catalog, ConstraintKind, FunctionDef, Oid, PartitionKeyPart, TableDef, TypeDefKind};
+use crate::catalog_views::{rule_objects, trigger_when_relations, trigger_when_users};
+use pgmem_catalog::{Catalog, ConstraintKind, FunctionDef, Oid, PartitionKeyPart, TableDef, TriggerDef, TypeDefKind};
 use pgmem_ir::{Expr, Leaf, Literal, Query};
 
 /// What names one of the objects.
@@ -27,8 +27,8 @@ impl ConstantUsers {
     }
 
     /// Those whose own expressions, queries and bodies may name one of `relations`, in `FROM` or in a constant.
-    /// A number in a string counts as one. A relation's own columns and constraints do not count, and
-    /// policies and rules are not looked at.
+    /// A number in a string counts as one. A relation's own columns and constraints do not count. Not looked at:
+    /// what a policy reads in `FROM` and what a rule uses, which `policies_reading` and `rules_reading` know.
     pub(crate) fn of_relations(catalog: &Catalog, relations: &[Oid]) -> ConstantUsers {
         Names { catalog, objects: relations, relations: true }.find()
     }
@@ -56,9 +56,8 @@ impl Names<'_> {
         let mut out = ConstantUsers::default();
         out.relations.extend(catalog.tables().filter(|t| names.table(t)).map(|t| t.oid));
         out.relations.extend(catalog.views().filter(|v| names.query(&v.query, &v.constants)).map(|v| v.oid));
-        out.relations.extend(catalog.policies().filter(|p| p.exprs().any(|e| names.expr(&e.expr))).map(|p| p.table));
-        let of_trigger = |t: &pgmem_catalog::TriggerDef| t.when.is_some() && names.any(&trigger_when_users(catalog, t).1);
-        out.relations.extend(catalog.triggers().filter(|t| of_trigger(t)).map(|t| t.table));
+        out.relations.extend(catalog.policies().filter(|p| p.exprs().any(|e| names.expr_with_queries(&e.expr))).map(|p| p.table));
+        out.relations.extend(catalog.triggers().filter(|t| names.trigger(t)).map(|t| t.table));
         out.relations.extend(catalog.rules().filter(|r| names.any(&rule_objects(catalog, r))).map(|r| r.table));
         let of_statistics = catalog.statistics().filter(|s| s.exprs.iter().any(|e| names.expr(e)));
         out.relations.extend(of_statistics.map(|s| s.table));
@@ -88,9 +87,10 @@ impl Names<'_> {
     }
 
     fn expr(&self, e: &Expr) -> bool {
-        let mut found = false;
         if self.relations {
-            // Without a copy. Only policies and rules have subqueries, and those are not looked at.
+            let mut found = false;
+            // Without a copy. Of the expressions with subqueries, a policy's go to `expr_with_queries`, and
+            // rules are not looked at.
             e.walk(&mut |x| {
                 if let Expr::Literal(Literal::String(s)) | Expr::TypedString { value: s, .. } = x {
                     found |= s.parse().is_ok_and(|o| self.objects.contains(&o));
@@ -98,8 +98,25 @@ impl Names<'_> {
             });
             return found;
         }
+        self.expr_with_queries(e)
+    }
+
+    /// [`Names::expr`] of a policy's expression, which can have subqueries.
+    fn expr_with_queries(&self, e: &Expr) -> bool {
+        let mut found = false;
         e.clone().walk_leaves_mut(&mut |leaf| found |= self.leaf(&leaf));
         found
+    }
+
+    /// Whether the `WHEN` condition of `t` does. The columns it reads of the trigger's own table do not count.
+    fn trigger(&self, t: &TriggerDef) -> bool {
+        if t.when.is_none() {
+            return false;
+        }
+        if self.relations {
+            return trigger_when_relations(self.catalog, t).iter().any(|r| *r != t.table && self.objects.contains(r));
+        }
+        self.any(&trigger_when_users(self.catalog, t).1)
     }
 
     fn query(&self, q: &Query, constants: &[Oid]) -> bool {

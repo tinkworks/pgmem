@@ -913,6 +913,11 @@ pub(crate) fn trigger_when_users(catalog: &Catalog, t: &pgmem_catalog::TriggerDe
     (refs.funcs, [refs.types, refs.collations, refs.schemas].concat())
 }
 
+/// The relations a trigger's WHEN condition names in a constant or a `nextval`, or reads columns of.
+pub(crate) fn trigger_when_relations(catalog: &Catalog, t: &pgmem_catalog::TriggerDef) -> Vec<Oid> {
+    trigger_when_refs(catalog, t).rels
+}
+
 /// What a policy's expression references. The functions are those it was analyzed with.
 fn policy_expr_refs(catalog: &Catalog, table: &TableDef, e: &pgmem_catalog::PolicyExpr) -> Refs {
     e.in_context(|| {

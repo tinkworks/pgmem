@@ -4158,3 +4158,184 @@ name:text | kind:text
 
 statement ok
 RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, s, r CASCADE; RESET client_min_messages
+
+# only user: trigger, sequence
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE SEQUENCE s; CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; CREATE TABLE u (i int); CREATE TRIGGER g BEFORE INSERT ON u FOR EACH ROW WHEN (nextval('s') > 0) EXECUTE FUNCTION tf()
+
+statement error 2BP01 cannot drop sequence s because other objects depend on it
+DROP SEQUENCE s
+
+statement ok
+DROP SEQUENCE s CASCADE
+
+query rowsort
+SELECT tgname::text AS name FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT polname FROM pg_policy UNION ALL SELECT relname FROM pg_class WHERE relkind IN ('r', 'S', 'v') AND relnamespace IN (SELECT oid FROM pg_namespace WHERE nspname = 'app')
+----
+name:text
+u
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app CASCADE; RESET client_min_messages
+
+# only user: trigger, table
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TABLE t (a int); CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; CREATE TABLE u (i int); CREATE TRIGGER g BEFORE INSERT ON u FOR EACH ROW WHEN (new.i <> 't'::regclass::int) EXECUTE FUNCTION tf()
+
+statement error 2BP01 cannot drop table t because other objects depend on it
+DROP TABLE t
+
+statement ok
+DROP TABLE t CASCADE
+
+query rowsort
+SELECT tgname::text AS name FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT polname FROM pg_policy UNION ALL SELECT relname FROM pg_class WHERE relkind IN ('r', 'S', 'v') AND relnamespace IN (SELECT oid FROM pg_namespace WHERE nspname = 'app')
+----
+name:text
+u
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app CASCADE; RESET client_min_messages
+
+# only user: trigger, view
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE VIEW v AS SELECT 1 AS a; CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; CREATE TABLE u (i int); CREATE TRIGGER g BEFORE INSERT ON u FOR EACH ROW WHEN (new.i <> 'v'::regclass::int) EXECUTE FUNCTION tf()
+
+statement error 2BP01 cannot drop view v because other objects depend on it
+DROP VIEW v
+
+statement ok
+DROP VIEW v CASCADE
+
+query rowsort
+SELECT tgname::text AS name FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT polname FROM pg_policy UNION ALL SELECT relname FROM pg_class WHERE relkind IN ('r', 'S', 'v') AND relnamespace IN (SELECT oid FROM pg_namespace WHERE nspname = 'app')
+----
+name:text
+u
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app CASCADE; RESET client_min_messages
+
+# only user: trigger, sequence of a column
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TABLE t (a serial, b int); CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; CREATE TABLE u (i int); CREATE TRIGGER g BEFORE INSERT ON u FOR EACH ROW WHEN (nextval('t_a_seq') > 0) EXECUTE FUNCTION tf()
+
+statement error 2BP01 cannot drop column a of table t because other objects depend on it
+ALTER TABLE t DROP COLUMN a
+
+statement ok
+ALTER TABLE t DROP COLUMN a CASCADE
+
+query rowsort
+SELECT tgname::text AS name FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT polname FROM pg_policy UNION ALL SELECT relname FROM pg_class WHERE relkind IN ('r', 'S', 'v') AND relnamespace IN (SELECT oid FROM pg_namespace WHERE nspname = 'app')
+----
+name:text
+t
+u
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app CASCADE; RESET client_min_messages
+
+# only user: trigger, sequence of a column of its own table
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; CREATE TABLE u (i int, a serial); CREATE TRIGGER g BEFORE INSERT ON u FOR EACH ROW WHEN (nextval('u_a_seq') > 0) EXECUTE FUNCTION tf()
+
+statement error 2BP01 cannot drop column a of table u because other objects depend on it
+ALTER TABLE u DROP COLUMN a
+
+statement ok
+ALTER TABLE u DROP COLUMN a CASCADE
+
+query rowsort
+SELECT tgname::text AS name FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT polname FROM pg_policy UNION ALL SELECT relname FROM pg_class WHERE relkind IN ('r', 'S', 'v') AND relnamespace IN (SELECT oid FROM pg_namespace WHERE nspname = 'app')
+----
+name:text
+u
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app CASCADE; RESET client_min_messages
+
+# only user: policy, sequence in a subquery
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE SEQUENCE s; CREATE TABLE u (i int); CREATE POLICY p ON u USING (i <= (SELECT currval('s')))
+
+statement error 2BP01 cannot drop sequence s because other objects depend on it
+DROP SEQUENCE s
+
+statement ok
+DROP SEQUENCE s CASCADE
+
+query rowsort
+SELECT tgname::text AS name FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT polname FROM pg_policy UNION ALL SELECT relname FROM pg_class WHERE relkind IN ('r', 'S', 'v') AND relnamespace IN (SELECT oid FROM pg_namespace WHERE nspname = 'app')
+----
+name:text
+u
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app CASCADE; RESET client_min_messages
+
+# only user: policy, table in a subquery
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TABLE t (a int); CREATE TABLE u (i int); CREATE POLICY p ON u WITH CHECK (EXISTS (SELECT 1 WHERE i <> 't'::regclass::int))
+
+statement error 2BP01 cannot drop table t because other objects depend on it
+DROP TABLE t
+
+statement ok
+DROP TABLE t CASCADE
+
+query rowsort
+SELECT tgname::text AS name FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT polname FROM pg_policy UNION ALL SELECT relname FROM pg_class WHERE relkind IN ('r', 'S', 'v') AND relnamespace IN (SELECT oid FROM pg_namespace WHERE nspname = 'app')
+----
+name:text
+u
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app CASCADE; RESET client_min_messages
+
+# only user: policy, sequence in a nested subquery
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE SEQUENCE s; CREATE TABLE u (i int); CREATE POLICY p ON u USING (i IN (SELECT x FROM (SELECT nextval('s') AS x) q))
+
+statement error 2BP01 cannot drop sequence s because other objects depend on it
+DROP SEQUENCE s
+
+statement ok
+DROP SEQUENCE s CASCADE
+
+query rowsort
+SELECT tgname::text AS name FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT polname FROM pg_policy UNION ALL SELECT relname FROM pg_class WHERE relkind IN ('r', 'S', 'v') AND relnamespace IN (SELECT oid FROM pg_namespace WHERE nspname = 'app')
+----
+name:text
+u
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app CASCADE; RESET client_min_messages
+
+# only user: policy, sequence of a column of its own table
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TABLE u (i int, a serial); CREATE POLICY p ON u USING (i <= (SELECT currval('u_a_seq')))
+
+statement error 2BP01 cannot drop column a of table u because other objects depend on it
+ALTER TABLE u DROP COLUMN a
+
+statement ok
+ALTER TABLE u DROP COLUMN a CASCADE
+
+query rowsort
+SELECT tgname::text AS name FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT polname FROM pg_policy UNION ALL SELECT relname FROM pg_class WHERE relkind IN ('r', 'S', 'v') AND relnamespace IN (SELECT oid FROM pg_namespace WHERE nspname = 'app')
+----
+name:text
+u
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app CASCADE; RESET client_min_messages
