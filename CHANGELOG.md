@@ -185,6 +185,12 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - `DROP FUNCTION` finds `regproc` and `regprocedure` constants (`DEFAULT 'f'::regproc`) in defaults, constraints, indexes, policies, triggers, domains and functions, and what a policy or rule uses only through a cast, as in PostgreSQL (#404). These constants follow a function that is renamed or moved; they failed with `42883` when used.
   - `DROP` of a type and a function or domain that use each other, such as a range type whose `subtype_diff` function has a constant of the type, no longer runs without end.
   - These uses and a `DROP` or rename in another open transaction wait for each other. Both committed, which left the new object broken, or one failed at COMMIT with `40001`.
+- A `regtype` constant (`DEFAULT 'mood'::regtype`) in a default, constraint, index, generated column, partition key, statistics object, policy, trigger, domain or function is the type's OID, as in PostgreSQL (#404).
+  - `DROP TYPE`, `DROP DOMAIN`, `DROP TABLE`, `DROP VIEW`, `DROP SCHEMA` and `DROP EXTENSION` find it: without `CASCADE` they now fail with `2BP01`, with it the object goes too. They left it behind, and it failed with `42704` when used.
+  - It follows a type that is renamed or moved.
+  - The drop and the new use wait for each other's transaction, and a rename next to a new use commits. One of the two failed at COMMIT with `40001`.
+  - `ALTER TYPE ... ALTER ATTRIBUTE` and `ALTER TABLE ... ALTER COLUMN TYPE` are refused while such a constant names the type or row type. So they are when a domain's default, a function's argument default or SQL-standard body, or a partition key uses the type in any other way.
+- `DROP TABLE` that is refused names a table outside of the `search_path` with its schema.
 - Statements inside functions, procedures, triggers and `DO` blocks take relation locks and wait for others', as in PostgreSQL (#404). They took none, so `ALTER TABLE ... ADD CHECK` could commit over a row a function was writing, and break the constraint.
   - At READ COMMITTED, one that waited for a lock or a row runs again by itself and sees what was committed meanwhile. The calling statement no longer fails with `40001` because it, or the function, had already written something.
   - An exception block that fails gives up the locks its statements took.

@@ -1158,6 +1158,35 @@ fn uses_of_a_changed_type_both_commit() {
     }
 }
 
+/// A `regtype` constant is the type's OID, as in PostgreSQL.
+#[test]
+fn a_new_regtype_constant_follows_a_type_renamed_or_moved_meanwhile() {
+    const DEFAULT: &str = "INSERT INTO n DEFAULT VALUES RETURNING x";
+    for (create, check) in [
+        ("CREATE TABLE n (x regtype DEFAULT 'dom'::regtype)", DEFAULT),
+        ("CREATE TABLE n (x regtype DEFAULT 'dom')", DEFAULT),
+        ("CREATE TABLE n (x text DEFAULT 'dom'::regtype::text)", DEFAULT),
+        ("CREATE TABLE n (x regtype[] DEFAULT '{dom}')", "INSERT INTO n DEFAULT VALUES RETURNING x[1]"),
+        ("CREATE DOMAIN n AS regtype DEFAULT 'dom'; CREATE TABLE d (x n)", "INSERT INTO d DEFAULT VALUES RETURNING x"),
+        ("CREATE FUNCTION n(x regtype DEFAULT 'dom') RETURNS regtype LANGUAGE sql RETURN x", "SELECT n()"),
+        ("CREATE FUNCTION n() RETURNS regtype LANGUAGE sql RETURN 'dom'::regtype", "SELECT n()"),
+        ("CREATE VIEW n AS SELECT 'dom'::regtype AS x", "SELECT x FROM n"),
+    ] {
+        for (alter, name) in [
+            ("ALTER DOMAIN dom RENAME TO dom2", "dom2"),
+            ("ALTER DOMAIN dom SET SCHEMA sc", "sc.dom"),
+            // The old name is another type's by then.
+            ("ALTER DOMAIN dom RENAME TO dom2; CREATE DOMAIN dom AS text", "dom2"),
+        ] {
+            assert_eq!(after_both(alter, create, check), [name], "A `{alter}`, B `{create}`");
+            assert_eq!(after_both(create, alter, check), [name], "A `{create}`, B `{alter}`");
+        }
+    }
+    // A string that is no constant of the type is only a string.
+    let (alter, create) = ("ALTER DOMAIN dom RENAME TO dom2", "CREATE TABLE n (x text DEFAULT 'dom')");
+    assert_eq!(after_both(create, alter, DEFAULT), ["dom"], "A `{create}`, B `{alter}`");
+}
+
 /// A composite type or collation that changes next to a new object that uses it. In PostgreSQL the second
 /// statement may wait for the other transaction.
 #[test]
@@ -1496,9 +1525,6 @@ fn uses_a_changed_type_breaks_are_refused() {
         ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW n AS SELECT (NULL::comp).a AS y"),
         ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW n AS SELECT (x).* FROM tc"),
         ("ALTER TYPE comp DROP ATTRIBUTE a, ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT (x).* FROM tc"),
-        // The name is in a string.
-        ("ALTER DOMAIN dom RENAME TO dom2", "CREATE TABLE n (x regtype DEFAULT 'dom'::regtype)"),
-        ("ALTER DOMAIN dom RENAME TO dom2", "CREATE TABLE n (x regtype DEFAULT 'dom')"),
         // The new name is taken.
         ("ALTER DOMAIN dom RENAME TO dom2", "CREATE DOMAIN dom2 AS dom"),
         ("ALTER COLLATION co RENAME TO co2", "CREATE COLLATION co2 FROM \"C\"; CREATE VIEW n AS SELECT j COLLATE co2 AS x FROM t"),
@@ -3108,6 +3134,40 @@ fn a_type_drop_and_a_new_use_wait_for_each_other() {
     // A change of the table that keeps the row type does not wait for its new users.
     let (alter, create) = ("CREATE FUNCTION n(other) RETURNS int LANGUAGE sql AS 'SELECT 1'", "ALTER TABLE other ALTER i SET DEFAULT 1");
     assert_eq!(outcome_and_wait("READ COMMITTED", alter, create), (Ok(()), false));
+}
+
+/// A `regtype` constant is a use of the type it names, or of the element type of an array type.
+#[test]
+fn a_type_drop_and_a_new_regtype_constant_wait_for_each_other() {
+    const DOM: &str = "DROP DOMAIN dom";
+    for (drop, create) in [
+        (DOM, "CREATE TABLE n (t regtype DEFAULT 'dom'::regtype)"),
+        (DOM, "CREATE TABLE n (t regtype DEFAULT 'dom')"),
+        (DOM, "CREATE TABLE n (t regtype DEFAULT 'dom[]')"),
+        (DOM, "ALTER TABLE other ADD CHECK (i <> 'dom'::regtype::oid::int)"),
+        (DOM, "CREATE TABLE n (t regtype, b bool GENERATED ALWAYS AS (t = 'dom'::regtype) STORED)"),
+        (DOM, "CREATE TABLE n (t regtype) PARTITION BY LIST ((t = 'dom'::regtype))"),
+        (DOM, "CREATE INDEX n ON other (i) WHERE i <> 'dom'::regtype::oid::int"),
+        (DOM, "CREATE POLICY n ON other USING (i <> 'dom'::regtype::oid::int)"),
+        (DOM, "CREATE STATISTICS n ON (i = 'dom'::regtype::oid::int), i FROM other"),
+        (DOM, "CREATE RULE n AS ON INSERT TO other DO ALSO DELETE FROM sc.tab WHERE id = 'dom'::regtype::oid::int"),
+        (DOM, "CREATE TRIGGER n BEFORE INSERT ON other FOR EACH ROW WHEN (NEW.i <> 'dom'::regtype::oid::int) EXECUTE FUNCTION trig()"),
+        (DOM, "CREATE DOMAIN n AS regtype DEFAULT 'dom'"),
+        (DOM, "CREATE DOMAIN n AS regtype CHECK (value <> 'dom'::regtype)"),
+        (DOM, "CREATE FUNCTION n(t regtype DEFAULT 'dom') RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+        (DOM, "CREATE FUNCTION n() RETURNS regtype LANGUAGE sql RETURN 'dom'::regtype"),
+        (DOM, "CREATE VIEW n AS SELECT 'dom'::regtype AS t"),
+        (DOM, "CREATE VIEW n AS SELECT 'dom[]'::regtype AS t"),
+        ("DROP TYPE rng", "CREATE TABLE n (t regtype DEFAULT 'rng_multirange')"),
+        ("DROP TABLE other", "CREATE TABLE n (t regtype DEFAULT 'other')"),
+        ("DROP TABLE other", "CREATE TABLE n (t regtype DEFAULT 'other[]')"),
+        ("DROP VIEW vw", "CREATE FUNCTION n() RETURNS regtype LANGUAGE sql RETURN 'vw'::regtype"),
+        ("DROP SCHEMA sc CASCADE", "CREATE TABLE n (t regtype DEFAULT 'sc.tab')"),
+    ] {
+        assert_eq!(outcome_and_wait("READ COMMITTED", drop, create), (Err("42704".into()), true), "A `{drop}`, B `{create}`");
+        let refused = if drop.ends_with("CASCADE") { Ok(()) } else { Err("2BP01".into()) };
+        assert_eq!(outcome_and_wait("READ COMMITTED", create, drop), (refused, true), "A `{create}`, B `{drop}`");
+    }
 }
 
 /// A drop that waits for a user of the relation does not hold the row type yet: that user can still make

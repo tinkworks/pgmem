@@ -182,24 +182,37 @@ fn holds_labels(ty: &Type) -> bool {
 /// keeps meaning the same objects when the search path changes or they are renamed.
 pub(crate) fn store_reg_constants(catalog: &Catalog, q: &mut Query) -> SqlResult<Vec<Oid>> {
     let top = Level::new(Scope::default());
-    store_constants(catalog, q, &[], |b: &Binder, q: &Query| b.bind_query(q, &Ctx::new(&top)).map(|_| ()))
+    store_constants(catalog, q, &[], |b: &Binder, q: &Query| b.bind_query(q, &Ctx::new(&top)).map(|_| ()), |_, oids| oids)
 }
 
-/// [`store_reg_constants`] for a statement of a function body with these parameters.
+/// [`store_reg_constants`] for a statement of a function body with these parameters. The function has no list
+/// of its constants, so types are stored as [`stored_type`](crate::reg::stored_type).
 pub(crate) fn store_body_constants(catalog: &Catalog, s: &mut Statement, params: &[Type]) -> SqlResult<()> {
-    store_constants(catalog, s, params, |b: &Binder, s: &Statement| crate::functions::bind_statement(b, s, Purpose::Read)).map(drop)
+    store_constants(catalog, s, params, |b: &Binder, s: &Statement| crate::functions::bind_statement(b, s, Purpose::Read), stored_text)
+        .map(drop)
 }
 
 /// [`store_reg_constants`] for a rule on `table`.
 pub(crate) fn store_rule_constants(catalog: &Catalog, table: &TableDef, body: &mut RuleBody) -> SqlResult<Vec<Oid>> {
-    store_constants(catalog, body, &[], |b: &Binder, body: &RuleBody| crate::rules::bind_body(b, table, body))
+    store_constants(catalog, body, &[], |b: &Binder, body: &RuleBody| crate::rules::bind_body(b, table, body), |_, oids| oids)
 }
 
+/// The text to store for a constant of type `ty` that is `oids`: the OID of a user type is marked. As in
+/// PostgreSQL, nothing depends on the types in an array.
+fn stored_text(ty: &Type, oids: String) -> String {
+    match oids.parse() {
+        Ok(oid) if *ty == Type::Reg(RegKind::Type) && oid >= FIRST_USER_OID => crate::reg::stored_type(oid),
+        _ => oids,
+    }
+}
+
+/// `text` makes what is stored of a constant's type and OIDs.
 fn store_constants<S: Stored>(
     catalog: &Catalog,
     stored: &mut S,
     params: &[Type],
     bind: impl Fn(&Binder, &S) -> SqlResult<()>,
+    text: impl Fn(&Type, String) -> String,
 ) -> SqlResult<Vec<Oid>> {
     let user = context::search_path().user;
     let mut constants: Vec<Oid> = Vec::new();
@@ -223,7 +236,7 @@ fn store_constants<S: Stored>(
                     constants.push(oid);
                 }
             }
-            Some(oids)
+            Some(text(first, oids))
         },
     );
     if refused {
@@ -232,27 +245,33 @@ fn store_constants<S: Stored>(
     Ok(constants)
 }
 
-/// Whether `stmt` stores expressions with a string that may be a constant naming a user function.
-pub(crate) fn names_functions(stmt: &Statement, catalog: &Catalog) -> bool {
+/// Whether `stmt` stores expressions with a string that may be a constant naming a user function or type.
+pub(crate) fn names_reg_objects(stmt: &Statement, catalog: &Catalog) -> bool {
     let stores = crate::usertypes::stores_expressions(stmt) || matches!(stmt, Statement::CreatePolicy(_) | Statement::AlterPolicy(_));
     // The condition of a trigger is not parsed yet.
     let mut found = matches!(stmt, Statement::CreateTrigger(t) if t.when.as_ref().is_some_and(|w| w.contains('\'')));
-    if stores && catalog.functions().next().is_some() {
+    if stores {
         stmt.clone().walk_leaves_mut(&mut |leaf| {
             if let Leaf::String(s) = leaf {
-                found = found || crate::reg::names_user_function(s, catalog);
+                found = found || names_function_or_type(s, catalog);
             }
         });
     }
     found
 }
 
-/// Replaces the `regproc` and `regprocedure` constants in the expressions just stored with the OIDs of the
-/// user functions they name, as [`store_reg_constants`] does for a view: they follow a function that is renamed.
-pub(crate) fn store_function_constants(txn: &mut Txn) {
+fn names_function_or_type(s: &str, catalog: &Catalog) -> bool {
+    crate::reg::names_user_function(s, catalog) || crate::reg::names_user_type(s, catalog)
+}
+
+/// Replaces the `regproc`, `regprocedure` and `regtype` constants in the definitions made or changed since
+/// `before` with the OIDs of the user functions and types they name, as [`store_reg_constants`] does for a
+/// view: they follow an object that is renamed.
+pub(crate) fn store_definition_constants(before: &Catalog, txn: &mut Txn) {
     use stored_exprs::Change;
     let catalog = txn.catalog().clone();
-    let mut changes = stored_exprs::changes(&catalog, &FunctionConstants { catalog: &catalog });
+    let made = catalog.definitions_since(before);
+    let mut changes = stored_exprs::changes_of(&made, &catalog, &RegConstants { catalog: &catalog });
     // Views and rules have theirs stored with the search path they were made with.
     changes.retain(|c| match c {
         Change::Table(_, def) => def.matview.is_none(),
@@ -262,18 +281,20 @@ pub(crate) fn store_function_constants(txn: &mut Txn) {
     stored_exprs::store(txn, changes);
 }
 
-pub(crate) struct FunctionConstants<'a> {
+pub(crate) struct RegConstants<'a> {
     pub catalog: &'a Catalog,
 }
 
-impl Rewriter for FunctionConstants<'_> {
+impl Rewriter for RegConstants<'_> {
     fn apply<S: Stored>(&self, stored: &mut S, bind: impl Fn(&Binder, &S) -> SqlResult<()>) {
-        let wanted = |s: &str| !s.bytes().all(|b| b.is_ascii_digit()) && crate::reg::names_user_function(s, self.catalog);
+        let is_stored = |s: &str| s.bytes().all(|b| b.is_ascii_digit()) || crate::reg::stored_type_oid(s).is_some();
+        let wanted = |s: &str| !is_stored(s) && names_function_or_type(s, self.catalog);
         rewrite_constants(self.catalog, stored, &[], wanted, bind, |s, types| {
             let (first, rest) = types.split_first()?;
-            let function = matches!(first.element().unwrap_or(first), Type::Reg(RegKind::Proc | RegKind::Procedure));
+            let kept = matches!(first.element().unwrap_or(first), Type::Reg(RegKind::Proc | RegKind::Procedure | RegKind::Type));
             let same = rest.iter().all(|t| t == first);
-            (function && same).then(|| crate::reg::const_oids(first, s, self.catalog, ""))?
+            let oids = (kept && same).then(|| crate::reg::const_oids(first, s, self.catalog, ""))??;
+            Some(stored_text(first, oids))
         });
     }
 }
