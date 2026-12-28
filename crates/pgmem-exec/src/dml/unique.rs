@@ -18,7 +18,7 @@
 
 use super::exclusion::Exclusions;
 use super::{Checks, deferrable, pad, unique_key, unique_violation};
-use crate::bind::dml::{RowRules, UniqueCheck};
+use crate::bind::dml::{ExclusionCheck, RowRules, UniqueCheck};
 use crate::eval::EvalCtx;
 use crate::plan::Row;
 use pgmem_catalog::TableDef;
@@ -168,7 +168,7 @@ impl<'a> Inserter<'a> {
         }
         let table = &self.rules.table;
         let placed = std::mem::take(&mut self.placed);
-        for (i, u) in self.rules.uniques.iter().enumerate().filter(|(_, u)| !deferrable(self.rules, u)) {
+        for (i, u) in self.rules.uniques.iter().enumerate().filter(|(_, u)| !deferrable(self.rules, &u.name)) {
             let Some(k) = unique_key(u, row, ctx)? else { continue };
             // A key the row keeps is protected by its row lock.
             let kept = match old {
@@ -202,17 +202,33 @@ impl<'a> Inserter<'a> {
         self.exclusions.add(old.map(|(_, old)| old), row, &self.replaced, ctx)
     }
 
-    /// INSERT ... ON CONFLICT: claims the keys of `row` in the arbiter index, or without one in
-    /// every index and exclusion constraint that is not deferrable. The row holds none of them
+    /// Whether exclusion constraint `x`, which is not deferrable, refuses `row`. Claims nothing.
+    pub fn refused_by(&mut self, x: &ExclusionCheck, row: &Row, ctx: &EvalCtx) -> SqlResult<bool> {
+        self.exclusions.refuse(Some(&x.name), row, &self.replaced, ctx)
+    }
+
+    /// Waits for another transaction that inserted key `k`, the one of `row` in `u`, without claiming
+    /// it, and fails as [`Inserter::place`] does when it has committed the key.
+    pub fn await_key(&self, u: &UniqueCheck, k: Vec<GroupKey>, row: &Row, ctx: &EvalCtx) -> SqlResult<()> {
+        let id: Arc<KeyId> = Arc::new((self.rules.table.oid, u.name.as_str().into(), k));
+        ctx.txn.await_key(&id)?;
+        if self.stored.taken_since(u, &id.2, row, ctx)? {
+            return Err(self.newer_conflict(u, row, ctx));
+        }
+        Ok(())
+    }
+
+    /// INSERT ... ON CONFLICT: claims the keys of `row` in the arbiter indexes, or without a
+    /// target in every index and exclusion constraint. None of them is deferrable:
+    /// [`super::arbiters::Arbiters::conflict`] refuses those. The row holds none of the keys
     /// while it waits for another transaction, as in Postgres, which looks for conflicts before
     /// it inserts. False when an exclusion constraint refuses the row; then nothing is claimed.
     /// Call when no stored row has the keys, and before [`Inserter::add`].
-    pub fn place(&mut self, row: &Row, arbiter: Option<&UniqueCheck>, ctx: &EvalCtx) -> SqlResult<bool> {
-        let any = arbiter.is_none() && !self.exclusions.is_empty();
+    pub fn place(&mut self, row: &Row, arbiters: Option<&[UniqueCheck]>, ctx: &EvalCtx) -> SqlResult<bool> {
+        let any = arbiters.is_none() && !self.exclusions.is_empty();
         let mut keys: Vec<(&UniqueCheck, Arc<KeyId>)> = Vec::new();
         for (i, u) in self.rules.uniques.iter().enumerate() {
-            if arbiter.is_none_or(|a| a.name == u.name)
-                && !deferrable(self.rules, u)
+            if arbiters.is_none_or(|named| named.iter().any(|a| a.name == u.name))
                 && let Some(k) = unique_key(u, row, ctx)?
             {
                 keys.push((u, Arc::new((self.rules.table.oid, Arc::clone(&self.names[i]), k))));
@@ -228,7 +244,7 @@ impl<'a> Inserter<'a> {
                     }
                 }
             }
-            if any && self.exclusions.refuse(row, &self.replaced, ctx)? {
+            if any && self.exclusions.refuse(None, row, &self.replaced, ctx)? {
                 return Ok(false);
             }
             let mut claims = Vec::new();
@@ -280,7 +296,7 @@ impl<'a> Inserter<'a> {
     /// new row versions.
     pub fn finish(&mut self, rows: &[&Row], ctx: &EvalCtx) -> SqlResult<()> {
         let ck = Checks { env: ctx.env, state: ctx.state };
-        for u in self.rules.uniques.iter().filter(|u| deferrable(self.rules, u)) {
+        for u in self.rules.uniques.iter().filter(|u| deferrable(self.rules, &u.name)) {
             if self.rules.table.constraints.iter().any(|c| c.name == u.name && ck.defer(&self.rules.table, c)) {
                 continue;
             }
