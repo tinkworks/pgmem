@@ -50,6 +50,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- `CREATE SCHEMA` runs in `DO` blocks, functions and procedures, directly or with `EXECUTE` (#505); it failed with `0A000`.
 - Strings, comments and intervals as PostgreSQL reads them (#481): a string goes on after a line break (`'a'` newline `'b'`), `U&'...'` and `U&"..."` take `UESCAPE` and surrogate pairs, and a comment can follow an operator directly (`||/* c */`); these were syntax errors. `interval day`, `interval year to month` and the other fields cut off what is smaller (`'1 day 2 hours'::interval day` is `1 day`), say what a bare number counts, and show in `format_type` and `information_schema`. `COMMENT ON ... IS $$...$$` stores the comment; it was accepted and dropped.
 - `ALTER TYPE ... RENAME VALUE` reaches function bodies written as `RETURN ...` or `BEGIN ATOMIC`, labels with `"` or `\` in array and composite constants, and prepared statements, which keep their values (#481).
 - `INSERT`, `UPDATE`, `MERGE` and `COPY` fail when the constant default of a column they give no value can never be stored, also when they write no row (#481).

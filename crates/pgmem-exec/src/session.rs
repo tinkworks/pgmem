@@ -1097,16 +1097,9 @@ impl Session {
                 &temp_stmt
             }
             (Statement::CreateSchema(cs), _) => {
-                // A new schema is owned by the current role (SET ROLE's), not the session user.
-                let owner = crate::roles::current_role(&env);
                 crate::ownership::check_ddl(stmt, txn.catalog(), &env)?;
                 let before = txn.catalog().clone();
-                // Before the schema exists: from then on a statement that waited cannot start over.
-                let locker = txn.locker();
-                for (oid, mode) in schema_element_locks(cs, &before, &owner, &env) {
-                    locker.lock(oid, mode)?;
-                }
-                let result = create_schema_with_elements(cs, txn, &owner, &env, state)?;
+                let result = create_schema(cs, txn, &env, state)?;
                 crate::ddl_claims::claim_changes(&before, txn)?;
                 return Ok(result);
             }
@@ -2087,6 +2080,18 @@ fn schema_element_locks(cs: &ir::CreateSchema, catalog: &Catalog, user: &str, en
     }
     locks.retain(|(oid, _)| *oid != 0);
     locks
+}
+
+/// Runs `CREATE SCHEMA`, as a statement of its own or in a function body. The new schema is owned by
+/// the current role (`SET ROLE`'s, or the owner of a `SECURITY DEFINER` function), not the session user.
+pub(crate) fn create_schema(cs: &ir::CreateSchema, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<QueryResult> {
+    let owner = crate::roles::current_role(env);
+    // Before the schema exists: from then on a statement that waited cannot start over.
+    let locker = txn.locker();
+    for (oid, mode) in schema_element_locks(cs, txn.catalog(), &owner, env) {
+        locker.lock(oid, mode)?;
+    }
+    create_schema_with_elements(cs, txn, &owner, env, state)
 }
 
 /// `CREATE SCHEMA s CREATE TABLE ... CREATE VIEW ...`: the elements are created by the schema's
