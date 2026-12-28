@@ -175,8 +175,13 @@ impl Analyzer<'_> {
         };
         self.levels.pop();
         let columns = returning.iter().map(|t| OutCol { name: t.resname.clone(), ty: t.expr.ty(), typmod: t.expr.typmod() }).collect();
-        let target =
-            TargetTable { schema: self.relation_schema(dml), aliased: alias.is_some() || refname != relname, relname, refname, only };
+        let target = TargetTable {
+            schema: self.relation_schema(dml, false),
+            aliased: alias.is_some() || refname != relname,
+            relname,
+            refname,
+            only,
+        };
         Query { ctes, recursive, varprefix: true, columns, ..Query::new(Body::Dml(Box::new(Dml { target, command, returning }))) }
     }
 

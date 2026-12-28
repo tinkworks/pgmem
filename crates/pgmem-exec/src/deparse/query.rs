@@ -572,7 +572,7 @@ impl Analyzer<'_> {
                 let refname = names.pop_front().unwrap_or_default();
                 let only = *only;
                 let relname = self.relation_name(name);
-                let schema = self.relation_schema(name);
+                let schema = self.table_item_schema(name);
                 let mut cols = self.relation_columns(name);
                 let aliases = alias.as_ref().map(|a| a.columns.as_slice()).unwrap_or_default();
                 // One new name prints them all.
@@ -725,10 +725,19 @@ impl Analyzer<'_> {
 
     /// The schema a FROM relation prints with, if the display search path doesn't find it by
     /// name alone or a CTE has that name (a CTE never prints qualified).
-    pub(super) fn relation_schema(&self, name: &ir::ObjectName) -> Option<String> {
+    fn table_item_schema(&self, name: &ir::ObjectName) -> Option<String> {
         if self.is_cte(name) {
             return None;
         }
+        // `generate_relation_name`: without its schema it would be the WITH query.
+        let relname = self.relation_name(name);
+        let hidden = self.levels.iter().any(|l| l.cte_names.contains(&relname));
+        self.relation_schema(name, hidden)
+    }
+
+    /// The schema a relation prints with: always if `hidden`, else if the display search path doesn't find it by
+    /// name alone. The target of a data-modifying statement cannot be a CTE, so none hides it.
+    pub(super) fn relation_schema(&self, name: &ir::ObjectName, hidden: bool) -> Option<String> {
         let schema = match crate::catalog_views::from_relation(self.catalog, name).ok().flatten()? {
             FromRelation::System(schema) => schema.to_owned(),
             FromRelation::User(rel) => rel.schema().to_owned(),
@@ -739,8 +748,6 @@ impl Analyzer<'_> {
             Some(path) => pgmem_types::context::with_search_path(path, visible),
             None => visible(),
         };
-        // `generate_relation_name`: without its schema it would be the WITH query.
-        let hidden = self.levels.iter().any(|l| l.cte_names.contains(&relname));
         (!visible || hidden).then_some(schema)
     }
 

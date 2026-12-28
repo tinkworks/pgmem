@@ -3934,3 +3934,83 @@ DROP VIEW app.v; DROP TABLE public.p
 
 statement ok
 RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# the target of a data-modifying WITH query of the same name prints without its schema, a relation in FROM with it
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); CREATE TABLE app.u (a int PRIMARY KEY, b text)
+
+statement ok
+CREATE FUNCTION app.ins() RETURNS bigint LANGUAGE sql BEGIN ATOMIC WITH t AS (INSERT INTO t VALUES (1, 'x') RETURNING a) SELECT count(*) FROM t; END
+
+statement ok
+CREATE FUNCTION app.upd() RETURNS bigint LANGUAGE sql BEGIN ATOMIC WITH t AS (UPDATE t SET b = 'y' WHERE a = 1 RETURNING a) SELECT count(*) FROM t; END
+
+statement ok
+CREATE FUNCTION app.del() RETURNS bigint LANGUAGE sql BEGIN ATOMIC WITH t AS (DELETE FROM t WHERE a = 1 RETURNING a) SELECT count(*) FROM t; END
+
+statement ok
+CREATE FUNCTION app.mrg() RETURNS bigint LANGUAGE sql BEGIN ATOMIC WITH t AS (MERGE INTO t USING u ON t.a = u.a WHEN MATCHED THEN DELETE RETURNING t.a) SELECT count(*) FROM t; END
+
+statement ok
+CREATE FUNCTION app.sel() RETURNS bigint LANGUAGE sql BEGIN ATOMIC WITH t AS (SELECT a FROM t) SELECT count(*) FROM t; END
+
+statement ok
+CREATE FUNCTION app.main() RETURNS void LANGUAGE sql BEGIN ATOMIC WITH t AS (SELECT 3 AS a) INSERT INTO t (a) SELECT a FROM t; END
+
+statement ok
+CREATE RULE r AS ON INSERT TO app.u DO ALSO WITH t AS (SELECT 4 AS a) DELETE FROM t WHERE a IN (SELECT a FROM t)
+
+query rowsort
+SELECT proname, pg_get_function_sqlbody(oid) FROM pg_proc WHERE pronamespace = 'app'::regnamespace
+----
+proname:name | pg_get_function_sqlbody:text
+ins | BEGIN ATOMIC\n WITH t AS (\n          INSERT INTO t AS t_1 (a, b)\n           VALUES (1, 'x'::text)\n           RETURNING t_1.a\n         )\n  SELECT count(*) AS count\n    FROM t;\nEND
+upd | BEGIN ATOMIC\n WITH t AS (\n          UPDATE t AS t_1 SET b = 'y'::text\n           WHERE (t_1.a = 1)\n           RETURNING t_1.a\n         )\n  SELECT count(*) AS count\n    FROM t;\nEND
+del | BEGIN ATOMIC\n WITH t AS (\n          DELETE FROM t AS t_1\n           WHERE (t_1.a = 1)\n           RETURNING t_1.a\n         )\n  SELECT count(*) AS count\n    FROM t;\nEND
+mrg | BEGIN ATOMIC\n WITH t AS (\n          MERGE INTO t AS t_1\n            USING u\n            ON (t_1.a = u.a)\n            WHEN MATCHED\n             THEN DELETE\n           RETURNING t_1.a\n         )\n  SELECT count(*) AS count\n    FROM t;\nEND
+sel | BEGIN ATOMIC\n WITH t AS (\n          SELECT t_1.a\n            FROM app.t t_1\n         )\n  SELECT count(*) AS count\n    FROM t;\nEND
+main | BEGIN ATOMIC\n WITH t AS (\n          SELECT 3 AS a\n         )\n  INSERT INTO t (a)  SELECT t_1.a\n            FROM t t_1;\nEND
+
+query rowsort
+SELECT pg_get_ruledef(oid) FROM pg_rewrite WHERE rulename = 'r'
+----
+pg_get_ruledef:text
+CREATE RULE r AS\n    ON INSERT TO app.u DO  WITH t AS (\n         SELECT 4 AS a\n        )\n DELETE FROM t\n  WHERE (t.a IN ( SELECT t_1.a\n           FROM t t_1));
+
+statement ok
+ALTER TABLE app.t SET SCHEMA other
+
+query rowsort
+SELECT proname, pg_get_function_sqlbody(oid) FROM pg_proc WHERE pronamespace = 'app'::regnamespace
+----
+proname:name | pg_get_function_sqlbody:text
+ins | BEGIN ATOMIC\n WITH t AS (\n          INSERT INTO other.t AS t_1 (a, b)\n           VALUES (1, 'x'::text)\n           RETURNING t_1.a\n         )\n  SELECT count(*) AS count\n    FROM t;\nEND
+upd | BEGIN ATOMIC\n WITH t AS (\n          UPDATE other.t AS t_1 SET b = 'y'::text\n           WHERE (t_1.a = 1)\n           RETURNING t_1.a\n         )\n  SELECT count(*) AS count\n    FROM t;\nEND
+del | BEGIN ATOMIC\n WITH t AS (\n          DELETE FROM other.t AS t_1\n           WHERE (t_1.a = 1)\n           RETURNING t_1.a\n         )\n  SELECT count(*) AS count\n    FROM t;\nEND
+mrg | BEGIN ATOMIC\n WITH t AS (\n          MERGE INTO other.t AS t_1\n            USING u\n            ON (t_1.a = u.a)\n            WHEN MATCHED\n             THEN DELETE\n           RETURNING t_1.a\n         )\n  SELECT count(*) AS count\n    FROM t;\nEND
+sel | BEGIN ATOMIC\n WITH t AS (\n          SELECT t_1.a\n            FROM other.t t_1\n         )\n  SELECT count(*) AS count\n    FROM t;\nEND
+main | BEGIN ATOMIC\n WITH t AS (\n          SELECT 3 AS a\n         )\n  INSERT INTO other.t (a)  SELECT t_1.a\n            FROM t t_1;\nEND
+
+statement ok
+ALTER TABLE other.t SET SCHEMA app; ALTER TABLE app.t RENAME TO z
+
+query rowsort
+SELECT proname, pg_get_function_sqlbody(oid) FROM pg_proc WHERE pronamespace = 'app'::regnamespace
+----
+proname:name | pg_get_function_sqlbody:text
+ins | BEGIN ATOMIC\n WITH t AS (\n          INSERT INTO z (a, b)\n           VALUES (1, 'x'::text)\n           RETURNING z.a\n         )\n  SELECT count(*) AS count\n    FROM t;\nEND
+upd | BEGIN ATOMIC\n WITH t AS (\n          UPDATE z SET b = 'y'::text\n           WHERE (z.a = 1)\n           RETURNING z.a\n         )\n  SELECT count(*) AS count\n    FROM t;\nEND
+del | BEGIN ATOMIC\n WITH t AS (\n          DELETE FROM z\n           WHERE (z.a = 1)\n           RETURNING z.a\n         )\n  SELECT count(*) AS count\n    FROM t;\nEND
+mrg | BEGIN ATOMIC\n WITH t AS (\n          MERGE INTO z\n            USING u\n            ON (z.a = u.a)\n            WHEN MATCHED\n             THEN DELETE\n           RETURNING z.a\n         )\n  SELECT count(*) AS count\n    FROM t;\nEND
+sel | BEGIN ATOMIC\n WITH t AS (\n          SELECT z.a\n            FROM z\n         )\n  SELECT count(*) AS count\n    FROM t;\nEND
+main | BEGIN ATOMIC\n WITH t AS (\n          SELECT 3 AS a\n         )\n  INSERT INTO z (a)  SELECT t.a\n            FROM t;\nEND
+
+query rowsort
+SELECT app.ins(), app.upd(), app.sel(), app.del()
+----
+ins:int8 | upd:int8 | sel:int8 | del:int8
+1 | 1 | 1 | 1
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
