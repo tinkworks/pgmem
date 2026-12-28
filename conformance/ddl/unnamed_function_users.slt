@@ -1215,3 +1215,57 @@ SELECT count(*) FROM pg_constraint WHERE conname LIKE 'k%'
 ----
 count:int8
 0
+
+# ON CONFLICT finds the index by its predicate or key
+statement ok
+DROP TABLE n
+
+statement ok
+CREATE FUNCTION h(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 1'; CREATE FUNCTION k(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 1'; CREATE TABLE n (i int, p regproc, q regprocedure); CREATE UNIQUE INDEX n1 ON n (i) WHERE p = 'h'::regproc; CREATE UNIQUE INDEX n2 ON n ((q = 'h(int)'::regprocedure), i)
+
+query
+INSERT INTO n VALUES (1, 'h', 'h(int)') ON CONFLICT (i) WHERE p = 'h'::regproc DO NOTHING RETURNING i
+----
+i:int4
+1
+
+query
+INSERT INTO n VALUES (1, 'h', 'h(int)') ON CONFLICT (i) WHERE p = 'h'::regproc DO UPDATE SET q = 'k(int)' RETURNING i, q
+----
+i:int4 | q:regprocedure
+1 | k(integer)
+
+query
+INSERT INTO n VALUES (2, 'k', 'h(int)') ON CONFLICT ((q = 'h(int)'::regprocedure), i) DO NOTHING RETURNING i
+----
+i:int4
+2
+
+query
+INSERT INTO n VALUES (2, 'k', 'h(int)') ON CONFLICT (i, (q = 'h(int)'::regprocedure)) DO UPDATE SET i = 7 RETURNING i
+----
+i:int4
+7
+
+statement error 42P10 there is no unique or exclusion constraint matching the ON CONFLICT specification
+INSERT INTO n VALUES (1, 'h', 'h(int)') ON CONFLICT (i) WHERE p = 'k'::regproc DO NOTHING
+
+statement ok
+ALTER FUNCTION h(int) RENAME TO h2
+
+query
+INSERT INTO n VALUES (1, 'h2', 'k(int)') ON CONFLICT (i) WHERE p = 'h2'::regproc DO NOTHING RETURNING i
+----
+i:int4
+
+statement ok
+CREATE TABLE pt (i int, p regproc) PARTITION BY LIST (i); CREATE TABLE pt1 PARTITION OF pt FOR VALUES IN (1); CREATE UNIQUE INDEX ON pt (i) WHERE p = 'k'::regproc
+
+statement ok
+INSERT INTO pt VALUES (1, 'k'), (1, 'k') ON CONFLICT (i) WHERE p = 'k'::regproc DO NOTHING
+
+query
+SELECT count(*) FROM pt
+----
+count:int8
+1
