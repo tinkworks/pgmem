@@ -1471,3 +1471,467 @@ NULL | NULL
 
 statement ok
 DROP TYPE IF EXISTS rng, rng2, dm CASCADE; DROP FUNCTION IF EXISTS df(int, int), df2(int, int) CASCADE
+
+# So can a relation, through its row type
+statement ok
+CREATE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN $1; CREATE TYPE rng AS RANGE (subtype = int); CREATE TABLE rel (a int) PARTITION BY LIST (fn(a)); CREATE OR REPLACE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN (ROW($1)::rel).a + lower(rng(1, 2))
+
+statement error 2BP01 cannot drop type rng because other objects depend on it
+DROP TYPE rng
+
+statement ok
+DROP TYPE rng CASCADE
+
+query
+SELECT (SELECT count(*) FROM pg_class WHERE relname IN ('rel', 'part')) AS relations, (SELECT count(*) FROM pg_proc WHERE proname = 'fn') AS functions, (SELECT count(*) FROM pg_type WHERE typname = 'rng') AS types
+----
+relations:int8 | functions:int8 | types:int8
+0 | 0 | 0
+
+statement ok
+DROP TABLE IF EXISTS rel CASCADE; DROP TYPE IF EXISTS rng CASCADE; DROP FUNCTION IF EXISTS fn(int) CASCADE
+
+statement ok
+CREATE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN $1; CREATE TYPE rng AS RANGE (subtype = int); CREATE TABLE rel (a int) PARTITION BY LIST (fn(a)); CREATE OR REPLACE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN (ROW($1)::rel).a + lower(rng(1, 2))
+
+statement error 2BP01 cannot drop function fn(integer) because other objects depend on it
+DROP FUNCTION fn(int)
+
+statement ok
+DROP FUNCTION fn(int) CASCADE
+
+query
+SELECT (SELECT count(*) FROM pg_class WHERE relname IN ('rel', 'part')) AS relations, (SELECT count(*) FROM pg_proc WHERE proname = 'fn') AS functions, (SELECT count(*) FROM pg_type WHERE typname = 'rng') AS types
+----
+relations:int8 | functions:int8 | types:int8
+0 | 0 | 1
+
+statement ok
+DROP TABLE IF EXISTS rel CASCADE; DROP TYPE IF EXISTS rng CASCADE; DROP FUNCTION IF EXISTS fn(int) CASCADE
+
+statement ok
+CREATE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN $1; CREATE TYPE rng AS RANGE (subtype = int); CREATE TABLE rel (a int) PARTITION BY LIST (fn(a)); CREATE OR REPLACE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN (ROW($1)::rel).a + lower(rng(1, 2))
+
+statement error 2BP01 cannot drop table rel because other objects depend on it
+DROP TABLE rel
+
+statement ok
+DROP TABLE rel CASCADE
+
+query
+SELECT (SELECT count(*) FROM pg_class WHERE relname IN ('rel', 'part')) AS relations, (SELECT count(*) FROM pg_proc WHERE proname = 'fn') AS functions, (SELECT count(*) FROM pg_type WHERE typname = 'rng') AS types
+----
+relations:int8 | functions:int8 | types:int8
+0 | 0 | 1
+
+statement ok
+DROP TABLE IF EXISTS rel CASCADE; DROP TYPE IF EXISTS rng CASCADE; DROP FUNCTION IF EXISTS fn(int) CASCADE
+
+statement ok
+CREATE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN $1; CREATE TYPE rng AS RANGE (subtype = int); CREATE TABLE rel (a int) PARTITION BY LIST (fn(a)); CREATE OR REPLACE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN (ROW($1)::rel).a + lower('[1,2)'::rng)
+
+statement error 2BP01 cannot drop type rng because other objects depend on it
+DROP TYPE rng
+
+statement ok
+DROP TYPE rng CASCADE
+
+query
+SELECT (SELECT count(*) FROM pg_class WHERE relname IN ('rel', 'part')) AS relations, (SELECT count(*) FROM pg_proc WHERE proname = 'fn') AS functions, (SELECT count(*) FROM pg_type WHERE typname = 'rng') AS types
+----
+relations:int8 | functions:int8 | types:int8
+0 | 0 | 0
+
+statement ok
+DROP TABLE IF EXISTS rel CASCADE; DROP TYPE IF EXISTS rng CASCADE; DROP FUNCTION IF EXISTS fn(int) CASCADE
+
+statement ok
+CREATE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN $1; CREATE TYPE rng AS RANGE (subtype = int); CREATE TABLE rel (a int) PARTITION BY LIST (fn(a)); CREATE OR REPLACE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN (ROW($1)::rel).a + lower('[1,2)'::rng)
+
+statement error 2BP01 cannot drop function fn(integer) because other objects depend on it
+DROP FUNCTION fn(int)
+
+statement ok
+DROP FUNCTION fn(int) CASCADE
+
+query
+SELECT (SELECT count(*) FROM pg_class WHERE relname IN ('rel', 'part')) AS relations, (SELECT count(*) FROM pg_proc WHERE proname = 'fn') AS functions, (SELECT count(*) FROM pg_type WHERE typname = 'rng') AS types
+----
+relations:int8 | functions:int8 | types:int8
+0 | 0 | 1
+
+statement ok
+DROP TABLE IF EXISTS rel CASCADE; DROP TYPE IF EXISTS rng CASCADE; DROP FUNCTION IF EXISTS fn(int) CASCADE
+
+statement ok
+CREATE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN $1; CREATE TYPE rng AS RANGE (subtype = int); CREATE TABLE rel (a int) PARTITION BY LIST (fn(a)); CREATE OR REPLACE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN (ROW($1)::rel).a + lower('[1,2)'::rng)
+
+statement error 2BP01 cannot drop table rel because other objects depend on it
+DROP TABLE rel
+
+statement ok
+DROP TABLE rel CASCADE
+
+query
+SELECT (SELECT count(*) FROM pg_class WHERE relname IN ('rel', 'part')) AS relations, (SELECT count(*) FROM pg_proc WHERE proname = 'fn') AS functions, (SELECT count(*) FROM pg_type WHERE typname = 'rng') AS types
+----
+relations:int8 | functions:int8 | types:int8
+0 | 0 | 1
+
+statement ok
+DROP TABLE IF EXISTS rel CASCADE; DROP TYPE IF EXISTS rng CASCADE; DROP FUNCTION IF EXISTS fn(int) CASCADE
+
+statement ok
+CREATE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN $1; CREATE TYPE rng AS RANGE (subtype = int); CREATE TABLE rel (a int) PARTITION BY LIST (fn(a)); CREATE TABLE part PARTITION OF rel DEFAULT; CREATE OR REPLACE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN (ROW($1)::rel).a + lower(rng(1, 2))
+
+statement error 2BP01 cannot drop type rng because other objects depend on it
+DROP TYPE rng
+
+statement ok
+DROP TYPE rng CASCADE
+
+query
+SELECT (SELECT count(*) FROM pg_class WHERE relname IN ('rel', 'part')) AS relations, (SELECT count(*) FROM pg_proc WHERE proname = 'fn') AS functions, (SELECT count(*) FROM pg_type WHERE typname = 'rng') AS types
+----
+relations:int8 | functions:int8 | types:int8
+0 | 0 | 0
+
+statement ok
+DROP TABLE IF EXISTS rel CASCADE; DROP TYPE IF EXISTS rng CASCADE; DROP FUNCTION IF EXISTS fn(int) CASCADE
+
+statement ok
+CREATE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN $1; CREATE TYPE rng AS RANGE (subtype = int); CREATE TABLE rel (a int) PARTITION BY LIST (fn(a)); CREATE TABLE part PARTITION OF rel DEFAULT; CREATE OR REPLACE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN (ROW($1)::rel).a + lower(rng(1, 2))
+
+statement error 2BP01 cannot drop function fn(integer) because other objects depend on it
+DROP FUNCTION fn(int)
+
+statement ok
+DROP FUNCTION fn(int) CASCADE
+
+query
+SELECT (SELECT count(*) FROM pg_class WHERE relname IN ('rel', 'part')) AS relations, (SELECT count(*) FROM pg_proc WHERE proname = 'fn') AS functions, (SELECT count(*) FROM pg_type WHERE typname = 'rng') AS types
+----
+relations:int8 | functions:int8 | types:int8
+0 | 0 | 1
+
+statement ok
+DROP TABLE IF EXISTS rel CASCADE; DROP TYPE IF EXISTS rng CASCADE; DROP FUNCTION IF EXISTS fn(int) CASCADE
+
+statement ok
+CREATE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN $1; CREATE TYPE rng AS RANGE (subtype = int); CREATE TABLE rel (a int) PARTITION BY LIST (fn(a)); CREATE TABLE part PARTITION OF rel DEFAULT; CREATE OR REPLACE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN (ROW($1)::rel).a + lower(rng(1, 2))
+
+statement error 2BP01 cannot drop table rel because other objects depend on it
+DROP TABLE rel
+
+statement ok
+DROP TABLE rel CASCADE
+
+query
+SELECT (SELECT count(*) FROM pg_class WHERE relname IN ('rel', 'part')) AS relations, (SELECT count(*) FROM pg_proc WHERE proname = 'fn') AS functions, (SELECT count(*) FROM pg_type WHERE typname = 'rng') AS types
+----
+relations:int8 | functions:int8 | types:int8
+0 | 0 | 1
+
+statement ok
+DROP TABLE IF EXISTS rel CASCADE; DROP TYPE IF EXISTS rng CASCADE; DROP FUNCTION IF EXISTS fn(int) CASCADE
+
+statement ok
+CREATE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN $1; CREATE TYPE rng AS RANGE (subtype = int); CREATE TABLE rel (a int) PARTITION BY LIST (fn(a)); CREATE TABLE part PARTITION OF rel DEFAULT; CREATE OR REPLACE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN (ROW($1)::rel).a + lower('[1,2)'::rng)
+
+statement error 2BP01 cannot drop type rng because other objects depend on it
+DROP TYPE rng
+
+statement ok
+DROP TYPE rng CASCADE
+
+query
+SELECT (SELECT count(*) FROM pg_class WHERE relname IN ('rel', 'part')) AS relations, (SELECT count(*) FROM pg_proc WHERE proname = 'fn') AS functions, (SELECT count(*) FROM pg_type WHERE typname = 'rng') AS types
+----
+relations:int8 | functions:int8 | types:int8
+0 | 0 | 0
+
+statement ok
+DROP TABLE IF EXISTS rel CASCADE; DROP TYPE IF EXISTS rng CASCADE; DROP FUNCTION IF EXISTS fn(int) CASCADE
+
+statement ok
+CREATE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN $1; CREATE TYPE rng AS RANGE (subtype = int); CREATE TABLE rel (a int) PARTITION BY LIST (fn(a)); CREATE TABLE part PARTITION OF rel DEFAULT; CREATE OR REPLACE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN (ROW($1)::rel).a + lower('[1,2)'::rng)
+
+statement error 2BP01 cannot drop function fn(integer) because other objects depend on it
+DROP FUNCTION fn(int)
+
+statement ok
+DROP FUNCTION fn(int) CASCADE
+
+query
+SELECT (SELECT count(*) FROM pg_class WHERE relname IN ('rel', 'part')) AS relations, (SELECT count(*) FROM pg_proc WHERE proname = 'fn') AS functions, (SELECT count(*) FROM pg_type WHERE typname = 'rng') AS types
+----
+relations:int8 | functions:int8 | types:int8
+0 | 0 | 1
+
+statement ok
+DROP TABLE IF EXISTS rel CASCADE; DROP TYPE IF EXISTS rng CASCADE; DROP FUNCTION IF EXISTS fn(int) CASCADE
+
+statement ok
+CREATE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN $1; CREATE TYPE rng AS RANGE (subtype = int); CREATE TABLE rel (a int) PARTITION BY LIST (fn(a)); CREATE TABLE part PARTITION OF rel DEFAULT; CREATE OR REPLACE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN (ROW($1)::rel).a + lower('[1,2)'::rng)
+
+statement error 2BP01 cannot drop table rel because other objects depend on it
+DROP TABLE rel
+
+statement ok
+DROP TABLE rel CASCADE
+
+query
+SELECT (SELECT count(*) FROM pg_class WHERE relname IN ('rel', 'part')) AS relations, (SELECT count(*) FROM pg_proc WHERE proname = 'fn') AS functions, (SELECT count(*) FROM pg_type WHERE typname = 'rng') AS types
+----
+relations:int8 | functions:int8 | types:int8
+0 | 0 | 1
+
+statement ok
+DROP TABLE IF EXISTS rel CASCADE; DROP TYPE IF EXISTS rng CASCADE; DROP FUNCTION IF EXISTS fn(int) CASCADE
+
+statement ok
+CREATE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN $1; CREATE TYPE rng AS RANGE (subtype = int); CREATE VIEW rel AS SELECT fn(1) AS a; CREATE OR REPLACE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN (ROW($1)::rel).a + lower(rng(1, 2))
+
+statement error 2BP01 cannot drop type rng because other objects depend on it
+DROP TYPE rng
+
+statement ok
+DROP TYPE rng CASCADE
+
+query
+SELECT (SELECT count(*) FROM pg_class WHERE relname IN ('rel', 'part')) AS relations, (SELECT count(*) FROM pg_proc WHERE proname = 'fn') AS functions, (SELECT count(*) FROM pg_type WHERE typname = 'rng') AS types
+----
+relations:int8 | functions:int8 | types:int8
+0 | 0 | 0
+
+statement ok
+DROP VIEW IF EXISTS rel CASCADE; DROP TYPE IF EXISTS rng CASCADE; DROP FUNCTION IF EXISTS fn(int) CASCADE
+
+statement ok
+CREATE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN $1; CREATE TYPE rng AS RANGE (subtype = int); CREATE VIEW rel AS SELECT fn(1) AS a; CREATE OR REPLACE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN (ROW($1)::rel).a + lower(rng(1, 2))
+
+statement error 2BP01 cannot drop function fn(integer) because other objects depend on it
+DROP FUNCTION fn(int)
+
+statement ok
+DROP FUNCTION fn(int) CASCADE
+
+query
+SELECT (SELECT count(*) FROM pg_class WHERE relname IN ('rel', 'part')) AS relations, (SELECT count(*) FROM pg_proc WHERE proname = 'fn') AS functions, (SELECT count(*) FROM pg_type WHERE typname = 'rng') AS types
+----
+relations:int8 | functions:int8 | types:int8
+0 | 0 | 1
+
+statement ok
+DROP VIEW IF EXISTS rel CASCADE; DROP TYPE IF EXISTS rng CASCADE; DROP FUNCTION IF EXISTS fn(int) CASCADE
+
+statement ok
+CREATE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN $1; CREATE TYPE rng AS RANGE (subtype = int); CREATE VIEW rel AS SELECT fn(1) AS a; CREATE OR REPLACE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN (ROW($1)::rel).a + lower(rng(1, 2))
+
+statement error 2BP01 cannot drop view rel because other objects depend on it
+DROP VIEW rel
+
+statement ok
+DROP VIEW rel CASCADE
+
+query
+SELECT (SELECT count(*) FROM pg_class WHERE relname IN ('rel', 'part')) AS relations, (SELECT count(*) FROM pg_proc WHERE proname = 'fn') AS functions, (SELECT count(*) FROM pg_type WHERE typname = 'rng') AS types
+----
+relations:int8 | functions:int8 | types:int8
+0 | 0 | 1
+
+statement ok
+DROP VIEW IF EXISTS rel CASCADE; DROP TYPE IF EXISTS rng CASCADE; DROP FUNCTION IF EXISTS fn(int) CASCADE
+
+statement ok
+CREATE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN $1; CREATE TYPE rng AS RANGE (subtype = int); CREATE VIEW rel AS SELECT fn(1) AS a; CREATE OR REPLACE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN (ROW($1)::rel).a + lower('[1,2)'::rng)
+
+statement error 2BP01 cannot drop type rng because other objects depend on it
+DROP TYPE rng
+
+statement ok
+DROP TYPE rng CASCADE
+
+query
+SELECT (SELECT count(*) FROM pg_class WHERE relname IN ('rel', 'part')) AS relations, (SELECT count(*) FROM pg_proc WHERE proname = 'fn') AS functions, (SELECT count(*) FROM pg_type WHERE typname = 'rng') AS types
+----
+relations:int8 | functions:int8 | types:int8
+0 | 0 | 0
+
+statement ok
+DROP VIEW IF EXISTS rel CASCADE; DROP TYPE IF EXISTS rng CASCADE; DROP FUNCTION IF EXISTS fn(int) CASCADE
+
+statement ok
+CREATE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN $1; CREATE TYPE rng AS RANGE (subtype = int); CREATE VIEW rel AS SELECT fn(1) AS a; CREATE OR REPLACE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN (ROW($1)::rel).a + lower('[1,2)'::rng)
+
+statement error 2BP01 cannot drop function fn(integer) because other objects depend on it
+DROP FUNCTION fn(int)
+
+statement ok
+DROP FUNCTION fn(int) CASCADE
+
+query
+SELECT (SELECT count(*) FROM pg_class WHERE relname IN ('rel', 'part')) AS relations, (SELECT count(*) FROM pg_proc WHERE proname = 'fn') AS functions, (SELECT count(*) FROM pg_type WHERE typname = 'rng') AS types
+----
+relations:int8 | functions:int8 | types:int8
+0 | 0 | 1
+
+statement ok
+DROP VIEW IF EXISTS rel CASCADE; DROP TYPE IF EXISTS rng CASCADE; DROP FUNCTION IF EXISTS fn(int) CASCADE
+
+statement ok
+CREATE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN $1; CREATE TYPE rng AS RANGE (subtype = int); CREATE VIEW rel AS SELECT fn(1) AS a; CREATE OR REPLACE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN (ROW($1)::rel).a + lower('[1,2)'::rng)
+
+statement error 2BP01 cannot drop view rel because other objects depend on it
+DROP VIEW rel
+
+statement ok
+DROP VIEW rel CASCADE
+
+query
+SELECT (SELECT count(*) FROM pg_class WHERE relname IN ('rel', 'part')) AS relations, (SELECT count(*) FROM pg_proc WHERE proname = 'fn') AS functions, (SELECT count(*) FROM pg_type WHERE typname = 'rng') AS types
+----
+relations:int8 | functions:int8 | types:int8
+0 | 0 | 1
+
+statement ok
+DROP VIEW IF EXISTS rel CASCADE; DROP TYPE IF EXISTS rng CASCADE; DROP FUNCTION IF EXISTS fn(int) CASCADE
+
+statement ok
+CREATE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN $1; CREATE TYPE rng AS RANGE (subtype = int); CREATE TABLE rel (a int DEFAULT fn(1) CHECK (fn(a) > 0)); CREATE OR REPLACE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN (ROW($1)::rel).a + lower(rng(1, 2))
+
+statement error 2BP01 cannot drop type rng because other objects depend on it
+DROP TYPE rng
+
+statement ok
+DROP TYPE rng CASCADE
+
+query
+SELECT (SELECT count(*) FROM pg_class WHERE relname IN ('rel', 'part')) AS relations, (SELECT count(*) FROM pg_proc WHERE proname = 'fn') AS functions, (SELECT count(*) FROM pg_type WHERE typname = 'rng') AS types
+----
+relations:int8 | functions:int8 | types:int8
+1 | 0 | 0
+
+statement ok
+DROP TABLE IF EXISTS rel CASCADE; DROP TYPE IF EXISTS rng CASCADE; DROP FUNCTION IF EXISTS fn(int) CASCADE
+
+statement ok
+CREATE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN $1; CREATE TYPE rng AS RANGE (subtype = int); CREATE TABLE rel (a int DEFAULT fn(1) CHECK (fn(a) > 0)); CREATE OR REPLACE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN (ROW($1)::rel).a + lower(rng(1, 2))
+
+statement error 2BP01 cannot drop function fn(integer) because other objects depend on it
+DROP FUNCTION fn(int)
+
+statement ok
+DROP FUNCTION fn(int) CASCADE
+
+query
+SELECT (SELECT count(*) FROM pg_class WHERE relname IN ('rel', 'part')) AS relations, (SELECT count(*) FROM pg_proc WHERE proname = 'fn') AS functions, (SELECT count(*) FROM pg_type WHERE typname = 'rng') AS types
+----
+relations:int8 | functions:int8 | types:int8
+1 | 0 | 1
+
+statement ok
+DROP TABLE IF EXISTS rel CASCADE; DROP TYPE IF EXISTS rng CASCADE; DROP FUNCTION IF EXISTS fn(int) CASCADE
+
+statement ok
+CREATE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN $1; CREATE TYPE rng AS RANGE (subtype = int); CREATE TABLE rel (a int DEFAULT fn(1) CHECK (fn(a) > 0)); CREATE OR REPLACE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN (ROW($1)::rel).a + lower(rng(1, 2))
+
+statement error 2BP01 cannot drop table rel because other objects depend on it
+DROP TABLE rel
+
+statement ok
+DROP TABLE rel CASCADE
+
+query
+SELECT (SELECT count(*) FROM pg_class WHERE relname IN ('rel', 'part')) AS relations, (SELECT count(*) FROM pg_proc WHERE proname = 'fn') AS functions, (SELECT count(*) FROM pg_type WHERE typname = 'rng') AS types
+----
+relations:int8 | functions:int8 | types:int8
+0 | 0 | 1
+
+statement ok
+DROP TABLE IF EXISTS rel CASCADE; DROP TYPE IF EXISTS rng CASCADE; DROP FUNCTION IF EXISTS fn(int) CASCADE
+
+statement ok
+CREATE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN $1; CREATE TYPE rng AS RANGE (subtype = int); CREATE TABLE rel (a int DEFAULT fn(1) CHECK (fn(a) > 0)); CREATE OR REPLACE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN (ROW($1)::rel).a + lower('[1,2)'::rng)
+
+statement error 2BP01 cannot drop type rng because other objects depend on it
+DROP TYPE rng
+
+statement ok
+DROP TYPE rng CASCADE
+
+query
+SELECT (SELECT count(*) FROM pg_class WHERE relname IN ('rel', 'part')) AS relations, (SELECT count(*) FROM pg_proc WHERE proname = 'fn') AS functions, (SELECT count(*) FROM pg_type WHERE typname = 'rng') AS types
+----
+relations:int8 | functions:int8 | types:int8
+1 | 0 | 0
+
+statement ok
+DROP TABLE IF EXISTS rel CASCADE; DROP TYPE IF EXISTS rng CASCADE; DROP FUNCTION IF EXISTS fn(int) CASCADE
+
+statement ok
+CREATE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN $1; CREATE TYPE rng AS RANGE (subtype = int); CREATE TABLE rel (a int DEFAULT fn(1) CHECK (fn(a) > 0)); CREATE OR REPLACE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN (ROW($1)::rel).a + lower('[1,2)'::rng)
+
+statement error 2BP01 cannot drop function fn(integer) because other objects depend on it
+DROP FUNCTION fn(int)
+
+statement ok
+DROP FUNCTION fn(int) CASCADE
+
+query
+SELECT (SELECT count(*) FROM pg_class WHERE relname IN ('rel', 'part')) AS relations, (SELECT count(*) FROM pg_proc WHERE proname = 'fn') AS functions, (SELECT count(*) FROM pg_type WHERE typname = 'rng') AS types
+----
+relations:int8 | functions:int8 | types:int8
+1 | 0 | 1
+
+statement ok
+DROP TABLE IF EXISTS rel CASCADE; DROP TYPE IF EXISTS rng CASCADE; DROP FUNCTION IF EXISTS fn(int) CASCADE
+
+statement ok
+CREATE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN $1; CREATE TYPE rng AS RANGE (subtype = int); CREATE TABLE rel (a int DEFAULT fn(1) CHECK (fn(a) > 0)); CREATE OR REPLACE FUNCTION fn(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN (ROW($1)::rel).a + lower('[1,2)'::rng)
+
+statement error 2BP01 cannot drop table rel because other objects depend on it
+DROP TABLE rel
+
+statement ok
+DROP TABLE rel CASCADE
+
+query
+SELECT (SELECT count(*) FROM pg_class WHERE relname IN ('rel', 'part')) AS relations, (SELECT count(*) FROM pg_proc WHERE proname = 'fn') AS functions, (SELECT count(*) FROM pg_type WHERE typname = 'rng') AS types
+----
+relations:int8 | functions:int8 | types:int8
+0 | 0 | 1
+
+statement ok
+DROP TABLE IF EXISTS rel CASCADE; DROP TYPE IF EXISTS rng CASCADE; DROP FUNCTION IF EXISTS fn(int) CASCADE
+
+# What only calls a constructor of a range over a type does not keep the type from changing
+statement ok
+CREATE TYPE sub AS (x int); CREATE TYPE rng AS RANGE (subtype = sub); CREATE FUNCTION mk() RETURNS sub IMMUTABLE LANGUAGE sql AS 'SELECT NULL::sub'; CREATE VIEW n AS SELECT isempty(rng(mk(), mk())) AS e; CREATE TABLE n2 (i int CHECK (isempty(rng(mk(), mk())) IS NOT FALSE), j int DEFAULT length(rng(mk(), mk())::text))
+
+statement ok
+ALTER TYPE sub ALTER ATTRIBUTE x TYPE bigint
+
+statement ok
+CREATE TABLE n3 (r rng)
+
+statement error 0A000 cannot alter type "sub" because column "n3.r" uses it
+ALTER TYPE sub ALTER ATTRIBUTE x TYPE int
+
+statement ok
+DROP TABLE n2, n3; DROP VIEW n; DROP TYPE rng, sub CASCADE
+
+statement ok
+CREATE TABLE rel (a int); CREATE TYPE rng AS RANGE (subtype = rel); CREATE FUNCTION mk2() RETURNS rel IMMUTABLE LANGUAGE sql AS 'SELECT NULL::rel'; CREATE VIEW n AS SELECT isempty(rng(mk2(), mk2())) AS e
+
+statement ok
+ALTER TABLE rel ALTER a TYPE bigint
+
+statement ok
+ALTER TABLE rel ADD b int DEFAULT 1
+
+statement ok
+CREATE VIEW n2 AS SELECT 'empty'::rng AS r
+
+statement error 0A000 cannot alter table "rel" because rule _RETURN on view n2 uses its row type
+ALTER TABLE rel ALTER a TYPE int

@@ -625,18 +625,21 @@ pub(crate) enum Via {
     Direct,
     /// Through the type's array type.
     Array,
-    /// Through an object that goes with the type (a range's multirange type or constructor
-    /// functions), described as DETAIL lines do (`type floatmultirange`).
+    /// Through an object that goes with the type (a range's multirange type), described as DETAIL
+    /// lines do (`type floatmultirange`).
     Member(String),
+    /// The same through one of a range type's constructor functions.
+    Constructor(String),
 }
 
 thread_local! {
-    /// The types whose dependents are being listed or dropped (see [`Visit`]).
+    /// The types and functions whose dependents are being listed or dropped (see [`Visit`]).
     static VISITED: RefCell<Vec<Oid>> = const { RefCell::new(Vec::new()) };
 }
 
-/// While it lives, the type does not count as a dependent of anything, nor do its constraints: it can use what
-/// depends on it (a `subtype_diff` that calls the range type's constructor), and goes anyway.
+/// While it lives, the type or function does not count as a dependent of anything, nor does what is a part of it:
+/// it can use what depends on it (a `subtype_diff` that calls the range type's constructor), and goes anyway.
+/// With its row type, a table or view counts as visited. (`findDependentObjects` keeps a stack for this.)
 pub(crate) struct Visit;
 
 impl Visit {
@@ -649,13 +652,30 @@ impl Visit {
         VISITED.with_borrow(|v| v.contains(&oid))
     }
 
+    fn has_relation(oid: Oid) -> bool {
+        Visit::has(crate::catalog_views::rowtype_oid_of(oid))
+    }
+
+    /// Whether what `user` is, or is a part of, is visited.
+    pub(crate) fn has_user(cat: &Catalog, user: &FieldUser) -> bool {
+        match user {
+            FieldUser::DomainCheck { domain, .. } => cat.type_by_name(&domain.schema, &domain.name).is_some_and(|t| Visit::has(t.oid)),
+            FieldUser::Partitioned { oid, .. } | FieldUser::Object(Node::View(oid) | Node::MatView(oid)) => Visit::has_relation(*oid),
+            user => user.table(cat).is_some_and(Visit::has_relation),
+        }
+    }
+
     fn has_dependent(cat: &Catalog, dep: &Dependent) -> bool {
+        let named = |name: &QualName| cat.relation(&name.schema, &name.name).is_some_and(|r| Visit::has_relation(r.oid()));
         match dep {
-            Dependent::Type { oid, .. } => Visit::has(*oid),
-            Dependent::Expression { user: FieldUser::DomainCheck { domain, .. }, .. } => {
-                cat.type_by_name(&domain.schema, &domain.name).is_some_and(|t| Visit::has(t.oid))
+            Dependent::Type { oid, .. } | Dependent::Attribute { oid, .. } | Dependent::Function { oid, .. } => Visit::has(*oid),
+            Dependent::Column { table_oid: oid, .. } | Dependent::Default { table_oid: oid, .. } | Dependent::Table { oid, .. } => {
+                Visit::has_relation(*oid)
             }
-            _ => false,
+            Dependent::View { node, .. } => Visit::has_relation(node.order().0),
+            Dependent::Rule { relation, .. } | Dependent::Trigger { relation, .. } => named(relation),
+            Dependent::Expression { user, .. } => Visit::has_user(cat, user),
+            Dependent::Cast { .. } => false,
         }
     }
 }
@@ -676,7 +696,8 @@ pub(crate) fn dependents(cat: &Catalog, oid: Oid) -> Vec<(Dependent, Via)> {
     out
 }
 
-fn all_dependents(cat: &Catalog, oid: Oid) -> Vec<(Dependent, Via)> {
+/// [`dependents`], with those that are visited.
+pub(crate) fn all_dependents(cat: &Catalog, oid: Oid) -> Vec<(Dependent, Via)> {
     let mut out = own_dependents(cat, oid);
     let Some(TypeDefKind::Range { multirange, .. }) = cat.type_by_oid(oid).filter(|t| t.oid == oid).map(|t| &t.kind) else {
         return out;
@@ -700,7 +721,7 @@ fn all_dependents(cat: &Catalog, oid: Oid) -> Vec<(Dependent, Via)> {
         known.objects.extend(taken);
     }
     let mut of = |f: &pgmem_catalog::FunctionDef| -> Vec<(Dependent, Via)> {
-        let on = Via::Member(format!("function {}", crate::functions::qualified_signature(cat, f)));
+        let on = Via::Constructor(format!("function {}", crate::functions::qualified_signature(cat, f)));
         crate::function_deps::type_dependents(cat, f, &mut known).into_iter().map(|d| (d, on.clone())).collect()
     };
     // The cast to the multirange type runs one of them.
@@ -1258,6 +1279,7 @@ fn dependent_lines_outside(cat: &Catalog, oid: Oid, name: &str, dropping: &[Qual
         if let Dependent::Function { oid, .. } = dep
             && let Some(f) = cat.function_by_oid(*oid)
         {
+            let _visit = Visit::new(*oid);
             called.push((*oid, FunctionDependents::of_known(cat, f, &mut known).into_lines()));
         }
     }
@@ -1270,7 +1292,7 @@ fn dependent_lines_outside(cat: &Catalog, oid: Oid, name: &str, dropping: &[Qual
         let target = match via {
             Via::Direct => format!("type {name}"),
             Via::Array => format!("type {name}[]"),
-            Via::Member(m) => m.clone(),
+            Via::Member(m) | Via::Constructor(m) => m.clone(),
         };
         if let Dependent::View { node, .. } = dep {
             let mut listed = Vec::new();
@@ -1347,6 +1369,7 @@ fn list_objects(cat: &Catalog, all: Vec<(Dependent, Via)>, dropping: &[QualName]
                 out.push((oid, 0));
                 let listed = known.objects.len();
                 if let Some(f) = cat.function_by_oid(oid) {
+                    let _visit = Visit::new(oid);
                     FunctionDependents::of_known(cat, f, &mut known);
                 }
                 out.extend_from_slice(&known.objects[listed..]);
@@ -1395,6 +1418,7 @@ pub(crate) fn drop_dependents(
         if let Dependent::Function { oid, .. } = dep
             && let Some(f) = txn.catalog().function_by_oid(*oid).cloned()
         {
+            let _visit = Visit::new(*oid);
             let users = FunctionDependents::of_known(txn.catalog(), &f, &mut known);
             called.push((*oid, users.drop(txn, env, state)?));
         }
