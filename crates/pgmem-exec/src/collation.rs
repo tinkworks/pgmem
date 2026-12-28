@@ -672,9 +672,8 @@ fn drop_user(user: &Dependent, txn: &mut Txn, env: &SessionEnv, state: &Statemen
         }
         views::CONSTRAINT_CLASS_OID => drop_constraint(user.oid, txn, env, state)?,
         views::ATTRDEF_CLASS_OID => {
-            let owner = views::default_column(txn.catalog(), env, user.oid);
-            if let Some((t, column)) = owner {
-                crate::ddl::alter_table_action(txn, &t, &ir::AlterTableAction::DropDefault { column }, false, env, state)?;
+            if let Some((table, column)) = views::default_column(txn.catalog(), env, user.oid) {
+                crate::column_drop::drop_default(txn, &table, &column);
             }
         }
         crate::rls::POLICY_CLASS_OID => {

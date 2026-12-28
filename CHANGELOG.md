@@ -50,6 +50,10 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- Strings, comments and intervals as PostgreSQL reads them (#481): a string goes on after a line break (`'a'` newline `'b'`), `U&'...'` and `U&"..."` take `UESCAPE` and surrogate pairs, and a comment can follow an operator directly (`||/* c */`); these were syntax errors. `interval day`, `interval year to month` and the other fields cut off what is smaller (`'1 day 2 hours'::interval day` is `1 day`), say what a bare number counts, and show in `format_type` and `information_schema`. `COMMENT ON ... IS $$...$$` stores the comment; it was accepted and dropped.
+- `ALTER TYPE ... RENAME VALUE` reaches function bodies written as `RETURN ...` or `BEGIN ATOMIC`, labels with `"` or `\` in array and composite constants, and prepared statements, which keep their values (#481).
+- `INSERT`, `UPDATE`, `MERGE` and `COPY` fail when the constant default of a column they give no value can never be stored, also when they write no row (#481).
+- `DETACH PARTITION` and `DROP IDENTITY` give a partition the default back that it had before it was attached to a parent with an identity column (#481). `pg_attrdef` and `information_schema.columns` show it in between.
 - Letters directly after a number are an error (#462): `SELECT 10s`, `LIMIT 10s`, `1.FROM t` and `SET work_mem = 10MB` fail with `42601 trailing junk after numeric literal at or near "10s"`, as in PostgreSQL. The letters were read as a column alias, a unit or the next word. `$1a`, `0x` and `100_` have PostgreSQL's messages too.
 - `DELETE t` and `DELETE t FROM t` fail at `t`, where PostgreSQL expects `FROM` (#462), not after it or with `0A000`.
 - Untyped literals and parameters in the select list of `INSERT ... SELECT` take the types of the columns (#459): `INSERT INTO t (id) SELECT '7'` and `INSERT INTO t (id, ts) SELECT $1, $2 WHERE NOT EXISTS (...)` failed with `42804` unless the columns were text. As in PostgreSQL, a constant that is `DISTINCT` or an `ORDER BY` or `GROUP BY` key stays text. `INSERT ... SELECT` into a view with an `INSTEAD OF` trigger converts the values to the types of the view's columns.
@@ -224,7 +228,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - A column added later is not taken for one that a view or body names without its table, for a common column of a `NATURAL JOIN`, or for part of a `*` or of an `INSERT` without a column list.
   - `pg_get_viewdef`, `\d+` and `pg_get_function_sqlbody` show the new names, and `USING` keeps the old one with column aliases, as PostgreSQL prints them.
   - A column renamed in one open transaction and a change of a view, materialized view or function that uses it in another both commit, at every isolation level. One of the two failed at COMMIT with `40001`.
-- `INSERT`, `UPDATE` and `DELETE` through a view know its columns by the view's names, also in `WHERE`, `ON CONFLICT` and `RETURNING`, and no longer the table's columns it does not show. A view with other names than its table's failed with `42703`.
+- `INSERT`, `UPDATE` and `DELETE` through a view know its columns by the view's names, also in `WHERE`, `ON CONFLICT` and `RETURNING`, and no longer the table's columns it does not show. A view with other names than its table's failed with `42703`. A computed column still cannot be named there, and one that the view shows twice only by one of its names; `RETURNING *` leaves out the rest.
 - A view with column aliases (`FROM t AS x (p, q)`) still works after a column of the table that it does not use is dropped. Its columns moved by one, or it failed with `42P10`.
 - `pg_get_viewdef` and the like qualify a column in `ORDER BY`, `DISTINCT ON` and window definitions where its name alone would be that of another output column.
 - `pg_get_function_sqlbody` prints `RETURNING WITH (OLD AS o, NEW AS n)`. It showed an internal function.

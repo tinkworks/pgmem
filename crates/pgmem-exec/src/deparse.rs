@@ -220,10 +220,7 @@ pub fn deparse_column_expr(catalog: &Catalog, table: &TableDef, column: &ColumnD
 /// a NULL default (Postgres drops those), or an identity column (its sequence is not a default).
 pub fn deparse_default(catalog: &Catalog, table: &TableDef, column: &ColumnDef) -> SqlResult<Option<String>> {
     guarded(|| {
-        let Some(e) = &column.default else { return Ok(None) };
-        if column.identity.is_some() {
-            return Ok(None);
-        }
+        let Some(e) = column.written_default() else { return Ok(None) };
         let n = column_expr(catalog, table, column, e);
         if matches!(n, Node::Const { value: None, .. }) {
             return Ok(None);

@@ -29,6 +29,7 @@ mod roles;
 mod rules;
 mod search_cycle;
 mod sqljson;
+mod strings;
 mod tokens;
 mod typeddl;
 mod utility;
@@ -72,34 +73,40 @@ pub fn locate_error(sql: &str, statement: usize, e: SqlError) -> SqlError {
 /// [`parse`], with (when `collect`) each statement's [`SourceRefs`]: where its column,
 /// relation, function, operator, type and literal references start in `sql`.
 fn parse_impl(sql: &str, collect: bool) -> SqlResult<Vec<(Statement, SourceRefs)>> {
-    match lexer::first_error(sql).filter(|e| e.number) {
-        Some(e) => Err(number_error(sql, &e)),
-        None => parse_text(sql, collect),
+    let number = lexer::first_error(sql).filter(|e| e.number);
+    let number_error = |found: &lexer::LexError| {
+        let e = found.error(sql);
+        let e = match found.offset(sql) {
+            Some(o) => e.with_position(o.saturating_add(1)),
+            None => e,
+        };
+        scanner_error(sql, found.start, "0", e)
+    };
+    match (strings::normalize(sql), number) {
+        (Err(e), Some(n)) if n.start < e.start => Err(number_error(&n)),
+        (Err(e), _) => Err(scanner_error(sql, e.start, "''", e.error)),
+        (Ok(_), Some(n)) => Err(number_error(&n)),
+        (Ok(normalized), None) => parse_text(sql, normalized.as_deref().unwrap_or(sql), collect),
     }
 }
 
-/// The error for `sql`, in which Postgres' scanner rejects the number or parameter `found`
-/// (sqlparser reads `10s` as `10` and `s`). Postgres' parser takes one token after another, so a
-/// syntax error before that number comes first: the text up to it, with a number in its place,
-/// has the same one.
-fn number_error(sql: &str, found: &lexer::LexError) -> SqlError {
-    let position = found.offset(sql).map(|o| o.saturating_add(1));
-    let before = sql.get(..found.start).unwrap_or_default();
-    if let Err(e) = parse_text(&format!("{before}0"), false)
-        && e.message.starts_with("syntax error at or near")
-        && e.position().is_some_and(|p| position.is_some_and(|q| p < q))
+/// The error for `sql`, in which Postgres' scanner rejects the token at byte `start` with `e` (sqlparser reads
+/// `10s` as `10` and `s`). Postgres' parser takes one token after another, so a syntax error before
+/// that token comes first: the text up to it, with `valid` in its place, has the same one.
+fn scanner_error(sql: &str, start: usize, valid: &str, e: SqlError) -> SqlError {
+    let before = sql.get(..start).unwrap_or_default();
+    if let Err(earlier) = parse_impl(&format!("{before}{valid}"), false)
+        && earlier.message.starts_with("syntax error at or near")
+        && earlier.position().is_some_and(|p| e.position().is_some_and(|q| p < q))
     {
-        return e;
+        return earlier;
     }
-    let e = found.error(sql);
-    match position {
-        Some(p) => e.with_position(p),
-        None => e,
-    }
+    e
 }
 
-/// [`parse_impl`] of a text whose numbers Postgres' scanner accepts.
-fn parse_text(sql: &str, collect: bool) -> SqlResult<Vec<(Statement, SourceRefs)>> {
+/// [`parse_impl`] of a text Postgres' scanner accepts: `sent`, which reads as `sql`
+/// ([`strings::normalize`]).
+fn parse_text(sent: &str, sql: &str, collect: bool) -> SqlResult<Vec<(Statement, SourceRefs)>> {
     let original = sql;
     search_cycle::clear();
     FK_SET_COLUMNS.with(|c| c.borrow_mut().clear());
@@ -162,8 +169,8 @@ fn parse_text(sql: &str, collect: bool) -> SqlResult<Vec<(Statement, SourceRefs)
                 let mut stmt = stmt?;
                 // PREPARE and DECLARE remember the query string they came from, as Postgres does.
                 match &mut stmt {
-                    Statement::Prepare(p) => original.clone_into(&mut p.text),
-                    Statement::DeclareCursor(d) => original.clone_into(&mut d.text),
+                    Statement::Prepare(p) => sent.clone_into(&mut p.text),
+                    Statement::DeclareCursor(d) => sent.clone_into(&mut d.text),
                     _ => {}
                 }
                 let mut refs: Vec<(ErrorRef, u32)> = refs.into_iter().filter_map(|(r, at)| Some((r, position_in_parsed(at)?))).collect();
@@ -2328,7 +2335,7 @@ fn fallback_statement(sql: &str) -> Option<Statement> {
         ("RESET", _) => "RESET",
         ("DISCARD", "ALL") => "DISCARD ALL",
         ("DISCARD", _) => "DISCARD",
-        ("COMMENT", "ON") => "COMMENT",
+        ("COMMENT", "ON") if upper.ends_with(['\'', '$']) || words.last() == Some(&"NULL") => "COMMENT",
         ("CREATE", "EXTENSION") => "CREATE EXTENSION",
         ("DROP", "EXTENSION") => "DROP EXTENSION",
         ("ANALYZE" | "ANALYSE", _) => "ANALYZE",

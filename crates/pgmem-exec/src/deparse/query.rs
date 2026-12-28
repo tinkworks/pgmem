@@ -467,7 +467,9 @@ impl Analyzer<'_> {
         let level = self.level();
         let merging = &level.outer_using[level.beyond_alias..];
         let mut taken: Vec<String> = merging.iter().filter(|n| cols.iter().any(|c| c.name == **n)).cloned().collect();
-        for c in cols.iter_mut() {
+        // Those of a join that were added since the query was stored come after the ones it knows.
+        let (known, added): (Vec<_>, Vec<_>) = cols.iter_mut().partition(|c| !is_unseen(&c.name));
+        for c in known.into_iter().chain(added) {
             if merging.contains(&c.name) {
                 c.shown.clone_from(&c.name);
                 continue;
@@ -779,7 +781,7 @@ impl Analyzer<'_> {
             c.real.clone_from(&c.shown);
             c.hidden = false;
         }
-        rename(&mut cols, &a.columns);
+        rename(cols.iter_mut().filter(|c| !is_unseen(&c.name)), &a.columns);
         for rte in &mut self.level().rtes[first..] {
             rte.qualifier = HIDDEN_QUALIFIER.to_owned();
             rte.cols.iter_mut().for_each(|c| c.hidden = true);
@@ -1018,8 +1020,8 @@ fn binder_scope(level: &Level) -> crate::bind::Scope {
     crate::bind::Scope::from_cols(cols.collect())
 }
 
-fn rename(cols: &mut [ScopeCol], aliases: &[String]) {
-    for (c, a) in cols.iter_mut().zip(aliases) {
+fn rename<'a>(cols: impl IntoIterator<Item = &'a mut ScopeCol>, aliases: &[String]) {
+    for (c, a) in cols.into_iter().zip(aliases) {
         (c.name, c.shown) = (a.clone(), a.clone());
     }
 }

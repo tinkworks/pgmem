@@ -16,13 +16,18 @@ pub(crate) fn is_unseen(name: &str) -> bool {
     name.starts_with(UNSEEN)
 }
 
-/// The columns of `rel` by attribute number, as [`ObjectName::stored_relation`] takes them.
+/// The columns of `rel` by attribute number, as [`ObjectName::stored_relation`] takes them. One without columns has
+/// a column that cannot be named: without a list, the query would know those added later.
 pub(crate) fn columns_of(rel: &Relation) -> Vec<String> {
-    match rel {
+    let mut names = match rel {
         Relation::Table(t) => t.columns.iter().map(|c| if c.dropped { String::new() } else { c.name.clone() }).collect(),
         Relation::View(v) => v.columns.clone(),
-        Relation::Sequence(_) | Relation::Index { .. } => Vec::new(),
+        Relation::Sequence(_) | Relation::Index { .. } => return Vec::new(),
+    };
+    if names.is_empty() {
+        names.push(String::new());
     }
+    names
 }
 
 /// What a FROM item calls the columns of its relation, by attribute number: `aliases` are those of its alias.

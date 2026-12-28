@@ -467,3 +467,24 @@ fn simple_query_protocol() {
     raw.send(Some(b'Q'), &q);
     assert_eq!(raw.reply().tags, ["COPY 1"]);
 }
+
+/// The input function gets the column's modifier: the fields say what a bare number counts.
+#[test]
+fn interval_fields() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE DOMAIN days AS interval day;
+         CREATE TABLE iv (a interval day, b interval minute to second, c interval day[], d days, e days[], f interval(1))",
+    )
+    .expect("setup");
+    copy_in(&mut c, "COPY iv FROM STDIN", "1\t1:2\t{1,\"2\"}\t1\t{1}\t1.26\n1 day 2:00\t\\N\t\\N\t\\N\t\\N\t\\N\n").expect("text");
+    copy_in(&mut c, "COPY iv (b, a, d) FROM STDIN (FORMAT csv)", "3:4,2,5\n").expect("csv");
+    assert_eq!(copy_in(&mut c, "COPY iv (a) FROM STDIN WHERE a = '7 days'", "7\n8\n").expect("where"), 1);
+    assert_eq!(
+        copy_out(&mut c, "COPY iv TO STDOUT"),
+        "1 day\t00:01:02\t{\"1 day\",\"2 days\"}\t1 day\t{\"1 day\"}\t00:00:01.3\n\
+         1 day\t\\N\t\\N\t\\N\t\\N\t\\N\n\
+         2 days\t00:03:04\t\\N\t5 days\t\\N\t\\N\n\
+         7 days\t\\N\t\\N\t\\N\t\\N\t\\N\n"
+    );
+}

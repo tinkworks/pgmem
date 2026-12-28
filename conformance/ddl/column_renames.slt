@@ -6261,3 +6261,297 @@ pg_get_viewdef:text
 
 statement ok
 RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app CASCADE
+
+# a table that had no columns when the view was stored
+
+statement ok
+CREATE SCHEMA app; SET search_path = app, public; CREATE TABLE e (); CREATE TABLE f (id int, q int); INSERT INTO f VALUES (1, 2); INSERT INTO e DEFAULT VALUES
+
+statement ok
+CREATE VIEW ev AS SELECT id, q FROM f LEFT JOIN e ON true
+
+statement ok
+CREATE VIEW en AS SELECT * FROM f NATURAL JOIN e
+
+statement ok
+CREATE VIEW es AS SELECT * FROM e, f
+
+statement ok
+CREATE VIEW ex AS SELECT id, q FROM f, e x
+
+statement ok
+CREATE MATERIALIZED VIEW em AS SELECT id, q FROM f, e
+
+statement ok
+CREATE FUNCTION eb() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(id) FROM f, e; END
+
+statement ok
+ALTER TABLE e ADD COLUMN id int; ALTER TABLE e ADD COLUMN q int; REFRESH MATERIALIZED VIEW em
+
+query rowsort
+SELECT * FROM ev
+----
+id:int4 | q:int4
+1 | 2
+
+query rowsort
+SELECT pg_get_viewdef('ev'::regclass)
+----
+pg_get_viewdef:text
+ SELECT f.id,\n    f.q\n   FROM (f\n     LEFT JOIN e ON (true));
+
+query rowsort
+SELECT * FROM en
+----
+id:int4 | q:int4
+1 | 2
+
+query rowsort
+SELECT pg_get_viewdef('en'::regclass)
+----
+pg_get_viewdef:text
+ SELECT f.id,\n    f.q\n   FROM (f\n     CROSS JOIN e);
+
+query rowsort
+SELECT * FROM es
+----
+id:int4 | q:int4
+1 | 2
+
+query rowsort
+SELECT pg_get_viewdef('es'::regclass)
+----
+pg_get_viewdef:text
+ SELECT f.id,\n    f.q\n   FROM e,\n    f;
+
+query rowsort
+SELECT * FROM ex
+----
+id:int4 | q:int4
+1 | 2
+
+query rowsort
+SELECT pg_get_viewdef('ex'::regclass)
+----
+pg_get_viewdef:text
+ SELECT f.id,\n    f.q\n   FROM f,\n    e x;
+
+query rowsort
+SELECT * FROM em
+----
+id:int4 | q:int4
+1 | 2
+
+query rowsort
+SELECT pg_get_viewdef('em'::regclass)
+----
+pg_get_viewdef:text
+ SELECT f.id,\n    f.q\n   FROM f,\n    e;
+
+query rowsort
+SELECT eb()
+----
+eb:int8
+1
+
+query rowsort
+SELECT pg_get_function_sqlbody('eb'::regproc)
+----
+pg_get_function_sqlbody:text
+BEGIN ATOMIC\n SELECT count(f.id) AS count\n    FROM f,\n     e;\nEND
+
+statement ok
+ALTER TABLE e RENAME COLUMN id TO z
+
+query rowsort
+SELECT * FROM ev
+----
+id:int4 | q:int4
+1 | 2
+
+query rowsort
+SELECT pg_get_viewdef('ev'::regclass)
+----
+pg_get_viewdef:text
+ SELECT f.id,\n    f.q\n   FROM (f\n     LEFT JOIN e ON (true));
+
+query rowsort
+SELECT * FROM en
+----
+id:int4 | q:int4
+1 | 2
+
+query rowsort
+SELECT pg_get_viewdef('en'::regclass)
+----
+pg_get_viewdef:text
+ SELECT f.id,\n    f.q\n   FROM (f\n     CROSS JOIN e);
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app CASCADE
+
+# a view that had no columns
+
+statement ok
+CREATE SCHEMA app; SET search_path = app, public; CREATE TABLE f (id int, q int); INSERT INTO f VALUES (1, 2)
+
+statement ok
+CREATE VIEW e AS SELECT
+
+statement ok
+CREATE VIEW ev AS SELECT id, q FROM f LEFT JOIN e ON true
+
+statement ok
+CREATE VIEW en AS SELECT * FROM f NATURAL JOIN e
+
+statement ok
+CREATE OR REPLACE VIEW e AS SELECT 7 AS id
+
+query rowsort
+SELECT * FROM ev
+----
+id:int4 | q:int4
+1 | 2
+
+query rowsort
+SELECT pg_get_viewdef('ev'::regclass)
+----
+pg_get_viewdef:text
+ SELECT f.id,\n    f.q\n   FROM (f\n     LEFT JOIN e ON (true));
+
+query rowsort
+SELECT * FROM en
+----
+id:int4 | q:int4
+1 | 2
+
+query rowsort
+SELECT pg_get_viewdef('en'::regclass)
+----
+pg_get_viewdef:text
+ SELECT f.id,\n    f.q\n   FROM (f\n     CROSS JOIN e);
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app CASCADE
+
+# a join with an alias, with a column added that has the name of one it knows
+
+statement ok
+CREATE SCHEMA app; SET search_path = app, public; CREATE TABLE j1 (id int, a int); CREATE TABLE j2 (id int, b int); INSERT INTO j1 VALUES (1, 10); INSERT INTO j2 VALUES (1, 20)
+
+statement ok
+CREATE VIEW n AS SELECT j.b, j.a FROM (j1 JOIN j2 USING (id)) j
+
+statement ok
+CREATE VIEW s AS SELECT * FROM (j1 JOIN j2 USING (id)) j
+
+statement ok
+CREATE VIEW o AS SELECT j.b, j.a FROM (j1 JOIN j2 ON j1.id = j2.id) j (i, a, k, b)
+
+statement ok
+CREATE VIEW p AS SELECT j.y, j.b FROM (j1 JOIN j2 USING (id)) j (id, y)
+
+statement ok
+ALTER TABLE j1 ADD COLUMN b int DEFAULT 30
+
+query rowsort
+SELECT * FROM n
+----
+b:int4 | a:int4
+20 | 10
+
+query rowsort
+SELECT pg_get_viewdef('n'::regclass)
+----
+pg_get_viewdef:text
+ SELECT j.b,\n    j.a\n   FROM (j1\n     JOIN j2 USING (id)) j(id, a, b_1, b);
+
+query rowsort
+SELECT * FROM s
+----
+id:int4 | a:int4 | b:int4
+1 | 10 | 20
+
+query rowsort
+SELECT pg_get_viewdef('s'::regclass)
+----
+pg_get_viewdef:text
+ SELECT j.id,\n    j.a,\n    j.b\n   FROM (j1\n     JOIN j2 USING (id)) j(id, a, b_1, b);
+
+query rowsort
+SELECT * FROM o
+----
+b:int4 | a:int4
+20 | 10
+
+query rowsort
+SELECT pg_get_viewdef('o'::regclass)
+----
+pg_get_viewdef:text
+ SELECT j.b,\n    j.a\n   FROM (j1\n     JOIN j2 ON ((j1.id = j2.id))) j(i, a, b_1, k, b);
+
+query rowsort
+SELECT * FROM p
+----
+y:int4 | b:int4
+10 | 20
+
+query rowsort
+SELECT pg_get_viewdef('p'::regclass)
+----
+pg_get_viewdef:text
+ SELECT j.y,\n    j.b\n   FROM (j1\n     JOIN j2 USING (id)) j(id, y, b_1, b);
+
+statement ok
+ALTER TABLE j2 ADD COLUMN a int DEFAULT 40
+
+query rowsort
+SELECT * FROM n
+----
+b:int4 | a:int4
+20 | 10
+
+query rowsort
+SELECT pg_get_viewdef('n'::regclass)
+----
+pg_get_viewdef:text
+ SELECT j.b,\n    j.a\n   FROM (j1\n     JOIN j2 USING (id)) j(id, a, b_1, b, a_1);
+
+query rowsort
+SELECT * FROM s
+----
+id:int4 | a:int4 | b:int4
+1 | 10 | 20
+
+query rowsort
+SELECT pg_get_viewdef('s'::regclass)
+----
+pg_get_viewdef:text
+ SELECT j.id,\n    j.a,\n    j.b\n   FROM (j1\n     JOIN j2 USING (id)) j(id, a, b_1, b, a_1);
+
+query rowsort
+SELECT * FROM o
+----
+b:int4 | a:int4
+20 | 10
+
+query rowsort
+SELECT pg_get_viewdef('o'::regclass)
+----
+pg_get_viewdef:text
+ SELECT j.b,\n    j.a\n   FROM (j1\n     JOIN j2 ON ((j1.id = j2.id))) j(i, a, b_1, k, b, a_1);
+
+query rowsort
+SELECT * FROM p
+----
+y:int4 | b:int4
+10 | 20
+
+query rowsort
+SELECT pg_get_viewdef('p'::regclass)
+----
+pg_get_viewdef:text
+ SELECT j.y,\n    j.b\n   FROM (j1\n     JOIN j2 USING (id)) j(id, y, b_1, b, a);
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app CASCADE

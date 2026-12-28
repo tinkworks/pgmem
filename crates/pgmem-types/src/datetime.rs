@@ -680,6 +680,100 @@ impl IntervalFields {
 /// mixes of both (`1 day 02:00:00`), the `@ ... ago` verbose style and ISO-8601 durations
 /// (`P1Y2M3DT4H5M6S`).
 pub fn parse_interval(input: &str) -> SqlResult<Interval> {
+    parse_interval_fields(input, IntervalRange::FULL)
+}
+
+/// The fields an interval type is restricted to (`interval day to second`), as the bits of its type
+/// modifier (`INTERVAL_MASK`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IntervalRange(pub i32);
+
+impl IntervalRange {
+    pub const YEAR: i32 = 1 << 2;
+    pub const MONTH: i32 = 1 << 1;
+    pub const DAY: i32 = 1 << 3;
+    pub const HOUR: i32 = 1 << 10;
+    pub const MINUTE: i32 = 1 << 11;
+    pub const SECOND: i32 = 1 << 12;
+    /// No restriction (`INTERVAL_FULL_RANGE`).
+    pub const FULL: IntervalRange = IntervalRange(0x7FFF);
+    /// The precision of a type without one (`INTERVAL_FULL_PRECISION`).
+    pub const FULL_PRECISION: i32 = 0xFFFF;
+
+    /// The fields and the precision of an `interval` type modifier.
+    pub fn of_typmod(typmod: i32) -> (IntervalRange, i32) {
+        if typmod < 0 {
+            return (IntervalRange::FULL, IntervalRange::FULL_PRECISION);
+        }
+        (IntervalRange((typmod >> 16) & 0x7FFF), typmod & 0xFFFF)
+    }
+
+    pub fn typmod(self, precision: i32) -> i32 {
+        ((self.0 & 0x7FFF) << 16) | (precision & 0xFFFF)
+    }
+
+    fn all() -> [(i32, &'static str); 6] {
+        use IntervalRange as F;
+        [(F::YEAR, "year"), (F::MONTH, "month"), (F::DAY, "day"), (F::HOUR, "hour"), (F::MINUTE, "minute"), (F::SECOND, "second")]
+    }
+
+    /// The fields from `first` to `last` (`day`, `second`).
+    pub fn between(first: &str, last: &str) -> Option<IntervalRange> {
+        let at = |name: &str| IntervalRange::all().iter().position(|(_, n)| *n == name);
+        let (from, to) = (at(first)?, at(last)?);
+        // Months have no fixed number of days: no type has both.
+        if from > to || (from < 2) != (to < 2) {
+            return None;
+        }
+        Some(IntervalRange(IntervalRange::all()[from..=to].iter().map(|(bit, _)| bit).sum()))
+    }
+
+    /// `day to second`; empty for all fields.
+    pub fn name(self) -> String {
+        if self == IntervalRange::FULL {
+            return String::new();
+        }
+        let names: Vec<&str> = IntervalRange::all().iter().filter(|(bit, _)| self.0 & bit != 0).map(|(_, n)| *n).collect();
+        match names.as_slice() {
+            [first, .., last] => format!("{first} to {last}"),
+            other => other.concat(),
+        }
+    }
+
+    /// The unit of a number without one: the smallest field.
+    fn unit(self) -> &'static str {
+        let smallest = IntervalRange::all().iter().rev().find(|(bit, _)| self.0 & bit != 0).map(|(_, n)| *n);
+        smallest.filter(|_| self != IntervalRange::FULL).unwrap_or("second")
+    }
+}
+
+impl Interval {
+    /// `AdjustIntervalForTypmod` without its rounding: what the fields smaller than the type's hold is
+    /// cut off.
+    pub fn restricted(self, fields: IntervalRange) -> Interval {
+        if fields == IntervalRange::FULL || self.is_infinite() {
+            return self;
+        }
+        let has = |bit: i32| fields.0 & bit != 0;
+        let cut = |unit: i64| self.micros / unit * unit;
+        if has(IntervalRange::SECOND) {
+            self
+        } else if has(IntervalRange::MINUTE) {
+            Interval { micros: cut(USECS_PER_MINUTE), ..self }
+        } else if has(IntervalRange::HOUR) {
+            Interval { micros: cut(USECS_PER_HOUR), ..self }
+        } else if has(IntervalRange::DAY) {
+            Interval { micros: 0, ..self }
+        } else if has(IntervalRange::MONTH) {
+            Interval { days: 0, micros: 0, ..self }
+        } else {
+            Interval { months: self.months / 12 * 12, days: 0, micros: 0 }
+        }
+    }
+}
+
+/// [`parse_interval`] for a type with these fields: they say what a number without a unit counts.
+pub fn parse_interval_fields(input: &str, fields: IntervalRange) -> SqlResult<Interval> {
     let err = || SqlError::new(code::INVALID_DATETIME_FORMAT, format!("invalid input syntax for type interval: \"{input}\""));
     let mut s = input.trim().to_ascii_lowercase();
     if s.is_empty() {
@@ -712,7 +806,8 @@ pub fn parse_interval(input: &str) -> SqlResult<Interval> {
                 Some(b'+') => (false, &tok[1..]),
                 _ => (false, tok),
             };
-            let micros = parse_clock(body).ok_or_else(err)?;
+            let minutes = fields.0 == IntervalRange::MINUTE | IntervalRange::SECOND && body.matches(':').count() == 1;
+            let micros = if minutes { parse_clock(&format!("0:{body}")) } else { parse_clock(body) }.ok_or_else(err)?;
             #[allow(clippy::cast_precision_loss)]
             let m = micros as f64;
             acc.micros += if neg { -m } else { m };
@@ -726,9 +821,13 @@ pub fn parse_interval(input: &str) -> SqlResult<Interval> {
         let unit = if glued_unit.is_empty() {
             i += 1;
             match tokens.get(i) {
+                // The days before a time (`1 02:03:04`), or before the hours of `day to hour`.
+                Some(u) if u.contains(':') || (i + 1 == tokens.len() && fields.unit() == "hour" && u.parse::<f64>().is_ok()) => {
+                    acc.add_unit(num, "day").ok_or_else(err)?;
+                    continue;
+                }
                 Some(u) => *u,
-                // A bare trailing number is seconds.
-                None => "second",
+                None => fields.unit(),
             }
         } else {
             glued_unit
@@ -903,6 +1002,38 @@ mod tests {
         let t = parse_timestamptz("2024-07-15 14:30:00+02:30").expect("parse");
         assert_eq!(format_timestamptz(t), "2024-07-15 12:00:00+00");
         assert_eq!(parse_timestamptz("2000-01-01").ok(), Some(0));
+    }
+
+    #[test]
+    fn intervals_of_some_fields() {
+        let fields = |first: &str, last: &str| IntervalRange::between(first, last).unwrap_or_else(|| panic!("{first} to {last}"));
+        for (input, first, last, want) in [
+            ("1", "year", "year", "1 year"),
+            ("1", "year", "month", "1 mon"),
+            ("1", "day", "day", "1 day"),
+            ("1", "day", "hour", "01:00:00"),
+            ("1 2", "day", "hour", "1 day 02:00:00"),
+            ("1", "hour", "minute", "00:01:00"),
+            ("1:2", "minute", "second", "00:01:02"),
+            ("1:2", "day", "second", "01:02:00"),
+            ("1 02:03:04", "day", "second", "1 day 02:03:04"),
+            ("3 years 5 mons 7 days 1:02:03.5", "year", "year", "3 years"),
+            ("3 years 5 mons 7 days 1:02:03.5", "month", "month", "3 years 5 mons"),
+            ("3 years 5 mons 7 days 1:02:03.5", "day", "day", "3 years 5 mons 7 days"),
+            ("7 days -1:02:03.5", "hour", "hour", "7 days -01:00:00"),
+            ("1:02:03.5", "day", "minute", "01:02:00"),
+            ("1:02:03.5", "minute", "second", "01:02:03.5"),
+            ("infinity", "day", "day", "infinity"),
+        ] {
+            let f = fields(first, last);
+            let iv = parse_interval_fields(input, f).unwrap_or_else(|e| panic!("{input}: {e}")).restricted(f);
+            assert_eq!(interval_out(&iv), want, "{input} {first} to {last}");
+        }
+        assert_eq!(IntervalRange::between("day", "year"), None);
+        assert_eq!(IntervalRange::between("month", "day"), None);
+        assert_eq!(fields("day", "second").name(), "day to second");
+        assert_eq!(fields("day", "day").typmod(0xFFFF), 589_823);
+        assert_eq!(IntervalRange::FULL.typmod(3), 2_147_418_115);
     }
 
     #[test]

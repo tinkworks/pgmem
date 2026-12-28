@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 mod arbiters;
 pub(crate) mod commit_unique;
+pub(crate) mod defaults;
 mod exclusion;
 mod indexed;
 mod unique;
@@ -1047,6 +1048,7 @@ pub(crate) fn insert_preview(
     at: &Progress,
 ) -> SqlResult<Vec<Row>> {
     let ctx = EvalCtx::new(txn, params, env, state);
+    defaults::check_insert(plan, &ctx)?;
     let table = Arc::clone(&plan.rules.table);
     let mut rows = Vec::new();
     for (n, src) in insert_sources(plan, &ctx, at)?.into_iter().enumerate() {
@@ -1076,6 +1078,7 @@ fn insert(
     state: &StatementState,
     at: &Progress,
 ) -> SqlResult<DmlResult> {
+    defaults::check_insert(plan, &EvalCtx::new(txn, params, env, state))?;
     let table = Arc::clone(&plan.rules.table);
     let width = table.columns.len();
     let routed = state.routed_leaf.get();
@@ -1344,6 +1347,7 @@ fn matching_rows(
 }
 
 pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &SessionEnv, state: &StatementState) -> SqlResult<DmlResult> {
+    defaults::check_update(plan, &EvalCtx::new(txn, params, env, state))?;
     let table = Arc::clone(&plan.rules.table);
     let set_columns: Vec<String> = plan.assignments.iter().map(|(slot, _)| table.columns[*slot].name.clone()).collect();
     let trig = Triggers::load(txn, &table, Event::Update, Some(&set_columns), env, state);

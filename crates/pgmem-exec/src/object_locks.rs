@@ -351,7 +351,7 @@ impl Uses {
         for (_, c) in t.live_columns() {
             self.ty(&c.ty);
             self.oids(c.collation);
-            if let Some(default) = &c.default {
+            for default in c.default.iter().chain(&c.own_default) {
                 self.expr(catalog, default);
             }
         }

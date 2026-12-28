@@ -1399,7 +1399,12 @@ fn check_no_other_default(column: &pgmem_catalog::ColumnDef, table: &str, set: b
         return Err(if set { e } else { hint(e, "DROP IDENTITY") });
     }
     if column.generated.is_some() {
-        return Err(hint(refuse("a generated"), if set { "SET EXPRESSION" } else { "DROP EXPRESSION" }));
+        let e = refuse("a generated");
+        return Err(match column.generated_kind {
+            // A virtual column cannot become a plain one.
+            pgmem_ir::GeneratedKind::Virtual if !set => e,
+            _ => hint(e, if set { "SET EXPRESSION" } else { "DROP EXPRESSION" }),
+        });
     }
     Ok(())
 }
@@ -1447,6 +1452,7 @@ pub fn bind_alter_table(
             col.not_null_no_inherit = false;
             col.not_null_validated = true;
             col.default = None;
+            col.own_default = None;
             col.generated = None;
             col.generated_kind = pgmem_ir::GeneratedKind::Stored;
             col.identity = None;
@@ -2029,7 +2035,8 @@ fn convert_column_default(b: &Binder, col: &mut ColumnDef, new: &Type) -> SqlRes
         {
             // The input function of interval alone also applies the modifier.
             if old == Type::Interval && col.typmod >= 0 {
-                ty.modifiers = vec![i64::from(col.typmod)];
+                let (fields, precision) = pgmem_types::datetime::IntervalRange::of_typmod(col.typmod);
+                ty.modifiers = vec![i64::from(fields.0), i64::from(precision)];
             }
             *e = ir::Expr::Cast { expr: Box::new(std::mem::replace(e, ir::Expr::Default)), ty };
         }

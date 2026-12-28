@@ -1,5 +1,6 @@
 //! Casts and coercion rules (`pg_cast`).
 
+use pgmem_types::datetime::IntervalRange;
 use pgmem_types::datetime::{DATE_INFINITY, DATE_NEG_INFINITY, END_TIMESTAMP, MIN_TIMESTAMP, TS_INFINITY, TS_NEG_INFINITY, USECS_PER_DAY};
 use pgmem_types::{Numeric, RegKind, SqlError, SqlResult, Type, Value, code, text, zone};
 
@@ -124,6 +125,13 @@ pub fn can_coerce(from: &Type, to: &Type, ctx: CoercionContext) -> bool {
 /// `explicit` controls varchar truncation: explicit casts truncate, assignments error.
 pub fn cast_value(v: Value, to: &Type, typmod: i32) -> SqlResult<Value> {
     cast_value_ctx(v, to, typmod, true)
+}
+
+/// The value of the untyped literal `s` for a type with this modifier. Like `coerce_type`, only `interval`
+/// gets the modifier as it is read, not an array of them. A value of type `text` never does: it is read as
+/// a plain `interval`, and `cast_value_ctx` cuts that.
+pub fn decode(s: &str, to: &Type, typmod: i32) -> SqlResult<Value> {
+    text::decode_typmod(s, to, if *to == Type::Interval { typmod } else { -1 })
 }
 
 pub fn cast_value_ctx(v: Value, to: &Type, typmod: i32, explicit: bool) -> SqlResult<Value> {
@@ -473,7 +481,12 @@ fn apply_typmod(v: Value, to: &Type, typmod: i32, explicit: bool) -> SqlResult<V
             })
         }
         (Value::Interval(iv), Type::Interval) => {
-            Ok(Value::Interval(pgmem_types::Interval { micros: round_micros(iv.micros, typmod & 0xFFFF), ..iv }))
+            let (fields, precision) = IntervalRange::of_typmod(typmod);
+            let iv = iv.restricted(fields);
+            if iv.is_infinite() {
+                return Ok(Value::Interval(iv));
+            }
+            Ok(Value::Interval(pgmem_types::Interval { micros: round_micros(iv.micros, precision), ..iv }))
         }
         (v, _) => Ok(v),
     }

@@ -1192,7 +1192,7 @@ pub(crate) fn attach(
     for (slot, p) in parent.live_columns().filter(|(_, p)| p.identity.is_some()) {
         if let Some(c) = slot_of(slot).and_then(|s| def.columns.get_mut(s)) {
             c.identity = p.identity;
-            c.default.clone_from(&p.default);
+            c.own_default = std::mem::replace(&mut c.default, p.default.clone());
         }
     }
     let cat = txn.catalog_mut();

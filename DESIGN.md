@@ -299,7 +299,8 @@ relations of such a body, as `CREATE VIEW` locks those of its query.
 Differences from Postgres: only uses that `DROP` finds are locked. A sequence in a default is not: when
 another transaction drops it meanwhile, the later COMMIT fails with `40001`. A `regclass`
 constant outside of views and rules does not keep its relation from being dropped, nor does a SQL-standard
-body. A computed column of a view cannot be named in an UPDATE or DELETE through it. Two REPEATABLE READ or SERIALIZABLE
+body. A computed column of a view cannot be named in an UPDATE or DELETE through it, and one that the view shows
+twice only by one of its names; `RETURNING *` leaves out the rest. Two REPEATABLE READ or SERIALIZABLE
 transactions that each rename a function fail with `40001`, where Postgres commits both, when a definition that
 one of them made or changed, which includes rewriting its calls, uses the function the other renamed.
 
