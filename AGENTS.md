@@ -80,6 +80,10 @@ and that is no faster than the whole workspace. Exit code 125 is "can't tell", n
 changed file that no crate covers, such as this one, ends in it. The corpus and `clients/` aren't covered:
 also run `cargo run -p pgmem-conformance`.
 
+`.github/workflows/consumers.yml` runs pgmig's corpus and mek's `*_on_test_backend` tests on this pgmem, every night,
+by hand and before a release tags (RELEASING.md). Its script changes the consumer's checkout, so give it a fresh one:
+`python3 scripts/consumers.py pgmig --consumer <pgmig checkout> --pgmem .`
+
 CI is `.github/workflows/ci.yml` (`ci` is the one check to require): `rust` runs fmt, clippy and the
 workspace tests; `policy` runs cargo-deny, repo-rules (`repo-rules.toml`), lock-rules, cargo-shear,
 actionlint, zizmor, shellcheck and typos; `pgx-examples`, `clients`, `postgres-fidelity`,

@@ -172,6 +172,7 @@ jobs:
       - if: github.event_name == 'pull_request'
         run: ci-verdict plan --base HEAD^1 --check rust
       - run: scripts/check-mek-plan.py
+      - run: python3 scripts/test_consumers.py
       - run: actionlint
       - run: zizmor --offline --quiet --min-severity medium .github/workflows
       - run: shellcheck scripts/*.sh

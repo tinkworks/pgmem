@@ -7,10 +7,10 @@ name: Release
 #
 # One release at a time: the lock is the branch release-in-progress, on a commit of its own (a child of C,
 # same tree, message `release lock: run <run id>`). Every job after `pick` checks that this run still holds
-# it, and a run deletes only its own lock, compare-and-set. The tag v<version> is annotated
-# `release: run <run id>`: only the tag says which run released a version. A failure before the tag exists
-# deletes the lock; after, it stays, and the next dispatch finishes that release first. The lock goes once
-# main carries a version above the released one: the next dispatch deletes it.
+# it (but `consumers`, which only tests), and a run deletes only its own lock, compare-and-set. The tag
+# v<version> is annotated `release: run <run id>`: only the tag says which run released a version.
+# A failure before the tag exists deletes the lock; after, it stays, and the next dispatch finishes that
+# release first. The lock goes once main carries a version above the released one: the next dispatch deletes it.
 #
 # The workflow reads GitHub and writes to it; release-plan (pinned in main's ci/tools.txt, never C's) makes the
 # decisions: `gather` the lock, tag and CI facts, `lock` what to do about a lock, `pick` which commit is C,
@@ -33,6 +33,9 @@ on:
         type: string
       require:
         description: "Full SHA of a commit the release must contain, such as a security fix"
+        type: string
+      consumers:
+        description: "Why releasing with newly failing tests in pgmig or mek is fine (empty: refuse)"
         type: string
 
 # The lock keeps releases apart, not a queue: a second dispatch starts at once and is refused. A pull request
@@ -421,9 +424,18 @@ jobs:
       # Builds every publishable crate from its .crate, as crates.io users will.
       - run: cargo package --locked --workspace --exclude pgmem-conformance
 
+  # pgmig's corpus and mek's data-layer tests on C (consumers.yml): the tag waits for them.
+  consumers:
+    needs: pick
+    if: ${{ !cancelled() && needs.pick.result == 'success' }}
+    uses: ./.github/workflows/consumers.yml
+    with:
+      ref: ${{ needs.pick.outputs.c }}
+      accept: ${{ inputs.consumers }}
+
   # The tag, then the GitHub release. The tag is made with the App's token, which the tag ruleset allows.
   release:
-    needs: [pick, build, package]
+    needs: [pick, build, package, consumers]
     if: needs.pick.outputs.dry == 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -614,7 +626,7 @@ jobs:
   # this version, or one that names another run with main past it. A tag that names this run keeps it (the next
   # dispatch finishes the release). A dead runner gets no cleanup: the next dispatch finds the finished run's lock.
   unlock:
-    needs: [pick, build, package, release, crates-io, bump]
+    needs: [pick, build, package, consumers, release, crates-io, bump]
     if: always() && needs.pick.outputs.lock != '' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
