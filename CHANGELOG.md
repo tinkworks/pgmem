@@ -167,6 +167,10 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - `DROP FUNCTION f(), g()` drops the functions together: one may use the other, and what uses several is listed once.
   - `DROP FUNCTION ... CASCADE` waits for transactions that use the tables and views it changes, and a new use of a function and its `DROP` wait for each other. One of the two failed at COMMIT with `40001`.
   - `pg_depend` lists the functions that SQL-standard bodies and the indexes of exclusion constraints call, and the triggers of partitions as parts of the parent's.
+- `DROP TYPE`, `DROP DOMAIN`, `DROP TABLE`, `DROP VIEW`, `DROP MATERIALIZED VIEW` and `DROP SCHEMA` find the functions that use the type or row type, as in PostgreSQL (#404): in arguments, results, argument defaults and SQL-standard bodies. They left the functions behind, broken. Without `CASCADE` they now fail with `2BP01`, with it the functions go too, with the views, defaults, constraints and indexes that call them.
+  - `DROP TABLE` of a partitioned table also finds what uses the row types of its partitions.
+  - `DROP TYPE a, b` drops the types together: one may use the other, and there is one error or notice for all.
+  - A type and every new use of it wait for each other's transaction: functions, CHECK constraints, generated columns, indexes, statistics objects, policies and domains. One of the two failed at COMMIT with `40001`. `DROP TABLE` or `DROP VIEW` next to a new column or function of the row type committed both, and left the new object without its type.
 - Statements inside functions, procedures, triggers and `DO` blocks take relation locks and wait for others', as in PostgreSQL (#404). They took none, so `ALTER TABLE ... ADD CHECK` could commit over a row a function was writing, and break the constraint.
   - At READ COMMITTED, one that waited for a lock or a row runs again by itself and sees what was committed meanwhile. The calling statement no longer fails with `40001` because it, or the function, had already written something.
   - An exception block that fails gives up the locks its statements took.

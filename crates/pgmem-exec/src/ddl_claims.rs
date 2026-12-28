@@ -156,9 +156,20 @@ pub fn lock_before(stmt: &Statement, catalog: &Catalog, txn: &Txn) -> SqlResult<
         locker.lock(oid, mode)?;
     }
     claim_created_name(stmt, catalog, txn)?;
-    lock_objects(stmt, catalog, txn)?;
+    // `RemoveRelations` locks the relation before what depends on it, its row type too: one that waits for
+    // a user of the relation must not keep that user from the type.
+    let relations_first = matches!(
+        stmt,
+        Statement::Drop(d) if matches!(d.object_type, ObjectType::Table | ObjectType::View | ObjectType::MaterializedView)
+    );
+    if !relations_first {
+        lock_objects(stmt, catalog, txn)?;
+    }
     for (oid, mode) in crate::lock_levels::ddl_locks(stmt, catalog) {
         locker.lock(oid, mode)?;
+    }
+    if relations_first {
+        lock_objects(stmt, catalog, txn)?;
     }
     Ok(())
 }

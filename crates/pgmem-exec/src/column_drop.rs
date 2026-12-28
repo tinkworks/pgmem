@@ -196,10 +196,11 @@ fn drop_found(
             continue;
         }
         members.extend(description);
-        node.drop(txn);
+        // `listed` has the view itself, which can use its own row type.
         if let Node::View(oid) | Node::MatView(oid) = node {
             crate::typeddl::drop_dependents(txn, rowtype_oid_of(oid), &listed, &mut members, env, state)?;
         }
+        node.drop(txn);
     }
     Ok(members)
 }

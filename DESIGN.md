@@ -223,9 +223,14 @@ Stored expressions name a user function with its schema (`usertypes::qualify_sto
 the same one under any `search_path`. What `DROP` finds and what is locked come from one place, the references `pg_depend` lists
 (`catalog_views/depend.rs`), for functions.
 
-Differences from Postgres: only uses that `DROP` finds are locked. A type in a function's arguments,
-a CHECK constraint, an index or a policy, and a sequence in a default are not: when another transaction
-drops one meanwhile, the later COMMIT fails with `40001`. A function that a policy, rule or trigger
+`DROP TYPE` finds a type by the names in signatures, bodies and stored expressions (`typeddl.rs`). A
+table's or view's row type has a lock of its own, which its `DROP` takes and `ALTER TABLE` does not. What
+a statement drops is passed on as a list of names, where a function goes by its OID
+(`functions::dropped_name`), as it can share its name with a table.
+
+Differences from Postgres: only uses that `DROP` finds are locked. A sequence in a default is not: when
+another transaction drops it meanwhile, the later COMMIT fails with `40001`. A range type's constructor
+in a view or constraint is not found when the type is dropped. A function that a policy, rule or trigger
 condition calls only through a cast is not found either, and both commit. So it does for a new object that refers to a function or sequence
 renamed meanwhile, or names a sequence in a renamed schema, where Postgres commits both.
 
