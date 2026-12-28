@@ -344,6 +344,8 @@ impl Binder<'_> {
                 checks.push((con.name.clone(), self.bind_predicate(expr, "CHECK", &row_ctx)?));
             }
         }
+        // `CheckNNConstraintFetch` sorts them by name, so the first failing one by name is reported.
+        checks.sort_by(|(a, _), (b, _)| a.cmp(b));
         let mut uniques = Vec::new();
         // An index that is not ready is not maintained, so it enforces nothing.
         for idx in table.indexes.iter().filter(|i| i.unique && i.ready) {
