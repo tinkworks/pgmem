@@ -185,7 +185,7 @@ pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &Sessi
     let constants = crate::enum_labels::names_reg_objects(stmt, binder.catalog);
     let result = run_ddl(stmt, txn, binder, env, state)?;
     if constants {
-        crate::enum_labels::store_definition_constants(binder.catalog, txn);
+        crate::enum_labels::store_definition_constants(binder.catalog, txn)?;
     }
     if shared {
         crate::usertypes::qualify_shared_functions(txn);
@@ -1557,6 +1557,34 @@ pub(crate) fn schema_lines(cat: &Catalog, env: &SessionEnv, schema: &str, droppi
     out
 }
 
+/// What goes with a schema.
+enum Member {
+    /// An object in it, as `DROP SCHEMA ... CASCADE` reports it.
+    Object(String),
+    /// A definition elsewhere that names the schema in a constant, and what depends on that.
+    Users(Vec<crate::catalog_views::Dependent>),
+}
+
+/// The members of `schema`, by age. What is in `dropping` does not count as a user.
+fn members(
+    cat: &Catalog,
+    env: &SessionEnv,
+    dependencies: &crate::catalog_views::Dependencies,
+    schema: &str,
+    dropping: &[QualName],
+) -> Vec<(pgmem_catalog::Oid, Member)> {
+    let mut out: Vec<_> = schema_members(cat, schema).into_iter().map(|(oid, label)| (oid, Member::Object(label))).collect();
+    if let Some(def) = cat.schema(schema)
+        && !crate::constant_users::ConstantUsers::of(cat, &[def.oid]).is_empty()
+    {
+        let is_part =
+            |u: &crate::catalog_views::Dependent| container(cat, env, u).is_none_or(|c| c.schema == schema || dropping.contains(&c));
+        out.extend(dependencies.naming_schema(def.oid, is_part).into_iter().map(|(oid, users)| (oid, Member::Users(users))));
+    }
+    out.sort_by_key(|(oid, _)| *oid);
+    out
+}
+
 /// The lines for one object of a schema, and what else uses it (see [`outside_users`]).
 type MemberUsers = (Vec<String>, Vec<crate::catalog_views::Dependent>);
 
@@ -1573,14 +1601,15 @@ fn schema_users(
     let mut used = Vec::new();
     let mut seen = Vec::new();
     let mut groups = Vec::new();
-    let members = schema_members(cat, schema);
+    let members = members(cat, env, &dependencies, schema, dropping);
     // What the lines of the schema's types and of the row types of listed readers name, columns
     // included. (A column has its relation's OID, which stands for the relation in `seen`.)
     let mut listed = Vec::new();
-    for (oid, _) in members.iter().filter(|(oid, _)| cat.type_by_oid(*oid).is_some()) {
+    let objects = || members.iter().filter(|(_, m)| matches!(m, Member::Object(_)));
+    for (oid, _) in objects().filter(|(oid, _)| cat.type_by_oid(*oid).is_some()) {
         crate::typeddl::listed_objects(cat, *oid, dropping, &mut listed);
     }
-    for (oid, _) in &members {
+    for (oid, _) in objects() {
         crate::typeddl::with_extension(*oid, || {
             for ty in crate::extensions::types_of(cat, *oid) {
                 crate::typeddl::listed_objects(cat, ty.oid(), dropping, &mut listed);
@@ -1588,16 +1617,22 @@ fn schema_users(
         });
     }
     for (oid, member) in members.into_iter().rev() {
-        let mut lines = vec![format!("{member} depends on schema {schema}")];
-        let before = seen.len();
-        lines.extend(crate::readers::more_user_lines(cat, oid, dropping, &mut seen));
-        for reader in &seen[before..] {
-            crate::typeddl::listed_objects(cat, crate::catalog_views::rowtype_oid_of(*reader), dropping, &mut listed);
-        }
-        let mut users = outside_users(cat, env, &dependencies, schema, oid, dropping);
-        if !users.is_empty() {
-            used.push(oid);
-        }
+        let (lines, mut users) = match member {
+            Member::Users(users) => (Vec::new(), users),
+            Member::Object(member) => {
+                let mut lines = vec![format!("{member} depends on schema {schema}")];
+                let before = seen.len();
+                lines.extend(crate::readers::more_user_lines(cat, oid, dropping, &mut seen));
+                for reader in &seen[before..] {
+                    crate::typeddl::listed_objects(cat, crate::catalog_views::rowtype_oid_of(*reader), dropping, &mut listed);
+                }
+                let users = outside_users(cat, env, &dependencies, schema, oid, dropping);
+                if !users.is_empty() {
+                    used.push(oid);
+                }
+                (lines, users)
+            }
+        };
         users.retain(|u| !listed.contains(&(u.oid, u.sub)) && (u.sub != 0 || !seen.contains(&u.oid)));
         seen.extend(users.iter().filter(|u| u.sub == 0).map(|u| u.oid));
         listed.extend(users.iter().map(|u| (u.oid, u.sub)));
@@ -1630,8 +1665,23 @@ pub(crate) fn drop_schema_cascade(
 ) -> SqlResult<Vec<String>> {
     let mut groups = Vec::new();
     let (_, silent, used) = schema_users(txn.catalog(), env, schema, dropping);
-    for (oid, member) in schema_members(txn.catalog(), schema).into_iter().rev() {
-        let mut dropped = vec![member];
+    let all = {
+        let cat = txn.catalog();
+        members(cat, env, &crate::catalog_views::Dependencies::new(cat, env), schema, dropping)
+    };
+    for (oid, member) in all.into_iter().rev() {
+        let mut dropped = match member {
+            Member::Object(member) => vec![member],
+            Member::Users(mut users) => {
+                // Without those that went with a newer one.
+                let named: Vec<_> = txn.catalog().schema(schema).map(|s| s.oid).into_iter().collect();
+                let left = crate::catalog_views::dependents_of(txn.catalog(), env, crate::catalog_views::NAMESPACE_CLASS_OID, &named);
+                users.retain(|u| left.iter().any(|l| (l.class, l.oid, l.sub) == (u.class, u.oid, u.sub)));
+                groups.push(users.iter().filter(|u| !silent.contains(&(u.oid, u.sub))).map(|u| u.label.clone()).collect());
+                crate::collation::drop_with_users(&[], &users, txn, env, state)?;
+                continue;
+            }
+        };
         let extension = txn.catalog().extensions().find(|e| e.oid == oid).map(|e| e.name.clone());
         if let Some(name) = extension {
             dropped.extend(crate::extensions::drop_one(&name, true, dropping, txn, env, state)?);
@@ -1730,11 +1780,16 @@ pub(crate) fn drop_schemas(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state:
             }
             return Err(pgmem_catalog::undefined_schema(&schema));
         }
-        if !schema_members(txn.catalog(), &schema).is_empty() {
-            if !d.cascade {
-                return Err(dependents_error("schema", &schema, schema_lines(txn.catalog(), env, &schema, &dropping).join("\n")));
+        if d.cascade {
+            let dropped = drop_schema_cascade(txn, &schema, &dropping, env, state)?;
+            if !dropped.is_empty() {
+                notices.push(cascade_notice(&dropped));
             }
-            notices.push(cascade_notice(&drop_schema_cascade(txn, &schema, &dropping, env, state)?));
+        } else {
+            let lines = schema_lines(txn.catalog(), env, &schema, &dropping);
+            if !lines.is_empty() {
+                return Err(dependents_error("schema", &schema, lines.join("\n")));
+            }
         }
         txn.catalog_mut().drop_schema(&schema);
     }

@@ -229,7 +229,11 @@ pub fn reg_name(kind: RegKind, oid: u32, catalog: &Catalog, user: &str) -> Strin
             .or_else(|| crate::catalog_views::system_relation_by_oid(oid).map(|d| system_display(catalog, d))),
         // `format_type` also knows the types pgmem has no values of (`anyelement`, `tsvector`).
         RegKind::Type => Type::from_oid(oid).map(|t| t.name()).or_else(|| crate::funcs::catalog::format_type(oid, -1, catalog)),
-        RegKind::Namespace => namespace_name(oid).map(quote_ident).or_else(|| catalog.schema_by_oid(oid).map(|sc| quote_ident(&sc.name))),
+        // `public` can be renamed or dropped, the other built-in ones can't.
+        RegKind::Namespace => {
+            let built_in = || namespace_name(oid).filter(|_| oid != PUBLIC_NAMESPACE_OID);
+            catalog.schema_by_oid(oid).map(|s| s.name.as_str()).or_else(built_in).map(quote_ident)
+        }
         RegKind::Role => role_name(catalog, oid, user),
         RegKind::Proc => proc_name(catalog, oid),
         RegKind::Procedure => procedure_name(catalog, oid),
@@ -764,25 +768,43 @@ pub(crate) fn names_user_function(text: &str, catalog: &Catalog) -> bool {
     })
 }
 
-/// How a definition stores a `regtype` constant of a user type: its OID, marked so that it can't be taken for a
-/// string or number. What looks for the uses of a type finds it without binding the expression.
-pub(crate) fn stored_type(oid: u32) -> String {
+/// How a definition stores a `regtype`, `regcollation` or `regnamespace` constant of a user object: its OID,
+/// marked so that it can't be taken for a string or number. What looks for the uses of an object finds it
+/// without binding the expression.
+pub(crate) fn stored_object(oid: u32) -> String {
     format!("\u{1}{oid}")
 }
 
-/// The type that the constant `text` is [`stored_type`] of.
-pub(crate) fn stored_type_oid(text: &str) -> Option<u32> {
+/// The object that the constant `text` is [`stored_object`] of.
+pub(crate) fn stored_oid(text: &str) -> Option<u32> {
     text.strip_prefix('\u{1}')?.parse().ok()
 }
 
-/// Whether a string constant could name a user type, or a relation's row type, as a `regtype` constant.
-pub(crate) fn names_user_type(text: &str, catalog: &Catalog) -> bool {
-    let regtype = Type::Reg(RegKind::Type);
-    let array = text.contains('{').then(|| Type::array_of(regtype.clone()));
-    [Some(regtype), array].into_iter().flatten().filter_map(|ty| const_oids(&ty, text, catalog, "")).any(|oids| {
+/// Whether definitions store constants of this type as [`stored_object`].
+pub(crate) fn is_marked(kind: RegKind) -> bool {
+    matches!(kind, RegKind::Type | RegKind::Collation | RegKind::Namespace)
+}
+
+/// Whether `oid` is an object that can be dropped or renamed. The schema `public` is one, with a fixed OID.
+pub(crate) fn is_user_object(oid: u32) -> bool {
+    oid >= pgmem_catalog::FIRST_USER_OID || oid == PUBLIC_NAMESPACE_OID
+}
+
+/// Whether a string constant could name a user type (or a relation's row type), collation or schema as a
+/// constant that is stored as [`stored_object`], or any role as a `regrole` constant, which is refused.
+pub(crate) fn names_marked_object(text: &str, catalog: &Catalog, user: &str) -> bool {
+    let kinds = [RegKind::Type, RegKind::Collation, RegKind::Namespace].map(Type::Reg);
+    let arrays = kinds.clone().map(Type::array_of);
+    let arrays = arrays.iter().filter(|_| text.contains('{'));
+    kinds.iter().chain(arrays).filter_map(|ty| const_oids(ty, text, catalog, user)).any(|oids| {
         let mut oids = oids.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse::<u32>().ok());
-        oids.any(|o| o >= pgmem_catalog::FIRST_USER_OID)
-    })
+        oids.any(is_user_object)
+    }) || names_role(text, catalog, user)
+}
+
+/// Whether a string constant is one that `regrole` takes.
+pub(crate) fn names_role(text: &str, catalog: &Catalog, user: &str) -> bool {
+    const_oids(&Type::Reg(RegKind::Role), text, catalog, user).is_some()
 }
 
 /// Whether a string constant could name an object as a constant of some `reg*` type.
@@ -826,7 +848,7 @@ pub fn to_reg(v: Value, kind: RegKind, catalog: &Catalog, user: &str) -> SqlResu
             Ok(from_oid(oid))
         }
         Value::Text(s) => {
-            if let Some(oid) = stored_type_oid(&s).filter(|_| kind == RegKind::Type) {
+            if let Some(oid) = stored_oid(&s).filter(|_| is_marked(kind)) {
                 return Ok(from_oid(oid));
             }
             // All-digit input is an OID.
