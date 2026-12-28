@@ -246,3 +246,31 @@ fn foreign_key_actions_check_keys_after_the_whole_statement() {
     expect_code(c.batch_execute("WITH u AS (UPDATE a SET id = 4) UPDATE b SET id = 5"), "23503");
     assert_eq!(ints(&mut c, "SELECT id FROM c"), [2]);
 }
+
+/// `SET DEFAULT` updates a row whose other parent is gone already, by an action whose own cascade to
+/// the row is still queued.
+#[test]
+fn set_default_leaves_other_keys_to_the_end_of_the_statement() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE top (id int PRIMARY KEY);
+         CREATE TABLE mid (id int PRIMARY KEY, top_id int REFERENCES top ON DELETE CASCADE);
+         CREATE TABLE low (mid_id int REFERENCES mid ON DELETE CASCADE,
+                           top_id int REFERENCES top ON DELETE SET DEFAULT);
+         INSERT INTO top VALUES (1); INSERT INTO mid VALUES (1, 1); INSERT INTO low VALUES (1, 1);
+         CREATE TABLE utop (id int PRIMARY KEY);
+         CREATE TABLE umid (id int PRIMARY KEY REFERENCES utop ON UPDATE CASCADE);
+         CREATE TABLE ulow (mid_id int REFERENCES umid ON UPDATE CASCADE,
+                            top_id int DEFAULT 9 REFERENCES utop ON UPDATE SET DEFAULT);
+         INSERT INTO utop VALUES (1), (9); INSERT INTO umid VALUES (1); INSERT INTO ulow VALUES (1, 1)",
+    )
+    .expect("setup");
+    c.batch_execute("DELETE FROM top").expect("the cascade deletes the row");
+    assert_eq!(ints(&mut c, "SELECT mid_id FROM low"), [0_i32; 0]);
+    c.batch_execute("UPDATE utop SET id = 2 WHERE id = 1").expect("the cascade updates the row");
+    assert_eq!(ints(&mut c, "SELECT mid_id FROM ulow UNION ALL SELECT top_id FROM ulow"), [2, 9]);
+
+    // The default has no parent row, or is the key that is gone.
+    expect_code(c.batch_execute("ALTER TABLE ulow ALTER top_id SET DEFAULT 5; DELETE FROM ulow; INSERT INTO ulow VALUES (NULL, 9); UPDATE utop SET id = 3 WHERE id = 9"), "23503");
+    expect_code(c.batch_execute("ALTER TABLE ulow ALTER top_id SET DEFAULT 9; DELETE FROM ulow; INSERT INTO ulow VALUES (NULL, 9); UPDATE utop SET id = 3 WHERE id = 9"), "23503");
+}

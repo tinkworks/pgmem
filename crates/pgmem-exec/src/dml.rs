@@ -800,7 +800,8 @@ fn referential_actions_from(
             _ if child.indexes.iter().any(|i| i.unique && i.columns.iter().any(|c| columns.contains(c))) => RowLockMode::Update,
             _ => RowLockMode::NoKeyUpdate,
         };
-        let referencing = lock_referencing(txn, &child, found, mode, changes, referencing)?;
+        let still_referencing = referencing;
+        let referencing = lock_referencing(txn, &child, found, mode, changes, still_referencing)?;
         if referencing.is_empty() {
             if changes {
                 fired.after(txn, &[], &[])?;
@@ -810,6 +811,20 @@ fn referential_actions_from(
         let catalog = if event == Event::Update && changes { Some(txn.catalog().clone()) } else { None };
         let binder = catalog.as_ref().map(|c| Binder::new(c, &[]));
         let rules = binder.as_ref().map(|b| b.bind_row_rules(&child)).transpose()?;
+        let still_referenced_error = |at: usize| {
+            let names: Vec<&str> = ref_columns.iter().map(|c| table.columns[*c].name.as_str()).collect();
+            let vals: Vec<String> = gone[at].iter().map(display).collect();
+            SqlError::new(
+                code::FOREIGN_KEY_VIOLATION,
+                format!(
+                    "update or delete on table \"{}\" violates foreign key constraint \"{}\" on table \"{}\"",
+                    rel, con_name, owner.name
+                ),
+            )
+            .with_detail(still_referenced(table, ref_columns, &names, &vals, &owner.name))
+            .with_table(&owner.name)
+            .with_constraint(&con_name)
+        };
         match action {
             FkAction::Restrict => {
                 let names: Vec<&str> = ref_columns.iter().map(|c| table.columns[*c].name.as_str()).collect();
@@ -825,21 +840,7 @@ fn referential_actions_from(
                 .with_table(&owner.name)
                 .with_constraint(&con_name));
             }
-            FkAction::NoAction => {
-                let key = &gone[0];
-                let names: Vec<&str> = ref_columns.iter().map(|c| table.columns[*c].name.as_str()).collect();
-                let vals: Vec<String> = key.iter().map(display).collect();
-                return Err(SqlError::new(
-                    code::FOREIGN_KEY_VIOLATION,
-                    format!(
-                        "update or delete on table \"{}\" violates foreign key constraint \"{}\" on table \"{}\"",
-                        rel, con_name, owner.name
-                    ),
-                )
-                .with_detail(still_referenced(table, ref_columns, &names, &vals, &owner.name))
-                .with_table(&owner.name)
-                .with_constraint(&con_name));
-            }
+            FkAction::NoAction => return Err(still_referenced_error(0)),
             FkAction::Cascade if is_delete => {
                 let mut removed_children = Vec::new();
                 for (id, row) in referencing {
@@ -895,28 +896,17 @@ fn referential_actions_from(
                 }
                 let (old_versions, new_versions) = fired.update(txn, updates, rules.as_ref())?;
                 if action == FkAction::SetDefault {
-                    // A default with no parent row is the child's error, except when the row
-                    // already had it: then the parent's update or delete fails.
-                    let rows: Vec<_> = new_versions.iter().map(|r| (None, r)).collect();
-                    let checked = check_foreign_keys(&child, &rows, txn, None, ck);
-                    if let Err(e) = checked {
-                        let had_it = new_versions.iter().any(|r| {
-                            let k: Vec<Value> = columns.iter().map(|c| r.get(*c).cloned().unwrap_or(Value::Null)).collect();
-                            gone.iter().any(|g| key_equal(g, &k))
-                        });
-                        if e.code != code::FOREIGN_KEY_VIOLATION || !had_it {
-                            return Err(e);
-                        }
-                        let names: Vec<&str> = ref_columns.iter().map(|c| table.columns[*c].name.as_str()).collect();
-                        let vals: Vec<String> = gone[0].iter().map(display).collect();
-                        return Err(SqlError::new(
-                            code::FOREIGN_KEY_VIOLATION,
-                            format!(
-                                "update or delete on table \"{}\" violates foreign key constraint \"{}\" on table \"{}\"",
-                                rel, con_name, owner.name
-                            ),
-                        )
-                        .with_detail(still_referenced(table, ref_columns, &names, &vals, &owner.name)));
+                    // As `ri_set` does, look again for rows that reference a key that is gone: their
+                    // default is that key, or a BEFORE trigger kept them. PostgreSQL handles one parent
+                    // row at a time, so a row that moved on to a key whose turn was before is no such row:
+                    // its new key is checked at the end of the statement.
+                    let key = |r: &Row| columns.iter().map(|c| r.get(*c).cloned().unwrap_or(Value::Null)).collect::<Vec<_>>();
+                    let turn = |r: &Row| gone.iter().position(|g| key_equal(g, &key(r)));
+                    let moved_back: Vec<&Row> =
+                        old_versions.iter().zip(&new_versions).filter(|(old, new)| turn(new) < turn(old)).map(|(_, new)| new).collect();
+                    let left = still_referencing(txn).into_iter().find(|(_, r)| !moved_back.contains(&r));
+                    if let Some(at) = left.and_then(|(_, r)| turn(&r)) {
+                        return Err(still_referenced_error(at));
                     }
                 }
                 fired.after(txn, &old_versions, &new_versions)?;
