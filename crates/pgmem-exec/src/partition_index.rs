@@ -59,6 +59,12 @@ pub(crate) fn is_constraint_index(table: &TableDef, idx: &IndexDef) -> bool {
         .any(|c| c.name == idx.name && matches!(c.kind, ConstraintKind::PrimaryKey { .. } | ConstraintKind::Unique { .. }))
 }
 
+/// The index of `part`, a partition at any depth, that is attached below `ancestor`, if any.
+pub(crate) fn below<'a>(catalog: &Catalog, ancestor: Oid, part: &'a TableDef) -> Option<&'a IndexDef> {
+    let above = |i: &IndexDef| std::iter::successors(catalog.index_parent(i.oid), |up| catalog.index_parent(*up)).any(|up| up == ancestor);
+    part.indexes.iter().find(|i| above(i))
+}
+
 /// The index of partition `part` attached to `parent_index`, if any.
 fn attached_on(catalog: &Catalog, parent_index: Oid, part: &TableDef) -> Option<Oid> {
     catalog.index_children(parent_index).into_iter().find(|c| part.indexes.iter().any(|i| i.oid == *c))

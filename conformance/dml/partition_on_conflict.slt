@@ -1,0 +1,73 @@
+# ON CONFLICT on a partitioned table: parameters in its clauses, and an arbiter constraint, which each partition
+# has under a name of its own.
+
+statement ok
+CREATE TABLE po (k int PRIMARY KEY, v int, CONSTRAINT po_kv UNIQUE (k, v)) PARTITION BY RANGE (k); CREATE TABLE po1 PARTITION OF po FOR VALUES FROM (0) TO (10); CREATE TABLE po2 PARTITION OF po FOR VALUES FROM (10) TO (20) PARTITION BY LIST (k); CREATE TABLE po2a PARTITION OF po2 FOR VALUES IN (10, 11); CREATE TABLE po2b PARTITION OF po2 DEFAULT
+
+statement ok
+PREPARE up (int, int, int, int) AS INSERT INTO po AS t VALUES ($1, $2) ON CONFLICT (k) DO UPDATE SET v = $3 WHERE t.k > $4 RETURNING k, v
+
+query
+EXECUTE up (1, 1, 7, 0)
+----
+k:int4 | v:int4
+1 | 1
+
+query
+EXECUTE up (1, 1, 7, 0)
+----
+k:int4 | v:int4
+1 | 7
+
+query
+EXECUTE up (1, 1, 8, 5)
+----
+k:int4 | v:int4
+
+# The constraint of the partitioned table
+query
+INSERT INTO po VALUES (1, 5), (10, 5), (12, 5) ON CONFLICT ON CONSTRAINT po_pkey DO UPDATE SET v = excluded.v + 1 RETURNING k, v
+----
+k:int4 | v:int4
+1 | 6
+10 | 5
+12 | 5
+
+query
+INSERT INTO po VALUES (1, 5), (10, 5), (12, 5) ON CONFLICT ON CONSTRAINT po_pkey DO UPDATE SET v = excluded.v + 1 RETURNING k, v
+----
+k:int4 | v:int4
+1 | 6
+10 | 6
+12 | 6
+
+statement ok
+INSERT INTO po VALUES (12, 6) ON CONFLICT ON CONSTRAINT po_kv DO NOTHING
+
+statement error 23505 duplicate key value violates unique constraint "po2b_pkey"
+INSERT INTO po VALUES (12, 7) ON CONFLICT ON CONSTRAINT po_kv DO NOTHING
+
+statement ok
+INSERT INTO po2 VALUES (10, 9) ON CONFLICT ON CONSTRAINT po2_pkey DO UPDATE SET v = 0
+
+query
+SELECT tableoid::regclass::text AS part, k, v FROM po ORDER BY k
+----
+part:text | k:int4 | v:int4
+po1 | 1 | 6
+po2a | 10 | 0
+po2b | 12 | 6
+
+# It is no name for a partition, nor a partition's for it
+statement error 42704 constraint "po_pkey" for table "po1" does not exist
+INSERT INTO po1 VALUES (1, 5) ON CONFLICT ON CONSTRAINT po_pkey DO NOTHING
+
+statement error 42704 constraint "po1_pkey" for table "po" does not exist
+INSERT INTO po VALUES (1, 5) ON CONFLICT ON CONSTRAINT po1_pkey DO NOTHING
+
+# A clause no index fits, also without rows
+statement error 42P10 there is no unique or exclusion constraint matching the ON CONFLICT specification
+INSERT INTO po VALUES (1, 5) ON CONFLICT (v) DO NOTHING
+
+statement error 42P10 there is no unique or exclusion constraint matching the ON CONFLICT specification
+INSERT INTO po SELECT 1, 5 WHERE false ON CONFLICT (v) DO NOTHING
