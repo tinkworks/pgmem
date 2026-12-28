@@ -2,7 +2,8 @@
 # label is added, and about one event in a hundred never reaches it; the work then waited for the hourly run.
 #   1. A worker's label (cloud-dispatch, -repair, -review, -triage) that no worker took within two minutes, or a
 #      cloud-tick that no pass took within five, is taken off and added again: a new event. At most three times
-#      in a row; after that the label stays, and travel-cycle.sh's stale rule has it.
+#      in a row, each wait longer than the last; after that the label stays, and travel-cycle.sh's stale rule has it.
+#      ci-tick.yml adds cloud-tick as github-actions too: a CI tick on top of one that no pass took counts as a try.
 #   2. An issue that gets cloud-ready ticks one open pull request, since no issue event starts the orchestrator.
 # It runs when a pass has added a worker's label (repository_dispatch, from travel-cycle.sh), when CI or the App
 # broker finishes, and every ten minutes, which GitHub may delay by hours: the schedule is only the backstop.
@@ -23,7 +24,8 @@ on:
   workflow_dispatch:
 permissions: {}
 concurrency:
-  # One runs and one waits; a newer one replaces the one that waits, and sees everything it would have.
+  # One runs and one waits; a newer one replaces the one that waits, and sees everything it would have: a sweep
+  # reads every item, and a cloud-ready run waits for the triage of every cloud-ready issue, not only its own.
   # The labels that start nothing have a group of their own, or one of them would replace a cloud-ready that waits.
   group: travel-sweep-${{ github.event_name }}-${{ github.event_name != 'issues' || github.event.label.name == 'cloud-ready' }}
   cancel-in-progress: false
@@ -42,7 +44,6 @@ jobs:
           REPO: ${{ github.repository }}
           EVENT: ${{ github.event_name }}
           PAUSE: "125" # seconds a worker has to take its label
-          ISSUE: ${{ github.event.issue.number }}
         run: |
           set -euo pipefail
           labels="repos/$REPO/issues"
@@ -71,10 +72,14 @@ jobs:
                  elif ($busy | length) == 1 and ($work | index($busy[0])) then $busy[0] else empty end) as $l
               | [$events[] | select(.label.name == $l)] as $e
               | ([$e[] | select(.__typename == "LabeledEvent")] | last | .createdAt // empty | fromdateiso8601) as $at
-              # Adds by Actions since anybody else touched the label: how often it was tried already.
+              # Adds by Actions since anybody else touched the label: how often it was tried already. A tick that
+              # ci-tick.yml added is the first of them, and no try.
               | ([$e[] | .actor.login == "github-actions"] | rindex(false) // -1) as $other
-              | ([$e[$other + 1:][] | select(.__typename == "LabeledEvent")] | length) as $tries
-              | select($now - $at >= (if $l == "cloud-tick" then 300 else 120 end) and $tries < 3)
+              | ([$e[$other + 1:][] | select(.__typename == "LabeledEvent")] | length
+                 - (if $other >= 0 and $e[$other].__typename == "LabeledEvent" then 0 else 1 end)) as $tries
+              # The second wait is five times the first and the third fifteen times: when many sessions start at once
+              # they queue for minutes, and every label added again is one more in that queue.
+              | select($tries < 3 and $now - $at >= (if $l == "cloud-tick" then 300 else 120 end) * [1, 5, 15][$tries])
               | "\($n) \($l)"'
           }
           # A label that is off and not back on is lost: nothing would look for it again. So try for a minute.
@@ -125,8 +130,10 @@ jobs:
           if [ "$EVENT" = issues ]; then
             sleep 20 # triage labels several issues in a row, and one pass takes them all
             # No pass dispatches an issue while its triage still runs (the main-red issue's comes after the label).
+            # Every cloud-ready issue counts: this run may have replaced the one that waited for another issue.
             for _ in $(seq 20); do
-              on=$(gh api "$labels/$ISSUE/labels?per_page=100" --jq '[.[].name | select(startswith("cloud-triag"))] | join(" ")') || on=unread
+              on=$(gh api "$labels?state=open&labels=cloud-ready&sort=updated&per_page=100" --jq '[.[]
+                | select(any(.labels[].name; startswith("cloud-triag"))) | .number] | join(" ")') || on=unread
               if [ -z "$on" ]; then break; fi
               sleep 30
             done
