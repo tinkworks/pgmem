@@ -1,0 +1,3936 @@
+# Views, materialized views and SQL-standard bodies store the relations they read and write as OIDs: they follow one
+# that is renamed or moved, or whose schema is renamed, and do not take another one that gets the old name (#404).
+# Without an alias, a relation keeps the name it was written with for the columns, and prints with its new one.
+
+# plain view
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT * FROM t
+
+statement ok
+ALTER TABLE app.t RENAME TO "T 2"
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4 | b:text
+1 | x
+2 | y
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a,\n    b\n   FROM "T 2";
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT * FROM t
+
+statement ok
+ALTER TABLE app.t RENAME TO z; CREATE TABLE app.t (a int, b text); INSERT INTO app.t VALUES (77, 'new')
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4 | b:text
+1 | x
+2 | y
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a,\n    b\n   FROM z;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT * FROM t
+
+statement ok
+ALTER TABLE app.t RENAME TO tmp; ALTER TABLE app.u RENAME TO t; ALTER TABLE app.tmp RENAME TO u
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4 | b:text
+1 | x
+2 | y
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a,\n    b\n   FROM u;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT * FROM t
+
+statement ok
+ALTER TABLE app.t SET SCHEMA other
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4 | b:text
+1 | x
+2 | y
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a,\n    b\n   FROM other.t;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT * FROM t
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; CREATE SCHEMA app; CREATE TABLE app.t (a int, b text)
+
+query rowsort
+SELECT * FROM app2.v
+----
+a:int4 | b:text
+1 | x
+2 | y
+
+query rowsort
+SELECT pg_get_viewdef('app2.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a,\n    b\n   FROM app2.t;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT * FROM t
+
+statement ok
+ALTER TABLE app.t RENAME TO z; ALTER TABLE app.z RENAME TO t
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4 | b:text
+1 | x
+2 | y
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a,\n    b\n   FROM t;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# qualified columns
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT t.a, t.b AS c FROM app.t WHERE t.a > 0 ORDER BY t.a
+
+statement ok
+ALTER TABLE app.t RENAME TO "T 2"
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4 | c:text
+1 | x
+2 | y
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a,\n    b AS c\n   FROM "T 2"\n  WHERE (a > 0)\n  ORDER BY a;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT t.a, t.b AS c FROM app.t WHERE t.a > 0 ORDER BY t.a
+
+statement ok
+ALTER TABLE app.t RENAME TO z; CREATE TABLE app.t (a int, b text); INSERT INTO app.t VALUES (77, 'new')
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4 | c:text
+1 | x
+2 | y
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a,\n    b AS c\n   FROM z\n  WHERE (a > 0)\n  ORDER BY a;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT t.a, t.b AS c FROM app.t WHERE t.a > 0 ORDER BY t.a
+
+statement ok
+ALTER TABLE app.t RENAME TO tmp; ALTER TABLE app.u RENAME TO t; ALTER TABLE app.tmp RENAME TO u
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4 | c:text
+1 | x
+2 | y
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a,\n    b AS c\n   FROM u\n  WHERE (a > 0)\n  ORDER BY a;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT t.a, t.b AS c FROM app.t WHERE t.a > 0 ORDER BY t.a
+
+statement ok
+ALTER TABLE app.t SET SCHEMA other
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4 | c:text
+1 | x
+2 | y
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a,\n    b AS c\n   FROM other.t\n  WHERE (a > 0)\n  ORDER BY a;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT t.a, t.b AS c FROM app.t WHERE t.a > 0 ORDER BY t.a
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; CREATE SCHEMA app; CREATE TABLE app.t (a int, b text)
+
+query rowsort
+SELECT * FROM app2.v
+----
+a:int4 | c:text
+1 | x
+2 | y
+
+query rowsort
+SELECT pg_get_viewdef('app2.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a,\n    b AS c\n   FROM app2.t\n  WHERE (a > 0)\n  ORDER BY a;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT t.a, t.b AS c FROM app.t WHERE t.a > 0 ORDER BY t.a
+
+statement ok
+ALTER TABLE app.t RENAME TO z; ALTER TABLE app.z RENAME TO t
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4 | c:text
+1 | x
+2 | y
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a,\n    b AS c\n   FROM t\n  WHERE (a > 0)\n  ORDER BY a;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# alias
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT x.a, t.b FROM t x JOIN t ON t.a = x.a
+
+statement ok
+ALTER TABLE app.t RENAME TO "T 2"
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4 | b:text
+1 | x
+2 | y
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT x.a,\n    "T 2".b\n   FROM ("T 2" x\n     JOIN "T 2" ON (("T 2".a = x.a)));
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT x.a, t.b FROM t x JOIN t ON t.a = x.a
+
+statement ok
+ALTER TABLE app.t RENAME TO z; CREATE TABLE app.t (a int, b text); INSERT INTO app.t VALUES (77, 'new')
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4 | b:text
+1 | x
+2 | y
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT x.a,\n    z.b\n   FROM (z x\n     JOIN z ON ((z.a = x.a)));
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT x.a, t.b FROM t x JOIN t ON t.a = x.a
+
+statement ok
+ALTER TABLE app.t RENAME TO tmp; ALTER TABLE app.u RENAME TO t; ALTER TABLE app.tmp RENAME TO u
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4 | b:text
+1 | x
+2 | y
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT x.a,\n    u.b\n   FROM (u x\n     JOIN u ON ((u.a = x.a)));
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT x.a, t.b FROM t x JOIN t ON t.a = x.a
+
+statement ok
+ALTER TABLE app.t SET SCHEMA other
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4 | b:text
+1 | x
+2 | y
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT x.a,\n    t.b\n   FROM (other.t x\n     JOIN other.t ON ((t.a = x.a)));
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT x.a, t.b FROM t x JOIN t ON t.a = x.a
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; CREATE SCHEMA app; CREATE TABLE app.t (a int, b text)
+
+query rowsort
+SELECT * FROM app2.v
+----
+a:int4 | b:text
+1 | x
+2 | y
+
+query rowsort
+SELECT pg_get_viewdef('app2.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT x.a,\n    t.b\n   FROM (app2.t x\n     JOIN app2.t ON ((t.a = x.a)));
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT x.a, t.b FROM t x JOIN t ON t.a = x.a
+
+statement ok
+ALTER TABLE app.t RENAME TO z; ALTER TABLE app.z RENAME TO t
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4 | b:text
+1 | x
+2 | y
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT x.a,\n    t.b\n   FROM (t x\n     JOIN t ON ((t.a = x.a)));
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# alias that is the name
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT t.a FROM t AS t(a, bb)
+
+statement ok
+ALTER TABLE app.t RENAME TO "T 2"
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4
+1
+2
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a\n   FROM "T 2" t(a, bb);
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT t.a FROM t AS t(a, bb)
+
+statement ok
+ALTER TABLE app.t RENAME TO z; CREATE TABLE app.t (a int, b text); INSERT INTO app.t VALUES (77, 'new')
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4
+1
+2
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a\n   FROM z t(a, bb);
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT t.a FROM t AS t(a, bb)
+
+statement ok
+ALTER TABLE app.t RENAME TO tmp; ALTER TABLE app.u RENAME TO t; ALTER TABLE app.tmp RENAME TO u
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4
+1
+2
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a\n   FROM u t(a, bb);
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT t.a FROM t AS t(a, bb)
+
+statement ok
+ALTER TABLE app.t SET SCHEMA other
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4
+1
+2
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a\n   FROM other.t t(a, bb);
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT t.a FROM t AS t(a, bb)
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; CREATE SCHEMA app; CREATE TABLE app.t (a int, b text)
+
+query rowsort
+SELECT * FROM app2.v
+----
+a:int4
+1
+2
+
+query rowsort
+SELECT pg_get_viewdef('app2.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a\n   FROM app2.t t(a, bb);
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT t.a FROM t AS t(a, bb)
+
+statement ok
+ALTER TABLE app.t RENAME TO z; ALTER TABLE app.z RENAME TO t
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4
+1
+2
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a\n   FROM t t(a, bb);
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# join
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT t.a, u.b FROM t LEFT JOIN u USING (a)
+
+statement ok
+ALTER TABLE app.t RENAME TO "T 2"
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4 | b:text
+1 | ux
+2 | NULL
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT "T 2".a,\n    u.b\n   FROM ("T 2"\n     LEFT JOIN u USING (a));
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT t.a, u.b FROM t LEFT JOIN u USING (a)
+
+statement ok
+ALTER TABLE app.t RENAME TO z; CREATE TABLE app.t (a int, b text); INSERT INTO app.t VALUES (77, 'new')
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4 | b:text
+1 | ux
+2 | NULL
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT z.a,\n    u.b\n   FROM (z\n     LEFT JOIN u USING (a));
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT t.a, u.b FROM t LEFT JOIN u USING (a)
+
+statement ok
+ALTER TABLE app.t RENAME TO tmp; ALTER TABLE app.u RENAME TO t; ALTER TABLE app.tmp RENAME TO u
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4 | b:text
+1 | ux
+2 | NULL
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT u.a,\n    t.b\n   FROM (u\n     LEFT JOIN t USING (a));
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT t.a, u.b FROM t LEFT JOIN u USING (a)
+
+statement ok
+ALTER TABLE app.t SET SCHEMA other
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4 | b:text
+1 | ux
+2 | NULL
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT t.a,\n    u.b\n   FROM (other.t\n     LEFT JOIN u USING (a));
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT t.a, u.b FROM t LEFT JOIN u USING (a)
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; CREATE SCHEMA app; CREATE TABLE app.t (a int, b text)
+
+query rowsort
+SELECT * FROM app2.v
+----
+a:int4 | b:text
+1 | ux
+2 | NULL
+
+query rowsort
+SELECT pg_get_viewdef('app2.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT t.a,\n    u.b\n   FROM (app2.t\n     LEFT JOIN app2.u USING (a));
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT t.a, u.b FROM t LEFT JOIN u USING (a)
+
+statement ok
+ALTER TABLE app.t RENAME TO z; ALTER TABLE app.z RENAME TO t
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4 | b:text
+1 | ux
+2 | NULL
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT t.a,\n    u.b\n   FROM (t\n     LEFT JOIN u USING (a));
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# subqueries
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT (SELECT max(t.a) FROM t) AS m, u.a FROM u WHERE EXISTS (SELECT 1 FROM t WHERE t.a = u.a) AND u.a IN (SELECT a FROM t)
+
+statement ok
+ALTER TABLE app.t RENAME TO "T 2"
+
+query rowsort
+SELECT * FROM app.v
+----
+m:int4 | a:int4
+2 | 1
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT ( SELECT max("T 2".a) AS max\n           FROM "T 2") AS m,\n    a\n   FROM u\n  WHERE ((EXISTS ( SELECT 1\n           FROM "T 2"\n          WHERE ("T 2".a = u.a))) AND (a IN ( SELECT "T 2".a\n           FROM "T 2")));
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT (SELECT max(t.a) FROM t) AS m, u.a FROM u WHERE EXISTS (SELECT 1 FROM t WHERE t.a = u.a) AND u.a IN (SELECT a FROM t)
+
+statement ok
+ALTER TABLE app.t RENAME TO z; CREATE TABLE app.t (a int, b text); INSERT INTO app.t VALUES (77, 'new')
+
+query rowsort
+SELECT * FROM app.v
+----
+m:int4 | a:int4
+2 | 1
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT ( SELECT max(z.a) AS max\n           FROM z) AS m,\n    a\n   FROM u\n  WHERE ((EXISTS ( SELECT 1\n           FROM z\n          WHERE (z.a = u.a))) AND (a IN ( SELECT z.a\n           FROM z)));
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT (SELECT max(t.a) FROM t) AS m, u.a FROM u WHERE EXISTS (SELECT 1 FROM t WHERE t.a = u.a) AND u.a IN (SELECT a FROM t)
+
+statement ok
+ALTER TABLE app.t RENAME TO tmp; ALTER TABLE app.u RENAME TO t; ALTER TABLE app.tmp RENAME TO u
+
+query rowsort
+SELECT * FROM app.v
+----
+m:int4 | a:int4
+2 | 1
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT ( SELECT max(u.a) AS max\n           FROM u) AS m,\n    a\n   FROM t\n  WHERE ((EXISTS ( SELECT 1\n           FROM u\n          WHERE (u.a = t.a))) AND (a IN ( SELECT u.a\n           FROM u)));
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT (SELECT max(t.a) FROM t) AS m, u.a FROM u WHERE EXISTS (SELECT 1 FROM t WHERE t.a = u.a) AND u.a IN (SELECT a FROM t)
+
+statement ok
+ALTER TABLE app.t SET SCHEMA other
+
+query rowsort
+SELECT * FROM app.v
+----
+m:int4 | a:int4
+2 | 1
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT ( SELECT max(t.a) AS max\n           FROM other.t) AS m,\n    a\n   FROM u\n  WHERE ((EXISTS ( SELECT 1\n           FROM other.t\n          WHERE (t.a = u.a))) AND (a IN ( SELECT t.a\n           FROM other.t)));
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT (SELECT max(t.a) FROM t) AS m, u.a FROM u WHERE EXISTS (SELECT 1 FROM t WHERE t.a = u.a) AND u.a IN (SELECT a FROM t)
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; CREATE SCHEMA app; CREATE TABLE app.t (a int, b text)
+
+query rowsort
+SELECT * FROM app2.v
+----
+m:int4 | a:int4
+2 | 1
+
+query rowsort
+SELECT pg_get_viewdef('app2.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT ( SELECT max(t.a) AS max\n           FROM app2.t) AS m,\n    a\n   FROM app2.u\n  WHERE ((EXISTS ( SELECT 1\n           FROM app2.t\n          WHERE (t.a = u.a))) AND (a IN ( SELECT t.a\n           FROM app2.t)));
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT (SELECT max(t.a) FROM t) AS m, u.a FROM u WHERE EXISTS (SELECT 1 FROM t WHERE t.a = u.a) AND u.a IN (SELECT a FROM t)
+
+statement ok
+ALTER TABLE app.t RENAME TO z; ALTER TABLE app.z RENAME TO t
+
+query rowsort
+SELECT * FROM app.v
+----
+m:int4 | a:int4
+2 | 1
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT ( SELECT max(t.a) AS max\n           FROM t) AS m,\n    a\n   FROM u\n  WHERE ((EXISTS ( SELECT 1\n           FROM t\n          WHERE (t.a = u.a))) AND (a IN ( SELECT t.a\n           FROM t)));
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# WITH query of the same name
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS WITH t AS (SELECT a + 10 AS a FROM app.t) SELECT * FROM t UNION ALL SELECT a FROM app.t
+
+statement ok
+ALTER TABLE app.t RENAME TO "T 2"
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4
+11
+12
+1
+2
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ WITH t AS (\n         SELECT ("T 2".a + 10) AS a\n           FROM "T 2"\n        )\n SELECT t.a\n   FROM t\nUNION ALL\n SELECT "T 2".a\n   FROM "T 2";
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS WITH t AS (SELECT a + 10 AS a FROM app.t) SELECT * FROM t UNION ALL SELECT a FROM app.t
+
+statement ok
+ALTER TABLE app.t RENAME TO z; CREATE TABLE app.t (a int, b text); INSERT INTO app.t VALUES (77, 'new')
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4
+11
+12
+1
+2
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ WITH t AS (\n         SELECT (z.a + 10) AS a\n           FROM z\n        )\n SELECT t.a\n   FROM t\nUNION ALL\n SELECT z.a\n   FROM z;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS WITH t AS (SELECT a + 10 AS a FROM app.t) SELECT * FROM t UNION ALL SELECT a FROM app.t
+
+statement ok
+ALTER TABLE app.t RENAME TO tmp; ALTER TABLE app.u RENAME TO t; ALTER TABLE app.tmp RENAME TO u
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4
+11
+12
+1
+2
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ WITH t AS (\n         SELECT (u.a + 10) AS a\n           FROM u\n        )\n SELECT t.a\n   FROM t\nUNION ALL\n SELECT u.a\n   FROM u;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS WITH t AS (SELECT a + 10 AS a FROM app.t) SELECT * FROM t UNION ALL SELECT a FROM app.t
+
+statement ok
+ALTER TABLE app.t SET SCHEMA other
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4
+11
+12
+1
+2
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ WITH t AS (\n         SELECT (t.a + 10) AS a\n           FROM other.t\n        )\n SELECT t.a\n   FROM t\nUNION ALL\n SELECT t.a\n   FROM other.t;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS WITH t AS (SELECT a + 10 AS a FROM app.t) SELECT * FROM t UNION ALL SELECT a FROM app.t
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; CREATE SCHEMA app; CREATE TABLE app.t (a int, b text)
+
+query rowsort
+SELECT * FROM app2.v
+----
+a:int4
+11
+12
+1
+2
+
+query rowsort
+SELECT pg_get_viewdef('app2.v'::regclass)
+----
+pg_get_viewdef:text
+ WITH t AS (\n         SELECT (t.a + 10) AS a\n           FROM app2.t\n        )\n SELECT t.a\n   FROM t\nUNION ALL\n SELECT t.a\n   FROM app2.t;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS WITH t AS (SELECT a + 10 AS a FROM app.t) SELECT * FROM t UNION ALL SELECT a FROM app.t
+
+statement ok
+ALTER TABLE app.t RENAME TO z; ALTER TABLE app.z RENAME TO t
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4
+11
+12
+1
+2
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ WITH t AS (\n         SELECT (t.a + 10) AS a\n           FROM app.t\n        )\n SELECT t.a\n   FROM t\nUNION ALL\n SELECT t.a\n   FROM app.t;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# recursive WITH query
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS WITH RECURSIVE r(a) AS (SELECT min(a) FROM t UNION ALL SELECT r.a + 1 FROM r JOIN t ON t.a = r.a) SELECT a FROM r
+
+statement ok
+ALTER TABLE app.t RENAME TO "T 2"
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4
+1
+2
+3
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ WITH RECURSIVE r(a) AS (\n         SELECT min("T 2".a) AS min\n           FROM "T 2"\n        UNION ALL\n         SELECT (r_1.a + 1)\n           FROM (r r_1\n             JOIN "T 2" ON (("T 2".a = r_1.a)))\n        )\n SELECT a\n   FROM r;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS WITH RECURSIVE r(a) AS (SELECT min(a) FROM t UNION ALL SELECT r.a + 1 FROM r JOIN t ON t.a = r.a) SELECT a FROM r
+
+statement ok
+ALTER TABLE app.t RENAME TO z; CREATE TABLE app.t (a int, b text); INSERT INTO app.t VALUES (77, 'new')
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4
+1
+2
+3
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ WITH RECURSIVE r(a) AS (\n         SELECT min(z.a) AS min\n           FROM z\n        UNION ALL\n         SELECT (r_1.a + 1)\n           FROM (r r_1\n             JOIN z ON ((z.a = r_1.a)))\n        )\n SELECT a\n   FROM r;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS WITH RECURSIVE r(a) AS (SELECT min(a) FROM t UNION ALL SELECT r.a + 1 FROM r JOIN t ON t.a = r.a) SELECT a FROM r
+
+statement ok
+ALTER TABLE app.t RENAME TO tmp; ALTER TABLE app.u RENAME TO t; ALTER TABLE app.tmp RENAME TO u
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4
+1
+2
+3
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ WITH RECURSIVE r(a) AS (\n         SELECT min(u.a) AS min\n           FROM u\n        UNION ALL\n         SELECT (r_1.a + 1)\n           FROM (r r_1\n             JOIN u ON ((u.a = r_1.a)))\n        )\n SELECT a\n   FROM r;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS WITH RECURSIVE r(a) AS (SELECT min(a) FROM t UNION ALL SELECT r.a + 1 FROM r JOIN t ON t.a = r.a) SELECT a FROM r
+
+statement ok
+ALTER TABLE app.t SET SCHEMA other
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4
+1
+2
+3
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ WITH RECURSIVE r(a) AS (\n         SELECT min(t.a) AS min\n           FROM other.t\n        UNION ALL\n         SELECT (r_1.a + 1)\n           FROM (r r_1\n             JOIN other.t ON ((t.a = r_1.a)))\n        )\n SELECT a\n   FROM r;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS WITH RECURSIVE r(a) AS (SELECT min(a) FROM t UNION ALL SELECT r.a + 1 FROM r JOIN t ON t.a = r.a) SELECT a FROM r
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; CREATE SCHEMA app; CREATE TABLE app.t (a int, b text)
+
+query rowsort
+SELECT * FROM app2.v
+----
+a:int4
+1
+2
+3
+
+query rowsort
+SELECT pg_get_viewdef('app2.v'::regclass)
+----
+pg_get_viewdef:text
+ WITH RECURSIVE r(a) AS (\n         SELECT min(t.a) AS min\n           FROM app2.t\n        UNION ALL\n         SELECT (r_1.a + 1)\n           FROM (r r_1\n             JOIN app2.t ON ((t.a = r_1.a)))\n        )\n SELECT a\n   FROM r;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS WITH RECURSIVE r(a) AS (SELECT min(a) FROM t UNION ALL SELECT r.a + 1 FROM r JOIN t ON t.a = r.a) SELECT a FROM r
+
+statement ok
+ALTER TABLE app.t RENAME TO z; ALTER TABLE app.z RENAME TO t
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4
+1
+2
+3
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ WITH RECURSIVE r(a) AS (\n         SELECT min(t.a) AS min\n           FROM t\n        UNION ALL\n         SELECT (r_1.a + 1)\n           FROM (r r_1\n             JOIN t ON ((t.a = r_1.a)))\n        )\n SELECT a\n   FROM r;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# whole row
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT (t).b AS c, t.* FROM t
+
+statement ok
+ALTER TABLE app.t RENAME TO "T 2"
+
+query rowsort
+SELECT * FROM app.v
+----
+c:text | a:int4 | b:text
+x | 1 | x
+y | 2 | y
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT b AS c,\n    a,\n    b\n   FROM "T 2";
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT (t).b AS c, t.* FROM t
+
+statement ok
+ALTER TABLE app.t RENAME TO z; CREATE TABLE app.t (a int, b text); INSERT INTO app.t VALUES (77, 'new')
+
+query rowsort
+SELECT * FROM app.v
+----
+c:text | a:int4 | b:text
+x | 1 | x
+y | 2 | y
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT b AS c,\n    a,\n    b\n   FROM z;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT (t).b AS c, t.* FROM t
+
+statement ok
+ALTER TABLE app.t RENAME TO tmp; ALTER TABLE app.u RENAME TO t; ALTER TABLE app.tmp RENAME TO u
+
+query rowsort
+SELECT * FROM app.v
+----
+c:text | a:int4 | b:text
+x | 1 | x
+y | 2 | y
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT b AS c,\n    a,\n    b\n   FROM u;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT (t).b AS c, t.* FROM t
+
+statement ok
+ALTER TABLE app.t SET SCHEMA other
+
+query rowsort
+SELECT * FROM app.v
+----
+c:text | a:int4 | b:text
+x | 1 | x
+y | 2 | y
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT b AS c,\n    a,\n    b\n   FROM other.t;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT (t).b AS c, t.* FROM t
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; CREATE SCHEMA app; CREATE TABLE app.t (a int, b text)
+
+query rowsort
+SELECT * FROM app2.v
+----
+c:text | a:int4 | b:text
+x | 1 | x
+y | 2 | y
+
+query rowsort
+SELECT pg_get_viewdef('app2.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT b AS c,\n    a,\n    b\n   FROM app2.t;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT (t).b AS c, t.* FROM t
+
+statement ok
+ALTER TABLE app.t RENAME TO z; ALTER TABLE app.z RENAME TO t
+
+query rowsort
+SELECT * FROM app.v
+----
+c:text | a:int4 | b:text
+x | 1 | x
+y | 2 | y
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT b AS c,\n    a,\n    b\n   FROM t;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# lateral
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT u.a, l.b FROM u, LATERAL (SELECT t.b FROM t WHERE t.a = u.a) l
+
+statement ok
+ALTER TABLE app.t RENAME TO "T 2"
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4 | b:text
+1 | x
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT u.a,\n    l.b\n   FROM u,\n    LATERAL ( SELECT "T 2".b\n           FROM "T 2"\n          WHERE ("T 2".a = u.a)) l;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT u.a, l.b FROM u, LATERAL (SELECT t.b FROM t WHERE t.a = u.a) l
+
+statement ok
+ALTER TABLE app.t RENAME TO z; CREATE TABLE app.t (a int, b text); INSERT INTO app.t VALUES (77, 'new')
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4 | b:text
+1 | x
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT u.a,\n    l.b\n   FROM u,\n    LATERAL ( SELECT z.b\n           FROM z\n          WHERE (z.a = u.a)) l;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT u.a, l.b FROM u, LATERAL (SELECT t.b FROM t WHERE t.a = u.a) l
+
+statement ok
+ALTER TABLE app.t RENAME TO tmp; ALTER TABLE app.u RENAME TO t; ALTER TABLE app.tmp RENAME TO u
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4 | b:text
+1 | x
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT t.a,\n    l.b\n   FROM t,\n    LATERAL ( SELECT u.b\n           FROM u\n          WHERE (u.a = t.a)) l;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT u.a, l.b FROM u, LATERAL (SELECT t.b FROM t WHERE t.a = u.a) l
+
+statement ok
+ALTER TABLE app.t SET SCHEMA other
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4 | b:text
+1 | x
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT u.a,\n    l.b\n   FROM u,\n    LATERAL ( SELECT t.b\n           FROM other.t\n          WHERE (t.a = u.a)) l;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT u.a, l.b FROM u, LATERAL (SELECT t.b FROM t WHERE t.a = u.a) l
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; CREATE SCHEMA app; CREATE TABLE app.t (a int, b text)
+
+query rowsort
+SELECT * FROM app2.v
+----
+a:int4 | b:text
+1 | x
+
+query rowsort
+SELECT pg_get_viewdef('app2.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT u.a,\n    l.b\n   FROM app2.u,\n    LATERAL ( SELECT t.b\n           FROM app2.t\n          WHERE (t.a = u.a)) l;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT u.a, l.b FROM u, LATERAL (SELECT t.b FROM t WHERE t.a = u.a) l
+
+statement ok
+ALTER TABLE app.t RENAME TO z; ALTER TABLE app.z RENAME TO t
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4 | b:text
+1 | x
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT u.a,\n    l.b\n   FROM u,\n    LATERAL ( SELECT t.b\n           FROM t\n          WHERE (t.a = u.a)) l;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# locking clause
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT t.a FROM t FOR UPDATE OF t
+
+statement ok
+ALTER TABLE app.t RENAME TO "T 2"
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4
+1
+2
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a\n   FROM "T 2"\n FOR UPDATE OF "T 2";
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT t.a FROM t FOR UPDATE OF t
+
+statement ok
+ALTER TABLE app.t RENAME TO z; CREATE TABLE app.t (a int, b text); INSERT INTO app.t VALUES (77, 'new')
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4
+1
+2
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a\n   FROM z\n FOR UPDATE OF z;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT t.a FROM t FOR UPDATE OF t
+
+statement ok
+ALTER TABLE app.t RENAME TO tmp; ALTER TABLE app.u RENAME TO t; ALTER TABLE app.tmp RENAME TO u
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4
+1
+2
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a\n   FROM u\n FOR UPDATE OF u;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT t.a FROM t FOR UPDATE OF t
+
+statement ok
+ALTER TABLE app.t SET SCHEMA other
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4
+1
+2
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a\n   FROM other.t\n FOR UPDATE OF t;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT t.a FROM t FOR UPDATE OF t
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; CREATE SCHEMA app; CREATE TABLE app.t (a int, b text)
+
+query rowsort
+SELECT * FROM app2.v
+----
+a:int4
+1
+2
+
+query rowsort
+SELECT pg_get_viewdef('app2.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a\n   FROM app2.t\n FOR UPDATE OF t;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT t.a FROM t FOR UPDATE OF t
+
+statement ok
+ALTER TABLE app.t RENAME TO z; ALTER TABLE app.z RENAME TO t
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4
+1
+2
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a\n   FROM t\n FOR UPDATE OF t;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# ONLY and sample
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT t.a FROM ONLY t TABLESAMPLE bernoulli (100)
+
+statement ok
+ALTER TABLE app.t RENAME TO "T 2"
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4
+1
+2
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a\n   FROM ONLY "T 2" TABLESAMPLE bernoulli (100);
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT t.a FROM ONLY t TABLESAMPLE bernoulli (100)
+
+statement ok
+ALTER TABLE app.t RENAME TO z; CREATE TABLE app.t (a int, b text); INSERT INTO app.t VALUES (77, 'new')
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4
+1
+2
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a\n   FROM ONLY z TABLESAMPLE bernoulli (100);
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT t.a FROM ONLY t TABLESAMPLE bernoulli (100)
+
+statement ok
+ALTER TABLE app.t RENAME TO tmp; ALTER TABLE app.u RENAME TO t; ALTER TABLE app.tmp RENAME TO u
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4
+1
+2
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a\n   FROM ONLY u TABLESAMPLE bernoulli (100);
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT t.a FROM ONLY t TABLESAMPLE bernoulli (100)
+
+statement ok
+ALTER TABLE app.t SET SCHEMA other
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4
+1
+2
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a\n   FROM ONLY other.t TABLESAMPLE bernoulli (100);
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT t.a FROM ONLY t TABLESAMPLE bernoulli (100)
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; CREATE SCHEMA app; CREATE TABLE app.t (a int, b text)
+
+query rowsort
+SELECT * FROM app2.v
+----
+a:int4
+1
+2
+
+query rowsort
+SELECT pg_get_viewdef('app2.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a\n   FROM ONLY app2.t TABLESAMPLE bernoulli (100);
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT t.a FROM ONLY t TABLESAMPLE bernoulli (100)
+
+statement ok
+ALTER TABLE app.t RENAME TO z; ALTER TABLE app.z RENAME TO t
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4
+1
+2
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a\n   FROM ONLY t TABLESAMPLE bernoulli (100);
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# view over a view
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT t.a FROM t; CREATE VIEW app.w AS SELECT v.a FROM v
+
+statement ok
+ALTER TABLE app.t RENAME TO "T 2"
+
+query rowsort
+SELECT * FROM app.w
+----
+a:int4
+1
+2
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass), pg_get_viewdef('app.w'::regclass)
+----
+pg_get_viewdef:text | pg_get_viewdef:text
+ SELECT a\n   FROM "T 2"; |  SELECT a\n   FROM v;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT t.a FROM t; CREATE VIEW app.w AS SELECT v.a FROM v
+
+statement ok
+ALTER TABLE app.t RENAME TO z; CREATE TABLE app.t (a int, b text); INSERT INTO app.t VALUES (77, 'new')
+
+query rowsort
+SELECT * FROM app.w
+----
+a:int4
+1
+2
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass), pg_get_viewdef('app.w'::regclass)
+----
+pg_get_viewdef:text | pg_get_viewdef:text
+ SELECT a\n   FROM z; |  SELECT a\n   FROM v;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT t.a FROM t; CREATE VIEW app.w AS SELECT v.a FROM v
+
+statement ok
+ALTER TABLE app.t RENAME TO tmp; ALTER TABLE app.u RENAME TO t; ALTER TABLE app.tmp RENAME TO u
+
+query rowsort
+SELECT * FROM app.w
+----
+a:int4
+1
+2
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass), pg_get_viewdef('app.w'::regclass)
+----
+pg_get_viewdef:text | pg_get_viewdef:text
+ SELECT a\n   FROM u; |  SELECT a\n   FROM v;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT t.a FROM t; CREATE VIEW app.w AS SELECT v.a FROM v
+
+statement ok
+ALTER TABLE app.t SET SCHEMA other
+
+query rowsort
+SELECT * FROM app.w
+----
+a:int4
+1
+2
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass), pg_get_viewdef('app.w'::regclass)
+----
+pg_get_viewdef:text | pg_get_viewdef:text
+ SELECT a\n   FROM other.t; |  SELECT a\n   FROM v;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT t.a FROM t; CREATE VIEW app.w AS SELECT v.a FROM v
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; CREATE SCHEMA app; CREATE TABLE app.t (a int, b text)
+
+query rowsort
+SELECT * FROM app2.w
+----
+a:int4
+1
+2
+
+query rowsort
+SELECT pg_get_viewdef('app2.v'::regclass), pg_get_viewdef('app2.w'::regclass)
+----
+pg_get_viewdef:text | pg_get_viewdef:text
+ SELECT a\n   FROM app2.t; |  SELECT a\n   FROM app2.v;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT t.a FROM t; CREATE VIEW app.w AS SELECT v.a FROM v
+
+statement ok
+ALTER TABLE app.t RENAME TO z; ALTER TABLE app.z RENAME TO t
+
+query rowsort
+SELECT * FROM app.w
+----
+a:int4
+1
+2
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass), pg_get_viewdef('app.w'::regclass)
+----
+pg_get_viewdef:text | pg_get_viewdef:text
+ SELECT a\n   FROM t; |  SELECT a\n   FROM v;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# updatable view
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT t.a, t.b FROM t WHERE t.a < 100 WITH CHECK OPTION
+
+statement ok
+ALTER TABLE app.t RENAME TO "T 2"
+
+query rowsort
+INSERT INTO app.v VALUES (5, 'n') RETURNING a, b
+----
+a:int4 | b:text
+5 | n
+
+query rowsort
+UPDATE app.v SET b = b || '!' WHERE v.a = 1 RETURNING *
+----
+a:int4 | b:text
+1 | x!
+
+query rowsort
+DELETE FROM app.v WHERE a = 2 RETURNING a
+----
+a:int4
+2
+
+query rowsort
+SELECT * FROM app."T 2"
+----
+a:int4 | b:text
+5 | n
+1 | x!
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a,\n    b\n   FROM "T 2"\n  WHERE (a < 100);
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT t.a, t.b FROM t WHERE t.a < 100 WITH CHECK OPTION
+
+statement ok
+ALTER TABLE app.t RENAME TO z; CREATE TABLE app.t (a int, b text); INSERT INTO app.t VALUES (77, 'new')
+
+query rowsort
+INSERT INTO app.v VALUES (5, 'n') RETURNING a, b
+----
+a:int4 | b:text
+5 | n
+
+query rowsort
+UPDATE app.v SET b = b || '!' WHERE v.a = 1 RETURNING *
+----
+a:int4 | b:text
+1 | x!
+
+query rowsort
+DELETE FROM app.v WHERE a = 2 RETURNING a
+----
+a:int4
+2
+
+query rowsort
+SELECT * FROM app.z
+----
+a:int4 | b:text
+5 | n
+1 | x!
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a,\n    b\n   FROM z\n  WHERE (a < 100);
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT t.a, t.b FROM t WHERE t.a < 100 WITH CHECK OPTION
+
+statement ok
+ALTER TABLE app.t RENAME TO tmp; ALTER TABLE app.u RENAME TO t; ALTER TABLE app.tmp RENAME TO u
+
+query rowsort
+INSERT INTO app.v VALUES (5, 'n') RETURNING a, b
+----
+a:int4 | b:text
+5 | n
+
+query rowsort
+UPDATE app.v SET b = b || '!' WHERE v.a = 1 RETURNING *
+----
+a:int4 | b:text
+1 | x!
+
+query rowsort
+DELETE FROM app.v WHERE a = 2 RETURNING a
+----
+a:int4
+2
+
+query rowsort
+SELECT * FROM app.u
+----
+a:int4 | b:text
+5 | n
+1 | x!
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a,\n    b\n   FROM u\n  WHERE (a < 100);
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT t.a, t.b FROM t WHERE t.a < 100 WITH CHECK OPTION
+
+statement ok
+ALTER TABLE app.t SET SCHEMA other
+
+query rowsort
+INSERT INTO app.v VALUES (5, 'n') RETURNING a, b
+----
+a:int4 | b:text
+5 | n
+
+query rowsort
+UPDATE app.v SET b = b || '!' WHERE v.a = 1 RETURNING *
+----
+a:int4 | b:text
+1 | x!
+
+query rowsort
+DELETE FROM app.v WHERE a = 2 RETURNING a
+----
+a:int4
+2
+
+query rowsort
+SELECT * FROM other.t
+----
+a:int4 | b:text
+5 | n
+1 | x!
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a,\n    b\n   FROM other.t\n  WHERE (a < 100);
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT t.a, t.b FROM t WHERE t.a < 100 WITH CHECK OPTION
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; CREATE SCHEMA app; CREATE TABLE app.t (a int, b text)
+
+query rowsort
+INSERT INTO app2.v VALUES (5, 'n') RETURNING a, b
+----
+a:int4 | b:text
+5 | n
+
+query rowsort
+UPDATE app2.v SET b = b || '!' WHERE v.a = 1 RETURNING *
+----
+a:int4 | b:text
+1 | x!
+
+query rowsort
+DELETE FROM app2.v WHERE a = 2 RETURNING a
+----
+a:int4
+2
+
+query rowsort
+SELECT * FROM app2.t
+----
+a:int4 | b:text
+5 | n
+1 | x!
+
+query rowsort
+SELECT pg_get_viewdef('app2.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a,\n    b\n   FROM app2.t\n  WHERE (a < 100);
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.v AS SELECT t.a, t.b FROM t WHERE t.a < 100 WITH CHECK OPTION
+
+statement ok
+ALTER TABLE app.t RENAME TO z; ALTER TABLE app.z RENAME TO t
+
+query rowsort
+INSERT INTO app.v VALUES (5, 'n') RETURNING a, b
+----
+a:int4 | b:text
+5 | n
+
+query rowsort
+UPDATE app.v SET b = b || '!' WHERE v.a = 1 RETURNING *
+----
+a:int4 | b:text
+1 | x!
+
+query rowsort
+DELETE FROM app.v WHERE a = 2 RETURNING a
+----
+a:int4
+2
+
+query rowsort
+SELECT * FROM app.t
+----
+a:int4 | b:text
+5 | n
+1 | x!
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a,\n    b\n   FROM t\n  WHERE (a < 100);
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# materialized view
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE MATERIALIZED VIEW app.v AS SELECT t.a, count(*) AS n FROM t GROUP BY t.a
+
+statement ok
+ALTER TABLE app.t RENAME TO "T 2"
+
+statement ok
+REFRESH MATERIALIZED VIEW app.v
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4 | n:int8
+2 | 1
+1 | 1
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a,\n    count(*) AS n\n   FROM "T 2"\n  GROUP BY a;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE MATERIALIZED VIEW app.v AS SELECT t.a, count(*) AS n FROM t GROUP BY t.a
+
+statement ok
+ALTER TABLE app.t RENAME TO z; CREATE TABLE app.t (a int, b text); INSERT INTO app.t VALUES (77, 'new')
+
+statement ok
+REFRESH MATERIALIZED VIEW app.v
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4 | n:int8
+2 | 1
+1 | 1
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a,\n    count(*) AS n\n   FROM z\n  GROUP BY a;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE MATERIALIZED VIEW app.v AS SELECT t.a, count(*) AS n FROM t GROUP BY t.a
+
+statement ok
+ALTER TABLE app.t RENAME TO tmp; ALTER TABLE app.u RENAME TO t; ALTER TABLE app.tmp RENAME TO u
+
+statement ok
+REFRESH MATERIALIZED VIEW app.v
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4 | n:int8
+2 | 1
+1 | 1
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a,\n    count(*) AS n\n   FROM u\n  GROUP BY a;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE MATERIALIZED VIEW app.v AS SELECT t.a, count(*) AS n FROM t GROUP BY t.a
+
+statement ok
+ALTER TABLE app.t SET SCHEMA other
+
+statement ok
+REFRESH MATERIALIZED VIEW app.v
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4 | n:int8
+2 | 1
+1 | 1
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a,\n    count(*) AS n\n   FROM other.t\n  GROUP BY a;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE MATERIALIZED VIEW app.v AS SELECT t.a, count(*) AS n FROM t GROUP BY t.a
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; CREATE SCHEMA app; CREATE TABLE app.t (a int, b text)
+
+statement ok
+REFRESH MATERIALIZED VIEW app2.v
+
+query rowsort
+SELECT * FROM app2.v
+----
+a:int4 | n:int8
+2 | 1
+1 | 1
+
+query rowsort
+SELECT pg_get_viewdef('app2.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a,\n    count(*) AS n\n   FROM app2.t\n  GROUP BY a;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE MATERIALIZED VIEW app.v AS SELECT t.a, count(*) AS n FROM t GROUP BY t.a
+
+statement ok
+ALTER TABLE app.t RENAME TO z; ALTER TABLE app.z RENAME TO t
+
+statement ok
+REFRESH MATERIALIZED VIEW app.v
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4 | n:int8
+2 | 1
+1 | 1
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a,\n    count(*) AS n\n   FROM t\n  GROUP BY a;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# RETURN
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE FUNCTION app.f() RETURNS text LANGUAGE sql RETURN (SELECT max(t.b) FROM t)
+
+statement ok
+ALTER TABLE app.t RENAME TO "T 2"
+
+query rowsort
+SELECT app.f()
+----
+f:text
+y
+
+query rowsort
+SELECT pg_get_function_sqlbody('app.f'::regproc)
+----
+pg_get_function_sqlbody:text
+RETURN (SELECT max("T 2".b) AS max FROM "T 2")
+
+query rowsort
+SELECT * FROM app."T 2" ORDER BY a
+----
+a:int4 | b:text
+1 | x
+2 | y
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE FUNCTION app.f() RETURNS text LANGUAGE sql RETURN (SELECT max(t.b) FROM t)
+
+statement ok
+ALTER TABLE app.t RENAME TO z; CREATE TABLE app.t (a int, b text); INSERT INTO app.t VALUES (77, 'new')
+
+query rowsort
+SELECT app.f()
+----
+f:text
+y
+
+query rowsort
+SELECT pg_get_function_sqlbody('app.f'::regproc)
+----
+pg_get_function_sqlbody:text
+RETURN (SELECT max(z.b) AS max FROM z)
+
+query rowsort
+SELECT * FROM app.z ORDER BY a
+----
+a:int4 | b:text
+1 | x
+2 | y
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE FUNCTION app.f() RETURNS text LANGUAGE sql RETURN (SELECT max(t.b) FROM t)
+
+statement ok
+ALTER TABLE app.t RENAME TO tmp; ALTER TABLE app.u RENAME TO t; ALTER TABLE app.tmp RENAME TO u
+
+query rowsort
+SELECT app.f()
+----
+f:text
+y
+
+query rowsort
+SELECT pg_get_function_sqlbody('app.f'::regproc)
+----
+pg_get_function_sqlbody:text
+RETURN (SELECT max(u.b) AS max FROM u)
+
+query rowsort
+SELECT * FROM app.u ORDER BY a
+----
+a:int4 | b:text
+1 | x
+2 | y
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE FUNCTION app.f() RETURNS text LANGUAGE sql RETURN (SELECT max(t.b) FROM t)
+
+statement ok
+ALTER TABLE app.t SET SCHEMA other
+
+query rowsort
+SELECT app.f()
+----
+f:text
+y
+
+query rowsort
+SELECT pg_get_function_sqlbody('app.f'::regproc)
+----
+pg_get_function_sqlbody:text
+RETURN (SELECT max(t.b) AS max FROM other.t)
+
+query rowsort
+SELECT * FROM other.t ORDER BY a
+----
+a:int4 | b:text
+1 | x
+2 | y
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE FUNCTION app.f() RETURNS text LANGUAGE sql RETURN (SELECT max(t.b) FROM t)
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; CREATE SCHEMA app; CREATE TABLE app.t (a int, b text)
+
+query rowsort
+SELECT app2.f()
+----
+f:text
+y
+
+query rowsort
+SELECT pg_get_function_sqlbody('app2.f'::regproc)
+----
+pg_get_function_sqlbody:text
+RETURN (SELECT max(t.b) AS max FROM app2.t)
+
+query rowsort
+SELECT * FROM app2.t ORDER BY a
+----
+a:int4 | b:text
+1 | x
+2 | y
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE FUNCTION app.f() RETURNS text LANGUAGE sql RETURN (SELECT max(t.b) FROM t)
+
+statement ok
+ALTER TABLE app.t RENAME TO z; ALTER TABLE app.z RENAME TO t
+
+query rowsort
+SELECT app.f()
+----
+f:text
+y
+
+query rowsort
+SELECT pg_get_function_sqlbody('app.f'::regproc)
+----
+pg_get_function_sqlbody:text
+RETURN (SELECT max(t.b) AS max FROM t)
+
+query rowsort
+SELECT * FROM app.t ORDER BY a
+----
+a:int4 | b:text
+1 | x
+2 | y
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# query in a body
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE FUNCTION app.f() RETURNS SETOF text LANGUAGE sql BEGIN ATOMIC SELECT t.b FROM t WHERE t.a = 1; END
+
+statement ok
+ALTER TABLE app.t RENAME TO "T 2"
+
+query rowsort
+SELECT * FROM app.f()
+----
+f:text
+x
+
+query rowsort
+SELECT pg_get_function_sqlbody('app.f'::regproc)
+----
+pg_get_function_sqlbody:text
+BEGIN ATOMIC\n SELECT "T 2".b\n    FROM "T 2"\n   WHERE ("T 2".a = 1);\nEND
+
+query rowsort
+SELECT * FROM app."T 2" ORDER BY a
+----
+a:int4 | b:text
+1 | x
+2 | y
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE FUNCTION app.f() RETURNS SETOF text LANGUAGE sql BEGIN ATOMIC SELECT t.b FROM t WHERE t.a = 1; END
+
+statement ok
+ALTER TABLE app.t RENAME TO z; CREATE TABLE app.t (a int, b text); INSERT INTO app.t VALUES (77, 'new')
+
+query rowsort
+SELECT * FROM app.f()
+----
+f:text
+x
+
+query rowsort
+SELECT pg_get_function_sqlbody('app.f'::regproc)
+----
+pg_get_function_sqlbody:text
+BEGIN ATOMIC\n SELECT z.b\n    FROM z\n   WHERE (z.a = 1);\nEND
+
+query rowsort
+SELECT * FROM app.z ORDER BY a
+----
+a:int4 | b:text
+1 | x
+2 | y
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE FUNCTION app.f() RETURNS SETOF text LANGUAGE sql BEGIN ATOMIC SELECT t.b FROM t WHERE t.a = 1; END
+
+statement ok
+ALTER TABLE app.t RENAME TO tmp; ALTER TABLE app.u RENAME TO t; ALTER TABLE app.tmp RENAME TO u
+
+query rowsort
+SELECT * FROM app.f()
+----
+f:text
+x
+
+query rowsort
+SELECT pg_get_function_sqlbody('app.f'::regproc)
+----
+pg_get_function_sqlbody:text
+BEGIN ATOMIC\n SELECT u.b\n    FROM u\n   WHERE (u.a = 1);\nEND
+
+query rowsort
+SELECT * FROM app.u ORDER BY a
+----
+a:int4 | b:text
+1 | x
+2 | y
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE FUNCTION app.f() RETURNS SETOF text LANGUAGE sql BEGIN ATOMIC SELECT t.b FROM t WHERE t.a = 1; END
+
+statement ok
+ALTER TABLE app.t SET SCHEMA other
+
+query rowsort
+SELECT * FROM app.f()
+----
+f:text
+x
+
+query rowsort
+SELECT pg_get_function_sqlbody('app.f'::regproc)
+----
+pg_get_function_sqlbody:text
+BEGIN ATOMIC\n SELECT t.b\n    FROM other.t\n   WHERE (t.a = 1);\nEND
+
+query rowsort
+SELECT * FROM other.t ORDER BY a
+----
+a:int4 | b:text
+1 | x
+2 | y
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE FUNCTION app.f() RETURNS SETOF text LANGUAGE sql BEGIN ATOMIC SELECT t.b FROM t WHERE t.a = 1; END
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; CREATE SCHEMA app; CREATE TABLE app.t (a int, b text)
+
+query rowsort
+SELECT * FROM app2.f()
+----
+f:text
+x
+
+query rowsort
+SELECT pg_get_function_sqlbody('app2.f'::regproc)
+----
+pg_get_function_sqlbody:text
+BEGIN ATOMIC\n SELECT t.b\n    FROM app2.t\n   WHERE (t.a = 1);\nEND
+
+query rowsort
+SELECT * FROM app2.t ORDER BY a
+----
+a:int4 | b:text
+1 | x
+2 | y
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE FUNCTION app.f() RETURNS SETOF text LANGUAGE sql BEGIN ATOMIC SELECT t.b FROM t WHERE t.a = 1; END
+
+statement ok
+ALTER TABLE app.t RENAME TO z; ALTER TABLE app.z RENAME TO t
+
+query rowsort
+SELECT * FROM app.f()
+----
+f:text
+x
+
+query rowsort
+SELECT pg_get_function_sqlbody('app.f'::regproc)
+----
+pg_get_function_sqlbody:text
+BEGIN ATOMIC\n SELECT t.b\n    FROM t\n   WHERE (t.a = 1);\nEND
+
+query rowsort
+SELECT * FROM app.t ORDER BY a
+----
+a:int4 | b:text
+1 | x
+2 | y
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# INSERT in a body
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE FUNCTION app.f() RETURNS SETOF text LANGUAGE sql BEGIN ATOMIC INSERT INTO t VALUES (1, 'i') ON CONFLICT (a) DO UPDATE SET b = excluded.b || t.b WHERE t.a = 1 RETURNING t.b; END
+
+statement ok
+ALTER TABLE app.t RENAME TO "T 2"
+
+query rowsort
+SELECT * FROM app.f()
+----
+f:text
+ix
+
+query rowsort
+SELECT pg_get_function_sqlbody('app.f'::regproc)
+----
+pg_get_function_sqlbody:text
+BEGIN ATOMIC\n INSERT INTO "T 2" (a, b)\n   VALUES (1, 'i'::text) ON CONFLICT(a) DO UPDATE SET b = (excluded.b || "T 2".b)\n   WHERE ("T 2".a = 1)\n   RETURNING "T 2".b;\nEND
+
+query rowsort
+SELECT * FROM app."T 2" ORDER BY a
+----
+a:int4 | b:text
+1 | ix
+2 | y
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE FUNCTION app.f() RETURNS SETOF text LANGUAGE sql BEGIN ATOMIC INSERT INTO t VALUES (1, 'i') ON CONFLICT (a) DO UPDATE SET b = excluded.b || t.b WHERE t.a = 1 RETURNING t.b; END
+
+statement ok
+ALTER TABLE app.t RENAME TO z; CREATE TABLE app.t (a int, b text); INSERT INTO app.t VALUES (77, 'new')
+
+query rowsort
+SELECT * FROM app.f()
+----
+f:text
+ix
+
+query rowsort
+SELECT pg_get_function_sqlbody('app.f'::regproc)
+----
+pg_get_function_sqlbody:text
+BEGIN ATOMIC\n INSERT INTO z (a, b)\n   VALUES (1, 'i'::text) ON CONFLICT(a) DO UPDATE SET b = (excluded.b || z.b)\n   WHERE (z.a = 1)\n   RETURNING z.b;\nEND
+
+query rowsort
+SELECT * FROM app.z ORDER BY a
+----
+a:int4 | b:text
+1 | ix
+2 | y
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE FUNCTION app.f() RETURNS SETOF text LANGUAGE sql BEGIN ATOMIC INSERT INTO t VALUES (1, 'i') ON CONFLICT (a) DO UPDATE SET b = excluded.b || t.b WHERE t.a = 1 RETURNING t.b; END
+
+statement ok
+ALTER TABLE app.t RENAME TO tmp; ALTER TABLE app.u RENAME TO t; ALTER TABLE app.tmp RENAME TO u
+
+query rowsort
+SELECT * FROM app.f()
+----
+f:text
+ix
+
+query rowsort
+SELECT pg_get_function_sqlbody('app.f'::regproc)
+----
+pg_get_function_sqlbody:text
+BEGIN ATOMIC\n INSERT INTO u (a, b)\n   VALUES (1, 'i'::text) ON CONFLICT(a) DO UPDATE SET b = (excluded.b || u.b)\n   WHERE (u.a = 1)\n   RETURNING u.b;\nEND
+
+query rowsort
+SELECT * FROM app.u ORDER BY a
+----
+a:int4 | b:text
+1 | ix
+2 | y
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE FUNCTION app.f() RETURNS SETOF text LANGUAGE sql BEGIN ATOMIC INSERT INTO t VALUES (1, 'i') ON CONFLICT (a) DO UPDATE SET b = excluded.b || t.b WHERE t.a = 1 RETURNING t.b; END
+
+statement ok
+ALTER TABLE app.t SET SCHEMA other
+
+query rowsort
+SELECT * FROM app.f()
+----
+f:text
+ix
+
+query rowsort
+SELECT pg_get_function_sqlbody('app.f'::regproc)
+----
+pg_get_function_sqlbody:text
+BEGIN ATOMIC\n INSERT INTO other.t (a, b)\n   VALUES (1, 'i'::text) ON CONFLICT(a) DO UPDATE SET b = (excluded.b || t.b)\n   WHERE (t.a = 1)\n   RETURNING t.b;\nEND
+
+query rowsort
+SELECT * FROM other.t ORDER BY a
+----
+a:int4 | b:text
+1 | ix
+2 | y
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE FUNCTION app.f() RETURNS SETOF text LANGUAGE sql BEGIN ATOMIC INSERT INTO t VALUES (1, 'i') ON CONFLICT (a) DO UPDATE SET b = excluded.b || t.b WHERE t.a = 1 RETURNING t.b; END
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; CREATE SCHEMA app; CREATE TABLE app.t (a int, b text)
+
+query rowsort
+SELECT * FROM app2.f()
+----
+f:text
+ix
+
+query rowsort
+SELECT pg_get_function_sqlbody('app2.f'::regproc)
+----
+pg_get_function_sqlbody:text
+BEGIN ATOMIC\n INSERT INTO app2.t (a, b)\n   VALUES (1, 'i'::text) ON CONFLICT(a) DO UPDATE SET b = (excluded.b || t.b)\n   WHERE (t.a = 1)\n   RETURNING t.b;\nEND
+
+query rowsort
+SELECT * FROM app2.t ORDER BY a
+----
+a:int4 | b:text
+1 | ix
+2 | y
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE FUNCTION app.f() RETURNS SETOF text LANGUAGE sql BEGIN ATOMIC INSERT INTO t VALUES (1, 'i') ON CONFLICT (a) DO UPDATE SET b = excluded.b || t.b WHERE t.a = 1 RETURNING t.b; END
+
+statement ok
+ALTER TABLE app.t RENAME TO z; ALTER TABLE app.z RENAME TO t
+
+query rowsort
+SELECT * FROM app.f()
+----
+f:text
+ix
+
+query rowsort
+SELECT pg_get_function_sqlbody('app.f'::regproc)
+----
+pg_get_function_sqlbody:text
+BEGIN ATOMIC\n INSERT INTO t (a, b)\n   VALUES (1, 'i'::text) ON CONFLICT(a) DO UPDATE SET b = (excluded.b || t.b)\n   WHERE (t.a = 1)\n   RETURNING t.b;\nEND
+
+query rowsort
+SELECT * FROM app.t ORDER BY a
+----
+a:int4 | b:text
+1 | ix
+2 | y
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# UPDATE in a body
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE FUNCTION app.f() RETURNS SETOF text LANGUAGE sql BEGIN ATOMIC UPDATE t SET b = u.b FROM u WHERE u.a = t.a RETURNING t.b; END
+
+statement ok
+ALTER TABLE app.t RENAME TO "T 2"
+
+query rowsort
+SELECT * FROM app.f()
+----
+f:text
+ux
+
+query rowsort
+SELECT pg_get_function_sqlbody('app.f'::regproc)
+----
+pg_get_function_sqlbody:text
+BEGIN ATOMIC\n UPDATE "T 2" SET b = u.b\n    FROM u\n   WHERE (u.a = "T 2".a)\n   RETURNING "T 2".b;\nEND
+
+query rowsort
+SELECT * FROM app."T 2" ORDER BY a
+----
+a:int4 | b:text
+1 | ux
+2 | y
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE FUNCTION app.f() RETURNS SETOF text LANGUAGE sql BEGIN ATOMIC UPDATE t SET b = u.b FROM u WHERE u.a = t.a RETURNING t.b; END
+
+statement ok
+ALTER TABLE app.t RENAME TO z; CREATE TABLE app.t (a int, b text); INSERT INTO app.t VALUES (77, 'new')
+
+query rowsort
+SELECT * FROM app.f()
+----
+f:text
+ux
+
+query rowsort
+SELECT pg_get_function_sqlbody('app.f'::regproc)
+----
+pg_get_function_sqlbody:text
+BEGIN ATOMIC\n UPDATE z SET b = u.b\n    FROM u\n   WHERE (u.a = z.a)\n   RETURNING z.b;\nEND
+
+query rowsort
+SELECT * FROM app.z ORDER BY a
+----
+a:int4 | b:text
+1 | ux
+2 | y
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE FUNCTION app.f() RETURNS SETOF text LANGUAGE sql BEGIN ATOMIC UPDATE t SET b = u.b FROM u WHERE u.a = t.a RETURNING t.b; END
+
+statement ok
+ALTER TABLE app.t RENAME TO tmp; ALTER TABLE app.u RENAME TO t; ALTER TABLE app.tmp RENAME TO u
+
+query rowsort
+SELECT * FROM app.f()
+----
+f:text
+ux
+
+query rowsort
+SELECT pg_get_function_sqlbody('app.f'::regproc)
+----
+pg_get_function_sqlbody:text
+BEGIN ATOMIC\n UPDATE u SET b = t.b\n    FROM t\n   WHERE (t.a = u.a)\n   RETURNING u.b;\nEND
+
+query rowsort
+SELECT * FROM app.u ORDER BY a
+----
+a:int4 | b:text
+1 | ux
+2 | y
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE FUNCTION app.f() RETURNS SETOF text LANGUAGE sql BEGIN ATOMIC UPDATE t SET b = u.b FROM u WHERE u.a = t.a RETURNING t.b; END
+
+statement ok
+ALTER TABLE app.t SET SCHEMA other
+
+query rowsort
+SELECT * FROM app.f()
+----
+f:text
+ux
+
+query rowsort
+SELECT pg_get_function_sqlbody('app.f'::regproc)
+----
+pg_get_function_sqlbody:text
+BEGIN ATOMIC\n UPDATE other.t SET b = u.b\n    FROM u\n   WHERE (u.a = t.a)\n   RETURNING t.b;\nEND
+
+query rowsort
+SELECT * FROM other.t ORDER BY a
+----
+a:int4 | b:text
+1 | ux
+2 | y
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE FUNCTION app.f() RETURNS SETOF text LANGUAGE sql BEGIN ATOMIC UPDATE t SET b = u.b FROM u WHERE u.a = t.a RETURNING t.b; END
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; CREATE SCHEMA app; CREATE TABLE app.t (a int, b text)
+
+query rowsort
+SELECT * FROM app2.f()
+----
+f:text
+ux
+
+query rowsort
+SELECT pg_get_function_sqlbody('app2.f'::regproc)
+----
+pg_get_function_sqlbody:text
+BEGIN ATOMIC\n UPDATE app2.t SET b = u.b\n    FROM app2.u\n   WHERE (u.a = t.a)\n   RETURNING t.b;\nEND
+
+query rowsort
+SELECT * FROM app2.t ORDER BY a
+----
+a:int4 | b:text
+1 | ux
+2 | y
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE FUNCTION app.f() RETURNS SETOF text LANGUAGE sql BEGIN ATOMIC UPDATE t SET b = u.b FROM u WHERE u.a = t.a RETURNING t.b; END
+
+statement ok
+ALTER TABLE app.t RENAME TO z; ALTER TABLE app.z RENAME TO t
+
+query rowsort
+SELECT * FROM app.f()
+----
+f:text
+ux
+
+query rowsort
+SELECT pg_get_function_sqlbody('app.f'::regproc)
+----
+pg_get_function_sqlbody:text
+BEGIN ATOMIC\n UPDATE t SET b = u.b\n    FROM u\n   WHERE (u.a = t.a)\n   RETURNING t.b;\nEND
+
+query rowsort
+SELECT * FROM app.t ORDER BY a
+----
+a:int4 | b:text
+1 | ux
+2 | y
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# DELETE in a body
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE FUNCTION app.f() RETURNS SETOF text LANGUAGE sql BEGIN ATOMIC DELETE FROM t USING u WHERE t.a = u.a RETURNING t.b; END
+
+statement ok
+ALTER TABLE app.t RENAME TO "T 2"
+
+query rowsort
+SELECT * FROM app.f()
+----
+f:text
+x
+
+query rowsort
+SELECT pg_get_function_sqlbody('app.f'::regproc)
+----
+pg_get_function_sqlbody:text
+BEGIN ATOMIC\n DELETE FROM "T 2"\n    USING u\n   WHERE ("T 2".a = u.a)\n   RETURNING "T 2".b;\nEND
+
+query rowsort
+SELECT * FROM app."T 2" ORDER BY a
+----
+a:int4 | b:text
+2 | y
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE FUNCTION app.f() RETURNS SETOF text LANGUAGE sql BEGIN ATOMIC DELETE FROM t USING u WHERE t.a = u.a RETURNING t.b; END
+
+statement ok
+ALTER TABLE app.t RENAME TO z; CREATE TABLE app.t (a int, b text); INSERT INTO app.t VALUES (77, 'new')
+
+query rowsort
+SELECT * FROM app.f()
+----
+f:text
+x
+
+query rowsort
+SELECT pg_get_function_sqlbody('app.f'::regproc)
+----
+pg_get_function_sqlbody:text
+BEGIN ATOMIC\n DELETE FROM z\n    USING u\n   WHERE (z.a = u.a)\n   RETURNING z.b;\nEND
+
+query rowsort
+SELECT * FROM app.z ORDER BY a
+----
+a:int4 | b:text
+2 | y
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE FUNCTION app.f() RETURNS SETOF text LANGUAGE sql BEGIN ATOMIC DELETE FROM t USING u WHERE t.a = u.a RETURNING t.b; END
+
+statement ok
+ALTER TABLE app.t RENAME TO tmp; ALTER TABLE app.u RENAME TO t; ALTER TABLE app.tmp RENAME TO u
+
+query rowsort
+SELECT * FROM app.f()
+----
+f:text
+x
+
+query rowsort
+SELECT pg_get_function_sqlbody('app.f'::regproc)
+----
+pg_get_function_sqlbody:text
+BEGIN ATOMIC\n DELETE FROM u\n    USING t\n   WHERE (u.a = t.a)\n   RETURNING u.b;\nEND
+
+query rowsort
+SELECT * FROM app.u ORDER BY a
+----
+a:int4 | b:text
+2 | y
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE FUNCTION app.f() RETURNS SETOF text LANGUAGE sql BEGIN ATOMIC DELETE FROM t USING u WHERE t.a = u.a RETURNING t.b; END
+
+statement ok
+ALTER TABLE app.t SET SCHEMA other
+
+query rowsort
+SELECT * FROM app.f()
+----
+f:text
+x
+
+query rowsort
+SELECT pg_get_function_sqlbody('app.f'::regproc)
+----
+pg_get_function_sqlbody:text
+BEGIN ATOMIC\n DELETE FROM other.t\n    USING u\n   WHERE (t.a = u.a)\n   RETURNING t.b;\nEND
+
+query rowsort
+SELECT * FROM other.t ORDER BY a
+----
+a:int4 | b:text
+2 | y
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE FUNCTION app.f() RETURNS SETOF text LANGUAGE sql BEGIN ATOMIC DELETE FROM t USING u WHERE t.a = u.a RETURNING t.b; END
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; CREATE SCHEMA app; CREATE TABLE app.t (a int, b text)
+
+query rowsort
+SELECT * FROM app2.f()
+----
+f:text
+x
+
+query rowsort
+SELECT pg_get_function_sqlbody('app2.f'::regproc)
+----
+pg_get_function_sqlbody:text
+BEGIN ATOMIC\n DELETE FROM app2.t\n    USING app2.u\n   WHERE (t.a = u.a)\n   RETURNING t.b;\nEND
+
+query rowsort
+SELECT * FROM app2.t ORDER BY a
+----
+a:int4 | b:text
+2 | y
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE FUNCTION app.f() RETURNS SETOF text LANGUAGE sql BEGIN ATOMIC DELETE FROM t USING u WHERE t.a = u.a RETURNING t.b; END
+
+statement ok
+ALTER TABLE app.t RENAME TO z; ALTER TABLE app.z RENAME TO t
+
+query rowsort
+SELECT * FROM app.f()
+----
+f:text
+x
+
+query rowsort
+SELECT pg_get_function_sqlbody('app.f'::regproc)
+----
+pg_get_function_sqlbody:text
+BEGIN ATOMIC\n DELETE FROM t\n    USING u\n   WHERE (t.a = u.a)\n   RETURNING t.b;\nEND
+
+query rowsort
+SELECT * FROM app.t ORDER BY a
+----
+a:int4 | b:text
+2 | y
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# MERGE in a body
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE FUNCTION app.f() RETURNS void LANGUAGE sql BEGIN ATOMIC MERGE INTO t USING u ON t.a = u.a WHEN MATCHED THEN UPDATE SET b = 'm' || u.b WHEN NOT MATCHED THEN INSERT VALUES (u.a, u.b); END
+
+statement ok
+ALTER TABLE app.t RENAME TO "T 2"
+
+statement ok
+SELECT app.f()
+
+query rowsort
+SELECT pg_get_function_sqlbody('app.f'::regproc)
+----
+pg_get_function_sqlbody:text
+BEGIN ATOMIC\n MERGE INTO "T 2"\n    USING u\n    ON ("T 2".a = u.a)\n    WHEN MATCHED\n     THEN UPDATE SET b = ('m'::text || u.b)\n    WHEN NOT MATCHED\n     THEN INSERT (a, b)\n      VALUES (u.a, u.b);\nEND
+
+query rowsort
+SELECT * FROM app."T 2" ORDER BY a
+----
+a:int4 | b:text
+1 | mux
+2 | y
+3 | uz
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE FUNCTION app.f() RETURNS void LANGUAGE sql BEGIN ATOMIC MERGE INTO t USING u ON t.a = u.a WHEN MATCHED THEN UPDATE SET b = 'm' || u.b WHEN NOT MATCHED THEN INSERT VALUES (u.a, u.b); END
+
+statement ok
+ALTER TABLE app.t RENAME TO z; CREATE TABLE app.t (a int, b text); INSERT INTO app.t VALUES (77, 'new')
+
+statement ok
+SELECT app.f()
+
+query rowsort
+SELECT pg_get_function_sqlbody('app.f'::regproc)
+----
+pg_get_function_sqlbody:text
+BEGIN ATOMIC\n MERGE INTO z\n    USING u\n    ON (z.a = u.a)\n    WHEN MATCHED\n     THEN UPDATE SET b = ('m'::text || u.b)\n    WHEN NOT MATCHED\n     THEN INSERT (a, b)\n      VALUES (u.a, u.b);\nEND
+
+query rowsort
+SELECT * FROM app.z ORDER BY a
+----
+a:int4 | b:text
+1 | mux
+2 | y
+3 | uz
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE FUNCTION app.f() RETURNS void LANGUAGE sql BEGIN ATOMIC MERGE INTO t USING u ON t.a = u.a WHEN MATCHED THEN UPDATE SET b = 'm' || u.b WHEN NOT MATCHED THEN INSERT VALUES (u.a, u.b); END
+
+statement ok
+ALTER TABLE app.t RENAME TO tmp; ALTER TABLE app.u RENAME TO t; ALTER TABLE app.tmp RENAME TO u
+
+statement ok
+SELECT app.f()
+
+query rowsort
+SELECT pg_get_function_sqlbody('app.f'::regproc)
+----
+pg_get_function_sqlbody:text
+BEGIN ATOMIC\n MERGE INTO u\n    USING t\n    ON (u.a = t.a)\n    WHEN MATCHED\n     THEN UPDATE SET b = ('m'::text || t.b)\n    WHEN NOT MATCHED\n     THEN INSERT (a, b)\n      VALUES (t.a, t.b);\nEND
+
+query rowsort
+SELECT * FROM app.u ORDER BY a
+----
+a:int4 | b:text
+1 | mux
+2 | y
+3 | uz
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE FUNCTION app.f() RETURNS void LANGUAGE sql BEGIN ATOMIC MERGE INTO t USING u ON t.a = u.a WHEN MATCHED THEN UPDATE SET b = 'm' || u.b WHEN NOT MATCHED THEN INSERT VALUES (u.a, u.b); END
+
+statement ok
+ALTER TABLE app.t SET SCHEMA other
+
+statement ok
+SELECT app.f()
+
+query rowsort
+SELECT pg_get_function_sqlbody('app.f'::regproc)
+----
+pg_get_function_sqlbody:text
+BEGIN ATOMIC\n MERGE INTO other.t\n    USING u\n    ON (t.a = u.a)\n    WHEN MATCHED\n     THEN UPDATE SET b = ('m'::text || u.b)\n    WHEN NOT MATCHED\n     THEN INSERT (a, b)\n      VALUES (u.a, u.b);\nEND
+
+query rowsort
+SELECT * FROM other.t ORDER BY a
+----
+a:int4 | b:text
+1 | mux
+2 | y
+3 | uz
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE FUNCTION app.f() RETURNS void LANGUAGE sql BEGIN ATOMIC MERGE INTO t USING u ON t.a = u.a WHEN MATCHED THEN UPDATE SET b = 'm' || u.b WHEN NOT MATCHED THEN INSERT VALUES (u.a, u.b); END
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; CREATE SCHEMA app; CREATE TABLE app.t (a int, b text)
+
+statement ok
+SELECT app2.f()
+
+query rowsort
+SELECT pg_get_function_sqlbody('app2.f'::regproc)
+----
+pg_get_function_sqlbody:text
+BEGIN ATOMIC\n MERGE INTO app2.t\n    USING app2.u\n    ON (t.a = u.a)\n    WHEN MATCHED\n     THEN UPDATE SET b = ('m'::text || u.b)\n    WHEN NOT MATCHED\n     THEN INSERT (a, b)\n      VALUES (u.a, u.b);\nEND
+
+query rowsort
+SELECT * FROM app2.t ORDER BY a
+----
+a:int4 | b:text
+1 | mux
+2 | y
+3 | uz
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE FUNCTION app.f() RETURNS void LANGUAGE sql BEGIN ATOMIC MERGE INTO t USING u ON t.a = u.a WHEN MATCHED THEN UPDATE SET b = 'm' || u.b WHEN NOT MATCHED THEN INSERT VALUES (u.a, u.b); END
+
+statement ok
+ALTER TABLE app.t RENAME TO z; ALTER TABLE app.z RENAME TO t
+
+statement ok
+SELECT app.f()
+
+query rowsort
+SELECT pg_get_function_sqlbody('app.f'::regproc)
+----
+pg_get_function_sqlbody:text
+BEGIN ATOMIC\n MERGE INTO t\n    USING u\n    ON (t.a = u.a)\n    WHEN MATCHED\n     THEN UPDATE SET b = ('m'::text || u.b)\n    WHEN NOT MATCHED\n     THEN INSERT (a, b)\n      VALUES (u.a, u.b);\nEND
+
+query rowsort
+SELECT * FROM app.t ORDER BY a
+----
+a:int4 | b:text
+1 | mux
+2 | y
+3 | uz
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# a view and a materialized view that are renamed or moved, a sequence, a partition and an inheritance parent
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.x AS SELECT a FROM t
+
+statement ok
+CREATE VIEW app.v AS SELECT x.a FROM x
+
+statement ok
+ALTER VIEW app.x RENAME TO z
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4
+1
+2
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a\n   FROM z;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.x AS SELECT a FROM t
+
+statement ok
+CREATE VIEW app.v AS SELECT x.a FROM x
+
+statement ok
+ALTER VIEW app.x RENAME TO z; CREATE VIEW app.x AS SELECT 5 AS a
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4
+1
+2
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a\n   FROM z;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE VIEW app.x AS SELECT a FROM t
+
+statement ok
+CREATE VIEW app.v AS SELECT x.a FROM x
+
+statement ok
+ALTER VIEW app.x SET SCHEMA other
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4
+1
+2
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a\n   FROM other.x;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE MATERIALIZED VIEW app.x AS SELECT a FROM t
+
+statement ok
+CREATE VIEW app.v AS SELECT x.a FROM x
+
+statement ok
+ALTER MATERIALIZED VIEW app.x RENAME TO z
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4
+1
+2
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a\n   FROM z;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE MATERIALIZED VIEW app.x AS SELECT a FROM t
+
+statement ok
+CREATE VIEW app.v AS SELECT x.a FROM x
+
+statement ok
+ALTER MATERIALIZED VIEW app.x RENAME TO z; CREATE VIEW app.x AS SELECT 5 AS a
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4
+1
+2
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a\n   FROM z;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE SEQUENCE app.x
+
+statement ok
+CREATE VIEW app.v AS SELECT x.last_value FROM x
+
+statement ok
+ALTER SEQUENCE app.x RENAME TO z
+
+query rowsort
+SELECT * FROM app.v
+----
+last_value:int8
+1
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT last_value\n   FROM z;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE SEQUENCE app.x
+
+statement ok
+CREATE VIEW app.v AS SELECT x.last_value FROM x
+
+statement ok
+ALTER SEQUENCE app.x RENAME TO z; CREATE VIEW app.x AS SELECT 5 AS last_value
+
+query rowsort
+SELECT * FROM app.v
+----
+last_value:int8
+1
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT last_value\n   FROM z;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE SEQUENCE app.x
+
+statement ok
+CREATE VIEW app.v AS SELECT x.last_value FROM x
+
+statement ok
+ALTER SEQUENCE app.x SET SCHEMA other
+
+query rowsort
+SELECT * FROM app.v
+----
+last_value:int8
+1
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT last_value\n   FROM other.x;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE TABLE app.x (a int) PARTITION BY LIST (a); CREATE TABLE app.x1 PARTITION OF app.x FOR VALUES IN (1); INSERT INTO app.x VALUES (1)
+
+statement ok
+CREATE VIEW app.v AS SELECT x.a FROM x
+
+statement ok
+ALTER TABLE app.x RENAME TO z
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4
+1
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a\n   FROM z;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE TABLE app.x (a int) PARTITION BY LIST (a); CREATE TABLE app.x1 PARTITION OF app.x FOR VALUES IN (1); INSERT INTO app.x VALUES (1)
+
+statement ok
+CREATE VIEW app.v AS SELECT x.a FROM x
+
+statement ok
+ALTER TABLE app.x RENAME TO z; CREATE VIEW app.x AS SELECT 5 AS a
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4
+1
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a\n   FROM z;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE TABLE app.x (a int) PARTITION BY LIST (a); CREATE TABLE app.x1 PARTITION OF app.x FOR VALUES IN (1); INSERT INTO app.x VALUES (1)
+
+statement ok
+CREATE VIEW app.v AS SELECT x.a FROM x
+
+statement ok
+ALTER TABLE app.x SET SCHEMA other
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4
+1
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a\n   FROM other.x;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE TABLE app.x (a int); CREATE TABLE app.y () INHERITS (app.x); INSERT INTO app.y VALUES (4)
+
+statement ok
+CREATE VIEW app.v AS SELECT x.a FROM x
+
+statement ok
+ALTER TABLE app.x RENAME TO z
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4
+4
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a\n   FROM z;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE TABLE app.x (a int); CREATE TABLE app.y () INHERITS (app.x); INSERT INTO app.y VALUES (4)
+
+statement ok
+CREATE VIEW app.v AS SELECT x.a FROM x
+
+statement ok
+ALTER TABLE app.x RENAME TO z; CREATE VIEW app.x AS SELECT 5 AS a
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4
+4
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a\n   FROM z;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE TABLE app.x (a int); CREATE TABLE app.y () INHERITS (app.x); INSERT INTO app.y VALUES (4)
+
+statement ok
+CREATE VIEW app.v AS SELECT x.a FROM x
+
+statement ok
+ALTER TABLE app.x SET SCHEMA other
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4
+4
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a\n   FROM other.x;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# a table created later in a schema that comes first on the path of the view
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE TABLE app.t (a int PRIMARY KEY, b text); INSERT INTO app.t VALUES (1, 'x'), (2, 'y'); CREATE TABLE app.u (a int PRIMARY KEY, b text); INSERT INTO app.u VALUES (1, 'ux'), (3, 'uz')
+
+statement ok
+CREATE TABLE public.p (a int); INSERT INTO public.p VALUES (1); CREATE VIEW app.v AS SELECT * FROM p; CREATE TABLE app.p (a int)
+
+query rowsort
+SELECT * FROM app.v
+----
+a:int4
+1
+
+query rowsort
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT a\n   FROM public.p;
+
+statement ok
+DROP VIEW app.v; DROP TABLE public.p
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE

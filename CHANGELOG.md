@@ -202,6 +202,15 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - CHECK constraints, generated columns, domains, argument defaults, policies and triggers follow a sequence that is renamed. They failed with `42P01`, or drew from another sequence that got the old name. Defaults and constraints also follow a renamed schema when more than a plain `nextval` uses the sequence.
   - A sequence renamed or moved in one open transaction and a new use of it in another both commit, at every isolation level. One of the two failed at COMMIT with `40001`.
   - `nextval('s'::text)` no longer counts as a use of the sequence: it does not follow a rename or keep the sequence from being dropped.
+- Views, materialized views and SQL-standard function bodies hold the OIDs of the relations they read and write, as in PostgreSQL (#404).
+  - They follow a table, view, materialized view or sequence that is renamed, and views also one that is moved to another schema. They failed with `42P01`, or silently read or wrote another table that got the old name.
+  - `pg_get_viewdef`, `\d+` and `pg_get_function_sqlbody` show the new name, also as the qualifier of columns.
+  - A table created later in a schema that comes earlier on the `search_path` of a view no longer takes the place of the one the view reads.
+  - A relation renamed or moved in one open transaction and a change of a view, materialized view or function that reads it in another (`ALTER VIEW`, `CREATE INDEX`, `ALTER FUNCTION`) both commit, at every isolation level. One of the two failed at COMMIT with `40001`.
+  - Columns and constraints of a table can change in one open transaction next to a change of a view or materialized view over it in another. One of the two failed at COMMIT with `40001`.
+  - `CREATE FUNCTION` and `CREATE PROCEDURE` with a SQL-standard body lock the relations it names, as `CREATE VIEW` does, and so wait for others' `ALTER TABLE`.
+  - A body that uses a table that was dropped fails also when a new table has its name. PostgreSQL does not let the table be dropped; pgmem still does.
+- `pg_get_viewdef` and the like print the schema of a relation that has the name of a `WITH` query.
 - `ALTER SEQUENCE ... SET SCHEMA` and `ALTER TABLE ... RENAME TO` of a sequence work (#404). The first was a syntax error, the second failed with `42809`.
 - The error for a missing sequence names it with its schema, as it was written.
 - `string_agg` with large texts takes less memory: rows are added one by one, not kept until all are evaluated. An error in adding a row also comes before the errors of later rows, as in PostgreSQL.

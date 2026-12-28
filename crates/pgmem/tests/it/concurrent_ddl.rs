@@ -1452,8 +1452,6 @@ fn uses_a_changed_type_breaks_are_refused() {
         ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT lag(x, 1, '(1,2)') OVER () AS y FROM tc"),
         ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE TABLE n (x comp DEFAULT ROW(1, 2))"),
         ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT x FROM tc UNION ALL SELECT ROW(1, 2)::comp"),
-        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE FUNCTION n() RETURNS void BEGIN ATOMIC INSERT INTO tc (x) VALUES ('(1,2)'); END"),
-        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE FUNCTION n() RETURNS void BEGIN ATOMIC UPDATE tc SET x = '(1,2)'; END"),
         // It need not be what the query returns.
         ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT x, COALESCE(x, '(1,2)')::text AS a FROM tc"),
         ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT x, (COALESCE(x, '(1,2)')).a AS a FROM tc"),
@@ -1536,6 +1534,22 @@ fn uses_a_changed_type_breaks_are_refused() {
             assert!(got == Err("40001".to_owned()) || name_taken, "A `{a}`, B `{b}`: {got:?}");
             holds(&mut c, "SELECT (to_regclass('zz_b') IS NULL)::int");
         }
+    }
+}
+
+/// A SQL-standard body that writes to a table waits for a change of the type of a column, and is then checked
+/// against the new type; the change waits for the body.
+#[test]
+fn a_body_that_writes_a_value_of_a_type_changed_meanwhile() {
+    const ADD: &str = "ALTER TYPE comp ADD ATTRIBUTE c int";
+    for create in [
+        "CREATE FUNCTION n() RETURNS void BEGIN ATOMIC INSERT INTO tc (x) VALUES ('(1,2)'); END",
+        "CREATE FUNCTION n() RETURNS void BEGIN ATOMIC UPDATE tc SET x = '(1,2)'; END",
+    ] {
+        let (stmt, ..) = race(TYPES, ADD, create, "CREATE TABLE zz_b (i int)");
+        assert_eq!(stmt, Err("22P02".to_owned()), "{create}");
+        let (stmt, commit, ..) = race(TYPES, create, ADD, "CREATE TABLE zz_b (i int)");
+        assert_eq!(stmt.and(commit), Ok(()), "{create}");
     }
 }
 
@@ -3665,6 +3679,81 @@ fn follows_sequence(level: &str) {
                 assert_eq!(texts(&mut c, check), [expected.replace("SEQ", name)], "{what}");
             }
         }
+    }
+}
+
+/// Views, materialized views and SQL-standard bodies hold the OIDs of the relations they read, so these can be
+/// renamed or moved next to a change of the view or function, or a new use of it.
+#[test]
+fn views_and_bodies_follow_a_relation_renamed_meanwhile() {
+    follows_relation("READ COMMITTED");
+}
+
+#[test]
+fn repeatable_read_views_and_bodies_follow_a_relation_renamed_meanwhile() {
+    follows_relation("REPEATABLE READ");
+}
+
+fn follows_relation(level: &str) {
+    const READERS: &str = "CREATE SCHEMA to_sc; CREATE TABLE t (i int); INSERT INTO t VALUES (7); CREATE TABLE other (i int); \
+        CREATE VIEW v AS SELECT i FROM t; CREATE VIEW vv AS SELECT v.i FROM v; CREATE MATERIALIZED VIEW m AS SELECT t.i FROM t; \
+        CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT t.i FROM t; END";
+    for (alter, name) in [
+        ("ALTER TABLE t RENAME TO z", "z"),
+        ("ALTER TABLE t RENAME TO z; CREATE TABLE t (i int)", "z"),
+        ("ALTER TABLE t SET SCHEMA to_sc", "to_sc.t"),
+    ] {
+        for (change, check) in [
+            ("ALTER VIEW v SET (security_barrier = true)", "SELECT concat(i, pg_get_viewdef('v')) FROM v"),
+            ("ALTER VIEW v RENAME TO n", "SELECT concat(i, pg_get_viewdef('n')) FROM vv"),
+            ("GRANT SELECT ON v TO PUBLIC", "SELECT concat(i, pg_get_viewdef('v')) FROM v"),
+            ("CREATE VIEW n AS SELECT v.i FROM v", "SELECT concat(i, pg_get_viewdef('v')) FROM n"),
+            ("CREATE FUNCTION n() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT v.i FROM v; END", "SELECT concat(n(), pg_get_viewdef('v'))"),
+            ("CREATE INDEX n ON m (i)", "REFRESH MATERIALIZED VIEW m; SELECT concat(i, pg_get_viewdef('m')) FROM m"),
+            ("ALTER MATERIALIZED VIEW m RENAME TO n", "REFRESH MATERIALIZED VIEW n; SELECT concat(i, pg_get_viewdef('n')) FROM n"),
+            ("ALTER FUNCTION f() COST 5", "SELECT concat(f(), pg_get_viewdef('v'))"),
+            ("ALTER FUNCTION f() RENAME TO n", "SELECT concat(n(), pg_get_viewdef('v'))"),
+            ("CREATE VIEW n AS SELECT f()", "SELECT concat(f, pg_get_viewdef('v')) FROM n"),
+        ] {
+            for (a, b) in [(alter, change), (change, alter)] {
+                let what = format!("{level}, A `{a}`, B `{b}`");
+                let (stmt, commit, _db, mut c) = race_at(level, READERS, a, b, "CREATE TABLE zz_b (i int)");
+                assert_eq!(stmt.and(commit), Ok(()), "{what}");
+                let (first, last) = check.rsplit_once("; ").unwrap_or(("", check));
+                c.batch_execute(first).unwrap_or_else(|e| panic!("{what}, {first}: {e}"));
+                assert_eq!(texts(&mut c, last), [format!("7 SELECT i\n   FROM {name};")], "{what}");
+            }
+        }
+    }
+}
+
+/// Columns and constraints that a view, materialized view or SQL-standard body does not use can change next to a
+/// change of it. A new body locks the relations it reads, as a new view does: the other statement waits.
+#[test]
+fn views_and_bodies_next_to_other_changes_of_the_relation() {
+    const READERS: &str = "CREATE TABLE t (i int, j int); CREATE VIEW v AS SELECT i FROM t; CREATE MATERIALIZED VIEW m AS SELECT i FROM t; \
+        CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT t.i FROM t; END; CREATE TABLE other (i int)";
+    const BODY: &str = "CREATE FUNCTION n() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM t; END";
+    const WRITER: &str = "CREATE FUNCTION n() RETURNS void LANGUAGE sql BEGIN ATOMIC INSERT INTO t (i) VALUES (1); END";
+    for alter in
+        ["ALTER TABLE t ADD k int", "ALTER TABLE t ADD CHECK (i > 0)", "ALTER TABLE t DROP COLUMN j", "ALTER TABLE t RENAME COLUMN j TO jj"]
+    {
+        for change in ["ALTER VIEW v SET (security_barrier = true)", "CREATE INDEX n ON m (i)", "ALTER FUNCTION f() COST 5", BODY, WRITER] {
+            for (a, b) in [(alter, change), (change, alter)] {
+                let (stmt, commit, _db, mut c) = race_at("READ COMMITTED", READERS, a, b, "CREATE TABLE zz_b (i int)");
+                assert_eq!(stmt.and(commit), Ok(()), "A `{a}`, B `{b}`");
+                c.batch_execute("SELECT * FROM v; REFRESH MATERIALIZED VIEW m; SELECT f()")
+                    .unwrap_or_else(|e| panic!("A `{a}`, B `{b}`: {e}"));
+            }
+        }
+    }
+    let rename = "ALTER TABLE t RENAME TO z";
+    for create in [BODY, WRITER] {
+        let (stmt, _, _db, _c) = race(READERS, rename, create, "CREATE TABLE zz_b (i int)");
+        assert_eq!(stmt, Err("42P01".into()), "{create}");
+        let (stmt, commit, _db, mut c) = race(READERS, create, rename, "CREATE TABLE zz_b (i int)");
+        assert_eq!(stmt.and(commit), Ok(()), "{create}");
+        c.batch_execute("SELECT n()").expect("the function finds the table");
     }
 }
 

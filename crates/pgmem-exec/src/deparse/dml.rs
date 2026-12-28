@@ -134,9 +134,9 @@ impl Analyzer<'_> {
             ir::Statement::Merge(m) => (m.alias.as_ref(), m.only),
             _ => (None, false),
         };
-        let relname = dml.base().to_owned();
-        let qualifier = alias.unwrap_or(&relname).clone();
-        let refname = self.unique_name(&qualifier);
+        let relname = self.relation_name(dml);
+        let qualifier = alias.map_or_else(|| dml.base().to_owned(), Clone::clone);
+        let refname = self.unique_name(alias.unwrap_or(&relname));
         let table = Written { name: dml, cols: self.relation_columns(dml), qualifier, refname: refname.clone() };
         let (command, returning, ctes, recursive) = match stmt {
             ir::Statement::Insert(i) => {

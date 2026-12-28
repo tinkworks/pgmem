@@ -419,6 +419,9 @@ pub(super) struct Level {
     pub rtes: Vec<Rte>,
     pub names: Vec<String>,
     pub ctes: Vec<CteScope>,
+    /// The names of all its WITH queries, also of those not in scope yet: a relation of such a name prints
+    /// with its schema.
+    pub cte_names: Vec<String>,
     pub windows: Vec<ir::NamedWindow>,
 }
 

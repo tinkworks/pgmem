@@ -457,12 +457,12 @@ pub struct ViewDef {
     /// The type and typmod of each output column, fixed when the view is created (they are
     /// the fields of its row type).
     pub column_types: Vec<(Type, i32)>,
-    /// Its `reg*` constants are OIDs (`'16384'::regclass`), as Postgres stores them.
+    /// Its `reg*` constants are OIDs (`'16384'::regclass`), as Postgres stores them, and so are the relations it
+    /// reads ([`stored_relation`](pgmem_ir::ObjectName::stored_relation)).
     pub query: pgmem_ir::Query,
     /// The user objects those constants name: the view depends on them.
     pub constants: Vec<Oid>,
-    /// The effective search path when the view was created: its names resolve against it,
-    /// as Postgres binds a view's relations at creation.
+    /// The effective search path when the view was created: the names of its functions resolve against it.
     pub search_path: Vec<String>,
     /// How many columns (dropped ones included) each relation it reads had when the view was
     /// created: a `*` stands for no column added since.
@@ -588,7 +588,8 @@ pub struct SqlBody {
     /// The name of the function when it was created, which can qualify its arguments.
     pub function: String,
     /// The statements of `BEGIN ATOMIC ... END`, or the one `SELECT expr` of `RETURN expr`, their
-    /// relations and user functions schema-qualified.
+    /// user functions schema-qualified and their relations stored as OIDs
+    /// ([`stored_relation`](pgmem_ir::ObjectName::stored_relation)).
     pub statements: Vec<pgmem_ir::Statement>,
     /// Whether it was written `RETURN expr`.
     pub is_return: bool,
@@ -1403,9 +1404,10 @@ impl Catalog {
         }
     }
 
-    /// The relation a name in the stored expression being analyzed is pinned to.
+    /// The relation a name in a stored query or expression stands for: the one whose OID it has, or the
+    /// one it is pinned to in the expression being analyzed.
     pub fn pinned_relation(&self, name: &pgmem_ir::ObjectName) -> Option<Relation> {
-        self.relation_by_oid(pgmem_types::context::pinned_relation(&name.0)?)
+        self.relation_by_oid(name.relation_oid().or_else(|| pgmem_types::context::pinned_relation(&name.0))?)
     }
 
     /// Looks up a relation by possibly qualified name through the search path.

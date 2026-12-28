@@ -17,7 +17,9 @@
 //! - an object one side dropped or renamed that a change of the other mentions, by OID or by name
 //!   as a word (stored expressions name what they use). Relation references that are stored as
 //!   names (foreign keys, owned sequences) are compared with their schema, and an object's own
-//!   name, its columns' names and a function's untracked body are not mentions;
+//!   name, its columns' names and a function's untracked body are not mentions. Nor is what the query of a
+//!   changed view, materialized view or SQL-standard body names, if it is the base's: the other side knew the
+//!   query. It conflicts only with a drop of a relation it reads;
 //! - a table or view one side changed that the other's changes refer to (an inheritance child, a
 //!   view), except, outside of inheritance, for indexes;
 //! - a change of a type, or of a relation's columns, with which a stored expression of the other side
@@ -1082,6 +1084,17 @@ struct Refs {
     /// Relations and functions that rules use. New constraints, columns and column settings of
     /// theirs do not break a rule.
     rule_uses: BTreeSet<Oid>,
+    /// The relations in the queries of changed views, materialized views and SQL-standard bodies that are the
+    /// base's: whatever the other side did, it did knowing the query. The query holds OIDs,
+    /// so it does not notice another name or schema either.
+    kept: BTreeSet<Oid>,
+}
+
+/// Adds the relation a leaf of a stored query or statement names, which it does by OID.
+fn stored_relation(leaf: Leaf, out: &mut BTreeSet<Oid>) {
+    if let Leaf::Relation(name) | Leaf::Target(name) = leaf {
+        out.extend(name.relation_oid());
+    }
 }
 
 /// The types and collations one side gave another name or schema. (The multirange type of a range type
@@ -1328,6 +1341,7 @@ impl Gone {
         !self.schemas.is_disjoint(&refs.schemas)
             || !self.oids.is_disjoint(&refs.rule_uses)
             || !self.reshaped.is_disjoint(&refs.rule_uses)
+            || !self.oids.is_disjoint(&refs.kept)
             || !self.relations.is_disjoint(&refs.relations)
             || !self.changed_relations.is_disjoint(&refs.relations)
             || [&refs.text, &refs.acl, &refs.parents].into_iter().any(|t| oid(t, &self.oids) || name(t))
@@ -1347,9 +1361,16 @@ impl Refs {
         // `text` gets `exprs` at the end.
         let (mut text, mut exprs) = (String::new(), String::new());
         let (mut relations, mut schemas, mut rule_uses) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        let mut kept = BTreeSet::new();
         for (_, def) in changed(&base.tables, &side.tables) {
             schemas.insert(def.schema.clone());
             let mut t = anonymous(def);
+            let had = base.table_by_oid(def.oid).and_then(|b| b.matview.as_ref());
+            if had.zip(def.matview.as_ref()).is_some_and(|(b, m)| b.query == m.query && b.constants == m.constants)
+                && let Some(mut m) = t.matview.take()
+            {
+                m.query.walk_leaves_mut(&mut |leaf| stored_relation(leaf, &mut kept));
+            }
             for c in &mut t.columns {
                 let ty = std::mem::replace(&mut c.ty, Type::Unknown);
                 note!(text, ty);
@@ -1363,7 +1384,11 @@ impl Refs {
         for (_, v) in changed(&base.views, &side.views) {
             schemas.insert(v.schema.clone());
             note!(text, v.column_types);
-            note!(exprs, v.query, v.constants, v.columns_seen);
+            if base.views.values().any(|b| b.oid == v.oid && b.query == v.query && b.constants == v.constants) {
+                v.query.clone().walk_leaves_mut(&mut |leaf| stored_relation(leaf, &mut kept));
+            } else {
+                note!(exprs, v.query, v.constants, v.columns_seen);
+            }
         }
         for (_, s) in changed(&base.sequences, &side.sequences) {
             schemas.insert(s.schema.clone());
@@ -1385,7 +1410,15 @@ impl Refs {
             let given: Vec<_> = f.args.iter().map(|a| &a.default).collect();
             let args: Vec<_> = f.args.iter().map(|a| &a.ty).collect();
             note!(text, args, f.ret);
-            note!(exprs, given, f.extensions, f.aggregate, f.sql_body);
+            note!(exprs, given, f.extensions, f.aggregate);
+            let Some(body) = &f.sql_body else { continue };
+            if base.function_by_oid(f.oid).is_some_and(|b| b.sql_body.as_ref() == Some(body)) {
+                for mut s in body.statements.iter().cloned() {
+                    s.walk_leaves_mut(&mut |leaf| stored_relation(leaf, &mut kept));
+                }
+            } else {
+                note!(exprs, body);
+            }
         }
         for (_, t) in changed(&base.triggers, &side.triggers) {
             note!(exprs, t.table, t.when, t.when_functions, t.function, t.parent, t.constr_rel);
@@ -1424,7 +1457,7 @@ impl Refs {
         }
         text.push_str(&exprs);
         let (acl, parents, attached) = (Refs::acl(base, side), Refs::parents(base, side), Refs::attached(base, side));
-        Refs { text, exprs, acl, parents, attached, left: Refs::left(base, side), relations, schemas, rule_uses }
+        Refs { text, exprs, acl, parents, attached, left: Refs::left(base, side), relations, schemas, rule_uses, kept }
     }
 
     fn left(base: &Catalog, side: &Catalog) -> BTreeSet<Oid> {

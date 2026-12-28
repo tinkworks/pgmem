@@ -320,18 +320,16 @@ pub(crate) fn create_function(cf: &ir::CreateFunction, txn: &mut Txn, env: &Sess
 
 /// Parses and analyzes the SQL-standard body of `def` (`interpret_AS_clause`).
 fn standard_body(body: &ir::StandardBody, def: &FunctionDef, catalog: &Catalog) -> SqlResult<SqlBody> {
-    let (text, is_return) = match body {
-        ir::StandardBody::Return(text) => (text, true),
-        ir::StandardBody::Atomic(text) => (text, false),
-    };
-    let mut statements = pgmem_parse::parse(text).map_err(SqlError::without_position)?;
+    let is_return = matches!(body, ir::StandardBody::Return(_));
+    let mut statements = pgmem_parse::parse(body.text()).map_err(SqlError::without_position)?;
     statements.retain(|s| !matches!(s, ir::Statement::Empty));
     let (arguments, types) = standard_arguments(def);
     for s in &mut statements {
         crate::usertypes::canonicalize_type_names(s, catalog);
         crate::bind::in_body(Some(Rc::clone(&arguments)), || {
             analyze(s, &types, catalog)?;
-            crate::usertypes::qualify_names(s, catalog);
+            crate::usertypes::qualify_functions(s, catalog);
+            crate::usertypes::store_relations(s, catalog);
             crate::enum_labels::store_body_constants(catalog, s, &types)
         })
         .map_err(SqlError::without_position)?;

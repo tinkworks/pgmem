@@ -341,6 +341,12 @@ pub fn ddl_locks(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode
                 }
             }
         }
+        // So does that of a SQL-standard body. One that does not parse is refused later.
+        Statement::CreateFunction(cf) => {
+            for mut s in cf.standard_body.iter().flat_map(|b| pgmem_parse::parse(b.text()).unwrap_or_default()) {
+                crate::usertypes::each_relation(&mut s, |name, written| l.on(name, if written { ROW_EXCLUSIVE } else { ACCESS_SHARE }));
+            }
+        }
         _ => {}
     }
     l.out

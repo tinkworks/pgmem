@@ -90,7 +90,7 @@ fn bind_actions(b: &Binder, m: &ir::Merge, table: &Arc<TableDef>, view: Option<&
             b.lock_inherit_children(target, crate::lock_levels::ROW_EXCLUSIVE)?;
         }
     }
-    let qualifier = m.alias.clone().unwrap_or_else(|| table.name.clone());
+    let qualifier = m.alias.clone().unwrap_or_else(|| m.table.base().to_owned());
     let rules = b.bind_row_rules(target)?;
     let tscope = if view.is_some() { merge_view::shown_scope(table, &qualifier) } else { target_scope(table, &qualifier) };
     let width = tscope.width();

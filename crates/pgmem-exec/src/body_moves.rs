@@ -1,30 +1,16 @@
 //! What stored expressions, queries and SQL-standard function bodies call, and how they follow a function
-//! that is renamed or a relation or function that moves to another schema. PostgreSQL stores the OIDs of
-//! what they use; pgmem stores names, which have to follow the object.
+//! that is renamed or moves to another schema. PostgreSQL stores the OIDs of what they use; pgmem stores the
+//! names of functions, which have to follow them.
 
 use crate::bind::{Binder, Purpose, in_body};
 use crate::fielddeps::{keep_output_names, output_names};
 use crate::stored_exprs::{self, Change, Rewriter, Stored};
 use pgmem_catalog::{Catalog, FunctionDef, Oid, QualName, SqlBody};
 use pgmem_ir::{Leaf, ObjectName, Statement, TableAlias};
-use pgmem_storage::Txn;
 use pgmem_types::context::{self, Pins};
 use pgmem_types::{SqlResult, Type};
 use std::rc::Rc;
 use std::sync::Arc;
-
-/// Makes the bodies that use relation `old` name it in `schema`.
-pub(crate) fn follow_relation(txn: &mut Txn, old: &QualName, schema: &str) {
-    rewrite_bodies(txn, |_, body| {
-        for s in &mut body.statements {
-            s.walk_leaves_mut(&mut |leaf| match leaf {
-                Leaf::Relation(ObjectName(parts)) | Leaf::Target(ObjectName(parts)) => move_name(parts, old, schema),
-                Leaf::ColumnTable(parts) => move_name(parts, old, schema),
-                _ => {}
-            });
-        }
-    });
-}
 
 /// Gives functions the names that come with them. What calls them keeps doing so, as PostgreSQL's objects do,
 /// which hold a function's OID. Also run on the catalog of a transaction that goes on next to the rename
@@ -231,27 +217,6 @@ pub(crate) fn calling(catalog: &Catalog, f: &FunctionDef) -> Vec<Oid> {
         })
     };
     catalog.functions().filter(|def| def.oid != f.oid && calls(def)).map(|def| def.oid).collect()
-}
-
-fn rewrite_bodies(txn: &mut Txn, rewrite: impl Fn(&FunctionDef, &mut SqlBody)) {
-    let snapshot = txn.catalog().clone();
-    for def in snapshot.functions() {
-        let Some(body) = &def.sql_body else { continue };
-        let mut new = SqlBody::clone(body);
-        rewrite(def, &mut new);
-        if new != **body {
-            txn.catalog_mut().put_function(FunctionDef { sql_body: Some(Arc::new(new)), ..FunctionDef::clone(def) });
-        }
-    }
-}
-
-fn move_name(parts: &mut [String], old: &QualName, schema: &str) {
-    if let [s, name] = parts
-        && *s == old.schema
-        && *name == old.name
-    {
-        schema.clone_into(s);
-    }
 }
 
 /// Visits the names of the calls in `s` that are written `function`.

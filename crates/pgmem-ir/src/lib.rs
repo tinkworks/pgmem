@@ -102,10 +102,29 @@ impl ObjectName {
     pub fn schema(&self) -> Option<&str> {
         if self.0.len() >= 2 { Some(self.0[self.0.len() - 2].as_str()) } else { None }
     }
+
+    /// The relation `oid` in a stored query, written `name` there. PostgreSQL stores the OID: the name in
+    /// the query stays what it was, and is what columns are qualified with, whatever the relation is called
+    /// or in which schema it is later.
+    pub fn stored_relation(oid: u32, name: &str) -> ObjectName {
+        ObjectName(vec![format!("{STORED_RELATION}{oid}"), name.to_owned()])
+    }
+
+    /// The relation this is the [`stored_relation`](ObjectName::stored_relation) name of.
+    pub fn relation_oid(&self) -> Option<u32> {
+        self.schema()?.strip_prefix(STORED_RELATION)?.parse().ok()
+    }
 }
+
+/// What the OID in a [`ObjectName::stored_relation`] follows. Only a quoted name with this control character
+/// could be taken for one, and privileges are checked on the relation either way.
+const STORED_RELATION: char = '\u{1}';
 
 impl std::fmt::Display for ObjectName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.relation_oid().is_some() {
+            return f.write_str(self.base());
+        }
         f.write_str(&self.0.join("."))
     }
 }
@@ -1815,6 +1834,14 @@ pub enum StandardBody {
     Return(String),
     /// The statements between `BEGIN ATOMIC` and `END`.
     Atomic(String),
+}
+
+impl StandardBody {
+    pub fn text(&self) -> &str {
+        match self {
+            StandardBody::Return(text) | StandardBody::Atomic(text) => text,
+        }
+    }
 }
 
 /// A `SET name {TO | =} value | FROM CURRENT | DEFAULT` / `RESET name | ALL` function option.

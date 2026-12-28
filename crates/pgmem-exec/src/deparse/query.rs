@@ -240,16 +240,22 @@ pub(super) struct Built {
     rtes: usize,
 }
 
+/// The names the FROM items in `t` are written with.
 pub(super) fn base_refname(t: &ir::TableRef, out: &mut Vec<String>) {
+    refnames(t, &|name| name.base().to_owned(), out);
+}
+
+/// The names of the FROM items in `t`; `relname` gives a relation's.
+fn refnames(t: &ir::TableRef, relname: &dyn Fn(&ir::ObjectName) -> String, out: &mut Vec<String>) {
     match t {
-        ir::TableRef::Table { name, alias, .. } => out.push(alias.as_ref().map_or_else(|| name.base().to_owned(), |a| a.name.clone())),
+        ir::TableRef::Table { name, alias, .. } => out.push(alias.as_ref().map_or_else(|| relname(name), |a| a.name.clone())),
         ir::TableRef::Subquery { alias, .. } => out.push(alias.as_ref().map_or_else(|| "unnamed_subquery".to_owned(), |a| a.name.clone())),
         ir::TableRef::Function { call, alias, .. } => {
             out.push(alias.as_ref().map_or_else(|| call.name.base().to_owned(), |a| a.name.clone()))
         }
         ir::TableRef::Join { left, right, .. } => {
-            base_refname(left, out);
-            base_refname(right, out);
+            refnames(left, relname, out);
+            refnames(right, relname, out);
         }
     }
 }
@@ -263,7 +269,7 @@ impl Analyzer<'_> {
     /// Assigns this level's range-table names, unique across all enclosing levels.
     pub(super) fn assign_names(&mut self, from: &[ir::TableRef]) -> VecDeque<String> {
         let mut bases = Vec::new();
-        from.iter().for_each(|t| base_refname(t, &mut bases));
+        from.iter().for_each(|t| refnames(t, &|name| self.relation_name(name), &mut bases));
         bases.iter().map(|base| self.unique_name(base)).collect()
     }
 
@@ -320,6 +326,7 @@ impl Analyzer<'_> {
 
     pub(super) fn ctes(&mut self, with: Option<&ir::With>) -> (Vec<Cte>, bool) {
         let Some(with) = with else { return (Vec::new(), false) };
+        self.level().cte_names = with.ctes.iter().map(|c| c.name.clone()).collect();
         let mut out = Vec::new();
         for cte in &with.ctes {
             if with.recursive {
@@ -564,7 +571,7 @@ impl Analyzer<'_> {
             ir::TableRef::Table { name, alias, only, sample } => {
                 let refname = names.pop_front().unwrap_or_default();
                 let only = *only;
-                let relname = name.base().to_owned();
+                let relname = self.relation_name(name);
                 let schema = self.relation_schema(name);
                 let mut cols = self.relation_columns(name);
                 let aliases = alias.as_ref().map(|a| a.columns.as_slice()).unwrap_or_default();
@@ -577,7 +584,7 @@ impl Analyzer<'_> {
                     percent: coerce(self.expr(&s.percent), &Type::Float4, -1, false),
                     repeatable: s.repeatable.as_ref().map(|e| coerce(self.expr(e), &Type::Float8, -1, false)),
                 });
-                let qualifier = alias.as_ref().map_or_else(|| relname.clone(), |a| a.name.clone());
+                let qualifier = alias.as_ref().map_or_else(|| name.base().to_owned(), |a| a.name.clone());
                 let print_alias = alias.is_some() || refname != relname;
                 let (rte, star) = self.push_rte(qualifier, refname.clone(), cols);
                 self.level().rtes[rte].row_type = self.relation_row_type(name);
@@ -710,8 +717,14 @@ impl Analyzer<'_> {
         &self.levels[self.levels.len() - 1]
     }
 
+    /// What a FROM relation is called now. The query may have been stored under another name.
+    pub(super) fn relation_name(&self, name: &ir::ObjectName) -> String {
+        let renamed = name.relation_oid().and_then(|_| self.catalog.pinned_relation(name));
+        renamed.map_or_else(|| name.base().to_owned(), |rel| rel.name().to_owned())
+    }
+
     /// The schema a FROM relation prints with, if the display search path doesn't find it by
-    /// name alone (a CTE never prints qualified).
+    /// name alone or a CTE has that name (a CTE never prints qualified).
     pub(super) fn relation_schema(&self, name: &ir::ObjectName) -> Option<String> {
         if self.is_cte(name) {
             return None;
@@ -720,11 +733,15 @@ impl Analyzer<'_> {
             FromRelation::System(schema) => schema.to_owned(),
             FromRelation::User(rel) => rel.schema().to_owned(),
         };
+        let relname = self.relation_name(name);
+        let visible = || crate::reg::relation_visible(self.catalog, &schema, &relname);
         let visible = match &self.display_path {
-            Some(path) => pgmem_types::context::with_search_path(path, || crate::reg::relation_visible(self.catalog, &schema, name.base())),
-            None => crate::reg::relation_visible(self.catalog, &schema, name.base()),
+            Some(path) => pgmem_types::context::with_search_path(path, visible),
+            None => visible(),
         };
-        (!visible).then_some(schema)
+        // `generate_relation_name`: without its schema it would be the WITH query.
+        let hidden = self.levels.iter().any(|l| l.cte_names.contains(&relname));
+        (!visible || hidden).then_some(schema)
     }
 
     /// The row type of a table or view; `record` for a CTE.

@@ -283,10 +283,18 @@ A `regclass` constant is stored as the relation's OID, without a mark, and so is
 sequences of serial and identity columns get theirs in `bind::ddl::own_sequences`). A sequence that is renamed or
 moved needs no rewriting, and at every isolation level the merge lets others start to use it meanwhile.
 
+The relations a view, materialized view or SQL-standard body reads and writes are stored as OIDs too, in the schema
+part of their names (`ObjectName::stored_relation`, `usertypes::store_relations`). The rest of the name stays as it
+was written: it is what the columns are qualified with, as in the alias of a Postgres range-table entry. Lookups go
+by the OID (`Catalog::pinned_relation`), so a rename or move rewrites nothing; `deparse/` prints the new name.
+Policies and rules keep names with a list of OIDs (`Pins`), which a rename rewrites. In the merge, a changed view or
+function whose query is the base's conflicts only with a drop of a relation it reads. `CREATE FUNCTION` locks the
+relations of such a body, as `CREATE VIEW` locks those of its query.
+
 Differences from Postgres: only uses that `DROP` finds are locked. A sequence in a default is not: when
 another transaction drops it meanwhile, the later COMMIT fails with `40001`. A `regclass`
-constant outside of views and rules does not keep its relation from being dropped. A relation in the FROM of a
-view or function body is stored by name, and does not follow a rename. Two REPEATABLE READ or SERIALIZABLE
+constant outside of views and rules does not keep its relation from being dropped, nor does a SQL-standard
+body. Two REPEATABLE READ or SERIALIZABLE
 transactions that each rename a function fail with `40001`, where Postgres commits both, when a definition that
 one of them made or changed, which includes rewriting its calls, uses the function the other renamed.
 

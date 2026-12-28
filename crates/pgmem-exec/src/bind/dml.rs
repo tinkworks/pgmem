@@ -621,7 +621,7 @@ pub fn bind_insert(b: &Binder, ins: &ir::Insert, outer: &Ctx) -> SqlResult<Inser
         // INSERT through a view: the base table, the view's columns mapped onto it.
         let mut base = ins.clone();
         base.table = vt.u.base.clone();
-        base.alias = Some(ins.alias.clone().unwrap_or_else(|| vt.view.clone()));
+        base.alias = Some(ins.alias.clone().unwrap_or_else(|| ins.table.base().to_owned()));
         let names: Vec<String> =
             if ins.columns.is_empty() { vt.u.columns.iter().map(|(n, _)| n.clone()).collect() } else { ins.columns.clone() };
         let needed = match &ins.source {
@@ -635,7 +635,7 @@ pub fn bind_insert(b: &Binder, ins: &ir::Insert, outer: &Ctx) -> SqlResult<Inser
     }
     let table = lookup_table(b, &ins.table)?;
     b.lock(table.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
-    let qualifier = ins.alias.clone().unwrap_or_else(|| table.name.clone());
+    let qualifier = ins.alias.clone().unwrap_or_else(|| ins.table.base().to_owned());
     let rules = b.bind_row_rules(&table)?;
     let columns: Vec<usize> = if ins.columns.is_empty() {
         // Without a column list, the source fills the leading columns (the rest get defaults).
@@ -1052,7 +1052,7 @@ pub(crate) fn bind_update_on(b: &Binder, upd: &ir::Update, outer: &Ctx, child: O
         let mut base = upd.clone();
         base.table = vt.u.base.clone();
         base.only = vt.u.only;
-        base.alias = Some(upd.alias.clone().unwrap_or_else(|| vt.view.clone()));
+        base.alias = Some(upd.alias.clone().unwrap_or_else(|| upd.table.base().to_owned()));
         for a in &mut base.assignments {
             for target in &mut a.columns {
                 if let Some(first) = target.first_mut() {
@@ -1073,7 +1073,7 @@ pub(crate) fn bind_update_on(b: &Binder, upd: &ir::Update, outer: &Ctx, child: O
     let table = lookup_table(b, &upd.table)?;
     // Rows of the partitions the WHERE clause rules out are not read or written; a row moved
     // to another partition locks that one when it is routed there.
-    let qualifier = upd.alias.clone().unwrap_or_else(|| table.name.clone());
+    let qualifier = upd.alias.clone().unwrap_or_else(|| upd.table.base().to_owned());
     let (hint, from_hints) = crate::partition_prune::dml_hints(
         b.catalog,
         &upd.table,
@@ -1140,7 +1140,7 @@ pub(crate) fn bind_delete_on(b: &Binder, del: &ir::Delete, outer: &Ctx, child: O
         let mut base = del.clone();
         base.table = vt.u.base.clone();
         base.only = vt.u.only;
-        base.alias = Some(del.alias.clone().unwrap_or_else(|| vt.view.clone()));
+        base.alias = Some(del.alias.clone().unwrap_or_else(|| del.table.base().to_owned()));
         let mut plan = vt.bind_through(b, || bind_delete(b, &base, outer))?;
         let filters = vt.bind_predicates(b, &plan.table, false)?;
         plan.filter = and_filters(plan.filter.take(), filters);
@@ -1151,7 +1151,7 @@ pub(crate) fn bind_delete_on(b: &Binder, del: &ir::Delete, outer: &Ctx, child: O
         return bind_delete_on(b, &del, outer, None);
     }
     let table = lookup_table(b, &del.table)?;
-    let qualifier = del.alias.clone().unwrap_or_else(|| table.name.clone());
+    let qualifier = del.alias.clone().unwrap_or_else(|| del.table.base().to_owned());
     let (hint, using_hints) = crate::partition_prune::dml_hints(
         b.catalog,
         &del.table,

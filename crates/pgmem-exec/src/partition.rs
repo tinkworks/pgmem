@@ -1488,7 +1488,7 @@ pub(crate) fn exec_insert(
             lock_route(&catalog, root, leaf, rows, &EvalCtx::new(txn, params, env, state))?;
         }
     }
-    let alias = i.alias.clone().unwrap_or_else(|| root.name.clone());
+    let alias = i.alias.clone().unwrap_or_else(|| i.table.base().to_owned());
     let outer = outer_params(i, binder, ctx, params);
     let results = after_triggers::on_leaves(state, root, || {
         let mut results = Vec::new();
@@ -1534,7 +1534,7 @@ pub(crate) fn exec_update(
         let plan = crate::bind::bind_update(binder, u, ctx)?;
         (plan.returning_cols, plan.returning)
     };
-    let alias = u.alias.clone().unwrap_or_else(|| root.name.clone());
+    let alias = u.alias.clone().unwrap_or_else(|| u.table.base().to_owned());
     let set_columns: Vec<String> = u.assignments.iter().flat_map(|a| a.columns.iter().filter_map(|c| c.first().cloned())).collect();
     crate::triggers::root_statement(txn, root, Event::Update, TriggerTiming::Before, Some(&set_columns), env, state)?;
     let owner = state.moved_rows.borrow().is_none();
@@ -1805,7 +1805,7 @@ pub(crate) fn exec_delete(
     state: &StatementState,
 ) -> SqlResult<QueryResult> {
     let columns = if d.returning.is_empty() { Vec::new() } else { crate::bind::bind_delete(binder, d, ctx)?.returning_cols };
-    let alias = d.alias.clone().unwrap_or_else(|| root.name.clone());
+    let alias = d.alias.clone().unwrap_or_else(|| d.table.base().to_owned());
     crate::triggers::root_statement(txn, root, Event::Delete, TriggerTiming::Before, None, env, state)?;
     let (hint, _) = crate::partition_prune::dml_hints(
         txn.catalog(),
