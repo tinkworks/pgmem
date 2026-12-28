@@ -77,6 +77,23 @@ fn pg_locks_lists_the_locks_statements_take() {
     );
     assert_eq!(locks_of(&mut c, "UPDATE t SET v = 'x'"), ["t RowExclusiveLock", "t_pkey RowExclusiveLock", "t_v RowExclusiveLock"]);
     assert_eq!(locks_of(&mut c, "SELECT nextval('s')"), ["s RowExclusiveLock"]);
+    // Into a partitioned table, it locks the partitions its rows go to, without their indexes.
+    assert_eq!(locks_of(&mut c, "INSERT INTO p VALUES (1)"), ["p RowExclusiveLock", "p1 RowExclusiveLock"]);
+    assert_eq!(locks_of(&mut c, "INSERT INTO p SELECT 1 WHERE false"), ["p RowExclusiveLock"]);
+    // ON CONFLICT looks for its arbiter among the indexes of the table it names.
+    assert_eq!(locks_of(&mut c, "INSERT INTO t VALUES (1, 'a') ON CONFLICT DO NOTHING"), ["t RowExclusiveLock"]);
+    assert_eq!(
+        locks_of(&mut c, "INSERT INTO t VALUES (1, 'a') ON CONFLICT (id) DO NOTHING"),
+        ["t RowExclusiveLock", "t_pkey RowExclusiveLock", "t_v RowExclusiveLock"]
+    );
+    assert_eq!(
+        locks_of(&mut c, "INSERT INTO t VALUES (1, 'a') ON CONFLICT ON CONSTRAINT t_pkey DO UPDATE SET v = 'b'"),
+        ["t RowExclusiveLock", "t_pkey RowExclusiveLock"]
+    );
+    assert_eq!(
+        locks_of(&mut c, "INSERT INTO p VALUES (11) ON CONFLICT (id) DO NOTHING"),
+        ["p RowExclusiveLock", "p2 RowExclusiveLock", "p_pkey RowExclusiveLock"]
+    );
     // Locks are held to the end of the transaction, once per mode.
     assert_eq!(
         locks_of(&mut c, "LOCK t IN SHARE MODE; LOCK t IN SHARE MODE; SELECT * FROM u; LOCK t"),
@@ -163,6 +180,13 @@ fn implicit_locks_conflict_with_lock_nowait() {
     a.batch_execute("ROLLBACK; BEGIN; LOCK ONLY p IN SHARE MODE").expect("LOCK ONLY p");
     nowait(&mut b, "LOCK p1 IN ROW EXCLUSIVE MODE NOWAIT").expect("partition not locked");
     a.batch_execute("ROLLBACK").expect("ROLLBACK");
+    // An INSERT locks the partition its row goes to, and no other.
+    for sql in ["INSERT INTO p VALUES (1)", "INSERT INTO p VALUES (1) ON CONFLICT (id) DO UPDATE SET id = 2 WHERE p.id > 5"] {
+        a.batch_execute(&format!("BEGIN; {sql}")).expect(sql);
+        expect_code(nowait(&mut b, "LOCK p1 IN SHARE MODE NOWAIT"), "55P03");
+        nowait(&mut b, "LOCK p2 IN ACCESS EXCLUSIVE MODE NOWAIT").expect("the other partition");
+        a.batch_execute("ROLLBACK").expect("ROLLBACK");
+    }
     // A DDL statement's lock: ALTER TABLE ... ADD COLUMN holds ACCESS EXCLUSIVE.
     a.batch_execute("BEGIN; ALTER TABLE u ADD COLUMN z int").expect("ALTER");
     expect_code(nowait(&mut b, "LOCK u IN ACCESS SHARE MODE NOWAIT"), "55P03");
