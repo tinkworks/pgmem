@@ -386,11 +386,26 @@ fn implicit(n: Node, to: &Type) -> Node {
 /// One column visible in a FROM scope.
 #[derive(Clone, Debug)]
 pub(super) struct ScopeCol {
+    /// What the query calls it.
     pub name: String,
+    /// The name it prints with: a relation's column may be called something else now.
+    pub shown: String,
+    /// The name it has in its relation, subquery or function.
+    pub real: String,
     pub ty: Type,
     pub typmod: i32,
     /// The right-hand copy of a `JOIN ... USING` column: not addressable unqualified.
     pub hidden: bool,
+}
+
+impl ScopeCol {
+    pub fn new(name: &str, ty: Type, typmod: i32) -> ScopeCol {
+        ScopeCol { name: name.to_owned(), shown: name.to_owned(), real: name.to_owned(), ty, typmod, hidden: false }
+    }
+
+    pub fn var(&self, refname: &str) -> Node {
+        Node::Var { refname: refname.to_owned(), name: self.shown.clone(), ty: self.ty.clone(), typmod: self.typmod }
+    }
 }
 
 /// A range-table entry of a query level.
@@ -422,6 +437,14 @@ pub(super) struct Level {
     /// The names of all its WITH queries, also of those not in scope yet: a relation of such a name prints
     /// with its schema.
     pub cte_names: Vec<String>,
+    /// The column names that each join of the FROM clause merges by, in the order the joins are met.
+    pub join_names: Vec<Vec<String>>,
+    /// How many joins were met.
+    pub joins: usize,
+    /// The names that the joins around the item being built merge by.
+    pub outer_using: Vec<String>,
+    /// How many of those are of joins around an aliased join that the item is in: they merge columns of that.
+    pub beyond_alias: usize,
     pub windows: Vec<ir::NamedWindow>,
 }
 
@@ -651,7 +674,7 @@ impl Analyzer<'_> {
                     continue;
                 }
                 if let Some(c) = rte.cols.iter().find(|c| c.name == name && (qualifier.is_some() || !c.hidden)) {
-                    return Node::Var { refname: rte.refname.clone(), name: c.name.clone(), ty: c.ty.clone(), typmod: c.typmod };
+                    return c.var(&rte.refname);
                 }
             }
         }
@@ -663,7 +686,7 @@ impl Analyzer<'_> {
         };
         if let Some(rte) = item.and_then(|n| self.levels.iter().rev().find_map(|l| l.rtes.iter().find(|r| r.qualifier == n))) {
             return match rte.cols.as_slice() {
-                [c] if rte.is_value => Node::Var { refname: rte.refname.clone(), name: c.name.clone(), ty: c.ty.clone(), typmod: c.typmod },
+                [c] if rte.is_value => c.var(&rte.refname),
                 _ => Node::Var { refname: rte.refname.clone(), name: super::WHOLE_ROW.to_owned(), ty: rte.row_type.clone(), typmod: -1 },
             };
         }
@@ -684,7 +707,10 @@ impl Analyzer<'_> {
             && name == super::WHOLE_ROW
             && let Some(item) = parts.iter().rfind(|p| *p != "*")
         {
-            return self.column(&[item.clone(), field.to_owned()]);
+            // By the name it has in the row type.
+            let named = |r: &Rte| r.cols.iter().find(|c| c.real == field).map(|c| c.var(&r.refname));
+            let rte = self.levels.iter().rev().find_map(|l| l.rtes.iter().find(|r| r.qualifier == *item));
+            return rte.and_then(named).unwrap_or_else(|| self.column(&[item.clone(), field.to_owned()]));
         }
         field_of(arg, field)
     }

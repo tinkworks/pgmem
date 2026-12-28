@@ -20,6 +20,7 @@ pub(crate) mod select;
 mod sublink;
 
 pub use ddl::{bind_alter_table, bind_create_index, bind_create_sequence, bind_create_table, bind_create_view};
+pub(crate) use dml::returning_aliases;
 pub use dml::{DeletePlan, InsertPlan, InsertRows, OnConflictPlan, UpdatePlan, bind_delete, bind_insert, bind_update};
 pub(crate) use dml::{TargetStep, target_steps};
 pub use select::BoundQuery;
@@ -121,7 +122,8 @@ pub fn system_scope_cols(qualifier: &str) -> Vec<ScopeCol> {
 
 impl Scope {
     pub fn from_cols(cols: Vec<ScopeCol>) -> Scope {
-        let star = cols.iter().enumerate().filter(|(_, c)| !c.dropped && !c.system).map(|(i, _)| i).collect();
+        let shown = |c: &ScopeCol| !c.dropped && !c.system && !crate::stored_names::is_unseen(&c.name);
+        let star = cols.iter().enumerate().filter(|(_, c)| shown(c)).map(|(i, _)| i).collect();
         Scope { cols, star }
     }
 
@@ -131,6 +133,13 @@ impl Scope {
 
     /// Positions of `qualifier.*`.
     pub fn qualified_star(&self, qualifier: &str) -> Vec<usize> {
+        let mut star = self.row_of(qualifier);
+        star.retain(|i| !crate::stored_names::is_unseen(&self.cols[*i].name));
+        star
+    }
+
+    /// Positions of the whole row of `qualifier`, also of columns added since the query was stored.
+    pub fn row_of(&self, qualifier: &str) -> Vec<usize> {
         self.cols
             .iter()
             .enumerate()

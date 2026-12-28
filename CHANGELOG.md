@@ -223,6 +223,15 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - `DROP TABLE`, `DROP VIEW` or `DROP MATERIALIZED VIEW ... CASCADE` and a change or new use of what reads the relation wait for each other's transaction. One of them failed at COMMIT with `40001`.
   - `DROP SCHEMA` also drops the partitions in other schemas of its partitioned tables.
   - `pg_depend` has the relations, columns, types and collations that SQL-standard bodies use.
+- Views, materialized views and SQL-standard function bodies follow the columns of the relations they read and write, as in PostgreSQL (#404).
+  - `ALTER TABLE ... RENAME COLUMN` keeps them working, and their output columns keep their names. They failed with `42703`, or silently read or wrote another column that got the old name.
+  - A column added later is not taken for one that a view or body names without its table, for a common column of a `NATURAL JOIN`, or for part of a `*` or of an `INSERT` without a column list.
+  - `pg_get_viewdef`, `\d+` and `pg_get_function_sqlbody` show the new names, and `USING` keeps the old one with column aliases, as PostgreSQL prints them.
+  - A column renamed in one open transaction and a change of a view, materialized view or function that uses it in another both commit, at every isolation level. One of the two failed at COMMIT with `40001`.
+- `INSERT`, `UPDATE` and `DELETE` through a view know its columns by the view's names, also in `WHERE`, `ON CONFLICT` and `RETURNING`, and no longer the table's columns it does not show. A view with other names than its table's failed with `42703`. A computed column still cannot be named there, and one that the view shows twice only by one of its names; `RETURNING *` leaves out the rest.
+- A view with column aliases (`FROM t AS x (p, q)`) still works after a column of the table that it does not use is dropped. Its columns moved by one, or it failed with `42P10`.
+- `pg_get_viewdef` and the like qualify a column in `ORDER BY`, `DISTINCT ON` and window definitions where its name alone would be that of another output column.
+- `pg_get_function_sqlbody` prints `RETURNING WITH (OLD AS o, NEW AS n)`. It showed an internal function.
 - `pg_get_viewdef` and the like print the schema of a relation that has the name of a `WITH` query.
 - `ALTER SEQUENCE ... SET SCHEMA` and `ALTER TABLE ... RENAME TO` of a sequence work (#404). The first was a syntax error, the second failed with `42809`.
 - The error for a missing sequence names it with its schema, as it was written.

@@ -1387,7 +1387,7 @@ impl Refs {
             if base.views.values().any(|b| b.oid == v.oid && b.query == v.query && b.constants == v.constants) {
                 v.query.clone().walk_leaves_mut(&mut |leaf| stored_relation(leaf, &mut kept));
             } else {
-                note!(exprs, v.query, v.constants, v.columns_seen);
+                note!(exprs, v.query, v.constants);
             }
         }
         for (_, s) in changed(&base.sequences, &side.sequences) {

@@ -81,8 +81,7 @@ fn function_path(schema: &str) -> Option<Vec<String>> {
 /// An analyzer whose only scope is `table` (unqualified column references, like
 /// `deparse_context_for(relname, relid)`).
 fn table_analyzer<'a>(catalog: &'a Catalog, table: &TableDef) -> Analyzer<'a> {
-    let cols =
-        table.live_columns().map(|(_, c)| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), typmod: c.typmod, hidden: false }).collect();
+    let cols = table.live_columns().map(|(_, c)| ScopeCol::new(&c.name, c.ty.clone(), c.typmod)).collect();
     let rte = Rte { qualifier: table.name.clone(), refname: table.name.clone(), cols, row_type: table_row_type(table), is_value: false };
     Analyzer {
         catalog,
@@ -163,7 +162,7 @@ const WHOLE_ROW: &str = "\0*";
 /// `(VALUE > 0)`.
 pub fn deparse_domain_check(catalog: &Catalog, schema: &str, base: &pgmem_types::Type, typmod: i32, e: &ir::Expr) -> SqlResult<String> {
     guarded(|| {
-        let cols = vec![ScopeCol { name: "value".into(), ty: base.clone(), typmod, hidden: false }];
+        let cols = vec![ScopeCol::new("value", base.clone(), typmod)];
         let rte = Rte { qualifier: String::new(), refname: DOMAIN_VALUE_REF.into(), cols, row_type: Type::Record, is_value: false };
         let mut a = Analyzer {
             catalog,
@@ -311,10 +310,7 @@ pub fn deparse_generated(catalog: &Catalog, table: &TableDef, column: &ColumnDef
 /// with qualified column references as ruleutils does.
 pub fn deparse_trigger_when(catalog: &Catalog, table: &TableDef, e: &ir::Expr) -> SqlResult<String> {
     guarded(|| {
-        let cols: Vec<ScopeCol> = table
-            .live_columns()
-            .map(|(_, c)| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), typmod: c.typmod, hidden: false })
-            .collect();
+        let cols: Vec<ScopeCol> = table.live_columns().map(|(_, c)| ScopeCol::new(&c.name, c.ty.clone(), c.typmod)).collect();
         let rte = |name: &str| Rte {
             qualifier: name.to_owned(),
             refname: name.to_owned(),

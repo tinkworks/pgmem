@@ -85,7 +85,7 @@ impl PartialEq for SchemaAdded {
 impl Eq for SchemaAdded {}
 
 /// A possibly schema-qualified name (`public.users` → `["public", "users"]`).
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
+#[derive(Clone, PartialEq, Eq, Hash, Default)]
 pub struct ObjectName(pub Vec<String>);
 
 impl ObjectName {
@@ -105,20 +105,58 @@ impl ObjectName {
 
     /// The relation `oid` in a stored query, written `name` there. PostgreSQL stores the OID: the name in
     /// the query stays what it was, and is what columns are qualified with, whatever the relation is called
-    /// or in which schema it is later.
-    pub fn stored_relation(oid: u32, name: &str) -> ObjectName {
-        ObjectName(vec![format!("{STORED_RELATION}{oid}"), name.to_owned()])
+    /// or in which schema it is later. So it is with its columns: `columns` has what the query calls each of
+    /// them, by attribute number, and an empty string for one it cannot name (a dropped one).
+    pub fn stored_relation(oid: u32, name: &str, columns: Vec<String>) -> ObjectName {
+        let mut parts = columns;
+        parts.extend([format!("{STORED_RELATION}{oid}"), name.to_owned()]);
+        ObjectName(parts)
+    }
+
+    /// This [`stored_relation`](ObjectName::stored_relation) as the target of a statement whose column lists
+    /// (`INSERT INTO t (a)`, `SET a = 1`) have the names the columns have now. Its expressions still have those
+    /// it was stored with.
+    #[must_use]
+    pub fn with_current_lists(mut self) -> ObjectName {
+        if let Some(oid) = self.relation_oid() {
+            let at = self.0.len() - 2;
+            self.0[at] = format!("{CURRENT_LISTS}{oid}");
+        }
+        self
     }
 
     /// The relation this is the [`stored_relation`](ObjectName::stored_relation) name of.
     pub fn relation_oid(&self) -> Option<u32> {
-        self.schema()?.strip_prefix(STORED_RELATION)?.parse().ok()
+        self.schema()?.strip_prefix([STORED_RELATION, CURRENT_LISTS])?.parse().ok()
+    }
+
+    /// What the expressions of the query this [`stored_relation`](ObjectName::stored_relation) is in call its
+    /// columns.
+    pub fn stored_columns(&self) -> Option<&[String]> {
+        self.relation_oid()?;
+        self.0.split_last_chunk::<2>().map(|(columns, _)| columns).filter(|c| !c.is_empty())
+    }
+
+    /// What the column lists of a statement with this target call its columns, if not what they are called now.
+    pub fn listed_columns(&self) -> Option<&[String]> {
+        self.stored_columns().filter(|_| self.schema().is_some_and(|s| s.starts_with(STORED_RELATION)))
     }
 }
 
 /// What the OID in a [`ObjectName::stored_relation`] follows. Only a quoted name with this control character
 /// could be taken for one, and privileges are checked on the relation either way.
 const STORED_RELATION: char = '\u{1}';
+
+/// The same for [`ObjectName::with_current_lists`].
+const CURRENT_LISTS: char = '\u{2}';
+
+/// Without the columns of a stored relation: they are not names that what holds it uses.
+impl std::fmt::Debug for ObjectName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let columns = self.stored_columns().map_or(0, <[String]>::len);
+        f.debug_tuple("ObjectName").field(&&self.0[columns..]).finish()
+    }
+}
 
 impl std::fmt::Display for ObjectName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

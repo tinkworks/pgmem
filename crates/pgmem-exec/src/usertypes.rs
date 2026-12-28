@@ -236,7 +236,7 @@ pub(crate) fn store_relations<S: crate::stored_exprs::Stored>(stored: &mut S, ca
     use crate::catalog_views::{FromRelation, from_relation};
     each_relation(stored, |name, _| {
         if let Ok(Some(FromRelation::User(rel))) = from_relation(catalog, name) {
-            *name = pgmem_ir::ObjectName::stored_relation(rel.oid(), name.base());
+            *name = pgmem_ir::ObjectName::stored_relation(rel.oid(), name.base(), crate::stored_names::columns_of(&rel));
         }
     });
 }

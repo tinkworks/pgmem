@@ -139,6 +139,8 @@ struct Item {
 #[derive(Clone)]
 struct ItemColumn {
     name: String,
+    /// What a relation's column is called now, which `(t).c` goes by.
+    now: String,
     /// The relation column (relation, attnum) it is, if it isn't derived.
     source: Option<(Oid, i32)>,
     /// `JOIN ... USING` merged it into the left side's column: `*` leaves it out.
@@ -147,7 +149,7 @@ struct ItemColumn {
 
 impl ItemColumn {
     fn new(name: &str, source: Option<(Oid, i32)>) -> ItemColumn {
-        ItemColumn { name: name.to_owned(), source, merged: false }
+        ItemColumn { name: name.to_owned(), now: name.to_owned(), source, merged: false }
     }
 }
 
@@ -155,8 +157,6 @@ struct Analyzer<'a> {
     catalog: &'a Catalog,
     refs: Refs,
     ctes: Vec<(String, Vec<String>)>,
-    /// The columns each relation had when the view was created ([`columns_seen`]).
-    seen: &'a [(Oid, usize)],
     /// The functions the expression calls, when they were recorded as it was stored. Otherwise a call
     /// is taken for the first function of its name that takes as many arguments.
     pinned: Option<&'a [Oid]>,
@@ -180,7 +180,7 @@ fn input_args(f: &pgmem_catalog::FunctionDef) -> Vec<&FuncArg> {
 
 impl<'a> Analyzer<'a> {
     fn new(catalog: &'a Catalog) -> Analyzer<'a> {
-        Analyzer { catalog, refs: Refs::default(), ctes: Vec::new(), seen: &[], pinned: None, root: None, function_items: OnceCell::new() }
+        Analyzer { catalog, refs: Refs::default(), ctes: Vec::new(), pinned: None, root: None, function_items: OnceCell::new() }
     }
 
     /// The WITH queries of a statement, which stay in scope.
@@ -456,6 +456,7 @@ impl<'a> Analyzer<'a> {
             if let Some(a) = alias {
                 for (c, n) in cols.iter_mut().zip(&a.columns) {
                     c.name.clone_from(n);
+                    c.now.clone_from(n);
                 }
             }
         };
@@ -483,13 +484,19 @@ impl<'a> Analyzer<'a> {
                     Ok(None) | Err(_) => return,
                 };
                 let column = |i: usize| Some((rel.oid(), attnum(i)));
-                // Columns are only ever added at the end; the view knows none added since.
-                let seen = self.seen.iter().find(|(o, _)| *o == rel.oid()).map_or(usize::MAX, |(_, n)| *n);
+                let aliases = alias.as_ref().map_or(&[][..], |a| &a.columns);
+                if let Some(names) = crate::stored_names::of_item(name, aliases) {
+                    let now = crate::stored_names::columns_of(&rel);
+                    let known = names.iter().zip(&now).enumerate().filter(|(_, (stored, now))| !stored.is_empty() && !now.is_empty());
+                    let cols =
+                        known.map(|(i, (stored, now))| ItemColumn { now: now.clone(), ..ItemColumn::new(stored, column(i)) }).collect();
+                    push(&mut self.refs.rels, rel.oid());
+                    items.push(Item { alias: alias_name, rel: Some(rel.oid()), cols });
+                    return;
+                }
                 let mut cols: Vec<ItemColumn> = match &rel {
-                    Relation::Table(t) => {
-                        t.live_columns().take_while(|(i, _)| *i < seen).map(|(i, c)| ItemColumn::new(&c.name, column(i))).collect()
-                    }
-                    Relation::View(v) => v.columns.iter().take(seen).enumerate().map(|(i, c)| ItemColumn::new(c, column(i))).collect(),
+                    Relation::Table(t) => t.live_columns().map(|(i, c)| ItemColumn::new(&c.name, column(i))).collect(),
+                    Relation::View(v) => v.columns.iter().enumerate().map(|(i, c)| ItemColumn::new(c, column(i))).collect(),
                     Relation::Sequence(_) => {
                         ["last_value", "log_cnt", "is_called"].iter().enumerate().map(|(i, c)| ItemColumn::new(c, column(i))).collect()
                     }
@@ -628,10 +635,12 @@ impl<'a> Analyzer<'a> {
             _ => {}
         });
         // `(t).c` of a FROM item is `t.c`.
-        for (mut parts, field) in fields {
-            if self.resolve_column(levels, &parts).is_none() {
-                parts.push(field);
-                columns.push(parts);
+        for (parts, field) in fields {
+            if self.resolve_column(levels, &parts).is_none()
+                && let Some(item) = self.item_named(levels, &parts)
+                && let Some(column) = item.cols.iter().find(|c| c.now == field).and_then(|c| c.source)
+            {
+                push(&mut self.refs.cols, column);
             }
         }
         for parts in &columns {
@@ -824,11 +833,10 @@ fn find_column(items: &[Item], column: &str) -> Option<(Oid, i32)> {
     items.iter().find_map(|i| i.cols.iter().find(|c| c.name == column).and_then(|c| c.source))
 }
 
-/// What the query of a view references; `seen` as recorded by [`columns_seen`].
-fn query_refs(catalog: &Catalog, q: &ir::Query, search_path: &[String], seen: &[(Oid, usize)]) -> Refs {
+/// What the query of a view references.
+fn query_refs(catalog: &Catalog, q: &ir::Query, search_path: &[String]) -> Refs {
     pgmem_types::context::with_search_path(search_path, || {
         let mut a = Analyzer::new(catalog);
-        a.seen = seen;
         a.root = Some(q);
         a.query(q, &[]);
         let mut refs = a.refs;
@@ -838,25 +846,15 @@ fn query_refs(catalog: &Catalog, q: &ir::Query, search_path: &[String], seen: &[
     })
 }
 
-/// The relations the query of a view being created reads, each with its number of columns
-/// (dropped ones included). PostgreSQL expands a `*` when it creates the view.
-pub(crate) fn columns_seen(catalog: &Catalog, q: &ir::Query, search_path: &[String]) -> Vec<(Oid, usize)> {
-    let width = |rel: Oid| {
-        let table = catalog.table_by_oid(rel).map(|t| t.columns.len());
-        table.or_else(|| catalog.views().find(|v| v.oid == rel).map(|v| v.columns.len()))
-    };
-    query_refs(catalog, q, search_path, &[]).rels.into_iter().filter_map(|rel| Some((rel, width(rel)?))).collect()
-}
-
 /// Whether view `v` reads the column in `slot` of relation `rel`. A whole-row reference (`t`)
 /// reads none.
 pub(crate) fn view_reads_column(catalog: &Catalog, v: &ViewDef, rel: Oid, slot: usize) -> bool {
-    query_refs(catalog, &v.query, &v.search_path, &v.columns_seen).cols.contains(&(rel, attnum(slot)))
+    query_refs(catalog, &v.query, &v.search_path).cols.contains(&(rel, attnum(slot)))
 }
 
 /// [`view_reads_column`] for materialized view `t`.
 pub(crate) fn matview_reads_column(catalog: &Catalog, t: &TableDef, rel: Oid, slot: usize) -> bool {
-    let reads = |m: &MatView| query_refs(catalog, &m.query, &m.search_path, &m.columns_seen).cols.contains(&(rel, attnum(slot)));
+    let reads = |m: &MatView| query_refs(catalog, &m.query, &m.search_path).cols.contains(&(rel, attnum(slot)));
     t.matview.as_deref().is_some_and(reads)
 }
 
@@ -1159,7 +1157,7 @@ fn relation_deps(m: &Model, d: &mut Deps) {
         d.namespace(me, m.namespace(&t.schema));
         d.rowtype(t.oid);
         if let Some(mv) = &t.matview {
-            d.rule(catalog, t.oid, query_refs(catalog, &mv.query, &mv.search_path, &mv.columns_seen), &mv.constants);
+            d.rule(catalog, t.oid, query_refs(catalog, &mv.query, &mv.search_path), &mv.constants);
         }
         if let Some(of) = catalog.partition_of(t.oid) {
             d.add(me, Addr(CLASS_CLASS_OID, of.parent, 0), 'a');
@@ -1235,7 +1233,7 @@ fn relation_deps(m: &Model, d: &mut Deps) {
         let me = Addr(CLASS_CLASS_OID, v.oid, 0);
         d.namespace(me, m.namespace(&v.schema));
         d.rowtype(v.oid);
-        d.rule(catalog, v.oid, query_refs(catalog, &v.query, &v.search_path, &v.columns_seen), &v.constants);
+        d.rule(catalog, v.oid, query_refs(catalog, &v.query, &v.search_path), &v.constants);
         for a in m.view_atts(v) {
             d.column_type(v.oid, attnum(a.attnum - 1), type_oid(catalog, &a.ty));
         }
@@ -1607,7 +1605,7 @@ pub(crate) fn functions_of_query(catalog: &Catalog, q: &ir::Query, search_path: 
     if catalog.functions().next().is_none() {
         return Vec::new();
     }
-    let mut out = query_refs(catalog, q, search_path, &[]).funcs;
+    let mut out = query_refs(catalog, q, search_path).funcs;
     constants.iter().filter(|o| catalog.function_by_oid(**o).is_some()).for_each(|o| push(&mut out, *o));
     out
 }

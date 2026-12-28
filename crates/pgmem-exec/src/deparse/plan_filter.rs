@@ -46,10 +46,7 @@ impl Quals {
     /// The simplified `selection` on `table` read as `qualifier`.
     pub(crate) fn new(catalog: &Catalog, table: &TableDef, qualifier: &str, selection: Option<&ir::Expr>, params: Params) -> Option<Quals> {
         let Some(selection) = selection else { return Some(Quals::All(Vec::new())) };
-        let cols: Vec<ScopeCol> = table
-            .live_columns()
-            .map(|(_, c)| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), typmod: c.typmod, hidden: false })
-            .collect();
+        let cols: Vec<ScopeCol> = table.live_columns().map(|(_, c)| ScopeCol::new(&c.name, c.ty.clone(), c.typmod)).collect();
         let rte = Rte {
             qualifier: qualifier.to_owned(),
             refname: qualifier.to_owned(),

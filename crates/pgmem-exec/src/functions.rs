@@ -1154,6 +1154,7 @@ fn write_statement_once(
     state: &StatementState,
 ) -> SqlResult<QueryResult> {
     let mut catalog = txn.catalog().clone();
+    let stmt = &*crate::stored_names::to_run(stmt, &catalog);
     let ddl = !matches!(
         stmt,
         ir::Statement::Query(_) | ir::Statement::Insert(_) | ir::Statement::Update(_) | ir::Statement::Delete(_) | ir::Statement::Merge(_)

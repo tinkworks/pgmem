@@ -1024,13 +1024,11 @@ pub fn bind_create_view(b: &Binder, cv: &ir::CreateView) -> SqlResult<ViewDef> {
     let check_option = reloptions.iter().any(|o| o.starts_with("check_option="));
     let column_type = |c: &crate::plan::OutCol| (if c.ty == Type::Unknown { Type::Text } else { c.ty.clone() }, c.typmod);
     let column_types = bound.columns.iter().map(column_type).collect();
-    let columns_seen = crate::catalog_views::columns_seen(b.catalog, &cv.query, &search_path);
     let mut query = (*cv.query).clone();
     crate::fielddeps::expand_stars(b.catalog, &mut query);
     crate::usertypes::store_relations(&mut query, b.catalog);
     let constants = crate::enum_labels::store_reg_constants(b.catalog, &mut query)?;
-    let def =
-        ViewDef { oid: 0, schema, name, columns, column_types, query, constants, search_path, columns_seen, check_option, reloptions };
+    let def = ViewDef { oid: 0, schema, name, columns, column_types, query, constants, search_path, check_option, reloptions };
     if check_option {
         crate::views::check_option_allowed(b.catalog, &def)?;
     }

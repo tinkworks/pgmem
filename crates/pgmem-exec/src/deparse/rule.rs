@@ -11,7 +11,7 @@ use pgmem_types::{SqlResult, Type};
 use std::cell::OnceCell;
 
 fn scope_cols(table: &TableDef, hidden: bool) -> Vec<ScopeCol> {
-    table.live_columns().map(|(_, c)| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), typmod: c.typmod, hidden }).collect()
+    table.live_columns().map(|(_, c)| ScopeCol { hidden, ..ScopeCol::new(&c.name, c.ty.clone(), c.typmod) }).collect()
 }
 
 /// The FROM names of the query a rule's condition prints with (`getInsertSelectQuery`).

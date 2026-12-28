@@ -540,7 +540,9 @@ impl<'a> Planner<'a> {
         Some(match t {
             ir::TableRef::Table { name, alias, only, .. } => {
                 let real = (self.columns)(name);
-                let renamed = alias.as_ref().map_or(&[][..], |a| a.columns.as_slice());
+                let aliases = alias.as_ref().map_or(&[][..], |a| a.columns.as_slice());
+                let stored = crate::stored_names::of_live_columns(self.fold.catalog, name, aliases);
+                let renamed = stored.as_deref().unwrap_or(aliases);
                 let cols = real
                     .unwrap_or_default()
                     .into_iter()
