@@ -207,7 +207,8 @@ impl Catalog {
 
     /// The table and definition of the index with this OID.
     pub fn index_by_oid(&self, oid: Oid) -> Option<(Arc<TableDef>, crate::IndexDef)> {
-        self.tables().find_map(|t| t.indexes.iter().find(|i| i.oid == oid).map(|i| (Arc::clone(t), i.clone())))
+        let table = self.tables.by_part_oid(oid)?;
+        table.indexes.iter().find(|i| i.oid == oid).map(|i| (Arc::clone(table), i.clone()))
     }
 
     /// `pg_index.indisvalid`.
@@ -225,10 +226,11 @@ impl Catalog {
 
     /// Applies `f` to the index with this OID, wherever it lives.
     pub fn update_index(&mut self, index: Oid, f: impl FnOnce(&mut crate::IndexDef)) {
-        let Some(table) = self.tables.values_mut().find(|t| t.indexes.iter().any(|i| i.oid == index)) else { return };
-        if let Some(i) = Arc::make_mut(table).indexes.iter_mut().find(|i| i.oid == index) {
+        let Some(mut table) = self.tables.by_part_oid(index).map(|t| (**t).clone()) else { return };
+        if let Some(i) = table.indexes.iter_mut().find(|i| i.oid == index) {
             f(i);
         }
+        self.tables.insert(table.qualified(), Arc::new(table));
     }
 
     /// Forgets a dropped index's links and validity.

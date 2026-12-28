@@ -20,7 +20,7 @@ fn row_key(row: &CatalogRow) -> Key {
 
 /// The names of relations other open transactions have created.
 pub fn relations_in_flight(txn: &Txn, catalog: &Catalog) -> BTreeSet<QualName> {
-    txn.keys_of_others(0, pgmem_catalog::CLASS_NAME_INDEX).iter().filter_map(|k| catalog.relation_name_of(k)).collect()
+    txn.catalog_keys_of_others(pgmem_catalog::CLASS_NAME_INDEX).iter().filter_map(|k| catalog.relation_name_of(k)).collect()
 }
 
 /// A unique violation in a system catalog.

@@ -5,8 +5,7 @@
 use super::dml::physical_scope;
 use super::{Binder, Clause, Ctx, Level, Scope, resolve_type_name};
 use pgmem_catalog::{
-    Catalog, ColumnDef, Constraint, ConstraintKind, FkAction, Identity, IndexDef, IndexKeyOptions, QualName, SequenceDef, TableDef,
-    TypeDefKind, ViewDef,
+    Catalog, ColumnDef, Constraint, ConstraintKind, FkAction, Identity, IndexDef, IndexKeyOptions, QualName, SequenceDef, TableDef, ViewDef,
 };
 use pgmem_ir as ir;
 use pgmem_types::{RegKind, SqlError, SqlResult, Type, Value, code};
@@ -181,31 +180,7 @@ fn merge_not_null_decl(col: &mut ColumnDef, name: Option<String>, no_inherit: bo
 /// Whether a constraint name is used anywhere in `schema`: `ChooseConstraintName` avoids
 /// every name in the schema's `pg_constraint` namespace, not just the relation's own.
 pub(crate) fn constraint_name_in_schema(catalog: &Catalog, schema: &str, name: &str) -> bool {
-    for t in catalog.tables() {
-        if t.schema != schema {
-            continue;
-        }
-        if t.constraints.iter().any(|c| c.name == name) {
-            return true;
-        }
-        if t.live_columns().any(|(_, c)| c.not_null && crate::inherit::is_not_null_name(t, c, name)) {
-            return true;
-        }
-    }
-    for t in catalog.types() {
-        if t.schema != schema {
-            continue;
-        }
-        if let TypeDefKind::Domain { not_null, checks, .. } = &t.kind {
-            if checks.iter().any(|c| c.name == name) {
-                return true;
-            }
-            if not_null.as_deref() == Some(name) {
-                return true;
-            }
-        }
-    }
-    false
+    catalog.has_constraint_named(schema, name)
 }
 
 /// Postgres' `ChooseConstraintName(table, column, "not_null", schema, others)` for an

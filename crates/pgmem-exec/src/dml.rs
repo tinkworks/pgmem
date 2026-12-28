@@ -651,7 +651,7 @@ fn finish_acted_row(rules: &RowRules, row: &mut Row, txn: &Txn, ck: Checks) -> S
 fn referencing_keys(catalog: &pgmem_catalog::Catalog, table: &TableDef) -> Vec<ReferencingKey> {
     let qualified = table.qualified();
     let mut keys: Vec<ReferencingKey> = Vec::new();
-    for child in catalog.tables() {
+    for child in catalog.tables_referring_to(&qualified) {
         for con in &child.constraints {
             if matches!(&con.kind, ConstraintKind::ForeignKey { ref_table, .. } if *ref_table == qualified) {
                 // The violation names the foreign key as declared, not a referencing partition's copy.

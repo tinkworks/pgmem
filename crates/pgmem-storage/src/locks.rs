@@ -17,8 +17,8 @@
 
 use pgmem_catalog::Oid;
 use pgmem_types::{GroupKey, SqlResult, Value};
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
@@ -151,13 +151,61 @@ impl Hasher for RowHasher {
 /// A map by (table, row version).
 type ByRow<T> = HashMap<(Oid, RowId), T, BuildHasherDefault<RowHasher>>;
 
+/// In-flight unique keys: the transaction that owns each, and its backend.
+#[derive(Default)]
+struct Keys {
+    owners: HashMap<Arc<KeyId>, (u64, i32)>,
+    /// Those of system catalogs (table 0) by transaction. Every DDL statement reads the other
+    /// transactions', whatever its own has claimed.
+    of_catalogs: HashMap<u64, HashSet<Arc<KeyId>>>,
+}
+
+impl Keys {
+    fn get(&self, key: &KeyId) -> Option<&(u64, i32)> {
+        self.owners.get(key)
+    }
+
+    /// Gives `owner` the key unless a transaction has it.
+    fn claim(&mut self, owner: u64, pid: i32, key: &Arc<KeyId>) -> Claimed {
+        match self.owners.entry(Arc::clone(key)) {
+            Entry::Vacant(v) => {
+                v.insert((owner, pid));
+                if key.0 == 0 {
+                    self.of_catalogs.entry(owner).or_default().insert(Arc::clone(key));
+                }
+                Claimed::New
+            }
+            Entry::Occupied(o) if o.get().0 == owner => Claimed::Held,
+            Entry::Occupied(_) => Claimed::Busy,
+        }
+    }
+
+    fn release(&mut self, owner: u64, key: &Arc<KeyId>) {
+        if self.owners.get(key).is_some_and(|(o, _)| *o == owner) {
+            self.owners.remove(key);
+            if let Some(keys) = self.of_catalogs.get_mut(&owner) {
+                keys.remove(key);
+            }
+        }
+    }
+
+    fn release_all(&mut self, owner: u64) {
+        self.owners.retain(|_, (o, _)| *o != owner);
+        self.of_catalogs.remove(&owner);
+    }
+
+    /// The keys of system catalogs that transactions other than `owner` have.
+    fn of_catalogs_by_others(&self, owner: u64) -> impl Iterator<Item = &KeyId> {
+        self.of_catalogs.iter().filter(move |(o, _)| **o != owner).flat_map(|(_, keys)| keys).map(|k| &**k)
+    }
+}
+
 /// Row locks and in-flight unique keys, under one mutex so one condition variable wakes
 /// every waiter when a transaction releases either.
 #[derive(Default)]
 struct RowState {
     rows: ByRow<Vec<RowHolder>>,
-    /// The owning transaction and its backend.
-    keys: HashMap<Arc<KeyId>, (u64, i32)>,
+    keys: Keys,
     /// Row versions deleted or replaced, by the transactions (and their backends) that did.
     /// Not every deleter holds a row lock, and a row lock alone does not mean a delete.
     deletes: ByRow<Vec<(u64, i32)>>,
@@ -362,9 +410,7 @@ impl RowState {
     fn release(&mut self, owner: u64, claim: &Claim) {
         match claim {
             Claim::Key(k) => {
-                if self.keys.get(k).is_some_and(|(o, _)| *o == owner) {
-                    self.keys.remove(k);
-                }
+                self.keys.release(owner, k);
             }
             Claim::Delete(table, id) => {
                 if let Some(ds) = self.deletes.get_mut(&(*table, *id)) {
@@ -472,6 +518,11 @@ struct TableLocks {
 }
 
 impl TableLocks {
+    fn holds(&self, owner: u64, table: Oid, mode: TableLockMode) -> bool {
+        // Few transactions hold a lock on one relation; one that creates a schema holds many.
+        self.by_relation.get(&table).is_some_and(|holders| holders.iter().any(|(o, _, m)| (*o, *m) == (owner, mode)))
+    }
+
     /// The request as the wait queue records it.
     fn request(&self, owner: u64, pid: i32, table: Oid, mode: TableLockMode) -> QueuedWait {
         let held = self.by_relation.get(&table).map(Vec::as_slice).unwrap_or_default();
@@ -517,11 +568,10 @@ impl TableLocks {
 
     /// Grants a lock, which the requests queued behind this one wait for from now on.
     fn grant(&mut self, (owner, pid): (u64, i32), table: Oid, mode: TableLockMode, graph: &WaitGraph) {
-        let held = self.by_owner.entry(owner).or_default();
-        if held.contains(&(table, mode)) {
+        if self.holds(owner, table, mode) {
             return;
         }
-        held.push((table, mode));
+        self.by_owner.entry(owner).or_default().push((table, mode));
         self.by_relation.entry(table).or_default().push((owner, pid, mode));
         graph.granted(owner, pid, table, mode);
     }
@@ -645,23 +695,17 @@ impl LockTable {
 
     /// Records that `owner` inserted unique key `key` unless another transaction holds it.
     pub fn try_claim_key(&self, owner: u64, pid: i32, key: &Arc<KeyId>) -> Claimed {
-        match guard(&self.rows).keys.entry(Arc::clone(key)) {
-            Entry::Vacant(v) => {
-                v.insert((owner, pid));
-                Claimed::New
-            }
-            Entry::Occupied(o) if o.get().0 == owner => Claimed::Held,
-            Entry::Occupied(_) => Claimed::Busy,
-        }
+        guard(&self.rows).keys.claim(owner, pid, key)
     }
 
-    /// The single text keys of `table`'s index `index` that transactions other than `owner` hold.
-    pub fn text_keys_of_others(&self, owner: u64, table: Oid, index: &str) -> Vec<String> {
+    /// The single text keys of the index `index` of a system catalog that transactions other than
+    /// `owner` hold.
+    pub fn catalog_keys_of_others(&self, owner: u64, index: &str) -> Vec<String> {
         let st = guard(&self.rows);
         st.keys
-            .iter()
-            .filter(|(id, (holder, _))| *holder != owner && id.0 == table && *id.1 == *index)
-            .filter_map(|(id, _)| match id.2.as_slice() {
+            .of_catalogs_by_others(owner)
+            .filter(|id| *id.1 == *index)
+            .filter_map(|id| match id.2.as_slice() {
                 [GroupKey::Text(s)] => Some(s.clone()),
                 _ => None,
             })
@@ -676,7 +720,7 @@ impl LockTable {
     /// [`LockTable::await_key`], then records that `owner` inserted the key.
     pub fn claim_key(&self, owner: u64, pid: i32, key: &Arc<KeyId>, limits: &WaitLimits, graph: &WaitGraph) -> SqlResult<()> {
         let (mut st, _) = self.wait_for(pid, &Want::Key { key: Arc::clone(key), owner }, limits, graph)?;
-        st.keys.entry(Arc::clone(key)).or_insert((owner, pid));
+        st.keys.claim(owner, pid, key);
         Ok(())
     }
 
@@ -830,7 +874,7 @@ impl LockTable {
         graph: &WaitGraph,
     ) -> SqlResult<Acquired> {
         let mut t = guard(&self.tables);
-        if t.by_owner.get(&owner).is_some_and(|held| held.contains(&(table, mode))) {
+        if t.holds(owner, table, mode) {
             return Ok(Acquired::Granted { waited: false });
         }
         let req = t.request(owner, pid, table, mode);
@@ -934,7 +978,7 @@ impl LockTable {
             hs.retain(|h| h.owner != owner);
             !hs.is_empty()
         });
-        st.keys.retain(|_, (o, _)| *o != owner);
+        st.keys.release_all(owner);
         st.deletes.retain(|_, ds| {
             ds.retain(|(o, _)| *o != owner);
             !ds.is_empty()
@@ -1020,6 +1064,34 @@ mod tests {
         assert!(!table_conflicts(6, 2));
         assert!(!table_conflicts(5, 5));
         assert!(table_conflicts(5, 3));
+    }
+
+    #[test]
+    fn catalog_keys_of_others_are_those_they_hold_now() {
+        let t = LockTable::default();
+        let key = |table, index: &str, name: &str| -> Arc<KeyId> { Arc::new((table, index.into(), vec![GroupKey::Text(name.into())])) };
+        let others = |owner| {
+            let mut names = t.catalog_keys_of_others(owner, "names");
+            names.sort();
+            names
+        };
+        for (owner, name) in [(1, "a"), (1, "b"), (2, "c")] {
+            assert_eq!(t.try_claim_key(owner, 10, &key(0, "names", name)), Claimed::New);
+        }
+        assert_eq!(t.try_claim_key(2, 20, &key(0, "names", "a")), Claimed::Busy);
+        // Another index, and the key of a row in a table.
+        t.try_claim_key(1, 10, &key(0, "types", "d"));
+        t.try_claim_key(1, 10, &key(7, "names", "e"));
+        assert_eq!(
+            (others(1), others(2), others(3)),
+            (vec!["c".into()], vec!["a".into(), "b".into()], vec!["a".into(), "b".into(), "c".into()])
+        );
+        let graph = WaitGraph::default();
+        t.release_claims(1, &[Claim::Key(key(0, "names", "a")), Claim::Key(key(0, "names", "c"))], &graph);
+        assert_eq!((others(2), others(1)), (vec!["b".into()], vec!["c".into()]), "a key is released by its owner only");
+        t.release_all(1, 10, &graph);
+        assert!(others(2).is_empty());
+        assert_eq!(others(1), ["c"]);
     }
 
     #[test]

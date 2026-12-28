@@ -1,20 +1,22 @@
 //! What the benchmarks of pgmig's `inspect` (#427) run: `inspect_scaling` and `benches/suite.rs`,
 //! which includes this file by path.
 
-use std::fmt::Write as _;
-
 /// The issue's schema of `n` tables, in one transaction.
 pub fn tables(n: u32) -> String {
     let mut s = String::from("BEGIN;");
     for i in 1..=n {
-        let fk = if i > 1 { format!(", prev_id bigint REFERENCES t{:04} (id)", i - 1) } else { String::new() };
-        let _ = write!(
-            s,
-            "CREATE TABLE t{i:04} (id bigserial PRIMARY KEY, name text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), amount numeric(12,2){fk});
-             CREATE INDEX t{i:04}_name_idx ON t{i:04} (name);"
-        );
+        s += &table(i);
     }
     s + "COMMIT"
+}
+
+/// Table `i` of the issue's schema, which refers to the one before it, and its index.
+pub fn table(i: u32) -> String {
+    let fk = if i > 1 { format!(", prev_id bigint REFERENCES t{:04} (id)", i - 1) } else { String::new() };
+    format!(
+        "CREATE TABLE t{i:04} (id bigserial PRIMARY KEY, name text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), amount numeric(12,2){fk});
+         CREATE INDEX t{i:04}_name_idx ON t{i:04} (name);"
+    )
 }
 
 /// The queries `inspect` sends, in its order.

@@ -73,12 +73,14 @@
 //! `..`, `Type` and `Expr` are matched without a wildcard, so a new catalog field, type or
 //! expression does not compile until someone decides whether it may be merged.
 
-use super::{BTreeMap, Catalog, ConstraintKind, Grant, GrantObject, IndexDef, Oid, QualName, SequenceDef, TableDef};
-use crate::names::{not_in, unlike};
+use super::{Catalog, ConstraintKind, Grant, GrantObject, IndexDef, Oid, QualName, SequenceDef, TableDef};
+use crate::map::{Map, unlike};
+use crate::named::{ArrayNames, Named, Object};
+use crate::names::not_in;
 use crate::rewrite::Renamed;
 use pgmem_ir::{Expr, FunctionCall, Leaf, Literal, TypeName};
 use pgmem_types::{RegKind, Type};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 /// Equality that is free for the common case of two handles on the same allocation.
@@ -108,9 +110,54 @@ plain_same!(
     (bool, bool)
 );
 
-/// The keys of either map, each once.
-fn keys<'a, K: Ord, V>(a: &'a BTreeMap<K, V>, b: &'a BTreeMap<K, V>) -> BTreeSet<&'a K> {
-    a.keys().chain(b.keys()).collect()
+/// The keys whose entries differ between the maps, each once.
+fn differing_keys<'a, K: Ord, V: Same>(a: &'a Map<K, V>, b: &'a Map<K, V>) -> BTreeSet<&'a K> {
+    unlike(a, b, Same::same).chain(unlike(b, a, Same::same)).map(|(k, _)| k).collect()
+}
+
+/// A map of the catalog that a merge changes, with the lookups some keep beside it.
+trait Entries<K, V> {
+    fn at(&self, key: &K) -> Option<&V>;
+    fn put(&mut self, key: &K, value: Option<V>);
+}
+
+impl<K: Ord + Clone, V: Clone> Entries<K, V> for Map<K, V> {
+    fn at(&self, key: &K) -> Option<&V> {
+        self.get(key)
+    }
+
+    fn put(&mut self, key: &K, value: Option<V>) {
+        match value {
+            Some(v) => self.insert(key.clone(), v),
+            None => self.remove(key),
+        };
+    }
+}
+
+impl<T: Object> Entries<QualName, Arc<T>> for Named<T> {
+    fn at(&self, key: &QualName) -> Option<&Arc<T>> {
+        self.get(key)
+    }
+
+    fn put(&mut self, key: &QualName, value: Option<Arc<T>>) {
+        match value {
+            Some(v) => self.insert(key.clone(), v),
+            None => self.remove(key),
+        };
+    }
+}
+
+impl Entries<Oid, String> for ArrayNames {
+    fn at(&self, key: &Oid) -> Option<&String> {
+        self.get(key)
+    }
+
+    fn put(&mut self, key: &Oid, value: Option<String>) {
+        match value {
+            Some(v) => self.insert(*key, v),
+            None => self.remove(key),
+        };
+    }
 }
 
 fn same<V: Same>(a: Option<&V>, b: Option<&V>) -> bool {
@@ -124,15 +171,15 @@ fn same<V: Same>(a: Option<&V>, b: Option<&V>) -> bool {
 /// Replays `ours`' changes against `base` onto `out` (a copy of the current catalog's map): an
 /// entry one side added, changed or removed is taken. `both` merges one that both changed
 /// differently, given the base's, ours and theirs. False if it cannot.
-fn map<K: Ord + Clone, V: Same + Clone>(
-    base: &BTreeMap<K, V>,
-    ours: &BTreeMap<K, V>,
-    out: &mut BTreeMap<K, V>,
+fn map<K: Ord, V: Same + Clone>(
+    base: &Map<K, V>,
+    ours: &Map<K, V>,
+    out: &mut impl Entries<K, V>,
     both: impl Fn(Option<&V>, &V, &V) -> Option<V>,
 ) -> bool {
-    for k in keys(base, ours) {
-        let (b, o, c) = (base.get(k), ours.get(k), out.get(k));
-        if same(o, b) || same(o, c) {
+    for k in differing_keys(base, ours) {
+        let (b, o, c) = (base.get(k), ours.get(k), out.at(k));
+        if same(o, c) {
             continue;
         }
         let merged = if same(c, b) {
@@ -142,10 +189,7 @@ fn map<K: Ord + Clone, V: Same + Clone>(
             let Some(merged) = both(b, o, c) else { return false };
             Some(merged)
         };
-        match merged {
-            Some(v) => out.insert(k.clone(), v),
-            None => out.remove(k),
-        };
+        out.put(k, merged);
     }
     true
 }
@@ -216,10 +260,10 @@ fn list<T: PartialEq + Clone>(base: &[T], ours: &[T], out: &mut Vec<T>, same_key
 /// Merges the owners of databases per database, into `out` (a copy of the current ones): an entry
 /// one side added, changed or removed is taken, one both sides changed differently is a conflict.
 fn database_owners(
-    base: &BTreeMap<String, String>,
-    ours: &BTreeMap<String, String>,
-    cur: &BTreeMap<String, String>,
-    out: &mut BTreeMap<String, String>,
+    base: &Map<String, String>,
+    ours: &Map<String, String>,
+    cur: &Map<String, String>,
+    out: &mut Map<String, String>,
 ) -> bool {
     for k in base.keys().chain(ours.keys()) {
         let (b, o, c) = (base.get(k), ours.get(k), cur.get(k));
@@ -243,14 +287,14 @@ fn same_key(a: &Grant, b: &Grant) -> bool {
 
 /// `Some(added keys)` if `cur` has every key of `base` unchanged and possibly more; `None` if it
 /// dropped or changed one.
-fn added_only<K: Ord + Clone, V: Same>(base: &BTreeMap<K, V>, cur: &BTreeMap<K, V>) -> Option<Vec<K>> {
+fn added_only<K: Ord + Clone, V: Same>(base: &Map<K, V>, cur: &Map<K, V>) -> Option<Vec<K>> {
     if unlike(base, cur, Same::same).next().is_some() {
         return None;
     }
     Some(unlike(cur, base, Same::same).map(|(k, _)| k.clone()).collect())
 }
 
-fn unchanged<K: Ord + Clone, V: Same>(base: &BTreeMap<K, V>, cur: &BTreeMap<K, V>) -> bool {
+fn unchanged<K: Ord + Clone, V: Same>(base: &Map<K, V>, cur: &Map<K, V>) -> bool {
     added_only(base, cur).is_some_and(|added| added.is_empty())
 }
 
@@ -474,7 +518,7 @@ impl Closed<'_> {
 
     /// An added table that refers to nothing outside itself (`tables`: the names of all added
     /// tables, which a foreign key may reference).
-    fn table(&self, t: &TableDef, schemas: &BTreeMap<String, super::SchemaDef>, tables: &BTreeSet<&QualName>) -> bool {
+    fn table(&self, t: &TableDef, schemas: &Map<String, super::SchemaDef>, tables: &BTreeSet<&QualName>) -> bool {
         use super::ConstraintKind::{Check, Exclude, ForeignKey, PrimaryKey, Unique};
         schemas.contains_key(&t.schema)
             && t.matview.is_none()
@@ -1148,12 +1192,12 @@ fn mentions(text: &str, word: &str) -> bool {
 }
 
 /// The entries of `side` the base does not have or has otherwise.
-fn changed<'a, K: Ord, V: Same>(base: &'a BTreeMap<K, V>, side: &'a BTreeMap<K, V>) -> impl Iterator<Item = (&'a K, &'a V)> {
+fn changed<'a, K: Ord, V: Same>(base: &'a Map<K, V>, side: &'a Map<K, V>) -> impl Iterator<Item = (&'a K, &'a V)> {
     unlike(side, base, Same::same)
 }
 
 /// The entries of the base that `side` does not have or has otherwise.
-fn replaced<'a, K: Ord, V: Same>(base: &'a BTreeMap<K, V>, side: &'a BTreeMap<K, V>) -> impl Iterator<Item = (&'a V, Option<&'a V>)> {
+fn replaced<'a, K: Ord, V: Same>(base: &'a Map<K, V>, side: &'a Map<K, V>) -> impl Iterator<Item = (&'a V, Option<&'a V>)> {
     unlike(base, side, Same::same).map(|(k, b)| (b, side.get(k)))
 }
 
@@ -1587,28 +1631,28 @@ impl Catalog {
     /// The tables and views of `before` that are gone here.
     pub fn lost_relations(&self, before: &Catalog) -> Vec<Oid> {
         let tables = replaced(&before.tables, &self.tables).map(|(b, _)| b.oid).filter(|oid| self.table_by_oid(*oid).is_none());
-        let views = replaced(&before.views, &self.views).map(|(b, _)| b.oid).filter(|oid| !self.views().any(|v| v.oid == *oid));
+        let views = replaced(&before.views, &self.views).map(|(b, _)| b.oid).filter(|oid| self.views.by_oid(*oid).is_none());
         tables.chain(views).collect()
     }
 
     /// The definitions, but for sequences and roles, that are not as in `base`, in a catalog of their own.
     pub fn definitions_since(&self, base: &Catalog) -> Catalog {
-        fn new<K: Ord + Clone, V: Same + Clone>(base: &BTreeMap<K, V>, side: &BTreeMap<K, V>) -> BTreeMap<K, V> {
+        fn new<K: Ord + Clone, V: Same + Clone, M: FromIterator<(K, V)>>(base: &Map<K, V>, side: &Map<K, V>) -> M {
             changed(base, side).map(|(k, v)| (k.clone(), v.clone())).collect()
         }
         let mut only = Catalog::new();
-        only.tables = new(&base.tables, &self.tables).into();
-        only.views = new(&base.views, &self.views).into();
-        only.types = new(&base.types, &self.types).into();
-        only.functions = new(&base.functions, &self.functions).into();
-        only.triggers = new(&base.triggers, &self.triggers).into();
-        only.statistics = new(&base.statistics, &self.statistics).into();
-        only.casts = new(&base.casts, &self.casts).into();
-        only.collations = new(&base.collations, &self.collations).into();
-        only.event_triggers = new(&base.event_triggers, &self.event_triggers).into();
-        only.rules = new(&base.rules, &self.rules).into();
-        only.policies = new(&base.policies, &self.policies).into();
-        only.partition_keys = new(&base.partition_keys, &self.partition_keys).into();
+        only.tables = new(&base.tables, &self.tables);
+        only.views = new(&base.views, &self.views);
+        only.types = new(&base.types, &self.types);
+        only.functions = new(&base.functions, &self.functions);
+        only.triggers = new(&base.triggers, &self.triggers);
+        only.statistics = new(&base.statistics, &self.statistics);
+        only.casts = new(&base.casts, &self.casts);
+        only.collations = new(&base.collations, &self.collations);
+        only.event_triggers = new(&base.event_triggers, &self.event_triggers);
+        only.rules = new(&base.rules, &self.rules);
+        only.policies = new(&base.policies, &self.policies);
+        only.partition_keys = new(&base.partition_keys, &self.partition_keys);
         only
     }
 
@@ -1943,7 +1987,7 @@ impl Catalog {
     /// counts, also one that would not matter: that costs a `40001` to retry, a missed one a violation that
     /// does not exist.
     pub fn row_layout_changed(&self, base: &Catalog, oid: Oid) -> bool {
-        fn differ<K: Ord, V: Same>(a: &BTreeMap<K, V>, b: &BTreeMap<K, V>) -> bool {
+        fn differ<K: Ord, V: Same>(a: &Map<K, V>, b: &Map<K, V>) -> bool {
             a.len() != b.len() || unlike(a, b, Same::same).next().is_some()
         }
         if base.table_by_oid(oid).is_none() {
