@@ -183,6 +183,9 @@ pub enum Clause {
     /// Binding an operand of UNION/INTERSECT/EXCEPT: untyped select-list literals stay unknown
     /// until the set operation resolves the column type.
     SetOperand,
+    /// Binding the query of an INSERT: untyped literals and parameters in its select list stay
+    /// unknown until they take the types of the columns.
+    InsertSource,
     /// An aggregate's FILTER (WHERE ...).
     Filter,
     /// A window function's arguments, PARTITION BY and ORDER BY (aggregates of the query
@@ -235,7 +238,7 @@ impl Clause {
             Clause::Offset => "OFFSET",
             Clause::IndexKey => "index expressions",
             Clause::IndexPredicate => "index predicates",
-            Clause::SetOperand | Clause::WindowArg | Clause::AggArg | Clause::Other => "this context",
+            Clause::SetOperand | Clause::InsertSource | Clause::WindowArg | Clause::AggArg | Clause::Other => "this context",
         }
     }
 }
@@ -1133,6 +1136,12 @@ pub(crate) fn at_expr(e: SqlError, node: &pgmem_ir::Expr) -> SqlError {
         Some(key) => e.about(pgmem_types::ErrorRef::Expr(key)),
         None => at_subquery(e, node),
     }
+}
+
+/// `e` about the `n`th (from 0) use of parameter `i` (from 0) in the statement.
+pub(crate) fn at_param(e: SqlError, i: usize, n: usize) -> SqlError {
+    let Some(key) = pgmem_types::node_key(&pgmem_ir::Expr::Param(i + 1)) else { return e };
+    e.about(pgmem_types::ErrorRef::Nth(Box::new(pgmem_types::ErrorRef::Expr(key)), n))
 }
 
 /// `e` about the row constructor `node` when it does not fit a composite type.

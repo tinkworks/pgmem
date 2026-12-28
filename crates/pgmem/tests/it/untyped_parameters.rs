@@ -70,7 +70,12 @@ fn a_type_given_after_an_any_argument_is_too_late() {
     }
     let merge = "MERGE INTO up_t USING (SELECT 1 AS k) q ON up_t.id = q.k WHEN NOT MATCHED THEN INSERT (id, s) VALUES ($1, concat($1))";
     refused(&mut c, merge, "42P08", message);
-    refused(&mut c, "INSERT INTO up_t (id, s) VALUES ($1, $1)", "42P08", "inconsistent types deduced for parameter $1");
+    // An output is text once the rest of the query has given it no type.
+    for (sql, at) in [("INSERT INTO up_t (id, s) VALUES ($1, $1)", 38), ("SELECT $1 FROM up_t WHERE id = $1", 8), ("SELECT $1, $1::int", 8)]
+    {
+        refused(&mut c, sql, "42P08", "inconsistent types deduced for parameter $1");
+        assert_eq!(position(&mut c, sql, "42P08"), Some(at), "{sql}");
+    }
     refused(&mut c, "UPDATE up_t SET id = $1, s = $1", "42P08", "inconsistent types deduced for parameter $1");
 }
 
@@ -88,8 +93,8 @@ fn any_arguments_take_a_type_given_before() {
     assert_eq!(param_types(&mut c, "SELECT count(DISTINCT $1)"), [Type::TEXT]);
     assert_eq!(param_types(&mut c, "SELECT json_object_agg('a', $1 ORDER BY $1)"), [Type::TEXT]);
     assert_eq!(param_types(&mut c, "SELECT json_object('a': $1), json_array($2)"), [Type::TEXT, Type::TEXT]);
-    // A bare parameter that is inserted.
-    let sql = "INSERT INTO up_b (id, s) SELECT $1::int, 'x' WHERE NOT EXISTS (SELECT 1 FROM up_b WHERE id = $1)";
+    assert_eq!(param_types(&mut c, "SELECT $1 FROM up_b WHERE s = $1"), [Type::TEXT]);
+    let sql = "INSERT INTO up_b (id, s) SELECT $1, 'x' WHERE NOT EXISTS (SELECT 1 FROM up_b WHERE id = $1)";
     assert_eq!(c.execute(sql, &[&7]).expect(sql), 1);
     // A declared type is a type.
     let declared = c.prepare_typed("SELECT concat($1, 'a')", &[Type::INT4]).expect("prepare");

@@ -233,6 +233,7 @@ pub fn common_type(l: &Type, r: &Type) -> Option<Type> {
                 (Type::Reg(_), Type::Reg(_)) => can_coerce(l, r, CoercionContext::Implicit).then(|| l.clone()),
                 (o @ (Type::Oid | Type::Reg(_)), t) | (t, o @ (Type::Oid | Type::Reg(_))) if t.is_integer() => Some(o.clone()),
                 (Type::Time, Type::TimeTz) | (Type::TimeTz, Type::Time) => Some(Type::TimeTz),
+                (Type::Inet, Type::Cidr) | (Type::Cidr, Type::Inet) => Some(Type::Inet),
                 (Type::Array(a), Type::Array(b)) => common_type(a, b).map(Type::array_of),
                 // A row constructor meets a named composite at the composite.
                 (Type::Composite(_), Type::Record) => Some(l.clone()),
@@ -267,6 +268,17 @@ pub fn comparison_type(l: &Type, r: &Type) -> Option<Type> {
         return Some(Type::Record);
     }
     common_type(l, r)
+}
+
+/// The type an untyped literal or parameter is read as when an operator compares it as a `t`: `varchar`
+/// and `cidr` have no operators of their own, so theirs take `text` and `inet`. The values are the same,
+/// so the other operand needs no conversion.
+pub fn untyped_operand(t: &Type) -> Type {
+    match t.base() {
+        Type::Varchar => Type::Text,
+        Type::Cidr => Type::Inet,
+        _ => t.clone(),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -543,7 +555,8 @@ pub fn resolve_binary(op: &str, l: &Type, r: &Type) -> SqlResult<Resolved> {
             && comparable(&t, op)
         {
             let func = if t == Bpchar { bpchar_comparison(op).unwrap_or(func) } else { func };
-            return res(func, t.clone(), t, Bool);
+            let operand = |given: &Type| if *given == Unknown { untyped_operand(&t) } else { t.clone() };
+            return res(func, operand(l), operand(r), Bool);
         }
         return Err(no_operator(op, Some(l), r));
     }

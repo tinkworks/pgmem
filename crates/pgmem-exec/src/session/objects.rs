@@ -308,6 +308,37 @@ impl Session {
         Ok(r)
     }
 
+    /// `domain_in` / `domain_recv` for the values `Bind` supplies: those of a domain, decoded as its base
+    /// type, get its type modifier and must satisfy its constraints, whether or not a row uses them. An error fails the
+    /// transaction block.
+    pub fn check_domain_params(&mut self, types: &[Type], values: &mut [Value]) -> SqlResult<()> {
+        if self.status == super::TxStatus::Failed || !types.iter().any(Type::is_domain) {
+            return Ok(());
+        }
+        let checked = self.domain_input(types, values);
+        if checked.is_err() {
+            self.abort_explicit_block();
+        }
+        checked
+    }
+
+    fn domain_input(&self, types: &[Type], values: &mut [Value]) -> SqlResult<()> {
+        let (catalog, _) = self.next_catalog();
+        let binder = Binder::new(&catalog, &[]);
+        let env = self.env();
+        let state = StatementState::default();
+        // Outside a transaction block, the statement's own transaction starts when it runs.
+        let own = self.txn.is_none().then(|| self.db.begin(self.default_isolation));
+        let txn = self.txn.as_ref().or(own.as_ref()).ok_or_else(|| SqlError::internal("no transaction"))?;
+        let ectx = EvalCtx::new(txn, &[], &env, &state);
+        for (ty, value) in types.iter().zip(values).filter(|(ty, _)| ty.is_domain()) {
+            let given = crate::plan::Expr::Const(std::mem::replace(value, Value::Null));
+            let checked = bind::coerce_assignment(&binder, given, &ty.base(), ty, -1, "")?;
+            *value = crate::eval::eval(&checked, &[], &ectx)?;
+        }
+        Ok(())
+    }
+
     fn eval_args(&self, args: &[ir::Expr], types: &[Type]) -> SqlResult<Vec<Value>> {
         let env = self.env();
         let state = StatementState::default();
@@ -330,7 +361,8 @@ impl Session {
                 ))
                 .with_hint("You will need to rewrite or cast the expression."));
             }
-            let e = bind::coerce(&binder, e, &from, ty, CoercionContext::Assignment)?;
+            // Not an explicit cast: a value too long for a domain is an error, not cut.
+            let e = bind::coerce_assignment(&binder, e, &from, ty, -1, "")?;
             values.push(crate::eval::eval(&e, &[], &ectx)?);
         }
         Ok(values)

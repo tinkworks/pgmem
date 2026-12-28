@@ -1,6 +1,7 @@
 //! INSERT / UPDATE / DELETE planning.
 
 use super::expr::output_name;
+use super::select::BoundQuery;
 use super::{Binder, Clause, Ctx, Level, Purpose, Scope, ScopeCol, coerce_assignment};
 use crate::plan::{Expr, OutCol, Rel, StoreStep, SubscriptPart};
 use pgmem_catalog::{ColumnDef, ConstraintKind, Identity, TableDef};
@@ -700,7 +701,13 @@ pub fn bind_insert(b: &Binder, ins: &ir::Insert, outer: &Ctx) -> SqlResult<Inser
                         continue;
                     };
                     let cast = coerce_assignment(b, x, &t, &col.ty, col.typmod, &col.name);
-                    bound.push(Some(cast.map_err(|err| super::at_uncastable(err, e))?));
+                    bound.push(Some(cast.map_err(|err| match e {
+                        ir::Expr::Param(p) if err.code == code::AMBIGUOUS_PARAMETER => {
+                            let before = rows[..n].iter().flatten().chain(&row[..bound.len()]);
+                            super::at_param(err, p - 1, before.filter(|x| *x == e).count())
+                        }
+                        _ => super::at_uncastable(err, e),
+                    })?));
                 }
                 out.push(bound);
             }
@@ -708,22 +715,12 @@ pub fn bind_insert(b: &Binder, ins: &ir::Insert, outer: &Ctx) -> SqlResult<Inser
             InsertRows::Values(out)
         }
         ir::InsertSource::Query(q) => {
-            let bound = b.bind_query(q, &vctx)?;
+            let bound = b.bind_query(q, &vctx.with_clause(Clause::InsertSource))?;
             let columns =
                 if ins.columns.is_empty() { columns.iter().copied().take(bound.columns.len()).collect() } else { columns.clone() };
-            if bound.columns.len() > columns.len() {
-                return Err(SqlError::syntax("INSERT has more expressions than target columns"));
-            }
-            if bound.columns.len() < columns.len() {
-                return Err(SqlError::syntax("INSERT has more target columns than expressions"));
-            }
+            let rel = assign_columns(b, bound, &table, &columns)?;
             note_inserted(&columns);
-            let mut exprs = Vec::new();
-            for (i, (out, &slot)) in bound.columns.iter().zip(&columns).enumerate() {
-                let col = &table.columns[slot];
-                exprs.push(coerce_assignment(b, Expr::Col(i), &out.ty, &col.ty, col.typmod, &col.name)?);
-            }
-            InsertRows::Query(Rel::Project { input: Box::new(bound.rel), exprs })
+            InsertRows::Query(rel)
         }
     };
     let row_scope = b.target_cols(physical_scope(&table, &qualifier));
@@ -751,6 +748,32 @@ pub fn bind_insert(b: &Binder, ins: &ir::Insert, outer: &Ctx) -> SqlResult<Inser
         view_checks: Vec::new(),
         rls_checks: rls.checks,
     })
+}
+
+/// The rows of `source`, the query of an INSERT, as values of the columns `slots` of `table`. Literals
+/// and parameters without a type take the column's, as in a VALUES list.
+pub(crate) fn assign_columns(b: &Binder, source: BoundQuery, table: &TableDef, slots: &[usize]) -> SqlResult<Rel> {
+    let BoundQuery { rel, columns, untyped } = source;
+    if columns.len() > slots.len() {
+        return Err(SqlError::syntax("INSERT has more expressions than target columns"));
+    }
+    if columns.len() < slots.len() {
+        return Err(SqlError::syntax("INSERT has more target columns than expressions"));
+    }
+    let mut exprs = Vec::with_capacity(slots.len());
+    for (i, (out, &slot)) in columns.iter().zip(slots).enumerate() {
+        let col = &table.columns[slot];
+        let value = untyped.iter().find(|(n, _)| *n == i).map_or(Expr::Col(i), |(_, e)| e.clone());
+        let assigned = coerce_assignment(b, value.clone(), &out.ty, &col.ty, col.typmod, &col.name);
+        exprs.push(assigned.map_err(|e| match value {
+            // Postgres points at the use that does not fit.
+            Expr::Param(p) if e.code == code::AMBIGUOUS_PARAMETER => {
+                super::at_param(e, p, untyped.iter().filter(|(n, x)| *n < i && *x == value).count())
+            }
+            _ => e,
+        })?);
+    }
+    Ok(Rel::Project { input: Box::new(rel), exprs })
 }
 
 /// The ON CONFLICT clause of an INSERT into `table`.

@@ -19,6 +19,18 @@ pub fn coerce(b: &Binder, e: Expr, from: &Type, to: &Type, context: CoercionCont
     coerce_inner(b, e, from, to, -1, context, true)
 }
 
+/// The coercion of an operand of a comparison as `t` (`funcs::comparison_type`). A `varchar` read as
+/// `text` keeps its value: without a cast around it, a column is still found by its index.
+fn coerce_operand(b: &Binder, e: Expr, from: &Type, t: &Type) -> SqlResult<Expr> {
+    if *from == Type::Unknown {
+        return coerce(b, e, from, &funcs::untyped_operand(t), CoercionContext::Implicit);
+    }
+    if from.base() != *t && funcs::untyped_operand(from) == *t {
+        return Ok(e);
+    }
+    coerce(b, e, from, t, CoercionContext::Implicit)
+}
+
 /// Assignment coercion into a column of type `to` with modifier `typmod` (INSERT / UPDATE).
 pub fn coerce_assignment(b: &Binder, e: Expr, from: &Type, to: &Type, typmod: i32, column: &str) -> SqlResult<Expr> {
     if cast_context(from, to).is_none_or(|c| c > CoercionContext::Assignment)
@@ -69,6 +81,22 @@ fn check_reg_constant(b: &Binder, s: &str, to: &Type) -> SqlResult<()> {
     .map_err(|e| e.about(ErrorRef::Literal(s.to_owned())))
 }
 
+/// `variable_coerce_param_hook`: parameter `i`, bound while it had no type, is read as `to`. What was
+/// bound since may have read it as another type.
+fn deduce_param(b: &Binder, i: usize, to: &Type) -> SqlResult<()> {
+    b.set_param_type(i, to);
+    let known = b.param_type(i);
+    if known == *to {
+        return Ok(());
+    }
+    let e = SqlError::new(code::AMBIGUOUS_PARAMETER, format!("inconsistent types deduced for parameter ${}", i + 1)).with_detail(format!(
+        "{} versus {}",
+        known.name(),
+        to.name()
+    ));
+    Err(super::at_expr(e, &ir::Expr::Param(i + 1)))
+}
+
 fn coerce_inner(b: &Binder, mut e: Expr, from: &Type, to: &Type, typmod: i32, context: CoercionContext, explicit: bool) -> SqlResult<Expr> {
     if *to == Type::Unknown {
         return Ok(e);
@@ -91,6 +119,12 @@ fn coerce_inner(b: &Binder, mut e: Expr, from: &Type, to: &Type, typmod: i32, co
     }
     // Into a domain: convert to its base type, then check its constraints.
     if let Type::Domain(oid) = to {
+        // A parameter's value is one of the domain already: `Session::check_domain_params` (Bind) and
+        // EXECUTE's coercion of its arguments check it.
+        if let (Expr::Param(i), Type::Unknown) = (&e, from) {
+            deduce_param(b, *i, to)?;
+            return Ok(e);
+        }
         return b.coerce_to_domain(e, from, *oid, typmod, context, explicit);
     }
     // Out of a domain: the value already is a value of the base type.
@@ -126,7 +160,7 @@ fn coerce_inner(b: &Binder, mut e: Expr, from: &Type, to: &Type, typmod: i32, co
             return Err(SqlError::cannot_coerce(&from.name(), &to.name()));
         }
         if let (Expr::Param(i), Type::Unknown) = (&e, from) {
-            b.set_param_type(*i, to);
+            deduce_param(b, *i, to)?;
             return Ok(e);
         }
         if let (Expr::Const(Value::Text(s)), Type::Unknown) = (&e, from) {
@@ -138,13 +172,7 @@ fn coerce_inner(b: &Binder, mut e: Expr, from: &Type, to: &Type, typmod: i32, co
     }
     match (&e, from) {
         (Expr::Param(i), Type::Unknown) => {
-            b.set_param_type(*i, to);
-            // Another use gave it a type since it was bound.
-            let given = b.param_type(*i);
-            if given != *to {
-                return Err(SqlError::new(code::AMBIGUOUS_PARAMETER, format!("inconsistent types deduced for parameter ${}", i + 1))
-                    .with_detail(format!("{} versus {}", given.name(), to.name())));
-            }
+            deduce_param(b, *i, to)?;
             return Ok(if typmod >= 0 { Expr::Cast { expr: Box::new(e), to: to.clone(), typmod, explicit, total: false } } else { e });
         }
         (Expr::Const(Value::Text(s)), Type::Unknown) => {
@@ -388,7 +416,12 @@ fn common_of_idx(types: &[Type], what: &str) -> Result<Type, (SqlError, usize)> 
                 .ok_or_else(|| (SqlError::datatype_mismatch(format!("{what} types {} and {} cannot be matched", a.name(), t.name())), i))?,
         };
     }
-    Ok(if acc == Type::Unknown { Type::Text } else { acc })
+    Ok(match acc {
+        Type::Unknown => Type::Text,
+        // A domain stays only if every type is that domain.
+        t if types.contains(&Type::Unknown) => t.base(),
+        t => t,
+    })
 }
 
 fn aggregate_kind(name: &str) -> Option<AggKind> {
@@ -684,8 +717,8 @@ impl Binder<'_> {
                 let (l, lt) = self.bind_expr(left, ctx)?;
                 let (r, rt) = self.bind_expr(right, ctx)?;
                 let t = funcs::comparison_type(&lt, &rt).ok_or_else(|| funcs::no_operator("=", Some(&lt), &rt))?;
-                let l = coerce(self, l, &lt, &t, CoercionContext::Implicit)?;
-                let r = coerce(self, r, &rt, &t, CoercionContext::Implicit)?;
+                let l = coerce_operand(self, l, &lt, &t)?;
+                let r = coerce_operand(self, r, &rt, &t)?;
                 Ok((Expr::IsDistinct { left: Box::new(l), right: Box::new(r), negated: *negated }, Type::Bool))
             }
             ir::Expr::Between { expr, low, high, negated, symmetric } => {
@@ -1047,8 +1080,12 @@ impl Binder<'_> {
     /// `l op r`, where `collation` is what the operands' collations merge to.
     fn apply_collated(&self, op: &str, (l, lt): Bound, (r, rt): Bound, collation: Collation) -> SqlResult<Bound> {
         let res = resolve_binary(op, &lt, &rt).map_err(|e| e.about(ErrorRef::Operator(op.to_owned())))?;
-        let l = coerce(self, l, &lt, &res.args[0], CoercionContext::Explicit)?;
-        let r = coerce(self, r, &rt, &res.args[1], CoercionContext::Explicit)?;
+        let operand = |e, from: &Type, to: &Type| match comparison(op) {
+            Some(_) => coerce_operand(self, e, from, to),
+            None => coerce(self, e, from, to, CoercionContext::Explicit),
+        };
+        let l = operand(l, &lt, &res.args[0])?;
+        let r = operand(r, &rt, &res.args[1])?;
         let order = Linguistic::of(collation, &res.args[0]).filter(|_| orders(op));
         let args = vec![collation::keyed(l, order), collation::keyed(r, order)];
         Ok((fold(Expr::Call { func: res.func, args }), res.ret))
@@ -1100,20 +1137,30 @@ impl Binder<'_> {
         }
         let (probe, pt) = self.bind_expr(expr, ctx)?;
         let items = list.iter().map(|i| self.bind_expr(i, ctx)).collect::<SqlResult<Vec<_>>>()?;
-        let real = pt.base() == Type::Float4 || items.iter().any(|(_, t)| t.base() == Type::Float4);
-        if !real || items.len() == 1 || !items.iter().any(|(e, _)| super::sublink::reads_own_column(e)) {
+        let split = |t: &Type| *t == Type::Unknown || t.base() == Type::Float4;
+        if !(split(&pt) || items.iter().any(|(_, t)| split(t)))
+            || items.len() == 1
+            || !items.iter().any(|(e, _)| super::sublink::reads_own_column(e))
+        {
             return Ok((self.bind_in_items(probe, &pt, items, negated)?, Type::Bool));
         }
         // Only the items without a column of this query, also in their subqueries, make an array, of one
         // type, and only several of them. Any other is compared with the probe by itself
-        // (`transformAExprIn`), a `real` with a numeric column as double precision. Lists without a
-        // `real` are bound as one.
-        let (columns, constants): (Vec<_>, Vec<_>) = items.into_iter().partition(|(e, _)| super::sublink::reads_own_column(e));
+        // (`transformAExprIn`), a `real` with a numeric column as double precision, and an untyped value
+        // takes its type from that comparison only. Lists without either are bound as one.
+        let mut pt = pt;
         let mut alts = Vec::new();
-        if !constants.is_empty() {
+        let mut alone = items;
+        if alone.iter().filter(|(e, _)| !super::sublink::reads_own_column(e)).count() > 1 {
+            let (columns, constants): (Vec<_>, Vec<_>) = alone.into_iter().partition(|(e, _)| super::sublink::reads_own_column(e));
             alts.push(self.bind_in_items(probe.clone(), &pt, constants, false)?);
+            // The array gave a parameter its type for the other comparisons too.
+            if let (Expr::Param(i), Type::Unknown) = (&probe, &pt) {
+                pt = self.param_type(*i);
+            }
+            alone = columns;
         }
-        for item in columns {
+        for item in alone {
             alts.push(self.bind_in_items(probe.clone(), &pt, vec![item], false)?);
         }
         let e = Expr::Or(alts);
@@ -1150,8 +1197,16 @@ impl Binder<'_> {
             _ if elements == Type::Float4 => Type::Float8,
             _ => elements.clone(),
         };
-        let probe = coerce(self, probe, pt, &t, CoercionContext::Implicit)?;
+        let single = items.len() == 1;
+        let probe = if single || *pt == Type::Unknown {
+            coerce_operand(self, probe, pt, &t)?
+        } else {
+            coerce(self, probe, pt, &t, CoercionContext::Implicit)?
+        };
         let element = |(e, et)| {
+            if single && et == Type::Unknown {
+                return coerce_operand(self, e, &et, &t);
+            }
             let e = coerce(self, e, &et, &elements, CoercionContext::Implicit)?;
             coerce(self, e, &elements, &t, CoercionContext::Implicit)
         };
@@ -1180,7 +1235,7 @@ impl Binder<'_> {
                         if lt == Type::Unknown {
                             Type::Text
                         } else {
-                            lt.clone()
+                            lt.base()
                         }
                     }
                     other => {
@@ -1193,15 +1248,16 @@ impl Binder<'_> {
                 let t = funcs::comparison_type(&lt, &elem).ok_or_else(|| funcs::no_operator(op, Some(&lt), &elem))?;
                 let cmp = funcs::comparison_for(op, &t).unwrap_or(cmp);
                 let order = Linguistic::of(lc.merge(ac), &t).filter(|_| orders(op));
-                let l = collation::keyed(coerce(self, l, &lt, &t, CoercionContext::Implicit)?, order);
-                let a = collation::keyed(coerce(self, a, &at, &Type::array_of(t), CoercionContext::Implicit)?, order);
+                let l = collation::keyed(coerce_operand(self, l, &lt, &t)?, order);
+                let elem = if at == Type::Unknown { funcs::untyped_operand(&t) } else { t };
+                let a = collation::keyed(coerce(self, a, &at, &Type::array_of(elem), CoercionContext::Implicit)?, order);
                 Ok((Expr::AnyAll { left: Box::new(l), array: Box::new(a), cmp, all }, Type::Bool))
             }
             ir::AnyAllRight::Subquery(q) => {
                 let Sublink { plan, ty: ct, correlated, names } = self.bind_subquery_column(q, ctx)?;
                 let t = funcs::comparison_type(&lt, &ct).ok_or_else(|| funcs::no_operator(op, Some(&lt), &ct))?;
                 let order = Linguistic::of(lc.merge(self.collation.get()), &t).filter(|_| orders(op));
-                let l = collation::keyed(coerce(self, l, &lt, &t, CoercionContext::Implicit)?, order);
+                let l = collation::keyed(coerce_operand(self, l, &lt, &t)?, order);
                 let mut plan = cast_plan_column(plan, &ct, &t);
                 if let Some(order) = order {
                     plan = crate::plan::Rel::Project { input: Box::new(plan), exprs: vec![order.wrap(Expr::Col(0))] };
@@ -1505,8 +1561,8 @@ impl Binder<'_> {
                     return Ok((Expr::NullIf(Box::new(a), Box::new(b)), at));
                 }
                 let t = if t == Type::Unknown { Type::Text } else { t };
-                let a = coerce(self, a, &at, &t, CoercionContext::Implicit)?;
-                let b = coerce(self, b, &bt, &t, CoercionContext::Implicit)?;
+                let a = coerce_operand(self, a, &at, &t)?;
+                let b = coerce_operand(self, b, &bt, &t)?;
                 return Ok((Expr::NullIf(Box::new(a), Box::new(b)), t));
             }
             "pg_collation_for" if bound.len() == 1 => {
@@ -2135,7 +2191,7 @@ impl Binder<'_> {
                     if e.message == "subquery must return only one column" { SqlError::syntax("subquery has too many columns") } else { e }
                 })?;
                 let t = funcs::comparison_type(&pt, &ct).ok_or_else(|| funcs::no_operator("=", Some(&pt), &ct))?;
-                let probe = coerce(self, probe, &pt, &t, CoercionContext::Implicit)?;
+                let probe = coerce_operand(self, probe, &pt, &t)?;
                 let plan = cast_plan_column(plan, &ct, &t);
                 let sub = Expr::Subquery {
                     id: self.fresh_id(),
@@ -2354,7 +2410,7 @@ impl Binder<'_> {
         for (i, (item, c)) in items.iter().zip(&bound.columns).enumerate() {
             let (e, t) = self.bind_expr(item, ctx)?;
             let common = funcs::comparison_type(&t, &c.ty).ok_or_else(|| funcs::no_operator("=", Some(&t), &c.ty))?;
-            probe.push(coerce(self, e, &t, &common, CoercionContext::Implicit)?);
+            probe.push(coerce_operand(self, e, &t, &common)?);
             cols.push(if c.ty == common {
                 Expr::Col(i)
             } else {
