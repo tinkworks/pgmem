@@ -19,6 +19,7 @@ mod dml;
 mod expr;
 mod extddl;
 mod funcddl;
+mod lexer;
 mod objddl;
 mod policy;
 mod positions;
@@ -71,6 +72,34 @@ pub fn locate_error(sql: &str, statement: usize, e: SqlError) -> SqlError {
 /// [`parse`], with (when `collect`) each statement's [`SourceRefs`]: where its column,
 /// relation, function, operator, type and literal references start in `sql`.
 fn parse_impl(sql: &str, collect: bool) -> SqlResult<Vec<(Statement, SourceRefs)>> {
+    match lexer::first_error(sql).filter(|e| e.number) {
+        Some(e) => Err(number_error(sql, &e)),
+        None => parse_text(sql, collect),
+    }
+}
+
+/// The error for `sql`, in which Postgres' scanner rejects the number or parameter `found`
+/// (sqlparser reads `10s` as `10` and `s`). Postgres' parser takes one token after another, so a
+/// syntax error before that number comes first: the text up to it, with a number in its place,
+/// has the same one.
+fn number_error(sql: &str, found: &lexer::LexError) -> SqlError {
+    let position = found.offset(sql).map(|o| o.saturating_add(1));
+    let before = sql.get(..found.start).unwrap_or_default();
+    if let Err(e) = parse_text(&format!("{before}0"), false)
+        && e.message.starts_with("syntax error at or near")
+        && e.position().is_some_and(|p| position.is_some_and(|q| p < q))
+    {
+        return e;
+    }
+    let e = found.error(sql);
+    match position {
+        Some(p) => e.with_position(p),
+        None => e,
+    }
+}
+
+/// [`parse_impl`] of a text whose numbers Postgres' scanner accepts.
+fn parse_text(sql: &str, collect: bool) -> SqlResult<Vec<(Statement, SourceRefs)>> {
     let original = sql;
     search_cycle::clear();
     FK_SET_COLUMNS.with(|c| c.borrow_mut().clear());
@@ -2340,6 +2369,15 @@ fn map_parser_error(err: &ParserError, sql: &str, positions: &Positions, failed_
         let what = if text.contains("found: DEFERRABLE") { "DEFERRABLE" } else { "INITIALLY" };
         return SqlError::syntax(format!("misplaced {what} clause"));
     }
+    if text.contains("Expected: FROM, found: ")
+        && let Some((token, at)) = after_delete(sql, error_location(&text))
+    {
+        let e = SqlError::syntax(format!("syntax error at or near \"{token}\""));
+        return match positions.at(at) {
+            Some(p) => e.with_position(p),
+            None => e,
+        };
+    }
     let found = text.split("found: ").nth(1).map(|rest| rest.split(" at Line:").next().unwrap_or(rest).trim().to_owned());
     let location = error_location(&text).or_else(|| failed_at.and_then(|i| failed_token(sql, i, found.as_deref()?)));
     let at = location.and_then(|at| positions.at(at));
@@ -2361,6 +2399,35 @@ fn map_parser_error(err: &ParserError, sql: &str, positions: &Positions, failed_
     match position {
         Some(p) => e.with_position(p),
         None => e,
+    }
+}
+
+/// The token after `DELETE`, where Postgres expects `FROM`, and where it starts, when sqlparser
+/// read a list of names there (MySQL's `DELETE t, u FROM ...`) and failed at the token after it, at
+/// `failed` (`None`: the end of the text).
+fn after_delete(sql: &str, failed: Option<sqlparser::tokenizer::Location>) -> Option<(String, sqlparser::tokenizer::Location)> {
+    use sqlparser::tokenizer::{Token, Tokenizer};
+    let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize_with_location().ok()?;
+    let read: Vec<_> = tokens
+        .iter()
+        .filter(|t| !matches!(t.token, Token::Whitespace(_) | Token::EOF))
+        .take_while(|t| failed.is_none_or(|at| (t.span.start.line, t.span.start.column) < (at.line, at.column)))
+        .collect();
+    // Names and the periods and commas between them alternate, back to the keyword.
+    let mut first = read.len();
+    loop {
+        first = first.checked_sub(1)?;
+        if !matches!(read[first].token, Token::Word(_)) {
+            return None;
+        }
+        let before = first.checked_sub(1)?;
+        match &read[before].token {
+            Token::Period | Token::Comma => first = before,
+            Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("DELETE") => {
+                return Some((read[first].token.to_string(), read[first].span.start));
+            }
+            _ => return None,
+        }
     }
 }
 
@@ -2404,100 +2471,12 @@ fn lexer_error(text: &str, sql: &str, positions: &Positions) -> Option<SqlError>
     if !tokenizer_failure.iter().any(|f| text.contains(f)) {
         return None;
     }
-    let (what, start) = unterminated(sql)?;
-    let rest: String = sql.chars().skip(start).collect();
-    let e = SqlError::syntax(format!("{what} at or near \"{}\"", rest.trim_end()));
-    Some(match u32::try_from(start).ok().and_then(|o| positions.at_offset(o)) {
+    let found = lexer::first_error(sql)?;
+    let e = found.error(sql);
+    Some(match found.offset(sql).and_then(|o| positions.at_offset(o)) {
         Some(p) => e.with_position(p),
         None => e,
     })
-}
-
-/// The first construct in `sql` left open at the end of the text, as Postgres' scanner names
-/// it, and the character offset it opens at.
-fn unterminated(sql: &str) -> Option<(&'static str, usize)> {
-    let chars: Vec<char> = sql.chars().collect();
-    let ident = |c: char| c.is_alphanumeric() || c == '_' || !c.is_ascii();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        let prev_ident = i > 0 && ident(chars[i - 1]);
-        match c {
-            '-' if chars.get(i + 1) == Some(&'-') => {
-                while i < chars.len() && chars[i] != '\n' {
-                    i += 1;
-                }
-            }
-            '/' if chars.get(i + 1) == Some(&'*') => {
-                let start = i;
-                let mut depth = 0;
-                loop {
-                    match (chars.get(i), chars.get(i + 1)) {
-                        (Some('/'), Some('*')) => {
-                            depth += 1;
-                            i += 2;
-                        }
-                        (Some('*'), Some('/')) => {
-                            depth -= 1;
-                            i += 2;
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                        (Some(_), _) => i += 1,
-                        (None, _) => return Some(("unterminated /* comment", start)),
-                    }
-                }
-            }
-            '\'' | '"' => {
-                // A prefix (`E'..'`, `U&'..'`, `B'..'`, `X'..'`, `N'..'`) is part of the string.
-                let word_before = |n: usize| i >= n && !(i > n && ident(chars[i - n - 1]));
-                let (start, escapes) = if c == '\'' && word_before(1) && matches!(chars[i - 1], 'e' | 'E') {
-                    (i - 1, true)
-                } else if c == '\'' && word_before(1) && matches!(chars[i - 1], 'b' | 'B' | 'x' | 'X' | 'n' | 'N') {
-                    (i - 1, false)
-                } else if word_before(2) && chars[i - 1] == '&' && matches!(chars[i - 2], 'u' | 'U') {
-                    (i - 2, false)
-                } else {
-                    (i, false)
-                };
-                i += 1;
-                loop {
-                    match chars.get(i) {
-                        None => {
-                            return Some((if c == '"' { "unterminated quoted identifier" } else { "unterminated quoted string" }, start));
-                        }
-                        Some('\\') if escapes => i += 2,
-                        Some(q) if *q == c => {
-                            if chars.get(i + 1) == Some(&c) {
-                                i += 2;
-                            } else {
-                                break;
-                            }
-                        }
-                        Some(_) => i += 1,
-                    }
-                }
-            }
-            '$' if !prev_ident => {
-                // `$tag$ ... $tag$` (the tag may be empty); `$1` is a parameter.
-                let first_ok = chars.get(i + 1).is_some_and(|c| ident(*c) && !c.is_ascii_digit());
-                let tag_len = if first_ok { chars[i + 1..].iter().take_while(|c| ident(**c)).count() } else { 0 };
-                if chars.get(i + 1 + tag_len) == Some(&'$') {
-                    let tag: Vec<char> = chars[i..i + tag_len + 2].to_vec();
-                    let body = i + tag.len();
-                    let close = (body..chars.len()).find(|&j| chars[j..].starts_with(&tag[..]));
-                    match close {
-                        Some(j) => i = j + tag.len() - 1,
-                        None => return Some(("unterminated dollar-quoted string", i)),
-                    }
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
 }
 
 /// Postgres identifier folding: unquoted identifiers are lower-cased.
