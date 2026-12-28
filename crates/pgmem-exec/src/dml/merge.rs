@@ -22,7 +22,7 @@
 use super::unique::Inserter;
 use super::{
     Checks, DmlResult, apply_generated, check_checks, check_foreign_keys, check_not_null, check_option_violation, identity_always_error,
-    pad, referential_actions, returning_row, system_values, update_lock_mode,
+    pad, referential_actions, replace_row, returning_row, system_values, update_lock_mode,
 };
 use crate::after_triggers::{self, Origin};
 use crate::bind::dml::RowRules;
@@ -775,7 +775,8 @@ pub fn exec_merge(plan: &MergePlan, txn: &mut Txn, params: &[Value], env: &Sessi
                 lc.updated_new.push(new.clone());
                 lc.updated_old.push(old.clone());
                 after.push((oid, Event::Update, Some(new.clone()), Some(old)));
-                txn.update_as(oid, id, new_id, new);
+                let leaf = leaf_def(txn, &table, oid);
+                replace_row(txn, &leaf, (id, new_id), new, state);
             }
             Effect::Delete(oid, id, old) => {
                 leaves.entry(oid).or_default().deleted.push(old.clone());

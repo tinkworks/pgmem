@@ -263,3 +263,80 @@ CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NUL
 
 statement error 23503 update or delete on table "kp" violates foreign key constraint "kc_id_fkey" on table "kc"
 DELETE FROM kp WHERE id = 1
+
+# a trigger updates the row again before the statement ends: the key that the action set is checked
+statement ok
+CREATE TABLE bp (id int PRIMARY KEY); CREATE TABLE bc (id int DEFAULT 99 REFERENCES bp ON DELETE SET DEFAULT, n int DEFAULT 0); CREATE TABLE bd (id int REFERENCES bp ON DELETE CASCADE); CREATE FUNCTION bump_bc() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN UPDATE bc SET n = n + 1; RETURN old; END'; CREATE TRIGGER t BEFORE DELETE ON bd FOR EACH ROW EXECUTE FUNCTION bump_bc(); INSERT INTO bp VALUES (1); INSERT INTO bc VALUES (1); INSERT INTO bd VALUES (1)
+
+statement error 23503 insert or update on table "bc" violates foreign key constraint "bc_id_fkey"
+DELETE FROM bp
+
+statement ok
+ALTER TABLE bc ALTER CONSTRAINT bc_id_fkey DEFERRABLE INITIALLY DEFERRED
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM bp
+
+query
+SELECT * FROM bc
+----
+id:int4 | n:int4
+99 | 1
+
+statement error 23503 insert or update on table "bc" violates foreign key constraint "bc_id_fkey"
+COMMIT
+
+query
+SELECT * FROM bc
+----
+id:int4 | n:int4
+1 | 0
+
+# rows this transaction wrote, whose kept key a cascade of the same statement still changes
+statement ok
+CREATE TABLE sr (id int PRIMARY KEY, up int REFERENCES sr ON UPDATE CASCADE, n int DEFAULT 0)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO sr VALUES (1, NULL), (2, 1), (3, 2)
+
+statement ok
+UPDATE sr SET id = id + 10
+
+query
+SELECT * FROM sr ORDER BY id
+----
+id:int4 | up:int4 | n:int4
+11 | NULL | 0
+12 | 11 | 0
+13 | 12 | 0
+
+statement ok
+INSERT INTO sr VALUES (11, NULL), (12, 11) ON CONFLICT (id) DO UPDATE SET id = sr.id + 10
+
+query
+SELECT * FROM sr ORDER BY id
+----
+id:int4 | up:int4 | n:int4
+13 | 22 | 0
+21 | NULL | 0
+22 | 21 | 0
+
+statement ok
+MERGE INTO sr USING (VALUES (21), (22), (13)) v (id) ON sr.id = v.id WHEN MATCHED THEN UPDATE SET id = sr.id + 100
+
+query
+SELECT * FROM sr ORDER BY id
+----
+id:int4 | up:int4 | n:int4
+113 | 122 | 0
+121 | NULL | 0
+122 | 121 | 0
+
+statement ok
+COMMIT

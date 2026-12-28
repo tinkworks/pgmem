@@ -1973,6 +1973,13 @@ impl Txn {
             || self.base.tables.get(&table).is_some_and(|d| d.rows.contains_key(&id))
     }
 
+    /// Whether this transaction wrote row version `id`, by an INSERT or UPDATE that is not undone. Not
+    /// a committed one that its ALTER TABLE only stored again ([`Txn::rewrite`]).
+    pub fn wrote_version(&self, table: Oid, id: RowId) -> bool {
+        self.changes.get(&table).is_some_and(|c| c.inserted.contains_key(&id))
+            && !self.base.tables.get(&table).is_some_and(|d| d.rows.contains_key(&id))
+    }
+
     /// The rows of `table` this transaction wrote.
     pub fn inserted(&self, table: Oid) -> Vec<(RowId, Row)> {
         self.changes.get(&table).map(|c| c.inserted.iter().map(|(id, r)| (*id, r.clone())).collect()).unwrap_or_default()

@@ -383,7 +383,8 @@ fn concurrent_update() -> SqlError {
 
 /// Child-side foreign key check: every non-NULL key in `rows` (each with the version it
 /// replaces) must exist in the parent. A key the row keeps is not checked again, so an UPDATE
-/// of other columns does not wait for a transaction that changes the parent, as in Postgres.
+/// of other columns does not wait for a transaction that changes the parent, as in Postgres;
+/// [`replace_row`] sees to the rows where Postgres does check it.
 /// `only`: the name of the one constraint to check, now even if it is deferred.
 pub(crate) fn check_foreign_keys(
     table: &TableDef,
@@ -467,12 +468,12 @@ struct Acted {
     depth: usize,
 }
 
-/// A row that a foreign key's action updated.
+/// An updated row whose foreign keys are checked at the end of the statement.
 #[derive(Debug)]
 struct Updated {
     table: Arc<TableDef>,
     id: RowId,
-    /// None when an earlier action of the statement stored that version: every key is checked then.
+    /// None when this transaction wrote that version: every key is checked then ([`replace_row`]).
     old: Option<Row>,
     new: Row,
 }
@@ -482,23 +483,16 @@ type Versions<'a> = Vec<(Option<&'a Row>, &'a Row)>;
 
 /// The rows that the foreign key actions of a statement updated, whose own foreign keys are checked
 /// once all of the statement is done: another partition or `WITH` query may still change a parent.
+/// Also the rows of the transaction's own that the statement itself updated ([`replace_row`]).
 #[derive(Debug, Default)]
 pub(crate) struct ActedRows {
     rows: Vec<Updated>,
-    /// The row versions in `rows`.
-    stored: HashSet<RowId>,
 }
 
 impl ActedRows {
-    /// Row `id` of `table`, `old`, is now `new`, stored as `stored`.
-    fn updated(&mut self, table: &Arc<TableDef>, (id, old): (RowId, &Row), stored: RowId, new: &Row) {
-        let old = if self.stored.contains(&id) { None } else { Some(old.clone()) };
-        self.stored.insert(stored);
-        self.rows.push(Updated { table: Arc::clone(table), id: stored, old, new: new.clone() });
-    }
-
     /// Checks the foreign keys of the rows, those of one table together: a BEFORE trigger may have
-    /// changed any column. As in `RI_FKey_check`, a version that a later action replaced is not checked.
+    /// changed any column. As in `RI_FKey_check`, a version that is replaced by now is not checked: what
+    /// replaced it sees to the keys of its own.
     pub(crate) fn check(&self, txn: &Txn, ck: Checks) -> SqlResult<()> {
         let mut tables: Vec<(&TableDef, Versions)> = Vec::new();
         let mut places: BTreeMap<Oid, usize> = BTreeMap::new();
@@ -511,6 +505,19 @@ impl ActedRows {
         }
         tables.iter().try_for_each(|(table, rows)| check_foreign_keys(table, rows, txn, None, ck))
     }
+}
+
+/// Stores `new`, an UPDATE's version of row `id`, as `new_id`. When this transaction wrote the version it
+/// replaces, all foreign keys of the row are checked at the end of the statement, also those it keeps, as
+/// in `RI_FKey_fk_upd_check_required`: the check of the replaced version may be due still, and is
+/// skipped now. Until then the statement's own cascades may change the row or its parents.
+fn replace_row(txn: &mut Txn, table: &Arc<TableDef>, (id, new_id): (RowId, RowId), new: Row, state: &StatementState) {
+    let has_key = table.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::ForeignKey { .. }));
+    if has_key && txn.wrote_version(table.oid, id) {
+        let updated = Updated { table: Arc::clone(table), id: new_id, old: None, new: new.clone() };
+        after_triggers::acted_rows(state, |acted| acted.rows.push(updated));
+    }
+    txn.update_as(table.oid, id, new_id, new);
 }
 
 /// Parent-side referential actions after rows of `table` were deleted or had referenced
@@ -609,8 +616,10 @@ impl ActionTriggers<'_> {
             if let Some(rules) = rules {
                 finish_acted_row(rules, &mut new, txn, self.ck)?;
             }
-            let stored = txn.update(self.child.oid, id, new.clone());
-            after_triggers::acted_rows(self.ck.state, |rows| rows.updated(self.child, (id, &old), stored, &new));
+            let replaced = (!txn.wrote_version(self.child.oid, id)).then(|| old.clone());
+            let id = txn.update(self.child.oid, id, new.clone());
+            let updated = Updated { table: Arc::clone(self.child), id, old: replaced, new: new.clone() };
+            after_triggers::acted_rows(self.ck.state, |acted| acted.rows.push(updated));
             old_versions.push(old);
             new_versions.push(new);
         }
@@ -1265,7 +1274,7 @@ fn insert(
                 changed_rows.push((Some(old.clone()), new.clone()));
                 updated_new.push(new.clone());
                 old_versions.push(old);
-                txn.update(table.oid, id, new);
+                replace_row(txn, &table, (id, txn.reserve_row_id()), new, state);
             }
         }
         count += 1;
@@ -1481,7 +1490,7 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
         old_versions.push(old);
         new_versions.push(new.clone());
         if !at_once {
-            txn.update(table.oid, id, new);
+            replace_row(txn, &table, (id, txn.reserve_row_id()), new, state);
         }
     }
     let ck = Checks { env, state };
@@ -1514,7 +1523,7 @@ fn store_update(
         }
         Inserter::new(rules, false).add(Some((id, old)), new, &ctx)?;
     }
-    txn.update(table.oid, id, new.clone());
+    replace_row(txn, table, (id, txn.reserve_row_id()), new.clone(), state);
     Ok(())
 }
 

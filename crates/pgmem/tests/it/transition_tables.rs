@@ -274,3 +274,48 @@ fn set_default_leaves_other_keys_to_the_end_of_the_statement() {
     expect_code(c.batch_execute("ALTER TABLE ulow ALTER top_id SET DEFAULT 5; DELETE FROM ulow; INSERT INTO ulow VALUES (NULL, 9); UPDATE utop SET id = 3 WHERE id = 9"), "23503");
     expect_code(c.batch_execute("ALTER TABLE ulow ALTER top_id SET DEFAULT 9; DELETE FROM ulow; INSERT INTO ulow VALUES (NULL, 9); UPDATE utop SET id = 3 WHERE id = 9"), "23503");
 }
+
+/// The row that an action pointed at a missing parent is replaced by a trigger before the statement
+/// ends: the check of the action's version is skipped, that of the trigger's must not be.
+#[test]
+fn a_key_set_by_an_action_is_checked_when_a_trigger_updates_the_row_again() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE p (id int PRIMARY KEY);
+         CREATE TABLE c (id int DEFAULT 99 REFERENCES p ON DELETE SET DEFAULT, n int DEFAULT 0, k int UNIQUE DEFAULT 1);
+         CREATE TABLE d (id int REFERENCES p ON DELETE CASCADE);
+         CREATE FUNCTION bump() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN UPDATE c SET n = n + 1; RETURN old; END';
+         CREATE TRIGGER t BEFORE DELETE ON d FOR EACH ROW EXECUTE FUNCTION bump();
+         INSERT INTO p VALUES (1); INSERT INTO c VALUES (1); INSERT INTO d VALUES (1)",
+    )
+    .expect("setup");
+    for update in [
+        "UPDATE c SET n = n + 1",
+        "INSERT INTO c VALUES (NULL, 0, 1) ON CONFLICT (k) DO UPDATE SET n = c.n + 1",
+        "MERGE INTO c USING (VALUES (1)) v (k) ON c.k = v.k WHEN MATCHED THEN UPDATE SET n = c.n + 1",
+    ] {
+        c.batch_execute(&format!(
+            "CREATE OR REPLACE FUNCTION bump() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN {update}; RETURN old; END'"
+        ))
+        .expect("function");
+        expect_code(c.batch_execute("DELETE FROM p"), "23503");
+    }
+
+    // A deferred key: the check waits for COMMIT, whichever version of the row is there then.
+    c.batch_execute("ALTER TABLE c ALTER CONSTRAINT c_id_fkey DEFERRABLE INITIALLY DEFERRED; BEGIN; DELETE FROM p").expect("deferred");
+    assert_eq!(ints(&mut c, "SELECT id FROM c UNION ALL SELECT n FROM c"), [99, 1]);
+    expect_code(c.batch_execute("COMMIT"), "23503");
+
+    // The key that a BEFORE trigger writes during SET NULL.
+    c.batch_execute(
+        "ALTER TABLE c DROP CONSTRAINT c_id_fkey, ADD FOREIGN KEY (id) REFERENCES p ON DELETE SET NULL;
+         CREATE FUNCTION other() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN new.id := coalesce(new.id, 98); RETURN new; END';
+         CREATE TRIGGER t BEFORE UPDATE OF id ON c FOR EACH ROW EXECUTE FUNCTION other()",
+    )
+    .expect("setup");
+    expect_code(c.batch_execute("DELETE FROM p"), "23503");
+
+    // With a parent for the new key, all of it succeeds.
+    c.batch_execute("INSERT INTO p VALUES (98); DELETE FROM p WHERE id = 1").expect("the key has a parent");
+    assert_eq!(ints(&mut c, "SELECT id FROM c UNION ALL SELECT n FROM c"), [98, 1]);
+}
