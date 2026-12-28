@@ -304,7 +304,7 @@ fn one(s: &mut pgmem::EmbeddedSession, sql: &str) -> Option<String> {
     rows[0][0].clone()
 }
 
-/// A session's statements run on its own thread; its state stays the same whichever thread
+/// A session's statements run on threads the sessions share; its state stays the same whichever thread
 /// calls it next.
 #[test]
 fn a_session_keeps_its_state_across_calling_threads() {
@@ -369,4 +369,26 @@ fn pg_cancel_backend_ends_an_embedded_lock_wait() {
     let mut waiter = handle.join().expect("waiter");
     holder.query("rollback").expect("rollback");
     assert_eq!(one(&mut waiter, "select count(*) from t").as_deref(), Some("0"));
+}
+
+/// The threads statements run on belong to the process, not to a session (#426): each open session
+/// had one, with 96 MiB of address space.
+#[test]
+#[cfg(target_os = "linux")]
+fn regression_open_sessions_hold_no_threads() {
+    let e = Embedded::new();
+    let sessions: Vec<_> = (0..500)
+        .map(|_| {
+            let mut s = e.session();
+            assert_eq!(one(&mut s, "select 1").as_deref(), Some("1"));
+            s
+        })
+        .collect();
+    let threads = std::fs::read_dir("/proc/self/task")
+        .expect("threads")
+        .filter_map(|t| std::fs::read_to_string(t.ok()?.path().join("comm")).ok())
+        .filter(|name| name.trim() == "pgmem-session")
+        .count();
+    // Other tests of this process may run statements now.
+    assert!((1..250).contains(&threads), "{} sessions, {threads} threads", sessions.len());
 }

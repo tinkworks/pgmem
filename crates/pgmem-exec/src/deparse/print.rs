@@ -87,12 +87,17 @@ thread_local! {
     static PRETTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Runs `f` with pretty-mode parenthesization on or off.
+/// Runs `f` with pretty-mode parenthesization on or off. The mode is reset also if `f` panics:
+/// the thread goes on to serve other statements.
 pub fn with_pretty<T>(on: bool, f: impl FnOnce() -> T) -> T {
-    let prev = PRETTY.with(|p| p.replace(on));
-    let out = f();
-    PRETTY.with(|p| p.set(prev));
-    out
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PRETTY.set(self.0);
+        }
+    }
+    let _restore = Restore(PRETTY.replace(on));
+    f()
 }
 
 /// `castmethod` of the cast between two types: `f` calls a function, `b` leaves the value as it is.

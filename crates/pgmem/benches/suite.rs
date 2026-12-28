@@ -1,4 +1,4 @@
-//! Time and peak memory of start-up, key lookups (#421), catalog inspection (#427) and bulk
+//! Time and peak memory of start-up, open sessions (#426), key lookups (#421), catalog inspection (#427) and bulk
 //! inserts (#218), on fixed inputs:
 //!
 //! ```text
@@ -35,6 +35,7 @@ enum Work {
     ServerFirstQuery,
     EmbeddedNew,
     EmbeddedFirstQuery,
+    Sessions,
     Select { rows: u32 },
     Inspect { tables: u32 },
     Insert { rows: u32 },
@@ -48,6 +49,12 @@ fn cases(short: bool) -> Vec<Case> {
         case("server_first_query", "`Server::start`, connect, `SELECT 1`", starts, Work::ServerFirstQuery),
         case("embedded_new", "`Embedded::new`", starts, Work::EmbeddedNew),
         case("embedded_first_query", "`Embedded::new`, `session`, `SELECT 1`", starts, Work::EmbeddedFirstQuery),
+        case(
+            &format!("sessions_{}", starts * 10),
+            &format!("`session`, `SELECT 1`, {} sessions left open", starts * 10),
+            starts * 10,
+            Work::Sessions,
+        ),
     ];
     for rows in if short { [100, 1_000] } else { [1_000, 16_000] } {
         let what = format!("one `SELECT` by primary key, {rows} rows");
@@ -98,6 +105,15 @@ fn measure(work: Work, runs: u32) -> Vec<Duration> {
             assert_eq!(s.query("SELECT 1").expect("query").rows, [[Some("1".to_owned())]]);
             (s, db)
         }),
+        Work::Sessions => {
+            let db = Embedded::new();
+            let mut open = Vec::new();
+            time(runs, |_| {
+                let mut s = db.session();
+                assert_eq!(s.query("SELECT 1").expect("query").rows, [[Some("1".to_owned())]]);
+                open.push(s);
+            })
+        }
         Work::Select { rows } => {
             let db = Embedded::new();
             let mut s = db.session();
