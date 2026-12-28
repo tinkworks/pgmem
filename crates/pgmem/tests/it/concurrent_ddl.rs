@@ -3078,6 +3078,36 @@ fn a_type_drop_and_a_new_use_wait_for_each_other() {
     assert_eq!(outcome_and_wait("READ COMMITTED", alter, create), (Ok(()), false));
 }
 
+/// A drop that waits for a user of the relation does not hold the row type yet: that user can still make
+/// something of the type, which the drop then finds. It was a deadlock (40P01).
+#[test]
+fn a_drop_waiting_for_a_user_of_the_relation_does_not_keep_it_from_the_row_type() {
+    const MATVIEW: &str = "CREATE MATERIALIZED VIEW mv AS SELECT 1 AS one";
+    const REFUSED: Result<(), &str> = Err("2BP01");
+    for (first, drop, create, end) in [
+        ("SELECT * FROM other", "DROP TABLE other", "CREATE TABLE n (x other)", REFUSED),
+        ("SELECT * FROM other", "DROP TABLE other", "ALTER TABLE own ADD x other", REFUSED),
+        ("SELECT * FROM other", "DROP TABLE other", "CREATE VIEW n AS SELECT NULL::other AS x", REFUSED),
+        ("SELECT * FROM other", "DROP TABLE other", "CREATE FUNCTION n(other) RETURNS int LANGUAGE sql AS 'SELECT 1'", REFUSED),
+        ("INSERT INTO other VALUES (1, 1)", "DROP TABLE other", "CREATE TABLE n (x other)", REFUSED),
+        ("INSERT INTO other VALUES (1, 1)", "DROP TABLE other CASCADE", "CREATE TABLE n (x other)", Ok(())),
+        ("SELECT * FROM vw", "DROP VIEW vw", "CREATE TABLE n (x vw)", REFUSED),
+        ("SELECT * FROM vw", "DROP VIEW vw CASCADE", "CREATE TABLE n (x vw)", Ok(())),
+        ("SELECT * FROM mv", "DROP MATERIALIZED VIEW mv", "CREATE TABLE n (x mv)", REFUSED),
+        ("SELECT * FROM mv", "DROP MATERIALIZED VIEW mv CASCADE", "CREATE TABLE n (x mv)", Ok(())),
+    ] {
+        let (db, mut a) = setup();
+        a.batch_execute(&format!("{OBJECTS}; {MATVIEW}; CREATE TABLE own (i int)")).expect("setup");
+        a.batch_execute(&format!("BEGIN; {first}")).expect("A");
+        let w = spawn(db.connect(), drop);
+        assert!(w.outcome_within(Duration::from_millis(150)).is_none(), "`{drop}` waits for `{first}`");
+        a.batch_execute(create).unwrap_or_else(|e| panic!("A `{first}`, B `{drop}`, A `{create}`: {e}"));
+        a.batch_execute("COMMIT").expect("A commits");
+        assert_eq!(w.outcome().map(|_| ()), end.map_err(String::from), "A `{first}`, B `{drop}`, A `{create}`");
+        w.join();
+    }
+}
+
 /// `CASCADE` waits for those who use what goes with the functions over a type, and takes along functions
 /// committed meanwhile.
 #[test]
