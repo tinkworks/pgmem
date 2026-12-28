@@ -99,6 +99,12 @@ pub fn ambiguous_function(name: &str, types: &[Type]) -> SqlError {
         .with_hint("Could not choose a best candidate function. You might need to add explicit type casts.")
 }
 
+/// No best candidate among the operators `op` that take `l` and `r`.
+fn ambiguous_operator(op: &str, l: &Type, r: &Type) -> SqlError {
+    SqlError::new(code::AMBIGUOUS_FUNCTION, format!("operator is not unique: {} {op} {}", l.name(), r.name()))
+        .with_hint("Could not choose a best candidate operator. You might need to add explicit type casts.")
+}
+
 pub fn no_operator(op: &str, l: Option<&Type>, r: &Type) -> SqlError {
     let text = match l {
         Some(l) => format!("operator does not exist: {} {op} {}", l.name(), r.name()),
@@ -523,8 +529,12 @@ fn op_concat(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     }
 }
 
-/// Resolves a unary (prefix) operator.
+/// Resolves a unary (prefix) operator. An error names the operand's declared type, such as a domain.
 pub fn resolve_unary(op: &str, t: &Type) -> SqlResult<Resolved> {
+    resolve_base_unary(op, t).map_err(|e| if e.code == code::UNDEFINED_FUNCTION && t.is_domain() { no_operator(op, None, t) } else { e })
+}
+
+fn resolve_base_unary(op: &str, t: &Type) -> SqlResult<Resolved> {
     if op == "!!" {
         return tsearch::resolve_not(&t.base());
     }
@@ -542,8 +552,17 @@ pub fn resolve_unary(op: &str, t: &Type) -> SqlResult<Resolved> {
 }
 
 /// Resolves a binary operator for the given operand types. Unknown-typed operands (string
-/// literals, untyped parameters) are assigned the type the chosen operator wants.
+/// literals, untyped parameters) are assigned the type the chosen operator wants. An error names
+/// the operator and the types as declared (a domain, `varchar`), not what they are looked up as.
 pub fn resolve_binary(op: &str, l: &Type, r: &Type) -> SqlResult<Resolved> {
+    resolve_base_binary(op, l, r).map_err(|e| match e.code {
+        code::UNDEFINED_FUNCTION => no_operator(op, Some(l), r),
+        code::AMBIGUOUS_FUNCTION => ambiguous_operator(op, l, r),
+        _ => e,
+    })
+}
+
+fn resolve_base_binary(op: &str, l: &Type, r: &Type) -> SqlResult<Resolved> {
     use Type::*;
     let res = |func: Func, lt: Type, rt: Type, ret: Type| Ok(Resolved { func, args: vec![lt, rt], ret });
     if let Some(func) = comparison(op) {
@@ -608,7 +627,7 @@ pub fn resolve_binary(op: &str, l: &Type, r: &Type) -> SqlResult<Resolved> {
         "+" | "-" | "*" | "/" | "%" => {
             let t = match (l, r) {
                 (Unknown, Unknown) => {
-                    return Err(SqlError::new(code::AMBIGUOUS_FUNCTION, format!("operator is not unique: unknown {op} unknown")));
+                    return Err(ambiguous_operator(op, l, r));
                 }
                 (Unknown, t) | (t, Unknown) if t.is_numeric() => t.clone(),
                 _ => numeric_common(l, r).ok_or_else(|| no_operator(op, Some(l), r))?,
@@ -654,10 +673,7 @@ pub fn resolve_binary(op: &str, l: &Type, r: &Type) -> SqlResult<Resolved> {
             };
             res(func, t.clone(), t.clone(), t)
         }
-        "||" if concat_is_ambiguous(&declared_l, &declared_r) => {
-            Err(SqlError::new(code::AMBIGUOUS_FUNCTION, format!("operator is not unique: {} || {}", declared_l.name(), declared_r.name()))
-                .with_hint("Could not choose a best candidate operator. You might need to add explicit type casts."))
-        }
+        "||" if concat_is_ambiguous(&declared_l, &declared_r) => Err(ambiguous_operator(op, &declared_l, &declared_r)),
         "||" => match (l, r) {
             (Bytea, Bytea) => res(strict("||", op_concat), Bytea, Bytea, Bytea),
             (Array(_), _) | (_, Array(_)) => Err(no_operator(op, Some(l), r)),
@@ -673,9 +689,10 @@ pub fn resolve_binary(op: &str, l: &Type, r: &Type) -> SqlResult<Resolved> {
 /// `||` with a `"char"` operand and a string, `"char"` or unknown operand. `"char"` casts implicitly
 /// to `text`, so `textcat` and `textanycat` (or `anytextcat`) both fit, and `"char"` belongs to no
 /// category with a preferred type to break the tie (`func_select_candidate`). Another type with an
-/// implicit cast to `text` (`name`, `varchar`) is in the string category, where `text` is preferred.
+/// implicit cast to `text` (`name`, `varchar`, `citext`) is in the string category, where `text` is
+/// preferred.
 fn concat_is_ambiguous(l: &Type, r: &Type) -> bool {
-    let fits = |t: &Type| matches!(t, Type::Char | Type::Unknown | Type::Text | Type::Varchar | Type::Bpchar | Type::Name);
+    let fits = |t: &Type| matches!(t, Type::Char | Type::Unknown | Type::Text | Type::Varchar | Type::Bpchar | Type::Name | Type::CiText);
     (*l == Type::Char && fits(r)) || (*r == Type::Char && fits(l))
 }
 
