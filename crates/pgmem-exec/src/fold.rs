@@ -23,6 +23,7 @@ use crate::plan::{
 };
 use crate::session::SessionEnv;
 use pgmem_catalog::TableDef;
+use pgmem_ir::MergeMatch;
 use pgmem_storage::{Database, Isolation, Txn};
 use pgmem_types::{SqlResult, Type, Value, code};
 use std::cell::RefCell;
@@ -522,8 +523,21 @@ impl<'a, 'c> Folder<'a, 'c> {
     }
 
     fn merge(&mut self, plan: &mut MergePlan) -> SqlResult<()> {
-        let constants = after(plan.target_width, &self.constants(&plan.source, None));
+        // An action for rows without a source row makes the join an outer one (`transform_MERGE_to_join`).
+        let acts = |kind| plan.clauses.iter().any(|c| c.kind == kind && !matches!(c.action, MergeActionPlan::DoNothing));
+        let by_source = acts(MergeMatch::NotMatchedBySource);
+        let full = by_source && acts(MergeMatch::NotMatchedByTarget);
+        let joined = if full { Vec::new() } else { after(plan.target_width, &self.constants(&plan.source, None)) };
+        // Above that join the source's columns can be NULL, so none is a constant.
+        let constants = if by_source { Vec::new() } else { joined.clone() };
         self.fold_over(&mut plan.returning, &constants)?;
+        if by_source {
+            // The join has a copy of ON; the other tells above it whether there was a source row.
+            let mut on = plan.on.clone();
+            self.uncounted(|f| f.fold_over([&mut on], &joined))?;
+        } else {
+            self.fold_over([&mut plan.on], &joined)?;
+        }
         for clause in &mut plan.clauses {
             match &mut clause.action {
                 MergeActionPlan::Update(assignments) => self.assignments(assignments, &constants)?,
@@ -534,7 +548,9 @@ impl<'a, 'c> Folder<'a, 'c> {
             }
             self.fold_over(&mut clause.condition, &constants)?;
         }
-        self.fold_over([&mut plan.on], &constants)?;
+        if by_source {
+            self.fold_over([&mut plan.on], &constants)?;
+        }
         let clauses = plan.clauses.iter().flat_map(|c| {
             let (set, values) = match &c.action {
                 MergeActionPlan::Update(assignments) => (assignments.as_slice(), &[][..]),
@@ -1017,9 +1033,11 @@ impl<'a, 'c> Folder<'a, 'c> {
                     JoinKind::Inner | JoinKind::Left => self.constants(left, on_left.as_ref()),
                     _ => Vec::new(),
                 };
+                // Walked once where it can be: with two walks for each item, a list of LATERAL items takes 2^n.
                 if matches!(kind, JoinKind::Inner | JoinKind::Right) {
                     let right = if *lateral {
-                        self.lateral_constants(right, &self.constants(left, None), on_right.as_ref())
+                        let again = (on_left.is_some() || *kind == JoinKind::Right).then(|| self.constants(left, None));
+                        self.lateral_constants(right, again.as_ref().unwrap_or(&out), on_right.as_ref())
                     } else {
                         self.constants(right, on_right.as_ref())
                     };

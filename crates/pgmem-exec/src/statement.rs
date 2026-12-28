@@ -85,6 +85,20 @@ fn run_with(
     // changed is self-modified for them. Each keeps its own scope: the WITH names before it.
     let mut deferred: Vec<(&Statement, Ctx)> = Vec::new();
     let mut uses = Vec::new();
+    // Plans the whole statement ahead of running it, which folds everything again: of the notices of
+    // functions it calls, one set stays, that of the plan if it fails.
+    let noticed = state.notices.borrow().len();
+    let plan_ahead = |txn: &Txn, before: usize| {
+        let folded = state.notices.borrow().len();
+        let planned = plan_statement(stmt, binder, outer, txn, params, env, state);
+        let mut notices = state.notices.borrow_mut();
+        if planned.is_ok() {
+            notices.truncate(before);
+        } else {
+            notices.drain(noticed..folded);
+        }
+        planned
+    };
     for (i, cte) in with.ctes.iter().enumerate() {
         if with.ctes[..i].iter().any(|c| c.name == cte.name) {
             return Err(SqlError::new(code::DUPLICATE_ALIAS, format!("WITH query name \"{}\" specified more than once", cte.name)));
@@ -118,11 +132,12 @@ fn run_with(
             _ => {
                 let (plan, binding) = binder.bind_cte(cte, with.recursive, &ctx)?;
                 let ectx = EvalCtx::new(txn, params, env, state);
+                let before = state.notices.borrow().len();
                 let (plan, binding) = match crate::fold::cte(plan, None, &ectx) {
                     Ok(plan) => (plan, binding),
                     // An error of a column nothing reads is none if the query is inlined.
                     Err(_) => {
-                        let live = plan_statement(stmt, binder, outer, txn, params, env, state)?.into_iter().nth(i).and_then(|u| u.live);
+                        let live = plan_ahead(txn, before)?.into_iter().nth(i).and_then(|u| u.live);
                         let (plan, binding) = binder.bind_cte(cte, with.recursive, &ctx)?;
                         (crate::fold::cte(plan, live, &ectx)?, binding)
                     }
@@ -130,7 +145,8 @@ fn run_with(
                 // What reads a constant of a query that is inlined is folded with it.
                 if crate::fold::has_constants(&plan, &ectx) {
                     if uses.is_empty() {
-                        uses = plan_statement(stmt, binder, outer, txn, params, env, state)?;
+                        let folded = state.notices.borrow().len();
+                        uses = plan_ahead(txn, folded)?;
                     }
                     if let Some(u) = uses.get_mut(i) {
                         state.cte_constants.borrow_mut().insert(plan.id.0, std::mem::take(&mut u.constants));

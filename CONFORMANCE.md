@@ -7,16 +7,16 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **13342 / 13342 records (100.0%)**.
+pgmem passes **13454 / 13454 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
 | catalog | 827 | 827 | 100.0% |
 | constraints | 463 | 463 | 100.0% |
 | ddl | 4471 | 4471 | 100.0% |
-| dml | 680 | 680 | 100.0% |
+| dml | 788 | 788 | 100.0% |
 | functions | 1471 | 1471 | 100.0% |
-| queries | 1869 | 1869 | 100.0% |
+| queries | 1873 | 1873 | 100.0% |
 | session | 1963 | 1963 | 100.0% |
 | smoke | 7 | 7 | 100.0% |
 | transactions | 569 | 569 | 100.0% |
@@ -129,6 +129,7 @@ pgmem passes **13342 / 13342 records (100.0%)**.
 | dml/insert.slt | 45 | 45 | 100.0% |
 | dml/keyed_lookups.slt | 37 | 37 | 100.0% |
 | dml/merge.slt | 92 | 92 | 100.0% |
+| dml/merge_source_constants.slt | 108 | 108 | 100.0% |
 | dml/merge_views.slt | 78 | 78 | 100.0% |
 | dml/on_conflict.slt | 46 | 46 | 100.0% |
 | dml/orm_patterns.slt | 29 | 29 | 100.0% |
@@ -179,6 +180,7 @@ pgmem passes **13342 / 13342 records (100.0%)**.
 | queries/guarded_constants.slt | 84 | 84 | 100.0% |
 | queries/guarded_constants_with.slt | 60 | 60 | 100.0% |
 | queries/joins.slt | 45 | 45 | 100.0% |
+| queries/lateral_chain.slt | 4 | 4 | 100.0% |
 | queries/operator_binding.slt | 9 | 9 | 100.0% |
 | queries/ordering_limits.slt | 44 | 44 | 100.0% |
 | queries/repeated_subqueries.slt | 46 | 46 | 100.0% |
