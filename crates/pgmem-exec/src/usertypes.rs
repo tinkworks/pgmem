@@ -175,7 +175,7 @@ fn qualify_function(name: &mut pgmem_ir::ObjectName, added: &mut pgmem_ir::Schem
 }
 
 /// Whether PostgreSQL or an extension has a function called `name`.
-fn is_shared(name: &str) -> bool {
+pub(crate) fn is_shared(name: &str) -> bool {
     crate::catalog_views::builtin_procs().iter().any(|p| p.name == name)
         || crate::extensions::extension_procs().iter().any(|p| p.name == name)
 }

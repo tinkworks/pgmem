@@ -3,6 +3,9 @@
 //! waits for one that is dropping it. They are kept with the relation locks, by OID. The row type of a
 //! table or view has a lock of its own, which `DROP TABLE` takes too.
 //!
+//! `ALTER FUNCTION ... RENAME`, `SET SCHEMA` and `OWNER TO` lock the function as a `DROP` does. What waited
+//! for one goes on with the function under its new name.
+//!
 //! Only uses that `DROP` itself finds are locked, so that a `DROP` that waited is refused as one that
 //! runs afterwards.
 
@@ -18,7 +21,8 @@ use std::collections::BTreeSet;
 /// Held on what a definition uses: conflicts with `DROP`.
 const USE: TableLockMode = ACCESS_SHARE;
 /// Held on the schema of a new relation: conflicts with `DROP SCHEMA`, and with a rename, after which the
-/// statement looks for the schema again. Other objects follow a renamed schema (`Catalog::follow_schemas`).
+/// statement looks for the schema again. Other objects follow a renamed schema (`Catalog::follow_schemas`),
+/// and all follow a renamed function (`Catalog::follow_functions`).
 pub(crate) const CREATE_IN: TableLockMode = ROW_EXCLUSIVE;
 const RENAME: TableLockMode = SHARE;
 const DROP: TableLockMode = ACCESS_EXCLUSIVE;
@@ -63,6 +67,22 @@ pub(crate) fn before(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLock
             };
             items.iter().filter_map(found).map(|f| (f.oid, DROP)).collect()
         }
+        Statement::AlterFunction { name, types, kind, actions } => {
+            use ir::AlterFunctionAction as A;
+            // Every other action only updates the function's row.
+            let locks = actions.iter().any(|a| matches!(a, A::RenameTo(_) | A::SetSchema(_) | A::OwnerTo(_)));
+            let found = || crate::functions::find_for_drop(catalog, name, types.as_deref(), *kind).ok().flatten();
+            locks.then(found).flatten().map(|f| (f.oid, DROP)).into_iter().collect()
+        }
+        Statement::Grant(g) => match &g.target {
+            ir::GrantTarget::Functions(functions) => {
+                let found = |(name, types): &(ir::ObjectName, Option<Vec<ir::TypeName>>)| {
+                    crate::functions::find_for_drop(catalog, name, types.as_deref(), ir::RoutineKind::Routine).ok().flatten()
+                };
+                functions.iter().filter_map(found).map(|f| (f.oid, USE)).collect()
+            }
+            _ => Vec::new(),
+        },
         Statement::Drop(d) => match d.object_type {
             ObjectType::Type | ObjectType::Domain => {
                 let mut out: Vec<Oid> = d.names.iter().filter_map(|n| catalog.lookup_type(n).ok().flatten()).map(|t| t.oid).collect();
@@ -153,7 +173,14 @@ pub(crate) fn after(before: &Catalog, txn: &Txn) -> SqlResult<()> {
         }
     }
     let had = Uses::of(before, &before.definitions_since(now));
-    for (oid, mode) in Uses::of(now, &now.definitions_since(before)).0.difference(&had.0) {
+    // CREATE OR REPLACE locks the function too, once it has replaced it.
+    let defs = now.definitions_since(before);
+    for f in defs.functions() {
+        if base.function_by_oid(f.oid).is_some() && before.function_by_oid(f.oid).is_some_and(|b| b.body != f.body) {
+            txn.lock_relation(f.oid, USE)?;
+        }
+    }
+    for (oid, mode) in Uses::of(now, &defs).0.difference(&had.0) {
         let Some(what) = kind(base, *oid) else { continue };
         let waited = txn.lock_relation(*oid, *mode)?;
         // A stricter level's snapshot may be older than the statement: COMMIT refuses it.
