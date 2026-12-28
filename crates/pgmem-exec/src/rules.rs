@@ -454,7 +454,7 @@ pub(crate) fn create_rule(cr: &ir::CreateRule, txn: &mut Txn) -> SqlResult<Query
     let mut body = written.clone();
     let relations = body.resolve(&cat, &table);
     let search_path = cat.resolved_search_path();
-    let pins = Arc::new(Pins { relations, functions: b.function_names() });
+    let pins = Arc::new(Pins { relations, functions: b.function_pins() });
     let binds = pgmem_types::context::with_pins(&search_path, &pins, || bind_body(&b, &table, &body).is_ok());
     // A form the walk does not follow: the names stay as written.
     let RuleBody { condition, actions, .. } = if binds { body } else { written };

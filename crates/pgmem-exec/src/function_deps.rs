@@ -7,6 +7,7 @@ use crate::column_drop::{self, Column, Node};
 use crate::eval::StatementState;
 use crate::fielddeps::{self, FieldUser};
 use crate::session::SessionEnv;
+use crate::typeddl::{Dependent, Visit};
 use pgmem_catalog::{Catalog, FunctionDef, Oid, QualName, SubtypeDiff, TypeDef, TypeDefKind};
 use pgmem_storage::Txn;
 use pgmem_types::SqlResult;
@@ -112,6 +113,7 @@ impl FunctionDependents {
                 Part::User(user) => lines.extend(lines_below(cat, user, known)),
                 Part::Function(oid) => {
                     if let Some(caller) = cat.function_by_oid(*oid) {
+                        let _visit = Visit::new(*oid);
                         self.collect(cat, caller, known);
                     }
                 }
@@ -202,7 +204,7 @@ fn direct_dependents(cat: &Catalog, f: &FunctionDef, known: &mut Known) -> Vec<(
     let runs = |t: &pgmem_catalog::TriggerDef| t.function == f.oid || crate::catalog_views::trigger_when_users(cat, t).0.contains(&f.oid);
     users.extend(cat.triggers().filter(|t| t.parent == 0 && runs(t)).map(|t| FieldUser::Object(Node::Trigger(t.oid))));
     let with_domain = |u: &FieldUser| matches!(u, FieldUser::DomainCheck { domain, .. } if domains.iter().any(|d| d.schema == domain.schema && d.name == domain.name));
-    users.retain(|u| !known.has(cat, u) && !with_domain(u));
+    users.retain(|u| !known.has(cat, u) && !with_domain(u) && !Visit::has_user(cat, u));
     for user in &users {
         match user {
             FieldUser::Generated { table_oid, column, .. } => {
@@ -226,7 +228,7 @@ fn direct_dependents(cat: &Catalog, f: &FunctionDef, known: &mut Known) -> Vec<(
     }
     let callers = functions.into_iter().chain(crate::body_moves::calling(cat, f));
     for g in callers.chain(crate::aggregates::using(cat, f.oid).map(|g| g.oid)).filter_map(|oid| cat.function_by_oid(oid)) {
-        if !known.dropping.contains(&crate::functions::dropped_name(g)) {
+        if !Visit::has(g.oid) && !known.dropping.contains(&crate::functions::dropped_name(g)) {
             out.push(((g.oid, 0), Part::Function(g.oid), format!("function {}", crate::functions::qualified_signature(cat, g))));
         }
     }
@@ -238,11 +240,48 @@ fn direct_dependents(cat: &Catalog, f: &FunctionDef, known: &mut Known) -> Vec<(
     }
     let uses = |t: &TypeDef| matches!(&t.kind, TypeDefKind::Range { subdiff: Some(SubtypeDiff::User(o)), .. } if *o == f.oid);
     for t in domains.iter().chain(cat.types().filter(|t| uses(t))) {
-        if !known.dropping.contains(&QualName::new(&t.schema, &t.name)) {
+        if !Visit::has(t.oid) && !known.dropping.contains(&QualName::new(&t.schema, &t.name)) {
             out.push(((t.oid, 0), Part::Type(Arc::clone(t)), format!("type {}", t.as_type().name())));
         }
     }
     out
+}
+
+/// What uses `f`, a constructor of a range type, and goes with the type, in creation order. What is in
+/// `known`, which gets them, or goes with that is left out.
+pub(crate) fn type_dependents(cat: &Catalog, f: &FunctionDef, known: &mut Known) -> Vec<Dependent> {
+    let mut direct = direct_dependents(cat, f, known);
+    direct.sort_by_key(|(order, ..)| *order);
+    let mut users: Vec<Dependent> = direct.into_iter().filter_map(|(_, part, label)| type_dependent(cat, part, label)).collect();
+    users.retain(|d| d.object(cat).is_none_or(|o| !known.objects.contains(&o)));
+    known.objects.extend(users.iter().filter_map(|d| d.object(cat)));
+    users
+}
+
+fn type_dependent(cat: &Catalog, part: Part, label: String) -> Option<Dependent> {
+    let relation = |oid: Oid| cat.relation_by_oid(oid).map(|r| QualName::new(r.schema(), r.name()));
+    Some(match part {
+        Part::User(user) => match user {
+            FieldUser::Object(Node::Default((table_oid, slot))) => {
+                let table = cat.table_by_oid(table_oid)?;
+                Dependent::Default { table: table.qualified(), table_oid, slot, column: table.columns.get(slot)?.name.clone() }
+            }
+            FieldUser::Object(node @ (Node::View(oid) | Node::MatView(oid))) => Dependent::View { name: relation(oid)?, node },
+            FieldUser::Object(Node::Rule(oid)) => Dependent::Rule { relation: relation(cat.rule_by_oid(oid)?.table)?, oid, label },
+            FieldUser::Object(Node::Trigger(oid)) => {
+                Dependent::Trigger { relation: relation(cat.triggers().find(|t| t.oid == oid)?.table)?, oid, label }
+            }
+            FieldUser::Generated { table, column, table_oid } => {
+                Dependent::Column { slot: cat.table_by_oid(table_oid)?.column_index(&column)?, table, table_oid, column }
+            }
+            FieldUser::Partitioned { table, oid } => Dependent::Table { name: table, oid },
+            user => Dependent::Expression { relation: user.owner(cat)?, user, label },
+        },
+        Part::Function(oid) => Dependent::Function { name: crate::functions::dropped_name(cat.function_by_oid(oid)?), oid, label },
+        Part::Type(t) => Dependent::Type { name: QualName::new(&t.schema, &t.name), oid: t.oid },
+        // The cast of a range type to its multirange type goes with the types.
+        Part::WithFunction => return None,
+    })
 }
 
 /// The `pg_attrdef` row of the default of `column`, as [`Known::objects`] has it.

@@ -6,7 +6,7 @@
 use crate::catalog_views::rowtype_oid_of;
 use crate::column_drop::Node;
 use crate::ddl::display_name;
-use crate::typeddl::{Dependent, dependents};
+use crate::typeddl::{Dependent, Via, Visit, all_dependents};
 use pgmem_catalog::{Catalog, Oid, QualName, TableDef, TypeDefKind};
 use pgmem_ir as ir;
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
@@ -60,10 +60,14 @@ fn domain_has_constraints(cat: &Catalog, ty: &Type) -> bool {
 
 /// What keeps type `oid` from changing (`column "t.c"`, `rule _RETURN on view v`): the first
 /// table column storing it, or view or column default naming it, through its array type,
-/// domains and composite types, in `pg_depend` order.
+/// domains and composite types, in `pg_depend` order. What only calls a constructor of a range over it
+/// depends on that function.
 pub(crate) fn first_user(cat: &Catalog, oid: Oid) -> Option<String> {
-    dependents(cat, oid).into_iter().find_map(|(dep, _)| match dep {
+    let _visit = Visit::new(oid);
+    let users = all_dependents(cat, oid).into_iter().filter(|(_, via)| !matches!(via, Via::Constructor(_)));
+    users.map(|(dep, _)| dep).find_map(|dep| match dep {
         Dependent::Column { table, column, .. } => Some(format!("column \"{}.{column}\"", table.name)),
+        Dependent::Type { oid, .. } | Dependent::Attribute { oid, .. } if Visit::has(oid) => None,
         Dependent::Type { oid, .. } | Dependent::Attribute { oid, .. } => first_user(cat, oid),
         Dependent::Default { table, column, .. } => {
             Some(format!("default value for column {column} of table {}", display_name(cat, &table)))

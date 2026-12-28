@@ -452,7 +452,7 @@ pub struct Binder<'a> {
     /// The same calls by the address of the name in the statement.
     call_sites: RefCell<Vec<(usize, Oid)>>,
     /// The functions of the `CREATE CAST` casts applied outside views.
-    cast_functions: RefCell<Vec<Oid>>,
+    unnamed_functions: RefCell<Vec<Oid>>,
     /// The policy expressions the bound statements apply, while column uses are recorded.
     policy_uses: RefCell<Vec<crate::rls::PolicyUse>>,
     /// While binding a column's default or generation expression, which may never run: a
@@ -563,7 +563,7 @@ impl<'a> Binder<'a> {
             function_use: RefCell::new(Vec::new()),
             function_names: RefCell::new(Vec::new()),
             call_sites: RefCell::new(Vec::new()),
-            cast_functions: RefCell::new(Vec::new()),
+            unnamed_functions: RefCell::new(Vec::new()),
             policy_uses: RefCell::new(Vec::new()),
             defer_conversions: Cell::new(false),
             field_reads: RefCell::new(None),
@@ -601,17 +601,33 @@ impl<'a> Binder<'a> {
         self.call_sites.borrow().iter().find(|(site, _)| *site == at).map(|(_, oid)| *oid)
     }
 
-    /// The user functions called outside views, by name or through a cast.
+    /// The user functions used outside views: called by name, run by a cast or named by a constant.
     pub(crate) fn functions_called(&self) -> Vec<Oid> {
         let named = self.function_names.borrow();
-        named.iter().map(|(_, oid)| *oid).chain(self.cast_functions.borrow().iter().copied()).collect()
+        named.iter().map(|(_, oid)| *oid).chain(self.unnamed_functions.borrow().iter().copied()).collect()
+    }
+
+    /// The pins of a stored expression: the functions it calls by name and, without a name, the others it uses.
+    pub(crate) fn function_pins(&self) -> Vec<(Vec<String>, Oid)> {
+        let mut pins = self.function_names();
+        for f in self.unnamed_functions.borrow().iter() {
+            if !pins.iter().any(|(_, oid)| oid == f) {
+                pins.push((Vec::new(), *f));
+            }
+        }
+        pins
     }
 
     pub(crate) fn note_cast(&self, cast: &pgmem_catalog::CastDef) {
-        if self.quiet.get() == 0
-            && let Some(f) = cast.function.filter(|f| *f >= pgmem_catalog::FIRST_USER_OID)
-        {
-            self.cast_functions.borrow_mut().push(f);
+        if let Some(f) = cast.function.filter(|f| *f >= pgmem_catalog::FIRST_USER_OID) {
+            self.note_unnamed_function(f);
+        }
+    }
+
+    /// Notes a user function that a cast runs or a `regproc` or `regprocedure` constant names.
+    pub(crate) fn note_unnamed_function(&self, oid: Oid) {
+        if self.quiet.get() == 0 {
+            self.unnamed_functions.borrow_mut().push(oid);
         }
     }
 

@@ -116,7 +116,8 @@ pub struct Context {
 
 /// The relations and functions the names in a stored expression stand for, by OID, as resolved
 /// when it was stored: they are found whatever they are called now. A function name can stand
-/// for several overloads.
+/// for several overloads; one that is used without being
+/// called by name (by a cast, or a `regproc` constant) has an empty name.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Pins {
     pub relations: Vec<(Vec<String>, u32)>,

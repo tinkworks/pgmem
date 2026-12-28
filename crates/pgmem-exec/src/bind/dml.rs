@@ -552,7 +552,11 @@ fn arbiter_for(b: &Binder, rules: &RowRules, table: &Arc<TableDef>, target: &ir:
             // matches its predicate (Postgres accepts any clause that implies it).
             let row_level = Level::new(b.target_cols(physical_scope(table, &table.name)));
             let row_ctx = Ctx::new(&row_level).with_clause(Clause::Check);
-            let selection = selection.as_ref().map(|s| b.bind_predicate(s, "WHERE", &row_ctx)).transpose()?;
+            // The index has the functions its constants name as OIDs.
+            let as_stored = |e: &ir::Expr| {
+                crate::stored_exprs::rewrite_over_table(e, table, &crate::enum_labels::FunctionConstants { catalog: b.catalog })
+            };
+            let selection = selection.as_ref().map(|s| b.bind_predicate(&as_stored(s), "WHERE", &row_ctx)).transpose()?;
             let mut wanted = Vec::new();
             for c in columns {
                 wanted.push(table.column_index(c).ok_or_else(|| SqlError::undefined_column(&format!("\"{c}\"")))?);
@@ -566,7 +570,7 @@ fn arbiter_for(b: &Binder, rules: &RowRules, table: &Arc<TableDef>, target: &ir:
             // With expression elements, the index's key expressions must be the same set.
             let mut keys: Vec<Expr> = wanted.iter().map(|i| Expr::Col(*i)).collect();
             for e in exprs {
-                let bound = b.bind_expr(e, &row_ctx)?.0;
+                let bound = b.bind_expr(&as_stored(e), &row_ctx)?.0;
                 if !keys.contains(&bound) {
                     keys.push(bound);
                 }

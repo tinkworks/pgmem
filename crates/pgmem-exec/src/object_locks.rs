@@ -89,13 +89,15 @@ pub(crate) fn before(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLock
                 if d.cascade {
                     users(catalog, &mut out);
                 }
-                // A range type's multirange type goes with it.
-                let multirange = |oid: &Oid| match &catalog.type_by_oid(*oid)?.kind {
-                    TypeDefKind::Range { multirange, .. } => Some(*multirange),
+                // A range type's multirange type and constructors go with it.
+                let with_type = |oid: &Oid| match &catalog.type_by_oid(*oid)?.kind {
+                    TypeDefKind::Range { multirange, .. } => {
+                        Some(catalog.range_functions(*oid).map(|f| f.oid).chain([*multirange]).collect::<Vec<_>>())
+                    }
                     _ => None,
                 };
-                let multiranges: Vec<Oid> = out.iter().filter_map(multirange).collect();
-                out.extend(multiranges);
+                let with_types: Vec<Oid> = out.iter().filter_map(with_type).flatten().collect();
+                out.extend(with_types);
                 out.into_iter().map(|oid| (oid, DROP)).collect()
             }
             ObjectType::Schema => {

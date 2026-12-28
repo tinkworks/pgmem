@@ -265,20 +265,21 @@ side that did not rename the function (`Catalog::follow_functions`), so new uses
 
 Stored expressions name a user function with its schema (`usertypes::qualify_stored_functions`), so they mean
 the same one under any `search_path`. What `DROP` finds and what is locked come from one place, the references `pg_depend` lists
-(`catalog_views/depend.rs`), for functions.
+(`catalog_views/depend.rs`), for functions. That includes functions used without a call: by a cast, or by a
+`regproc` or `regprocedure` constant, which is stored as the function's OID (`enum_labels::store_function_constants`)
+and so follows a rename. Policies, rules and triggers record them when they are created (`Binder::function_pins`).
 
-`DROP TYPE` finds a type by the names in signatures, bodies and stored expressions (`typeddl.rs`). A
+`DROP TYPE` finds a type by the names in signatures, bodies and stored expressions (`typeddl.rs`), and a range
+type also by the calls of its constructors. A
 table's or view's row type has a lock of its own, which its `DROP` takes and `ALTER TABLE` does not. What
 a statement drops is passed on as a list of names, where a function goes by its OID
 (`functions::dropped_name`), as it can share its name with a table.
 
 Differences from Postgres: only uses that `DROP` finds are locked. A sequence in a default is not: when
-another transaction drops it meanwhile, the later COMMIT fails with `40001`. A range type's constructor
-in a view or constraint is not found when the type is dropped. A function that a policy, rule or trigger
-condition calls only through a cast is not found either, and both commit. A new object that refers to a
-sequence renamed meanwhile, names a sequence in a renamed schema, or has the name of a renamed function in a
-`regproc` or `regprocedure` constant fails with `40001`, where Postgres commits both. So do two REPEATABLE
-READ or SERIALIZABLE transactions that each rename a function, when a definition that one of them made or
+another transaction drops it meanwhile, the later COMMIT fails with `40001`. A `regclass` or `regtype`
+constant outside of views and rules does not keep its table or type from being dropped. A new
+object that refers to a sequence renamed meanwhile, or names a sequence in a renamed schema, fails with `40001`,
+where Postgres commits both. So do two REPEATABLE READ or SERIALIZABLE transactions that each rename a function, when a definition that one of them made or
 changed, which includes rewriting its calls, uses the function the other renamed.
 
 - READ COMMITTED takes a fresh snapshot per statement; REPEATABLE READ and SERIALIZABLE keep the
