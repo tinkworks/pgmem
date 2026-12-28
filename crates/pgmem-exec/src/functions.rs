@@ -12,6 +12,7 @@ use crate::cast::{CoercionContext, can_coerce};
 use crate::eval::{EvalCtx, StatementState};
 use crate::plan::{Expr, Row};
 use crate::session::{QueryResult, SessionEnv};
+use crate::transition::TransitionTables;
 use pgmem_catalog::{ArgMode, Catalog, FuncArg, FuncReturn, FunctionDef, INTERNAL_LANGUAGE, Oid, QualName, SqlBody};
 use pgmem_ir as ir;
 use pgmem_storage::{Locker, Txn};
@@ -990,28 +991,41 @@ impl Exec<'_, '_> {
     }
 
     /// Runs one statement with `params` ($1, $2, ... of `types`). It caches its own CTEs and
-    /// subqueries, and collects its own partition row movement and AFTER ROW events: the calling statement's are
+    /// subqueries, and collects its own partition row movement and AFTER trigger events: the calling statement's are
     /// set aside (CTE and subquery ids come from another binder).
     pub fn statement(&mut self, stmt: &ir::Statement, types: &[Type], params: &[Value]) -> SqlResult<QueryResult> {
-        self.body_statement(None, stmt, types, params)
+        self.body_statement(None, Rc::new([]), stmt, types, params)
+    }
+
+    /// [`Self::statement`] of the body of a trigger function, which may read `tables`.
+    pub fn trigger_statement(
+        &mut self,
+        tables: TransitionTables,
+        stmt: &ir::Statement,
+        types: &[Type],
+        params: &[Value],
+    ) -> SqlResult<QueryResult> {
+        self.body_statement(None, tables, stmt, types, params)
     }
 
     /// [`Self::statement`] of the body of a SQL function, which names its `arguments`.
     fn body_statement(
         &mut self,
         arguments: Option<Rc<BodyArguments>>,
+        tables: TransitionTables,
         stmt: &ir::Statement,
         types: &[Type],
         params: &[Value],
     ) -> SqlResult<QueryResult> {
         let state = self.state();
-        let saved = (state.ctes.take(), state.subqueries.take(), state.moved_rows.take(), state.after_rows.take());
-        let result = crate::bind::in_body(arguments, || self.statement_inner(stmt, types, params));
+        let saved = (state.ctes.take(), state.subqueries.take(), state.moved_rows.take(), state.after.take());
+        let result =
+            crate::transition::with_tables(tables, || crate::bind::in_body(arguments, || self.statement_inner(stmt, types, params)));
         let state = self.state();
         *state.ctes.borrow_mut() = saved.0;
         *state.subqueries.borrow_mut() = saved.1;
         *state.moved_rows.borrow_mut() = saved.2;
-        *state.after_rows.borrow_mut() = saved.3;
+        *state.after.borrow_mut() = saved.3;
         result
     }
 
@@ -1127,7 +1141,7 @@ impl StateMark {
         state.ctes.take();
         state.subqueries.take();
         state.moved_rows.take();
-        state.after_rows.take();
+        state.after.take();
     }
 }
 
@@ -1165,7 +1179,7 @@ fn write_statement_once(
         crate::ddl_claims::lock_before(stmt, &catalog, txn)?;
     }
     let top = Level::new(Scope::default());
-    let result = crate::statement::exec_statement(stmt, &binder, &Ctx::new(&top), txn, params, env, state)?;
+    let result = crate::statement::exec_statement(stmt, &binder, &binder.statement_ctx(&top), txn, params, env, state)?;
     if ddl {
         crate::ddl_claims::lock_created(stmt, &catalog, txn)?;
     }
@@ -1195,7 +1209,7 @@ fn read_query(stmt: &ir::Statement, types: &[Type], params: &[Value], c: &EvalCt
     crate::roles::check_statement(stmt, &catalog, c.env, types)?;
     let binder = function_binder(&catalog, types, params, c.env).with_locker(locker);
     let top = Level::new(Scope::default());
-    let bound = binder.bind_query(q, &Ctx::new(&top))?;
+    let bound = binder.bind_query(q, &binder.statement_ctx(&top))?;
     let ectx = EvalCtx::new(c.txn, params, c.env, c.state);
     let rows = crate::run::run(&bound.rel, &ectx)?;
     Ok(QueryResult { tag: format!("SELECT {}", rows.len()), columns: bound.columns, returns_rows: true, rows, ..Default::default() })
@@ -1217,7 +1231,7 @@ fn run_sql(def: &FunctionDef, args: &[Value], exec: &mut Exec) -> SqlResult<Vec<
         let (arguments, types) = standard_arguments(def);
         let mut last = Vec::new();
         for s in &body.statements {
-            last = exec.body_statement(Some(Rc::clone(&arguments)), s, &types, args)?.rows;
+            last = exec.body_statement(Some(Rc::clone(&arguments)), Rc::new([]), s, &types, args)?.rows;
         }
         return Ok(last);
     }

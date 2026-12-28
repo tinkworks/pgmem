@@ -151,8 +151,12 @@ pub struct CteBinding {
     pub columns: Vec<(String, Type)>,
     /// The columns' collations (see [`ScopeCol::collation`]).
     pub collations: Vec<Option<Oid>>,
+    /// The columns' type modifiers (empty: none has one).
+    pub typmods: Vec<i32>,
     /// A data-modifying WITH query without RETURNING (it cannot be read).
     pub no_returning: bool,
+    /// Not a WITH query but a transition table of the trigger function the statement is in.
+    pub transition: bool,
 }
 
 /// Which clause is being bound; decides whether aggregates and window functions are allowed
@@ -465,6 +469,10 @@ pub struct Binder<'a> {
     /// The SQL function whose body is bound: its name and its arguments' names (`None`: unnamed).
     /// A name that is no column can be one of them.
     arguments: Option<Rc<BodyArguments>>,
+    /// The transition tables of the trigger function whose statement is bound.
+    pub(crate) transitions: crate::transition::TransitionTables,
+    /// The one of them read last, if any was.
+    pub(crate) transition_read: RefCell<Option<String>>,
     pub(crate) purpose: Cell<Purpose>,
     /// Set to learn which types an expression's string constants are read as.
     pub(crate) constant_types: Option<crate::enum_labels::ConstantTypes>,
@@ -560,6 +568,8 @@ impl<'a> Binder<'a> {
             defer_conversions: Cell::new(false),
             field_reads: RefCell::new(None),
             arguments: BODY_ARGUMENTS.with_borrow(Clone::clone).filter(|a| a.names.len() <= declared.len()),
+            transitions: crate::transition::visible(),
+            transition_read: RefCell::new(None),
             collation: Cell::new(collate::Collation::None),
             last_collation: Cell::new(collate::Collation::None),
             constant_types: None,

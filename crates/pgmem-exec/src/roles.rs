@@ -1572,7 +1572,10 @@ pub(crate) fn check_statement(
     if superuser && catalog.policies().next().is_none() {
         return Ok(());
     }
-    let uses = if superuser { Vec::new() } else { crate::privilege_uses::statement_uses(stmt) };
+    let mut uses = if superuser { Vec::new() } else { crate::privilege_uses::statement_uses(stmt) };
+    // A trigger function may read its transition tables, whatever table has the same name. TRUNCATE
+    // never means one, but that table.
+    uses.retain(|(name, need)| *need == crate::privilege_uses::Need::Privilege('D') || !crate::transition::is_visible(name));
     // A view target written by INSTEAD OF triggers (or not automatically updatable) is not
     // bound onto a base table: its columns come from the statement's column names.
     let trigger_view = target_view_columns(stmt, catalog);
@@ -1703,7 +1706,7 @@ fn relation_check(catalog: &Catalog, env: &SessionEnv, role: &str, rel: &Relatio
 /// rows come from.
 fn bind_for_columns(stmt: &ir::Statement, binder: &crate::bind::Binder, trigger_view: Option<&[(Oid, i16, char)]>) -> SqlResult<()> {
     let top = crate::bind::Level::new(crate::bind::Scope::default());
-    let ctx = crate::bind::Ctx::new(&top);
+    let ctx = binder.statement_ctx(&top);
     if let Some(uses) = trigger_view {
         for &(rel, attnum, p) in uses {
             binder.note_use(rel, attnum, p);

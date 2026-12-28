@@ -40,10 +40,6 @@
   sql: ^CREATE (UNIQUE )?INDEX
   postgres: ^error 42P17 functions in index (expression|predicate) must be marked IMMUTABLE
   pgmem: ^(ok|error 23505)
-#439 ON DELETE SET DEFAULT with a default that has no parent row: the message is the parent's
-  sql: ^DELETE FROM p
-  postgres: ^error 23503 insert or update on table "c"
-  pgmem: ^error 23503 update or delete on table "p"
 #439 A constant expression that fails is not evaluated when no row needs it
   sql: 2147483647|::integer|ln\(|chr\(|extract\(|/ 0|\% 0
   postgres: ^error (22|54)

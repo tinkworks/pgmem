@@ -101,7 +101,15 @@ fn run_with(
                     bind::rename_columns(&mut columns, &cte.columns, &cte.name)?;
                 }
                 let collations = cols.iter().map(|c| c.collation).collect();
-                CteBinding { name: cte.name.clone(), id: binder.fresh_id(), no_returning: columns.is_empty(), columns, collations }
+                CteBinding {
+                    name: cte.name.clone(),
+                    id: binder.fresh_id(),
+                    no_returning: columns.is_empty(),
+                    columns,
+                    collations,
+                    typmods: Vec::new(),
+                    transition: false,
+                }
             }
             ir::SetExpr::Dml(inner) => {
                 if leading_with(inner).is_some() {
@@ -115,7 +123,15 @@ fn run_with(
                 }
                 state.ctes.borrow_mut().insert(id.0, Rc::new(r.rows));
                 let collations = r.columns.iter().map(|c| c.collation).collect();
-                CteBinding { name: cte.name.clone(), id, columns, collations, no_returning: !r.returns_rows }
+                CteBinding {
+                    name: cte.name.clone(),
+                    id,
+                    columns,
+                    collations,
+                    no_returning: !r.returns_rows,
+                    typmods: Vec::new(),
+                    transition: false,
+                }
             }
             _ => {
                 let (plan, binding) = binder.bind_cte(cte, with.recursive, &ctx)?;
@@ -179,7 +195,15 @@ fn describe_parts(with: &ir::With, body: &Statement, binder: &Binder, ctx: &Ctx)
                     bind::rename_columns(&mut columns, &cte.columns, &cte.name)?;
                 }
                 let collations = cols.iter().map(|c| c.collation).collect();
-                CteBinding { name: cte.name.clone(), id: binder.fresh_id(), no_returning: columns.is_empty(), columns, collations }
+                CteBinding {
+                    name: cte.name.clone(),
+                    id: binder.fresh_id(),
+                    no_returning: columns.is_empty(),
+                    columns,
+                    collations,
+                    typmods: Vec::new(),
+                    transition: false,
+                }
             }
             _ => binder.bind_cte(cte, with.recursive, &ctx)?.1,
         };
@@ -200,8 +224,21 @@ fn describe_parts(with: &ir::With, body: &Statement, binder: &Binder, ctx: &Ctx)
     })
 }
 
-/// Binds and runs a query or DML statement (anything else goes to DDL execution).
+/// Binds and runs a query or DML statement (anything else goes to DDL execution), then fires its
+/// AFTER triggers unless it is a part of another statement.
 pub(crate) fn exec_statement(
+    stmt: &Statement,
+    binder: &Binder,
+    ctx: &Ctx,
+    txn: &mut Txn,
+    params: &[Value],
+    env: &SessionEnv,
+    state: &StatementState,
+) -> SqlResult<QueryResult> {
+    crate::after_triggers::statement(txn, env, state, |txn| exec_part(stmt, binder, ctx, txn, params, env, state))
+}
+
+fn exec_part(
     stmt: &Statement,
     binder: &Binder,
     ctx: &Ctx,
@@ -212,6 +249,12 @@ pub(crate) fn exec_statement(
 ) -> SqlResult<QueryResult> {
     if let Some(with) = leading_with(stmt) {
         return exec_with(stmt, with, binder, ctx, txn, params, env, state);
+    }
+    match stmt {
+        Statement::Insert(i) => crate::transition::check_target(&i.table)?,
+        Statement::Update(u) => crate::transition::check_target(&u.table)?,
+        Statement::Delete(d) => crate::transition::check_target(&d.table)?,
+        _ => {}
     }
     if let Some(r) = crate::rules::apply(stmt, binder, ctx, env, state)? {
         return Ok(r);

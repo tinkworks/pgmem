@@ -53,6 +53,7 @@ pub struct MergePlan {
 }
 
 pub fn bind_merge(b: &Binder, m: &ir::Merge, outer: &Ctx) -> SqlResult<MergePlan> {
+    crate::transition::check_target(&m.table)?;
     let _marks = b.marking_rows(true);
     match b.catalog.find_relation(&m.table)? {
         Some(Relation::View(v)) => {
