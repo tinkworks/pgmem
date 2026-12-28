@@ -240,7 +240,8 @@ in a view or constraint is not found when the type is dropped. A function that a
 condition calls only through a cast is not found either, and both commit. A new object that refers to a
 sequence renamed meanwhile, names a sequence in a renamed schema, or has the name of a renamed function in a
 `regproc` or `regprocedure` constant fails with `40001`, where Postgres commits both. So do two REPEATABLE
-READ or SERIALIZABLE transactions that each rename a function.
+READ or SERIALIZABLE transactions that each rename a function, when a definition that one of them made or
+changed, which includes rewriting its calls, uses the function the other renamed.
 
 - READ COMMITTED takes a fresh snapshot per statement; REPEATABLE READ and SERIALIZABLE keep the
   snapshot of their first statement.

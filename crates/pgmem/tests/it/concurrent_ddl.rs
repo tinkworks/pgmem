@@ -3428,6 +3428,38 @@ fn a_renamed_function_and_other_changes_of_it() {
     }
 }
 
+/// At the stricter levels too, when nothing one of them changed uses the other's function.
+#[test]
+fn unrelated_functions_renamed_or_moved_in_two_transactions_both_commit() {
+    let names = "SELECT string_agg(oid::regprocedure::text, ' ' ORDER BY oid) FROM pg_proc WHERE proname IN ('func', 'add', 'g', 'plus')";
+    for (a, b, expected) in [
+        (
+            "ALTER FUNCTION func(int) RENAME TO g",
+            "ALTER FUNCTION add(int, int) RENAME TO plus",
+            "g(integer) func(bigint) plus(integer,integer)",
+        ),
+        ("ALTER FUNCTION func(int) RENAME TO g", "ALTER FUNCTION func(bigint) RENAME TO g", "g(integer) g(bigint) add(integer,integer)"),
+        (
+            "ALTER FUNCTION func(int) SET SCHEMA se",
+            "ALTER FUNCTION add(int, int) RENAME TO plus",
+            "se.func(integer) func(bigint) plus(integer,integer)",
+        ),
+        (
+            "ALTER FUNCTION func(int) SET SCHEMA se",
+            "ALTER FUNCTION add(int, int) SET SCHEMA sc",
+            "se.func(integer) func(bigint) sc.add(integer,integer)",
+        ),
+    ] {
+        for level in ["READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE"] {
+            for (a, b) in [(a, b), (b, a)] {
+                let (_db, mut c, waited) = both_commit(level, a, b);
+                assert!(!waited, "{level}, A `{a}`, B `{b}`");
+                assert_eq!(texts(&mut c, names), [expected], "{level}, A `{a}`, B `{b}`");
+            }
+        }
+    }
+}
+
 /// Its old name, or that of another function renamed too, may be taken by then.
 #[test]
 fn a_renamed_function_and_its_name() {

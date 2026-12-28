@@ -1520,7 +1520,8 @@ impl Catalog {
 
     /// As [`Catalog::follow_schemas`], for the functions a side renamed or moved: `base`, `self` and `cur`
     /// with the names the other side gave. None if there are none. `strict`: ours commits as if it had run
-    /// before theirs, or the other way round, but not both, so only one side may have renamed functions.
+    /// before theirs, or the other way round, but not both, so nothing is followed when both sides renamed
+    /// functions.
     pub fn follow_functions(&self, base: &Catalog, cur: &Catalog, rename: FunctionRename, strict: bool) -> Option<Option<[Catalog; 3]>> {
         let (ours, theirs) = (self.renamed_functions(base), cur.renamed_functions(base));
         if ours.is_empty() && theirs.is_empty() {
@@ -1529,8 +1530,12 @@ impl Catalog {
         let both = ours.iter().any(|(oid, _)| theirs.iter().any(|(o, _)| o == oid));
         // Dropped under the old name.
         let dropped = |renamed: &[(Oid, QualName)], other: &Catalog| renamed.iter().any(|(oid, _)| other.function_by_oid(*oid).is_none());
-        if both || dropped(&ours, cur) || dropped(&theirs, self) || strict && !ours.is_empty() && !theirs.is_empty() {
+        if both || dropped(&ours, cur) || dropped(&theirs, self) {
             return Some(None);
+        }
+        // [`Catalog::rebase`] merges them unless one side's changes mention a function the other renamed.
+        if strict && !ours.is_empty() && !theirs.is_empty() {
+            return None;
         }
         // They went to a schema the other side no longer has.
         let schema_is_gone = |renamed: &[(Oid, QualName)], other: &Catalog| {
