@@ -204,6 +204,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - `nextval('s'::text)` no longer counts as a use of the sequence: it does not follow a rename or keep the sequence from being dropped.
 - `ALTER SEQUENCE ... SET SCHEMA` and `ALTER TABLE ... RENAME TO` of a sequence work (#404). The first was a syntax error, the second failed with `42809`.
 - The error for a missing sequence names it with its schema, as it was written.
+- `string_agg` with large texts takes less memory: rows are added one by one, not kept until all are evaluated. An error in adding a row also comes before the errors of later rows, as in PostgreSQL.
 - A `regrole` constant in a default, constraint, index, policy, trigger, domain or function is refused with `0A000`, as in PostgreSQL. It was accepted; only views, rules and SQL-standard bodies refused it (#404).
 - `DROP TABLE` that is refused names a table outside of the `search_path` with its schema.
 - Statements inside functions, procedures, triggers and `DO` blocks take relation locks and wait for others', as in PostgreSQL (#404). They took none, so `ALTER TABLE ... ADD CHECK` could commit over a row a function was writing, and break the constraint.
