@@ -204,8 +204,7 @@ fn toggles_row_trigger(catalog: &Catalog, table: &TableDef, name: Option<&str>, 
 fn is_referenced(catalog: &Catalog, table: &TableDef) -> bool {
     let mut names = vec![table.qualified()];
     names.extend(catalog.partition_ancestors(table.oid).into_iter().filter_map(|a| catalog.table_by_oid(a)).map(|t| t.qualified()));
-    let refers = |c: &pgmem_catalog::Constraint| matches!(&c.kind, pgmem_catalog::ConstraintKind::ForeignKey { ref_table, .. } if names.contains(ref_table));
-    catalog.tables().any(|t| t.constraints.iter().any(refers))
+    names.iter().any(|n| catalog.tables_referring_to(n).next().is_some())
 }
 
 /// Whether the constraint `name` of `table` holds for every row already.

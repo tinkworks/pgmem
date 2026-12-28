@@ -88,6 +88,8 @@ repo-rules, lock-rules and release-plan, downloaded and checked by `scripts/pinn
 
 `ci-verdict.toml` says which paths need the check `rust`. `mek/pull-request.js` holds a copy for mek's `plan()`:
 change both, then run `scripts/check-mek-plan.py` (in `policy`; needs node).
+A pull request that touches only files under `nothing` (docs, `parity/`) skips mek's `lockRules`, not `repoRules`,
+and no job of `ci.yml`. A file that no pattern covers runs every check: give a new top-level path a pattern.
 
 pgmem's library crates must not enable features on crates a consumer shares (cargo unifies them across
 the consumer's whole graph): no `serde_json` dependency, jsonb numbers and key order live in

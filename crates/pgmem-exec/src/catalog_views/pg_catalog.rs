@@ -294,7 +294,6 @@ fn pg_db_role_setting(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     Ok(rows_of(PG_DB_ROLE_SETTING, |s| {
         m.catalog
             .db_role_settings()
-            .iter()
             .filter_map(|((db, role), config)| {
                 Some(s.row(vec![
                     ("setdatabase", oid(database_oid(ctx, db)?)),

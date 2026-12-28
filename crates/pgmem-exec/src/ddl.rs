@@ -1437,7 +1437,7 @@ pub(crate) fn display_name(cat: &Catalog, q: &QualName) -> String {
 /// are left out: they go with their parent's.
 fn referencing_fks(cat: &Catalog, t: &TableDef) -> Vec<(QualName, String)> {
     let target = t.qualified();
-    cat.tables()
+    cat.tables_referring_to(&target)
         .filter(|o| o.qualified() != target)
         .flat_map(|o| {
             o.constraints.iter().filter(|c| cat.foreign_key_parent(c.oid).is_none()).filter_map(|c| match &c.kind {

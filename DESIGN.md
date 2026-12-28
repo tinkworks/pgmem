@@ -106,9 +106,7 @@ columns, a foreign key to the table before it and an index), with
 What a lookup still cost was the statement's (#435): every statement copied the whole catalog and
 made the type of every row of every table. Now copies of a catalog share its parts until one of them
 changes a part (`pgmem-catalog/src/shared.rs`), and a statement's type registry makes a type when it
-is looked up (`usertypes.rs`). A DDL statement still copies the parts it changes and compares them
-with what was there, so creating a schema is still quadratic, with a smaller factor. The same
-benchmark, two runs each, measured 2026-12-28 on a cloud VM (4 cores of a 2.1 GHz Xeon):
+is looked up (`usertypes.rs`). The same benchmark, two runs each, measured 2026-12-28 on a cloud VM (4 cores of a 2.1 GHz Xeon):
 
 | Tables | | `CREATE` | `inspect`'s 26 queries | a sequence lookup (mean) |
 | --: | --- | --: | --: | --: |
@@ -116,6 +114,35 @@ benchmark, two runs each, measured 2026-12-28 on a cloud VM (4 cores of a 2.1 GH
 | 100 | after | 28, 27 ms | 265, 265 ms | 0.30, 0.25 ms |
 | 1,000 | before | 7,497, 7,238 ms | 1,927, 1,919 ms | 5.40, 5.66 ms |
 | 1,000 | after | 1,163, 1,076 ms | 1,765, 1,797 ms | 0.46, 0.48 ms |
+
+### Creating many tables
+
+A DDL statement copies the catalog, changes a few entries, and compares the result with what was
+there for the names and rows it has to claim. It also looks for free index and constraint names. Each
+of these read or copied every table, so a schema took time with the square of its size (#435).
+Now none does:
+
+- The catalog's maps (`pgmem-catalog/src/map.rs`) are lists of sorted chunks of at most 32 entries,
+  each behind an `Arc`. A change copies its chunk and the list; a comparison passes over the chunks
+  both sides have. The list still grows with the map, by a pointer per chunk.
+- Tables, views, sequences and types are also found by OID, by the names of their indexes and
+  constraints, by the table that owns a sequence and by the table a foreign key refers to
+  (`named.rs`, which every change of these objects goes through).
+- The lock table finds a transaction's lock through the relation, and keeps the claimed names of
+  system catalogs by transaction. A commit drops the rows of the tables that are gone and does not
+  look at the others.
+
+Measured 2026-12-28 on a cloud VM (4 cores of a 2.3 GHz Xeon), release build, the issue's schema
+created in one transaction and with a transaction for each statement, with
+`cargo nextest run -p pgmem --test it --release --run-ignored only -E 'test(create_scaling_benchmark)' --no-capture`:
+
+| Tables | one transaction, before | after | a transaction each, before | after |
+| --: | --: | --: | --: | --: |
+| 250 | 68 ms | 59 ms | 128 ms | 119 ms |
+| 500 | 214 ms | 116 ms | 399 ms | 242 ms |
+| 1,000 | 786 ms | 242 ms | 1,641 ms | 495 ms |
+| 2,000 | 3,272 ms | 519 ms | 9,212 ms | 1,046 ms |
+| 4,000 | 15,802 ms | 1,206 ms | not measured | 2,228 ms |
 
 ### Benchmarks
 
