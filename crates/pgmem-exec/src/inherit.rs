@@ -453,8 +453,6 @@ pub(crate) fn scan(txn: &Txn, table: Oid) -> Option<Vec<(Oid, RowId, Row)>> {
 /// automatically updatable view of it.
 pub(crate) struct Target {
     root: Arc<TableDef>,
-    /// The name its columns are qualified with, without an alias.
-    name: String,
     /// The base column of each view column (a view).
     view_columns: Option<Vec<(String, Option<String>)>>,
 }
@@ -475,13 +473,11 @@ impl Target {
 pub(crate) fn target(catalog: &Catalog, name: &ir::ObjectName, only: bool) -> Option<Target> {
     let has_children = |t: &TableDef| !catalog.inherit_children(t.oid).is_empty();
     match catalog.find_relation(name).ok()?? {
-        Relation::Table(t) if !only && has_children(&t) => Some(Target { name: t.name.clone(), root: t, view_columns: None }),
+        Relation::Table(t) if !only && has_children(&t) => Some(Target { root: t, view_columns: None }),
         Relation::View(v) => {
             let u = crate::views::resolve(catalog, &v).ok()?.ok()?;
             match catalog.find_relation(&u.base).ok()?? {
-                Relation::Table(t) if !u.only && has_children(&t) => {
-                    Some(Target { root: t, name: v.name.clone(), view_columns: Some(u.columns) })
-                }
+                Relation::Table(t) if !u.only && has_children(&t) => Some(Target { root: t, view_columns: Some(u.columns) }),
                 _ => None,
             }
         }
@@ -555,7 +551,7 @@ pub(crate) fn exec_update(
 ) -> SqlResult<QueryResult> {
     let root = &target.root;
     let columns = if u.returning.is_empty() { Vec::new() } else { crate::bind::bind_update(binder, u, ctx)?.returning_cols };
-    let alias = u.alias.clone().unwrap_or_else(|| target.name.clone());
+    let alias = u.alias.clone().unwrap_or_else(|| u.table.base().to_owned());
     let set_columns: Vec<String> =
         u.assignments.iter().flat_map(|a| a.columns.iter().filter_map(|c| target.base_column(c.first()?).map(str::to_owned))).collect();
     crate::triggers::root_statement(txn, root, Event::Update, TriggerTiming::Before, Some(&set_columns), env, state)?;
@@ -596,7 +592,7 @@ pub(crate) fn exec_delete(
 ) -> SqlResult<QueryResult> {
     let root = &target.root;
     let columns = if d.returning.is_empty() { Vec::new() } else { crate::bind::bind_delete(binder, d, ctx)?.returning_cols };
-    let alias = d.alias.clone().unwrap_or_else(|| target.name.clone());
+    let alias = d.alias.clone().unwrap_or_else(|| d.table.base().to_owned());
     crate::triggers::root_statement(txn, root, Event::Delete, TriggerTiming::Before, None, env, state)?;
     let results = crate::after_triggers::on_leaves(state, root, || {
         let mut results = Vec::new();

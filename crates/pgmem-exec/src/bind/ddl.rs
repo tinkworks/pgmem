@@ -1027,6 +1027,7 @@ pub fn bind_create_view(b: &Binder, cv: &ir::CreateView) -> SqlResult<ViewDef> {
     let columns_seen = crate::catalog_views::columns_seen(b.catalog, &cv.query, &search_path);
     let mut query = (*cv.query).clone();
     crate::fielddeps::expand_stars(b.catalog, &mut query);
+    crate::usertypes::store_relations(&mut query, b.catalog);
     let constants = crate::enum_labels::store_reg_constants(b.catalog, &mut query)?;
     let def =
         ViewDef { oid: 0, schema, name, columns, column_types, query, constants, search_path, columns_seen, check_option, reloptions };

@@ -219,22 +219,39 @@ fn canonicalize_leaf(leaf: pgmem_ir::Leaf, catalog: &Catalog) {
     }
 }
 
-/// Schema-qualifies the relations and user functions `stmt` names, as the current search path
-/// finds them: a stored statement keeps meaning them whatever the path is when it runs.
-pub(crate) fn qualify_names(stmt: &mut pgmem_ir::Statement, catalog: &Catalog) {
-    use pgmem_ir::{Leaf, ObjectName};
-    let mut ctes: Vec<String> = Vec::new();
-    let qualify = |name: &mut ObjectName| {
-        if let ([base], Ok(Some(rel))) = (name.0.as_slice(), catalog.find_relation(name)) {
-            *name = ObjectName(vec![rel.schema().to_owned(), base.clone()]);
+/// Schema-qualifies the user functions `stmt` names, as the current search path finds them: a stored
+/// statement keeps meaning them whatever the path is when it runs.
+pub(crate) fn qualify_functions(stmt: &mut pgmem_ir::Statement, catalog: &Catalog) {
+    stmt.walk_leaves_mut(&mut |leaf| {
+        if let pgmem_ir::Leaf::Function(name, added) = leaf {
+            qualify_function(name, added, catalog);
         }
-    };
-    stmt.walk_leaves_mut(&mut |leaf| match leaf {
+    });
+}
+
+/// Makes the relations that `stored`, a query or statement being stored, reads and writes their OIDs
+/// ([`ObjectName::stored_relation`](pgmem_ir::ObjectName::stored_relation)), as the current search path finds
+/// them.
+pub(crate) fn store_relations<S: crate::stored_exprs::Stored>(stored: &mut S, catalog: &Catalog) {
+    use crate::catalog_views::{FromRelation, from_relation};
+    each_relation(stored, |name, _| {
+        if let Ok(Some(FromRelation::User(rel))) = from_relation(catalog, name) {
+            *name = pgmem_ir::ObjectName::stored_relation(rel.oid(), name.base());
+        }
+    });
+}
+
+/// Visits the names of the relations `stored` reads and writes, not those of its WITH queries, with whether it
+/// writes to them.
+pub(crate) fn each_relation<S: crate::stored_exprs::Stored>(stored: &mut S, mut f: impl FnMut(&mut pgmem_ir::ObjectName, bool)) {
+    use pgmem_ir::Leaf;
+    let mut ctes: Vec<String> = Vec::new();
+    stored.leaves(&mut |leaf| match leaf {
         Leaf::Cte(name) => ctes.push(name.to_owned()),
         Leaf::EndCtes(n) => ctes.truncate(ctes.len().saturating_sub(n)),
         Leaf::Relation(name) if name.0.len() == 1 && ctes.iter().any(|c| c == name.base()) => {}
-        Leaf::Relation(name) | Leaf::Target(name) => qualify(name),
-        Leaf::Function(name, added) => qualify_function(name, added, catalog),
+        Leaf::Relation(name) => f(name, false),
+        Leaf::Target(name) => f(name, true),
         _ => {}
     });
 }

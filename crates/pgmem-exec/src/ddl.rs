@@ -1936,7 +1936,6 @@ pub(crate) fn set_schema(kind: ObjectType, name: &ir::ObjectName, if_exists: boo
                 let mut moved = seq.clone();
                 moved.schema = target.clone();
                 txn.catalog_mut().replace_sequence(&key, moved);
-                crate::body_moves::follow_relation(txn, &key, &target);
             }
             txn.catalog_mut().replace_table(&old, def);
             // Foreign keys elsewhere follow the table.
@@ -1974,7 +1973,6 @@ pub(crate) fn set_schema(kind: ObjectType, name: &ir::ObjectName, if_exists: boo
             return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is not a table", old.name)));
         }
     }
-    crate::body_moves::follow_relation(txn, &old, &target);
     Ok(tag(tag_name))
 }
 

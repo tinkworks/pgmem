@@ -110,6 +110,7 @@ fn create_from_query(
         let columns_seen = crate::catalog_views::columns_seen(binder.catalog, query, &search_path);
         let mut query = query.clone();
         crate::fielddeps::expand_stars(binder.catalog, &mut query);
+        crate::usertypes::store_relations(&mut query, binder.catalog);
         let constants = crate::enum_labels::store_reg_constants(binder.catalog, &mut query)?;
         Some(Box::new(MatView { query, constants, search_path, columns_seen, populated: with_data }))
     } else {
