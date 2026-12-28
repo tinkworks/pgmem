@@ -590,15 +590,15 @@ pub(crate) fn rename(txn: &mut Txn, ty: Oid, from: &str, to: &str) {
 type Numbered = Vec<(u64, String)>;
 
 /// The fields of composite and row types that have another name in `now` than in `before`, without
-/// those whose old or new name another field has in either.
+/// those whose old or new name another field has in either. Every DDL statement asks, so this looks only at what differs.
 fn renamed_fields(before: &Catalog, now: &Catalog) -> Vec<(Oid, String, String)> {
     let attributes = |kind: &TypeDefKind| -> Numbered {
         let TypeDefKind::Composite { fields, .. } = kind else { return Vec::new() };
         fields.iter().map(|f| (f.id.into(), f.name.clone())).collect()
     };
     let columns = |t: &TableDef| -> Numbered { t.live_columns().map(|(slot, c)| (slot as u64, c.name.clone())).collect() };
-    let types = before.types().filter_map(|b| Some((b, now.type_by_oid(b.oid)?))).filter(|(b, n)| b.kind != n.kind);
-    let tables = before.tables().filter_map(|b| Some((b, now.table_by_oid(b.oid)?))).filter(|(b, n)| b.columns != n.columns);
+    let types = before.types_unlike(now).filter_map(|b| Some((b, now.type_by_oid(b.oid)?))).filter(|(b, n)| b.kind != n.kind);
+    let tables = before.tables_unlike(now).filter_map(|b| Some((b, now.table_by_oid(b.oid)?))).filter(|(b, n)| b.columns != n.columns);
     let types = types.map(|(b, n)| (b.oid, attributes(&b.kind), attributes(&n.kind)));
     let tables = tables.map(|(b, n)| (crate::catalog_views::rowtype_oid_of(b.oid), columns(b), columns(n)));
     let mut out = Vec::new();
