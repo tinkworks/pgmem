@@ -10,7 +10,7 @@ use crate::copy::{self, Field, Kind, Options, Verbosity};
 use crate::copy_rows::{CopyRows, Line, Source};
 use crate::eval::{EvalCtx, StatementState};
 use crate::session::{Notice, QueryResult};
-use pgmem_catalog::{Catalog, Relation, TableDef};
+use pgmem_catalog::{Catalog, ColumnDef, Relation, TableDef};
 use pgmem_ir::{self as ir, Statement};
 use pgmem_types::{Format, SqlError, SqlResult, Type, Value, code};
 use std::sync::Arc;
@@ -53,28 +53,39 @@ fn io_error(e: &std::io::Error) -> (&'static str, String) {
     }
 }
 
-/// The copied columns: the list given, or every column that is not generated.
-fn columns(t: &TableDef, list: &[String]) -> SqlResult<Vec<(String, Type)>> {
-    let param_type = |ty: &Type| match ty {
-        Type::Domain(oid) => pgmem_types::usertype::domain_base(*oid).map_or_else(|| ty.clone(), |(b, _)| b),
-        other => other.clone(),
-    };
-    if list.is_empty() {
-        return Ok(t.live_columns().filter(|(_, c)| c.generated.is_none()).map(|(_, c)| (c.name.clone(), param_type(&c.ty))).collect());
+/// A copied column. One of a domain has the domain's base type and modifier.
+struct CopyColumn {
+    name: String,
+    ty: Type,
+    typmod: i32,
+}
+
+impl CopyColumn {
+    fn new(c: &ColumnDef) -> CopyColumn {
+        let base = if let Type::Domain(oid) = c.ty { pgmem_types::usertype::domain_base(oid) } else { None };
+        let (ty, typmod) = base.unwrap_or_else(|| (c.ty.clone(), c.typmod));
+        CopyColumn { name: c.name.clone(), ty, typmod }
     }
-    let mut out: Vec<(String, Type)> = Vec::new();
+}
+
+/// The copied columns: the list given, or every column that is not generated.
+fn columns(t: &TableDef, list: &[String]) -> SqlResult<Vec<CopyColumn>> {
+    if list.is_empty() {
+        return Ok(t.live_columns().filter(|(_, c)| c.generated.is_none()).map(|(_, c)| CopyColumn::new(c)).collect());
+    }
+    let mut out: Vec<CopyColumn> = Vec::new();
     for name in list {
         let Some((_, c)) = t.live_columns().find(|(_, c)| c.name == *name) else {
             return Err(SqlError::new(code::UNDEFINED_COLUMN, format!("column \"{name}\" of relation \"{}\" does not exist", t.name)));
         };
-        if out.iter().any(|(n, _)| n == name) {
+        if out.iter().any(|o| o.name == *name) {
             return Err(SqlError::new(code::DUPLICATE_COLUMN, format!("column \"{name}\" specified more than once")));
         }
         if c.generated.is_some() {
             return Err(SqlError::new(code::INVALID_COLUMN_REFERENCE, format!("column \"{name}\" is a generated column"))
                 .with_detail("Generated columns cannot be used in COPY."));
         }
-        out.push((name.clone(), param_type(&c.ty)));
+        out.push(CopyColumn::new(c));
     }
     Ok(out)
 }
@@ -113,21 +124,21 @@ enum RowError {
     Row(SqlError),
 }
 
-fn decode_row(fields: Vec<Field>, types: &[(String, Type)]) -> Result<Vec<Cell>, RowError> {
+fn decode_row(fields: Vec<Field>, cols: &[CopyColumn]) -> Result<Vec<Cell>, RowError> {
     let n = fields.len();
     let mut out = Vec::with_capacity(n);
-    for (i, (f, (_, ty))) in fields.into_iter().zip(types).enumerate() {
+    for (i, (f, col)) in fields.into_iter().zip(cols).enumerate() {
         out.push(match f {
             Field::Null => Cell::Value(Value::Null),
             Field::Default => Cell::Default,
-            Field::Text(s) => match pgmem_types::decode(s.as_bytes(), ty, Format::Text) {
+            Field::Text(s) => match pgmem_types::text::decode_typmod(&s, &col.ty, col.typmod) {
                 Ok(v) => Cell::Value(v),
                 Err(e) => return Err(RowError::Value(i, s, e)),
             },
         });
     }
-    match types.get(n) {
-        Some((c, _)) => Err(RowError::Row(copy::missing_column(c))),
+    match cols.get(n) {
+        Some(c) => Err(RowError::Row(copy::missing_column(&c.name))),
         None => Ok(out),
     }
 }
@@ -242,7 +253,7 @@ impl Session {
         let query = match (table, &c.query) {
             (Some(t), _) => {
                 let cols = columns(t, &c.columns)?;
-                let list: Vec<String> = cols.iter().map(|(n, _)| quote_ident(n)).collect();
+                let list: Vec<String> = cols.iter().map(|c| quote_ident(&c.name)).collect();
                 // The table's own rows, not its inheritance children's.
                 let sql = format!("SELECT {} FROM ONLY {}.{}", list.join(", "), quote_ident(&t.schema), quote_ident(&t.name));
                 pgmem_parse::parse_one(&sql)?
@@ -288,7 +299,7 @@ impl Session {
     fn copy_into(&mut self, c: &ir::Copy, t: &TableDef, o: &Options) -> SqlResult<QueryResult> {
         crate::rls::check_copy_from(&self.catalog_snapshot(), &self.env(), t)?;
         let cols = columns(t, &c.columns)?;
-        let names: Vec<String> = cols.iter().map(|(n, _)| n.clone()).collect();
+        let names: Vec<String> = cols.iter().map(|c| c.name.clone()).collect();
         check_force(o, Some(t), &names)?;
         if let Some(w) = &c.where_clause {
             let mut sub = false;
@@ -352,32 +363,25 @@ impl Session {
         Ok(result)
     }
 
-    fn decode_input(
-        &self,
-        o: &Options,
-        data: &[u8],
-        cols: &[(String, Type)],
-        notices: &mut Vec<Notice>,
-        rel: &str,
-    ) -> SqlResult<Vec<CopyRow>> {
+    fn decode_input(&self, o: &Options, data: &[u8], cols: &[CopyColumn], notices: &mut Vec<Notice>, rel: &str) -> SqlResult<Vec<CopyRow>> {
         if o.kind == Kind::Binary {
-            let names: Vec<String> = cols.iter().map(|(n, _)| n.clone()).collect();
+            let names: Vec<String> = cols.iter().map(|c| c.name.clone()).collect();
             let mut rows = Vec::new();
             for (i, raw) in copy::read_binary(data, &names, rel)?.into_iter().enumerate() {
                 let line = i + 1;
                 let mut row = Vec::with_capacity(raw.len());
-                for (f, (col, ty)) in raw.iter().zip(cols) {
+                for (f, col) in raw.iter().zip(cols) {
                     row.push(Cell::Value(match f {
                         None => Value::Null,
-                        Some(b) => pgmem_types::decode(b, ty, Format::Binary)
-                            .map_err(|e| e.with_context(copy::copy_column_only(rel, line, col)))?,
+                        Some(b) => pgmem_types::decode(b, &col.ty, Format::Binary)
+                            .map_err(|e| e.with_context(copy::copy_column_only(rel, line, &col.name)))?,
                     }));
                 }
                 rows.push(CopyRow { line: Line { number: line, raw: Vec::new() }, cells: row });
             }
             return Ok(rows);
         }
-        let names: Vec<String> = cols.iter().map(|(n, _)| n.clone()).collect();
+        let names: Vec<String> = cols.iter().map(|c| c.name.clone()).collect();
         let mut rows = Vec::new();
         let mut skipped = 0i64;
         for r in copy::read_text(o, data, &names, rel)? {
@@ -387,7 +391,7 @@ impl Session {
                     return Err(e.with_context(copy::copy_line_context(rel, r.line, &r.raw)));
                 }
                 Err(RowError::Value(i, value, e)) if !o.ignore_errors => {
-                    return Err(e.with_context(copy::copy_column_context(rel, r.line, &cols[i].0, &value)));
+                    return Err(e.with_context(copy::copy_column_context(rel, r.line, &cols[i].name, &value)));
                 }
                 Err(RowError::Value(i, value, _)) => {
                     skipped += 1;
@@ -404,7 +408,7 @@ impl Session {
                         notices.push(notice(format!(
                             "skipping row due to data type incompatibility at line {} for column \"{}\": \"{}\"",
                             r.line,
-                            cols[i].0,
+                            cols[i].name,
                             copy::limit_printout_length(&value)
                         )));
                     }
@@ -422,11 +426,11 @@ impl Session {
     }
 
     /// Keeps the rows the WHERE condition accepts (evaluated over the copied columns).
-    fn filter_rows(&mut self, rows: Vec<CopyRow>, cond: &ir::Expr, t: &TableDef, cols: &[(String, Type)]) -> SqlResult<Vec<CopyRow>> {
+    fn filter_rows(&mut self, rows: Vec<CopyRow>, cond: &ir::Expr, t: &TableDef, cols: &[CopyColumn]) -> SqlResult<Vec<CopyRow>> {
         if rows.is_empty() {
             return Ok(rows);
         }
-        let list: Vec<String> = cols.iter().map(|(n, _)| quote_ident(n)).collect();
+        let list: Vec<String> = cols.iter().map(|c| quote_ident(&c.name)).collect();
         let nulls = vec!["NULL"; cols.len()].join(", ");
         let sql = format!("SELECT true FROM (VALUES ({nulls})) AS {}({})", quote_ident(&t.name), list.join(", "));
         let Statement::Query(mut q) = pgmem_parse::parse_one(&sql)? else { return Err(SqlError::internal("COPY WHERE query")) };
@@ -441,20 +445,13 @@ impl Session {
         Ok(rows.into_iter().zip(r.rows).filter(|(_, keep)| keep.first() == Some(&Value::Bool(true))).map(|(row, _)| row).collect())
     }
 
-    fn insert_rows(
-        &mut self,
-        c: &ir::Copy,
-        t: &TableDef,
-        o: &Options,
-        cols: &[(String, Type)],
-        rows: Vec<CopyRow>,
-    ) -> SqlResult<QueryResult> {
+    fn insert_rows(&mut self, c: &ir::Copy, t: &TableDef, o: &Options, cols: &[CopyColumn], rows: Vec<CopyRow>) -> SqlResult<QueryResult> {
         if rows.is_empty() {
             // Postgres prepares the defaults of the other columns before it reads a row.
             if let Some(txn) = &self.txn {
                 let catalog = self.catalog_snapshot();
                 let rules = Binder::new(&catalog, &[]).bind_row_rules(&Arc::new(t.clone()))?;
-                let given: Vec<&str> = cols.iter().map(|(n, _)| n.as_str()).collect();
+                let given: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
                 let (env, state) = (self.env(), StatementState::default());
                 crate::dml::defaults::check_others(&rules, &given, &EvalCtx::new(txn, &[], &env, &state))?;
             }
@@ -465,7 +462,7 @@ impl Session {
             with: None,
             table: c.table.clone().unwrap_or_else(|| ir::ObjectName(vec![t.schema.clone(), t.name.clone()])),
             alias: None,
-            columns: cols.iter().map(|(n, _)| n.clone()).collect(),
+            columns: cols.iter().map(|c| c.name.clone()).collect(),
             source: ir::InsertSource::Values(values),
             overriding_system_value: true,
             overriding_user_value: false,
@@ -475,7 +472,7 @@ impl Session {
         let source = Source {
             relation: t.name.clone(),
             options: o.clone(),
-            columns: cols.iter().map(|(n, _)| n.clone()).collect(),
+            columns: cols.iter().map(|c| c.name.clone()).collect(),
             lines: rows.into_iter().map(|r| r.line).collect(),
         };
         self.copy_rows = Some(CopyRows::new(source, inserts_singly(&self.catalog_snapshot(), c, t, o, cols)));
@@ -489,9 +486,9 @@ impl Session {
 /// Whether PostgreSQL inserts the rows one by one, not in batches (`CopyFrom`'s
 /// `insertMethod`): a trigger or a volatile function could look at the rows before. A partition
 /// may do so on its own, for its triggers.
-fn inserts_singly(catalog: &Catalog, c: &ir::Copy, t: &TableDef, o: &Options, cols: &[(String, Type)]) -> bool {
+fn inserts_singly(catalog: &Catalog, c: &ir::Copy, t: &TableDef, o: &Options, cols: &[CopyColumn]) -> bool {
     // With the DEFAULT option any column may take its default.
-    let takes_default = |name: &str| o.default.is_some() || cols.iter().all(|(n, _)| n != name);
+    let takes_default = |name: &str| o.default.is_some() || cols.iter().all(|c| c.name != name);
     crate::triggers::has_before_insert_row(catalog, t.oid)
         || c.where_clause.as_ref().is_some_and(|w| expr_is_volatile(catalog, w))
         || t.live_columns()
@@ -504,22 +501,22 @@ fn notice(message: String) -> Notice {
 
 /// The rows as a VALUES list of parameters: (parameter types, parameters, rows). Defaults
 /// become DEFAULT when `defaults` is set, else NULL.
-fn values_list(rows: &[CopyRow], cols: &[(String, Type)], defaults: bool) -> (Vec<Type>, Vec<Value>, Vec<Vec<ir::Expr>>) {
+fn values_list(rows: &[CopyRow], cols: &[CopyColumn], defaults: bool) -> (Vec<Type>, Vec<Value>, Vec<Vec<ir::Expr>>) {
     let mut types = Vec::new();
     let mut params = Vec::new();
     let mut values = Vec::with_capacity(rows.len());
     for row in rows {
         let mut exprs = Vec::with_capacity(row.cells.len());
-        for (cell, (_, ty)) in row.cells.iter().zip(cols) {
+        for (cell, col) in row.cells.iter().zip(cols) {
             match cell {
                 Cell::Default if defaults => exprs.push(ir::Expr::Default),
                 Cell::Default => {
-                    types.push(ty.clone());
+                    types.push(col.ty.clone());
                     params.push(Value::Null);
                     exprs.push(ir::Expr::Param(params.len()));
                 }
                 Cell::Value(v) => {
-                    types.push(ty.clone());
+                    types.push(col.ty.clone());
                     params.push(v.clone());
                     exprs.push(ir::Expr::Param(params.len()));
                 }

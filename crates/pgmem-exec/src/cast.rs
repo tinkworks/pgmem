@@ -1,7 +1,7 @@
 //! Casts and coercion rules (`pg_cast`).
 
+use pgmem_types::datetime::IntervalRange;
 use pgmem_types::datetime::{DATE_INFINITY, DATE_NEG_INFINITY, END_TIMESTAMP, MIN_TIMESTAMP, TS_INFINITY, TS_NEG_INFINITY, USECS_PER_DAY};
-use pgmem_types::datetime::{IntervalRange, parse_interval_fields};
 use pgmem_types::{Numeric, RegKind, SqlError, SqlResult, Type, Value, code, text, zone};
 
 /// Midnight of a date (`date2timestamp`): dates go further than timestamps do.
@@ -127,13 +127,11 @@ pub fn cast_value(v: Value, to: &Type, typmod: i32) -> SqlResult<Value> {
     cast_value_ctx(v, to, typmod, true)
 }
 
-/// The value the text `s` is for a type with this modifier. Of all input functions only that of `interval`
-/// reads the text differently for it.
+/// The value of the untyped literal `s` for a type with this modifier. Like `coerce_type`, only `interval`
+/// gets the modifier as it is read, not an array of them. A value of type `text` never does: it is read as
+/// a plain `interval`, and `cast_value_ctx` cuts that.
 pub fn decode(s: &str, to: &Type, typmod: i32) -> SqlResult<Value> {
-    match to {
-        Type::Interval => parse_interval_fields(s, IntervalRange::of_typmod(typmod).0).map(Value::Interval),
-        _ => text::decode(s, to),
-    }
+    text::decode_typmod(s, to, if *to == Type::Interval { typmod } else { -1 })
 }
 
 pub fn cast_value_ctx(v: Value, to: &Type, typmod: i32, explicit: bool) -> SqlResult<Value> {
@@ -176,7 +174,6 @@ pub fn cast_value_ctx(v: Value, to: &Type, typmod: i32, explicit: bool) -> SqlRe
             };
             return Ok(Value::Array(items.into_iter().map(element).collect::<SqlResult<_>>()?));
         }
-        (Value::Text(s), Type::Interval) => decode(&s, to, typmod)?,
         (v, _) => convert(v, to)?,
     };
     match (out, to) {
