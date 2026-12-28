@@ -3025,6 +3025,19 @@ fn a_function_drop_and_a_new_use_wait_for_each_other() {
         // PostgreSQL has a function of this name too.
         ("DROP FUNCTION sc.reverse(int)", "SET LOCAL search_path = public, sc; CREATE TABLE n (i int DEFAULT reverse(1))"),
         ("DROP FUNCTION sc.reverse(int)", "SET LOCAL search_path = public, sc; CREATE INDEX n ON other (reverse(i))"),
+        // Constants that name the function.
+        (FUNC, "CREATE TABLE n (p regprocedure DEFAULT 'func(int)'::regprocedure)"),
+        (FUNC, "CREATE TABLE n (p regprocedure DEFAULT 'func(int)')"),
+        (FUNC, "ALTER TABLE other ADD CHECK (i <> 'func(int)'::regprocedure::int)"),
+        (FUNC, "CREATE INDEX n ON other (i) WHERE i <> 'func(int)'::regprocedure::int"),
+        (FUNC, "CREATE POLICY n ON other USING (i <> 'func(int)'::regprocedure::int)"),
+        (FUNC, "CREATE DOMAIN n AS regprocedure DEFAULT 'func(int)'"),
+        (FUNC, "CREATE FUNCTION n(p regprocedure DEFAULT 'func(int)') RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+        (FUNC, "CREATE FUNCTION n() RETURNS regprocedure LANGUAGE sql RETURN 'func(int)'::regprocedure"),
+        (
+            FUNC,
+            "CREATE TRIGGER n BEFORE INSERT ON other FOR EACH ROW WHEN (NEW.i <> 'func(int)'::regprocedure::int) EXECUTE FUNCTION trig()",
+        ),
         // The default is of the overload that takes a bigint.
         ("DROP FUNCTION func(bigint)", "CREATE TABLE n (i int DEFAULT func(1::bigint))"),
     ] {
@@ -3032,9 +3045,17 @@ fn a_function_drop_and_a_new_use_wait_for_each_other() {
         assert_eq!(outcome_and_wait("READ COMMITTED", create, drop), (Err("2BP01".into()), true), "A `{create}`, B `{drop}`");
     }
     // Through a cast, which goes with its function.
-    let (drop, create) = ("DROP FUNCTION to_comp(int) CASCADE", "CREATE VIEW n AS SELECT 1::comp AS c");
-    assert_eq!(outcome_and_wait("READ COMMITTED", drop, create), (Err("42704".into()), true), "A `{drop}`, B `{create}`");
-    assert_eq!(outcome_and_wait("READ COMMITTED", create, drop), (Ok(()), true), "A `{create}`, B `{drop}`");
+    let drop = "DROP FUNCTION to_comp(int) CASCADE";
+    for create in [
+        "CREATE VIEW n AS SELECT 1::comp AS c",
+        "CREATE POLICY n ON other USING ((i::comp).x > 0)",
+        "CREATE RULE n AS ON INSERT TO other DO ALSO UPDATE sc.tab SET id = (NEW.i::comp).x",
+        "CREATE RULE n AS ON INSERT TO other WHERE (NEW.i::comp).x > 0 DO ALSO DELETE FROM sc.tab",
+        "CREATE TRIGGER n BEFORE INSERT ON other FOR EACH ROW WHEN ((NEW.i::comp).x > 0) EXECUTE FUNCTION trig()",
+    ] {
+        assert_eq!(outcome_and_wait("READ COMMITTED", drop, create), (Err("42704".into()), true), "A `{drop}`, B `{create}`");
+        assert_eq!(outcome_and_wait("READ COMMITTED", create, drop), (Ok(()), true), "A `{create}`, B `{drop}`");
+    }
 }
 
 /// So do a type, or the row type of a table or view, and every kind of definition that uses it.
@@ -3058,6 +3079,17 @@ fn a_type_drop_and_a_new_use_wait_for_each_other() {
         (DOM, "CREATE DOMAIN n AS text DEFAULT 'a'::dom::text"),
         ("DROP TYPE rng", "CREATE FUNCTION n(rng) RETURNS int LANGUAGE sql AS 'SELECT 1'"),
         ("DROP TYPE rng", "CREATE FUNCTION n(rng_multirange) RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+        // Through a constructor.
+        ("DROP TYPE rng", "CREATE VIEW n AS SELECT lower(rng(1, 2))"),
+        ("DROP TYPE rng", "CREATE VIEW n AS SELECT isempty(rng_multirange())"),
+        ("DROP TYPE rng", "CREATE TABLE n (i int DEFAULT lower(rng(1, 2)))"),
+        ("DROP TYPE rng", "ALTER TABLE other ADD CHECK (NOT isempty(rng(i, j)))"),
+        ("DROP TYPE rng", "CREATE INDEX n ON other (lower(rng(i, j)))"),
+        ("DROP TYPE rng", "CREATE POLICY n ON other USING (NOT isempty(rng(i, j)))"),
+        ("DROP TYPE rng", "CREATE RULE n AS ON INSERT TO other DO ALSO DELETE FROM sc.tab WHERE isempty(rng(id, 9))"),
+        ("DROP TYPE rng", "CREATE TRIGGER n BEFORE INSERT ON other FOR EACH ROW WHEN (isempty(rng(NEW.i, 9))) EXECUTE FUNCTION trig()"),
+        ("DROP TYPE rng", "CREATE DOMAIN n AS int CHECK (NOT isempty(rng(value, 9)))"),
+        ("DROP TYPE rng", "CREATE FUNCTION n() RETURNS int LANGUAGE sql RETURN lower(rng(1, 2))"),
         ("DROP TABLE other", "CREATE FUNCTION n(other) RETURNS int LANGUAGE sql AS 'SELECT 1'"),
         ("DROP TABLE other", "CREATE FUNCTION n() RETURNS SETOF other LANGUAGE sql AS 'SELECT 1, 2'"),
         ("DROP TABLE parted", "CREATE FUNCTION n(part) RETURNS int LANGUAGE sql AS 'SELECT 1'"),
@@ -3360,6 +3392,12 @@ fn follows_function(level: &str, alter: &'static str, name: &str) {
             "CREATE RULE n AS ON UPDATE TO other DO ALSO SELECT func(1)",
             "SELECT pg_get_ruledef(oid) FROM pg_rewrite WHERE rulename = 'n'",
             "CREATE RULE n AS\n    ON UPDATE TO public.other DO  SELECT FUNC(1) AS func;",
+        ),
+        ("CREATE TABLE n (p regprocedure DEFAULT 'func(int)')", default, "'FUNC(integer)'::regprocedure"),
+        (
+            "CREATE DOMAIN n AS regprocedure CHECK (value <> 'func(int)'::regprocedure)",
+            constraint,
+            "CHECK (((VALUE)::oid <> ('FUNC(integer)'::regprocedure)::oid))",
         ),
         ("CREATE AGGREGATE n(int) (SFUNC = add, STYPE = int, FINALFUNC = func)", "SELECT n(i)::text FROM generate_series(3, 3) i", ""),
     ] {

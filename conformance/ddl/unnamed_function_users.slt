@@ -1,0 +1,1217 @@
+# What uses a range type's constructors goes with the type, and what uses a function through a cast or a regproc
+# or regprocedure constant goes with the function, and follows it when it is renamed or moved (#404).
+
+statement ok
+CREATE TABLE t (i int, p regproc, x text); CREATE TABLE logt (i int); CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'
+
+# Range constructors
+statement ok
+CREATE TYPE rng AS RANGE (subtype = int); CREATE VIEW n AS SELECT rng(1, 2) AS r
+
+statement error 2BP01 cannot drop type rng because other objects depend on it
+DROP TYPE rng
+
+statement ok
+DROP TYPE rng CASCADE
+
+query
+SELECT count(*) FROM (SELECT FROM pg_class WHERE relname = 'n' UNION ALL SELECT FROM pg_proc WHERE proname = 'n' UNION ALL SELECT FROM pg_policy UNION ALL SELECT FROM pg_trigger UNION ALL SELECT FROM pg_type WHERE typname = 'n' UNION ALL SELECT FROM pg_statistic_ext UNION ALL SELECT FROM pg_attrdef UNION ALL SELECT FROM pg_constraint WHERE conname LIKE 'n%') a
+----
+count:int8
+0
+
+statement ok
+DROP VIEW IF EXISTS n
+
+statement ok
+CREATE TYPE rng AS RANGE (subtype = int); CREATE VIEW n AS SELECT lower(rng(i, 5, '[]')) AS l FROM t
+
+statement error 2BP01 cannot drop type rng because other objects depend on it
+DROP TYPE rng
+
+statement ok
+DROP TYPE rng CASCADE
+
+query
+SELECT count(*) FROM (SELECT FROM pg_class WHERE relname = 'n' UNION ALL SELECT FROM pg_proc WHERE proname = 'n' UNION ALL SELECT FROM pg_policy UNION ALL SELECT FROM pg_trigger UNION ALL SELECT FROM pg_type WHERE typname = 'n' UNION ALL SELECT FROM pg_statistic_ext UNION ALL SELECT FROM pg_attrdef UNION ALL SELECT FROM pg_constraint WHERE conname LIKE 'n%') a
+----
+count:int8
+0
+
+statement ok
+DROP VIEW IF EXISTS n
+
+statement ok
+CREATE TYPE rng AS RANGE (subtype = int); CREATE VIEW n AS SELECT isempty(rng_multirange(rng(1, 2))) AS e
+
+statement error 2BP01 cannot drop type rng because other objects depend on it
+DROP TYPE rng
+
+statement ok
+DROP TYPE rng CASCADE
+
+query
+SELECT count(*) FROM (SELECT FROM pg_class WHERE relname = 'n' UNION ALL SELECT FROM pg_proc WHERE proname = 'n' UNION ALL SELECT FROM pg_policy UNION ALL SELECT FROM pg_trigger UNION ALL SELECT FROM pg_type WHERE typname = 'n' UNION ALL SELECT FROM pg_statistic_ext UNION ALL SELECT FROM pg_attrdef UNION ALL SELECT FROM pg_constraint WHERE conname LIKE 'n%') a
+----
+count:int8
+0
+
+statement ok
+DROP VIEW IF EXISTS n
+
+statement ok
+CREATE TYPE rng AS RANGE (subtype = int); CREATE MATERIALIZED VIEW n AS SELECT lower(rng(1, 2)) AS l
+
+statement error 2BP01 cannot drop type rng because other objects depend on it
+DROP TYPE rng
+
+statement ok
+DROP TYPE rng CASCADE
+
+query
+SELECT count(*) FROM (SELECT FROM pg_class WHERE relname = 'n' UNION ALL SELECT FROM pg_proc WHERE proname = 'n' UNION ALL SELECT FROM pg_policy UNION ALL SELECT FROM pg_trigger UNION ALL SELECT FROM pg_type WHERE typname = 'n' UNION ALL SELECT FROM pg_statistic_ext UNION ALL SELECT FROM pg_attrdef UNION ALL SELECT FROM pg_constraint WHERE conname LIKE 'n%') a
+----
+count:int8
+0
+
+statement ok
+DROP MATERIALIZED VIEW IF EXISTS n
+
+statement ok
+CREATE TYPE rng AS RANGE (subtype = int); CREATE TABLE n (i int CHECK (NOT isempty(rng(i, 9))))
+
+statement error 2BP01 cannot drop type rng because other objects depend on it
+DROP TYPE rng
+
+statement ok
+DROP TYPE rng CASCADE
+
+query
+SELECT count(*) FROM (SELECT FROM pg_class WHERE relname = 'n' UNION ALL SELECT FROM pg_proc WHERE proname = 'n' UNION ALL SELECT FROM pg_policy UNION ALL SELECT FROM pg_trigger UNION ALL SELECT FROM pg_type WHERE typname = 'n' UNION ALL SELECT FROM pg_statistic_ext UNION ALL SELECT FROM pg_attrdef UNION ALL SELECT FROM pg_constraint WHERE conname LIKE 'n%') a
+----
+count:int8
+2
+
+statement ok
+DROP TABLE IF EXISTS n
+
+statement ok
+CREATE TYPE rng AS RANGE (subtype = int); CREATE TABLE n (i int DEFAULT lower(rng(1, 2)), j int GENERATED ALWAYS AS (upper(rng(i, 9))) STORED)
+
+statement error 2BP01 cannot drop type rng because other objects depend on it
+DROP TYPE rng
+
+statement ok
+DROP TYPE rng CASCADE
+
+query
+SELECT count(*) FROM (SELECT FROM pg_class WHERE relname = 'n' UNION ALL SELECT FROM pg_proc WHERE proname = 'n' UNION ALL SELECT FROM pg_policy UNION ALL SELECT FROM pg_trigger UNION ALL SELECT FROM pg_type WHERE typname = 'n' UNION ALL SELECT FROM pg_statistic_ext UNION ALL SELECT FROM pg_attrdef UNION ALL SELECT FROM pg_constraint WHERE conname LIKE 'n%') a
+----
+count:int8
+2
+
+statement ok
+DROP TABLE IF EXISTS n
+
+statement ok
+CREATE TYPE rng AS RANGE (subtype = int); CREATE TABLE n (i int) PARTITION BY LIST (lower(rng(i, 9)))
+
+statement error 2BP01 cannot drop type rng because other objects depend on it
+DROP TYPE rng
+
+statement ok
+DROP TYPE rng CASCADE
+
+query
+SELECT count(*) FROM (SELECT FROM pg_class WHERE relname = 'n' UNION ALL SELECT FROM pg_proc WHERE proname = 'n' UNION ALL SELECT FROM pg_policy UNION ALL SELECT FROM pg_trigger UNION ALL SELECT FROM pg_type WHERE typname = 'n' UNION ALL SELECT FROM pg_statistic_ext UNION ALL SELECT FROM pg_attrdef UNION ALL SELECT FROM pg_constraint WHERE conname LIKE 'n%') a
+----
+count:int8
+0
+
+statement ok
+CREATE TYPE rng AS RANGE (subtype = int); CREATE INDEX n ON t (lower(rng(i, 9)))
+
+statement error 2BP01 cannot drop type rng because other objects depend on it
+DROP TYPE rng
+
+statement ok
+DROP TYPE rng CASCADE
+
+query
+SELECT count(*) FROM (SELECT FROM pg_class WHERE relname = 'n' UNION ALL SELECT FROM pg_proc WHERE proname = 'n' UNION ALL SELECT FROM pg_policy UNION ALL SELECT FROM pg_trigger UNION ALL SELECT FROM pg_type WHERE typname = 'n' UNION ALL SELECT FROM pg_statistic_ext UNION ALL SELECT FROM pg_attrdef UNION ALL SELECT FROM pg_constraint WHERE conname LIKE 'n%') a
+----
+count:int8
+0
+
+statement ok
+DROP INDEX IF EXISTS n
+
+statement ok
+CREATE TYPE rng AS RANGE (subtype = int); CREATE INDEX n ON t (i) WHERE isempty(rng(i, 9))
+
+statement error 2BP01 cannot drop type rng because other objects depend on it
+DROP TYPE rng
+
+statement ok
+DROP TYPE rng CASCADE
+
+query
+SELECT count(*) FROM (SELECT FROM pg_class WHERE relname = 'n' UNION ALL SELECT FROM pg_proc WHERE proname = 'n' UNION ALL SELECT FROM pg_policy UNION ALL SELECT FROM pg_trigger UNION ALL SELECT FROM pg_type WHERE typname = 'n' UNION ALL SELECT FROM pg_statistic_ext UNION ALL SELECT FROM pg_attrdef UNION ALL SELECT FROM pg_constraint WHERE conname LIKE 'n%') a
+----
+count:int8
+0
+
+statement ok
+DROP INDEX IF EXISTS n
+
+statement ok
+CREATE TYPE rng AS RANGE (subtype = int); CREATE STATISTICS n ON (lower(rng(i, 9))) FROM t
+
+statement error 2BP01 cannot drop type rng because other objects depend on it
+DROP TYPE rng
+
+statement ok
+DROP TYPE rng CASCADE
+
+query
+SELECT count(*) FROM (SELECT FROM pg_class WHERE relname = 'n' UNION ALL SELECT FROM pg_proc WHERE proname = 'n' UNION ALL SELECT FROM pg_policy UNION ALL SELECT FROM pg_trigger UNION ALL SELECT FROM pg_type WHERE typname = 'n' UNION ALL SELECT FROM pg_statistic_ext UNION ALL SELECT FROM pg_attrdef UNION ALL SELECT FROM pg_constraint WHERE conname LIKE 'n%') a
+----
+count:int8
+0
+
+statement ok
+DROP STATISTICS IF EXISTS n
+
+statement ok
+CREATE TYPE rng AS RANGE (subtype = int); CREATE POLICY n ON t USING (NOT isempty(rng(i, 9)))
+
+statement error 2BP01 cannot drop type rng because other objects depend on it
+DROP TYPE rng
+
+statement ok
+DROP TYPE rng CASCADE
+
+query
+SELECT count(*) FROM (SELECT FROM pg_class WHERE relname = 'n' UNION ALL SELECT FROM pg_proc WHERE proname = 'n' UNION ALL SELECT FROM pg_policy UNION ALL SELECT FROM pg_trigger UNION ALL SELECT FROM pg_type WHERE typname = 'n' UNION ALL SELECT FROM pg_statistic_ext UNION ALL SELECT FROM pg_attrdef UNION ALL SELECT FROM pg_constraint WHERE conname LIKE 'n%') a
+----
+count:int8
+0
+
+statement ok
+DROP POLICY IF EXISTS n ON t
+
+statement ok
+CREATE TYPE rng AS RANGE (subtype = int); CREATE RULE n AS ON INSERT TO t DO ALSO INSERT INTO logt SELECT lower(rng(1, 2))
+
+statement error 2BP01 cannot drop type rng because other objects depend on it
+DROP TYPE rng
+
+statement ok
+DROP TYPE rng CASCADE
+
+query
+SELECT count(*) FROM (SELECT FROM pg_class WHERE relname = 'n' UNION ALL SELECT FROM pg_proc WHERE proname = 'n' UNION ALL SELECT FROM pg_policy UNION ALL SELECT FROM pg_trigger UNION ALL SELECT FROM pg_type WHERE typname = 'n' UNION ALL SELECT FROM pg_statistic_ext UNION ALL SELECT FROM pg_attrdef UNION ALL SELECT FROM pg_constraint WHERE conname LIKE 'n%') a
+----
+count:int8
+0
+
+statement ok
+DROP RULE IF EXISTS n ON t
+
+statement ok
+CREATE TYPE rng AS RANGE (subtype = int); CREATE TRIGGER n BEFORE INSERT ON t FOR EACH ROW WHEN (isempty(rng(NEW.i, 9))) EXECUTE FUNCTION tf()
+
+statement error 2BP01 cannot drop type rng because other objects depend on it
+DROP TYPE rng
+
+statement ok
+DROP TYPE rng CASCADE
+
+query
+SELECT count(*) FROM (SELECT FROM pg_class WHERE relname = 'n' UNION ALL SELECT FROM pg_proc WHERE proname = 'n' UNION ALL SELECT FROM pg_policy UNION ALL SELECT FROM pg_trigger UNION ALL SELECT FROM pg_type WHERE typname = 'n' UNION ALL SELECT FROM pg_statistic_ext UNION ALL SELECT FROM pg_attrdef UNION ALL SELECT FROM pg_constraint WHERE conname LIKE 'n%') a
+----
+count:int8
+0
+
+statement ok
+DROP TRIGGER IF EXISTS n ON t
+
+statement ok
+CREATE TYPE rng AS RANGE (subtype = int); CREATE DOMAIN n AS int CHECK (NOT isempty(rng(VALUE, 9)))
+
+statement error 2BP01 cannot drop type rng because other objects depend on it
+DROP TYPE rng
+
+statement ok
+DROP TYPE rng CASCADE
+
+query
+SELECT count(*) FROM (SELECT FROM pg_class WHERE relname = 'n' UNION ALL SELECT FROM pg_proc WHERE proname = 'n' UNION ALL SELECT FROM pg_policy UNION ALL SELECT FROM pg_trigger UNION ALL SELECT FROM pg_type WHERE typname = 'n' UNION ALL SELECT FROM pg_statistic_ext UNION ALL SELECT FROM pg_attrdef UNION ALL SELECT FROM pg_constraint WHERE conname LIKE 'n%') a
+----
+count:int8
+1
+
+statement ok
+DROP DOMAIN IF EXISTS n
+
+statement ok
+CREATE TYPE rng AS RANGE (subtype = int); CREATE DOMAIN n AS int DEFAULT lower(rng(1, 2))
+
+statement error 2BP01 cannot drop type rng because other objects depend on it
+DROP TYPE rng
+
+statement ok
+DROP TYPE rng CASCADE
+
+query
+SELECT count(*) FROM (SELECT FROM pg_class WHERE relname = 'n' UNION ALL SELECT FROM pg_proc WHERE proname = 'n' UNION ALL SELECT FROM pg_policy UNION ALL SELECT FROM pg_trigger UNION ALL SELECT FROM pg_type WHERE typname = 'n' UNION ALL SELECT FROM pg_statistic_ext UNION ALL SELECT FROM pg_attrdef UNION ALL SELECT FROM pg_constraint WHERE conname LIKE 'n%') a
+----
+count:int8
+0
+
+statement ok
+CREATE TYPE rng AS RANGE (subtype = int); CREATE FUNCTION n() RETURNS int LANGUAGE sql RETURN lower(rng(1, 2))
+
+statement error 2BP01 cannot drop type rng because other objects depend on it
+DROP TYPE rng
+
+statement ok
+DROP TYPE rng CASCADE
+
+query
+SELECT count(*) FROM (SELECT FROM pg_class WHERE relname = 'n' UNION ALL SELECT FROM pg_proc WHERE proname = 'n' UNION ALL SELECT FROM pg_policy UNION ALL SELECT FROM pg_trigger UNION ALL SELECT FROM pg_type WHERE typname = 'n' UNION ALL SELECT FROM pg_statistic_ext UNION ALL SELECT FROM pg_attrdef UNION ALL SELECT FROM pg_constraint WHERE conname LIKE 'n%') a
+----
+count:int8
+0
+
+statement ok
+DROP FUNCTION IF EXISTS n
+
+statement ok
+CREATE TYPE rng AS RANGE (subtype = int); CREATE FUNCTION n(i int DEFAULT lower(rng(1, 2))) RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement error 2BP01 cannot drop type rng because other objects depend on it
+DROP TYPE rng
+
+statement ok
+DROP TYPE rng CASCADE
+
+query
+SELECT count(*) FROM (SELECT FROM pg_class WHERE relname = 'n' UNION ALL SELECT FROM pg_proc WHERE proname = 'n' UNION ALL SELECT FROM pg_policy UNION ALL SELECT FROM pg_trigger UNION ALL SELECT FROM pg_type WHERE typname = 'n' UNION ALL SELECT FROM pg_statistic_ext UNION ALL SELECT FROM pg_attrdef UNION ALL SELECT FROM pg_constraint WHERE conname LIKE 'n%') a
+----
+count:int8
+0
+
+statement ok
+DROP FUNCTION IF EXISTS n
+
+# Their own functions and casts go with the type silently, and what uses the type anyway goes once
+statement ok
+CREATE TYPE rng AS RANGE (subtype = int)
+
+statement ok
+DROP TYPE rng
+
+statement ok
+CREATE TYPE rng AS RANGE (subtype = int); CREATE TABLE n (r rng CHECK (r <> rng(1, 2)), i int DEFAULT upper(rng(3, 4))); CREATE VIEW v AS SELECT rng(1, 2) = r AS e FROM n
+
+statement error 2BP01 cannot drop type rng because other objects depend on it
+DROP TYPE rng
+
+statement ok
+DROP TYPE rng CASCADE
+
+query
+SELECT attname FROM pg_attribute WHERE attrelid = 'n'::regclass AND attnum > 0 AND NOT attisdropped
+----
+attname:name
+i
+
+statement ok
+DROP TABLE n
+
+statement ok
+CREATE SCHEMA s; CREATE TYPE s.rng AS RANGE (subtype = int); CREATE VIEW n AS SELECT lower(s.rng(1, 2)) AS l
+
+statement error 2BP01 cannot drop schema s because other objects depend on it
+DROP SCHEMA s
+
+statement ok
+DROP SCHEMA s CASCADE
+
+statement error 42P01 relation "n" does not exist
+SELECT * FROM n
+
+# Functions that only a cast runs
+statement ok
+CREATE TYPE comp AS (x int); CREATE FUNCTION conv(int) RETURNS comp IMMUTABLE LANGUAGE sql AS 'SELECT ROW($1)::comp'; CREATE CAST (int AS comp) WITH FUNCTION conv(int); CREATE POLICY n ON t USING ((i::comp) IS NOT NULL)
+
+statement error 2BP01 cannot drop function conv(integer) because other objects depend on it
+DROP FUNCTION conv(int)
+
+statement ok
+ALTER FUNCTION conv(int) RENAME TO conv2
+
+statement error 2BP01 cannot drop function conv2(integer) because other objects depend on it
+DROP FUNCTION conv2(int)
+
+statement ok
+DROP FUNCTION conv2(int) CASCADE
+
+query
+SELECT (SELECT count(*) FROM pg_policy), (SELECT count(*) FROM pg_trigger), (SELECT count(*) FROM pg_rules WHERE tablename = 't')
+----
+count:int8 | count:int8 | count:int8
+0 | 0 | 0
+
+statement ok
+DROP TYPE comp
+
+statement ok
+CREATE TYPE comp AS (x int); CREATE FUNCTION conv(int) RETURNS comp IMMUTABLE LANGUAGE sql AS 'SELECT ROW($1)::comp'; CREATE CAST (int AS comp) WITH FUNCTION conv(int); CREATE POLICY n ON t FOR INSERT WITH CHECK ((i::comp).x > 0)
+
+statement error 2BP01 cannot drop function conv(integer) because other objects depend on it
+DROP FUNCTION conv(int)
+
+statement ok
+ALTER FUNCTION conv(int) RENAME TO conv2
+
+statement error 2BP01 cannot drop function conv2(integer) because other objects depend on it
+DROP FUNCTION conv2(int)
+
+statement ok
+DROP FUNCTION conv2(int) CASCADE
+
+query
+SELECT (SELECT count(*) FROM pg_policy), (SELECT count(*) FROM pg_trigger), (SELECT count(*) FROM pg_rules WHERE tablename = 't')
+----
+count:int8 | count:int8 | count:int8
+0 | 0 | 0
+
+statement ok
+DROP TYPE comp
+
+statement ok
+CREATE TYPE comp AS (x int); CREATE FUNCTION conv(int) RETURNS comp IMMUTABLE LANGUAGE sql AS 'SELECT ROW($1)::comp'; CREATE CAST (int AS comp) WITH FUNCTION conv(int); CREATE RULE n AS ON INSERT TO t DO ALSO INSERT INTO logt SELECT (NEW.i::comp).x
+
+statement error 2BP01 cannot drop function conv(integer) because other objects depend on it
+DROP FUNCTION conv(int)
+
+statement ok
+ALTER FUNCTION conv(int) RENAME TO conv2
+
+statement error 2BP01 cannot drop function conv2(integer) because other objects depend on it
+DROP FUNCTION conv2(int)
+
+statement ok
+DROP FUNCTION conv2(int) CASCADE
+
+query
+SELECT (SELECT count(*) FROM pg_policy), (SELECT count(*) FROM pg_trigger), (SELECT count(*) FROM pg_rules WHERE tablename = 't')
+----
+count:int8 | count:int8 | count:int8
+0 | 0 | 0
+
+statement ok
+DROP TYPE comp
+
+statement ok
+CREATE TYPE comp AS (x int); CREATE FUNCTION conv(int) RETURNS comp IMMUTABLE LANGUAGE sql AS 'SELECT ROW($1)::comp'; CREATE CAST (int AS comp) WITH FUNCTION conv(int); CREATE RULE n AS ON INSERT TO t WHERE (NEW.i::comp).x > 0 DO ALSO DELETE FROM logt
+
+statement error 2BP01 cannot drop function conv(integer) because other objects depend on it
+DROP FUNCTION conv(int)
+
+statement ok
+ALTER FUNCTION conv(int) RENAME TO conv2
+
+statement error 2BP01 cannot drop function conv2(integer) because other objects depend on it
+DROP FUNCTION conv2(int)
+
+statement ok
+DROP FUNCTION conv2(int) CASCADE
+
+query
+SELECT (SELECT count(*) FROM pg_policy), (SELECT count(*) FROM pg_trigger), (SELECT count(*) FROM pg_rules WHERE tablename = 't')
+----
+count:int8 | count:int8 | count:int8
+0 | 0 | 0
+
+statement ok
+DROP TYPE comp
+
+statement ok
+CREATE TYPE comp AS (x int); CREATE FUNCTION conv(int) RETURNS comp IMMUTABLE LANGUAGE sql AS 'SELECT ROW($1)::comp'; CREATE CAST (int AS comp) WITH FUNCTION conv(int); CREATE TRIGGER n BEFORE INSERT ON t FOR EACH ROW WHEN ((NEW.i::comp).x > 0) EXECUTE FUNCTION tf()
+
+statement error 2BP01 cannot drop function conv(integer) because other objects depend on it
+DROP FUNCTION conv(int)
+
+statement ok
+ALTER FUNCTION conv(int) RENAME TO conv2
+
+statement error 2BP01 cannot drop function conv2(integer) because other objects depend on it
+DROP FUNCTION conv2(int)
+
+statement ok
+DROP FUNCTION conv2(int) CASCADE
+
+query
+SELECT (SELECT count(*) FROM pg_policy), (SELECT count(*) FROM pg_trigger), (SELECT count(*) FROM pg_rules WHERE tablename = 't')
+----
+count:int8 | count:int8 | count:int8
+0 | 0 | 0
+
+statement ok
+DROP TYPE comp
+
+# Constants that name a function
+statement ok
+CREATE FUNCTION f(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 1'; CREATE TABLE n (p regproc DEFAULT 'f'::regproc)
+
+statement error 2BP01 cannot drop function f(integer) because other objects depend on it
+DROP FUNCTION f(int)
+
+statement ok
+ALTER FUNCTION f(int) RENAME TO g
+
+query
+SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef
+----
+pg_get_expr:text
+'g'::regproc
+
+statement ok
+CREATE SCHEMA s; ALTER FUNCTION g(int) SET SCHEMA s
+
+query
+SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef
+----
+pg_get_expr:text
+'s.g'::regproc
+
+statement error 2BP01 cannot drop schema s because other objects depend on it
+DROP SCHEMA s
+
+statement ok
+DROP SCHEMA s CASCADE
+
+query
+SELECT count(*) FROM (SELECT FROM pg_class WHERE relname = 'n' UNION ALL SELECT FROM pg_proc WHERE proname = 'n' UNION ALL SELECT FROM pg_policy UNION ALL SELECT FROM pg_trigger UNION ALL SELECT FROM pg_type WHERE typname = 'n' UNION ALL SELECT FROM pg_statistic_ext UNION ALL SELECT FROM pg_attrdef UNION ALL SELECT FROM pg_constraint WHERE conname LIKE 'n%') a
+----
+count:int8
+2
+
+statement ok
+DROP TABLE IF EXISTS n
+
+statement ok
+CREATE FUNCTION f(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 1'; CREATE TABLE n (p regproc DEFAULT 'f')
+
+statement error 2BP01 cannot drop function f(integer) because other objects depend on it
+DROP FUNCTION f(int)
+
+statement ok
+ALTER FUNCTION f(int) RENAME TO g
+
+query
+SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef
+----
+pg_get_expr:text
+'g'::regproc
+
+statement ok
+CREATE SCHEMA s; ALTER FUNCTION g(int) SET SCHEMA s
+
+query
+SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef
+----
+pg_get_expr:text
+'s.g'::regproc
+
+statement error 2BP01 cannot drop schema s because other objects depend on it
+DROP SCHEMA s
+
+statement ok
+DROP SCHEMA s CASCADE
+
+query
+SELECT count(*) FROM (SELECT FROM pg_class WHERE relname = 'n' UNION ALL SELECT FROM pg_proc WHERE proname = 'n' UNION ALL SELECT FROM pg_policy UNION ALL SELECT FROM pg_trigger UNION ALL SELECT FROM pg_type WHERE typname = 'n' UNION ALL SELECT FROM pg_statistic_ext UNION ALL SELECT FROM pg_attrdef UNION ALL SELECT FROM pg_constraint WHERE conname LIKE 'n%') a
+----
+count:int8
+2
+
+statement ok
+DROP TABLE IF EXISTS n
+
+statement ok
+CREATE FUNCTION f(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 1'; CREATE TABLE n (p regprocedure DEFAULT 'public.f(int)')
+
+statement error 2BP01 cannot drop function f(integer) because other objects depend on it
+DROP FUNCTION f(int)
+
+statement ok
+ALTER FUNCTION f(int) RENAME TO g
+
+query
+SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef
+----
+pg_get_expr:text
+'g(integer)'::regprocedure
+
+statement ok
+CREATE SCHEMA s; ALTER FUNCTION g(int) SET SCHEMA s
+
+query
+SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef
+----
+pg_get_expr:text
+'s.g(integer)'::regprocedure
+
+statement error 2BP01 cannot drop schema s because other objects depend on it
+DROP SCHEMA s
+
+statement ok
+DROP SCHEMA s CASCADE
+
+query
+SELECT count(*) FROM (SELECT FROM pg_class WHERE relname = 'n' UNION ALL SELECT FROM pg_proc WHERE proname = 'n' UNION ALL SELECT FROM pg_policy UNION ALL SELECT FROM pg_trigger UNION ALL SELECT FROM pg_type WHERE typname = 'n' UNION ALL SELECT FROM pg_statistic_ext UNION ALL SELECT FROM pg_attrdef UNION ALL SELECT FROM pg_constraint WHERE conname LIKE 'n%') a
+----
+count:int8
+2
+
+statement ok
+DROP TABLE IF EXISTS n
+
+statement ok
+CREATE FUNCTION f(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 1'; CREATE TABLE n (p text DEFAULT 'f'::regproc::text)
+
+statement error 2BP01 cannot drop function f(integer) because other objects depend on it
+DROP FUNCTION f(int)
+
+statement ok
+ALTER FUNCTION f(int) RENAME TO g
+
+query
+SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef
+----
+pg_get_expr:text
+('g'::regproc)::text
+
+statement ok
+CREATE SCHEMA s; ALTER FUNCTION g(int) SET SCHEMA s
+
+query
+SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef
+----
+pg_get_expr:text
+('s.g'::regproc)::text
+
+statement error 2BP01 cannot drop schema s because other objects depend on it
+DROP SCHEMA s
+
+statement ok
+DROP SCHEMA s CASCADE
+
+query
+SELECT count(*) FROM (SELECT FROM pg_class WHERE relname = 'n' UNION ALL SELECT FROM pg_proc WHERE proname = 'n' UNION ALL SELECT FROM pg_policy UNION ALL SELECT FROM pg_trigger UNION ALL SELECT FROM pg_type WHERE typname = 'n' UNION ALL SELECT FROM pg_statistic_ext UNION ALL SELECT FROM pg_attrdef UNION ALL SELECT FROM pg_constraint WHERE conname LIKE 'n%') a
+----
+count:int8
+2
+
+statement ok
+DROP TABLE IF EXISTS n
+
+statement ok
+CREATE FUNCTION f(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 1'; CREATE TABLE n (); ALTER TABLE n ADD p regproc DEFAULT 'f'
+
+statement error 2BP01 cannot drop function f(integer) because other objects depend on it
+DROP FUNCTION f(int)
+
+statement ok
+ALTER FUNCTION f(int) RENAME TO g
+
+query
+SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef
+----
+pg_get_expr:text
+'g'::regproc
+
+statement ok
+CREATE SCHEMA s; ALTER FUNCTION g(int) SET SCHEMA s
+
+query
+SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef
+----
+pg_get_expr:text
+'s.g'::regproc
+
+statement error 2BP01 cannot drop schema s because other objects depend on it
+DROP SCHEMA s
+
+statement ok
+DROP SCHEMA s CASCADE
+
+query
+SELECT count(*) FROM (SELECT FROM pg_class WHERE relname = 'n' UNION ALL SELECT FROM pg_proc WHERE proname = 'n' UNION ALL SELECT FROM pg_policy UNION ALL SELECT FROM pg_trigger UNION ALL SELECT FROM pg_type WHERE typname = 'n' UNION ALL SELECT FROM pg_statistic_ext UNION ALL SELECT FROM pg_attrdef UNION ALL SELECT FROM pg_constraint WHERE conname LIKE 'n%') a
+----
+count:int8
+2
+
+statement ok
+DROP TABLE IF EXISTS n
+
+statement ok
+CREATE FUNCTION f(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 1'; CREATE TABLE n (p regproc); ALTER TABLE n ALTER p SET DEFAULT 'f'
+
+statement error 2BP01 cannot drop function f(integer) because other objects depend on it
+DROP FUNCTION f(int)
+
+statement ok
+ALTER FUNCTION f(int) RENAME TO g
+
+query
+SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef
+----
+pg_get_expr:text
+'g'::regproc
+
+statement ok
+CREATE SCHEMA s; ALTER FUNCTION g(int) SET SCHEMA s
+
+query
+SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef
+----
+pg_get_expr:text
+'s.g'::regproc
+
+statement error 2BP01 cannot drop schema s because other objects depend on it
+DROP SCHEMA s
+
+statement ok
+DROP SCHEMA s CASCADE
+
+query
+SELECT count(*) FROM (SELECT FROM pg_class WHERE relname = 'n' UNION ALL SELECT FROM pg_proc WHERE proname = 'n' UNION ALL SELECT FROM pg_policy UNION ALL SELECT FROM pg_trigger UNION ALL SELECT FROM pg_type WHERE typname = 'n' UNION ALL SELECT FROM pg_statistic_ext UNION ALL SELECT FROM pg_attrdef UNION ALL SELECT FROM pg_constraint WHERE conname LIKE 'n%') a
+----
+count:int8
+2
+
+statement ok
+DROP TABLE IF EXISTS n
+
+statement ok
+CREATE FUNCTION f(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 1'; CREATE TABLE n (p regproc CHECK (p <> 'f'::regproc))
+
+statement error 2BP01 cannot drop function f(integer) because other objects depend on it
+DROP FUNCTION f(int)
+
+statement ok
+ALTER FUNCTION f(int) RENAME TO g
+
+query
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname LIKE 'n%'
+----
+pg_get_constraintdef:text
+CHECK (((p)::oid <> ('g'::regproc)::oid))
+
+statement ok
+CREATE SCHEMA s; ALTER FUNCTION g(int) SET SCHEMA s
+
+query
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname LIKE 'n%'
+----
+pg_get_constraintdef:text
+CHECK (((p)::oid <> ('s.g'::regproc)::oid))
+
+statement error 2BP01 cannot drop schema s because other objects depend on it
+DROP SCHEMA s
+
+statement ok
+DROP SCHEMA s CASCADE
+
+query
+SELECT count(*) FROM (SELECT FROM pg_class WHERE relname = 'n' UNION ALL SELECT FROM pg_proc WHERE proname = 'n' UNION ALL SELECT FROM pg_policy UNION ALL SELECT FROM pg_trigger UNION ALL SELECT FROM pg_type WHERE typname = 'n' UNION ALL SELECT FROM pg_statistic_ext UNION ALL SELECT FROM pg_attrdef UNION ALL SELECT FROM pg_constraint WHERE conname LIKE 'n%') a
+----
+count:int8
+2
+
+statement ok
+DROP TABLE IF EXISTS n
+
+statement ok
+CREATE FUNCTION f(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 1'; CREATE TABLE n (p regproc); ALTER TABLE n ADD CONSTRAINT n CHECK (p IN ('f'::regproc))
+
+statement error 2BP01 cannot drop function f(integer) because other objects depend on it
+DROP FUNCTION f(int)
+
+statement ok
+ALTER FUNCTION f(int) RENAME TO g
+
+query
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname LIKE 'n%'
+----
+pg_get_constraintdef:text
+CHECK (((p)::oid = ('g'::regproc)::oid))
+
+statement ok
+CREATE SCHEMA s; ALTER FUNCTION g(int) SET SCHEMA s
+
+query
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname LIKE 'n%'
+----
+pg_get_constraintdef:text
+CHECK (((p)::oid = ('s.g'::regproc)::oid))
+
+statement error 2BP01 cannot drop schema s because other objects depend on it
+DROP SCHEMA s
+
+statement ok
+DROP SCHEMA s CASCADE
+
+query
+SELECT count(*) FROM (SELECT FROM pg_class WHERE relname = 'n' UNION ALL SELECT FROM pg_proc WHERE proname = 'n' UNION ALL SELECT FROM pg_policy UNION ALL SELECT FROM pg_trigger UNION ALL SELECT FROM pg_type WHERE typname = 'n' UNION ALL SELECT FROM pg_statistic_ext UNION ALL SELECT FROM pg_attrdef UNION ALL SELECT FROM pg_constraint WHERE conname LIKE 'n%') a
+----
+count:int8
+2
+
+statement ok
+DROP TABLE IF EXISTS n
+
+statement ok
+CREATE FUNCTION f(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 1'; CREATE DOMAIN n AS regproc CHECK (VALUE <> 'f'::regproc)
+
+statement error 2BP01 cannot drop function f(integer) because other objects depend on it
+DROP FUNCTION f(int)
+
+statement ok
+ALTER FUNCTION f(int) RENAME TO g
+
+query
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname LIKE 'n%'
+----
+pg_get_constraintdef:text
+CHECK (((VALUE)::oid <> ('g'::regproc)::oid))
+
+statement ok
+CREATE SCHEMA s; ALTER FUNCTION g(int) SET SCHEMA s
+
+query
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname LIKE 'n%'
+----
+pg_get_constraintdef:text
+CHECK (((VALUE)::oid <> ('s.g'::regproc)::oid))
+
+statement error 2BP01 cannot drop schema s because other objects depend on it
+DROP SCHEMA s
+
+statement ok
+DROP SCHEMA s CASCADE
+
+query
+SELECT count(*) FROM (SELECT FROM pg_class WHERE relname = 'n' UNION ALL SELECT FROM pg_proc WHERE proname = 'n' UNION ALL SELECT FROM pg_policy UNION ALL SELECT FROM pg_trigger UNION ALL SELECT FROM pg_type WHERE typname = 'n' UNION ALL SELECT FROM pg_statistic_ext UNION ALL SELECT FROM pg_attrdef UNION ALL SELECT FROM pg_constraint WHERE conname LIKE 'n%') a
+----
+count:int8
+1
+
+statement ok
+DROP DOMAIN IF EXISTS n
+
+statement ok
+CREATE FUNCTION f(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 1'; CREATE DOMAIN n AS regproc DEFAULT 'f'
+
+statement error 2BP01 cannot drop function f(integer) because other objects depend on it
+DROP FUNCTION f(int)
+
+statement ok
+ALTER FUNCTION f(int) RENAME TO g
+
+query
+SELECT typdefault FROM pg_type WHERE typname = 'n'
+----
+typdefault:text
+'f'::regproc
+
+statement ok
+CREATE SCHEMA s; ALTER FUNCTION g(int) SET SCHEMA s
+
+query
+SELECT typdefault FROM pg_type WHERE typname = 'n'
+----
+typdefault:text
+'f'::regproc
+
+statement error 2BP01 cannot drop schema s because other objects depend on it
+DROP SCHEMA s
+
+statement ok
+DROP SCHEMA s CASCADE
+
+query
+SELECT count(*) FROM (SELECT FROM pg_class WHERE relname = 'n' UNION ALL SELECT FROM pg_proc WHERE proname = 'n' UNION ALL SELECT FROM pg_policy UNION ALL SELECT FROM pg_trigger UNION ALL SELECT FROM pg_type WHERE typname = 'n' UNION ALL SELECT FROM pg_statistic_ext UNION ALL SELECT FROM pg_attrdef UNION ALL SELECT FROM pg_constraint WHERE conname LIKE 'n%') a
+----
+count:int8
+0
+
+statement ok
+DROP DOMAIN IF EXISTS n
+
+statement ok
+CREATE FUNCTION f(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 1'; CREATE INDEX n ON t (i) WHERE p = 'f'::regproc
+
+statement error 2BP01 cannot drop function f(integer) because other objects depend on it
+DROP FUNCTION f(int)
+
+statement ok
+ALTER FUNCTION f(int) RENAME TO g
+
+query
+SELECT pg_get_indexdef('n'::regclass)
+----
+pg_get_indexdef:text
+CREATE INDEX n ON public.t USING btree (i) WHERE ((p)::oid = ('g'::regproc)::oid)
+
+statement ok
+CREATE SCHEMA s; ALTER FUNCTION g(int) SET SCHEMA s
+
+query
+SELECT pg_get_indexdef('n'::regclass)
+----
+pg_get_indexdef:text
+CREATE INDEX n ON public.t USING btree (i) WHERE ((p)::oid = ('s.g'::regproc)::oid)
+
+statement error 2BP01 cannot drop schema s because other objects depend on it
+DROP SCHEMA s
+
+statement ok
+DROP SCHEMA s CASCADE
+
+query
+SELECT count(*) FROM (SELECT FROM pg_class WHERE relname = 'n' UNION ALL SELECT FROM pg_proc WHERE proname = 'n' UNION ALL SELECT FROM pg_policy UNION ALL SELECT FROM pg_trigger UNION ALL SELECT FROM pg_type WHERE typname = 'n' UNION ALL SELECT FROM pg_statistic_ext UNION ALL SELECT FROM pg_attrdef UNION ALL SELECT FROM pg_constraint WHERE conname LIKE 'n%') a
+----
+count:int8
+0
+
+statement ok
+DROP INDEX IF EXISTS n
+
+statement ok
+CREATE FUNCTION f(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 1'; CREATE POLICY n ON t USING (p = 'f'::regproc)
+
+statement error 2BP01 cannot drop function f(integer) because other objects depend on it
+DROP FUNCTION f(int)
+
+statement ok
+ALTER FUNCTION f(int) RENAME TO g
+
+query
+SELECT pg_get_expr(polqual, polrelid) FROM pg_policy
+----
+pg_get_expr:text
+((p)::oid = ('g'::regproc)::oid)
+
+statement ok
+CREATE SCHEMA s; ALTER FUNCTION g(int) SET SCHEMA s
+
+query
+SELECT pg_get_expr(polqual, polrelid) FROM pg_policy
+----
+pg_get_expr:text
+((p)::oid = ('s.g'::regproc)::oid)
+
+statement error 2BP01 cannot drop schema s because other objects depend on it
+DROP SCHEMA s
+
+statement ok
+DROP SCHEMA s CASCADE
+
+query
+SELECT count(*) FROM (SELECT FROM pg_class WHERE relname = 'n' UNION ALL SELECT FROM pg_proc WHERE proname = 'n' UNION ALL SELECT FROM pg_policy UNION ALL SELECT FROM pg_trigger UNION ALL SELECT FROM pg_type WHERE typname = 'n' UNION ALL SELECT FROM pg_statistic_ext UNION ALL SELECT FROM pg_attrdef UNION ALL SELECT FROM pg_constraint WHERE conname LIKE 'n%') a
+----
+count:int8
+0
+
+statement ok
+DROP POLICY IF EXISTS n ON t
+
+statement ok
+CREATE FUNCTION f(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 1'; CREATE TRIGGER n BEFORE INSERT ON t FOR EACH ROW WHEN (NEW.p = 'f'::regproc) EXECUTE FUNCTION tf()
+
+statement error 2BP01 cannot drop function f(integer) because other objects depend on it
+DROP FUNCTION f(int)
+
+statement ok
+ALTER FUNCTION f(int) RENAME TO g
+
+query
+SELECT pg_get_triggerdef(oid) FROM pg_trigger
+----
+pg_get_triggerdef:text
+CREATE TRIGGER n BEFORE INSERT ON public.t FOR EACH ROW WHEN (((new.p)::oid = ('g'::regproc)::oid)) EXECUTE FUNCTION tf()
+
+statement ok
+CREATE SCHEMA s; ALTER FUNCTION g(int) SET SCHEMA s
+
+query
+SELECT pg_get_triggerdef(oid) FROM pg_trigger
+----
+pg_get_triggerdef:text
+CREATE TRIGGER n BEFORE INSERT ON public.t FOR EACH ROW WHEN (((new.p)::oid = ('s.g'::regproc)::oid)) EXECUTE FUNCTION tf()
+
+statement error 2BP01 cannot drop schema s because other objects depend on it
+DROP SCHEMA s
+
+statement ok
+DROP SCHEMA s CASCADE
+
+query
+SELECT count(*) FROM (SELECT FROM pg_class WHERE relname = 'n' UNION ALL SELECT FROM pg_proc WHERE proname = 'n' UNION ALL SELECT FROM pg_policy UNION ALL SELECT FROM pg_trigger UNION ALL SELECT FROM pg_type WHERE typname = 'n' UNION ALL SELECT FROM pg_statistic_ext UNION ALL SELECT FROM pg_attrdef UNION ALL SELECT FROM pg_constraint WHERE conname LIKE 'n%') a
+----
+count:int8
+0
+
+statement ok
+DROP TRIGGER IF EXISTS n ON t
+
+statement ok
+CREATE FUNCTION f(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 1'; CREATE RULE n AS ON INSERT TO t DO ALSO DELETE FROM logt WHERE 'f'::regproc IS NULL
+
+statement error 2BP01 cannot drop function f(integer) because other objects depend on it
+DROP FUNCTION f(int)
+
+statement ok
+ALTER FUNCTION f(int) RENAME TO g
+
+query
+SELECT definition FROM pg_rules WHERE rulename = 'n'
+----
+definition:text
+CREATE RULE n AS\n    ON INSERT TO public.t DO  DELETE FROM logt\n  WHERE ('g'::regproc IS NULL);
+
+statement ok
+CREATE SCHEMA s; ALTER FUNCTION g(int) SET SCHEMA s
+
+query
+SELECT definition FROM pg_rules WHERE rulename = 'n'
+----
+definition:text
+CREATE RULE n AS\n    ON INSERT TO public.t DO  DELETE FROM logt\n  WHERE ('s.g'::regproc IS NULL);
+
+statement error 2BP01 cannot drop schema s because other objects depend on it
+DROP SCHEMA s
+
+statement ok
+DROP SCHEMA s CASCADE
+
+query
+SELECT count(*) FROM (SELECT FROM pg_class WHERE relname = 'n' UNION ALL SELECT FROM pg_proc WHERE proname = 'n' UNION ALL SELECT FROM pg_policy UNION ALL SELECT FROM pg_trigger UNION ALL SELECT FROM pg_type WHERE typname = 'n' UNION ALL SELECT FROM pg_statistic_ext UNION ALL SELECT FROM pg_attrdef UNION ALL SELECT FROM pg_constraint WHERE conname LIKE 'n%') a
+----
+count:int8
+0
+
+statement ok
+DROP RULE IF EXISTS n ON t
+
+statement ok
+CREATE FUNCTION f(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 1'; CREATE VIEW n AS SELECT 'f'::regproc AS p
+
+statement error 2BP01 cannot drop function f(integer) because other objects depend on it
+DROP FUNCTION f(int)
+
+statement ok
+ALTER FUNCTION f(int) RENAME TO g
+
+query
+SELECT pg_get_viewdef('n')
+----
+pg_get_viewdef:text
+ SELECT 'g'::regproc AS p;
+
+statement ok
+CREATE SCHEMA s; ALTER FUNCTION g(int) SET SCHEMA s
+
+query
+SELECT pg_get_viewdef('n')
+----
+pg_get_viewdef:text
+ SELECT 's.g'::regproc AS p;
+
+statement error 2BP01 cannot drop schema s because other objects depend on it
+DROP SCHEMA s
+
+statement ok
+DROP SCHEMA s CASCADE
+
+query
+SELECT count(*) FROM (SELECT FROM pg_class WHERE relname = 'n' UNION ALL SELECT FROM pg_proc WHERE proname = 'n' UNION ALL SELECT FROM pg_policy UNION ALL SELECT FROM pg_trigger UNION ALL SELECT FROM pg_type WHERE typname = 'n' UNION ALL SELECT FROM pg_statistic_ext UNION ALL SELECT FROM pg_attrdef UNION ALL SELECT FROM pg_constraint WHERE conname LIKE 'n%') a
+----
+count:int8
+0
+
+statement ok
+DROP VIEW IF EXISTS n
+
+statement ok
+CREATE FUNCTION f(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 1'; CREATE FUNCTION n(p regproc DEFAULT 'f') RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement error 2BP01 cannot drop function f(integer) because other objects depend on it
+DROP FUNCTION f(int)
+
+statement ok
+ALTER FUNCTION f(int) RENAME TO g
+
+query
+SELECT pg_get_function_arguments('n'::regproc)
+----
+pg_get_function_arguments:text
+p regproc DEFAULT 'g'::regproc
+
+statement ok
+CREATE SCHEMA s; ALTER FUNCTION g(int) SET SCHEMA s
+
+query
+SELECT pg_get_function_arguments('n'::regproc)
+----
+pg_get_function_arguments:text
+p regproc DEFAULT 's.g'::regproc
+
+statement error 2BP01 cannot drop schema s because other objects depend on it
+DROP SCHEMA s
+
+statement ok
+DROP SCHEMA s CASCADE
+
+query
+SELECT count(*) FROM (SELECT FROM pg_class WHERE relname = 'n' UNION ALL SELECT FROM pg_proc WHERE proname = 'n' UNION ALL SELECT FROM pg_policy UNION ALL SELECT FROM pg_trigger UNION ALL SELECT FROM pg_type WHERE typname = 'n' UNION ALL SELECT FROM pg_statistic_ext UNION ALL SELECT FROM pg_attrdef UNION ALL SELECT FROM pg_constraint WHERE conname LIKE 'n%') a
+----
+count:int8
+0
+
+statement ok
+DROP FUNCTION IF EXISTS n
+
+statement ok
+CREATE FUNCTION f(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 1'; CREATE FUNCTION n() RETURNS regproc LANGUAGE sql RETURN 'f'::regproc
+
+statement error 2BP01 cannot drop function f(integer) because other objects depend on it
+DROP FUNCTION f(int)
+
+statement ok
+ALTER FUNCTION f(int) RENAME TO g
+
+query
+SELECT pg_get_function_sqlbody('n'::regproc)
+----
+pg_get_function_sqlbody:text
+RETURN 'g'::regproc
+
+statement ok
+CREATE SCHEMA s; ALTER FUNCTION g(int) SET SCHEMA s
+
+query
+SELECT pg_get_function_sqlbody('n'::regproc)
+----
+pg_get_function_sqlbody:text
+RETURN 's.g'::regproc
+
+statement error 2BP01 cannot drop schema s because other objects depend on it
+DROP SCHEMA s
+
+statement ok
+DROP SCHEMA s CASCADE
+
+query
+SELECT count(*) FROM (SELECT FROM pg_class WHERE relname = 'n' UNION ALL SELECT FROM pg_proc WHERE proname = 'n' UNION ALL SELECT FROM pg_policy UNION ALL SELECT FROM pg_trigger UNION ALL SELECT FROM pg_type WHERE typname = 'n' UNION ALL SELECT FROM pg_statistic_ext UNION ALL SELECT FROM pg_attrdef UNION ALL SELECT FROM pg_constraint WHERE conname LIKE 'n%') a
+----
+count:int8
+0
+
+statement ok
+DROP FUNCTION IF EXISTS n
+
+# The constants keep working, and a string that only looks like one stays a string
+statement ok
+CREATE FUNCTION f(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 1'; CREATE TABLE n (p regproc DEFAULT 'f', q regprocedure DEFAULT 'f(int)', a regproc[] DEFAULT '{f}', x text DEFAULT 'f', CHECK (x <> 'f(int)')); ALTER FUNCTION f(int) RENAME TO g
+
+statement ok
+INSERT INTO n DEFAULT VALUES
+
+query
+SELECT p, q, a, x FROM n
+----
+p:regproc | q:regprocedure | a:_regproc | x:text
+g | g(integer) | {g} | f
+
+query
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'n'::regclass
+----
+pg_get_constraintdef:text
+CHECK ((x <> 'f(int)'::text))
+
+statement ok
+DROP TABLE n
+
+# An array of them follows the function too, but does not keep it from being dropped
+statement ok
+CREATE FUNCTION h(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 1'; CREATE TABLE n (p regproc[] DEFAULT '{h,h}'); ALTER FUNCTION h(int) RENAME TO h2
+
+query
+SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef
+----
+pg_get_expr:text
+'{h2,h2}'::regproc[]
+
+statement ok
+DROP FUNCTION h2(int)
+
+statement ok
+DROP TABLE n
+
+# Another function of the name can be dropped
+statement ok
+CREATE FUNCTION g(text) RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE TABLE n (p regprocedure DEFAULT 'g(int)')
+
+statement ok
+DROP FUNCTION g(text)
+
+statement error 2BP01 cannot drop function g(integer) because other objects depend on it
+DROP FUNCTION g(int)
+
+# A constraint is the same as a parent's or child's
+statement ok
+CREATE TABLE par (p regproc, CONSTRAINT k CHECK (p <> 'g'::regproc)); CREATE TABLE kid (p regproc, CONSTRAINT k CHECK (p <> 'g'::regproc)); ALTER TABLE kid INHERIT par
+
+statement ok
+ALTER TABLE kid ADD CONSTRAINT k2 CHECK (p <> 'g'::regproc)
+
+statement ok
+ALTER TABLE par ADD CONSTRAINT k2 CHECK (p <> 'g'::regproc)
+
+query
+SELECT conrelid::regclass, conname, conislocal, coninhcount FROM pg_constraint WHERE conname LIKE 'k%' ORDER BY 1, 2
+----
+conrelid:regclass | conname:name | conislocal:bool | coninhcount:int2
+par | k | t | 0
+par | k2 | t | 0
+kid | k | t | 1
+kid | k2 | t | 1
+
+query
+SELECT classid::regclass, deptype FROM pg_depend WHERE refobjid = 'g'::regproc ORDER BY 1, 2
+----
+classid:regclass | deptype:char
+pg_attrdef | n
+pg_constraint | n
+pg_constraint | n
+pg_constraint | n
+pg_constraint | n
+
+statement error 2BP01 cannot drop function g(integer) because other objects depend on it
+DROP FUNCTION g(int)
+
+statement ok
+DROP FUNCTION g(int) CASCADE
+
+query
+SELECT count(*) FROM pg_constraint WHERE conname LIKE 'k%'
+----
+count:int8
+0

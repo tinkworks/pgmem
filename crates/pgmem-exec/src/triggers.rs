@@ -220,7 +220,7 @@ fn when_functions(catalog: &Catalog, rel: Oid, when: &ir::Expr) -> Option<Vec<Oi
     let level = Level::new(scope);
     b.bind_expr(when, &Ctx::new(&level).with_clause(Clause::Check)).ok()?;
     let mut functions = Vec::new();
-    for (_, f) in b.function_names() {
+    for f in b.functions_called() {
         if !functions.contains(&f) {
             functions.push(f);
         }

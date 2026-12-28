@@ -712,6 +712,24 @@ pub fn const_oids(ty: &Type, text: &str, catalog: &Catalog, user: &str) -> Optio
     }
 }
 
+/// The user functions that the constant `text` of type `ty` names.
+pub(crate) fn user_functions(ty: &Type, text: &str, catalog: &Catalog) -> Vec<u32> {
+    if catalog.functions().next().is_none() {
+        return Vec::new();
+    }
+    let oids = const_oids(ty, text, catalog, "").unwrap_or_default();
+    let oids = oids.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse().ok());
+    oids.filter(|o| catalog.function_by_oid(*o).is_some()).collect()
+}
+
+/// Whether a string constant could name a user function as a `regproc` or `regprocedure` constant.
+pub(crate) fn names_user_function(text: &str, catalog: &Catalog) -> bool {
+    [RegKind::Proc, RegKind::Procedure].into_iter().map(Type::Reg).any(|ty| {
+        let array = text.contains('{').then(|| Type::array_of(ty.clone()));
+        [Some(ty), array].into_iter().flatten().any(|ty| !user_functions(&ty, text, catalog).is_empty())
+    })
+}
+
 /// Whether a string constant could name an object as a constant of some `reg*` type.
 pub fn names_object(text: &str, catalog: &Catalog, user: &str) -> bool {
     use RegKind::{Class, Collation, Config, Dictionary, Namespace, Oper, Operator, Proc, Procedure, Role, Type as TypeName};

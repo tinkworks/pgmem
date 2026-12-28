@@ -862,8 +862,10 @@ fn rule_refs(catalog: &Catalog, r: &pgmem_catalog::RuleDef) -> (Refs, Refs) {
     let cols: Vec<ItemColumn> = table.live_columns().map(|(i, c)| ItemColumn::new(&c.name, Some((table.oid, attnum(i))))).collect();
     let row = |alias: &str| Item { alias: alias.to_owned(), rel: Some(table.oid), cols: cols.clone() };
     let levels = [vec![row("new"), row("old")]];
+    let functions: Vec<Oid> = r.pins.functions.iter().map(|(_, f)| *f).collect();
     r.in_context(|| {
         let mut a = Analyzer::new(catalog);
+        a.pinned = Some(&functions);
         for action in &r.actions {
             a.statement(action, &levels);
         }
@@ -878,8 +880,12 @@ fn rule_refs(catalog: &Catalog, r: &pgmem_catalog::RuleDef) -> (Refs, Refs) {
                 push(&mut a.refs.types, *o);
             }
         }
-        let actions = std::mem::take(&mut a.refs);
+        let mut actions = std::mem::take(&mut a.refs);
         r.condition.iter().for_each(|e| a.expr(e, &levels));
+        // Those that are not called by name, which the condition may be what uses.
+        for (_, f) in r.pins.functions.iter().filter(|(name, _)| name.is_empty()) {
+            push(&mut actions.funcs, *f);
+        }
         (actions, a.refs)
     })
 }
@@ -1454,11 +1460,6 @@ pub(crate) fn functions_of_table(catalog: &Catalog, t: &TableDef) -> Vec<Oid> {
     functions_in(catalog, columns.chain(checks.chain(indexes).chain(key).map(|e| (e, None))), |e, ty| {
         converted_expr_refs(catalog, t, &[e], ty)
     })
-}
-
-/// The user functions a column default of `t` calls.
-pub(crate) fn functions_of_default(catalog: &Catalog, t: &TableDef, default: &ir::Expr) -> Vec<Oid> {
-    table_expr_refs(catalog, t, &[default]).funcs
 }
 
 /// The user functions a stored query calls. `constants` are the objects its constants name.

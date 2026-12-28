@@ -585,6 +585,23 @@ impl Dependent {
         }
     }
 
+    /// Its OID and column number, a column default's those of its `pg_attrdef` row; none for an attribute.
+    pub(crate) fn object(&self, cat: &Catalog) -> Option<(Oid, i32)> {
+        Some(match self {
+            Dependent::Column { table_oid, slot, .. } => (*table_oid, i32::try_from(slot + 1).unwrap_or(0)),
+            Dependent::Default { table_oid, slot, .. } => crate::function_deps::default_object((*table_oid, *slot)),
+            Dependent::Type { oid, .. }
+            | Dependent::Cast { oid, .. }
+            | Dependent::Table { oid, .. }
+            | Dependent::Rule { oid, .. }
+            | Dependent::Trigger { oid, .. }
+            | Dependent::Function { oid, .. } => (*oid, 0),
+            Dependent::View { node, .. } => (node.order().0, 0),
+            Dependent::Expression { user, .. } => user.object(cat),
+            Dependent::Attribute { .. } => return None,
+        })
+    }
+
     /// Creation order (OIDs are allocated in order), the order `pg_depend` lists them in.
     fn order(&self) -> (Oid, usize) {
         match self {
@@ -614,36 +631,46 @@ pub(crate) enum Via {
 }
 
 /// The objects that depend on type `oid`: those reached through its array type first, then (for
-/// a range) through its multirange type and constructor functions, then the direct ones, each in
+/// a range) through its constructor functions and its multirange type, then the direct ones, each in
 /// creation order (`findDependentObjects`' order).
 pub(crate) fn dependents(cat: &Catalog, oid: Oid) -> Vec<(Dependent, Via)> {
     let mut out = own_dependents(cat, oid);
     let Some(TypeDefKind::Range { multirange, .. }) = cat.type_by_oid(oid).filter(|t| t.oid == oid).map(|t| &t.kind) else {
         return out;
     };
-    let direct = out.split_off(out.iter().position(|(_, v)| matches!(v, Via::Direct)).unwrap_or(out.len()));
+    let is_array = |(_, v): &(Dependent, Via)| matches!(v, Via::Array);
+    let direct = out.split_off(out.iter().position(|d| !is_array(d)).unwrap_or(out.len()));
     let multi = cat.type_by_oid(*multirange).map(|t| display(t.oid, &t.name)).unwrap_or_default();
-    for (d, v) in own_dependents(cat, *multirange) {
-        let member = if matches!(v, Via::Array) { format!("type {multi}[]") } else { format!("type {multi}") };
-        out.push((d, Via::Member(member)));
+    let (multi_array, multi_direct): (Vec<_>, Vec<_>) = own_dependents(cat, *multirange).into_iter().partition(is_array);
+    let member = |list: Vec<(Dependent, Via)>, on: String| list.into_iter().map(move |(d, _)| (d, Via::Member(on.clone())));
+    let multi_array: Vec<_> = member(multi_array, format!("type {multi}[]")).collect();
+    let multi_direct: Vec<_> = member(multi_direct, format!("type {multi}")).collect();
+
+    // What the others take along is not listed with a constructor, and what uses several goes with the last.
+    let others: Vec<(Dependent, Via)> = out.iter().chain(&multi_array).chain(&multi_direct).chain(&direct).cloned().collect();
+    let types = others.iter().filter_map(|(d, _)| if let Dependent::Type { name, .. } = d { Some(name.clone()) } else { None });
+    let mut known = known(cat, &others, &types.collect::<Vec<_>>());
+    let used = |f| !crate::function_deps::type_dependents(cat, f, &mut Known::default()).is_empty();
+    if cat.range_functions(oid).any(|f| used(f)) {
+        let mut taken = Vec::new();
+        list_objects(cat, others, &[], &mut taken);
+        known.objects.extend(taken);
     }
-    let mut called = Vec::new();
-    for f in cat.range_functions(oid) {
-        for (table, slot) in crate::deps::defaults_using_function(cat, f) {
-            let Some(def) = cat.table_q(&table) else { continue };
-            let known = |(d, _): &(Dependent, Via)| {
-                matches!(d, Dependent::Column { table_oid, slot: s, .. } | Dependent::Default { table_oid, slot: s, .. }
-                    if *table_oid == def.oid && *s == slot)
-            };
-            if !out.iter().chain(&direct).chain(&called).any(known) {
-                let column = def.columns[slot].name.clone();
-                let d = Dependent::Default { table_oid: def.oid, table, slot, column };
-                called.push((d, Via::Member(format!("function {}", crate::functions::qualified_signature(cat, f)))));
-            }
-        }
-    }
-    out.extend(called);
-    out.extend(direct);
+    let mut of = |f: &pgmem_catalog::FunctionDef| -> Vec<(Dependent, Via)> {
+        let on = Via::Member(format!("function {}", crate::functions::qualified_signature(cat, f)));
+        crate::function_deps::type_dependents(cat, f, &mut known).into_iter().map(|d| (d, on.clone())).collect()
+    };
+    // The cast to the multirange type runs one of them.
+    let casts: Vec<Oid> = cat.casts().filter_map(|c| c.function).collect();
+    let (of_cast, functions): (Vec<_>, Vec<_>) = cat.range_functions(oid).partition(|f| casts.contains(&f.oid));
+    let (of_range, of_multi): (Vec<_>, Vec<_>) =
+        functions.into_iter().partition(|f| matches!(cat.range_constructor(f.oid), Some(Type::Range(_))));
+    let mut by_function = |functions: Vec<&std::sync::Arc<pgmem_catalog::FunctionDef>>| -> Vec<(Dependent, Via)> {
+        let newest_first: Vec<_> = functions.into_iter().rev().map(|f| of(f)).collect();
+        newest_first.into_iter().rev().flatten().collect()
+    };
+    let (of_cast, of_multi, of_range) = (by_function(of_cast), by_function(of_multi), by_function(of_range));
+    out.extend(of_range.into_iter().chain(multi_array).chain(of_multi).chain(of_cast).chain(multi_direct).chain(direct));
     out
 }
 
@@ -1098,19 +1125,7 @@ fn columns_of(dependents: &[(Dependent, Via)]) -> Vec<crate::column_drop::Column
 fn known(cat: &Catalog, dependents: &[(Dependent, Via)], dropping: &[QualName]) -> Known {
     let mut known = Known { columns: columns_of(dependents), dropping: dropping.to_vec(), ..Known::default() };
     for (d, _) in dependents {
-        let object = match d {
-            Dependent::Column { table_oid, slot, .. } => (*table_oid, i32::try_from(slot + 1).unwrap_or(0)),
-            Dependent::Default { table_oid, slot, .. } => crate::function_deps::default_object((*table_oid, *slot)),
-            Dependent::Type { oid, .. }
-            | Dependent::Cast { oid, .. }
-            | Dependent::Table { oid, .. }
-            | Dependent::Rule { oid, .. }
-            | Dependent::Trigger { oid, .. }
-            | Dependent::Function { oid, .. } => (*oid, 0),
-            Dependent::View { node, .. } => (node.order().0, 0),
-            Dependent::Expression { user, .. } => user.object(cat),
-            Dependent::Attribute { .. } => continue,
-        };
+        let Some(object) = d.object(cat) else { continue };
         known.objects.push(object);
         if let Dependent::Table { oid, .. } = d {
             known.add_table(cat, *oid);
@@ -1241,7 +1256,11 @@ fn dependent_lines_outside(cat: &Catalog, oid: Oid, name: &str, dropping: &[Qual
 /// Adds the objects [`dependent_lines`] lists for type `oid` to `out`, as OID and column number.
 /// What `out` has already is not followed again: a view can read a column of its own row type.
 pub(crate) fn listed_objects(cat: &Catalog, oid: Oid, dropping: &[QualName], out: &mut Vec<(Oid, i32)>) {
-    let all = dependents(cat, oid);
+    list_objects(cat, dependents(cat, oid), dropping, out);
+}
+
+/// [`listed_objects`] for the dependents `all` of a type.
+fn list_objects(cat: &Catalog, all: Vec<(Dependent, Via)>, dropping: &[QualName], out: &mut Vec<(Oid, i32)>) {
     let columns = columns_of(&all);
     let mut known = known(cat, &all, dropping);
     for (dep, _) in all.into_iter().filter(|(d, _)| !is_dropped(d, dropping)) {

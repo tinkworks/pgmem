@@ -232,6 +232,52 @@ fn store_constants<S: Stored>(
     Ok(constants)
 }
 
+/// Whether `stmt` stores expressions with a string that may be a constant naming a user function.
+pub(crate) fn names_functions(stmt: &Statement, catalog: &Catalog) -> bool {
+    let stores = crate::usertypes::stores_expressions(stmt) || matches!(stmt, Statement::CreatePolicy(_) | Statement::AlterPolicy(_));
+    // The condition of a trigger is not parsed yet.
+    let mut found = matches!(stmt, Statement::CreateTrigger(t) if t.when.as_ref().is_some_and(|w| w.contains('\'')));
+    if stores && catalog.functions().next().is_some() {
+        stmt.clone().walk_leaves_mut(&mut |leaf| {
+            if let Leaf::String(s) = leaf {
+                found = found || crate::reg::names_user_function(s, catalog);
+            }
+        });
+    }
+    found
+}
+
+/// Replaces the `regproc` and `regprocedure` constants in the expressions just stored with the OIDs of the
+/// user functions they name, as [`store_reg_constants`] does for a view: they follow a function that is renamed.
+pub(crate) fn store_function_constants(txn: &mut Txn) {
+    use stored_exprs::Change;
+    let catalog = txn.catalog().clone();
+    let mut changes = stored_exprs::changes(&catalog, &FunctionConstants { catalog: &catalog });
+    // Views and rules have theirs stored with the search path they were made with.
+    changes.retain(|c| match c {
+        Change::Table(_, def) => def.matview.is_none(),
+        Change::View(..) | Change::Rule(_) => false,
+        _ => true,
+    });
+    stored_exprs::store(txn, changes);
+}
+
+pub(crate) struct FunctionConstants<'a> {
+    pub catalog: &'a Catalog,
+}
+
+impl Rewriter for FunctionConstants<'_> {
+    fn apply<S: Stored>(&self, stored: &mut S, bind: impl Fn(&Binder, &S) -> SqlResult<()>) {
+        let wanted = |s: &str| !s.bytes().all(|b| b.is_ascii_digit()) && crate::reg::names_user_function(s, self.catalog);
+        rewrite_constants(self.catalog, stored, &[], wanted, bind, |s, types| {
+            let (first, rest) = types.split_first()?;
+            let function = matches!(first.element().unwrap_or(first), Type::Reg(RegKind::Proc | RegKind::Procedure));
+            let same = rest.iter().all(|t| t == first);
+            (function && same).then(|| crate::reg::const_oids(first, s, self.catalog, ""))?
+        });
+    }
+}
+
 struct Rename<'a> {
     /// The catalog before the rename.
     catalog: &'a Catalog,

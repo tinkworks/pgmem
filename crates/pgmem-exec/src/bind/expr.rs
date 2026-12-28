@@ -45,6 +45,10 @@ fn resolved_at_run_time(t: &Type) -> bool {
 /// A `reg*` constant that names nothing fails when the statement is analyzed, whether or not a
 /// row needs it, and the error points at it.
 fn check_reg_constant(b: &Binder, s: &str, to: &Type) -> SqlResult<()> {
+    // As in Postgres, nothing depends on the functions in an array.
+    if matches!(to, Type::Reg(RegKind::Proc | RegKind::Procedure)) {
+        crate::reg::user_functions(to, s, b.catalog).into_iter().for_each(|f| b.note_unnamed_function(f));
+    }
     if b.defer_conversions.get() {
         return Ok(());
     }

@@ -79,16 +79,3 @@ pub fn defaults_using_sequence(catalog: &Catalog, oid: Oid) -> Vec<(QualName, us
     }
     out
 }
-
-/// Columns whose DEFAULT calls user function `f`: (table, column slot).
-pub fn defaults_using_function(catalog: &Catalog, f: &pgmem_catalog::FunctionDef) -> Vec<(QualName, usize)> {
-    let mut out = Vec::new();
-    for t in catalog.tables() {
-        for (i, c) in t.live_columns() {
-            if c.default.as_ref().is_some_and(|d| crate::catalog_views::functions_of_default(catalog, t, d).contains(&f.oid)) {
-                out.push((t.qualified(), i));
-            }
-        }
-    }
-    out
-}

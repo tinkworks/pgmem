@@ -240,3 +240,73 @@ fn drop_schema_lists_a_function_over_several_of_its_types_once() {
         &[("type s.a", "schema s"), ("table s.b", "schema s"), ("function g(s.a,s.b)", "type s.b"), ("function s.h(s.a)", "schema s")],
     );
 }
+
+/// The constructors go with a range type, and what uses them is listed with them, unless something else
+/// that depends on the type takes it along.
+#[test]
+fn drop_type_lists_the_users_of_its_constructors() {
+    const TWO: &str = "function rng(integer,integer)";
+    const TYPE: &str = "type rng";
+    assert_dependents(
+        "CREATE TYPE rng AS RANGE (subtype = int); CREATE TABLE a (c rng[]); CREATE TABLE m (c rng_multirange[]); \
+         CREATE VIEW m0 AS SELECT isempty(rng_multirange()) e; CREATE TABLE mu (c rng_multirange); \
+         CREATE VIEW m1 AS SELECT isempty(rng_multirange(rng(1, 2))) e; CREATE VIEW r3 AS SELECT lower(rng(1, 2, '[]')); \
+         CREATE TABLE t (i int DEFAULT lower(rng(1, 2)), j int GENERATED ALWAYS AS (upper(rng(i, 9))) STORED, \
+             CONSTRAINT c CHECK (NOT isempty(rng(i, 9)))); \
+         CREATE INDEX ix ON t (lower(rng(i, 9))); CREATE STATISTICS st ON (lower(rng(i, 9))), i FROM t; \
+         CREATE POLICY p ON t USING (isempty(rng(i, 9))); CREATE DOMAIN d AS int CONSTRAINT dc CHECK (NOT isempty(rng(VALUE, 9))); \
+         CREATE FUNCTION g() RETURNS int LANGUAGE sql RETURN lower(rng(1, 2)); CREATE VIEW vg AS SELECT g()",
+        "DROP TYPE rng",
+        &[
+            ("column c of table a", "type rng[]"),
+            ("default value for column i of table t", TWO),
+            ("column j of table t", TWO),
+            ("constraint c on table t", TWO),
+            ("index ix", TWO),
+            ("statistics object st", TWO),
+            ("policy p on table t", TWO),
+            ("constraint dc", TWO),
+            ("function g()", TWO),
+            ("view vg", "function g()"),
+            ("view r3", "function rng(integer,integer,text)"),
+            ("column c of table m", "type rng_multirange[]"),
+            ("view m0", "function rng_multirange()"),
+            ("view m1", "function rng_multirange(rng)"),
+            ("column c of table mu", "type rng_multirange"),
+        ],
+    );
+    assert_dependents(
+        "CREATE TYPE rng AS RANGE (subtype = int); CREATE TABLE t (r rng DEFAULT rng(1, 2) CHECK (r <> rng(3, 4)), i int); \
+         CREATE POLICY p ON t USING (r <> rng(i, 9)); CREATE FUNCTION g(rng) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 1'; \
+         CREATE VIEW v AS SELECT g(rng(1, 2))",
+        "DROP TYPE rng",
+        &[
+            ("column r of table t", TYPE),
+            ("policy p on table t", "column r of table t"),
+            ("function g(rng)", TYPE),
+            ("view v", "function g(rng)"),
+        ],
+    );
+}
+
+#[test]
+fn drop_function_lists_what_uses_it_without_a_call() {
+    assert_dependents(
+        "CREATE TYPE comp AS (x int); CREATE FUNCTION conv(int) RETURNS comp IMMUTABLE LANGUAGE sql AS 'SELECT ROW($1)::comp'; \
+         CREATE CAST (int AS comp) WITH FUNCTION conv(int); CREATE TABLE t (i int, p regproc DEFAULT 'conv'); \
+         CREATE POLICY p1 ON t USING ((i::comp).x > 0); CREATE POLICY p2 ON t USING (p = 'conv'::regproc); \
+         CREATE RULE r1 AS ON INSERT TO t DO ALSO DELETE FROM t WHERE i = (NEW.i::comp).x; \
+         CREATE DOMAIN d AS regproc CONSTRAINT dc CHECK (VALUE <> 'conv'::regproc); \
+         CREATE FUNCTION g(p regproc DEFAULT 'conv') RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        "DROP FUNCTION conv(int)",
+        &[
+            ("cast from integer to comp", "function conv(integer)"),
+            ("default value for column p of table t", "function conv(integer)"),
+            ("policy p1 on table t", "function conv(integer)"),
+            ("policy p2 on table t", "function conv(integer)"),
+            ("rule r1 on table t", "function conv(integer)"),
+            ("constraint dc", "function conv(integer)"),
+            ("function g(regproc)", "function conv(integer)"),
+        ],
+    );
+}

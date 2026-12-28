@@ -243,7 +243,7 @@ fn analyze(catalog: &Catalog, table: &TableDef, e: &ir::Expr) -> SqlResult<Polic
     let level = Level::new(crate::bind::dml::physical_scope(table, &table.name));
     let ctx = Ctx::new(&level).with_clause(Clause::Policy);
     b.bind_predicate(e, "POLICY", &ctx)?;
-    let functions = b.function_names();
+    let functions = b.function_pins();
     let search_path = catalog.resolved_search_path();
     let mut resolved = e.clone();
     let relations = policy_refs::resolve(catalog, table, &mut resolved);
