@@ -195,6 +195,111 @@ id:int8 | v:varchar | d:int4 | m:mood | r:regclass | n:text
 100 | NULL | NULL | NULL | NULL | once
 NULL | abc | 5 | ok | pg_class | NULL
 
+# varchar and cidr are compared as text and inet, and an untyped operand is read as those
+
+statement ok
+CREATE DOMAIN mail AS varchar(50)
+
+statement ok
+CREATE TABLE ev (note text, email varchar(50) PRIMARY KEY, m mail, net cidr, ip inet)
+
+statement ok
+INSERT INTO ev VALUES ('n', 'a@b', 'a@b', '10.0.0.0/8', '10.0.0.1/8')
+
+statement ok
+PREPARE cmp1 AS INSERT INTO ev (note, email) SELECT $1, 'x' WHERE NOT EXISTS (SELECT 1 FROM ev WHERE email = $1)
+
+statement ok
+PREPARE cmp2 AS INSERT INTO ev (note) SELECT $1 WHERE NOT EXISTS (SELECT 1 FROM ev WHERE m = $1)
+
+statement ok
+PREPARE cmp3 AS INSERT INTO ev (note) SELECT $1 FROM ev GROUP BY email HAVING email = $1
+
+statement ok
+PREPARE cmp4 AS INSERT INTO ev (note, email) SELECT $1, email FROM ev WHERE email IN ($1)
+
+statement ok
+PREPARE cmp5 AS INSERT INTO ev (ip) SELECT $1 FROM ev WHERE net = $1
+
+statement ok
+PREPARE cmp6 AS SELECT note FROM ev WHERE email = $1 AND note <> $1
+
+statement ok
+PREPARE cmp7 AS SELECT note FROM ev WHERE email = ANY($1)
+
+statement ok
+PREPARE cmp8 AS SELECT note FROM ev WHERE m = ANY($1)
+
+statement ok
+PREPARE cmp9 AS SELECT note FROM ev WHERE email IN ($1, $2)
+
+statement ok
+PREPARE cmp10 AS SELECT note FROM ev WHERE COALESCE(m, $1) IS DISTINCT FROM $2
+
+statement ok
+PREPARE cmp11 AS SELECT note FROM ev WHERE (email, net) = ($1, $2)
+
+statement ok
+PREPARE cmp12 AS SELECT note FROM ev WHERE net IN (SELECT net FROM ev) AND $1 IN (SELECT net FROM ev)
+
+statement ok
+PREPARE cmp13 AS SELECT note FROM ev WHERE net = $1 AND ip = $1
+
+statement error 42P08 inconsistent types deduced for parameter $1
+PREPARE cmp14 AS INSERT INTO ev (email) SELECT $1 WHERE NOT EXISTS (SELECT 1 FROM ev WHERE email = $1)
+
+statement error 42P08 inconsistent types deduced for parameter $1
+PREPARE cmp15 AS INSERT INTO ev (net) SELECT $1 FROM ev WHERE net = $1
+
+query
+SELECT name, parameter_types::text FROM pg_prepared_statements WHERE name LIKE 'cmp%' ORDER BY length(name), name
+----
+name:text | parameter_types:text
+cmp1 | {text}
+cmp2 | {text}
+cmp3 | {text}
+cmp4 | {text}
+cmp5 | {inet}
+cmp6 | {text}
+cmp7 | {text[]}
+cmp8 | {text[]}
+cmp9 | {"character varying","character varying"}
+cmp10 | {"character varying",text}
+cmp11 | {text,inet}
+cmp12 | {inet}
+cmp13 | {inet}
+
+statement ok
+EXECUTE cmp1('a@b')
+
+statement ok
+EXECUTE cmp1('new')
+
+query
+EXECUTE cmp7('{a@b}')
+----
+note:text
+n
+
+query
+EXECUTE cmp11('a@b', '10.0.0.0/8')
+----
+note:text
+n
+
+query
+SELECT net = '10.0.0.1/8' AS other, net = '10.0.0.0/8' AS same, net < ip AS less, net IN ('10.0.0.1/8') AS listed FROM ev WHERE email = 'a@b'
+----
+other:bool | same:bool | less:bool | listed:bool
+f | t | t | f
+
+query rowsort
+SELECT note, email FROM ev
+----
+note:text | email:varchar
+n | a@b
+new | x
+
 # EXECUTE's arguments are values of the domain, not cast to it
 statement ok
 CREATE DOMAIN short AS varchar(3) NOT NULL
