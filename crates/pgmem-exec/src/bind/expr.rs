@@ -69,6 +69,22 @@ fn check_reg_constant(b: &Binder, s: &str, to: &Type) -> SqlResult<()> {
     .map_err(|e| e.about(ErrorRef::Literal(s.to_owned())))
 }
 
+/// `variable_coerce_param_hook`: parameter `i`, bound while it had no type, is read as `to`. What was
+/// bound since may have read it as another type.
+fn deduce_param(b: &Binder, i: usize, to: &Type) -> SqlResult<()> {
+    b.set_param_type(i, to);
+    let known = b.param_type(i);
+    if known == *to {
+        return Ok(());
+    }
+    let e = SqlError::new(code::AMBIGUOUS_PARAMETER, format!("inconsistent types deduced for parameter ${}", i + 1)).with_detail(format!(
+        "{} versus {}",
+        known.name(),
+        to.name()
+    ));
+    Err(super::at_expr(e, &ir::Expr::Param(i + 1)))
+}
+
 fn coerce_inner(b: &Binder, mut e: Expr, from: &Type, to: &Type, typmod: i32, context: CoercionContext, explicit: bool) -> SqlResult<Expr> {
     if *to == Type::Unknown {
         return Ok(e);
@@ -91,6 +107,11 @@ fn coerce_inner(b: &Binder, mut e: Expr, from: &Type, to: &Type, typmod: i32, co
     }
     // Into a domain: convert to its base type, then check its constraints.
     if let Type::Domain(oid) = to {
+        // A parameter's value is one of the domain already, checked when it was read.
+        if let (Expr::Param(i), Type::Unknown) = (&e, from) {
+            deduce_param(b, *i, to)?;
+            return Ok(e);
+        }
         return b.coerce_to_domain(e, from, *oid, typmod, context, explicit);
     }
     // Out of a domain: the value already is a value of the base type.
@@ -126,7 +147,7 @@ fn coerce_inner(b: &Binder, mut e: Expr, from: &Type, to: &Type, typmod: i32, co
             return Err(SqlError::cannot_coerce(&from.name(), &to.name()));
         }
         if let (Expr::Param(i), Type::Unknown) = (&e, from) {
-            b.set_param_type(*i, to);
+            deduce_param(b, *i, to)?;
             return Ok(e);
         }
         if let (Expr::Const(Value::Text(s)), Type::Unknown) = (&e, from) {
@@ -138,7 +159,7 @@ fn coerce_inner(b: &Binder, mut e: Expr, from: &Type, to: &Type, typmod: i32, co
     }
     match (&e, from) {
         (Expr::Param(i), Type::Unknown) => {
-            b.set_param_type(*i, to);
+            deduce_param(b, *i, to)?;
             return Ok(if typmod >= 0 { Expr::Cast { expr: Box::new(e), to: to.clone(), typmod, explicit, total: false } } else { e });
         }
         (Expr::Const(Value::Text(s)), Type::Unknown) => {

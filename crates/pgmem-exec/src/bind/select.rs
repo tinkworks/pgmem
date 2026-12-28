@@ -17,12 +17,22 @@ use pgmem_types::{SqlError, SqlResult, Type, Value, code};
 pub struct BoundQuery {
     pub rel: Rel,
     pub columns: Vec<OutCol>,
+    /// The literals and parameters of the columns whose type is still unknown, by column: only the
+    /// query of an INSERT has them ([`Clause::InsertSource`]).
+    pub untyped: Vec<(usize, Expr)>,
+}
+
+impl BoundQuery {
+    fn new(rel: Rel, columns: Vec<OutCol>) -> BoundQuery {
+        BoundQuery { rel, columns, untyped: Vec::new() }
+    }
 }
 
 impl Binder<'_> {
     pub fn bind_query(&self, q: &ir::Query, ctx: &Ctx) -> SqlResult<BoundQuery> {
         let inherited_lock = self.take_lock_next();
-        let mut ctx = ctx.fresh(Clause::Other);
+        let clause = if ctx.clause == Clause::InsertSource { Clause::InsertSource } else { Clause::Other };
+        let mut ctx = ctx.fresh(clause);
         let mut cte_plans = Vec::new();
         if let Some(with) = &q.with {
             for (i, cte) in with.ctes.iter().enumerate() {
@@ -198,7 +208,7 @@ impl Binder<'_> {
                     ir::SetOperator::Intersect => SetOpKind::Intersect,
                     ir::SetOperator::Except => SetOpKind::Except,
                 };
-                Ok(BoundQuery { rel: Rel::SetOp { op: kind, all: *all, left: Box::new(lrel), right: Box::new(rrel) }, columns })
+                Ok(BoundQuery::new(Rel::SetOp { op: kind, all: *all, left: Box::new(lrel), right: Box::new(rrel) }, columns))
             }
         }
     }
@@ -239,7 +249,7 @@ impl Binder<'_> {
             ..OutCol::new(format!("column{}", i + 1), t.clone())
         };
         let columns = types.iter().zip(&collations).enumerate().map(column).collect();
-        Ok(BoundQuery { rel: Rel::Values { rows: out_rows }, columns })
+        Ok(BoundQuery::new(Rel::Values { rows: out_rows }, columns))
     }
 
     /// ORDER BY over a set operation / VALUES: only output columns (by name or position).
@@ -273,7 +283,7 @@ impl Binder<'_> {
             };
             keys.push(SortKey { expr, desc: o.desc, nulls_first: o.nulls_first.unwrap_or(o.desc) });
         }
-        Ok(BoundQuery { rel: Rel::Sort { input: Box::new(b.rel), keys }, columns: b.columns })
+        Ok(BoundQuery::new(Rel::Sort { input: Box::new(b.rel), keys }, b.columns))
     }
 
     fn bind_select(&self, s: &ir::Select, order_by: &[ir::OrderByExpr], ctx: &Ctx) -> SqlResult<BoundQuery> {
@@ -403,10 +413,16 @@ impl Binder<'_> {
         let mut sctx = ctx.nested_same_level(&level);
         sctx.windows = &s.windows;
         self.note_window_reads(&sctx);
-        // WHERE
-        if let Some(w) = &s.selection {
+        // WHERE. An INSERT binds it after the select list, as Postgres always does: a parameter in
+        // the list is untyped there, whatever type the condition gives it.
+        let insert_source = ctx.clause == Clause::InsertSource;
+        let bind_where = |rel: Rel| -> SqlResult<Rel> {
+            let Some(w) = &s.selection else { return Ok(rel) };
             let pred = self.bind_predicate(w, "WHERE", &sctx.with_clause(Clause::Where))?;
-            rel = Rel::Filter { input: Box::new(rel), pred };
+            Ok(Rel::Filter { input: Box::new(rel), pred })
+        };
+        if !insert_source {
+            rel = bind_where(rel)?;
         }
         // Select list.
         let list_ctx = sctx.with_clause(Clause::SelectList);
@@ -469,8 +485,13 @@ impl Binder<'_> {
                 ir::SelectItem::Expr { expr, alias } => {
                     let ((e, t), collation) = self.bind_with_collation(expr, &list_ctx)?;
                     // An untyped literal in the select list becomes text, as in Postgres (a set
-                    // operation operand leaves it to the set operation).
-                    let (e, t) = if t == Type::Unknown && ctx.clause != Clause::SetOperand {
+                    // operation operand leaves it to the set operation, an INSERT to its columns).
+                    let keep = match ctx.clause {
+                        Clause::SetOperand => true,
+                        Clause::InsertSource => matches!(e, Expr::Const(_) | Expr::Param(_)),
+                        _ => false,
+                    };
+                    let (e, t) = if t == Type::Unknown && !keep {
                         (super::coerce(self, e, &t, &Type::Text, CoercionContext::Implicit)?, Type::Text)
                     } else {
                         (e, t)
@@ -489,6 +510,9 @@ impl Binder<'_> {
                 }
             }
             list_collations.extend(columns.iter().skip(list_collations.len()).map(collate::of_out_col));
+        }
+        if insert_source {
+            rel = bind_where(rel)?;
         }
         // What else tells two copies of a subquery apart: its range table and output names.
         for c in &level.scope.cols {
@@ -538,6 +562,16 @@ impl Binder<'_> {
         }
         let mut distinct_on = self.bind_distinct_on(&s.distinct, &exprs, &columns, &octx)?;
         share_repeats(&exprs, &list_collations, &mut order_keys, distinct_on.as_deref_mut());
+        let untyped = if insert_source {
+            self.text_keys(&exprs, &mut columns, |i| {
+                matches!(s.distinct, ir::Distinct::Distinct)
+                    || group.iter().any(|(e, output)| output.map_or(*e == exprs[i], |o| o == i))
+                    || order_keys.iter().any(|k| k.output == Some(i))
+                    || distinct_on.iter().flatten().any(|k| k.output == Some(i))
+            })?
+        } else {
+            Vec::new()
+        };
 
         // Aggregation.
         let mut all_aggs: Vec<AggCall> = Vec::new();
@@ -613,24 +647,38 @@ impl Binder<'_> {
             if let Some(h) = having {
                 rel = Rel::Filter { input: Box::new(rel), pred: h };
             }
-            return Ok((
-                self.finish_select(
-                    rel,
-                    exprs,
-                    columns,
-                    list_collations,
-                    order_keys,
-                    distinct_rw,
-                    &s.distinct,
-                    set_col + usize::from(grouping.sets.is_some()),
-                    Vec::new(),
-                )?,
-                0,
-            ));
+            let bound = self.finish_select(
+                rel,
+                exprs,
+                columns,
+                list_collations,
+                order_keys,
+                distinct_rw,
+                &s.distinct,
+                set_col + usize::from(grouping.sets.is_some()),
+                Vec::new(),
+            )?;
+            return Ok((BoundQuery { untyped, ..bound }, 0));
         }
         let width = level.scope.width();
         let targets = lock_junk.len() / 2;
-        Ok((self.finish_select(rel, exprs, columns, list_collations, order_keys, distinct_on, &s.distinct, width, lock_junk)?, targets))
+        let bound = self.finish_select(rel, exprs, columns, list_collations, order_keys, distinct_on, &s.distinct, width, lock_junk)?;
+        Ok((BoundQuery { untyped, ..bound }, targets))
+    }
+
+    /// Makes the untyped columns that are sort, group or DISTINCT keys text, as Postgres does
+    /// (`addTargetToSortList`), and returns the others.
+    fn text_keys(&self, exprs: &[Expr], columns: &mut [OutCol], is_key: impl Fn(usize) -> bool) -> SqlResult<Vec<(usize, Expr)>> {
+        let mut untyped = Vec::new();
+        for (i, (e, c)) in exprs.iter().zip(columns).enumerate().filter(|(_, (_, c))| c.ty == Type::Unknown) {
+            if is_key(i) {
+                super::coerce(self, e.clone(), &c.ty, &Type::Text, CoercionContext::Implicit)?;
+                c.ty = Type::Text;
+            } else {
+                untyped.push((i, e.clone()));
+            }
+        }
+        Ok(untyped)
     }
 
     /// Window functions, projection, ORDER BY, DISTINCT and junk-column removal.
@@ -785,7 +833,7 @@ impl Binder<'_> {
             let keep = (0..visible).chain(lock_cols.iter().copied()).map(Expr::Col).collect();
             rel = Rel::Project { input: Box::new(rel), exprs: keep };
         }
-        Ok(BoundQuery { rel, columns })
+        Ok(BoundQuery::new(rel, columns))
     }
 
     /// Binds a FROM list into a plan (cross joins between items) and its scope.

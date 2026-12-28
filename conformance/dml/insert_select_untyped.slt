@@ -1,0 +1,235 @@
+# Untyped literals and parameters in the select list of INSERT ... SELECT (#459)
+
+statement ok
+CREATE DOMAIN positive AS int CHECK (value > 0)
+
+statement ok
+CREATE TYPE mood AS ENUM ('sad', 'ok')
+
+statement ok
+CREATE TABLE t (id bigint, ts timestamptz, v varchar(3), d positive, m mood, i int, r regclass, n text)
+
+statement ok
+INSERT INTO t (id) SELECT NULL
+
+statement ok
+INSERT INTO t (id) SELECT '7'
+
+statement ok
+INSERT INTO t (id, v, d, m, i, r, n) SELECT '8', 'abc', '3', 'ok', ' 4 ', 'pg_class', 'x'
+
+# A constant is converted whether or not a row needs it
+statement error 22P02 invalid input syntax for type bigint: "abc"
+INSERT INTO t (id) SELECT 'abc' WHERE false
+
+statement error 22001 value too long for type character varying(3)
+INSERT INTO t (v) SELECT 'abcd' WHERE false
+
+statement ok
+INSERT INTO t (d) SELECT '-1' WHERE false
+
+statement error 23514 value for domain positive violates check constraint "positive_check"
+INSERT INTO t (d) SELECT '-1'
+
+statement error 22P02 invalid input value for enum mood: "bad"
+INSERT INTO t (m) SELECT 'bad'
+
+statement error 42P01 relation "nope" does not exist
+INSERT INTO t (r) SELECT 'nope'
+
+# The query's other clauses
+statement ok
+INSERT INTO t (id, i) SELECT '9', count(*) FROM t
+
+statement ok
+INSERT INTO t (id) SELECT '10' FROM t GROUP BY m
+
+statement ok
+INSERT INTO t (id) SELECT DISTINCT ON (m) '11' FROM t
+
+statement ok
+INSERT INTO t (id, i) SELECT '12', i FROM t ORDER BY i LIMIT 2
+
+statement ok
+INSERT INTO t (id) (SELECT '13')
+
+statement ok
+INSERT INTO t (id) WITH s AS (SELECT 1) SELECT '14' FROM s
+
+statement ok
+INSERT INTO t (id) SELECT '15' UNION SELECT 16
+
+# Only the key itself is text, not a constant like it
+statement ok
+INSERT INTO t (n, id) SELECT '17' a, '17' b FROM t GROUP BY a
+
+statement ok
+INSERT INTO t (n, id) SELECT '18' a, '18' b ORDER BY a
+
+# Sort, group and DISTINCT keys are text, like everything that is no bare constant
+statement error 42804 column "id" is of type bigint but expression is of type text
+INSERT INTO t (id) SELECT DISTINCT '7'
+
+statement error 42804 column "id" is of type bigint but expression is of type text
+INSERT INTO t (id) SELECT DISTINCT ON (x) '7' x FROM t
+
+statement error 42804 column "id" is of type bigint but expression is of type text
+INSERT INTO t (id) SELECT '7' x ORDER BY x
+
+statement error 42804 column "id" is of type bigint but expression is of type text
+INSERT INTO t (id) SELECT '7' ORDER BY 1
+
+statement error 42804 column "id" is of type bigint but expression is of type text
+INSERT INTO t (id) SELECT '7' x FROM t GROUP BY x
+
+statement error 42804 column "id" is of type bigint but expression is of type text
+INSERT INTO t (id) SELECT '7' UNION SELECT '8'
+
+statement error 42804 column "id" is of type bigint but expression is of type text
+INSERT INTO t (id) VALUES ('7') LIMIT 1
+
+statement error 42804 column "id" is of type bigint but expression is of type text
+INSERT INTO t (id) SELECT x FROM (SELECT '7' x) s
+
+statement error 42804 column "id" is of type bigint but expression is of type text
+INSERT INTO t (id) SELECT CASE WHEN true THEN '7' END
+
+statement error 42804 column "id" is of type bigint but expression is of type text
+INSERT INTO t (id) SELECT (SELECT '7')
+
+query rowsort
+SELECT id, v, d, m, i, r, n FROM t
+----
+id:int8 | v:varchar | d:int4 | m:mood | i:int4 | r:regclass | n:text
+NULL | NULL | NULL | NULL | NULL | NULL | NULL
+7 | NULL | NULL | NULL | NULL | NULL | NULL
+8 | abc | 3 | ok | 4 | pg_class | x
+9 | NULL | NULL | NULL | 3 | NULL | NULL
+10 | NULL | NULL | NULL | NULL | NULL | NULL
+10 | NULL | NULL | NULL | NULL | NULL | NULL
+11 | NULL | NULL | NULL | NULL | NULL | NULL
+11 | NULL | NULL | NULL | NULL | NULL | NULL
+12 | NULL | NULL | NULL | 3 | NULL | NULL
+12 | NULL | NULL | NULL | 4 | NULL | NULL
+13 | NULL | NULL | NULL | NULL | NULL | NULL
+14 | NULL | NULL | NULL | NULL | NULL | NULL
+15 | NULL | NULL | NULL | NULL | NULL | NULL
+16 | NULL | NULL | NULL | NULL | NULL | NULL
+17 | NULL | NULL | NULL | NULL | NULL | 17
+18 | NULL | NULL | NULL | NULL | NULL | 18
+
+# Parameters
+statement ok
+PREPARE a AS INSERT INTO t (id, ts) SELECT $1, $2
+
+statement ok
+PREPARE b AS INSERT INTO t (id, n) SELECT $1, $2 WHERE NOT EXISTS (SELECT 1 FROM t WHERE id = $1)
+
+statement ok
+PREPARE c AS INSERT INTO t (i, id) SELECT $1::int, $1
+
+statement ok
+PREPARE d AS INSERT INTO t (d, m, r, v) SELECT $1, $2, $3, $4
+
+statement ok
+PREPARE e AS INSERT INTO t (id) SELECT $1 FROM generate_series(1, $1) g
+
+statement ok
+PREPARE f AS INSERT INTO t (id, n) SELECT $1, $2 WHERE true ON CONFLICT DO NOTHING
+
+statement ok
+PREPARE g AS INSERT INTO t (d) VALUES ($1)
+
+statement error 42P08 inconsistent types deduced for parameter $1
+PREPARE x AS INSERT INTO t (id, i) SELECT $1, $1
+
+statement error 42P08 inconsistent types deduced for parameter $1
+PREPARE x AS INSERT INTO t (id, i) SELECT $1, $1::int
+
+statement error 42P08 inconsistent types deduced for parameter $1
+PREPARE x AS INSERT INTO t (id) SELECT $1 WHERE $1 = 5
+
+statement error 42P08 inconsistent types deduced for parameter $1
+PREPARE x AS INSERT INTO t (i) SELECT $1 WHERE EXISTS (SELECT 1 FROM t WHERE id = $1)
+
+statement error 42P08 inconsistent types deduced for parameter $1
+PREPARE x AS INSERT INTO t (d) SELECT $1 WHERE $1 = 5
+
+statement error 42804 column "id" is of type bigint but expression is of type text
+PREPARE x AS INSERT INTO t (id) SELECT DISTINCT $1
+
+statement error 42804 column "id" is of type bigint but expression is of type text
+PREPARE x AS INSERT INTO t (id) SELECT $1 ORDER BY $1
+
+statement error 42804 column "id" is of type bigint but expression is of type text
+PREPARE x AS INSERT INTO t (id) SELECT $1 GROUP BY $1
+
+query
+SELECT name, parameter_types::text FROM pg_prepared_statements WHERE length(name) = 1 ORDER BY name
+----
+name:text | parameter_types:text
+a | {bigint,"timestamp with time zone"}
+b | {bigint,text}
+c | {integer}
+d | {positive,mood,regclass,"character varying"}
+e | {integer}
+f | {bigint,text}
+g | {positive}
+
+statement ok
+EXECUTE b(100, 'once')
+
+statement ok
+EXECUTE b(100, 'twice')
+
+statement error 23514 value for domain positive violates check constraint "positive_check"
+EXECUTE d(-5, 'ok', 'pg_class', 'abc')
+
+statement ok
+EXECUTE d(5, 'ok', 'pg_class', 'abc')
+
+query rowsort
+SELECT id, v, d, m, r, n FROM t WHERE id = 100 OR d = 5
+----
+id:int8 | v:varchar | d:int4 | m:mood | r:regclass | n:text
+100 | NULL | NULL | NULL | NULL | once
+NULL | abc | 5 | ok | pg_class | NULL
+
+# Through views
+statement ok
+CREATE VIEW w AS SELECT id AS a, ts AS b FROM t
+
+statement ok
+INSERT INTO w SELECT '200', '2020-01-01 00:00:00+00'
+
+statement ok
+CREATE VIEW w2 AS SELECT id, i + 0 AS i FROM t
+
+statement ok
+CREATE FUNCTION w2_insert() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO t (id, i) VALUES (NEW.id + 1, NEW.i); RETURN NEW; END $$
+
+statement ok
+CREATE TRIGGER w2_insert INSTEAD OF INSERT ON w2 FOR EACH ROW EXECUTE FUNCTION w2_insert()
+
+statement ok
+INSERT INTO w2 SELECT '300', '5'
+
+statement ok
+INSERT INTO w2 (id) SELECT 309.6
+
+statement error 22P02 invalid input syntax for type bigint: "x"
+INSERT INTO w2 (id) SELECT 'x'
+
+statement error 42804 column "id" is of type bigint but expression is of type text
+INSERT INTO w2 (id) SELECT 'x'::text
+
+statement error 42601 INSERT has more expressions than target columns
+INSERT INTO w2 (id) SELECT 1, 2
+
+query rowsort
+SELECT id, ts = '2020-01-01 00:00:00+00' AS same, i FROM t WHERE id >= 200
+----
+id:int8 | same:bool | i:int4
+200 | t | NULL
+301 | NULL | 5
+311 | NULL | NULL
