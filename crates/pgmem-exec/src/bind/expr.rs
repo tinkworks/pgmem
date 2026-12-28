@@ -1133,20 +1133,30 @@ impl Binder<'_> {
         }
         let (probe, pt) = self.bind_expr(expr, ctx)?;
         let items = list.iter().map(|i| self.bind_expr(i, ctx)).collect::<SqlResult<Vec<_>>>()?;
-        let real = pt.base() == Type::Float4 || items.iter().any(|(_, t)| t.base() == Type::Float4);
-        if !real || items.len() == 1 || !items.iter().any(|(e, _)| super::sublink::reads_own_column(e)) {
+        let split = |t: &Type| *t == Type::Unknown || t.base() == Type::Float4;
+        if !(split(&pt) || items.iter().any(|(_, t)| split(t)))
+            || items.len() == 1
+            || !items.iter().any(|(e, _)| super::sublink::reads_own_column(e))
+        {
             return Ok((self.bind_in_items(probe, &pt, items, negated)?, Type::Bool));
         }
         // Only the items without a column of this query, also in their subqueries, make an array, of one
         // type, and only several of them. Any other is compared with the probe by itself
-        // (`transformAExprIn`), a `real` with a numeric column as double precision. Lists without a
-        // `real` are bound as one.
-        let (columns, constants): (Vec<_>, Vec<_>) = items.into_iter().partition(|(e, _)| super::sublink::reads_own_column(e));
+        // (`transformAExprIn`), a `real` with a numeric column as double precision, and an untyped value
+        // takes its type from that comparison only. Lists without either are bound as one.
+        let mut pt = pt;
         let mut alts = Vec::new();
-        if !constants.is_empty() {
+        let mut alone = items;
+        if alone.iter().filter(|(e, _)| !super::sublink::reads_own_column(e)).count() > 1 {
+            let (columns, constants): (Vec<_>, Vec<_>) = alone.into_iter().partition(|(e, _)| super::sublink::reads_own_column(e));
             alts.push(self.bind_in_items(probe.clone(), &pt, constants, false)?);
+            // The array gave a parameter its type for the other comparisons too.
+            if let (Expr::Param(i), Type::Unknown) = (&probe, &pt) {
+                pt = self.param_type(*i);
+            }
+            alone = columns;
         }
-        for item in columns {
+        for item in alone {
             alts.push(self.bind_in_items(probe.clone(), &pt, vec![item], false)?);
         }
         let e = Expr::Or(alts);
@@ -1184,7 +1194,11 @@ impl Binder<'_> {
             _ => elements.clone(),
         };
         let single = items.len() == 1;
-        let probe = if single { coerce_operand(self, probe, pt, &t)? } else { coerce(self, probe, pt, &t, CoercionContext::Implicit)? };
+        let probe = if single || *pt == Type::Unknown {
+            coerce_operand(self, probe, pt, &t)?
+        } else {
+            coerce(self, probe, pt, &t, CoercionContext::Implicit)?
+        };
         let element = |(e, et)| {
             if single && et == Type::Unknown {
                 return coerce_operand(self, e, &et, &t);

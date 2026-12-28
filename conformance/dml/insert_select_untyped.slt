@@ -300,6 +300,69 @@ note:text | email:varchar
 n | a@b
 new | x
 
+# Each item of an IN list with a column is compared by itself; the others, when several, make an array
+statement ok
+CREATE TABLE lg (note text)
+
+statement ok
+CREATE TABLE ct (email varchar(50), backup varchar(50))
+
+statement ok
+CREATE TABLE k (id int, big bigint)
+
+statement ok
+INSERT INTO ct VALUES ('a', 'b')
+
+statement ok
+PREPARE inl1 AS INSERT INTO lg SELECT $1 WHERE NOT EXISTS (SELECT 1 FROM ct WHERE $1 IN (email, backup))
+
+statement ok
+PREPARE inl2 AS INSERT INTO lg SELECT $1 FROM ct WHERE email IN ($1, backup)
+
+statement ok
+PREPARE inl3 AS INSERT INTO k (id) SELECT $1 WHERE NOT EXISTS (SELECT 1 FROM k WHERE id IN ($1, big))
+
+statement ok
+PREPARE inl4 AS INSERT INTO k (id) SELECT $1 WHERE NOT EXISTS (SELECT 1 FROM k WHERE $1 IN (1, 2, big))
+
+statement ok
+PREPARE inl5 AS INSERT INTO lg SELECT $1 FROM ct WHERE $1 IN ('a'::varchar, 'b'::varchar)
+
+statement error 42P08 inconsistent types deduced for parameter $1
+PREPARE inl6 AS SELECT id FROM k WHERE $1 NOT IN (big, 5)
+
+statement error 42P08 inconsistent types deduced for parameter $1
+PREPARE inl7 AS INSERT INTO lg SELECT $1 FROM ct WHERE email IN ($1, 'x')
+
+statement error 42P08 inconsistent types deduced for parameter $1
+PREPARE inl8 AS SELECT id FROM k WHERE $1 IN (id, big)
+
+query
+SELECT name, parameter_types::text FROM pg_prepared_statements WHERE name LIKE 'inl%' ORDER BY name
+----
+name:text | parameter_types:text
+inl1 | {text}
+inl2 | {text}
+inl3 | {integer}
+inl4 | {integer}
+inl5 | {text}
+
+statement ok
+EXECUTE inl1('b')
+
+statement ok
+EXECUTE inl1('c')
+
+statement ok
+EXECUTE inl3(7)
+
+query rowsort
+SELECT note, NULL::int AS id FROM lg UNION ALL SELECT NULL, id FROM k
+----
+note:text | id:int4
+c | NULL
+NULL | 7
+
 # EXECUTE's arguments are values of the domain, not cast to it
 statement ok
 CREATE DOMAIN short AS varchar(3) NOT NULL
