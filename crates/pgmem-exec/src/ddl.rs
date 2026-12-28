@@ -182,10 +182,10 @@ fn comment_target(
 
 pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &SessionEnv, state: &StatementState) -> SqlResult<QueryResult> {
     let shared = crate::usertypes::calls_shared_function(&mut stmt.clone(), binder.catalog);
-    let constants = crate::enum_labels::names_functions(stmt, binder.catalog);
+    let constants = crate::enum_labels::names_reg_objects(stmt, binder.catalog);
     let result = run_ddl(stmt, txn, binder, env, state)?;
     if constants {
-        crate::enum_labels::store_function_constants(txn);
+        crate::enum_labels::store_definition_constants(binder.catalog, txn);
     }
     if shared {
         crate::usertypes::qualify_shared_functions(txn);
@@ -1248,14 +1248,14 @@ fn drop_table(
     state: &StatementState,
     notices: &mut Vec<Notice>,
 ) -> SqlResult<()> {
-    let base = t.name.clone();
+    let shown = display_name(txn.catalog(), &t.qualified());
     let referencing = referencing_fks(txn.catalog(), t);
     let mut lines = crate::readers::user_lines(txn.catalog(), t.oid, named);
     if !cascade && (!lines.is_empty() || !referencing.is_empty()) {
         for (child, con) in &referencing {
-            lines.push(format!("constraint {con} on table {} depends on table {base}", display_name(txn.catalog(), child)));
+            lines.push(format!("constraint {con} on table {} depends on table {shown}", display_name(txn.catalog(), child)));
         }
-        return Err(still_used("table", &base, &lines, named));
+        return Err(still_used("table", &shown, &lines, named));
     }
     let mut members = Vec::new();
     crate::readers::drop_users(txn, t.oid, named, &mut members, env, state)?;

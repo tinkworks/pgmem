@@ -764,6 +764,27 @@ pub(crate) fn names_user_function(text: &str, catalog: &Catalog) -> bool {
     })
 }
 
+/// How a definition stores a `regtype` constant of a user type: its OID, marked so that it can't be taken for a
+/// string or number. What looks for the uses of a type finds it without binding the expression.
+pub(crate) fn stored_type(oid: u32) -> String {
+    format!("\u{1}{oid}")
+}
+
+/// The type that the constant `text` is [`stored_type`] of.
+pub(crate) fn stored_type_oid(text: &str) -> Option<u32> {
+    text.strip_prefix('\u{1}')?.parse().ok()
+}
+
+/// Whether a string constant could name a user type, or a relation's row type, as a `regtype` constant.
+pub(crate) fn names_user_type(text: &str, catalog: &Catalog) -> bool {
+    let regtype = Type::Reg(RegKind::Type);
+    let array = text.contains('{').then(|| Type::array_of(regtype.clone()));
+    [Some(regtype), array].into_iter().flatten().filter_map(|ty| const_oids(&ty, text, catalog, "")).any(|oids| {
+        let mut oids = oids.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse::<u32>().ok());
+        oids.any(|o| o >= pgmem_catalog::FIRST_USER_OID)
+    })
+}
+
 /// Whether a string constant could name an object as a constant of some `reg*` type.
 pub fn names_object(text: &str, catalog: &Catalog, user: &str) -> bool {
     use RegKind::{Class, Collation, Config, Dictionary, Namespace, Oper, Operator, Proc, Procedure, Role, Type as TypeName};
@@ -805,6 +826,9 @@ pub fn to_reg(v: Value, kind: RegKind, catalog: &Catalog, user: &str) -> SqlResu
             Ok(from_oid(oid))
         }
         Value::Text(s) => {
+            if let Some(oid) = stored_type_oid(&s).filter(|_| kind == RegKind::Type) {
+                return Ok(from_oid(oid));
+            }
             // All-digit input is an OID.
             if !s.trim().is_empty() && s.trim().bytes().all(|b| b.is_ascii_digit()) {
                 return Ok(from_oid(text::parse_oid(&s)?));

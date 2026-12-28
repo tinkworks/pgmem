@@ -562,6 +562,8 @@ impl<'a> Analyzer<'a> {
         let mut calls: Vec<ir::FunctionCall> = Vec::new();
         let mut casts: Vec<(ir::TypeName, Option<String>)> = Vec::new();
         let mut collations: Vec<ir::ObjectName> = Vec::new();
+        // Of `regtype` constants.
+        let mut types: Vec<Oid> = Vec::new();
         e.walk(&mut |x| match x {
             ir::Expr::Column(parts) => columns.push(parts.clone()),
             ir::Expr::FieldAccess { expr, field } => {
@@ -571,7 +573,11 @@ impl<'a> Analyzer<'a> {
             }
             ir::Expr::Function(call) => calls.push((**call).clone()),
             ir::Expr::Cast { expr, ty } => casts.push((ty.clone(), string_literal(expr).map(str::to_owned))),
-            ir::Expr::TypedString { ty, value } => casts.push((ty.clone(), Some(value.clone()))),
+            ir::Expr::TypedString { ty, value } => {
+                casts.push((ty.clone(), Some(value.clone())));
+                types.extend(crate::reg::stored_type_oid(value));
+            }
+            ir::Expr::Literal(ir::Literal::String(s)) => types.extend(crate::reg::stored_type_oid(s)),
             ir::Expr::Collate { collation, .. } => collations.push(collation.clone()),
             _ => {}
         });
@@ -598,6 +604,7 @@ impl<'a> Analyzer<'a> {
             }
             _ => {}
         });
+        types.into_iter().for_each(|o| push(&mut self.refs.types, o));
         for (ty, literal) in &casts {
             self.cast(ty, literal.as_deref());
         }
@@ -1236,7 +1243,14 @@ fn routine_deps(m: &Model, d: &mut Deps) {
                 push(&mut refs.types, o);
             }
         }
-        // Of what a SQL-standard body uses, only the functions are recorded.
+        // Of what a SQL-standard body uses, only the functions and `regtype` constants are recorded.
+        for mut statement in f.sql_body.iter().flat_map(|b| &b.statements).cloned() {
+            statement.walk_leaves_mut(&mut |leaf| {
+                if let ir::Leaf::String(s) = leaf {
+                    crate::reg::stored_type_oid(s).into_iter().for_each(|o| push(&mut refs.types, o));
+                }
+            });
+        }
         crate::body_moves::functions_called(catalog, f).into_iter().for_each(|o| push(&mut refs.funcs, o));
         d.add_refs(me, &refs, None, 'n', 'n');
         // ALTER FUNCTION ... DEPENDS ON EXTENSION: 'x'.
