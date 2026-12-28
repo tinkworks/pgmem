@@ -1180,7 +1180,10 @@ fn write_statement_once(
         crate::ddl_claims::lock_before(stmt, &catalog, txn)?;
     }
     let top = Level::new(Scope::default());
-    let result = crate::statement::exec_statement(stmt, &binder, &binder.statement_ctx(&top), txn, params, env, state)?;
+    let result = match stmt {
+        ir::Statement::CreateSchema(cs) => crate::session::create_schema(cs, txn, env, state)?,
+        _ => crate::statement::exec_statement(stmt, &binder, &binder.statement_ctx(&top), txn, params, env, state)?,
+    };
     if ddl {
         crate::ddl_claims::lock_created(stmt, &catalog, txn)?;
     }
