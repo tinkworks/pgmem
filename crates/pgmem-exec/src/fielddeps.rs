@@ -229,7 +229,7 @@ impl Rewriter for Rename<'_> {
 }
 
 /// The names the select-list items of `stored` without an alias get, in the order of its leaves.
-fn output_names<S: Stored>(stored: &mut S) -> Vec<String> {
+pub(crate) fn output_names<S: Stored>(stored: &mut S) -> Vec<String> {
     let mut names = Vec::new();
     stored.leaves(&mut |leaf| {
         if let Leaf::Projection(items) = leaf {
@@ -243,7 +243,7 @@ fn output_names<S: Stored>(stored: &mut S) -> Vec<String> {
 }
 
 /// Gives the select-list items [`output_names`] listed an alias where their name is another now.
-fn keep_output_names<S: Stored>(stored: &mut S, names: &[String]) {
+pub(crate) fn keep_output_names<S: Stored>(stored: &mut S, names: &[String]) {
     let mut names = names.iter();
     stored.leaves(&mut |leaf| {
         let Leaf::Projection(items) = leaf else { return };

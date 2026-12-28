@@ -29,7 +29,8 @@
 //!   extensions count, under the extension's schema), or a type contains itself.
 //!
 //! Before that, at READ COMMITTED, each side's catalog gets the schema names the other side gave
-//! ([`Catalog::follow_schemas`]), so a renamed schema is not a change here.
+//! ([`Catalog::follow_schemas`]), so a renamed schema is not a change here. At every level it also gets
+//! the names and schemas the other side gave to functions ([`Catalog::follow_functions`]).
 //!
 //! REPEATABLE READ and SERIALIZABLE transactions keep the catalog of their snapshot until COMMIT, so
 //! what their statements read can be long out of date. They commit as if they had run before theirs
@@ -76,7 +77,7 @@ use super::{BTreeMap, Catalog, ConstraintKind, Grant, GrantObject, IndexDef, Oid
 use crate::names::{not_in, unlike};
 use crate::rewrite::Renamed;
 use pgmem_ir::{Expr, FunctionCall, Leaf, Literal, TypeName};
-use pgmem_types::Type;
+use pgmem_types::{RegKind, Type};
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
@@ -662,6 +663,9 @@ fn only_closed_additions(base: &Catalog, cur: &Catalog) -> bool {
 
 /// `ALTER SCHEMA ... RENAME` on a catalog: the old name and the new one.
 pub type SchemaRename = fn(&mut Catalog, &str, &str) -> pgmem_types::SqlResult<()>;
+
+/// `ALTER FUNCTION ... RENAME` and `SET SCHEMA` on a catalog: the functions and their new names.
+pub type FunctionRename = fn(&mut Catalog, &[(Oid, QualName)]);
 
 /// What a side changed that the other's changes may have been made for as it was.
 #[derive(Default)]
@@ -1505,6 +1509,71 @@ impl Catalog {
             rename(&mut out, &between(oid), &new.name).ok()?;
         }
         Some(out)
+    }
+
+    /// The functions of `base` with another name or schema here.
+    pub fn renamed_functions(&self, base: &Catalog) -> Vec<(Oid, QualName)> {
+        let moved = replaced(&base.functions, &self.functions).filter_map(|(b, now)| Some((b, now?)));
+        let moved = moved.filter(|(b, n)| (&b.schema, &b.name) != (&n.schema, &n.name));
+        moved.map(|(b, n)| (b.oid, QualName::new(&n.schema, &n.name))).collect()
+    }
+
+    /// As [`Catalog::follow_schemas`], for the functions a side renamed or moved: `base`, `self` and `cur`
+    /// with the names the other side gave. None if there are none. `strict`: ours commits as if it had run
+    /// before theirs, or the other way round, but not both, so nothing is followed when both sides renamed
+    /// functions.
+    pub fn follow_functions(&self, base: &Catalog, cur: &Catalog, rename: FunctionRename, strict: bool) -> Option<Option<[Catalog; 3]>> {
+        let (ours, theirs) = (self.renamed_functions(base), cur.renamed_functions(base));
+        if ours.is_empty() && theirs.is_empty() {
+            return None;
+        }
+        let both = ours.iter().any(|(oid, _)| theirs.iter().any(|(o, _)| o == oid));
+        // Dropped under the old name.
+        let dropped = |renamed: &[(Oid, QualName)], other: &Catalog| renamed.iter().any(|(oid, _)| other.function_by_oid(*oid).is_none());
+        if both || dropped(&ours, cur) || dropped(&theirs, self) {
+            return Some(None);
+        }
+        // [`Catalog::rebase`] merges them unless one side's changes mention a function the other renamed.
+        if strict && !ours.is_empty() && !theirs.is_empty() {
+            return None;
+        }
+        // They went to a schema the other side no longer has.
+        let schema_is_gone = |renamed: &[(Oid, QualName)], other: &Catalog| {
+            renamed.iter().any(|(_, new)| {
+                base.schemas.get(&new.schema).is_some_and(|b| other.schemas.get(&new.schema).is_none_or(|now| now.oid != b.oid))
+            })
+        };
+        if schema_is_gone(&ours, cur) || schema_is_gone(&theirs, self) {
+            return Some(None);
+        }
+        let with = |side: &Catalog, renamed: &[(Oid, QualName)]| {
+            let mut out = side.clone();
+            if !renamed.is_empty() {
+                rename(&mut out, renamed);
+            }
+            out
+        };
+        let new_base = with(&with(base, &theirs), &ours);
+        let (mine, cur) = (with(self, &theirs), with(cur, &ours));
+        let left = |side: &Catalog, renamed: &[(Oid, QualName)]| side.definitions_since(&new_base).has_text_naming(base, renamed);
+        Some((!left(&mine, &theirs) && !left(&cur, &ours)).then_some([new_base, mine, cur]))
+    }
+
+    /// Whether a string here may be the text of a `regproc` or `regprocedure` that names one of the
+    /// functions by the name it has in `base`: those are not followed.
+    fn has_text_naming(mut self, base: &Catalog, renamed: &[(Oid, QualName)]) -> bool {
+        if renamed.is_empty() {
+            return false;
+        }
+        let is_reg = |ty: &Type| matches!(ty, Type::Reg(RegKind::Proc | RegKind::Procedure));
+        let mut reg = self.tables().any(|t| t.live_columns().any(|(_, c)| is_reg(&c.ty)));
+        let mut named = false;
+        self.rewrite_names(&mut |leaf| match leaf {
+            Leaf::Type(ty) => reg |= matches!(ty.name.as_str(), "regproc" | "regprocedure"),
+            Leaf::String(s) => named |= renamed.iter().filter_map(|(oid, _)| base.function_by_oid(*oid)).any(|f| mentions(s, &f.name)),
+            _ => {}
+        });
+        reg && named
     }
 
     /// The types, functions and schemas of `before` that are gone here.

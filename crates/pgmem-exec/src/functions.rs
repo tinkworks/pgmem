@@ -336,7 +336,7 @@ fn standard_body(body: &ir::StandardBody, def: &FunctionDef, catalog: &Catalog) 
         })
         .map_err(SqlError::without_position)?;
     }
-    Ok(SqlBody { statements, is_return, search_path: catalog.resolved_search_path() })
+    Ok(SqlBody { function: def.name.clone(), statements, is_return, search_path: catalog.resolved_search_path() })
 }
 
 /// Checks that statement `s` of a SQL-standard body, whose parameters have these `types`, can be bound.
@@ -391,7 +391,8 @@ pub(crate) fn bind_statement(binder: &Binder, s: &ir::Statement, purpose: Purpos
 pub(crate) fn standard_arguments(def: &FunctionDef) -> (Rc<BodyArguments>, Vec<Type>) {
     let types = def.input_types();
     let names = def.args.iter().take(types.len()).map(|a| a.name.clone()).collect();
-    (Rc::new(BodyArguments { function: def.name.clone(), names }), types)
+    let function = def.sql_body.as_ref().map_or(&def.name, |b| &b.function).clone();
+    (Rc::new(BodyArguments { function, names }), types)
 }
 
 fn procedure_attribute() -> SqlError {
@@ -539,9 +540,11 @@ pub(crate) fn alter_function(
                     return Err(pgmem_catalog::undefined_schema(&schema));
                 }
                 let inputs = def.input_types();
-                let clash =
-                    catalog.functions().any(|g| g.oid != def.oid && g.schema == schema && g.name == base && g.input_types() == inputs)
-                        || crate::extensions::provided_function(&catalog, &schema, &base, &inputs).is_some();
+                // A new name has to be another one; the schema can be the one it is in.
+                let same = matches!(a, A::RenameTo(_)) && base == def.name;
+                let clash = same
+                    || catalog.functions().any(|g| g.oid != def.oid && g.schema == schema && g.name == base && g.input_types() == inputs)
+                    || crate::extensions::provided_function(&catalog, &schema, &base, &inputs).is_some();
                 if clash {
                     return Err(exists_in_schema(&base, &inputs, &schema));
                 }
@@ -576,14 +579,12 @@ pub(crate) fn alter_function(
         }
     }
     let oid = def.oid;
-    let schema = def.schema.clone();
     let new = QualName::new(&def.schema, &def.name);
+    let renamed = new != QualName::new(&f.schema, &f.name);
+    (def.schema, def.name) = (f.schema.clone(), f.name.clone());
     txn.catalog_mut().put_function(def);
-    if new != QualName::new(&f.schema, &f.name) {
-        crate::body_moves::follow_in_expressions(txn, &f, &new);
-    }
-    if schema != f.schema {
-        crate::body_moves::follow_function(txn, &f, &schema);
+    if renamed {
+        crate::body_moves::rename_functions(txn.catalog_mut(), &[(oid, new)]);
     }
     if let Some(role) = owner {
         crate::roles::set_owner(txn, env, oid, role)?;
@@ -884,18 +885,18 @@ pub fn precedes_text_search(name: &str, cands: &[Arc<FunctionDef>], types: &[Typ
     unknown.clone().any(|(u, b)| string(u) && !string(b)) && unknown.all(|(u, b)| string(u) || !string(b))
 }
 
-/// The columns of `def` as a FROM item, by its declaration.
-pub fn item_columns(def: &FunctionDef) -> Vec<(String, Type)> {
+/// The columns of `def` as a FROM item called `name`, by its declaration.
+fn item_columns(def: &FunctionDef, name: &str) -> Vec<(String, Type)> {
     let outs: Vec<&FuncArg> = def.args.iter().filter(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut)).collect();
     match (&def.ret, outs.as_slice()) {
-        (FuncReturn::Scalar(t), [out]) => vec![(out.name.clone().unwrap_or_else(|| def.name.clone()), t.clone())],
+        (FuncReturn::Scalar(t), [out]) => vec![(out.name.clone().unwrap_or_else(|| name.to_owned()), t.clone())],
         (FuncReturn::Scalar(_), [_, _, ..]) => {
             outs.iter().enumerate().map(|(i, a)| (a.name.clone().unwrap_or_else(|| format!("column{}", i + 1)), a.ty.clone())).collect()
         }
         (FuncReturn::Scalar(Type::Composite(oid)), _) => {
             crate::usertypes::composite_fields(*oid).into_iter().map(|f| (f.name, f.ty)).collect()
         }
-        _ => result_columns(def),
+        _ => result_columns(def, name),
     }
 }
 
@@ -910,10 +911,10 @@ pub(crate) fn declared_columns(
     let item = alias.map_or_else(|| call.name.base().to_owned(), |a| a.name.clone());
     let candidates = catalog.find_functions(&call.name);
     let def = candidates.iter().find(|f| f.input_types().len() == call.args.len()).or_else(|| candidates.first());
-    let mut cols: Vec<(String, Type)> = def.map(|f| item_columns(f)).unwrap_or_default();
+    let mut cols: Vec<(String, Type)> = def.map(|f| item_columns(f, call.name.base())).unwrap_or_default();
     match cols.as_mut_slice() {
         [] => cols.push((item.clone(), Type::Unknown)),
-        [(name, _)] if def.is_some_and(|f| *name == f.name) => name.clone_from(&item),
+        [(name, _)] if def.is_some() && name == call.name.base() => name.clone_from(&item),
         _ => {}
     }
     if ordinality {
@@ -925,11 +926,12 @@ pub(crate) fn declared_columns(
     cols.into_iter().map(|(name, ty)| crate::bind::ScopeCol::new(Some(item.clone()), name, ty)).collect()
 }
 
-/// The columns a set-returning (or table) function yields.
-pub fn result_columns(def: &FunctionDef) -> Vec<(String, Type)> {
+/// The columns a set-returning (or table) function yields when it is called `name`, which can be an
+/// earlier name of the function in a stored definition.
+pub fn result_columns(def: &FunctionDef, name: &str) -> Vec<(String, Type)> {
     match &def.ret {
         FuncReturn::Table(cols) => cols.clone(),
-        FuncReturn::SetOf(t) | FuncReturn::Scalar(t) => vec![(def.name.clone(), t.clone())],
+        FuncReturn::SetOf(t) | FuncReturn::Scalar(t) => vec![(name.to_owned(), t.clone())],
         FuncReturn::EventTrigger | FuncReturn::None => Vec::new(),
     }
 }

@@ -1045,8 +1045,10 @@ impl Binder<'_> {
             && def.returns_set()
         {
             let alias_name = alias.map_or_else(|| name.to_owned(), |a| a.name.clone());
-            let mut cols: Vec<ScopeCol> =
-                crate::functions::result_columns(&def).into_iter().map(|(n, t)| ScopeCol::new(Some(alias_name.clone()), n, t)).collect();
+            let mut cols: Vec<ScopeCol> = crate::functions::result_columns(&def, name)
+                .into_iter()
+                .map(|(n, t)| ScopeCol::new(Some(alias_name.clone()), n, t))
+                .collect();
             if ordinality {
                 cols.push(ScopeCol::new(Some(alias_name.clone()), "ordinality", Type::Int8));
             }

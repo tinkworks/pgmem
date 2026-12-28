@@ -34,7 +34,7 @@ pub use collations::CollationDef;
 pub use event_triggers::EventTriggerDef;
 pub use extmembers::{ExtMember, ExtMemberClass};
 pub use inherit::Inherited;
-pub use merge::SchemaRename;
+pub use merge::{FunctionRename, SchemaRename};
 pub use names::{CLASS_NAME_INDEX, CatalogName, CatalogRow};
 pub use partitions::{PartitionBound, PartitionKey, PartitionKeyPart, PartitionOf, PartitionStrategy, RangeDatum};
 pub use policies::{PolicyDef, PolicyExpr};
@@ -576,6 +576,8 @@ pub const INTERNAL_LANGUAGE: &str = "internal";
 /// A SQL-standard function body: parsed when the function is created, unlike a body in a string.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SqlBody {
+    /// The name of the function when it was created, which can qualify its arguments.
+    pub function: String,
     /// The statements of `BEGIN ATOMIC ... END`, or the one `SELECT expr` of `RETURN expr`, their
     /// relations and user functions schema-qualified.
     pub statements: Vec<pgmem_ir::Statement>,

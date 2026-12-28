@@ -397,6 +397,7 @@ impl Session {
         db.session_started();
         db.set_definition_check(crate::rebind::still_valid);
         db.set_schema_rename(crate::ddl::rename_schema);
+        db.set_function_rename(crate::body_moves::rename_functions);
         let mut settings = default_settings();
         settings.insert("session_authorization".into(), user.to_owned());
         let now = clock.now_micros();
@@ -669,6 +670,7 @@ impl Session {
         };
         Context {
             pins: None,
+            stand_ins: None,
             zone,
             date_order,
             date_style,
