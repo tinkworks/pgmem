@@ -124,3 +124,39 @@ fn extract_from_an_unknown_argument_is_ambiguous() {
     assert_eq!(param_types(&mut c, "SELECT extract(epoch FROM $1::date), age($2, $3)")[..2], [Type::DATE, Type::TIMESTAMPTZ]);
     assert_eq!(param_types(&mut c, "SELECT date_trunc('day', $1, 'UTC')"), [Type::TIMESTAMPTZ]);
 }
+
+#[test]
+fn merge_binds_returning_before_its_actions() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE up_m (id int PRIMARY KEY, s text, j jsonb)").expect("create");
+    let merge = "MERGE INTO up_m USING (SELECT 1 AS k) q ON up_m.id = q.k";
+    let sql = format!("{merge} WHEN NOT MATCHED THEN INSERT (id, j) VALUES (q.k, jsonb_build_object('by', $1)) RETURNING $1::text");
+    assert_eq!(param_types(&mut c, &sql), [Type::TEXT]);
+    assert_eq!(c.query_one(&sql, &[&"me"]).expect(&sql).get::<_, String>(0), "me");
+    let sql = format!("{merge} WHEN MATCHED THEN UPDATE SET id = $1 RETURNING concat($1)");
+    refused(&mut c, &sql, "42P08", "could not determine data type of parameter $1");
+}
+
+#[test]
+fn a_set_operation_gives_its_operands_parameters_a_type() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE up_u (id int PRIMARY KEY, s text); INSERT INTO up_u VALUES (7, 'x')").expect("create");
+    for sql in [
+        "SELECT $1 FROM up_u WHERE id = $1 UNION ALL SELECT s FROM up_u",
+        "SELECT s FROM up_u UNION ALL SELECT $1 FROM up_u WHERE id = $1",
+        "SELECT $1 FROM up_u WHERE id = $1 UNION ALL SELECT NULL",
+        "(SELECT $1 FROM up_u WHERE id = $1 ORDER BY s LIMIT 1) UNION ALL SELECT s FROM up_u",
+        "SELECT DISTINCT $1 FROM up_u WHERE id = $1 EXCEPT SELECT s FROM up_u",
+    ] {
+        refused(&mut c, sql, "42P08", "inconsistent types deduced for parameter $1");
+    }
+    for (sql, ty) in [
+        ("SELECT $1 FROM up_u WHERE id = $1 UNION ALL SELECT id FROM up_u", Type::INT4),
+        ("SELECT $1 UNION ALL SELECT id FROM up_u", Type::INT4),
+    ] {
+        assert_eq!(param_types(&mut c, sql), [ty], "{sql}");
+        let rows = c.query(sql, &[&7]).expect(sql);
+        assert_eq!(rows.iter().map(|r| r.get::<_, i32>(0)).collect::<Vec<_>>(), [7, 7], "{sql}");
+    }
+    assert_eq!(param_types(&mut c, "SELECT $1 UNION SELECT $2"), [Type::TEXT, Type::TEXT]);
+}

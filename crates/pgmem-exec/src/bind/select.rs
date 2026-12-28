@@ -1813,6 +1813,15 @@ pub(crate) fn check_constants(b: &Binder, rel: &Rel, from: &[Type], to: &[Type])
     }
 }
 
+/// The parameter that is column `n` of `rel`, the operand of a set operation.
+fn output_param(rel: &Rel, n: usize) -> Option<&Expr> {
+    match rel {
+        Rel::Project { exprs, .. } => exprs.get(n).filter(|e| matches!(e, Expr::Param(_))),
+        Rel::Sort { input, .. } | Rel::Limit { input, .. } | Rel::Distinct { input, .. } => output_param(input, n),
+        _ => None,
+    }
+}
+
 /// Wraps a plan in a projection that casts columns to the target types where they differ.
 fn coerce_columns(b: &Binder, rel: Rel, from: &[Type], to: &[Type]) -> SqlResult<Rel> {
     if from == to {
@@ -1820,6 +1829,9 @@ fn coerce_columns(b: &Binder, rel: Rel, from: &[Type], to: &[Type]) -> SqlResult
     }
     for (n, (_, t)) in from.iter().zip(to).enumerate().filter(|(_, (f, _))| **f == Type::Unknown) {
         b.note_column_constants(&rel, n, t);
+        if let Some(param) = output_param(&rel, n) {
+            super::coerce(b, param.clone(), &Type::Unknown, t, CoercionContext::Implicit)?;
+        }
     }
     if b.checks_constants {
         check_constants(b, &rel, from, to)?;

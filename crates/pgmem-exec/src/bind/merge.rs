@@ -105,6 +105,8 @@ fn bind_actions(b: &Binder, m: &ir::Merge, table: &Arc<TableDef>, view: Option<&
     let level = Level::new(Scope { cols, star });
     let ctx = outer.from_item(&[&level]);
     let on = b.bind_predicate(&m.on, "JOIN/ON", &ctx.with_clause(Clause::JoinOn))?;
+    // Before the actions: a parameter gets its type from its first use.
+    let (returning, returning_cols) = b.bind_returning(&m.returning, &ctx, table)?;
     let mut clauses = Vec::with_capacity(m.clauses.len());
     for c in &m.clauses {
         let condition = c.condition.as_ref().map(|e| b.bind_predicate(e, "WHEN", &ctx.with_clause(Clause::MergeWhen))).transpose()?;
@@ -179,7 +181,6 @@ fn bind_actions(b: &Binder, m: &ir::Merge, table: &Arc<TableDef>, view: Option<&
         };
         clauses.push(MergeClausePlan { kind: c.kind, condition, action });
     }
-    let (returning, returning_cols) = b.bind_returning(&m.returning, &ctx, table)?;
     Ok(MergePlan {
         rules,
         instead_of: None,
