@@ -616,6 +616,7 @@ fn arbiter_for(b: &Binder, rules: &RowRules, table: &Arc<TableDef>, target: &ir:
 const RETURNING_ALIASES: &str = "__pgmem_returning_aliases";
 
 pub fn bind_insert(b: &Binder, ins: &ir::Insert, outer: &Ctx) -> SqlResult<InsertPlan> {
+    crate::transition::check_target(&ins.table)?;
     if let Some(vt) = view_target(b, &ins.table, "insert")? {
         // INSERT through a view: the base table, the view's columns mapped onto it.
         let mut base = ins.clone();
@@ -1069,6 +1070,7 @@ pub fn bind_update(b: &Binder, upd: &ir::Update, outer: &Ctx) -> SqlResult<Updat
 
 /// [`bind_update`] of `child` alone, for an UPDATE of its inheritance parent or of a view of it.
 pub(crate) fn bind_update_on(b: &Binder, upd: &ir::Update, outer: &Ctx, child: Option<&ir::ObjectName>) -> SqlResult<UpdatePlan> {
+    crate::transition::check_target(&upd.table)?;
     let _marks = b.marking_rows(true);
     if let Some(mut vt) = view_target(b, &upd.table, "update")? {
         vt.write_to(child);
@@ -1157,6 +1159,7 @@ pub fn bind_delete(b: &Binder, del: &ir::Delete, outer: &Ctx) -> SqlResult<Delet
 
 /// [`bind_delete`] from `child` alone, for a DELETE from its inheritance parent or a view of it.
 pub(crate) fn bind_delete_on(b: &Binder, del: &ir::Delete, outer: &Ctx, child: Option<&ir::ObjectName>) -> SqlResult<DeletePlan> {
+    crate::transition::check_target(&del.table)?;
     let _marks = b.marking_rows(true);
     if let Some(mut vt) = view_target(b, &del.table, "delete")? {
         vt.write_to(child);

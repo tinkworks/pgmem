@@ -3,6 +3,7 @@
 //! DML on partitioned tables, which runs on their partitions (a partitioned table stores no
 //! rows itself).
 
+use crate::after_triggers::{self, Origin};
 use crate::bind::collate::Collation;
 use crate::bind::{Binder, Ctx, Level, Scope};
 use crate::cast::CoercionContext;
@@ -1493,7 +1494,7 @@ pub(crate) fn exec_insert(
     }
     let alias = i.alias.clone().unwrap_or_else(|| root.name.clone());
     let outer = outer_params(i, binder, ctx, params);
-    let results = triggers::defer_after_rows(txn, env, state, |txn| {
+    let results = after_triggers::on_leaves(state, root, || {
         let mut results = Vec::new();
         let mut stored = 0;
         for (leaf, rows) in groups {
@@ -1569,10 +1570,10 @@ pub(crate) fn exec_update(
     if owner && let Some(m) = state.moved_rows.borrow_mut().as_mut() {
         m.at_once = fires_before_move(txn, root, &leaves, env);
     }
-    let results = triggers::defer_after_rows(txn, env, state, |txn| {
+    let results = after_triggers::on_leaves(state, root, || {
         let mut results = Vec::new();
         for leaf in &leaves {
-            let events = triggers::queued_after_rows(state);
+            let events = after_triggers::queued(state);
             let mut lu = u.clone();
             lu.table = leaf_name(leaf);
             lu.alias = Some(alias.clone());
@@ -1601,7 +1602,7 @@ pub(crate) fn exec_update(
                         rows.extend(placed.map(|(_, row)| row));
                         r.rows = rows;
                     }
-                    triggers::order_after_rows(state, events);
+                    after_triggers::order(state, events);
                 }
                 Ok(r)
             });
@@ -1722,10 +1723,12 @@ fn move_row(m: MovedRow, txn: &mut Txn, params: &[Value], env: &SessionEnv, stat
     };
     let (root, leaf) = (root.as_ref(), &m.leaf);
     txn.delete(leaf.oid, m.id);
-    let events = triggers::queued_after_rows(state);
+    let events = after_triggers::queued(state);
     let after = Rc::new(triggers::load(txn, leaf, Event::Delete, TriggerTiming::After, true, None, env));
-    triggers::after_rows(&after, leaf, Event::Delete, std::iter::once((None, Some(&m.old))), true, txn, env, state)?;
-    triggers::place_after_rows(state, events, m.stayed);
+    after_triggers::queue_rows(state, &after, leaf, Event::Delete, std::iter::once((None, Some(&m.old))), &Origin::default());
+    // For the transition tables the UPDATE changed the row, wherever it went.
+    after_triggers::collect(txn, state, root, leaf, Event::Update, std::iter::once((None, Some(&m.old))));
+    after_triggers::place(state, events, m.stayed);
     let catalog = Arc::new(txn.catalog().clone());
     let (target, target_row) = {
         let ectx = EvalCtx::new(txn, params, env, state);
@@ -1759,7 +1762,7 @@ fn move_row(m: MovedRow, txn: &mut Txn, params: &[Value], env: &SessionEnv, stat
     });
     storing(false);
     let r = r?;
-    triggers::place_after_rows(state, events, m.stayed);
+    after_triggers::place(state, events, m.stayed);
     // A row that a BEFORE INSERT trigger skipped is gone, and does not count as updated.
     let count = tag_count(&r);
     let mut returned = Vec::new();
@@ -1817,7 +1820,7 @@ pub(crate) fn exec_delete(
         &binder.params.borrow(),
     );
     binder.lock(root.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
-    let results = triggers::defer_after_rows(txn, env, state, |txn| {
+    let results = after_triggers::on_leaves(state, root, || {
         let mut results = Vec::new();
         for leaf in crate::partition_prune::dml_leaves(txn.catalog(), root, hint.as_ref(), binder)? {
             let mut ld = d.clone();

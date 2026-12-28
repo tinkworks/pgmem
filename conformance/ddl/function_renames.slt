@@ -1,0 +1,666 @@
+# What calls a function keeps calling it when the function is renamed or moved, under the column names it had (#404).
+
+statement ok
+CREATE SCHEMA se; CREATE TABLE u (i int); INSERT INTO u VALUES (1), (2); CREATE TYPE c2 AS (a int, b int)
+
+statement ok
+CREATE FUNCTION f(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT $1 * 2'; CREATE FUNCTION f(text) RETURNS text IMMUTABLE LANGUAGE sql AS 'SELECT $1'
+
+statement ok
+CREATE FUNCTION s(int) RETURNS SETOF int LANGUAGE sql AS 'SELECT generate_series(1, $1)'; CREATE FUNCTION rt(int) RETURNS c2 LANGUAGE sql AS 'SELECT ROW($1, 2)::c2'; CREATE FUNCTION ot(int, OUT p int, OUT q int) LANGUAGE sql AS 'SELECT $1, 3'
+
+statement ok
+CREATE FUNCTION reverse(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT -$1'; CREATE AGGREGATE su(int) (SFUNC = int4pl, STYPE = int)
+
+statement ok
+CREATE VIEW calls AS SELECT f(1), f('a'::text) AS t
+
+statement ok
+CREATE VIEW casts AS SELECT f(1)::text
+
+statement ok
+CREATE VIEW cases AS SELECT CASE WHEN true THEN 1 ELSE f(1) END, COALESCE(f(2), 1)
+
+statement ok
+CREATE VIEW sub AS SELECT x.f + 1 AS y FROM (SELECT f(i) FROM u) x
+
+statement ok
+CREATE VIEW scalar AS SELECT (SELECT f(3)), ARRAY(SELECT f(4))
+
+statement ok
+CREATE VIEW cte AS WITH w AS (SELECT f(i) FROM u) SELECT f FROM w ORDER BY f
+
+statement ok
+CREATE VIEW ordered AS SELECT f(i) FROM u ORDER BY f
+
+statement ok
+CREATE VIEW grouped AS SELECT f(i), count(*) FROM u GROUP BY f(i)
+
+statement ok
+CREATE VIEW unions AS SELECT f(1) UNION ALL SELECT f(2)
+
+statement ok
+CREATE VIEW item AS SELECT * FROM s(2)
+
+statement ok
+CREATE VIEW item_column AS SELECT s, s.s + 1 AS z FROM s(2) ORDER BY s
+
+statement ok
+CREATE VIEW item_alias AS SELECT x FROM s(2) x
+
+statement ok
+CREATE VIEW item_ord AS SELECT * FROM s(2) WITH ORDINALITY
+
+statement ok
+CREATE VIEW item_scalar AS SELECT f FROM f(2)
+
+statement ok
+CREATE VIEW composite AS SELECT rt.a, (rt(4)).b FROM rt(4)
+
+statement ok
+CREATE VIEW outs AS SELECT ot.p, q FROM ot(4)
+
+statement ok
+CREATE VIEW lat AS SELECT u.i, s FROM u, LATERAL s(u.i)
+
+statement ok
+CREATE VIEW shared AS SELECT reverse(5), reverse('abc') AS b
+
+statement ok
+CREATE VIEW agg AS SELECT su(i) FROM u
+
+statement ok
+CREATE MATERIALIZED VIEW mv AS SELECT f(1), s FROM s(2)
+
+statement ok
+CREATE FUNCTION b1() RETURNS int LANGUAGE sql RETURN (SELECT s FROM s(2) LIMIT 1); CREATE FUNCTION b2() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT x.f FROM (SELECT f(i) FROM u) x ORDER BY f LIMIT 1; END; CREATE FUNCTION b3(x int) RETURNS int LANGUAGE sql RETURN b3.x + f(b3.x)
+
+statement ok
+CREATE POLICY p ON u USING (i IN (SELECT s FROM s(3)) AND f(i) > 0); CREATE RULE r AS ON INSERT TO u DO ALSO DELETE FROM u WHERE i IN (SELECT s FROM s(1000) WHERE s > 999)
+
+statement ok
+CREATE TABLE t (i int DEFAULT f(1), g int GENERATED ALWAYS AS (f(i)) STORED, CHECK (f(i) > 0)); CREATE INDEX ix ON t (f(i)); CREATE DOMAIN d AS int CHECK (f(VALUE) > 0)
+
+statement ok
+ALTER FUNCTION f(int) RENAME TO "F n"; ALTER FUNCTION s RENAME TO s2; ALTER FUNCTION rt RENAME TO rt2; ALTER FUNCTION ot RENAME TO ot2; ALTER FUNCTION public.reverse(int) RENAME TO rev; ALTER AGGREGATE su(int) RENAME TO su2; ALTER FUNCTION b3 RENAME TO b4
+
+query
+SELECT viewname, pg_get_viewdef(viewname::regclass) AS def FROM pg_views WHERE schemaname = 'public' ORDER BY viewname COLLATE "C"
+----
+viewname:name | def:text
+agg |  SELECT su2(i) AS su\n   FROM u;
+calls |  SELECT "F n"(1) AS f,\n    f('a'::text) AS t;
+cases |  SELECT\n        CASE\n            WHEN true THEN 1\n            ELSE "F n"(1)\n        END AS f,\n    COALESCE("F n"(2), 1) AS "coalesce";
+casts |  SELECT ("F n"(1))::text AS f;
+composite |  SELECT a,\n    (rt2(4)).b AS b\n   FROM rt2(4) rt(a, b);
+cte |  WITH w AS (\n         SELECT "F n"(u.i) AS f\n           FROM u\n        )\n SELECT f\n   FROM w\n  ORDER BY f;
+grouped |  SELECT "F n"(i) AS f,\n    count(*) AS count\n   FROM u\n  GROUP BY ("F n"(i));
+item |  SELECT s\n   FROM s2(2) s(s);
+item_alias |  SELECT x\n   FROM s2(2) x(x);
+item_column |  SELECT s,\n    (s + 1) AS z\n   FROM s2(2) s(s)\n  ORDER BY s;
+item_ord |  SELECT s,\n    ordinality\n   FROM s2(2) WITH ORDINALITY s(s, ordinality);
+item_scalar |  SELECT f\n   FROM "F n"(2) f(f);
+lat |  SELECT u.i,\n    s.s\n   FROM u,\n    LATERAL s2(u.i) s(s);
+ordered |  SELECT "F n"(i) AS f\n   FROM u\n  ORDER BY ("F n"(i));
+outs |  SELECT p,\n    q\n   FROM ot2(4) ot(p, q);
+scalar |  SELECT ( SELECT "F n"(3) AS f) AS f,\n    ARRAY( SELECT "F n"(4) AS f) AS "array";
+shared |  SELECT rev(5) AS reverse,\n    reverse('abc'::text) AS b;
+sub |  SELECT (f + 1) AS y\n   FROM ( SELECT "F n"(u.i) AS f\n           FROM u) x;
+unions |  SELECT "F n"(1) AS f\nUNION ALL\n SELECT "F n"(2) AS f;
+
+query
+SELECT pg_get_viewdef('mv'::regclass) AS mv, pg_get_functiondef('b1'::regproc) AS b1, pg_get_functiondef('b2'::regproc) AS b2, pg_get_functiondef('b4'::regproc) AS b3
+----
+mv:text | b1:text | b2:text | b3:text
+ SELECT "F n"(1) AS f,\n    s\n   FROM s2(2) s(s); | CREATE OR REPLACE FUNCTION public.b1()\n RETURNS integer\n LANGUAGE sql\nRETURN (SELECT s.s FROM s2(2) s(s) LIMIT 1)\n | CREATE OR REPLACE FUNCTION public.b2()\n RETURNS integer\n LANGUAGE sql\nBEGIN ATOMIC\n SELECT x.f\n    FROM ( SELECT "F n"(u.i) AS f\n            FROM u) x\n   ORDER BY x.f\n  LIMIT 1;\nEND\n | CREATE OR REPLACE FUNCTION public.b4(x integer)\n RETURNS integer\n LANGUAGE sql\nRETURN (x + "F n"(x))\n
+
+query
+SELECT pg_get_expr(polqual, polrelid) AS p, (SELECT pg_get_ruledef(oid) FROM pg_rewrite WHERE rulename = 'r') AS r FROM pg_policy
+----
+p:text | r:text
+((i IN ( SELECT s.s\n   FROM s2(3) s(s))) AND ("F n"(i) > 0)) | CREATE RULE r AS\n    ON INSERT TO public.u DO  DELETE FROM u\n  WHERE (u.i IN ( SELECT s.s\n           FROM s2(1000) s(s)\n          WHERE (s.s > 999)));
+
+query
+SELECT pg_get_indexdef('ix'::regclass) AS ix, pg_get_expr(adbin, adrelid) AS d FROM pg_attrdef WHERE adrelid = 't'::regclass ORDER BY adnum
+----
+ix:text | d:text
+CREATE INDEX ix ON public.t USING btree ("F n"(i)) | "F n"(1)
+CREATE INDEX ix ON public.t USING btree ("F n"(i)) | "F n"(i)
+
+query
+SELECT * FROM calls
+----
+f:int4 | t:text
+2 | a
+
+query
+SELECT * FROM casts
+----
+f:text
+2
+
+query
+SELECT * FROM cases
+----
+f:int4 | coalesce:int4
+1 | 4
+
+query rowsort
+SELECT * FROM sub
+----
+y:int4
+3
+5
+
+query
+SELECT * FROM scalar
+----
+f:int4 | array:_int4
+6 | {8}
+
+query
+SELECT * FROM cte
+----
+f:int4
+2
+4
+
+query
+SELECT * FROM ordered
+----
+f:int4
+2
+4
+
+query rowsort
+SELECT * FROM grouped
+----
+f:int4 | count:int8
+4 | 1
+2 | 1
+
+query
+SELECT * FROM unions
+----
+f:int4
+2
+4
+
+query
+SELECT * FROM item
+----
+s:int4
+1
+2
+
+query
+SELECT * FROM item_column
+----
+s:int4 | z:int4
+1 | 2
+2 | 3
+
+query
+SELECT * FROM item_alias
+----
+x:int4
+1
+2
+
+query
+SELECT * FROM item_ord
+----
+s:int4 | ordinality:int8
+1 | 1
+2 | 2
+
+query
+SELECT * FROM item_scalar
+----
+f:int4
+4
+
+query
+SELECT * FROM composite
+----
+a:int4 | b:int4
+4 | 2
+
+query
+SELECT * FROM outs
+----
+p:int4 | q:int4
+4 | 3
+
+query rowsort
+SELECT * FROM lat
+----
+i:int4 | s:int4
+1 | 1
+2 | 1
+2 | 2
+
+query
+SELECT * FROM shared
+----
+reverse:int4 | b:text
+-5 | cba
+
+query
+SELECT * FROM agg
+----
+su:int4
+3
+
+statement ok
+REFRESH MATERIALIZED VIEW mv
+
+query
+SELECT * FROM mv ORDER BY s
+----
+f:int4 | s:int4
+2 | 1
+2 | 2
+
+query
+SELECT b1(), b2(), b4(1) AS b3, 1::d AS d
+----
+b1:int4 | b2:int4 | b3:int4 | d:int4
+1 | 2 | 3 | 1
+
+statement ok
+INSERT INTO t DEFAULT VALUES
+
+# A function that gets the old name is another one
+statement ok
+CREATE FUNCTION f(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT -100'; ALTER FUNCTION "F n"(int) SET SCHEMA se; ALTER FUNCTION s2 SET SCHEMA se; ALTER FUNCTION rt2 SET SCHEMA se; ALTER FUNCTION rev SET SCHEMA se; ALTER AGGREGATE su2(int) SET SCHEMA se
+
+query
+SELECT viewname, pg_get_viewdef(viewname::regclass) AS def FROM pg_views WHERE schemaname = 'public' ORDER BY viewname COLLATE "C"
+----
+viewname:name | def:text
+agg |  SELECT se.su2(i) AS su\n   FROM u;
+calls |  SELECT se."F n"(1) AS f,\n    f('a'::text) AS t;
+cases |  SELECT\n        CASE\n            WHEN true THEN 1\n            ELSE se."F n"(1)\n        END AS f,\n    COALESCE(se."F n"(2), 1) AS "coalesce";
+casts |  SELECT (se."F n"(1))::text AS f;
+composite |  SELECT a,\n    (se.rt2(4)).b AS b\n   FROM se.rt2(4) rt(a, b);
+cte |  WITH w AS (\n         SELECT se."F n"(u.i) AS f\n           FROM u\n        )\n SELECT f\n   FROM w\n  ORDER BY f;
+grouped |  SELECT se."F n"(i) AS f,\n    count(*) AS count\n   FROM u\n  GROUP BY (se."F n"(i));
+item |  SELECT s\n   FROM se.s2(2) s(s);
+item_alias |  SELECT x\n   FROM se.s2(2) x(x);
+item_column |  SELECT s,\n    (s + 1) AS z\n   FROM se.s2(2) s(s)\n  ORDER BY s;
+item_ord |  SELECT s,\n    ordinality\n   FROM se.s2(2) WITH ORDINALITY s(s, ordinality);
+item_scalar |  SELECT f\n   FROM se."F n"(2) f(f);
+lat |  SELECT u.i,\n    s.s\n   FROM u,\n    LATERAL se.s2(u.i) s(s);
+ordered |  SELECT se."F n"(i) AS f\n   FROM u\n  ORDER BY (se."F n"(i));
+outs |  SELECT p,\n    q\n   FROM ot2(4) ot(p, q);
+scalar |  SELECT ( SELECT se."F n"(3) AS f) AS f,\n    ARRAY( SELECT se."F n"(4) AS f) AS "array";
+shared |  SELECT se.rev(5) AS reverse,\n    reverse('abc'::text) AS b;
+sub |  SELECT (f + 1) AS y\n   FROM ( SELECT se."F n"(u.i) AS f\n           FROM u) x;
+unions |  SELECT se."F n"(1) AS f\nUNION ALL\n SELECT se."F n"(2) AS f;
+
+query
+SELECT pg_get_viewdef('mv'::regclass) AS mv, pg_get_functiondef('b1'::regproc) AS b1, pg_get_functiondef('b2'::regproc) AS b2, pg_get_functiondef('b4'::regproc) AS b3
+----
+mv:text | b1:text | b2:text | b3:text
+ SELECT se."F n"(1) AS f,\n    s\n   FROM se.s2(2) s(s); | CREATE OR REPLACE FUNCTION public.b1()\n RETURNS integer\n LANGUAGE sql\nRETURN (SELECT s.s FROM se.s2(2) s(s) LIMIT 1)\n | CREATE OR REPLACE FUNCTION public.b2()\n RETURNS integer\n LANGUAGE sql\nBEGIN ATOMIC\n SELECT x.f\n    FROM ( SELECT se."F n"(u.i) AS f\n            FROM u) x\n   ORDER BY x.f\n  LIMIT 1;\nEND\n | CREATE OR REPLACE FUNCTION public.b4(x integer)\n RETURNS integer\n LANGUAGE sql\nRETURN (x + se."F n"(x))\n
+
+query
+SELECT pg_get_expr(polqual, polrelid) AS p, (SELECT pg_get_ruledef(oid) FROM pg_rewrite WHERE rulename = 'r') AS r FROM pg_policy
+----
+p:text | r:text
+((i IN ( SELECT s.s\n   FROM se.s2(3) s(s))) AND (se."F n"(i) > 0)) | CREATE RULE r AS\n    ON INSERT TO public.u DO  DELETE FROM u\n  WHERE (u.i IN ( SELECT s.s\n           FROM se.s2(1000) s(s)\n          WHERE (s.s > 999)));
+
+query
+SELECT pg_get_indexdef('ix'::regclass) AS ix, pg_get_expr(adbin, adrelid) AS d FROM pg_attrdef WHERE adrelid = 't'::regclass ORDER BY adnum
+----
+ix:text | d:text
+CREATE INDEX ix ON public.t USING btree (se."F n"(i)) | se."F n"(1)
+CREATE INDEX ix ON public.t USING btree (se."F n"(i)) | se."F n"(i)
+
+query
+SELECT * FROM calls
+----
+f:int4 | t:text
+2 | a
+
+query
+SELECT * FROM casts
+----
+f:text
+2
+
+query
+SELECT * FROM cases
+----
+f:int4 | coalesce:int4
+1 | 4
+
+query rowsort
+SELECT * FROM sub
+----
+y:int4
+3
+5
+
+query
+SELECT * FROM scalar
+----
+f:int4 | array:_int4
+6 | {8}
+
+query
+SELECT * FROM cte
+----
+f:int4
+2
+4
+
+query
+SELECT * FROM ordered
+----
+f:int4
+2
+4
+
+query rowsort
+SELECT * FROM grouped
+----
+f:int4 | count:int8
+4 | 1
+2 | 1
+
+query
+SELECT * FROM unions
+----
+f:int4
+2
+4
+
+query
+SELECT * FROM item
+----
+s:int4
+1
+2
+
+query
+SELECT * FROM item_column
+----
+s:int4 | z:int4
+1 | 2
+2 | 3
+
+query
+SELECT * FROM item_alias
+----
+x:int4
+1
+2
+
+query
+SELECT * FROM item_ord
+----
+s:int4 | ordinality:int8
+1 | 1
+2 | 2
+
+query
+SELECT * FROM item_scalar
+----
+f:int4
+4
+
+query
+SELECT * FROM composite
+----
+a:int4 | b:int4
+4 | 2
+
+query
+SELECT * FROM outs
+----
+p:int4 | q:int4
+4 | 3
+
+query rowsort
+SELECT * FROM lat
+----
+i:int4 | s:int4
+1 | 1
+2 | 1
+2 | 2
+
+query
+SELECT * FROM shared
+----
+reverse:int4 | b:text
+-5 | cba
+
+query
+SELECT * FROM agg
+----
+su:int4
+3
+
+statement ok
+REFRESH MATERIALIZED VIEW mv
+
+query
+SELECT * FROM mv ORDER BY s
+----
+f:int4 | s:int4
+2 | 1
+2 | 2
+
+query
+SELECT b1(), b2(), b4(1) AS b3, 1::d AS d
+----
+b1:int4 | b2:int4 | b3:int4 | d:int4
+1 | 2 | 3 | 1
+
+statement ok
+INSERT INTO t DEFAULT VALUES
+
+# Policies and rules follow the schema, and then the function
+statement ok
+ALTER SCHEMA se RENAME TO sf; ALTER FUNCTION sf."F n"(int) RENAME TO f3; ALTER FUNCTION sf.s2 RENAME TO s3
+
+query
+SELECT viewname, pg_get_viewdef(viewname::regclass) AS def FROM pg_views WHERE schemaname = 'public' ORDER BY viewname COLLATE "C"
+----
+viewname:name | def:text
+agg |  SELECT sf.su2(i) AS su\n   FROM u;
+calls |  SELECT sf.f3(1) AS f,\n    f('a'::text) AS t;
+cases |  SELECT\n        CASE\n            WHEN true THEN 1\n            ELSE sf.f3(1)\n        END AS f,\n    COALESCE(sf.f3(2), 1) AS "coalesce";
+casts |  SELECT (sf.f3(1))::text AS f;
+composite |  SELECT a,\n    (sf.rt2(4)).b AS b\n   FROM sf.rt2(4) rt(a, b);
+cte |  WITH w AS (\n         SELECT sf.f3(u.i) AS f\n           FROM u\n        )\n SELECT f\n   FROM w\n  ORDER BY f;
+grouped |  SELECT sf.f3(i) AS f,\n    count(*) AS count\n   FROM u\n  GROUP BY (sf.f3(i));
+item |  SELECT s\n   FROM sf.s3(2) s(s);
+item_alias |  SELECT x\n   FROM sf.s3(2) x(x);
+item_column |  SELECT s,\n    (s + 1) AS z\n   FROM sf.s3(2) s(s)\n  ORDER BY s;
+item_ord |  SELECT s,\n    ordinality\n   FROM sf.s3(2) WITH ORDINALITY s(s, ordinality);
+item_scalar |  SELECT f\n   FROM sf.f3(2) f(f);
+lat |  SELECT u.i,\n    s.s\n   FROM u,\n    LATERAL sf.s3(u.i) s(s);
+ordered |  SELECT sf.f3(i) AS f\n   FROM u\n  ORDER BY (sf.f3(i));
+outs |  SELECT p,\n    q\n   FROM ot2(4) ot(p, q);
+scalar |  SELECT ( SELECT sf.f3(3) AS f) AS f,\n    ARRAY( SELECT sf.f3(4) AS f) AS "array";
+shared |  SELECT sf.rev(5) AS reverse,\n    reverse('abc'::text) AS b;
+sub |  SELECT (f + 1) AS y\n   FROM ( SELECT sf.f3(u.i) AS f\n           FROM u) x;
+unions |  SELECT sf.f3(1) AS f\nUNION ALL\n SELECT sf.f3(2) AS f;
+
+query
+SELECT pg_get_viewdef('mv'::regclass) AS mv, pg_get_functiondef('b1'::regproc) AS b1, pg_get_functiondef('b2'::regproc) AS b2, pg_get_functiondef('b4'::regproc) AS b3
+----
+mv:text | b1:text | b2:text | b3:text
+ SELECT sf.f3(1) AS f,\n    s\n   FROM sf.s3(2) s(s); | CREATE OR REPLACE FUNCTION public.b1()\n RETURNS integer\n LANGUAGE sql\nRETURN (SELECT s.s FROM sf.s3(2) s(s) LIMIT 1)\n | CREATE OR REPLACE FUNCTION public.b2()\n RETURNS integer\n LANGUAGE sql\nBEGIN ATOMIC\n SELECT x.f\n    FROM ( SELECT sf.f3(u.i) AS f\n            FROM u) x\n   ORDER BY x.f\n  LIMIT 1;\nEND\n | CREATE OR REPLACE FUNCTION public.b4(x integer)\n RETURNS integer\n LANGUAGE sql\nRETURN (x + sf.f3(x))\n
+
+query
+SELECT pg_get_expr(polqual, polrelid) AS p, (SELECT pg_get_ruledef(oid) FROM pg_rewrite WHERE rulename = 'r') AS r FROM pg_policy
+----
+p:text | r:text
+((i IN ( SELECT s.s\n   FROM sf.s3(3) s(s))) AND (sf.f3(i) > 0)) | CREATE RULE r AS\n    ON INSERT TO public.u DO  DELETE FROM u\n  WHERE (u.i IN ( SELECT s.s\n           FROM sf.s3(1000) s(s)\n          WHERE (s.s > 999)));
+
+query
+SELECT pg_get_indexdef('ix'::regclass) AS ix, pg_get_expr(adbin, adrelid) AS d FROM pg_attrdef WHERE adrelid = 't'::regclass ORDER BY adnum
+----
+ix:text | d:text
+CREATE INDEX ix ON public.t USING btree (sf.f3(i)) | sf.f3(1)
+CREATE INDEX ix ON public.t USING btree (sf.f3(i)) | sf.f3(i)
+
+query
+SELECT * FROM calls
+----
+f:int4 | t:text
+2 | a
+
+query
+SELECT * FROM casts
+----
+f:text
+2
+
+query
+SELECT * FROM cases
+----
+f:int4 | coalesce:int4
+1 | 4
+
+query rowsort
+SELECT * FROM sub
+----
+y:int4
+3
+5
+
+query
+SELECT * FROM scalar
+----
+f:int4 | array:_int4
+6 | {8}
+
+query
+SELECT * FROM cte
+----
+f:int4
+2
+4
+
+query
+SELECT * FROM ordered
+----
+f:int4
+2
+4
+
+query rowsort
+SELECT * FROM grouped
+----
+f:int4 | count:int8
+4 | 1
+2 | 1
+
+query
+SELECT * FROM unions
+----
+f:int4
+2
+4
+
+query
+SELECT * FROM item
+----
+s:int4
+1
+2
+
+query
+SELECT * FROM item_column
+----
+s:int4 | z:int4
+1 | 2
+2 | 3
+
+query
+SELECT * FROM item_alias
+----
+x:int4
+1
+2
+
+query
+SELECT * FROM item_ord
+----
+s:int4 | ordinality:int8
+1 | 1
+2 | 2
+
+query
+SELECT * FROM item_scalar
+----
+f:int4
+4
+
+query
+SELECT * FROM composite
+----
+a:int4 | b:int4
+4 | 2
+
+query
+SELECT * FROM outs
+----
+p:int4 | q:int4
+4 | 3
+
+query rowsort
+SELECT * FROM lat
+----
+i:int4 | s:int4
+1 | 1
+2 | 1
+2 | 2
+
+query
+SELECT * FROM shared
+----
+reverse:int4 | b:text
+-5 | cba
+
+query
+SELECT * FROM agg
+----
+su:int4
+3
+
+statement ok
+REFRESH MATERIALIZED VIEW mv
+
+query
+SELECT * FROM mv ORDER BY s
+----
+f:int4 | s:int4
+2 | 1
+2 | 2
+
+query
+SELECT b1(), b2(), b4(1) AS b3, 1::d AS d
+----
+b1:int4 | b2:int4 | b3:int4 | d:int4
+1 | 2 | 3 | 1
+
+statement ok
+INSERT INTO t DEFAULT VALUES
+
+statement error 2BP01 cannot drop function sf.s3(integer) because other objects depend on it
+DROP FUNCTION sf.s3(int)
+
+statement error 2BP01 cannot drop function sf.f3(integer) because other objects depend on it
+DROP FUNCTION sf.f3(int)
+
+statement error 42723 function f3(integer) already exists in schema "sf"
+ALTER FUNCTION sf.f3(int) RENAME TO f3
+
+statement ok
+ALTER FUNCTION sf.f3(int) SET SCHEMA sf

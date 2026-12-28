@@ -89,8 +89,10 @@ pub fn run(rel: &Rel, ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
         }
         Rel::SetOp { .. } => crate::hashorder::set_op(rel, ctx),
         Rel::CteScan { id } => {
-            let rows =
-                ctx.state.ctes.borrow().get(&id.0).cloned().ok_or_else(|| SqlError::internal(format!("CTE {} not materialized", id.0)))?;
+            let materialized = ctx.state.ctes.borrow().get(&id.0).cloned();
+            let rows = materialized
+                .or_else(|| crate::transition::rows(*id))
+                .ok_or_else(|| SqlError::internal(format!("CTE {} not materialized", id.0)))?;
             Ok(rows.as_ref().clone())
         }
         Rel::With { ctes, body } => {

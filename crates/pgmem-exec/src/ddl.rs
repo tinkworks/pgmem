@@ -1538,8 +1538,9 @@ fn schema_members(cat: &Catalog, schema: &str) -> Vec<(pgmem_catalog::Oid, Strin
 pub(crate) fn schema_names(cat: &Catalog, schema: &str) -> Vec<QualName> {
     let relations = cat.tables().map(|t| (&t.schema, &t.name)).chain(cat.views().map(|v| (&v.schema, &v.name)));
     let named = relations.chain(cat.types().map(|t| (&t.schema, &t.name)));
-    let named = named.chain(cat.functions().map(|f| (&f.schema, &f.name))).chain(cat.statistics().map(|s| (&s.schema, &s.name)));
-    named.filter(|(s, _)| *s == schema).map(|(s, n)| QualName::new(s, n)).collect()
+    let named = named.chain(cat.statistics().map(|s| (&s.schema, &s.name)));
+    let functions = cat.functions().filter(|f| f.schema == schema).map(|f| crate::functions::dropped_name(f));
+    named.filter(|(s, _)| *s == schema).map(|(s, n)| QualName::new(s, n)).chain(functions).collect()
 }
 
 /// The DETAIL lines for `DROP SCHEMA` without CASCADE: the objects in it, each with what
@@ -1551,6 +1552,7 @@ pub(crate) fn schema_lines(cat: &Catalog, env: &SessionEnv, schema: &str, droppi
         out.extend(lines);
         out.extend(users.iter().filter(|u| !silent.contains(&(u.oid, u.sub))).map(crate::catalog_views::Dependent::line));
     }
+    keep_last_lines(&mut out);
     out
 }
 
@@ -1605,6 +1607,15 @@ fn schema_users(
     listed.extend(seen.into_iter().map(|oid| (oid, 0)));
     let silent = crate::catalog_views::silent_users(cat, env, groups.iter().flat_map(|(_, users)| users), &listed);
     (groups, silent, used)
+}
+
+/// Leaves one DETAIL line (`view v depends on type t`) of each object, the last one.
+pub(crate) fn keep_last_lines(lines: &mut Vec<String>) {
+    let object = |line: &str| line.split_once(" depends on ").map_or(line, |(object, _)| object).to_owned();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut kept: Vec<String> = std::mem::take(lines).into_iter().rev().filter(|l| seen.insert(object(l))).collect();
+    kept.reverse();
+    *lines = kept;
 }
 
 /// Drops the objects in `schema` and what depends on them; returns what the notice lists, in the
@@ -1691,7 +1702,7 @@ pub(crate) fn container(cat: &Catalog, env: &SessionEnv, u: &crate::catalog_view
             let on = cat.rule_by_oid(u.oid)?.table;
             cat.relation_by_oid(on).map(|r| QualName::new(r.schema(), r.name()))
         }
-        views::PROC_CLASS_OID => cat.function_by_oid(u.oid).map(|f| QualName::new(&f.schema, &f.name)),
+        views::PROC_CLASS_OID => cat.function_by_oid(u.oid).map(|f| crate::functions::dropped_name(f)),
         _ => None,
     }
 }

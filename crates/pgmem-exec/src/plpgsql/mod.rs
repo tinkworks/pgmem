@@ -146,6 +146,7 @@ pub struct TriggerCall<'t> {
     pub new: Option<Row>,
     pub old: Option<Row>,
     pub args: &'t [String],
+    pub transitions: crate::transition::TransitionTables,
 }
 
 fn trigger_vars(call: &TriggerCall) -> Vec<Var> {
@@ -179,6 +180,7 @@ pub fn run_trigger(def: &FunctionDef, call: &TriggerCall, exec: &mut Exec) -> Sq
     vars.extend(arg_vars(def, &[]));
     exec.for_function(def, |exec| {
         let mut it = Interp::new(exec, vars);
+        it.transitions = std::rc::Rc::clone(&call.transitions);
         it.run_block(&block)?;
         match it.result_row.take() {
             Some(row) => Ok(row),

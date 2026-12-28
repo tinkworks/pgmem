@@ -200,7 +200,7 @@ impl<'c> Folder<'_, 'c> {
             return Ok(Srf { f: crate::functions::call_set_planned, ..srf });
         }
         if let Some((rel, width)) = crate::functions::bind_body(def, self.ctx) {
-            let live = live.filter(|_| crate::functions::result_columns(def).len() == width);
+            let live = live.filter(|_| crate::functions::result_columns(def, &def.name).len() == width);
             self.within(def, args).rel(rel, live).map_err(SqlError::without_position)?;
         }
         Ok(srf)

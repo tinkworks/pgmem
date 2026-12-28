@@ -46,7 +46,12 @@ fn locked_objects(stmt: &Statement, catalog: &Catalog) -> Vec<Oid> {
             ObjectType::Schema => d.names.iter().filter_map(|n| schema(n.base())).collect(),
             _ => Vec::new(),
         },
-        Statement::DropFunction { items, .. } => items.iter().flat_map(|(n, _)| functions(n)).collect(),
+        Statement::DropFunction { items, kind, .. } => {
+            let found = |(name, types): &(ir::ObjectName, Option<Vec<ir::TypeName>>)| {
+                crate::functions::find_for_drop(catalog, name, types.as_deref(), *kind).ok().flatten()
+            };
+            items.iter().filter_map(found).map(|f| f.oid).collect()
+        }
         Statement::AlterType(at) => types(std::slice::from_ref(&at.name)),
         Statement::AlterDomain(ad) => types(std::slice::from_ref(&ad.name)),
         Statement::AlterSchema { name, .. } => schema(name).into_iter().collect(),
@@ -72,8 +77,16 @@ pub fn lock_objects(stmt: &Statement, catalog: &Catalog, txn: &Txn) -> SqlResult
     crate::object_locks::before(stmt, catalog).into_iter().try_for_each(|(oid, mode)| locker.lock(oid, mode))
 }
 
-/// The rows that differ. Renaming a schema updates its own, not those of the objects in it.
+/// The rows that differ. Renaming a schema or function updates its own, not those of the objects that use it.
 fn updated_rows(before: &Catalog, after: &Catalog) -> BTreeSet<CatalogRow> {
+    let functions = after.renamed_functions(before);
+    if !functions.is_empty() && before.with_schemas_of(after, crate::ddl::rename_schema).is_none() {
+        let mut followed = before.clone();
+        crate::body_moves::rename_functions(&mut followed, &functions);
+        let mut rows = after.updated_rows(&followed);
+        rows.extend(functions.into_iter().map(|(oid, _)| CatalogRow::Object(oid)));
+        return rows;
+    }
     match before.with_schemas_of(after, crate::ddl::rename_schema) {
         None => after.updated_rows(before),
         Some((followed, schemas)) => {
@@ -156,9 +169,20 @@ pub fn lock_before(stmt: &Statement, catalog: &Catalog, txn: &Txn) -> SqlResult<
         locker.lock(oid, mode)?;
     }
     claim_created_name(stmt, catalog, txn)?;
-    lock_objects(stmt, catalog, txn)?;
+    // `RemoveRelations` locks the relation before what depends on it, its row type too: one that waits for
+    // a user of the relation must not keep that user from the type.
+    let relations_first = matches!(
+        stmt,
+        Statement::Drop(d) if matches!(d.object_type, ObjectType::Table | ObjectType::View | ObjectType::MaterializedView)
+    );
+    if !relations_first {
+        lock_objects(stmt, catalog, txn)?;
+    }
     for (oid, mode) in crate::lock_levels::ddl_locks(stmt, catalog) {
         locker.lock(oid, mode)?;
+    }
+    if relations_first {
+        lock_objects(stmt, catalog, txn)?;
     }
     Ok(())
 }

@@ -97,7 +97,10 @@ fn create_from_query(
     let schema = binder.catalog.creation_schema(name)?;
     let base = name.base().to_owned();
     let top = Level::new(Scope::default());
-    let bound = binder.bind_query(query, &Ctx::new(&top))?;
+    let bound = binder.bind_query(query, &binder.statement_ctx(&top))?;
+    if matview && let Some(name) = binder.transition_read.borrow().as_ref() {
+        return Err(SqlError::feature_not_supported(format!("transition table \"{name}\" cannot be referenced in a persistent object")));
+    }
     let columns = query_columns(names, &bound.columns)?;
     crate::ownership::check_column_types(binder.catalog, env, &bound.columns)?;
     let rows = if with_data { run_query(bound.rel, &EvalCtx::new(txn, &[], env, state))? } else { Vec::new() };

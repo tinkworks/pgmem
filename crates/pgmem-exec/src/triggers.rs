@@ -2,6 +2,7 @@
 //! triggers around INSERT, UPDATE, DELETE and TRUNCATE (`trigger.c`). Trigger functions see the live
 //! columns of the row as NEW / OLD.
 
+use crate::after_triggers::{self, Collected, Origin};
 use crate::bind::dml::physical_scope;
 use crate::bind::{Binder, Clause, Ctx, Level, Scope};
 use crate::eval::{EvalCtx, StatementState};
@@ -34,6 +35,16 @@ impl Event {
             Event::Update => "UPDATE",
             Event::Delete => "DELETE",
             Event::Truncate => "TRUNCATE",
+        }
+    }
+
+    /// Whether trigger `t` is one for this event (of any columns).
+    pub(crate) fn fires(self, t: &TriggerDef) -> bool {
+        match self {
+            Event::Insert => t.insert,
+            Event::Update => t.update.is_some(),
+            Event::Delete => t.delete,
+            Event::Truncate => t.truncate,
         }
     }
 }
@@ -512,14 +523,11 @@ pub(crate) fn load(
     cat.table_triggers(table.oid)
         .into_iter()
         .filter(|t| fires(t.enabled) && t.timing == when && t.for_each_row == row)
-        .filter(|t| match event {
-            Event::Insert => t.insert,
-            Event::Delete => t.delete,
-            Event::Truncate => t.truncate,
-            // `UPDATE OF cols` fires only when one of them is a SET target.
-            Event::Update => {
-                t.update.as_ref().is_some_and(|cols| cols.is_empty() || updated.is_none_or(|u| cols.iter().any(|c| u.contains(c))))
-            }
+        .filter(|t| event.fires(t))
+        // `UPDATE OF cols` fires only when one of them is a SET target.
+        .filter(|t| {
+            let cols = t.update.as_deref().filter(|cols| event == Event::Update && !cols.is_empty());
+            cols.is_none_or(|cols| updated.is_none_or(|u| cols.iter().any(|c| u.contains(c))))
         })
         .filter_map(|t| cat.function_by_oid(t.function).cloned().map(|f| (t, f)))
         .collect()
@@ -531,7 +539,7 @@ pub(crate) fn has_before_insert_row(catalog: &pgmem_catalog::Catalog, table: Oid
     catalog.table_triggers(table).iter().any(|t| t.insert && t.for_each_row && t.timing == TriggerTiming::Before)
 }
 
-fn live(table: &TableDef, row: &Row) -> Row {
+pub(crate) fn live(table: &TableDef, row: &Row) -> Row {
     table.live_columns().map(|(i, _)| row.get(i).cloned().unwrap_or(Value::Null)).collect()
 }
 
@@ -597,17 +605,23 @@ pub(crate) fn fire_deferred(e: &DeferredEvent, txn: &mut Txn, env: &SessionEnv, 
         return Ok(());
     };
     let call = row_call(&t, &table, e.event, e.new.as_ref().map(|r| live(&table, r)), e.old.as_ref().map(|r| live(&table, r)));
-    if e.role == crate::roles::current_role(env) {
-        call_trigger(&f, &call, &mut Exec::Write { txn, env, state })?;
-        return Ok(());
-    }
-    let env = SessionEnv { security_definer: Some(e.role.clone()), ..env.clone() };
+    as_role(Some(&e.role), txn, env, |txn, env| call_trigger(&f, &call, &mut Exec::Write { txn, env, state }).map(drop))
+}
+
+/// Runs `f`, which fires triggers, as `role` (None: as whoever is the current one).
+pub(crate) fn as_role<R>(
+    role: Option<&str>,
+    txn: &mut Txn,
+    env: &SessionEnv,
+    f: impl FnOnce(&mut Txn, &SessionEnv) -> SqlResult<R>,
+) -> SqlResult<R> {
+    let Some(role) = role.filter(|r| *r != crate::roles::current_role(env)) else { return f(txn, env) };
+    let env = SessionEnv { security_definer: Some(role.to_owned()), ..env.clone() };
     let mut path = pgmem_types::context::search_path();
-    path.no_usage = crate::roles::schemas_without_usage(txn.catalog(), &env, &e.role);
-    path.user.clone_from(&e.role);
+    path.no_usage = crate::roles::schemas_without_usage(txn.catalog(), &env, role);
+    role.clone_into(&mut path.user);
     let _path = pgmem_types::context::enter(pgmem_types::context::Context { search_path: path, ..pgmem_types::context::current() });
-    call_trigger(&f, &call, &mut Exec::Write { txn, env: &env, state })?;
-    Ok(())
+    f(txn, &env)
 }
 
 /// Refuses `command` on a table that deferred triggers have yet to fire for (`CheckTableNotInUse`).
@@ -651,6 +665,7 @@ fn row_call<'t>(t: &'t TriggerDef, table: &'t TableDef, event: Event, new: Optio
         new,
         old,
         args: &t.args,
+        transitions: Rc::new([]),
     }
 }
 
@@ -673,11 +688,25 @@ pub(crate) fn fire_row(
     old: Option<&Row>,
     exec: &mut Exec,
 ) -> SqlResult<Option<Row>> {
+    fire_row_with(&Collected::default(), triggers, table, event, new, old, exec)
+}
+
+/// [`fire_row`] with the rows `collected` for the triggers' transition tables.
+pub(crate) fn fire_row_with(
+    collected: &Collected,
+    triggers: &[(Arc<TriggerDef>, Arc<FunctionDef>)],
+    table: &TableDef,
+    event: Event,
+    new: Option<Row>,
+    old: Option<&Row>,
+    exec: &mut Exec,
+) -> SqlResult<Option<Row>> {
     let template = new.clone().or_else(|| old.cloned()).unwrap_or_default();
     let mut current = new.as_ref().map(|r| live(table, r));
     let old_live = old.map(|r| live(table, r));
     for (t, f) in triggers {
-        let call = row_call(t, table, event, current.clone(), old_live.clone());
+        let transitions = collected.of(t, table, event);
+        let call = TriggerCall { transitions, ..row_call(t, table, event, current.clone(), old_live.clone()) };
         if !when_holds(t, table, &call, exec)? {
             continue;
         }
@@ -741,92 +770,6 @@ fn check_same_partition(t: &TriggerDef, table: &TableDef, row: &Row, exec: &Exec
         )))
 }
 
-/// An AFTER ROW trigger event of a statement on a partitioned table or inheritance parent.
-#[derive(Debug)]
-pub struct AfterRow {
-    triggers: Rc<TriggerList>,
-    table: Arc<TableDef>,
-    event: Event,
-    new: Option<Row>,
-    old: Option<Row>,
-    /// The row's place among the rows of the partition being changed ([`order_after_rows`]).
-    order: usize,
-}
-
-/// Runs `f`, the part of a statement on a partitioned table (or inheritance parent) that changes
-/// its leaves. Their AFTER ROW triggers fire once every leaf is done, as PostgreSQL fires its
-/// queue of trigger events at the end of the statement.
-pub(crate) fn defer_after_rows<R>(
-    txn: &mut Txn,
-    env: &SessionEnv,
-    state: &StatementState,
-    f: impl FnOnce(&mut Txn) -> SqlResult<R>,
-) -> SqlResult<R> {
-    let outer = state.after_rows.replace(Some(Vec::new()));
-    let result = f(txn);
-    let queue = state.after_rows.replace(outer).unwrap_or_default();
-    let result = result?;
-    for e in queue {
-        fire_row(&e.triggers, &e.table, e.event, e.new, e.old.as_ref(), &mut Exec::Write { txn, env, state })?;
-    }
-    Ok(result)
-}
-
-/// Fires the AFTER ROW triggers `list` for changed rows (new, old) of `table`, or queues them when
-/// the change is part of a statement on its partitioned table ([`defer_after_rows`]).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn after_rows<'r>(
-    list: &Rc<TriggerList>,
-    table: &Arc<TableDef>,
-    event: Event,
-    rows: impl Iterator<Item = (Option<&'r Row>, Option<&'r Row>)>,
-    routed: bool,
-    txn: &mut Txn,
-    env: &SessionEnv,
-    state: &StatementState,
-) -> SqlResult<()> {
-    if list.is_empty() {
-        return Ok(());
-    }
-    if routed && let Some(queue) = state.after_rows.borrow_mut().as_mut() {
-        // Odd places: a row moved away between two others takes the even one.
-        queue.extend(rows.enumerate().map(|(i, (new, old))| AfterRow {
-            triggers: Rc::clone(list),
-            table: Arc::clone(table),
-            event,
-            new: new.cloned(),
-            old: old.cloned(),
-            order: 2 * i + 1,
-        }));
-        return Ok(());
-    }
-    for (new, old) in rows {
-        fire_row(list, table, event, new.cloned(), old, &mut Exec::Write { txn, env, state })?;
-    }
-    Ok(())
-}
-
-/// How many AFTER ROW events are queued.
-pub(crate) fn queued_after_rows(state: &StatementState) -> usize {
-    state.after_rows.borrow().as_ref().map_or(0, Vec::len)
-}
-
-/// Gives the events queued since `from` the place before the partition's `stayed`-th row that
-/// did not move.
-pub(crate) fn place_after_rows(state: &StatementState, from: usize, stayed: usize) {
-    for e in state.after_rows.borrow_mut().iter_mut().flatten().skip(from) {
-        e.order = 2 * stayed;
-    }
-}
-
-/// Puts the events queued since `from`, those of one partition's UPDATE, in the order its rows
-/// were scanned, moved or not.
-pub(crate) fn order_after_rows(state: &StatementState, from: usize) {
-    if let Some(events) = state.after_rows.borrow_mut().as_mut().and_then(|q| q.get_mut(from..)) {
-        events.sort_by_key(|e| e.order);
-    }
-}
-
 /// Fires the enabled BEFORE or AFTER TRUNCATE triggers of `tables`, in order.
 pub(crate) fn truncate(
     tables: &[Arc<TableDef>],
@@ -851,7 +794,7 @@ pub(crate) fn routed<R>(state: &StatementState, leaf: Oid, f: impl FnOnce() -> R
     r
 }
 
-/// Fires the statement-level triggers of the partitioned table a statement targets.
+/// Fires (or queues) the statement-level triggers of the partitioned table a statement targets.
 pub(crate) fn root_statement(
     txn: &mut Txn,
     root: &TableDef,
@@ -862,15 +805,34 @@ pub(crate) fn root_statement(
     state: &StatementState,
 ) -> SqlResult<()> {
     let list = load(txn, root, event, when, false, updated, env);
-    if list.is_empty() {
-        return Ok(());
-    }
-    let mut exec = Exec::Write { txn, env, state };
-    fire_statement(&list, root, event, &mut exec)
+    statement(list, root, event, when, &Origin::default(), txn, env, state)
 }
 
-/// Fires statement-level triggers.
+/// Fires the BEFORE STATEMENT triggers `list` of `table`, or queues its AFTER STATEMENT ones.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn statement(
+    list: TriggerList,
+    table: &TableDef,
+    event: Event,
+    when: TriggerTiming,
+    by: &Origin,
+    txn: &mut Txn,
+    env: &SessionEnv,
+    state: &StatementState,
+) -> SqlResult<()> {
+    if when == TriggerTiming::After {
+        after_triggers::queue_statement(state, list, table, event, by);
+        return Ok(());
+    }
+    if !after_triggers::first_before(state, table.oid, event) || list.is_empty() {
+        return Ok(());
+    }
+    fire_statement(&Collected::default(), &list, table, event, &mut Exec::Write { txn, env, state })
+}
+
+/// Fires statement-level triggers, with the rows `collected` for their transition tables.
 pub(crate) fn fire_statement(
+    collected: &Collected,
     triggers: &[(Arc<TriggerDef>, Arc<FunctionDef>)],
     table: &TableDef,
     event: Event,
@@ -890,6 +852,7 @@ pub(crate) fn fire_statement(
             new: None,
             old: None,
             args: &t.args,
+            transitions: collected.of(t, table, event),
         };
         if !when_holds(t, table, &call, exec)? {
             continue;
@@ -952,7 +915,7 @@ pub(crate) fn instead_of(
     // row-level security like the statement would (the view's owner's policies inside it).
     binder.set_rls(crate::rls::RlsUser::from_env(&catalog, env));
     let top = crate::bind::Level::new(crate::bind::Scope::default());
-    let ctx = crate::bind::Ctx::new(&top);
+    let ctx = binder.statement_ctx(&top);
     // The (old, new) row pairs the trigger runs for.
     let pairs: Vec<(Option<Row>, Option<Row>)> = {
         let ectx = crate::eval::EvalCtx::new(txn, params, env, state);

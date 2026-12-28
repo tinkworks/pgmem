@@ -43,9 +43,8 @@ pub struct StatementState {
     /// While an UPDATE of a partitioned table runs on its partitions: rows whose new partition
     /// key belongs to another partition.
     pub moved_rows: RefCell<Option<Moves>>,
-    /// While a statement on a partitioned table (or inheritance parent) changes its leaves: the
-    /// AFTER ROW trigger events, fired once every leaf is done (`triggers::defer_after_rows`).
-    pub after_rows: RefCell<Option<Vec<crate::triggers::AfterRow>>>,
+    /// While a statement runs: its AFTER trigger events, fired once all of it is done.
+    pub after: RefCell<Option<crate::after_triggers::AfterQueue>>,
     /// `pg_trigger_depth()`: how many trigger functions are running.
     pub trigger_depth: std::cell::Cell<i32>,
     /// The leaf partition the next INSERT / UPDATE / DELETE runs on for a statement on its

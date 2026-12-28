@@ -242,15 +242,29 @@ along. `CREATE TABLE`, `VIEW` and `SEQUENCE` also wait for a rename of their sch
 follows a renamed schema, at READ COMMITTED: before the merge each side's catalog gets the schema
 names the other gave (`Catalog::follow_schemas`).
 
+`ALTER FUNCTION ... RENAME`, `SET SCHEMA` and `OWNER TO` lock the function as `DROP` does. A rename rewrites
+the calls in every stored definition (`body_moves::rename_functions`): each call is bound to find out which
+overload it is of, and items without an alias get the old name as one, as their columns keep it. Policies and
+rules store OIDs instead. The same code runs before the merge, at every isolation level, on the catalog of the
+side that did not rename the function (`Catalog::follow_functions`), so new uses follow it.
+
 Stored expressions name a user function with its schema (`usertypes::qualify_stored_functions`), so they mean
 the same one under any `search_path`. What `DROP` finds and what is locked come from one place, the references `pg_depend` lists
 (`catalog_views/depend.rs`), for functions.
 
-Differences from Postgres: only uses that `DROP` finds are locked. A type in a function's arguments,
-a CHECK constraint, an index or a policy, and a sequence in a default are not: when another transaction
-drops one meanwhile, the later COMMIT fails with `40001`. A function that a policy, rule or trigger
-condition calls only through a cast is not found either, and both commit. So it does for a new object that refers to a function or sequence
-renamed meanwhile, or names a sequence in a renamed schema, where Postgres commits both.
+`DROP TYPE` finds a type by the names in signatures, bodies and stored expressions (`typeddl.rs`). A
+table's or view's row type has a lock of its own, which its `DROP` takes and `ALTER TABLE` does not. What
+a statement drops is passed on as a list of names, where a function goes by its OID
+(`functions::dropped_name`), as it can share its name with a table.
+
+Differences from Postgres: only uses that `DROP` finds are locked. A sequence in a default is not: when
+another transaction drops it meanwhile, the later COMMIT fails with `40001`. A range type's constructor
+in a view or constraint is not found when the type is dropped. A function that a policy, rule or trigger
+condition calls only through a cast is not found either, and both commit. A new object that refers to a
+sequence renamed meanwhile, names a sequence in a renamed schema, or has the name of a renamed function in a
+`regproc` or `regprocedure` constant fails with `40001`, where Postgres commits both. So do two REPEATABLE
+READ or SERIALIZABLE transactions that each rename a function, when a definition that one of them made or
+changed, which includes rewriting its calls, uses the function the other renamed.
 
 - READ COMMITTED takes a fresh snapshot per statement; REPEATABLE READ and SERIALIZABLE keep the
   snapshot of their first statement.

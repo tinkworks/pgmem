@@ -2952,7 +2952,9 @@ const OBJECTS: &str = "CREATE SCHEMA sc; CREATE SCHEMA se; CREATE TABLE sc.tab (
     CREATE FUNCTION add(int, int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT $1 + $2'; \
     CREATE TYPE comp AS (x int); CREATE FUNCTION to_comp(int) RETURNS comp IMMUTABLE LANGUAGE sql AS 'SELECT ROW($1)::comp'; \
     CREATE CAST (int AS comp) WITH FUNCTION to_comp(int); \
-    CREATE FUNCTION trig() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'";
+    CREATE FUNCTION trig() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; \
+    CREATE TYPE rng AS RANGE (subtype = int); CREATE VIEW vw AS SELECT 1 AS one; \
+    CREATE TABLE parted (i int) PARTITION BY LIST (i); CREATE TABLE part PARTITION OF parted FOR VALUES IN (1)";
 
 /// How B's statement ends when it runs while A's transaction is open, and whether it waited for A.
 fn outcome_and_wait(level: &str, a_sql: &str, b_sql: &'static str) -> (Result<(), String>, bool) {
@@ -3033,6 +3035,107 @@ fn a_function_drop_and_a_new_use_wait_for_each_other() {
     let (drop, create) = ("DROP FUNCTION to_comp(int) CASCADE", "CREATE VIEW n AS SELECT 1::comp AS c");
     assert_eq!(outcome_and_wait("READ COMMITTED", drop, create), (Err("42704".into()), true), "A `{drop}`, B `{create}`");
     assert_eq!(outcome_and_wait("READ COMMITTED", create, drop), (Ok(()), true), "A `{create}`, B `{drop}`");
+}
+
+/// So do a type, or the row type of a table or view, and every kind of definition that uses it.
+#[test]
+fn a_type_drop_and_a_new_use_wait_for_each_other() {
+    const DOM: &str = "DROP DOMAIN dom";
+    for (drop, create) in [
+        (DOM, "CREATE FUNCTION n(dom) RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+        (DOM, "CREATE FUNCTION n(dom[]) RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+        (DOM, "CREATE FUNCTION n() RETURNS TABLE (d dom) LANGUAGE sql AS 'SELECT NULL::dom'"),
+        (DOM, "CREATE FUNCTION n(t text DEFAULT 'a'::dom::text) RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+        (DOM, "CREATE FUNCTION n() RETURNS text LANGUAGE sql RETURN 'a'::dom::text"),
+        (DOM, "CREATE AGGREGATE n(dom) (SFUNC = array_append, STYPE = dom[])"),
+        (DOM, "CREATE TABLE n (i int CHECK ('a'::dom IS NOT NULL))"),
+        (DOM, "CREATE TABLE n (i int, b bool GENERATED ALWAYS AS ('a'::dom IS NULL) STORED)"),
+        (DOM, "ALTER TABLE other ADD CHECK ('a'::dom IS NOT NULL)"),
+        (DOM, "CREATE INDEX n ON other (i) WHERE 'a'::dom IS NOT NULL"),
+        (DOM, "CREATE STATISTICS n ON (i::text::dom IS NULL), i FROM other"),
+        (DOM, "CREATE POLICY n ON other USING ('a'::dom IS NOT NULL)"),
+        (DOM, "CREATE DOMAIN n AS text CHECK (value::dom IS NOT NULL)"),
+        (DOM, "CREATE DOMAIN n AS text DEFAULT 'a'::dom::text"),
+        ("DROP TYPE rng", "CREATE FUNCTION n(rng) RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+        ("DROP TYPE rng", "CREATE FUNCTION n(rng_multirange) RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+        ("DROP TABLE other", "CREATE FUNCTION n(other) RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+        ("DROP TABLE other", "CREATE FUNCTION n() RETURNS SETOF other LANGUAGE sql AS 'SELECT 1, 2'"),
+        ("DROP TABLE parted", "CREATE FUNCTION n(part) RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+        ("DROP VIEW vw", "CREATE FUNCTION n(vw) RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+        ("DROP SCHEMA sc CASCADE", "CREATE FUNCTION n(sc.tab) RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+    ] {
+        assert_eq!(outcome_and_wait("READ COMMITTED", drop, create), (Err("42704".into()), true), "A `{drop}`, B `{create}`");
+        let refused = if drop.ends_with("CASCADE") { Ok(()) } else { Err("2BP01".into()) };
+        assert_eq!(outcome_and_wait("READ COMMITTED", create, drop), (refused, true), "A `{create}`, B `{drop}`");
+    }
+    // PostgreSQL 16 to 18 fail to open the relation (XX000).
+    let (drop, create) = ("DROP TABLE other", "CREATE TABLE n (o other)");
+    let (end, waited) = outcome_and_wait("READ COMMITTED", drop, create);
+    assert!(waited && matches!(end.as_ref().map_err(String::as_str), Err("42704" | "XX000")), "{end:?}");
+    assert_eq!(outcome_and_wait("READ COMMITTED", create, drop), (Err("2BP01".into()), true), "A `{create}`, B `{drop}`");
+    // A change of the table that keeps the row type does not wait for its new users.
+    let (alter, create) = ("CREATE FUNCTION n(other) RETURNS int LANGUAGE sql AS 'SELECT 1'", "ALTER TABLE other ALTER i SET DEFAULT 1");
+    assert_eq!(outcome_and_wait("READ COMMITTED", alter, create), (Ok(()), false));
+}
+
+/// A drop that waits for a user of the relation does not hold the row type yet: that user can still make
+/// something of the type, which the drop then finds. It was a deadlock (40P01).
+#[test]
+fn a_drop_waiting_for_a_user_of_the_relation_does_not_keep_it_from_the_row_type() {
+    const MATVIEW: &str = "CREATE MATERIALIZED VIEW mv AS SELECT 1 AS one";
+    const REFUSED: Result<(), &str> = Err("2BP01");
+    for (first, drop, create, end) in [
+        ("SELECT * FROM other", "DROP TABLE other", "CREATE TABLE n (x other)", REFUSED),
+        ("SELECT * FROM other", "DROP TABLE other", "ALTER TABLE own ADD x other", REFUSED),
+        ("SELECT * FROM other", "DROP TABLE other", "CREATE VIEW n AS SELECT NULL::other AS x", REFUSED),
+        ("SELECT * FROM other", "DROP TABLE other", "CREATE FUNCTION n(other) RETURNS int LANGUAGE sql AS 'SELECT 1'", REFUSED),
+        ("INSERT INTO other VALUES (1, 1)", "DROP TABLE other", "CREATE TABLE n (x other)", REFUSED),
+        ("INSERT INTO other VALUES (1, 1)", "DROP TABLE other CASCADE", "CREATE TABLE n (x other)", Ok(())),
+        ("SELECT * FROM vw", "DROP VIEW vw", "CREATE TABLE n (x vw)", REFUSED),
+        ("SELECT * FROM vw", "DROP VIEW vw CASCADE", "CREATE TABLE n (x vw)", Ok(())),
+        ("SELECT * FROM mv", "DROP MATERIALIZED VIEW mv", "CREATE TABLE n (x mv)", REFUSED),
+        ("SELECT * FROM mv", "DROP MATERIALIZED VIEW mv CASCADE", "CREATE TABLE n (x mv)", Ok(())),
+    ] {
+        let (db, mut a) = setup();
+        a.batch_execute(&format!("{OBJECTS}; {MATVIEW}; CREATE TABLE own (i int)")).expect("setup");
+        a.batch_execute(&format!("BEGIN; {first}")).expect("A");
+        let w = spawn(db.connect(), drop);
+        assert!(w.outcome_within(Duration::from_millis(150)).is_none(), "`{drop}` waits for `{first}`");
+        a.batch_execute(create).unwrap_or_else(|e| panic!("A `{first}`, B `{drop}`, A `{create}`: {e}"));
+        a.batch_execute("COMMIT").expect("A commits");
+        assert_eq!(w.outcome().map(|_| ()), end.map_err(String::from), "A `{first}`, B `{drop}`, A `{create}`");
+        w.join();
+    }
+}
+
+/// `CASCADE` waits for those who use what goes with the functions over a type, and takes along functions
+/// committed meanwhile.
+#[test]
+fn a_cascading_type_drop_waits_for_users_of_its_functions() {
+    for (drop, function) in [
+        ("DROP TYPE en CASCADE", "CREATE FUNCTION over_it(en) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 1'"),
+        ("DROP TABLE other CASCADE", "CREATE FUNCTION over_it(other) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 1'"),
+        ("DROP VIEW vw CASCADE", "CREATE FUNCTION over_it(vw) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 1'"),
+    ] {
+        for (user, uses) in [
+            ("CREATE TABLE n (i int DEFAULT over_it(NULL))", "INSERT INTO n VALUES (1)"),
+            ("CREATE TABLE n (i int CHECK (over_it(NULL) > 0))", "INSERT INTO n VALUES (1)"),
+            ("CREATE VIEW n AS SELECT over_it(NULL)", "SELECT 1 FROM n"),
+        ] {
+            let (db, mut a) = setup();
+            a.batch_execute(OBJECTS).expect("setup");
+            a.batch_execute(&format!("{function}; {user}; BEGIN; {uses}")).expect("A");
+            let w = spawn(db.connect(), drop);
+            assert!(w.outcome_within(Duration::from_millis(150)).is_none(), "`{drop}` waits for `{uses}`, `{user}`");
+            a.batch_execute("COMMIT").expect("A commits");
+            assert!(w.outcome().is_ok(), "`{drop}`, `{user}`");
+            w.join();
+            holds(&mut a, "SELECT (count(*) = 0)::int FROM pg_proc WHERE proname = 'over_it'");
+        }
+        let (stmt, commit, _db, mut c) = race(OBJECTS, function, drop, "CREATE TABLE zz_b (i int)");
+        assert_eq!(stmt.and(commit), Ok(()), "A `{function}`, B `{drop}`");
+        holds(&mut c, "SELECT (count(*) = 0)::int FROM pg_proc WHERE proname = 'over_it'");
+    }
 }
 
 /// So do a move into a schema and its drop, and a use of a type whose name another one has by then.
@@ -3207,6 +3310,207 @@ fn a_renamed_schema_and_its_name() {
     for create in ["CREATE TABLE sc.n (i int)", "CREATE TYPE sc.n AS (i int)", "ALTER TABLE other SET SCHEMA sc"] {
         let got = outcome_and_wait("READ COMMITTED", "ALTER SCHEMA sc RENAME TO sd", create);
         assert_eq!(got, (Err("3F000".into()), true), "{create}");
+    }
+}
+
+/// So they follow a function that is renamed or moved meanwhile. The two wait for each other.
+#[test]
+fn objects_follow_a_function_renamed_meanwhile() {
+    follows_function("READ COMMITTED", "ALTER FUNCTION func(int) RENAME TO g", "g");
+}
+
+#[test]
+fn objects_follow_a_function_moved_meanwhile() {
+    follows_function("READ COMMITTED", "ALTER FUNCTION func(int) SET SCHEMA se", "se.func");
+}
+
+#[test]
+fn repeatable_read_objects_follow_a_function_renamed_meanwhile() {
+    follows_function("REPEATABLE READ", "ALTER FUNCTION func(int) RENAME TO g", "g");
+}
+
+/// `alter` makes `func(int)` print as `name` (`FUNC` below).
+fn follows_function(level: &str, alter: &'static str, name: &str) {
+    let constraint = "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname LIKE 'n%' AND contype = 'c'";
+    let default = "SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'n'::regclass";
+    for (create, check, expected) in [
+        ("CREATE VIEW n AS SELECT func(1), func(1::bigint) AS b", "SELECT concat(func, b) FROM n", "12"),
+        ("CREATE VIEW n AS SELECT func(1)", "SELECT pg_get_viewdef('n')", " SELECT FUNC(1) AS func;"),
+        ("CREATE VIEW n AS SELECT func FROM func(1)", "SELECT pg_get_viewdef('n')", " SELECT func\n   FROM FUNC(1) func(func);"),
+        ("CREATE MATERIALIZED VIEW n AS SELECT func(1)", "REFRESH MATERIALIZED VIEW n; SELECT func::text FROM n", "1"),
+        ("CREATE TABLE n (i int DEFAULT func(1))", default, "FUNC(1)"),
+        ("CREATE TABLE n (i int CHECK (func(i) > 0))", constraint, "CHECK ((FUNC(i) > 0))"),
+        ("CREATE TABLE n (i int, j int GENERATED ALWAYS AS (func(i)) STORED)", default, "FUNC(i)"),
+        ("ALTER TABLE other ADD CONSTRAINT n CHECK (func(i) > 0)", constraint, "CHECK ((FUNC(i) > 0))"),
+        ("CREATE TABLE n (i int) PARTITION BY LIST (func(i))", "SELECT pg_get_partkeydef('n'::regclass)", "LIST (FUNC(i))"),
+        (
+            "CREATE INDEX n ON other (func(i))",
+            "SELECT pg_get_indexdef('n'::regclass)",
+            "CREATE INDEX n ON public.other USING btree (FUNC(i))",
+        ),
+        ("CREATE DOMAIN n AS int CHECK (func(value) > 0)", constraint, "CHECK ((FUNC(VALUE) > 0))"),
+        ("CREATE FUNCTION n() RETURNS int LANGUAGE sql RETURN func(1)", "SELECT pg_get_function_sqlbody('n'::regproc)", "RETURN FUNC(1)"),
+        (
+            "CREATE FUNCTION n(i int DEFAULT func(1)) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+            "SELECT pg_get_function_arguments('n'::regproc)",
+            "i integer DEFAULT FUNC(1)",
+        ),
+        ("CREATE POLICY n ON other USING (func(i) > 0)", "SELECT pg_get_expr(polqual, polrelid) FROM pg_policy", "(FUNC(i) > 0)"),
+        (
+            "CREATE RULE n AS ON UPDATE TO other DO ALSO SELECT func(1)",
+            "SELECT pg_get_ruledef(oid) FROM pg_rewrite WHERE rulename = 'n'",
+            "CREATE RULE n AS\n    ON UPDATE TO public.other DO  SELECT FUNC(1) AS func;",
+        ),
+        ("CREATE AGGREGATE n(int) (SFUNC = add, STYPE = int, FINALFUNC = func)", "SELECT n(i)::text FROM generate_series(3, 3) i", ""),
+    ] {
+        let expected = expected.replace("FUNC", name);
+        for (a, b) in [(alter, create), (create, alter)] {
+            let what = format!("{level}, A `{a}`, B `{b}`");
+            let (_db, mut c, waited) = both_commit(level, a, b);
+            assert!(waited, "{what}: B waits");
+            let (first, last) = check.rsplit_once("; ").unwrap_or(("", check));
+            c.batch_execute(first).unwrap_or_else(|e| panic!("{what}, {first}: {e}"));
+            let rows = c.query(last, &[]).unwrap_or_else(|e| panic!("{what}, {last}: {e}"));
+            let shown: Vec<String> = rows.iter().map(|r| r.get::<_, Option<String>>(0).unwrap_or_default()).collect();
+            assert_eq!(shown, [expected.as_str()], "{what}");
+        }
+    }
+}
+
+/// Runs both statements, B's while A's transaction is open, and commits both. Returns whether B waited.
+fn both_commit(level: &str, a_sql: &str, b_sql: &'static str) -> (TestDb, Client, bool) {
+    let (db, mut a) = setup();
+    let mut b = db.connect();
+    a.batch_execute(OBJECTS).expect("setup");
+    b.batch_execute(&format!("BEGIN ISOLATION LEVEL {level}; CREATE TABLE zz_b (i int)")).expect("B begins");
+    a.batch_execute("BEGIN").expect("A begins");
+    a.batch_execute(a_sql).expect("A");
+    let w = spawn(b, b_sql);
+    let early = w.outcome_within(Duration::from_millis(150));
+    a.batch_execute("COMMIT").expect("A commits");
+    let waited = early.is_none();
+    let stmt = early.unwrap_or_else(|| w.outcome());
+    assert!(stmt.is_ok(), "A `{a_sql}`, B `{b_sql}`: {stmt:?}");
+    w.join().batch_execute("COMMIT").unwrap_or_else(|e| panic!("{level}, A `{a_sql}`, B `{b_sql}`: {e}"));
+    (db, a, waited)
+}
+
+/// What names the function itself looks for it again, and does not find it.
+#[test]
+fn a_renamed_function_and_other_changes_of_it() {
+    const RENAME: &str = "ALTER FUNCTION func(int) RENAME TO g";
+    let gone = || Err("42883".to_owned());
+    let updated = || Err("XX000".to_owned());
+    for (other, after, before) in [
+        ("DROP FUNCTION func(int)", gone(), gone()),
+        ("ALTER FUNCTION func(int) RENAME TO h", gone(), gone()),
+        ("ALTER FUNCTION func(int) SET SCHEMA se", gone(), gone()),
+        ("COMMENT ON FUNCTION func(int) IS 'x'", gone(), Ok(())),
+        ("GRANT EXECUTE ON FUNCTION func(int) TO pg_monitor", gone(), Ok(())),
+        ("CREATE OR REPLACE FUNCTION func(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 7'", updated(), Ok(())),
+        ("ALTER FUNCTION func(int) COST 5", updated(), updated()),
+        ("CREATE FUNCTION g(int) RETURNS int LANGUAGE sql AS 'SELECT 1'", Err("23505".into()), Err("23505".into())),
+    ] {
+        assert_eq!(outcome_and_wait("READ COMMITTED", RENAME, other), (after, true), "A `{RENAME}`, B `{other}`");
+        assert_eq!(outcome_and_wait("READ COMMITTED", other, RENAME), (before, true), "A `{other}`, B `{RENAME}`");
+    }
+    // These have nothing to do with it.
+    for other in [
+        "DROP FUNCTION func(bigint)",
+        "ALTER FUNCTION func(bigint) RENAME TO g",
+        "CREATE FUNCTION func(int, int) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        "CREATE FUNCTION n() RETURNS int LANGUAGE sql AS 'SELECT func(1)'",
+        "CREATE VIEW n AS SELECT func(1::bigint)",
+        "INSERT INTO other VALUES (1)",
+    ] {
+        assert_eq!(outcome_and_wait("READ COMMITTED", RENAME, other), (Ok(()), false), "A `{RENAME}`, B `{other}`");
+        assert_eq!(outcome_and_wait("READ COMMITTED", other, RENAME), (Ok(()), false), "A `{other}`, B `{RENAME}`");
+    }
+}
+
+/// At the stricter levels too, when nothing one of them changed uses the other's function.
+#[test]
+fn unrelated_functions_renamed_or_moved_in_two_transactions_both_commit() {
+    let names = "SELECT string_agg(oid::regprocedure::text, ' ' ORDER BY oid) FROM pg_proc WHERE proname IN ('func', 'add', 'g', 'plus')";
+    for (a, b, expected) in [
+        (
+            "ALTER FUNCTION func(int) RENAME TO g",
+            "ALTER FUNCTION add(int, int) RENAME TO plus",
+            "g(integer) func(bigint) plus(integer,integer)",
+        ),
+        ("ALTER FUNCTION func(int) RENAME TO g", "ALTER FUNCTION func(bigint) RENAME TO g", "g(integer) g(bigint) add(integer,integer)"),
+        (
+            "ALTER FUNCTION func(int) SET SCHEMA se",
+            "ALTER FUNCTION add(int, int) RENAME TO plus",
+            "se.func(integer) func(bigint) plus(integer,integer)",
+        ),
+        (
+            "ALTER FUNCTION func(int) SET SCHEMA se",
+            "ALTER FUNCTION add(int, int) SET SCHEMA sc",
+            "se.func(integer) func(bigint) sc.add(integer,integer)",
+        ),
+    ] {
+        for level in ["READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE"] {
+            for (a, b) in [(a, b), (b, a)] {
+                let (_db, mut c, waited) = both_commit(level, a, b);
+                assert!(!waited, "{level}, A `{a}`, B `{b}`");
+                assert_eq!(texts(&mut c, names), [expected], "{level}, A `{a}`, B `{b}`");
+            }
+        }
+    }
+}
+
+/// Its old name, or that of another function renamed too, may be taken by then.
+#[test]
+fn a_renamed_function_and_its_name() {
+    for (a, b, expected) in [
+        (
+            "ALTER FUNCTION func(int) RENAME TO g; CREATE FUNCTION func(int) RETURNS int LANGUAGE sql AS 'SELECT 50'",
+            "CREATE VIEW n AS SELECT func(1)",
+            " SELECT g(1) AS func;",
+        ),
+        (
+            "ALTER FUNCTION func(int) RENAME TO t; ALTER FUNCTION func(bigint) RENAME TO g; ALTER FUNCTION add(int, int) RENAME TO func",
+            "CREATE VIEW n AS SELECT func(1), add(1, func(1::bigint))",
+            " SELECT t(1) AS func,\n    func(1, g((1)::bigint)) AS add;",
+        ),
+        (
+            "ALTER FUNCTION func(int) RENAME TO tmp; ALTER FUNCTION sc.twice(int) SET SCHEMA public; \
+             ALTER FUNCTION twice(int) RENAME TO func; ALTER FUNCTION tmp(int) RENAME TO twice",
+            "CREATE VIEW n AS SELECT func(1), sc.twice(2)",
+            " SELECT twice(1) AS func,\n    func(2) AS twice;",
+        ),
+    ] {
+        for (a, b) in [(a, b), (b, a)] {
+            let (_db, mut c, _) = both_commit("READ COMMITTED", a, b);
+            assert_eq!(texts(&mut c, "SELECT pg_get_viewdef('n')"), [expected], "A `{a}`, B `{b}`");
+        }
+    }
+    // Which overload a call is of depends on a type that only one transaction knows.
+    let (alter, create) = (
+        "ALTER FUNCTION func(int) RENAME TO g",
+        "CREATE TYPE pair AS (x int, y bigint); CREATE TABLE m (p pair); \
+         CREATE VIEW n AS SELECT func((p).x), func((p).y) AS b, func(u.x) AS c FROM m, unnest('{\"(3,4)\"}'::pair[]) u",
+    );
+    for (a, b) in [(alter, create), (create, alter)] {
+        let (_db, mut c, _) = both_commit("READ COMMITTED", a, b);
+        c.batch_execute("INSERT INTO m VALUES ('(5,6)')").expect("row");
+        assert_eq!(texts(&mut c, "SELECT concat_ws(' ', func, b, c) FROM n"), ["5 2 3"], "A `{a}`, B `{b}`");
+    }
+    // The table's definition changes with the name of the function, but its rows go on.
+    let setup_sql = format!("{OBJECTS}; ALTER TABLE other ALTER i SET DEFAULT func(4)");
+    for (a, b) in [
+        ("ALTER FUNCTION func(int) RENAME TO g", "INSERT INTO other DEFAULT VALUES; ALTER TABLE other ADD k int"),
+        ("INSERT INTO other DEFAULT VALUES; ALTER TABLE other ADD k int", "ALTER FUNCTION func(int) RENAME TO g"),
+    ] {
+        let (stmt, commit, _db, mut c) = race(&setup_sql, a, b, "CREATE TABLE zz_b (i int)");
+        assert_eq!(stmt.and(commit), Ok(()), "A `{a}`, B `{b}`");
+        assert_eq!(texts(&mut c, "INSERT INTO other DEFAULT VALUES RETURNING i::text"), ["4"], "A `{a}`, B `{b}`");
+        assert_eq!(
+            texts(&mut c, "SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'other'::regclass"),
+            ["g(4)"],
+            "A `{a}`, B `{b}`"
+        );
     }
 }
 

@@ -7,13 +7,13 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **13454 / 13454 records (100.0%)**.
+pgmem passes **13728 / 13728 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
 | catalog | 827 | 827 | 100.0% |
-| constraints | 463 | 463 | 100.0% |
-| ddl | 4471 | 4471 | 100.0% |
+| constraints | 498 | 498 | 100.0% |
+| ddl | 4710 | 4710 | 100.0% |
 | dml | 788 | 788 | 100.0% |
 | functions | 1471 | 1471 | 100.0% |
 | queries | 1873 | 1873 | 100.0% |
@@ -54,7 +54,7 @@ pgmem passes **13454 / 13454 records (100.0%)**.
 | constraints/deferred_triggers.slt | 95 | 95 | 100.0% |
 | constraints/exclude.slt | 20 | 20 | 100.0% |
 | constraints/fk_dependencies.slt | 42 | 42 | 100.0% |
-| constraints/foreign_keys.slt | 49 | 49 | 100.0% |
+| constraints/foreign_keys.slt | 84 | 84 | 100.0% |
 | constraints/include.slt | 16 | 16 | 100.0% |
 | constraints/key_types.slt | 34 | 34 | 100.0% |
 | constraints/keys_unique.slt | 32 | 32 | 100.0% |
@@ -87,6 +87,7 @@ pgmem passes **13454 / 13454 records (100.0%)**.
 | ddl/event_triggers.slt | 81 | 81 | 100.0% |
 | ddl/expression_deparse.slt | 116 | 116 | 100.0% |
 | ddl/function_dependents.slt | 128 | 128 | 100.0% |
+| ddl/function_renames.slt | 115 | 115 | 100.0% |
 | ddl/generated.slt | 23 | 23 | 100.0% |
 | ddl/identity.slt | 38 | 38 | 100.0% |
 | ddl/identity_alter_type.slt | 72 | 72 | 100.0% |
@@ -115,10 +116,12 @@ pgmem passes **13454 / 13454 records (100.0%)**.
 | ddl/statistics.slt | 50 | 50 | 100.0% |
 | ddl/temp_schema.slt | 4 | 4 | 100.0% |
 | ddl/text_search.slt | 53 | 53 | 100.0% |
+| ddl/transition_tables.slt | 71 | 71 | 100.0% |
 | ddl/trigger_metadata.slt | 202 | 202 | 100.0% |
 | ddl/trigger_missing_row.slt | 11 | 11 | 100.0% |
 | ddl/triggers.slt | 32 | 32 | 100.0% |
 | ddl/truncate_comment.slt | 14 | 14 | 100.0% |
+| ddl/type_users_functions.slt | 53 | 53 | 100.0% |
 | ddl/typed_tables.slt | 55 | 55 | 100.0% |
 | ddl/view_clauses.slt | 217 | 217 | 100.0% |
 | ddl/view_renamed_columns.slt | 27 | 27 | 100.0% |

@@ -109,7 +109,15 @@ impl Binder<'_> {
             let step_level = Level::new(Scope::default());
             let mut inner_ctx = ctx.from_item(&[&step_level]);
             let collations = base.columns.iter().map(|c| c.collation).collect();
-            let binding = CteBinding { name: cte.name.clone(), id, columns: columns.clone(), collations, no_returning: false };
+            let binding = CteBinding {
+                name: cte.name.clone(),
+                id,
+                columns: columns.clone(),
+                collations,
+                no_returning: false,
+                typmods: Vec::new(),
+                transition: false,
+            };
             inner_ctx.ctes.push(binding.clone());
             let step = self.bind_set_expr(right, &inner_ctx)?;
             if has_aggregate(&step.rel) {
@@ -150,7 +158,8 @@ impl Binder<'_> {
         let mut columns: Vec<(String, Type)> = bound.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect();
         rename_columns(&mut columns, &cte.columns, &cte.name)?;
         let collations = bound.columns.iter().map(|c| c.collation).collect();
-        let binding = CteBinding { name: cte.name.clone(), id, columns, collations, no_returning: false };
+        let binding =
+            CteBinding { name: cte.name.clone(), id, columns, collations, no_returning: false, typmods: Vec::new(), transition: false };
         Ok((CtePlan { id, plan: bound.rel, materialized: cte.materialized, recursive: None }, binding))
     }
 
@@ -374,6 +383,7 @@ impl Binder<'_> {
             let targets = locking.iter().flat_map(|l| l.of.iter().map(|n| n.base().to_owned())).collect();
             self.with_row_share(Some(targets), bind_from)?
         };
+        check_no_transition_locked(&s.from, locking, ctx)?;
         let lock_junk = lock_targets(&scope, locking)?;
         if let Some(l) = locking.first() {
             let what = if !matches!(s.distinct, ir::Distinct::All) {
@@ -1035,8 +1045,10 @@ impl Binder<'_> {
             && def.returns_set()
         {
             let alias_name = alias.map_or_else(|| name.to_owned(), |a| a.name.clone());
-            let mut cols: Vec<ScopeCol> =
-                crate::functions::result_columns(&def).into_iter().map(|(n, t)| ScopeCol::new(Some(alias_name.clone()), n, t)).collect();
+            let mut cols: Vec<ScopeCol> = crate::functions::result_columns(&def, name)
+                .into_iter()
+                .map(|(n, t)| ScopeCol::new(Some(alias_name.clone()), n, t))
+                .collect();
             if ordinality {
                 cols.push(ScopeCol::new(Some(alias_name.clone()), "ordinality", Type::Int8));
             }
@@ -1331,6 +1343,12 @@ impl Binder<'_> {
                 ..ScopeCol::new(Some(qualifier.clone()), n.clone(), t.clone())
             };
             let mut cols: Vec<ScopeCol> = cte.columns.iter().zip(&cte.collations).map(column).collect();
+            for (c, typmod) in cols.iter_mut().zip(&cte.typmods) {
+                c.typmod = *typmod;
+            }
+            if cte.transition {
+                self.transition_read.replace(Some(cte.name.clone()));
+            }
             if let Some(a) = alias {
                 apply_column_aliases(&mut cols, &a.columns, &a.name)?;
             }
@@ -2309,6 +2327,26 @@ fn lock_strength_name(l: &ir::LockClause) -> &'static str {
 
 fn lock_misuse(l: &ir::LockClause, what: &str) -> SqlError {
     SqlError::feature_not_supported(format!("{} is not allowed with {what}", lock_strength_name(l)))
+}
+
+/// Refuses a locking clause that names a transition table; one that names none passes over them.
+fn check_no_transition_locked(from: &[ir::TableRef], locking: &[ir::LockClause], ctx: &Ctx) -> SqlResult<()> {
+    fn table<'a>(t: &'a ir::TableRef, called: &str) -> Option<&'a ir::ObjectName> {
+        match t {
+            ir::TableRef::Table { name, alias, .. } => {
+                (alias.as_ref().map_or_else(|| name.base(), |a| a.name.as_str()) == called).then_some(name)
+            }
+            ir::TableRef::Join { left, right, .. } => table(left, called).or_else(|| table(right, called)),
+            ir::TableRef::Subquery { .. } | ir::TableRef::Function { .. } => None,
+        }
+    }
+    for l in locking {
+        let mut names = l.of.iter().filter_map(|n| from.iter().find_map(|t| table(t, n.base())));
+        if names.any(|n| n.0.len() == 1 && ctx.ctes.iter().rev().find(|c| c.name == n.base()).is_some_and(|c| c.transition)) {
+            return Err(SqlError::feature_not_supported(format!("{} cannot be applied to a named tuplestore", lock_strength_name(l))));
+        }
+    }
+    Ok(())
 }
 
 /// The `tableoid` and `ctid` columns of each table a locking clause applies to (all tables

@@ -28,7 +28,7 @@ pub use locks::Claim;
 pub use notify::{Notification, NotifyHub};
 pub use wait::WaitLimits;
 
-use pgmem_catalog::{Catalog, Oid, SchemaRename, SequenceDef, TableDef};
+use pgmem_catalog::{Catalog, FunctionRename, Oid, SchemaRename, SequenceDef, TableDef};
 use pgmem_types::{GroupKey, SqlError, SqlResult, Value, code};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -245,6 +245,8 @@ pub struct Database {
     definition_check: OnceLock<DefinitionCheck>,
     /// See [`Database::set_schema_rename`].
     schema_rename: OnceLock<SchemaRename>,
+    /// See [`Database::set_function_rename`].
+    function_rename: OnceLock<FunctionRename>,
 }
 
 /// Whether what `side` defined since `base` is as valid in `merged`: `(base, side, merged)`. It may give
@@ -308,6 +310,7 @@ impl Database {
             next_backend_pid: AtomicI32::new(FIRST_BACKEND_PID),
             definition_check: OnceLock::new(),
             schema_rename: OnceLock::new(),
+            function_rename: OnceLock::new(),
         }
     }
 
@@ -320,6 +323,11 @@ impl Database {
     /// Sets how a schema is renamed in the catalog of a transaction that goes on next to the rename.
     pub fn set_schema_rename(&self, rename: SchemaRename) {
         let _ = self.schema_rename.set(rename);
+    }
+
+    /// Sets how functions are renamed in the catalog of a transaction that goes on next to the rename.
+    pub fn set_function_rename(&self, rename: FunctionRename) {
+        let _ = self.function_rename.set(rename);
     }
 
     /// Registers a database name, allocating a stable server-local OID.
@@ -1147,6 +1155,13 @@ impl Txn {
             Some(Some([base, ours, theirs])) => (base, ours, theirs),
             Some(None) => return Err(concurrent_schema_change()),
         };
+        // At every level, each side goes on calling the functions the other renamed.
+        let renamed = db.function_rename.get().and_then(|rename| ours.follow_functions(base, theirs, *rename, strict));
+        let (base, ours, theirs): (&Catalog, &Catalog, &Catalog) = match &renamed {
+            None => (base, ours, theirs),
+            Some(Some([base, ours, theirs])) => (base, ours, theirs),
+            Some(None) => return Err(concurrent_schema_change()),
+        };
         let is_current = |name: &str| db.database_by_name(name).is_some_and(|(_, d)| Arc::ptr_eq(&d, db));
         // A backstop: the writers' relation locks keep others from changing these.
         let stale_rows = || self.changes.keys().any(|t| theirs.row_rules_changed(base, *t));
@@ -1931,6 +1946,12 @@ impl Txn {
         scan_with(&self.db.current(), &self.changes, table)
     }
 
+    /// Whether [`Txn::scan_current`] has row version `id`: false once this transaction replaced or
+    /// deleted it. Unlike [`Txn::self_modified`], it also takes versions newer than the snapshot.
+    pub fn has_current(&self, table: Oid, id: RowId) -> bool {
+        self.row_is_current(table, id) && !self.changes.get(&table).is_some_and(|c| c.deleted.contains(&id))
+    }
+
     /// The rows DDL checks against a new constraint, index or partition bound: the newest committed ones
     /// at every isolation level, as in PostgreSQL, since the snapshot of a stricter level may lack rows
     /// that would break it. The caller's relation lock keeps writers out until this transaction ends.
@@ -1965,6 +1986,13 @@ impl Txn {
     pub fn in_snapshot(&self, table: Oid, id: RowId) -> bool {
         self.changes.get(&table).is_some_and(|c| c.inserted.contains_key(&id))
             || self.base.tables.get(&table).is_some_and(|d| d.rows.contains_key(&id))
+    }
+
+    /// Whether this transaction wrote row version `id`, by an INSERT or UPDATE that is not undone. Not
+    /// a committed one that its ALTER TABLE only stored again ([`Txn::rewrite`]).
+    pub fn wrote_version(&self, table: Oid, id: RowId) -> bool {
+        self.changes.get(&table).is_some_and(|c| c.inserted.contains_key(&id))
+            && !self.base.tables.get(&table).is_some_and(|d| d.rows.contains_key(&id))
     }
 
     /// The rows of `table` this transaction wrote.

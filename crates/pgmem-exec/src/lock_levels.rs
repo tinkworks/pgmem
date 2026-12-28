@@ -230,7 +230,7 @@ fn table_of(catalog: &Catalog, name: &ir::ObjectName) -> Option<std::sync::Arc<T
 /// Those of [`ddl_locks`] a `CREATE TABLE` has when it waits for its name: the parents' and `LIKE`
 /// tables'. Postgres locks the default partition and the tables of foreign keys later.
 pub fn locks_before_name(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode)> {
-    let mut l = Locks { catalog, out: Vec::new() };
+    let mut l = Locks { catalog, out: Vec::new(), going: Vec::new() };
     if let Statement::CreateTable(ct) = stmt {
         l.parents(ct);
     }
@@ -239,7 +239,7 @@ pub fn locks_before_name(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, Table
 
 /// The locks a DDL statement takes on relations that exist before it runs.
 pub fn ddl_locks(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode)> {
-    let mut l = Locks { catalog, out: Vec::new() };
+    let mut l = Locks { catalog, out: Vec::new(), going: Vec::new() };
     match stmt {
         Statement::AlterTable(at) => l.alter_table(at),
         Statement::CreateTable(ct) => l.create_table(ct),
@@ -299,7 +299,19 @@ pub fn ddl_locks(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode
                 l.drop_types(&types);
             }
         }
-        Statement::Drop(d) => l.drop(&d.names, d.concurrently),
+        Statement::Drop(d) => {
+            l.drop(&d.names, d.concurrently);
+            if d.cascade && matches!(d.object_type, ir::ObjectType::Table | ir::ObjectType::View | ir::ObjectType::MaterializedView) {
+                // What uses the row types goes too.
+                let relations = d.names.iter().filter_map(|n| catalog.find_relation(n).ok().flatten());
+                let relations = relations.flat_map(|r| {
+                    let partitions = crate::readers::partitions(catalog, r.oid());
+                    [r.oid()].into_iter().chain(partitions.into_iter().map(|p| p.oid)).collect::<Vec<_>>()
+                });
+                let rowtypes: Vec<Oid> = relations.map(crate::catalog_views::rowtype_oid_of).collect();
+                l.drop_types(&rowtypes);
+            }
+        }
         Statement::DropCollation { names, cascade: true, .. } => l.drop_collations(names),
         Statement::DropFunction { items, cascade: true, kind, .. } => {
             let found = |(name, types): &(ir::ObjectName, Option<Vec<ir::TypeName>>)| {
@@ -332,6 +344,8 @@ pub fn ddl_locks(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode
 struct Locks<'a> {
     catalog: &'a Catalog,
     out: Vec<(Oid, TableLockMode)>,
+    /// The functions of a cascade whose users are locked already.
+    going: Vec<Oid>,
 }
 
 impl Locks<'_> {
@@ -504,13 +518,17 @@ impl Locks<'_> {
     fn drop_types(&mut self, types: &[Oid]) {
         let mut listed = Vec::new();
         types.iter().for_each(|t| crate::typeddl::listed_objects(self.catalog, *t, &[], &mut listed));
+        let mut functions = Vec::new();
         for (oid, column) in listed {
             if column != 0 {
                 self.lose_field(oid);
-            } else if self.catalog.table_by_oid(oid).is_some() {
+            } else if self.catalog.table_by_oid(oid).is_some() || self.catalog.views().any(|v| v.oid == oid) {
                 self.out.push((oid, ACCESS_EXCLUSIVE));
+            } else if self.catalog.function_by_oid(oid).is_some() {
+                functions.push(oid);
             }
         }
+        self.drop_functions(functions);
     }
 
     /// The table or composite type's relation `oid` loses a column or attribute.
@@ -553,6 +571,7 @@ impl Locks<'_> {
     /// constraints, indexes, triggers, policies and rules.
     fn drop_functions(&mut self, mut dropped: Vec<Oid>) {
         use crate::catalog_views as views;
+        dropped.retain(|f| !self.going.contains(f));
         if dropped.is_empty() {
             return;
         }
@@ -563,6 +582,7 @@ impl Locks<'_> {
         while let Some(i) = others.iter().position(|(_, uses)| uses.iter().any(|o| dropped.contains(o))) {
             dropped.push(others.swap_remove(i).0);
         }
+        self.going.extend(&dropped);
         let goes = |uses: Vec<Oid>| uses.iter().any(|o| dropped.contains(o));
         for t in catalog.tables() {
             if goes(views::functions_of_table(catalog, t)) {
