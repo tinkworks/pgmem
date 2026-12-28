@@ -171,6 +171,37 @@ fn on_conflict_refuses_deferrable_constraints() {
     refuses_deferrable(&mut c, "INSERT INTO x VALUES ('[1,2)') ON CONFLICT DO NOTHING", "x_r");
 }
 
+/// The arbiters of an insert through a partitioned table are the partition's indexes below that
+/// table's, not those the partition has of its own.
+#[test]
+fn on_conflict_through_a_partitioned_table_ignores_a_partitions_own_constraint() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE p (id int UNIQUE, v int) PARTITION BY RANGE (id);
+         CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10);
+         ALTER TABLE p1 ADD CONSTRAINT extra UNIQUE (id) DEFERRABLE;
+         CREATE TABLE m PARTITION OF p FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (id);
+         ALTER TABLE m ADD CONSTRAINT m_extra UNIQUE (id) DEFERRABLE;
+         CREATE TABLE m1 PARTITION OF m FOR VALUES FROM (10) TO (20);",
+    )
+    .expect("setup");
+    for id in [1, 11] {
+        for (clause, first, again) in
+            [("(id) DO NOTHING", 1, 0), ("(id) DO UPDATE SET v = 2", 1, 1), ("ON CONSTRAINT p_id_key DO NOTHING", 1, 0)]
+        {
+            let sql = format!("INSERT INTO p VALUES ({id}, 1) ON CONFLICT {clause}");
+            assert_eq!(c.execute(&sql, &[]).expect(&sql), first, "{sql}");
+            assert_eq!(c.execute(&sql, &[]).expect(&sql), again, "{sql}, again");
+            c.batch_execute("TRUNCATE p").expect("truncate");
+        }
+    }
+    // Every index of the partition is an arbiter without a target, and when it is the target itself.
+    refuses_deferrable(&mut c, "INSERT INTO p VALUES (1) ON CONFLICT DO NOTHING", "extra");
+    refuses_deferrable(&mut c, "INSERT INTO p1 VALUES (1) ON CONFLICT (id) DO NOTHING", "extra");
+    // `m`'s constraint is an arbiter of an insert through `m`, not through `p`.
+    refuses_deferrable(&mut c, "INSERT INTO m VALUES (11) ON CONFLICT (id) DO NOTHING", "m1_id_key1");
+}
+
 /// The arbiters are tried in the order of their OIDs, so a row that clashes with one before the
 /// deferrable constraint is skipped or updated.
 #[test]

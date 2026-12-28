@@ -4,7 +4,7 @@ use super::expr::output_name;
 use super::select::BoundQuery;
 use super::{Binder, Clause, Ctx, Level, Purpose, Scope, ScopeCol, coerce_assignment};
 use crate::plan::{Expr, OutCol, Rel, StoreStep, SubscriptPart};
-use pgmem_catalog::{ColumnDef, ConstraintKind, Identity, TableDef};
+use pgmem_catalog::{ColumnDef, ConstraintKind, Identity, IndexDef, TableDef};
 use pgmem_ir as ir;
 use pgmem_types::{SqlError, SqlResult, Type, code};
 use std::sync::Arc;
@@ -585,7 +585,15 @@ fn arbiters_for(b: &Binder, rules: &RowRules, table: &Arc<TableDef>, target: &ir
                 }
             };
             let matches = |u: &&UniqueCheck| (u.predicate.is_none() || u.predicate == selection) && same_keys(u);
-            let found: Vec<UniqueCheck> = rules.uniques.iter().filter(matches).cloned().collect();
+            // An insert through a partitioned table infers there: a partition's own indexes, below none
+            // of that table's, are no arbiters (`ExecInitPartitionInfo`).
+            let root = b.returning_root(table);
+            let inherited: Option<Vec<&str>> = root.as_ref().map(|r| {
+                let own = |i: &IndexDef| crate::partition_index::below(b.catalog, i.oid, table).map(|x| x.name.as_str());
+                r.indexes.iter().filter_map(own).collect()
+            });
+            let of_root = |u: &&UniqueCheck| inherited.as_ref().is_none_or(|names| names.contains(&u.name.as_str()));
+            let found: Vec<UniqueCheck> = rules.uniques.iter().filter(matches).filter(of_root).cloned().collect();
             // The planner looks for the indexes.
             if found.is_empty() && b.purpose.get() == Purpose::Run {
                 return Err(SqlError::new(
