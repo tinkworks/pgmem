@@ -1,0 +1,121 @@
+# Defaults that can never be stored: the planner folds them, so a statement fails that writes no row.
+
+statement ok
+CREATE TABLE t (a varchar(3) DEFAULT 'toolong', b int)
+
+statement error 22001 value too long for type character varying(3)
+INSERT INTO t(b) SELECT 1 WHERE false
+
+statement error 22001 value too long for type character varying(3)
+INSERT INTO t(b) VALUES (1)
+
+statement ok
+CREATE TABLE t2 (a numeric(3,1) DEFAULT 12345, b int)
+
+statement error 22003 numeric field overflow
+INSERT INTO t2(b) SELECT 1 WHERE false
+
+statement ok
+CREATE TABLE t3 (a smallint DEFAULT 100000, b int)
+
+statement error 22003 smallint out of range
+INSERT INTO t3(b) SELECT 1 WHERE false
+
+statement error 22003 smallint out of range
+MERGE INTO t3 USING (SELECT 1 AS x WHERE false) s ON t3.b=s.x WHEN NOT MATCHED THEN INSERT (b) VALUES (s.x)
+
+statement error 22003 smallint out of range
+MERGE INTO t3 USING (SELECT 1 AS x) s ON true WHEN MATCHED THEN UPDATE SET a=DEFAULT
+
+statement error 22003 smallint out of range
+UPDATE t3 SET a=DEFAULT WHERE false
+
+statement error 22003 smallint out of range
+UPDATE t3 SET a=DEFAULT
+
+statement ok
+CREATE TABLE t4 (a int DEFAULT 1/0, b int)
+
+statement error 22012 division by zero
+INSERT INTO t4(b) SELECT 1 WHERE false
+
+statement ok
+CREATE DOMAIN pos AS int CHECK (VALUE > 0)
+
+statement ok
+CREATE TABLE t5 (a pos DEFAULT -1, b int)
+
+statement ok
+INSERT INTO t5(b) SELECT 1 WHERE false
+
+statement ok
+CREATE TABLE t6 (a date DEFAULT now()+'1 day', b int)
+
+statement ok
+INSERT INTO t6(b) SELECT 1 WHERE false
+
+statement ok
+CREATE TABLE t7 (a varchar(3) DEFAULT 'too'||'long', b int)
+
+statement error 22001 value too long for type character varying(3)
+INSERT INTO t7(b) SELECT 1 WHERE false
+
+statement ok
+CREATE TABLE t8 (a smallint DEFAULT 99999::int, b int)
+
+statement ok
+PREPARE x AS INSERT INTO t8(b) SELECT 1 WHERE false
+
+statement error 22003 smallint out of range
+EXECUTE x
+
+statement ok
+CREATE TABLE t9 (a bit(3) DEFAULT B'11111', b int)
+
+statement error 22026 bit string length 5 does not match type bit(3)
+INSERT INTO t9(b) SELECT 1 WHERE false
+
+statement ok
+CREATE TABLE t10 (a varchar(3)[] DEFAULT '{toolong}', b int)
+
+statement error 22001 value too long for type character varying(3)
+INSERT INTO t10(b) SELECT 1 WHERE false
+
+statement ok
+CREATE TABLE t11 (a int CHECK (a>0) DEFAULT -5, b int)
+
+statement ok
+INSERT INTO t11(b) SELECT 1 WHERE false
+
+statement ok
+CREATE TABLE t12 (a int NOT NULL, b int)
+
+statement ok
+INSERT INTO t12(b) SELECT 1 WHERE false
+
+statement ok
+CREATE DOMAIN nn AS int NOT NULL
+
+statement ok
+CREATE TABLE t13 (a nn, b int)
+
+statement ok
+INSERT INTO t13(b) SELECT 1 WHERE false
+
+statement ok
+CREATE TABLE t14 (a timestamptz(0) DEFAULT '2020-01-01 00:00:00.6+00', b int, c char(2) DEFAULT 'abcd')
+
+statement error 22001 value too long for type character(2)
+INSERT INTO t14(b) SELECT 1 WHERE false
+
+statement ok
+INSERT INTO t14(b,c) SELECT 1,'x' WHERE false
+
+statement error 22001 value too long for type character varying(3)
+INSERT INTO t DEFAULT VALUES
+
+statement ok
+CREATE VIEW vv AS SELECT b FROM t
+
+statement error 22001 value too long for type character varying(3)
+INSERT INTO vv(b) SELECT 1 WHERE false

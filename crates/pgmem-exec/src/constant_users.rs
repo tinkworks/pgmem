@@ -84,7 +84,7 @@ impl Names<'_> {
         if let Some(m) = &t.matview {
             return self.query(&m.query, &m.constants);
         }
-        let columns = t.live_columns().flat_map(|(_, c)| c.generated.iter().chain(&c.default));
+        let columns = t.live_columns().flat_map(|(_, c)| c.generated.iter().chain(&c.default).chain(&c.own_default));
         let constraints = t.constraints.iter().flat_map(|c| match &c.kind {
             ConstraintKind::Check { expr } => vec![expr],
             ConstraintKind::Exclude { elements, predicate, .. } => elements.iter().map(|(e, _)| e).chain(predicate).collect(),

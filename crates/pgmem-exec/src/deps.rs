@@ -63,7 +63,7 @@ pub fn defaults_using_sequence(catalog: &Catalog, oid: Oid) -> Vec<(QualName, us
     let mut out = Vec::new();
     for t in catalog.tables() {
         for (i, c) in t.live_columns() {
-            if c.default.as_ref().is_some_and(|d| draws_from(d, oid)) {
+            if c.default.iter().chain(&c.own_default).any(|d| draws_from(d, oid)) {
                 out.push((t.qualified(), i));
             }
         }

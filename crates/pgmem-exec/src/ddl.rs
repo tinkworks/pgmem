@@ -1012,7 +1012,7 @@ pub(crate) fn rename_in_expr(e: &mut ir::Expr, table: &str, old: &str, new: &str
 fn rename_column_refs(def: &mut TableDef, cat: &mut Catalog, old: &str, new: &str) {
     let table = def.name.clone();
     for c in &mut def.columns {
-        if let Some(d) = &mut c.default {
+        for d in c.default.iter_mut().chain(&mut c.own_default) {
             rename_in_expr(d, &table, old, new);
         }
         if let Some(g) = &mut c.generated {
@@ -1182,7 +1182,7 @@ pub(crate) fn drop_objects(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state:
                         dropped.push(describe(x, txn.catalog()));
                         if let Some(t) = txn.catalog().table_q(&x.0).cloned() {
                             let mut def = (*t).clone();
-                            def.columns[x.1].default = None;
+                            def.columns[x.1].drop_written_default();
                             txn.catalog_mut().replace_table(&x.0, def);
                         }
                     }

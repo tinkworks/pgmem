@@ -349,11 +349,11 @@ pub fn alter_type(at: &ir::AlterType, txn: &mut Txn, binder: &Binder, env: &Sess
     }
     let key = QualName::new(&def.schema, &name);
     let type_oid = def.oid;
-    if let Some((from, to)) = renamed.filter(|(from, to)| from != to) {
+    if let Some((from, _)) = renamed.filter(|(from, to)| from != to) {
         let mut after = cat.clone();
         after.replace_type(&key, def.clone());
         let types = crate::usertypes::registry(&after, &std::collections::HashSet::new());
-        crate::enum_labels::rename_in_expressions(txn, type_oid, from, to, types);
+        crate::enum_labels::rename_in_expressions(txn, from, types);
     }
     txn.catalog_mut().replace_type(&key, def);
     if let Some(label_oid) = added {
@@ -857,7 +857,7 @@ fn own_dependents(cat: &Catalog, oid: Oid) -> Vec<(Dependent, Via)> {
             if let Some(arr) = mentions(&c.ty) {
                 let d = Dependent::Column { table: t.qualified(), table_oid: t.oid, slot, column: c.name.clone() };
                 if arr { via_array.push((d, Via::Array)) } else { direct.push((d, Via::Direct)) }
-            } else if let Some(arr) = c.default.as_ref().and_then(|e| names.expr(e)) {
+            } else if let Some(arr) = c.written_default().and_then(|e| names.expr(e)) {
                 let d = Dependent::Default { table: t.qualified(), table_oid: t.oid, slot, column: c.name.clone() };
                 if arr { via_array.push((d, Via::Array)) } else { direct.push((d, Via::Direct)) }
             }

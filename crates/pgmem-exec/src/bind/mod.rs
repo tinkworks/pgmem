@@ -27,6 +27,7 @@ pub(crate) use select::{dml_not_top_level, rename_columns};
 
 use crate::plan::{Expr, WinCall};
 use pgmem_catalog::{Catalog, Oid};
+use pgmem_types::datetime::IntervalRange;
 use pgmem_types::{SqlError, SqlResult, Type, code};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -1106,7 +1107,14 @@ fn resolve_type_name_inner(catalog: &Catalog, t: &pgmem_ir::TypeName) -> SqlResu
             i32::try_from(*n).unwrap_or(i32::MAX)
         }
         // Fractional-second precision: timestamp(3), time(0), ...
-        ("timestamp" | "timestamptz" | "time" | "timetz" | "interval", [p]) => i32::try_from(*p).unwrap_or(-1),
+        // More digits than there are get a warning in Postgres, and all of them.
+        ("interval", [p]) => IntervalRange::FULL.typmod(i32::try_from(*p).unwrap_or(6).min(6)),
+        ("interval", [fields, p]) => {
+            let precision = i32::try_from(*p).unwrap_or(6);
+            let precision = if precision == IntervalRange::FULL_PRECISION { precision } else { precision.min(6) };
+            IntervalRange(i32::try_from(*fields).unwrap_or(IntervalRange::FULL.0)).typmod(precision)
+        }
+        ("timestamp" | "timestamptz" | "time" | "timetz", [p]) => i32::try_from(*p).unwrap_or(-1),
         ("numeric" | "decimal", [p, s]) => {
             if *p < 1 || *p > 1000 {
                 return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, format!("NUMERIC precision {p} must be between 1 and 1000")));

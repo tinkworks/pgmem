@@ -1,6 +1,7 @@
 //! Casts and coercion rules (`pg_cast`).
 
 use pgmem_types::datetime::{DATE_INFINITY, DATE_NEG_INFINITY, END_TIMESTAMP, MIN_TIMESTAMP, TS_INFINITY, TS_NEG_INFINITY, USECS_PER_DAY};
+use pgmem_types::datetime::{IntervalRange, parse_interval_fields};
 use pgmem_types::{Numeric, RegKind, SqlError, SqlResult, Type, Value, code, text, zone};
 
 /// Midnight of a date (`date2timestamp`): dates go further than timestamps do.
@@ -126,6 +127,15 @@ pub fn cast_value(v: Value, to: &Type, typmod: i32) -> SqlResult<Value> {
     cast_value_ctx(v, to, typmod, true)
 }
 
+/// The value the text `s` is for a type with this modifier. Of all input functions only that of `interval`
+/// reads the text differently for it.
+pub fn decode(s: &str, to: &Type, typmod: i32) -> SqlResult<Value> {
+    match to {
+        Type::Interval => parse_interval_fields(s, IntervalRange::of_typmod(typmod).0).map(Value::Interval),
+        _ => text::decode(s, to),
+    }
+}
+
 pub fn cast_value_ctx(v: Value, to: &Type, typmod: i32, explicit: bool) -> SqlResult<Value> {
     if v.is_null() {
         return Ok(Value::Null);
@@ -166,6 +176,7 @@ pub fn cast_value_ctx(v: Value, to: &Type, typmod: i32, explicit: bool) -> SqlRe
             };
             return Ok(Value::Array(items.into_iter().map(element).collect::<SqlResult<_>>()?));
         }
+        (Value::Text(s), Type::Interval) => decode(&s, to, typmod)?,
         (v, _) => convert(v, to)?,
     };
     match (out, to) {
@@ -473,7 +484,12 @@ fn apply_typmod(v: Value, to: &Type, typmod: i32, explicit: bool) -> SqlResult<V
             })
         }
         (Value::Interval(iv), Type::Interval) => {
-            Ok(Value::Interval(pgmem_types::Interval { micros: round_micros(iv.micros, typmod & 0xFFFF), ..iv }))
+            let (fields, precision) = IntervalRange::of_typmod(typmod);
+            let iv = iv.restricted(fields);
+            if iv.is_infinite() {
+                return Ok(Value::Interval(iv));
+            }
+            Ok(Value::Interval(pgmem_types::Interval { micros: round_micros(iv.micros, precision), ..iv }))
         }
         (v, _) => Ok(v),
     }

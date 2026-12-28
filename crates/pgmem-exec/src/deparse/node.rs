@@ -359,7 +359,7 @@ pub(super) fn coerce(n: Node, to: &Type, typmod: i32, explicit: bool) -> Node {
         Node::Const { ty: Type::Unknown, value, .. } => {
             // Interval input applies the typmod itself; other types get a length coercion.
             if *to == Type::Interval && typmod >= 0 {
-                let read = |s: &str| text::encode(&crate::cast::cast_value(text::decode(s, to)?, to, typmod)?, to);
+                let read = |s: &str| text::encode(&crate::cast::cast_value(crate::cast::decode(s, to, typmod)?, to, typmod)?, to);
                 let value = value.map(|s| read(&s).unwrap_or(s));
                 return Node::Const { ty: to.clone(), typmod, value };
             }

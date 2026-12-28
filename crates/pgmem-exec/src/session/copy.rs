@@ -4,13 +4,16 @@
 //! validate and answer CopyInResponse, then (`copy_from`) with the data the client sent.
 
 use super::Session;
+use crate::bind::Binder;
 use crate::bind::ddl::{expr_is_volatile, expr_is_volatile_not_nextval};
 use crate::copy::{self, Field, Kind, Options, Verbosity};
 use crate::copy_rows::{CopyRows, Line, Source};
+use crate::eval::{EvalCtx, StatementState};
 use crate::session::{Notice, QueryResult};
 use pgmem_catalog::{Catalog, Relation, TableDef};
 use pgmem_ir::{self as ir, Statement};
 use pgmem_types::{Format, SqlError, SqlResult, Type, Value, code};
+use std::sync::Arc;
 
 /// A COPY FROM STDIN waiting for its data.
 #[derive(Clone, Debug)]
@@ -447,6 +450,14 @@ impl Session {
         rows: Vec<CopyRow>,
     ) -> SqlResult<QueryResult> {
         if rows.is_empty() {
+            // Postgres prepares the defaults of the other columns before it reads a row.
+            if let Some(txn) = &self.txn {
+                let catalog = self.catalog_snapshot();
+                let rules = Binder::new(&catalog, &[]).bind_row_rules(&Arc::new(t.clone()))?;
+                let given: Vec<&str> = cols.iter().map(|(n, _)| n.as_str()).collect();
+                let (env, state) = (self.env(), StatementState::default());
+                crate::dml::defaults::check_others(&rules, &given, &EvalCtx::new(txn, &[], &env, &state))?;
+            }
             return Ok(QueryResult { tag: "COPY 0".into(), ..Default::default() });
         }
         let (types, params, values) = values_list(&rows, cols, true);

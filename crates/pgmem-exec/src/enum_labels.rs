@@ -13,7 +13,7 @@ use crate::bind::{Binder, Ctx, Level, Purpose, Scope};
 use crate::plan::{self, Rel};
 use crate::policy_refs::RuleBody;
 use crate::stored_exprs::{self, Rewriter, Stored};
-use pgmem_catalog::{Catalog, Oid, TableDef, TypeDefKind};
+use pgmem_catalog::{Catalog, Oid, QualName, TableDef, TypeDef, TypeDefKind};
 use pgmem_ir::{Leaf, Query, Statement};
 use pgmem_storage::Txn;
 use pgmem_types::context;
@@ -164,7 +164,7 @@ pub(crate) fn constants_stay<S: Stored>(
         before == text::decode(s, ty).ok()
     };
     let mut all_stay = true;
-    let holds_one = |s: &str| labels.iter().any(|l| s.contains(l.as_str()));
+    let holds_one = |s: &str| labels.iter().any(|l| may_hold(s, l));
     let bound = rewrite_constants(catalog, &mut stored.clone(), params, holds_one, bind, |s, types| {
         all_stay &= types.iter().all(|ty| stays(s, ty));
         None
@@ -326,31 +326,36 @@ impl Rewriter for RegConstants<'_> {
     }
 }
 
+/// Enum labels that got other names, for the constants written with the old ones.
 struct Rename<'a> {
     /// The catalog before the rename.
     catalog: &'a Catalog,
-    enum_type: Type,
-    from: &'a str,
-    to: &'a str,
-    /// The session's context with the type as it is after the rename.
+    /// The labels, as they were.
+    from: &'a [&'a str],
+    /// The session's context with the types as they are after the rename.
     renamed: context::Context,
 }
 
 impl Rewriter for Rename<'_> {
-    /// Rewrites the constants of `stored` that hold the label.
+    /// Rewrites the constants of `stored` that hold a label.
     fn apply<S: Stored>(&self, stored: &mut S, bind: impl Fn(&Binder, &S) -> SqlResult<()>) {
-        let new_text = |s: &str, types: &[&Type]| types.iter().find_map(|ty| self.renamed_text(s, ty));
-        rewrite_constants(self.catalog, stored, &[], |s| s.contains(self.from), bind, new_text);
+        self.rewrite(stored, &[], bind);
+    }
+
+    fn body(&self, s: &mut Statement, params: &[Type], bind: impl Fn(&Binder, &Statement) -> SqlResult<()>) {
+        self.rewrite(s, params, bind);
     }
 }
 
 impl Rename<'_> {
-    /// The text of constant `s` of type `ty` after the rename, when that changes it.
+    fn rewrite<S: Stored>(&self, stored: &mut S, params: &[Type], bind: impl Fn(&Binder, &S) -> SqlResult<()>) {
+        let new_text = |s: &str, types: &[&Type]| types.iter().find_map(|ty| self.renamed_text(s, ty));
+        rewrite_constants(self.catalog, stored, params, |s| self.from.iter().any(|label| may_hold(s, label)), bind, new_text);
+    }
+
+    /// The text of constant `s` of type `ty` after the rename, when that changes it: what its value
+    /// prints as before and after.
     fn renamed_text(&self, s: &str, ty: &Type) -> Option<String> {
-        if *ty == self.enum_type {
-            return (s == self.from).then(|| self.to.to_owned());
-        }
-        // An array, composite or range of the enum: what its value prints as before and after.
         if !holds_labels(ty) {
             return None;
         }
@@ -364,17 +369,68 @@ impl Rename<'_> {
     }
 }
 
-/// Renames label `from` of the enum `oid` to `to` in the constants of every stored expression.
-/// `renamed` is the registry of types after the rename, which the catalog does not have yet.
-pub(crate) fn rename_in_expressions(txn: &mut Txn, oid: Oid, from: &str, to: &str, renamed: Arc<Registry>) {
+/// Whether the constant `s` can have `label` in it. In an array or a row, a label that holds quotes or
+/// backslashes has more of them, at each level.
+fn may_hold(s: &str, label: &str) -> bool {
+    let bare = |s: &str| s.replace(['"', '\\'], "");
+    s.contains(label) || bare(s).contains(&bare(label))
+}
+
+/// Renames label `from` of an enum in the constants of every stored expression. `renamed` is the registry
+/// of types after the rename, which the catalog does not have yet.
+pub(crate) fn rename_in_expressions(txn: &mut Txn, from: &str, renamed: Arc<Registry>) {
     let catalog = txn.catalog().clone();
-    let r = Rename {
-        catalog: &catalog,
-        enum_type: Type::Enum(oid),
-        from,
-        to,
-        renamed: context::Context { types: renamed, ..context::current() },
-    };
+    let r = Rename { catalog: &catalog, from: &[from], renamed: context::Context { types: renamed, ..context::current() } };
     let changes = stored_exprs::changes(&catalog, &r);
     stored_exprs::store(txn, changes);
+}
+
+/// The enums of `catalog` with a label that a string constant of `stmt` can hold: a prepared statement
+/// keeps them, to know its constants by ([`with_labels_of`]).
+pub(crate) fn enums_named(catalog: &Catalog, stmt: &Statement) -> Vec<Arc<TypeDef>> {
+    let mut enums = catalog.types().filter(|t| matches!(t.kind, TypeDefKind::Enum { .. })).peekable();
+    if enums.peek().is_none() {
+        return Vec::new();
+    }
+    let mut constants = Vec::new();
+    strings(&mut stmt.clone(), &mut |s| constants.push(s.clone()));
+    let named = |t: &&Arc<TypeDef>| {
+        let TypeDefKind::Enum { labels } = &t.kind else { return false };
+        labels.iter().any(|l| constants.iter().any(|s| may_hold(s, &l.label)))
+    };
+    if constants.is_empty() { Vec::new() } else { enums.filter(named).cloned().collect() }
+}
+
+/// `stmt`, prepared when its `enums` were as they are given, with the labels they have in `catalog`; None when
+/// it has no other ones. PostgreSQL's plan holds the values, whatever they are called by now.
+pub(crate) fn with_labels_of(
+    catalog: &Catalog,
+    enums: &[Arc<TypeDef>],
+    stmt: &Statement,
+    params: &[Type],
+    context: context::Context,
+) -> Option<Statement> {
+    let mut before = catalog.clone();
+    let mut from: Vec<&str> = Vec::new();
+    for old in enums {
+        let Some(now) = catalog.type_by_oid(old.oid) else { continue };
+        let (TypeDefKind::Enum { labels: had }, TypeDefKind::Enum { labels }) = (&old.kind, &now.kind) else { continue };
+        let renamed = |l: &&EnumLabel| labels.iter().any(|n| n.oid == l.oid && n.label != l.label);
+        let old_labels: Vec<&str> = had.iter().filter(renamed).map(|l| l.label.as_str()).collect();
+        if !old_labels.is_empty() {
+            from.extend(old_labels);
+            before.replace_type(&QualName::new(&now.schema, &now.name), TypeDef { kind: old.kind.clone(), ..TypeDef::clone(now) });
+        }
+    }
+    if from.is_empty() {
+        return None;
+    }
+    let none = std::collections::HashSet::new();
+    let types = crate::usertypes::registry(&before, &none);
+    let renamed = context::Context { types: crate::usertypes::registry(catalog, &none), ..context.clone() };
+    let _guard = context::enter(context::Context { types, ..context });
+    let mut stmt = stmt.clone();
+    let rename = Rename { catalog: &before, from: &from, renamed };
+    rename.rewrite(&mut stmt, params, |b, s| crate::functions::bind_statement(b, s, Purpose::Read));
+    Some(stmt)
 }

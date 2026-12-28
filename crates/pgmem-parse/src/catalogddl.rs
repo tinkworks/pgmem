@@ -82,6 +82,19 @@ pub(crate) fn comment(p: &mut Parser, target: CommentTarget, name: ObjectName) -
     Ok(Statement::Comment { target, name, text })
 }
 
+/// The objects whose comment is parsed here because sqlparser takes no `$$...$$` for its text.
+const COMMENT_ON: &[(&str, CommentTarget)] = &[
+    ("COMMENT ON TABLE", CommentTarget::Table),
+    ("COMMENT ON COLUMN", CommentTarget::Column),
+    ("COMMENT ON VIEW", CommentTarget::View),
+    ("COMMENT ON MATERIALIZED VIEW", CommentTarget::MaterializedView),
+    ("COMMENT ON SEQUENCE", CommentTarget::Sequence),
+    ("COMMENT ON INDEX", CommentTarget::Index),
+    ("COMMENT ON SCHEMA", CommentTarget::Schema),
+    ("COMMENT ON TYPE", CommentTarget::Type),
+    ("COMMENT ON DOMAIN", CommentTarget::Domain),
+];
+
 pub(crate) fn try_parse(p: &mut Parser) -> Result<Option<Statement>, ParserError> {
     Ok(Some(if eat(p, "CREATE COLLATION") {
         create_collation(p)?
@@ -91,6 +104,9 @@ pub(crate) fn try_parse(p: &mut Parser) -> Result<Option<Statement>, ParserError
         let if_exists = eat(p, "IF EXISTS");
         let names = list(p, any_name)?;
         Statement::DropCollation { names, if_exists, cascade: behavior(p) }
+    } else if let Some((_, target)) = COMMENT_ON.iter().find(|(words, _)| eat(p, words)) {
+        let name = any_name(p)?;
+        comment(p, target.clone(), name)?
     } else if eat(p, "COMMENT ON COLLATION") {
         let name = any_name(p)?;
         comment(p, CommentTarget::Collation, name)?

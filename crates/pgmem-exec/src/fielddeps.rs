@@ -445,7 +445,7 @@ fn table_users(old: &TableDef, new: &TableDef, out: &mut Vec<FieldUser>) {
         if c.generated != now.generated {
             out.push(FieldUser::Generated { table: table(), column: c.name.clone(), table_oid: old.oid });
         }
-        if c.default != now.default {
+        if c.default != now.default || c.own_default != now.own_default {
             out.push(FieldUser::Object(Node::Default((old.oid, slot))));
         }
     }

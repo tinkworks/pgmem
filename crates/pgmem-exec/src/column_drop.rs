@@ -411,7 +411,7 @@ impl Node {
         let column = |(table, slot): Column| cat.table_by_oid(table).and_then(|t| t.columns.get(slot)).filter(|c| !c.dropped);
         match self {
             Node::Column(c) => column(c).is_some(),
-            Node::Default(c) => column(c).is_some_and(|c| c.default.is_some()),
+            Node::Default(c) => column(c).is_some_and(|c| c.written_default().is_some()),
             Node::Sequence(_) | Node::Index(_) => true,
             Node::View(_) | Node::MatView(_) => self.view(cat).is_some(),
             Node::Policy(oid) => cat.policies().any(|p| p.oid == oid),
@@ -490,7 +490,7 @@ impl Node {
             Node::Column(_) | Node::Sequence(_) | Node::Index(_) => {}
             Node::Default((table, slot)) => {
                 if let Some(mut def) = txn.catalog().table_by_oid(table).map(|t| (**t).clone()) {
-                    def.columns[slot].default = None;
+                    def.columns[slot].drop_written_default();
                     let name = def.qualified();
                     txn.catalog_mut().replace_table(&name, def);
                 }
