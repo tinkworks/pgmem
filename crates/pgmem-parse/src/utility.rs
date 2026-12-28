@@ -181,8 +181,8 @@ pub(crate) fn try_parse(p: &mut Parser) -> Result<Option<Utility>, ParserError> 
         p.next_token();
         return set_constraints(p).map(Some);
     }
-    // `ALTER SEQUENCE name OWNER TO role` is parsed with the other OWNER TO forms.
-    if word_at(p, 0, "ALTER") && word_at(p, 1, "SEQUENCE") && !sequence_owner_to_ahead(p) {
+    // `ALTER SEQUENCE name OWNER TO role` and `SET SCHEMA` are parsed with those of other objects.
+    if word_at(p, 0, "ALTER") && word_at(p, 1, "SEQUENCE") && !sequence_owner_or_schema_ahead(p) {
         p.next_token();
         p.next_token();
         return alter_sequence(p).map(Some);
@@ -503,13 +503,13 @@ fn set_constraints(p: &mut Parser) -> Result<Utility, ParserError> {
     Ok(Utility::SetConstraints { names, deferred })
 }
 
-/// `ALTER SEQUENCE [IF EXISTS] name OWNER TO ...`.
-fn sequence_owner_to_ahead(p: &Parser) -> bool {
+/// `ALTER SEQUENCE [IF EXISTS] name {OWNER TO | SET SCHEMA} ...`.
+fn sequence_owner_or_schema_ahead(p: &Parser) -> bool {
     let mut n = if word_at(p, 2, "IF") && word_at(p, 3, "EXISTS") { 5 } else { 3 };
     while p.peek_nth_token(n).token == Token::Period {
         n += 2;
     }
-    word_at(p, n, "OWNER") && word_at(p, n + 1, "TO")
+    (word_at(p, n, "OWNER") && word_at(p, n + 1, "TO")) || (word_at(p, n, "SET") && word_at(p, n + 1, "SCHEMA"))
 }
 
 /// `ALTER CONSTRAINT cname [[NOT] DEFERRABLE] [INITIALLY {DEFERRED | IMMEDIATE}]`.

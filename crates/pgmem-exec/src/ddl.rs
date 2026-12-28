@@ -185,7 +185,7 @@ pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &Sessi
     let constants = crate::enum_labels::names_reg_objects(stmt, binder.catalog);
     let result = run_ddl(stmt, txn, binder, env, state)?;
     if constants {
-        crate::enum_labels::store_definition_constants(binder.catalog, txn);
+        crate::enum_labels::store_definition_constants(binder.catalog, txn)?;
     }
     if shared {
         crate::usertypes::qualify_shared_functions(txn);
@@ -214,15 +214,16 @@ fn run_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &SessionEnv, s
         Statement::CreateTable(ct) if ct.as_query.is_some() => crate::ddl_views::create_table_as(ct, txn, binder, env, state),
         Statement::CreateTable(ct) if ct.options.partition_of.is_some() => crate::partition::create_partition(ct, txn, binder, env, state),
         Statement::CreateTable(ct) => {
-            let Some(CreateTablePlan { mut table, sequences, comments, statistics, inherit }) =
+            let Some(CreateTablePlan { mut table, mut sequences, comments, statistics, inherit }) =
                 bind::bind_create_table(binder, ct, state, true)?
             else {
                 let name = ct.name.base();
                 return Ok(notice("CREATE TABLE", code::DUPLICATE_TABLE, format!("relation \"{name}\" already exists, skipping")));
             };
             let cat = txn.catalog_mut();
-            for mut seq in sequences {
-                seq.oid = cat.alloc_oid();
+            sequences.iter_mut().for_each(|seq| seq.oid = cat.alloc_oid());
+            bind::ddl::own_sequences(&mut table, &sequences);
+            for seq in sequences {
                 cat.create_sequence(seq)?;
             }
             assign_oids(cat, &mut table);
@@ -449,19 +450,16 @@ pub(crate) fn alter_table_action(
             }
             Ok(current.clone())
         }
-        AlterOutcome::Replace { def, rename_from, sequences, validate } => {
+        AlterOutcome::Replace { def, rename_from, mut sequences, validate } => {
             if retype {
                 crate::rowtype_deps::check_alter(txn.catalog(), &table, action)?;
                 column_view_dependencies(txn, &table, action)?;
             }
             let mut def = *def;
             assign_oids(txn.catalog_mut(), &mut def);
-            let mut renamed_seqs = Vec::new();
-            for mut seq in sequences {
-                seq.oid = txn.catalog_mut().alloc_oid();
-                renamed_seqs.push(seq);
-            }
-            for seq in renamed_seqs {
+            sequences.iter_mut().for_each(|seq| seq.oid = txn.catalog_mut().alloc_oid());
+            bind::ddl::own_sequences(&mut def, &sequences);
+            for seq in sequences {
                 txn.catalog_mut().create_sequence(seq)?;
             }
             if let ir::AlterTableAction::RenameColumn { old, new } = action {
@@ -1557,6 +1555,34 @@ pub(crate) fn schema_lines(cat: &Catalog, env: &SessionEnv, schema: &str, droppi
     out
 }
 
+/// What goes with a schema.
+enum Member {
+    /// An object in it, as `DROP SCHEMA ... CASCADE` reports it.
+    Object(String),
+    /// A definition elsewhere that names the schema in a constant, and what depends on that.
+    Users(Vec<crate::catalog_views::Dependent>),
+}
+
+/// The members of `schema`, by age. What is in `dropping` does not count as a user.
+fn members(
+    cat: &Catalog,
+    env: &SessionEnv,
+    dependencies: &crate::catalog_views::Dependencies,
+    schema: &str,
+    dropping: &[QualName],
+) -> Vec<(pgmem_catalog::Oid, Member)> {
+    let mut out: Vec<_> = schema_members(cat, schema).into_iter().map(|(oid, label)| (oid, Member::Object(label))).collect();
+    if let Some(def) = cat.schema(schema)
+        && !crate::constant_users::ConstantUsers::of(cat, &[def.oid]).is_empty()
+    {
+        let is_part =
+            |u: &crate::catalog_views::Dependent| container(cat, env, u).is_none_or(|c| c.schema == schema || dropping.contains(&c));
+        out.extend(dependencies.naming_schema(def.oid, is_part).into_iter().map(|(oid, users)| (oid, Member::Users(users))));
+    }
+    out.sort_by_key(|(oid, _)| *oid);
+    out
+}
+
 /// The lines for one object of a schema, and what else uses it (see [`outside_users`]).
 type MemberUsers = (Vec<String>, Vec<crate::catalog_views::Dependent>);
 
@@ -1573,14 +1599,15 @@ fn schema_users(
     let mut used = Vec::new();
     let mut seen = Vec::new();
     let mut groups = Vec::new();
-    let members = schema_members(cat, schema);
+    let members = members(cat, env, &dependencies, schema, dropping);
     // What the lines of the schema's types and of the row types of listed readers name, columns
     // included. (A column has its relation's OID, which stands for the relation in `seen`.)
     let mut listed = Vec::new();
-    for (oid, _) in members.iter().filter(|(oid, _)| cat.type_by_oid(*oid).is_some()) {
+    let objects = || members.iter().filter(|(_, m)| matches!(m, Member::Object(_)));
+    for (oid, _) in objects().filter(|(oid, _)| cat.type_by_oid(*oid).is_some()) {
         crate::typeddl::listed_objects(cat, *oid, dropping, &mut listed);
     }
-    for (oid, _) in &members {
+    for (oid, _) in objects() {
         crate::typeddl::with_extension(*oid, || {
             for ty in crate::extensions::types_of(cat, *oid) {
                 crate::typeddl::listed_objects(cat, ty.oid(), dropping, &mut listed);
@@ -1588,16 +1615,22 @@ fn schema_users(
         });
     }
     for (oid, member) in members.into_iter().rev() {
-        let mut lines = vec![format!("{member} depends on schema {schema}")];
-        let before = seen.len();
-        lines.extend(crate::readers::more_user_lines(cat, oid, dropping, &mut seen));
-        for reader in &seen[before..] {
-            crate::typeddl::listed_objects(cat, crate::catalog_views::rowtype_oid_of(*reader), dropping, &mut listed);
-        }
-        let mut users = outside_users(cat, env, &dependencies, schema, oid, dropping);
-        if !users.is_empty() {
-            used.push(oid);
-        }
+        let (lines, mut users) = match member {
+            Member::Users(users) => (Vec::new(), users),
+            Member::Object(member) => {
+                let mut lines = vec![format!("{member} depends on schema {schema}")];
+                let before = seen.len();
+                lines.extend(crate::readers::more_user_lines(cat, oid, dropping, &mut seen));
+                for reader in &seen[before..] {
+                    crate::typeddl::listed_objects(cat, crate::catalog_views::rowtype_oid_of(*reader), dropping, &mut listed);
+                }
+                let users = outside_users(cat, env, &dependencies, schema, oid, dropping);
+                if !users.is_empty() {
+                    used.push(oid);
+                }
+                (lines, users)
+            }
+        };
         users.retain(|u| !listed.contains(&(u.oid, u.sub)) && (u.sub != 0 || !seen.contains(&u.oid)));
         seen.extend(users.iter().filter(|u| u.sub == 0).map(|u| u.oid));
         listed.extend(users.iter().map(|u| (u.oid, u.sub)));
@@ -1630,8 +1663,23 @@ pub(crate) fn drop_schema_cascade(
 ) -> SqlResult<Vec<String>> {
     let mut groups = Vec::new();
     let (_, silent, used) = schema_users(txn.catalog(), env, schema, dropping);
-    for (oid, member) in schema_members(txn.catalog(), schema).into_iter().rev() {
-        let mut dropped = vec![member];
+    let all = {
+        let cat = txn.catalog();
+        members(cat, env, &crate::catalog_views::Dependencies::new(cat, env), schema, dropping)
+    };
+    for (oid, member) in all.into_iter().rev() {
+        let mut dropped = match member {
+            Member::Object(member) => vec![member],
+            Member::Users(mut users) => {
+                // Without those that went with a newer one.
+                let named: Vec<_> = txn.catalog().schema(schema).map(|s| s.oid).into_iter().collect();
+                let left = crate::catalog_views::dependents_of(txn.catalog(), env, crate::catalog_views::NAMESPACE_CLASS_OID, &named);
+                users.retain(|u| left.iter().any(|l| (l.class, l.oid, l.sub) == (u.class, u.oid, u.sub)));
+                groups.push(users.iter().filter(|u| !silent.contains(&(u.oid, u.sub))).map(|u| u.label.clone()).collect());
+                crate::collation::drop_with_users(&[], &users, txn, env, state)?;
+                continue;
+            }
+        };
         let extension = txn.catalog().extensions().find(|e| e.oid == oid).map(|e| e.name.clone());
         if let Some(name) = extension {
             dropped.extend(crate::extensions::drop_one(&name, true, dropping, txn, env, state)?);
@@ -1730,11 +1778,16 @@ pub(crate) fn drop_schemas(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state:
             }
             return Err(pgmem_catalog::undefined_schema(&schema));
         }
-        if !schema_members(txn.catalog(), &schema).is_empty() {
-            if !d.cascade {
-                return Err(dependents_error("schema", &schema, schema_lines(txn.catalog(), env, &schema, &dropping).join("\n")));
+        if d.cascade {
+            let dropped = drop_schema_cascade(txn, &schema, &dropping, env, state)?;
+            if !dropped.is_empty() {
+                notices.push(cascade_notice(&dropped));
             }
-            notices.push(cascade_notice(&drop_schema_cascade(txn, &schema, &dropping, env, state)?));
+        } else {
+            let lines = schema_lines(txn.catalog(), env, &schema, &dropping);
+            if !lines.is_empty() {
+                return Err(dependents_error("schema", &schema, lines.join("\n")));
+            }
         }
         txn.catalog_mut().drop_schema(&schema);
     }
@@ -1811,23 +1864,6 @@ pub(crate) fn alter_schema(name: &str, rename_to: &str, txn: &mut Txn) -> SqlRes
 pub(crate) fn rename_schema(cat: &mut Catalog, name: &str, rename_to: &str) -> SqlResult<()> {
     cat.rename_schema(name, rename_to)?;
     cat.rewrite_schema_refs(name, rename_to);
-    // Stored references (serial defaults) name the schema.
-    let tables: Vec<TableDef> = cat.tables().filter(|t| t.schema == rename_to).map(|t| (**t).clone()).collect();
-    for mut t in tables {
-        for c in &mut t.columns {
-            if let Some(ir::Expr::Function(f)) = &mut c.default
-                && f.name.base() == "nextval"
-                && let Some(ir::Expr::Literal(ir::Literal::String(s))) = f.args.first_mut()
-                && let Ok(parts) = crate::reg::parse_qualified(s)
-                && parts.len() == 2
-                && parts[0] == name
-            {
-                *s = format!("{}.{}", crate::funcs::string::quote_ident(rename_to), crate::funcs::string::quote_ident(&parts[1]));
-            }
-        }
-        let key = t.qualified();
-        cat.replace_table(&key, t);
-    }
     Ok(())
 }
 
@@ -1841,6 +1877,20 @@ pub(crate) fn set_schema(kind: ObjectType, name: &ir::ObjectName, if_exists: boo
         ObjectType::Domain => "ALTER DOMAIN",
         _ => "ALTER TYPE",
     };
+    // `AlterTableNamespace` looks at the relation before the schema.
+    let is_relation = matches!(kind, ObjectType::Sequence | ObjectType::Table);
+    match is_relation.then(|| txn.catalog().lookup_relation(name)).transpose()?.flatten() {
+        Some(Relation::Sequence(s)) => {
+            if let Some((table, _)) = &s.owned_by {
+                return Err(SqlError::feature_not_supported("cannot move an owned sequence into another schema")
+                    .with_detail(format!("Sequence \"{}\" is linked to table \"{table}\".", s.name)));
+            }
+        }
+        Some(rel) if kind == ObjectType::Sequence => {
+            return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is not a sequence", rel.name())));
+        }
+        _ => {}
+    }
     let target = txn.catalog().target_schema(schema, name.base())?;
     if matches!(kind, ObjectType::Type | ObjectType::Domain) {
         let def = txn
@@ -1887,7 +1937,6 @@ pub(crate) fn set_schema(kind: ObjectType, name: &ir::ObjectName, if_exists: boo
                 moved.schema = target.clone();
                 txn.catalog_mut().replace_sequence(&key, moved);
                 crate::body_moves::follow_relation(txn, &key, &target);
-                retarget_nextval(&mut def, &key, &target);
             }
             txn.catalog_mut().replace_table(&old, def);
             // Foreign keys elsewhere follow the table.
@@ -1917,9 +1966,6 @@ pub(crate) fn set_schema(kind: ObjectType, name: &ir::ObjectName, if_exists: boo
             crate::typeddl::rewrite_type_refs(txn, &old.schema, &old.name, &target, &old.name);
         }
         Relation::Sequence(s) => {
-            if s.owned_by.is_some() {
-                return Err(SqlError::feature_not_supported("cannot move an owned sequence into another schema"));
-            }
             let mut def = (*s).clone();
             def.schema.clone_from(&target);
             txn.catalog_mut().replace_sequence(&old, def);
@@ -1930,21 +1976,6 @@ pub(crate) fn set_schema(kind: ObjectType, name: &ir::ObjectName, if_exists: boo
     }
     crate::body_moves::follow_relation(txn, &old, &target);
     Ok(tag(tag_name))
-}
-
-/// Points `nextval('schema.seq')` defaults at a sequence's new schema.
-fn retarget_nextval(def: &mut TableDef, seq: &QualName, schema: &str) {
-    for c in &mut def.columns {
-        if let Some(ir::Expr::Function(f)) = &mut c.default
-            && f.name.base() == "nextval"
-            && let Some(ir::Expr::Literal(ir::Literal::String(s))) = f.args.first_mut()
-            && let Ok(parts) = crate::reg::parse_qualified(s)
-            && parts.last() == Some(&seq.name)
-            && (parts.len() == 1 || parts[0] == seq.schema)
-        {
-            *s = format!("{}.{}", crate::funcs::string::quote_ident(schema), crate::funcs::string::quote_ident(&seq.name));
-        }
-    }
 }
 
 #[allow(dead_code)]

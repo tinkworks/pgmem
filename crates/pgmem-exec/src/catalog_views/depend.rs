@@ -85,8 +85,10 @@ struct Refs {
     cols: Vec<(Oid, i32)>,
     funcs: Vec<Oid>,
     types: Vec<Oid>,
-    /// User collations named by COLLATE.
+    /// User collations named by COLLATE or a `regcollation` constant.
     collations: Vec<Oid>,
+    /// Schemas named by `regnamespace` constants.
+    schemas: Vec<Oid>,
     /// Constraints named by ON CONFLICT.
     constraints: Vec<Oid>,
 }
@@ -98,7 +100,25 @@ impl Refs {
         other.funcs.into_iter().for_each(|x| push(&mut self.funcs, x));
         other.types.into_iter().for_each(|x| push(&mut self.types, x));
         other.collations.into_iter().for_each(|x| push(&mut self.collations, x));
+        other.schemas.into_iter().for_each(|x| push(&mut self.schemas, x));
         other.constraints.into_iter().for_each(|x| push(&mut self.constraints, x));
+    }
+
+    /// Adds the user object that a constant names, if it is one of these.
+    fn constant(&mut self, catalog: &Catalog, o: Oid) -> bool {
+        let to = if catalog.function_by_oid(o).is_some() {
+            &mut self.funcs
+        } else if catalog.type_by_oid(o).is_some() || matches!(Type::from_oid(o), Some(Type::Composite(_))) {
+            &mut self.types
+        } else if catalog.collation_by_oid(o).is_some() {
+            &mut self.collations
+        } else if catalog.schema_by_oid(o).is_some() {
+            &mut self.schemas
+        } else {
+            return false;
+        };
+        push(to, o);
+        true
     }
 }
 
@@ -562,8 +582,8 @@ impl<'a> Analyzer<'a> {
         let mut calls: Vec<ir::FunctionCall> = Vec::new();
         let mut casts: Vec<(ir::TypeName, Option<String>)> = Vec::new();
         let mut collations: Vec<ir::ObjectName> = Vec::new();
-        // Of `regtype` constants.
-        let mut types: Vec<Oid> = Vec::new();
+        // What constants stored as OIDs name.
+        let mut constants: Vec<Oid> = Vec::new();
         e.walk(&mut |x| match x {
             ir::Expr::Column(parts) => columns.push(parts.clone()),
             ir::Expr::FieldAccess { expr, field } => {
@@ -575,9 +595,9 @@ impl<'a> Analyzer<'a> {
             ir::Expr::Cast { expr, ty } => casts.push((ty.clone(), string_literal(expr).map(str::to_owned))),
             ir::Expr::TypedString { ty, value } => {
                 casts.push((ty.clone(), Some(value.clone())));
-                types.extend(crate::reg::stored_type_oid(value));
+                constants.extend(crate::reg::stored_oid(value));
             }
-            ir::Expr::Literal(ir::Literal::String(s)) => types.extend(crate::reg::stored_type_oid(s)),
+            ir::Expr::Literal(ir::Literal::String(s)) => constants.extend(crate::reg::stored_oid(s)),
             ir::Expr::Collate { collation, .. } => collations.push(collation.clone()),
             _ => {}
         });
@@ -604,7 +624,9 @@ impl<'a> Analyzer<'a> {
             }
             _ => {}
         });
-        types.into_iter().for_each(|o| push(&mut self.refs.types, o));
+        for o in constants {
+            self.refs.constant(self.catalog, o);
+        }
         for (ty, literal) in &casts {
             self.cast(ty, literal.as_deref());
         }
@@ -843,11 +865,11 @@ fn trigger_when_refs(catalog: &Catalog, t: &pgmem_catalog::TriggerDef) -> Refs {
     })
 }
 
-/// The user functions and types a trigger's WHEN condition references (what `DROP FUNCTION` and
-/// `DROP TYPE` are refused for).
+/// The user functions a trigger's WHEN condition references, and the types, collations and schemas (what
+/// `DROP FUNCTION`, `DROP TYPE`, ... are refused for).
 pub(crate) fn trigger_when_users(catalog: &Catalog, t: &pgmem_catalog::TriggerDef) -> (Vec<Oid>, Vec<Oid>) {
     let refs = trigger_when_refs(catalog, t);
-    (refs.funcs, refs.types)
+    (refs.funcs, [refs.types, refs.collations, refs.schemas].concat())
 }
 
 /// What a policy's expression references. The functions are those it was analyzed with.
@@ -881,11 +903,7 @@ fn rule_refs(catalog: &Catalog, r: &pgmem_catalog::RuleDef) -> (Refs, Refs) {
             push(&mut a.refs.rels, table.oid);
         }
         for o in &r.constants {
-            if catalog.function_by_oid(*o).is_some() {
-                push(&mut a.refs.funcs, *o);
-            } else if catalog.type_by_oid(*o).is_some() {
-                push(&mut a.refs.types, *o);
-            }
+            a.refs.constant(catalog, *o);
         }
         let mut actions = std::mem::take(&mut a.refs);
         r.condition.iter().for_each(|e| a.expr(e, &levels));
@@ -903,11 +921,11 @@ pub(crate) fn rule_reads_column(catalog: &Catalog, r: &pgmem_catalog::RuleDef, r
     [actions, condition].iter().any(|refs| refs.cols.contains(&(rel, attnum(slot))))
 }
 
-/// The types rule `r` names or has constants of.
-pub(crate) fn rule_types(catalog: &Catalog, r: &pgmem_catalog::RuleDef) -> Vec<Oid> {
-    let (mut actions, condition) = rule_refs(catalog, r);
-    condition.types.into_iter().for_each(|t| push(&mut actions.types, t));
-    actions.types
+/// The types, collations and schemas rule `r` names or has constants of.
+pub(crate) fn rule_objects(catalog: &Catalog, r: &pgmem_catalog::RuleDef) -> Vec<Oid> {
+    let (mut refs, condition) = rule_refs(catalog, r);
+    refs.extend(condition);
+    [refs.types, refs.collations, refs.schemas].concat()
 }
 
 /// Whether policy `p` reads the column in `slot` of relation `rel`.
@@ -968,6 +986,9 @@ impl Deps {
         for c in &refs.collations {
             push(&mut targets, (Addr(COLLATION_CLASS_OID, *c, 0), deptype));
         }
+        for s in &refs.schemas {
+            push(&mut targets, (Addr(NAMESPACE_CLASS_OID, *s, 0), deptype));
+        }
         for c in &refs.constraints {
             push(&mut targets, (Addr(CONSTRAINT_CLASS_OID, *c, 0), deptype));
         }
@@ -1012,13 +1033,7 @@ impl Deps {
         let r = Addr(REWRITE_CLASS_OID, rule_oid(rel), 0);
         self.add(r, Addr(CLASS_CLASS_OID, rel, 0), 'i');
         for o in constants {
-            if catalog.function_by_oid(*o).is_some() {
-                push(&mut refs.funcs, *o);
-            } else if catalog.type_by_oid(*o).is_some() || matches!(Type::from_oid(*o), Some(Type::Composite(_))) {
-                push(&mut refs.types, *o);
-            } else if catalog.schema_by_oid(*o).is_some() {
-                self.add(r, Addr(NAMESPACE_CLASS_OID, *o, 0), 'n');
-            } else {
+            if !refs.constant(catalog, *o) {
                 push(&mut refs.rels, *o);
             }
         }
@@ -1243,11 +1258,13 @@ fn routine_deps(m: &Model, d: &mut Deps) {
                 push(&mut refs.types, o);
             }
         }
-        // Of what a SQL-standard body uses, only the functions and `regtype` constants are recorded.
+        // Of what a SQL-standard body uses, only the functions and the constants stored as OIDs are recorded.
         for mut statement in f.sql_body.iter().flat_map(|b| &b.statements).cloned() {
             statement.walk_leaves_mut(&mut |leaf| {
                 if let ir::Leaf::String(s) = leaf {
-                    crate::reg::stored_type_oid(s).into_iter().for_each(|o| push(&mut refs.types, o));
+                    crate::reg::stored_oid(s).into_iter().for_each(|o| {
+                        refs.constant(catalog, o);
+                    });
                 }
             });
         }
@@ -1430,12 +1447,7 @@ impl<'a> Dependencies<'a> {
     /// it: the last object's dependents first, one that depends on several with the first of them.
     /// Objects that go silently with another one (a column's index, a view's rule) are left out.
     pub(crate) fn of(&self, class: Oid, objects: &[Oid]) -> Vec<Dependent> {
-        let m = &self.model;
-        let edges = self.edges.get_or_init(|| {
-            let mut edges = dependencies(m);
-            edges.extend(attribute_readers(m.catalog));
-            edges
-        });
+        let edges = self.edges();
         let mut walk = Walk { edges, path: Vec::new(), found: Vec::new() };
         let roots: Vec<Addr> = objects.iter().map(|o| Addr(class, *o, 0)).collect();
         for root in &roots {
@@ -1445,15 +1457,51 @@ impl<'a> Dependencies<'a> {
                 walk.found.push(Found { object: *root, on: *root, silent: false });
             }
         }
-        let whole = |a: Addr| walk.found.iter().any(|f| a.2 != 0 && f.object == Addr(a.0, a.1, 0));
+        self.shown(&walk.found, &roots)
+    }
+
+    fn edges(&self) -> &[(Addr, Addr, char)] {
+        self.edges.get_or_init(|| {
+            let mut edges = dependencies(&self.model);
+            edges.extend(attribute_readers(self.model.catalog));
+            edges
+        })
+    }
+
+    /// What names schema `schema` in a constant, unless `is_part` says that it is in the schema or goes anyway:
+    /// each with what depends on it, the oldest first, and the OID that says how old it is (a default's is that
+    /// of its table). Of what depends on several, the newest lists it.
+    pub(crate) fn naming_schema(&self, schema: Oid, is_part: impl Fn(&Dependent) -> bool) -> Vec<(Oid, Vec<Dependent>)> {
+        let (edges, on) = (self.edges(), Addr(NAMESPACE_CLASS_OID, schema, 0));
+        let mut walk = Walk { edges, path: vec![on], found: Vec::new() };
+        let mut out = Vec::new();
+        for (object, silent, _) in walk.next(on) {
+            let start = walk.found.len();
+            let label = describe_object(&self.model, object.0, object.1, object.2).unwrap_or_default();
+            if !is_part(&Dependent { class: object.0, oid: object.1, sub: object.2, label, on: String::new() }) {
+                walk.visit(object, on, silent);
+                let mut users = self.shown(&walk.found[start..], &[]);
+                users.retain(|u| !is_part(u));
+                let of_column = |e: &&(Addr, Addr, char)| object.0 == ATTRDEF_CLASS_OID && e.0 == object && e.1.0 == CLASS_CLASS_OID;
+                let age = edges.iter().find(of_column).map_or(object.1, |(_, table, _)| table.1);
+                out.push((age, users));
+            }
+        }
+        out.reverse();
+        out
+    }
+
+    /// Those of `found` that are reported, in that order.
+    fn shown(&self, found: &[Found], roots: &[Addr]) -> Vec<Dependent> {
+        let (m, edges) = (&self.model, self.edges());
+        let whole = |a: Addr| found.iter().any(|f| a.2 != 0 && f.object == Addr(a.0, a.1, 0));
         let describe = |a: Addr| describe_object(m, a.0, a.1, a.2).unwrap_or_default();
         // A partition's index, constraint or trigger goes silently with the parent's, when that is dropped too.
         let with_parent = |a: Addr| {
             let mut parents = edges.iter().filter(|(from, _, d)| *from == a && *d == 'P').map(|(_, to, _)| *to);
-            parents.any(|p| walk.found.iter().any(|f| f.object == p))
+            parents.any(|p| found.iter().any(|f| f.object == p))
         };
-        let shown =
-            walk.found.iter().rev().filter(|f| !f.silent && !roots.contains(&f.object) && !whole(f.object) && !with_parent(f.object));
+        let shown = found.iter().rev().filter(|f| !f.silent && !roots.contains(&f.object) && !whole(f.object) && !with_parent(f.object));
         shown
             .map(|f| Dependent { class: f.object.0, oid: f.object.1, sub: f.object.2, label: describe(f.object), on: describe(f.on) })
             .collect()
@@ -1629,7 +1677,8 @@ impl Walk<'_> {
         }
     }
 
-    fn dependents(&mut self, on: Addr) {
+    /// What depends on `on`, the newest first, whether it goes silently, and through which part of it.
+    fn next(&self, on: Addr) -> Vec<(Addr, bool, Addr)> {
         let mut next: Vec<(Addr, bool, Addr)> = Vec::new();
         for (from, to, deptype) in self.edges {
             let same = to.0 == on.0 && to.1 == on.1 && (on.2 == 0 || to.2 == on.2);
@@ -1646,8 +1695,12 @@ impl Walk<'_> {
         // Another column of the same relation (a generated one) goes on its own.
         next.retain(|(a, _, _)| (a.0, a.1) != (on.0, on.1) || (on.2 != 0 && a.2 != 0 && a.2 != on.2));
         next.sort_by_cached_key(|(a, _, from)| self.order(if from.0 == ATTRDEF_CLASS_OID { *from } else { *a }));
+        next
+    }
+
+    fn dependents(&mut self, on: Addr) {
         self.path.push(on);
-        for (object, silent, _) in next {
+        for (object, silent, _) in self.next(on) {
             self.visit(object, on, silent);
         }
         self.path.pop();

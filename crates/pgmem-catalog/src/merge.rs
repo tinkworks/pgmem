@@ -34,15 +34,16 @@
 //!
 //! REPEATABLE READ and SERIALIZABLE transactions keep the catalog of their snapshot until COMMIT, so
 //! what their statements read can be long out of date. They commit as if they had run before theirs
-//! (`strict`), which needs the two sides to be [`independent`]: besides the rules above, neither
-//! changed a relation, type or cast that the other's changes refer to, by OID or by name (added indexes
-//! aside), or a type that a type, column or function they refer to is made of, they did not both attach
-//! something to one parent, neither changed the triggers of a table the other attached a partition to,
-//! the owner of an object the other granted something on, or default privileges for objects like one
-//! the other created (unless it only added some), neither took a child or partition from a table that
-//! the other changed or refers to with a foreign key, and they did not both change role members or the
-//! grants of one object. Everything else is `40001`. Failing too often costs a test a retry; committing
-//! a catalog or rows no serial order could produce is worse.
+//! (`strict`), which needs the two sides to be [`independent`]: besides the rules above, neither changed a
+//! relation, type or cast that the other's changes refer to, by OID or by name (added indexes aside, and
+//! the new name or schema of a sequence that is referred to by OID), or a type that a type, column or
+//! function they refer to is made of, they did not both attach something to one parent, neither changed the
+//! triggers of a table the other attached a partition to, the owner of an object the other granted
+//! something on, or default privileges for objects like one the other created (unless it only added some),
+//! neither took a child or partition from a table that the other changed or refers to with a foreign key,
+//! and they did not both change role members or the grants of one object. Everything else is `40001`.
+//! Failing too often costs a test a retry; committing a catalog or rows no serial order could produce is
+//! worse.
 //!
 //! Independent of all but changed default privileges is a theirs that only added objects that refer to
 //! nothing outside themselves, and nothing else (every other field must be equal to the base):
@@ -428,8 +429,8 @@ struct Closed<'a> {
     functions: HashSet<&'a str>,
     /// Names of user types, tables and views: a type name that is one is not built in.
     types: HashSet<&'a str>,
-    /// Sequences added together with the tables.
-    sequences: HashSet<&'a str>,
+    /// The OIDs of sequences added together with the tables.
+    sequences: HashSet<Oid>,
 }
 
 impl Closed<'_> {
@@ -442,10 +443,7 @@ impl Closed<'_> {
     fn own_sequence(&self, arg: &Expr) -> bool {
         match arg {
             Expr::Cast { expr, .. } => self.own_sequence(expr),
-            Expr::Literal(Literal::String(s)) => {
-                let last = s.rsplit('.').next().unwrap_or(s).trim_matches('"');
-                self.sequences.contains(last)
-            }
+            Expr::Literal(Literal::String(s)) => s.parse().is_ok_and(|oid| self.sequences.contains(&oid)),
             _ => false,
         }
     }
@@ -669,7 +667,7 @@ fn only_closed_additions(base: &Catalog, cur: &Catalog) -> bool {
             .chain(c_views.keys().map(|k| k.name.as_str()))
             .chain(extension_objects.types.iter().map(|(_, n)| n.as_str()))
             .collect(),
-        sequences: new_sequences.iter().map(|k| k.name.as_str()).collect(),
+        sequences: new_sequences.iter().map(|k| c_sequences[k].oid).collect(),
     };
     let table_names: BTreeSet<&QualName> = new_tables.iter().collect();
     let mut new_oids = BTreeSet::new();
@@ -753,7 +751,15 @@ impl Touched {
             out.acl.insert(b.oid);
         }
         for (b, _) in replaced(&base.sequences, &side.sequences) {
-            out.relation(b.oid, QualName::new(&b.schema, &b.name));
+            let name = QualName::new(&b.schema, &b.name);
+            let named = |s: &SequenceDef| SequenceDef { schema: b.schema.clone(), name: b.name.clone(), ..s.clone() };
+            if side.sequences.values().any(|s| s.oid == b.oid && named(s) == **b) {
+                // Expressions hold its OID, so only what names it notices another name or schema.
+                out.names.insert(b.name.clone());
+                out.relations.insert(name);
+            } else {
+                out.relation(b.oid, name);
+            }
         }
         for (b, now) in replaced(&base.types, &side.types) {
             out.oids.insert(b.oid);
@@ -1620,12 +1626,13 @@ impl Catalog {
         reg && named
     }
 
-    /// The types, functions and schemas of `before` that are gone here.
+    /// The types, functions, schemas and collations of `before` that are gone here.
     pub fn lost_objects(&self, before: &Catalog) -> Vec<Oid> {
         let types = replaced(&before.types, &self.types).map(|(b, _)| b.oid).filter(|oid| self.type_by_oid(*oid).is_none());
         let functions = replaced(&before.functions, &self.functions).filter(|(_, now)| now.is_none()).map(|(b, _)| b.oid);
         let schemas = replaced(&before.schemas, &self.schemas).map(|(b, _)| b.oid).filter(|oid| self.schema_by_oid(*oid).is_none());
-        types.chain(functions).chain(schemas).collect()
+        let collations = replaced(&before.collations, &self.collations).filter(|(_, now)| now.is_none()).map(|(b, _)| b.oid);
+        types.chain(functions).chain(schemas).chain(collations).collect()
     }
 
     /// The tables and views of `before` that are gone here.

@@ -1,0 +1,1636 @@
+# `regnamespace` and `regcollation` constants in definitions: they are the OID of the schema or collation, so it
+# can't be dropped without them, and they follow it when it is renamed or moved (#404). A `regrole` constant is
+# refused, as roles belong to the whole cluster.
+
+statement ok
+CREATE TABLE t (i int, j text); CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; CREATE SCHEMA home
+
+statement ok
+CREATE VIEW defs AS SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT pg_get_ruledef(oid) FROM pg_rewrite WHERE rulename = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind IN ('v', 'm')
+
+statement ok
+CREATE VIEW uses AS SELECT pg_describe_object(classid, objid, objsubid) AS object, pg_describe_object(refclassid, refobjid, refobjsubid) AS uses, deptype FROM pg_depend WHERE refclassid = 'pg_namespace'::regclass AND refobjid IN (SELECT oid FROM pg_namespace WHERE nspname = 's') OR refclassid = 'pg_collation'::regclass AND refobjid IN (SELECT oid FROM pg_collation WHERE collname = 'co')
+
+statement ok
+CREATE SCHEMA s; CREATE TABLE n (i int, r regnamespace DEFAULT 's')
+
+query
+SELECT object, uses, deptype FROM uses ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+default value for column r of table n | schema s | n
+
+statement error 2BP01 cannot drop schema s because other objects depend on it
+DROP SCHEMA s
+
+statement ok
+ALTER SCHEMA s RENAME TO s2; CREATE SCHEMA s
+
+query
+SELECT def FROM defs
+----
+def:text
+'s2'::regnamespace
+
+statement ok
+DROP SCHEMA s; DROP SCHEMA s2 CASCADE
+
+query
+SELECT def FROM defs
+----
+def:text
+
+statement ok
+DROP TABLE IF EXISTS n
+
+statement ok
+CREATE COLLATION home.co FROM "C"; CREATE TABLE n (i int, r regcollation DEFAULT 'home.co')
+
+query
+SELECT object, uses, deptype FROM uses ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+default value for column r of table n | collation home.co | n
+
+statement error 2BP01 cannot drop collation home.co because other objects depend on it
+DROP COLLATION home.co
+
+statement ok
+ALTER COLLATION home.co RENAME TO co2; CREATE COLLATION home.co FROM "C"
+
+query
+SELECT def FROM defs
+----
+def:text
+'home.co2'::regcollation
+
+statement ok
+ALTER COLLATION home.co2 SET SCHEMA public
+
+query
+SELECT def FROM defs
+----
+def:text
+'co2'::regcollation
+
+statement ok
+DROP COLLATION home.co; DROP COLLATION co2 CASCADE
+
+query
+SELECT def FROM defs
+----
+def:text
+
+statement ok
+DROP TABLE IF EXISTS n
+
+statement ok
+CREATE SCHEMA s; CREATE TABLE n (i int, r text DEFAULT 's'::regnamespace::text)
+
+query
+SELECT object, uses, deptype FROM uses ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+default value for column r of table n | schema s | n
+
+statement error 2BP01 cannot drop schema s because other objects depend on it
+DROP SCHEMA s
+
+statement ok
+ALTER SCHEMA s RENAME TO s2; CREATE SCHEMA s
+
+query
+SELECT def FROM defs
+----
+def:text
+('s2'::regnamespace)::text
+
+statement ok
+DROP SCHEMA s; DROP SCHEMA s2 CASCADE
+
+query
+SELECT def FROM defs
+----
+def:text
+
+statement ok
+DROP TABLE IF EXISTS n
+
+statement ok
+CREATE COLLATION home.co FROM "C"; CREATE TABLE n (i int, r text DEFAULT 'home.co'::regcollation::text)
+
+query
+SELECT object, uses, deptype FROM uses ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+default value for column r of table n | collation home.co | n
+
+statement error 2BP01 cannot drop collation home.co because other objects depend on it
+DROP COLLATION home.co
+
+statement ok
+ALTER COLLATION home.co RENAME TO co2; CREATE COLLATION home.co FROM "C"
+
+query
+SELECT def FROM defs
+----
+def:text
+('home.co2'::regcollation)::text
+
+statement ok
+ALTER COLLATION home.co2 SET SCHEMA public
+
+query
+SELECT def FROM defs
+----
+def:text
+('co2'::regcollation)::text
+
+statement ok
+DROP COLLATION home.co; DROP COLLATION co2 CASCADE
+
+query
+SELECT def FROM defs
+----
+def:text
+
+statement ok
+DROP TABLE IF EXISTS n
+
+statement ok
+CREATE SCHEMA s; CREATE TABLE n (i int, r oid DEFAULT regnamespace 's')
+
+query
+SELECT object, uses, deptype FROM uses ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+default value for column r of table n | schema s | n
+
+statement error 2BP01 cannot drop schema s because other objects depend on it
+DROP SCHEMA s
+
+statement ok
+ALTER SCHEMA s RENAME TO s2; CREATE SCHEMA s
+
+query
+SELECT def FROM defs
+----
+def:text
+'s2'::regnamespace
+
+statement ok
+DROP SCHEMA s; DROP SCHEMA s2 CASCADE
+
+query
+SELECT def FROM defs
+----
+def:text
+
+statement ok
+DROP TABLE IF EXISTS n
+
+statement ok
+CREATE COLLATION home.co FROM "C"; CREATE TABLE n (i int, r oid DEFAULT regcollation 'home.co')
+
+query
+SELECT object, uses, deptype FROM uses ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+default value for column r of table n | collation home.co | n
+
+statement error 2BP01 cannot drop collation home.co because other objects depend on it
+DROP COLLATION home.co
+
+statement ok
+ALTER COLLATION home.co RENAME TO co2; CREATE COLLATION home.co FROM "C"
+
+query
+SELECT def FROM defs
+----
+def:text
+'home.co2'::regcollation
+
+statement ok
+ALTER COLLATION home.co2 SET SCHEMA public
+
+query
+SELECT def FROM defs
+----
+def:text
+'co2'::regcollation
+
+statement ok
+DROP COLLATION home.co; DROP COLLATION co2 CASCADE
+
+query
+SELECT def FROM defs
+----
+def:text
+
+statement ok
+DROP TABLE IF EXISTS n
+
+statement ok
+CREATE SCHEMA s; CREATE TABLE n (i int, r regnamespace[] DEFAULT ARRAY['s'::regnamespace])
+
+query
+SELECT object, uses, deptype FROM uses ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+default value for column r of table n | schema s | n
+
+statement error 2BP01 cannot drop schema s because other objects depend on it
+DROP SCHEMA s
+
+statement ok
+ALTER SCHEMA s RENAME TO s2; CREATE SCHEMA s
+
+query
+SELECT def FROM defs
+----
+def:text
+ARRAY['s2'::regnamespace]
+
+statement ok
+DROP SCHEMA s; DROP SCHEMA s2 CASCADE
+
+query
+SELECT def FROM defs
+----
+def:text
+
+statement ok
+DROP TABLE IF EXISTS n
+
+statement ok
+CREATE COLLATION home.co FROM "C"; CREATE TABLE n (i int, r regcollation[] DEFAULT ARRAY['home.co'::regcollation])
+
+query
+SELECT object, uses, deptype FROM uses ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+default value for column r of table n | collation home.co | n
+
+statement error 2BP01 cannot drop collation home.co because other objects depend on it
+DROP COLLATION home.co
+
+statement ok
+ALTER COLLATION home.co RENAME TO co2; CREATE COLLATION home.co FROM "C"
+
+query
+SELECT def FROM defs
+----
+def:text
+ARRAY['home.co2'::regcollation]
+
+statement ok
+ALTER COLLATION home.co2 SET SCHEMA public
+
+query
+SELECT def FROM defs
+----
+def:text
+ARRAY['co2'::regcollation]
+
+statement ok
+DROP COLLATION home.co; DROP COLLATION co2 CASCADE
+
+query
+SELECT def FROM defs
+----
+def:text
+
+statement ok
+DROP TABLE IF EXISTS n
+
+statement ok
+CREATE SCHEMA s; CREATE TABLE n (i int, r regnamespace[] DEFAULT '{s}')
+
+query
+SELECT object, uses, deptype FROM uses ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+
+statement ok
+ALTER SCHEMA s RENAME TO s2; CREATE SCHEMA s
+
+query
+SELECT def FROM defs
+----
+def:text
+'{s2}'::regnamespace[]
+
+statement ok
+DROP SCHEMA s; DROP SCHEMA s2 CASCADE
+
+statement ok
+DROP TABLE IF EXISTS n
+
+statement ok
+CREATE COLLATION home.co FROM "C"; CREATE TABLE n (i int, r regcollation[] DEFAULT '{home.co}')
+
+query
+SELECT object, uses, deptype FROM uses ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+
+statement ok
+ALTER COLLATION home.co RENAME TO co2; CREATE COLLATION home.co FROM "C"
+
+query
+SELECT def FROM defs
+----
+def:text
+'{home.co2}'::regcollation[]
+
+statement ok
+ALTER COLLATION home.co2 SET SCHEMA public
+
+query
+SELECT def FROM defs
+----
+def:text
+'{co2}'::regcollation[]
+
+statement ok
+DROP COLLATION home.co; DROP COLLATION co2 CASCADE
+
+statement ok
+DROP TABLE IF EXISTS n
+
+statement ok
+CREATE SCHEMA s; CREATE TABLE n (r regnamespace, CONSTRAINT nc CHECK (r <> 's'::regnamespace))
+
+query
+SELECT object, uses, deptype FROM uses ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+constraint nc on table n | schema s | n
+
+statement error 2BP01 cannot drop schema s because other objects depend on it
+DROP SCHEMA s
+
+statement ok
+ALTER SCHEMA s RENAME TO s2; CREATE SCHEMA s
+
+query
+SELECT def FROM defs
+----
+def:text
+CHECK (((r)::oid <> ('s2'::regnamespace)::oid))
+
+statement ok
+DROP SCHEMA s; DROP SCHEMA s2 CASCADE
+
+query
+SELECT def FROM defs
+----
+def:text
+
+statement ok
+DROP TABLE IF EXISTS n
+
+statement ok
+CREATE COLLATION home.co FROM "C"; CREATE TABLE n (r regcollation, CONSTRAINT nc CHECK (r <> 'home.co'::regcollation))
+
+query
+SELECT object, uses, deptype FROM uses ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+constraint nc on table n | collation home.co | n
+
+statement error 2BP01 cannot drop collation home.co because other objects depend on it
+DROP COLLATION home.co
+
+statement ok
+ALTER COLLATION home.co RENAME TO co2; CREATE COLLATION home.co FROM "C"
+
+query
+SELECT def FROM defs
+----
+def:text
+CHECK (((r)::oid <> ('home.co2'::regcollation)::oid))
+
+statement ok
+ALTER COLLATION home.co2 SET SCHEMA public
+
+query
+SELECT def FROM defs
+----
+def:text
+CHECK (((r)::oid <> ('co2'::regcollation)::oid))
+
+statement ok
+DROP COLLATION home.co; DROP COLLATION co2 CASCADE
+
+query
+SELECT def FROM defs
+----
+def:text
+
+statement ok
+DROP TABLE IF EXISTS n
+
+statement ok
+CREATE SCHEMA s; CREATE TABLE n (r regnamespace, CONSTRAINT nx EXCLUDE USING btree ((r = 's'::regnamespace) WITH =))
+
+query
+SELECT object, uses, deptype FROM uses ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+index nx | schema s | n
+
+statement error 2BP01 cannot drop schema s because other objects depend on it
+DROP SCHEMA s
+
+statement ok
+ALTER SCHEMA s RENAME TO s2; CREATE SCHEMA s
+
+query
+SELECT def FROM defs
+----
+def:text
+EXCLUDE USING btree ((((r)::oid = ('s2'::regnamespace)::oid)) WITH =)
+
+statement ok
+DROP SCHEMA s; DROP SCHEMA s2 CASCADE
+
+query
+SELECT def FROM defs
+----
+def:text
+
+statement ok
+DROP TABLE IF EXISTS n
+
+statement ok
+CREATE COLLATION home.co FROM "C"; CREATE TABLE n (r regcollation, CONSTRAINT nx EXCLUDE USING btree ((r = 'home.co'::regcollation) WITH =))
+
+query
+SELECT object, uses, deptype FROM uses ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+index nx | collation home.co | n
+
+statement error 2BP01 cannot drop collation home.co because other objects depend on it
+DROP COLLATION home.co
+
+statement ok
+ALTER COLLATION home.co RENAME TO co2; CREATE COLLATION home.co FROM "C"
+
+query
+SELECT def FROM defs
+----
+def:text
+EXCLUDE USING btree ((((r)::oid = ('home.co2'::regcollation)::oid)) WITH =)
+
+statement ok
+ALTER COLLATION home.co2 SET SCHEMA public
+
+query
+SELECT def FROM defs
+----
+def:text
+EXCLUDE USING btree ((((r)::oid = ('co2'::regcollation)::oid)) WITH =)
+
+statement ok
+DROP COLLATION home.co; DROP COLLATION co2 CASCADE
+
+query
+SELECT def FROM defs
+----
+def:text
+
+statement ok
+DROP TABLE IF EXISTS n
+
+statement ok
+CREATE SCHEMA s; CREATE TABLE n (r regnamespace, g bool GENERATED ALWAYS AS (r = 's'::regnamespace) STORED)
+
+query
+SELECT object, uses, deptype FROM uses ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+default value for column g of table n | schema s | n
+
+statement error 2BP01 cannot drop schema s because other objects depend on it
+DROP SCHEMA s
+
+statement ok
+ALTER SCHEMA s RENAME TO s2; CREATE SCHEMA s
+
+query
+SELECT def FROM defs
+----
+def:text
+((r)::oid = ('s2'::regnamespace)::oid)
+
+statement ok
+DROP SCHEMA s; DROP SCHEMA s2 CASCADE
+
+query
+SELECT def FROM defs
+----
+def:text
+
+statement ok
+DROP TABLE IF EXISTS n
+
+statement ok
+CREATE COLLATION home.co FROM "C"; CREATE TABLE n (r regcollation, g bool GENERATED ALWAYS AS (r = 'home.co'::regcollation) STORED)
+
+query
+SELECT object, uses, deptype FROM uses ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+default value for column g of table n | collation home.co | n
+
+statement error 2BP01 cannot drop collation home.co because other objects depend on it
+DROP COLLATION home.co
+
+statement ok
+ALTER COLLATION home.co RENAME TO co2; CREATE COLLATION home.co FROM "C"
+
+query
+SELECT def FROM defs
+----
+def:text
+((r)::oid = ('home.co2'::regcollation)::oid)
+
+statement ok
+ALTER COLLATION home.co2 SET SCHEMA public
+
+query
+SELECT def FROM defs
+----
+def:text
+((r)::oid = ('co2'::regcollation)::oid)
+
+statement ok
+DROP COLLATION home.co; DROP COLLATION co2 CASCADE
+
+query
+SELECT def FROM defs
+----
+def:text
+
+statement ok
+DROP TABLE IF EXISTS n
+
+statement ok
+CREATE SCHEMA s; CREATE TABLE n (r regnamespace) PARTITION BY LIST ((r = 's'::regnamespace))
+
+query
+SELECT object, uses, deptype FROM uses ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+table n | schema s | n
+
+statement error 2BP01 cannot drop schema s because other objects depend on it
+DROP SCHEMA s
+
+statement ok
+ALTER SCHEMA s RENAME TO s2; CREATE SCHEMA s
+
+query
+SELECT def FROM defs
+----
+def:text
+LIST ((((r)::oid = ('s2'::regnamespace)::oid)))
+
+statement ok
+DROP SCHEMA s; DROP SCHEMA s2 CASCADE
+
+query
+SELECT def FROM defs
+----
+def:text
+
+statement ok
+DROP TABLE IF EXISTS n
+
+statement ok
+CREATE COLLATION home.co FROM "C"; CREATE TABLE n (r regcollation) PARTITION BY LIST ((r = 'home.co'::regcollation))
+
+query
+SELECT object, uses, deptype FROM uses ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+table n | collation home.co | n
+
+statement error 2BP01 cannot drop collation home.co because other objects depend on it
+DROP COLLATION home.co
+
+statement ok
+ALTER COLLATION home.co RENAME TO co2; CREATE COLLATION home.co FROM "C"
+
+query
+SELECT def FROM defs
+----
+def:text
+LIST ((((r)::oid = ('home.co2'::regcollation)::oid)))
+
+statement ok
+ALTER COLLATION home.co2 SET SCHEMA public
+
+query
+SELECT def FROM defs
+----
+def:text
+LIST ((((r)::oid = ('co2'::regcollation)::oid)))
+
+statement ok
+DROP COLLATION home.co; DROP COLLATION co2 CASCADE
+
+query
+SELECT def FROM defs
+----
+def:text
+
+statement ok
+DROP TABLE IF EXISTS n
+
+statement ok
+CREATE SCHEMA s; CREATE INDEX n ON t (i) WHERE i <> 's'::regnamespace::oid::int
+
+query
+SELECT object, uses, deptype FROM uses ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+index n | schema s | n
+
+statement error 2BP01 cannot drop schema s because other objects depend on it
+DROP SCHEMA s
+
+statement ok
+ALTER SCHEMA s RENAME TO s2; CREATE SCHEMA s
+
+query
+SELECT def FROM defs
+----
+def:text
+CREATE INDEX n ON public.t USING btree (i) WHERE (i <> (('s2'::regnamespace)::oid)::integer)
+
+statement ok
+DROP SCHEMA s; DROP SCHEMA s2 CASCADE
+
+query
+SELECT def FROM defs
+----
+def:text
+
+statement ok
+DROP TABLE t CASCADE; CREATE TABLE t (i int, j text)
+
+statement ok
+CREATE COLLATION home.co FROM "C"; CREATE INDEX n ON t (i) WHERE i <> 'home.co'::regcollation::oid::int
+
+query
+SELECT object, uses, deptype FROM uses ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+index n | collation home.co | n
+
+statement error 2BP01 cannot drop collation home.co because other objects depend on it
+DROP COLLATION home.co
+
+statement ok
+ALTER COLLATION home.co RENAME TO co2; CREATE COLLATION home.co FROM "C"
+
+query
+SELECT def FROM defs
+----
+def:text
+CREATE INDEX n ON public.t USING btree (i) WHERE (i <> (('home.co2'::regcollation)::oid)::integer)
+
+statement ok
+ALTER COLLATION home.co2 SET SCHEMA public
+
+query
+SELECT def FROM defs
+----
+def:text
+CREATE INDEX n ON public.t USING btree (i) WHERE (i <> (('co2'::regcollation)::oid)::integer)
+
+statement ok
+DROP COLLATION home.co; DROP COLLATION co2 CASCADE
+
+query
+SELECT def FROM defs
+----
+def:text
+
+statement ok
+DROP TABLE t CASCADE; CREATE TABLE t (i int, j text)
+
+statement ok
+CREATE SCHEMA s; CREATE STATISTICS n ON (i = 's'::regnamespace::oid::int), j FROM t
+
+query
+SELECT object, uses, deptype FROM uses ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+statistics object n | schema s | n
+
+statement error 2BP01 cannot drop schema s because other objects depend on it
+DROP SCHEMA s
+
+statement ok
+ALTER SCHEMA s RENAME TO s2; CREATE SCHEMA s
+
+query
+SELECT def FROM defs
+----
+def:text
+{"(i = (('s2'::regnamespace)::oid)::integer)"}
+
+statement ok
+DROP SCHEMA s; DROP SCHEMA s2 CASCADE
+
+query
+SELECT def FROM defs
+----
+def:text
+
+statement ok
+DROP TABLE t CASCADE; CREATE TABLE t (i int, j text)
+
+statement ok
+CREATE COLLATION home.co FROM "C"; CREATE STATISTICS n ON (i = 'home.co'::regcollation::oid::int), j FROM t
+
+query
+SELECT object, uses, deptype FROM uses ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+statistics object n | collation home.co | n
+
+statement error 2BP01 cannot drop collation home.co because other objects depend on it
+DROP COLLATION home.co
+
+statement ok
+ALTER COLLATION home.co RENAME TO co2; CREATE COLLATION home.co FROM "C"
+
+query
+SELECT def FROM defs
+----
+def:text
+{"(i = (('home.co2'::regcollation)::oid)::integer)"}
+
+statement ok
+ALTER COLLATION home.co2 SET SCHEMA public
+
+query
+SELECT def FROM defs
+----
+def:text
+{"(i = (('co2'::regcollation)::oid)::integer)"}
+
+statement ok
+DROP COLLATION home.co; DROP COLLATION co2 CASCADE
+
+query
+SELECT def FROM defs
+----
+def:text
+
+statement ok
+DROP TABLE t CASCADE; CREATE TABLE t (i int, j text)
+
+statement ok
+CREATE SCHEMA s; CREATE POLICY n ON t USING (i <> 's'::regnamespace::oid::int)
+
+query
+SELECT object, uses, deptype FROM uses ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+policy n on table t | schema s | n
+
+statement error 2BP01 cannot drop schema s because other objects depend on it
+DROP SCHEMA s
+
+statement ok
+ALTER SCHEMA s RENAME TO s2; CREATE SCHEMA s
+
+query
+SELECT def FROM defs
+----
+def:text
+(i <> (('s2'::regnamespace)::oid)::integer)
+
+statement ok
+DROP SCHEMA s; DROP SCHEMA s2 CASCADE
+
+query
+SELECT def FROM defs
+----
+def:text
+
+statement ok
+DROP TABLE t CASCADE; CREATE TABLE t (i int, j text)
+
+statement ok
+CREATE COLLATION home.co FROM "C"; CREATE POLICY n ON t USING (i <> 'home.co'::regcollation::oid::int)
+
+query
+SELECT object, uses, deptype FROM uses ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+policy n on table t | collation home.co | n
+
+statement error 2BP01 cannot drop collation home.co because other objects depend on it
+DROP COLLATION home.co
+
+statement ok
+ALTER COLLATION home.co RENAME TO co2; CREATE COLLATION home.co FROM "C"
+
+query
+SELECT def FROM defs
+----
+def:text
+(i <> (('home.co2'::regcollation)::oid)::integer)
+
+statement ok
+ALTER COLLATION home.co2 SET SCHEMA public
+
+query
+SELECT def FROM defs
+----
+def:text
+(i <> (('co2'::regcollation)::oid)::integer)
+
+statement ok
+DROP COLLATION home.co; DROP COLLATION co2 CASCADE
+
+query
+SELECT def FROM defs
+----
+def:text
+
+statement ok
+DROP TABLE t CASCADE; CREATE TABLE t (i int, j text)
+
+statement ok
+CREATE SCHEMA s; CREATE TRIGGER n BEFORE INSERT ON t FOR EACH ROW WHEN (NEW.i <> 's'::regnamespace::oid::int) EXECUTE FUNCTION tf()
+
+query
+SELECT object, uses, deptype FROM uses ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+trigger n on table t | schema s | n
+
+statement error 2BP01 cannot drop schema s because other objects depend on it
+DROP SCHEMA s
+
+statement ok
+ALTER SCHEMA s RENAME TO s2; CREATE SCHEMA s
+
+query
+SELECT def FROM defs
+----
+def:text
+CREATE TRIGGER n BEFORE INSERT ON public.t FOR EACH ROW WHEN ((new.i <> (('s2'::regnamespace)::oid)::integer)) EXECUTE FUNCTION tf()
+
+statement ok
+DROP SCHEMA s; DROP SCHEMA s2 CASCADE
+
+query
+SELECT def FROM defs
+----
+def:text
+
+statement ok
+DROP TABLE t CASCADE; CREATE TABLE t (i int, j text)
+
+statement ok
+CREATE COLLATION home.co FROM "C"; CREATE TRIGGER n BEFORE INSERT ON t FOR EACH ROW WHEN (NEW.i <> 'home.co'::regcollation::oid::int) EXECUTE FUNCTION tf()
+
+query
+SELECT object, uses, deptype FROM uses ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+trigger n on table t | collation home.co | n
+
+statement error 2BP01 cannot drop collation home.co because other objects depend on it
+DROP COLLATION home.co
+
+statement ok
+ALTER COLLATION home.co RENAME TO co2; CREATE COLLATION home.co FROM "C"
+
+query
+SELECT def FROM defs
+----
+def:text
+CREATE TRIGGER n BEFORE INSERT ON public.t FOR EACH ROW WHEN ((new.i <> (('home.co2'::regcollation)::oid)::integer)) EXECUTE FUNCTION tf()
+
+statement ok
+ALTER COLLATION home.co2 SET SCHEMA public
+
+query
+SELECT def FROM defs
+----
+def:text
+CREATE TRIGGER n BEFORE INSERT ON public.t FOR EACH ROW WHEN ((new.i <> (('co2'::regcollation)::oid)::integer)) EXECUTE FUNCTION tf()
+
+statement ok
+DROP COLLATION home.co; DROP COLLATION co2 CASCADE
+
+query
+SELECT def FROM defs
+----
+def:text
+
+statement ok
+DROP TABLE t CASCADE; CREATE TABLE t (i int, j text)
+
+statement ok
+CREATE SCHEMA s; CREATE RULE n AS ON DELETE TO t WHERE OLD.i = 's'::regnamespace::oid::int DO INSTEAD NOTHING
+
+query
+SELECT object, uses, deptype FROM uses ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+rule n on table t | schema s | n
+
+statement error 2BP01 cannot drop schema s because other objects depend on it
+DROP SCHEMA s
+
+statement ok
+ALTER SCHEMA s RENAME TO s2; CREATE SCHEMA s
+
+query
+SELECT def FROM defs
+----
+def:text
+CREATE RULE n AS\n    ON DELETE TO public.t\n   WHERE (old.i = (('s2'::regnamespace)::oid)::integer) DO INSTEAD NOTHING;
+
+statement ok
+DROP SCHEMA s; DROP SCHEMA s2 CASCADE
+
+query
+SELECT def FROM defs
+----
+def:text
+
+statement ok
+DROP TABLE t CASCADE; CREATE TABLE t (i int, j text)
+
+statement ok
+CREATE COLLATION home.co FROM "C"; CREATE RULE n AS ON DELETE TO t WHERE OLD.i = 'home.co'::regcollation::oid::int DO INSTEAD NOTHING
+
+query
+SELECT object, uses, deptype FROM uses ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+rule n on table t | collation home.co | n
+
+statement error 2BP01 cannot drop collation home.co because other objects depend on it
+DROP COLLATION home.co
+
+statement ok
+ALTER COLLATION home.co RENAME TO co2; CREATE COLLATION home.co FROM "C"
+
+query
+SELECT def FROM defs
+----
+def:text
+CREATE RULE n AS\n    ON DELETE TO public.t\n   WHERE (old.i = (('home.co2'::regcollation)::oid)::integer) DO INSTEAD NOTHING;
+
+statement ok
+ALTER COLLATION home.co2 SET SCHEMA public
+
+query
+SELECT def FROM defs
+----
+def:text
+CREATE RULE n AS\n    ON DELETE TO public.t\n   WHERE (old.i = (('co2'::regcollation)::oid)::integer) DO INSTEAD NOTHING;
+
+statement ok
+DROP COLLATION home.co; DROP COLLATION co2 CASCADE
+
+query
+SELECT def FROM defs
+----
+def:text
+
+statement ok
+DROP TABLE t CASCADE; CREATE TABLE t (i int, j text)
+
+statement ok
+CREATE SCHEMA s; CREATE DOMAIN n AS regnamespace DEFAULT 's'
+
+query
+SELECT object, uses, deptype FROM uses ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+type n | schema s | n
+
+statement error 2BP01 cannot drop schema s because other objects depend on it
+DROP SCHEMA s
+
+statement ok
+ALTER SCHEMA s RENAME TO s2; CREATE SCHEMA s
+
+query
+SELECT def FROM defs
+----
+def:text
+'s'::regnamespace
+
+statement ok
+DROP SCHEMA s; DROP SCHEMA s2 CASCADE
+
+query
+SELECT def FROM defs
+----
+def:text
+
+statement ok
+DROP DOMAIN IF EXISTS n
+
+statement ok
+CREATE COLLATION home.co FROM "C"; CREATE DOMAIN n AS regcollation DEFAULT 'home.co'
+
+query
+SELECT object, uses, deptype FROM uses ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+type n | collation home.co | n
+
+statement error 2BP01 cannot drop collation home.co because other objects depend on it
+DROP COLLATION home.co
+
+statement ok
+ALTER COLLATION home.co RENAME TO co2; CREATE COLLATION home.co FROM "C"
+
+query
+SELECT def FROM defs
+----
+def:text
+'home.co'::regcollation
+
+statement ok
+ALTER COLLATION home.co2 SET SCHEMA public
+
+query
+SELECT def FROM defs
+----
+def:text
+'home.co'::regcollation
+
+statement ok
+DROP COLLATION home.co; DROP COLLATION co2 CASCADE
+
+query
+SELECT def FROM defs
+----
+def:text
+
+statement ok
+DROP DOMAIN IF EXISTS n
+
+statement ok
+CREATE SCHEMA s; CREATE DOMAIN n AS regnamespace CONSTRAINT nc CHECK (value <> 's'::regnamespace)
+
+query
+SELECT object, uses, deptype FROM uses ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+constraint nc | schema s | n
+
+statement error 2BP01 cannot drop schema s because other objects depend on it
+DROP SCHEMA s
+
+statement ok
+ALTER SCHEMA s RENAME TO s2; CREATE SCHEMA s
+
+query
+SELECT def FROM defs
+----
+def:text
+CHECK (((VALUE)::oid <> ('s2'::regnamespace)::oid))
+
+statement ok
+DROP SCHEMA s; DROP SCHEMA s2 CASCADE
+
+query
+SELECT def FROM defs
+----
+def:text
+
+statement ok
+DROP DOMAIN IF EXISTS n
+
+statement ok
+CREATE COLLATION home.co FROM "C"; CREATE DOMAIN n AS regcollation CONSTRAINT nc CHECK (value <> 'home.co'::regcollation)
+
+query
+SELECT object, uses, deptype FROM uses ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+constraint nc | collation home.co | n
+
+statement error 2BP01 cannot drop collation home.co because other objects depend on it
+DROP COLLATION home.co
+
+statement ok
+ALTER COLLATION home.co RENAME TO co2; CREATE COLLATION home.co FROM "C"
+
+query
+SELECT def FROM defs
+----
+def:text
+CHECK (((VALUE)::oid <> ('home.co2'::regcollation)::oid))
+
+statement ok
+ALTER COLLATION home.co2 SET SCHEMA public
+
+query
+SELECT def FROM defs
+----
+def:text
+CHECK (((VALUE)::oid <> ('co2'::regcollation)::oid))
+
+statement ok
+DROP COLLATION home.co; DROP COLLATION co2 CASCADE
+
+query
+SELECT def FROM defs
+----
+def:text
+
+statement ok
+DROP DOMAIN IF EXISTS n
+
+statement ok
+CREATE SCHEMA s; CREATE FUNCTION n(r regnamespace DEFAULT 's') RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+query
+SELECT object, uses, deptype FROM uses ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+function n(regnamespace) | schema s | n
+
+statement error 2BP01 cannot drop schema s because other objects depend on it
+DROP SCHEMA s
+
+statement ok
+ALTER SCHEMA s RENAME TO s2; CREATE SCHEMA s
+
+query
+SELECT def FROM defs
+----
+def:text
+r regnamespace DEFAULT 's2'::regnamespace
+
+statement ok
+DROP SCHEMA s; DROP SCHEMA s2 CASCADE
+
+query
+SELECT def FROM defs
+----
+def:text
+
+statement ok
+DROP FUNCTION IF EXISTS n
+
+statement ok
+CREATE COLLATION home.co FROM "C"; CREATE FUNCTION n(r regcollation DEFAULT 'home.co') RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+query
+SELECT object, uses, deptype FROM uses ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+function n(regcollation) | collation home.co | n
+
+statement error 2BP01 cannot drop collation home.co because other objects depend on it
+DROP COLLATION home.co
+
+statement ok
+ALTER COLLATION home.co RENAME TO co2; CREATE COLLATION home.co FROM "C"
+
+query
+SELECT def FROM defs
+----
+def:text
+r regcollation DEFAULT 'home.co2'::regcollation
+
+statement ok
+ALTER COLLATION home.co2 SET SCHEMA public
+
+query
+SELECT def FROM defs
+----
+def:text
+r regcollation DEFAULT 'co2'::regcollation
+
+statement ok
+DROP COLLATION home.co; DROP COLLATION co2 CASCADE
+
+query
+SELECT def FROM defs
+----
+def:text
+
+statement ok
+DROP FUNCTION IF EXISTS n
+
+statement ok
+CREATE SCHEMA s; CREATE FUNCTION n() RETURNS regnamespace LANGUAGE sql RETURN 's'::regnamespace
+
+query
+SELECT object, uses, deptype FROM uses ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+function n() | schema s | n
+
+statement error 2BP01 cannot drop schema s because other objects depend on it
+DROP SCHEMA s
+
+statement ok
+ALTER SCHEMA s RENAME TO s2; CREATE SCHEMA s
+
+query
+SELECT def FROM defs
+----
+def:text
+RETURN 's2'::regnamespace
+
+statement ok
+DROP SCHEMA s; DROP SCHEMA s2 CASCADE
+
+query
+SELECT def FROM defs
+----
+def:text
+
+statement ok
+DROP FUNCTION IF EXISTS n
+
+statement ok
+CREATE COLLATION home.co FROM "C"; CREATE FUNCTION n() RETURNS regcollation LANGUAGE sql RETURN 'home.co'::regcollation
+
+query
+SELECT object, uses, deptype FROM uses ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+function n() | collation home.co | n
+
+statement error 2BP01 cannot drop collation home.co because other objects depend on it
+DROP COLLATION home.co
+
+statement ok
+ALTER COLLATION home.co RENAME TO co2; CREATE COLLATION home.co FROM "C"
+
+query
+SELECT def FROM defs
+----
+def:text
+RETURN 'home.co2'::regcollation
+
+statement ok
+ALTER COLLATION home.co2 SET SCHEMA public
+
+query
+SELECT def FROM defs
+----
+def:text
+RETURN 'co2'::regcollation
+
+statement ok
+DROP COLLATION home.co; DROP COLLATION co2 CASCADE
+
+query
+SELECT def FROM defs
+----
+def:text
+
+statement ok
+DROP FUNCTION IF EXISTS n
+
+statement ok
+CREATE SCHEMA s; CREATE VIEW n AS SELECT 's'::regnamespace AS r
+
+query
+SELECT object, uses, deptype FROM uses ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+rule _RETURN on view n | schema s | n
+
+statement error 2BP01 cannot drop schema s because other objects depend on it
+DROP SCHEMA s
+
+statement ok
+ALTER SCHEMA s RENAME TO s2; CREATE SCHEMA s
+
+query
+SELECT def FROM defs
+----
+def:text
+ SELECT 's2'::regnamespace AS r;
+
+statement ok
+DROP SCHEMA s; DROP SCHEMA s2 CASCADE
+
+query
+SELECT def FROM defs
+----
+def:text
+
+statement ok
+DROP VIEW IF EXISTS n
+
+statement ok
+CREATE COLLATION home.co FROM "C"; CREATE VIEW n AS SELECT 'home.co'::regcollation AS r
+
+query
+SELECT object, uses, deptype FROM uses ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+rule _RETURN on view n | collation home.co | n
+
+statement error 2BP01 cannot drop collation home.co because other objects depend on it
+DROP COLLATION home.co
+
+statement ok
+ALTER COLLATION home.co RENAME TO co2; CREATE COLLATION home.co FROM "C"
+
+query
+SELECT def FROM defs
+----
+def:text
+ SELECT 'home.co2'::regcollation AS r;
+
+statement ok
+ALTER COLLATION home.co2 SET SCHEMA public
+
+query
+SELECT def FROM defs
+----
+def:text
+ SELECT 'co2'::regcollation AS r;
+
+statement ok
+DROP COLLATION home.co; DROP COLLATION co2 CASCADE
+
+query
+SELECT def FROM defs
+----
+def:text
+
+statement ok
+DROP VIEW IF EXISTS n
+
+statement ok
+CREATE SCHEMA s; CREATE VIEW n AS SELECT '{s}'::regnamespace[] AS r
+
+query
+SELECT object, uses, deptype FROM uses ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+
+statement ok
+ALTER SCHEMA s RENAME TO s2; CREATE SCHEMA s
+
+query
+SELECT def FROM defs
+----
+def:text
+ SELECT '{s2}'::regnamespace[] AS r;
+
+statement ok
+DROP SCHEMA s; DROP SCHEMA s2 CASCADE
+
+statement ok
+DROP VIEW IF EXISTS n
+
+statement ok
+CREATE COLLATION home.co FROM "C"; CREATE VIEW n AS SELECT '{home.co}'::regcollation[] AS r
+
+query
+SELECT object, uses, deptype FROM uses ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+
+statement ok
+ALTER COLLATION home.co RENAME TO co2; CREATE COLLATION home.co FROM "C"
+
+query
+SELECT def FROM defs
+----
+def:text
+ SELECT '{home.co2}'::regcollation[] AS r;
+
+statement ok
+ALTER COLLATION home.co2 SET SCHEMA public
+
+query
+SELECT def FROM defs
+----
+def:text
+ SELECT '{co2}'::regcollation[] AS r;
+
+statement ok
+DROP COLLATION home.co; DROP COLLATION co2 CASCADE
+
+statement ok
+DROP VIEW IF EXISTS n
+
+statement ok
+CREATE SCHEMA s; CREATE MATERIALIZED VIEW n AS SELECT 's'::regnamespace AS r
+
+query
+SELECT object, uses, deptype FROM uses ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+rule _RETURN on materialized view n | schema s | n
+
+statement error 2BP01 cannot drop schema s because other objects depend on it
+DROP SCHEMA s
+
+statement ok
+ALTER SCHEMA s RENAME TO s2; CREATE SCHEMA s
+
+query
+SELECT def FROM defs
+----
+def:text
+ SELECT 's2'::regnamespace AS r;
+
+statement ok
+DROP SCHEMA s; DROP SCHEMA s2 CASCADE
+
+query
+SELECT def FROM defs
+----
+def:text
+
+statement ok
+DROP MATERIALIZED VIEW IF EXISTS n
+
+statement ok
+CREATE COLLATION home.co FROM "C"; CREATE MATERIALIZED VIEW n AS SELECT 'home.co'::regcollation AS r
+
+query
+SELECT object, uses, deptype FROM uses ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+rule _RETURN on materialized view n | collation home.co | n
+
+statement error 2BP01 cannot drop collation home.co because other objects depend on it
+DROP COLLATION home.co
+
+statement ok
+ALTER COLLATION home.co RENAME TO co2; CREATE COLLATION home.co FROM "C"
+
+query
+SELECT def FROM defs
+----
+def:text
+ SELECT 'home.co2'::regcollation AS r;
+
+statement ok
+ALTER COLLATION home.co2 SET SCHEMA public
+
+query
+SELECT def FROM defs
+----
+def:text
+ SELECT 'co2'::regcollation AS r;
+
+statement ok
+DROP COLLATION home.co; DROP COLLATION co2 CASCADE
+
+query
+SELECT def FROM defs
+----
+def:text
+
+statement ok
+DROP MATERIALIZED VIEW IF EXISTS n
+
+# What depends on a user of the schema goes too, and so does a collation in it with its users.
+
+statement ok
+CREATE SCHEMA s; CREATE COLLATION s.co FROM "C"; CREATE FUNCTION n() RETURNS regnamespace LANGUAGE sql RETURN 's'::regnamespace; CREATE VIEW v AS SELECT n() AS n; CREATE TABLE n (r regnamespace DEFAULT 's', c regcollation DEFAULT 's.co', x text COLLATE s.co)
+
+statement error 2BP01 cannot drop schema s because other objects depend on it
+DROP SCHEMA s
+
+statement ok
+DROP SCHEMA s CASCADE
+
+query
+SELECT relname::text, attname::text, pg_get_expr(adbin, adrelid) FROM pg_class c JOIN pg_attribute a ON attrelid = c.oid LEFT JOIN pg_attrdef ON adrelid = attrelid AND adnum = attnum WHERE relname IN ('n', 'v') AND attnum > 0 AND NOT attisdropped ORDER BY 1, attnum
+----
+relname:text | attname:text | pg_get_expr:text
+n | r | NULL
+n | c | NULL
+
+query
+SELECT count(*) FROM pg_proc WHERE proname = 'n'
+----
+count:int8
+0
+
+statement ok
+DROP TABLE n
+
+# A column whose default is one can get another type.
+
+statement ok
+CREATE SCHEMA s; CREATE TABLE n (r regnamespace DEFAULT 's'); ALTER TABLE n ALTER r TYPE text; ALTER SCHEMA s RENAME TO s2
+
+query
+INSERT INTO n DEFAULT VALUES RETURNING r
+----
+r:text
+s2
+
+statement ok
+DROP TABLE n; DROP SCHEMA s2
+
+# The schema `public` is no exception.
+
+statement ok
+CREATE TABLE home.n (r regnamespace DEFAULT 'public'); ALTER SCHEMA public RENAME TO pub
+
+query
+INSERT INTO home.n DEFAULT VALUES RETURNING r::text
+----
+r:text
+pub
+
+statement ok
+ALTER SCHEMA pub RENAME TO public; DROP TABLE home.n
+
+statement ok
+CREATE ROLE conf_reg_role
+
+statement error 0A000 constant of the type regrole cannot be used here
+CREATE TABLE n (r regrole DEFAULT 'conf_reg_role'::regrole)
+
+statement error 0A000 constant of the type regrole cannot be used here
+CREATE TABLE n (r regrole DEFAULT 'conf_reg_role')
+
+statement error 0A000 constant of the type regrole cannot be used here
+CREATE TABLE n (r regrole DEFAULT '10')
+
+statement error 0A000 constant of the type regrole cannot be used here
+CREATE TABLE n (r regrole DEFAULT '-')
+
+statement error 0A000 constant of the type regrole cannot be used here
+CREATE TABLE n (r regrole, CHECK (r <> 'conf_reg_role'::regrole))
+
+statement error 0A000 constant of the type regrole cannot be used here
+CREATE TABLE n (i int) PARTITION BY LIST ((i = 'conf_reg_role'::regrole::oid::int))
+
+statement error 0A000 constant of the type regrole cannot be used here
+ALTER TABLE t ADD r regrole DEFAULT 'conf_reg_role'
+
+statement error 0A000 constant of the type regrole cannot be used here
+ALTER TABLE t ALTER i SET DEFAULT 'conf_reg_role'::regrole::oid::int
+
+statement error 0A000 constant of the type regrole cannot be used here
+ALTER TABLE t ADD CHECK (i <> 'conf_reg_role'::regrole::oid::int)
+
+statement error 0A000 constant of the type regrole cannot be used here
+CREATE INDEX ON t (i) WHERE i = 'conf_reg_role'::regrole::oid::int
+
+statement error 0A000 constant of the type regrole cannot be used here
+CREATE STATISTICS n ON (i = 'conf_reg_role'::regrole::oid::int), j FROM t
+
+statement error 0A000 constant of the type regrole cannot be used here
+CREATE POLICY n ON t USING (i = 'conf_reg_role'::regrole::oid::int)
+
+statement error 0A000 constant of the type regrole cannot be used here
+CREATE TRIGGER n BEFORE INSERT ON t FOR EACH ROW WHEN (NEW.i <> 'conf_reg_role'::regrole::oid::int) EXECUTE FUNCTION tf()
+
+statement error 0A000 constant of the type regrole cannot be used here
+CREATE RULE n AS ON DELETE TO t WHERE OLD.i = 'conf_reg_role'::regrole::oid::int DO INSTEAD NOTHING
+
+statement error 0A000 constant of the type regrole cannot be used here
+CREATE DOMAIN n AS regrole DEFAULT 'conf_reg_role'
+
+statement error 0A000 constant of the type regrole cannot be used here
+CREATE DOMAIN n AS regrole CHECK (value <> 'conf_reg_role'::regrole)
+
+statement error 0A000 constant of the type regrole cannot be used here
+CREATE FUNCTION n(r regrole DEFAULT 'conf_reg_role') RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement error 0A000 constant of the type regrole cannot be used here
+CREATE FUNCTION n() RETURNS regrole LANGUAGE sql RETURN 'conf_reg_role'::regrole
+
+statement error 0A000 constant of the type regrole cannot be used here
+CREATE VIEW n AS SELECT 'conf_reg_role'::regrole AS r
+
+statement ok
+CREATE TABLE n (a text DEFAULT 'conf_reg_role', b regrole[] DEFAULT '{conf_reg_role}', c text DEFAULT 'conf_reg_role'::text::regrole::text, d text DEFAULT '10')
+
+query
+INSERT INTO n DEFAULT VALUES RETURNING a, b::text, c, d
+----
+a:text | b:text | c:text | d:text
+conf_reg_role | {conf_reg_role} | conf_reg_role | 10
+
+statement ok
+DROP TABLE n; DROP ROLE conf_reg_role

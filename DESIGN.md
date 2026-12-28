@@ -250,7 +250,7 @@ over, as does a `CREATE TABLE`, `VIEW` or `SEQUENCE` whose name another transact
 A `CREATE TABLE` locks its parents and `LIKE` tables before it waits for its name. Generated
 names (`t_i_idx`, `t_id_seq`) avoid names in flight.
 
-Schemas, types and functions are locked like relations, by OID (`pgmem-exec/src/object_locks.rs`): a
+Schemas, types, functions and collations are locked like relations, by OID (`pgmem-exec/src/object_locks.rs`): a
 new definition keeps others from dropping what it uses, and waits for one that is dropping it, then
 fails with `42704`; the `DROP` waits, starts over and is refused, or with CASCADE takes the new object
 along. `CREATE TABLE`, `VIEW` and `SEQUENCE` also wait for a rename of their schema. Everything else
@@ -266,23 +266,29 @@ side that did not rename the function (`Catalog::follow_functions`), so new uses
 Stored expressions name a user function with its schema (`usertypes::qualify_stored_functions`), so they mean
 the same one under any `search_path`. What `DROP` finds and what is locked come from one place, the references `pg_depend` lists
 (`catalog_views/depend.rs`), for functions. That includes functions used without a call: by a cast, or by a
-`regproc` or `regprocedure` constant, which is stored as the function's OID (`enum_labels::store_function_constants`)
+`regproc` or `regprocedure` constant, which is stored as the function's OID (`enum_labels::store_definition_constants`)
 and so follows a rename. Policies, rules and triggers record them when they are created (`Binder::function_pins`).
 
 `DROP TYPE` finds a type by the names in signatures, bodies and stored expressions (`typeddl.rs`), and a range
 type also by the calls of its constructors. A `regtype` constant is stored as the type's OID with a mark
-(`reg::stored_type`), so it is found there without binding the expression, and follows a rename; views and
-rules list theirs instead. A
+(`reg::stored_object`), so it is found there without binding the expression, and follows a rename; views and
+rules list theirs instead. So are `regcollation` and `regnamespace` constants, which `DROP COLLATION` and
+`DROP SCHEMA` find in the references of `pg_depend`. A `regrole` constant is refused with `0A000`. A
 table's or view's row type has a lock of its own, which its `DROP` takes and `ALTER TABLE` does not. What
 a statement drops is passed on as a list of names, where a function goes by its OID
 (`functions::dropped_name`), as it can share its name with a table.
 
+A `regclass` constant is stored as the relation's OID, without a mark, and so is the sequence of a `nextval`,
+`currval` or `setval` (`bind::ddl::store_regclass_literals`, `enum_labels::store_definition_constants`; the
+sequences of serial and identity columns get theirs in `bind::ddl::own_sequences`). A sequence that is renamed or
+moved needs no rewriting, and at every isolation level the merge lets others start to use it meanwhile.
+
 Differences from Postgres: only uses that `DROP` finds are locked. A sequence in a default is not: when
-another transaction drops it meanwhile, the later COMMIT fails with `40001`. A `regclass`, `regcollation` or
-`regnamespace` constant outside of views and rules does not keep its object from being dropped. A new
-object that refers to a sequence renamed meanwhile, or names a sequence in a renamed schema, fails with `40001`,
-where Postgres commits both. So do two REPEATABLE READ or SERIALIZABLE transactions that each rename a function, when a definition that one of them made or
-changed, which includes rewriting its calls, uses the function the other renamed.
+another transaction drops it meanwhile, the later COMMIT fails with `40001`. A `regclass`
+constant outside of views and rules does not keep its relation from being dropped. A relation in the FROM of a
+view or function body is stored by name, and does not follow a rename. Two REPEATABLE READ or SERIALIZABLE
+transactions that each rename a function fail with `40001`, where Postgres commits both, when a definition that
+one of them made or changed, which includes rewriting its calls, uses the function the other renamed.
 
 - READ COMMITTED takes a fresh snapshot per statement; REPEATABLE READ and SERIALIZABLE keep the
   snapshot of their first statement.
