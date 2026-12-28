@@ -256,7 +256,7 @@ impl Catalog {
             new.clone_into(&mut r.name);
             self.roles.insert(new.to_owned(), Arc::new(r));
         }
-        for m in &mut self.members {
+        for m in self.members.iter_mut() {
             if m.0 == old {
                 new.clone_into(&mut m.0);
             }
@@ -264,7 +264,7 @@ impl Catalog {
                 new.clone_into(&mut m.1);
             }
         }
-        for d in &mut self.default_privileges {
+        for d in self.default_privileges.iter_mut() {
             if d.role == old {
                 new.clone_into(&mut d.role);
             }
@@ -274,7 +274,7 @@ impl Catalog {
                 }
             }
         }
-        for g in &mut self.grants {
+        for g in self.grants.iter_mut() {
             if g.grantee == old {
                 new.clone_into(&mut g.grantee);
             }
@@ -314,7 +314,7 @@ impl Catalog {
         let mut i = 0;
         while i < out.len() {
             let cur = out[i].clone();
-            for (r, m, _) in &self.members {
+            for (r, m, _) in self.members.iter() {
                 if *m == cur && !out.contains(r) {
                     out.push(r.clone());
                 }
@@ -420,7 +420,7 @@ impl Catalog {
     /// same grantee's from the same grantor merge.
     pub fn change_acl_owner(&mut self, on: impl Fn(&GrantObject) -> bool, old: &str, new: &str) {
         let mut out: Vec<Grant> = Vec::with_capacity(self.grants.len());
-        for mut g in std::mem::take(&mut self.grants) {
+        for mut g in std::mem::take(&mut *self.grants) {
             if on(&g.object) {
                 for name in [&mut g.grantee, &mut g.grantor] {
                     if name == old {
@@ -440,7 +440,7 @@ impl Catalog {
             }
             out.push(g);
         }
-        self.grants = out;
+        self.grants = out.into();
     }
 
     /// Drops every grant on an object (when the object is dropped).
@@ -467,7 +467,7 @@ impl Catalog {
     /// Removes a role's default-ACL entries and its grantee items (`DROP OWNED`).
     pub fn drop_default_privileges_of(&mut self, role: &str) {
         self.default_privileges.retain(|d| d.role != role);
-        let entries = std::mem::take(&mut self.default_privileges);
+        let entries = std::mem::take(&mut *self.default_privileges);
         for mut d in entries {
             d.items.retain(|x| x.grantee != role);
             self.put_default_privilege(d);

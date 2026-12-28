@@ -103,6 +103,8 @@ pub struct Context {
     /// `bytea_output = escape` (the default is hex).
     pub bytea_escape: bool,
     pub search_path: SearchPath,
+    /// The database the session is connected to; empty outside a session.
+    pub database: String,
     /// While a stored expression is analyzed: what some of its names stand for.
     pub pins: Option<Arc<Pins>>,
     /// `None` outside a session: a `reg*` value prints the name it was made with.
@@ -189,6 +191,7 @@ impl Default for Context {
             types: Arc::default(),
             bytea_escape: false,
             search_path: SearchPath::default(),
+            database: String::new(),
             pins: None,
             reg_names: None,
         }
@@ -228,6 +231,11 @@ pub fn output_style() -> OutputStyle {
 /// The search path in effect on this thread.
 pub fn search_path() -> SearchPath {
     CURRENT.with(|c| c.borrow().as_ref().map(|ctx| ctx.search_path.clone()).unwrap_or_default())
+}
+
+/// Whether `name` is the database of the session on this thread. Any name is outside a session.
+pub fn is_current_database(name: &str) -> bool {
+    CURRENT.with(|c| c.borrow().as_ref().is_none_or(|ctx| ctx.database.is_empty() || ctx.database == name))
 }
 
 /// Runs `f` with the search path replaced by `entries` (resolving a stored view's names as

@@ -83,6 +83,18 @@ pub(crate) fn not_null_name(table: &TableDef, c: &ColumnDef) -> String {
     c.not_null_name.clone().unwrap_or_else(|| crate::catalog_views::not_null_constraint_name(&table.name, &c.name))
 }
 
+/// Whether a column's NOT NULL constraint is called `name`. Asked of every column of a schema for each
+/// constraint name chosen in it, so it does not make the default name unless that may be `name`.
+pub(crate) fn is_not_null_name(table: &TableDef, c: &ColumnDef, name: &str) -> bool {
+    match &c.not_null_name {
+        Some(given) => given == name,
+        None => {
+            let made_whole = table.name.len() + c.name.len() + "__not_null".len() <= pgmem_catalog::MAX_IDENTIFIER_LEN;
+            name.ends_with("_not_null") && (!made_whole || name.starts_with(&table.name)) && not_null_name(table, c) == name
+        }
+    }
+}
+
 fn check_expr(c: &Constraint) -> Option<&ir::Expr> {
     match &c.kind {
         ConstraintKind::Check { expr } => Some(expr),

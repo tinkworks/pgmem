@@ -678,6 +678,7 @@ impl Session {
             types,
             bytea_escape,
             search_path,
+            database: self.database.clone(),
             reg_names: Some(crate::reg::names(catalog, self.user.clone())),
         }
     }

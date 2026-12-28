@@ -27,6 +27,7 @@ mod policies;
 mod rewrite;
 mod roles;
 mod rules;
+mod shared;
 pub use aggregates::{AggregateDef, AggregateSteps, MovingAggregate};
 pub use arraynames::default_array_name;
 pub use collations::CollationDef;
@@ -39,6 +40,7 @@ pub use partitions::{PartitionBound, PartitionKey, PartitionKeyPart, PartitionOf
 pub use policies::{PolicyDef, PolicyExpr};
 pub use roles::{DefaultItem, DefaultPrivilege, ExtensionDef, Grant, GrantObject, RoleDef};
 pub use rules::RuleDef;
+use shared::Shared;
 
 pub type Oid = u32;
 
@@ -966,65 +968,66 @@ pub enum PathEntry {
     Schema(String),
 }
 
-/// The set of user objects visible to a transaction.
+/// The set of user objects visible to a transaction. Copies share what neither has changed
+/// ([`Shared`]).
 #[derive(Clone, Debug)]
 pub struct Catalog {
-    schemas: BTreeMap<String, SchemaDef>,
-    tables: BTreeMap<QualName, Arc<TableDef>>,
-    views: BTreeMap<QualName, Arc<ViewDef>>,
-    sequences: BTreeMap<QualName, Arc<SequenceDef>>,
-    types: BTreeMap<QualName, Arc<TypeDef>>,
+    schemas: Shared<BTreeMap<String, SchemaDef>>,
+    tables: Shared<BTreeMap<QualName, Arc<TableDef>>>,
+    views: Shared<BTreeMap<QualName, Arc<ViewDef>>>,
+    sequences: Shared<BTreeMap<QualName, Arc<SequenceDef>>>,
+    types: Shared<BTreeMap<QualName, Arc<TypeDef>>>,
     /// User functions and procedures by OID (names are overloaded).
-    functions: BTreeMap<Oid, Arc<FunctionDef>>,
+    functions: Shared<BTreeMap<Oid, Arc<FunctionDef>>>,
     /// Triggers by OID.
-    triggers: BTreeMap<Oid, Arc<TriggerDef>>,
+    triggers: Shared<BTreeMap<Oid, Arc<TriggerDef>>>,
     /// Extended statistics objects by OID.
-    statistics: BTreeMap<Oid, Arc<StatisticsDef>>,
+    statistics: Shared<BTreeMap<Oid, Arc<StatisticsDef>>>,
     /// User-defined casts by OID.
-    casts: BTreeMap<Oid, Arc<CastDef>>,
+    casts: Shared<BTreeMap<Oid, Arc<CastDef>>>,
     /// Collations made by CREATE COLLATION, by OID.
-    collations: BTreeMap<Oid, Arc<CollationDef>>,
+    collations: Shared<BTreeMap<Oid, Arc<CollationDef>>>,
     /// Event triggers by OID.
-    event_triggers: BTreeMap<Oid, Arc<EventTriggerDef>>,
+    event_triggers: Shared<BTreeMap<Oid, Arc<EventTriggerDef>>>,
     /// Rules made by CREATE RULE, by OID.
-    rules: BTreeMap<Oid, Arc<RuleDef>>,
+    rules: Shared<BTreeMap<Oid, Arc<RuleDef>>>,
     /// Roles created with CREATE ROLE (the session user and predefined roles are implicit).
-    roles: BTreeMap<String, Arc<RoleDef>>,
+    roles: Shared<BTreeMap<String, Arc<RoleDef>>>,
     /// (role, member, admin option).
-    members: Vec<(String, String, bool)>,
-    grants: Vec<Grant>,
-    default_privileges: Vec<DefaultPrivilege>,
+    members: Shared<Vec<(String, String, bool)>>,
+    grants: Shared<Vec<Grant>>,
+    default_privileges: Shared<Vec<DefaultPrivilege>>,
     /// `pg_db_role_setting`: `name=value` entries of ALTER ROLE / ALTER DATABASE ... SET, by
     /// (database name, "" for all; role OID, 0 for all).
-    db_role_settings: BTreeMap<(String, Oid), Vec<String>>,
+    db_role_settings: Shared<BTreeMap<(String, Oid), Vec<String>>>,
     /// The owners of databases (`pg_database.datdba`), by database name; the bootstrap superuser's
     /// are left out.
-    database_owners: BTreeMap<String, String>,
+    database_owners: Shared<BTreeMap<String, String>>,
     /// The owners of created objects, by OID.
-    owners: BTreeMap<Oid, String>,
+    owners: Shared<BTreeMap<Oid, String>>,
     /// Installed extensions (plpgsql is implicit).
-    extensions: BTreeMap<String, ExtensionDef>,
+    extensions: Shared<BTreeMap<String, ExtensionDef>>,
     /// Objects attached to an extension (`ALTER EXTENSION ... ADD`), by object OID.
-    ext_members: BTreeMap<Oid, ExtMember>,
+    ext_members: Shared<BTreeMap<Oid, ExtMember>>,
     /// `COMMENT ON` text by (classoid, objoid, objsubid), as in `pg_description`.
-    comments: BTreeMap<(Oid, Oid, i32), String>,
+    comments: Shared<BTreeMap<(Oid, Oid, i32), String>>,
     /// Partition keys of partitioned tables, by table OID.
-    partition_keys: BTreeMap<Oid, PartitionKey>,
+    partition_keys: Shared<BTreeMap<Oid, PartitionKey>>,
     /// Partitions' parents and bounds, by partition OID.
-    partition_bounds: BTreeMap<Oid, PartitionOf>,
+    partition_bounds: Shared<BTreeMap<Oid, PartitionOf>>,
     /// Regular table inheritance (`INHERITS`).
-    inheritance: inherit::Inheritance,
+    inheritance: Shared<inherit::Inheritance>,
     /// Row-level security policies by OID.
-    policies: BTreeMap<Oid, Arc<PolicyDef>>,
+    policies: Shared<BTreeMap<Oid, Arc<PolicyDef>>>,
     /// (`relrowsecurity`, `relforcerowsecurity`) of tables with either set, by OID.
-    row_security: BTreeMap<Oid, (bool, bool)>,
+    row_security: Shared<BTreeMap<Oid, (bool, bool)>>,
     /// Partition indexes' parent indexes (`pg_inherits` of indexes), by child index OID.
-    index_parents: BTreeMap<Oid, Oid>,
+    index_parents: Shared<BTreeMap<Oid, Oid>>,
     /// Partitions' foreign keys: the parent's foreign key each was cloned from or attached to
     /// (`pg_constraint.conparentid`), by constraint OID.
-    constraint_parents: BTreeMap<Oid, Oid>,
+    constraint_parents: Shared<BTreeMap<Oid, Oid>>,
     /// Array type names of tables, views and user types, by owner OID (see `arraynames`).
-    array_names: BTreeMap<Oid, String>,
+    array_names: Shared<BTreeMap<Oid, String>>,
     /// Relation names other open transactions are creating, which a generated name avoids
     /// ([`Catalog::set_names_in_flight`]). Never part of a committed catalog.
     names_in_flight: Arc<BTreeSet<QualName>>,
@@ -1064,38 +1067,39 @@ impl Catalog {
             (PG_TOAST_NAMESPACE_OID, "reserved schema for TOAST tables"),
             (PUBLIC_NAMESPACE_OID, "standard public schema"),
         ];
-        let comments = comments.into_iter().map(|(schema, text)| ((NAMESPACE_CLASS_OID, schema, 0), text.to_owned())).collect();
+        let comments: BTreeMap<_, _> =
+            comments.into_iter().map(|(schema, text)| ((NAMESPACE_CLASS_OID, schema, 0), text.to_owned())).collect();
         let mut catalog = Catalog {
-            schemas,
-            tables: BTreeMap::new(),
-            views: BTreeMap::new(),
-            sequences: BTreeMap::new(),
-            types: BTreeMap::new(),
-            functions: BTreeMap::new(),
-            triggers: BTreeMap::new(),
-            statistics: BTreeMap::new(),
-            casts: BTreeMap::new(),
-            collations: BTreeMap::new(),
-            event_triggers: BTreeMap::new(),
-            rules: BTreeMap::new(),
-            roles: BTreeMap::new(),
-            members: Vec::new(),
-            grants: Vec::new(),
-            default_privileges: Vec::new(),
-            db_role_settings: BTreeMap::new(),
-            database_owners: BTreeMap::new(),
-            owners: BTreeMap::new(),
-            extensions: BTreeMap::new(),
-            ext_members: BTreeMap::new(),
-            comments,
-            partition_keys: BTreeMap::new(),
-            partition_bounds: BTreeMap::new(),
-            inheritance: inherit::Inheritance::default(),
-            policies: BTreeMap::new(),
-            row_security: BTreeMap::new(),
-            index_parents: BTreeMap::new(),
-            constraint_parents: BTreeMap::new(),
-            array_names: BTreeMap::new(),
+            schemas: schemas.into(),
+            tables: Shared::default(),
+            views: Shared::default(),
+            sequences: Shared::default(),
+            types: Shared::default(),
+            functions: Shared::default(),
+            triggers: Shared::default(),
+            statistics: Shared::default(),
+            casts: Shared::default(),
+            collations: Shared::default(),
+            event_triggers: Shared::default(),
+            rules: Shared::default(),
+            roles: Shared::default(),
+            members: Shared::default(),
+            grants: Shared::default(),
+            default_privileges: Shared::default(),
+            db_role_settings: Shared::default(),
+            database_owners: Shared::default(),
+            owners: Shared::default(),
+            extensions: Shared::default(),
+            ext_members: Shared::default(),
+            comments: comments.into(),
+            partition_keys: Shared::default(),
+            partition_bounds: Shared::default(),
+            inheritance: Shared::default(),
+            policies: Shared::default(),
+            row_security: Shared::default(),
+            index_parents: Shared::default(),
+            constraint_parents: Shared::default(),
+            array_names: Shared::default(),
             names_in_flight: Arc::default(),
             next_oid: Arc::new(AtomicU32::new(FIRST_USER_OID)),
         };
@@ -1173,12 +1177,12 @@ impl Catalog {
         let mut def = self.schemas.remove(old).ok_or_else(|| undefined_schema(old))?;
         def.name = new.to_owned();
         self.schemas.insert(new.to_owned(), def);
-        for g in &mut self.grants {
+        for g in self.grants.iter_mut() {
             if matches!(&g.object, GrantObject::Schema(s) if s == old) {
                 g.object = GrantObject::Schema(new.to_owned());
             }
         }
-        for d in &mut self.default_privileges {
+        for d in self.default_privileges.iter_mut() {
             if d.schema.as_deref() == Some(old) {
                 d.schema = Some(new.to_owned());
             }
@@ -2116,6 +2120,20 @@ mod tests {
             toast_reloptions: Vec::new(),
             has_toast_relation: false,
         }
+    }
+
+    /// Every statement copies the catalog: that must not copy what is in it (#435).
+    #[test]
+    fn a_copy_shares_what_it_does_not_change() {
+        let mut c = Catalog::new();
+        c.create_table(table("a")).expect("a");
+        let mut copy = c.clone();
+        assert!(std::ptr::eq(&*c.tables, &*copy.tables) && std::ptr::eq(&*c.array_names, &*copy.array_names));
+        copy.create_sequence(SequenceDef::new("public", "s", Type::Int8)).expect("s");
+        assert!(std::ptr::eq(&*c.tables, &*copy.tables) && !std::ptr::eq(&*c.sequences, &*copy.sequences));
+        copy.create_table(table("b")).expect("b");
+        assert_eq!((c.tables().count(), copy.tables().count()), (1, 2));
+        assert_eq!((c.sequences().count(), copy.sequences().count()), (0, 1));
     }
 
     #[test]

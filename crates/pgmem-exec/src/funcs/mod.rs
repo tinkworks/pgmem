@@ -48,31 +48,27 @@ pub fn is_immutable(func: &Func) -> bool {
 }
 
 /// Whether a builtin returns a value for every argument of the types it is resolved for, and
-/// depends on nothing else: the comparisons, a collation's sort keys, a few text functions, and
-/// the `to_reg*` lookups, which answer NULL for a name they cannot resolve and read only the
-/// catalog and the session, which a query cannot change while it runs
-/// ([`crate::catalog_views::cache`]). (Comparing records of different shapes does fail; Postgres'
-/// planner moves that comparison too.)
+/// depends on nothing else: the comparisons, a collation's sort keys and a few text functions.
+/// (Comparing records of different shapes does fail; Postgres' planner moves that comparison too.)
 pub fn cannot_fail(func: &Func) -> bool {
+    matches!(func.name, "=" | "<>" | "<" | "<=" | ">" | ">=" | "__pgmem_collation_key" | "left" | "right" | "lower" | "upper" | "length")
+}
+
+/// Whether a builtin returns one value for the same arguments all through a query, though it may
+/// fail: the `to_reg*` lookups, which read only the catalog and the session, neither of which a
+/// query can change while it runs ([`crate::catalog_views::cache`]).
+pub fn is_fixed(func: &Func) -> bool {
     matches!(
         func.name,
-        "=" | "<>"
-            | "<"
-            | "<="
-            | ">"
-            | ">="
-            | "__pgmem_collation_key"
-            | "left"
-            | "right"
-            | "lower"
-            | "upper"
-            | "length"
-            | "to_regclass"
+        "to_regclass"
             | "to_regtype"
             | "to_regnamespace"
             | "to_regrole"
             | "to_regproc"
             | "to_regprocedure"
+            | "to_regoper"
+            | "to_regoperator"
+            | "to_regcollation"
     )
 }
 
