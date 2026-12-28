@@ -94,9 +94,22 @@ impl UserType {
     }
 }
 
+/// Where a [`Registry`] finds the types it was not given: the running statement's catalog. Asked
+/// for one type at a time, so that a statement does not pay for the types it does not use.
+pub trait TypeSource: Send + Sync + std::fmt::Debug {
+    fn by_oid(&self, oid: u32) -> Option<Arc<UserType>>;
+    fn by_name(&self, schema: &str, name: &str) -> Option<Arc<UserType>>;
+    /// The element type OID of a user type's array type.
+    fn array_element(&self, array_oid: u32) -> Option<u32>;
+    /// The row types of the direct parents of the table of row type `child`.
+    fn row_parents(&self, child: u32) -> Vec<u32>;
+}
+
 /// The user types visible to a statement, by OID (and array OID).
-#[derive(Clone, Debug, PartialEq, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Registry {
+    source: Option<Arc<dyn TypeSource>>,
+    /// The types given one by one, which come before the source's.
     types: HashMap<u32, Arc<UserType>>,
     /// Array type OID → element type OID.
     arrays: HashMap<u32, u32>,
@@ -105,8 +118,19 @@ pub struct Registry {
     uncommitted_enum_values: HashSet<u32>,
     /// Where the installed extensions that provide a builtin type keep it: `typname` → schema.
     extension_types: HashMap<&'static str, String>,
-    /// Row type OID → the row types of the table's direct parents (inheritance, partitions).
-    row_parents: HashMap<u32, Vec<u32>>,
+}
+
+impl PartialEq for Registry {
+    fn eq(&self, other: &Registry) -> bool {
+        let same_source = match (&self.source, &other.source) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        same_source
+            && self.types == other.types
+            && self.uncommitted_enum_values == other.uncommitted_enum_values
+            && self.extension_types == other.extension_types
+    }
 }
 
 impl Registry {
@@ -119,6 +143,11 @@ impl Registry {
             r.types.insert(t.oid, t);
         }
         r
+    }
+
+    /// The types of `source`.
+    pub fn from_source(source: Arc<dyn TypeSource>) -> Registry {
+        Registry { source: Some(source), ..Registry::default() }
     }
 
     /// Adds a type, for a statement that uses it before the catalog has it.
@@ -143,31 +172,24 @@ impl Registry {
         self
     }
 
-    /// Records (child, parent) row type pairs, for [`inherits_from`].
-    #[must_use]
-    pub fn with_row_parents(mut self, links: impl IntoIterator<Item = (u32, u32)>) -> Registry {
-        for (child, parent) in links {
-            self.row_parents.entry(child).or_default().push(parent);
-        }
-        self
-    }
-
     fn inherits_from(&self, child: u32, parent: u32) -> bool {
-        let direct = self.row_parents.get(&child).map_or(&[][..], Vec::as_slice);
+        let direct = self.source.as_ref().map(|s| s.row_parents(child)).unwrap_or_default();
         direct.iter().any(|p| *p == parent || self.inherits_from(*p, parent))
     }
 
-    pub fn get(&self, oid: u32) -> Option<&Arc<UserType>> {
-        self.types.get(&oid)
+    pub fn get(&self, oid: u32) -> Option<Arc<UserType>> {
+        self.types.get(&oid).cloned().or_else(|| self.source.as_ref()?.by_oid(oid))
+    }
+
+    /// The type called `name` in `schema`.
+    fn named(&self, schema: &str, name: &str) -> Option<Arc<UserType>> {
+        let given = self.types.values().find(|t| t.schema == schema && t.name == name);
+        given.cloned().or_else(|| self.source.as_ref()?.by_name(schema, name))
     }
 
     /// The element type OID of a user type's array type.
     pub fn array_element(&self, array_oid: u32) -> Option<u32> {
-        self.arrays.get(&array_oid).copied()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.types.is_empty()
+        self.arrays.get(&array_oid).copied().or_else(|| self.source.as_ref()?.array_element(array_oid))
     }
 }
 
@@ -185,7 +207,7 @@ pub fn lookup(oid: u32) -> Option<Arc<UserType>> {
     if is_blessed(oid) {
         return blessed(oid);
     }
-    crate::context::with_types(|r| r.get(oid).cloned()).or_else(|| SYSTEM.get()?.get(oid).cloned())
+    crate::context::with_types(|r| r.get(oid)).or_else(|| SYSTEM.get()?.get(oid))
 }
 
 /// Whether the table of row type `child` inherits, directly or not, from that of row type
@@ -247,7 +269,7 @@ pub fn extension_type_name(typname: &'static str) -> String {
             if s == schema {
                 return true;
             }
-            if r.types.values().any(|x| x.schema == s && x.name == typname) {
+            if r.named(&s, typname).is_some() {
                 return false;
             }
         }
@@ -290,7 +312,7 @@ pub fn type_visible(t: &UserType) -> bool {
                 }
                 continue;
             }
-            if let Some(found) = reg.types.values().find(|x| x.schema == *s && x.name == t.name) {
+            if let Some(found) = reg.named(s, &t.name) {
                 return found.oid == t.oid;
             }
         }
@@ -300,7 +322,7 @@ pub fn type_visible(t: &UserType) -> bool {
 
 /// Whether a system relation `schema.name` has a row type.
 fn system_type_named(schema: &str, name: &str) -> bool {
-    name.starts_with("pg_") && SYSTEM.get().is_some_and(|r| r.types.values().any(|t| t.schema == schema && t.name == name))
+    name.starts_with("pg_") && SYSTEM.get().is_some_and(|r| r.named(schema, name).is_some())
 }
 
 /// A user type's `pg_type.typname`.
