@@ -1231,6 +1231,13 @@ pub(crate) fn drop_owned(
             .filter_map(|o| catalog.type_by_oid(o).filter(|t| t.oid == o))
             .map(|t| pgmem_catalog::QualName::new(&t.schema, &t.name)),
     );
+    dropping.extend(
+        roles
+            .iter()
+            .flat_map(|r| catalog.owned_by(r))
+            .filter_map(|o| catalog.function_by_oid(o))
+            .map(|f| crate::functions::dropped_name(f)),
+    );
     // What to report, by the OID of the owned object it depends on; what depends on several
     // goes with the last.
     let mut blockers: Vec<(Oid, Vec<String>)> = Vec::new();
@@ -1253,7 +1260,7 @@ pub(crate) fn drop_owned(
         use crate::catalog_views::{Dependent, PROC_CLASS_OID};
         let goes = |u: &Dependent| {
             let statistics = catalog.statistics_by_oid(u.oid).filter(|_| u.class == crate::statistics::STATISTIC_EXT_CLASS_OID);
-            let named = u.class != PROC_CLASS_OID && statistics.is_none();
+            let named = statistics.is_none();
             owned.contains(&u.oid)
                 || statistics.and_then(|s| catalog.table_by_oid(s.table)).is_some_and(|t| dropping.contains(&t.qualified()))
                 || crate::ddl::container(&catalog, env, u)
@@ -1321,10 +1328,10 @@ pub(crate) fn drop_owned(
         roles.iter().flat_map(|r| catalog.owned_by(r)).filter(|o| catalog.collation_by_oid(*o).is_some()).collect();
     collations.sort_unstable_by_key(|oid| std::cmp::Reverse(*oid));
     for oid in collations {
-        use crate::catalog_views::{COLLATION_CLASS_OID, PROC_CLASS_OID, dependents_of};
+        use crate::catalog_views::{COLLATION_CLASS_OID, dependents_of};
         let users = dependents_of(txn.catalog(), env, COLLATION_CLASS_OID, &[oid]);
-        // Functions and statistics objects can have the name of a type.
-        let names_type = |class: Oid| class != PROC_CLASS_OID && class != crate::statistics::STATISTIC_EXT_CLASS_OID;
+        // Statistics objects can have the name of a type.
+        let names_type = |class: Oid| class != crate::statistics::STATISTIC_EXT_CLASS_OID;
         let goes = |u: &crate::catalog_views::Dependent| {
             crate::ddl::container(txn.catalog(), env, u)
                 .is_some_and(|c| schemas.contains(&c.schema.as_str()) || names_type(u.class) && dropping.contains(&c))
@@ -1360,7 +1367,7 @@ pub(crate) fn drop_owned(
         groups.into_iter().flat_map(|(_, lines)| lines).collect()
     };
     let (mut blockers, cascaded) = (in_order(blockers), in_order(cascaded));
-    keep_last_lines(&mut blockers);
+    crate::ddl::keep_last_lines(&mut blockers);
     if !blockers.is_empty() {
         // The error names the object only when there is no other to drop.
         let owned = roles.iter().map(|r| catalog.owned_by(r).len()).sum::<usize>()
@@ -1385,15 +1392,6 @@ pub(crate) fn drop_owned(
     }
     let notices = if cascaded.is_empty() { Vec::new() } else { vec![crate::ddl::cascade_notice(&cascaded)] };
     Ok(QueryResult { tag: "DROP OWNED".into(), notices, ..Default::default() })
-}
-
-/// Leaves one DETAIL line (`view v depends on type t`) of each object, the last one.
-fn keep_last_lines(lines: &mut Vec<String>) {
-    let object = |line: &str| line.split_once(" depends on ").map_or(line, |(object, _)| object).to_owned();
-    let mut seen = std::collections::BTreeSet::new();
-    let mut kept: Vec<String> = std::mem::take(lines).into_iter().rev().filter(|l| seen.insert(object(l))).collect();
-    kept.reverse();
-    *lines = kept;
 }
 
 pub(crate) fn reassign_owned(roles: &[String], to: &str, txn: &mut Txn, env: &SessionEnv) -> SqlResult<QueryResult> {

@@ -562,16 +562,12 @@ pub(crate) enum Dependent {
     /// A constraint, index, policy or statistics object of `relation` (a table or domain) whose
     /// expression names the type.
     Expression { relation: QualName, user: FieldUser, label: String },
-    /// A function whose signature, argument defaults or SQL-standard body name an extension's type.
+    /// A function whose signature, argument defaults or SQL-standard body name the type. `name` is its
+    /// `functions::dropped_name`.
     Function { name: QualName, oid: Oid, label: String },
 }
 
 impl Dependent {
-    /// The type, if it is a whole one.
-    pub(crate) fn type_oid(&self) -> Option<Oid> {
-        if let Dependent::Type { oid, .. } = self { Some(*oid) } else { None }
-    }
-
     fn describe(&self, cat: &Catalog) -> String {
         let shown = |name: &QualName| crate::ddl::display_name(cat, name);
         match self {
@@ -770,10 +766,9 @@ fn own_dependents(cat: &Catalog, oid: Oid) -> Vec<(Dependent, Via)> {
         found.into_iter().min()
     };
     let own_type = |e: &pgmem_catalog::ExtensionDef| crate::extensions::types_of(cat, e.oid).iter().any(|t| t.oid() == oid);
-    if let Some(ext) = GOING.get().or_else(|| cat.extensions().find(|e| own_type(e)).map(|e| e.oid)) {
-        for (d, arr) in function_dependents(cat, ext, mentions, expression_mentions, statement_mentions) {
-            if arr { via_array.push((d, Via::Array)) } else { direct.push((d, Via::Direct)) }
-        }
+    let ext = GOING.get().or_else(|| cat.extensions().find(|e| own_type(e)).map(|e| e.oid));
+    for (d, arr) in function_dependents(cat, ext, mentions, expression_mentions, statement_mentions) {
+        if arr { via_array.push((d, Via::Array)) } else { direct.push((d, Via::Direct)) }
     }
     expression_dependents(cat, expression_mentions, &mut via_array, &mut direct);
     via_array.sort_by_key(|(d, _)| d.order());
@@ -822,32 +817,36 @@ pub(crate) fn with_extension<R>(ext: Oid, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// The functions using a type that goes with extension `ext`, and whether each does through its array
-/// type. Functions depend on every type they use in PostgreSQL. Here only the drop of an extension
-/// takes them along: `DROP TYPE` and `DROP TABLE` do not look at functions yet.
+/// The types of a function's arguments and result.
+pub(crate) fn signature_types(f: &pgmem_catalog::FunctionDef) -> Vec<&Type> {
+    let returns = match &f.ret {
+        FuncReturn::Scalar(t) | FuncReturn::SetOf(t) => vec![t],
+        FuncReturn::Table(columns) => columns.iter().map(|(_, t)| t).collect(),
+        FuncReturn::EventTrigger | FuncReturn::None => Vec::new(),
+    };
+    f.args.iter().map(|a| &a.ty).chain(returns).collect()
+}
+
+/// The functions using a type in their signature, argument defaults or SQL-standard body, and whether
+/// each does through its array type. `ext` is the extension the type goes with, if any.
 fn function_dependents(
     cat: &Catalog,
-    ext: Oid,
+    ext: Option<Oid>,
     mentions: impl Fn(&Type) -> Option<bool>,
     expression_mentions: impl Fn(&ir::Expr) -> Option<bool>,
     statement_mentions: impl Fn(&ir::Statement) -> Option<bool>,
 ) -> Vec<(Dependent, bool)> {
     // Its own functions go with the extension, and a range type's constructors with the type.
-    let members = cat.members_of_extension(ext);
+    let members = ext.map(|e| cat.members_of_extension(e)).unwrap_or_default();
     let own = |f: Oid| members.iter().any(|m| m.class == ExtMemberClass::Function && m.oid == f) || cat.range_constructor(f).is_some();
     let mut out = Vec::new();
     for f in cat.functions().filter(|f| !own(f.oid)) {
-        let returns: Vec<&Type> = match &f.ret {
-            FuncReturn::Scalar(t) | FuncReturn::SetOf(t) => vec![t],
-            FuncReturn::Table(columns) => columns.iter().map(|(_, t)| t).collect(),
-            FuncReturn::EventTrigger | FuncReturn::None => Vec::new(),
-        };
-        let types = f.args.iter().map(|a| &a.ty).chain(returns).filter_map(&mentions);
+        let types = signature_types(f).into_iter().filter_map(&mentions);
         let defaults = f.args.iter().filter_map(|a| a.default.as_ref()).filter_map(&expression_mentions);
         let body = f.sql_body.iter().flat_map(|b| &b.statements).filter_map(&statement_mentions);
         if let Some(arr) = types.chain(defaults).chain(body).min() {
             let label = format!("function {}", crate::functions::qualified_signature(cat, f));
-            out.push((Dependent::Function { name: QualName::new(&f.schema, &f.name), oid: f.oid, label }, arr));
+            out.push((Dependent::Function { name: crate::functions::dropped_name(f), oid: f.oid, label }, arr));
         }
     }
     out
@@ -980,6 +979,7 @@ pub fn drop_types(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state: &Stateme
     let domain_only = d.object_type == ir::ObjectType::Domain;
     let tag_name = if domain_only { "DROP DOMAIN" } else { "DROP TYPE" };
     let mut notices = Vec::new();
+    let mut defs: Vec<std::sync::Arc<TypeDef>> = Vec::new();
     for (i, name) in d.names.iter().enumerate() {
         let array = d.arrays.get(i).copied().unwrap_or(false);
         let found = match txn.catalog().lookup_type(name) {
@@ -1007,11 +1007,27 @@ pub fn drop_types(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state: &Stateme
             let owner = format!("type {}", Type::Range(*range).name());
             return Err(crate::rangeddl::required(&format!("type {}", def.as_type().name()), &owner));
         }
-        let mut dropped = Vec::new();
-        drop_one(txn, &def, d.cascade, &[], &mut dropped, env, state)?;
-        if !dropped.is_empty() {
-            notices.push(crate::ddl::cascade_notice(&dropped));
+        if !defs.iter().any(|known| known.oid == def.oid) {
+            defs.push(def);
         }
+    }
+    let types: Vec<Oid> = defs.iter().map(|t| t.oid).collect();
+    // The dependents of the last type first; one of several types goes with the first of them.
+    if !d.cascade {
+        let mut lines: Vec<String> = outside_dependents(txn.catalog(), &types).into_iter().rev().flat_map(|(_, lines)| lines).collect();
+        crate::ddl::keep_last_lines(&mut lines);
+        if !lines.is_empty() {
+            let shown = defs.first().map(|t| display(t.oid, &t.name)).unwrap_or_default();
+            let mut e = crate::ddl::dependents_error("type", &shown, lines.join("\n"));
+            if defs.len() > 1 {
+                "cannot drop desired object(s) because other objects depend on them".clone_into(&mut e.message);
+            }
+            return Err(e);
+        }
+    }
+    let dropped: Vec<String> = drop_together(txn, types, env, state)?.into_iter().rev().flat_map(|(_, lines)| lines).collect();
+    if !dropped.is_empty() {
+        notices.push(crate::ddl::cascade_notice(&dropped));
     }
     Ok(QueryResult { tag: tag_name.into(), notices, ..Default::default() })
 }
@@ -1103,6 +1119,20 @@ fn known(cat: &Catalog, dependents: &[(Dependent, Via)], dropping: &[QualName]) 
     known
 }
 
+/// `dependents` in the order they are visited, if a function is among them: what uses several of them
+/// goes with the first.
+fn newest_first(dependents: &[(Dependent, Via)]) -> impl Iterator<Item = &(Dependent, Via)> {
+    let functions = dependents.iter().any(|(d, _)| matches!(d, Dependent::Function { .. }));
+    dependents.iter().rev().filter(move |_| functions)
+}
+
+/// Adds what goes with `dep`, if it is a column, to `known`. The functions visited later leave it out.
+fn with_column(cat: &Catalog, dep: &Dependent, columns: &[crate::column_drop::Column], known: &mut Known) {
+    if let Dependent::Column { table_oid, column, .. } = dep {
+        crate::column_drop::listed_objects(cat, *table_oid, column, columns, &known.dropping, &mut known.objects);
+    }
+}
+
 /// Whether `dep` is one of `types`, or a part of one.
 fn is_part_of(dep: &Dependent, types: &[Oid]) -> bool {
     matches!(dep, Dependent::Type { oid, .. } | Dependent::Attribute { oid, .. } if types.contains(oid))
@@ -1161,7 +1191,8 @@ fn dependent_lines_outside(cat: &Catalog, oid: Oid, name: &str, dropping: &[Qual
     // What the functions take along is listed with them, not with a column that it uses too.
     let mut known = known(cat, &all, dropping);
     let mut called: Vec<(Oid, Vec<String>)> = Vec::new();
-    for (dep, _) in all.iter().rev().filter(|(d, _)| !is_dropped(d, dropping)) {
+    for (dep, _) in newest_first(&all).filter(|(d, _)| !is_dropped(d, dropping)) {
+        with_column(cat, dep, &columns, &mut known);
         if let Dependent::Function { oid, .. } = dep
             && let Some(f) = cat.function_by_oid(*oid)
         {
@@ -1291,7 +1322,8 @@ pub(crate) fn drop_dependents(
     // Then what the functions take along, so that each finds its dependents while the others are there.
     let mut called: Vec<(Oid, Vec<String>)> = Vec::new();
     let mut known = known(txn.catalog(), &all, dropping);
-    for (dep, _) in all.iter().rev().filter(|(d, _)| !is_dropped(d, dropping)) {
+    for (dep, _) in newest_first(&all).filter(|(d, _)| !is_dropped(d, dropping)) {
+        with_column(txn.catalog(), dep, &columns, &mut known);
         if let Dependent::Function { oid, .. } = dep
             && let Some(f) = txn.catalog().function_by_oid(*oid).cloned()
         {

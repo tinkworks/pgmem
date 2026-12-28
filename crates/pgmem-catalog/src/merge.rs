@@ -1515,6 +1515,13 @@ impl Catalog {
         types.chain(functions).chain(schemas).collect()
     }
 
+    /// The tables and views of `before` that are gone here.
+    pub fn lost_relations(&self, before: &Catalog) -> Vec<Oid> {
+        let tables = replaced(&before.tables, &self.tables).map(|(b, _)| b.oid).filter(|oid| self.table_by_oid(*oid).is_none());
+        let views = replaced(&before.views, &self.views).map(|(b, _)| b.oid).filter(|oid| !self.views().any(|v| v.oid == *oid));
+        tables.chain(views).collect()
+    }
+
     /// The definitions, but for sequences and roles, that are not as in `base`, in a catalog of their own.
     pub fn definitions_since(&self, base: &Catalog) -> Catalog {
         fn new<K: Ord + Clone, V: Same + Clone>(base: &BTreeMap<K, V>, side: &BTreeMap<K, V>) -> BTreeMap<K, V> {

@@ -47,7 +47,7 @@ pub fn rule_oid(relation: Oid) -> Oid {
 }
 
 /// The relation whose row type (or row type's array) has OID `type_oid`: (relation, is array).
-fn rowtype_relation(catalog: &Catalog, type_oid: Oid) -> Option<(Oid, bool)> {
+pub(crate) fn rowtype_relation(catalog: &Catalog, type_oid: Oid) -> Option<(Oid, bool)> {
     let (rel, array) = rowtype_relid(type_oid)?;
     let exists = catalog.table_by_oid(rel).is_some() || catalog.views().any(|v| v.oid == rel);
     exists.then_some((rel, array))
