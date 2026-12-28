@@ -310,3 +310,26 @@ fn drop_function_lists_what_uses_it_without_a_call() {
         ],
     );
 }
+
+/// Each is found from the other, and the search ends (it did not).
+#[test]
+fn drop_of_types_and_functions_that_use_each_other_ends() {
+    const FUNCTION: &str = "CREATE OR REPLACE FUNCTION d(int, int) RETURNS float8 IMMUTABLE LANGUAGE sql RETURN";
+    let diff = format!(
+        "{FUNCTION} 1; CREATE TYPE rng AS RANGE (subtype = int, subtype_diff = d); \
+         CREATE FUNCTION g(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN upper(rng(1, $1)); {FUNCTION} g($1); \
+         CREATE VIEW v AS SELECT g(1) AS a, d(1, 2) AS b"
+    );
+    assert_dependents(
+        &diff,
+        "DROP TYPE rng",
+        &[
+            ("function g(integer)", "function rng(integer,integer)"),
+            ("function d(integer,integer)", "function g(integer)"),
+            ("view v", "function g(integer)"),
+        ],
+    );
+    let domain = "CREATE DOMAIN dom AS int; CREATE TYPE rng AS RANGE (subtype = dom); ALTER DOMAIN dom SET DEFAULT lower(rng(1, 2))::int";
+    assert_dependents(domain, "DROP TYPE rng", &[("type dom", "function rng(dom,dom)")]);
+    assert_dependents(domain, "DROP DOMAIN dom", &[("type rng", "type dom")]);
+}

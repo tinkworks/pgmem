@@ -239,7 +239,7 @@ fn direct_dependents(cat: &Catalog, f: &FunctionDef, known: &mut Known) -> Vec<(
     }
     let uses = |t: &TypeDef| matches!(&t.kind, TypeDefKind::Range { subdiff: Some(SubtypeDiff::User(o)), .. } if *o == f.oid);
     for t in domains.iter().chain(cat.types().filter(|t| uses(t))) {
-        if !known.dropping.contains(&QualName::new(&t.schema, &t.name)) {
+        if !crate::typeddl::Visit::has(t.oid) && !known.dropping.contains(&QualName::new(&t.schema, &t.name)) {
             out.push(((t.oid, 0), Part::Type(Arc::clone(t)), format!("type {}", t.as_type().name())));
         }
     }

@@ -13,7 +13,7 @@ use pgmem_ir as ir;
 use pgmem_storage::Txn;
 use pgmem_types::usertype::{EnumLabel, Field};
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 pub(crate) fn tag(t: &str) -> QueryResult {
     QueryResult { tag: t.to_owned(), ..Default::default() }
@@ -630,10 +630,53 @@ pub(crate) enum Via {
     Member(String),
 }
 
+thread_local! {
+    /// The types whose dependents are being listed or dropped (see [`Visit`]).
+    static VISITED: RefCell<Vec<Oid>> = const { RefCell::new(Vec::new()) };
+}
+
+/// While it lives, the type does not count as a dependent of anything, nor do its constraints: it can use what
+/// depends on it (a `subtype_diff` that calls the range type's constructor), and goes anyway.
+pub(crate) struct Visit;
+
+impl Visit {
+    pub(crate) fn new(oid: Oid) -> Visit {
+        VISITED.with_borrow_mut(|v| v.push(oid));
+        Visit
+    }
+
+    pub(crate) fn has(oid: Oid) -> bool {
+        VISITED.with_borrow(|v| v.contains(&oid))
+    }
+
+    fn has_dependent(cat: &Catalog, dep: &Dependent) -> bool {
+        match dep {
+            Dependent::Type { oid, .. } => Visit::has(*oid),
+            Dependent::Expression { user: FieldUser::DomainCheck { domain, .. }, .. } => {
+                cat.type_by_name(&domain.schema, &domain.name).is_some_and(|t| Visit::has(t.oid))
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Drop for Visit {
+    fn drop(&mut self) {
+        VISITED.with_borrow_mut(Vec::pop);
+    }
+}
+
 /// The objects that depend on type `oid`: those reached through its array type first, then (for
 /// a range) through its constructor functions and its multirange type, then the direct ones, each in
 /// creation order (`findDependentObjects`' order).
 pub(crate) fn dependents(cat: &Catalog, oid: Oid) -> Vec<(Dependent, Via)> {
+    let _visit = Visit::new(oid);
+    let mut out = all_dependents(cat, oid);
+    out.retain(|(d, _)| !Visit::has_dependent(cat, d));
+    out
+}
+
+fn all_dependents(cat: &Catalog, oid: Oid) -> Vec<(Dependent, Via)> {
     let mut out = own_dependents(cat, oid);
     let Some(TypeDefKind::Range { multirange, .. }) = cat.type_by_oid(oid).filter(|t| t.oid == oid).map(|t| &t.kind) else {
         return out;
@@ -1156,6 +1199,7 @@ fn is_part_of(dep: &Dependent, types: &[Oid]) -> bool {
 /// The DETAIL lines for the objects outside `types` that keep the types from being dropped
 /// together (`DROP OWNED`), by type. One that uses several types has a line for each.
 pub(crate) fn outside_dependents(cat: &Catalog, types: &[Oid]) -> Vec<(Oid, Vec<String>)> {
+    let _visits: Vec<Visit> = types.iter().map(|o| Visit::new(*o)).collect();
     let lines = |def: &std::sync::Arc<TypeDef>| {
         let mut lines = Vec::new();
         dependent_lines_outside(cat, def.oid, &display(def.oid, &def.name), &[], types, &mut lines);
@@ -1179,6 +1223,8 @@ pub(crate) fn drop_together(
         // A dependent's cascade may have taken it already.
         if let Some(def) = txn.catalog().type_by_oid(oid).cloned() {
             let mut lines = Vec::new();
+            // One that uses this one too, as they use each other, goes in its own turn.
+            let _visits: Vec<Visit> = types.iter().map(|o| Visit::new(*o)).collect();
             drop_one(txn, &def, true, &[], &mut lines, env, state)?;
             if let Some((_, group)) = groups.iter_mut().find(|(o, _)| *o == oid) {
                 *group = lines;
@@ -1197,6 +1243,7 @@ pub(crate) fn dependent_lines(cat: &Catalog, oid: Oid, name: &str, dropping: &[Q
 
 /// [`dependent_lines`] without the types in `types` and their parts.
 fn dependent_lines_outside(cat: &Catalog, oid: Oid, name: &str, dropping: &[QualName], types: &[Oid], out: &mut Vec<String>) {
+    let _visit = Visit::new(oid);
     let all = dependents(cat, oid);
     let columns = columns_of(&all);
     // A rule, trigger or policy is listed with the type, not with a column that it uses too.
@@ -1256,6 +1303,7 @@ fn dependent_lines_outside(cat: &Catalog, oid: Oid, name: &str, dropping: &[Qual
 /// Adds the objects [`dependent_lines`] lists for type `oid` to `out`, as OID and column number.
 /// What `out` has already is not followed again: a view can read a column of its own row type.
 pub(crate) fn listed_objects(cat: &Catalog, oid: Oid, dropping: &[QualName], out: &mut Vec<(Oid, i32)>) {
+    let _visit = Visit::new(oid);
     list_objects(cat, dependents(cat, oid), dropping, out);
 }
 
@@ -1319,6 +1367,7 @@ pub(crate) fn drop_dependents(
     env: &SessionEnv,
     state: &StatementState,
 ) -> SqlResult<()> {
+    let _visit = Visit::new(oid);
     let all = dependents(txn.catalog(), oid);
     let columns = columns_of(&all);
     // The rules, triggers and parts of tables first: a column's cascade would list them.

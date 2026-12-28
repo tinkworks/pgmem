@@ -1269,3 +1269,205 @@ SELECT count(*) FROM pt
 ----
 count:int8
 1
+
+# A type and what depends on it can use each other
+statement ok
+DROP TABLE n, pt; DROP TABLE par, kid
+
+statement ok
+CREATE FUNCTION df(int, int) RETURNS float8 IMMUTABLE LANGUAGE sql RETURN 1; CREATE TYPE rng AS RANGE (subtype = int, subtype_diff = df); CREATE OR REPLACE FUNCTION df(int, int) RETURNS float8 IMMUTABLE LANGUAGE sql RETURN upper(rng($2, $1))
+
+statement error 2BP01 cannot drop type rng because other objects depend on it
+DROP TYPE rng
+
+statement ok
+DROP TYPE rng CASCADE
+
+query
+SELECT (SELECT string_agg(typname, ' ' ORDER BY typname) FROM pg_type WHERE typname IN ('rng', 'rng2', 'dm')) AS t, (SELECT string_agg(proname, ' ' ORDER BY proname) FROM pg_proc WHERE proname IN ('df', 'df2')) AS f
+----
+t:text | f:text
+NULL | NULL
+
+statement ok
+DROP TYPE IF EXISTS rng, rng2, dm CASCADE; DROP FUNCTION IF EXISTS df(int, int), df2(int, int) CASCADE
+
+statement ok
+CREATE FUNCTION df(int, int) RETURNS float8 IMMUTABLE LANGUAGE sql RETURN 1; CREATE TYPE rng AS RANGE (subtype = int, subtype_diff = df); CREATE OR REPLACE FUNCTION df(int, int) RETURNS float8 IMMUTABLE LANGUAGE sql RETURN upper(rng($2, $1))
+
+statement error 2BP01 cannot drop function df(integer,integer) because other objects depend on it
+DROP FUNCTION df(int, int)
+
+statement ok
+DROP FUNCTION df(int, int) CASCADE
+
+query
+SELECT (SELECT string_agg(typname, ' ' ORDER BY typname) FROM pg_type WHERE typname IN ('rng', 'rng2', 'dm')) AS t, (SELECT string_agg(proname, ' ' ORDER BY proname) FROM pg_proc WHERE proname IN ('df', 'df2')) AS f
+----
+t:text | f:text
+NULL | NULL
+
+statement ok
+DROP TYPE IF EXISTS rng, rng2, dm CASCADE; DROP FUNCTION IF EXISTS df(int, int), df2(int, int) CASCADE
+
+statement ok
+CREATE FUNCTION df(int, int) RETURNS float8 IMMUTABLE LANGUAGE sql RETURN 1; CREATE TYPE rng AS RANGE (subtype = int, subtype_diff = df); CREATE OR REPLACE FUNCTION df(int, int) RETURNS float8 IMMUTABLE LANGUAGE sql RETURN upper('[1,2)'::rng)
+
+statement error 2BP01 cannot drop type rng because other objects depend on it
+DROP TYPE rng
+
+statement ok
+DROP TYPE rng CASCADE
+
+query
+SELECT (SELECT string_agg(typname, ' ' ORDER BY typname) FROM pg_type WHERE typname IN ('rng', 'rng2', 'dm')) AS t, (SELECT string_agg(proname, ' ' ORDER BY proname) FROM pg_proc WHERE proname IN ('df', 'df2')) AS f
+----
+t:text | f:text
+NULL | NULL
+
+statement ok
+DROP TYPE IF EXISTS rng, rng2, dm CASCADE; DROP FUNCTION IF EXISTS df(int, int), df2(int, int) CASCADE
+
+statement ok
+CREATE FUNCTION df(int, int) RETURNS float8 IMMUTABLE LANGUAGE sql RETURN 1; CREATE TYPE rng AS RANGE (subtype = int, subtype_diff = df); CREATE OR REPLACE FUNCTION df(int, int) RETURNS float8 IMMUTABLE LANGUAGE sql RETURN upper('[1,2)'::rng)
+
+statement error 2BP01 cannot drop function df(integer,integer) because other objects depend on it
+DROP FUNCTION df(int, int)
+
+statement ok
+DROP FUNCTION df(int, int) CASCADE
+
+query
+SELECT (SELECT string_agg(typname, ' ' ORDER BY typname) FROM pg_type WHERE typname IN ('rng', 'rng2', 'dm')) AS t, (SELECT string_agg(proname, ' ' ORDER BY proname) FROM pg_proc WHERE proname IN ('df', 'df2')) AS f
+----
+t:text | f:text
+NULL | NULL
+
+statement ok
+DROP TYPE IF EXISTS rng, rng2, dm CASCADE; DROP FUNCTION IF EXISTS df(int, int), df2(int, int) CASCADE
+
+statement ok
+CREATE DOMAIN dm AS int; CREATE TYPE rng AS RANGE (subtype = dm); ALTER DOMAIN dm SET DEFAULT lower(rng(1, 2))::int
+
+statement error 2BP01 cannot drop type rng because other objects depend on it
+DROP TYPE rng
+
+statement ok
+DROP TYPE rng CASCADE
+
+query
+SELECT (SELECT string_agg(typname, ' ' ORDER BY typname) FROM pg_type WHERE typname IN ('rng', 'rng2', 'dm')) AS t, (SELECT string_agg(proname, ' ' ORDER BY proname) FROM pg_proc WHERE proname IN ('df', 'df2')) AS f
+----
+t:text | f:text
+NULL | NULL
+
+statement ok
+DROP TYPE IF EXISTS rng, rng2, dm CASCADE; DROP FUNCTION IF EXISTS df(int, int), df2(int, int) CASCADE
+
+statement ok
+CREATE DOMAIN dm AS int; CREATE TYPE rng AS RANGE (subtype = dm); ALTER DOMAIN dm SET DEFAULT lower(rng(1, 2))::int
+
+statement error 2BP01 cannot drop type dm because other objects depend on it
+DROP DOMAIN dm
+
+statement ok
+DROP DOMAIN dm CASCADE
+
+query
+SELECT (SELECT string_agg(typname, ' ' ORDER BY typname) FROM pg_type WHERE typname IN ('rng', 'rng2', 'dm')) AS t, (SELECT string_agg(proname, ' ' ORDER BY proname) FROM pg_proc WHERE proname IN ('df', 'df2')) AS f
+----
+t:text | f:text
+NULL | NULL
+
+statement ok
+DROP TYPE IF EXISTS rng, rng2, dm CASCADE; DROP FUNCTION IF EXISTS df(int, int), df2(int, int) CASCADE
+
+statement ok
+CREATE DOMAIN dm AS int; CREATE TYPE rng AS RANGE (subtype = dm); ALTER DOMAIN dm ADD CHECK (rng(1, 2) IS NOT NULL)
+
+statement error 2BP01 cannot drop type rng because other objects depend on it
+DROP TYPE rng
+
+statement ok
+DROP TYPE rng CASCADE
+
+query
+SELECT (SELECT string_agg(typname, ' ' ORDER BY typname) FROM pg_type WHERE typname IN ('rng', 'rng2', 'dm')) AS t, (SELECT string_agg(proname, ' ' ORDER BY proname) FROM pg_proc WHERE proname IN ('df', 'df2')) AS f
+----
+t:text | f:text
+dm | NULL
+
+statement ok
+DROP TYPE IF EXISTS rng, rng2, dm CASCADE; DROP FUNCTION IF EXISTS df(int, int), df2(int, int) CASCADE
+
+statement ok
+CREATE DOMAIN dm AS int; CREATE TYPE rng AS RANGE (subtype = dm); ALTER DOMAIN dm ADD CHECK (rng(1, 2) IS NOT NULL)
+
+statement error 2BP01 cannot drop type dm because other objects depend on it
+DROP DOMAIN dm
+
+statement ok
+DROP DOMAIN dm CASCADE
+
+query
+SELECT (SELECT string_agg(typname, ' ' ORDER BY typname) FROM pg_type WHERE typname IN ('rng', 'rng2', 'dm')) AS t, (SELECT string_agg(proname, ' ' ORDER BY proname) FROM pg_proc WHERE proname IN ('df', 'df2')) AS f
+----
+t:text | f:text
+NULL | NULL
+
+statement ok
+DROP TYPE IF EXISTS rng, rng2, dm CASCADE; DROP FUNCTION IF EXISTS df(int, int), df2(int, int) CASCADE
+
+statement ok
+CREATE FUNCTION df(int, int) RETURNS float8 IMMUTABLE LANGUAGE sql RETURN 1; CREATE TYPE rng AS RANGE (subtype = int, subtype_diff = df); CREATE OR REPLACE FUNCTION df(int, int) RETURNS float8 IMMUTABLE LANGUAGE sql RETURN 1; CREATE FUNCTION df2(int, int) RETURNS float8 IMMUTABLE LANGUAGE sql RETURN 1; CREATE TYPE rng2 AS RANGE (subtype = int, subtype_diff = df2); CREATE OR REPLACE FUNCTION df(int, int) RETURNS float8 IMMUTABLE LANGUAGE sql RETURN upper(rng2(1, $1)); CREATE OR REPLACE FUNCTION df2(int, int) RETURNS float8 IMMUTABLE LANGUAGE sql RETURN upper(rng(1, $1))
+
+statement error 2BP01 cannot drop type rng because other objects depend on it
+DROP TYPE rng
+
+statement ok
+DROP TYPE rng CASCADE
+
+query
+SELECT (SELECT string_agg(typname, ' ' ORDER BY typname) FROM pg_type WHERE typname IN ('rng', 'rng2', 'dm')) AS t, (SELECT string_agg(proname, ' ' ORDER BY proname) FROM pg_proc WHERE proname IN ('df', 'df2')) AS f
+----
+t:text | f:text
+NULL | NULL
+
+statement ok
+DROP TYPE IF EXISTS rng, rng2, dm CASCADE; DROP FUNCTION IF EXISTS df(int, int), df2(int, int) CASCADE
+
+statement ok
+CREATE FUNCTION df(int, int) RETURNS float8 IMMUTABLE LANGUAGE sql RETURN 1; CREATE TYPE rng AS RANGE (subtype = int, subtype_diff = df); CREATE OR REPLACE FUNCTION df(int, int) RETURNS float8 IMMUTABLE LANGUAGE sql RETURN 1; CREATE FUNCTION df2(int, int) RETURNS float8 IMMUTABLE LANGUAGE sql RETURN 1; CREATE TYPE rng2 AS RANGE (subtype = int, subtype_diff = df2); CREATE OR REPLACE FUNCTION df(int, int) RETURNS float8 IMMUTABLE LANGUAGE sql RETURN upper(rng2(1, $1)); CREATE OR REPLACE FUNCTION df2(int, int) RETURNS float8 IMMUTABLE LANGUAGE sql RETURN upper(rng(1, $1))
+
+statement error 2BP01 cannot drop desired object(s) because other objects depend on them
+DROP TYPE rng2, rng
+
+statement ok
+DROP TYPE rng2, rng CASCADE
+
+query
+SELECT (SELECT string_agg(typname, ' ' ORDER BY typname) FROM pg_type WHERE typname IN ('rng', 'rng2', 'dm')) AS t, (SELECT string_agg(proname, ' ' ORDER BY proname) FROM pg_proc WHERE proname IN ('df', 'df2')) AS f
+----
+t:text | f:text
+NULL | NULL
+
+statement ok
+DROP TYPE IF EXISTS rng, rng2, dm CASCADE; DROP FUNCTION IF EXISTS df(int, int), df2(int, int) CASCADE
+
+statement ok
+CREATE FUNCTION df(int, int) RETURNS float8 IMMUTABLE LANGUAGE sql RETURN 1; CREATE TYPE rng AS RANGE (subtype = int, subtype_diff = df); CREATE OR REPLACE FUNCTION df(int, int) RETURNS float8 IMMUTABLE LANGUAGE sql RETURN 1; CREATE FUNCTION df2(int, int) RETURNS float8 IMMUTABLE LANGUAGE sql RETURN 1; CREATE TYPE rng2 AS RANGE (subtype = int, subtype_diff = df2); CREATE OR REPLACE FUNCTION df(int, int) RETURNS float8 IMMUTABLE LANGUAGE sql RETURN upper(rng2(1, $1)); CREATE OR REPLACE FUNCTION df2(int, int) RETURNS float8 IMMUTABLE LANGUAGE sql RETURN upper(rng(1, $1))
+
+statement error 2BP01 cannot drop desired object(s) because other objects depend on them
+DROP FUNCTION df(int, int), df2(int, int)
+
+statement ok
+DROP FUNCTION df(int, int), df2(int, int) CASCADE
+
+query
+SELECT (SELECT string_agg(typname, ' ' ORDER BY typname) FROM pg_type WHERE typname IN ('rng', 'rng2', 'dm')) AS t, (SELECT string_agg(proname, ' ' ORDER BY proname) FROM pg_proc WHERE proname IN ('df', 'df2')) AS f
+----
+t:text | f:text
+NULL | NULL
+
+statement ok
+DROP TYPE IF EXISTS rng, rng2, dm CASCADE; DROP FUNCTION IF EXISTS df(int, int), df2(int, int) CASCADE
