@@ -188,22 +188,29 @@ impl Calls<'_> {
 
 /// The user functions the SQL-standard body of `def` calls.
 pub(crate) fn functions_called(catalog: &Catalog, def: &FunctionDef) -> Vec<Oid> {
-    let Some(body) = &def.sql_body else { return Vec::new() };
+    functions_and_constants(catalog, def).0
+}
+
+/// The user functions the SQL-standard body of `def` calls, and the types its untyped constants are read as.
+pub(crate) fn functions_and_constants(catalog: &Catalog, def: &FunctionDef) -> (Vec<Oid>, Vec<Type>) {
+    let Some(body) = &def.sql_body else { return Default::default() };
     let (arguments, types) = crate::functions::standard_arguments(def);
-    let mut out: Vec<Oid> = Vec::new();
+    let (mut out, mut constants): (Vec<Oid>, Vec<Type>) = Default::default();
     in_body(Some(arguments), || {
         context::with_search_path(&body.search_path, || {
             let binder = Binder::new(catalog, &types);
+            binder.constants_read.replace(Some(Vec::new()));
             for s in &body.statements {
                 // What was bound before an error counts, as in `calls_of`.
                 let _ = crate::functions::bind_statement(&binder, s, Purpose::Read);
             }
             out.extend(binder.functions_called());
+            constants = binder.constants_read.take().unwrap_or_default();
         });
     });
     out.sort_unstable();
     out.dedup();
-    out
+    (out, constants)
 }
 
 /// The functions with a body that calls `f`.

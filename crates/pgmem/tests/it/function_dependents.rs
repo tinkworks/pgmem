@@ -409,3 +409,73 @@ fn drop_of_types_and_functions_that_use_each_other_ends() {
     assert_dependents(domain, "DROP TYPE rng", &[("type dom", "function rng(dom,dom)")]);
     assert_dependents(domain, "DROP DOMAIN dom", &[("type rng", "type dom")]);
 }
+
+#[test]
+fn drop_table_lists_bodies_and_materialized_views() {
+    assert_dependents(
+        "CREATE TABLE t (a int PRIMARY KEY, b text); CREATE VIEW v1 AS SELECT a FROM t; \
+         CREATE FUNCTION f() RETURNS bigint LANGUAGE sql RETURN (SELECT count(*) FROM t); \
+         CREATE MATERIALIZED VIEW m AS SELECT b FROM t; CREATE VIEW v2 AS SELECT b, f() FROM m; CREATE TABLE c () INHERITS (t); \
+         CREATE TABLE k (r int REFERENCES t, z t); CREATE FUNCTION g() RETURNS int LANGUAGE sql RETURN (SELECT max(r) FROM k); \
+         CREATE FUNCTION h() RETURNS int LANGUAGE sql RETURN (SELECT max(a) FROM c)",
+        "DROP TABLE t",
+        &[
+            ("column z of table k", "type t"),
+            ("view v1", "table t"),
+            ("function f()", "table t"),
+            ("materialized view m", "table t"),
+            ("view v2", "materialized view m"),
+            ("table c", "table t"),
+            ("function h()", "table c"),
+            ("constraint k_r_fkey on table k", "table t"),
+        ],
+    );
+}
+
+#[test]
+fn drop_column_lists_bodies_and_what_calls_them() {
+    assert_dependents(
+        "CREATE TABLE t (a int); CREATE FUNCTION f() RETURNS bigint LANGUAGE sql RETURN (SELECT count(a) FROM t); \
+         CREATE FUNCTION g() RETURNS bigint LANGUAGE sql RETURN f(); CREATE VIEW w AS SELECT g() x; \
+         CREATE TABLE u (i bigint DEFAULT f(), CONSTRAINT uc CHECK (f() > 0)); CREATE POLICY p ON u USING (f() > 0)",
+        "ALTER TABLE t DROP COLUMN a",
+        &[
+            ("function f()", "column a of table t"),
+            ("function g()", "function f()"),
+            ("view w", "function g()"),
+            ("default value for column i of table u", "function f()"),
+            ("constraint uc on table u", "function f()"),
+            ("policy p on table u", "function f()"),
+        ],
+    );
+}
+
+#[test]
+fn tables_dropped_together_list_each_dependent_once() {
+    assert_dependents(
+        "CREATE TABLE t (a int PRIMARY KEY); CREATE TABLE u (r int REFERENCES t, z int); CREATE VIEW v AS SELECT a, z FROM t, u; \
+         CREATE MATERIALIZED VIEW m AS SELECT z FROM u; CREATE FUNCTION f() RETURNS bigint LANGUAGE sql RETURN (SELECT count(*) FROM t)",
+        "DROP TABLE u, t",
+        &[("function f()", "table t"), ("view v", "table u"), ("materialized view m", "table u")],
+    );
+}
+
+#[test]
+fn drop_schema_lists_the_users_of_its_relations() {
+    assert_dependents(
+        "CREATE SCHEMA s; CREATE TABLE s.t (a int); CREATE FUNCTION f() RETURNS int LANGUAGE sql RETURN (SELECT max(a) FROM s.t); \
+         CREATE VIEW s.v AS SELECT a FROM s.t; CREATE MATERIALIZED VIEW m AS SELECT a, f() FROM s.v",
+        "DROP SCHEMA s",
+        &[("table s.t", "schema s"), ("function f()", "table s.t"), ("view s.v", "schema s"), ("materialized view m", "view s.v")],
+    );
+}
+
+#[test]
+fn a_foreign_key_keeps_the_partitions_it_references() {
+    assert_dependents(
+        "CREATE TABLE a (i int PRIMARY KEY) PARTITION BY LIST (i); CREATE TABLE a1 PARTITION OF a FOR VALUES IN (1); \
+         CREATE TABLE c (i int REFERENCES a); CREATE FUNCTION f() RETURNS bigint LANGUAGE sql RETURN (SELECT count(*) FROM a1)",
+        "DROP TABLE a1",
+        &[("constraint c_i_fkey on table c", "table a1"), ("function f()", "table a1")],
+    );
+}

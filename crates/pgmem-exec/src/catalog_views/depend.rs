@@ -108,7 +108,7 @@ impl Refs {
     fn constant(&mut self, catalog: &Catalog, o: Oid) -> bool {
         let to = if catalog.function_by_oid(o).is_some() {
             &mut self.funcs
-        } else if catalog.type_by_oid(o).is_some() || matches!(Type::from_oid(o), Some(Type::Composite(_))) {
+        } else if catalog.type_by_oid(o).is_some() || rowtype_relation(catalog, o).is_some() {
             &mut self.types
         } else if catalog.collation_by_oid(o).is_some() {
             &mut self.collations
@@ -200,7 +200,7 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    /// An action of a rule; returns the names of its result columns.
+    /// An action of a rule or a statement of a SQL-standard body; returns the names of its result columns.
     fn statement(&mut self, s: &ir::Statement, outer: &[Vec<Item>]) -> Vec<String> {
         let depth = self.ctes.len();
         let (with, table, alias, from) = match s {
@@ -208,6 +208,7 @@ impl<'a> Analyzer<'a> {
             ir::Statement::Insert(i) => (&i.with, &i.table, &i.alias, &[][..]),
             ir::Statement::Update(u) => (&u.with, &u.table, &u.alias, u.from.as_slice()),
             ir::Statement::Delete(d) => (&d.with, &d.table, &d.alias, d.using.as_slice()),
+            ir::Statement::Merge(m) => (&m.with, &m.table, &m.alias, std::slice::from_ref(&m.source)),
             _ => return Vec::new(),
         };
         self.with(with.as_ref(), outer);
@@ -232,6 +233,13 @@ impl<'a> Analyzer<'a> {
                 d.selection.iter().for_each(|e| self.expr(e, &levels));
                 &d.returning
             }
+            ir::Statement::Merge(m) => {
+                self.expr(&m.on, &levels);
+                m.clauses.iter().for_each(|c| self.merge_when(c, &levels));
+                // `*` has the columns of the source first.
+                items.rotate_left(1);
+                &m.returning
+            }
             _ => return Vec::new(),
         };
         let names = self.projection(returning, &items, &levels);
@@ -239,17 +247,35 @@ impl<'a> Analyzer<'a> {
         names
     }
 
+    /// PostgreSQL does not record the columns that a `MERGE` writes to.
+    fn merge_when(&mut self, when: &ir::MergeWhen, levels: &[Vec<Item>]) {
+        when.condition.iter().for_each(|e| self.expr(e, levels));
+        match &when.action {
+            ir::MergeAction::Update(assignments) => assignments.iter().for_each(|a| self.expr(&a.value, levels)),
+            ir::MergeAction::Insert { values, .. } => values.iter().flatten().for_each(|e| self.expr(e, levels)),
+            ir::MergeAction::Delete | ir::MergeAction::DoNothing => {}
+        }
+    }
+
+    /// The columns of `target` that an INSERT of `width` values writes to: those in `columns`, or else the first ones.
+    fn inserted<'e>(&mut self, target: &Item, columns: &[String], width: usize, rows: impl Iterator<Item = &'e [ir::Expr]>) {
+        let first = || target.cols.iter().take(width).map(|c| c.name.clone()).collect();
+        let columns: Vec<String> = if columns.is_empty() { first() } else { columns.to_vec() };
+        columns.iter().for_each(|c| self.written(target, c, None));
+        for row in rows {
+            columns.iter().zip(row).for_each(|(c, e)| self.written(target, c, Some(e)));
+        }
+    }
+
     fn insert(&mut self, i: &ir::Insert, target: &Item, outer: &[Vec<Item>], levels: &[Vec<Item>]) {
-        i.columns.iter().for_each(|c| self.written(target, c, None));
         match &i.source {
             ir::InsertSource::Values(rows) => {
-                for row in rows {
-                    row.iter().for_each(|e| self.expr(e, outer));
-                    i.columns.iter().zip(row).for_each(|(c, e)| self.written(target, c, Some(e)));
-                }
+                rows.iter().flatten().for_each(|e| self.expr(e, outer));
+                self.inserted(target, &i.columns, rows.first().map_or(0, Vec::len), rows.iter().map(Vec::as_slice));
             }
             ir::InsertSource::Query(q) => {
-                self.query(q, outer);
+                let width = self.query(q, outer).len();
+                self.inserted(target, &i.columns, width, std::iter::empty());
             }
             ir::InsertSource::DefaultValues => {}
         }
@@ -768,6 +794,20 @@ fn resolve_expr_refs(catalog: &Catalog, refs: &mut Refs, exprs: &[&ir::Expr], sc
     });
 }
 
+/// Adds the relations that untyped constants name when they are converted to `regclass`.
+fn relation_constants(catalog: &Catalog, refs: &mut Refs, exprs: &[&ir::Expr], target: Option<&Type>) {
+    if !matches!(target, Some(Type::Reg(pgmem_types::RegKind::Class))) {
+        return;
+    }
+    for e in exprs {
+        if let ir::Expr::Literal(ir::Literal::String(s)) = e
+            && let Some(rel) = Analyzer::new(catalog).relation_named(s)
+        {
+            push(&mut refs.rels, rel);
+        }
+    }
+}
+
 fn attnum(i: usize) -> i32 {
     i32::try_from(i + 1).unwrap_or(0)
 }
@@ -837,6 +877,7 @@ fn converted_expr_refs(catalog: &Catalog, t: &TableDef, exprs: &[&ir::Expr], tar
         }
         let mut refs = a.refs;
         resolve_expr_refs(catalog, &mut refs, exprs, crate::bind::dml::physical_scope(t, &t.name), target);
+        relation_constants(catalog, &mut refs, exprs, target);
         refs
     })
 }
@@ -882,6 +923,34 @@ fn policy_expr_refs(catalog: &Catalog, table: &TableDef, e: &pgmem_catalog::Poli
         e.pins.functions.iter().for_each(|(_, f)| push(&mut a.refs.funcs, *f));
         a.refs
     })
+}
+
+/// What the SQL-standard body of `f` references.
+fn body_refs(catalog: &Catalog, f: &pgmem_catalog::FunctionDef) -> Refs {
+    let Some(body) = &f.sql_body else { return Refs::default() };
+    let mut refs = pgmem_types::context::with_search_path(&body.search_path, || {
+        let mut a = Analyzer::new(catalog);
+        for s in &body.statements {
+            a.root = if let ir::Statement::Query(q) = s { Some(q) } else { None };
+            a.function_items = OnceCell::new();
+            a.statement(s, &[]);
+        }
+        a.refs
+    });
+    // The analyzer takes a call for the first function of its name.
+    let (functions, constants) = crate::body_moves::functions_and_constants(catalog, f);
+    refs.funcs = functions;
+    let types = constants.iter().map(|ty| type_oid(catalog, ty)).filter(|o| user_type(*o));
+    types.for_each(|o| push(&mut refs.types, o));
+    refs
+}
+
+/// The relations the SQL-standard body of `f` reads, writes to or names in a constant.
+pub(crate) fn relations_of_body(catalog: &Catalog, f: &pgmem_catalog::FunctionDef) -> Vec<Oid> {
+    let refs = body_refs(catalog, f);
+    let mut out = refs.rels;
+    refs.cols.iter().for_each(|(rel, _)| push(&mut out, *rel));
+    out
 }
 
 /// What the actions of a rule reference, and what its condition does (`InsertRule` records them one
@@ -946,6 +1015,7 @@ fn free_expr_refs(catalog: &Catalog, schema: &str, exprs: &[&ir::Expr], value: O
         let mut refs = a.refs;
         let value = value.map(|ty| ScopeCol::new(None, "value".to_owned(), ty.clone()));
         resolve_expr_refs(catalog, &mut refs, exprs, Scope::from_cols(value.into_iter().collect()), target);
+        relation_constants(catalog, &mut refs, exprs, target);
         refs
     })
 }
@@ -1047,6 +1117,35 @@ fn has_attrdef(catalog: &Catalog, t: &TableDef, c: &ColumnDef) -> bool {
     c.generated.is_some() || crate::deparse::deparse_default(catalog, t, c).ok().flatten().is_some()
 }
 
+fn constraint_deps(catalog: &Catalog, constraints: &[super::model::Con], d: &mut Deps) {
+    for c in constraints {
+        let me = Addr(CONSTRAINT_CLASS_OID, c.oid, 0);
+        if c.parent != 0 {
+            d.partition(me, Addr(CONSTRAINT_CLASS_OID, c.parent, 0), c.table.oid);
+        }
+        for a in &c.conkey {
+            d.add(me, Addr(CLASS_CLASS_OID, c.table.oid, i32::try_from(*a).unwrap_or(0)), 'a');
+        }
+        if c.conkey.is_empty() {
+            d.add(me, Addr(CLASS_CLASS_OID, c.table.oid, 0), 'a');
+        }
+        match c.kind {
+            Some(ConstraintKind::Check { expr }) => {
+                d.add_refs(me, &table_expr_refs(catalog, c.table, &[expr]), Some(c.table.oid), 'n', 'n')
+            }
+            Some(ConstraintKind::ForeignKey { .. }) => {
+                for a in &c.confkey {
+                    d.add(me, Addr(CLASS_CLASS_OID, c.confrelid, i32::try_from(*a).unwrap_or(0)), 'n');
+                }
+                if c.conindid != 0 {
+                    d.add(me, Addr(CLASS_CLASS_OID, c.conindid, 0), 'n');
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn relation_deps(m: &Model, d: &mut Deps) {
     let catalog = m.catalog;
     let constraints = m.constraints();
@@ -1126,29 +1225,7 @@ fn relation_deps(m: &Model, d: &mut Deps) {
             d.add_refs(me, &refs, Some(t.oid), 'a', 'n');
         }
     }
-    for c in &constraints {
-        let me = Addr(CONSTRAINT_CLASS_OID, c.oid, 0);
-        if c.parent != 0 {
-            d.partition(me, Addr(CONSTRAINT_CLASS_OID, c.parent, 0), c.table.oid);
-        }
-        for a in &c.conkey {
-            d.add(me, Addr(CLASS_CLASS_OID, c.table.oid, i32::try_from(*a).unwrap_or(0)), 'a');
-        }
-        match c.kind {
-            Some(ConstraintKind::Check { expr }) => {
-                d.add_refs(me, &table_expr_refs(catalog, c.table, &[expr]), Some(c.table.oid), 'n', 'n')
-            }
-            Some(ConstraintKind::ForeignKey { .. }) => {
-                for a in &c.confkey {
-                    d.add(me, Addr(CLASS_CLASS_OID, c.confrelid, i32::try_from(*a).unwrap_or(0)), 'n');
-                }
-                if c.conindid != 0 {
-                    d.add(me, Addr(CLASS_CLASS_OID, c.conindid, 0), 'n');
-                }
-            }
-            _ => {}
-        }
-    }
+    constraint_deps(catalog, &constraints, d);
     for v in m.views() {
         let me = Addr(CLASS_CLASS_OID, v.oid, 0);
         d.namespace(me, m.namespace(&v.schema));
@@ -1258,17 +1335,7 @@ fn routine_deps(m: &Model, d: &mut Deps) {
                 push(&mut refs.types, o);
             }
         }
-        // Of what a SQL-standard body uses, only the functions and the constants stored as OIDs are recorded.
-        for mut statement in f.sql_body.iter().flat_map(|b| &b.statements).cloned() {
-            statement.walk_leaves_mut(&mut |leaf| {
-                if let ir::Leaf::String(s) = leaf {
-                    crate::reg::stored_oid(s).into_iter().for_each(|o| {
-                        refs.constant(catalog, o);
-                    });
-                }
-            });
-        }
-        crate::body_moves::functions_called(catalog, f).into_iter().for_each(|o| push(&mut refs.funcs, o));
+        refs.extend(body_refs(catalog, f));
         d.add_refs(me, &refs, None, 'n', 'n');
         // ALTER FUNCTION ... DEPENDS ON EXTENSION: 'x'.
         for e in &f.extensions {
@@ -1447,9 +1514,14 @@ impl<'a> Dependencies<'a> {
     /// it: the last object's dependents first, one that depends on several with the first of them.
     /// Objects that go silently with another one (a column's index, a view's rule) are left out.
     pub(crate) fn of(&self, class: Oid, objects: &[Oid]) -> Vec<Dependent> {
+        self.of_parts(class, &objects.iter().map(|o| (*o, 0)).collect::<Vec<_>>())
+    }
+
+    /// [`Dependencies::of`] for objects or columns, each an OID and a column number or 0.
+    pub(crate) fn of_parts(&self, class: Oid, objects: &[(Oid, i32)]) -> Vec<Dependent> {
         let edges = self.edges();
         let mut walk = Walk { edges, path: Vec::new(), found: Vec::new() };
-        let roots: Vec<Addr> = objects.iter().map(|o| Addr(class, *o, 0)).collect();
+        let roots: Vec<Addr> = objects.iter().map(|(o, sub)| Addr(class, *o, *sub)).collect();
         for root in &roots {
             // One that depends on another of them has been visited with it.
             if !walk.found.iter().any(|f| f.object == *root) {
@@ -1464,6 +1536,7 @@ impl<'a> Dependencies<'a> {
         self.edges.get_or_init(|| {
             let mut edges = dependencies(&self.model);
             edges.extend(attribute_readers(self.model.catalog));
+            edges.extend(partition_references(self.model.catalog));
             edges
         })
     }
@@ -1601,6 +1674,22 @@ fn attribute_readers(catalog: &Catalog) -> Vec<(Addr, Addr, char)> {
     out
 }
 
+/// The columns of partitions that foreign keys to the partitioned table reference. PostgreSQL has a constraint of
+/// its own for each partition, which takes the foreign key along; `pg_constraint` does not list these.
+fn partition_references(catalog: &Catalog) -> Vec<(Addr, Addr, char)> {
+    let mut out = Vec::new();
+    for con in catalog.tables().flat_map(|t| &t.constraints) {
+        let ConstraintKind::ForeignKey { ref_table, ref_columns, .. } = &con.kind else { continue };
+        let Some(parent) = catalog.table_q(ref_table).filter(|t| catalog.is_partitioned(t.oid)) else { continue };
+        for p in catalog.partition_descendants(parent.oid) {
+            let slots = ref_columns.iter().filter_map(|c| p.column_index(&parent.columns.get(*c)?.name));
+            let from = Addr(CONSTRAINT_CLASS_OID, con.oid, 0);
+            out.extend(slots.map(|slot| (from, Addr(CLASS_CLASS_OID, p.oid, attnum(slot)), 'n')));
+        }
+    }
+    out
+}
+
 /// Those of `users` that go silently with one of `listed` (both as OID and column number): a
 /// column with its relation, an index or a constraint with a column or domain it is on.
 pub(crate) fn silent_users<'a>(
@@ -1666,11 +1755,19 @@ impl Walk<'_> {
         }
     }
 
-    /// Where a dependent is visited: the newest first. A default's OID is made up; PostgreSQL gives it one
-    /// after its table's, when they are created together.
+    /// Where a dependent is visited: the newest first. The OIDs of a default and a row type are made up;
+    /// PostgreSQL gives them ones after their relation's, when they are created together.
     fn order(&self, a: Addr) -> impl Ord + use<> {
         use std::cmp::Reverse;
-        let column = self.edges.iter().find(|(from, to, _)| a.0 == ATTRDEF_CLASS_OID && *from == a && to.0 == CLASS_CLASS_OID);
+        let made_up = matches!(a.0, ATTRDEF_CLASS_OID | TYPE_CLASS_OID);
+        // The array type of a row type is a part of that.
+        let a = self
+            .edges
+            .iter()
+            .find(|(from, to, d)| *from == a && a.0 == TYPE_CLASS_OID && to.0 == a.0 && *d == 'i')
+            .map_or(a, |(_, to, _)| *to);
+        let part_of = |(from, to, d): &&(Addr, Addr, char)| *from == a && to.0 == CLASS_CLASS_OID && (a.0 != TYPE_CLASS_OID || *d == 'i');
+        let column = self.edges.iter().filter(|_| made_up).find(part_of);
         match column {
             Some((_, to, _)) => (Reverse(to.1), Reverse(to.2), 0, 0),
             None => (Reverse(a.1), Reverse(0), a.0, a.2),

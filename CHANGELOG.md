@@ -210,7 +210,13 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - A relation renamed or moved in one open transaction and a change of a view, materialized view or function that reads it in another (`ALTER VIEW`, `CREATE INDEX`, `ALTER FUNCTION`) both commit, at every isolation level. One of the two failed at COMMIT with `40001`.
   - Columns and constraints of a table can change in one open transaction next to a change of a view or materialized view over it in another. One of the two failed at COMMIT with `40001`.
   - `CREATE FUNCTION` and `CREATE PROCEDURE` with a SQL-standard body lock the relations it names, as `CREATE VIEW` does, and so wait for others' `ALTER TABLE`.
-  - A body that uses a table that was dropped fails also when a new table has its name. PostgreSQL does not let the table be dropped; pgmem still does.
+- `DROP TABLE`, `DROP VIEW`, `DROP MATERIALIZED VIEW`, `DROP SEQUENCE`, `DROP COLUMN`, `DROP SCHEMA` and `DROP OWNED` find everything that uses the relation or column, as in PostgreSQL (#404).
+  - SQL-standard function bodies and materialized views count, with what uses those in turn: without `CASCADE` the drop fails with `2BP01`, with it they go too. They were left behind, and failed with `42P01` or `42703` when used.
+  - So do defaults, constraints, domains and argument defaults of other objects with a `regclass` constant or `nextval` of the relation or of a sequence that goes with it, and foreign keys to a partitioned table when one of its partitions is dropped.
+  - The `DETAIL` of the error and of the `CASCADE` notice list the objects in PostgreSQL's order. Several relations in one statement go together, with one notice.
+  - `DROP TABLE`, `DROP VIEW` or `DROP MATERIALIZED VIEW ... CASCADE` and a change or new use of what reads the relation wait for each other's transaction. One of them failed at COMMIT with `40001`.
+  - `DROP SCHEMA` also drops the partitions in other schemas of its partitioned tables.
+  - `pg_depend` has the relations, columns, types and collations that SQL-standard bodies use.
 - `pg_get_viewdef` and the like print the schema of a relation that has the name of a `WITH` query.
 - `ALTER SEQUENCE ... SET SCHEMA` and `ALTER TABLE ... RENAME TO` of a sequence work (#404). The first was a syntax error, the second failed with `42809`.
 - The error for a missing sequence names it with its schema, as it was written.

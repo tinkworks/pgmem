@@ -1,4 +1,5 @@
-//! What goes with an object when it is dropped: the users of a type or of a relation's row type,
+//! What goes with a relation that goes with a type or an extension (`relation_drop` has a `DROP` of the relation
+//! itself): the users of a type or of a relation's row type,
 //! inheritance children, and the views and row-level security policies that read a relation,
 //! with what depends on those in turn. `DROP` lists them in the order Postgres does
 //! (`findDependentObjects`): it visits the dependents from the newest (highest OID) to the oldest,
@@ -195,7 +196,7 @@ pub(crate) fn drop_all(
 }
 
 /// How messages name a relation (`materialized view m`).
-fn describe_relation(cat: &Catalog, rel: &Relation) -> String {
+pub(crate) fn describe_relation(cat: &Catalog, rel: &Relation) -> String {
     let kind = match rel {
         Relation::Table(t) if t.matview.is_some() => "materialized view",
         other => other.kind_name(),
