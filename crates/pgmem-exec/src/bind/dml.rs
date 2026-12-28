@@ -4,7 +4,7 @@ use super::expr::output_name;
 use super::select::BoundQuery;
 use super::{Binder, Clause, Ctx, Level, Purpose, Scope, ScopeCol, coerce_assignment};
 use crate::plan::{Expr, OutCol, Rel, StoreStep, SubscriptPart};
-use pgmem_catalog::{ColumnDef, ConstraintKind, Identity, TableDef};
+use pgmem_catalog::{ColumnDef, ConstraintKind, Identity, IndexDef, TableDef};
 use pgmem_ir as ir;
 use pgmem_types::{SqlError, SqlResult, Type, code};
 use std::sync::Arc;
@@ -56,8 +56,8 @@ pub enum InsertRows {
 
 #[derive(Clone, Debug)]
 pub struct OnConflictPlan {
-    /// The arbiter unique index (`None` with DO NOTHING means "any unique violation").
-    pub arbiter: Option<UniqueCheck>,
+    /// The arbiter unique indexes (`None` with DO NOTHING means "any unique violation").
+    pub arbiters: Option<Vec<UniqueCheck>>,
     pub update: Option<DoUpdatePlan>,
 }
 
@@ -543,9 +543,9 @@ fn lock_arbiters(b: &Binder, table: &TableDef, target: &ir::ConflictTarget) -> S
     indexes.into_iter().try_for_each(|oid| b.lock(oid, crate::lock_levels::ROW_EXCLUSIVE))
 }
 
-/// Finds the unique index matching an ON CONFLICT column list (order-insensitive), as
+/// Finds the unique indexes matching an ON CONFLICT column list (order-insensitive), as
 /// Postgres' `infer_arbiter_indexes` does.
-fn arbiter_for(b: &Binder, rules: &RowRules, table: &Arc<TableDef>, target: &ir::ConflictTarget) -> SqlResult<Option<UniqueCheck>> {
+fn arbiters_for(b: &Binder, rules: &RowRules, table: &Arc<TableDef>, target: &ir::ConflictTarget) -> SqlResult<Option<Vec<UniqueCheck>>> {
     match target {
         ir::ConflictTarget::None => Ok(None),
         ir::ConflictTarget::Columns { columns, exprs, selection } => {
@@ -584,20 +584,24 @@ fn arbiter_for(b: &Binder, rules: &RowRules, table: &Arc<TableDef>, target: &ir:
                     u.exprs.len() == keys.len() && u.exprs.iter().all(|e| keys.contains(e))
                 }
             };
-            rules
-                .uniques
-                .iter()
-                .find(|u| (u.predicate.is_none() || u.predicate == selection) && same_keys(u))
-                .cloned()
-                .map(Some)
-                // The planner looks for the index.
-                .or_else(|| (b.purpose.get() != Purpose::Run).then_some(None))
-                .ok_or_else(|| {
-                    SqlError::new(
-                        code::INVALID_COLUMN_REFERENCE,
-                        "there is no unique or exclusion constraint matching the ON CONFLICT specification",
-                    )
-                })
+            let matches = |u: &&UniqueCheck| (u.predicate.is_none() || u.predicate == selection) && same_keys(u);
+            // An insert through a partitioned table infers there: a partition's own indexes, below none
+            // of that table's, are no arbiters (`ExecInitPartitionInfo`).
+            let root = b.returning_root(table);
+            let inherited: Option<Vec<&str>> = root.as_ref().map(|r| {
+                let own = |i: &IndexDef| crate::partition_index::below(b.catalog, i.oid, table).map(|x| x.name.as_str());
+                r.indexes.iter().filter_map(own).collect()
+            });
+            let of_root = |u: &&UniqueCheck| inherited.as_ref().is_none_or(|names| names.contains(&u.name.as_str()));
+            let found: Vec<UniqueCheck> = rules.uniques.iter().filter(matches).filter(of_root).cloned().collect();
+            // The planner looks for the indexes.
+            if found.is_empty() && b.purpose.get() == Purpose::Run {
+                return Err(SqlError::new(
+                    code::INVALID_COLUMN_REFERENCE,
+                    "there is no unique or exclusion constraint matching the ON CONFLICT specification",
+                ));
+            }
+            Ok(Some(found))
         }
         ir::ConflictTarget::Constraint(name) => {
             let arbiter = rules.uniques.iter().find(|u| &u.name == name).cloned().ok_or_else(|| {
@@ -607,7 +611,7 @@ fn arbiter_for(b: &Binder, rules: &RowRules, table: &Arc<TableDef>, target: &ir:
             for c in &arbiter.columns {
                 b.note_target_use(table.oid, i16::try_from(c + 1).unwrap_or(i16::MAX), 'r');
             }
-            Ok(Some(arbiter))
+            Ok(Some(vec![arbiter]))
         }
     }
 }
@@ -787,17 +791,8 @@ fn bind_on_conflict(
     Ok(match &ins.on_conflict {
         None => None,
         Some(oc) => {
-            let arbiter = arbiter_for(b, rules, table, &oc.target)?;
+            let arbiters = arbiters_for(b, rules, table, &oc.target)?;
             lock_arbiters(b, table, &oc.target)?;
-            if let Some(a) = &arbiter
-                && b.purpose.get() == Purpose::Run
-                && table.constraints.iter().any(|c| c.name == a.name && c.deferrable)
-            {
-                return Err(SqlError::new(
-                    code::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                    "ON CONFLICT does not support deferrable unique constraints/exclusion constraints as arbiters",
-                ));
-            }
             let update = match &oc.action {
                 ir::ConflictAction::Nothing => None,
                 ir::ConflictAction::Update { assignments, selection } => {
@@ -820,7 +815,7 @@ fn bind_on_conflict(
                     Some(DoUpdatePlan { assignments: assigns, filter, policies: super::rls::UpsertPolicies::default() })
                 }
             };
-            Some(OnConflictPlan { arbiter, update })
+            Some(OnConflictPlan { arbiters, update })
         }
     })
 }

@@ -337,9 +337,7 @@ one of them made or changed, which includes rewriting its calls, uses the functi
   - `ON CONFLICT DO UPDATE ... WHERE` does not lock a row its condition leaves out.
   - A BEFORE INSERT trigger that deletes the row with the new key does not see one committed
     after the statement's snapshot: the insert fails with `23505`.
-  - `ON CONFLICT ON CONSTRAINT` does not accept an exclusion constraint (`42704`), and
-    `ON CONFLICT DO NOTHING` without a target accepts deferrable constraints, which Postgres
-    refuses (`55000`).
+  - `ON CONFLICT ON CONSTRAINT` does not accept an exclusion constraint (`42704`).
 - Relation locks block too: `LOCK TABLE` and the locks queries, DML and DDL take implicitly
   (`lock_levels`) wait for a conflicting lock in Postgres' conflict table, and in its queue
   order: a request also waits behind an earlier waiter it conflicts with (a waiting ACCESS
