@@ -15,6 +15,8 @@ pub(super) struct Dml {
     target: TargetTable,
     command: Command,
     returning: Vec<Target>,
+    /// The names `RETURNING WITH (OLD AS o, NEW AS n)` gives the old and the new row.
+    old_new: (Option<String>, Option<String>),
 }
 
 /// The table a statement modifies.
@@ -103,6 +105,16 @@ fn insert_columns(named: &[String], cols: &[ScopeCol], width: usize) -> Vec<Stri
     if named.is_empty() { cols.iter().take(width).map(|c| c.name.clone()).collect() } else { named.to_vec() }
 }
 
+/// The names that `columns` of the target print with.
+fn shown(mut columns: Vec<String>, cols: &[ScopeCol]) -> Vec<String> {
+    for name in &mut columns {
+        if let Some(c) = cols.iter().find(|c| c.name == *name) {
+            name.clone_from(&c.shown);
+        }
+    }
+    columns
+}
+
 /// `value` as the value of a column of this type (`transformAssignedExpr`).
 fn assigned(value: Node, ty: &Type, typmod: i32) -> Node {
     if let (Node::Row(items), Type::Composite(oid)) = (&value, ty) {
@@ -138,38 +150,42 @@ impl Analyzer<'_> {
         let qualifier = alias.map_or_else(|| dml.base().to_owned(), Clone::clone);
         let refname = self.unique_name(alias.unwrap_or(&relname));
         let table = Written { name: dml, cols: self.relation_columns(dml), qualifier, refname: refname.clone() };
-        let (command, returning, ctes, recursive) = match stmt {
+        let (command, (returning, old_new), ctes, recursive) = match stmt {
             ir::Statement::Insert(i) => {
                 let (ctes, recursive) = self.ctes(with);
                 let (command, star) = self.insert(i, &table);
-                (command, self.targets(&i.returning, &star), ctes, recursive)
+                (command, self.returning(&i.returning, &star, &table), ctes, recursive)
             }
             ir::Statement::Update(u) => {
                 let mut names = self.assign_names(&u.from);
                 let (ctes, recursive) = self.ctes(with);
-                let (from, mut star) = self.build_from_items(&u.from, &mut names);
+                let (from, mut star, _) = self.build_from_items(&u.from, &mut names);
                 star.splice(0..0, self.push_target(&table));
                 let set = self.set_list(&u.assignments, &table.cols);
                 let selection = u.selection.as_ref().map(|w| self.boolean(w));
-                (Command::Update { set, from, selection }, self.targets(&u.returning, &star), ctes, recursive)
+                (Command::Update { set, from, selection }, self.returning(&u.returning, &star, &table), ctes, recursive)
             }
             ir::Statement::Delete(d) => {
                 let mut names = self.assign_names(&d.using);
                 let (ctes, recursive) = self.ctes(with);
-                let (using, mut star) = self.build_from_items(&d.using, &mut names);
+                let (using, mut star, _) = self.build_from_items(&d.using, &mut names);
                 star.splice(0..0, self.push_target(&table));
                 let selection = d.selection.as_ref().map(|w| self.boolean(w));
-                (Command::Delete { using, selection }, self.targets(&d.returning, &star), ctes, recursive)
+                (Command::Delete { using, selection }, self.returning(&d.returning, &star, &table), ctes, recursive)
             }
             ir::Statement::Merge(m) => {
                 let mut names = self.assign_names(std::slice::from_ref(&m.source));
                 let (ctes, recursive) = self.ctes(with);
-                let source = self.build_from_item(&m.source, &mut names);
-                let mut star = source.star;
+                let (mut source, mut star, _) = self.build_from_items(std::slice::from_ref(&m.source), &mut names);
                 star.extend(self.push_target(&table));
                 let on = self.boolean(&m.on);
                 let whens = m.clauses.iter().map(|c| self.when(c, &table.cols)).collect();
-                (Command::Merge { source: Box::new(source.item), on, whens }, self.targets(&m.returning, &star), ctes, recursive)
+                (
+                    Command::Merge { source: Box::new(source.remove(0)), on, whens },
+                    self.returning(&m.returning, &star, &table),
+                    ctes,
+                    recursive,
+                )
             }
             _ => unreachable!("matched above"),
         };
@@ -182,22 +198,25 @@ impl Analyzer<'_> {
             refname,
             only,
         };
-        Query { ctes, recursive, varprefix: true, columns, ..Query::new(Body::Dml(Box::new(Dml { target, command, returning }))) }
+        Query { ctes, recursive, varprefix: true, columns, ..Query::new(Body::Dml(Box::new(Dml { target, command, returning, old_new }))) }
     }
 
-    fn build_from_items(
+    /// The RETURNING list, and the names it gives the old and the new row, if any.
+    #[allow(clippy::type_complexity)]
+    fn returning(
         &mut self,
-        from: &[ir::TableRef],
-        names: &mut std::collections::VecDeque<String>,
-    ) -> (Vec<FromItem>, Vec<(usize, usize)>) {
-        let mut star = Vec::new();
-        let mut items = Vec::new();
-        for t in from {
-            let b = self.build_from_item(t, names);
-            items.push(b.item);
-            star.extend(b.star);
+        items: &[ir::SelectItem],
+        star: &[(usize, usize)],
+        t: &Written,
+    ) -> (Vec<Target>, (Option<String>, Option<String>)) {
+        let ((old, new), items) = crate::bind::returning_aliases(items);
+        for name in [&old, &new] {
+            let cols = t.cols.iter().map(|c| ScopeCol { hidden: true, ..c.clone() }).collect();
+            let (rte, _) = self.push_rte(name.clone(), name.clone(), cols);
+            self.level().rtes[rte].row_type = self.relation_row_type(t.name);
         }
-        (items, star)
+        let targets = self.targets(items, star);
+        (targets, (Some(old).filter(|n| n != "old"), Some(new).filter(|n| n != "new")))
     }
 
     /// Makes the columns of the target table visible.
@@ -224,6 +243,7 @@ impl Analyzer<'_> {
                 (insert_columns(&i.columns, &t.cols, query.columns.len()), Source::Query(Box::new(query)))
             }
         };
+        let columns = shown(columns, &t.cols);
         let star = self.push_target(t);
         let conflict = i.on_conflict.as_ref().map(|c| {
             let target = match &c.target {
@@ -274,7 +294,7 @@ impl Analyzer<'_> {
                     }
                 }
                 (columns @ [_, _, ..], value) => {
-                    let columns = columns.iter().filter_map(|c| c.first().cloned()).collect();
+                    let columns = shown(columns.iter().filter_map(|c| c.first().cloned()).collect(), cols);
                     out.push(Set::Many { columns, value: self.expr(value) });
                 }
                 ([target], value) => out.push(self.set(target, value, cols)),
@@ -316,6 +336,7 @@ impl Analyzer<'_> {
             }
         }
         let value = self.expr(value);
+        let column = shown(vec![column], cols).remove(0);
         Set::One { column, path, value: assigned(value, &ty, typmod) }
     }
 
@@ -329,7 +350,7 @@ impl Analyzer<'_> {
                 let columns = insert_columns(columns, cols, values.as_ref().map_or(0, Vec::len));
                 let values = values.as_ref().map(|v| self.values(v, &columns, cols));
                 let overriding = if *overriding_system_value { " OVERRIDING SYSTEM VALUE" } else { "" };
-                Action::Insert { columns: if values.is_some() { columns } else { Vec::new() }, overriding, values }
+                Action::Insert { columns: if values.is_some() { shown(columns, cols) } else { Vec::new() }, overriding, values }
             }
         };
         When { kind: c.kind, condition, action }
@@ -398,6 +419,11 @@ impl Printer<'_> {
         }
         if !d.returning.is_empty() {
             self.keyword(" RETURNING", -INDENT_STD, INDENT_STD, 1);
+            let named = |row: &str, name: &Option<String>| name.as_ref().map(|n| format!("{row} AS {}", quote_ident(n)));
+            let names: Vec<String> = [named("OLD", &d.old_new.0), named("NEW", &d.old_new.1)].into_iter().flatten().collect();
+            if !names.is_empty() {
+                self.push(&format!(" WITH ({})", names.join(", ")));
+            }
             self.target_list(&d.returning, None, colnames_visible);
         }
     }

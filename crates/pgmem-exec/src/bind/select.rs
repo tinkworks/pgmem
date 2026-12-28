@@ -1461,10 +1461,17 @@ impl Binder<'_> {
                     c
                 }));
                 let locked = self.locked(&qualifier);
-                let scan =
-                    self.rls_scan(&def, Rel::Scan { table: def.oid, slots, missing, system: true, inherit: !only }, &cols, locked)?;
-                if let Some(a) = alias {
-                    apply_column_aliases(&mut cols, &a.columns, &a.name)?;
+                let scan = self.rls_scan(
+                    &def,
+                    Rel::Scan { table: def.oid, slots: slots.clone(), missing, system: true, inherit: !only },
+                    &cols,
+                    locked,
+                )?;
+                match crate::stored_names::of_item(name, alias.map_or(&[], |a| &a.columns)) {
+                    Some(names) => {
+                        cols.iter_mut().zip(&slots).for_each(|(c, slot)| c.name = crate::stored_names::name_in(&names, *slot));
+                    }
+                    None => alias.map_or(Ok(()), |a| apply_column_aliases(&mut cols, &a.columns, &a.name))?,
                 }
                 Ok((scan, Scope::from_cols(cols)))
             }
@@ -1499,8 +1506,9 @@ impl Binder<'_> {
                         sc
                     })
                     .collect();
-                if let Some(a) = alias {
-                    apply_column_aliases(&mut cols, &a.columns, &a.name)?;
+                match crate::stored_names::of_item(name, alias.map_or(&[], |a| &a.columns)) {
+                    Some(names) => crate::stored_names::name_row(&mut cols, &names),
+                    None => alias.map_or(Ok(()), |a| apply_column_aliases(&mut cols, &a.columns, &a.name))?,
                 }
                 Ok((bound.rel, Scope::from_cols(cols)))
             }

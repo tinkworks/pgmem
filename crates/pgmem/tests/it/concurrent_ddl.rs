@@ -3772,6 +3772,74 @@ fn follows_relation(level: &str) {
     }
 }
 
+/// They hold the attribute numbers of the columns too, so one they read can be renamed next to a change of the view
+/// or function, or a new use of it, also when another column gets the old name.
+#[test]
+fn views_and_bodies_follow_a_column_renamed_meanwhile() {
+    follows_column("READ COMMITTED");
+}
+
+#[test]
+fn repeatable_read_views_and_bodies_follow_a_column_renamed_meanwhile() {
+    follows_column("REPEATABLE READ");
+}
+
+fn follows_column(level: &str) {
+    const READERS: &str = "CREATE TABLE t (i int, j int); INSERT INTO t VALUES (7, 8); CREATE TABLE other (i int); \
+        CREATE VIEW v AS SELECT i FROM t; CREATE VIEW vv AS SELECT v.i FROM v; CREATE MATERIALIZED VIEW m AS SELECT t.i FROM t; \
+        CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC UPDATE t SET i = t.i WHERE i = 7 RETURNING i; END";
+    for (alter, name) in [
+        ("ALTER TABLE t RENAME COLUMN i TO z", "z"),
+        ("ALTER TABLE t RENAME i TO z; ALTER TABLE t RENAME j TO i", "z"),
+        ("ALTER TABLE t RENAME i TO z; ALTER TABLE t ADD i int DEFAULT 9", "z"),
+    ] {
+        for (change, check) in [
+            ("ALTER VIEW v SET (security_barrier = true)", "SELECT concat(i, pg_get_viewdef('v')) FROM v"),
+            ("ALTER VIEW v RENAME TO n", "SELECT concat(i, pg_get_viewdef('n')) FROM vv"),
+            ("GRANT SELECT ON v TO PUBLIC", "SELECT concat(i, pg_get_viewdef('v')) FROM v"),
+            ("CREATE VIEW n AS SELECT v.i FROM v", "SELECT concat(i, pg_get_viewdef('v')) FROM n"),
+            ("CREATE INDEX n ON m (i)", "REFRESH MATERIALIZED VIEW m; SELECT concat(i, pg_get_viewdef('m')) FROM m"),
+            ("ALTER FUNCTION f() COST 5", "SELECT concat(f(), pg_get_viewdef('v'))"),
+            ("ALTER FUNCTION f() RENAME TO n", "SELECT concat(n(), pg_get_viewdef('v'))"),
+        ] {
+            for (a, b) in [(alter, change), (change, alter)] {
+                let what = format!("{level}, A `{a}`, B `{b}`");
+                let (stmt, commit, _db, mut c) = race_at(level, READERS, a, b, "CREATE TABLE zz_b (i int)");
+                assert_eq!(stmt.and(commit), Ok(()), "{what}");
+                let (first, last) = check.rsplit_once("; ").unwrap_or(("", check));
+                c.batch_execute(first).unwrap_or_else(|e| panic!("{what}, {first}: {e}"));
+                assert_eq!(texts(&mut c, last), [format!("7 SELECT {name} AS i\n   FROM t;")], "{what}");
+            }
+        }
+    }
+}
+
+/// A new view or body waits for the rename of a column it names, and is then analyzed with the new names. The rename
+/// waits for the view or body, which follows it.
+#[test]
+fn new_views_and_bodies_next_to_a_renamed_column() {
+    const SETUP: &str = "CREATE TABLE t (i int, j int); INSERT INTO t VALUES (7, 8)";
+    const RENAME: &str = "ALTER TABLE t RENAME COLUMN i TO z";
+    const SWAP: &str = "ALTER TABLE t RENAME i TO z; ALTER TABLE t RENAME j TO i";
+    for (create, read) in [
+        ("CREATE VIEW n AS SELECT i FROM t", "SELECT i::text FROM n"),
+        ("CREATE MATERIALIZED VIEW n AS SELECT i FROM t", "SELECT i::text FROM n"),
+        ("CREATE FUNCTION n() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT i FROM t; END", "SELECT n()::text"),
+        ("CREATE FUNCTION n() RETURNS int LANGUAGE sql BEGIN ATOMIC DELETE FROM t WHERE i > 0 RETURNING i; END", "SELECT n()::text"),
+    ] {
+        let (stmt, _, _db, _c) = race(SETUP, RENAME, create, "CREATE TABLE zz_b (i int)");
+        assert_eq!(stmt, Err("42703".into()), "{create}");
+        let (stmt, commit, _db, mut c) = race(SETUP, SWAP, create, "CREATE TABLE zz_b (i int)");
+        assert_eq!(stmt.and(commit), Ok(()), "{create}");
+        assert_eq!(texts(&mut c, read), ["8"], "{create}");
+        for alter in [RENAME, SWAP] {
+            let (stmt, commit, _db, mut c) = race(SETUP, create, alter, "CREATE TABLE zz_b (i int)");
+            assert_eq!(stmt.and(commit), Ok(()), "{create}, {alter}");
+            assert_eq!(texts(&mut c, read), ["7"], "{create}, {alter}");
+        }
+    }
+}
+
 /// Columns and constraints that a view, materialized view or SQL-standard body does not use can change next to a
 /// change of it. A new body locks the relations it reads, as a new view does: the other statement waits.
 #[test]

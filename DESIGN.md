@@ -287,6 +287,11 @@ The relations a view, materialized view or SQL-standard body reads and writes ar
 part of their names (`ObjectName::stored_relation`, `usertypes::store_relations`). The rest of the name stays as it
 was written: it is what the columns are qualified with, as in the alias of a Postgres range-table entry. Lookups go
 by the OID (`Catalog::pinned_relation`), so a rename or move rewrites nothing; `deparse/` prints the new name.
+The name also has what each column of the relation was called, by attribute number, and the query is bound with those
+names (`stored_names.rs`): a renamed column is found, and one added later cannot be named. A statement of a body that
+runs gets the current names in its column lists (`stored_names::to_run`), as rules, triggers and errors go by them;
+its expressions keep the stored ones. Writes through a view use the same means: the base table is a stored relation
+whose columns are called what the view calls them.
 Policies and rules keep names with a list of OIDs (`Pins`), which a rename rewrites. In the merge, a changed view or
 function whose query is the base's conflicts only with a drop of a relation it reads. `CREATE FUNCTION` locks the
 relations of such a body, as `CREATE VIEW` locks those of its query.
@@ -294,7 +299,7 @@ relations of such a body, as `CREATE VIEW` locks those of its query.
 Differences from Postgres: only uses that `DROP` finds are locked. A sequence in a default is not: when
 another transaction drops it meanwhile, the later COMMIT fails with `40001`. A `regclass`
 constant outside of views and rules does not keep its relation from being dropped, nor does a SQL-standard
-body. Two REPEATABLE READ or SERIALIZABLE
+body. A computed column of a view cannot be named in an UPDATE or DELETE through it. Two REPEATABLE READ or SERIALIZABLE
 transactions that each rename a function fail with `40001`, where Postgres commits both, when a definition that
 one of them made or changed, which includes rewriting its calls, uses the function the other renamed.
 

@@ -6,6 +6,7 @@ use super::dml::{RowRules, bind_assignments, lookup_table, target_scope};
 use super::merge_view::{self, MergeView, ViewTarget};
 use super::{Binder, Clause, Ctx, Level, Scope, coerce_assignment};
 use crate::plan::{Expr, OutCol, Rel};
+use crate::stored_names;
 use pgmem_catalog::{Identity, Relation, TableDef};
 use pgmem_ir as ir;
 use pgmem_types::{SqlError, SqlResult, code};
@@ -93,6 +94,7 @@ fn bind_actions(b: &Binder, m: &ir::Merge, table: &Arc<TableDef>, view: Option<&
     let qualifier = m.alias.clone().unwrap_or_else(|| m.table.base().to_owned());
     let rules = b.bind_row_rules(target)?;
     let tscope = if view.is_some() { merge_view::shown_scope(table, &qualifier) } else { target_scope(table, &qualifier) };
+    let tscope = stored_names::name_target(tscope, &m.table, table, table);
     let width = tscope.width();
     let empty = Level::new(Scope::default());
     let (source, sscope) = b.bind_from(std::slice::from_ref(&m.source), &outer.from_item(&[&empty]))?;
@@ -114,7 +116,7 @@ fn bind_actions(b: &Binder, m: &ir::Merge, table: &Arc<TableDef>, view: Option<&
             ir::MergeAction::Delete => MergeActionPlan::Delete,
             ir::MergeAction::DoNothing => MergeActionPlan::DoNothing,
             ir::MergeAction::Update(assignments) => {
-                let bound = bind_assignments(b, table, assignments, &ctx)?;
+                let bound = bind_assignments(b, (&m.table, table), assignments, &ctx)?;
                 MergeActionPlan::Update(match view {
                     Some(v) => target_assignments(v, bound)?,
                     None => bound,
@@ -128,7 +130,7 @@ fn bind_actions(b: &Binder, m: &ir::Merge, table: &Arc<TableDef>, view: Option<&
                 } else {
                     let mut out = Vec::new();
                     for c in columns {
-                        let idx = table.column_index(c).ok_or_else(|| {
+                        let idx = stored_names::listed_slot(&m.table, table, c).ok_or_else(|| {
                             SqlError::undefined_column(&format!("\"{c}\" of relation \"{}\"", table.name))
                                 .about(pgmem_types::ErrorRef::Target(c.clone()))
                         })?;

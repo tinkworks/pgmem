@@ -964,6 +964,11 @@ impl Binder<'_> {
             if sc.table_oid == col.table_oid && sc.qualifier == col.qualifier && sc.attnum > 0 {
                 let mut copy = sc.clone();
                 copy.generated = None;
+                // The expression has the names the columns have now, whatever the query calls them.
+                let slot = usize::from(sc.attnum.unsigned_abs()) - 1;
+                if let Some(c) = self.catalog.table_by_oid(sc.table_oid).and_then(|t| t.columns.get(slot)) {
+                    copy.name.clone_from(&c.name);
+                }
                 temp_cols.push(copy);
             } else {
                 let mut dummy = super::ScopeCol::new(Some("__pgmem_virtual_other".to_owned()), format!("__pgmem_other_{j}"), Type::Text);
@@ -997,7 +1002,7 @@ impl Binder<'_> {
         if let Some(i) = level.scope.cols.iter().position(|c| c.whole_item && c.qualifier.as_deref() == Some(name)) {
             return Ok((self.column_expr(&level.scope, i, depth)?, level.scope.cols[i].ty.clone()));
         }
-        let positions = level.scope.qualified_star(name);
+        let positions = level.scope.row_of(name);
         let cols: Vec<&super::ScopeCol> = positions.iter().map(|&i| &level.scope.cols[i]).collect();
         for c in &cols {
             self.note_read(c);
