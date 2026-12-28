@@ -324,6 +324,23 @@ fn syntax_errors_in_unterminated_constructs_and_unlocated_parser_errors() {
 }
 
 #[test]
+fn numbers_with_letters_after_them_and_delete_without_from() {
+    let (_db, mut c) = setup();
+    for (sql, message, position) in [
+        ("SELECT 'é', 10s", "trailing junk after numeric literal at or near \"10s\"", 13),
+        ("SELECT 0x1g", "trailing junk after numeric literal at or near \"0x1g\"", 8),
+        ("SELECT 1 LIMIT 10s", "trailing junk after numeric literal at or near \"10s\"", 16),
+        ("SELECT $1a", "trailing junk after parameter at or near \"$1a\"", 8),
+        ("DELETE t", "syntax error at or near \"t\"", 8),
+        ("DELETE t FROM t", "syntax error at or near \"t\"", 8),
+    ] {
+        assert_eq!(simple(&mut c, sql, "42601"), Some(position), "{sql}");
+        assert_eq!(extended(&mut c, sql, "42601"), Some(position), "{sql}");
+        assert_eq!(crate::support::message(&expect_code(c.batch_execute(sql), "42601")), message, "{sql}");
+    }
+}
+
+#[test]
 fn rewritten_statements_keep_positions_into_the_text_as_sent() {
     let (_db, mut c) = with_tables();
     // Each of these is rewritten before parsing; the error comes after the rewritten part.

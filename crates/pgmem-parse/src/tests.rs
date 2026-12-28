@@ -358,3 +358,45 @@ fn regression_a_panic_while_lowering_leaves_nothing_to_the_next_statement() {
     std::panic::catch_unwind(|| in_clause("WHERE", || in_aggregate(|| panic!("boom")))).expect_err("a panic");
     assert_eq!(refs(sql), before);
 }
+
+/// sqlparser reads MySQL's `DELETE t FROM ...`; the messages and positions are PostgreSQL 18's.
+#[test]
+fn delete_without_from_fails_at_the_token_after_it() {
+    for (sql, token, position) in [
+        ("DELETE t", "t", 8),
+        ("DELETE t;", "t", 8),
+        ("DELETE t WHERE a = 1", "t", 8),
+        ("DELETE t FROM t", "t", 8),
+        ("DELETE s.t, u FROM t", "s", 8),
+        ("DELETE s.t, u", "s", 8),
+        ("DELETE \"t\"", "\"t\"", 8),
+        ("DELETE ONLY t", "ONLY", 8),
+        ("DELETE WHERE a", "WHERE", 8),
+        ("DELETE 5", "5", 8),
+        ("SELECT 'é'; DELETE t", "t", 20),
+        ("WITH x AS (DELETE t RETURNING *) SELECT * FROM x", "t", 19),
+        ("WITH x AS (SELECT 1) DELETE t", "t", 29),
+        ("PREPARE q AS DELETE t", "t", 21),
+        ("COPY (DELETE t) TO STDOUT", "t", 14),
+        ("CREATE RULE r AS ON DELETE TO t DO DELETE t", "t", 43),
+        ("DELETE t WHERE a = 10s", "t", 8),
+    ] {
+        let e = parse(sql).expect_err(sql);
+        assert_eq!((e.message.as_str(), e.position()), (format!("syntax error at or near \"{token}\"").as_str(), Some(position)), "{sql}");
+    }
+}
+
+#[test]
+fn a_syntax_error_before_a_number_with_junk_comes_first() {
+    for (sql, message, position) in [
+        ("SELEC 10s", "syntax error at or near \"SELEC\"", 1),
+        ("SELECT 1 1, 100_", "syntax error at or near \"1\"", 10),
+        ("SELECT 10s, , 1", "trailing junk after numeric literal at or near \"10s\"", 8),
+        ("SELECT 'x' 10s", "trailing junk after numeric literal at or near \"10s\"", 12),
+        ("SELECT 'é'; SELECT 10s 'open", "trailing junk after numeric literal at or near \"10s\"", 20),
+        ("SET work_mem = 10MB", "trailing junk after numeric literal at or near \"10MB\"", 16),
+    ] {
+        let e = parse(sql).expect_err(sql);
+        assert_eq!((e.message.as_str(), e.position()), (message, Some(position)), "{sql}");
+    }
+}
