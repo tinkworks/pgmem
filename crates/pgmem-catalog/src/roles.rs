@@ -3,7 +3,6 @@
 //! object has its owner recorded; the ones without are builtin.
 
 use crate::{Catalog, Oid};
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -231,8 +230,8 @@ impl Catalog {
     }
 
     /// The `pg_db_role_setting` entries: (database name or "", role OID or 0) to `name=value`s.
-    pub fn db_role_settings(&self) -> &BTreeMap<(String, Oid), Vec<String>> {
-        &self.db_role_settings
+    pub fn db_role_settings(&self) -> impl Iterator<Item = (&(String, Oid), &Vec<String>)> {
+        self.db_role_settings.iter()
     }
 
     /// The `name=value` entries of one (database, role) pair.

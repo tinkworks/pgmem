@@ -1,4 +1,5 @@
-//! A part of a [`crate::Catalog`] that copies of the catalog share until one of them changes it.
+//! A part of a [`crate::Catalog`] that copies of the catalog share until one of them changes it:
+//! what is not a [`crate::map::Map`], which shares its entries too.
 //!
 //! Every statement copies the catalog, a DDL statement several times, and changes few of its
 //! parts or none. A copy costs a reference count for each part; the first change to a part that
