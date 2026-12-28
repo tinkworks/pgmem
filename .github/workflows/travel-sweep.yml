@@ -1,8 +1,9 @@
 # waaagh traveling mode (skills/orchestrate/routines.md): catches what an event missed. A routine starts when a
 # label is added, and about one event in a hundred never reaches it; the work then waited for the hourly run.
-#   1. A worker's label (cloud-dispatch, -repair, -review, -triage) that no worker took within two minutes, or a
+#   1. A worker's label (cloud-dispatch, -repair, -review, -triage) that no worker took within seven minutes, or a
 #      cloud-tick that no pass took within five, is taken off and added again: a new event. At most three times
-#      in a row, each wait longer than the last; after that the label stays, and travel-cycle.sh's stale rule has it.
+#      in a row, each wait (7, 10, 30 minutes; a tick 5, 25, 75) longer than the last and each "at least": in a quiet
+#      repository the label waits for the schedule. After that the label stays, and travel-cycle.sh's stale rule has it.
 #      ci-tick.yml adds cloud-tick as github-actions too: a CI tick on top of one that no pass took counts as a try.
 #   2. An issue that gets cloud-ready ticks one open pull request, since no issue event starts the orchestrator.
 # It runs when a pass has added a worker's label (repository_dispatch, from travel-cycle.sh), when CI or the App
@@ -43,10 +44,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           EVENT: ${{ github.event_name }}
-          PAUSE: "125" # seconds a worker has to take its label
+          PAUSE: "145" # seconds between two looks after a pass: the third comes when a label it added is due
         run: |
           set -euo pipefail
           labels="repos/$REPO/issues"
+          # The job is stopped after 15 minutes, and between a removal and the add that would lose the label: no item
+          # is begun after 12. One takes a minute and a half when GitHub fails.
+          began=$(date +%s) last_start=720
           # Every open item with a label that starts a routine, with its latest label events.
           read_items() {
             # shellcheck disable=SC2016  # GraphQL variables, not shell expansions
@@ -59,10 +63,10 @@ jobs:
               fragment L on LabeledEvent{__typename createdAt label{name} actor{login}}
               fragment U on UnlabeledEvent{__typename createdAt label{name} actor{login}}'
           }
-          # NUMBER LABEL for each one that is due. A routine's filter sees every label on the item, so an item with
+          # NUMBER LABEL for each one that is due at TIME. A routine's filter sees every label on the item, so an item with
           # a second worker's label or mark is left alone: adding one label there would start both.
-          due() {
-            jq -r --argjson now "$(date +%s)" '
+          due() { # TIME
+            jq -r --argjson now "$1" '
               ["cloud-dispatch", "cloud-repair", "cloud-review", "cloud-triage"] as $work
               | ["cloud-repairing", "cloud-reviewing", "cloud-triaging"] as $marks
               | .data.repository | (.issues.nodes + .pullRequests.nodes)[]
@@ -77,54 +81,81 @@ jobs:
               | ([$e[] | .actor.login == "github-actions"] | rindex(false) // -1) as $other
               | ([$e[$other + 1:][] | select(.__typename == "LabeledEvent")] | length
                  - (if $other >= 0 and $e[$other].__typename == "LabeledEvent" then 0 else 1 end)) as $tries
-              # The second wait is five times the first and the third fifteen times: when many sessions start at once
+              # Seven minutes, since in some repositories a session often starts five or six minutes late, and a label
+              # added again then pays for a second one. The later waits are longer: when many sessions start at once
               # they queue for minutes, and every label added again is one more in that queue.
-              | select($tries < 3 and $now - $at >= (if $l == "cloud-tick" then 300 else 120 end) * [1, 5, 15][$tries])
+              | select($tries < 3 and $now - $at >= (if $l == "cloud-tick" then [300, 1500, 4500] else [420, 600, 1800] end)[$tries])
               | "\($n) \($l)"'
           }
           # A label that is off and not back on is lost: nothing would look for it again. So try for a minute.
+          # An add can work and its answer be lost, and a worker may have taken the label since: a second add would
+          # start a second session. So add once more only what is known to be off still. A cloud-ready run's tick has
+          # no removal to compare with, and one too many costs only a pass: that one is just tried again.
           add() { # NUMBER LABEL
-            local wait
-            for wait in 5 10 20 30 0; do
-              if gh api -X POST "$labels/$1/labels" -f "labels[]=$2" >/dev/null; then return 0; fi
+            local wait off=0
+            for wait in 5 10 20 30 5; do
+              if [ "$off" -eq 0 ] && gh api -X POST "$labels/$1/labels" -f "labels[]=$2" >/dev/null; then return 0; fi
               sleep "$wait"
+              if [ "$EVENT" = issues ]; then continue; fi
+              off=0; ours "$1" "$2" || off=$?
+              if [ "$off" -eq 1 ]; then return 0; fi
             done
-            echo "::error::$2 came off #$1 and could not be added again: add it by hand"
+            if [ "$off" -eq 0 ]; then echo "::error::$2 came off #$1 and could not be added again: add it by hand"
+            else echo "::error::$2 came off #$1, and whether it is on again could not be read: look, and add it by hand if no worker took it"; fi
             failed=1
             return 1
           }
           failed=0
-          # After a removal that GitHub gave no answer to: was it done, and by this job? Then no worker has the label.
+          # Is the label off, and by this job? Then no worker has it. Exit: 0 yes | 1 no | 2 could not be read.
           ours() { # NUMBER LABEL
+            local is
             # shellcheck disable=SC2016  # GraphQL variables, not shell expansions
-            gh api graphql -F owner="${REPO%%/*}" -F name="${REPO##*/}" -F number="$1" -f query='
+            is=$(gh api graphql -F owner="${REPO%%/*}" -F name="${REPO##*/}" -F number="$1" -f query='
               query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){item:issueOrPullRequest(number:$number){
                 ... on Issue{timelineItems(last:20,itemTypes:[LABELED_EVENT,UNLABELED_EVENT]){nodes{...L ...U}}}
                 ... on PullRequest{timelineItems(last:20,itemTypes:[LABELED_EVENT,UNLABELED_EVENT]){nodes{...L ...U}}}}}}
               fragment L on LabeledEvent{__typename label{name} actor{login}}
               fragment U on UnlabeledEvent{__typename label{name} actor{login}}' |
-              jq -e --arg l "$2" '[.data.repository.item.timelineItems.nodes[] | select(.label.name == $l)] | last
-                | .__typename == "UnlabeledEvent" and .actor.login == "github-actions"' >/dev/null
+              jq -r --arg l "$2" '[.data.repository.item.timelineItems.nodes[] | select(.label.name == $l)] | last
+                | .__typename == "UnlabeledEvent" and .actor.login == "github-actions"') || return 2
+            case "$is" in true) return 0 ;; false) return 1 ;; *) return 2 ;; esac
           }
           sweep() {
-            local n l items err
-            again=0
-            items=$(read_items) || { echo "::warning::the labels could not be read"; return 0; }
+            local n l items list soon err off
+            again=0 more=1 # more: something is left that the next look may do
+            # Into variables: a process substitution would lose the exit code, and a failed read look like nothing due.
+            if ! items=$(read_items) || ! list=$(due "$(date +%s)" <<<"$items") ||
+              ! soon=$(due "$((began + last_start))" <<<"$items"); then
+              echo "::warning::the labels could not be read"; return 0
+            fi
+            # A label nobody took yet that may still be due before this job's time is up: look again.
+            if [ "$soon" = "$list" ]; then more=0; fi
             while read -r n l; do
               [ -n "$n" ] || continue
+              if [ $(($(date +%s) - began)) -ge "$last_start" ]; then
+                echo "::warning::out of time before $l on #$n: the next sweep has it and what follows"; break
+              fi
               # A claim takes the label off first. Gone means a worker has it: adding it again would start a second one.
               if ! err=$(gh api -X DELETE "$labels/$n/labels/$l" 2>&1 >/dev/null); then
                 case "$err" in
                   *"HTTP 404"*) echo "$l on #$n: taken meanwhile"; continue ;;
                 esac
-                sleep 10
-                if ! ours "$n" "$l"; then echo "::warning::$l on #$n: not taken off, the next sweep has it"; continue; fi
+                for _ in 1 2; do
+                  sleep 10
+                  off=0; ours "$n" "$l" || off=$?
+                  if [ "$off" -ne 2 ]; then break; fi
+                done
+                case "$off" in
+                  1) echo "::warning::$l on #$n: not taken off, the next sweep has it"; more=1; continue ;;
+                  2) echo "::error::$l on #$n: whether it came off could not be read: look, and add it by hand if no worker took it"
+                    failed=1 more=1; continue ;;
+                esac
               fi
               if [ "$l" != cloud-tick ]; then gh api -X DELETE "$labels/$n/labels/cloud-tick" >/dev/null 2>&1 || true; fi
               add "$n" "$l" || continue
               echo "$l on #$n: added again"
               again=$((again + 1))
-            done < <(due <<<"$items")
+            done <<<"$list"
             echo "added again: $again"
           }
           if [ "$EVENT" = issues ]; then
@@ -146,9 +177,11 @@ jobs:
             exit 0
           fi
           if [ "$EVENT" != repository_dispatch ]; then sweep; exit "$failed"; fi
-          for _ in 1 2 3; do
+          # Mostly the first look finds every label taken, and the job ends.
+          while [ $(($(date +%s) + PAUSE - began)) -lt "$last_start" ]; do
             sleep "$PAUSE"
             sweep
-            if [ "$again" -eq 0 ]; then break; fi
+            # Labels that could not be read or taken off are not "nothing is due": the next look has them.
+            if [ "$more" -eq 0 ]; then break; fi
           done
           exit "$failed"
