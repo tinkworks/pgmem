@@ -29,12 +29,12 @@ impl LexError {
 }
 
 /// `ident_start`: what an unquoted identifier may start with.
-fn ident_start(c: u8) -> bool {
+pub(crate) fn ident_start(c: u8) -> bool {
     c.is_ascii_alphabetic() || c == b'_' || !c.is_ascii()
 }
 
 /// The end of the run of identifier characters (`ident_cont`) from `i`.
-fn ident_end(b: &[u8], i: usize) -> usize {
+pub(crate) fn ident_end(b: &[u8], i: usize) -> usize {
     i + b[i..].iter().take_while(|&&c| ident_start(c) || c.is_ascii_digit() || c == b'$').count()
 }
 
@@ -141,19 +141,11 @@ pub(crate) fn first_error(sql: &str) -> Option<LexError> {
                 }
                 i = end;
             }
-            (b'$', _) => {
-                // `$tag$ ... $tag$` (the tag may be empty).
-                let tag = b[i + 1..].iter().take_while(|&&c| ident_start(c) || c.is_ascii_digit()).count();
-                let body = i + tag + 2;
-                if b.get(body - 1) == Some(&b'$') {
-                    match sql.get(body..).and_then(|rest| rest.find(&sql[i..body])) {
-                        Some(n) => i = 2 * body + n - i,
-                        None => return open("unterminated dollar-quoted string", i),
-                    }
-                } else {
-                    i += 1;
-                }
-            }
+            (b'$', _) => match dollar_quoted_end(sql, i) {
+                Some(Some(end)) => i = end,
+                Some(None) => return open("unterminated dollar-quoted string", i),
+                None => i += 1,
+            },
             (b'.', Some(b'.')) => i += 2,
             (c, next) if c.is_ascii_digit() || c == b'.' && next.is_some_and(u8::is_ascii_digit) => match number(b, i) {
                 (end, None) => i = end,
@@ -182,8 +174,23 @@ pub(crate) fn first_error(sql: &str) -> Option<LexError> {
     None
 }
 
+/// The end of the `$tag$ ... $tag$` (the tag may be empty) that opens at `i`: `Some(None)` when it is not
+/// closed, None when there is none.
+pub(crate) fn dollar_quoted_end(sql: &str, i: usize) -> Option<Option<usize>> {
+    let b = sql.as_bytes();
+    if digit_at(b, i + 1) {
+        return None;
+    }
+    let tag = b[i + 1..].iter().take_while(|&&c| ident_start(c) || c.is_ascii_digit()).count();
+    let body = i + tag + 2;
+    if b.get(body - 1) != Some(&b'$') {
+        return None;
+    }
+    Some(sql.get(body..).and_then(|rest| rest.find(&sql[i..body])).map(|n| body + n + (body - i)))
+}
+
 /// The end of the (nesting) block comment that opens at `i`.
-fn comment_end(b: &[u8], mut i: usize) -> Option<usize> {
+pub(crate) fn comment_end(b: &[u8], mut i: usize) -> Option<usize> {
     let mut depth = 0;
     loop {
         match (b.get(i)?, b.get(i + 1)) {
@@ -204,7 +211,7 @@ fn comment_end(b: &[u8], mut i: usize) -> Option<usize> {
 }
 
 /// The end of the string or identifier whose opening quote is at `i`.
-fn quoted_end(b: &[u8], mut i: usize, escapes: bool) -> Option<usize> {
+pub(crate) fn quoted_end(b: &[u8], mut i: usize, escapes: bool) -> Option<usize> {
     let quote = b[i];
     i += 1;
     loop {

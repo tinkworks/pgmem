@@ -526,7 +526,7 @@ impl Closed<'_> {
             && t.columns.iter().all(|c| {
                 builtin_type(&c.ty)
                     && c.collation.is_none()
-                    && c.default.as_ref().is_none_or(|e| self.expr(e))
+                    && c.default.iter().chain(&c.own_default).all(|e| self.expr(e))
                     && c.generated.as_ref().is_none_or(|e| self.expr(e))
             })
             && t.constraints.iter().all(|c| match &c.kind {

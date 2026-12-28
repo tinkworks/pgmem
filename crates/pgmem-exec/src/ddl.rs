@@ -1012,7 +1012,7 @@ pub(crate) fn rename_in_expr(e: &mut ir::Expr, table: &str, old: &str, new: &str
 fn rename_column_refs(def: &mut TableDef, cat: &mut Catalog, old: &str, new: &str) {
     let table = def.name.clone();
     for c in &mut def.columns {
-        if let Some(d) = &mut c.default {
+        for d in c.default.iter_mut().chain(&mut c.own_default) {
             rename_in_expr(d, &table, old, new);
         }
         if let Some(g) = &mut c.generated {

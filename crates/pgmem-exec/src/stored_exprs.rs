@@ -5,13 +5,14 @@ use crate::bind::dml::physical_scope;
 use crate::bind::{self, Binder, Clause, Ctx, Level, Scope};
 use crate::policy_refs::RuleBody;
 use pgmem_catalog::{
-    Catalog, ConstraintKind, FunctionDef, PartitionKey, PartitionKeyPart, PolicyDef, QualName, RuleDef, StatisticsDef, TableDef,
+    Catalog, ConstraintKind, FunctionDef, PartitionKey, PartitionKeyPart, PolicyDef, QualName, RuleDef, SqlBody, StatisticsDef, TableDef,
     TriggerDef, TypeDef, TypeDefKind, ViewDef,
 };
 use pgmem_ir::{Expr, Leaf, Query, Statement};
 use pgmem_storage::Txn;
 use pgmem_types::context::with_search_path;
 use pgmem_types::{SqlResult, Type};
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// A stored expression or query.
@@ -47,6 +48,10 @@ impl Stored for RuleBody {
 pub(crate) trait Rewriter {
     /// Rewrites `stored`; `bind` binds it where it is used.
     fn apply<S: Stored>(&self, stored: &mut S, bind: impl Fn(&Binder, &S) -> SqlResult<()>);
+
+    /// Rewrites statement `s` of a SQL-standard function body, whose parameters have the types `params`;
+    /// `bind` binds it as part of the body. A change that does not reach bodies leaves them alone.
+    fn body(&self, _s: &mut Statement, _params: &[Type], _bind: impl Fn(&Binder, &Statement) -> SqlResult<()>) {}
 
     /// Rewrites `stored`, whose value is converted to `ty` without a cast (a default).
     fn value(&self, _stored: &mut Expr, _ty: &Type) {}
@@ -116,7 +121,7 @@ impl<R: Rewriter> Visitor<'_, R> {
         let mut def = table.clone();
         for c in def.columns.iter_mut().filter(|c| !c.dropped) {
             let target = Some((&c.ty, c.typmod));
-            if let Some(e) = &mut c.default {
+            for e in c.default.iter_mut().chain(&mut c.own_default) {
                 self.over_scope(e, Scope::default(), target);
             }
             if let Some(e) = &mut c.generated {
@@ -138,6 +143,30 @@ impl<R: Rewriter> Visitor<'_, R> {
         if let Some(mv) = &mut def.matview {
             let path = mv.search_path.clone();
             self.query(&mut mv.query, &path);
+        }
+        def
+    }
+
+    fn function(&self, f: &FunctionDef) -> FunctionDef {
+        let mut def = f.clone();
+        for a in &mut def.args {
+            if let Some(e) = &mut a.default {
+                self.over_scope(e, Scope::default(), Some((&a.ty, -1)));
+            }
+        }
+        if let Some(body) = &mut def.sql_body {
+            let (arguments, types) = crate::functions::standard_arguments(f);
+            let mut new = SqlBody::clone(body);
+            for s in &mut new.statements {
+                bind::in_body(Some(Rc::clone(&arguments)), || {
+                    self.rewriter.body(s, &types, |b, s| {
+                        with_search_path(&body.search_path, || crate::functions::bind_statement(b, s, bind::Purpose::Read))
+                    });
+                });
+            }
+            if new != **body {
+                *body = Arc::new(new);
+            }
         }
         def
     }
@@ -203,12 +232,7 @@ pub(crate) fn changes_of<R: Rewriter>(defs: &Catalog, catalog: &Catalog, rewrite
         }
     }
     for f in defs.functions() {
-        let mut def = (**f).clone();
-        for a in &mut def.args {
-            if let Some(e) = &mut a.default {
-                r.over_scope(e, Scope::default(), Some((&a.ty, -1)));
-            }
-        }
+        let def = r.function(f);
         if def != **f {
             out.push(Change::Function(def));
         }

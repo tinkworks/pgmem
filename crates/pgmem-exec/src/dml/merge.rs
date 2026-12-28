@@ -720,6 +720,7 @@ struct LeafChanges {
 }
 
 pub fn exec_merge(plan: &MergePlan, txn: &mut Txn, params: &[Value], env: &SessionEnv, state: &StatementState) -> SqlResult<DmlResult> {
+    super::defaults::check_merge(plan, &EvalCtx::new(txn, params, env, state))?;
     let table = Arc::clone(&plan.rules.table);
     let trig = MergeTriggers::new(plan);
     trig.statement(TriggerTiming::Before, &table, txn, env, state)?;

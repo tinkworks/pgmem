@@ -48,6 +48,16 @@ pub(crate) fn prepare(
     Ok(())
 }
 
+/// Drops the default written for a column, also one an identity hides: `ALTER ... DROP DEFAULT` refuses that.
+pub(crate) fn drop_default(txn: &mut Txn, table: &QualName, column: &str) {
+    if let Some(mut def) = txn.catalog().table_q(table).map(|t| (**t).clone())
+        && let Some(slot) = def.column_index(column)
+    {
+        def.columns[slot].drop_written_default();
+        txn.catalog_mut().replace_table(table, def);
+    }
+}
+
 /// Whether anything but a function depends on one of `columns`.
 pub(crate) fn are_used(cat: &Catalog, columns: &[Column]) -> bool {
     !Walk::run(cat, columns, &[]).is_empty()
@@ -411,7 +421,7 @@ impl Node {
         let column = |(table, slot): Column| cat.table_by_oid(table).and_then(|t| t.columns.get(slot)).filter(|c| !c.dropped);
         match self {
             Node::Column(c) => column(c).is_some(),
-            Node::Default(c) => column(c).is_some_and(|c| c.default.is_some()),
+            Node::Default(c) => column(c).is_some_and(|c| c.written_default().is_some()),
             Node::Sequence(_) | Node::Index(_) => true,
             Node::View(_) | Node::MatView(_) => self.view(cat).is_some(),
             Node::Policy(oid) => cat.policies().any(|p| p.oid == oid),
@@ -489,10 +499,8 @@ impl Node {
         match self {
             Node::Column(_) | Node::Sequence(_) | Node::Index(_) => {}
             Node::Default((table, slot)) => {
-                if let Some(mut def) = txn.catalog().table_by_oid(table).map(|t| (**t).clone()) {
-                    def.columns[slot].default = None;
-                    let name = def.qualified();
-                    txn.catalog_mut().replace_table(&name, def);
+                if let Some(t) = txn.catalog().table_by_oid(table).cloned() {
+                    drop_default(txn, &t.qualified(), &t.columns[slot].name);
                 }
             }
             Node::View(oid) => {

@@ -8,7 +8,7 @@ use crate::funcs::{self, EQ, common_type, comparison, resolve_binary, resolve_fu
 use crate::plan::{AggCall, AggKind, Expr, Frame, FrameBound, FrameUnits, SortKey, SubqueryKind, WinCall, WinKind};
 use pgmem_ir as ir;
 use pgmem_types::usertype::RECORD_OID;
-use pgmem_types::{ErrorRef, Numeric, RegKind, SqlError, SqlResult, Type, Value, code, text};
+use pgmem_types::{ErrorRef, Numeric, RegKind, SqlError, SqlResult, Type, Value, code};
 
 pub type Bound = (Expr, Type);
 
@@ -178,7 +178,7 @@ fn coerce_inner(b: &Binder, mut e: Expr, from: &Type, to: &Type, typmod: i32, co
         (Expr::Const(Value::Text(s)), Type::Unknown) => {
             // Postgres points at the literal when its input function fails.
             let s = b.constant_text(s, to);
-            let v = text::decode(s, to).map_err(|e| e.about(ErrorRef::Literal(s.to_owned())))?;
+            let v = crate::cast::decode(s, to, typmod).map_err(|e| e.about(ErrorRef::Literal(s.to_owned())))?;
             return convert_const(b, v, to, typmod, explicit);
         }
         (Expr::Const(Value::Null), _) => return Ok(Expr::Const(Value::Null)),
@@ -672,7 +672,7 @@ impl Binder<'_> {
                     };
                     return Ok((e, t));
                 }
-                let v = cast_value(text::decode(self.constant_text(value, &t), &t)?, &t, typmod)?;
+                let v = cast_value(crate::cast::decode(self.constant_text(value, &t), &t, typmod)?, &t, typmod)?;
                 Ok((Expr::Const(v), t))
             }
             ir::Expr::Unary { op, expr } => {

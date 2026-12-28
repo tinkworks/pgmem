@@ -490,3 +490,60 @@ fn issue_476_a_renamed_enum_value_in_stored_expressions() {
         ]
     );
 }
+
+/// A statement prepared before a label got another name keeps its values, also when another session
+/// renamed it, and the label that has the old name now is another value.
+#[test]
+fn issue_481_prepared_statements_keep_their_enum_values() {
+    let (db, mut c) = setup();
+    c.batch_execute("CREATE TYPE e2 AS ENUM ('teal', 'red'); CREATE TABLE t (a e2, txt text)").expect("setup");
+    let insert = c.prepare("INSERT INTO t VALUES ('teal', 'teal')").expect("prepare insert");
+    let select =
+        c.prepare("SELECT count(*) FROM t WHERE a = 'teal' AND txt = 'teal' AND a = ANY ('{teal}') AND $1").expect("prepare select");
+    c.execute(&insert, &[]).expect("insert");
+    db.connect()
+        .batch_execute("ALTER TYPE e2 RENAME VALUE 'teal' TO 'say \"hi\"'; ALTER TYPE e2 RENAME VALUE 'red' TO 'teal'")
+        .expect("rename");
+    c.execute(&insert, &[]).expect("insert after the rename");
+    assert_eq!(rows(&mut c, "SELECT a::text, txt FROM t"), ["say \"hi\"|teal"; 2]);
+    assert_eq!(c.query_one(&select, &[&true]).expect("select after the rename").get::<_, i64>(0), 2);
+    assert_eq!(rows(&mut c, "SELECT count(*) FROM t WHERE a = 'teal'"), ["0"]);
+}
+
+/// Statistics, exclusion constraints and `WITH CHECK` follow a renamed label.
+#[test]
+fn issue_481_a_renamed_enum_value_in_checks_of_rows() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TYPE e2 AS ENUM ('teal', 'red');
+         CREATE TABLE t (a e2, b int, CONSTRAINT one_teal EXCLUDE USING btree (b WITH =) WHERE (a = 'teal'));
+         CREATE STATISTICS st ON (a = 'teal'), (b + 1) FROM t;
+         CREATE VIEW v AS SELECT a, b FROM t WHERE a = 'teal' WITH CHECK OPTION;
+         CREATE POLICY pol ON t USING (true) WITH CHECK (a <> 'teal');
+         ALTER TYPE e2 RENAME VALUE 'teal' TO 'cyan'",
+    )
+    .expect("setup");
+    c.batch_execute("INSERT INTO v VALUES ('cyan', 1); INSERT INTO t VALUES ('red', 1), ('red', 1)").expect("insert");
+    expect_code(c.batch_execute("INSERT INTO t VALUES ('cyan', 1)"), "23P01");
+    expect_code(c.batch_execute("INSERT INTO v VALUES ('red', 2)"), "44000");
+    assert_eq!(rows(&mut c, "SELECT with_check FROM pg_policies"), ["(a <> 'cyan'::e2)"]);
+    assert_eq!(
+        rows(&mut c, "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'one_teal'"),
+        ["EXCLUDE USING btree (b WITH =) WHERE ((a = 'cyan'::e2))"]
+    );
+    assert_eq!(
+        rows(&mut c, "SELECT pg_get_statisticsobjdef(oid) FROM pg_statistic_ext"),
+        ["CREATE STATISTICS public.st ON (a = 'cyan'::e2), (b + 1) FROM t"]
+    );
+}
+
+/// `COPY` prepares the defaults of the columns it is not given before it reads a row.
+#[test]
+fn issue_481_copy_of_no_rows_with_a_default_that_cannot_be_stored() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE t (a smallint DEFAULT 100000, b int)").expect("create");
+    let copied = |c: &mut postgres::Client, sql: &str| c.copy_in(sql).and_then(postgres::CopyInWriter::finish);
+    assert_eq!(copied(&mut c, "COPY t (a, b) FROM STDIN").expect("every column given"), 0);
+    // Last: the client does not expect PostgreSQL's error before the copy has begun.
+    expect_code(copied(&mut c, "COPY t (b) FROM STDIN"), "22003");
+}

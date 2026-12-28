@@ -82,7 +82,11 @@ pub struct ColumnDef {
     pub not_null_no_inherit: bool,
     /// False for a NOT NULL constraint added `NOT VALID` and not validated since.
     pub not_null_validated: bool,
+    /// For an identity column, `nextval` of its sequence.
     pub default: Option<Expr>,
+    /// The default a partition's column had before it took the identity of the partitioned table's.
+    /// Postgres keeps it (`pg_attrdef`), unused until the identity goes.
+    pub own_default: Option<Expr>,
     /// `GENERATED ALWAYS AS (expr) { VIRTUAL | STORED }`.
     pub generated: Option<Expr>,
     /// Whether a generated column is stored or virtual (`pg_attribute.attgenerated`).
@@ -108,6 +112,16 @@ pub struct ColumnDef {
 }
 
 impl ColumnDef {
+    /// The default `pg_attrdef` holds: not the sequence of an identity column.
+    pub fn written_default(&self) -> Option<&Expr> {
+        if self.identity.is_some() { self.own_default.as_ref() } else { self.default.as_ref() }
+    }
+
+    /// Drops [`ColumnDef::written_default`].
+    pub fn drop_written_default(&mut self) {
+        if self.identity.is_some() { self.own_default = None } else { self.default = None }
+    }
+
     pub fn new(name: impl Into<String>, ty: Type) -> ColumnDef {
         ColumnDef {
             name: name.into(),
@@ -118,6 +132,7 @@ impl ColumnDef {
             not_null_no_inherit: false,
             not_null_validated: true,
             default: None,
+            own_default: None,
             generated: None,
             generated_kind: GeneratedKind::Stored,
             identity: None,

@@ -162,14 +162,15 @@ fn check_identity(table: &TableDef, col: &ColumnDef) -> SqlResult<()> {
     Err(not_ready(format!("column \"{}\" of relation \"{}\" is not an identity column", col.name, table.name)))
 }
 
-/// Takes the identity of `column` from table `oid` and its partitions; the sequence stays.
+/// Takes the identity of `column` from table `oid` and its partitions; the sequence stays, and a
+/// partition's own default is used again.
 /// A partition whose column has none is an error, as in Postgres (a partitioned table attached
 /// to one with an identity column gets the identity, its own partitions do not).
 pub(crate) fn remove_identity(txn: &mut Txn, oid: Oid, column: &str) -> SqlResult<()> {
     change_tree(txn, oid, column, &|table, col| {
         check_identity(table, col)?;
         col.identity = None;
-        col.default = None;
+        col.default = col.own_default.take();
         Ok(())
     })
 }

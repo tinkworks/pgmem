@@ -1397,8 +1397,13 @@ fn json_to_field(v: &J, ty: &Type, typmod: i32) -> SqlResult<Value> {
                 format!("expected JSON array or object for a value of type {}", t.name()),
             ));
         }
-        (J::String(s), t) => crate::cast::cast_value_ctx(Value::Text(s.clone()), t, typmod, false)?,
-        (other, t) => crate::cast::cast_value_ctx(Value::Text(Jsonb::from_value(other.clone())?.to_string()), t, typmod, false)?,
+        (scalar, t) => {
+            let s = match scalar {
+                J::String(s) => s.clone(),
+                other => Jsonb::from_value(other.clone())?.to_string(),
+            };
+            crate::cast::cast_value_ctx(pgmem_types::text::decode_typmod(&s, t, typmod)?, t, typmod, false)?
+        }
     })
 }
 

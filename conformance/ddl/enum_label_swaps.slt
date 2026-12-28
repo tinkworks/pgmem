@@ -1,0 +1,183 @@
+# Labels that swap their names, and renamed ones in statistics, exclusion constraints and WITH CHECK.
+
+statement ok
+CREATE TYPE e AS ENUM ('a','b')
+
+statement ok
+CREATE FUNCTION r4() RETURNS text LANGUAGE sql RETURN 'a'
+
+statement ok
+CREATE FUNCTION r8() RETURNS e[] LANGUAGE sql RETURN ARRAY['a','b']::e[]
+
+statement ok
+ALTER TYPE e RENAME VALUE 'a' TO 'z'
+
+query
+SELECT r4()
+----
+r4:text
+a
+
+query
+SELECT r8()
+----
+r8:_e
+{z,b}
+
+statement ok
+CREATE TABLE t (x e DEFAULT 'z', y text)
+
+statement ok
+PREPARE labels_p AS INSERT INTO t VALUES ('z','z') RETURNING *
+
+statement ok
+PREPARE labels_q AS SELECT x = 'z' AS a, y = 'z' AS b FROM t WHERE x IN ('z','b')
+
+statement ok
+PREPARE labels_q2 AS SELECT 'b'::e, 'z'::e
+
+query
+EXECUTE labels_p
+----
+x:e | y:text
+z | z
+
+query
+EXECUTE labels_q
+----
+a:bool | b:bool
+t | t
+
+query
+EXECUTE labels_q2
+----
+e:e | e:e
+b | z
+
+statement ok
+ALTER TYPE e RENAME VALUE 'z' TO 'tmp'
+
+statement ok
+ALTER TYPE e RENAME VALUE 'b' TO 'z'
+
+statement ok
+ALTER TYPE e RENAME VALUE 'tmp' TO 'b'
+
+query
+EXECUTE labels_p
+----
+x:e | y:text
+b | z
+
+query
+EXECUTE labels_q
+----
+a:bool | b:bool
+t | t
+t | t
+
+query
+EXECUTE labels_q2
+----
+e:e | e:e
+z | b
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TYPE e RENAME VALUE 'z' TO 'm'
+
+query
+EXECUTE labels_q2
+----
+e:e | e:e
+m | b
+
+statement ok
+ROLLBACK
+
+query
+EXECUTE labels_q2
+----
+e:e | e:e
+z | b
+
+query
+EXECUTE labels_q
+----
+a:bool | b:bool
+t | t
+t | t
+
+query
+EXECUTE labels_q2
+----
+e:e | e:e
+z | b
+
+query
+EXECUTE labels_q2
+----
+e:e | e:e
+z | b
+
+statement ok
+DISCARD PLANS
+
+query
+EXECUTE labels_q2
+----
+e:e | e:e
+b | z
+
+statement ok
+CREATE TABLE st (x e, y int)
+
+statement ok
+CREATE STATISTICS s1 ON (x = 'z'), (y+1) FROM st
+
+statement ok
+CREATE TABLE po (x e)
+
+statement ok
+CREATE POLICY pp ON po USING (x = 'z') WITH CHECK (x <> 'z')
+
+statement ok
+ALTER TYPE e RENAME VALUE 'z' TO 'new'
+
+query
+SELECT pg_get_statisticsobjdef(oid) FROM pg_statistic_ext
+----
+pg_get_statisticsobjdef:text
+CREATE STATISTICS public.s1 ON (x = 'new'::e), (y + 1) FROM st
+
+query
+SELECT pg_get_expr(polqual,polrelid), pg_get_expr(polwithcheck,polrelid) FROM pg_policy
+----
+pg_get_expr:text | pg_get_expr:text
+(x = 'new'::e) | (x <> 'new'::e)
+
+statement ok
+CREATE VIEW w AS SELECT x FROM st WHERE x = 'new' WITH CHECK OPTION
+
+statement ok
+ALTER TYPE e RENAME VALUE 'new' TO 'z'
+
+statement error 44000 new row violates check option for view "w"
+INSERT INTO w VALUES ('b')
+
+statement ok
+INSERT INTO w VALUES ('z')
+
+statement ok
+ALTER TABLE po ENABLE ROW LEVEL SECURITY
+
+statement ok
+INSERT INTO po VALUES ('z')
+
+statement ok
+INSERT INTO po VALUES ('b')
+
+statement ok
+DEALLOCATE ALL

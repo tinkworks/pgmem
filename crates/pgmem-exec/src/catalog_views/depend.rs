@@ -1193,7 +1193,7 @@ fn relation_deps(m: &Model, d: &mut Deps) {
         for (i, c) in t.live_columns() {
             d.column_type(t.oid, attnum(i), type_oid(catalog, &c.ty));
             d.collation(Addr(CLASS_CLASS_OID, t.oid, attnum(i)), column_collation_oid(&c.ty, c.collation));
-            let (expr, own) = match (&c.generated, &c.default) {
+            let (expr, own) = match (&c.generated, c.written_default()) {
                 (Some(g), _) => (g, 'i'),
                 (None, Some(e)) if has_attrdef(catalog, t, c) => (e, 'a'),
                 _ => continue,
@@ -1592,7 +1592,7 @@ pub(crate) fn functions_of_table(catalog: &Catalog, t: &TableDef) -> Vec<Oid> {
     if let Some(m) = &t.matview {
         return functions_of_query(catalog, &m.query, &m.search_path, &m.constants);
     }
-    let columns = t.live_columns().flat_map(|(_, c)| c.generated.iter().chain(&c.default).map(|e| (e, Some(&c.ty))));
+    let columns = t.live_columns().flat_map(|(_, c)| c.generated.iter().chain(&c.default).chain(&c.own_default).map(|e| (e, Some(&c.ty))));
     let checks = t.constraints.iter().filter_map(|c| if let ConstraintKind::Check { expr } = &c.kind { Some(expr) } else { None });
     let indexes = t.indexes.iter().flat_map(|i| i.exprs.iter().chain(&i.predicate));
     let key = catalog.partition_key(t.oid).into_iter().flat_map(|k| &k.parts);
