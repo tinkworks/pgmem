@@ -397,6 +397,8 @@ pub struct Binder<'a> {
     pub catalog: &'a Catalog,
     /// Parameter types: declared by the client or inferred; `Unknown` until resolved.
     pub params: RefCell<Vec<Type>>,
+    /// The parameters (from 0) bound as `"any"` arguments before they had a type, and where.
+    untyped_args: RefCell<Vec<(usize, Option<pgmem_types::ErrorRef>)>>,
     /// The highest number of a parameter bound so far (0: none).
     highest_param: Cell<usize>,
     next_id: Cell<usize>,
@@ -550,6 +552,7 @@ impl<'a> Binder<'a> {
             function_items: RefCell::new(None),
             catalog,
             params: RefCell::new(declared.to_vec()),
+            untyped_args: RefCell::default(),
             highest_param: Cell::new(0),
             next_id: Cell::new(1),
             names: RefCell::default(),
@@ -915,6 +918,27 @@ impl<'a> Binder<'a> {
             }
         }
         Ok(params.clone())
+    }
+
+    /// Notes that parameter `i` (from 0) is an `"any"` argument while its type is unknown, which
+    /// gives it none. `at` is its place in the statement.
+    pub(crate) fn note_untyped_arg(&self, i: usize, at: Option<pgmem_types::ErrorRef>) {
+        self.untyped_args.borrow_mut().push((i, at));
+    }
+
+    /// Refuses a parameter used without a type that a later use gave one (Postgres'
+    /// `check_variable_parameters`). One that never got a type is [`Binder::finish_params`]' error.
+    pub(crate) fn check_untyped_args(&self) -> SqlResult<()> {
+        for (i, at) in self.untyped_args.borrow().iter() {
+            if self.param_type(*i) != Type::Unknown {
+                let e = SqlError::new(code::AMBIGUOUS_PARAMETER, format!("could not determine data type of parameter ${}", i + 1));
+                return Err(match at {
+                    Some(at) => e.about(at.clone()),
+                    None => e,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Resolves still-unknown parameter `i` to `ty`.

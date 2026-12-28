@@ -391,6 +391,10 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - Keys written in one table or column definition that would get the same index are one key, as in PostgreSQL (#271): `id int PRIMARY KEY, UNIQUE (id)` has the primary key alone. The primary key is created first. `ALTER TABLE ... ADD UNIQUE` on columns that have a unique constraint adds another; it did nothing. Added to a partitioned table, a key takes the matching key that a partition already has.
 - A foreign key keeps the unique index it was created with (`pg_constraint.conindid`), and only that index is protected from being dropped (#271). It moved to another index when a key was added or dropped. A deferrable key cannot be referenced (55000).
 - `pg_get_viewdef` prints a field of a composite value (`(c).x`), `FETCH FIRST ... WITH TIES` and `FOR UPDATE` / `FOR SHARE`; it left them out.
+- Parameters whose type PostgreSQL can't infer are refused at Parse and `PREPARE` instead of being `text` or `timestamptz` (#460):
+  - `$1` in `jsonb_build_object('a', $1)`, `concat`, `concat_ws`, `format`, `json[b]_build_array`, `num_nulls`, `count`, `json[b]_object_agg` and `pg_column_size` fails with `42P18`, and with `42P08` when only a later use has a type, as in `SELECT jsonb_build_object('id', $1) FROM t WHERE id = $1`. Write `$1::text`.
+  - `extract(epoch FROM $1)`, `date_part`, `date_trunc` and `age` of one argument fail with `42725` for a parameter, an untyped string or NULL. Write `$1::timestamptz`.
+  - A parameter gets its type from the first use in PostgreSQL's order: the select list before `WHERE`, `WHERE` before `SET`, a whole `VALUES` row or `SET` list before its columns. `INSERT INTO t (id, s) VALUES ($1, $1)` with columns of different types and `SELECT $1 FROM t WHERE id = $1` with an integer `id` fail with `42P08`.
 
 ## [0.2.3] - 2026-12-21
 
