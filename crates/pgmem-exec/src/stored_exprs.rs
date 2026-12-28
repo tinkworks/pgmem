@@ -146,6 +146,30 @@ impl<R: Rewriter> Visitor<'_, R> {
         }
         def
     }
+
+    fn function(&self, f: &FunctionDef) -> FunctionDef {
+        let mut def = f.clone();
+        for a in &mut def.args {
+            if let Some(e) = &mut a.default {
+                self.over_scope(e, Scope::default(), Some((&a.ty, -1)));
+            }
+        }
+        if let Some(body) = &mut def.sql_body {
+            let (arguments, types) = crate::functions::standard_arguments(f);
+            let mut new = SqlBody::clone(body);
+            for s in &mut new.statements {
+                bind::in_body(Some(Rc::clone(&arguments)), || {
+                    self.rewriter.body(s, &types, |b, s| {
+                        with_search_path(&body.search_path, || crate::functions::bind_statement(b, s, bind::Purpose::Read))
+                    });
+                });
+            }
+            if new != **body {
+                *body = Arc::new(new);
+            }
+        }
+        def
+    }
 }
 
 /// What `rewriter` makes of the expressions of `table`.
@@ -208,26 +232,7 @@ pub(crate) fn changes_of<R: Rewriter>(defs: &Catalog, catalog: &Catalog, rewrite
         }
     }
     for f in defs.functions() {
-        let mut def = (**f).clone();
-        for a in &mut def.args {
-            if let Some(e) = &mut a.default {
-                r.over_scope(e, Scope::default(), Some((&a.ty, -1)));
-            }
-        }
-        if let Some(body) = &mut def.sql_body {
-            let (arguments, types) = crate::functions::standard_arguments(f);
-            let mut new = SqlBody::clone(body);
-            for s in &mut new.statements {
-                bind::in_body(Some(Rc::clone(&arguments)), || {
-                    rewriter.body(s, &types, |b, s| {
-                        with_search_path(&body.search_path, || crate::functions::bind_statement(b, s, bind::Purpose::Read))
-                    });
-                });
-            }
-            if new != **body {
-                *body = Arc::new(new);
-            }
-        }
+        let def = r.function(f);
         if def != **f {
             out.push(Change::Function(def));
         }
