@@ -278,12 +278,17 @@ table's or view's row type has a lock of its own, which its `DROP` takes and `AL
 a statement drops is passed on as a list of names, where a function goes by its OID
 (`functions::dropped_name`), as it can share its name with a table.
 
+A `regclass` constant is stored as the relation's OID, without a mark, and so is the sequence of a `nextval`,
+`currval` or `setval` (`bind::ddl::store_regclass_literals`, `enum_labels::store_definition_constants`; the
+sequences of serial and identity columns get theirs in `bind::ddl::own_sequences`). A sequence that is renamed or
+moved needs no rewriting, and at every isolation level the merge lets others start to use it meanwhile.
+
 Differences from Postgres: only uses that `DROP` finds are locked. A sequence in a default is not: when
 another transaction drops it meanwhile, the later COMMIT fails with `40001`. A `regclass`
-constant outside of views and rules does not keep its relation from being dropped. A new
-object that refers to a sequence renamed meanwhile, or names a sequence in a renamed schema, fails with `40001`,
-where Postgres commits both. So do two REPEATABLE READ or SERIALIZABLE transactions that each rename a function, when a definition that one of them made or
-changed, which includes rewriting its calls, uses the function the other renamed.
+constant outside of views and rules does not keep its relation from being dropped. A relation in the FROM of a
+view or function body is stored by name, and does not follow a rename. Two REPEATABLE READ or SERIALIZABLE
+transactions that each rename a function fail with `40001`, where Postgres commits both, when a definition that
+one of them made or changed, which includes rewriting its calls, uses the function the other renamed.
 
 - READ COMMITTED takes a fresh snapshot per statement; REPEATABLE READ and SERIALIZABLE keep the
   snapshot of their first statement.

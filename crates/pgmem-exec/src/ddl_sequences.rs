@@ -37,24 +37,12 @@ pub(crate) fn alter_sequence(
         }
         None => return Err(SqlError::undefined_table(&name.to_string())),
     };
-    let old = QualName::new(&seq.schema, &seq.name);
-    let mut def = (*seq).clone();
     if let Some(new) = rename_to {
-        if txn.catalog().relation(&seq.schema, new).is_some() {
-            return Err(SqlError::new(code::DUPLICATE_TABLE, format!("relation \"{new}\" already exists")));
-        }
-        new.clone_into(&mut def.name);
-        // Defaults name the sequence: follow the rename (Postgres stores its OID).
-        for (table, slot) in crate::deps::defaults_using_sequence(txn.catalog(), seq.oid) {
-            if let Some(t) = txn.catalog().table_q(&table).cloned() {
-                let mut t = (*t).clone();
-                t.columns[slot].default = Some(crate::bind::ddl::nextval_default(&def.schema, new));
-                txn.catalog_mut().replace_table(&table, t);
-            }
-        }
-        txn.catalog_mut().replace_sequence(&old, def);
+        rename_sequence(txn, &seq, new)?;
         return Ok(tag("ALTER SEQUENCE"));
     }
+    let old = QualName::new(&seq.schema, &seq.name);
+    let mut def = (*seq).clone();
     let restart = crate::sequences::apply_options(txn.catalog(), &mut def, options, false)?;
     if restart.is_none() {
         crate::sequences::check_restart(&def, txn.database().sequence_state(&seq).0)?;
@@ -70,6 +58,16 @@ pub(crate) fn alter_sequence(
     alter_state(txn, &seq, options, restart);
     txn.catalog_mut().replace_sequence(&old, def);
     Ok(tag("ALTER SEQUENCE"))
+}
+
+/// `ALTER {SEQUENCE | TABLE} seq RENAME TO new`. What draws from it holds its OID.
+pub(crate) fn rename_sequence(txn: &mut Txn, seq: &SequenceDef, new: &str) -> SqlResult<()> {
+    if txn.catalog().relation(&seq.schema, new).is_some() {
+        return Err(SqlError::new(code::DUPLICATE_TABLE, format!("relation \"{new}\" already exists")));
+    }
+    let def = SequenceDef { name: new.to_owned(), ..seq.clone() };
+    txn.catalog_mut().replace_sequence(&QualName::new(&seq.schema, &seq.name), def);
+    Ok(())
 }
 
 /// What ALTER SEQUENCE `options` do to the state of `seq` (its definition before them):
@@ -207,9 +205,9 @@ pub(crate) fn alter_identity(
             let mut seq =
                 crate::bind::ddl::identity_sequence(txn.catalog(), &table.schema, &table.name, column, &col.ty, options, &mut taken)?;
             check_whole_tree(txn, table, recurse, "add identity to a column")?;
-            let default = crate::bind::ddl::nextval_default(&table.schema, &seq.name);
-            change_tree(txn, table.oid, column, &|t, c| add_identity(t, c, kind(*always), &default))?;
             seq.oid = txn.catalog_mut().alloc_oid();
+            let default = crate::bind::ddl::nextval_of(seq.oid);
+            change_tree(txn, table.oid, column, &|t, c| add_identity(t, c, kind(*always), &default))?;
             txn.catalog_mut().create_sequence(seq)?;
         }
         ir::AlterTableAction::SetIdentity { column, always, options } => {

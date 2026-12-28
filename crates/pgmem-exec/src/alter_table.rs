@@ -69,6 +69,7 @@ pub(crate) fn alter_table(at: &ir::AlterTable, txn: &mut Txn, env: &SessionEnv, 
                         let target = statistics_target(*target, state)?;
                         set_index_statistics(txn, index.oid, column, target, !at.only)?;
                     }
+                    (A::RenameTable { new }, Relation::Sequence(seq)) => crate::ddl_sequences::rename_sequence(txn, seq, new)?,
                     (A::SetDefault { .. } | A::DropDefault { .. }, Relation::View(_)) => {
                         return Err(SqlError::feature_not_supported("column defaults of a view are not supported by pgmem"));
                     }

@@ -43,24 +43,19 @@ pub(crate) fn dependent_matviews(catalog: &Catalog, oid: Oid, slot: Option<usize
     catalog.tables().filter(|t| t.oid != oid && reads(t)).map(|t| t.oid).collect()
 }
 
-/// The sequence a `nextval('name')` / `currval` / `setval` call in `e` names.
-fn sequences_in(e: &ir::Expr) -> Vec<ir::ObjectName> {
-    let mut out = Vec::new();
+/// Whether `e` calls `nextval`, `currval` or `setval` with sequence `oid`, which is stored as its OID. One
+/// given as text (`nextval('s'::text)`) is looked up when it runs: nothing depends on it.
+fn draws_from(e: &ir::Expr, oid: Oid) -> bool {
+    let mut found = false;
     e.walk(&mut |x| {
         if let ir::Expr::Function(f) = x
             && matches!(f.name.base(), "nextval" | "currval" | "setval")
+            && let Some(ir::Expr::Literal(ir::Literal::String(s))) = f.args.first()
         {
-            let arg = match f.args.first() {
-                Some(ir::Expr::Cast { expr, .. }) => expr.as_ref(),
-                Some(other) => other,
-                None => return,
-            };
-            if let ir::Expr::Literal(ir::Literal::String(s)) = arg {
-                out.push(ir::ObjectName(s.split('.').map(|p| p.trim_matches('"').to_owned()).collect()));
-            }
+            found |= s.parse() == Ok(oid);
         }
     });
-    out
+    found
 }
 
 /// Columns whose DEFAULT draws from sequence `oid`: (table, column slot).
@@ -68,11 +63,7 @@ pub fn defaults_using_sequence(catalog: &Catalog, oid: Oid) -> Vec<(QualName, us
     let mut out = Vec::new();
     for t in catalog.tables() {
         for (i, c) in t.live_columns() {
-            let Some(d) = &c.default else { continue };
-            let uses = pgmem_types::context::with_search_path(&[t.schema.clone(), "public".into()], || {
-                sequences_in(d).iter().any(|n| catalog.find_relation(n).ok().flatten().is_some_and(|r| r.oid() == oid))
-            });
-            if uses {
+            if c.default.as_ref().is_some_and(|d| draws_from(d, oid)) {
                 out.push((t.qualified(), i));
             }
         }

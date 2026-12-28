@@ -264,10 +264,13 @@ pub(crate) fn names_reg_objects(stmt: &Statement, catalog: &Catalog) -> bool {
 }
 
 fn names_stored_object(s: &str, catalog: &Catalog, user: &str) -> bool {
-    crate::reg::names_user_function(s, catalog) || crate::reg::names_marked_object(s, catalog, user)
+    crate::reg::names_user_function(s, catalog)
+        || crate::reg::names_user_relation(s, catalog)
+        || crate::reg::names_marked_object(s, catalog, user)
 }
 
-/// Replaces the `regproc`, `regprocedure`, `regtype`, `regcollation` and `regnamespace` constants in the
+/// Replaces the `regclass` (the sequence of a `nextval` too), `regproc`, `regprocedure`, `regtype`,
+/// `regcollation` and `regnamespace` constants in the
 /// definitions made or changed since `before` with the OIDs of the user objects they name, as
 /// [`store_reg_constants`] does for a view: they follow an object that is renamed. A `regrole` constant is refused.
 pub(crate) fn store_definition_constants(before: &Catalog, txn: &mut Txn) -> SqlResult<()> {
@@ -313,7 +316,7 @@ impl Rewriter for RegConstants<'_> {
             let (first, rest) = types.split_first()?;
             self.names_role.set(self.names_role.get() || types.iter().any(|t| **t == Type::Reg(RegKind::Role)));
             let kept = match first.element().unwrap_or(first) {
-                Type::Reg(kind) => matches!(kind, RegKind::Proc | RegKind::Procedure) || crate::reg::is_marked(*kind),
+                Type::Reg(kind) => matches!(kind, RegKind::Class | RegKind::Proc | RegKind::Procedure) || crate::reg::is_marked(*kind),
                 _ => false,
             };
             let same = rest.iter().all(|t| t == first);

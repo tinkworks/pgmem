@@ -768,6 +768,16 @@ pub(crate) fn names_user_function(text: &str, catalog: &Catalog) -> bool {
     })
 }
 
+/// Whether a string constant could name a user relation as a `regclass` constant, or several as an array.
+pub(crate) fn names_user_relation(text: &str, catalog: &Catalog) -> bool {
+    let class = Type::Reg(RegKind::Class);
+    let array = text.contains('{').then(|| Type::array_of(class.clone()));
+    [Some(class), array].into_iter().flatten().filter_map(|ty| const_oids(&ty, text, catalog, "")).any(|oids| {
+        let mut oids = oids.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse::<u32>().ok());
+        oids.any(is_user_object)
+    })
+}
+
 /// How a definition stores a `regtype`, `regcollation` or `regnamespace` constant of a user object: its OID,
 /// marked so that it can't be taken for a string or number. What looks for the uses of an object finds it
 /// without binding the expression.

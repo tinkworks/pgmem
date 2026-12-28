@@ -197,6 +197,13 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - `DROP SCHEMA` and `DROP COLLATION` find them: without `CASCADE` they now fail with `2BP01`, with it what uses the constant goes too. They left it behind, and it failed with `3F000` or `42704` when used.
   - They follow a schema or collation that is renamed or moved, also `public`.
   - A drop and a new use of a collation, in a constant, `COLLATE` or a type, wait for each other's transaction. So do `DROP SCHEMA` and a new constant. Both committed, or one failed at COMMIT with `40001`.
+- The sequence of `nextval`, `currval` and `setval`, and `regclass` constants, are the OID of the relation in every stored definition, as in PostgreSQL (#404).
+  - `ALTER SEQUENCE ... RENAME TO` replaced the whole default of a column with `nextval` of the new name: `1 + nextval('s')` and `setval('s', 5)` were lost. The default now stays as it is.
+  - CHECK constraints, generated columns, domains, argument defaults, policies and triggers follow a sequence that is renamed. They failed with `42P01`, or drew from another sequence that got the old name. Defaults and constraints also follow a renamed schema when more than a plain `nextval` uses the sequence.
+  - A sequence renamed or moved in one open transaction and a new use of it in another both commit, at every isolation level. One of the two failed at COMMIT with `40001`.
+  - `nextval('s'::text)` no longer counts as a use of the sequence: it does not follow a rename or keep the sequence from being dropped.
+- `ALTER SEQUENCE ... SET SCHEMA` and `ALTER TABLE ... RENAME TO` of a sequence work (#404). The first was a syntax error, the second failed with `42809`.
+- The error for a missing sequence names it with its schema, as it was written.
 - A `regrole` constant in a default, constraint, index, policy, trigger, domain or function is refused with `0A000`, as in PostgreSQL. It was accepted; only views, rules and SQL-standard bodies refused it (#404).
 - `DROP TABLE` that is refused names a table outside of the `search_path` with its schema.
 - Statements inside functions, procedures, triggers and `DO` blocks take relation locks and wait for others', as in PostgreSQL (#404). They took none, so `ALTER TABLE ... ADD CHECK` could commit over a row a function was writing, and break the constraint.
