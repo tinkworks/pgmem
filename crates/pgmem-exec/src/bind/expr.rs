@@ -245,7 +245,10 @@ impl Binder<'_> {
             }
             e
         })?;
-        let checks = checks.iter().map(|c| Ok((c.name.clone(), self.bind_domain_check(&c.expr, base)?))).collect::<SqlResult<Vec<_>>>()?;
+        let mut checks =
+            checks.iter().map(|c| Ok((c.name.clone(), self.bind_domain_check(&c.expr, base)?))).collect::<SqlResult<Vec<_>>>()?;
+        // `load_domaintype_info` sorts each domain's by name; those of a domain under it run first.
+        checks.sort_by(|(a, _), (b, _)| a.cmp(b));
         Ok(Expr::CoerceToDomain(Box::new(crate::plan::DomainCoercion {
             expr: inner,
             domain: def.name.clone(),
