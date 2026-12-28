@@ -1311,15 +1311,9 @@ struct OuterParams<'a> {
     values: &'a [Value],
 }
 
-/// The parameters the ON CONFLICT and RETURNING of `i` need, up to the last one they use: a bulk
-/// INSERT can have thousands for its rows, and each run of rows for one partition copies these.
-fn outer_params<'a>(i: &ir::Insert, binder: &Binder, ctx: &Ctx, params: &'a [Value]) -> OuterParams<'a> {
-    if params.is_empty() || (i.on_conflict.is_none() && i.returning.is_empty()) {
-        return OuterParams::default();
-    }
-    let mut types = binder.params.borrow().clone();
-    types.resize(params.len(), Type::Unknown);
-    let clauses = ir::Insert {
+/// `i` without its rows: its ON CONFLICT and RETURNING.
+fn clauses_of(i: &ir::Insert) -> ir::Insert {
+    ir::Insert {
         with: None,
         table: i.table.clone(),
         alias: i.alias.clone(),
@@ -1329,7 +1323,31 @@ fn outer_params<'a>(i: &ir::Insert, binder: &Binder, ctx: &Ctx, params: &'a [Val
         overriding_user_value: false,
         on_conflict: i.on_conflict.clone(),
         returning: i.returning.clone(),
-    };
+    }
+}
+
+/// The ON CONFLICT clause of a statement on `root` for its partition `leaf`: a constraint it names is
+/// the one of the partition's index below that constraint's (`ExecInitPartitionInfo`).
+fn leaf_conflict(catalog: &Catalog, root: &TableDef, leaf: &TableDef, clause: Option<&ir::OnConflict>) -> Option<ir::OnConflict> {
+    let mut clause = clause?.clone();
+    if let ir::ConflictTarget::Constraint(name) = &mut clause.target
+        && let Some(index) = root.indexes.iter().find(|i| i.name == *name)
+        && let Some(own) = crate::partition_index::below(catalog, index.oid, leaf)
+    {
+        name.clone_from(&own.name);
+    }
+    Some(clause)
+}
+
+/// The parameters the ON CONFLICT and RETURNING of `i` need, up to the last one they use: a bulk
+/// INSERT can have thousands for its rows, and each run of rows for one partition copies these.
+fn outer_params<'a>(i: &ir::Insert, binder: &Binder, ctx: &Ctx, params: &'a [Value]) -> OuterParams<'a> {
+    if params.is_empty() || (i.on_conflict.is_none() && i.returning.is_empty()) {
+        return OuterParams::default();
+    }
+    let mut types = binder.params.borrow().clone();
+    types.resize(params.len(), Type::Unknown);
+    let clauses = clauses_of(i);
     let probe = Binder::new(binder.catalog, &types);
     // What does not bind here fails, or not, where the rows are stored.
     let needed = crate::bind::bind_insert(&probe, &clauses, ctx).map_or(params.len(), |_| probe.params_needed().min(params.len()));
@@ -1432,6 +1450,7 @@ pub(crate) fn exec_insert(
     stripped.on_conflict = None;
     let mut plan = crate::bind::bind_insert(binder, &stripped, ctx)?;
     let mut full = if i.returning.is_empty() && i.on_conflict.is_none() { None } else { Some(crate::bind::bind_insert(binder, i, ctx)?) };
+    // The ON CONFLICT is the partitioned table's: its errors and the locks on that table's indexes.
     if let Some(full) = &mut full {
         crate::fold::insert(full, &EvalCtx::new(txn, params, env, state))?;
         full.check_arbiter()?;
@@ -1480,7 +1499,7 @@ pub(crate) fn exec_insert(
         for (leaf, rows) in groups {
             *state.copy_rows.borrow_mut() = copy.as_ref().map(|c| c.from(stored));
             stored += rows.len();
-            let on_conflict = i.on_conflict.clone();
+            let on_conflict = leaf_conflict(&catalog, root, &leaf, i.on_conflict.as_ref());
             // The policies check each row where it is stored, after that partition's BEFORE triggers.
             let policies = LeafPolicies { user: binder.rls_user(), root, moved: None };
             let r = routed(state, leaf.oid, || {
@@ -1675,8 +1694,9 @@ pub(crate) fn lock_route(catalog: &Catalog, root: &TableDef, leaf: &Arc<TableDef
     Err(e)
 }
 
-/// Routing opens the partition, and the partitioned tables on the way to it, with their indexes
-/// (`ExecFindPartition`).
+/// Routing opens the partition, and the partitioned tables on the way to it (`ExecFindPartition`).
+/// It gives the locks on their indexes back when the statement ends (`ExecCloseIndices`), so they
+/// are not taken here, as for an INSERT into a plain table.
 fn lock_path(txn: &Txn, catalog: &Catalog, root: &TableDef, leaf: &Arc<TableDef>) -> SqlResult<()> {
     let locker = txn.locker();
     let mut path = vec![Arc::clone(leaf)];
@@ -1688,9 +1708,6 @@ fn lock_path(txn: &Txn, catalog: &Catalog, root: &TableDef, leaf: &Arc<TableDef>
     }
     for t in path.iter().rev() {
         locker.lock(t.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
-        for i in &t.indexes {
-            locker.lock(i.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
-        }
     }
     Ok(())
 }

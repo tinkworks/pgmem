@@ -48,6 +48,9 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- `INSERT ... ON CONFLICT ON CONSTRAINT name` into a partitioned table finds the constraint in its partitions, where it has another name. It failed with `42704`. An `ON CONFLICT` clause that no index fits is an error on a partitioned table also when no row is inserted (#428).
+- Boolean and enum settings and boolean storage parameters refuse values with spaces around them (`SET enable_seqscan = 'off '`), as PostgreSQL does (#428).
+- `INSERT` into a partitioned table no longer keeps locks on the indexes of the partitions its rows go to, and `ON CONFLICT (columns)` or `ON CONSTRAINT` locks the indexes of the table it names. Two differing constants for one partition key lock no partition also when they are casts or expressions (`k = 0::float8 AND k = 1::float8`) (#428).
 - Deferred constraint triggers fire at `COMMIT` (#406), or at `SET CONSTRAINTS ... IMMEDIATE`, in the order of their events; they fired at the end of the statement. `ROLLBACK TO` and a PL/pgSQL exception block discard the events queued since. A trigger that fails rolls the transaction back, and `SET LOCAL` values and the role of the statement hold for it.
   - `SET CONSTRAINTS` finds constraint triggers by name, looks for a name in the first schema of the search path that has it, reports a missing schema (`3F000`), and accepts `IMMEDIATE` for a constraint that is not deferrable.
   - `ALTER TABLE`, `TRUNCATE`, `DROP TABLE` and `CREATE INDEX` on a table with pending trigger events fail with `55006`.

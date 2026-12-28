@@ -1210,18 +1210,32 @@ impl<'a> Planner<'a> {
         }
     }
 
+    /// The constant `c` as a value of type `ty`: written as one, or folded to one (`1::float8`,
+    /// `1 + 1`). An error of the folding is raised where the conditions are folded.
+    fn constant_as(&self, ty: &Type, c: &Expr) -> Option<Value> {
+        super::typed_constant(ty, c, self.params).or_else(|| {
+            let folded = match ty.base() {
+                // Not a `text`: the column is compared with that as a text.
+                Type::Bpchar => self.fold.padded_value(c),
+                _ => self.fold.scalar(c),
+            };
+            folded.ok().flatten().and_then(|v| super::value_as(&ty.base(), v))
+        })
+    }
+
     /// Whether two constants of class `k` differ as values of its type, as
     /// `process_implied_equality` folds their `c1 = c2` to false. False when it cannot tell:
-    /// members of different types, or a type or value [`super::typed_constant`] does not take.
+    /// members of different types, or a type or value [`Self::constant_as`] does not take.
     fn constants_differ(&self, k: &Class) -> bool {
         let mut types = k.members.iter().map(|m| self.member_type(m));
         let Some(Some(ty)) = types.next() else { return false };
         if k.consts.len() < 2 || !types.all(|t| t.as_ref() == Some(&ty)) {
             return false;
         }
-        let Some(values) = k.consts.iter().map(|c| super::typed_constant(&ty, c, self.params)).collect::<Option<Vec<Value>>>() else {
-            return false;
-        };
+        let as_members = || k.consts.iter().map(|c| self.constant_as(&ty, c)).collect::<Option<Vec<Value>>>();
+        // A `character` column is a `text` when it is compared with one.
+        let as_texts = || k.consts.iter().map(|c| self.fold.text_value(c).ok().flatten()).collect::<Option<Vec<Value>>>();
+        let Some(values) = as_members().or_else(|| if ty == Type::Bpchar { as_texts() } else { None }) else { return false };
         values.windows(2).any(|w| super::steps::cmp(&w[0], &w[1]) != std::cmp::Ordering::Equal)
     }
 

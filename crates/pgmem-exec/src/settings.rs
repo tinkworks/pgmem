@@ -292,9 +292,10 @@ fn out_of_range(def: &Def, value: &str) -> SqlError {
     )
 }
 
-/// `parse_bool`: true/false/yes/no/on/off/1/0 and unambiguous prefixes.
+/// `parse_bool`: true/false/yes/no/on/off/1/0 and unambiguous prefixes. Unlike the input of type
+/// `boolean`, it takes no spaces around them.
 pub fn parse_bool(s: &str) -> Option<bool> {
-    let v = s.trim().to_ascii_lowercase();
+    let v = s.to_ascii_lowercase();
     if v.is_empty() {
         return None;
     }
@@ -355,12 +356,11 @@ pub fn normalize(def: &Def, raw: &str, current: Option<&str>) -> SqlResult<Strin
             Ok(pgmem_types::text::format_float8(v))
         }
         "enum" => {
-            let v = raw.trim();
             def.enumvals
                 .iter()
-                .find(|e| e.eq_ignore_ascii_case(v))
+                .find(|e| e.eq_ignore_ascii_case(raw))
                 .copied()
-                .or_else(|| hidden_boolean(def, v))
+                .or_else(|| hidden_boolean(def, raw))
                 // `on` is another name of its default method.
                 .map(|e| if def.name == "wal_compression" && e == "on" { "pglz" } else { e })
                 .map(str::to_owned)
