@@ -101,6 +101,37 @@ fn materialized_view_definitions() {
 }
 
 #[test]
+fn view_definitions_type_the_literals_of_set_operations() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE lit (id int, s text, v varchar)").expect("setup");
+    for (query, literal) in [
+        ("(SELECT '5' AS a FROM lit ORDER BY s) UNION ALL SELECT id FROM lit", "SELECT 5 AS a"),
+        ("(SELECT NULL AS a FROM lit ORDER BY s) UNION ALL SELECT id FROM lit", "SELECT NULL::integer AS a"),
+        ("SELECT id FROM lit UNION ALL (SELECT '5' FROM lit LIMIT 1)", "SELECT 5 AS id"),
+        ("WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT '5' FROM r WHERE n < 2) SELECT * FROM r", "SELECT 5\n"),
+        ("WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL (SELECT '5' FROM r WHERE n < 2)) SELECT * FROM r", "SELECT 5\n"),
+        ("(SELECT DISTINCT ON (s) 'a' AS x FROM lit ORDER BY s) UNION ALL SELECT v FROM lit", "'a'::character varying AS x"),
+        // A key is text.
+        ("SELECT DISTINCT 'a' AS x FROM lit UNION ALL SELECT v FROM lit", "SELECT DISTINCT 'a'::text AS x"),
+        ("SELECT 'a' AS x FROM lit GROUP BY 1 UNION ALL SELECT v FROM lit", "SELECT 'a'::text AS x"),
+        ("SELECT 'a' AS x FROM lit GROUP BY x UNION ALL SELECT v FROM lit", "SELECT 'a'::text AS x"),
+        ("(SELECT 'a' AS x FROM lit ORDER BY 1) UNION ALL SELECT v FROM lit", "SELECT 'a'::text AS x"),
+        ("(SELECT 'a' AS x FROM lit ORDER BY x) UNION ALL SELECT v FROM lit", "SELECT 'a'::text AS x"),
+        ("(SELECT DISTINCT ON (1) 'a' AS x FROM lit) UNION ALL SELECT v FROM lit", "'a'::text AS x"),
+        // GROUP BY prefers the input column of that name.
+        ("SELECT 'a' AS s FROM lit GROUP BY s UNION ALL SELECT v FROM lit", "SELECT 'a'::character varying AS s"),
+    ] {
+        c.batch_execute(&format!("CREATE VIEW lit_v AS {query}")).expect(query);
+        let definition = rows(&mut c, "SELECT pg_get_viewdef('lit_v'::regclass)").remove(0).remove(0);
+        assert!(definition.contains(literal), "{query}: {definition}");
+        // The definition makes the same view again.
+        c.batch_execute(&format!("DROP VIEW lit_v; CREATE VIEW lit_v AS {definition}")).expect(&definition);
+        assert_eq!(rows(&mut c, "SELECT pg_get_viewdef('lit_v'::regclass)"), [[definition]], "{query}");
+        c.batch_execute("DROP VIEW lit_v").expect("drop");
+    }
+}
+
+#[test]
 fn materialized_view_relispopulated() {
     let (_db, mut c) = setup();
     c.batch_execute(

@@ -45,6 +45,8 @@ pub(super) struct Query {
     /// Whether column references print qualified (`ruleutils`' `varprefix`).
     pub varprefix: bool,
     pub columns: Vec<OutCol>,
+    /// The columns that are just a string literal or NULL, which a set operation gives its type.
+    pub untyped: Vec<usize>,
 }
 
 /// `FOR UPDATE OF refname` and the like.
@@ -69,6 +71,7 @@ impl Query {
             locks: Vec::new(),
             varprefix: false,
             columns: Vec::new(),
+            untyped: Vec::new(),
         }
     }
 
@@ -112,42 +115,34 @@ pub(super) enum SetTree {
     Op { op: ir::SetOperator, all: bool, left: Box<SetTree>, right: Box<SetTree> },
 }
 
-/// `transformSetOperationTree`: a select-list item that is just a string literal takes the type
+/// `transformSetOperationTree`: a select-list item that is just a string literal or NULL takes the type
 /// its column has in the other operands (`SELECT 't'::regclass UNION SELECT 'u'`).
-fn type_literal_columns(tree: &mut SetTree, body: &ir::SetExpr) {
-    fn leaves<'a>(tree: &'a mut SetTree, body: &'a ir::SetExpr, out: &mut Vec<(&'a mut Query, &'a ir::SetExpr)>) {
-        match (tree, body) {
-            (SetTree::Op { left, right, .. }, ir::SetExpr::SetOp { left: l, right: r, .. }) => {
-                leaves(left, l, out);
-                leaves(right, r, out);
+fn type_literal_columns(tree: &mut SetTree) {
+    fn leaves<'a>(tree: &'a mut SetTree, out: &mut Vec<&'a mut Query>) {
+        match tree {
+            SetTree::Op { left, right, .. } => {
+                leaves(left, out);
+                leaves(right, out);
             }
-            (SetTree::Leaf(q), body) => out.push((q, body)),
-            _ => {}
+            SetTree::Leaf(q) => out.push(q),
         }
     }
-    let is_literal = |body: &ir::SetExpr, i: usize| match body {
-        ir::SetExpr::Select(s) => {
-            s.projection.iter().all(|p| matches!(p, ir::SelectItem::Expr { .. }))
-                && matches!(s.projection.get(i), Some(ir::SelectItem::Expr { expr: ir::Expr::Literal(ir::Literal::String(_)), .. }))
-        }
-        _ => false,
-    };
     let mut all = Vec::new();
-    leaves(tree, body, &mut all);
-    for i in 0..all.first().map_or(0, |(q, _)| q.columns.len()) {
+    leaves(tree, &mut all);
+    for i in 0..all.first().map_or(0, |q| q.columns.len()) {
         let types: Vec<Type> =
-            all.iter().filter(|(_, b)| !is_literal(b, i)).filter_map(|(q, _)| q.columns.get(i).map(|c| c.ty.clone())).collect();
+            all.iter().filter(|q| !q.untyped.contains(&i)).filter_map(|q| q.columns.get(i).map(|c| c.ty.clone())).collect();
         if types.is_empty() {
             continue;
         }
         // An untyped literal is not of the others' domain: the column has the base type.
         let ty = super::pg::common_type(&types).base();
-        for (q, _) in all.iter_mut().filter(|(_, b)| is_literal(b, i)) {
+        for q in all.iter_mut().filter(|q| q.untyped.contains(&i)) {
             if let Body::Select(s) = &mut q.body
                 && let Some(Target { expr, .. }) = s.targets.get_mut(i)
-                && let Node::Const { value: Some(v), .. } = expr
+                && let Node::Const { value, .. } = expr
             {
-                *expr = coerce(Node::Const { ty: Type::Unknown, typmod: -1, value: Some(std::mem::take(v)) }, &ty, -1, false);
+                *expr = coerce(Node::Const { ty: Type::Unknown, typmod: -1, value: value.take() }, &ty, -1, false);
                 if let Some(c) = q.columns.get_mut(i) {
                     c.ty = ty.clone();
                 }
@@ -503,15 +498,32 @@ impl Analyzer<'_> {
         let limit = q.limit.as_ref().map(|l| self.limit_expr(l));
         let offset = q.offset.as_ref().map(|o| self.limit_expr(o));
         let columns = targets.iter().map(|t| OutCol { name: t.resname.clone(), ty: t.expr.ty(), typmod: t.expr.typmod() }).collect();
+        let untyped = self.untyped_columns(s, q, &targets);
         let group_items = s.group_items.clone();
         let select = Select { distinct, targets, from, selection, group_by, group_items, having, windows };
         let body = Body::Select(Box::new(select));
-        Query { order_by, limit, with_ties: q.with_ties, offset, locks, varprefix: rtes != 1, columns, ..Query::new(body) }
+        Query { order_by, limit, with_ties: q.with_ties, offset, locks, varprefix: rtes != 1, columns, untyped, ..Query::new(body) }
+    }
+
+    /// The columns of `s` that are just a string literal or NULL. One that is a DISTINCT, GROUP BY or ORDER BY
+    /// key is text (`addTargetToSortList`).
+    fn untyped_columns(&self, s: &ir::Select, q: &ir::Query, targets: &[Target]) -> Vec<usize> {
+        let plain = s.projection.iter().all(|p| matches!(p, ir::SelectItem::Expr { .. }));
+        if !plain || matches!(s.distinct, ir::Distinct::Distinct) {
+            return Vec::new();
+        }
+        let on: &[ir::Expr] = if let ir::Distinct::On(exprs) = &s.distinct { exprs } else { &[] };
+        let sorted = q.order_by.iter().map(|o| &o.expr).chain(on).filter_map(|e| sort_target(e, targets));
+        let keys: Vec<usize> = s.group_by.iter().filter_map(|e| self.group_target(e, targets)).chain(sorted).collect();
+        let literal = |p: &ir::SelectItem| {
+            matches!(p, ir::SelectItem::Expr { expr: ir::Expr::Literal(ir::Literal::String(_) | ir::Literal::Null), .. })
+        };
+        s.projection.iter().enumerate().filter(|(i, p)| literal(p) && !keys.contains(i)).map(|(i, _)| i).collect()
     }
 
     fn setop_query(&mut self, body: &ir::SetExpr, q: &ir::Query) -> Query {
         let mut tree = self.set_tree(body);
-        type_literal_columns(&mut tree, body);
+        type_literal_columns(&mut tree);
         let mut first = &tree;
         while let SetTree::Op { left, .. } = first {
             first = left;
@@ -939,38 +951,26 @@ impl Analyzer<'_> {
 
     /// A GROUP BY item: a select-list position, an input column, or an output column name.
     fn group_key(&mut self, e: &ir::Expr, targets: &[Target]) -> Node {
-        match e {
-            ir::Expr::Literal(ir::Literal::Integer(n)) => {
-                if let Some(t) = n.parse::<usize>().ok().and_then(|i| targets.get(i.wrapping_sub(1))) {
-                    return t.expr.clone();
-                }
-            }
-            ir::Expr::Column(parts) if parts.len() == 1 && !self.resolvable_in_from(&parts[0]) => {
-                if let Some(t) = targets.iter().find(|t| t.resname == parts[0]) {
-                    return t.expr.clone();
-                }
-            }
-            _ => {}
+        match self.group_target(e, targets) {
+            Some(i) => targets[i].expr.clone(),
+            None => self.as_target(e, targets),
         }
-        self.as_target(e, targets)
+    }
+
+    /// The target that a GROUP BY item names.
+    fn group_target(&self, e: &ir::Expr, targets: &[Target]) -> Option<usize> {
+        match e {
+            ir::Expr::Column(parts) if parts.len() == 1 && self.resolvable_in_from(&parts[0]) => None,
+            _ => sort_target(e, targets),
+        }
     }
 
     /// An ORDER BY / DISTINCT ON item: a select-list position or output name, else an expression.
     fn sort_key(&mut self, e: &ir::Expr, targets: &[Target]) -> Node {
-        match e {
-            ir::Expr::Literal(ir::Literal::Integer(n)) => {
-                if let Some(t) = n.parse::<usize>().ok().and_then(|i| targets.get(i.wrapping_sub(1))) {
-                    return t.expr.clone();
-                }
-            }
-            ir::Expr::Column(parts) if parts.len() == 1 => {
-                if let Some(t) = targets.iter().find(|t| t.resname == parts[0]) {
-                    return t.expr.clone();
-                }
-            }
-            _ => {}
+        match sort_target(e, targets) {
+            Some(i) => targets[i].expr.clone(),
+            None => self.as_target(e, targets),
         }
-        self.as_target(e, targets)
     }
 
     /// A key that repeats a target is that target, printed as it was written there:
@@ -987,6 +987,15 @@ impl Analyzer<'_> {
             _ => false,
         };
         targets.iter().find(same).map(|t| t.expr.clone()).unwrap_or(n)
+    }
+}
+
+/// The target that an ORDER BY / DISTINCT ON item names, by its position or output name.
+fn sort_target(e: &ir::Expr, targets: &[Target]) -> Option<usize> {
+    match e {
+        ir::Expr::Literal(ir::Literal::Integer(n)) => n.parse::<usize>().ok()?.checked_sub(1).filter(|i| *i < targets.len()),
+        ir::Expr::Column(parts) if parts.len() == 1 => targets.iter().position(|t| t.resname == parts[0]),
+        _ => None,
     }
 }
 

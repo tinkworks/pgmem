@@ -10,7 +10,7 @@
 //! A view's `reg*` constants are found the same way when it is created ([`store_reg_constants`]).
 
 use crate::bind::{Binder, Ctx, Level, Purpose, Scope};
-use crate::plan::{self, Rel};
+use crate::plan;
 use crate::policy_refs::RuleBody;
 use crate::stored_exprs::{self, Rewriter, Stored};
 use pgmem_catalog::{Catalog, Oid, QualName, TableDef, TypeDef, TypeDefKind};
@@ -42,24 +42,10 @@ impl ConstantTypes {
 }
 
 impl Binder<'_> {
-    /// Notes the string constants that make up column `n` of `rel`, the operand of a UNION,
-    /// as read as `ty`.
-    pub(crate) fn note_column_constants(&self, rel: &Rel, n: usize, ty: &Type) {
-        let Some(types) = &self.constant_types else { return };
-        let note = |row: &[plan::Expr]| {
-            if let Some(plan::Expr::Const(Value::Text(s))) = row.get(n) {
-                types.read(s, ty);
-            }
-        };
-        match rel {
-            Rel::Project { exprs, .. } => note(exprs),
-            Rel::Values { rows } => rows.iter().for_each(|r| note(r)),
-            Rel::Sort { input, .. } | Rel::Limit { input, .. } | Rel::Distinct { input, .. } => self.note_column_constants(input, n, ty),
-            Rel::SetOp { left, right, .. } => {
-                self.note_column_constants(left, n, ty);
-                self.note_column_constants(right, n, ty);
-            }
-            _ => {}
+    /// Notes `e`, a column of the operand of a UNION, as read as `ty` if it is a string constant.
+    pub(crate) fn note_constant(&self, e: &plan::Expr, ty: &Type) {
+        if let (Some(types), plan::Expr::Const(Value::Text(s))) = (&self.constant_types, e) {
+            types.read(s, ty);
         }
     }
 }
