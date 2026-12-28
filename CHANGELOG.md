@@ -428,6 +428,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - `extract(epoch FROM $1)`, `date_part`, `date_trunc` and `age` of one argument fail with `42725` for a parameter, an untyped string or NULL. Write `$1::timestamptz`.
   - A parameter gets its type from the first use in PostgreSQL's order: the select list before `WHERE`, `WHERE` before `SET`, a whole `VALUES` row or `SET` list before its columns. `INSERT INTO t (id, s) VALUES ($1, $1)` with columns of different types and `SELECT $1 FROM t WHERE id = $1` with an integer `id` fail with `42P08`.
 - `CHECK` constraints of a table or domain run in name order, as in PostgreSQL (#463). Of several that a row breaks, the error named the first one declared.
+- `"char" || citext` fails with 42725 "operator is not unique", as `"char" || text` does, instead of concatenating (#431).
+- Operator errors name the operands' declared types, as PostgreSQL does (#431): a domain by its own name, and `character varying` or `citext`, not the type they are looked up as (`operator does not exist: my_domain + integer`, not `text + integer`).
 
 ## [0.2.3] - 2026-12-21
 
