@@ -63,3 +63,19 @@ fn regression_an_array_that_claims_more_elements_than_it_holds_takes_no_memory()
     let e = expect_code(c.query(sql, &[&array_header(&[i32::MAX, 0])]), "54000");
     assert_eq!(e.as_db_error().map(postgres::error::DbError::message), Some("array lower bound is too large: 1"));
 }
+
+/// Holding a `string_agg`'s inputs until all were evaluated took a multiple of its result's memory. What
+/// shows it without a large text: the error of an early row's transition comes before the error of a later
+/// row's arguments. No file in `fuzz/`: mutations of a text that large pass the memory limit rightly.
+#[test]
+fn regression_an_aggregate_adds_each_row_before_it_evaluates_the_next() {
+    let (_db, mut c) = setup();
+    for order in ["", " order by i"] {
+        let sql = |key: &str| format!("select json_object_agg({key}, 1 / (2 - i){order}) from generate_series(1, 2) as i");
+        expect_code(c.simple_query(&sql("nullif(i, 1)")), "22004");
+        expect_code(c.simple_query(&sql("i")), "22012");
+    }
+    let sql = "select string_agg(i::text, ',' order by i desc) || ' ' || string_agg(i::text, ',' order by i)
+               || ' ' || string_agg(i::text, ',' order by i desc) filter (where i <> 2) from generate_series(1, 3) as i";
+    assert_eq!(text_value(&mut c, sql).as_deref(), Some("3,2,1 1,2,3 3,1"));
+}

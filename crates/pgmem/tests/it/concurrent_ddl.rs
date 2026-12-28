@@ -3606,6 +3606,68 @@ fn both_commit(level: &str, a_sql: &str, b_sql: &'static str) -> (TestDb, Client
     (db, a, waited)
 }
 
+/// A stored `nextval` holds the OID of its sequence, so it follows one that is renamed or moved meanwhile, also
+/// when another sequence has its name by then. The two do not wait for each other.
+#[test]
+fn objects_follow_a_sequence_renamed_meanwhile() {
+    follows_sequence("READ COMMITTED");
+}
+
+#[test]
+fn repeatable_read_objects_follow_a_sequence_renamed_meanwhile() {
+    follows_sequence("REPEATABLE READ");
+}
+
+fn follows_sequence(level: &str) {
+    const SEQUENCES: &str = "CREATE SCHEMA sq; CREATE SCHEMA to_sc; CREATE SEQUENCE sq.s START 7; CREATE TABLE other (i int); \
+        CREATE FUNCTION trig() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'";
+    let constraint = "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname LIKE 'n%' AND contype = 'c'";
+    let default = "SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'n'::regclass";
+    let alters = [
+        ("ALTER SEQUENCE sq.s RENAME TO z", "sq.z"),
+        ("ALTER SEQUENCE sq.s RENAME TO z; CREATE SEQUENCE sq.s START 100", "sq.z"),
+        ("ALTER SEQUENCE sq.s SET SCHEMA to_sc", "to_sc.s"),
+        // At the stricter levels, a schema renamed meanwhile is 40001.
+        ("ALTER SCHEMA sq RENAME TO sz", "sz.s"),
+    ];
+    let alters = if level == "READ COMMITTED" { &alters[..] } else { &alters[..3] };
+    for (create, check, expected) in [
+        ("CREATE TABLE n (i bigint DEFAULT nextval('sq.s'))", default, "nextval('SEQ'::regclass)"),
+        ("CREATE TABLE n (i bigint DEFAULT nextval('sq.s'))", "INSERT INTO n DEFAULT VALUES RETURNING i::text", "7"),
+        ("ALTER TABLE other ADD n bigint DEFAULT 1 + nextval('sq.s'); INSERT INTO other VALUES (1)", "SELECT n::text FROM other", "8"),
+        ("ALTER TABLE other ADD CONSTRAINT n CHECK (nextval('sq.s') > i)", constraint, "CHECK ((nextval('SEQ'::regclass) > i))"),
+        ("CREATE DOMAIN n AS bigint CHECK (value < nextval('sq.s'))", constraint, "CHECK ((VALUE < nextval('SEQ'::regclass)))"),
+        ("CREATE DOMAIN n AS bigint DEFAULT nextval('sq.s'); CREATE TABLE d (i n)", "INSERT INTO d DEFAULT VALUES RETURNING i::text", "7"),
+        (
+            "CREATE INDEX n ON other (i) WHERE i::oid <> 'sq.s'::regclass",
+            "SELECT pg_get_expr(indpred, indrelid) FROM pg_index WHERE indexrelid = 'n'::regclass",
+            "((i)::oid <> ('SEQ'::regclass)::oid)",
+        ),
+        (
+            "CREATE POLICY n ON other USING (nextval('sq.s') > 0)",
+            "SELECT pg_get_expr(polqual, polrelid) FROM pg_policy",
+            "(nextval('SEQ'::regclass) > 0)",
+        ),
+        (
+            "CREATE TRIGGER n BEFORE INSERT ON other FOR EACH ROW WHEN (nextval('sq.s') = 7) EXECUTE FUNCTION trig()",
+            "INSERT INTO other VALUES (1) RETURNING i::text",
+            "1",
+        ),
+        ("CREATE FUNCTION n(i bigint DEFAULT nextval('sq.s')) RETURNS bigint LANGUAGE sql AS 'SELECT i'", "SELECT n()::text", "7"),
+        ("CREATE FUNCTION n() RETURNS bigint LANGUAGE sql RETURN nextval('sq.s')", "SELECT n()::text", "7"),
+        ("CREATE VIEW n AS SELECT nextval('sq.s') AS i", "SELECT i::text FROM n", "7"),
+    ] {
+        for (alter, name) in alters {
+            for (a, b) in [(*alter, create), (create, *alter)] {
+                let what = format!("{level}, A `{a}`, B `{b}`");
+                let (stmt, commit, _db, mut c) = race_at(level, SEQUENCES, a, b, "CREATE TABLE zz_b (i int)");
+                assert_eq!(stmt.and(commit), Ok(()), "{what}");
+                assert_eq!(texts(&mut c, check), [expected.replace("SEQ", name)], "{what}");
+            }
+        }
+    }
+}
+
 /// What names the function itself looks for it again, and does not find it.
 #[test]
 fn a_renamed_function_and_other_changes_of_it() {

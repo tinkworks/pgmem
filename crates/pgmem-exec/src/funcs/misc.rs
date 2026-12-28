@@ -555,7 +555,7 @@ fn sequence(ctx: &EvalCtx, v: &Value) -> SqlResult<std::sync::Arc<pgmem_catalog:
     match rel {
         Some(pgmem_catalog::Relation::Sequence(s)) => Ok(s),
         Some(other) => Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is not a sequence", other.name()))),
-        None => Err(SqlError::undefined_table(&parse_qualified(v.as_str().unwrap_or("")))),
+        None => Err(SqlError::undefined_table(&crate::reg::parse_qualified(v.as_str().unwrap_or(""))?.join("."))),
     }
 }
 

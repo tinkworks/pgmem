@@ -214,15 +214,16 @@ fn run_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &SessionEnv, s
         Statement::CreateTable(ct) if ct.as_query.is_some() => crate::ddl_views::create_table_as(ct, txn, binder, env, state),
         Statement::CreateTable(ct) if ct.options.partition_of.is_some() => crate::partition::create_partition(ct, txn, binder, env, state),
         Statement::CreateTable(ct) => {
-            let Some(CreateTablePlan { mut table, sequences, comments, statistics, inherit }) =
+            let Some(CreateTablePlan { mut table, mut sequences, comments, statistics, inherit }) =
                 bind::bind_create_table(binder, ct, state, true)?
             else {
                 let name = ct.name.base();
                 return Ok(notice("CREATE TABLE", code::DUPLICATE_TABLE, format!("relation \"{name}\" already exists, skipping")));
             };
             let cat = txn.catalog_mut();
-            for mut seq in sequences {
-                seq.oid = cat.alloc_oid();
+            sequences.iter_mut().for_each(|seq| seq.oid = cat.alloc_oid());
+            bind::ddl::own_sequences(&mut table, &sequences);
+            for seq in sequences {
                 cat.create_sequence(seq)?;
             }
             assign_oids(cat, &mut table);
@@ -449,19 +450,16 @@ pub(crate) fn alter_table_action(
             }
             Ok(current.clone())
         }
-        AlterOutcome::Replace { def, rename_from, sequences, validate } => {
+        AlterOutcome::Replace { def, rename_from, mut sequences, validate } => {
             if retype {
                 crate::rowtype_deps::check_alter(txn.catalog(), &table, action)?;
                 column_view_dependencies(txn, &table, action)?;
             }
             let mut def = *def;
             assign_oids(txn.catalog_mut(), &mut def);
-            let mut renamed_seqs = Vec::new();
-            for mut seq in sequences {
-                seq.oid = txn.catalog_mut().alloc_oid();
-                renamed_seqs.push(seq);
-            }
-            for seq in renamed_seqs {
+            sequences.iter_mut().for_each(|seq| seq.oid = txn.catalog_mut().alloc_oid());
+            bind::ddl::own_sequences(&mut def, &sequences);
+            for seq in sequences {
                 txn.catalog_mut().create_sequence(seq)?;
             }
             if let ir::AlterTableAction::RenameColumn { old, new } = action {
@@ -1866,23 +1864,6 @@ pub(crate) fn alter_schema(name: &str, rename_to: &str, txn: &mut Txn) -> SqlRes
 pub(crate) fn rename_schema(cat: &mut Catalog, name: &str, rename_to: &str) -> SqlResult<()> {
     cat.rename_schema(name, rename_to)?;
     cat.rewrite_schema_refs(name, rename_to);
-    // Stored references (serial defaults) name the schema.
-    let tables: Vec<TableDef> = cat.tables().filter(|t| t.schema == rename_to).map(|t| (**t).clone()).collect();
-    for mut t in tables {
-        for c in &mut t.columns {
-            if let Some(ir::Expr::Function(f)) = &mut c.default
-                && f.name.base() == "nextval"
-                && let Some(ir::Expr::Literal(ir::Literal::String(s))) = f.args.first_mut()
-                && let Ok(parts) = crate::reg::parse_qualified(s)
-                && parts.len() == 2
-                && parts[0] == name
-            {
-                *s = format!("{}.{}", crate::funcs::string::quote_ident(rename_to), crate::funcs::string::quote_ident(&parts[1]));
-            }
-        }
-        let key = t.qualified();
-        cat.replace_table(&key, t);
-    }
     Ok(())
 }
 
@@ -1896,6 +1877,20 @@ pub(crate) fn set_schema(kind: ObjectType, name: &ir::ObjectName, if_exists: boo
         ObjectType::Domain => "ALTER DOMAIN",
         _ => "ALTER TYPE",
     };
+    // `AlterTableNamespace` looks at the relation before the schema.
+    let is_relation = matches!(kind, ObjectType::Sequence | ObjectType::Table);
+    match is_relation.then(|| txn.catalog().lookup_relation(name)).transpose()?.flatten() {
+        Some(Relation::Sequence(s)) => {
+            if let Some((table, _)) = &s.owned_by {
+                return Err(SqlError::feature_not_supported("cannot move an owned sequence into another schema")
+                    .with_detail(format!("Sequence \"{}\" is linked to table \"{table}\".", s.name)));
+            }
+        }
+        Some(rel) if kind == ObjectType::Sequence => {
+            return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is not a sequence", rel.name())));
+        }
+        _ => {}
+    }
     let target = txn.catalog().target_schema(schema, name.base())?;
     if matches!(kind, ObjectType::Type | ObjectType::Domain) {
         let def = txn
@@ -1942,7 +1937,6 @@ pub(crate) fn set_schema(kind: ObjectType, name: &ir::ObjectName, if_exists: boo
                 moved.schema = target.clone();
                 txn.catalog_mut().replace_sequence(&key, moved);
                 crate::body_moves::follow_relation(txn, &key, &target);
-                retarget_nextval(&mut def, &key, &target);
             }
             txn.catalog_mut().replace_table(&old, def);
             // Foreign keys elsewhere follow the table.
@@ -1972,9 +1966,6 @@ pub(crate) fn set_schema(kind: ObjectType, name: &ir::ObjectName, if_exists: boo
             crate::typeddl::rewrite_type_refs(txn, &old.schema, &old.name, &target, &old.name);
         }
         Relation::Sequence(s) => {
-            if s.owned_by.is_some() {
-                return Err(SqlError::feature_not_supported("cannot move an owned sequence into another schema"));
-            }
             let mut def = (*s).clone();
             def.schema.clone_from(&target);
             txn.catalog_mut().replace_sequence(&old, def);
@@ -1985,21 +1976,6 @@ pub(crate) fn set_schema(kind: ObjectType, name: &ir::ObjectName, if_exists: boo
     }
     crate::body_moves::follow_relation(txn, &old, &target);
     Ok(tag(tag_name))
-}
-
-/// Points `nextval('schema.seq')` defaults at a sequence's new schema.
-fn retarget_nextval(def: &mut TableDef, seq: &QualName, schema: &str) {
-    for c in &mut def.columns {
-        if let Some(ir::Expr::Function(f)) = &mut c.default
-            && f.name.base() == "nextval"
-            && let Some(ir::Expr::Literal(ir::Literal::String(s))) = f.args.first_mut()
-            && let Ok(parts) = crate::reg::parse_qualified(s)
-            && parts.last() == Some(&seq.name)
-            && (parts.len() == 1 || parts[0] == seq.schema)
-        {
-            *s = format!("{}.{}", crate::funcs::string::quote_ident(schema), crate::funcs::string::quote_ident(&seq.name));
-        }
-    }
 }
 
 #[allow(dead_code)]
