@@ -1,0 +1,2872 @@
+# What uses a type, or an attribute of a composite type, keeps DROP TYPE, DROP DOMAIN and DROP ATTRIBUTE from taking it, and goes with
+# CASCADE: also what reads a column, view or table that goes with the type, and SQL-standard bodies (#404).
+
+# enum/col/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE TABLE t (a int, m ty)
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+column | t.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/col_view/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE TABLE t (a int, m ty); CREATE VIEW v AS SELECT m FROM t; CREATE VIEW w AS SELECT a FROM t
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+v | w
+column | t.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/col_matview/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE TABLE t (a int, m ty); CREATE MATERIALIZED VIEW mv AS SELECT a, m FROM t; CREATE VIEW v AS SELECT a FROM mv
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+column | t.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/col_matview_other/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE TABLE t (a int, m ty); CREATE MATERIALIZED VIEW mv AS SELECT a FROM t WHERE m IS NOT NULL
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+column | t.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/col_body/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE TABLE t (a int, m ty); CREATE FUNCTION f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(m) FROM t; END
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+column | t.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/col_body_ins/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE TABLE t (a int, m ty); CREATE FUNCTION f() RETURNS void LANGUAGE sql BEGIN ATOMIC INSERT INTO t VALUES (1, 'a'); END
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+column | t.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/col_body_ins2/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE TABLE t (a int, m ty); CREATE FUNCTION f() RETURNS void LANGUAGE sql BEGIN ATOMIC INSERT INTO t (a) VALUES (1); END
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+function | f
+column | t.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/col_body_upd/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE TABLE t (a int, m ty); CREATE FUNCTION f() RETURNS void LANGUAGE sql BEGIN ATOMIC UPDATE t SET m = 'a' WHERE a = 1; END
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+column | t.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/col_body_ret/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE TABLE t (a int, m ty); CREATE FUNCTION f() RETURNS SETOF t LANGUAGE sql BEGIN ATOMIC SELECT * FROM t; END
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+column | t.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/col_body_chain/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE TABLE t (a int, m ty); CREATE FUNCTION f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(m) FROM t; END; CREATE FUNCTION g() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT f(); END; CREATE VIEW v AS SELECT g()
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+column | t.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/body_const/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE FUNCTION f() RETURNS text LANGUAGE sql BEGIN ATOMIC SELECT CAST('a' AS ty)::text; END
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/body_cmp/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE TABLE t (a int, m ty); CREATE FUNCTION f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM t WHERE m = 'a'; END
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+column | t.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/body_arg/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE FUNCTION f(p ty) RETURNS boolean LANGUAGE sql BEGIN ATOMIC SELECT p IS NULL; END; CREATE FUNCTION g() RETURNS boolean LANGUAGE sql BEGIN ATOMIC SELECT f('a'); END
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/view_arg/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE FUNCTION f(p ty) RETURNS boolean LANGUAGE sql AS 'SELECT p IS NULL'; CREATE VIEW v AS SELECT f('a') AS q, f(NULL) AS r
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/argdef/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE FUNCTION f(p ty DEFAULT 'a') RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/ret/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE FUNCTION f() RETURNS ty LANGUAGE sql AS 'SELECT NULL::ty'; CREATE TABLE t (a int, b boolean DEFAULT (f() IS NULL))
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+column | t.a
+column | t.b
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/rettable/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE FUNCTION f() RETURNS TABLE (a int, b ty) LANGUAGE sql AS 'SELECT 1, NULL::ty'; CREATE VIEW v AS SELECT a FROM f()
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/retarr/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE FUNCTION f(ty[]) RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE VIEW v AS SELECT f(NULL) AS x
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/arr/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE TABLE t (a int, m ty[]); CREATE VIEW v AS SELECT m[1] AS e FROM t
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+column | t.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/arrconst/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE VIEW v AS SELECT NULL::ty[] AS e; CREATE VIEW w AS SELECT e IS NULL AS x FROM v
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/default/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE TABLE t (a int, m ty DEFAULT 'a', b text DEFAULT ('a'::ty)::text)
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+column | t.a
+column | t.b
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/check/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE TABLE t (a int, b text, CHECK (b <> ('a'::ty)::text)); CREATE TABLE u (a int, m ty, CHECK (m IS NOT NULL OR a > 1))
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | u
+r | t
+column | u.a
+column | t.a
+column | t.b
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/generated/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE TABLE t (a int, m ty, g boolean GENERATED ALWAYS AS (m IS NULL) STORED); CREATE VIEW v AS SELECT g FROM t
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+column | t.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/index/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE TABLE t (a int, m ty); CREATE INDEX ti ON t (a) WHERE m IS NOT NULL; CREATE INDEX tj ON t (a)
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+i | tj
+column | t.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/unique_fk/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE TABLE t (a int, m ty, UNIQUE (a, m)); CREATE TABLE u (a int, m ty, FOREIGN KEY (a, m) REFERENCES t (a, m))
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+r | u
+column | t.a
+column | u.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/pk_fk/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE TABLE t (m ty PRIMARY KEY); CREATE TABLE u (a int, m ty REFERENCES t)
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | u
+r | t
+column | u.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/stats/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE TABLE t (a int, b int, m ty); CREATE STATISTICS st ON a, b, (m IS NULL) FROM t
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+column | t.a
+column | t.b
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/policy/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE TABLE t (a int, m ty); CREATE POLICY p ON t USING (m IS NOT NULL); CREATE POLICY q ON t USING (a > 1)
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+column | t.a
+policy | q
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/policy_const/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE TABLE t (a int, b text); CREATE POLICY p ON t USING (b = ('a'::ty)::text)
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+column | t.a
+column | t.b
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/policy_other/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE TABLE t (a int, m ty); CREATE TABLE u (a int); CREATE POLICY p ON u USING (EXISTS (SELECT 1 FROM t WHERE m IS NOT NULL))
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+r | u
+column | t.a
+column | u.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/rule/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE TABLE t (a int, m ty); CREATE RULE r AS ON INSERT TO t WHERE NEW.m IS NULL DO ALSO NOTHING
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+column | t.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/rule_other/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE TABLE t (a int, m ty); CREATE TABLE u (a int); CREATE RULE r AS ON INSERT TO u DO ALSO INSERT INTO t VALUES (NEW.a, 'a')
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+r | u
+column | t.a
+column | u.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/trigger/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE TABLE t (a int, m ty); CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW WHEN (NEW.m IS NOT NULL) EXECUTE FUNCTION tf(); CREATE TRIGGER ts BEFORE UPDATE OF m ON t FOR EACH ROW EXECUTE FUNCTION tf()
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+function | tf
+column | t.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/part/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE TABLE p (a int, m ty) PARTITION BY RANGE (a); CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (9); CREATE INDEX pi ON p (m) WHERE a > 0; CREATE VIEW v AS SELECT m FROM p1
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | p1
+p | p
+column | p1.a
+column | p.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/partkey/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE TABLE p (a int, m ty) PARTITION BY LIST ((m IS NULL)); CREATE TABLE p1 PARTITION OF p FOR VALUES IN (true)
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/inherit/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE TABLE t (a int, m ty); CREATE TABLE c (z int) INHERITS (t); CREATE VIEW v AS SELECT m FROM c
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | c
+r | t
+column | c.a
+column | c.z
+column | t.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/overdom/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE DOMAIN d AS ty; CREATE TABLE t (a int, m d); CREATE VIEW v AS SELECT m FROM t
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+column | t.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/overcomp/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE TYPE c AS (k int, m ty); CREATE TABLE t (a int, m c); CREATE VIEW v AS SELECT (m).k FROM t
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+c | c
+r | t
+v | v
+column | c.k
+column | t.a
+column | t.m
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/overcomp_field/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE TYPE c AS (k int, m ty); CREATE TABLE t (a int, m c); CREATE VIEW v AS SELECT (m).m AS x FROM t; CREATE FUNCTION f(c) RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+c | c
+r | t
+function | f
+column | c.k
+column | t.a
+column | t.m
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/overcomp_body/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE TYPE c AS (k int, m ty); CREATE TABLE t (a int, m c); CREATE FUNCTION f() RETURNS SETOF ty LANGUAGE sql BEGIN ATOMIC SELECT (m).m FROM t; END
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+c | c
+r | t
+column | c.k
+column | t.a
+column | t.m
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/rowtype/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE TABLE t (a int, m ty); CREATE TABLE u (a int, r t); CREATE FUNCTION f(t) RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+r | u
+function | f
+column | t.a
+column | u.a
+column | u.r
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/domcheck/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE DOMAIN d AS text CHECK (VALUE <> ('a'::ty)::text); CREATE TABLE t (a int, m d)
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+type | d
+column | t.a
+column | t.m
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/domdef/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE DOMAIN d AS text DEFAULT ('a'::ty)::text; CREATE TABLE t (a int, m d)
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+column | t.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/cast/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE FUNCTION cf(ty) RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE CAST (ty AS int) WITH FUNCTION cf(ty); CREATE VIEW v AS SELECT ('a'::ty)::int AS x
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/agg/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE FUNCTION sf(int, ty) RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE AGGREGATE ag(ty) (SFUNC = sf, STYPE = int); CREATE TABLE t (a int, m ty); CREATE VIEW v AS SELECT ag(m) FROM t
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+column | t.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/matview_const/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE MATERIALIZED VIEW mv AS SELECT 1 AS a WHERE ('a'::ty) IS NOT NULL; CREATE VIEW v AS SELECT a FROM mv; CREATE FUNCTION f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM mv; END
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/view_body/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE VIEW v AS SELECT 'a'::ty AS m; CREATE FUNCTION f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM v; END
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/view_rowtype/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE VIEW v AS SELECT 'a'::ty AS m; CREATE TABLE u (a int, r v); CREATE FUNCTION f(v) RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | u
+column | u.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/two/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE TYPE t2 AS ENUM ('z'); CREATE TABLE t (a int, m ty, n t2); CREATE VIEW v AS SELECT m, n FROM t; CREATE FUNCTION f(ty, t2) RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+type | t2
+column | t.a
+column | t.n
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/two/DROP TYPE ty, t2
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE TYPE t2 AS ENUM ('z'); CREATE TABLE t (a int, m ty, n t2); CREATE VIEW v AS SELECT m, n FROM t; CREATE FUNCTION f(ty, t2) RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement error 2BP01 cannot drop desired object(s) because other objects depend on them
+DROP TYPE ty, t2
+
+statement ok
+DROP TYPE ty, t2 CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+column | t.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/two/DROP TYPE t2, ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE TYPE t2 AS ENUM ('z'); CREATE TABLE t (a int, m ty, n t2); CREATE VIEW v AS SELECT m, n FROM t; CREATE FUNCTION f(ty, t2) RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement error 2BP01 cannot drop desired object(s) because other objects depend on them
+DROP TYPE t2, ty
+
+statement ok
+DROP TYPE t2, ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+column | t.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/two_over/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE TYPE t2 AS (k int, m ty); CREATE TABLE t (a int, m ty, n t2); CREATE FUNCTION f(ty, t2) RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+c | t2
+r | t
+column | t2.k
+column | t.a
+column | t.n
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/two_over/DROP TYPE ty, t2
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE TYPE t2 AS (k int, m ty); CREATE TABLE t (a int, m ty, n t2); CREATE FUNCTION f(ty, t2) RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement error 2BP01 cannot drop desired object(s) because other objects depend on them
+DROP TYPE ty, t2
+
+statement ok
+DROP TYPE ty, t2 CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+column | t.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/two_over/DROP TYPE t2, ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE TYPE t2 AS (k int, m ty); CREATE TABLE t (a int, m ty, n t2); CREATE FUNCTION f(ty, t2) RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement error 2BP01 cannot drop desired object(s) because other objects depend on them
+DROP TYPE t2, ty
+
+statement ok
+DROP TYPE t2, ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+column | t.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/regtype/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE TABLE t (a int, b regtype DEFAULT 'ty'::regtype); CREATE FUNCTION f() RETURNS regtype LANGUAGE sql BEGIN ATOMIC SELECT 'ty'::regtype; END; CREATE VIEW v AS SELECT 'ty'::regtype AS x
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+column | t.a
+column | t.b
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/mixed/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE TABLE t (a int, m ty DEFAULT 'a'); CREATE FUNCTION f(ty) RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE VIEW v AS SELECT f(m) AS q FROM t; CREATE TABLE u (a int, CHECK (f(NULL) > a)); CREATE INDEX i ON t (a) WHERE m IS NOT NULL; CREATE FUNCTION g() RETURNS SETOF v LANGUAGE sql BEGIN ATOMIC SELECT * FROM v; END
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+r | u
+column | t.a
+column | u.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# enum/none/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS ENUM ('a','b'); CREATE TABLE t (a int)
+
+statement ok
+DROP TYPE ty
+
+statement error 42704 type "ty" does not exist
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+column | t.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# comp/col_matview/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS (x int, y text); CREATE TABLE t (a int, m ty); CREATE MATERIALIZED VIEW mv AS SELECT a, m FROM t; CREATE VIEW v AS SELECT a FROM mv
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+column | t.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# comp/col_body/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS (x int, y text); CREATE TABLE t (a int, m ty); CREATE FUNCTION f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(m) FROM t; END
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+column | t.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# comp/body_const/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS (x int, y text); CREATE FUNCTION f() RETURNS text LANGUAGE sql BEGIN ATOMIC SELECT CAST('(1,q)' AS ty)::text; END
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# comp/check/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS (x int, y text); CREATE TABLE t (a int, b text, CHECK (b <> ('(1,q)'::ty)::text)); CREATE TABLE u (a int, m ty, CHECK (m IS NOT NULL OR a > 1))
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | u
+r | t
+column | u.a
+column | t.a
+column | t.b
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# comp/part/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS (x int, y text); CREATE TABLE p (a int, m ty) PARTITION BY RANGE (a); CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (9); CREATE INDEX pi ON p (m) WHERE a > 0; CREATE VIEW v AS SELECT m FROM p1
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+p | p
+r | p1
+column | p.a
+column | p1.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# comp/two/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS (x int, y text); CREATE TYPE t2 AS ENUM ('z'); CREATE TABLE t (a int, m ty, n t2); CREATE VIEW v AS SELECT m, n FROM t; CREATE FUNCTION f(ty, t2) RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+type | t2
+column | t.a
+column | t.n
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# comp/two/DROP TYPE ty, t2
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS (x int, y text); CREATE TYPE t2 AS ENUM ('z'); CREATE TABLE t (a int, m ty, n t2); CREATE VIEW v AS SELECT m, n FROM t; CREATE FUNCTION f(ty, t2) RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement error 2BP01 cannot drop desired object(s) because other objects depend on them
+DROP TYPE ty, t2
+
+statement ok
+DROP TYPE ty, t2 CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+column | t.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# comp/two/DROP TYPE t2, ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS (x int, y text); CREATE TYPE t2 AS ENUM ('z'); CREATE TABLE t (a int, m ty, n t2); CREATE VIEW v AS SELECT m, n FROM t; CREATE FUNCTION f(ty, t2) RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement error 2BP01 cannot drop desired object(s) because other objects depend on them
+DROP TYPE t2, ty
+
+statement ok
+DROP TYPE t2, ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+column | t.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# comp/typed/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS (x int, y text); CREATE TABLE t OF ty; CREATE VIEW v AS SELECT x FROM t; CREATE FUNCTION f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(x) FROM t; END
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# comp/typed_child/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS (x int, y text); CREATE TABLE t OF ty; CREATE TABLE u (r t); CREATE POLICY p ON u USING (EXISTS (SELECT 1 FROM t)); CREATE MATERIALIZED VIEW mv AS SELECT x FROM t
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | u
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# comp/field/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS (x int, y text); CREATE TABLE t (a int, m ty); CREATE FUNCTION f() RETURNS SETOF int LANGUAGE sql BEGIN ATOMIC SELECT (m).x FROM t; END; CREATE INDEX i ON t (((m).x))
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+column | t.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# dom/col_matview/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE DOMAIN ty AS text; CREATE TABLE t (a int, m ty); CREATE MATERIALIZED VIEW mv AS SELECT a, m FROM t; CREATE VIEW v AS SELECT a FROM mv
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP DOMAIN ty
+
+statement ok
+DROP DOMAIN ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+column | t.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# dom/col_body/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE DOMAIN ty AS text; CREATE TABLE t (a int, m ty); CREATE FUNCTION f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(m) FROM t; END
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP DOMAIN ty
+
+statement ok
+DROP DOMAIN ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+column | t.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# dom/body_const/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE DOMAIN ty AS text; CREATE FUNCTION f() RETURNS text LANGUAGE sql BEGIN ATOMIC SELECT CAST('a' AS ty)::text; END
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP DOMAIN ty
+
+statement ok
+DROP DOMAIN ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# dom/check/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE DOMAIN ty AS text; CREATE TABLE t (a int, b text, CHECK (b <> ('a'::ty)::text)); CREATE TABLE u (a int, m ty, CHECK (m IS NOT NULL OR a > 1))
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP DOMAIN ty
+
+statement ok
+DROP DOMAIN ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | u
+r | t
+column | u.a
+column | t.a
+column | t.b
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# dom/part/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE DOMAIN ty AS text; CREATE TABLE p (a int, m ty) PARTITION BY RANGE (a); CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (9); CREATE INDEX pi ON p (m) WHERE a > 0; CREATE VIEW v AS SELECT m FROM p1
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP DOMAIN ty
+
+statement ok
+DROP DOMAIN ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+p | p
+r | p1
+column | p.a
+column | p1.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# dom/two/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE DOMAIN ty AS text; CREATE TYPE t2 AS ENUM ('z'); CREATE TABLE t (a int, m ty, n t2); CREATE VIEW v AS SELECT m, n FROM t; CREATE FUNCTION f(ty, t2) RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP DOMAIN ty
+
+statement ok
+DROP DOMAIN ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+type | t2
+column | t.a
+column | t.n
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# dom/two/DROP TYPE ty, t2
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE DOMAIN ty AS text; CREATE TYPE t2 AS ENUM ('z'); CREATE TABLE t (a int, m ty, n t2); CREATE VIEW v AS SELECT m, n FROM t; CREATE FUNCTION f(ty, t2) RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement error 2BP01 cannot drop desired object(s) because other objects depend on them
+DROP TYPE ty, t2
+
+statement ok
+DROP TYPE ty, t2 CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+column | t.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# dom/two/DROP TYPE t2, ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE DOMAIN ty AS text; CREATE TYPE t2 AS ENUM ('z'); CREATE TABLE t (a int, m ty, n t2); CREATE VIEW v AS SELECT m, n FROM t; CREATE FUNCTION f(ty, t2) RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement error 2BP01 cannot drop desired object(s) because other objects depend on them
+DROP TYPE t2, ty
+
+statement ok
+DROP TYPE t2, ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+column | t.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# range/col_matview/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS RANGE (subtype=float8); CREATE TABLE t (a int, m ty); CREATE MATERIALIZED VIEW mv AS SELECT a, m FROM t; CREATE VIEW v AS SELECT a FROM mv
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+column | t.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# range/col_body/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS RANGE (subtype=float8); CREATE TABLE t (a int, m ty); CREATE FUNCTION f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(m) FROM t; END
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+column | t.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# range/body_const/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS RANGE (subtype=float8); CREATE FUNCTION f() RETURNS text LANGUAGE sql BEGIN ATOMIC SELECT CAST('[1,2)' AS ty)::text; END
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# range/check/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS RANGE (subtype=float8); CREATE TABLE t (a int, b text, CHECK (b <> ('[1,2)'::ty)::text)); CREATE TABLE u (a int, m ty, CHECK (m IS NOT NULL OR a > 1))
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | u
+r | t
+column | u.a
+column | t.a
+column | t.b
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# range/part/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS RANGE (subtype=float8); CREATE TABLE p (a int, m ty) PARTITION BY RANGE (a); CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (9); CREATE INDEX pi ON p (m) WHERE a > 0; CREATE VIEW v AS SELECT m FROM p1
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+p | p
+r | p1
+column | p.a
+column | p1.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# range/two/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS RANGE (subtype=float8); CREATE TYPE t2 AS ENUM ('z'); CREATE TABLE t (a int, m ty, n t2); CREATE VIEW v AS SELECT m, n FROM t; CREATE FUNCTION f(ty, t2) RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+type | t2
+column | t.a
+column | t.n
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# range/two/DROP TYPE ty, t2
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS RANGE (subtype=float8); CREATE TYPE t2 AS ENUM ('z'); CREATE TABLE t (a int, m ty, n t2); CREATE VIEW v AS SELECT m, n FROM t; CREATE FUNCTION f(ty, t2) RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement error 2BP01 cannot drop desired object(s) because other objects depend on them
+DROP TYPE ty, t2
+
+statement ok
+DROP TYPE ty, t2 CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+column | t.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# range/two/DROP TYPE t2, ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS RANGE (subtype=float8); CREATE TYPE t2 AS ENUM ('z'); CREATE TABLE t (a int, m ty, n t2); CREATE VIEW v AS SELECT m, n FROM t; CREATE FUNCTION f(ty, t2) RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement error 2BP01 cannot drop desired object(s) because other objects depend on them
+DROP TYPE t2, ty
+
+statement ok
+DROP TYPE t2, ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+column | t.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# range/ctor_view/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS RANGE (subtype=float8); CREATE VIEW v AS SELECT ty(1,2) AS r; CREATE FUNCTION f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM v; END
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# range/ctor_body/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS RANGE (subtype=float8); CREATE FUNCTION f() RETURNS boolean LANGUAGE sql BEGIN ATOMIC SELECT isempty(ty(1,2)); END; CREATE TABLE t (a boolean DEFAULT f())
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+column | t.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# range/ctor_check/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS RANGE (subtype=float8); CREATE TABLE t (a float8, CHECK (a <@ ty(1,2))); CREATE TABLE u (a float8 DEFAULT lower(ty(1,2)), r ty)
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | u
+r | t
+column | u.a
+column | t.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# range/multi/DROP TYPE ty
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE ty AS RANGE (subtype=float8); CREATE TABLE t (a int, r ty_multirange, s ty); CREATE FUNCTION f(ty_multirange) RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE VIEW v AS SELECT r, s FROM t
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+column | t.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# attr/body
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE c AS (k int, m text); CREATE TABLE t (a int, m c); CREATE FUNCTION f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count((m).m) FROM t; END; CREATE VIEW w AS SELECT f() AS n
+
+statement error 2BP01 cannot drop column m of composite type c because other objects depend on it
+ALTER TYPE c DROP ATTRIBUTE m
+
+statement ok
+ALTER TYPE c DROP ATTRIBUTE m CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+c | c
+r | t
+column | c.k
+column | t.a
+column | t.m
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# attrdrop/body
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE DOMAIN ty AS text; CREATE TYPE c AS (k int, m ty); CREATE TABLE t (a int, m c); CREATE FUNCTION f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count((m).m) FROM t; END; CREATE VIEW w AS SELECT f() AS n
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+c | c
+column | t.a
+column | t.m
+column | c.k
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# compdrop/body
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE c AS (k int, m text); CREATE TABLE t (a int, m c); CREATE FUNCTION f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count((m).m) FROM t; END; CREATE VIEW w AS SELECT f() AS n
+
+statement error 2BP01 cannot drop type c because other objects depend on it
+DROP TYPE c
+
+statement ok
+DROP TYPE c CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+column | t.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# attr/body_arg
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE c AS (k int, m text); CREATE FUNCTION g(p c DEFAULT '(1,2)') RETURNS text LANGUAGE sql BEGIN ATOMIC SELECT (p).m; END; CREATE FUNCTION g2(p c) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT (p).k; END
+
+statement error 2BP01 cannot drop column m of composite type c because other objects depend on it
+ALTER TYPE c DROP ATTRIBUTE m
+
+statement ok
+ALTER TYPE c DROP ATTRIBUTE m CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+c | c
+function | g2
+column | c.k
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# attrdrop/body_arg
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE DOMAIN ty AS text; CREATE TYPE c AS (k int, m ty); CREATE FUNCTION g(p c DEFAULT '(1,2)') RETURNS text LANGUAGE sql BEGIN ATOMIC SELECT (p).m; END; CREATE FUNCTION g2(p c) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT (p).k; END
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+c | c
+function | g2
+column | c.k
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# attr/body_set
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE c AS (k int, m text); CREATE TABLE t (a int, m c); CREATE FUNCTION h() RETURNS void LANGUAGE sql BEGIN ATOMIC UPDATE t SET m.m = 'x' WHERE a = 1; END
+
+statement error 2BP01 cannot drop column m of composite type c because other objects depend on it
+ALTER TYPE c DROP ATTRIBUTE m
+
+statement ok
+ALTER TYPE c DROP ATTRIBUTE m CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+c | c
+column | t.a
+column | t.m
+column | c.k
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# attrdrop/body_set
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE DOMAIN ty AS text; CREATE TYPE c AS (k int, m ty); CREATE TABLE t (a int, m c); CREATE FUNCTION h() RETURNS void LANGUAGE sql BEGIN ATOMIC UPDATE t SET m.m = 'x' WHERE a = 1; END
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+c | c
+r | t
+column | c.k
+column | t.a
+column | t.m
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# attr/body_arr
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE c AS (k int, m text); CREATE TABLE t (a int, arr c[]); CREATE FUNCTION i() RETURNS text LANGUAGE sql BEGIN ATOMIC SELECT max((arr[1]).m) FROM t; END
+
+statement error 2BP01 cannot drop column m of composite type c because other objects depend on it
+ALTER TYPE c DROP ATTRIBUTE m
+
+statement ok
+ALTER TYPE c DROP ATTRIBUTE m CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+c | c
+column | t.a
+column | t.arr
+column | c.k
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# attrdrop/body_arr
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE DOMAIN ty AS text; CREATE TYPE c AS (k int, m ty); CREATE TABLE t (a int, arr c[]); CREATE FUNCTION i() RETURNS text LANGUAGE sql BEGIN ATOMIC SELECT max((arr[1]).m) FROM t; END
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+c | c
+r | t
+column | c.k
+column | t.a
+column | t.arr
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# attr/body_star
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE c AS (k int, m text); CREATE TABLE t (a int, m c); CREATE FUNCTION k() RETURNS TABLE (a int, b text) LANGUAGE sql BEGIN ATOMIC SELECT (m).* FROM t; END
+
+statement error 2BP01 cannot drop column m of composite type c because other objects depend on it
+ALTER TYPE c DROP ATTRIBUTE m
+
+statement ok
+ALTER TYPE c DROP ATTRIBUTE m CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+c | c
+column | t.a
+column | t.m
+column | c.k
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# attrdrop/body_star
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE DOMAIN ty AS text; CREATE TYPE c AS (k int, m ty); CREATE TABLE t (a int, m c); CREATE FUNCTION k() RETURNS TABLE (a int, b text) LANGUAGE sql BEGIN ATOMIC SELECT (m).* FROM t; END
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+c | c
+r | t
+column | c.k
+column | t.a
+column | t.m
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# attr/body_sub
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE c AS (k int, m text); CREATE TABLE t (a int, m c); CREATE FUNCTION f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM (SELECT m AS q FROM t) s WHERE (s.q).m IS NOT NULL; END; CREATE FUNCTION f2() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT f(); END
+
+statement error 2BP01 cannot drop column m of composite type c because other objects depend on it
+ALTER TYPE c DROP ATTRIBUTE m
+
+statement ok
+ALTER TYPE c DROP ATTRIBUTE m CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+c | c
+column | t.a
+column | t.m
+column | c.k
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# attrdrop/body_sub
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE DOMAIN ty AS text; CREATE TYPE c AS (k int, m ty); CREATE TABLE t (a int, m c); CREATE FUNCTION f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM (SELECT m AS q FROM t) s WHERE (s.q).m IS NOT NULL; END; CREATE FUNCTION f2() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT f(); END
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+c | c
+r | t
+column | c.k
+column | t.a
+column | t.m
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# attr/argdef
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE c AS (k int, m text); CREATE FUNCTION j(x text DEFAULT ((1,'q')::c).m) RETURNS text LANGUAGE sql AS 'SELECT x'; CREATE VIEW v AS SELECT j('a') AS z
+
+statement error 2BP01 cannot drop column m of composite type c because other objects depend on it
+ALTER TYPE c DROP ATTRIBUTE m
+
+statement ok
+ALTER TYPE c DROP ATTRIBUTE m CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+c | c
+column | c.k
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# attrdrop/argdef
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE DOMAIN ty AS text; CREATE TYPE c AS (k int, m ty); CREATE FUNCTION j(x text DEFAULT ((1,'q')::c).m) RETURNS text LANGUAGE sql AS 'SELECT x'; CREATE VIEW v AS SELECT j('a') AS z
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+c | c
+column | c.k
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# attr/view
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE c AS (k int, m text); CREATE TABLE t (a int, m c); CREATE VIEW v AS SELECT (m).m FROM t; CREATE VIEW w AS SELECT (m).k FROM t; CREATE VIEW x AS SELECT * FROM v; CREATE FUNCTION f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM v; END
+
+statement error 2BP01 cannot drop column m of composite type c because other objects depend on it
+ALTER TYPE c DROP ATTRIBUTE m
+
+statement ok
+ALTER TYPE c DROP ATTRIBUTE m CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+c | c
+r | t
+v | w
+column | c.k
+column | t.a
+column | t.m
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# attrdrop/view
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE DOMAIN ty AS text; CREATE TYPE c AS (k int, m ty); CREATE TABLE t (a int, m c); CREATE VIEW v AS SELECT (m).m FROM t; CREATE VIEW w AS SELECT (m).k FROM t; CREATE VIEW x AS SELECT * FROM v; CREATE FUNCTION f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM v; END
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+c | c
+v | w
+column | t.a
+column | t.m
+column | c.k
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# attr/matview
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE c AS (k int, m text); CREATE TABLE t (a int, m c); CREATE MATERIALIZED VIEW mv AS SELECT (m).m FROM t; CREATE VIEW x AS SELECT * FROM mv
+
+statement error 2BP01 cannot drop column m of composite type c because other objects depend on it
+ALTER TYPE c DROP ATTRIBUTE m
+
+statement ok
+ALTER TYPE c DROP ATTRIBUTE m CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+c | c
+column | t.a
+column | t.m
+column | c.k
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# attrdrop/matview
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE DOMAIN ty AS text; CREATE TYPE c AS (k int, m ty); CREATE TABLE t (a int, m c); CREATE MATERIALIZED VIEW mv AS SELECT (m).m FROM t; CREATE VIEW x AS SELECT * FROM mv
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+c | c
+r | t
+column | c.k
+column | t.a
+column | t.m
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# attr/domdef
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE c AS (k int, m text); CREATE DOMAIN dd AS text DEFAULT ((1,'q')::c).m; CREATE TABLE u (a dd, b int); CREATE VIEW v AS SELECT a FROM u
+
+statement error 2BP01 cannot drop column m of composite type c because other objects depend on it
+ALTER TYPE c DROP ATTRIBUTE m
+
+statement ok
+ALTER TYPE c DROP ATTRIBUTE m CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+c | c
+r | u
+column | c.k
+column | u.b
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# attrdrop/domdef
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE DOMAIN ty AS text; CREATE TYPE c AS (k int, m ty); CREATE DOMAIN dd AS text DEFAULT ((1,'q')::c).m; CREATE TABLE u (a dd, b int); CREATE VIEW v AS SELECT a FROM u
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+c | c
+r | u
+column | c.k
+column | u.b
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# attr/domcheck
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE c AS (k int, m text); CREATE DOMAIN dd AS c CHECK ((VALUE).m IS NOT NULL); CREATE TABLE u (a dd, b int)
+
+statement error 2BP01 cannot drop column m of composite type c because other objects depend on it
+ALTER TYPE c DROP ATTRIBUTE m
+
+statement ok
+ALTER TYPE c DROP ATTRIBUTE m CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | u
+c | c
+type | dd
+column | u.a
+column | u.b
+column | c.k
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# attrdrop/domcheck
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE DOMAIN ty AS text; CREATE TYPE c AS (k int, m ty); CREATE DOMAIN dd AS c CHECK ((VALUE).m IS NOT NULL); CREATE TABLE u (a dd, b int)
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+c | c
+r | u
+type | dd
+column | c.k
+column | u.a
+column | u.b
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# attr/tbl
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE c AS (k int, m text); CREATE TABLE u (a text DEFAULT ((1,'q')::c).m, m c, CHECK ((m).k > 1), CHECK ((m).m <> 'z')); CREATE INDEX ui ON u (((m).m)); CREATE STATISTICS st ON a, ((m).m) FROM u
+
+statement error 2BP01 cannot drop column m of composite type c because other objects depend on it
+ALTER TYPE c DROP ATTRIBUTE m
+
+statement ok
+ALTER TYPE c DROP ATTRIBUTE m CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+c | c
+r | u
+column | c.k
+column | u.a
+column | u.m
+constraint | u_m_check
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# attrdrop/tbl
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE DOMAIN ty AS text; CREATE TYPE c AS (k int, m ty); CREATE TABLE u (a text DEFAULT ((1,'q')::c).m, m c, CHECK ((m).k > 1), CHECK ((m).m <> 'z')); CREATE INDEX ui ON u (((m).m)); CREATE STATISTICS st ON a, ((m).m) FROM u
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+c | c
+r | u
+column | c.k
+column | u.a
+column | u.m
+constraint | u_m_check
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# compdrop/tbl
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE c AS (k int, m text); CREATE TABLE u (a text DEFAULT ((1,'q')::c).m, m c, CHECK ((m).k > 1), CHECK ((m).m <> 'z')); CREATE INDEX ui ON u (((m).m)); CREATE STATISTICS st ON a, ((m).m) FROM u
+
+statement error 2BP01 cannot drop type c because other objects depend on it
+DROP TYPE c
+
+statement ok
+DROP TYPE c CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | u
+column | u.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# attr/gen
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE c AS (k int, m text); CREATE TABLE u (a int, m c, g text GENERATED ALWAYS AS ((m).m) STORED); CREATE VIEW v AS SELECT g FROM u; CREATE FUNCTION f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(g) FROM u; END
+
+statement error 2BP01 cannot drop column m of composite type c because other objects depend on it
+ALTER TYPE c DROP ATTRIBUTE m
+
+statement ok
+ALTER TYPE c DROP ATTRIBUTE m CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+c | c
+r | u
+column | c.k
+column | u.a
+column | u.m
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# attrdrop/gen
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE DOMAIN ty AS text; CREATE TYPE c AS (k int, m ty); CREATE TABLE u (a int, m c, g text GENERATED ALWAYS AS ((m).m) STORED); CREATE VIEW v AS SELECT g FROM u; CREATE FUNCTION f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(g) FROM u; END
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+c | c
+r | u
+column | c.k
+column | u.a
+column | u.m
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# attr/policy
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE c AS (k int, m text); CREATE TABLE t (a int, m c); CREATE POLICY p ON t USING ((m).m = 'x'); CREATE POLICY q ON t USING ((m).k = 1)
+
+statement error 2BP01 cannot drop column m of composite type c because other objects depend on it
+ALTER TYPE c DROP ATTRIBUTE m
+
+statement ok
+ALTER TYPE c DROP ATTRIBUTE m CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+c | c
+r | t
+column | c.k
+column | t.a
+column | t.m
+policy | q
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# attrdrop/policy
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE DOMAIN ty AS text; CREATE TYPE c AS (k int, m ty); CREATE TABLE t (a int, m c); CREATE POLICY p ON t USING ((m).m = 'x'); CREATE POLICY q ON t USING ((m).k = 1)
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+c | c
+column | t.a
+column | t.m
+column | c.k
+policy | q
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# attr/rule
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE c AS (k int, m text); CREATE TABLE t (a int, m c); CREATE TABLE u (a int); CREATE RULE r AS ON INSERT TO t WHERE (NEW.m).m = 'x' DO ALSO INSERT INTO u VALUES (1)
+
+statement error 2BP01 cannot drop column m of composite type c because other objects depend on it
+ALTER TYPE c DROP ATTRIBUTE m
+
+statement ok
+ALTER TYPE c DROP ATTRIBUTE m CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+c | c
+r | u
+r | t
+column | c.k
+column | u.a
+column | t.a
+column | t.m
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# attrdrop/rule
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE DOMAIN ty AS text; CREATE TYPE c AS (k int, m ty); CREATE TABLE t (a int, m c); CREATE TABLE u (a int); CREATE RULE r AS ON INSERT TO t WHERE (NEW.m).m = 'x' DO ALSO INSERT INTO u VALUES (1)
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+c | c
+r | u
+r | t
+column | c.k
+column | u.a
+column | t.a
+column | t.m
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# attr/trigger
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE c AS (k int, m text); CREATE TABLE t (a int, m c); CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW WHEN ((NEW.m).m = 'x') EXECUTE FUNCTION tf()
+
+statement error 2BP01 cannot drop column m of composite type c because other objects depend on it
+ALTER TYPE c DROP ATTRIBUTE m
+
+statement ok
+ALTER TYPE c DROP ATTRIBUTE m CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+c | c
+r | t
+function | tf
+column | c.k
+column | t.a
+column | t.m
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# attrdrop/trigger
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE DOMAIN ty AS text; CREATE TYPE c AS (k int, m ty); CREATE TABLE t (a int, m c); CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW WHEN ((NEW.m).m = 'x') EXECUTE FUNCTION tf()
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+c | c
+function | tf
+column | t.a
+column | t.m
+column | c.k
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# attr/part
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE c AS (k int, m text); CREATE TABLE p (a int, m c) PARTITION BY LIST (((m).m)); CREATE TABLE p1 PARTITION OF p FOR VALUES IN ('a'); CREATE VIEW v AS SELECT a FROM p1; CREATE FUNCTION f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM p; END
+
+statement error 2BP01 cannot drop column m of composite type c because other objects depend on it
+ALTER TYPE c DROP ATTRIBUTE m
+
+statement ok
+ALTER TYPE c DROP ATTRIBUTE m CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+c | c
+column | c.k
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# attrdrop/part
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE DOMAIN ty AS text; CREATE TYPE c AS (k int, m ty); CREATE TABLE p (a int, m c) PARTITION BY LIST (((m).m)); CREATE TABLE p1 PARTITION OF p FOR VALUES IN ('a'); CREATE VIEW v AS SELECT a FROM p1; CREATE FUNCTION f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM p; END
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+c | c
+column | c.k
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# attr/typed
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE c AS (k int, m text); CREATE TABLE t (a int, m c); CREATE FUNCTION f(c) RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE VIEW v AS SELECT f(m) AS x FROM t
+
+statement ok
+ALTER TYPE c DROP ATTRIBUTE m
+
+statement error 42703 column "m" of relation "c" does not exist
+ALTER TYPE c DROP ATTRIBUTE m CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+c | c
+r | t
+v | v
+function | f
+column | c.k
+column | t.a
+column | t.m
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# attrdrop/typed
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE DOMAIN ty AS text; CREATE TYPE c AS (k int, m ty); CREATE TABLE t (a int, m c); CREATE FUNCTION f(c) RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE VIEW v AS SELECT f(m) AS x FROM t
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+c | c
+r | t
+v | v
+function | f
+column | c.k
+column | t.a
+column | t.m
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# attr/many
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE c AS (k int, m text); CREATE TABLE t (a int, m c); CREATE VIEW v AS SELECT (m).m AS q FROM t; CREATE FUNCTION f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count((m).m) + (SELECT count(*) FROM v) FROM t; END; CREATE TABLE u (a bigint DEFAULT f(), m c, CHECK ((m).m <> 'z')); CREATE DOMAIN dd AS text DEFAULT ((1,'q')::c).m; CREATE FUNCTION g(dd) RETURNS bigint LANGUAGE sql AS 'SELECT 1'
+
+statement error 2BP01 cannot drop column m of composite type c because other objects depend on it
+ALTER TYPE c DROP ATTRIBUTE m
+
+statement ok
+ALTER TYPE c DROP ATTRIBUTE m CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+c | c
+r | u
+column | t.a
+column | t.m
+column | c.k
+column | u.a
+column | u.m
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# attrdrop/many
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE DOMAIN ty AS text; CREATE TYPE c AS (k int, m ty); CREATE TABLE t (a int, m c); CREATE VIEW v AS SELECT (m).m AS q FROM t; CREATE FUNCTION f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count((m).m) + (SELECT count(*) FROM v) FROM t; END; CREATE TABLE u (a bigint DEFAULT f(), m c, CHECK ((m).m <> 'z')); CREATE DOMAIN dd AS text DEFAULT ((1,'q')::c).m; CREATE FUNCTION g(dd) RETURNS bigint LANGUAGE sql AS 'SELECT 1'
+
+statement error 2BP01 cannot drop type ty because other objects depend on it
+DROP TYPE ty
+
+statement ok
+DROP TYPE ty CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+c | c
+r | t
+r | u
+column | c.k
+column | t.a
+column | t.m
+column | u.a
+column | u.m
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages
+
+# compdrop/many
+
+statement ok
+CREATE SCHEMA app; SET search_path = app; CREATE TYPE c AS (k int, m text); CREATE TABLE t (a int, m c); CREATE VIEW v AS SELECT (m).m AS q FROM t; CREATE FUNCTION f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count((m).m) + (SELECT count(*) FROM v) FROM t; END; CREATE TABLE u (a bigint DEFAULT f(), m c, CHECK ((m).m <> 'z')); CREATE DOMAIN dd AS text DEFAULT ((1,'q')::c).m; CREATE FUNCTION g(dd) RETURNS bigint LANGUAGE sql AS 'SELECT 1'
+
+statement error 2BP01 cannot drop type c because other objects depend on it
+DROP TYPE c
+
+statement ok
+DROP TYPE c CASCADE
+
+query rowsort
+SELECT relkind::text AS kind, relname::text AS name FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relkind <> 't' UNION ALL SELECT 'function', proname FROM pg_proc WHERE pronamespace = 'app'::regnamespace UNION ALL SELECT 'type', typname FROM pg_type WHERE typnamespace = 'app'::regnamespace AND typtype IN ('e', 'd', 'r') UNION ALL SELECT 'column', attrelid::regclass || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'app'::regnamespace AND relkind IN ('r', 'p', 'c') AND attnum > 0 AND NOT attisdropped UNION ALL SELECT 'constraint', conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace UNION ALL SELECT 'default', adrelid::regclass || '.' || adnum FROM pg_attrdef UNION ALL SELECT 'policy', polname FROM pg_policy UNION ALL SELECT 'trigger', tgname FROM pg_trigger WHERE NOT tgisinternal UNION ALL SELECT 'statistics', stxname FROM pg_statistic_ext
+----
+kind:text | name:text
+r | t
+r | u
+column | t.a
+column | u.a
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA app CASCADE; RESET client_min_messages

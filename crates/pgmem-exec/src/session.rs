@@ -1138,7 +1138,7 @@ impl Session {
         let ctx = Ctx::new(&top);
         crate::roles::check_statement(stmt, &catalog, &env, param_types)?;
         // Waiting for a lock a concurrent DDL holds restarts the statement on what it committed.
-        crate::ddl_claims::lock_before(stmt, &catalog, txn)?;
+        crate::ddl_claims::lock_before(stmt, &catalog, txn, &env)?;
         let result = crate::detail_privileges::as_viewer(&catalog, &env, stmt, || {
             crate::statement::exec_statement(stmt, &binder, &ctx, txn, params, &env, state)
         });

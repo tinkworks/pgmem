@@ -947,64 +947,17 @@ fn apply_validation(
     }
 }
 
+/// Renames column `old` of `table` where `e` reads it. (No stored expression over a table has a subquery.)
 pub(crate) fn rename_in_expr(e: &mut ir::Expr, table: &str, old: &str, new: &str) {
-    if let ir::Expr::Column(parts) = e {
-        let n = parts.len();
-        if parts[n - 1] == old && (n == 1 || parts[n - 2] == table) {
-            parts[n - 1] = new.to_owned();
+    e.walk_mut(&mut |x| {
+        if let ir::Expr::Column(parts) = x
+            && let Some((last, qualifier)) = parts.split_last_mut()
+            && last == old
+            && qualifier.last().is_none_or(|q| q == table)
+        {
+            new.clone_into(last);
         }
-        return;
-    }
-    // Walk children via Debug-free structural recursion.
-    match e {
-        ir::Expr::Unary { expr, .. }
-        | ir::Expr::Not(expr)
-        | ir::Expr::IsNull { expr, .. }
-        | ir::Expr::IsBool { expr, .. }
-        | ir::Expr::Cast { expr, .. }
-        | ir::Expr::Collate { expr, .. } => rename_in_expr(expr, table, old, new),
-        ir::Expr::Binary { left, right, .. }
-        | ir::Expr::And(left, right)
-        | ir::Expr::Or(left, right)
-        | ir::Expr::IsDistinctFrom { left, right, .. } => {
-            rename_in_expr(left, table, old, new);
-            rename_in_expr(right, table, old, new);
-        }
-        ir::Expr::Between { expr, low, high, .. } => {
-            rename_in_expr(expr, table, old, new);
-            rename_in_expr(low, table, old, new);
-            rename_in_expr(high, table, old, new);
-        }
-        ir::Expr::InList { expr, list, .. } => {
-            rename_in_expr(expr, table, old, new);
-            list.iter_mut().for_each(|x| rename_in_expr(x, table, old, new));
-        }
-        ir::Expr::Like { expr, pattern, .. } | ir::Expr::SimilarTo { expr, pattern, .. } => {
-            rename_in_expr(expr, table, old, new);
-            rename_in_expr(pattern, table, old, new);
-        }
-        ir::Expr::Case { operand, whens, else_result } => {
-            if let Some(o) = operand {
-                rename_in_expr(o, table, old, new);
-            }
-            for (w, t) in whens {
-                rename_in_expr(w, table, old, new);
-                rename_in_expr(t, table, old, new);
-            }
-            if let Some(x) = else_result {
-                rename_in_expr(x, table, old, new);
-            }
-        }
-        ir::Expr::Function(f) => f.args.iter_mut().for_each(|x| rename_in_expr(x, table, old, new)),
-        ir::Expr::Array(items) | ir::Expr::Row(items) => items.iter_mut().for_each(|x| rename_in_expr(x, table, old, new)),
-        ir::Expr::AnyAll { left, right, .. } => {
-            rename_in_expr(left, table, old, new);
-            if let ir::AnyAllRight::Array(a) = right {
-                rename_in_expr(a, table, old, new);
-            }
-        }
-        _ => {}
-    }
+    });
 }
 
 /// Keeps stored expressions pointing at a renamed column (Postgres stores attnums), and moves

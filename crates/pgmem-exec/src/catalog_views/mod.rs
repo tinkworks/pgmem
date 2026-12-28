@@ -30,7 +30,7 @@ use std::sync::OnceLock;
 pub use builtin::{BuiltinProc, builtin_proc, builtin_procs};
 pub(crate) use depend::{
     COLLATION_CLASS_OID, Dependencies, Dependent, EVENT_TRIGGER_CLASS_OID, REWRITE_CLASS_OID, TYPE_CLASS_OID, default_column,
-    dependents_of, silent_users,
+    dependents_of, dependents_of_attribute, silent_users,
 };
 pub use depend::{PLPGSQL_EXTENSION_OID, describe_object_fn, identify_object_as_address_fn, identify_object_fn, rule_oid, ruledef};
 pub(crate) use depend::{functions_of_function, functions_of_query, functions_of_statistics, functions_of_table, functions_of_type};

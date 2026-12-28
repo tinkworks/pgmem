@@ -269,8 +269,11 @@ the same one under any `search_path`. What `DROP` finds and what is locked come 
 `regproc` or `regprocedure` constant, which is stored as the function's OID (`enum_labels::store_definition_constants`)
 and so follows a rename. Policies, rules and triggers record them when they are created (`Binder::function_pins`).
 
-`DROP TYPE` finds a type by the names in signatures, bodies and stored expressions (`typeddl.rs`), and a range
-type also by the calls of its constructors. A `regtype` constant is stored as the type's OID with a mark
+`DROP TYPE` follows the references of `pg_depend` too, after a quick look for the type's name in signatures, bodies
+and stored expressions (`typeddl.rs`). `DROP SCHEMA`, `DROP OWNED` and `DROP EXTENSION` still go by that look for the
+types they take, and for a range type by the calls of its constructors. What reads an attribute of a composite type is
+found by binding the expressions and bodies that have its name (`fielddeps::readers`). With `CASCADE`, `DROP TYPE`,
+`DROP COLUMN` and `DROP ATTRIBUTE` lock everything that goes along before they start (`cascade_locks.rs`). A `regtype` constant is stored as the type's OID with a mark
 (`reg::stored_object`), so it is found there without binding the expression, and follows a rename; views and
 rules list theirs instead. So are `regcollation` and `regnamespace` constants, which `DROP COLLATION` and
 `DROP SCHEMA` find in the references of `pg_depend`. A `regrole` constant is refused with `0A000`. A

@@ -479,3 +479,59 @@ fn a_foreign_key_keeps_the_partitions_it_references() {
         &[("constraint c_i_fkey on table c", "table a1"), ("function f()", "table a1")],
     );
 }
+
+#[test]
+fn drop_type_lists_what_reads_its_columns() {
+    let setup = "CREATE TYPE ty AS ENUM ('a'); CREATE TABLE t (a int, m ty); CREATE VIEW v AS SELECT m FROM t; \
+         CREATE FUNCTION b() RETURNS bigint LANGUAGE sql RETURN (SELECT count(m) FROM t); \
+         CREATE MATERIALIZED VIEW mv AS SELECT b() AS n; CREATE FUNCTION arg(ty) RETURNS int LANGUAGE sql AS 'SELECT 1'; \
+         CREATE FUNCTION calls() RETURNS int LANGUAGE sql RETURN arg('a'); CREATE TABLE u (n bigint DEFAULT b(), x ty[])";
+    let users = [
+        ("column x of table u", "type ty[]"),
+        ("column m of table t", "type ty"),
+        ("view v", "column m of table t"),
+        ("function b()", "column m of table t"),
+        ("materialized view mv", "function b()"),
+        ("default value for column n of table u", "function b()"),
+        ("function arg(ty)", "type ty"),
+        ("function calls()", "type ty"),
+    ];
+    assert_dependents(setup, "DROP TYPE ty", &users);
+}
+
+#[test]
+fn types_dropped_together_list_each_dependent_once() {
+    assert_dependents(
+        "CREATE TYPE a AS ENUM ('x'); CREATE TYPE b AS (i int, x a); CREATE TABLE t (p a, q b); \
+         CREATE FUNCTION g(a, b) RETURNS int LANGUAGE sql AS 'SELECT 1'; \
+         CREATE FUNCTION h() RETURNS bigint LANGUAGE sql RETURN (SELECT count(p) + count(q) FROM t)",
+        "DROP TYPE a, b",
+        &[
+            ("column q of table t", "type b"),
+            ("column p of table t", "type a"),
+            ("function h()", "column p of table t"),
+            ("function g(a,b)", "type a"),
+        ],
+    );
+}
+
+#[test]
+fn drop_attribute_lists_bodies_and_domains() {
+    assert_dependents(
+        "CREATE TYPE c AS (k int, m text); CREATE TABLE t (a int, r c); CREATE VIEW v AS SELECT (r).m FROM t; \
+         CREATE FUNCTION b() RETURNS bigint LANGUAGE sql RETURN (SELECT count((r).m) FROM t); CREATE VIEW w AS SELECT b() AS n; \
+         CREATE FUNCTION arg(x text DEFAULT ((1, 'q')::c).m) RETURNS int LANGUAGE sql AS 'SELECT 1'; \
+         CREATE FUNCTION other() RETURNS bigint LANGUAGE sql RETURN (SELECT count((r).k) FROM t); \
+         CREATE DOMAIN d AS text DEFAULT ((1, 'q')::c).m; CREATE TABLE u (i d, r c, CONSTRAINT uc CHECK ((r).m <> 'z'))",
+        "ALTER TYPE c DROP ATTRIBUTE m",
+        &[
+            ("view v", "column m of composite type c"),
+            ("function b()", "column m of composite type c"),
+            ("view w", "function b()"),
+            ("function arg(text)", "column m of composite type c"),
+            ("type d", "column m of composite type c"),
+            ("column i of table u", "type d"),
+            ("constraint uc on table u", "column m of composite type c"),
+        ],
+    );
+}

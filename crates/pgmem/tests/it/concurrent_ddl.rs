@@ -1598,6 +1598,102 @@ fn a_table_drop_and_a_change_of_its_readers_wait_for_each_other() {
     }
 }
 
+/// The rename of an attribute keeps SQL-standard bodies that read it, also next to a change of the function.
+#[test]
+fn a_renamed_attribute_and_a_change_of_a_body_that_reads_it_both_commit() {
+    const READER: &str = "CREATE TYPE c AS (k int, y text); CREATE TABLE t (r c); INSERT INTO t VALUES ('(1,x)'); \
+        CREATE FUNCTION f() RETURNS text LANGUAGE sql RETURN (SELECT max((r).y) FROM t)";
+    const RENAME: &str = "ALTER TYPE c RENAME ATTRIBUTE y TO z";
+    for (alter, call) in [
+        ("ALTER FUNCTION f() COST 5", "SELECT f()"),
+        ("ALTER FUNCTION f() RENAME TO fn", "SELECT fn()"),
+        ("GRANT EXECUTE ON FUNCTION f() TO PUBLIC", "SELECT f()"),
+        ("CREATE VIEW v AS SELECT f() AS r", "SELECT r FROM v"),
+    ] {
+        for (a, b) in [(RENAME, alter), (alter, RENAME)] {
+            let (stmt, commit, _db, mut c) = race(READER, a, b, "CREATE TABLE zz_b (i int)");
+            assert_eq!(stmt.and(commit), Ok(()), "A `{a}`, B `{b}`");
+            assert_eq!(texts(&mut c, call), ["x"], "A `{a}`, B `{b}`");
+        }
+    }
+    // Two changes of the function are refused, as before.
+    let replace = "CREATE OR REPLACE FUNCTION f() RETURNS text LANGUAGE sql RETURN 'n'";
+    assert_eq!(outcome(READER, replace, "ALTER FUNCTION f() COST 5"), Err("XX000".into()));
+}
+
+/// The merge at COMMIT looks for names in the definitions the other transaction made. What is dropped can be called like
+/// something that every definition has (`ty` was the case that failed).
+#[test]
+fn a_drop_and_unrelated_ddl_both_commit_whatever_the_name() {
+    for (object, drop) in [
+        ("CREATE TYPE ty AS ENUM ('a')", "DROP TYPE ty"),
+        ("CREATE DOMAIN ty AS text; CREATE TABLE t (a int, b ty)", "DROP TYPE ty CASCADE"),
+        ("CREATE TABLE columns (i int)", "DROP TABLE columns"),
+        ("CREATE VIEW indexes AS SELECT 1 AS one", "DROP VIEW indexes"),
+        ("CREATE FUNCTION name() RETURNS int LANGUAGE sql AS 'SELECT 1'", "DROP FUNCTION name()"),
+        ("CREATE SCHEMA oid", "DROP SCHEMA oid"),
+        ("CREATE TABLE constraints (i int)", "ALTER TABLE constraints RENAME TO schema"),
+    ] {
+        const CREATE: &str = "CREATE TABLE n (i int DEFAULT 1 CHECK (i > 0)); CREATE VIEW vn AS SELECT i FROM n";
+        for (a, b) in [(drop, CREATE), (CREATE, drop)] {
+            assert_eq!(outcome(object, a, b), Ok(()), "`{object}`, A `{a}`, B `{b}`");
+        }
+    }
+}
+
+/// A type `ty`, a table with a column of it, and one of composite type `c`, which has an attribute of it. `f` and `m` read the
+/// column, `g` the attribute.
+const TYPED: &str = "CREATE DOMAIN ty AS text; CREATE TYPE c AS (k int, y ty); CREATE TABLE t (a int, b ty, r c); \
+     CREATE MATERIALIZED VIEW m AS SELECT b FROM t; CREATE FUNCTION f() RETURNS bigint LANGUAGE sql RETURN (SELECT count(b) FROM t); \
+     CREATE FUNCTION g() RETURNS bigint LANGUAGE sql RETURN (SELECT count((r).y) FROM t); CREATE VIEW v AS SELECT f() + g() AS n";
+
+/// So do the drop of a type, column or attribute and a change or new use of what reads a column or attribute that goes.
+#[test]
+fn a_type_or_column_drop_and_a_change_of_its_readers_wait_for_each_other() {
+    const TYPE: &str = "DROP TYPE ty CASCADE";
+    const COLUMN: &str = "ALTER TABLE t DROP COLUMN b CASCADE";
+    const ATTRIBUTE: &str = "ALTER TYPE c DROP ATTRIBUTE y CASCADE";
+    let mut wrong = Vec::new();
+    for (a, b, result, left) in [
+        ("ALTER FUNCTION f() RENAME TO fn", TYPE, "", "t"),
+        ("ALTER FUNCTION g() RENAME TO gn", TYPE, "", "t"),
+        ("ALTER MATERIALIZED VIEW m RENAME TO mn", TYPE, "", "t"),
+        ("CREATE OR REPLACE FUNCTION f() RETURNS bigint LANGUAGE sql RETURN 1", TYPE, "", "f t"),
+        ("CREATE VIEW vn AS SELECT f()", TYPE, "", "t"),
+        ("CREATE VIEW vn AS SELECT b FROM m", TYPE, "", "t"),
+        ("SELECT * FROM m", TYPE, "", "t"),
+        ("SELECT * FROM v", TYPE, "", "t"),
+        (TYPE, "ALTER FUNCTION f() RENAME TO fn", "42883", "t"),
+        (TYPE, "ALTER FUNCTION g() RENAME TO gn", "42883", "t"),
+        (TYPE, "ALTER MATERIALIZED VIEW m RENAME TO mn", "42P01", "t"),
+        (TYPE, "CREATE OR REPLACE FUNCTION f() RETURNS bigint LANGUAGE sql RETURN 1", "XX000", "t"),
+        (TYPE, "CREATE VIEW vn AS SELECT f()", "42704", "t"),
+        (TYPE, "CREATE TABLE n (i bigint DEFAULT g())", "42704", "t"),
+        (TYPE, "SELECT * FROM m", "42P01", "t"),
+        ("ALTER FUNCTION f() RENAME TO fn", COLUMN, "", "g t"),
+        ("ALTER MATERIALIZED VIEW m RENAME TO mn", COLUMN, "", "g t"),
+        ("CREATE OR REPLACE FUNCTION f() RETURNS bigint LANGUAGE sql RETURN 1", COLUMN, "", "f g t v"),
+        ("CREATE VIEW vn AS SELECT f()", COLUMN, "", "g t"),
+        ("SELECT * FROM v", COLUMN, "", "g t"),
+        (COLUMN, "ALTER FUNCTION f() RENAME TO fn", "42883", "g t"),
+        (COLUMN, "ALTER MATERIALIZED VIEW m RENAME TO mn", "42P01", "g t"),
+        (COLUMN, "CREATE VIEW vn AS SELECT f()", "42704", "g t"),
+        (COLUMN, "SELECT * FROM m", "42P01", "g t"),
+        ("ALTER FUNCTION g() RENAME TO gn", ATTRIBUTE, "", "f m t"),
+        ("CREATE OR REPLACE FUNCTION g() RETURNS bigint LANGUAGE sql RETURN 1", ATTRIBUTE, "", "f g m t v"),
+        ("CREATE VIEW vn AS SELECT g()", ATTRIBUTE, "", "f m t"),
+        (ATTRIBUTE, "ALTER FUNCTION g() RENAME TO gn", "42883", "f m t"),
+        (ATTRIBUTE, "CREATE VIEW vn AS SELECT g()", "42704", "f m t"),
+    ] {
+        let (stmt, commit, _db, mut c) = race(TYPED, a, b, "CREATE TABLE zz_b (i int)");
+        let found = (stmt.and(commit).err().unwrap_or_default(), texts(&mut c, LEFT).join(" "));
+        if found != (result.to_owned(), left.to_owned()) {
+            wrong.push(format!("A `{a}`, B `{b}`: {found:?}, not {:?}", (result, left)));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Of [`independent_changes_both_commit`], those where pgmem answers 40001 at the stricter levels: both
 /// sides are about one object.
 const SHARED: [(&str, &str); 3] = [
