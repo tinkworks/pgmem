@@ -313,8 +313,10 @@ pub fn ddl_locks(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode
                     let partitions = crate::readers::partitions(catalog, r.oid());
                     [r.oid()].into_iter().chain(partitions.into_iter().map(|p| p.oid)).collect::<Vec<_>>()
                 });
-                let rowtypes: Vec<Oid> = relations.map(crate::catalog_views::rowtype_oid_of).collect();
+                let relations: Vec<Oid> = relations.collect();
+                let rowtypes: Vec<Oid> = relations.iter().copied().map(crate::catalog_views::rowtype_oid_of).collect();
                 l.drop_types(&rowtypes);
+                l.drop_relations(relations);
             }
         }
         Statement::DropCollation { names, cascade: true, .. } => l.drop_collations(names),
@@ -540,6 +542,18 @@ impl Locks<'_> {
             }
         }
         self.drop_functions(functions);
+    }
+
+    /// The relations that go with `relations`, with the tables of the policies and rules that read them, and what
+    /// uses the functions that go.
+    fn drop_relations(&mut self, relations: Vec<Oid>) {
+        let going = crate::relation_drop::Going::with(self.catalog, relations, Vec::new());
+        for oid in going.relations {
+            self.out.push((oid, ACCESS_EXCLUSIVE));
+            self.out.extend(self.catalog.policies_reading(oid).iter().map(|p| (p.table, ACCESS_EXCLUSIVE)));
+            self.out.extend(self.catalog.rules_reading(oid).iter().map(|r| (r.table, ACCESS_EXCLUSIVE)));
+        }
+        self.drop_functions(going.functions);
     }
 
     /// The table or composite type's relation `oid` loses a column or attribute.

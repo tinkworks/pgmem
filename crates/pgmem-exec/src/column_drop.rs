@@ -4,7 +4,7 @@
 //! error or notice covers the whole drop.
 
 use crate::catalog_views::rowtype_oid_of;
-use crate::ddl::{cascade_notice, dependents_error, display_name, drop_fk};
+use crate::ddl::{cascade_notice, display_name, drop_fk};
 use crate::eval::StatementState;
 use crate::session::SessionEnv;
 use pgmem_catalog::{Catalog, Constraint, ConstraintKind, Oid, PartitionKeyPart, QualName, TableDef};
@@ -17,8 +17,7 @@ pub(crate) type Column = (Oid, usize);
 
 /// Before ALTER TABLE ... DROP COLUMN `name` of `table` (and, with `recurse`, of its children):
 /// refuses the drop of a partition key column, or of one other objects depend on. With CASCADE
-/// drops those objects, except the generated columns reading a dropped one: they go with it in
-/// `ddl::alter_table_action`.
+/// drops those objects.
 pub(crate) fn prepare(
     txn: &mut Txn,
     table: &TableDef,
@@ -31,26 +30,27 @@ pub(crate) fn prepare(
     let cat = txn.catalog();
     let mut dropped = Dropped { cat, checked: true, recurse, parents: HashMap::new(), columns: Vec::new() };
     dropped.add(table.oid, name)?;
-    let columns = dropped.columns;
-    let found = Walk::run(cat, &columns, &[]);
+    let roots: Vec<(Oid, i32)> = dropped.columns.iter().map(|(t, slot)| (*t, i32::try_from(slot + 1).unwrap_or(0))).collect();
+    let users = crate::relation_drop::column_users(cat, env, &dropped.columns, &roots);
+    if users.is_empty() {
+        return Ok(());
+    }
     if !cascade {
-        let lines = found_lines(cat, &found, &columns, &[]);
-        return match columns.as_slice() {
-            _ if lines.is_empty() => Ok(()),
-            [_] => Err(dependents_error("column", &format!("{name} of table {}", display_name(cat, &table.qualified())), lines.join("\n"))),
-            _ => Err(SqlError::new(
-                code::DEPENDENT_OBJECTS_STILL_EXIST,
-                "cannot drop desired object(s) because other objects depend on them",
-            )
-            .with_detail(lines.join("\n"))
-            .with_hint("Use DROP ... CASCADE to drop the dependent objects too.")),
-        };
+        let what = format!("column {name} of table {}", display_name(cat, &table.qualified()));
+        let mut e = crate::functions::still_used(&what, &users);
+        if roots.len() > 1 {
+            "cannot drop desired object(s) because other objects depend on them".clone_into(&mut e.message);
+        }
+        return Err(e);
     }
-    let members = drop_found(txn, &found, &columns, &[], env, state)?;
-    if !members.is_empty() {
-        state.notices.borrow_mut().push(cascade_notice(&members));
-    }
+    crate::collation::drop_with_users(&[], &users, txn, env, state)?;
+    state.notices.borrow_mut().push(cascade_notice(&users.into_iter().map(|u| u.label).collect::<Vec<_>>()));
     Ok(())
+}
+
+/// Whether anything but a function depends on one of `columns`.
+pub(crate) fn are_used(cat: &Catalog, columns: &[Column]) -> bool {
+    !Walk::run(cat, columns, &[]).is_empty()
 }
 
 /// Before the CASCADE of another DROP takes column `name` of `table`: drops what depends on it and

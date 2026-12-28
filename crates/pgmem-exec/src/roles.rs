@@ -1243,21 +1243,15 @@ pub(crate) fn drop_owned(
     let mut blockers: Vec<(Oid, Vec<String>)> = Vec::new();
     let mut cascaded: Vec<(Oid, Vec<String>)> = Vec::new();
     let mut seen = Vec::new();
-    for oid in relations.iter().rev().map(Relation::oid) {
-        if cascade {
-            let mut lines = Vec::new();
-            crate::readers::drop_users(txn, oid, &dropping, &mut lines, env, state)?;
-            cascaded.push((oid, lines));
-        } else {
-            blockers.push((oid, crate::readers::more_user_lines(&catalog, oid, &dropping, &mut seen)));
-        }
-    }
-    // What the owned functions take along.
+    // What the owned relations and functions take along.
     let owned: Vec<Oid> = roles.iter().flat_map(|r| catalog.owned_by(r)).collect();
     let functions: Vec<Oid> = owned.iter().copied().filter(|o| catalog.function_by_oid(*o).is_some()).collect();
     let dependencies = crate::catalog_views::Dependencies::new(&catalog, env);
-    for oid in functions.iter().rev() {
-        use crate::catalog_views::{Dependent, PROC_CLASS_OID};
+    use crate::catalog_views::{CLASS_CLASS_OID, Dependent, PROC_CLASS_OID};
+    let mut used: Vec<(Oid, Oid)> = relations.iter().map(|r| (CLASS_CLASS_OID, r.oid())).collect();
+    used.extend(functions.iter().map(|f| (PROC_CLASS_OID, *f)));
+    used.sort_unstable_by_key(|(_, oid)| std::cmp::Reverse(*oid));
+    for (class, oid) in used {
         let goes = |u: &Dependent| {
             let statistics = catalog.statistics_by_oid(u.oid).filter(|_| u.class == crate::statistics::STATISTIC_EXT_CLASS_OID);
             let named = statistics.is_none();
@@ -1266,17 +1260,17 @@ pub(crate) fn drop_owned(
                 || crate::ddl::container(&catalog, env, u)
                     .is_some_and(|c| schemas.contains(&c.schema.as_str()) || named && dropping.contains(&c))
         };
-        let mut users = dependencies.of(PROC_CLASS_OID, &[*oid]);
+        let mut users = dependencies.of(class, &[oid]);
         users.retain(|u| !goes(u) && (u.sub != 0 || !seen.contains(&u.oid)));
         seen.extend(users.iter().filter(|u| u.sub == 0).map(|u| u.oid));
         if cascade && !users.is_empty() {
-            // Some went with the relations.
-            let left = crate::catalog_views::dependents_of(txn.catalog(), env, PROC_CLASS_OID, &[*oid]);
+            // Some went with the others.
+            let left = crate::catalog_views::dependents_of(txn.catalog(), env, class, &[oid]);
             users.retain(|u| left.iter().any(|l| (l.class, l.oid, l.sub) == (u.class, u.oid, u.sub)));
             crate::collation::drop_with_users(&[], &users, txn, env, state)?;
-            cascaded.push((*oid, users.into_iter().map(|u| u.label).collect()));
+            cascaded.push((oid, users.into_iter().map(|u| u.label).collect()));
         } else if !cascade {
-            blockers.push((*oid, users.iter().map(Dependent::line).collect()));
+            blockers.push((oid, users.iter().map(Dependent::line).collect()));
         }
     }
     for r in &roles {
@@ -1288,6 +1282,7 @@ pub(crate) fn drop_owned(
         for oid in catalog.owned_by(r) {
             match catalog.relation_by_oid(oid) {
                 Some(Relation::Table(t)) => {
+                    crate::ddl::drop_partitions(cat, t.oid);
                     cat.drop_table(&t.qualified());
                 }
                 Some(Relation::View(v)) => {

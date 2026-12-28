@@ -1553,6 +1553,51 @@ fn a_body_that_writes_a_value_of_a_type_changed_meanwhile() {
     }
 }
 
+/// A table, with a materialized view and a body that read it.
+const READ: &str = "CREATE TABLE t (a int, b int); CREATE MATERIALIZED VIEW m AS SELECT a FROM t; \
+     CREATE FUNCTION f() RETURNS bigint LANGUAGE sql RETURN (SELECT count(*) FROM t); CREATE VIEW v AS SELECT f()";
+
+/// Those of `m`, `f`, `v` and `t` that are left, under any name with that first letter.
+const LEFT: &str = "SELECT relname::text FROM pg_class WHERE relkind IN ('r', 'v', 'm') AND relname ~ '^[mvt]' AND relnamespace = 'public'::regnamespace \
+     UNION ALL SELECT proname::text FROM pg_proc WHERE proname ~ '^[fg]n?$' AND pronamespace = 'public'::regnamespace ORDER BY 1";
+
+/// `DROP TABLE` and a change or new use of what reads the table wait for each other.
+#[test]
+fn a_table_drop_and_a_change_of_its_readers_wait_for_each_other() {
+    const DROP: &str = "DROP TABLE t";
+    const CASCADE: &str = "DROP TABLE t CASCADE";
+    let cases: [(&str, &'static str, &str, &[&str]); 22] = [
+        ("ALTER FUNCTION f() RENAME TO fn", CASCADE, "", &[]),
+        ("ALTER MATERIALIZED VIEW m RENAME TO mn", CASCADE, "", &[]),
+        ("DROP FUNCTION f() CASCADE", CASCADE, "", &[]),
+        ("DROP MATERIALIZED VIEW m", CASCADE, "", &[]),
+        ("CREATE FUNCTION g() RETURNS bigint LANGUAGE sql RETURN (SELECT count(*) FROM t)", DROP, "2BP01", &["f", "g", "m", "t", "v"]),
+        ("CREATE FUNCTION g() RETURNS bigint LANGUAGE sql RETURN (SELECT count(*) FROM t)", CASCADE, "", &[]),
+        ("CREATE MATERIALIZED VIEW mn AS SELECT b FROM t", CASCADE, "", &[]),
+        ("CREATE VIEW vn AS SELECT 1 x FROM m", CASCADE, "", &[]),
+        ("CREATE VIEW vn AS SELECT f()", CASCADE, "", &[]),
+        ("CREATE INDEX ON m (a)", CASCADE, "", &[]),
+        ("REFRESH MATERIALIZED VIEW m", CASCADE, "", &[]),
+        (CASCADE, "ALTER FUNCTION f() RENAME TO fn", "42883", &[]),
+        (CASCADE, "ALTER MATERIALIZED VIEW m RENAME TO mn", "42P01", &[]),
+        (CASCADE, "DROP FUNCTION f() CASCADE", "42883", &[]),
+        (CASCADE, "CREATE FUNCTION g() RETURNS bigint LANGUAGE sql RETURN (SELECT count(*) FROM t)", "42P01", &[]),
+        (CASCADE, "CREATE MATERIALIZED VIEW mn AS SELECT b FROM t", "42P01", &[]),
+        (CASCADE, "CREATE VIEW vn AS SELECT 1 x FROM m", "42P01", &[]),
+        (CASCADE, "CREATE VIEW vn AS SELECT f()", "42704", &[]),
+        (CASCADE, "CREATE TABLE n (i bigint DEFAULT f())", "42704", &[]),
+        (CASCADE, "SELECT * FROM m", "42P01", &[]),
+        ("CREATE OR REPLACE FUNCTION f() RETURNS bigint LANGUAGE sql RETURN 1", CASCADE, "", &["f", "v"]),
+        (CASCADE, "CREATE OR REPLACE FUNCTION f() RETURNS bigint LANGUAGE sql RETURN 1", "XX000", &[]),
+    ];
+    for (a, b, result, left) in cases {
+        let (stmt, commit, _db, mut c) = race(READ, a, b, "CREATE TABLE zz_b (i int)");
+        let outcome = stmt.and(commit).err().unwrap_or_default();
+        assert_eq!(outcome, result, "A `{a}`, B `{b}`");
+        assert_eq!(texts(&mut c, LEFT), left, "left after A `{a}`, B `{b}`");
+    }
+}
+
 /// Of [`independent_changes_both_commit`], those where pgmem answers 40001 at the stricter levels: both
 /// sides are about one object.
 const SHARED: [(&str, &str); 3] = [
