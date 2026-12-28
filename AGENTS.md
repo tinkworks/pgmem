@@ -86,6 +86,9 @@ actionlint, zizmor, shellcheck and typos; `pgx-examples`, `clients`, `postgres-f
 `conformance`, `parity` and `build` run the rest. `ci/tools.txt` and `ci/tools.sha256` pin
 repo-rules, lock-rules and release-plan, downloaded and checked by `scripts/pinned-binary.sh`.
 
+`ci-verdict.toml` says which paths need the check `rust`. `mek/pull-request.js` holds a copy for mek's `plan()`:
+change both, then run `scripts/check-mek-plan.py` (in `policy`; needs node).
+
 pgmem's library crates must not enable features on crates a consumer shares (cargo unifies them across
 the consumer's whole graph): no `serde_json` dependency, jsonb numbers and key order live in
 `pgmem-types/src/jsonval.rs`. `scripts/check-serde-json-features.sh` and `clients/serde-json` (a consumer
