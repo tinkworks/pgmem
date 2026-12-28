@@ -775,7 +775,7 @@ impl Names<'_> {
     fn leaf(&self, leaf: &ir::Leaf) -> Option<bool> {
         match leaf {
             ir::Leaf::Type(ty) if ty.schema.is_some() => self.ty(&crate::bind::resolve_type_name(self.cat, ty).ok()?.0),
-            ir::Leaf::String(s) => self.oids(&[crate::reg::stored_type_oid(s)?]),
+            ir::Leaf::String(s) => self.oids(&[crate::reg::stored_oid(s)?]),
             _ => None,
         }
     }
@@ -887,7 +887,7 @@ fn own_dependents(cat: &Catalog, oid: Oid) -> Vec<(Dependent, Via)> {
     }
     let array = names.array;
     for r in cat.rules() {
-        let types = crate::catalog_views::rule_types(cat, r);
+        let types = crate::catalog_views::rule_objects(cat, r);
         let Some(rel) = cat.relation_by_oid(r.table) else { continue };
         let d = Dependent::Rule { relation: QualName::new(rel.schema(), rel.name()), oid: r.oid, label: crate::rules::describe(cat, r) };
         if types.contains(&oid) {

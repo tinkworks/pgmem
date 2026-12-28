@@ -292,7 +292,7 @@ pub(crate) fn qualify_shared_functions(txn: &mut pgmem_storage::Txn) {
 pub(crate) fn qualify_shared_in_table(txn: &mut pgmem_storage::Txn, oid: u32) {
     let Some(table) = txn.catalog().table_by_oid(oid).filter(|t| t.matview.is_none()).cloned() else { return };
     let def = crate::stored_exprs::rewrite_table(&table, &QualifyShared { catalog: txn.catalog() });
-    let def = crate::stored_exprs::rewrite_table(&def, &crate::enum_labels::RegConstants { catalog: txn.catalog() });
+    let def = crate::stored_exprs::rewrite_table(&def, &crate::enum_labels::RegConstants::new(txn.catalog()));
     if def != *table {
         txn.catalog_mut().replace_table(&table.qualified(), def);
     }
@@ -301,7 +301,7 @@ pub(crate) fn qualify_shared_in_table(txn: &mut pgmem_storage::Txn, oid: u32) {
 /// `expr`, a statement's expression over the columns of `table`, as it would be stored.
 pub(crate) fn qualify_shared_in_expr(expr: &pgmem_ir::Expr, table: &pgmem_catalog::TableDef, catalog: &Catalog) -> pgmem_ir::Expr {
     let expr = crate::stored_exprs::rewrite_over_table(expr, table, &QualifyShared { catalog });
-    crate::stored_exprs::rewrite_over_table(&expr, table, &crate::enum_labels::RegConstants { catalog })
+    crate::stored_exprs::rewrite_over_table(&expr, table, &crate::enum_labels::RegConstants::new(catalog))
 }
 
 struct QualifyShared<'a> {

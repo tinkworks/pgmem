@@ -1620,12 +1620,13 @@ impl Catalog {
         reg && named
     }
 
-    /// The types, functions and schemas of `before` that are gone here.
+    /// The types, functions, schemas and collations of `before` that are gone here.
     pub fn lost_objects(&self, before: &Catalog) -> Vec<Oid> {
         let types = replaced(&before.types, &self.types).map(|(b, _)| b.oid).filter(|oid| self.type_by_oid(*oid).is_none());
         let functions = replaced(&before.functions, &self.functions).filter(|(_, now)| now.is_none()).map(|(b, _)| b.oid);
         let schemas = replaced(&before.schemas, &self.schemas).map(|(b, _)| b.oid).filter(|oid| self.schema_by_oid(*oid).is_none());
-        types.chain(functions).chain(schemas).collect()
+        let collations = replaced(&before.collations, &self.collations).filter(|(_, now)| now.is_none()).map(|(b, _)| b.oid);
+        types.chain(functions).chain(schemas).chain(collations).collect()
     }
 
     /// The tables and views of `before` that are gone here.

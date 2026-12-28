@@ -14,6 +14,7 @@ pub mod catalog_views;
 mod cluster;
 mod collation;
 mod column_drop;
+mod constant_users;
 pub mod copy;
 mod copy_rows;
 pub mod ddl;

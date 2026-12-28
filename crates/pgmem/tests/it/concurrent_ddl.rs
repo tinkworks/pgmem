@@ -3170,6 +3170,119 @@ fn a_type_drop_and_a_new_regtype_constant_wait_for_each_other() {
     }
 }
 
+/// Runs each pair in both orders: whichever comes second waits, and is refused.
+fn wait_for_each_other(drop: &'static str, creates: &[&'static str]) {
+    for create in creates {
+        assert_eq!(outcome_and_wait("READ COMMITTED", drop, create), (Err("42704".into()), true), "A `{drop}`, B `{create}`");
+        assert_eq!(outcome_and_wait("READ COMMITTED", create, drop), (Err("2BP01".into()), true), "A `{create}`, B `{drop}`");
+    }
+}
+
+/// A `regnamespace` constant is a use of the schema it names.
+#[test]
+fn a_schema_drop_and_a_new_regnamespace_constant_wait_for_each_other() {
+    wait_for_each_other(
+        "DROP SCHEMA se",
+        &[
+            "CREATE TABLE n (s regnamespace DEFAULT 'se'::regnamespace)",
+            "CREATE TABLE n (s regnamespace DEFAULT 'se')",
+            "ALTER TABLE other ALTER i SET DEFAULT 'se'::regnamespace::oid::int",
+            "ALTER TABLE other ADD CHECK (i <> 'se'::regnamespace::oid::int)",
+            "CREATE TABLE n (s regnamespace, b bool GENERATED ALWAYS AS (s = 'se'::regnamespace) STORED)",
+            "CREATE TABLE n (s regnamespace) PARTITION BY LIST ((s = 'se'::regnamespace))",
+            "CREATE INDEX n ON other (i) WHERE i <> 'se'::regnamespace::oid::int",
+            "CREATE POLICY n ON other USING (i <> 'se'::regnamespace::oid::int)",
+            "CREATE STATISTICS n ON (i = 'se'::regnamespace::oid::int), i FROM other",
+            "CREATE RULE n AS ON INSERT TO other DO ALSO DELETE FROM sc.tab WHERE id = 'se'::regnamespace::oid::int",
+            "CREATE TRIGGER n BEFORE INSERT ON other FOR EACH ROW WHEN (NEW.i <> 'se'::regnamespace::oid::int) EXECUTE FUNCTION trig()",
+            "CREATE DOMAIN n AS regnamespace DEFAULT 'se'",
+            "CREATE DOMAIN n AS regnamespace CHECK (value <> 'se'::regnamespace)",
+            "CREATE FUNCTION n(s regnamespace DEFAULT 'se') RETURNS int LANGUAGE sql AS 'SELECT 1'",
+            "CREATE FUNCTION n() RETURNS regnamespace LANGUAGE sql RETURN 'se'::regnamespace",
+            "CREATE VIEW n AS SELECT 'se'::regnamespace AS s",
+            "CREATE MATERIALIZED VIEW n AS SELECT 'se'::regnamespace AS s",
+        ],
+    );
+}
+
+/// So is a `regcollation` constant of the collation, as every other use of it.
+#[test]
+fn a_collation_drop_and_a_new_use_wait_for_each_other() {
+    wait_for_each_other(
+        "DROP COLLATION sc.coll",
+        &[
+            "CREATE TABLE n (c regcollation DEFAULT 'sc.coll'::regcollation)",
+            "CREATE TABLE n (c regcollation DEFAULT 'sc.coll')",
+            "ALTER TABLE other ADD CHECK (i <> 'sc.coll'::regcollation::oid::int)",
+            "CREATE DOMAIN n AS regcollation DEFAULT 'sc.coll'",
+            "CREATE FUNCTION n() RETURNS regcollation LANGUAGE sql RETURN 'sc.coll'::regcollation",
+            "CREATE VIEW n AS SELECT 'sc.coll'::regcollation AS c",
+            "CREATE RULE n AS ON INSERT TO other DO ALSO DELETE FROM sc.tab WHERE id = 'sc.coll'::regcollation::oid::int",
+            "CREATE TABLE n (t text COLLATE sc.coll)",
+            "ALTER TABLE other ADD COLUMN t text COLLATE sc.coll",
+            "CREATE TABLE n (t text CHECK (t COLLATE sc.coll > 'a'))",
+            "CREATE INDEX n ON other ((i::text) COLLATE sc.coll)",
+            "CREATE DOMAIN n AS text COLLATE sc.coll",
+            "CREATE TYPE n AS (t text COLLATE sc.coll)",
+            "CREATE TYPE n AS RANGE (subtype = text, collation = sc.coll)",
+            "CREATE VIEW n AS SELECT 'a' COLLATE sc.coll AS t",
+            "CREATE POLICY n ON other USING (i::text COLLATE sc.coll > 'a')",
+        ],
+    );
+}
+
+/// With CASCADE the drop takes along what was committed while it waited.
+#[test]
+fn a_cascading_drop_waits_for_new_constants() {
+    let column = "SELECT coalesce(pg_get_expr(adbin, adrelid), '-') FROM pg_attribute LEFT JOIN pg_attrdef ON adrelid = attrelid \
+                  WHERE attrelid = 'n'::regclass AND attnum = 1";
+    for (create, drop) in [
+        ("CREATE TABLE n (s regnamespace DEFAULT 'se')", "DROP SCHEMA se CASCADE"),
+        ("CREATE TABLE n (s regcollation DEFAULT 'sc.coll')", "DROP COLLATION sc.coll CASCADE"),
+        ("CREATE TABLE n (s regcollation DEFAULT 'sc.coll')", "DROP SCHEMA sc CASCADE"),
+    ] {
+        let (stmt, commit, _db, mut c) = race(OBJECTS, create, drop, "CREATE TABLE zz_b (i int)");
+        assert_eq!(stmt.and(commit), Ok(()), "A `{create}`, B `{drop}`");
+        assert_eq!(texts(&mut c, column), ["-"], "A `{create}`, B `{drop}`");
+    }
+}
+
+/// They hold the OID of the schema or collation, whose name may be another's by then.
+#[test]
+fn a_new_regnamespace_or_regcollation_constant_follows_a_rename() {
+    const DEFAULT: &str = "INSERT INTO n DEFAULT VALUES RETURNING x::text";
+    const NAMESPACE: [(&str, &str); 2] = [("ALTER SCHEMA se RENAME TO sf", "sf"), ("ALTER SCHEMA se RENAME TO sf; CREATE SCHEMA se", "sf")];
+    const COLLATION: [(&str, &str); 4] = [
+        ("ALTER COLLATION sc.coll RENAME TO coll2", "sc.coll2"),
+        ("ALTER COLLATION sc.coll SET SCHEMA se", "se.coll"),
+        ("ALTER SCHEMA sc RENAME TO sd", "sd.coll"),
+        ("ALTER COLLATION sc.coll RENAME TO coll2; CREATE COLLATION sc.coll FROM \"C\"", "sc.coll2"),
+    ];
+    for (create, check, alters) in [
+        ("CREATE TABLE n (x regnamespace DEFAULT 'se'::regnamespace)", DEFAULT, &NAMESPACE[..]),
+        ("CREATE TABLE n (x regnamespace DEFAULT 'se')", DEFAULT, &NAMESPACE),
+        ("CREATE TABLE n (x regnamespace[] DEFAULT '{se}')", "INSERT INTO n DEFAULT VALUES RETURNING x[1]::text", &NAMESPACE),
+        ("CREATE FUNCTION n() RETURNS regnamespace LANGUAGE sql RETURN 'se'::regnamespace", "SELECT n()::text", &NAMESPACE),
+        ("CREATE VIEW n AS SELECT 'se'::regnamespace AS x", "SELECT x::text FROM n", &NAMESPACE),
+        ("CREATE TABLE n (x regcollation DEFAULT 'sc.coll'::regcollation)", DEFAULT, &COLLATION),
+        ("CREATE TABLE n (x regcollation DEFAULT 'sc.coll')", DEFAULT, &COLLATION),
+        (
+            "CREATE DOMAIN n AS regcollation DEFAULT 'sc.coll'; CREATE TABLE d (x n)",
+            "INSERT INTO d DEFAULT VALUES RETURNING x::text",
+            &COLLATION,
+        ),
+        ("CREATE VIEW n AS SELECT 'sc.coll'::regcollation AS x", "SELECT x::text FROM n", &COLLATION),
+    ] {
+        for (alter, name) in alters {
+            for (a, b) in [(*alter, create), (create, *alter)] {
+                let (stmt, commit, _db, mut c) = race(OBJECTS, a, b, "CREATE TABLE zz_b (i int)");
+                assert_eq!(stmt.and(commit), Ok(()), "A `{a}`, B `{b}`");
+                assert_eq!(texts(&mut c, check), [*name], "A `{a}`, B `{b}`");
+            }
+        }
+    }
+}
+
 /// A drop that waits for a user of the relation does not hold the row type yet: that user can still make
 /// something of the type, which the drop then finds. It was a deadlock (40P01).
 #[test]

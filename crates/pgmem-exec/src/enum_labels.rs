@@ -13,7 +13,7 @@ use crate::bind::{Binder, Ctx, Level, Purpose, Scope};
 use crate::plan::{self, Rel};
 use crate::policy_refs::RuleBody;
 use crate::stored_exprs::{self, Rewriter, Stored};
-use pgmem_catalog::{Catalog, FIRST_USER_OID, Oid, TableDef, TypeDefKind};
+use pgmem_catalog::{Catalog, Oid, TableDef, TypeDefKind};
 use pgmem_ir::{Leaf, Query, Statement};
 use pgmem_storage::Txn;
 use pgmem_types::context;
@@ -186,7 +186,7 @@ pub(crate) fn store_reg_constants(catalog: &Catalog, q: &mut Query) -> SqlResult
 }
 
 /// [`store_reg_constants`] for a statement of a function body with these parameters. The function has no list
-/// of its constants, so types are stored as [`stored_type`](crate::reg::stored_type).
+/// of its constants, so types, collations and schemas are stored as [`stored_object`](crate::reg::stored_object).
 pub(crate) fn store_body_constants(catalog: &Catalog, s: &mut Statement, params: &[Type]) -> SqlResult<()> {
     store_constants(catalog, s, params, |b: &Binder, s: &Statement| crate::functions::bind_statement(b, s, Purpose::Read), stored_text)
         .map(drop)
@@ -197,11 +197,11 @@ pub(crate) fn store_rule_constants(catalog: &Catalog, table: &TableDef, body: &m
     store_constants(catalog, body, &[], |b: &Binder, body: &RuleBody| crate::rules::bind_body(b, table, body), |_, oids| oids)
 }
 
-/// The text to store for a constant of type `ty` that is `oids`: the OID of a user type is marked. As in
-/// PostgreSQL, nothing depends on the types in an array.
+/// The text to store for a constant of type `ty` that is `oids`: the OID of a user type, collation or schema is
+/// marked. As in PostgreSQL, nothing depends on the objects in an array.
 fn stored_text(ty: &Type, oids: String) -> String {
-    match oids.parse() {
-        Ok(oid) if *ty == Type::Reg(RegKind::Type) && oid >= FIRST_USER_OID => crate::reg::stored_type(oid),
+    match (ty, oids.parse()) {
+        (Type::Reg(kind), Ok(oid)) if crate::reg::is_marked(*kind) && crate::reg::is_user_object(oid) => crate::reg::stored_object(oid),
         _ => oids,
     }
 }
@@ -230,48 +230,55 @@ fn store_constants<S: Stored>(
             }
             let oids = crate::reg::const_oids(first, s, catalog, &user)?;
             refused |= **first == Type::Reg(RegKind::Role);
-            let number = |c: char| !c.is_ascii_digit();
-            for oid in oids.split(number).filter_map(|n| n.parse().ok()).filter(|o| *o >= FIRST_USER_OID) {
-                if !constants.contains(&oid) {
-                    constants.push(oid);
-                }
+            if let Some(oid) = oids.parse().ok().filter(|o| crate::reg::is_user_object(*o) && !constants.contains(o)) {
+                constants.push(oid);
             }
             Some(text(first, oids))
         },
     );
     if refused {
-        return Err(SqlError::feature_not_supported("constant of the type regrole cannot be used here"));
+        return Err(regrole_constant());
     }
     Ok(constants)
 }
 
-/// Whether `stmt` stores expressions with a string that may be a constant naming a user function or type.
+/// Roles belong to the whole cluster, so nothing in a database can depend on one.
+fn regrole_constant() -> SqlError {
+    SqlError::feature_not_supported("constant of the type regrole cannot be used here")
+}
+
+/// Whether `stmt` stores expressions with a string that may be a constant to store as an OID, or a `regrole` one.
 pub(crate) fn names_reg_objects(stmt: &Statement, catalog: &Catalog) -> bool {
     let stores = crate::usertypes::stores_expressions(stmt) || matches!(stmt, Statement::CreatePolicy(_) | Statement::AlterPolicy(_));
     // The condition of a trigger is not parsed yet.
     let mut found = matches!(stmt, Statement::CreateTrigger(t) if t.when.as_ref().is_some_and(|w| w.contains('\'')));
     if stores {
+        let user = context::search_path().user;
         stmt.clone().walk_leaves_mut(&mut |leaf| {
             if let Leaf::String(s) = leaf {
-                found = found || names_function_or_type(s, catalog);
+                found = found || names_stored_object(s, catalog, &user);
             }
         });
     }
     found
 }
 
-fn names_function_or_type(s: &str, catalog: &Catalog) -> bool {
-    crate::reg::names_user_function(s, catalog) || crate::reg::names_user_type(s, catalog)
+fn names_stored_object(s: &str, catalog: &Catalog, user: &str) -> bool {
+    crate::reg::names_user_function(s, catalog) || crate::reg::names_marked_object(s, catalog, user)
 }
 
-/// Replaces the `regproc`, `regprocedure` and `regtype` constants in the definitions made or changed since
-/// `before` with the OIDs of the user functions and types they name, as [`store_reg_constants`] does for a
-/// view: they follow an object that is renamed.
-pub(crate) fn store_definition_constants(before: &Catalog, txn: &mut Txn) {
+/// Replaces the `regproc`, `regprocedure`, `regtype`, `regcollation` and `regnamespace` constants in the
+/// definitions made or changed since `before` with the OIDs of the user objects they name, as
+/// [`store_reg_constants`] does for a view: they follow an object that is renamed. A `regrole` constant is refused.
+pub(crate) fn store_definition_constants(before: &Catalog, txn: &mut Txn) -> SqlResult<()> {
     use stored_exprs::Change;
     let catalog = txn.catalog().clone();
     let made = catalog.definitions_since(before);
-    let mut changes = stored_exprs::changes_of(&made, &catalog, &RegConstants { catalog: &catalog });
+    let constants = RegConstants::new(&catalog);
+    let mut changes = stored_exprs::changes_of(&made, &catalog, &constants);
+    if constants.names_role.get() {
+        return Err(regrole_constant());
+    }
     // Views and rules have theirs stored with the search path they were made with.
     changes.retain(|c| match c {
         Change::Table(_, def) => def.matview.is_none(),
@@ -279,21 +286,38 @@ pub(crate) fn store_definition_constants(before: &Catalog, txn: &mut Txn) {
         _ => true,
     });
     stored_exprs::store(txn, changes);
+    Ok(())
 }
 
 pub(crate) struct RegConstants<'a> {
-    pub catalog: &'a Catalog,
+    catalog: &'a Catalog,
+    user: String,
+    /// Whether one of type `regrole` was found.
+    names_role: std::cell::Cell<bool>,
+}
+
+impl RegConstants<'_> {
+    pub(crate) fn new(catalog: &Catalog) -> RegConstants<'_> {
+        RegConstants { catalog, user: context::search_path().user, names_role: std::cell::Cell::new(false) }
+    }
 }
 
 impl Rewriter for RegConstants<'_> {
     fn apply<S: Stored>(&self, stored: &mut S, bind: impl Fn(&Binder, &S) -> SqlResult<()>) {
-        let is_stored = |s: &str| s.bytes().all(|b| b.is_ascii_digit()) || crate::reg::stored_type_oid(s).is_some();
-        let wanted = |s: &str| !is_stored(s) && names_function_or_type(s, self.catalog);
+        let is_stored = |s: &str| s.bytes().all(|b| b.is_ascii_digit()) || crate::reg::stored_oid(s).is_some();
+        // One of digits only is stored as it is, unless it is of a role.
+        let wanted = |s: &str| {
+            crate::reg::names_role(s, self.catalog, &self.user) || (!is_stored(s) && names_stored_object(s, self.catalog, &self.user))
+        };
         rewrite_constants(self.catalog, stored, &[], wanted, bind, |s, types| {
             let (first, rest) = types.split_first()?;
-            let kept = matches!(first.element().unwrap_or(first), Type::Reg(RegKind::Proc | RegKind::Procedure | RegKind::Type));
+            self.names_role.set(self.names_role.get() || types.iter().any(|t| **t == Type::Reg(RegKind::Role)));
+            let kept = match first.element().unwrap_or(first) {
+                Type::Reg(kind) => matches!(kind, RegKind::Proc | RegKind::Procedure) || crate::reg::is_marked(*kind),
+                _ => false,
+            };
             let same = rest.iter().all(|t| t == first);
-            let oids = (kept && same).then(|| crate::reg::const_oids(first, s, self.catalog, ""))??;
+            let oids = (kept && same && !is_stored(s)).then(|| crate::reg::const_oids(first, s, self.catalog, ""))??;
             Some(stored_text(first, oids))
         });
     }

@@ -554,7 +554,7 @@ fn arbiter_for(b: &Binder, rules: &RowRules, table: &Arc<TableDef>, target: &ir:
             let row_ctx = Ctx::new(&row_level).with_clause(Clause::Check);
             // The index has the functions its constants name as OIDs.
             let as_stored =
-                |e: &ir::Expr| crate::stored_exprs::rewrite_over_table(e, table, &crate::enum_labels::RegConstants { catalog: b.catalog });
+                |e: &ir::Expr| crate::stored_exprs::rewrite_over_table(e, table, &crate::enum_labels::RegConstants::new(b.catalog));
             let selection = selection.as_ref().map(|s| b.bind_predicate(&as_stored(s), "WHERE", &row_ctx)).transpose()?;
             let mut wanted = Vec::new();
             for c in columns {

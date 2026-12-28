@@ -349,6 +349,44 @@ fn drop_type_lists_regtype_constants() {
     );
 }
 
+#[test]
+fn drop_schema_and_collation_list_constants() {
+    const SCHEMA: &str = "schema s";
+    assert_dependents(
+        "CREATE SCHEMA s; CREATE TABLE t (n regnamespace DEFAULT 's', l regnamespace[] DEFAULT '{s}', x text DEFAULT 's', \
+         g bool GENERATED ALWAYS AS (n = 's'::regnamespace) STORED, CONSTRAINT c CHECK (n <> 's'::regnamespace)); \
+         CREATE COLLATION s.co FROM \"C\"; CREATE TABLE u (c regcollation DEFAULT 's.co', n regnamespace DEFAULT 's'); \
+         CREATE POLICY p ON t USING (n = 's'::regnamespace); CREATE DOMAIN d AS regnamespace DEFAULT 's'; CREATE TABLE ud (x d); \
+         CREATE FUNCTION g() RETURNS regnamespace LANGUAGE sql RETURN 's'::regnamespace; CREATE VIEW v AS SELECT g() AS g; \
+         CREATE VIEW w AS SELECT 's'::regnamespace AS n; CREATE VIEW w2 AS SELECT n FROM w; \
+         CREATE TABLE s.own (n regnamespace DEFAULT 's'); CREATE TABLE pt (n regnamespace) PARTITION BY LIST ((n = 's'::regnamespace))",
+        "DROP SCHEMA s",
+        &[
+            ("default value for column n of table t", SCHEMA),
+            ("column g of table t", SCHEMA),
+            ("constraint c on table t", SCHEMA),
+            ("collation s.co", SCHEMA),
+            ("default value for column c of table u", "collation s.co"),
+            ("default value for column n of table u", SCHEMA),
+            ("policy p on table t", SCHEMA),
+            ("type d", SCHEMA),
+            ("column x of table ud", "type d"),
+            ("function g()", SCHEMA),
+            ("view v", "function g()"),
+            ("view w", SCHEMA),
+            ("view w2", "view w"),
+            ("table s.own", SCHEMA),
+            ("table pt", SCHEMA),
+        ],
+    );
+    assert_dependents(
+        "CREATE COLLATION co FROM \"C\"; CREATE TABLE t (c regcollation DEFAULT 'co', x text COLLATE co); \
+         CREATE VIEW v AS SELECT 'co'::regcollation AS c",
+        "DROP COLLATION co",
+        &[("column x of table t", "collation co"), ("default value for column c of table t", "collation co"), ("view v", "collation co")],
+    );
+}
+
 /// Each is found from the other, and the search ends (it did not).
 #[test]
 fn drop_of_types_and_functions_that_use_each_other_ends() {
