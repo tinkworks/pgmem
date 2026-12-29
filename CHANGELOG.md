@@ -28,6 +28,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - `ALTER TABLE ... ALTER COLUMN ... TYPE` keeps the old type's conversions in `CHECK` constraints and index expressions with a `regtype`, `regcollation` or `regnamespace` constant of a user's object too (#631): `x >= 0 AND r <> 'mood'::regtype` of a `numeric` that becomes an `integer` prints with `(x)::numeric >= (0)::numeric`.
 - `COPY FROM` applies the modifier of a domain over an array to an array of that domain (#622): with `va` a domain over `varchar(3)[]`, a `va[]` column stored `{"{abcd}"}`; it fails with `22001`.
 - An `INSERT` or `UPDATE` through a view `WITH CHECK OPTION` fails on a constant error in the view's condition, such as `a > 1 / 0`, also when it writes no row, and before one in `RETURNING` or `ON CONFLICT` (#632), as in PostgreSQL.
+- PL/pgSQL: `INTO` a `%ROWTYPE` or `record` variable that finds no row gives it a row of NULLs, not NULL (#664): a function that returns it returns `(,)`, and a field of the `record` is NULL (it failed with `55000`).
 
 ## [0.2.4] - 2026-12-29
 
