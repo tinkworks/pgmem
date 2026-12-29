@@ -1089,8 +1089,8 @@ impl Exec<'_, '_> {
     }
 }
 
-/// Runs a statement of a function body on the writable transaction. At READ COMMITTED one that waited
-/// for a lock, or met a row another transaction changed, is undone and runs again on a new snapshot,
+/// Runs a statement of a function body on the writable transaction. One that waited for a lock, or at
+/// READ COMMITTED met a row another transaction changed, is undone and runs again on a new snapshot,
 /// as `Session::run_in_txn` does with the statement that called the function; that one goes on.
 fn write_statement(
     stmt: &ir::Statement,

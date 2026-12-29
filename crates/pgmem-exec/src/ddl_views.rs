@@ -7,7 +7,8 @@ use crate::session::{QueryResult, SessionEnv};
 use pgmem_catalog::{ColumnDef, MatView, QualName, Relation, TableDef};
 use pgmem_ir as ir;
 use pgmem_storage::Txn;
-use pgmem_types::{SqlError, SqlResult, code};
+use pgmem_types::{SqlError, SqlResult, Value, code};
+use std::collections::HashMap;
 
 fn tag(t: &str) -> QueryResult {
     QueryResult { tag: t.to_owned(), ..Default::default() }
@@ -247,6 +248,32 @@ pub(crate) fn create_table_as(
     Ok(tag(&if with_data { format!("SELECT {n}") } else { "CREATE TABLE AS".to_owned() }))
 }
 
+/// What `REFRESH ... CONCURRENTLY` does (`refresh_by_match_merge`): deletes the rows that are not in `rows`
+/// and inserts those that are new, so older snapshots keep the ones they see.
+fn replace_different_rows(txn: &mut Txn, matview: pgmem_catalog::Oid, rows: Vec<Vec<Value>>) {
+    let key = |row: &[Value]| row.iter().map(Value::group_key).collect::<Vec<_>>();
+    let mut stored: HashMap<_, Vec<(u64, Vec<Value>)>> = HashMap::new();
+    for (id, row) in txn.scan_latest(matview) {
+        stored.entry(key(&row)).or_default().push((id, row));
+    }
+    let mut new = Vec::new();
+    for row in rows {
+        // Rows are equal as images: `1.0` and `1.00` differ, so the new one is stored. A NaN is equal to itself, as in the image comparison
+        // PostgreSQL makes, though `Value`'s `==` says otherwise (also inside an array or a record).
+        let same_row = |r: &Vec<Value>| *r == row || format!("{r:?}") == format!("{row:?}");
+        let same = stored.get_mut(&key(&row)).and_then(|of| Some(of.swap_remove(of.iter().position(|(_, r)| same_row(r))?)));
+        if same.is_none() {
+            new.push(row);
+        }
+    }
+    for (id, _) in stored.into_values().flatten() {
+        txn.delete(matview, id);
+    }
+    for row in new {
+        txn.insert(matview, row);
+    }
+}
+
 /// REFRESH MATERIALIZED VIEW [CONCURRENTLY] name [WITH [NO] DATA].
 pub(crate) fn refresh_matview(
     name: &ir::ObjectName,
@@ -285,9 +312,13 @@ pub(crate) fn refresh_matview(
     } else {
         Vec::new()
     };
-    txn.truncate(def.oid);
-    for row in rows {
-        txn.insert(def.oid, row);
+    if concurrently {
+        replace_different_rows(txn, def.oid, rows);
+    } else {
+        txn.truncate(def.oid);
+        for row in rows {
+            txn.insert(def.oid, row);
+        }
     }
     let mut new_def = (*def).clone();
     new_def.matview = Some(Box::new(MatView { populated: with_data, ..*mv }));

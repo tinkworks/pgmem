@@ -5,7 +5,7 @@
 use crate::session::SessionEnv;
 use pgmem_catalog::{Catalog, CatalogName, CatalogRow, Oid, QualName};
 use pgmem_ir::{self as ir, CommentTarget, ObjectType, Statement};
-use pgmem_storage::{Isolation, Txn};
+use pgmem_storage::Txn;
 use pgmem_types::{SqlError, SqlResult, Value, code};
 use std::collections::BTreeSet;
 
@@ -114,11 +114,7 @@ pub fn claim_changes(before: &Catalog, txn: &Txn) -> SqlResult<()> {
         return Ok(());
     }
     let keys = names.iter().map(|n| text_key(n.index, &n.key)).chain(rows.iter().map(row_key)).collect();
-    let waited = txn.claim_keys(0, keys)?;
-    // A stricter level's snapshot may be older than the statement: COMMIT refuses it.
-    if !waited && txn.isolation() != Isolation::ReadCommitted {
-        return Ok(());
-    }
+    txn.claim_keys(0, keys)?;
     let committed = txn.committed_catalog();
     let Some(base) = txn.catalog_base().filter(|b| !std::sync::Arc::ptr_eq(b, &committed)) else { return Ok(()) };
     if let Some(name) = Catalog::taken_since(&names, base, &committed) {

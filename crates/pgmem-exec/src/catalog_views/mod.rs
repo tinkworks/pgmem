@@ -432,9 +432,9 @@ pub(crate) fn rows_of(spec: &str, f: impl FnOnce(&Spec) -> Vec<Row>) -> Vec<Row>
     f(&Spec::parse(spec))
 }
 
-/// The model of the running transaction's catalog.
+/// The model of the catalog whose rows the running transaction sees.
 pub(crate) fn snapshot<'a>(ctx: &'a EvalCtx) -> Model<'a> {
-    Model::new(ctx.txn.catalog(), ctx.env)
+    Model::new(ctx.txn.catalog_rows(), ctx.env)
 }
 
 #[cfg(test)]
