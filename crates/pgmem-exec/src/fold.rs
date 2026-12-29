@@ -1526,6 +1526,7 @@ impl<'a, 'c> Folder<'a, 'c> {
                 d.expr = self.simplify(d.expr)?;
                 Expr::CoerceToDomain(d)
             }
+            Expr::JsonDefaults { call, defaults } => Expr::JsonDefaults { call: self.simple(*call)?, defaults: self.simples(defaults)? },
             Expr::SrfCall { srf, args, cols } => Expr::SrfCall { srf, args: self.simples(args)?, cols },
             Expr::Subquery { id, names, plan, kind: SubqueryKind::Quantified { probe, cmp, all }, correlated } => {
                 let kind = SubqueryKind::Quantified { probe: self.simple(*probe)?, cmp, all };

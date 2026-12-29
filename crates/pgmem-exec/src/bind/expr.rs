@@ -299,6 +299,7 @@ impl Binder<'_> {
             domain: def.name.clone(),
             not_null: not_null.is_some(),
             checks,
+            json_default: None,
         })))
     }
 
@@ -1614,6 +1615,7 @@ impl Binder<'_> {
         }
         // SQL/JSON query functions also get their RETURNING type's OID (the 4th argument's
         // type) and its modifier, to coerce results at run time under ON ERROR.
+        let mut json_defaults = None;
         let sql_json = matches!(name, "__pgmem_json_value" | "__pgmem_json_query" | "__pgmem_json_exists");
         if sql_json && let Some((_, t)) = bound.get(3) {
             let oid = t.oid();
@@ -1621,11 +1623,10 @@ impl Binder<'_> {
                 Some(ir::Expr::Cast { ty, .. }) => resolve_cast_type(self.catalog, ty)?.1,
                 _ => -1,
             };
-            // The call checks a domain, under ON ERROR: neither the typed NULL nor a DEFAULT is checked here.
-            for (e, _) in bound.iter_mut().skip(3) {
-                while let Expr::CoerceToDomain(d) = e {
-                    *e = std::mem::replace(&mut d.expr, Expr::null());
-                }
+            // The call checks a domain, under ON ERROR: the typed NULL is not checked here.
+            bound[3].0 = Expr::null();
+            if name != "__pgmem_json_exists" {
+                json_defaults = funcs::sqljson::take_defaults(&mut bound);
             }
             bound.push((Expr::Const(Value::Oid(oid)), Type::Oid));
             bound.push((Expr::Const(Value::Int4(typmod)), Type::Int4));
@@ -1741,7 +1742,14 @@ impl Binder<'_> {
             return Ok((Expr::Call { func: res.func, args }, Type::Composite(oid)));
         }
         let immutable = res.func.immutable.or_else(|| crate::catalog_views::builtin_call_immutable(name, &res.args));
-        Ok((Expr::Call { func: crate::plan::Func { immutable, ..res.func }, args }, res.ret))
+        let call = Expr::Call { func: crate::plan::Func { immutable, ..res.func }, args };
+        Ok((
+            match json_defaults {
+                Some(defaults) => Expr::JsonDefaults { call: Box::new(call), defaults: funcs::sqljson::mark_domains(defaults)? },
+                None => call,
+            },
+            res.ret,
+        ))
     }
 
     /// Notes the parameters among the arguments of `f` that its `targets` leave without a type.

@@ -1,14 +1,14 @@
 //! SQL/JSON query functions (`JSON_VALUE`, `JSON_QUERY`, `JSON_EXISTS`, `JSON_TABLE`), bound
 //! from the internal calls `pgmem_parse` rewrites them into. Their argument layout:
 //!
-//! - `__pgmem_json_value(ctx, path, vars, NULL::T, empty_code, empty_default, error_code,
-//!   error_default, T's oid, T's modifier)`
-//! - `__pgmem_json_query(ctx, path, vars, NULL::T, wrapper, omit_quotes, empty_code,
-//!   empty_default, error_code, error_default, T's oid, T's modifier)`
+//! - `__pgmem_json_value(ctx, path, vars, NULL::T, empty_code, error_code, T's oid, T's modifier)`
+//! - `__pgmem_json_query(ctx, path, vars, NULL::T, wrapper, omit_quotes, empty_code, error_code, T's oid,
+//!   T's modifier)`
 //! - `__pgmem_json_exists(ctx, path, vars, NULL::T, error_code, T's oid, T's modifier)`
 //!
-//! Behaviour codes are `pgmem_parse::sqljson`'s. When `T` is a domain, the arguments hold values of its base
-//! type (the binder takes the domain's check off): the call checks its result, under ON ERROR.
+//! Behaviour codes are `pgmem_parse::sqljson`'s. The parser writes a DEFAULT, cast to `T`, after each code;
+//! the binder moves them to [`Expr::JsonDefaults`] ([`take_defaults`]). When `T` is a domain, the call checks
+//! its result, under ON ERROR.
 
 use super::{Resolved, lenient, resolved};
 use crate::bind::{Binder, coerce_assignment};
@@ -18,6 +18,9 @@ use crate::rowtype_deps::domain_has_constraints;
 use pgmem_types::jsonval::J;
 use pgmem_types::{Jsonb, SqlError, SqlResult, Type, Value, code};
 
+const ON_EMPTY_CLAUSE: &str = "ON EMPTY";
+const ON_ERROR_CLAUSE: &str = "ON ERROR";
+
 const ON_NULL: i64 = 0;
 const ON_ERROR_RAISE: i64 = 1;
 const ON_DEFAULT: i64 = 2;
@@ -26,6 +29,7 @@ const ON_EMPTY_OBJECT: i64 = 4;
 const ON_TRUE: i64 = 5;
 const ON_FALSE: i64 = 6;
 const ON_UNKNOWN: i64 = 7;
+const ON_COLUMN_DEFAULT: i64 = 8;
 
 /// The context item type: json and character input are read as jsonb.
 fn context_type(t: &Type) -> Type {
@@ -38,26 +42,15 @@ fn context_type(t: &Type) -> Type {
 pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
     let n = args.len();
     match name {
-        "__pgmem_json_value" if n == 10 => {
+        "__pgmem_json_value" if n == 8 => {
             let t = args[3].clone();
             resolved(
                 lenient("json_value", json_value),
-                vec![
-                    context_type(&args[0]),
-                    Type::JsonPath,
-                    Type::Jsonb,
-                    t.clone(),
-                    Type::Int4,
-                    t.clone(),
-                    Type::Int4,
-                    t.clone(),
-                    Type::Oid,
-                    Type::Int4,
-                ],
+                vec![context_type(&args[0]), Type::JsonPath, Type::Jsonb, t.clone(), Type::Int4, Type::Int4, Type::Oid, Type::Int4],
                 t,
             )
         }
-        "__pgmem_json_query" if n == 12 => {
+        "__pgmem_json_query" if n == 10 => {
             let t = args[3].clone();
             resolved(
                 lenient("json_query", json_query),
@@ -69,9 +62,7 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
                     Type::Int4,
                     Type::Bool,
                     Type::Int4,
-                    t.clone(),
                     Type::Int4,
-                    t.clone(),
                     Type::Oid,
                     Type::Int4,
                 ],
@@ -88,6 +79,43 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
         }
         _ => Ok(None),
     }
+}
+
+/// Takes the `DEFAULT` expressions, which follow the codes of ON EMPTY and ON ERROR, off the arguments the parser wrote:
+/// what [`Expr::JsonDefaults`] holds, or None when neither clause has one.
+pub fn take_defaults(args: &mut Vec<(Expr, Type)>) -> Option<Vec<Expr>> {
+    let on_error = args.len().checked_sub(1)?;
+    let mut take = |at: usize| {
+        let default = args.remove(at).0;
+        let used = matches!(args.get(at - 1), Some((Expr::Const(code), _)) if code_of(code) == ON_DEFAULT);
+        used.then_some(default)
+    };
+    let error = take(on_error);
+    let empty = take(on_error.checked_sub(2)?);
+    (empty.is_some() || error.is_some()).then(|| [empty, error].map(|d| d.unwrap_or_else(Expr::null)).into())
+}
+
+/// The `DEFAULT` expressions of [`Expr::JsonDefaults`], with the domains they are cast to marked: a value that does not fit
+/// one is the clause's error (`ExecInitJsonExpr` compiles a DEFAULT with the call's `escontext`). An error in
+/// a function that a DEFAULT calls stays that function's.
+pub fn mark_domains(defaults: Vec<Expr>) -> SqlResult<Vec<Expr>> {
+    let mark = |(default, clause): (Expr, &'static str)| {
+        default.transform(&mut |e| {
+            Ok(match e {
+                Expr::CoerceToDomain(mut d) => {
+                    d.json_default.get_or_insert(clause);
+                    Expr::CoerceToDomain(d)
+                }
+                e => e,
+            })
+        })
+    };
+    defaults.into_iter().zip([ON_EMPTY_CLAUSE, ON_ERROR_CLAUSE]).map(mark).collect()
+}
+
+/// The error for what `clause` gives (`what`) when it does not fit a domain, which `e` says.
+pub fn unfit(clause: &str, what: &str, e: SqlError) -> SqlError {
+    SqlError::datatype_mismatch(format!("could not coerce {clause} expression ({what}) to the RETURNING type")).with_detail(e.message)
 }
 
 /// The `RETURNING` type and its modifier.
@@ -166,7 +194,14 @@ fn code_of(v: &Value) -> i64 {
 struct Behavior<'a> {
     clause: &'static str,
     code: i64,
-    default: &'a Value,
+    default: Option<DefaultExpr<'a>>,
+}
+
+/// A DEFAULT expression and the row it is evaluated for.
+#[derive(Clone, Copy)]
+struct DefaultExpr<'a> {
+    expr: &'a Expr,
+    row: &'a [Value],
 }
 
 impl Behavior<'_> {
@@ -174,7 +209,16 @@ impl Behavior<'_> {
     fn apply(&self, target: &Target, err: SqlError, ctx: &EvalCtx) -> SqlResult<Value> {
         let (name, v) = match self.code {
             ON_ERROR_RAISE => return Err(err),
-            ON_DEFAULT => ("DEFAULT", self.default.clone()),
+            ON_DEFAULT => {
+                let Some(DefaultExpr { expr, row }) = self.default else { return Err(SqlError::internal("DEFAULT without an expression")) };
+                ("DEFAULT", crate::eval::eval(expr, row, ctx)?.unbounded())
+            }
+            ON_COLUMN_DEFAULT => {
+                return Err(SqlError::feature_not_supported(format!(
+                    "a DEFAULT other than NULL {} is not supported in a JSON_TABLE column",
+                    self.clause
+                )));
+            }
             ON_EMPTY_ARRAY => ("EMPTY ARRAY", target.coerce(Value::Jsonb(Jsonb::from_value(J::Array(vec![]))?))?),
             ON_EMPTY_OBJECT => {
                 ("EMPTY OBJECT", target.coerce(Value::Jsonb(Jsonb::from_value(J::Object(pgmem_types::jsonval::Map::new()))?))?)
@@ -186,10 +230,7 @@ impl Behavior<'_> {
         };
         // `ExecEvalJsonCoercionFinish`.
         match target.violation(&v, ctx)? {
-            Some(e) => {
-                Err(SqlError::datatype_mismatch(format!("could not coerce {} expression ({name}) to the RETURNING type", self.clause))
-                    .with_detail(e.message))
-            }
+            Some(e) => Err(unfit(self.clause, name, e)),
             None => Ok(v),
         }
     }
@@ -204,10 +245,29 @@ fn items(ctx: &Value, path: &Value, vars: &Value) -> SqlResult<Vec<J>> {
     Ok(super::json::run_path(ctx, path, (!vars.is_null()).then_some(vars), false)?.unwrap_or_default())
 }
 
+/// The call of `name` ([`Expr::JsonDefaults`]) with its `DEFAULT` expressions, for `row`.
+pub fn with_defaults(name: &str, args: &[Value], defaults: &[Expr], row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
+    let default = |i: usize| defaults.get(i).map(|expr| DefaultExpr { expr, row });
+    let defaults = [default(0), default(1)];
+    match name {
+        "json_value" => value(args, defaults, ctx),
+        "json_query" => query(args, defaults, ctx),
+        _ => Err(SqlError::internal(format!("{name} takes no DEFAULT"))),
+    }
+}
+
 fn json_value(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
-    let target = Target::of(&a[8], &a[9]);
-    let on_empty = Behavior { clause: "ON EMPTY", code: code_of(&a[4]), default: &a[5] };
-    let on_error = Behavior { clause: "ON ERROR", code: code_of(&a[6]), default: &a[7] };
+    value(a, [None, None], ctx)
+}
+
+fn json_query(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
+    query(a, [None, None], ctx)
+}
+
+fn value(a: &[Value], [empty, error]: [Option<DefaultExpr>; 2], ctx: &EvalCtx) -> SqlResult<Value> {
+    let target = Target::of(&a[6], &a[7]);
+    let on_empty = Behavior { clause: ON_EMPTY_CLAUSE, code: code_of(&a[4]), default: empty };
+    let on_error = Behavior { clause: ON_ERROR_CLAUSE, code: code_of(&a[5]), default: error };
     if a[0].is_null() || a[1].is_null() {
         return target.finish(Ok(Value::Null), &on_error, ctx);
     }
@@ -240,11 +300,11 @@ fn json_value(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
     target.finish(target.coerce(Value::Text(text)), &on_error, ctx)
 }
 
-fn json_query(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
-    let target = Target::of(&a[10], &a[11]);
+fn query(a: &[Value], [empty, error]: [Option<DefaultExpr>; 2], ctx: &EvalCtx) -> SqlResult<Value> {
+    let target = Target::of(&a[8], &a[9]);
     let (wrapper, omit_quotes) = (code_of(&a[4]), a[5].as_bool() == Some(true));
-    let on_empty = Behavior { clause: "ON EMPTY", code: code_of(&a[6]), default: &a[7] };
-    let on_error = Behavior { clause: "ON ERROR", code: code_of(&a[8]), default: &a[9] };
+    let on_empty = Behavior { clause: ON_EMPTY_CLAUSE, code: code_of(&a[6]), default: empty };
+    let on_error = Behavior { clause: ON_ERROR_CLAUSE, code: code_of(&a[7]), default: error };
     if a[0].is_null() || a[1].is_null() {
         return target.finish(Ok(Value::Null), &on_error, ctx);
     }
@@ -292,7 +352,7 @@ fn json_exists(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
         code @ (ON_ERROR_RAISE | ON_TRUE | ON_UNKNOWN) => code,
         _ => ON_FALSE,
     };
-    let on_error = Behavior { clause: "ON ERROR", code, default: &Value::Null };
+    let on_error = Behavior { clause: ON_ERROR_CLAUSE, code, default: None };
     if a[0].is_null() || a[1].is_null() {
         return target.finish(Ok(Value::Null), &on_error, ctx);
     }
@@ -414,12 +474,16 @@ fn column_value(item: &J, col: &J, kind: &str, ty: &Type, typmod: i32, ctx: &Eva
     let code = |k: &str, default: i64| col.get(k).and_then(J::as_i64).unwrap_or(default);
     let oid = Value::Oid(ty.oid());
     let typmod = Value::Int4(typmod);
+    // The spec's `ON_DEFAULT` is a DEFAULT NULL.
+    let null = Expr::null();
+    let default = |k: &str| (code(k, ON_NULL) == ON_DEFAULT).then_some(DefaultExpr { expr: &null, row: &[] });
+    let defaults = [default("e"), default("r")];
     match kind {
         "exists" => json_exists(
             &[doc, pathv, Value::Null, Value::Null, Value::Int4(i32::try_from(code("r", ON_FALSE)).unwrap_or(0)), oid, typmod],
             ctx,
         ),
-        "query" => json_query(
+        "query" => query(
             &[
                 doc,
                 pathv,
@@ -428,27 +492,25 @@ fn column_value(item: &J, col: &J, kind: &str, ty: &Type, typmod: i32, ctx: &Eva
                 Value::Int4(i32::try_from(code("w", 0)).unwrap_or(0)),
                 Value::Bool(col.get("q").and_then(J::as_bool) == Some(true)),
                 Value::Int4(i32::try_from(code("e", ON_NULL)).unwrap_or(0)),
-                Value::Null,
                 Value::Int4(i32::try_from(code("r", ON_NULL)).unwrap_or(0)),
-                Value::Null,
                 oid,
                 typmod,
             ],
+            defaults,
             ctx,
         ),
-        _ => json_value(
+        _ => value(
             &[
                 doc,
                 pathv,
                 Value::Null,
                 Value::Null,
                 Value::Int4(i32::try_from(code("e", ON_NULL)).unwrap_or(0)),
-                Value::Null,
                 Value::Int4(i32::try_from(code("r", ON_NULL)).unwrap_or(0)),
-                Value::Null,
                 oid,
                 typmod,
             ],
+            defaults,
             ctx,
         ),
     }
