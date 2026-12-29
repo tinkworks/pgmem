@@ -2042,14 +2042,16 @@ fn add_exclusion(
         // gist has default operator classes for ranges and multiranges (and, with btree_gist,
         // for the scalar types).
         let btree_gist = b.catalog.extension("btree_gist").is_some();
+        // json has none for any method; aclitem has one for hash alone.
         let has_opclass = match method {
+            _ if base == Type::Json || base == Type::AclItem && method != "hash" => false,
             "gist" | "spgist" => matches!(base, Type::Range(_) | Type::Multirange(_)) || (btree_gist && method == "gist"),
-            _ => !matches!(base, Type::Json),
+            _ => true,
         };
         if !has_opclass {
             return Err(SqlError::new(
                 code::UNDEFINED_OBJECT,
-                format!("data type {} has no default operator class for access method \"{method}\"", base.name()),
+                format!("data type {} has no default operator class for access method \"{method}\"", ty.name()),
             )
             .with_hint("You must specify an operator class for the index or define a default operator class for the data type."));
         }

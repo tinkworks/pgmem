@@ -260,6 +260,38 @@ fn exclusion_operator_errors_name_the_declared_types() {
     expect_code(c.batch_execute("INSERT INTO fx_later VALUES ('[2,4)')"), "23P01");
 }
 
+/// A domain has the comparison operators and operator classes of its base type: none for json, and only
+/// `=` and hash for aclitem.
+#[test]
+fn domains_over_types_without_comparison_operators() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE EXTENSION btree_gist; CREATE DOMAIN fx_json AS json; CREATE DOMAIN fx_nested AS fx_json;
+         CREATE DOMAIN fx_acl AS aclitem",
+    )
+    .expect("types");
+    for (sql, ty, method) in [
+        ("CREATE TABLE fx (j fx_json, EXCLUDE USING gist (j WITH =))", "fx_json", "gist"),
+        ("CREATE TABLE fx (j fx_nested, EXCLUDE USING gist (j WITH =))", "fx_nested", "gist"),
+        ("CREATE TABLE fx (j json, EXCLUDE USING gist (j WITH =))", "json", "gist"),
+        ("CREATE TABLE fx (a fx_acl, EXCLUDE USING btree (a WITH <))", "fx_acl", "btree"),
+        ("CREATE TABLE fx (a fx_acl, EXCLUDE USING gist (a WITH =))", "fx_acl", "gist"),
+    ] {
+        let e = expect_code(c.batch_execute(sql), "42704");
+        assert_eq!(message(&e), format!("data type {ty} has no default operator class for access method \"{method}\""), "{sql}");
+    }
+    c.batch_execute("CREATE TABLE fx (a fx_acl, EXCLUDE USING hash (a WITH =))").expect("aclitem has a hash operator class");
+    for (sql, signature) in [
+        ("SELECT NULL::fx_json = NULL::fx_json", "fx_json = fx_json"),
+        ("SELECT NULL::fx_nested <> NULL::fx_nested", "fx_nested <> fx_nested"),
+        ("SELECT NULL::fx_acl < NULL::fx_acl", "fx_acl < fx_acl"),
+    ] {
+        let e = expect_code(c.batch_execute(sql), "42883");
+        assert_eq!(message(&e), format!("operator does not exist: {signature}"), "{sql}");
+    }
+    c.batch_execute("SELECT NULL::fx_acl = NULL::fx_acl").expect("aclitem has =");
+}
+
 /// PostgreSQL has `~` for integers, bit strings, inet and macaddr, and prefers none for an untyped operand.
 #[test]
 fn bitwise_not_of_an_untyped_operand_is_ambiguous() {

@@ -368,8 +368,10 @@ pub fn comparison_for(op: &str, t: &Type) -> Option<Func> {
 }
 
 fn comparable(t: &Type, op: &str) -> bool {
-    // json has no equality or ordering operators (jsonb does); aclitem has `=` alone.
-    !matches!(t, Type::Unknown | Type::Json) && (*t != Type::AclItem || op == "=")
+    // json has no equality or ordering operators (jsonb does); aclitem has `=` alone. A domain has
+    // its base type's.
+    let t = t.base();
+    !matches!(t, Type::Unknown | Type::Json) && (t != Type::AclItem || op == "=")
 }
 
 /// bpchar comparisons ignore trailing spaces (`bpchareq`, `bpcharlt`, ...).
