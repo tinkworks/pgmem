@@ -63,6 +63,9 @@ struct Folder<'a, 'c> {
     rows: RefCell<Vec<Constants>>,
     /// The SQL functions whose bodies are being folded: a recursive call is not inlined again.
     inlined: Vec<pgmem_catalog::Oid>,
+    /// An expression stored with a table is folded: the `reg*` constants it keeps marked stay casts,
+    /// as the stored form is what a rename or a drop follows.
+    stored: bool,
 }
 
 /// How a statement uses each WITH query: the scans, the reads in what was left out and the columns.
@@ -136,7 +139,9 @@ pub(crate) fn check_stored(e: &Expr) -> SqlResult<Expr> {
     NOWHERE.with(|(txn, env)| {
         let state = StatementState::default();
         let ctx = EvalCtx::new(txn, &[], env, &state);
-        Folder::new(&ctx).simplify(e.clone())
+        let mut folder = Folder::new(&ctx);
+        folder.stored = true;
+        folder.simplify(e.clone())
     })
 }
 
@@ -431,7 +436,15 @@ fn unread_aggregate() -> AggCall {
 
 impl<'a, 'c> Folder<'a, 'c> {
     fn new(ctx: &'a EvalCtx<'c>) -> Folder<'a, 'c> {
-        Folder { ctx, ctes: HashMap::new(), again: false, params: None, rows: RefCell::new(vec![Vec::new()]), inlined: Vec::new() }
+        Folder {
+            ctx,
+            ctes: HashMap::new(),
+            again: false,
+            params: None,
+            rows: RefCell::new(vec![Vec::new()]),
+            inlined: Vec::new(),
+            stored: false,
+        }
     }
 
     fn part(&mut self, part: &mut Part) -> SqlResult<()> {
@@ -1414,7 +1427,8 @@ impl<'a, 'c> Folder<'a, 'c> {
                 if is_null(&expr) {
                     return Ok(Expr::null());
                 }
-                let fixed = constant(&expr).is_some_and(|v| crate::catalog_views::cast_immutable(&source_type(v, &to), &to));
+                let marked = self.stored && matches!(to.element().unwrap_or(&to), Type::Reg(kind) if crate::reg::is_marked(*kind));
+                let fixed = !marked && constant(&expr).is_some_and(|v| crate::catalog_views::cast_immutable(&source_type(v, &to), &to));
                 self.generic(Expr::Cast { expr, to, typmod, explicit, total }, fixed)?
             }
             Expr::And(items) => self.junction(items, true)?,

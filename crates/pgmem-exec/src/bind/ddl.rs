@@ -1036,7 +1036,15 @@ fn check_retyped_keys(catalog: &Catalog, def: &TableDef, slot: usize) -> SqlResu
 fn reread_expressions(catalog: &Catalog, def: &mut TableDef, slot: usize) {
     let old = def.clone();
     let reread = |e: &mut ir::Expr| {
-        if crate::deparse::columns_read(catalog, &old, e).contains(&slot)
+        // One that names an object stored by OID stays as it is: what it prints as does not lead back.
+        let mut by_oid = false;
+        crate::stored_exprs::Stored::leaves(&mut e.clone(), &mut |leaf| {
+            if let pgmem_ir::Leaf::String(s) = leaf {
+                by_oid |= crate::reg::stored_oid(s).is_some();
+            }
+        });
+        if !by_oid
+            && crate::deparse::columns_read(catalog, &old, e).contains(&slot)
             && let Some(read) = crate::deparse::reread(catalog, &old, e)
         {
             *e = read;

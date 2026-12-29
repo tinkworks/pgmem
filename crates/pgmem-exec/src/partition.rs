@@ -1535,13 +1535,9 @@ pub(crate) fn exec_update(
 ) -> SqlResult<QueryResult> {
     // RETURNING bound over the root (its columns, system columns, FROM, old / new): moved rows
     // are evaluated against it, with their FROM row.
-    let (columns, returning) = if u.returning.is_empty() {
-        (Vec::new(), Vec::new())
-    } else {
-        let mut plan = crate::bind::bind_update(binder, u, ctx)?;
-        crate::fold::update(&mut plan, &EvalCtx::new(txn, params, env, state))?;
-        (plan.returning_cols, plan.returning)
-    };
+    let mut plan = crate::bind::bind_update(binder, u, ctx)?;
+    crate::fold::update(&mut plan, &EvalCtx::new(txn, params, env, state))?;
+    let (columns, returning) = (plan.returning_cols, plan.returning);
     let alias = u.alias.clone().unwrap_or_else(|| u.table.base().to_owned());
     let set_columns: Vec<String> = u.assignments.iter().flat_map(|a| a.columns.iter().filter_map(|c| c.first().cloned())).collect();
     crate::triggers::root_statement(txn, root, Event::Update, TriggerTiming::Before, Some(&set_columns), env, state)?;
@@ -1812,13 +1808,9 @@ pub(crate) fn exec_delete(
     env: &SessionEnv,
     state: &StatementState,
 ) -> SqlResult<QueryResult> {
-    let columns = if d.returning.is_empty() {
-        Vec::new()
-    } else {
-        let mut plan = crate::bind::bind_delete(binder, d, ctx)?;
-        crate::fold::delete(&mut plan, &EvalCtx::new(txn, params, env, state))?;
-        plan.returning_cols
-    };
+    let mut plan = crate::bind::bind_delete(binder, d, ctx)?;
+    crate::fold::delete(&mut plan, &EvalCtx::new(txn, params, env, state))?;
+    let columns = plan.returning_cols;
     let alias = d.alias.clone().unwrap_or_else(|| d.table.base().to_owned());
     crate::triggers::root_statement(txn, root, Event::Delete, TriggerTiming::Before, None, env, state)?;
     let (hint, _) = crate::partition_prune::dml_hints(
