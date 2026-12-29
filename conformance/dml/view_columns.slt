@@ -1,0 +1,403 @@
+# INSERT, UPDATE and DELETE through views that show a column twice or compute one (#608)
+statement ok
+CREATE TABLE t (id int PRIMARY KEY, a int, b text DEFAULT 'dflt')
+
+statement ok
+INSERT INTO t VALUES (1, 1, 'x'), (2, 2, 'y'), (3, 3, 'z')
+
+statement ok
+CREATE TABLE s (id int, n int)
+
+statement ok
+INSERT INTO s VALUES (1, 10), (2, 20), (2, 5)
+
+statement ok
+CREATE VIEW d AS SELECT id, a AS p, a AS q FROM t
+
+statement ok
+UPDATE d SET p = 2 WHERE q = 1
+
+query rowsort
+UPDATE d SET p = 3 RETURNING *
+----
+id:int4 | p:int4 | q:int4
+2 | 3 | 3
+3 | 3 | 3
+1 | 3 | 3
+
+query rowsort
+UPDATE d SET q = id WHERE p = 3 RETURNING p, d.q, old.q AS old_q, new.q AS new_q, old.*
+----
+p:int4 | q:int4 | old_q:int4 | new_q:int4 | id:int4 | p:int4 | q:int4
+2 | 2 | 3 | 2 | 2 | 3 | 3
+3 | 3 | 3 | 3 | 3 | 3 | 3
+1 | 1 | 3 | 1 | 1 | 3 | 3
+
+query rowsort
+UPDATE d AS x SET q = x.q + x.p FROM s WHERE s.id = x.id AND x.q < 2 RETURNING x.*, s.n, *
+----
+id:int4 | p:int4 | q:int4 | n:int4 | id:int4 | p:int4 | q:int4 | id:int4 | n:int4
+1 | 2 | 2 | 10 | 1 | 2 | 2 | 1 | 10
+
+query rowsort
+UPDATE d SET q = t.a * 2 FROM t WHERE t.id = d.id AND d.q = 3 RETURNING d.*, t.a
+----
+id:int4 | p:int4 | q:int4 | a:int4
+3 | 6 | 6 | 3
+
+query rowsort
+UPDATE d SET p = p RETURNING d, old, (d).q, row_to_json(d)
+----
+d:d | old:d | q:int4 | row_to_json:json
+(2,2,2) | (2,2,2) | 2 | {"id":2,"p":2,"q":2}
+(1,2,2) | (1,2,2) | 2 | {"id":1,"p":2,"q":2}
+(3,6,6) | (3,6,6) | 6 | {"id":3,"p":6,"q":6}
+
+query rowsort
+WITH w AS (UPDATE d SET q = q RETURNING *) SELECT sum(p), sum(q) FROM w
+----
+sum:int8 | sum:int8
+10 | 10
+
+query rowsort
+INSERT INTO d (id, q) VALUES (7, 70) RETURNING *, old.q AS old_q, new.q AS new_q
+----
+id:int4 | p:int4 | q:int4 | old_q:int4 | new_q:int4
+7 | 70 | 70 | NULL | 70
+
+query rowsort
+INSERT INTO d (id, p) VALUES (7, 71) ON CONFLICT (id) DO UPDATE SET q = excluded.p + d.q + excluded.q RETURNING *
+----
+id:int4 | p:int4 | q:int4
+7 | 212 | 212
+
+query rowsort
+INSERT INTO d (id, p) VALUES (7, 71) ON CONFLICT (id) DO UPDATE SET q = 5 WHERE d.q < excluded.q RETURNING *
+----
+id:int4 | p:int4 | q:int4
+
+query rowsort
+DELETE FROM d WHERE q = 212 RETURNING *
+----
+id:int4 | p:int4 | q:int4
+7 | 212 | 212
+
+# Both names are the one column of the table
+statement error 42601 multiple assignments to same column "a"
+UPDATE d SET p = 1, q = 2
+
+statement error 42601 multiple assignments to same column "p"
+UPDATE d SET p = 1, p = 2
+
+statement error 42601 multiple assignments to same column "a"
+INSERT INTO d VALUES (8, 1, 2)
+
+statement error 42701 column "p" specified more than once
+INSERT INTO d (id, p, p) VALUES (8, 1, 2)
+
+statement error 42703 column "a" does not exist
+UPDATE d SET p = 1 WHERE a = 1
+
+statement error 42703 column "ctid" does not exist
+UPDATE d SET p = 1 WHERE ctid IS NOT NULL
+
+statement error 42703 column "tableoid" does not exist
+DELETE FROM d RETURNING tableoid
+
+statement error 42P01 invalid reference to FROM-clause entry for table "d"
+UPDATE d AS x SET p = 1 WHERE d.q = 1
+
+# Computed columns, one of them a subquery
+statement ok
+CREATE VIEW c AS SELECT id, a, a * 2 AS dbl, (SELECT sum(n) FROM s WHERE s.id = t.id) AS tot, 'k' AS k, upper(b) AS ub, b FROM t
+
+query rowsort
+UPDATE c SET a = dbl WHERE dbl = 12 RETURNING *
+----
+id:int4 | a:int4 | dbl:int4 | tot:int8 | k:text | ub:text | b:text
+3 | 12 | 24 | NULL | k | Z | z
+
+query rowsort
+UPDATE c SET a = a + 1 WHERE tot = 10 RETURNING id, old.dbl AS old_dbl, new.dbl AS new_dbl, old.tot, c
+----
+id:int4 | old_dbl:int4 | new_dbl:int4 | tot:int8 | c:c
+1 | 4 | 6 | 10 | (1,3,6,10,k,X,x)
+
+query rowsort
+UPDATE c SET a = (SELECT max(s.n) + c.dbl FROM s WHERE s.n < c.tot) WHERE id = 2 RETURNING *
+----
+id:int4 | a:int4 | dbl:int4 | tot:int8 | k:text | ub:text | b:text
+2 | 24 | 48 | 25 | k | Y | y
+
+query rowsort
+UPDATE c SET a = 1 WHERE EXISTS (SELECT 1 FROM s WHERE s.id = c.id AND c.dbl > (SELECT min(n) + c.tot * 0 FROM s)) RETURNING *, (SELECT c.tot + c.dbl) AS both
+----
+id:int4 | a:int4 | dbl:int4 | tot:int8 | k:text | ub:text | b:text | both:int8
+2 | 1 | 2 | 25 | k | Y | y | 27
+1 | 1 | 2 | 10 | k | X | x | 12
+
+query rowsort
+INSERT INTO c (id, a) VALUES (9, 90) RETURNING *, old.k AS old_k, new.k AS new_k, old.dbl AS old_dbl, old.tot AS old_tot
+----
+id:int4 | a:int4 | dbl:int4 | tot:int8 | k:text | ub:text | b:text | old_k:text | new_k:text | old_dbl:int4 | old_tot:int8
+9 | 90 | 180 | NULL | k | DFLT | dflt | NULL | k | NULL | NULL
+
+query rowsort
+INSERT INTO c (id, a) VALUES (9, 91) ON CONFLICT (id) DO UPDATE SET a = excluded.dbl + c.dbl, b = excluded.k || excluded.ub WHERE c.k = 'k' RETURNING *, old.dbl AS old_dbl
+----
+id:int4 | a:int4 | dbl:int4 | tot:int8 | k:text | ub:text | b:text | old_dbl:int4
+9 | 362 | 724 | NULL | k | KDFLT | kDFLT | 180
+
+query rowsort
+DELETE FROM c WHERE k = 'k' AND ub = 'KDFLT' RETURNING *, old.k AS old_k, new.k AS new_k, new.dbl AS new_dbl
+----
+id:int4 | a:int4 | dbl:int4 | tot:int8 | k:text | ub:text | b:text | old_k:text | new_k:text | new_dbl:int4
+9 | 362 | 724 | NULL | k | KDFLT | kDFLT | k | NULL | NULL
+
+query rowsort
+DELETE FROM c USING s WHERE s.id = c.id AND c.dbl < s.n AND c.tot = 10 RETURNING c.*, s.*
+----
+id:int4 | a:int4 | dbl:int4 | tot:int8 | k:text | ub:text | b:text | id:int4 | n:int4
+1 | 1 | 2 | 10 | k | X | x | 1 | 10
+
+statement error 0A000 cannot update column "dbl" of view "c"
+UPDATE c SET dbl = 1
+
+# A view of that view, with conditions on computed columns
+statement ok
+CREATE VIEW cc AS SELECT k AS kk, dbl + 1 AS d1, a AS aa, a AS ab, id, tot FROM c WHERE dbl >= 0 WITH CHECK OPTION
+
+query rowsort
+UPDATE cc SET ab = d1 WHERE d1 > 0 AND kk = 'k' RETURNING *, old.d1 AS old_d1, cc.ab AS cc_ab
+----
+kk:text | d1:int4 | aa:int4 | ab:int4 | id:int4 | tot:int8 | old_d1:int4 | cc_ab:int4
+k | 51 | 25 | 25 | 3 | NULL | 25 | 25
+k | 7 | 3 | 3 | 2 | 25 | 3 | 3
+
+statement error 44000 new row violates check option for view "cc"
+UPDATE cc SET ab = -1
+
+statement error 44000 new row violates check option for view "cc"
+INSERT INTO cc (id, aa) VALUES (20, -1)
+
+query rowsort
+INSERT INTO cc (id, aa) VALUES (20, 1) RETURNING *
+----
+kk:text | d1:int4 | aa:int4 | ab:int4 | id:int4 | tot:int8
+k | 3 | 1 | 1 | 20 | NULL
+
+statement error 42703 column "dbl" does not exist
+UPDATE cc SET aa = 1 WHERE dbl = 1
+
+query rowsort
+DELETE FROM cc WHERE aa = 1 AND d1 = 3 RETURNING *
+----
+kk:text | d1:int4 | aa:int4 | ab:int4 | id:int4 | tot:int8
+k | 3 | 1 | 1 | 20 | NULL
+
+# System columns and whole rows as columns
+statement ok
+CREATE VIEW sy AS SELECT id, a, tableoid::regclass::text AS tt, t AS r FROM t WHERE tableoid::regclass::text = 't' WITH CHECK OPTION
+
+query rowsort
+INSERT INTO sy (id, a) VALUES (30, 1) ON CONFLICT (id) DO UPDATE SET a = 5 RETURNING id, tt, r, old.tt AS old_tt
+----
+id:int4 | tt:text | r:t | old_tt:text
+30 | t | (30,1,dflt) | NULL
+
+query rowsort
+INSERT INTO sy (id, a) VALUES (30, 1) ON CONFLICT (id) DO UPDATE SET a = 6 WHERE sy.tt = 't' RETURNING id, a, tt, old.tt AS old_tt
+----
+id:int4 | a:int4 | tt:text | old_tt:text
+30 | 6 | t | t
+
+query rowsort
+UPDATE sy SET a = 9 WHERE (r).id = 30 RETURNING *
+----
+id:int4 | a:int4 | tt:text | r:t
+30 | 9 | t | (30,9,dflt)
+
+query rowsort
+DELETE FROM sy WHERE (r).a = 9 RETURNING *
+----
+id:int4 | a:int4 | tt:text | r:t
+30 | 9 | t | (30,9,dflt)
+
+# Names that are other columns of the table
+statement ok
+CREATE VIEW sw AS SELECT a AS id, id AS a, a AS id2 FROM t
+
+query rowsort
+UPDATE sw SET id2 = 13 WHERE a = 3 AND id2 = id RETURNING *
+----
+id:int4 | a:int4 | id2:int4
+13 | 3 | 13
+
+# A view that returns a set cannot be written
+statement ok
+CREATE VIEW sr AS SELECT id, a, generate_series(1, 2) AS g FROM t
+
+statement error 55000 cannot update view "sr"
+UPDATE sr SET a = 1
+
+# A view without columns
+statement ok
+CREATE TABLE e (x int)
+
+statement ok
+INSERT INTO e VALUES (1)
+
+statement ok
+CREATE VIEW ev AS SELECT FROM e
+
+statement error 42703 column "x" does not exist
+DELETE FROM ev WHERE x = 1
+
+statement ok
+DELETE FROM ev WHERE ev IS NULL
+
+query rowsort
+SELECT count(*) FROM e
+----
+count:int8
+0
+
+# Generated columns
+statement ok
+CREATE TABLE g (id int, a int, st int GENERATED ALWAYS AS (a + 1) STORED, vt int GENERATED ALWAYS AS (a + 2) VIRTUAL)
+
+statement ok
+CREATE VIEW gv AS SELECT id, a, vt, vt AS vt2, vt * 10 AS vv, st AS st2 FROM g
+
+query rowsort
+INSERT INTO gv (id, a) VALUES (1, 1) RETURNING *, old.vv AS old_vv, new.vv AS new_vv
+----
+id:int4 | a:int4 | vt:int4 | vt2:int4 | vv:int4 | st2:int4 | old_vv:int4 | new_vv:int4
+1 | 1 | 3 | 3 | 30 | 2 | NULL | 30
+
+query rowsort
+UPDATE gv SET a = 5 WHERE vv = 30 AND st2 = 2 AND vt2 = 3 RETURNING *, old.vv AS old_vv, old.vt2 AS old_vt2
+----
+id:int4 | a:int4 | vt:int4 | vt2:int4 | vv:int4 | st2:int4 | old_vv:int4 | old_vt2:int4
+1 | 5 | 7 | 7 | 70 | 6 | 30 | 3
+
+query rowsort
+DELETE FROM gv WHERE vv = 70 RETURNING *
+----
+id:int4 | a:int4 | vt:int4 | vt2:int4 | vv:int4 | st2:int4
+1 | 5 | 7 | 7 | 70 | 6
+
+# An inheritance parent, whose child has its columns in another order
+statement ok
+CREATE TABLE p (k int, a int)
+
+statement ok
+CREATE TABLE ch (x int, a int, k int)
+
+statement ok
+ALTER TABLE ch INHERIT p
+
+statement ok
+INSERT INTO p VALUES (1, 1)
+
+statement ok
+INSERT INTO ch VALUES (0, 2, 2)
+
+statement ok
+CREATE VIEW pv AS SELECT *, a AS n, a * 10 AS t10, p AS r FROM p
+
+query rowsort
+UPDATE pv SET n = n + 1 WHERE t10 >= 10 RETURNING *, old.t10 AS old_t10, new.n AS new_n
+----
+k:int4 | a:int4 | n:int4 | t10:int4 | r:p | old_t10:int4 | new_n:int4
+1 | 2 | 2 | 20 | (1,2) | 10 | 2
+2 | 3 | 3 | 30 | (2,3) | 20 | 3
+
+query rowsort
+DELETE FROM pv WHERE n = 3 RETURNING *, pv
+----
+k:int4 | a:int4 | n:int4 | t10:int4 | r:p | pv:pv
+2 | 3 | 3 | 30 | (2,3) | (2,3,3,30,"(2,3)")
+
+# Functions keep the columns when they are renamed
+statement ok
+CREATE FUNCTION bump(i int) RETURNS SETOF int LANGUAGE sql BEGIN ATOMIC UPDATE d SET q = q + 1 WHERE q = i RETURNING q; END
+
+statement ok
+CREATE FUNCTION doubled(i int) RETURNS SETOF int LANGUAGE sql BEGIN ATOMIC UPDATE c SET a = a WHERE dbl = i RETURNING dbl; END
+
+statement ok
+ALTER TABLE t RENAME a TO a9
+
+statement ok
+ALTER TABLE t ADD COLUMN a int DEFAULT 77
+
+query rowsort
+SELECT * FROM bump(13)
+----
+bump:int4
+14
+
+query rowsort
+SELECT * FROM doubled(28)
+----
+doubled:int4
+28
+
+query rowsort
+UPDATE d SET q = 2 WHERE q = 14 RETURNING *
+----
+id:int4 | p:int4 | q:int4
+3 | 2 | 2
+
+# Privileges are those of the view's column that is named
+statement ok
+CREATE ROLE view_twice
+
+statement ok
+GRANT SELECT (id, q), UPDATE (q), INSERT (id, p) ON d TO view_twice
+
+statement ok
+GRANT SELECT (dbl), UPDATE (a) ON c TO view_twice
+
+statement ok
+SET ROLE view_twice
+
+statement ok
+UPDATE d SET q = 5 WHERE q = 1
+
+statement error 42501 permission denied for view d
+UPDATE d SET p = 5 WHERE q = 1
+
+statement error 42501 permission denied for view d
+UPDATE d SET q = 5 WHERE p = 1
+
+statement error 42501 permission denied for view d
+UPDATE d SET q = 5 RETURNING *
+
+statement ok
+INSERT INTO d (id, p) VALUES (3, 2) ON CONFLICT (id) DO UPDATE SET q = 7
+
+statement error 42501 permission denied for view d
+INSERT INTO d (id, p) VALUES (3, 2) ON CONFLICT (id) DO UPDATE SET p = 7
+
+statement error 42501 permission denied for view d
+INSERT INTO d (id, q) VALUES (40, 2)
+
+query rowsort
+UPDATE c SET a = 1 WHERE dbl = 14 RETURNING dbl
+----
+dbl:int4
+2
+
+statement error 42501 permission denied for view c
+UPDATE c SET a = 1 WHERE a = 1
+
+statement ok
+RESET ROLE
+
+statement ok
+DROP OWNED BY view_twice
+
+statement ok
+DROP ROLE view_twice
