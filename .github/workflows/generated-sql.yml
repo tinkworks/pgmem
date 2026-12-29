@@ -36,7 +36,7 @@ env:
 jobs:
   generated-sql:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
     services:
       postgres:
         image: postgres:18
@@ -70,7 +70,7 @@ jobs:
       - name: speed since the last nightly run
         if: ${{ !cancelled() && (github.event_name == 'schedule' || inputs.since) }}
         continue-on-error: true
-        timeout-minutes: 75
+        timeout-minutes: 45
         run: |
           base=$SINCE
           if [[ -z "$base" ]]; then
