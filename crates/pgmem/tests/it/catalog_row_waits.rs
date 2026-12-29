@@ -13,6 +13,7 @@ const SETUP: &str = "CREATE SCHEMA sc; CREATE TYPE co AS (a int, b int); CREATE 
     CREATE TABLE u (i int PRIMARY KEY); CREATE VIEW v AS SELECT i, j FROM t; CREATE SEQUENCE s; \
     CREATE TABLE par (i int) PARTITION BY LIST (i); CREATE TABLE part (i int); \
     CREATE FUNCTION f(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 1'; \
+    CREATE FUNCTION fc() RETURNS co LANGUAGE sql AS 'SELECT ROW(1, 2)::co'; \
     CREATE FUNCTION trig() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; \
     ALTER TABLE t ADD CONSTRAINT unchecked CHECK (i > 0) NOT VALID";
 
@@ -300,4 +301,87 @@ fn a_constraint_and_a_new_column_with_the_domain_inside_wait_for_each_other() {
         let end = end.and(w.join().batch_execute("COMMIT").map_err(|e| sqlstate(&e)));
         assert_eq!(end.err().unwrap_or_default(), code, "A `{a}`, B `{b}`");
     }
+}
+
+/// A definition that reads an attribute keeps the type's relation from being altered. One that comes second waits before it looks for the attribute.
+#[test]
+fn a_definition_that_reads_an_attribute_and_a_change_of_its_type_wait_for_each_other() {
+    const RENAME: &str = "ALTER TYPE co RENAME ATTRIBUTE a TO z";
+    const DROP: &str = "ALTER TYPE co DROP ATTRIBUTE a";
+    const OTHER: &str = "ALTER TYPE co RENAME ATTRIBUTE b TO y";
+    for read in [
+        "CREATE VIEW n AS SELECT (NULL::co).a",
+        "CREATE FUNCTION n(c co) RETURNS int LANGUAGE sql RETURN (c).a",
+        "CREATE DOMAIN n AS co CHECK ((value).a > 0)",
+        "CREATE INDEX n ON u (((NULL::co).a + i))",
+        "ALTER TABLE u ADD CONSTRAINT n CHECK ((NULL::co).a > i)",
+        "CREATE POLICY n ON u USING ((NULL::co).a = i)",
+        "CREATE STATISTICS n ON i, ((NULL::co).a) FROM u",
+        "CREATE TRIGGER n BEFORE INSERT ON u FOR EACH ROW WHEN ((NULL::co).a = 1) EXECUTE FUNCTION trig()",
+        "CREATE RULE n AS ON INSERT TO u WHERE (NULL::co).a = 1 DO ALSO NOTHING",
+        "CREATE TABLE n (x co CHECK ((x).a > 0))",
+        "CREATE SCHEMA n CREATE VIEW v AS SELECT (NULL::co).a",
+        "DO $$BEGIN CREATE VIEW n AS SELECT (NULL::co).a; END$$",
+    ] {
+        check(&[(RENAME, read, true, "42703"), (DROP, read, true, "42703"), (OTHER, read, true, "")]);
+        check(&[(OTHER, read, true, ""), (read, OTHER, true, ""), (read, DROP, true, "2BP01")]);
+    }
+    check(&[
+        // Nothing is read.
+        ("CREATE VIEW n AS SELECT count(*) FROM fc()", RENAME, false, ""),
+        // A row type.
+        ("ALTER TABLE u RENAME i TO z", "CREATE VIEW n AS SELECT (NULL::u).i", true, "42703"),
+        ("CREATE VIEW n AS SELECT (NULL::u).i", "ALTER TABLE u ADD k int", true, ""),
+        // The name is another attribute's by then, or the type's name is gone after it was looked up.
+        ("ALTER TYPE co RENAME ATTRIBUTE a TO z; ALTER TYPE co RENAME ATTRIBUTE b TO a", "CREATE VIEW n AS SELECT (NULL::co).a", true, ""),
+        ("ALTER TYPE co RENAME TO co2", "CREATE VIEW n AS SELECT (NULL::co).a", true, ""),
+    ]);
+}
+
+/// A statement that starts over because of changed attributes leaves nothing of its first attempt: no sequence, row,
+/// notice, object or lock, and what the transaction did before it stays.
+#[test]
+fn a_definition_that_starts_over_is_undone_first() {
+    let (db, mut a) = setup();
+    let mut b = db.connect();
+    a.batch_execute(SETUP).expect("setup");
+    b.batch_execute("BEGIN; CREATE TABLE mine (i int); INSERT INTO mine VALUES (1); INSERT INTO u VALUES (5)").expect("B");
+    a.batch_execute("BEGIN; ALTER TYPE co RENAME ATTRIBUTE b TO y").expect("A");
+    let w = spawn(
+        b,
+        "DO $$BEGIN \
+            INSERT INTO mine VALUES (2); \
+            CREATE TABLE n (id serial PRIMARY KEY, x co DEFAULT ROW(3, 4), CHECK ((x).a > 0)); \
+            ALTER TABLE mine ADD s serial, ADD CHECK ((ROW(i, 2)::co).a > 0); \
+            INSERT INTO n DEFAULT VALUES; \
+         END$$",
+    );
+    assert_eq!(w.outcome_within(Duration::from_millis(150)), None, "B waits");
+    a.batch_execute("COMMIT").expect("A commits");
+    w.outcome().expect("B");
+    let mut b = w.join();
+    let count = |c: &mut Client, sql: &str| c.query_one(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}")).get::<_, i64>(0);
+    b.batch_execute("COMMIT").expect("B commits");
+    assert_eq!(count(&mut a, "SELECT count(*) FROM pg_class WHERE relkind = 'S' AND relname <> 's'"), 2);
+    assert_eq!(count(&mut a, "SELECT sum(i * 10 + s) FROM mine"), 33);
+    assert_eq!(count(&mut a, "SELECT sum(id * 100 + (x).a * 10 + (x).y) FROM n"), 134);
+    assert_eq!(count(&mut a, "SELECT count(*) FROM u"), 1);
+}
+
+/// The attempt that was undone had created a table: the transaction keeps no lock on it.
+#[test]
+fn an_undone_attempt_leaves_no_lock() {
+    let (db, mut a) = setup();
+    let mut b = db.connect();
+    a.batch_execute(SETUP).expect("setup");
+    b.batch_execute("BEGIN").expect("B");
+    a.batch_execute("BEGIN; ALTER TYPE co RENAME ATTRIBUTE b TO y").expect("A");
+    let w = spawn(b, "CREATE TABLE n (id serial PRIMARY KEY, x co, CHECK ((x).a > 0))");
+    assert_eq!(w.outcome_within(Duration::from_millis(150)), None, "B waits");
+    a.batch_execute("COMMIT").expect("A commits");
+    w.outcome().expect("B");
+    let mut b = w.join();
+    let sql = "SELECT count(*) FROM pg_locks l WHERE locktype = 'relation' AND pid = pg_backend_pid() \
+        AND NOT EXISTS (SELECT FROM pg_class WHERE oid = l.relation)";
+    assert_eq!(b.query_one(sql, &[]).expect("locks").get::<_, i64>(0), 0);
 }

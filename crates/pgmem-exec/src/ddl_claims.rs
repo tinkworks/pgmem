@@ -155,12 +155,11 @@ fn updated_rows(before: &Catalog, after: &Catalog) -> BTreeSet<CatalogRow> {
 }
 
 /// After the statement ran on `before`: waits for the transactions that created a name it created
-/// or changed a catalog row it changed, or dropped an object it uses, and fails if they committed.
+/// or changed a catalog row it changed, and fails if they committed.
 pub fn claim_changes(before: &Catalog, txn: &Txn) -> SqlResult<()> {
     if txn.catalog_base().is_none() {
         return Ok(());
     }
-    crate::object_locks::after(before, txn)?;
     let after = txn.catalog();
     let names = after.new_names(before);
     let rows = updated_rows(before, after);
@@ -272,8 +271,10 @@ pub(crate) fn await_relation_row(txn: &Txn, relation: Oid) -> SqlResult<()> {
     txn.await_key(&std::sync::Arc::new((0, index.into(), key)))
 }
 
-/// The locks a DDL statement that ran on `before` keeps on what it created.
+/// The locks a DDL statement that ran on `before` keeps on what its definitions use and on what it created. The
+/// former may restart the statement: what it created would be locked under an OID that is gone then.
 pub fn lock_created(stmt: &Statement, before: &Catalog, txn: &Txn) -> SqlResult<()> {
+    crate::object_locks::after(before, txn)?;
     for table in updated_in_place(stmt, before, txn.catalog()) {
         await_relation_row(txn, table)?;
     }

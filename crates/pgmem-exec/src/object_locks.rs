@@ -13,7 +13,7 @@ use crate::catalog_views::{
     self as views, COLLATION_CLASS_OID, NAMESPACE_CLASS_OID, PROC_CLASS_OID, TYPE_CLASS_OID, rule_objects, trigger_when_users,
 };
 use crate::lock_levels::{ACCESS_EXCLUSIVE, ACCESS_SHARE, ROW_EXCLUSIVE, SHARE};
-use pgmem_catalog::{Catalog, Oid, SubtypeDiff, TableDef, TypeDef, TypeDefKind};
+use pgmem_catalog::{Catalog, FuncReturn, Oid, SubtypeDiff, TableDef, TypeDef, TypeDefKind};
 use pgmem_ir::{self as ir, ObjectType, Statement};
 use pgmem_storage::Txn;
 use pgmem_storage::locks::{RelationLock, TableLockMode};
@@ -153,6 +153,15 @@ fn rowtype(catalog: &Catalog, oid: Oid) -> Option<Oid> {
     Some(views::rowtype_oid_of(oid)).filter(|ty| views::rowtype_relation(catalog, *ty).is_some())
 }
 
+/// The relation whose columns are the attributes of the composite or row type `oid`.
+fn relation_of(catalog: &Catalog, oid: Oid) -> Option<Oid> {
+    match catalog.type_by_oid(oid).map(|t| &t.kind) {
+        Some(TypeDefKind::Composite { relid, .. }) => Some(*relid),
+        Some(_) => None,
+        None => views::rowtype_relation(catalog, oid).map(|(relation, _)| relation),
+    }
+}
+
 /// Whether `oid` is a type of `catalog`, or a relation's row type.
 fn is_type(catalog: &Catalog, oid: Oid) -> bool {
     catalog.type_by_oid(oid).is_some() || views::rowtype_relation(catalog, oid).is_some()
@@ -225,11 +234,11 @@ pub(crate) fn after(before: &Catalog, txn: &Txn) -> SqlResult<()> {
     let uses = Uses::of(now, &defs);
     // The relation of a type is locked in the order of the statements that drop it: a table before its row type,
     // a composite type before its relation. A statement that waited for new attributes starts over with them.
-    let locker = txn.locker();
-    let mut relations = uses.rowtypes.difference(&had.rowtypes).copied().collect::<Vec<_>>();
+    let mut relations: BTreeSet<Oid> = uses.rowtypes.difference(&had.rowtypes).copied().collect();
+    relations.extend(uses.read.difference(&had.read));
     relations.retain(|oid| base.relation_by_oid(*oid).is_some() || base.composite_by_relid(*oid).is_some());
     let (composites, tables): (Vec<Oid>, Vec<Oid>) = relations.into_iter().partition(|oid| base.composite_by_relid(*oid).is_some());
-    tables.into_iter().try_for_each(|oid| locker.lock(oid, ACCESS_SHARE))?;
+    tables.into_iter().try_for_each(|oid| lock_attributes(txn, base, oid))?;
     for (oid, mode) in uses.objects.difference(&had.objects) {
         let Some(what) = kind(base, *oid) else { continue };
         txn.lock_relation(*oid, *mode)?;
@@ -237,7 +246,36 @@ pub(crate) fn after(before: &Catalog, txn: &Txn) -> SqlResult<()> {
             return Err(SqlError::new(code::UNDEFINED_OBJECT, format!("referenced {what} was concurrently dropped")));
         }
     }
-    composites.into_iter().try_for_each(|oid| locker.lock(oid, ACCESS_SHARE))
+    composites.into_iter().try_for_each(|oid| lock_attributes(txn, base, oid))
+}
+
+/// Locks the relation of a composite or row type whose attributes a definition made on top of `base` uses. If another
+/// transaction has changed them, the statement starts over with those the type has now. After a rename of the type
+/// it goes on: it has looked the name up.
+fn lock_attributes(txn: &Txn, base: &Catalog, relation: Oid) -> SqlResult<()> {
+    txn.lock_relation(relation, ACCESS_SHARE)?;
+    let committed = txn.committed_catalog();
+    let changed = match (attributes(base, relation), attributes(&committed, relation)) {
+        (Some(had), Some(has)) => had != has,
+        // What is gone is reported by the lock on its type.
+        _ => false,
+    };
+    if changed { txn.restart_definitions() } else { Ok(()) }
+}
+
+/// The columns of a table, view or composite type: number, name and type.
+fn attributes(catalog: &Catalog, relation: Oid) -> Option<Vec<(u32, String, Type, i32)>> {
+    if let Some(ty) = catalog.composite_by_relid(relation) {
+        let TypeDefKind::Composite { fields, .. } = &ty.kind else { return None };
+        return Some(fields.iter().map(|f| (f.id, f.name.clone(), f.ty.clone(), f.typmod)).collect());
+    }
+    if let Some(t) = catalog.table_by_oid(relation) {
+        let number = |i: usize| u32::try_from(i).unwrap_or(u32::MAX);
+        return Some(t.live_columns().map(|(i, c)| (number(i), c.name.clone(), c.ty.clone(), c.typmod)).collect());
+    }
+    let view = catalog.views().find(|v| v.oid == relation)?;
+    let columns = (0u32..).zip(view.columns.iter().zip(&view.column_types));
+    Some(columns.map(|(i, (name, (ty, typmod)))| (i, name.clone(), ty.clone(), *typmod)).collect())
 }
 
 /// What the object is called, if `catalog` has it.
@@ -258,8 +296,11 @@ fn kind(catalog: &Catalog, oid: Oid) -> Option<&'static str> {
 struct Uses {
     objects: BTreeSet<(Oid, TableLockMode)>,
     /// The tables, views and composite types' relations whose rows are, or are part of, the values of a column
-    /// (`CheckAttributeType`).
+    /// (`CheckAttributeType`) or of a constant.
     rowtypes: BTreeSet<Oid>,
+    /// Those a column of which an expression reads as an attribute (`(x).a`). A column of a function in FROM is not
+    /// among them: a change of the attribute does not find it either (#640), so the merge has to refuse one of the two.
+    read: BTreeSet<Oid>,
 }
 
 impl Uses {
@@ -286,6 +327,9 @@ impl Uses {
             out.schema(catalog, &f.schema, USE);
             crate::typeddl::signature_types(f).into_iter().for_each(|ty| out.ty(catalog, ty));
             f.args.iter().filter_map(|a| a.default.as_ref()).for_each(|e| out.expr(catalog, e));
+            if let (Some(_), FuncReturn::Scalar(ty) | FuncReturn::SetOf(ty)) = (&f.sql_body, &f.ret) {
+                out.column(catalog, ty);
+            }
             for mut statement in f.sql_body.iter().flat_map(|b| &b.statements).cloned() {
                 statement.walk_leaves_mut(&mut |leaf| out.leaf(catalog, &leaf));
             }
@@ -322,6 +366,10 @@ impl Uses {
             exprs.borrow_mut().expr(catalog, e);
             None::<()>
         });
+        let attributes = crate::fielddeps::attribute_uses(defs, catalog);
+        out.read.extend(attributes.read.into_iter().filter_map(|ty| relation_of(catalog, ty)));
+        // PostgreSQL locks these only until it has the value: the change does not wait for the definition there.
+        attributes.written.iter().for_each(|ty| out.column(catalog, ty));
         out
     }
 

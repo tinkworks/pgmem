@@ -146,6 +146,7 @@ fn coerce_inner(b: &Binder, mut e: Expr, from: &Type, to: &Type, typmod: i32, co
     if let Type::Composite(oid) = to
         && *from == Type::Record
     {
+        b.note_written(to);
         return b.coerce_record(e, *oid, context, explicit);
     }
     // Any composite is a `record`.
@@ -1107,6 +1108,11 @@ impl Binder<'_> {
 
     /// Notes, for [`Self::field_reads`], that `field` is one of the composite type `ty`.
     pub(super) fn note_field(&self, ty: &Type, field: &str) {
+        if let Type::Composite(oid) = ty.base() {
+            self.note_attribute_use(|u| {
+                u.read.insert(oid);
+            });
+        }
         if let (0, Some(reads), Type::Composite(oid)) = (self.quiet.get(), self.field_reads.borrow_mut().as_mut(), ty.base()) {
             reads.insert(super::name_key(field), oid);
         }

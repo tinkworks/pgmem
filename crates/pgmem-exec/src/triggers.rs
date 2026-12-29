@@ -4,7 +4,7 @@
 
 use crate::after_triggers::{self, Collected, Origin};
 use crate::bind::dml::physical_scope;
-use crate::bind::{Binder, Clause, Ctx, Level, Scope};
+use crate::bind::{Binder, Clause, Ctx, Level, Scope, system_scope_cols};
 use crate::eval::{EvalCtx, StatementState};
 use crate::functions::Exec;
 use crate::plan::Row;
@@ -105,6 +105,9 @@ pub(crate) fn create_trigger(ct: &ir::CreateTrigger, txn: &mut Txn) -> SqlResult
     };
     let constraint = if ct.constraint { txn.catalog_mut().alloc_oid() } else { 0 };
     let when = ct.when.as_deref().map(|w| parse_when(&catalog, w)).transpose()?;
+    if let (Some(when), Some(table)) = (&when, catalog.table_by_oid(rel.oid())) {
+        check_when(&catalog, table, when)?;
+    }
     let when_functions = when.as_ref().and_then(|w| when_functions(&catalog, rel.oid(), w));
     let def = TriggerDef {
         oid: 0,
@@ -206,6 +209,24 @@ fn parse_when(catalog: &Catalog, when: &str) -> SqlResult<ir::Expr> {
     crate::usertypes::canonicalize_expr_type_names(&mut expr, catalog);
     crate::usertypes::qualify_expr_functions(&mut expr, catalog);
     Ok(expr)
+}
+
+/// Checks that the WHEN condition of a new trigger on `table` can be bound. Its text is not at its place in the
+/// statement, so errors have no position.
+fn check_when(catalog: &Catalog, table: &TableDef, when: &ir::Expr) -> SqlResult<()> {
+    let mut scope = Scope::default();
+    for row in ["new", "old"] {
+        scope.cols.extend(physical_scope(table, row).cols);
+        scope.cols.extend(system_scope_cols(row));
+    }
+    let level = Level::new(scope);
+    let binder = Binder::new(catalog, &[]);
+    let bound = binder.deferring_conversions(|| binder.bind_predicate(when, "WHEN", &Ctx::new(&level)));
+    match bound {
+        // What only pgmem cannot do fails when the trigger fires.
+        Err(e) if !matches!(e.code, code::FEATURE_NOT_SUPPORTED | code::INTERNAL_ERROR) => Err(e.without_position()),
+        _ => Ok(()),
+    }
 }
 
 /// The user functions the WHEN condition of a trigger on relation `rel` calls, each overload chosen

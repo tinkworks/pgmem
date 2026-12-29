@@ -537,7 +537,7 @@ impl Database {
             claims: std::cell::RefCell::new(Vec::new()),
             wait: WaitLimits::default(),
             stmt_undo: None,
-            stmt_dirty: false,
+            stmt_dirty: Dirty::No,
             stmt_claims: 0,
             undone: Arc::default(),
             lock_restart: Arc::default(),
@@ -807,7 +807,7 @@ struct Undone {
 #[derive(Debug)]
 pub struct OuterStatement {
     undo: Option<Vec<Undo>>,
-    dirty: bool,
+    dirty: Dirty,
     claims: usize,
     repeated: HashSet<Claim>,
 }
@@ -828,8 +828,8 @@ pub struct Txn {
     /// READ COMMITTED: the current statement's row changes, to undo them when it restarts
     /// ([`Txn::undo_statement`]).
     stmt_undo: Option<Vec<Undo>>,
-    /// The current statement made a change the undo log cannot reverse.
-    stmt_dirty: bool,
+    /// Whether the current statement made a change the undo log cannot reverse.
+    stmt_dirty: Dirty,
     /// `claims` length when the current statement started.
     stmt_claims: usize,
     /// What undone attempts of the current statement claimed.
@@ -920,7 +920,7 @@ impl Txn {
                 claims: std::cell::RefCell::new(Vec::new()),
                 wait: self.wait,
                 stmt_undo: (undoable && self.stmt_undo.is_some()).then(Vec::new),
-                stmt_dirty: false,
+                stmt_dirty: Dirty::No,
                 stmt_claims: 0,
                 undone: Arc::clone(&self.undone),
                 lock_restart: Arc::clone(&self.lock_restart),
@@ -1021,10 +1021,10 @@ impl Txn {
         let Some(mut fork) = self.side.get_mut().take() else { return };
         fork.settle();
         match (&mut self.stmt_undo, fork.stmt_undo.take()) {
-            (Some(log), Some(mut more)) if !fork.stmt_dirty => log.append(&mut more),
+            (Some(log), Some(mut more)) if fork.stmt_dirty.is_clean() => log.append(&mut more),
             // Functions' writes replace the changes wholesale: the statement can no longer be
             // undone row by row.
-            _ => self.stmt_dirty = true,
+            _ => self.stmt_dirty = Dirty::Yes,
         }
         self.changes = std::mem::take(&mut fork.changes);
         // A check that ran next to the copy noted it only here.
@@ -1371,7 +1371,10 @@ impl Txn {
     /// A mutable catalog for DDL. The first call copies the visible catalog.
     pub fn catalog_mut(&mut self) -> &mut Catalog {
         self.settle();
-        self.stmt_dirty = true;
+        if self.stmt_dirty.is_clean() {
+            let (catalog, version, base) = (self.catalog.clone(), self.catalog_base_version, self.catalog_base.clone());
+            self.stmt_dirty = Dirty::Catalog(Box::new(CatalogBefore { catalog, version, base }));
+        }
         self.own_catalog_rows.take();
         if self.catalog.is_none() {
             self.catalog_base_version = self.base.catalog_version;
@@ -1477,9 +1480,16 @@ impl Txn {
         self.replace_rows(table, true, f);
     }
 
+    /// Records the changes to `table`, before the statement replaces them as a whole.
+    fn log_table(&mut self, table: Oid) {
+        if let Some(log) = &mut self.stmt_undo {
+            log.push(Undo::Table(table, self.changes.get(&table).cloned().map(Box::new)));
+        }
+    }
+
     fn replace_rows(&mut self, table: Oid, equal: bool, mut f: impl FnMut(&mut Row)) {
         self.settle();
-        self.stmt_dirty = true;
+        self.log_table(table);
         let newest = !equal && self.isolation != Isolation::ReadCommitted;
         let rows = if equal { self.scan(table) } else { self.scan_to_rewrite(table) };
         let read = if newest { self.committed_version(table) } else { self.base.tables.get(&table).map_or(0, |d| d.version) };
@@ -1500,7 +1510,7 @@ impl Txn {
 
     pub fn truncate(&mut self, table: Oid) {
         self.settle();
-        self.stmt_dirty = true;
+        self.stmt_dirty = Dirty::Yes;
         let ch = self.changes.entry(table).or_default();
         ch.truncated = true;
         ch.relabeled = false;
@@ -1538,13 +1548,13 @@ impl Txn {
     /// Marks a table created by this transaction (no committed rows can be visible).
     pub fn created_table(&mut self, table: Oid) {
         self.settle();
-        self.stmt_dirty = true;
+        self.log_table(table);
         self.changes.entry(table).or_default().truncated = true;
     }
 
     pub fn savepoint(&mut self, name: &str) {
         self.settle();
-        self.stmt_dirty = true;
+        self.stmt_dirty = Dirty::Yes;
         self.savepoints.push(Savepoint {
             name: name.to_owned(),
             row_locks: self.held_rows.borrow().len(),
@@ -1579,7 +1589,7 @@ impl Txn {
         self.unchecked.set(sp.unchecked);
         self.seq_undo.undo_to(sp.seq_undo);
         self.savepoints.truncate(idx + 1);
-        self.stmt_dirty = true;
+        self.stmt_dirty = Dirty::Yes;
         let released: Vec<_> = self.held_rows.borrow_mut().drain(sp.row_locks..).collect();
         self.db.locks.release_rows(self.id, &released, &self.db.waits);
         let claims: Vec<_> = self.claims.borrow_mut().drain(sp.claims..).collect();
@@ -1848,11 +1858,12 @@ impl Txn {
 
     /// Restarts a statement that waited, while it can still be undone: its catalog is from before the wait.
     pub fn restart_after_wait(&self) -> SqlResult<()> {
-        if self.can_restart() {
-            self.lock_restart.store(true, Ordering::SeqCst);
-            return Err(SqlError::new(code::STATEMENT_RESTART, "statement restart after a lock wait"));
-        }
-        Ok(())
+        if self.can_restart() { Err(self.lock_wait_restart()) } else { Ok(()) }
+    }
+
+    fn lock_wait_restart(&self) -> SqlError {
+        self.lock_restart.store(true, Ordering::SeqCst);
+        SqlError::new(code::STATEMENT_RESTART, "statement restart after a lock wait")
     }
 
     /// The text keys of the index `index` of a system catalog (claimed with table 0) that other
@@ -2152,7 +2163,7 @@ impl Txn {
     /// for a lock, to run by the catalog as it is then.
     pub fn begin_restartable(&mut self) {
         self.stmt_undo = Some(Vec::new());
-        self.stmt_dirty = false;
+        self.stmt_dirty = Dirty::No;
         self.stmt_claims = self.claims.get_mut().len();
         lock(&self.undone).repeated.clear();
     }
@@ -2206,7 +2217,8 @@ impl Txn {
     /// calling statement's, which can be undone if both can.
     pub fn end_nested(&mut self, outer: OuterStatement) {
         let inner = self.stmt_undo.take();
-        self.stmt_dirty |= outer.dirty || inner.is_none();
+        let clean = self.stmt_dirty.is_clean() && inner.is_some();
+        self.stmt_dirty = if clean { outer.dirty } else { Dirty::Yes };
         self.stmt_undo = outer.undo;
         self.stmt_claims = outer.claims;
         if let (Some(log), Some(mut more)) = (&mut self.stmt_undo, inner) {
@@ -2216,13 +2228,19 @@ impl Txn {
 
     /// Whether a statement that meets a concurrent change now can be undone and rerun.
     pub fn can_restart(&self) -> bool {
-        self.stmt_undo.is_some() && !self.stmt_dirty
+        self.stmt_undo.is_some() && self.stmt_dirty.is_clean()
+    }
+
+    /// [`Txn::restart_after_wait`] for a statement that has changed definitions: it restarts if it changed nothing
+    /// else, with the catalog from before it.
+    pub fn restart_definitions(&self) -> SqlResult<()> {
+        if self.stmt_undo.is_none() || matches!(self.stmt_dirty, Dirty::Yes) { Ok(()) } else { Err(self.lock_wait_restart()) }
     }
 
     /// Undoes the current statement's row changes so it can rerun after a concurrent change,
     /// keeping its locks (as Postgres keeps the locks its EvalPlanQual re-check took). False
-    /// when it cannot: the statement changed the catalog, truncated,
-    /// set a savepoint or let functions write ([`Txn::with_side`]).
+    /// when it cannot: the statement truncated, set a savepoint or let functions write
+    /// ([`Txn::with_side`]), or changed the catalog and does not restart by [`Txn::restart_definitions`].
     pub fn undo_statement(&mut self) -> bool {
         // Unsettled function writes belong to this statement: dropping them undoes them.
         if let Some(mut fork) = self.side.get_mut().take() {
@@ -2231,8 +2249,16 @@ impl Txn {
             self.claims.get_mut().append(fork.claims.get_mut());
         }
         let Some(log) = self.stmt_undo.take() else { return false };
-        if self.stmt_dirty {
-            return false;
+        match std::mem::take(&mut self.stmt_dirty) {
+            Dirty::No => {}
+            Dirty::Catalog(before) if self.lock_restart.load(Ordering::SeqCst) => {
+                (self.catalog, self.catalog_base_version, self.catalog_base) = (before.catalog, before.version, before.base);
+                self.own_catalog_rows.take();
+            }
+            dirty => {
+                self.stmt_dirty = dirty;
+                return false;
+            }
         }
         // What it claimed stays claimed ([`Undone`]).
         let claims = self.claims.get_mut();
@@ -2245,6 +2271,8 @@ impl Txn {
                         ch.remove_inserted(id);
                     }
                 }
+                Undo::Table(t, Some(before)) => drop(self.changes.insert(t, *before)),
+                Undo::Table(t, None) => drop(self.changes.remove(&t)),
                 Undo::Deleted(t, id, Some(row)) => self.changes.entry(t).or_default().insert(id, row),
                 Undo::Deleted(t, id, None) => {
                     if let Some(ch) = self.changes.get_mut(&t) {
@@ -2399,9 +2427,35 @@ impl Locker {
 /// A row change of the current statement, as [`Txn::undo_statement`] reverses it.
 #[derive(Debug)]
 enum Undo {
+    /// The changes to a table before the statement replaced them ([`Txn::log_table`]).
+    Table(Oid, Option<Box<TableChanges>>),
     Inserted(Oid, RowId),
     /// A deleted row id, with the row when the transaction had inserted it itself.
     Deleted(Oid, RowId, Option<Row>),
+}
+
+/// What the current statement changed that its undo log cannot reverse.
+#[derive(Debug, Default)]
+enum Dirty {
+    #[default]
+    No,
+    /// Only the transaction's catalog, which was this.
+    Catalog(Box<CatalogBefore>),
+    Yes,
+}
+
+impl Dirty {
+    fn is_clean(&self) -> bool {
+        matches!(self, Dirty::No)
+    }
+}
+
+/// The catalog of a [`Txn`] when a statement first changed it.
+#[derive(Debug)]
+struct CatalogBefore {
+    catalog: Option<Catalog>,
+    version: u64,
+    base: Option<Arc<Catalog>>,
 }
 
 /// The outcome of [`Txn::lock_version`].

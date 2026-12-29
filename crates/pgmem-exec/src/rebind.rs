@@ -288,3 +288,20 @@ fn returns(b: &Binder, s: &Statement, ret: &FuncReturn) -> SqlResult<()> {
     let types: Vec<Type> = bound.columns.into_iter().map(|c| c.ty).collect();
     check_constants(b, &bound.rel, &types, &targets)
 }
+
+/// Whether a `ROW` that the last statement of a new function returns fits the function's composite type
+/// (`check_sql_fn_retval`).
+pub(crate) fn check_returned_row(b: &Binder, s: &Statement, ret: &FuncReturn) -> SqlResult<()> {
+    let (Statement::Query(q), FuncReturn::Scalar(ty) | FuncReturn::SetOf(ty)) = (s, ret) else { return Ok(()) };
+    if !matches!(ty.base(), Type::Composite(_)) || crate::statement::leading_with(s).is_some() {
+        return Ok(());
+    }
+    let top = Level::new(Scope::default());
+    // Its own errors are those of the body, which were reported.
+    match b.bind_query(q, &Ctx::new(&top)) {
+        Ok(bound) if matches!(bound.columns.as_slice(), [c] if c.ty == Type::Record) => {
+            check_constants(b, &bound.rel, &[Type::Record], std::slice::from_ref(ty))
+        }
+        _ => Ok(()),
+    }
+}
