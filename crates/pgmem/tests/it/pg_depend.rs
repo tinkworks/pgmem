@@ -310,7 +310,9 @@ fn views_depend_on_the_types_of_untyped_constants() {
     c.batch_execute(
         "CREATE TYPE mood AS ENUM ('ok', 'sad');
          CREATE TYPE pair AS (a int, b mood);
-         CREATE TABLE u (id int, m mood, ms mood[], p pair);",
+         CREATE DOMAIN whole AS int;
+         CREATE DOMAIN feeling AS mood;
+         CREATE TABLE u (id int, m mood, ms mood[], p pair, i whole, d feeling);",
     )
     .expect("schema");
     let cases: &[(&str, &[&str])] = &[
@@ -324,9 +326,18 @@ fn views_depend_on_the_types_of_untyped_constants() {
         ("SELECT ms::text AS x FROM (SELECT ms FROM u UNION ALL SELECT '{ok}') s", &["mood[]"]),
         ("SELECT (CASE WHEN id = 1 THEN m END)::text AS x FROM u", &["mood"]),
         ("SELECT coalesce(p, NULL)::text AS x FROM u", &["pair"]),
+        ("SELECT 1 AS x FROM u WHERE m IS DISTINCT FROM 'ok'", &["mood"]),
+        ("SELECT 1 AS x FROM u WHERE m IS DISTINCT FROM NULL::mood", &["mood"]),
+        ("SELECT 1 AS x FROM u WHERE (m, id) IS DISTINCT FROM (NULL, 1)", &["mood"]),
         // No constant has the type of the column.
         ("SELECT 1 AS x FROM u WHERE m = m", &[]),
         ("SELECT 1 AS x FROM u WHERE m IS NULL", &[]),
+        // A null test.
+        ("SELECT 1 AS x FROM u WHERE m IS DISTINCT FROM NULL", &[]),
+        ("SELECT 1 AS x FROM u WHERE m IS NOT DISTINCT FROM NULL", &[]),
+        ("SELECT 1 AS x FROM u WHERE NULL IS DISTINCT FROM m", &[]),
+        ("SELECT 1 AS x FROM u WHERE m IS DISTINCT FROM (NULL)", &[]),
+        ("SELECT 1 AS x FROM u WHERE ms IS DISTINCT FROM NULL", &[]),
         ("SELECT m::text AS x FROM (SELECT m FROM u UNION ALL SELECT m FROM u) s", &[]),
     ];
     for (query, want) in cases {
@@ -336,6 +347,16 @@ fn views_depend_on_the_types_of_untyped_constants() {
         let printed = rows(&mut c, "SELECT pg_get_viewdef('v'::regclass)").concat().concat();
         c.batch_execute(&format!("DROP VIEW v; CREATE VIEW v AS {printed}")).expect(&printed);
         assert_eq!(sorted_rows(&mut c, TYPES).concat(), *want, "{query}, printed as {printed}");
+        c.batch_execute("DROP VIEW v").expect("drop");
+    }
+    // `ELSE NULL` has the base type of a domain. Not made again from the definition, where pgmem prints the domain.
+    let domains: &[(&str, &[&str])] = &[
+        ("SELECT (CASE WHEN id = 1 THEN d END)::text AS x FROM u", &["mood"]),
+        ("SELECT (CASE WHEN id = 1 THEN i END)::text AS x FROM u", &[]),
+    ];
+    for (query, want) in domains {
+        c.batch_execute(&format!("CREATE VIEW v AS {query}")).expect(query);
+        assert_eq!(sorted_rows(&mut c, TYPES).concat(), *want, "{query}");
         c.batch_execute("DROP VIEW v").expect("drop");
     }
     // Composite values are compared as `record`.

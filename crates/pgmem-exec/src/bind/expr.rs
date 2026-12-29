@@ -779,8 +779,13 @@ impl Binder<'_> {
                 let (l, lt) = self.bind_expr(left, ctx)?;
                 let (r, rt) = self.bind_expr(right, ctx)?;
                 let t = funcs::comparison_type(&lt, &rt).ok_or_else(|| funcs::no_operator("=", Some(&lt), &rt))?;
-                let l = coerce_operand(self, l, &lt, &t)?;
-                let r = coerce_operand(self, r, &rt, &t)?;
+                // PostgreSQL makes a null test of one written with a bare `NULL`, which then has no type.
+                let operand = |written: &ir::Expr, e, from| match written {
+                    ir::Expr::Literal(ir::Literal::Null) => Ok(e),
+                    _ => coerce_operand(self, e, from, &t),
+                };
+                let l = operand(left, l, &lt)?;
+                let r = operand(right, r, &rt)?;
                 Ok((Expr::IsDistinct { left: Box::new(l), right: Box::new(r), negated: *negated }, Type::Bool))
             }
             ir::Expr::Between { expr, low, high, negated, symmetric } => {
@@ -1442,8 +1447,8 @@ impl Binder<'_> {
         }
         let else_expr = else_bound.map(|(e, et)| coerce(self, e, &et, &t, CoercionContext::Implicit)).transpose()?;
         if else_expr.is_none() {
-            // `ELSE NULL::type`, as PostgreSQL stores and prints it.
-            self.note_constant_read(&t);
+            // `ELSE NULL::type`, as PostgreSQL stores and prints it: a domain's base type.
+            self.note_constant_read(&t.base());
         }
         self.described.set(described);
         Ok((Expr::Case { operand: None, whens: out_whens, else_result: else_expr.map(Box::new) }, t))
