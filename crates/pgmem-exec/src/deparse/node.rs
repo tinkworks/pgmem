@@ -434,6 +434,15 @@ impl ScopeCol {
     }
 }
 
+/// A column that a join merges.
+#[derive(Clone, Debug)]
+pub(super) struct UsingName {
+    /// What the join's inputs call it.
+    pub name: String,
+    /// The name it prints with, in USING and in the inputs.
+    pub shown: String,
+}
+
 /// A range-table entry of a query level.
 #[derive(Clone, Debug)]
 pub(super) struct Rte {
@@ -463,12 +472,12 @@ pub(super) struct Level {
     /// The names of all its WITH queries, also of those not in scope yet: a relation of such a name prints
     /// with its schema.
     pub cte_names: Vec<String>,
-    /// The column names that each join of the FROM clause merges by, in the order the joins are met.
-    pub join_names: Vec<Vec<String>>,
+    /// The columns that each join of the FROM clause merges, in the order the joins are met.
+    pub join_names: Vec<Vec<UsingName>>,
     /// How many joins were met.
     pub joins: usize,
-    /// The names that the joins around the item being built merge by.
-    pub outer_using: Vec<String>,
+    /// The columns that the joins around the item being built merge.
+    pub outer_using: Vec<UsingName>,
     /// How many of those are of joins around an aliased join that the item is in: they merge columns of that.
     pub beyond_alias: usize,
     pub windows: Vec<ir::NamedWindow>,
