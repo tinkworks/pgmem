@@ -15,6 +15,10 @@ use std::fmt;
 const NUMERIC_MIN_SIG_DIGITS: i64 = 16;
 const NUMERIC_MAX_DISPLAY_SCALE: i64 = 1000;
 const NUMERIC_MAX_PRECISION: u32 = 1000;
+/// The largest display scale the storage format holds (`NUMERIC_DSCALE_MASK`).
+const NUMERIC_DSCALE_MAX: i64 = 0x3FFF;
+/// `set_var_from_str` refuses an exponent of this size or more, either way.
+const EXPONENT_LIMIT: i64 = (i32::MAX / 2) as i64;
 /// `numeric.c`'s literal for log10(e): Postgres' scale estimates truncate products with it, so
 /// the slightly shorter constant is kept rather than `f64::consts::LOG10_E`.
 #[allow(clippy::approx_constant)]
@@ -30,6 +34,20 @@ pub enum Numeric {
 
 fn pow10(n: u32) -> BigInt {
     BigInt::from(10u32).pow(n)
+}
+
+fn overflow() -> SqlError {
+    SqlError::new(code::NUMERIC_VALUE_OUT_OF_RANGE, "value overflows numeric format")
+}
+
+/// The exponent of a numeric literal: `None` if it is not an integer, an error if it is too large.
+fn parse_exponent(text: &str) -> Option<SqlResult<i64>> {
+    let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let exp = text.parse::<i64>().ok().filter(|e| (1 - EXPONENT_LIMIT..EXPONENT_LIMIT).contains(e));
+    Some(exp.ok_or_else(overflow))
 }
 
 impl Numeric {
@@ -88,7 +106,7 @@ impl Numeric {
         };
         let body = body.replace('_', "");
         let (num_part, exp) = match body.find(['e', 'E']) {
-            Some(i) => (&body[..i], body[i + 1..].parse::<i64>().map_err(|_| err())?),
+            Some(i) => (&body[..i], parse_exponent(&body[i + 1..]).ok_or_else(err)??),
             None => (body.as_str(), 0),
         };
         let (int_part, frac_part) = match num_part.split_once('.') {
@@ -108,8 +126,8 @@ impl Numeric {
             mantissa *= pow10(u32::try_from(-scale).map_err(|_| err())?);
             scale = 0;
         }
-        if scale > NUMERIC_MAX_DISPLAY_SCALE * 16 {
-            return Err(SqlError::out_of_range("numeric"));
+        if scale > NUMERIC_DSCALE_MAX {
+            return Err(overflow());
         }
         if neg {
             mantissa = -mantissa;
@@ -165,7 +183,7 @@ impl Numeric {
         }
         // 32177! is the largest factorial below numeric's 131072-digit limit.
         if n > 32177 {
-            return Err(SqlError::new(code::NUMERIC_VALUE_OUT_OF_RANGE, "value overflows numeric format"));
+            return Err(overflow());
         }
         let mut acc = BigInt::one();
         for i in 2..=n {
@@ -745,7 +763,7 @@ impl Numeric {
         let val = approx.to_f64();
         if val.abs() > 2000.0 * 3.01 {
             if val > 0.0 {
-                return Err(SqlError::new(code::NUMERIC_VALUE_OUT_OF_RANGE, "value overflows numeric format"));
+                return Err(overflow());
             }
             return Ok(Numeric::Value { mantissa: BigInt::zero(), scale: 1000 });
         }
@@ -778,7 +796,7 @@ fn exp_to_scale(x: &Numeric, rscale: u32) -> SqlResult<Numeric> {
     let xf = x.to_f64();
     if xf.abs() >= 6000.0 {
         if xf > 0.0 {
-            return Err(SqlError::new(code::NUMERIC_VALUE_OUT_OF_RANGE, "value overflows numeric format"));
+            return Err(overflow());
         }
         return Ok(Numeric::Value { mantissa: BigInt::zero(), scale: rscale });
     }
@@ -884,7 +902,7 @@ fn ln_fixed(x: &BigInt, p: u32) -> BigInt {
 fn power_int(base: &Numeric, n: i32, exp_dscale: u32) -> SqlResult<Numeric> {
     let f = if base.is_zero() { 0.0 } else { f64::from(n) * base.approx_log10_pg() };
     if f > 131_072.0 * 4.0 * 1.01 {
-        return Err(SqlError::new(code::NUMERIC_VALUE_OUT_OF_RANGE, "value overflows numeric format"));
+        return Err(overflow());
     }
     if f + 1.0 < -1000.0 * 1.01 {
         return Ok(Numeric::Value { mantissa: BigInt::zero(), scale: 1000 });
