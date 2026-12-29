@@ -559,3 +559,130 @@ fn drop_type_lists_column_definition_lists() {
         ],
     );
 }
+
+/// `DROP SCHEMA` follows `pg_depend` from all the schemas together: an object in one of them can be listed with what
+/// it uses in another.
+#[test]
+fn schemas_dropped_together() {
+    let both = "CREATE SCHEMA a; CREATE SCHEMA b; CREATE TABLE a.t (i int); CREATE TYPE a.c AS (p int, q text); CREATE TABLE b.u (i int); \
+        CREATE VIEW b.v AS SELECT i FROM a.t; CREATE VIEW w AS SELECT i FROM b.v; CREATE TABLE holds (c a.c, i int); \
+        CREATE FUNCTION g() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT (c).p FROM holds; END; CREATE VIEW x AS SELECT g()";
+    let (t, c) = ("table a.t", "type a.c");
+    let column = "column c of table holds";
+    assert_dependents(
+        both,
+        "DROP SCHEMA a",
+        &[
+            (t, "schema a"),
+            ("view b.v", t),
+            ("view w", "view b.v"),
+            (c, "schema a"),
+            (column, c),
+            ("function g()", column),
+            ("view x", "function g()"),
+        ],
+    );
+    for drop in ["DROP SCHEMA a, b", "DROP SCHEMA IF EXISTS a, nope, b"] {
+        assert_dependents(
+            both,
+            drop,
+            &[
+                ("table b.u", "schema b"),
+                (t, "schema a"),
+                ("view b.v", t),
+                ("view w", "view b.v"),
+                (c, "schema a"),
+                (column, c),
+                ("function g()", column),
+                ("view x", "function g()"),
+            ],
+        );
+    }
+    assert_dependents(
+        both,
+        "DROP SCHEMA b, a",
+        &[
+            (t, "schema a"),
+            (c, "schema a"),
+            (column, c),
+            ("function g()", column),
+            ("view x", "function g()"),
+            ("table b.u", "schema b"),
+            ("view b.v", "schema b"),
+            ("view w", "view b.v"),
+        ],
+    );
+}
+
+/// What pgmem provides for an extension is as old as the extension, and its members don't show.
+#[test]
+fn a_schema_with_an_extension() {
+    assert_dependents(
+        "CREATE SCHEMA a; CREATE EXTENSION hstore SCHEMA a; CREATE TABLE a.m (i int); ALTER EXTENSION hstore ADD TABLE a.m; \
+         CREATE VIEW v AS SELECT i FROM a.m; CREATE TABLE h (h a.hstore, i int); CREATE TABLE a.k (h a.hstore)",
+        "DROP SCHEMA a",
+        &[("extension hstore", "schema a"), ("column h of table h", "type a.hstore"), ("view v", "table a.m"), ("table a.k", "schema a")],
+    );
+}
+
+/// `DROP OWNED` starts from everything the role owns, the newest first.
+#[test]
+fn drop_owned_lists_users_of_every_kind() {
+    let setup_sql = "DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'it_owner_404') THEN DROP OWNED BY it_owner_404; \
+         DROP ROLE it_owner_404; END IF; END $$; CREATE ROLE it_owner_404; \
+         CREATE SCHEMA a; CREATE TABLE a.t (i int); ALTER SCHEMA a OWNER TO it_owner_404; \
+         CREATE TYPE c AS (p int, q text); ALTER TYPE c OWNER TO it_owner_404; ALTER FUNCTION f(int) OWNER TO it_owner_404; \
+         CREATE TABLE holds (c c, i int DEFAULT f(1)); CREATE VIEW v AS SELECT i FROM a.t; \
+         CREATE FUNCTION g() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT (c).p FROM holds; END";
+    assert_dependents(
+        setup_sql,
+        "DROP OWNED BY it_owner_404",
+        &[
+            ("default value for column i of table holds", F),
+            ("table a.t", "schema a"),
+            ("view v", "table a.t"),
+            ("column c of table holds", "type c"),
+            ("function g()", "column c of table holds"),
+        ],
+    );
+}
+
+/// The client gets 100 lines (`MAX_REPORTED_DEPS`).
+#[test]
+fn long_lists_are_cut() {
+    for (count, more) in [
+        (100, None),
+        (101, Some("and 1 other object (see server log for list)")),
+        (103, Some("and 3 other objects (see server log for list)")),
+    ] {
+        let (db, mut c) = setup();
+        let tables: String = (0..count).map(|i| format!("CREATE TABLE a.t{i} (i int); ")).collect();
+        c.batch_execute(&format!("CREATE SCHEMA a; {tables}")).expect("setup");
+        let e = expect_code(c.batch_execute("DROP SCHEMA a"), "2BP01");
+        let detail = e.as_db_error().and_then(|d| d.detail()).unwrap_or_default();
+        assert_eq!(detail.lines().count(), 100 + usize::from(more.is_some()));
+        assert_eq!(detail.lines().nth(100), more);
+        let reply = RawConn::connect(&db, &mut c).query("DROP SCHEMA a CASCADE");
+        let lines: Vec<&str> = reply.notices.iter().flat_map(|n| n.lines()).collect();
+        assert!(lines.contains(&format!("drop cascades to {count} other objects").as_str()), "{lines:?}");
+        assert_eq!(lines.iter().copied().find(|l| l.starts_with("and ")), more);
+    }
+}
+
+/// So are those that other drops list.
+#[test]
+fn long_lists_of_other_drops_are_cut() {
+    let tables = |column: &str| -> String { (0..102).map(|i| format!("CREATE TABLE t{i} (i int, {column}); ")).collect() };
+    for (setup_sql, drop) in [
+        (format!("CREATE COLLATION co FROM \"C\"; {}", tables("x text COLLATE co")), "DROP COLLATION co"),
+        (format!("CREATE EXTENSION citext; {}", tables("x citext")), "DROP EXTENSION citext"),
+        (format!("CREATE TABLE k (i int CONSTRAINT kp PRIMARY KEY); {}", tables("x int REFERENCES k")), "ALTER TABLE k DROP CONSTRAINT kp"),
+    ] {
+        let (_db, mut c) = setup();
+        c.batch_execute(&setup_sql).expect("setup");
+        let e = expect_code(c.batch_execute(drop), "2BP01");
+        let detail = e.as_db_error().and_then(|d| d.detail()).unwrap_or_default();
+        assert_eq!(detail.lines().count(), 101, "{drop}");
+        assert_eq!(detail.lines().last(), Some("and 2 other objects (see server log for list)"), "{drop}");
+    }
+}

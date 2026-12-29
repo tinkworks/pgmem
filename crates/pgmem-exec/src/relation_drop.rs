@@ -21,11 +21,16 @@ pub(crate) fn users(cat: &Catalog, env: &SessionEnv, roots: &[(Oid, i32)]) -> Ve
 
 /// [`users`] of `columns`, which `roots` names as OIDs and column numbers.
 pub(crate) fn column_users(cat: &Catalog, env: &SessionEnv, columns: &[Column], roots: &[(Oid, i32)]) -> Vec<Dependent> {
-    let relations: Vec<Oid> = columns.iter().map(|(table, _)| *table).collect();
-    if !crate::column_drop::are_used(cat, columns) && !may_be_used(cat, &relations) {
+    if !may_columns_be_used(cat, columns) {
         return Vec::new();
     }
     views::Dependencies::new(cat, env).of_parts(CLASS_CLASS_OID, roots)
+}
+
+/// Whether anything can depend on one of `columns`. True too often is only slow.
+pub(crate) fn may_columns_be_used(cat: &Catalog, columns: &[Column]) -> bool {
+    let relations: Vec<Oid> = columns.iter().map(|(table, _)| *table).collect();
+    crate::column_drop::are_used(cat, columns) || may_be_used(cat, &relations)
 }
 
 /// Whether anything can depend on one of `relations` or on what goes with them. True too often is only slow.

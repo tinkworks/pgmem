@@ -112,7 +112,6 @@ pub(crate) fn before(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLock
                 let mut out: Vec<Oid> = schemas.iter().map(|s| s.oid).collect();
                 if d.cascade {
                     schemas.iter().for_each(|s| members(catalog, &s.name, &mut out));
-                    users(catalog, &mut out);
                 }
                 out.into_iter().map(|oid| (oid, DROP)).collect()
             }
@@ -151,7 +150,7 @@ fn is_type(catalog: &Catalog, oid: Oid) -> bool {
 
 /// What to lock for a use of the type, collation or schema `oid`: of an array type the element type, which it
 /// goes with.
-fn locked(catalog: &Catalog, oid: Oid) -> Option<Oid> {
+pub(crate) fn locked(catalog: &Catalog, oid: Oid) -> Option<Oid> {
     if let Some(schema) = catalog.schema_by_oid(oid) {
         return shared_schema(catalog, &schema.name);
     }
