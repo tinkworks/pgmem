@@ -234,14 +234,15 @@ pub struct CteBinding {
 }
 
 impl CteBinding {
-    /// The WITH query `name`, whose `columns` are those its query outputs, `outputs`, as it names them.
+    /// The WITH query `name`, whose `columns` are those its query outputs, `outputs`, as it names them. PostgreSQL
+    /// pulls it up only if it is read once.
     pub(crate) fn new(name: &str, id: crate::plan::BindId, columns: Vec<(String, Type)>, outputs: &[OutCol]) -> CteBinding {
         CteBinding {
             name: name.to_owned(),
             id,
             columns,
             collations: outputs.iter().map(|c| c.collation).collect(),
-            described: outputs.iter().map(OutCol::described).collect(),
+            described: outputs.iter().map(|c| c.described().not_pulled_up()).collect(),
             no_returning: false,
             transition: false,
         }

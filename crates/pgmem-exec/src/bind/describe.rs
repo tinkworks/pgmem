@@ -2,7 +2,7 @@
 //! the table or view column it is (`markTargetListOrigin`), worked out while it is bound.
 
 use super::{Binder, Ctx, ScopeCol};
-use crate::plan::{Expr, OutCol};
+use crate::plan::{Expr, OutCol, Rel};
 use pgmem_catalog::{ColumnDef, FunctionDef, Oid};
 use pgmem_ir as ir;
 use pgmem_types::{Type, Value};
@@ -74,6 +74,12 @@ impl Described {
         }
     }
 
+    /// The column of a subquery or WITH query that PostgreSQL may not pull up: what reads it may see the
+    /// modifier that the parser has, not the planner's.
+    pub(super) fn not_pulled_up(self) -> Described {
+        Described { doubt: if matches!(self.doubt, Doubt::Planner(_)) { Doubt::Planner(None) } else { self.doubt }, ..self }
+    }
+
     /// The same modifier, of a value that is no column.
     pub(super) fn without_origin(self) -> Described {
         Described { origin: (0, 0), ..self }
@@ -102,8 +108,9 @@ impl Described {
         }
         let found = known.filter(|_| all_known);
         let doubt = match (parser, planner) {
-            (true, _) => Doubt::Parser(found),
-            (false, true) => Doubt::Planner(found),
+            (true, false) => Doubt::Parser(found),
+            // The parser has none for one part, so none in common.
+            (_, true) => Doubt::Planner(found),
             (false, false) => return Described::computed(known.unwrap_or(-1)),
         };
         Described { doubt, ..Described::default() }
@@ -149,7 +156,8 @@ impl Described {
             return all;
         }
         let found = kept.found().filter(|_| certain);
-        let doubt = if matches!(all.doubt, Doubt::Parser(_)) { Doubt::Parser(found) } else { Doubt::Planner(found) };
+        // Where the parser may have one, it need not be the planner's.
+        let doubt = if matches!(all.doubt, Doubt::Parser(_)) { Doubt::Parser(None) } else { Doubt::Planner(found) };
         Described { doubt, ..all }
     }
 
@@ -260,11 +268,29 @@ impl Binder<'_> {
         self.catalog.function_by_oid(*oid).map(|f| &**f)
     }
 
+    /// Whether PostgreSQL's planner surely puts the subquery `q` of a FROM clause, bound to `rel`, in its place
+    /// there (`is_simple_subquery`).
+    pub(super) fn is_pulled_up(&self, q: &ir::Query, rel: &Rel) -> bool {
+        let ir::SetExpr::Select(select) = &q.body else { return false };
+        let plain_query = q.with.is_none() && q.order_by.is_empty() && q.limit.is_none() && q.offset.is_none() && q.locking.is_empty();
+        let plain_select = select.distinct == ir::Distinct::All
+            && select.group_by.is_empty()
+            && select.grouping_sets.is_none()
+            && select.having.is_none()
+            && select.windows.is_empty();
+        let Rel::Project { input, exprs } = rel else { return false };
+        plain_query
+            && plain_select
+            && crate::fold::is_flat(input)
+            && !exprs.iter().any(|e| crate::fold::calls_any_volatile(self.catalog, e))
+    }
+
     /// What the planner does with the argument `e` of a `COALESCE`.
-    pub(super) fn argument_left(e: &Expr) -> Left {
+    pub(super) fn argument_left(&self, e: &Expr) -> Left {
         match crate::fold::check_stored(e) {
             Ok(Expr::Const(Value::Null)) => Left::Out,
             Ok(Expr::Const(_)) => Left::Last,
+            Ok(e) if self.may_be_constant(&e) => Left::Unknown,
             _ => Left::In,
         }
     }
@@ -281,7 +307,7 @@ impl Binder<'_> {
 
     /// Whether the planner may compute `e`, which folding left: it reads no column, but a parameter or a user
     /// function that is immutable or inlined.
-    fn may_be_constant(&self, e: &Expr) -> bool {
+    pub(super) fn may_be_constant(&self, e: &Expr) -> bool {
         let mut found = false;
         e.walk(&mut |x| {
             found |= match x {

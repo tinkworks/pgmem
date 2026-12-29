@@ -1662,7 +1662,7 @@ impl Binder<'_> {
                     bound.into_iter().map(|(e, et)| coerce(self, e, &et, &t, CoercionContext::Implicit)).collect::<SqlResult<Vec<_>>>()?;
                 let parts = types.iter().zip(parts);
                 self.described.set(match name {
-                    "coalesce" => Described::simplified(&t, parts, |i| Self::argument_left(&args[i])),
+                    "coalesce" => Described::simplified(&t, parts, |i| self.argument_left(&args[i])),
                     _ => Described::common(&t, parts),
                 });
                 let e = match name {
@@ -1810,7 +1810,9 @@ impl Binder<'_> {
         let func = funcs::lenient(USER_FUNCTION, crate::functions::call_scalar);
         let call = Expr::Call { func, args };
         if self.is_inlinable(&call) {
-            self.described.set(Self::describe_inlined(&def, &ret, &passed));
+            let found = Self::describe_inlined(&def, &ret, &passed);
+            // A call that the planner computes loses the argument's modifier.
+            self.described.set(if self.may_be_constant(&call) { found.not_pulled_up() } else { found });
         }
         Ok(Some((call, ret)))
     }
