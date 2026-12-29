@@ -14,19 +14,18 @@ pub type Row = Vec<Value>;
 pub struct OutCol {
     pub name: String,
     pub ty: Type,
-    /// Source table OID and attribute number when the column is a plain table column.
+    /// OID and attribute number of the table or view column it is, also when read through subqueries and
+    /// WITH queries; zeros when it is none.
     pub table_oid: Oid,
     pub attnum: i16,
     pub typmod: i32,
-    /// See `ScopeCol::typmod_unknown`.
-    pub typmod_unknown: bool,
     /// See `ScopeCol::collation`.
     pub collation: Option<Oid>,
 }
 
 impl OutCol {
     pub fn new(name: impl Into<String>, ty: Type) -> OutCol {
-        OutCol { name: name.into(), ty, table_oid: 0, attnum: 0, typmod: -1, typmod_unknown: false, collation: None }
+        OutCol { name: name.into(), ty, table_oid: 0, attnum: 0, typmod: -1, collation: None }
     }
 }
 

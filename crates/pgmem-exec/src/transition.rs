@@ -3,6 +3,7 @@
 //! query environment of the function's own statements (`SPI_register_trigger_data`): neither the
 //! functions those statements call nor views see them.
 
+use crate::bind::describe::Described;
 use crate::bind::{Binder, CteBinding, Ctx, Level};
 use crate::plan::{BindId, Row};
 use pgmem_catalog::{Oid, TableDef, TriggerDef};
@@ -95,7 +96,7 @@ impl Binder<'_> {
                 id: scan_id(i),
                 columns: t.columns.iter().map(|(n, ty, ..)| (n.clone(), ty.clone())).collect(),
                 collations: t.columns.iter().map(|c| c.3).collect(),
-                typmods: t.columns.iter().map(|c| Some(c.2)).collect(),
+                described: t.columns.iter().map(|c| Described::computed(c.2)).collect(),
                 no_returning: false,
                 transition: true,
             })

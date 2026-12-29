@@ -100,17 +100,7 @@ fn run_with(
                 if !columns.is_empty() {
                     bind::rename_columns(&mut columns, &cte.columns, &cte.name)?;
                 }
-                let collations = cols.iter().map(|c| c.collation).collect();
-                let typmods = cols.iter().map(|c| c.known_typmod()).collect();
-                CteBinding {
-                    name: cte.name.clone(),
-                    id: binder.fresh_id(),
-                    no_returning: columns.is_empty(),
-                    columns,
-                    collations,
-                    typmods,
-                    transition: false,
-                }
+                CteBinding { no_returning: columns.is_empty(), ..CteBinding::new(&cte.name, binder.fresh_id(), columns, &cols) }
             }
             ir::SetExpr::Dml(inner) => {
                 if leading_with(inner).is_some() {
@@ -123,9 +113,7 @@ fn run_with(
                     bind::rename_columns(&mut columns, &cte.columns, &cte.name)?;
                 }
                 state.ctes.borrow_mut().insert(id.0, Rc::new(r.rows));
-                let collations = r.columns.iter().map(|c| c.collation).collect();
-                let typmods = r.columns.iter().map(|c| c.known_typmod()).collect();
-                CteBinding { name: cte.name.clone(), id, columns, collations, typmods, no_returning: !r.returns_rows, transition: false }
+                CteBinding { no_returning: !r.returns_rows, ..CteBinding::new(&cte.name, id, columns, &r.columns) }
             }
             _ => {
                 let (plan, binding) = binder.bind_cte(cte, with.recursive, &ctx)?;
@@ -188,17 +176,7 @@ fn describe_parts(with: &ir::With, body: &Statement, binder: &Binder, ctx: &Ctx)
                 if !columns.is_empty() {
                     bind::rename_columns(&mut columns, &cte.columns, &cte.name)?;
                 }
-                let collations = cols.iter().map(|c| c.collation).collect();
-                let typmods = cols.iter().map(|c| c.known_typmod()).collect();
-                CteBinding {
-                    name: cte.name.clone(),
-                    id: binder.fresh_id(),
-                    no_returning: columns.is_empty(),
-                    columns,
-                    collations,
-                    typmods,
-                    transition: false,
-                }
+                CteBinding { no_returning: columns.is_empty(), ..CteBinding::new(&cte.name, binder.fresh_id(), columns, &cols) }
             }
             _ => binder.bind_cte(cte, with.recursive, &ctx)?.1,
         };

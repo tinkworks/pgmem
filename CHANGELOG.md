@@ -144,6 +144,9 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - The default of a function parameter prints coerced to the parameter's type, on one line, in `pg_get_function_arguments` and `pg_get_functiondef`: `a text DEFAULT 'x'::text` (it printed `DEFAULT false`), and the base type for a parameter of a domain.
   - `pg_proc.proargdefaults` is filled for functions with defaults, and `pg_get_expr(proargdefaults, 0)` prints them (it was NULL).
   - Pretty-printing a long chain of casts is fast again: 50 times `::text::int` took 160 ms.
+- Describe (`RowDescription`, `Column` of the embedded API) gives result columns PostgreSQL's type modifier and source column (#464), which drivers read precision, scale and nullability from.
+  - The table and column are kept through derived tables, `LATERAL`, `WITH` queries (those with `RETURNING` too), `(t).column` and a cast to the type and length the column has. A view's column is described as the view's, a system column has its table, and `v COLLATE "C"` is no column.
+  - Scalar and `ARRAY` subqueries, columns of an enclosing query, `CASE`, `COALESCE`, `GREATEST`, `LEAST`, `NULLIF`, `ARRAY[...]`, subscripts, fields of composite values and `interval` constants with fields have their length or precision; it was -1.
 - A view over a view no longer depends on the reader's or its own `search_path` for the types of the inner view's columns (#479):
   - `pg_get_viewdef` reads the types stored with the inner view. With a table of the same name in another schema first on the path it printed `COALESCE(name, false)` for `COALESCE(name, 'q'::character varying)`, and with none it left out the casts.
   - Columns read from a view keep their length or precision: `numeric(10,2)` read back as `numeric` from a view, materialized view or `CREATE TABLE AS` over a view.

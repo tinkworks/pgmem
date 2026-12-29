@@ -452,15 +452,7 @@ impl Binder<'_> {
                         let c = &scope.cols[i];
                         self.note_read(c);
                         exprs.push(self.column_expr(scope, i, 0)?);
-                        cols.push(OutCol {
-                            name: c.name.clone(),
-                            ty: c.ty.clone(),
-                            table_oid: c.table_oid,
-                            attnum: c.attnum,
-                            typmod: c.typmod,
-                            typmod_unknown: c.typmod_unknown,
-                            collation: c.collation,
-                        });
+                        cols.push(OutCol::of_scope(c));
                     }
                 }
                 ir::SelectItem::QualifiedWildcard(q) => {
@@ -473,40 +465,32 @@ impl Binder<'_> {
                         let c = &scope.cols[i];
                         self.note_read(c);
                         exprs.push(self.column_expr(scope, i, 0)?);
-                        cols.push(OutCol {
-                            name: c.name.clone(),
-                            ty: c.ty.clone(),
-                            table_oid: c.table_oid,
-                            attnum: c.attnum,
-                            typmod: c.typmod,
-                            typmod_unknown: c.typmod_unknown,
-                            collation: c.collation,
-                        });
+                        cols.push(OutCol::of_scope(c));
                     }
                 }
                 ir::SelectItem::FieldStar(expr) => {
                     let (e, t) = self.bind_expr(expr, &rctx)?;
+                    let whole = super::describe::is_whole_row(&e);
                     let fields = super::expr::expand_fields(self, e, &t)?;
                     if let Some(items) = self.function_items.borrow_mut().as_mut() {
                         let cols = fields.iter().map(|(_, name, ty)| ScopeCol::new(None, name.clone(), ty.clone()));
                         items.insert(super::expr_key(expr), cols.collect());
                     }
                     for (fe, name, ty) in fields {
+                        let described = self.describe_field(whole, &t, &name, &fe, &rctx);
                         exprs.push(fe);
-                        cols.push(OutCol { typmod_unknown: true, ..OutCol::new(name, ty) });
+                        let mut col = OutCol::new(name, ty);
+                        col.describe(described);
+                        cols.push(col);
                     }
                 }
                 ir::SelectItem::Expr { expr, alias } => {
                     let ((e, t), collation) = self.bind_with_collation(expr, &rctx)?;
+                    let described = self.described.get();
                     let t = if t == Type::Unknown { Type::Text } else { t };
                     let mut col = OutCol::new(alias.clone().unwrap_or_else(|| output_name(expr)), t);
                     col.collation = collation.of_output();
-                    col.set_typmod(self.expr_typmod(expr, &e));
-                    if let Expr::Col(i) = &e
-                        && let Some(c) = scope.cols.get(*i)
-                    {
-                        col.read_from(c, expr);
-                    }
+                    col.describe(described);
                     exprs.push(e);
                     cols.push(col);
                 }

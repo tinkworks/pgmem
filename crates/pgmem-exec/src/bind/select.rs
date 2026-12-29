@@ -1,8 +1,9 @@
 //! Query binding: WITH, SELECT, VALUES, set operations, FROM, ORDER BY, LIMIT.
 
 use super::collate::Collation;
+use super::describe::{Described, common_typmod, converted_typmod, is_whole_row};
 use super::expr::{common_of, contains_agg, contains_window, output_name};
-use super::{Binder, Clause, CteBinding, Ctx, Level, Scope, ScopeCol, collate, common_typmod};
+use super::{Binder, Clause, CteBinding, Ctx, Level, Scope, ScopeCol, collate};
 use crate::cast::CoercionContext;
 use crate::catalog_views::FromRelation;
 use crate::collation::{self, Linguistic};
@@ -119,18 +120,10 @@ impl Binder<'_> {
             rename_columns(&mut columns, &cte.columns, &cte.name)?;
             let step_level = Level::new(Scope::default());
             let mut inner_ctx = ctx.from_item(&[&step_level]);
-            let collations = base.columns.iter().map(|c| c.collation).collect();
-            // Those of the non-recursive term, until the recursive one, whose rows need not fit them, is bound.
-            let typmods = base.columns.iter().map(OutCol::known_typmod).collect();
-            let mut binding = CteBinding {
-                name: cte.name.clone(),
-                id,
-                columns: columns.clone(),
-                collations,
-                typmods,
-                no_returning: false,
-                transition: false,
-            };
+            // The modifiers are those of the non-recursive term, until the recursive one, whose rows need not
+            // fit them, is bound. The columns are a UNION's: no table's.
+            let mut binding = CteBinding::new(&cte.name, id, columns.clone(), &base.columns);
+            binding.described.iter_mut().for_each(|d| *d = Described::computed(d.typmod));
             inner_ctx.ctes.push(binding.clone());
             let step = self.bind_set_expr(right, &inner_ctx.with_clause(Clause::SetOperand))?;
             if has_aggregate(&step.rel) {
@@ -155,9 +148,9 @@ impl Binder<'_> {
                     .with_hint("Cast the output of the non-recursive term to the correct type."));
                 }
             }
-            let typmod =
-                |(b, s): (&OutCol, &OutCol)| if b.ty == s.ty { common_typmod([b.known_typmod(), s.known_typmod()]) } else { Some(-1) };
-            binding.typmods = base.columns.iter().zip(&step.columns).map(typmod).collect();
+            let described =
+                |(b, s): (&OutCol, &OutCol)| Described::computed(converted_typmod(&b.ty, [(&b.ty, b.typmod), (&s.ty, s.typmod)]));
+            binding.described = base.columns.iter().zip(&step.columns).map(described).collect();
             let step_rel = coerce_columns(
                 self,
                 step.rel,
@@ -174,9 +167,7 @@ impl Binder<'_> {
         let bound = self.bind_query(&cte.query, &ctx.from_item(&[&level]))?;
         let mut columns: Vec<(String, Type)> = bound.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect();
         rename_columns(&mut columns, &cte.columns, &cte.name)?;
-        let collations = bound.columns.iter().map(|c| c.collation).collect();
-        let typmods = bound.columns.iter().map(OutCol::known_typmod).collect();
-        let binding = CteBinding { name: cte.name.clone(), id, columns, collations, typmods, no_returning: false, transition: false };
+        let binding = CteBinding::new(&cte.name, id, columns, &bound.columns);
         Ok((CtePlan { id, plan: bound.rel, recursive: None }, binding))
     }
 
@@ -208,7 +199,7 @@ impl Binder<'_> {
                 let column = |((l, r), t): ((&OutCol, &OutCol), &Type)| {
                     let mut col = OutCol::new(l.name.clone(), t.clone());
                     col.collation = collate::common([collate::of_out_col(l), collate::of_out_col(r)]);
-                    col.set_typmod(common_typmod([l, r].map(|c| if c.ty == *t { c.known_typmod() } else { Some(-1) })));
+                    col.typmod = converted_typmod(t, [l, r].map(|c| (&c.ty, c.typmod)));
                     col
                 };
                 let columns = l.columns.iter().zip(&r.columns).zip(&types).map(column).collect();
@@ -236,7 +227,7 @@ impl Binder<'_> {
             for ((e, merged), typmods) in row.iter().zip(&mut collations).zip(&mut typmods) {
                 let (value, collation) = self.bind_with_collation(e, &vctx)?;
                 *merged = merged.merge(collation);
-                typmods.push((value.1.clone(), self.expr_typmod(e, &value.0)));
+                typmods.push((value.1.clone(), self.described.get().typmod));
                 bound.push(value);
             }
             bound_rows.push(bound);
@@ -258,7 +249,7 @@ impl Binder<'_> {
         let column = |(i, (t, c)): (usize, (&Type, &collate::Collation))| {
             let mut col = OutCol::new(format!("column{}", i + 1), t.clone());
             col.collation = c.of_output();
-            col.set_typmod(common_typmod(typmods[i].iter().map(|(ty, typmod)| if ty == t { *typmod } else { Some(-1) })));
+            col.typmod = converted_typmod(t, typmods[i].iter().map(|(ty, typmod)| (ty, *typmod)));
             col
         };
         let columns = types.iter().zip(&collations).enumerate().map(column).collect();
@@ -497,15 +488,7 @@ impl Binder<'_> {
                         let c = &level.scope.cols[i];
                         self.note_read(c);
                         exprs.push(self.column_expr(&level.scope, i, 0)?);
-                        columns.push(OutCol {
-                            name: c.name.clone(),
-                            ty: c.ty.clone(),
-                            table_oid: c.table_oid,
-                            attnum: c.attnum,
-                            typmod: c.typmod,
-                            typmod_unknown: c.typmod_unknown,
-                            collation: c.collation,
-                        });
+                        columns.push(OutCol::of_scope(c));
                     }
                 }
                 ir::SelectItem::QualifiedWildcard(q) => {
@@ -518,31 +501,28 @@ impl Binder<'_> {
                         let c = &level.scope.cols[i];
                         self.note_read(c);
                         exprs.push(self.column_expr(&level.scope, i, 0)?);
-                        columns.push(OutCol {
-                            name: c.name.clone(),
-                            ty: c.ty.clone(),
-                            table_oid: c.table_oid,
-                            attnum: c.attnum,
-                            typmod: c.typmod,
-                            typmod_unknown: c.typmod_unknown,
-                            collation: c.collation,
-                        });
+                        columns.push(OutCol::of_scope(c));
                     }
                 }
                 ir::SelectItem::FieldStar(expr) => {
                     let (e, t) = self.bind_expr(expr, &list_ctx)?;
+                    let whole = is_whole_row(&e);
                     let fields = super::expr::expand_fields(self, e, &t)?;
                     if let Some(items) = self.function_items.borrow_mut().as_mut() {
                         let cols = fields.iter().map(|(_, name, ty)| ScopeCol::new(None, name.clone(), ty.clone()));
                         items.insert(super::expr_key(expr), cols.collect());
                     }
                     for (fe, name, ty) in fields {
+                        let described = self.describe_field(whole, &t, &name, &fe, &list_ctx);
                         exprs.push(fe);
-                        columns.push(OutCol { typmod_unknown: true, ..OutCol::new(name, ty) });
+                        let mut col = OutCol::new(name, ty);
+                        col.describe(described);
+                        columns.push(col);
                     }
                 }
                 ir::SelectItem::Expr { expr, alias } => {
                     let ((e, t), collation) = self.bind_with_collation(expr, &list_ctx)?;
+                    let described = self.described.get();
                     // An untyped literal in the select list becomes text, as in Postgres (a set
                     // operation operand leaves it to the set operation, an INSERT to its columns).
                     let keep = match ctx.clause {
@@ -563,10 +543,7 @@ impl Binder<'_> {
                     };
                     let mut col = OutCol::new(alias.clone().unwrap_or_else(|| output_name(expr)), t);
                     col.collation = collation.of_output();
-                    col.set_typmod(self.expr_typmod(expr, &e));
-                    if let Expr::Col(i) = &e {
-                        col.read_from(&level.scope.cols[*i], expr);
-                    }
+                    col.describe(described);
                     exprs.push(e);
                     columns.push(col);
                     list_collations.push(collation);
@@ -921,13 +898,7 @@ impl Binder<'_> {
                         .map_err(|e| sibling_reference(e, left))?
                 };
                 let alias_name = alias.as_ref().map(|a| a.name.clone());
-                let column = |c: &OutCol| ScopeCol {
-                    collation: c.collation,
-                    typmod: c.typmod,
-                    typmod_unknown: c.typmod_unknown,
-                    ..ScopeCol::new(alias_name.clone(), c.name.clone(), c.ty.clone())
-                };
-                let mut cols: Vec<ScopeCol> = bound.columns.iter().map(column).collect();
+                let mut cols: Vec<ScopeCol> = bound.columns.iter().map(|c| ScopeCol::of_output(alias_name.clone(), c)).collect();
                 if let Some(a) = alias {
                     apply_column_aliases(&mut cols, &a.columns, &a.name)?;
                 }
@@ -955,11 +926,12 @@ impl Binder<'_> {
                             .map(|&i| {
                                 let c = &scope.cols[i];
                                 let mut n = ScopeCol::new(Some(a.name.clone()), c.name.clone(), c.ty.clone());
-                                n.set_typmod(c.known_typmod());
+                                n.typmod = c.typmod;
                                 n.collation = c.collation;
                                 n.table_oid = c.table_oid;
                                 n.attnum = c.attnum;
                                 n.perm = c.perm;
+                                n.source = c.source;
                                 n.generated.clone_from(&c.generated);
                                 n
                             })
@@ -1069,11 +1041,9 @@ impl Binder<'_> {
         let width = exprs.len();
         for (n, (li, ri, lt, rt, common)) in pairs.iter().enumerate() {
             let (li, ri) = (*li, lw + ri);
-            let typmods = [scope.cols[li].known_typmod(), scope.cols[ri].known_typmod()];
-            // A modifier the binder doesn't know is not taken to differ: the column would lose its table and
-            // its primary key.
-            let same = lt == rt && !matches!(typmods, [Some(l), Some(r)] if l != r);
-            let as_is = |ty: &Type, typmod: Option<i32>| ty == common && (same || typmod.is_none_or(|m| m < 0));
+            let typmods = [scope.cols[li].typmod, scope.cols[ri].typmod];
+            let same = lt == rt && typmods[0] == typmods[1];
+            let as_is = |ty: &Type, typmod: i32| ty == common && (same || typmod < 0);
             let right = match kind {
                 JoinKind::Right => true,
                 JoinKind::Inner => !as_is(lt, typmods[0]) && as_is(rt, typmods[1]),
@@ -1086,9 +1056,9 @@ impl Binder<'_> {
                 scope.star[n] = keep;
                 continue;
             }
-            let side = |i: usize, ty: &Type, typmod: Option<i32>| {
+            let side = |i: usize, ty: &Type, typmod: i32| {
                 let e = self.column_expr(scope, i, 0)?;
-                if ty == common && !same && typmod.is_some_and(|m| m >= 0) {
+                if ty == common && !same && typmod >= 0 {
                     return Ok(super::expr::without_typmod(e, ty));
                 }
                 super::coerce(self, e, ty, common, CoercionContext::Implicit)
@@ -1100,9 +1070,7 @@ impl Binder<'_> {
             };
             let mut col = ScopeCol::new(using_alias.map(str::to_owned), using[n].clone(), common.clone());
             if lt == rt {
-                let common = common_typmod(typmods);
-                // The rows of a FULL JOIN come from both sides, those of the others fit the one's.
-                col.set_typmod(if kind == JoinKind::Full { common } else { common.or(typmod) });
+                col.typmod = common_typmod(typmods);
             }
             col.collation = scope.cols[keep].collation;
             col.merged = Some(Box::new(merged.clone()));
@@ -1252,6 +1220,7 @@ impl Binder<'_> {
         let name = call.name.base();
         let written = ir::Expr::Function(Box::new(call.clone()));
         let (e, t) = self.bind_expr(&written, fctx)?;
+        let typmod = self.described.get().typmod;
         let alias_name = alias.map_or_else(|| name.to_owned(), |a| a.name.clone());
         let outs = self.out_columns(&e);
         let fields = match (&t, outs.len()) {
@@ -1271,7 +1240,7 @@ impl Binder<'_> {
         let composite = (!ordinality && !fields.is_empty() && t != Type::Record).then(|| t.clone());
         let mut cols: Vec<ScopeCol> = if fields.is_empty() {
             let mut col = ScopeCol::new(Some(alias_name.clone()), out_name.unwrap_or_else(|| name.to_owned()), t);
-            col.set_typmod(self.expr_typmod(&written, &e));
+            col.typmod = typmod;
             vec![col]
         } else {
             let col = |(n, ty, typmod): &(String, Type, i32)| {
@@ -1461,7 +1430,7 @@ impl Binder<'_> {
             let column = |(i, (n, t)): (usize, &(String, Type))| {
                 let mut col = ScopeCol::new(Some(qualifier.clone()), n.clone(), t.clone());
                 col.collation = cte.collations[i];
-                col.set_typmod(cte.typmods[i]);
+                (col.typmod, col.source) = (cte.described[i].typmod, cte.described[i].origin);
                 col
             };
             let mut cols: Vec<ScopeCol> = cte.columns.iter().enumerate().map(column).collect();

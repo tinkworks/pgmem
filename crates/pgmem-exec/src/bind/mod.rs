@@ -4,6 +4,7 @@
 
 pub(crate) mod collate;
 pub mod ddl;
+pub(crate) mod describe;
 pub mod dml;
 pub(crate) mod expr;
 pub(crate) mod keys;
@@ -34,48 +35,6 @@ use pgmem_types::{SqlError, SqlResult, Type, code};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-impl OutCol {
-    /// Describes the output `expr`, which bound to the column `c`. A cast written over a column with a
-    /// length or precision takes that away, and is not the column itself (`applyRelabelType`), though
-    /// it has nothing to convert.
-    fn read_from(&mut self, c: &ScopeCol, expr: &pgmem_ir::Expr) {
-        let mut inner = expr;
-        while let pgmem_ir::Expr::Collate { expr, .. } = inner {
-            inner = expr;
-        }
-        if matches!(inner, pgmem_ir::Expr::Cast { .. }) && c.known_typmod() != Some(-1) {
-            return;
-        }
-        self.table_oid = c.table_oid;
-        self.attnum = c.attnum;
-        self.set_typmod(c.known_typmod());
-    }
-
-    pub(crate) fn known_typmod(&self) -> Option<i32> {
-        (!self.typmod_unknown).then_some(self.typmod)
-    }
-
-    pub(crate) fn set_typmod(&mut self, typmod: Option<i32>) {
-        (self.typmod, self.typmod_unknown) = (typmod.unwrap_or(-1), typmod.is_none());
-    }
-}
-
-/// The type modifier of a column made of expressions of its type with these ones, `None` being one the
-/// binder doesn't know (`select_common_typmod`).
-fn common_typmod(typmods: impl IntoIterator<Item = Option<i32>>) -> Option<i32> {
-    let mut common = None;
-    let mut unknown = false;
-    for typmod in typmods {
-        match (typmod, common) {
-            (None, _) => unknown = true,
-            (Some(-1), _) => return Some(-1),
-            (Some(t), Some(c)) if t != c => return Some(-1),
-            (Some(t), _) => common = Some(t),
-        }
-    }
-    if unknown { None } else { common.or(Some(-1)) }
-}
-
 /// One column visible in a FROM scope. Its position in the scope is its position in the row.
 #[derive(Clone, Debug)]
 pub struct ScopeCol {
@@ -83,8 +42,6 @@ pub struct ScopeCol {
     pub name: String,
     pub ty: Type,
     pub typmod: i32,
-    /// `typmod` is -1 because the binder didn't work it out: PostgreSQL's may be another.
-    pub typmod_unknown: bool,
     /// Its collation, when known not to be its type's default one (0: none, see
     /// [`collate::Collation::of_output`]).
     pub collation: Option<Oid>,
@@ -102,6 +59,9 @@ pub struct ScopeCol {
     /// privilege checks: set by table and view scans, kept by join aliases, not by
     /// subqueries (whose own references were already noted).
     pub perm: Option<(Oid, i16)>,
+    /// For a column of a subquery or WITH query: the table or view column (relation OID, attnum) it
+    /// outputs, zeros when it is none.
+    pub source: (Oid, i16),
     /// For a virtual generated table column: its unbound generation expression, evaluated
     /// where the column is read.
     pub generated: Option<pgmem_ir::Expr>,
@@ -127,7 +87,6 @@ impl ScopeCol {
             name: name.into(),
             ty,
             typmod: -1,
-            typmod_unknown: false,
             collation: None,
             table_oid: 0,
             attnum: 0,
@@ -135,19 +94,12 @@ impl ScopeCol {
             dropped: false,
             system: false,
             perm: None,
+            source: (0, 0),
             generated: None,
             nullable: false,
             whole_item: false,
             merged: None,
         }
-    }
-
-    fn known_typmod(&self) -> Option<i32> {
-        (!self.typmod_unknown).then_some(self.typmod)
-    }
-
-    fn set_typmod(&mut self, typmod: Option<i32>) {
-        (self.typmod, self.typmod_unknown) = (typmod.unwrap_or(-1), typmod.is_none());
     }
 }
 
@@ -226,12 +178,27 @@ pub struct CteBinding {
     pub columns: Vec<(String, Type)>,
     /// The columns' collations (see [`ScopeCol::collation`]).
     pub collations: Vec<Option<Oid>>,
-    /// The columns' type modifiers, where known.
-    pub typmods: Vec<Option<i32>>,
+    /// The columns' type modifiers, and the table columns they are.
+    pub(crate) described: Vec<describe::Described>,
     /// A data-modifying WITH query without RETURNING (it cannot be read).
     pub no_returning: bool,
     /// Not a WITH query but a transition table of the trigger function the statement is in.
     pub transition: bool,
+}
+
+impl CteBinding {
+    /// The WITH query `name`, whose `columns` are those its query outputs, `outputs`, as it names them.
+    pub(crate) fn new(name: &str, id: crate::plan::BindId, columns: Vec<(String, Type)>, outputs: &[OutCol]) -> CteBinding {
+        CteBinding {
+            name: name.to_owned(),
+            id,
+            columns,
+            collations: outputs.iter().map(|c| c.collation).collect(),
+            described: outputs.iter().map(OutCol::described).collect(),
+            no_returning: false,
+            transition: false,
+        }
+    }
 }
 
 /// Which clause is being bound; decides whether aggregates and window functions are allowed
@@ -546,6 +513,8 @@ pub struct Binder<'a> {
     collation: Cell<collate::Collation>,
     /// The collation of the expression bound last.
     last_collation: Cell<collate::Collation>,
+    /// The type modifier and source column of the expression bound last.
+    described: Cell<describe::Described>,
     /// The SQL function whose body is bound: its name and its arguments' names (`None`: unnamed).
     /// A name that is no column can be one of them.
     arguments: Option<Rc<BodyArguments>>,
@@ -653,6 +622,7 @@ impl<'a> Binder<'a> {
             transition_read: RefCell::new(None),
             collation: Cell::new(collate::Collation::None),
             last_collation: Cell::new(collate::Collation::None),
+            described: Cell::default(),
             constant_types: None,
             constants_read: RefCell::new(None),
             checks_constants: false,
