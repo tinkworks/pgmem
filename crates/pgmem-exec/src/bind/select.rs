@@ -1053,9 +1053,10 @@ impl Binder<'_> {
             let (li, ri) = (*li, lw + ri);
             let sides = [scope.cols[li].described(), scope.cols[ri].described()];
             // A modifier pgmem doesn't know is not taken to differ: the column would lose its table and its
-            // primary key.
-            let unknown = sides.iter().any(|d| d.doubt == Doubt::Parser);
-            let typmods = sides.map(|d| d.typmod);
+            // primary key. One that only the planner finds is not there yet.
+            let stored = sides.map(|d| d.as_parsed().found());
+            let unknown = stored.contains(&None);
+            let typmods = stored.map(|typmod| typmod.unwrap_or(-1));
             let same = lt == rt && (unknown || typmods[0] == typmods[1]);
             let as_is = |ty: &Type, typmod: i32| ty == common && (same || typmod < 0);
             let right = match kind {

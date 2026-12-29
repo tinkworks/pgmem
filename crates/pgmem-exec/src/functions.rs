@@ -1270,6 +1270,32 @@ fn body_statements(def: &FunctionDef) -> SqlResult<BodyStatements<'_>> {
     Ok((Cow::Owned(statements), None, types))
 }
 
+/// The input argument (from 0) that the SQL function `def` returns as it is, where PostgreSQL's planner puts
+/// that in place of the call: `SELECT x` is the whole body.
+pub(crate) fn returned_argument(def: &FunctionDef) -> Option<usize> {
+    let FuncReturn::Scalar(ret) = &def.ret else { return None };
+    let (statements, arguments, types) = body_statements(def).ok()?;
+    let [ir::Statement::Query(q)] = &*statements else { return None };
+    let ir::SetExpr::Select(select) = &q.body else { return None };
+    let [ir::SelectItem::Expr { expr, .. }] = select.projection.as_slice() else { return None };
+    let i = match expr {
+        ir::Expr::Param(n) => n.checked_sub(1)?,
+        ir::Expr::Column(parts) => match arguments?.find(parts)? {
+            (i, None) => i,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let nothing_else = ir::Select { projection: select.projection.clone(), ..Default::default() };
+    if **q != ir::Query::from_body(ir::SetExpr::Select(Box::new(nothing_else))) {
+        return None;
+    }
+    // A strict function that ignores an argument is not inlined. A VARIADIC one is made of several.
+    let ignores = def.strict && types.len() > 1;
+    let variadic = def.args.iter().any(|a| a.mode == ArgMode::Variadic);
+    (!ignores && !variadic && types.get(i) == Some(ret)).then_some(i)
+}
+
 /// The query that is the whole body of the SQL function `def`, bound, and its number of columns. None
 /// if it is something else, does not bind, or the current user may not call the function.
 pub(crate) fn bind_body(def: &FunctionDef, ctx: &EvalCtx) -> Option<(Rel, usize)> {

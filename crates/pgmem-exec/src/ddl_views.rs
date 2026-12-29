@@ -82,7 +82,11 @@ fn query_columns(
         }
         let mut col = ColumnDef::new(name, ty);
         col.typmod = typmod;
-        col.typmod_unknown = typmod < 0 && c.doubt >= if planned { Doubt::Planner } else { Doubt::Parser };
+        (col.typmod_unknown, col.planned_typmod) = match c.doubt {
+            Doubt::Parser(found) if typmod < 0 => (true, found),
+            Doubt::Planner(found) if typmod < 0 && planned => (true, found),
+            _ => (false, None),
+        };
         columns.push(col);
     }
     Ok(columns)

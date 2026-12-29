@@ -1790,6 +1790,7 @@ pub fn bind_alter_table(
             def.columns[slot].ty = t;
             def.columns[slot].typmod = typmod;
             def.columns[slot].typmod_unknown = false;
+            def.columns[slot].planned_typmod = None;
             def.columns[slot].ndims = ty.attndims();
             def.columns[slot].collation = collation;
             // The column takes the new type's storage and compression defaults.
