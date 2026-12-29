@@ -532,15 +532,17 @@ impl Numeric {
     pub fn to_binary(&self) -> Vec<u8> {
         let mut out = Vec::new();
         let Numeric::Value { mantissa, scale } = self else {
-            let sign: u16 = match self {
-                Numeric::PosInf => 0xD000,
-                Numeric::NegInf => 0xF000,
-                _ => 0xC000,
+            // The display scale PostgreSQL reads out of the header of a stored infinity
+            // (`NUMERIC_DSCALE` takes it for a short one) is 32.
+            let (sign, dscale): (u16, u16) = match self {
+                Numeric::PosInf => (0xD000, 0x20),
+                Numeric::NegInf => (0xF000, 0x20),
+                _ => (0xC000, 0),
             };
             out.extend_from_slice(&0i16.to_be_bytes());
             out.extend_from_slice(&0i16.to_be_bytes());
             out.extend_from_slice(&sign.to_be_bytes());
-            out.extend_from_slice(&0u16.to_be_bytes());
+            out.extend_from_slice(&dscale.to_be_bytes());
             return out;
         };
         let neg = mantissa.sign() == Sign::Minus;

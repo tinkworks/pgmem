@@ -11,7 +11,7 @@ one that closes or finds a gap edits the list below.
 | Metric | Value | How it is checked |
 |---|---|---|
 | pgmem-go parity | **565 / 565** Go tests ported | `scripts/parity.py check` ([PARITY.md](PARITY.md); CI `parity`) |
-| Integration suite | **1947** tests, the same on pgmem and on PostgreSQL 18 (4 benchmarks are ignored) | `cargo nextest run -p pgmem --test it` (CI `rust`); with `PGMEM_TEST_DSN` (CI `postgres-fidelity`) |
+| Integration suite | **1955** tests, the same on pgmem and on PostgreSQL 18 (4 benchmarks are ignored) | `cargo nextest run -p pgmem --test it` (CI `rust`); with `PGMEM_TEST_DSN` (CI `postgres-fidelity`) |
 | Go pgx example suites (sqlc) against the `pgmem` binary | **28** tests | `make examples` (CI `pgx-examples`) |
 | psql | **4** scripts print exactly what they print on PostgreSQL | `clients/psql/compare.sh` (CI `clients`) |
 | Client test functions, run on pgmem and on PostgreSQL | tokio-postgres **6**, sqlx **3**, node-postgres **18**, psycopg 3 **16**, pgjdbc **27** | `clients/` (CI `clients`) |
@@ -334,6 +334,9 @@ Each gap was run against `main` on 2026-12-27, except the list of ICU locales. I
   (*no issue yet*).
 - **System columns**: `ctid` and `xmin` derive from pgmem's row ids: they change with every row version, but
   `ctid` is no page and line position and `xmin` is not the inserting transaction's id (*no issue yet*).
+- **`information_schema`**: the relations of `pg_catalog` and `information_schema` are in `columns`, not in
+  `tables`, `views` and the others, and `columns` and `tables` do not leave out what the current role has no
+  privilege on (*no issue yet*).
 - **SERIALIZABLE** tracks reads and writes per table (PostgreSQL's relation-level predicate locks of
   sequential scans): it catches two-transaction write skew, not longer dependency cycles, and can fail where
   index-level predicate locks would not (*no issue yet*).
