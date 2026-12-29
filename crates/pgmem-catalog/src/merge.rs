@@ -712,6 +712,26 @@ fn anonymous(t: &TableDef) -> TableDef {
     t
 }
 
+/// Whether the columns or constraints of a table are other ones, apart from what a statement changes under a
+/// lock that lets others define something over the table: a statistics target, whether a constraint is
+/// validated, and new foreign keys.
+fn definition_differs(before: &TableDef, now: &TableDef) -> bool {
+    let columns = |t: &TableDef| {
+        let mut columns = t.columns.clone();
+        columns.iter_mut().for_each(|c| (c.stattarget, c.not_null_validated) = (None, true));
+        columns
+    };
+    let constraints = |t: &TableDef| {
+        let known = |c: &&super::Constraint| {
+            !matches!(c.kind, ConstraintKind::ForeignKey { .. }) || before.constraints.iter().any(|b| b.oid == c.oid)
+        };
+        let mut constraints: Vec<_> = t.constraints.iter().filter(known).cloned().collect();
+        constraints.iter_mut().for_each(|c| c.validated = true);
+        constraints
+    };
+    columns(before) != columns(now) || constraints(before) != constraints(now)
+}
+
 impl Gone {
     fn between(base: &Catalog, side: &Catalog) -> Gone {
         let mut g = Gone::default();
@@ -735,7 +755,7 @@ impl Gone {
                     g.indexed.insert(b.oid);
                 }
                 Some(n) => {
-                    if n.columns != b.columns || n.constraints != b.constraints {
+                    if definition_differs(b, &n) {
                         g.changed.insert(b.oid);
                         g.changed_relations.insert(b.qualified());
                         g.reshaped.extend((!keeps_columns(b, &n)).then_some(b.oid));
@@ -1370,8 +1390,20 @@ impl Catalog {
             let had = |slot: usize, c: &super::ColumnDef| before.and_then(|b| b.columns.get(slot)).is_some_and(|b| b.ty == c.ty);
             t.live_columns().any(|(slot, c)| !had(slot, c))
         };
+        // Values inside others of a type the other side knew: it locked that, to refuse a constraint for them.
+        let known = |ty: &Type| {
+            made_of(ty).is_some_and(|oid| {
+                base.types.values().any(|t| t.oid == oid && matches!(t.kind, super::TypeDefKind::Composite { .. }))
+                    || base.tables.values().map(|t| t.oid).chain(base.views.values().map(|v| v.oid)).any(|r| super::rowtype_oid(r) == oid)
+            })
+        };
         let tables = changed(&base.tables, &user.tables).map(|(_, t)| t).filter(|t| is_new(t));
-        tables.filter(|t| self.types_changed_under(base, user, t, new_values_break)).map(|t| t.oid).collect()
+        let breaks = |t: &&Arc<TableDef>| {
+            let nested = t.live_columns().any(|(_, c)| known(&c.ty));
+            self.types_changed_under(base, user, t, new_values_break)
+                || (nested && self.types_changed_under(base, user, t, stored_values_break))
+        };
+        tables.filter(breaks).map(|t| t.oid).collect()
     }
 
     /// [`Catalog::types_changed`] for a table of the catalog `user`, which has types of its own.
@@ -1624,17 +1656,18 @@ fn stored_values_break(before: &super::TypeDefKind, now: &super::TypeDefKind) ->
     }
 }
 
-/// [`stored_values_break`] for values nobody has rewritten or checked: they have no value for an attribute
-/// that is a new one in the place of one that was dropped, and another type modifier may refuse them.
+/// [`stored_values_break`] for values nobody has rewritten: they have no value for an attribute that is a new
+/// one in the place of one that was dropped, and another type modifier may refuse them. A constraint added to
+/// a domain is not checked against a table another open transaction created, in Postgres either.
 fn new_values_break(before: &super::TypeDefKind, now: &super::TypeDefKind) -> bool {
-    use super::TypeDefKind::Composite;
-    let other = match (before, now) {
+    use super::TypeDefKind::{Composite, Domain};
+    match (before, now) {
+        (Domain { .. }, Domain { .. }) => false,
         (Composite { fields: had, .. }, Composite { fields, .. }) => {
-            !had.iter().map(|f| (f.id, f.typmod)).eq(fields.iter().map(|f| (f.id, f.typmod)))
+            !had.iter().map(|f| (f.id, f.typmod, &f.ty)).eq(fields.iter().map(|f| (f.id, f.typmod, &f.ty)))
         }
-        _ => false,
-    };
-    other || stored_values_break(before, now)
+        _ => stored_values_break(before, now),
+    }
 }
 
 /// The user type `ty` is or is an array of.

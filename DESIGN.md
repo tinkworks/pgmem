@@ -283,10 +283,21 @@ over, as does a `CREATE TABLE`, `VIEW` or `SEQUENCE` whose name another transact
 A `CREATE TABLE` locks its parents and `LIKE` tables before it waits for its name. Generated
 names (`t_i_idx`, `t_id_seq`) avoid names in flight.
 
+A relation's `pg_class` row counts as updated where Postgres updates it (`Catalog::updated_relations`: names, storage
+parameters, a first trigger, foreign key or child). `GRANT` takes ACCESS SHARE on the relation and updates that row: it
+waits for ACCESS EXCLUSIVE and starts over, and fails with `XX000` next to a weaker lock. `ON ALL TABLES IN SCHEMA`
+takes no lock, so it always fails. `CREATE INDEX`, `REINDEX` and `ANALYZE` update the row in place: they wait for
+its writer (`ddl_claims::await_relation_row`) and claim nothing. A type's row does not have its attributes, labels
+and constraints (`CatalogRow::TypeParts`).
+
+A new column locks the relations of the composite and row types in its type in ACCESS SHARE (`Uses::column`), so it and
+`ALTER TYPE ... ATTRIBUTE` or `ALTER TABLE` of them wait for each other. A constraint added to a domain locks the
+row and composite types that have a column of it as a `DROP` does: values inside others are not checked, so it is refused.
+
 Schemas, types, functions and collations are locked like relations, by OID (`pgmem-exec/src/object_locks.rs`): a
 new definition keeps others from dropping what it uses, and waits for one that is dropping it, then
 fails with `42704`; the `DROP` waits, starts over and is refused, or with CASCADE takes the new object
-along. `CREATE TABLE`, `VIEW` and `SEQUENCE` also wait for a rename of their schema. Everything else
+along. `CREATE OR REPLACE FUNCTION` locks the function as a `DROP` does. `CREATE TABLE`, `VIEW` and `SEQUENCE` also wait for a rename of their schema. Everything else
 follows a renamed schema: before the merge each side's catalog gets the schema
 names the other gave (`Catalog::follow_schemas`).
 

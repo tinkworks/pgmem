@@ -22,8 +22,8 @@ use std::collections::BTreeSet;
 
 /// Held on what a definition uses: conflicts with `DROP`.
 const USE: TableLockMode = ACCESS_SHARE;
-/// Held on the schema of a new relation: conflicts with `DROP SCHEMA`, and with a rename, after which the
-/// statement looks for the schema again. Other objects follow a renamed schema (`Catalog::follow_schemas`),
+/// Held on the schema of a new relation, and by `GRANT ... ON SCHEMA`: conflicts with `DROP SCHEMA`, and with a
+/// rename, after which the statement looks for the schema again. Other objects follow a renamed schema (`Catalog::follow_schemas`),
 /// and all follow a renamed function (`Catalog::follow_functions`).
 pub(crate) const CREATE_IN: TableLockMode = ROW_EXCLUSIVE;
 const RENAME: TableLockMode = SHARE;
@@ -85,8 +85,18 @@ pub(crate) fn before(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLock
                 };
                 functions.iter().filter_map(found).map(|f| (f.oid, USE)).collect()
             }
+            ir::GrantTarget::Types(names) | ir::GrantTarget::Domains(names) => {
+                names.iter().filter_map(|n| catalog.lookup_type(n).ok().flatten()).map(|t| (t.oid, USE)).collect()
+            }
+            ir::GrantTarget::Schemas(names) => names.iter().filter_map(|n| shared_schema(catalog, n)).map(|oid| (oid, CREATE_IN)).collect(),
             _ => Vec::new(),
         },
+        // New columns of these would hide values from the check.
+        Statement::AlterDomain(ad) if crate::typeddl::checks_values(&ad.action) => {
+            let domain = catalog.lookup_type(&ad.name).ok().flatten();
+            let rows = domain.map(|d| crate::typeddl::rows_with_domain(catalog, d.oid)).unwrap_or_default();
+            rows.into_iter().map(|oid| (oid, DROP)).collect()
+        }
         Statement::DropCollation { names, .. } => {
             names.iter().filter_map(|n| crate::collation::find(catalog, n).ok().flatten()).map(|oid| (oid, DROP)).collect()
         }
@@ -204,22 +214,30 @@ pub(crate) fn after(before: &Catalog, txn: &Txn) -> SqlResult<()> {
         }
     }
     let had = Uses::of(before, &before.definitions_since(now));
-    // CREATE OR REPLACE locks the function too, once it has replaced it.
+    // CREATE OR REPLACE locks the function as a DROP does, once it has replaced it.
     let defs = now.definitions_since(before);
     for f in defs.functions() {
         let replaced = |b: &std::sync::Arc<pgmem_catalog::FunctionDef>| b.body != f.body || b.sql_body != f.sql_body;
         if base.function_by_oid(f.oid).is_some() && before.function_by_oid(f.oid).is_some_and(replaced) {
-            txn.lock_relation(f.oid, USE)?;
+            txn.lock_relation(f.oid, DROP)?;
         }
     }
-    for (oid, mode) in Uses::of(now, &defs).0.difference(&had.0) {
+    let uses = Uses::of(now, &defs);
+    // The relation of a type is locked in the order of the statements that drop it: a table before its row type,
+    // a composite type before its relation. A statement that waited for new attributes starts over with them.
+    let locker = txn.locker();
+    let mut relations = uses.rowtypes.difference(&had.rowtypes).copied().collect::<Vec<_>>();
+    relations.retain(|oid| base.relation_by_oid(*oid).is_some() || base.composite_by_relid(*oid).is_some());
+    let (composites, tables): (Vec<Oid>, Vec<Oid>) = relations.into_iter().partition(|oid| base.composite_by_relid(*oid).is_some());
+    tables.into_iter().try_for_each(|oid| locker.lock(oid, ACCESS_SHARE))?;
+    for (oid, mode) in uses.objects.difference(&had.objects) {
         let Some(what) = kind(base, *oid) else { continue };
         txn.lock_relation(*oid, *mode)?;
         if kind(&txn.committed_catalog(), *oid).is_none() {
             return Err(SqlError::new(code::UNDEFINED_OBJECT, format!("referenced {what} was concurrently dropped")));
         }
     }
-    Ok(())
+    composites.into_iter().try_for_each(|oid| locker.lock(oid, ACCESS_SHARE))
 }
 
 /// What the object is called, if `catalog` has it.
@@ -237,7 +255,12 @@ fn kind(catalog: &Catalog, oid: Oid) -> Option<&'static str> {
 
 /// The objects definitions use, and the lock on each.
 #[derive(Default)]
-struct Uses(BTreeSet<(Oid, TableLockMode)>);
+struct Uses {
+    objects: BTreeSet<(Oid, TableLockMode)>,
+    /// The tables, views and composite types' relations whose rows are, or are part of, the values of a column
+    /// (`CheckAttributeType`).
+    rowtypes: BTreeSet<Oid>,
+}
 
 impl Uses {
     /// Those of the definitions in `defs`, which are of `catalog`.
@@ -246,10 +269,12 @@ impl Uses {
         for t in defs.tables() {
             out.schema(catalog, &t.schema, CREATE_IN);
             out.table(catalog, t);
+            t.live_columns().for_each(|(_, c)| out.column(catalog, &c.ty));
         }
         for v in defs.views() {
             out.schema(catalog, &v.schema, CREATE_IN);
             out.query(catalog, &v.query, &v.constants);
+            v.column_types.iter().for_each(|(ty, _)| out.column(catalog, ty));
             out.oids(views::functions_of_query(catalog, &v.query, &v.search_path, &v.constants));
         }
         for t in defs.types() {
@@ -301,17 +326,45 @@ impl Uses {
     }
 
     fn oids(&mut self, oids: impl IntoIterator<Item = Oid>) {
-        self.0.extend(oids.into_iter().map(|oid| (oid, USE)));
+        self.objects.extend(oids.into_iter().map(|oid| (oid, USE)));
     }
 
     fn schema(&mut self, catalog: &Catalog, name: &str, mode: TableLockMode) {
-        self.0.extend(shared_schema(catalog, name).map(|oid| (oid, mode)));
+        self.objects.extend(shared_schema(catalog, name).map(|oid| (oid, mode)));
     }
 
     fn ty(&mut self, ty: &Type) {
         match ty {
             Type::Array(element) => self.ty(element),
             Type::Enum(oid) | Type::Domain(oid) | Type::Composite(oid) | Type::Range(oid) | Type::Multirange(oid) => self.oids([*oid]),
+            _ => {}
+        }
+    }
+
+    /// The relations behind the type of a column.
+    fn column(&mut self, catalog: &Catalog, ty: &Type) {
+        match ty {
+            Type::Array(element) => self.column(catalog, element),
+            Type::Domain(oid) | Type::Range(oid) | Type::Multirange(oid) => match catalog.type_by_oid(*oid).map(|t| &t.kind) {
+                Some(TypeDefKind::Domain { base, .. }) => self.column(catalog, base),
+                Some(TypeDefKind::Range { subtype, .. }) => self.column(catalog, subtype),
+                _ => {}
+            },
+            Type::Composite(oid) => {
+                if let Some(TypeDefKind::Composite { relid, fields, .. }) = catalog.type_by_oid(*oid).map(|t| &t.kind) {
+                    if self.rowtypes.insert(*relid) {
+                        fields.iter().for_each(|f| self.column(catalog, &f.ty));
+                    }
+                } else if let Some((relation, _)) = views::rowtype_relation(catalog, *oid)
+                    && self.rowtypes.insert(relation)
+                {
+                    if let Some(t) = catalog.table_by_oid(relation) {
+                        t.live_columns().for_each(|(_, c)| self.column(catalog, &c.ty));
+                    } else if let Some(v) = catalog.views().find(|v| v.oid == relation) {
+                        v.column_types.iter().for_each(|(ty, _)| self.column(catalog, ty));
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -369,6 +422,7 @@ impl Uses {
             }
             TypeDefKind::Composite { fields, .. } => fields.iter().for_each(|f| {
                 self.ty(&f.ty);
+                self.column(catalog, &f.ty);
                 self.oids(f.collation);
             }),
             TypeDefKind::Enum { .. } | TypeDefKind::Multirange { .. } => {}

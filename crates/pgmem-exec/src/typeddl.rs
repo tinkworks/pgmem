@@ -194,6 +194,18 @@ fn constraint_name(
     }
 }
 
+/// The name of the constraint that `ALTER DOMAIN` adds, if it adds one and can.
+pub(crate) fn added_constraint(ad: &ir::AlterDomain, cat: &Catalog) -> Option<String> {
+    let domain = cat.lookup_type(&ad.name).ok().flatten()?;
+    let TypeDefKind::Domain { not_null, checks, .. } = &domain.kind else { return None };
+    let (given, label) = match &ad.action {
+        ir::AlterDomainAction::AddCheck { name, .. } => (name.as_deref(), "check"),
+        ir::AlterDomainAction::SetNotNull { name } if not_null.is_none() => (name.as_deref(), "not_null"),
+        _ => return None,
+    };
+    constraint_name(cat, &domain.schema, &domain.name, given, label, not_null.as_deref(), checks).ok()
+}
+
 /// A domain DEFAULT must convert to the base type. The typmod and the domain's constraints
 /// apply when it is used: `varchar(3) DEFAULT 'abcdef'` is accepted.
 fn validate_default(binder: &Binder, d: &ir::Expr, base: &Type, domain: &str) -> SqlResult<()> {
@@ -432,6 +444,7 @@ pub fn alter_domain(
         ir::AlterDomainAction::SetNotNull { .. } if not_null.is_some() => {}
         ir::AlterDomainAction::SetNotNull { name: cname } => {
             let cname = constraint_name(binder.catalog, &def.schema, &name, cname.as_deref(), "not_null", None, checks)?;
+            check_nested_values(txn.catalog(), oid)?;
             for (table, slot, v) in domain_values(txn, oid) {
                 if v.is_null() {
                     return Err(column_error(
@@ -522,7 +535,74 @@ fn domain_values(txn: &Txn, oid: Oid) -> Vec<(QualName, usize, Value)> {
     out
 }
 
+/// Whether `ALTER DOMAIN` checks the values stored in columns of the domain.
+pub(crate) fn checks_values(action: &ir::AlterDomainAction) -> bool {
+    use ir::AlterDomainAction as A;
+    matches!(action, A::SetNotNull { .. } | A::AddCheck { not_valid: false, .. } | A::ValidateConstraint(_))
+}
+
+/// The row types and composite types with a column or attribute of domain `oid`, or of a domain over it
+/// (`get_rels_with_domain`): their values elsewhere are not checked, so there must be none.
+pub(crate) fn rows_with_domain(cat: &Catalog, oid: Oid) -> Vec<Oid> {
+    let domains = with_domains_over(cat, oid);
+    let is = |ty: &Type| matches!(ty, Type::Domain(d) if domains.contains(d));
+    let tables = cat.tables().filter(|t| t.live_columns().any(|(_, c)| is(&c.ty))).map(|t| t.oid);
+    let views = cat.views().filter(|v| v.column_types.iter().any(|(ty, _)| is(ty))).map(|v| v.oid);
+    let composites = cat.types().filter(|t| matches!(&t.kind, TypeDefKind::Composite { fields, .. } if fields.iter().any(|f| is(&f.ty))));
+    tables.chain(views).map(crate::catalog_views::rowtype_oid_of).chain(composites.map(|t| t.oid)).collect()
+}
+
+/// Refuses a constraint for domain `oid` when a column stores its values inside of others: in arrays, ranges,
+/// composite values or rows (`find_composite_type_dependencies`).
+fn check_nested_values(cat: &Catalog, oid: Oid) -> SqlResult<()> {
+    for domain in with_domains_over(cat, oid) {
+        for t in cat.tables() {
+            if let Some((_, c)) = t.live_columns().find(|(_, c)| holds_inside(cat, &c.ty, domain, false, 0)) {
+                return Err(SqlError::feature_not_supported(format!(
+                    "cannot alter type \"{}\" because column \"{}.{}\" uses it",
+                    Type::Domain(domain).name(),
+                    t.name,
+                    c.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether values of `ty` have values of `domain` as a part. `inside`: `ty` is that of a part.
+fn holds_inside(cat: &Catalog, ty: &Type, domain: Oid, inside: bool, depth: usize) -> bool {
+    // Types cannot contain themselves; the limit is that of `rowtype_deps`.
+    if depth > 32 {
+        return false;
+    }
+    let part = |ty: &Type| holds_inside(cat, ty, domain, true, depth + 1);
+    let kind = |oid: Oid| cat.type_by_oid(oid).map(|t| &t.kind);
+    match ty {
+        Type::Domain(o) if *o == domain => inside,
+        Type::Domain(o) => match kind(*o) {
+            // A domain over another is searched for itself.
+            Some(TypeDefKind::Domain { base: Type::Domain(_), .. }) => false,
+            Some(TypeDefKind::Domain { base, .. }) => holds_inside(cat, base, domain, inside, depth + 1),
+            _ => false,
+        },
+        Type::Array(element) => part(element),
+        Type::Range(o) | Type::Multirange(o) => {
+            matches!(kind(*o), Some(TypeDefKind::Range { subtype, .. } | TypeDefKind::Multirange { subtype, .. }) if part(subtype))
+        }
+        Type::Composite(o) => match kind(*o) {
+            Some(TypeDefKind::Composite { fields, .. }) => fields.iter().any(|f| part(&f.ty)),
+            _ => crate::catalog_views::rowtype_relation(cat, *o).is_some_and(|(relation, _)| match cat.table_by_oid(relation) {
+                Some(t) => t.live_columns().any(|(_, c)| part(&c.ty)),
+                None => cat.views().filter(|v| v.oid == relation).any(|v| v.column_types.iter().any(|(ty, _)| part(ty))),
+            }),
+        },
+        _ => false,
+    }
+}
+
 fn validate_check(txn: &Txn, oid: Oid, check: &crate::plan::Expr, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
+    check_nested_values(txn.catalog(), oid)?;
     let ctx = EvalCtx::new(txn, &[], env, state);
     for (table, slot, v) in domain_values(txn, oid) {
         if matches!(eval(check, std::slice::from_ref(&v), &ctx)?, Value::Bool(false)) {

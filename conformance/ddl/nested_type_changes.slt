@@ -1,0 +1,77 @@
+# A table's row type cannot contain itself, and a constraint of a domain is refused when values of the domain are
+# stored inside of others (#404).
+
+statement ok
+CREATE DOMAIN ntc_d AS int
+
+statement ok
+CREATE TABLE ntc_u (i int)
+
+statement ok
+CREATE TYPE ntc_c AS (u ntc_u[])
+
+statement ok
+CREATE DOMAIN ntc_du AS ntc_u
+
+statement error 42P16 composite type ntc_u cannot be made a member of itself
+ALTER TABLE ntc_u ADD q ntc_u
+
+statement error 42P16 composite type ntc_u cannot be made a member of itself
+ALTER TABLE ntc_u ADD q ntc_u[]
+
+statement error 42P16 composite type ntc_u cannot be made a member of itself
+ALTER TABLE ntc_u ADD q ntc_du
+
+statement error 42P16 composite type ntc_u cannot be made a member of itself
+ALTER TABLE ntc_u ADD z int, ADD q ntc_c
+
+statement ok
+CREATE DOMAIN ntc_d2 AS ntc_d
+
+statement ok
+CREATE TYPE ntc_o AS (x ntc_d2)
+
+statement ok
+CREATE TABLE ntc_n (x ntc_o)
+
+statement error 0A000 cannot alter type "ntc_d2" because column "ntc_n.x" uses it
+ALTER DOMAIN ntc_d ADD CHECK (value > 0)
+
+statement error 0A000 cannot alter type "ntc_d2" because column "ntc_n.x" uses it
+ALTER DOMAIN ntc_d SET NOT NULL
+
+statement ok
+ALTER DOMAIN ntc_d ADD CONSTRAINT late CHECK (value > 0) NOT VALID
+
+statement error 0A000 cannot alter type "ntc_d2" because column "ntc_n.x" uses it
+ALTER DOMAIN ntc_d VALIDATE CONSTRAINT late
+
+statement ok
+ALTER TABLE ntc_n DROP x
+
+statement ok
+ALTER DOMAIN ntc_d VALIDATE CONSTRAINT late
+
+statement ok
+ALTER TABLE ntc_n ADD y ntc_d[]
+
+statement error 0A000 cannot alter type "ntc_d" because column "ntc_n.y" uses it
+ALTER DOMAIN ntc_d ADD CHECK (value > 1)
+
+statement ok
+ALTER TABLE ntc_n DROP y
+
+statement ok
+CREATE TYPE ntc_r AS RANGE (subtype = ntc_d)
+
+statement ok
+ALTER TABLE ntc_n ADD w ntc_r
+
+statement error 0A000 cannot alter type "ntc_d" because column "ntc_n.w" uses it
+ALTER DOMAIN ntc_d ADD CHECK (value > 1)
+
+statement ok
+ALTER TABLE ntc_n DROP w, ADD v ntc_d2
+
+statement ok
+ALTER DOMAIN ntc_d ADD CHECK (value > 1)
