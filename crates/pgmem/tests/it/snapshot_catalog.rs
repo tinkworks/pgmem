@@ -302,3 +302,16 @@ fn a_longer_string_type_commits_next_to_new_rows() {
         );
     }
 }
+
+#[test]
+fn refresh_concurrently_keeps_a_row_with_nan() {
+    let (_db, mut a) = setup();
+    a.batch_execute(
+        "CREATE TABLE f (i int, x float8); INSERT INTO f VALUES (1, 'NaN'), (2, 1);
+         CREATE MATERIALIZED VIEW m AS SELECT * FROM f; CREATE UNIQUE INDEX ON m (i)",
+    )
+    .unwrap();
+    let before = shown(&mut a, "SELECT i, xmin::text FROM m ORDER BY i");
+    a.batch_execute("REFRESH MATERIALIZED VIEW CONCURRENTLY m").unwrap();
+    assert_eq!(shown(&mut a, "SELECT i, xmin::text FROM m ORDER BY i"), before);
+}
