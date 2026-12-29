@@ -103,7 +103,7 @@ fn materialized_view_definitions() {
 #[test]
 fn view_definitions_type_the_literals_of_set_operations() {
     let (_db, mut c) = setup();
-    c.batch_execute("CREATE TABLE lit (id int, s text, v varchar)").expect("setup");
+    c.batch_execute("CREATE TABLE lit (id int, s text, v varchar, d date, ts timestamp)").expect("setup");
     for (query, literal) in [
         ("(SELECT '5' AS a FROM lit ORDER BY s) UNION ALL SELECT id FROM lit", "SELECT 5 AS a"),
         ("(SELECT NULL AS a FROM lit ORDER BY s) UNION ALL SELECT id FROM lit", "SELECT NULL::integer AS a"),
@@ -120,6 +120,28 @@ fn view_definitions_type_the_literals_of_set_operations() {
         ("(SELECT DISTINCT ON (1) 'a' AS x FROM lit) UNION ALL SELECT v FROM lit", "'a'::text AS x"),
         // GROUP BY prefers the input column of that name.
         ("SELECT 'a' AS s FROM lit GROUP BY s UNION ALL SELECT v FROM lit", "SELECT 'a'::character varying AS s"),
+        // Each operation gives its own operands their type: two literals are text before the third operand counts.
+        (
+            "SELECT NULL AS x UNION ALL SELECT NULL AS x UNION ALL SELECT v FROM lit",
+            " SELECT NULL::text AS x\nUNION ALL\n SELECT NULL::text AS x\n",
+        ),
+        (
+            "SELECT 'p' AS x UNION ALL SELECT 'q' AS x UNION ALL SELECT v FROM lit",
+            " SELECT 'p'::text AS x\nUNION ALL\n SELECT 'q'::text AS x\n",
+        ),
+        ("SELECT v AS x FROM lit UNION ALL (SELECT NULL AS x UNION SELECT 'q' AS x)", "SELECT NULL::text AS x\n"),
+        ("SELECT 'a' AS x UNION ALL SELECT v FROM lit UNION ALL SELECT s FROM lit", "SELECT 'a'::character varying AS x"),
+        ("SELECT s AS x FROM lit UNION ALL SELECT v FROM lit UNION ALL SELECT 'a' AS x", "SELECT 'a'::text AS x"),
+        // The columns of a set operation have the types of the whole, not those of its first operand.
+        (
+            "SELECT x FROM (SELECT NULL AS x UNION ALL SELECT d FROM lit UNION ALL SELECT ts FROM lit) q WHERE x > '2020-01-01 10:00'",
+            "'2020-01-01 10:00:00'::timestamp without time zone",
+        ),
+        (
+            "WITH q AS (SELECT NULL AS x UNION ALL SELECT d FROM lit UNION ALL SELECT ts FROM lit) SELECT x FROM q WHERE x > '2020-01-01 10:00'",
+            "'2020-01-01 10:00:00'::timestamp without time zone",
+        ),
+        ("SELECT NULL AS x UNION ALL (SELECT d FROM lit UNION ALL SELECT ts FROM lit)", "SELECT NULL::timestamp without time zone AS x\n"),
     ] {
         c.batch_execute(&format!("CREATE VIEW lit_v AS {query}")).expect(query);
         let definition = rows(&mut c, "SELECT pg_get_viewdef('lit_v'::regclass)").remove(0).remove(0);
