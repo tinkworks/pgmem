@@ -28,6 +28,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - `ALTER TABLE ... ALTER COLUMN ... TYPE` keeps the old type's conversions in `CHECK` constraints and index expressions with a `regtype`, `regcollation` or `regnamespace` constant of a user's object too (#631): `x >= 0 AND r <> 'mood'::regtype` of a `numeric` that becomes an `integer` prints with `(x)::numeric >= (0)::numeric`.
 - `COPY FROM` applies the modifier of a domain over an array to an array of that domain (#622): with `va` a domain over `varchar(3)[]`, a `va[]` column stored `{"{abcd}"}`; it fails with `22001`.
 - An `INSERT` or `UPDATE` through a view `WITH CHECK OPTION` fails on a constant error in the view's condition, such as `a > 1 / 0`, also when it writes no row, and before one in `RETURNING` or `ON CONFLICT` (#632), as in PostgreSQL.
+- `numeric` and `jsonb` input takes at most 131072 digits before the decimal point (#661): `1e200000` fails with `22003` `value overflows numeric format`, and `1e1000000000` no longer computes a billion digits. A number too large in a `jsonpath` fails with the same error, not `42601`.
 
 ## [0.2.4] - 2026-12-29
 

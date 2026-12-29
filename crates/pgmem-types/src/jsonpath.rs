@@ -688,7 +688,10 @@ fn primary_text(p: &Primary) -> String {
 }
 
 fn parse_number(n: &str) -> SqlResult<Number> {
-    let num = Numeric::parse(n).map_err(|_| syntax_error(format!("invalid numeric literal \"{n}\"")))?;
+    let num = Numeric::parse(n).map_err(|e| match e.code {
+        crate::code::NUMERIC_VALUE_OUT_OF_RANGE => e,
+        _ => syntax_error(format!("invalid numeric literal \"{n}\"")),
+    })?;
     num.to_string().parse().map_err(|_| syntax_error(format!("invalid numeric literal \"{n}\"")))
 }
 
