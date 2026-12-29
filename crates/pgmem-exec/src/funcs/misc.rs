@@ -141,13 +141,12 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
             resolved(strict("setval", setval), t, Type::Int8)
         }
         "num_nulls" | "num_nonnulls" => {
-            let targets = args.iter().map(|t| if *t == Type::Unknown { Type::Text } else { t.clone() }).collect();
             let f = if name == "num_nulls" {
                 lenient("num_nulls", |a, _| Ok(Value::Int4(i32::try_from(a.iter().filter(|v| v.is_null()).count()).unwrap_or(0))))
             } else {
                 lenient("num_nonnulls", |a, _| Ok(Value::Int4(i32::try_from(a.iter().filter(|v| !v.is_null()).count()).unwrap_or(0))))
             };
-            resolved(f, targets, Type::Int4)
+            resolved(f, args.to_vec(), Type::Int4)
         }
         // Advisory locks, shared by every session (`pgmem_storage::advisory`).
         "pg_advisory_lock"
@@ -210,10 +209,7 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
                 })
             })
         }
-        "pg_column_size" if n == 1 => {
-            let t = if args[0] == Type::Unknown { Type::Text } else { args[0].clone() };
-            resolved(strict("pg_column_size", pg_column_size), vec![t], Type::Int4)
-        }
+        "pg_column_size" if n == 1 => resolved(strict("pg_column_size", pg_column_size), args.to_vec(), Type::Int4),
         _ => Ok(None),
     }
 }
@@ -555,7 +551,7 @@ fn sequence(ctx: &EvalCtx, v: &Value) -> SqlResult<std::sync::Arc<pgmem_catalog:
     match rel {
         Some(pgmem_catalog::Relation::Sequence(s)) => Ok(s),
         Some(other) => Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is not a sequence", other.name()))),
-        None => Err(SqlError::undefined_table(&parse_qualified(v.as_str().unwrap_or("")))),
+        None => Err(SqlError::undefined_table(&crate::reg::parse_qualified(v.as_str().unwrap_or(""))?.join("."))),
     }
 }
 

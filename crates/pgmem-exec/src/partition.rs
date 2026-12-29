@@ -12,6 +12,7 @@ use crate::copy_rows::{Progress, Stage};
 use crate::eval::{EvalCtx, MovedRow, Moves, StatementState, eval};
 use crate::plan::Row;
 use crate::session::{QueryResult, SessionEnv};
+use crate::stored_names::child_target;
 use crate::triggers::{self, Event, routed};
 use pgmem_catalog::{
     Catalog, ColumnDef, ConstraintKind, IndexDef, Inherited, PartitionBound, PartitionKey, PartitionKeyPart, PartitionOf,
@@ -1077,7 +1078,7 @@ fn apply_column_options(
                 }
                 let mut e = e.clone();
                 let col = &table.columns[slot];
-                crate::bind::ddl::qualify_regclass_literals(catalog, &col.ty, &mut e);
+                crate::bind::ddl::store_regclass_literals(catalog, &col.ty, &mut e);
                 crate::bind::ddl::check_default_binds(b, col, &e)?;
                 table.columns[slot].default = Some(e);
             }
@@ -1191,7 +1192,7 @@ pub(crate) fn attach(
     for (slot, p) in parent.live_columns().filter(|(_, p)| p.identity.is_some()) {
         if let Some(c) = slot_of(slot).and_then(|s| def.columns.get_mut(s)) {
             c.identity = p.identity;
-            c.default.clone_from(&p.default);
+            c.own_default = std::mem::replace(&mut c.default, p.default.clone());
         }
     }
     let cat = txn.catalog_mut();
@@ -1357,10 +1358,11 @@ fn outer_params<'a>(i: &ir::Insert, binder: &Binder, ctx: &Ctx, params: &'a [Val
 }
 
 /// INSERT of concrete rows (in `leaf`'s layout) into a partition, with the original
-/// statement's ON CONFLICT and RETURNING, which refer to its parameters `outer`.
+/// statement's ON CONFLICT and RETURNING, which refer to its parameters `outer`. `name` is the partition as
+/// their target.
 #[allow(clippy::too_many_arguments)]
 fn insert_into(
-    leaf: &TableDef,
+    (leaf, name): (&TableDef, ir::ObjectName),
     rows: Vec<Row>,
     alias: &str,
     on_conflict: Option<ir::OnConflict>,
@@ -1387,7 +1389,7 @@ fn insert_into(
     }
     let ins = ir::Insert {
         with: None,
-        table: leaf_name(leaf),
+        table: name,
         alias: Some(alias.to_owned()),
         columns: cols.iter().map(|(_, c)| c.name.clone()).collect(),
         source: if cols.is_empty() { ir::InsertSource::DefaultValues } else { ir::InsertSource::Values(values) },
@@ -1492,7 +1494,7 @@ pub(crate) fn exec_insert(
             lock_route(&catalog, root, leaf, rows, &EvalCtx::new(txn, params, env, state))?;
         }
     }
-    let alias = i.alias.clone().unwrap_or_else(|| root.name.clone());
+    let alias = i.alias.clone().unwrap_or_else(|| i.table.base().to_owned());
     let outer = outer_params(i, binder, ctx, params);
     let results = after_triggers::on_leaves(state, root, || {
         let mut results = Vec::new();
@@ -1503,8 +1505,9 @@ pub(crate) fn exec_insert(
             let on_conflict = leaf_conflict(&catalog, root, &leaf, i.on_conflict.as_ref());
             // The policies check each row where it is stored, after that partition's BEFORE triggers.
             let policies = LeafPolicies { user: binder.rls_user(), root, moved: None };
+            let name = child_target(&i.table, root, &leaf);
             let r = routed(state, leaf.oid, || {
-                insert_into(&leaf, rows, &alias, on_conflict, i.returning.clone(), policies, &outer, txn, env, state)
+                insert_into((&leaf, name), rows, &alias, on_conflict, i.returning.clone(), policies, &outer, txn, env, state)
             })?;
             results.push(r);
         }
@@ -1532,10 +1535,14 @@ pub(crate) fn exec_update(
 ) -> SqlResult<QueryResult> {
     // RETURNING bound over the root (its columns, system columns, FROM, old / new): moved rows
     // are evaluated against it, with their FROM row.
-    let mut plan = crate::bind::bind_update(binder, u, ctx)?;
-    crate::fold::update(&mut plan, &EvalCtx::new(txn, params, env, state))?;
-    let (columns, returning) = (plan.returning_cols, plan.returning);
-    let alias = u.alias.clone().unwrap_or_else(|| root.name.clone());
+    let (columns, returning) = if u.returning.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        let mut plan = crate::bind::bind_update(binder, u, ctx)?;
+        crate::fold::update(&mut plan, &EvalCtx::new(txn, params, env, state))?;
+        (plan.returning_cols, plan.returning)
+    };
+    let alias = u.alias.clone().unwrap_or_else(|| u.table.base().to_owned());
     let set_columns: Vec<String> = u.assignments.iter().flat_map(|a| a.columns.iter().filter_map(|c| c.first().cloned())).collect();
     crate::triggers::root_statement(txn, root, Event::Update, TriggerTiming::Before, Some(&set_columns), env, state)?;
     let owner = state.moved_rows.borrow().is_none();
@@ -1575,7 +1582,7 @@ pub(crate) fn exec_update(
         for leaf in &leaves {
             let events = after_triggers::queued(state);
             let mut lu = u.clone();
-            lu.table = leaf_name(leaf);
+            lu.table = child_target(&u.table, root, leaf);
             lu.alias = Some(alias.clone());
             crate::inherit::root_defaults(&mut lu.assignments, root, leaf, &|c| Some(c));
             let stmt = Statement::Update(Box::new(lu));
@@ -1758,7 +1765,7 @@ fn move_row(m: MovedRow, txn: &mut Txn, params: &[Value], env: &SessionEnv, stat
     storing(true);
     let outer = OuterParams::default();
     let r = routed(state, target.oid, || {
-        insert_into(&target, vec![target_row], &alias, None, inserted_cols, policies, &outer, txn, env, state)
+        insert_into((&target, leaf_name(&target)), vec![target_row], &alias, None, inserted_cols, policies, &outer, txn, env, state)
     });
     storing(false);
     let r = r?;
@@ -1805,10 +1812,14 @@ pub(crate) fn exec_delete(
     env: &SessionEnv,
     state: &StatementState,
 ) -> SqlResult<QueryResult> {
-    let mut plan = crate::bind::bind_delete(binder, d, ctx)?;
-    crate::fold::delete(&mut plan, &EvalCtx::new(txn, params, env, state))?;
-    let columns = plan.returning_cols;
-    let alias = d.alias.clone().unwrap_or_else(|| root.name.clone());
+    let columns = if d.returning.is_empty() {
+        Vec::new()
+    } else {
+        let mut plan = crate::bind::bind_delete(binder, d, ctx)?;
+        crate::fold::delete(&mut plan, &EvalCtx::new(txn, params, env, state))?;
+        plan.returning_cols
+    };
+    let alias = d.alias.clone().unwrap_or_else(|| d.table.base().to_owned());
     crate::triggers::root_statement(txn, root, Event::Delete, TriggerTiming::Before, None, env, state)?;
     let (hint, _) = crate::partition_prune::dml_hints(
         txn.catalog(),
@@ -1824,7 +1835,7 @@ pub(crate) fn exec_delete(
         let mut results = Vec::new();
         for leaf in crate::partition_prune::dml_leaves(txn.catalog(), root, hint.as_ref(), binder)? {
             let mut ld = d.clone();
-            ld.table = leaf_name(&leaf);
+            ld.table = child_target(&d.table, root, &leaf);
             ld.alias = Some(alias.clone());
             let stmt = Statement::Delete(Box::new(ld));
             results.push(binder.with_policy_root(root, || {

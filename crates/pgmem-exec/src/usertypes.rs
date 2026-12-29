@@ -1,33 +1,110 @@
 //! The bridge between catalog type definitions and the I/O-level [`Registry`] that the
 //! session installs for each statement: user types plus the row types of tables and views.
 
-use crate::catalog_views::{rowtype_array_oid_of, rowtype_oid_of};
+use crate::catalog_views::{rowtype_array_oid_of, rowtype_oid_of, rowtype_relid};
 use pgmem_catalog::{Catalog, TableDef, TypeDef, TypeDefKind, ViewDef};
-use pgmem_types::usertype::{Field, Registry, UserKind, UserType};
+use pgmem_types::usertype::{Field, Registry, TypeSource, UserKind, UserType};
 use pgmem_types::{SqlError, SqlResult, Type, code};
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// The user types visible in `catalog`, including every table's and view's composite row type,
-/// with the enum labels the running transaction may not use yet.
+/// with the enum labels the running transaction may not use yet. They are made when they are
+/// looked up: a statement that uses none costs the same however many tables there are (#435).
 pub fn registry(catalog: &Catalog, uncommitted_enum_values: &HashSet<u32>) -> Arc<Registry> {
     pgmem_types::usertype::init_system_types(crate::catalog_views::system_row_types());
-    let user = catalog.types().map(|t| Arc::new(t.user_type()));
-    let rows = catalog.tables().map(|t| Arc::new(row_type(t))).chain(catalog.views().map(|v| Arc::new(view_row_type(v))));
-    let parents = catalog
-        .tables()
-        .filter_map(|t| catalog.partition_of(t.oid).map(|of| (t.oid, of.parent)))
-        .chain(catalog.inherit_links().into_iter().map(|(child, parent, _)| (child, parent)))
-        .map(|(child, parent)| (rowtype_oid_of(child), rowtype_oid_of(parent)));
     let extension_types = crate::extensions::EXTENSION_TYPES
         .iter()
         .filter_map(|(ext, typname, _)| catalog.extension(ext).map(|e| (*typname, e.schema.clone())));
     Arc::new(
-        Registry::new(user.chain(rows))
+        Registry::from_source(Arc::new(CatalogTypes::new(catalog.clone())))
             .with_uncommitted_enum_values(uncommitted_enum_values.iter().copied())
-            .with_row_parents(parents)
             .with_extension_types(extension_types),
     )
+}
+
+/// The types of a catalog, for the [`Registry`] of a statement that reads it.
+#[derive(Debug)]
+struct CatalogTypes {
+    catalog: Catalog,
+    /// `CREATE TYPE` and `CREATE DOMAIN` types, and their array types, by OID.
+    defined: OnceLock<HashMap<u32, Arc<TypeDef>>>,
+    /// Tables and views by OID, which tells the OID of their row types.
+    relations: OnceLock<HashMap<u32, RowTypeOf>>,
+    /// The types looked up so far.
+    made: Mutex<HashMap<u32, Arc<UserType>>>,
+}
+
+#[derive(Debug)]
+enum RowTypeOf {
+    Table(Arc<TableDef>),
+    View(Arc<ViewDef>),
+}
+
+impl CatalogTypes {
+    fn new(catalog: Catalog) -> CatalogTypes {
+        CatalogTypes { catalog, defined: OnceLock::new(), relations: OnceLock::new(), made: Mutex::default() }
+    }
+
+    fn defined(&self, oid: u32) -> Option<&Arc<TypeDef>> {
+        let by_oid = || {
+            let arrays = self.catalog.types().filter(|t| t.array_oid != 0).map(|t| (t.array_oid, Arc::clone(t)));
+            arrays.chain(self.catalog.types().map(|t| (t.oid, Arc::clone(t)))).collect()
+        };
+        self.defined.get_or_init(by_oid).get(&oid)
+    }
+
+    fn relation(&self, oid: u32) -> Option<&RowTypeOf> {
+        let by_oid = || {
+            let tables = self.catalog.tables().map(|t| (t.oid, RowTypeOf::Table(Arc::clone(t))));
+            tables.chain(self.catalog.views().map(|v| (v.oid, RowTypeOf::View(Arc::clone(v))))).collect()
+        };
+        self.relations.get_or_init(by_oid).get(&oid)
+    }
+
+    fn make(&self, oid: u32) -> Option<UserType> {
+        match rowtype_relid(oid) {
+            Some((relation, false)) => self.relation(relation).map(|r| match r {
+                RowTypeOf::Table(t) => row_type(t),
+                RowTypeOf::View(v) => view_row_type(v),
+            }),
+            Some((_, true)) => None,
+            None => self.defined(oid).filter(|t| t.oid == oid).map(|t| t.user_type()),
+        }
+    }
+}
+
+impl TypeSource for CatalogTypes {
+    fn by_oid(&self, oid: u32) -> Option<Arc<UserType>> {
+        let mut made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(t) = made.get(&oid) {
+            return Some(Arc::clone(t));
+        }
+        let t = Arc::new(self.make(oid)?);
+        made.insert(oid, Arc::clone(&t));
+        Some(t)
+    }
+
+    fn by_name(&self, schema: &str, name: &str) -> Option<Arc<UserType>> {
+        let defined = || self.catalog.type_by_name(schema, name).map(|t| t.oid);
+        let table = || self.catalog.table(schema, name).map(|t| rowtype_oid_of(t.oid));
+        let view = || self.catalog.view(schema, name).map(|v| rowtype_oid_of(v.oid));
+        self.by_oid(defined().or_else(table).or_else(view)?)
+    }
+
+    fn array_element(&self, array_oid: u32) -> Option<u32> {
+        match rowtype_relid(array_oid) {
+            Some((relation, true)) => self.relation(relation).map(|_| rowtype_oid_of(relation)),
+            Some((_, false)) => None,
+            None => self.defined(array_oid).filter(|t| t.array_oid == array_oid).map(|t| t.oid),
+        }
+    }
+
+    fn row_parents(&self, child: u32) -> Vec<u32> {
+        let Some((child, false)) = rowtype_relid(child) else { return Vec::new() };
+        let partition_of = self.catalog.partition_of(child).map(|of| of.parent);
+        partition_of.into_iter().chain(self.catalog.inherit_parents(child).iter().copied()).map(rowtype_oid_of).collect()
+    }
 }
 
 /// The number of the column in place `i` (from 0) of a relation.
@@ -142,22 +219,39 @@ fn canonicalize_leaf(leaf: pgmem_ir::Leaf, catalog: &Catalog) {
     }
 }
 
-/// Schema-qualifies the relations and user functions `stmt` names, as the current search path
-/// finds them: a stored statement keeps meaning them whatever the path is when it runs.
-pub(crate) fn qualify_names(stmt: &mut pgmem_ir::Statement, catalog: &Catalog) {
-    use pgmem_ir::{Leaf, ObjectName};
-    let mut ctes: Vec<String> = Vec::new();
-    let qualify = |name: &mut ObjectName| {
-        if let ([base], Ok(Some(rel))) = (name.0.as_slice(), catalog.find_relation(name)) {
-            *name = ObjectName(vec![rel.schema().to_owned(), base.clone()]);
+/// Schema-qualifies the user functions `stmt` names, as the current search path finds them: a stored
+/// statement keeps meaning them whatever the path is when it runs.
+pub(crate) fn qualify_functions(stmt: &mut pgmem_ir::Statement, catalog: &Catalog) {
+    stmt.walk_leaves_mut(&mut |leaf| {
+        if let pgmem_ir::Leaf::Function(name, added) = leaf {
+            qualify_function(name, added, catalog);
         }
-    };
-    stmt.walk_leaves_mut(&mut |leaf| match leaf {
+    });
+}
+
+/// Makes the relations that `stored`, a query or statement being stored, reads and writes their OIDs
+/// ([`ObjectName::stored_relation`](pgmem_ir::ObjectName::stored_relation)), as the current search path finds
+/// them.
+pub(crate) fn store_relations<S: crate::stored_exprs::Stored>(stored: &mut S, catalog: &Catalog) {
+    use crate::catalog_views::{FromRelation, from_relation};
+    each_relation(stored, |name, _| {
+        if let Ok(Some(FromRelation::User(rel))) = from_relation(catalog, name) {
+            *name = pgmem_ir::ObjectName::stored_relation(rel.oid(), name.base(), crate::stored_names::columns_of(&rel));
+        }
+    });
+}
+
+/// Visits the names of the relations `stored` reads and writes, not those of its WITH queries, with whether it
+/// writes to them.
+pub(crate) fn each_relation<S: crate::stored_exprs::Stored>(stored: &mut S, mut f: impl FnMut(&mut pgmem_ir::ObjectName, bool)) {
+    use pgmem_ir::Leaf;
+    let mut ctes: Vec<String> = Vec::new();
+    stored.leaves(&mut |leaf| match leaf {
         Leaf::Cte(name) => ctes.push(name.to_owned()),
         Leaf::EndCtes(n) => ctes.truncate(ctes.len().saturating_sub(n)),
         Leaf::Relation(name) if name.0.len() == 1 && ctes.iter().any(|c| c == name.base()) => {}
-        Leaf::Relation(name) | Leaf::Target(name) => qualify(name),
-        Leaf::Function(name, added) => qualify_function(name, added, catalog),
+        Leaf::Relation(name) => f(name, false),
+        Leaf::Target(name) => f(name, true),
         _ => {}
     });
 }
@@ -210,11 +304,12 @@ pub(crate) fn qualify_shared_functions(txn: &mut pgmem_storage::Txn) {
     crate::stored_exprs::store(txn, changes);
 }
 
-/// [`qualify_shared_functions`] for the table `oid` alone, while the statement that changed it still
-/// runs: what it compares with this table's expressions was stored with the schemas.
+/// [`qualify_shared_functions`] and `store_definition_constants` for the table `oid` alone, while the statement
+/// that changed it still runs: what it compares with this table's expressions was stored that way.
 pub(crate) fn qualify_shared_in_table(txn: &mut pgmem_storage::Txn, oid: u32) {
     let Some(table) = txn.catalog().table_by_oid(oid).filter(|t| t.matview.is_none()).cloned() else { return };
     let def = crate::stored_exprs::rewrite_table(&table, &QualifyShared { catalog: txn.catalog() });
+    let def = crate::stored_exprs::rewrite_table(&def, &crate::enum_labels::RegConstants::new(txn.catalog()));
     if def != *table {
         txn.catalog_mut().replace_table(&table.qualified(), def);
     }
@@ -222,7 +317,8 @@ pub(crate) fn qualify_shared_in_table(txn: &mut pgmem_storage::Txn, oid: u32) {
 
 /// `expr`, a statement's expression over the columns of `table`, as it would be stored.
 pub(crate) fn qualify_shared_in_expr(expr: &pgmem_ir::Expr, table: &pgmem_catalog::TableDef, catalog: &Catalog) -> pgmem_ir::Expr {
-    crate::stored_exprs::rewrite_over_table(expr, table, &QualifyShared { catalog })
+    let expr = crate::stored_exprs::rewrite_over_table(expr, table, &QualifyShared { catalog });
+    crate::stored_exprs::rewrite_over_table(&expr, table, &crate::enum_labels::RegConstants::new(catalog))
 }
 
 struct QualifyShared<'a> {
@@ -267,7 +363,7 @@ pub(crate) fn qualify_stored_functions(stmt: &mut pgmem_ir::Statement, catalog: 
     }
 }
 
-fn stores_expressions(stmt: &pgmem_ir::Statement) -> bool {
+pub(crate) fn stores_expressions(stmt: &pgmem_ir::Statement) -> bool {
     use pgmem_ir::Statement as S;
     match stmt {
         S::CreateTable(ct) => ct.as_query.is_none(),
@@ -336,5 +432,63 @@ pub fn domain_parent(catalog: &Catalog, oid: u32) -> Option<(Type, i32)> {
     match &catalog.type_by_oid(oid)?.kind {
         TypeDefKind::Domain { base, typmod, .. } => Some((base.clone(), *typmod)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::{ServerClock, Session};
+
+    fn catalog(sql: &str) -> Arc<Catalog> {
+        let db = Arc::new(pgmem_storage::Database::new());
+        let mut s = Session::new(Arc::clone(&db), Arc::new(ServerClock::default()), "postgres", "postgres", 1);
+        for stmt in pgmem_parse::parse(sql).expect("parse") {
+            s.execute(&stmt, &[], &[]).unwrap_or_else(|e| panic!("{}", e.message));
+        }
+        Arc::clone(&db.current().catalog)
+    }
+
+    #[test]
+    fn types_are_found_by_oid_name_and_array() {
+        let c = catalog(
+            "CREATE TYPE mood AS ENUM ('sad', 'ok'); CREATE DOMAIN d AS int4; CREATE TYPE pair AS (x int4, y mood);
+             CREATE TYPE span AS RANGE (subtype = int4);
+             CREATE TABLE p (id int4, m mood) PARTITION BY LIST (id); CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1);
+             CREATE TABLE h (a int4); CREATE TABLE hc (b int4) INHERITS (h); CREATE VIEW v AS SELECT id FROM p",
+        );
+        let types = CatalogTypes::new((*c).clone());
+        let defined = c.types().map(|t| t.user_type());
+        let rows = c.tables().map(|t| row_type(t)).chain(c.views().map(|v| view_row_type(v)));
+        let mut seen = 0;
+        for t in defined.chain(rows) {
+            assert_eq!(types.by_oid(t.oid).as_deref(), Some(&t));
+            assert_eq!(types.by_name(&t.schema, &t.name).as_deref(), Some(&t));
+            assert_eq!(types.array_element(t.array_oid), Some(t.oid), "{}", t.name);
+            // Neither is taken for the other.
+            assert_eq!((types.by_oid(t.array_oid), types.array_element(t.oid)), (None, None), "{}", t.name);
+            seen += 1;
+        }
+        assert_eq!(seen, 10, "mood, d, pair, span and its multirange, p, p1, h, hc, v");
+        assert_eq!((types.by_oid(23), types.array_element(1007), types.by_name("public", "nope")), (None, None, None));
+        let row = |name: &str| c.table("public", name).map(|t| rowtype_oid_of(t.oid)).expect("table");
+        assert_eq!(types.row_parents(row("p1")), [row("p")]);
+        assert_eq!(types.row_parents(row("hc")), [row("h")]);
+        assert!(types.row_parents(row("p")).is_empty());
+    }
+
+    /// Every statement gets a registry: it must not go through the tables for it (#435).
+    #[test]
+    fn a_type_is_made_when_it_is_looked_up() {
+        let c = catalog("CREATE TYPE mood AS ENUM ('sad'); CREATE TABLE a (m mood); CREATE TABLE b (x int4)");
+        let types = CatalogTypes::new((*c).clone());
+        let made = || types.made.lock().map(|m| m.len()).unwrap_or_default();
+        assert!(types.defined.get().is_none() && types.relations.get().is_none());
+        let mood = c.type_by_name("public", "mood").expect("mood").oid;
+        assert!(types.by_oid(mood).is_some() && types.by_oid(mood).is_some());
+        assert_eq!((made(), types.relations.get().is_none()), (1, true));
+        let row = rowtype_oid_of(c.table("public", "a").expect("a").oid);
+        assert!(types.by_oid(row).is_some());
+        assert_eq!(made(), 2);
     }
 }

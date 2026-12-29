@@ -47,6 +47,9 @@ const AGGREGATES: &[&str] = &[
     "mode",
 ];
 
+/// The columns of a view or of what it reads, by name, with the base table's column each is, if any.
+pub type Columns = Vec<(String, Option<String>)>;
+
 /// A simple view resolved to the table it writes.
 #[derive(Clone, Debug)]
 pub struct Updatable {
@@ -54,13 +57,23 @@ pub struct Updatable {
     pub base: ir::ObjectName,
     /// The view reads `ONLY` the base table: writes leave out its inheritance children too.
     pub only: bool,
-    /// The WHERE clauses of this view and the views below it, with the FROM qualifier each is
-    /// written against.
-    pub filters: Vec<(ir::Expr, String)>,
-    /// WITH CHECK OPTION predicates: (view name, predicate, qualifier).
-    pub checks: Vec<(String, ir::Expr, String)>,
+    /// The WHERE clauses of this view and the views below it, innermost first.
+    pub filters: Vec<Condition>,
     /// Per view column, in order: (view column name, the base column it is, if any).
-    pub columns: Vec<(String, Option<String>)>,
+    pub columns: Columns,
+}
+
+/// The WHERE clause of a simple view.
+#[derive(Clone, Debug)]
+pub struct Condition {
+    pub view: String,
+    pub condition: ir::Expr,
+    /// The FROM qualifier it is written against.
+    pub qualifier: String,
+    /// The columns it can name, with the base column each is, if any.
+    pub columns: Columns,
+    /// Whether a WITH CHECK OPTION applies it to new rows.
+    pub checked: bool,
 }
 
 fn contains_call(e: &ir::Expr, window: bool) -> bool {
@@ -196,21 +209,34 @@ fn resolve_below(catalog: &Catalog, v: &ViewDef, cascaded: bool) -> SqlResult<Re
     let qualifier = alias.as_ref().map_or_else(|| name.base().to_owned(), |a| a.name.clone());
     let rel = pgmem_types::context::with_search_path(&v.search_path, || catalog.find_relation(name))?;
     // The columns below this view, by name, and how to write them.
-    let (base, only, below_columns, mut filters, mut checks): (ir::ObjectName, _, Vec<(String, Option<String>)>, _, _) = match rel {
+    let (base, only, mut below_columns, mut filters): (ir::ObjectName, _, Columns, _) = match rel {
         Some(Relation::Table(t)) => {
-            let cols = t.live_columns().map(|(_, c)| (c.name.clone(), Some(c.name.clone()))).collect();
-            (ir::ObjectName(vec![t.schema.clone(), t.name.clone()]), *only, cols, Vec::new(), Vec::new())
+            let column =
+                |c: &pgmem_catalog::ColumnDef| if c.dropped { (String::new(), None) } else { (c.name.clone(), Some(c.name.clone())) };
+            let cols = t.columns.iter().map(column).collect();
+            (ir::ObjectName(vec![t.schema.clone(), t.name.clone()]), *only, cols, Vec::new())
         }
         Some(Relation::View(inner)) => match resolve_below(catalog, &inner, cascaded_here)? {
-            Ok(u) => (u.base, u.only, u.columns, u.filters, u.checks),
+            Ok(u) => (u.base, u.only, u.columns, u.filters),
             Err(reason) => return Ok(Err(reason)),
         },
         _ => return Ok(Err("Views that do not select from a single table or view are not automatically updatable.")),
     };
+    // The names this view knows them by.
+    match crate::stored_names::of_item(name, alias.as_ref().map_or(&[], |a| &a.columns)) {
+        Some(names) => below_columns.iter_mut().enumerate().for_each(|(i, c)| c.0 = crate::stored_names::name_in(&names, i)),
+        None => {
+            below_columns.retain(|(n, _)| !n.is_empty());
+            let aliases = alias.iter().flat_map(|a| &a.columns);
+            below_columns.iter_mut().zip(aliases).for_each(|(c, a)| c.0.clone_from(a));
+        }
+    }
     let mut columns = Vec::new();
     for item in &sel.projection {
         match item {
-            ir::SelectItem::Wildcard | ir::SelectItem::QualifiedWildcard(_) => columns.extend(below_columns.iter().cloned()),
+            ir::SelectItem::Wildcard | ir::SelectItem::QualifiedWildcard(_) => {
+                columns.extend(below_columns.iter().filter(|(n, _)| !crate::stored_names::is_unseen(n)).cloned());
+            }
             ir::SelectItem::Expr { expr: ir::Expr::Column(parts), .. } => {
                 let source = parts.last().cloned().unwrap_or_default();
                 let target = below_columns.iter().find(|(n, _)| *n == source).and_then(|(_, b)| b.clone());
@@ -226,13 +252,10 @@ fn resolve_below(catalog: &Catalog, v: &ViewDef, cascaded: bool) -> SqlResult<Re
         }
     }
     if let Some(w) = &sel.selection {
-        filters.push((w.clone(), qualifier.clone()));
-        if checked {
-            // The conditions of the views below it are checked before the view's own.
-            checks.push((v.name.clone(), w.clone(), qualifier.clone()));
-        }
+        // The conditions of the views below it are checked before the view's own.
+        filters.push(Condition { view: v.name.clone(), condition: w.clone(), qualifier, columns: below_columns, checked });
     }
-    Ok(Ok(Updatable { base, only, filters, checks, columns }))
+    Ok(Ok(Updatable { base, only, filters, columns }))
 }
 
 /// What a view's query reads: relations as written (resolve them with the view's search

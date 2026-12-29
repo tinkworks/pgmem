@@ -15,9 +15,11 @@
 //! - an object both sides changed, except added indexes of one table and a comment (ours is the
 //!   later one);
 //! - an object one side dropped or renamed that a change of the other mentions, by OID or by name
-//!   as a word (stored expressions name what they use). Relation references that are stored as
+//!   as a word in one of its strings (stored expressions name what they use). Relation references that are stored as
 //!   names (foreign keys, owned sequences) are compared with their schema, and an object's own
-//!   name, its columns' names and a function's untracked body are not mentions;
+//!   name, its columns' names and a function's untracked body are not mentions. Nor is what the query of a
+//!   changed view, materialized view or SQL-standard body names, if it is the base's: the other side knew the
+//!   query. It conflicts only with a drop of a relation it reads;
 //! - a table or view one side changed that the other's changes refer to (an inheritance child, a
 //!   view), except, outside of inheritance, for indexes;
 //! - a change of a type, or of a relation's columns, with which a stored expression of the other side
@@ -34,15 +36,16 @@
 //!
 //! REPEATABLE READ and SERIALIZABLE transactions keep the catalog of their snapshot until COMMIT, so
 //! what their statements read can be long out of date. They commit as if they had run before theirs
-//! (`strict`), which needs the two sides to be [`independent`]: besides the rules above, neither
-//! changed a relation, type or cast that the other's changes refer to, by OID or by name (added indexes
-//! aside), or a type that a type, column or function they refer to is made of, they did not both attach
-//! something to one parent, neither changed the triggers of a table the other attached a partition to,
-//! the owner of an object the other granted something on, or default privileges for objects like one
-//! the other created (unless it only added some), neither took a child or partition from a table that
-//! the other changed or refers to with a foreign key, and they did not both change role members or the
-//! grants of one object. Everything else is `40001`. Failing too often costs a test a retry; committing
-//! a catalog or rows no serial order could produce is worse.
+//! (`strict`), which needs the two sides to be [`independent`]: besides the rules above, neither changed a
+//! relation, type or cast that the other's changes refer to, by OID or by name (added indexes aside, and
+//! the new name or schema of a sequence that is referred to by OID), or a type that a type, column or
+//! function they refer to is made of, they did not both attach something to one parent, neither changed the
+//! triggers of a table the other attached a partition to, the owner of an object the other granted
+//! something on, or default privileges for objects like one the other created (unless it only added some),
+//! neither took a child or partition from a table that the other changed or refers to with a foreign key,
+//! and they did not both change role members or the grants of one object. Everything else is `40001`.
+//! Failing too often costs a test a retry; committing a catalog or rows no serial order could produce is
+//! worse.
 //!
 //! Independent of all but changed default privileges is a theirs that only added objects that refer to
 //! nothing outside themselves, and nothing else (every other field must be equal to the base):
@@ -73,12 +76,14 @@
 //! `..`, `Type` and `Expr` are matched without a wildcard, so a new catalog field, type or
 //! expression does not compile until someone decides whether it may be merged.
 
-use super::{BTreeMap, Catalog, ConstraintKind, Grant, GrantObject, IndexDef, Oid, QualName, SequenceDef, TableDef};
-use crate::names::{not_in, unlike};
+use super::{Catalog, ConstraintKind, FunctionDef, Grant, GrantObject, IndexDef, Oid, QualName, SequenceDef, TableDef};
+use crate::map::{Map, unlike};
+use crate::named::{ArrayNames, Named, Object};
+use crate::names::not_in;
 use crate::rewrite::Renamed;
 use pgmem_ir::{Expr, FunctionCall, Leaf, Literal, TypeName};
 use pgmem_types::{RegKind, Type};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 /// Equality that is free for the common case of two handles on the same allocation.
@@ -108,9 +113,54 @@ plain_same!(
     (bool, bool)
 );
 
-/// The keys of either map, each once.
-fn keys<'a, K: Ord, V>(a: &'a BTreeMap<K, V>, b: &'a BTreeMap<K, V>) -> BTreeSet<&'a K> {
-    a.keys().chain(b.keys()).collect()
+/// The keys whose entries differ between the maps, each once.
+fn differing_keys<'a, K: Ord, V: Same>(a: &'a Map<K, V>, b: &'a Map<K, V>) -> BTreeSet<&'a K> {
+    unlike(a, b, Same::same).chain(unlike(b, a, Same::same)).map(|(k, _)| k).collect()
+}
+
+/// A map of the catalog that a merge changes, with the lookups some keep beside it.
+trait Entries<K, V> {
+    fn at(&self, key: &K) -> Option<&V>;
+    fn put(&mut self, key: &K, value: Option<V>);
+}
+
+impl<K: Ord + Clone, V: Clone> Entries<K, V> for Map<K, V> {
+    fn at(&self, key: &K) -> Option<&V> {
+        self.get(key)
+    }
+
+    fn put(&mut self, key: &K, value: Option<V>) {
+        match value {
+            Some(v) => self.insert(key.clone(), v),
+            None => self.remove(key),
+        };
+    }
+}
+
+impl<T: Object> Entries<QualName, Arc<T>> for Named<T> {
+    fn at(&self, key: &QualName) -> Option<&Arc<T>> {
+        self.get(key)
+    }
+
+    fn put(&mut self, key: &QualName, value: Option<Arc<T>>) {
+        match value {
+            Some(v) => self.insert(key.clone(), v),
+            None => self.remove(key),
+        };
+    }
+}
+
+impl Entries<Oid, String> for ArrayNames {
+    fn at(&self, key: &Oid) -> Option<&String> {
+        self.get(key)
+    }
+
+    fn put(&mut self, key: &Oid, value: Option<String>) {
+        match value {
+            Some(v) => self.insert(*key, v),
+            None => self.remove(key),
+        };
+    }
 }
 
 fn same<V: Same>(a: Option<&V>, b: Option<&V>) -> bool {
@@ -124,15 +174,15 @@ fn same<V: Same>(a: Option<&V>, b: Option<&V>) -> bool {
 /// Replays `ours`' changes against `base` onto `out` (a copy of the current catalog's map): an
 /// entry one side added, changed or removed is taken. `both` merges one that both changed
 /// differently, given the base's, ours and theirs. False if it cannot.
-fn map<K: Ord + Clone, V: Same + Clone>(
-    base: &BTreeMap<K, V>,
-    ours: &BTreeMap<K, V>,
-    out: &mut BTreeMap<K, V>,
+fn map<K: Ord, V: Same + Clone>(
+    base: &Map<K, V>,
+    ours: &Map<K, V>,
+    out: &mut impl Entries<K, V>,
     both: impl Fn(Option<&V>, &V, &V) -> Option<V>,
 ) -> bool {
-    for k in keys(base, ours) {
-        let (b, o, c) = (base.get(k), ours.get(k), out.get(k));
-        if same(o, b) || same(o, c) {
+    for k in differing_keys(base, ours) {
+        let (b, o, c) = (base.get(k), ours.get(k), out.at(k));
+        if same(o, c) {
             continue;
         }
         let merged = if same(c, b) {
@@ -142,12 +192,23 @@ fn map<K: Ord + Clone, V: Same + Clone>(
             let Some(merged) = both(b, o, c) else { return false };
             Some(merged)
         };
-        match merged {
-            Some(v) => out.insert(k.clone(), v),
-            None => out.remove(k),
-        };
+        out.put(k, merged);
     }
     true
+}
+
+/// One side changed only what the function's definition names, as the rename of an attribute it reads does, the other
+/// something else. (Two changes of the function itself don't get here: the second waits for the first, and fails.)
+fn both_renamed(base: Option<&Arc<FunctionDef>>, ours: &Arc<FunctionDef>, theirs: &Arc<FunctionDef>) -> Option<Arc<FunctionDef>> {
+    let base = base?;
+    let with_code = |f: &FunctionDef, of: &FunctionDef| FunctionDef { sql_body: of.sql_body.clone(), args: of.args.clone(), ..f.clone() };
+    let same_code = |f: &FunctionDef| f.sql_body == base.sql_body && f.args == base.args;
+    let only_code = |f: &FunctionDef| with_code(f, base) == **base;
+    match (same_code(ours), same_code(theirs)) {
+        (true, false) if only_code(theirs) => Some(Arc::new(with_code(ours, theirs))),
+        (false, true) if only_code(ours) => Some(Arc::new(with_code(theirs, ours))),
+        _ => None,
+    }
 }
 
 fn never<V>(_: Option<&V>, _: &V, _: &V) -> Option<V> {
@@ -216,10 +277,10 @@ fn list<T: PartialEq + Clone>(base: &[T], ours: &[T], out: &mut Vec<T>, same_key
 /// Merges the owners of databases per database, into `out` (a copy of the current ones): an entry
 /// one side added, changed or removed is taken, one both sides changed differently is a conflict.
 fn database_owners(
-    base: &BTreeMap<String, String>,
-    ours: &BTreeMap<String, String>,
-    cur: &BTreeMap<String, String>,
-    out: &mut BTreeMap<String, String>,
+    base: &Map<String, String>,
+    ours: &Map<String, String>,
+    cur: &Map<String, String>,
+    out: &mut Map<String, String>,
 ) -> bool {
     for k in base.keys().chain(ours.keys()) {
         let (b, o, c) = (base.get(k), ours.get(k), cur.get(k));
@@ -243,14 +304,14 @@ fn same_key(a: &Grant, b: &Grant) -> bool {
 
 /// `Some(added keys)` if `cur` has every key of `base` unchanged and possibly more; `None` if it
 /// dropped or changed one.
-fn added_only<K: Ord + Clone, V: Same>(base: &BTreeMap<K, V>, cur: &BTreeMap<K, V>) -> Option<Vec<K>> {
+fn added_only<K: Ord + Clone, V: Same>(base: &Map<K, V>, cur: &Map<K, V>) -> Option<Vec<K>> {
     if unlike(base, cur, Same::same).next().is_some() {
         return None;
     }
     Some(unlike(cur, base, Same::same).map(|(k, _)| k.clone()).collect())
 }
 
-fn unchanged<K: Ord + Clone, V: Same>(base: &BTreeMap<K, V>, cur: &BTreeMap<K, V>) -> bool {
+fn unchanged<K: Ord + Clone, V: Same>(base: &Map<K, V>, cur: &Map<K, V>) -> bool {
     added_only(base, cur).is_some_and(|added| added.is_empty())
 }
 
@@ -384,8 +445,8 @@ struct Closed<'a> {
     functions: HashSet<&'a str>,
     /// Names of user types, tables and views: a type name that is one is not built in.
     types: HashSet<&'a str>,
-    /// Sequences added together with the tables.
-    sequences: HashSet<&'a str>,
+    /// The OIDs of sequences added together with the tables.
+    sequences: HashSet<Oid>,
 }
 
 impl Closed<'_> {
@@ -398,10 +459,7 @@ impl Closed<'_> {
     fn own_sequence(&self, arg: &Expr) -> bool {
         match arg {
             Expr::Cast { expr, .. } => self.own_sequence(expr),
-            Expr::Literal(Literal::String(s)) => {
-                let last = s.rsplit('.').next().unwrap_or(s).trim_matches('"');
-                self.sequences.contains(last)
-            }
+            Expr::Literal(Literal::String(s)) => s.parse().is_ok_and(|oid| self.sequences.contains(&oid)),
             _ => false,
         }
     }
@@ -474,7 +532,7 @@ impl Closed<'_> {
 
     /// An added table that refers to nothing outside itself (`tables`: the names of all added
     /// tables, which a foreign key may reference).
-    fn table(&self, t: &TableDef, schemas: &BTreeMap<String, super::SchemaDef>, tables: &BTreeSet<&QualName>) -> bool {
+    fn table(&self, t: &TableDef, schemas: &Map<String, super::SchemaDef>, tables: &BTreeSet<&QualName>) -> bool {
         use super::ConstraintKind::{Check, Exclude, ForeignKey, PrimaryKey, Unique};
         schemas.contains_key(&t.schema)
             && t.matview.is_none()
@@ -482,7 +540,7 @@ impl Closed<'_> {
             && t.columns.iter().all(|c| {
                 builtin_type(&c.ty)
                     && c.collation.is_none()
-                    && c.default.as_ref().is_none_or(|e| self.expr(e))
+                    && c.default.iter().chain(&c.own_default).all(|e| self.expr(e))
                     && c.generated.as_ref().is_none_or(|e| self.expr(e))
             })
             && t.constraints.iter().all(|c| match &c.kind {
@@ -625,7 +683,7 @@ fn only_closed_additions(base: &Catalog, cur: &Catalog) -> bool {
             .chain(c_views.keys().map(|k| k.name.as_str()))
             .chain(extension_objects.types.iter().map(|(_, n)| n.as_str()))
             .collect(),
-        sequences: new_sequences.iter().map(|k| k.name.as_str()).collect(),
+        sequences: new_sequences.iter().map(|k| c_sequences[k].oid).collect(),
     };
     let table_names: BTreeSet<&QualName> = new_tables.iter().collect();
     let mut new_oids = BTreeSet::new();
@@ -673,6 +731,8 @@ struct Touched {
     /// Relations and types, with the row types of relations.
     oids: BTreeSet<Oid>,
     names: BTreeSet<String>,
+    /// The types of extensions, which have no quotes in the text ([`extension_type_refs`]).
+    variants: BTreeSet<String>,
     relations: BTreeSet<QualName>,
     /// Objects a grant or an owner may be out of date for: relations whose columns changed (a grant
     /// on a column names it), and all with another owner (a first grant writes down the owner's).
@@ -709,7 +769,15 @@ impl Touched {
             out.acl.insert(b.oid);
         }
         for (b, _) in replaced(&base.sequences, &side.sequences) {
-            out.relation(b.oid, QualName::new(&b.schema, &b.name));
+            let name = QualName::new(&b.schema, &b.name);
+            let named = |s: &SequenceDef| SequenceDef { schema: b.schema.clone(), name: b.name.clone(), ..s.clone() };
+            if side.sequences.values().any(|s| s.oid == b.oid && named(s) == **b) {
+                // Expressions hold its OID, so only what names it notices another name or schema.
+                out.names.insert(b.name.clone());
+                out.relations.insert(name);
+            } else {
+                out.relation(b.oid, name);
+            }
         }
         for (b, now) in replaced(&base.types, &side.types) {
             out.oids.insert(b.oid);
@@ -724,7 +792,8 @@ impl Touched {
         for (b, _) in replaced(&base.extensions, &side.extensions) {
             out.oids.insert(b.oid);
             out.names.insert(b.name.clone());
-            out.names.extend(extension_names(&b.name).chain(extension_type_refs(&b.name)));
+            out.names.extend(extension_names(&b.name));
+            out.variants.extend(extension_type_refs(&b.name));
         }
         out.owners(base, side);
         let triggers = changed(&base.triggers, &side.triggers).chain(changed(&side.triggers, &base.triggers));
@@ -811,6 +880,10 @@ impl Touched {
 
     fn used_by(&self, refs: &Refs) -> bool {
         let shown = |text: &str, oids: &BTreeSet<Oid>| oids.iter().any(|o| mentions(text, &o.to_string()));
+        let named = |text: &str, names: &BTreeSet<String>| {
+            let text = quoted(text);
+            names.iter().any(|n| mentions(&text, n))
+        };
         !self.relations.is_disjoint(&refs.relations)
             || !self.oids.is_disjoint(&refs.rule_uses)
             || !self.oids.is_disjoint(&refs.attached)
@@ -822,8 +895,9 @@ impl Touched {
             || shown(&refs.parents, &self.oids)
             || shown(&refs.parents, &self.triggers)
             || shown(&refs.acl, &self.acl)
-            || self.schemas.iter().any(|n| mentions(&refs.acl, n))
-            || self.names.iter().any(|n| mentions(&refs.text, n))
+            || named(&refs.acl, &self.schemas)
+            || named(&refs.text, &self.names)
+            || self.variants.iter().any(|v| mentions(&refs.text, v))
     }
 }
 
@@ -996,6 +1070,8 @@ struct Gone {
     oids: BTreeSet<Oid>,
     /// Old names of dropped and renamed objects.
     names: BTreeSet<String>,
+    /// The types of extensions, which have no quotes in the text ([`extension_type_refs`]).
+    variants: BTreeSet<String>,
     /// Old names of dropped, renamed and moved relations.
     relations: BTreeSet<QualName>,
     schemas: BTreeSet<String>,
@@ -1032,6 +1108,17 @@ struct Refs {
     /// Relations and functions that rules use. New constraints, columns and column settings of
     /// theirs do not break a rule.
     rule_uses: BTreeSet<Oid>,
+    /// The relations in the queries of changed views, materialized views and SQL-standard bodies that are the
+    /// base's: whatever the other side did, it did knowing the query. The query holds OIDs,
+    /// so it does not notice another name or schema either.
+    kept: BTreeSet<Oid>,
+}
+
+/// Adds the relation a leaf of a stored query or statement names, which it does by OID.
+fn stored_relation(leaf: Leaf, out: &mut BTreeSet<Oid>) {
+    if let Leaf::Relation(name) | Leaf::Target(name) = leaf {
+        out.extend(name.relation_oid());
+    }
 }
 
 /// The types and collations one side gave another name or schema. (The multirange type of a range type
@@ -1088,7 +1175,8 @@ impl Renames {
     /// of a `regtype` or `regcollation`: those are not followed.
     fn in_text(&self, refs: &Refs) -> bool {
         let reg = refs.text.contains("Reg(") || refs.exprs.contains("\"regtype\"") || refs.exprs.contains("\"regcollation\"");
-        reg && self.names().any(|(old, _)| mentions(&refs.exprs, &old.name))
+        let names = if reg { quoted(&refs.exprs) } else { String::new() };
+        reg && self.names().any(|(old, _)| mentions(&names, &old.name))
     }
 
     /// `to` with the new names, or None if it has another object of such a name, or one of these
@@ -1147,13 +1235,38 @@ fn mentions(text: &str, word: &str) -> bool {
     !word.is_empty() && (find(&shown(word)) || (word.contains('"') && find(&shown(&word.replace('"', "\"\"")))))
 }
 
+/// The strings in `text` (`{:?}` output), which has all names in quotes. The rest of it has the names of Rust's
+/// fields and variants (`ty`, `columns`, `Default`), which an object can have too.
+fn quoted(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars();
+    let mut inside = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                inside = !inside;
+                out.push_str(if inside { "\"" } else { "\" " });
+            }
+            '\\' if inside => out.extend([c].into_iter().chain(chars.next())),
+            // The character `'"'` starts no string.
+            '\'' if !inside && chars.as_str().starts_with("\"'") => {
+                chars.next();
+                chars.next();
+            }
+            _ if inside => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// The entries of `side` the base does not have or has otherwise.
-fn changed<'a, K: Ord, V: Same>(base: &'a BTreeMap<K, V>, side: &'a BTreeMap<K, V>) -> impl Iterator<Item = (&'a K, &'a V)> {
+fn changed<'a, K: Ord, V: Same>(base: &'a Map<K, V>, side: &'a Map<K, V>) -> impl Iterator<Item = (&'a K, &'a V)> {
     unlike(side, base, Same::same)
 }
 
 /// The entries of the base that `side` does not have or has otherwise.
-fn replaced<'a, K: Ord, V: Same>(base: &'a BTreeMap<K, V>, side: &'a BTreeMap<K, V>) -> impl Iterator<Item = (&'a V, Option<&'a V>)> {
+fn replaced<'a, K: Ord, V: Same>(base: &'a Map<K, V>, side: &'a Map<K, V>) -> impl Iterator<Item = (&'a V, Option<&'a V>)> {
     unlike(base, side, Same::same).map(|(k, b)| (b, side.get(k)))
 }
 
@@ -1240,7 +1353,7 @@ impl Gone {
                 g.names.extend(extension_names(&b.name));
             }
             if still.is_none() {
-                g.names.extend(extension_type_refs(&b.name));
+                g.variants.extend(extension_type_refs(&b.name));
             }
         }
         g
@@ -1274,15 +1387,20 @@ impl Gone {
     /// Whether something the other side's changes refer to is gone or is another now.
     fn breaks(&self, refs: &Refs) -> bool {
         let oid = |text: &str, oids: &BTreeSet<Oid>| oids.iter().any(|o| mentions(text, &o.to_string()));
-        let name = |text: &str| self.names.iter().chain(&self.schemas).any(|n| mentions(text, n));
+        let name = |text: &str| {
+            let text = quoted(text);
+            self.names.iter().chain(&self.schemas).any(|n| mentions(&text, n))
+        };
         !self.schemas.is_disjoint(&refs.schemas)
             || !self.oids.is_disjoint(&refs.rule_uses)
             || !self.reshaped.is_disjoint(&refs.rule_uses)
+            || !self.oids.is_disjoint(&refs.kept)
             || !self.relations.is_disjoint(&refs.relations)
             || !self.changed_relations.is_disjoint(&refs.relations)
             || [&refs.text, &refs.acl, &refs.parents].into_iter().any(|t| oid(t, &self.oids) || name(t))
             || [&refs.text, &refs.parents].into_iter().any(|t| oid(t, &self.changed))
             || oid(&refs.parents, &self.indexed)
+            || self.variants.iter().any(|v| mentions(&refs.text, v))
     }
 }
 
@@ -1297,9 +1415,16 @@ impl Refs {
         // `text` gets `exprs` at the end.
         let (mut text, mut exprs) = (String::new(), String::new());
         let (mut relations, mut schemas, mut rule_uses) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        let mut kept = BTreeSet::new();
         for (_, def) in changed(&base.tables, &side.tables) {
             schemas.insert(def.schema.clone());
             let mut t = anonymous(def);
+            let had = base.table_by_oid(def.oid).and_then(|b| b.matview.as_ref());
+            if had.zip(def.matview.as_ref()).is_some_and(|(b, m)| b.query == m.query && b.constants == m.constants)
+                && let Some(mut m) = t.matview.take()
+            {
+                m.query.walk_leaves_mut(&mut |leaf| stored_relation(leaf, &mut kept));
+            }
             for c in &mut t.columns {
                 let ty = std::mem::replace(&mut c.ty, Type::Unknown);
                 note!(text, ty);
@@ -1313,7 +1438,11 @@ impl Refs {
         for (_, v) in changed(&base.views, &side.views) {
             schemas.insert(v.schema.clone());
             note!(text, v.column_types);
-            note!(exprs, v.query, v.constants, v.columns_seen);
+            if base.views.values().any(|b| b.oid == v.oid && b.query == v.query && b.constants == v.constants) {
+                v.query.clone().walk_leaves_mut(&mut |leaf| stored_relation(leaf, &mut kept));
+            } else {
+                note!(exprs, v.query, v.constants);
+            }
         }
         for (_, s) in changed(&base.sequences, &side.sequences) {
             schemas.insert(s.schema.clone());
@@ -1335,7 +1464,15 @@ impl Refs {
             let given: Vec<_> = f.args.iter().map(|a| &a.default).collect();
             let args: Vec<_> = f.args.iter().map(|a| &a.ty).collect();
             note!(text, args, f.ret);
-            note!(exprs, given, f.extensions, f.aggregate, f.sql_body);
+            note!(exprs, given, f.extensions, f.aggregate);
+            let Some(body) = &f.sql_body else { continue };
+            if base.function_by_oid(f.oid).is_some_and(|b| b.sql_body.as_ref() == Some(body)) {
+                for mut s in body.statements.iter().cloned() {
+                    s.walk_leaves_mut(&mut |leaf| stored_relation(leaf, &mut kept));
+                }
+            } else {
+                note!(exprs, body);
+            }
         }
         for (_, t) in changed(&base.triggers, &side.triggers) {
             note!(exprs, t.table, t.when, t.when_functions, t.function, t.parent, t.constr_rel);
@@ -1374,7 +1511,7 @@ impl Refs {
         }
         text.push_str(&exprs);
         let (acl, parents, attached) = (Refs::acl(base, side), Refs::parents(base, side), Refs::attached(base, side));
-        Refs { text, exprs, acl, parents, attached, left: Refs::left(base, side), relations, schemas, rule_uses }
+        Refs { text, exprs, acl, parents, attached, left: Refs::left(base, side), relations, schemas, rule_uses, kept }
     }
 
     fn left(base: &Catalog, side: &Catalog) -> BTreeSet<Oid> {
@@ -1576,24 +1713,25 @@ impl Catalog {
         reg && named
     }
 
-    /// The types, functions and schemas of `before` that are gone here.
+    /// The types, functions, schemas and collations of `before` that are gone here.
     pub fn lost_objects(&self, before: &Catalog) -> Vec<Oid> {
         let types = replaced(&before.types, &self.types).map(|(b, _)| b.oid).filter(|oid| self.type_by_oid(*oid).is_none());
         let functions = replaced(&before.functions, &self.functions).filter(|(_, now)| now.is_none()).map(|(b, _)| b.oid);
         let schemas = replaced(&before.schemas, &self.schemas).map(|(b, _)| b.oid).filter(|oid| self.schema_by_oid(*oid).is_none());
-        types.chain(functions).chain(schemas).collect()
+        let collations = replaced(&before.collations, &self.collations).filter(|(_, now)| now.is_none()).map(|(b, _)| b.oid);
+        types.chain(functions).chain(schemas).chain(collations).collect()
     }
 
     /// The tables and views of `before` that are gone here.
     pub fn lost_relations(&self, before: &Catalog) -> Vec<Oid> {
         let tables = replaced(&before.tables, &self.tables).map(|(b, _)| b.oid).filter(|oid| self.table_by_oid(*oid).is_none());
-        let views = replaced(&before.views, &self.views).map(|(b, _)| b.oid).filter(|oid| !self.views().any(|v| v.oid == *oid));
+        let views = replaced(&before.views, &self.views).map(|(b, _)| b.oid).filter(|oid| self.views.by_oid(*oid).is_none());
         tables.chain(views).collect()
     }
 
     /// The definitions, but for sequences and roles, that are not as in `base`, in a catalog of their own.
     pub fn definitions_since(&self, base: &Catalog) -> Catalog {
-        fn new<K: Ord + Clone, V: Same + Clone>(base: &BTreeMap<K, V>, side: &BTreeMap<K, V>) -> BTreeMap<K, V> {
+        fn new<K: Ord + Clone, V: Same + Clone, M: FromIterator<(K, V)>>(base: &Map<K, V>, side: &Map<K, V>) -> M {
             changed(base, side).map(|(k, v)| (k.clone(), v.clone())).collect()
         }
         let mut only = Catalog::new();
@@ -1665,12 +1803,12 @@ impl Catalog {
             if theirs.in_text(&Refs::between(&new_base, &mine)) || ours.in_text(&Refs::between(&new_base, &cur)) {
                 return None;
             }
-            return mine.merge(&new_base, &cur, is_current);
+            return mine.merge(&new_base, &cur, strict, is_current);
         }
-        self.merge(base, cur, is_current)
+        self.merge(base, cur, strict, is_current)
     }
 
-    fn merge(&self, base: &Catalog, cur: &Catalog, is_current: &dyn Fn(&str) -> bool) -> Option<Catalog> {
+    fn merge(&self, base: &Catalog, cur: &Catalog, strict: bool, is_current: &dyn Fn(&str) -> bool) -> Option<Catalog> {
         if Gone::between(base, cur).breaks(&Refs::between(base, self)) || Gone::between(base, self).breaks(&Refs::between(base, cur)) {
             return None;
         }
@@ -1718,7 +1856,7 @@ impl Catalog {
             && map(&base.views, &self.views, views, never)
             && map(&base.sequences, &self.sequences, sequences, never)
             && map(&base.types, &self.types, types, never)
-            && map(&base.functions, &self.functions, functions, never)
+            && map(&base.functions, &self.functions, functions, |b, o, c| if strict { None } else { both_renamed(b, o, c) })
             && map(&base.triggers, &self.triggers, triggers, never)
             && map(&base.statistics, &self.statistics, statistics, never)
             && map(&base.casts, &self.casts, casts, never)
@@ -1943,7 +2081,7 @@ impl Catalog {
     /// counts, also one that would not matter: that costs a `40001` to retry, a missed one a violation that
     /// does not exist.
     pub fn row_layout_changed(&self, base: &Catalog, oid: Oid) -> bool {
-        fn differ<K: Ord, V: Same>(a: &BTreeMap<K, V>, b: &BTreeMap<K, V>) -> bool {
+        fn differ<K: Ord, V: Same>(a: &Map<K, V>, b: &Map<K, V>) -> bool {
             a.len() != b.len() || unlike(a, b, Same::same).next().is_some()
         }
         if base.table_by_oid(oid).is_none() {
@@ -2131,9 +2269,20 @@ fn made_of(ty: &Type) -> Option<Oid> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Catalog, GrantObject, mentions};
+    use super::{Catalog, GrantObject, mentions, quoted};
     use crate::{ColumnDef, IndexDef, QualName, RoleDef, SequenceDef, TableDef};
     use pgmem_types::Type;
+
+    #[test]
+    fn names_are_looked_for_in_strings_only() {
+        let text = format!("{:?} {:?} {:?}", ColumnDef::new("a \"b\" c\\", Type::Int4), '"', Some("d"));
+        assert!(mentions(&text, "ty") && !mentions(&quoted(&text), "ty"), "{text}");
+        for name in ["a \"b\" c\\", "b", "d"] {
+            assert!(mentions(&quoted(&text), name), "{name} in {}", quoted(&text));
+        }
+        // Two strings are not one name.
+        assert!(!mentions(&quoted(r#"["a", "b"]"#), "a b"));
+    }
 
     fn with_roles() -> Catalog {
         let mut c = Catalog::new();

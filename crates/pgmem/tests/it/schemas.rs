@@ -56,6 +56,24 @@ fn create_schema_with_elements_and_views_keep_their_names() {
     assert_eq!(message(&e), "unacceptable schema name \"pg_mine\"");
 }
 
+/// #505: it was `0A000`, as `EXECUTE` and as a statement of the block.
+#[test]
+fn create_schema_runs_in_do_blocks() {
+    let (_db, mut c) = setup();
+    c.batch_execute("DO $$ BEGIN EXECUTE format('CREATE SCHEMA %I', current_user); END $$").expect("EXECUTE");
+    assert_eq!(text_value(&mut c, "SELECT current_schema() = current_user"), Some("t".into()));
+    c.batch_execute(
+        "DO $$ BEGIN
+           CREATE SCHEMA direct CREATE TABLE t (id int) CREATE VIEW v AS SELECT id FROM t;
+           INSERT INTO direct.t VALUES (7);
+         END $$",
+    )
+    .expect("direct");
+    assert_eq!(text_value(&mut c, "SELECT id FROM direct.v"), Some("7".into()));
+    let e = expect_code(c.simple_query("DO $$ BEGIN CREATE SCHEMA direct; END $$"), "42P06");
+    assert_eq!(message(&e), "schema \"direct\" already exists");
+}
+
 #[test]
 fn drop_and_rename_schemas() {
     let (_db, mut c) = setup();

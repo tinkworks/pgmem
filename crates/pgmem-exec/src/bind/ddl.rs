@@ -5,8 +5,7 @@
 use super::dml::physical_scope;
 use super::{Binder, Clause, Ctx, Level, Scope, resolve_type_name};
 use pgmem_catalog::{
-    Catalog, ColumnDef, Constraint, ConstraintKind, FkAction, Identity, IndexDef, IndexKeyOptions, QualName, SequenceDef, TableDef,
-    TypeDefKind, ViewDef,
+    Catalog, ColumnDef, Constraint, ConstraintKind, FkAction, Identity, IndexDef, IndexKeyOptions, QualName, SequenceDef, TableDef, ViewDef,
 };
 use pgmem_ir as ir;
 use pgmem_types::{RegKind, SqlError, SqlResult, Type, Value, code};
@@ -31,47 +30,76 @@ pub(crate) fn serial_type(name: &str) -> Option<(Type, i64)> {
     }
 }
 
-/// `nextval('schema.seq')`: the sequence is named with its schema so the default keeps
-/// working whatever the search path (Postgres stores the OID; the deparser prints the name
-/// unqualified when it is visible).
+/// `nextval` of a sequence that is still to be created. [`own_sequences`] replaces the name with the OID.
 pub fn nextval_default(schema: &str, seq: &str) -> ir::Expr {
     ir::Expr::Function(Box::new(nextval_call(schema, seq)))
 }
 
-/// A stored expression with its `regclass` constants resolved as Postgres does when it stores
-/// one: to the relation's OID (`'16384'::regclass`), which prints as the name it has when read.
-/// The sequence argument of `nextval` / `currval` / `setval` becomes a schema-qualified name
-/// instead, by which the sequence's defaults are found when it is renamed or dropped.
+/// `nextval` of sequence `oid`, as definitions store it.
+pub(crate) fn nextval_of(oid: pgmem_catalog::Oid) -> ir::Expr {
+    ir::Expr::Function(Box::new(ir::FunctionCall::new("nextval", vec![ir::Expr::Literal(ir::Literal::String(oid.to_string()))])))
+}
+
+/// A stored expression with its `regclass` constants, the sequences of `nextval` / `currval` / `setval`
+/// among them, resolved as Postgres does when it stores one: to the relation's OID (`'16384'::regclass`),
+/// which prints as the name it has when read.
 ///
 /// `column` is the type the default is coerced to: a bare string literal read as a `regclass`
 /// column's value is one of those constants too.
-pub(crate) fn qualify_regclass_literals(catalog: &Catalog, column: &Type, e: &mut ir::Expr) {
-    let qualify = |s: &mut String| {
-        if let Ok(Some(rel)) = crate::reg::relation_from_text(s, catalog) {
-            let quote = crate::funcs::string::quote_ident;
-            *s = format!("{}.{}", quote(rel.schema()), quote(rel.name()));
-        }
-    };
-    let store = |s: &mut String| {
+pub(crate) fn store_regclass_literals(catalog: &Catalog, column: &Type, e: &mut ir::Expr) {
+    each_regclass_literal(column, e, &mut |s| {
         if let Some(oid) = crate::reg::const_oids(&Type::Reg(RegKind::Class), s, catalog, "") {
             *s = oid;
         }
+    });
+}
+
+/// Makes the expressions of `table` refer to its new `sequences`, which have their OIDs by now, by OID.
+pub(crate) fn own_sequences(table: &mut TableDef, sequences: &[SequenceDef]) {
+    if sequences.is_empty() {
+        return;
+    }
+    let mut store = |s: &mut String| {
+        let Ok(parts) = crate::reg::parse_qualified(s) else { return };
+        let is = |q: &&SequenceDef| match parts.as_slice() {
+            [name] => *name == q.name,
+            [schema, name] => *schema == q.schema && *name == q.name,
+            _ => false,
+        };
+        if let Some(q) = sequences.iter().find(is) {
+            *s = q.oid.to_string();
+        }
     };
+    for c in &mut table.columns {
+        if let Some(e) = &mut c.default {
+            each_regclass_literal(&c.ty, e, &mut store);
+        }
+    }
+    for c in &mut table.constraints {
+        if let ConstraintKind::Check { expr } = &mut c.kind {
+            each_regclass_literal(&Type::Bool, expr, &mut store);
+        }
+    }
+}
+
+/// Visits the string constants in `e`, a value for a `column` of that type, that are written as a `regclass`.
+fn each_regclass_literal(column: &Type, e: &mut ir::Expr, f: &mut dyn FnMut(&mut String)) {
     let is_regclass = |ty: &ir::TypeName| ty.array_dims == 0 && ty.name == "regclass";
     if let (Type::Reg(RegKind::Class), ir::Expr::Literal(ir::Literal::String(s))) = (column, &mut *e) {
-        store(s);
+        f(s);
     }
     e.walk_mut(&mut |x| match x {
         ir::Expr::Cast { expr, ty } if is_regclass(ty) => {
             if let ir::Expr::Literal(ir::Literal::String(s)) = expr.as_mut() {
-                store(s);
+                f(s);
             }
         }
-        ir::Expr::TypedString { ty, value } if is_regclass(ty) => store(value),
-        ir::Expr::Function(f) if matches!(f.name.base(), "nextval" | "currval" | "setval") => {
-            let Some(arg) = f.args.first_mut() else { return };
+        ir::Expr::TypedString { ty, value } if is_regclass(ty) => f(value),
+        ir::Expr::Function(c) if matches!(c.name.base(), "nextval" | "currval" | "setval") => {
+            let Some(arg) = c.args.first_mut() else { return };
             let name = match arg {
-                ir::Expr::Literal(ir::Literal::String(s)) | ir::Expr::TypedString { value: s, .. } => Some(s.clone()),
+                ir::Expr::Literal(ir::Literal::String(s)) => Some(s.clone()),
+                ir::Expr::TypedString { ty, value } if is_regclass(ty) => Some(value.clone()),
                 ir::Expr::Cast { expr, ty } if is_regclass(ty) => match expr.as_ref() {
                     ir::Expr::Literal(ir::Literal::String(s)) => Some(s.clone()),
                     _ => None,
@@ -79,7 +107,7 @@ pub(crate) fn qualify_regclass_literals(catalog: &Catalog, column: &Type, e: &mu
                 _ => None,
             };
             if let Some(mut s) = name {
-                qualify(&mut s);
+                f(&mut s);
                 *arg = ir::Expr::Literal(ir::Literal::String(s));
             }
         }
@@ -181,31 +209,7 @@ fn merge_not_null_decl(col: &mut ColumnDef, name: Option<String>, no_inherit: bo
 /// Whether a constraint name is used anywhere in `schema`: `ChooseConstraintName` avoids
 /// every name in the schema's `pg_constraint` namespace, not just the relation's own.
 pub(crate) fn constraint_name_in_schema(catalog: &Catalog, schema: &str, name: &str) -> bool {
-    for t in catalog.tables() {
-        if t.schema != schema {
-            continue;
-        }
-        if t.constraints.iter().any(|c| c.name == name) {
-            return true;
-        }
-        if t.live_columns().any(|(_, c)| c.not_null && crate::inherit::not_null_name(t, c) == name) {
-            return true;
-        }
-    }
-    for t in catalog.types() {
-        if t.schema != schema {
-            continue;
-        }
-        if let TypeDefKind::Domain { not_null, checks, .. } = &t.kind {
-            if checks.iter().any(|c| c.name == name) {
-                return true;
-            }
-            if not_null.as_deref() == Some(name) {
-                return true;
-            }
-        }
-    }
-    false
+    catalog.has_constraint_named(schema, name)
 }
 
 /// Postgres' `ChooseConstraintName(table, column, "not_null", schema, others)` for an
@@ -341,7 +345,7 @@ pub fn bind_create_table(
                 }
                 ir::ColumnConstraintKind::Default(e) => {
                     let mut e = e.clone();
-                    qualify_regclass_literals(catalog, &col.ty, &mut e);
+                    store_regclass_literals(catalog, &col.ty, &mut e);
                     col.default = Some(e);
                 }
                 ir::ColumnConstraintKind::Generated { expr, kind } => {
@@ -857,7 +861,7 @@ pub fn add_constraint(
             let name = cname.unwrap_or_else(|| choose_name(catalog, &schema, &used, &tname, &only, "check"));
             taken.push(name.clone());
             let mut expr = e.clone();
-            qualify_regclass_literals(catalog, &Type::Bool, &mut expr);
+            store_regclass_literals(catalog, &Type::Bool, &mut expr);
             table.constraints.push(Constraint {
                 oid: 0,
                 name,
@@ -1075,12 +1079,11 @@ pub fn bind_create_view(b: &Binder, cv: &ir::CreateView) -> SqlResult<ViewDef> {
     let check_option = reloptions.iter().any(|o| o.starts_with("check_option="));
     let column_type = |c: &crate::plan::OutCol| (if c.ty == Type::Unknown { Type::Text } else { c.ty.clone() }, c.typmod);
     let column_types = bound.columns.iter().map(column_type).collect();
-    let columns_seen = crate::catalog_views::columns_seen(b.catalog, &cv.query, &search_path);
     let mut query = (*cv.query).clone();
     crate::fielddeps::expand_stars(b.catalog, &mut query);
+    crate::usertypes::store_relations(&mut query, b.catalog);
     let constants = crate::enum_labels::store_reg_constants(b.catalog, &mut query)?;
-    let def =
-        ViewDef { oid: 0, schema, name, columns, column_types, query, constants, search_path, columns_seen, check_option, reloptions };
+    let def = ViewDef { oid: 0, schema, name, columns, column_types, query, constants, search_path, check_option, reloptions };
     if check_option {
         crate::views::check_option_allowed(b.catalog, &def)?;
     }
@@ -1453,7 +1456,12 @@ fn check_no_other_default(column: &pgmem_catalog::ColumnDef, table: &str, set: b
         return Err(if set { e } else { hint(e, "DROP IDENTITY") });
     }
     if column.generated.is_some() {
-        return Err(hint(refuse("a generated"), if set { "SET EXPRESSION" } else { "DROP EXPRESSION" }));
+        let e = refuse("a generated");
+        return Err(match column.generated_kind {
+            // A virtual column cannot become a plain one.
+            pgmem_ir::GeneratedKind::Virtual if !set => e,
+            _ => hint(e, if set { "SET EXPRESSION" } else { "DROP EXPRESSION" }),
+        });
     }
     Ok(())
 }
@@ -1501,6 +1509,7 @@ pub fn bind_alter_table(
             col.not_null_no_inherit = false;
             col.not_null_validated = true;
             col.default = None;
+            col.own_default = None;
             col.generated = None;
             col.generated_kind = pgmem_ir::GeneratedKind::Stored;
             col.identity = None;
@@ -1641,7 +1650,7 @@ pub fn bind_alter_table(
             check_no_other_default(&def.columns[slot], &tname, true)?;
             check_default_binds(b, &def.columns[slot], expr)?;
             let mut expr = expr.clone();
-            qualify_regclass_literals(b.catalog, &def.columns[slot].ty, &mut expr);
+            store_regclass_literals(b.catalog, &def.columns[slot].ty, &mut expr);
             def.columns[slot].default = Some(expr);
             Ok(AlterOutcome::Replace { def: Box::new(def), rename_from: None, sequences: vec![], validate: Validation::None })
         }
@@ -2085,7 +2094,8 @@ fn convert_column_default(b: &Binder, col: &mut ColumnDef, new: &Type) -> SqlRes
         {
             // The input function of interval alone also applies the modifier.
             if old == Type::Interval && col.typmod >= 0 {
-                ty.modifiers = vec![i64::from(col.typmod)];
+                let (fields, precision) = pgmem_types::datetime::IntervalRange::of_typmod(col.typmod);
+                ty.modifiers = vec![i64::from(fields.0), i64::from(precision)];
             }
             *e = ir::Expr::Cast { expr: Box::new(std::mem::replace(e, ir::Expr::Default)), ty };
         }

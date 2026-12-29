@@ -6,8 +6,9 @@
 use crate::catalog_views::rowtype_oid_of;
 use crate::column_drop::Node;
 use crate::ddl::display_name;
-use crate::typeddl::{Dependent, dependents};
-use pgmem_catalog::{Catalog, Oid, QualName, TableDef, TypeDefKind};
+use crate::fielddeps::FieldUser;
+use crate::typeddl::{Dependent, Via, Visit, all_dependents};
+use pgmem_catalog::{Catalog, ConstraintKind, Oid, QualName, TableDef, TypeDefKind};
 use pgmem_ir as ir;
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
 
@@ -48,7 +49,8 @@ fn needs_rewrite(cat: &Catalog, column: &ir::ColumnDef) -> bool {
     filled || serial || crate::bind::resolve_type_name(cat, &column.ty).is_ok_and(|(ty, _)| domain_has_constraints(cat, &ty))
 }
 
-fn domain_has_constraints(cat: &Catalog, ty: &Type) -> bool {
+/// `DomainHasConstraints`: the domain itself or one under it has any.
+pub(crate) fn domain_has_constraints(cat: &Catalog, ty: &Type) -> bool {
     let Type::Domain(oid) = ty else { return false };
     match cat.type_by_oid(*oid).map(|t| &t.kind) {
         Some(TypeDefKind::Domain { base, not_null, checks, .. }) => {
@@ -60,18 +62,44 @@ fn domain_has_constraints(cat: &Catalog, ty: &Type) -> bool {
 
 /// What keeps type `oid` from changing (`column "t.c"`, `rule _RETURN on view v`): the first
 /// table column storing it, or view or column default naming it, through its array type,
-/// domains and composite types, in `pg_depend` order.
+/// domains and composite types, in `pg_depend` order. A function counts for its argument defaults and body, not
+/// for its signature. What only calls a constructor of a range over it
+/// depends on that function.
 pub(crate) fn first_user(cat: &Catalog, oid: Oid) -> Option<String> {
-    dependents(cat, oid).into_iter().find_map(|(dep, _)| match dep {
-        Dependent::Column { table, column, .. } => Some(format!("column \"{}.{column}\"", table.name)),
+    let _visit = Visit::new(oid);
+    let users = all_dependents(cat, oid).into_iter().filter(|(_, via)| !matches!(via, Via::Constructor(_)));
+    users.map(|(dep, _)| dep).find_map(|dep| match dep {
+        // A generated column whose expression names the type depends through its `pg_attrdef` row.
+        Dependent::Column { table, table_oid, slot, column } => {
+            let computes = |t: &TableDef| t.columns[slot].generated.is_some() && !pgmem_catalog::type_mentions(&t.columns[slot].ty, oid);
+            Some(if cat.table_by_oid(table_oid).is_some_and(|t| computes(t)) {
+                format!("default value for column {column} of table {}", display_name(cat, &table))
+            } else {
+                format!("column \"{}.{column}\"", table.name)
+            })
+        }
+        Dependent::Type { .. } | Dependent::Function { .. } if crate::typeddl::code_uses(cat, &dep, oid) => Some(dep.describe(cat)),
+        Dependent::Type { oid, .. } | Dependent::Attribute { oid, .. } if Visit::has(oid) => None,
         Dependent::Type { oid, .. } | Dependent::Attribute { oid, .. } => first_user(cat, oid),
         Dependent::Default { table, column, .. } => {
             Some(format!("default value for column {column} of table {}", display_name(cat, &table)))
         }
+        // The expressions of an exclusion constraint are those of its index.
+        Dependent::Expression { relation, user: FieldUser::Check { oid, name, .. }, .. } if is_exclusion(cat, &relation, oid) => {
+            Some(format!("index {}", display_name(cat, &QualName::new(&relation.schema, &name))))
+        }
         Dependent::Rule { label, .. } | Dependent::Trigger { label, .. } | Dependent::Expression { label, .. } => Some(label),
         Dependent::View { name, node } => Some(view_user(cat, oid, &name, node)),
-        Dependent::Cast { .. } | Dependent::Table { .. } | Dependent::Function { .. } => None,
+        // A typed table has an error of its own.
+        Dependent::Table { oid: table, .. } if cat.table_by_oid(table).is_some_and(|t| t.of_type == Some(oid)) => None,
+        Dependent::Table { .. } => Some(dep.describe(cat)),
+        Dependent::Cast { .. } | Dependent::Function { .. } => None,
     })
+}
+
+fn is_exclusion(cat: &Catalog, table: &QualName, constraint: Oid) -> bool {
+    let exclusion = |c: &pgmem_catalog::Constraint| c.oid == constraint && matches!(c.kind, ConstraintKind::Exclude { .. });
+    cat.table_q(table).is_some_and(|t| t.constraints.iter().any(exclusion))
 }
 
 /// How [`first_user`] names a view whose query names type `oid`: a materialized view that stores

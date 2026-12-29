@@ -1,5 +1,5 @@
 //! The locks on objects that are not relations (Postgres' `LockDatabaseObject`): a statement that makes
-//! something use a type, function or schema keeps others from dropping it until the transaction ends, and
+//! something use a type, function, collation or schema keeps others from dropping it until the transaction ends, and
 //! waits for one that is dropping it. They are kept with the relation locks, by OID. The row type of a
 //! table or view has a lock of its own, which `DROP TABLE` takes too.
 //!
@@ -9,7 +9,9 @@
 //! Only uses that `DROP` itself finds are locked, so that a `DROP` that waited is refused as one that
 //! runs afterwards.
 
-use crate::catalog_views::{self as views, NAMESPACE_CLASS_OID, PROC_CLASS_OID, TYPE_CLASS_OID, rule_types, trigger_when_users};
+use crate::catalog_views::{
+    self as views, COLLATION_CLASS_OID, NAMESPACE_CLASS_OID, PROC_CLASS_OID, TYPE_CLASS_OID, rule_objects, trigger_when_users,
+};
 use crate::lock_levels::{ACCESS_EXCLUSIVE, ACCESS_SHARE, ROW_EXCLUSIVE, SHARE};
 use pgmem_catalog::{Catalog, Oid, SubtypeDiff, TableDef, TypeDef, TypeDefKind};
 use pgmem_ir::{self as ir, ObjectType, Statement};
@@ -33,6 +35,8 @@ pub(crate) fn shown(catalog: &Catalog, lock: &RelationLock) -> Option<(Oid, Tabl
         NAMESPACE_CLASS_OID
     } else if catalog.function_by_oid(lock.relation).is_some() {
         PROC_CLASS_OID
+    } else if catalog.collation_by_oid(lock.relation).is_some() {
+        COLLATION_CLASS_OID
     } else if is_type(catalog, lock.relation) {
         TYPE_CLASS_OID
     } else {
@@ -83,19 +87,24 @@ pub(crate) fn before(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLock
             }
             _ => Vec::new(),
         },
+        Statement::DropCollation { names, .. } => {
+            names.iter().filter_map(|n| crate::collation::find(catalog, n).ok().flatten()).map(|oid| (oid, DROP)).collect()
+        }
         Statement::Drop(d) => match d.object_type {
             ObjectType::Type | ObjectType::Domain => {
                 let mut out: Vec<Oid> = d.names.iter().filter_map(|n| catalog.lookup_type(n).ok().flatten()).map(|t| t.oid).collect();
                 if d.cascade {
                     users(catalog, &mut out);
                 }
-                // A range type's multirange type goes with it.
-                let multirange = |oid: &Oid| match &catalog.type_by_oid(*oid)?.kind {
-                    TypeDefKind::Range { multirange, .. } => Some(*multirange),
+                // A range type's multirange type and constructors go with it.
+                let with_type = |oid: &Oid| match &catalog.type_by_oid(*oid)?.kind {
+                    TypeDefKind::Range { multirange, .. } => {
+                        Some(catalog.range_functions(*oid).map(|f| f.oid).chain([*multirange]).collect::<Vec<_>>())
+                    }
                     _ => None,
                 };
-                let multiranges: Vec<Oid> = out.iter().filter_map(multirange).collect();
-                out.extend(multiranges);
+                let with_types: Vec<Oid> = out.iter().filter_map(with_type).flatten().collect();
+                out.extend(with_types);
                 out.into_iter().map(|oid| (oid, DROP)).collect()
             }
             ObjectType::Schema => {
@@ -103,7 +112,6 @@ pub(crate) fn before(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLock
                 let mut out: Vec<Oid> = schemas.iter().map(|s| s.oid).collect();
                 if d.cascade {
                     schemas.iter().for_each(|s| members(catalog, &s.name, &mut out));
-                    users(catalog, &mut out);
                 }
                 out.into_iter().map(|oid| (oid, DROP)).collect()
             }
@@ -112,9 +120,15 @@ pub(crate) fn before(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLock
                 let relations = named.flat_map(|oid| {
                     [oid].into_iter().chain(crate::readers::partitions(catalog, oid).into_iter().map(|p| p.oid)).collect::<Vec<_>>()
                 });
-                let mut out: Vec<Oid> = relations.filter_map(|oid| rowtype(catalog, oid)).collect();
+                let relations: Vec<Oid> = relations.collect();
+                let mut out: Vec<Oid> = relations.iter().filter_map(|oid| rowtype(catalog, *oid)).collect();
                 if d.cascade {
                     users(catalog, &mut out);
+                    let functions = out.iter().copied().filter(|oid| catalog.function_by_oid(*oid).is_some()).collect();
+                    let named = relations.len();
+                    let going = crate::relation_drop::Going::with(catalog, relations, functions);
+                    let more: Vec<Oid> = going.relations.into_iter().skip(named).filter_map(|oid| rowtype(catalog, oid)).collect();
+                    out.extend(more.into_iter().chain(going.functions));
                 }
                 out.into_iter().map(|oid| (oid, DROP)).collect()
             }
@@ -134,6 +148,22 @@ fn is_type(catalog: &Catalog, oid: Oid) -> bool {
     catalog.type_by_oid(oid).is_some() || views::rowtype_relation(catalog, oid).is_some()
 }
 
+/// What to lock for a use of the type, collation or schema `oid`: of an array type the element type, which it
+/// goes with.
+pub(crate) fn locked(catalog: &Catalog, oid: Oid) -> Option<Oid> {
+    if let Some(schema) = catalog.schema_by_oid(oid) {
+        return shared_schema(catalog, &schema.name);
+    }
+    if catalog.collation_by_oid(oid).is_some() {
+        return Some(oid);
+    }
+    if let Some((relation, _)) = views::rowtype_relation(catalog, oid) {
+        return Some(views::rowtype_oid_of(relation));
+    }
+    // Found by the OID of its array type too.
+    catalog.type_by_oid(oid).map(|t| t.oid)
+}
+
 /// Adds the types and functions that a CASCADE drops with the types in `oids`.
 fn users(catalog: &Catalog, oids: &mut Vec<Oid>) {
     let mut listed = Vec::new();
@@ -148,7 +178,7 @@ fn users(catalog: &Catalog, oids: &mut Vec<Oid>) {
     }
 }
 
-/// The relations, their row types, the types and the functions in a schema.
+/// The relations, their row types, the types, the functions and the collations in a schema.
 fn members(catalog: &Catalog, schema: &str, out: &mut Vec<Oid>) {
     for t in catalog.tables().filter(|t| t.schema == schema) {
         out.extend([t.oid, views::rowtype_oid_of(t.oid)]);
@@ -158,6 +188,7 @@ fn members(catalog: &Catalog, schema: &str, out: &mut Vec<Oid>) {
     out.extend(catalog.sequences().filter(|s| s.schema == schema).map(|s| s.oid));
     out.extend(catalog.types().filter(|t| t.schema == schema).map(|t| t.oid));
     out.extend(catalog.functions().filter(|f| f.schema == schema).map(|f| f.oid));
+    out.extend(catalog.collations().filter(|c| c.schema == schema).map(|c| c.oid));
 }
 
 /// After a statement ran on the catalog `before`: locks what it dropped, and what the definitions it made
@@ -176,7 +207,8 @@ pub(crate) fn after(before: &Catalog, txn: &Txn) -> SqlResult<()> {
     // CREATE OR REPLACE locks the function too, once it has replaced it.
     let defs = now.definitions_since(before);
     for f in defs.functions() {
-        if base.function_by_oid(f.oid).is_some() && before.function_by_oid(f.oid).is_some_and(|b| b.body != f.body) {
+        let replaced = |b: &std::sync::Arc<pgmem_catalog::FunctionDef>| b.body != f.body || b.sql_body != f.sql_body;
+        if base.function_by_oid(f.oid).is_some() && before.function_by_oid(f.oid).is_some_and(replaced) {
             txn.lock_relation(f.oid, USE)?;
         }
     }
@@ -197,6 +229,8 @@ fn kind(catalog: &Catalog, oid: Oid) -> Option<&'static str> {
         Some("schema")
     } else if catalog.function_by_oid(oid).is_some() {
         Some("function")
+    } else if catalog.collation_by_oid(oid).is_some() {
+        Some("collation")
     } else {
         is_type(catalog, oid).then_some("type")
     }
@@ -229,11 +263,7 @@ impl Uses {
             crate::typeddl::signature_types(f).into_iter().for_each(|ty| out.ty(ty));
             f.args.iter().filter_map(|a| a.default.as_ref()).for_each(|e| out.expr(catalog, e));
             for mut statement in f.sql_body.iter().flat_map(|b| &b.statements).cloned() {
-                statement.walk_leaves_mut(&mut |leaf| {
-                    if let ir::Leaf::Type(name) = leaf {
-                        out.named(catalog, name);
-                    }
-                });
+                statement.walk_leaves_mut(&mut |leaf| out.leaf(catalog, &leaf));
             }
             out.oids(views::functions_of_function(catalog, f));
         }
@@ -251,6 +281,7 @@ impl Uses {
         }
         for t in defs.triggers().filter(|t| t.parent == 0) {
             let (functions, types) = trigger_when_users(catalog, t);
+            let types = types.into_iter().filter_map(|oid| locked(catalog, oid));
             out.oids(functions.into_iter().chain(types).chain([t.function]));
         }
         out.oids(defs.event_triggers().map(|t| t.function));
@@ -258,7 +289,8 @@ impl Uses {
             out.oids(p.exprs().flat_map(|e| e.pins.functions.iter().map(|(_, oid)| *oid)));
         }
         for r in defs.rules() {
-            out.oids(r.pins.functions.iter().map(|(_, oid)| *oid).chain(rule_types(catalog, r)));
+            let types = rule_objects(catalog, r).into_iter().filter_map(|oid| locked(catalog, oid));
+            out.oids(r.pins.functions.iter().map(|(_, oid)| *oid).chain(types));
         }
         // CHECK constraints, indexes, generated columns, partition keys, statistics objects and policies.
         let exprs = std::cell::RefCell::new(&mut out);
@@ -285,22 +317,27 @@ impl Uses {
         }
     }
 
-    /// A type name in an expression.
-    fn named(&mut self, catalog: &Catalog, name: &ir::TypeName) {
-        if name.schema.is_some()
-            && let Ok((ty, _)) = crate::bind::resolve_type_name(catalog, name)
-        {
-            self.ty(&ty);
+    /// A type name, collation or constant stored as an OID in an expression.
+    fn leaf(&mut self, catalog: &Catalog, leaf: &ir::Leaf) {
+        match leaf {
+            ir::Leaf::Type(name) if name.schema.is_some() => {
+                if let Ok((ty, _)) = crate::bind::resolve_type_name(catalog, name) {
+                    self.ty(&ty);
+                }
+            }
+            ir::Leaf::Collation(name) => self.oids(crate::collation::find(catalog, name).ok().flatten()),
+            ir::Leaf::String(s) => self.oids(crate::reg::stored_oid(s).and_then(|oid| locked(catalog, oid))),
+            _ => {}
         }
     }
 
     fn expr(&mut self, catalog: &Catalog, e: &ir::Expr) {
-        e.clone().walk_types_mut(&mut |name| self.named(catalog, name));
+        e.clone().walk_leaves_mut(&mut |leaf| self.leaf(catalog, &leaf));
     }
 
     fn query(&mut self, catalog: &Catalog, query: &ir::Query, constants: &[Oid]) {
-        query.clone().walk_types_mut(&mut |name| self.named(catalog, name));
-        self.oids(constants.iter().copied().filter(|oid| is_type(catalog, *oid)));
+        query.clone().walk_leaves_mut(&mut |leaf| self.leaf(catalog, &leaf));
+        self.oids(constants.iter().filter_map(|oid| locked(catalog, *oid)));
     }
 
     fn table(&mut self, catalog: &Catalog, t: &TableDef) {
@@ -309,9 +346,11 @@ impl Uses {
             return self.query(catalog, &m.query, &m.constants);
         }
         self.oids(t.of_type);
+        self.oids(t.indexes.iter().flat_map(|i| &i.key_options).map(|o| o.collation));
         for (_, c) in t.live_columns() {
             self.ty(&c.ty);
-            if let Some(default) = &c.default {
+            self.oids(c.collation);
+            for default in c.default.iter().chain(&c.own_default) {
                 self.expr(catalog, default);
             }
         }
@@ -319,15 +358,20 @@ impl Uses {
 
     fn type_def(&mut self, catalog: &Catalog, t: &TypeDef) {
         match &t.kind {
-            TypeDefKind::Domain { base, default, .. } => {
+            TypeDefKind::Domain { base, default, collation, .. } => {
                 self.ty(base);
+                self.oids([*collation]);
                 default.iter().for_each(|e| self.expr(catalog, e));
             }
-            TypeDefKind::Range { subtype, subdiff, .. } => {
+            TypeDefKind::Range { subtype, subdiff, collation, .. } => {
                 self.ty(subtype);
+                self.oids([*collation]);
                 self.oids(subdiff.iter().filter_map(|d| if let SubtypeDiff::User(oid) = d { Some(*oid) } else { None }));
             }
-            TypeDefKind::Composite { fields, .. } => fields.iter().for_each(|f| self.ty(&f.ty)),
+            TypeDefKind::Composite { fields, .. } => fields.iter().for_each(|f| {
+                self.ty(&f.ty);
+                self.oids(f.collation);
+            }),
             TypeDefKind::Enum { .. } | TypeDefKind::Multirange { .. } => {}
         }
     }

@@ -1,2 +1,12 @@
 # Corpus records pgmem fails today, by key (file:hash of the SQL); the first line of the SQL
 # follows for reading. Regenerate with `cargo run -p pgmem-conformance -- --update`.
+ddl/regtype_constants.slt:1a9f6b530295f6e9  # CREATE TABLE n1 (CONSTRAINT nc CHECK (r <> 's.mood'::regtype OR i > 0)) INHERITS (n); CREATE TABLE n2 (LIKE n INCLUDING ALL); ALTER TYPE s.mood RENAME TO temper
+ddl/regtype_constants.slt:3c6ac6483559f614  # SELECT conrelid::regclass, coninhcount, pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'nc' ORDER BY 1
+ddl/regtype_constants.slt:24dd6b58874095b8  # SELECT adrelid::regclass, pg_get_expr(adbin, adrelid) FROM pg_attrdef ORDER BY 1
+ddl/regtype_constants.slt:6a449476c0a635b6  # DROP TYPE s.temper
+ddl/regtype_constants.slt:9da258363aa9d7b1  # DROP TABLE n, n1, n2
+ddl/regtype_constants.slt:e72aaceb5890f25d  # CREATE UNIQUE INDEX n ON t (i) WHERE r = 's.temper'::regtype
+ddl/regtype_constants.slt:0106450247401e8a  # INSERT INTO t VALUES (1, 's.temper') ON CONFLICT (i) WHERE r = 's.temper'::regtype DO NOTHING RETURNING i, r
+ddl/regtype_constants.slt:0106450247401e8a#2  # INSERT INTO t VALUES (1, 's.temper') ON CONFLICT (i) WHERE r = 's.temper'::regtype DO NOTHING RETURNING i, r
+ddl/regtype_constants.slt:d2581651210fa95c  # DROP TYPE s.temper CASCADE
+queries/constant_folding.slt:77a8b8175f8191b9  # update parts set v = 1/0

@@ -4,7 +4,7 @@ use crate::bind::{self, Binder, Ctx, Level, Scope};
 use crate::eval::{EvalCtx, StatementState};
 use crate::run::run_query;
 use crate::session::{QueryResult, SessionEnv};
-use pgmem_catalog::{Catalog, ColumnDef, MatView, QualName, Relation, TableDef};
+use pgmem_catalog::{ColumnDef, MatView, QualName, Relation, TableDef};
 use pgmem_ir as ir;
 use pgmem_storage::Txn;
 use pgmem_types::{SqlError, SqlResult, code};
@@ -107,11 +107,11 @@ fn create_from_query(
     let oid = txn.catalog_mut().alloc_oid();
     let matview = if matview {
         let search_path = binder.catalog.resolved_search_path();
-        let columns_seen = crate::catalog_views::columns_seen(binder.catalog, query, &search_path);
         let mut query = query.clone();
         crate::fielddeps::expand_stars(binder.catalog, &mut query);
+        crate::usertypes::store_relations(&mut query, binder.catalog);
         let constants = crate::enum_labels::store_reg_constants(binder.catalog, &mut query)?;
-        Some(Box::new(MatView { query, constants, search_path, columns_seen, populated: with_data }))
+        Some(Box::new(MatView { query, constants, search_path, populated: with_data }))
     } else {
         None
     };
@@ -249,44 +249,6 @@ pub(crate) fn refresh_matview(
     new_def.matview = Some(Box::new(MatView { populated: with_data, ..*mv }));
     txn.catalog_mut().replace_table(&def.qualified(), new_def);
     Ok(tag("REFRESH MATERIALIZED VIEW"))
-}
-
-/// Keeps the views and materialized views that read column `old` of `table` reading it once it is
-/// called `new`; their own columns keep their names. `cat` still has the old name.
-pub(crate) fn rename_column_read(cat: &mut Catalog, table: &TableDef, slot: usize, old: &str, new: &str) {
-    let renamed = |cat: &Catalog, query: &ir::Query, search_path: &[String], seen: &[(pgmem_catalog::Oid, usize)]| {
-        // A `*` stands for the columns there were when the view was created.
-        let mut then = cat.clone();
-        for (oid, count) in seen {
-            if let Some(t) = cat.table_by_oid(*oid).filter(|t| t.columns.len() > *count) {
-                let mut def = (**t).clone();
-                def.columns.truncate(*count);
-                then.replace_table(&t.qualified(), def);
-            }
-        }
-        let mut query = query.clone();
-        pgmem_types::context::with_search_path(search_path, || {
-            crate::policy_refs::rename_column_in_query(&then, &mut query, (table.oid, old, new));
-        });
-        query
-    };
-    let views: Vec<_> =
-        cat.views().filter(|v| crate::catalog_views::view_reads_column(cat, v, table.oid, slot)).map(|v| (**v).clone()).collect();
-    for mut v in views {
-        v.query = renamed(cat, &v.query, &v.search_path, &v.columns_seen);
-        cat.replace_view(&QualName::new(&v.schema, &v.name), v.clone());
-    }
-    let tables: Vec<TableDef> = cat
-        .tables()
-        .filter(|t| t.matview.is_some() && crate::catalog_views::matview_reads_column(cat, t, table.oid, slot))
-        .map(|t| (**t).clone())
-        .collect();
-    for mut t in tables {
-        if let Some(m) = &mut t.matview {
-            m.query = renamed(cat, &m.query, &m.search_path, &m.columns_seen);
-        }
-        cat.replace_table(&t.qualified(), t.clone());
-    }
 }
 
 /// ALTER [MATERIALIZED] VIEW name RENAME TO new_name.

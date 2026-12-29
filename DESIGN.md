@@ -107,11 +107,11 @@ would make a whole relation for one row: pgmig resolves every column default's s
 `... FROM pg_class c JOIN pg_namespace n ON ... WHERE c.oid = to_regclass('s.t_id_seq')`, so
 its `inspect` grew with the square of the schema (#427). `pg_class` can make only the rows of
 given OIDs (`Def::keyed`), in the whole relation's order; a pure `oid = ...` condition whose
-other side is a constant or an enclosing query's column uses it, once per query and relation
-(a correlated subquery's second lookup makes the whole relation and goes through its index).
-The `to_reg*` functions count as pure (pgmem answers NULL for any name they cannot resolve) and a
-pure call on constants is evaluated once, when the conditions are read, so its value can be the
-key. `catalog_views/keyed.rs` compares the answers with the whole relation's and counts the
+other side is a constant or an enclosing query's column uses it, eight times per query and
+relation (`LOOKUPS_BY_OID`; a correlated subquery's later lookups make the whole relation and go
+through its index). A `to_reg*` call on constants is evaluated once, when the conditions are read, so
+its value can be the key. If it fails (a name of too many parts or in another database), or its
+argument is not constant, it is not pure, and runs where the query has it. `catalog_views/keyed.rs` compares the answers with the whole relation's and counts the
 catalog rows made.
 
 Measured 2026-12-21 on Apple silicon, release build, other builds running (load average 2 to
@@ -126,8 +126,46 @@ columns, a foreign key to the table before it and an index), with
 | 1,000 | before | 1,076 ms | 598 ms | 20.38 ms | 20,983 ms |
 | 1,000 | after | 1,071 ms | 588 ms | 1.21 ms | 1,795 ms |
 
-What a lookup still costs is the statement's: building the session's type registry, which grows
-with the tables, as the `CREATE` statements do.
+What a lookup still cost was the statement's (#435): every statement copied the whole catalog and
+made the type of every row of every table. Now copies of a catalog share its parts until one of them
+changes a part (`pgmem-catalog/src/shared.rs`), and a statement's type registry makes a type when it
+is looked up (`usertypes.rs`). The same benchmark, two runs each, measured 2026-12-28 on a cloud VM (4 cores of a 2.1 GHz Xeon):
+
+| Tables | | `CREATE` | `inspect`'s 26 queries | a sequence lookup (mean) |
+| --: | --- | --: | --: | --: |
+| 100 | before | 43, 49 ms | 256, 242 ms | 0.64, 0.65 ms |
+| 100 | after | 28, 27 ms | 265, 265 ms | 0.30, 0.25 ms |
+| 1,000 | before | 7,497, 7,238 ms | 1,927, 1,919 ms | 5.40, 5.66 ms |
+| 1,000 | after | 1,163, 1,076 ms | 1,765, 1,797 ms | 0.46, 0.48 ms |
+
+### Creating many tables
+
+A DDL statement copies the catalog, changes a few entries, and compares the result with what was
+there for the names and rows it has to claim. It also looks for free index and constraint names. Each
+of these read or copied every table, so a schema took time with the square of its size (#435).
+Now none does:
+
+- The catalog's maps (`pgmem-catalog/src/map.rs`) are lists of sorted chunks of at most 32 entries,
+  each behind an `Arc`. A change copies its chunk and the list; a comparison passes over the chunks
+  both sides have. The list still grows with the map, by a pointer per chunk.
+- Tables, views, sequences and types are also found by OID, by the names of their indexes and
+  constraints, by the table that owns a sequence and by the table a foreign key refers to
+  (`named.rs`, which every change of these objects goes through).
+- The lock table finds a transaction's lock through the relation, and keeps the claimed names of
+  system catalogs by transaction. A commit drops the rows of the tables that are gone and does not
+  look at the others.
+
+Measured 2026-12-28 on a cloud VM (4 cores of a 2.3 GHz Xeon), release build, the issue's schema
+created in one transaction and with a transaction for each statement, with
+`cargo nextest run -p pgmem --test it --release --run-ignored only -E 'test(create_scaling_benchmark)' --no-capture`:
+
+| Tables | one transaction, before | after | a transaction each, before | after |
+| --: | --: | --: | --: | --: |
+| 250 | 68 ms | 59 ms | 128 ms | 119 ms |
+| 500 | 214 ms | 116 ms | 399 ms | 242 ms |
+| 1,000 | 786 ms | 242 ms | 1,641 ms | 495 ms |
+| 2,000 | 3,272 ms | 519 ms | 9,212 ms | 1,046 ms |
+| 4,000 | 15,802 ms | 1,206 ms | not measured | 2,228 ms |
 
 ### Benchmarks
 
@@ -235,7 +273,7 @@ over, as does a `CREATE TABLE`, `VIEW` or `SEQUENCE` whose name another transact
 A `CREATE TABLE` locks its parents and `LIKE` tables before it waits for its name. Generated
 names (`t_i_idx`, `t_id_seq`) avoid names in flight.
 
-Schemas, types and functions are locked like relations, by OID (`pgmem-exec/src/object_locks.rs`): a
+Schemas, types, functions and collations are locked like relations, by OID (`pgmem-exec/src/object_locks.rs`): a
 new definition keeps others from dropping what it uses, and waits for one that is dropping it, then
 fails with `42704`; the `DROP` waits, starts over and is refused, or with CASCADE takes the new object
 along. `CREATE TABLE`, `VIEW` and `SEQUENCE` also wait for a rename of their schema. Everything else
@@ -250,21 +288,48 @@ side that did not rename the function (`Catalog::follow_functions`), so new uses
 
 Stored expressions name a user function with its schema (`usertypes::qualify_stored_functions`), so they mean
 the same one under any `search_path`. What `DROP` finds and what is locked come from one place, the references `pg_depend` lists
-(`catalog_views/depend.rs`), for functions.
+(`catalog_views/depend.rs`), for functions. That includes functions used without a call: by a cast, or by a
+`regproc` or `regprocedure` constant, which is stored as the function's OID (`enum_labels::store_definition_constants`)
+and so follows a rename. Policies, rules and triggers record them when they are created (`Binder::function_pins`).
 
-`DROP TYPE` finds a type by the names in signatures, bodies and stored expressions (`typeddl.rs`). A
+`DROP TYPE` follows the references of `pg_depend` too, after a quick look for the type's name in signatures, bodies
+and stored expressions (`typeddl.rs`). `DROP SCHEMA` and `DROP OWNED` start the same walk from the schemas, or from
+everything the roles own, together (`Dependencies::of_objects`), so what is in a schema is found like what is outside
+of it. `DROP EXTENSION` still goes by that look for the types it takes. What reads an attribute of a composite type is
+found by binding the expressions and bodies that have its name (`fielddeps::readers`). With `CASCADE`, `DROP TYPE`,
+`DROP COLUMN`, `DROP ATTRIBUTE`, `DROP SCHEMA` (and `DROP OWNED` always) lock everything that goes along before they start (`cascade_locks.rs`). A `regtype` constant is stored as the type's OID with a mark
+(`reg::stored_object`), so it is found there without binding the expression, and follows a rename; views and
+rules list theirs instead. So are `regcollation` and `regnamespace` constants, which `DROP COLLATION` and
+`DROP SCHEMA` find in the references of `pg_depend`. A `regrole` constant is refused with `0A000`. A
 table's or view's row type has a lock of its own, which its `DROP` takes and `ALTER TABLE` does not. What
 a statement drops is passed on as a list of names, where a function goes by its OID
 (`functions::dropped_name`), as it can share its name with a table.
 
+A `regclass` constant is stored as the relation's OID, without a mark, and so is the sequence of a `nextval`,
+`currval` or `setval` (`bind::ddl::store_regclass_literals`, `enum_labels::store_definition_constants`; the
+sequences of serial and identity columns get theirs in `bind::ddl::own_sequences`). A sequence that is renamed or
+moved needs no rewriting, and at every isolation level the merge lets others start to use it meanwhile.
+
+The relations a view, materialized view or SQL-standard body reads and writes are stored as OIDs too, in the schema
+part of their names (`ObjectName::stored_relation`, `usertypes::store_relations`). The rest of the name stays as it
+was written: it is what the columns are qualified with, as in the alias of a Postgres range-table entry. Lookups go
+by the OID (`Catalog::pinned_relation`), so a rename or move rewrites nothing; `deparse/` prints the new name.
+The name also has what each column of the relation was called, by attribute number, and the query is bound with those
+names (`stored_names.rs`): a renamed column is found, and one added later cannot be named. A statement of a body that
+runs gets the current names in its column lists (`stored_names::to_run`), as rules, triggers and errors go by them;
+its expressions keep the stored ones. Writes through a view use the same means: the base table is a stored relation
+whose columns are called what the view calls them.
+Policies and rules keep names with a list of OIDs (`Pins`), which a rename rewrites. In the merge, a changed view or
+function whose query is the base's conflicts only with a drop of a relation it reads. `CREATE FUNCTION` locks the
+relations of such a body, as `CREATE VIEW` locks those of its query.
+
 Differences from Postgres: only uses that `DROP` finds are locked. A sequence in a default is not: when
-another transaction drops it meanwhile, the later COMMIT fails with `40001`. A range type's constructor
-in a view or constraint is not found when the type is dropped. A function that a policy, rule or trigger
-condition calls only through a cast is not found either, and both commit. A new object that refers to a
-sequence renamed meanwhile, names a sequence in a renamed schema, or has the name of a renamed function in a
-`regproc` or `regprocedure` constant fails with `40001`, where Postgres commits both. So do two REPEATABLE
-READ or SERIALIZABLE transactions that each rename a function, when a definition that one of them made or
-changed, which includes rewriting its calls, uses the function the other renamed.
+another transaction drops it meanwhile, the later COMMIT fails with `40001`. A `regclass`
+constant outside of views and rules does not keep its relation from being dropped, nor does a SQL-standard
+body. A computed column of a view cannot be named in an UPDATE or DELETE through it, and one that the view shows
+twice only by one of its names; `RETURNING *` leaves out the rest. Two REPEATABLE READ or SERIALIZABLE
+transactions that each rename a function fail with `40001`, where Postgres commits both, when a definition that
+one of them made or changed, which includes rewriting its calls, uses the function the other renamed.
 
 - READ COMMITTED takes a fresh snapshot per statement; REPEATABLE READ and SERIALIZABLE keep the
   snapshot of their first statement.
@@ -305,9 +370,7 @@ changed, which includes rewriting its calls, uses the function the other renamed
   - `ON CONFLICT DO UPDATE ... WHERE` does not lock a row its condition leaves out.
   - A BEFORE INSERT trigger that deletes the row with the new key does not see one committed
     after the statement's snapshot: the insert fails with `23505`.
-  - `ON CONFLICT ON CONSTRAINT` does not accept an exclusion constraint (`42704`), and
-    `ON CONFLICT DO NOTHING` without a target accepts deferrable constraints, which Postgres
-    refuses (`55000`).
+  - `ON CONFLICT ON CONSTRAINT` does not accept an exclusion constraint (`42704`).
 - Relation locks block too: `LOCK TABLE` and the locks queries, DML and DDL take implicitly
   (`lock_levels`) wait for a conflicting lock in Postgres' conflict table, and in its queue
   order: a request also waits behind an earlier waiter it conflicts with (a waiting ACCESS

@@ -1569,7 +1569,10 @@ impl Txn {
         let next = Arc::make_mut(&mut state);
         next.later.advance(replaced);
         if let Some(catalog) = self.catalog.take() {
-            next.tables.retain(|oid, _| catalog.table_by_oid(*oid).is_some());
+            // Only tables of the committed catalog have rows here.
+            for oid in catalog.lost_relations(&next.catalog) {
+                next.tables.remove(&oid);
+            }
             next.catalog = Arc::new(catalog);
             next.catalog_version += 1;
         }
@@ -1755,9 +1758,10 @@ impl Txn {
         Ok(())
     }
 
-    /// The text keys of the index `index` of `table` other open transactions have claimed.
-    pub fn keys_of_others(&self, table: Oid, index: &str) -> Vec<String> {
-        self.db.locks.text_keys_of_others(self.id, table, index)
+    /// The text keys of the index `index` of a system catalog (claimed with table 0) that other
+    /// open transactions have claimed.
+    pub fn catalog_keys_of_others(&self, index: &str) -> Vec<String> {
+        self.db.locks.catalog_keys_of_others(self.id, index)
     }
 
     /// Claims one unique key as [`Txn::claim_keys`] does; `Busy` when it had to wait.

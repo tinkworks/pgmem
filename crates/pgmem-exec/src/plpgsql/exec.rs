@@ -771,6 +771,11 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
 
     /// Assigns `value` to `target` (`x`, `row.field`), with an assignment cast.
     fn assign(&mut self, target: &str, value: Value) -> SqlResult<()> {
+        self.assign_from(target, value, None)
+    }
+
+    /// [`Self::assign`] of the value of `expr`, for an assignment statement.
+    fn assign_from(&mut self, target: &str, value: Value, expr: Option<&str>) -> SqlResult<()> {
         let (name, field) = match target.split_once('.') {
             Some((n, f)) => (n.to_owned(), Some(f.to_owned())),
             None => (target.to_owned(), None),
@@ -787,7 +792,8 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
                     .iter()
                     .position(|(n, _)| *n == f)
                     .ok_or_else(|| SqlError::new(code::UNDEFINED_COLUMN, format!("record \"{name}\" has no field \"{f}\"")))?;
-                let value = crate::cast::cast_value_ctx(value, &fields[pos].1, -1, false)?;
+                let typmod = v.row_type.and_then(usertype::lookup).and_then(|t| t.fields().iter().find(|d| d.name == f).map(|d| d.typmod));
+                let value = assignment_cast(value, &fields[pos].1, typmod.unwrap_or(-1), expr)?;
                 let mut vals = v.row_values().cloned().unwrap_or_else(|| vec![Value::Null; fields.len()]);
                 vals[pos] = value;
                 v.value = Value::Record(pgmem_types::usertype::RECORD_OID, vals);
@@ -809,7 +815,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
                 }
             }
             None => {
-                let value = crate::cast::cast_value_ctx(value, &v.ty, v.typmod, false)?;
+                let value = assignment_cast(value, &v.ty, v.typmod, expr)?;
                 if v.not_null && value.is_null() {
                     return Err(SqlError::new(
                         code::NULL_VALUE_NOT_ALLOWED,
@@ -866,9 +872,15 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
             let (ty, typmod) = self.type_of_reference(src)?;
             Var { typmod, ..Var::scalar(&d.name, ty, Value::Null) }
         } else {
-            let r = self.exec.statement(&parse_one(&format!("SELECT NULL::{}", d.ty))?, &[], &[])?;
+            let probe = parse_one(&format!("SELECT NULL::{}", d.ty))?;
+            let r = self.exec.statement(&probe, &[], &[])?;
             let c = r.columns.first().ok_or_else(|| SqlError::internal("type probe"))?;
-            Var { typmod: c.typmod, ..Var::scalar(&d.name, c.ty.clone(), Value::Null) }
+            // A result column does not tell the modifier of a cast.
+            let typmod = match sole_expr(&probe) {
+                Some(ir::Expr::Cast { ty, .. }) => crate::bind::resolve_cast_type(self.exec.txn().catalog(), ty)?.1,
+                _ => -1,
+            };
+            Var { typmod, ..Var::scalar(&d.name, c.ty.clone(), Value::Null) }
         };
         var.constant = d.constant;
         var.not_null = d.not_null;
@@ -1002,7 +1014,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
             Stmt::Null => {}
             Stmt::Assign { target, expr } => {
                 let v = self.eval(expr)?;
-                self.assign(target, v)?;
+                self.assign_from(target, v, Some(expr))?;
             }
             Stmt::If { branches, otherwise } => {
                 for (cond, body) in branches {
@@ -1403,6 +1415,30 @@ fn parse_one(sql: &str) -> SqlResult<pgmem_ir::Statement> {
         return Err(SqlError::syntax(format!("syntax error at or near \"{sql}\"")));
     }
     Ok(s.remove(0))
+}
+
+/// The expression of `SELECT expr`.
+fn sole_expr(s: &ir::Statement) -> Option<&ir::Expr> {
+    let ir::Statement::Query(q) = s else { return None };
+    let ir::SetExpr::Select(select) = &q.body else { return None };
+    match select.projection.as_slice() {
+        [ir::SelectItem::Expr { expr, .. }] => Some(expr),
+        _ => None,
+    }
+}
+
+/// The value a variable or field of type `ty` takes. An assignment statement gives the type to an untyped
+/// literal, so the fields of an `interval` say what a bare number counts (`v := '1'`). Any other string is
+/// read as a plain interval, which the fields then cut.
+fn assignment_cast(value: Value, ty: &Type, typmod: i32, expr: Option<&str>) -> SqlResult<Value> {
+    let value = match (value, expr) {
+        (Value::Text(s), Some(expr)) if ty.base() == Type::Interval => match sole_expr(&parse_one(&format!("SELECT {expr}"))?) {
+            Some(ir::Expr::Literal(ir::Literal::String(_))) => crate::cast::decode(&s, ty, typmod)?,
+            _ => Value::Text(s),
+        },
+        (value, _) => value,
+    };
+    crate::cast::cast_value_ctx(value, ty, typmod, false)
 }
 
 fn ir_name(s: &str) -> pgmem_ir::ObjectName {

@@ -5,13 +5,14 @@ use crate::bind::dml::physical_scope;
 use crate::bind::{self, Binder, Clause, Ctx, Level, Scope};
 use crate::policy_refs::RuleBody;
 use pgmem_catalog::{
-    Catalog, ConstraintKind, FunctionDef, PartitionKey, PartitionKeyPart, PolicyDef, QualName, RuleDef, StatisticsDef, TableDef,
+    Catalog, ConstraintKind, FunctionDef, PartitionKey, PartitionKeyPart, PolicyDef, QualName, RuleDef, SqlBody, StatisticsDef, TableDef,
     TriggerDef, TypeDef, TypeDefKind, ViewDef,
 };
 use pgmem_ir::{Expr, Leaf, Query, Statement};
 use pgmem_storage::Txn;
 use pgmem_types::context::with_search_path;
 use pgmem_types::{SqlResult, Type};
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// A stored expression or query.
@@ -47,6 +48,10 @@ impl Stored for RuleBody {
 pub(crate) trait Rewriter {
     /// Rewrites `stored`; `bind` binds it where it is used.
     fn apply<S: Stored>(&self, stored: &mut S, bind: impl Fn(&Binder, &S) -> SqlResult<()>);
+
+    /// Rewrites statement `s` of a SQL-standard function body, whose parameters have the types `params`;
+    /// `bind` binds it as part of the body. A change that does not reach bodies leaves them alone.
+    fn body(&self, _s: &mut Statement, _params: &[Type], _bind: impl Fn(&Binder, &Statement) -> SqlResult<()>) {}
 
     /// Rewrites `stored`, whose value is converted to `ty` without a cast (a default).
     fn value(&self, _stored: &mut Expr, _ty: &Type) {}
@@ -116,7 +121,7 @@ impl<R: Rewriter> Visitor<'_, R> {
         let mut def = table.clone();
         for c in def.columns.iter_mut().filter(|c| !c.dropped) {
             let target = Some((&c.ty, c.typmod));
-            if let Some(e) = &mut c.default {
+            for e in c.default.iter_mut().chain(&mut c.own_default) {
                 self.over_scope(e, Scope::default(), target);
             }
             if let Some(e) = &mut c.generated {
@@ -141,6 +146,30 @@ impl<R: Rewriter> Visitor<'_, R> {
         }
         def
     }
+
+    fn function(&self, f: &FunctionDef) -> FunctionDef {
+        let mut def = f.clone();
+        for a in &mut def.args {
+            if let Some(e) = &mut a.default {
+                self.over_scope(e, Scope::default(), Some((&a.ty, -1)));
+            }
+        }
+        if let Some(body) = &mut def.sql_body {
+            let (arguments, types) = crate::functions::standard_arguments(f);
+            let mut new = SqlBody::clone(body);
+            for s in &mut new.statements {
+                bind::in_body(Some(Rc::clone(&arguments)), || {
+                    self.rewriter.body(s, &types, |b, s| {
+                        with_search_path(&body.search_path, || crate::functions::bind_statement(b, s, bind::Purpose::Read))
+                    });
+                });
+            }
+            if new != **body {
+                *body = Arc::new(new);
+            }
+        }
+        def
+    }
 }
 
 /// What `rewriter` makes of the expressions of `table`.
@@ -157,9 +186,14 @@ pub(crate) fn rewrite_over_table<R: Rewriter>(expr: &Expr, table: &TableDef, rew
 
 /// What `rewriter` makes of the expressions `catalog` stores.
 pub(crate) fn changes<R: Rewriter>(catalog: &Catalog, rewriter: &R) -> Vec<Change> {
+    changes_of(catalog, catalog, rewriter)
+}
+
+/// What `rewriter` makes of the expressions of `defs`, some of the definitions of `catalog`.
+pub(crate) fn changes_of<R: Rewriter>(defs: &Catalog, catalog: &Catalog, rewriter: &R) -> Vec<Change> {
     let r = Visitor { rewriter };
     let mut out = Vec::new();
-    for t in catalog.tables() {
+    for t in defs.tables() {
         let def = r.table(t);
         if def != **t {
             out.push(Change::Table(Arc::clone(t), def));
@@ -176,14 +210,14 @@ pub(crate) fn changes<R: Rewriter>(catalog: &Catalog, rewriter: &R) -> Vec<Chang
             }
         }
     }
-    for v in catalog.views() {
+    for v in defs.views() {
         let mut def = (**v).clone();
         r.query(&mut def.query, &v.search_path);
         if def != **v {
             out.push(Change::View(Arc::clone(v), def));
         }
     }
-    for t in catalog.types() {
+    for t in defs.types() {
         let mut def = (**t).clone();
         if let TypeDefKind::Domain { base, typmod, default, checks, .. } = &mut def.kind {
             if let Some(e) = default {
@@ -197,18 +231,13 @@ pub(crate) fn changes<R: Rewriter>(catalog: &Catalog, rewriter: &R) -> Vec<Chang
             out.push(Change::Type(Arc::clone(t), def));
         }
     }
-    for f in catalog.functions() {
-        let mut def = (**f).clone();
-        for a in &mut def.args {
-            if let Some(e) = &mut a.default {
-                r.over_scope(e, Scope::default(), Some((&a.ty, -1)));
-            }
-        }
+    for f in defs.functions() {
+        let def = r.function(f);
         if def != **f {
             out.push(Change::Function(def));
         }
     }
-    for p in catalog.policies() {
+    for p in defs.policies() {
         let Some(table) = catalog.table_by_oid(p.table) else { continue };
         let mut def = (**p).clone();
         let level = Level::new(physical_scope(table, &table.name));
@@ -223,7 +252,7 @@ pub(crate) fn changes<R: Rewriter>(catalog: &Catalog, rewriter: &R) -> Vec<Chang
             out.push(Change::Policy(def));
         }
     }
-    for rule in catalog.rules() {
+    for rule in defs.rules() {
         let Some(table) = crate::rules::event_table(catalog, rule.table) else { continue };
         let mut body = crate::rules::body(rule);
         rule.in_context(|| crate::rules::assigned_values(catalog, &mut body.actions, &mut |e, ty| rewriter.value(e, ty)));
@@ -234,7 +263,7 @@ pub(crate) fn changes<R: Rewriter>(catalog: &Catalog, rewriter: &R) -> Vec<Chang
             out.push(Change::Rule(def));
         }
     }
-    for s in catalog.statistics() {
+    for s in defs.statistics() {
         let Some(table) = catalog.table_by_oid(s.table) else { continue };
         let mut def = (**s).clone();
         def.exprs.iter_mut().for_each(|e| r.over_table(e, table, None));
@@ -242,7 +271,7 @@ pub(crate) fn changes<R: Rewriter>(catalog: &Catalog, rewriter: &R) -> Vec<Chang
             out.push(Change::Statistics(def));
         }
     }
-    for t in catalog.triggers() {
+    for t in defs.triggers() {
         let Some(table) = catalog.table_by_oid(t.table) else { continue };
         let mut def = (**t).clone();
         if let Some(e) = &mut def.when {

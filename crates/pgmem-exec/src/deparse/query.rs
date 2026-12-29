@@ -4,6 +4,7 @@
 
 use super::node::{Analyzer, CteScope, Level, Node, Rte, ScopeCol, Sort, WinSpec, coerce};
 use crate::catalog_views::FromRelation;
+use crate::stored_names::is_unseen;
 use pgmem_ir as ir;
 use pgmem_types::Type;
 use std::collections::VecDeque;
@@ -44,6 +45,8 @@ pub(super) struct Query {
     /// Whether column references print qualified (`ruleutils`' `varprefix`).
     pub varprefix: bool,
     pub columns: Vec<OutCol>,
+    /// The columns that are just a string literal or NULL, which a set operation gives its type.
+    pub untyped: Vec<usize>,
 }
 
 /// `FOR UPDATE OF refname` and the like.
@@ -68,6 +71,7 @@ impl Query {
             locks: Vec::new(),
             varprefix: false,
             columns: Vec::new(),
+            untyped: Vec::new(),
         }
     }
 
@@ -111,42 +115,34 @@ pub(super) enum SetTree {
     Op { op: ir::SetOperator, all: bool, left: Box<SetTree>, right: Box<SetTree> },
 }
 
-/// `transformSetOperationTree`: a select-list item that is just a string literal takes the type
+/// `transformSetOperationTree`: a select-list item that is just a string literal or NULL takes the type
 /// its column has in the other operands (`SELECT 't'::regclass UNION SELECT 'u'`).
-fn type_literal_columns(tree: &mut SetTree, body: &ir::SetExpr) {
-    fn leaves<'a>(tree: &'a mut SetTree, body: &'a ir::SetExpr, out: &mut Vec<(&'a mut Query, &'a ir::SetExpr)>) {
-        match (tree, body) {
-            (SetTree::Op { left, right, .. }, ir::SetExpr::SetOp { left: l, right: r, .. }) => {
-                leaves(left, l, out);
-                leaves(right, r, out);
+fn type_literal_columns(tree: &mut SetTree) {
+    fn leaves<'a>(tree: &'a mut SetTree, out: &mut Vec<&'a mut Query>) {
+        match tree {
+            SetTree::Op { left, right, .. } => {
+                leaves(left, out);
+                leaves(right, out);
             }
-            (SetTree::Leaf(q), body) => out.push((q, body)),
-            _ => {}
+            SetTree::Leaf(q) => out.push(q),
         }
     }
-    let is_literal = |body: &ir::SetExpr, i: usize| match body {
-        ir::SetExpr::Select(s) => {
-            s.projection.iter().all(|p| matches!(p, ir::SelectItem::Expr { .. }))
-                && matches!(s.projection.get(i), Some(ir::SelectItem::Expr { expr: ir::Expr::Literal(ir::Literal::String(_)), .. }))
-        }
-        _ => false,
-    };
     let mut all = Vec::new();
-    leaves(tree, body, &mut all);
-    for i in 0..all.first().map_or(0, |(q, _)| q.columns.len()) {
+    leaves(tree, &mut all);
+    for i in 0..all.first().map_or(0, |q| q.columns.len()) {
         let types: Vec<Type> =
-            all.iter().filter(|(_, b)| !is_literal(b, i)).filter_map(|(q, _)| q.columns.get(i).map(|c| c.ty.clone())).collect();
+            all.iter().filter(|q| !q.untyped.contains(&i)).filter_map(|q| q.columns.get(i).map(|c| c.ty.clone())).collect();
         if types.is_empty() {
             continue;
         }
         // An untyped literal is not of the others' domain: the column has the base type.
         let ty = super::pg::common_type(&types).base();
-        for (q, _) in all.iter_mut().filter(|(_, b)| is_literal(b, i)) {
+        for q in all.iter_mut().filter(|q| q.untyped.contains(&i)) {
             if let Body::Select(s) = &mut q.body
                 && let Some(Target { expr, .. }) = s.targets.get_mut(i)
-                && let Node::Const { value: Some(v), .. } = expr
+                && let Node::Const { value, .. } = expr
             {
-                *expr = coerce(Node::Const { ty: Type::Unknown, typmod: -1, value: Some(std::mem::take(v)) }, &ty, -1, false);
+                *expr = coerce(Node::Const { ty: Type::Unknown, typmod: -1, value: value.take() }, &ty, -1, false);
                 if let Some(c) = q.columns.get_mut(i) {
                     c.ty = ty.clone();
                 }
@@ -240,17 +236,32 @@ pub(super) struct Built {
     rtes: usize,
 }
 
+/// The names the FROM items in `t` are written with.
 pub(super) fn base_refname(t: &ir::TableRef, out: &mut Vec<String>) {
+    refnames(t, &|name| name.base().to_owned(), out);
+}
+
+/// The names of the FROM items in `t`; `relname` gives a relation's.
+fn refnames(t: &ir::TableRef, relname: &dyn Fn(&ir::ObjectName) -> String, out: &mut Vec<String>) {
     match t {
-        ir::TableRef::Table { name, alias, .. } => out.push(alias.as_ref().map_or_else(|| name.base().to_owned(), |a| a.name.clone())),
+        ir::TableRef::Table { name, alias, .. } => out.push(alias.as_ref().map_or_else(|| relname(name), |a| a.name.clone())),
         ir::TableRef::Subquery { alias, .. } => out.push(alias.as_ref().map_or_else(|| "unnamed_subquery".to_owned(), |a| a.name.clone())),
         ir::TableRef::Function { call, alias, .. } => {
             out.push(alias.as_ref().map_or_else(|| call.name.base().to_owned(), |a| a.name.clone()))
         }
         ir::TableRef::Join { left, right, .. } => {
-            base_refname(left, out);
-            base_refname(right, out);
+            refnames(left, relname, out);
+            refnames(right, relname, out);
         }
+    }
+}
+
+fn has_natural_join(t: &ir::TableRef) -> bool {
+    match t {
+        ir::TableRef::Join { left, right, constraint, .. } => {
+            matches!(constraint, ir::JoinConstraint::Natural) || has_natural_join(left) || has_natural_join(right)
+        }
+        _ => false,
     }
 }
 
@@ -263,7 +274,7 @@ impl Analyzer<'_> {
     /// Assigns this level's range-table names, unique across all enclosing levels.
     pub(super) fn assign_names(&mut self, from: &[ir::TableRef]) -> VecDeque<String> {
         let mut bases = Vec::new();
-        from.iter().for_each(|t| base_refname(t, &mut bases));
+        from.iter().for_each(|t| refnames(t, &|name| self.relation_name(name), &mut bases));
         bases.iter().map(|base| self.unique_name(base)).collect()
     }
 
@@ -320,6 +331,7 @@ impl Analyzer<'_> {
 
     pub(super) fn ctes(&mut self, with: Option<&ir::With>) -> (Vec<Cte>, bool) {
         let Some(with) = with else { return (Vec::new(), false) };
+        self.level().cte_names = with.ctes.iter().map(|c| c.name.clone()).collect();
         let mut out = Vec::new();
         for cte in &with.ctes {
             if with.recursive {
@@ -411,17 +423,66 @@ impl Analyzer<'_> {
         name.0.len() == 1 && self.levels.iter().any(|l| l.ctes.iter().any(|c| c.name == name.base()))
     }
 
-    fn select_query(&mut self, s: &ir::Select, q: &ir::Query, mut names: VecDeque<String>) -> Query {
-        let locks = self.locks(s, q, &names);
-        let mut from = Vec::new();
-        let mut star = Vec::new();
-        let mut rtes = 0;
-        for t in &s.from {
-            let b = self.build_from_item(t, &mut names);
-            from.push(b.item);
+    /// The items of a FROM clause, their `*` columns (with those the query does not know) and the number of range-table entries.
+    pub(super) fn build_from_items(
+        &mut self,
+        from: &[ir::TableRef],
+        names: &mut VecDeque<String>,
+    ) -> (Vec<FromItem>, Vec<(usize, usize)>, usize) {
+        let first = names.clone();
+        let built = self.build_once(from, names);
+        // What a NATURAL JOIN merges is known only when both sides are, but they print with its names.
+        let level = self.level();
+        let merged = |c: &ScopeCol| level.join_names.iter().flatten().any(|n| *n == c.name || *n == c.shown);
+        let settled = level.rtes.iter().flat_map(|r| &r.cols).all(|c| c.name == c.shown || !merged(c));
+        if settled || !from.iter().any(has_natural_join) {
+            return built;
+        }
+        level.rtes.clear();
+        level.joins = 0;
+        *names = first;
+        self.build_once(from, names)
+    }
+
+    fn build_once(&mut self, from: &[ir::TableRef], names: &mut VecDeque<String>) -> (Vec<FromItem>, Vec<(usize, usize)>, usize) {
+        let (mut items, mut star, mut rtes) = (Vec::new(), Vec::new(), 0);
+        for t in from {
+            let b = self.build_from_item(t, names);
+            items.push(b.item);
             star.extend(b.star);
             rtes += b.rtes;
         }
+        (items, star, rtes)
+    }
+
+    /// Settles the names that the columns of a range-table entry print with (`set_using_names`,
+    /// `set_relation_column_names`): one that a `JOIN ... USING` merges has the name in USING, and no two are the
+    /// same. Returns them all if one is not the column's real name.
+    fn settle_names(&mut self, cols: &mut [ScopeCol]) -> Vec<String> {
+        let level = self.level();
+        let merging = &level.outer_using[level.beyond_alias..];
+        let mut taken: Vec<String> = merging.iter().filter(|n| cols.iter().any(|c| c.name == **n)).cloned().collect();
+        // Those of a join that were added since the query was stored come after the ones it knows.
+        let (known, added): (Vec<_>, Vec<_>) = cols.iter_mut().partition(|c| !is_unseen(&c.name));
+        for c in known.into_iter().chain(added) {
+            if merging.contains(&c.name) {
+                c.shown.clone_from(&c.name);
+                continue;
+            }
+            let base = c.shown.clone();
+            let mut n = 1;
+            while taken.contains(&c.shown) || level.outer_using.contains(&c.shown) {
+                c.shown = format!("{base}_{n}");
+                n += 1;
+            }
+            taken.push(c.shown.clone());
+        }
+        if cols.iter().any(|c| c.shown != c.real) { cols.iter().map(|c| c.shown.clone()).collect() } else { Vec::new() }
+    }
+
+    fn select_query(&mut self, s: &ir::Select, q: &ir::Query, mut names: VecDeque<String>) -> Query {
+        let locks = self.locks(s, q, &names);
+        let (from, star, rtes) = self.build_from_items(&s.from, &mut names);
         self.level().windows = s.windows.clone();
         let targets = self.targets(&s.projection, &star);
         let selection = s.selection.as_ref().map(|w| self.boolean(w));
@@ -437,15 +498,32 @@ impl Analyzer<'_> {
         let limit = q.limit.as_ref().map(|l| self.limit_expr(l));
         let offset = q.offset.as_ref().map(|o| self.limit_expr(o));
         let columns = targets.iter().map(|t| OutCol { name: t.resname.clone(), ty: t.expr.ty(), typmod: t.expr.typmod() }).collect();
+        let untyped = self.untyped_columns(s, q, &targets);
         let group_items = s.group_items.clone();
         let select = Select { distinct, targets, from, selection, group_by, group_items, having, windows };
         let body = Body::Select(Box::new(select));
-        Query { order_by, limit, with_ties: q.with_ties, offset, locks, varprefix: rtes != 1, columns, ..Query::new(body) }
+        Query { order_by, limit, with_ties: q.with_ties, offset, locks, varprefix: rtes != 1, columns, untyped, ..Query::new(body) }
+    }
+
+    /// The columns of `s` that are just a string literal or NULL. One that is a DISTINCT, GROUP BY or ORDER BY
+    /// key is text (`addTargetToSortList`).
+    fn untyped_columns(&self, s: &ir::Select, q: &ir::Query, targets: &[Target]) -> Vec<usize> {
+        let plain = s.projection.iter().all(|p| matches!(p, ir::SelectItem::Expr { .. }));
+        if !plain || matches!(s.distinct, ir::Distinct::Distinct) {
+            return Vec::new();
+        }
+        let on: &[ir::Expr] = if let ir::Distinct::On(exprs) = &s.distinct { exprs } else { &[] };
+        let sorted = q.order_by.iter().map(|o| &o.expr).chain(on).filter_map(|e| sort_target(e, targets));
+        let keys: Vec<usize> = s.group_by.iter().filter_map(|e| self.group_target(e, targets)).chain(sorted).collect();
+        let literal = |p: &ir::SelectItem| {
+            matches!(p, ir::SelectItem::Expr { expr: ir::Expr::Literal(ir::Literal::String(_) | ir::Literal::Null), .. })
+        };
+        s.projection.iter().enumerate().filter(|(i, p)| literal(p) && !keys.contains(i)).map(|(i, _)| i).collect()
     }
 
     fn setop_query(&mut self, body: &ir::SetExpr, q: &ir::Query) -> Query {
         let mut tree = self.set_tree(body);
-        type_literal_columns(&mut tree, body);
+        type_literal_columns(&mut tree);
         let mut first = &tree;
         while let SetTree::Op { left, .. } = first {
             first = left;
@@ -500,7 +578,7 @@ impl Analyzer<'_> {
     fn values_with_options(&mut self, rows: &[Vec<ir::Expr>], q: &ir::Query) -> Query {
         let refname = self.unique_name(VALUES_NAME);
         let mut out = self.values_query(rows);
-        let cols = out.columns.iter().map(|c| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), typmod: c.typmod, hidden: false });
+        let cols = out.columns.iter().map(|c| ScopeCol::new(&c.name, c.ty.clone(), c.typmod));
         let (_, star) = self.push_rte(VALUES_NAME.to_owned(), refname.clone(), cols.collect());
         let targets = self.targets(&[ir::SelectItem::Wildcard], &star);
         out.order_by = q.order_by.iter().map(|o| self.query_sort(o, &targets)).collect();
@@ -554,8 +632,7 @@ impl Analyzer<'_> {
         let cols = bound.unwrap_or_else(|| crate::functions::declared_columns(self.catalog, call, alias, ordinality));
         let whole = cols.iter().find(|c| c.whole_item);
         let (row_type, is_value) = whole.map_or((Type::Record, false), |c| (c.ty.clone(), !c.dropped));
-        let cols =
-            cols.into_iter().filter(|c| !c.dropped).map(|c| ScopeCol { name: c.name, ty: c.ty, typmod: c.typmod, hidden: false }).collect();
+        let cols = cols.into_iter().filter(|c| !c.dropped).map(|c| ScopeCol::new(&c.name, c.ty, c.typmod)).collect();
         (cols, row_type, is_value)
     }
 
@@ -564,20 +641,29 @@ impl Analyzer<'_> {
             ir::TableRef::Table { name, alias, only, sample } => {
                 let refname = names.pop_front().unwrap_or_default();
                 let only = *only;
-                let relname = name.base().to_owned();
-                let schema = self.relation_schema(name);
+                let relname = self.relation_name(name);
+                let schema = self.table_item_schema(name);
                 let mut cols = self.relation_columns(name);
                 let aliases = alias.as_ref().map(|a| a.columns.as_slice()).unwrap_or_default();
+                match name.stored_columns() {
+                    Some(stored) => {
+                        let known: Vec<&String> = stored.iter().filter(|n| !n.is_empty()).collect();
+                        for c in &mut cols {
+                            if let Some(a) = known.iter().position(|n| **n == c.name).and_then(|i| aliases.get(i)) {
+                                (c.name, c.shown) = (a.clone(), a.clone());
+                            }
+                        }
+                    }
+                    None => rename(&mut cols, aliases),
+                }
                 // One new name prints them all.
-                let changed = aliases.iter().zip(&cols).any(|(a, c)| *a != c.name);
-                rename(&mut cols, aliases);
-                let colaliases = if changed { cols.iter().map(|c| c.name.clone()).collect() } else { Vec::new() };
+                let colaliases = self.settle_names(&mut cols);
                 let sample = sample.as_ref().map(|s| Sample {
                     method: s.method.clone(),
                     percent: coerce(self.expr(&s.percent), &Type::Float4, -1, false),
                     repeatable: s.repeatable.as_ref().map(|e| coerce(self.expr(e), &Type::Float8, -1, false)),
                 });
-                let qualifier = alias.as_ref().map_or_else(|| relname.clone(), |a| a.name.clone());
+                let qualifier = alias.as_ref().map_or_else(|| name.base().to_owned(), |a| a.name.clone());
                 let print_alias = alias.is_some() || refname != relname;
                 let (rte, star) = self.push_rte(qualifier, refname.clone(), cols);
                 self.level().rtes[rte].row_type = self.relation_row_type(name);
@@ -586,15 +672,10 @@ impl Analyzer<'_> {
             ir::TableRef::Subquery { query, alias, lateral } => {
                 let refname = names.pop_front().unwrap_or_default();
                 let q = self.query(query, true);
-                let mut cols: Vec<ScopeCol> = q
-                    .columns
-                    .iter()
-                    .map(|c| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), typmod: c.typmod, hidden: false })
-                    .collect();
+                let mut cols: Vec<ScopeCol> = q.columns.iter().map(|c| ScopeCol::new(&c.name, c.ty.clone(), c.typmod)).collect();
                 let aliases = alias.as_ref().map(|a| a.columns.clone()).unwrap_or_default();
-                let changed = aliases.iter().zip(&cols).any(|(a, c)| *a != c.name);
                 rename(&mut cols, &aliases);
-                let colaliases = if changed { cols.iter().map(|c| c.name.clone()).collect() } else { Vec::new() };
+                let colaliases = self.settle_names(&mut cols);
                 let qualifier = alias.as_ref().map_or_else(|| refname.clone(), |a| a.name.clone());
                 let (_, star) = self.push_rte(qualifier, refname.clone(), cols);
                 Built { item: FromItem::Sub { query: Box::new(q), refname, colaliases, lateral: *lateral }, star, rtes: 1 }
@@ -602,8 +683,9 @@ impl Analyzer<'_> {
             ir::TableRef::Function { call, alias, lateral, with_ordinality } => {
                 let refname = names.pop_front().unwrap_or_default();
                 let node = self.function(call);
-                let (cols, row_type, is_value) = self.function_columns(call, alias.as_ref(), *with_ordinality);
-                let colnames = cols.iter().map(|c| c.name.clone()).collect();
+                let (mut cols, row_type, is_value) = self.function_columns(call, alias.as_ref(), *with_ordinality);
+                self.settle_names(&mut cols);
+                let colnames = cols.iter().map(|c| c.shown.clone()).collect();
                 let qualifier = alias.as_ref().map_or_else(|| refname.clone(), |a| a.name.clone());
                 let (rte, star) = self.push_rte(qualifier, refname.clone(), cols);
                 let item = &mut self.level().rtes[rte];
@@ -612,8 +694,14 @@ impl Analyzer<'_> {
                 Built { item, star, rtes: 1 }
             }
             ir::TableRef::Join { left, right, kind, constraint, using_alias, alias } => {
-                let first_rte = self.level().rtes.len();
+                let level = self.level();
+                let first_rte = level.rtes.len();
+                let outside = level.beyond_alias;
+                if alias.is_some() {
+                    level.beyond_alias = level.outer_using.len();
+                }
                 let b = self.join(left, right, *kind, constraint, using_alias.as_deref(), names);
+                self.level().beyond_alias = outside;
                 match alias {
                     Some(a) => self.alias_join(b, a, first_rte),
                     None => b,
@@ -631,18 +719,33 @@ impl Analyzer<'_> {
         using_alias: Option<&str>,
         names: &mut VecDeque<String>,
     ) -> Built {
-        let first = self.level().rtes.len();
+        let level = self.level();
+        let first = level.rtes.len();
+        let join = level.joins;
+        level.joins += 1;
+        let known = match c {
+            ir::JoinConstraint::Using(cols) => cols.clone(),
+            _ => level.join_names.get(join).cloned().unwrap_or_default(),
+        };
+        let outer = level.outer_using.len();
+        level.outer_using.extend(known);
         let l = self.build_from_item(left, names);
         let r = self.build_from_item(right, names);
+        self.level().outer_using.truncate(outer);
         let col_name = |a: &Self, (rte, col): (usize, usize)| a.level_ref().rtes[rte].cols[col].name.clone();
         let using: Vec<String> = match c {
             ir::JoinConstraint::Using(cols) => cols.clone(),
             ir::JoinConstraint::Natural => {
                 let right_names: Vec<String> = r.star.iter().map(|&s| col_name(self, s)).collect();
-                l.star.iter().map(|&s| col_name(self, s)).filter(|n| right_names.contains(n)).collect()
+                l.star.iter().map(|&s| col_name(self, s)).filter(|n| !is_unseen(n) && right_names.contains(n)).collect()
             }
             _ => Vec::new(),
         };
+        let level = self.level();
+        if level.join_names.len() <= join {
+            level.join_names.resize(join + 1, Vec::new());
+        }
+        level.join_names[join].clone_from(&using);
         let mut star: Vec<(usize, usize)> = Vec::new();
         for u in &using {
             let find = |a: &Self, star: &[(usize, usize)]| star.iter().copied().find(|&s| col_name(a, s) == *u);
@@ -686,16 +789,18 @@ impl Analyzer<'_> {
     /// print as `j.x`.
     fn alias_join(&mut self, b: Built, a: &ir::TableAlias, first: usize) -> Built {
         let mut cols: Vec<ScopeCol> = b.star.iter().map(|&(rte, col)| self.level_ref().rtes[rte].cols[col].clone()).collect();
-        rename(&mut cols, &a.columns);
         for c in &mut cols {
+            c.real.clone_from(&c.shown);
             c.hidden = false;
         }
+        rename(cols.iter_mut().filter(|c| !is_unseen(&c.name)), &a.columns);
         for rte in &mut self.level().rtes[first..] {
             rte.qualifier = HIDDEN_QUALIFIER.to_owned();
             rte.cols.iter_mut().for_each(|c| c.hidden = true);
         }
         // A column alias list prints in full (the remaining columns under their own names).
-        let colnames: Vec<String> = if a.columns.is_empty() { Vec::new() } else { cols.iter().map(|c| c.name.clone()).collect() };
+        let changed = self.settle_names(&mut cols);
+        let colnames = if a.columns.is_empty() { changed } else { cols.iter().map(|c| c.shown.clone()).collect() };
         let (_, star) = self.push_rte(a.name.clone(), a.name.clone(), cols);
         let item = match b.item {
             FromItem::Join { left, right, kind, on, using, using_alias, .. } => {
@@ -710,21 +815,38 @@ impl Analyzer<'_> {
         &self.levels[self.levels.len() - 1]
     }
 
+    /// What a FROM relation is called now. The query may have been stored under another name.
+    pub(super) fn relation_name(&self, name: &ir::ObjectName) -> String {
+        let renamed = name.relation_oid().and_then(|_| self.catalog.pinned_relation(name));
+        renamed.map_or_else(|| name.base().to_owned(), |rel| rel.name().to_owned())
+    }
+
     /// The schema a FROM relation prints with, if the display search path doesn't find it by
-    /// name alone (a CTE never prints qualified).
-    pub(super) fn relation_schema(&self, name: &ir::ObjectName) -> Option<String> {
+    /// name alone or a CTE has that name (a CTE never prints qualified).
+    fn table_item_schema(&self, name: &ir::ObjectName) -> Option<String> {
         if self.is_cte(name) {
             return None;
         }
+        // `generate_relation_name`: without its schema it would be the WITH query.
+        let relname = self.relation_name(name);
+        let hidden = self.levels.iter().any(|l| l.cte_names.contains(&relname));
+        self.relation_schema(name, hidden)
+    }
+
+    /// The schema a relation prints with: always if `hidden`, else if the display search path doesn't find it by
+    /// name alone. The target of a data-modifying statement cannot be a CTE, so none hides it.
+    pub(super) fn relation_schema(&self, name: &ir::ObjectName, hidden: bool) -> Option<String> {
         let schema = match crate::catalog_views::from_relation(self.catalog, name).ok().flatten()? {
             FromRelation::System(schema) => schema.to_owned(),
             FromRelation::User(rel) => rel.schema().to_owned(),
         };
+        let relname = self.relation_name(name);
+        let visible = || crate::reg::relation_visible(self.catalog, &schema, &relname);
         let visible = match &self.display_path {
-            Some(path) => pgmem_types::context::with_search_path(path, || crate::reg::relation_visible(self.catalog, &schema, name.base())),
-            None => crate::reg::relation_visible(self.catalog, &schema, name.base()),
+            Some(path) => pgmem_types::context::with_search_path(path, visible),
+            None => visible(),
         };
-        (!visible).then_some(schema)
+        (!visible || hidden).then_some(schema)
     }
 
     /// The row type of a table or view; `record` for a CTE.
@@ -738,6 +860,13 @@ impl Analyzer<'_> {
 
     /// Columns of a relation named in FROM: a CTE, a table or a view.
     pub(super) fn relation_columns(&self, name: &ir::ObjectName) -> Vec<ScopeCol> {
+        let named = |slot: usize, now: &str, ty: Type, typmod: i32| {
+            let mut col = ScopeCol::new(now, ty, typmod);
+            if let Some(stored) = name.stored_columns() {
+                col.name = crate::stored_names::name_in(stored, slot);
+            }
+            col
+        };
         if name.0.len() == 1
             && let Some(cte) = self.levels.iter().rev().find_map(|l| l.ctes.iter().find(|c| c.name == name.base()))
         {
@@ -746,16 +875,13 @@ impl Analyzer<'_> {
         let rel = match crate::catalog_views::from_relation(self.catalog, name).ok().flatten() {
             Some(FromRelation::System(schema)) => {
                 let columns = crate::catalog_views::lookup(schema, name.base()).map(|v| v.columns).unwrap_or_default();
-                return columns.into_iter().map(|(n, ty)| ScopeCol { name: n.to_string(), ty, typmod: -1, hidden: false }).collect();
+                return columns.into_iter().map(|(n, ty)| ScopeCol::new(&n, ty, -1)).collect();
             }
             Some(FromRelation::User(rel)) => Some(rel),
             None => None,
         };
         if let Some(pgmem_catalog::Relation::Table(t)) = &rel {
-            return t
-                .live_columns()
-                .map(|(_, c)| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), typmod: c.typmod, hidden: false })
-                .collect();
+            return t.live_columns().map(|(slot, c)| named(slot, &c.name, c.ty.clone(), c.typmod)).collect();
         }
         if let Some(pgmem_catalog::Relation::View(v)) = &rel {
             let binder = crate::bind::Binder::new(self.catalog, &[]);
@@ -767,7 +893,7 @@ impl Analyzer<'_> {
                 .enumerate()
                 .map(|(i, n)| {
                     let (ty, typmod) = types.get(i).map_or((Type::Unknown, -1), |c| (c.ty.clone(), c.typmod));
-                    ScopeCol { name: n.clone(), ty, typmod, hidden: false }
+                    named(i, n, ty, typmod)
                 })
                 .collect();
         }
@@ -779,15 +905,16 @@ impl Analyzer<'_> {
         for item in items {
             match item {
                 ir::SelectItem::Wildcard => {
-                    for &(rte, col) in star {
-                        out.push(self.var_target(rte, col));
-                    }
+                    let rtes = &self.level_ref().rtes;
+                    let known = star.iter().filter(|(rte, col)| !is_unseen(&rtes[*rte].cols[*col].name));
+                    out.extend(known.map(|&(rte, col)| self.var_target(rte, col)));
                 }
                 ir::SelectItem::QualifiedWildcard(name) => {
                     let level = self.level_ref();
                     // The columns under a USING alias are entries of their own.
                     for (rte, r) in level.rtes.iter().enumerate().filter(|(_, r)| r.qualifier == name.base()) {
-                        out.extend((0..r.cols.len()).map(|col| self.var_target(rte, col)));
+                        let known = (0..r.cols.len()).filter(|col| !is_unseen(&r.cols[*col].name));
+                        out.extend(known.map(|col| self.var_target(rte, col)));
                     }
                 }
                 ir::SelectItem::FieldStar(expr) => {
@@ -815,10 +942,7 @@ impl Analyzer<'_> {
     fn var_target(&self, rte: usize, col: usize) -> Target {
         let r = &self.level_ref().rtes[rte];
         let c = &r.cols[col];
-        Target {
-            expr: Node::Var { refname: r.refname.clone(), name: c.name.clone(), ty: c.ty.clone(), typmod: c.typmod },
-            resname: c.name.clone(),
-        }
+        Target { expr: c.var(&r.refname), resname: c.name.clone() }
     }
 
     fn resolvable_in_from(&self, name: &str) -> bool {
@@ -827,38 +951,26 @@ impl Analyzer<'_> {
 
     /// A GROUP BY item: a select-list position, an input column, or an output column name.
     fn group_key(&mut self, e: &ir::Expr, targets: &[Target]) -> Node {
-        match e {
-            ir::Expr::Literal(ir::Literal::Integer(n)) => {
-                if let Some(t) = n.parse::<usize>().ok().and_then(|i| targets.get(i.wrapping_sub(1))) {
-                    return t.expr.clone();
-                }
-            }
-            ir::Expr::Column(parts) if parts.len() == 1 && !self.resolvable_in_from(&parts[0]) => {
-                if let Some(t) = targets.iter().find(|t| t.resname == parts[0]) {
-                    return t.expr.clone();
-                }
-            }
-            _ => {}
+        match self.group_target(e, targets) {
+            Some(i) => targets[i].expr.clone(),
+            None => self.as_target(e, targets),
         }
-        self.as_target(e, targets)
+    }
+
+    /// The target that a GROUP BY item names.
+    fn group_target(&self, e: &ir::Expr, targets: &[Target]) -> Option<usize> {
+        match e {
+            ir::Expr::Column(parts) if parts.len() == 1 && self.resolvable_in_from(&parts[0]) => None,
+            _ => sort_target(e, targets),
+        }
     }
 
     /// An ORDER BY / DISTINCT ON item: a select-list position or output name, else an expression.
     fn sort_key(&mut self, e: &ir::Expr, targets: &[Target]) -> Node {
-        match e {
-            ir::Expr::Literal(ir::Literal::Integer(n)) => {
-                if let Some(t) = n.parse::<usize>().ok().and_then(|i| targets.get(i.wrapping_sub(1))) {
-                    return t.expr.clone();
-                }
-            }
-            ir::Expr::Column(parts) if parts.len() == 1 => {
-                if let Some(t) = targets.iter().find(|t| t.resname == parts[0]) {
-                    return t.expr.clone();
-                }
-            }
-            _ => {}
+        match sort_target(e, targets) {
+            Some(i) => targets[i].expr.clone(),
+            None => self.as_target(e, targets),
         }
-        self.as_target(e, targets)
     }
 
     /// A key that repeats a target is that target, printed as it was written there:
@@ -878,6 +990,15 @@ impl Analyzer<'_> {
     }
 }
 
+/// The target that an ORDER BY / DISTINCT ON item names, by its position or output name.
+fn sort_target(e: &ir::Expr, targets: &[Target]) -> Option<usize> {
+    match e {
+        ir::Expr::Literal(ir::Literal::Integer(n)) => n.parse::<usize>().ok()?.checked_sub(1).filter(|i| *i < targets.len()),
+        ir::Expr::Column(parts) if parts.len() == 1 => targets.iter().position(|t| t.resname == parts[0]),
+        _ => None,
+    }
+}
+
 /// `buildMergedJoinVar`: the column a USING column of a join reads, if it is just one of its
 /// inputs', and the merged column. It is neither input when they are coalesced or converted.
 fn merged_column<At>(kind: ir::JoinKind, (lat, l): (At, ScopeCol), (rat, r): (At, ScopeCol)) -> (Option<At>, ScopeCol) {
@@ -891,7 +1012,7 @@ fn merged_column<At>(kind: ir::JoinKind, (lat, l): (At, ScopeCol), (rat, r): (At
         ir::JoinKind::Inner | ir::JoinKind::Cross if as_is(&l) => Some(lat),
         ir::JoinKind::Inner | ir::JoinKind::Cross => as_is(&r).then_some(rat),
     };
-    (source, ScopeCol { name: l.name, ty, typmod, hidden: false })
+    (source, ScopeCol::new(&l.name, ty, typmod))
 }
 
 /// The columns of a query level as the binder's scope.
@@ -908,15 +1029,15 @@ fn binder_scope(level: &Level) -> crate::bind::Scope {
     crate::bind::Scope::from_cols(cols.collect())
 }
 
-fn rename(cols: &mut [ScopeCol], aliases: &[String]) {
-    for (c, a) in cols.iter_mut().zip(aliases) {
-        c.name = a.clone();
+fn rename<'a>(cols: impl IntoIterator<Item = &'a mut ScopeCol>, aliases: &[String]) {
+    for (c, a) in cols.into_iter().zip(aliases) {
+        (c.name, c.shown) = (a.clone(), a.clone());
     }
 }
 
 fn cte_cols(q: &Query, aliases: &[String]) -> Vec<ScopeCol> {
-    let mut cols: Vec<ScopeCol> =
-        q.columns.iter().map(|c| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), typmod: c.typmod, hidden: false }).collect();
+    let mut cols: Vec<ScopeCol> = q.columns.iter().map(|c| ScopeCol::new(&c.name, c.ty.clone(), c.typmod)).collect();
     rename(&mut cols, aliases);
+    cols.iter_mut().for_each(|c| c.real.clone_from(&c.name));
     cols
 }

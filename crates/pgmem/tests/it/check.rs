@@ -10,3 +10,53 @@ fn check_violation_over_wire() {
     let ids: Vec<i32> = c.query("SELECT id FROM inventory ORDER BY id", &[]).expect("select").iter().map(|r| r.get(0)).collect();
     assert_eq!(ids, vec![1], "only the good row survived");
 }
+
+/// The constraint a failing statement names.
+fn violated(c: &mut postgres::Client, sql: &str) -> String {
+    let e = c.batch_execute(sql).expect_err(sql);
+    let e = e.as_db_error().expect(sql);
+    assert_eq!(e.code().code(), "23514", "{sql}");
+    e.constraint().expect(sql).to_owned()
+}
+
+/// Of several failing CHECKs, the first by name (bytewise) is reported, not the first declared (#463).
+#[test]
+fn checks_run_in_name_order() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE t (a int CONSTRAINT z_check CHECK (a > 0), b int CONSTRAINT a_check CHECK (b > 0));
+         INSERT INTO t VALUES (1, 1);",
+    )
+    .expect("create");
+    assert_eq!(violated(&mut c, "INSERT INTO t VALUES (0, 0)"), "a_check");
+    assert_eq!(violated(&mut c, "UPDATE t SET a = 0, b = 0"), "a_check");
+    assert_eq!(violated(&mut c, "INSERT INTO t VALUES (0, 1)"), "z_check");
+
+    c.batch_execute("ALTER TABLE t ADD CONSTRAINT \"B_check\" CHECK (b <> 0)").expect("add");
+    assert_eq!(violated(&mut c, "INSERT INTO t VALUES (0, 0)"), "B_check");
+    c.batch_execute("ALTER TABLE t RENAME CONSTRAINT z_check TO \"A_check\"").expect("rename");
+    assert_eq!(violated(&mut c, "INSERT INTO t VALUES (0, 0)"), "A_check");
+
+    c.batch_execute("CREATE TABLE k (CONSTRAINT \"0_k\" CHECK (a <> 0)) INHERITS (t)").expect("child");
+    assert_eq!(violated(&mut c, "INSERT INTO k VALUES (0, 0)"), "0_k");
+}
+
+/// A domain's CHECKs run in name order too, after those of the domain it is over (#463).
+#[test]
+fn domain_checks_run_in_name_order() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE DOMAIN d AS int CONSTRAINT z_d CHECK (VALUE > 0) CONSTRAINT m_d CHECK (VALUE <> 0);
+         CREATE TABLE dt (v d);",
+    )
+    .expect("create");
+    assert_eq!(violated(&mut c, "SELECT 0::d"), "m_d");
+    c.batch_execute("ALTER DOMAIN d ADD CONSTRAINT a_d CHECK (VALUE >= 1)").expect("add");
+    assert_eq!(violated(&mut c, "SELECT 0::d"), "a_d");
+    assert_eq!(violated(&mut c, "INSERT INTO dt VALUES (0)"), "a_d");
+
+    c.batch_execute("CREATE DOMAIN e AS d CONSTRAINT \"0_e\" CHECK (VALUE > 5) CONSTRAINT \"00_e\" CHECK (VALUE > 4)")
+        .expect("domain over a domain");
+    assert_eq!(violated(&mut c, "SELECT 0::e"), "a_d");
+    assert_eq!(violated(&mut c, "SELECT 2::e"), "00_e");
+}

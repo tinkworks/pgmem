@@ -159,7 +159,7 @@ fn visit_query_names(q: &mut Query, f: &mut dyn FnMut(Leaf)) {
 }
 
 fn rewrite_column_names(col: &mut ColumnDef, f: &mut dyn FnMut(Leaf)) {
-    if let Some(e) = &mut col.default {
+    for e in col.default.iter_mut().chain(&mut col.own_default) {
         visit_expr_names(e, f);
     }
     if let Some(e) = &mut col.generated {

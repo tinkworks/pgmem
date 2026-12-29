@@ -1,6 +1,6 @@
 //! Date/time functions and operators. The session time zone is UTC.
 
-use super::{Resolved, lenient, no_function, no_operator, resolved, strict};
+use super::{Resolved, ambiguous_function, lenient, no_function, no_operator, resolved, strict};
 use crate::cast::{date_to_micros, micros_to_date};
 use crate::eval::EvalCtx;
 use pgmem_types::calendar::{self, Tm};
@@ -63,10 +63,12 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
             Type::Time,
         ),
         "date_part" | "extract" if n == 2 => {
+            // EXTRACT names the function with its schema.
+            let shown = if name == "extract" { "pg_catalog.extract" } else { name };
             let src = match &args[1] {
-                Type::Unknown => Type::Timestamptz,
+                Type::Unknown => return Err(ambiguous_function(shown, args)),
                 t @ (Type::Timestamptz | Type::Timestamp | Type::Date | Type::Interval | Type::Time | Type::TimeTz) => t.clone(),
-                _ => return Err(err()),
+                _ => return Err(no_function(shown, args)),
             };
             if name == "extract" {
                 resolved(strict("extract", extract_fn), vec![Type::Text, src], Type::Numeric)
@@ -83,8 +85,9 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
         }
         "date_trunc" if n == 2 || n == 3 => {
             let src = match &args[1] {
-                Type::Unknown => Type::Timestamptz,
-                Type::Date => Type::Timestamptz,
+                // Only timestamptz has a form with a time zone.
+                Type::Unknown if n == 2 => return Err(ambiguous_function(name, args)),
+                Type::Unknown | Type::Date => Type::Timestamptz,
                 t @ (Type::Timestamptz | Type::Timestamp | Type::Interval) => t.clone(),
                 _ => return Err(err()),
             };
@@ -95,7 +98,8 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
             resolved(strict("date_trunc", date_trunc_fn), targets, src)
         }
         "age" => match args {
-            [a] if is_ts(a) || *a == Type::Unknown => {
+            [Type::Unknown] => Err(ambiguous_function(name, args)),
+            [a] if is_ts(a) => {
                 let t = if *a == Type::Timestamp { Type::Timestamp } else { Type::Timestamptz };
                 resolved(lenient("age", age1_fn), vec![t], Type::Interval)
             }

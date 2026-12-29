@@ -168,6 +168,11 @@ jobs:
       - run: cargo shear
       - uses: tinkworks/ci-verdict@fa050c2a9458c2b3538033608dfc3c85d4619684 # v0.4.3
       - run: ci-verdict workflows
+      # ci-verdict.toml, and mek's copy of its paths. A pull request's log says whether it needs `rust`.
+      - if: github.event_name == 'pull_request'
+        run: ci-verdict plan --base HEAD^1 --check rust
+      - run: scripts/check-mek-plan.py
+      - run: python3 scripts/test_consumers.py
       - run: actionlint
       - run: zizmor --offline --quiet --min-severity medium .github/workflows
       - run: shellcheck scripts/*.sh

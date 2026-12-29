@@ -8,6 +8,7 @@ use crate::eval::EvalCtx;
 use crate::funcs::string::quote_ident;
 use crate::plan::Row;
 use pgmem_catalog::{ConstraintKind, Identity, TableDef, ViewDef};
+use pgmem_types::datetime::IntervalRange;
 use pgmem_types::{SqlResult, Type, Value};
 
 const ID: &str = "name";
@@ -396,7 +397,17 @@ fn type_columns(ty: &Type, typmod: i32, catalog: &Value) -> Vec<(&'static str, V
             }
         }
         Type::Date => out.push(("datetime_precision", n(0))),
-        Type::Time | Type::TimeTz | Type::Timestamp | Type::Timestamptz | Type::Interval => {
+        Type::Interval => {
+            let (fields, precision) = IntervalRange::of_typmod(typmod);
+            out.push(("datetime_precision", n(if precision == IntervalRange::FULL_PRECISION { 6 } else { i64::from(precision) })));
+            let name = crate::funcs::catalog::with_typmod(ty, typmod);
+            if fields != IntervalRange::FULL
+                && let Some((_, fields)) = name.split_once(' ')
+            {
+                out.push(("interval_type", txt(fields.to_ascii_uppercase())));
+            }
+        }
+        Type::Time | Type::TimeTz | Type::Timestamp | Type::Timestamptz => {
             out.push(("datetime_precision", n(if typmod >= 0 { i64::from(typmod) } else { 6 })));
         }
         _ => {}

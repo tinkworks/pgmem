@@ -20,6 +20,7 @@ pub(crate) mod select;
 pub(crate) mod sublink;
 
 pub use ddl::{bind_alter_table, bind_create_index, bind_create_sequence, bind_create_table, bind_create_view};
+pub(crate) use dml::returning_aliases;
 pub use dml::{DeletePlan, InsertPlan, InsertRows, OnConflictPlan, UpdatePlan, bind_delete, bind_insert, bind_update};
 pub(crate) use dml::{TargetStep, target_steps};
 pub use select::BoundQuery;
@@ -27,6 +28,7 @@ pub(crate) use select::{dml_not_top_level, rename_columns};
 
 use crate::plan::{Expr, WinCall};
 use pgmem_catalog::{Catalog, Oid};
+use pgmem_types::datetime::IntervalRange;
 use pgmem_types::{SqlError, SqlResult, Type, code};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -120,7 +122,8 @@ pub fn system_scope_cols(qualifier: &str) -> Vec<ScopeCol> {
 
 impl Scope {
     pub fn from_cols(cols: Vec<ScopeCol>) -> Scope {
-        let star = cols.iter().enumerate().filter(|(_, c)| !c.dropped && !c.system).map(|(i, _)| i).collect();
+        let shown = |c: &ScopeCol| !c.dropped && !c.system && !crate::stored_names::is_unseen(&c.name);
+        let star = cols.iter().enumerate().filter(|(_, c)| shown(c)).map(|(i, _)| i).collect();
         Scope { cols, star }
     }
 
@@ -130,6 +133,13 @@ impl Scope {
 
     /// Positions of `qualifier.*`.
     pub fn qualified_star(&self, qualifier: &str) -> Vec<usize> {
+        let mut star = self.row_of(qualifier);
+        star.retain(|i| !crate::stored_names::is_unseen(&self.cols[*i].name));
+        star
+    }
+
+    /// Positions of the whole row of `qualifier`, also of columns added since the query was stored.
+    pub fn row_of(&self, qualifier: &str) -> Vec<usize> {
         self.cols
             .iter()
             .enumerate()
@@ -183,6 +193,9 @@ pub enum Clause {
     /// Binding an operand of UNION/INTERSECT/EXCEPT: untyped select-list literals stay unknown
     /// until the set operation resolves the column type.
     SetOperand,
+    /// Binding the query of an INSERT: untyped literals and parameters in its select list stay
+    /// unknown until they take the types of the columns.
+    InsertSource,
     /// An aggregate's FILTER (WHERE ...).
     Filter,
     /// A window function's arguments, PARTITION BY and ORDER BY (aggregates of the query
@@ -235,7 +248,7 @@ impl Clause {
             Clause::Offset => "OFFSET",
             Clause::IndexKey => "index expressions",
             Clause::IndexPredicate => "index predicates",
-            Clause::SetOperand | Clause::WindowArg | Clause::AggArg | Clause::Other => "this context",
+            Clause::SetOperand | Clause::InsertSource | Clause::WindowArg | Clause::AggArg | Clause::Other => "this context",
         }
     }
 }
@@ -394,6 +407,8 @@ pub struct Binder<'a> {
     pub catalog: &'a Catalog,
     /// Parameter types: declared by the client or inferred; `Unknown` until resolved.
     pub params: RefCell<Vec<Type>>,
+    /// The parameters (from 0) bound as `"any"` arguments before they had a type, and where.
+    untyped_args: RefCell<Vec<(usize, Option<pgmem_types::ErrorRef>)>>,
     /// The highest number of a parameter bound so far (0: none).
     highest_param: Cell<usize>,
     next_id: Cell<usize>,
@@ -452,7 +467,7 @@ pub struct Binder<'a> {
     /// The same calls by the address of the name in the statement.
     call_sites: RefCell<Vec<(usize, Oid)>>,
     /// The functions of the `CREATE CAST` casts applied outside views.
-    cast_functions: RefCell<Vec<Oid>>,
+    unnamed_functions: RefCell<Vec<Oid>>,
     /// The policy expressions the bound statements apply, while column uses are recorded.
     policy_uses: RefCell<Vec<crate::rls::PolicyUse>>,
     /// While binding a column's default or generation expression, which may never run: a
@@ -549,6 +564,7 @@ impl<'a> Binder<'a> {
             function_items: RefCell::new(None),
             catalog,
             params: RefCell::new(declared.to_vec()),
+            untyped_args: RefCell::default(),
             highest_param: Cell::new(0),
             next_id: Cell::new(1),
             names: RefCell::default(),
@@ -565,7 +581,7 @@ impl<'a> Binder<'a> {
             function_use: RefCell::new(Vec::new()),
             function_names: RefCell::new(Vec::new()),
             call_sites: RefCell::new(Vec::new()),
-            cast_functions: RefCell::new(Vec::new()),
+            unnamed_functions: RefCell::new(Vec::new()),
             policy_uses: RefCell::new(Vec::new()),
             defer_conversions: Cell::new(false),
             field_reads: RefCell::new(None),
@@ -604,17 +620,33 @@ impl<'a> Binder<'a> {
         self.call_sites.borrow().iter().find(|(site, _)| *site == at).map(|(_, oid)| *oid)
     }
 
-    /// The user functions called outside views, by name or through a cast.
+    /// The user functions used outside views: called by name, run by a cast or named by a constant.
     pub(crate) fn functions_called(&self) -> Vec<Oid> {
         let named = self.function_names.borrow();
-        named.iter().map(|(_, oid)| *oid).chain(self.cast_functions.borrow().iter().copied()).collect()
+        named.iter().map(|(_, oid)| *oid).chain(self.unnamed_functions.borrow().iter().copied()).collect()
+    }
+
+    /// The pins of a stored expression: the functions it calls by name and, without a name, the others it uses.
+    pub(crate) fn function_pins(&self) -> Vec<(Vec<String>, Oid)> {
+        let mut pins = self.function_names();
+        for f in self.unnamed_functions.borrow().iter() {
+            if !pins.iter().any(|(_, oid)| oid == f) {
+                pins.push((Vec::new(), *f));
+            }
+        }
+        pins
     }
 
     pub(crate) fn note_cast(&self, cast: &pgmem_catalog::CastDef) {
-        if self.quiet.get() == 0
-            && let Some(f) = cast.function.filter(|f| *f >= pgmem_catalog::FIRST_USER_OID)
-        {
-            self.cast_functions.borrow_mut().push(f);
+        if let Some(f) = cast.function.filter(|f| *f >= pgmem_catalog::FIRST_USER_OID) {
+            self.note_unnamed_function(f);
+        }
+    }
+
+    /// Notes a user function that a cast runs or a `regproc` or `regprocedure` constant names.
+    pub(crate) fn note_unnamed_function(&self, oid: Oid) {
+        if self.quiet.get() == 0 {
+            self.unnamed_functions.borrow_mut().push(oid);
         }
     }
 
@@ -901,6 +933,27 @@ impl<'a> Binder<'a> {
         Ok(params.clone())
     }
 
+    /// Notes that parameter `i` (from 0) is an `"any"` argument while its type is unknown, which
+    /// gives it none. `at` is its place in the statement.
+    pub(crate) fn note_untyped_arg(&self, i: usize, at: Option<pgmem_types::ErrorRef>) {
+        self.untyped_args.borrow_mut().push((i, at));
+    }
+
+    /// Refuses a parameter used without a type that a later use gave one (Postgres'
+    /// `check_variable_parameters`). One that never got a type is [`Binder::finish_params`]' error.
+    pub(crate) fn check_untyped_args(&self) -> SqlResult<()> {
+        for (i, at) in self.untyped_args.borrow().iter() {
+            if self.param_type(*i) != Type::Unknown {
+                let e = SqlError::new(code::AMBIGUOUS_PARAMETER, format!("could not determine data type of parameter ${}", i + 1));
+                return Err(match at {
+                    Some(at) => e.about(at.clone()),
+                    None => e,
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Resolves still-unknown parameter `i` to `ty`.
     pub fn set_param_type(&self, i: usize, ty: &Type) {
         let mut params = self.params.borrow_mut();
@@ -1066,7 +1119,14 @@ fn resolve_type_name_inner(catalog: &Catalog, t: &pgmem_ir::TypeName) -> SqlResu
             i32::try_from(*n).unwrap_or(i32::MAX)
         }
         // Fractional-second precision: timestamp(3), time(0), ...
-        ("timestamp" | "timestamptz" | "time" | "timetz" | "interval", [p]) => i32::try_from(*p).unwrap_or(-1),
+        // More digits than there are get a warning in Postgres, and all of them.
+        ("interval", [p]) => IntervalRange::FULL.typmod(i32::try_from(*p).unwrap_or(6).min(6)),
+        ("interval", [fields, p]) => {
+            let precision = i32::try_from(*p).unwrap_or(6);
+            let precision = if precision == IntervalRange::FULL_PRECISION { precision } else { precision.min(6) };
+            IntervalRange(i32::try_from(*fields).unwrap_or(IntervalRange::FULL.0)).typmod(precision)
+        }
+        ("timestamp" | "timestamptz" | "time" | "timetz", [p]) => i32::try_from(*p).unwrap_or(-1),
         ("numeric" | "decimal", [p, s]) => {
             if *p < 1 || *p > 1000 {
                 return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, format!("NUMERIC precision {p} must be between 1 and 1000")));
@@ -1096,6 +1156,12 @@ pub(crate) fn at_expr(e: SqlError, node: &pgmem_ir::Expr) -> SqlError {
         Some(key) => e.about(pgmem_types::ErrorRef::Expr(key)),
         None => at_subquery(e, node),
     }
+}
+
+/// `e` about the `n`th (from 0) use of parameter `i` (from 0) in the statement.
+pub(crate) fn at_param(e: SqlError, i: usize, n: usize) -> SqlError {
+    let Some(key) = pgmem_types::node_key(&pgmem_ir::Expr::Param(i + 1)) else { return e };
+    e.about(pgmem_types::ErrorRef::Nth(Box::new(pgmem_types::ErrorRef::Expr(key)), n))
 }
 
 /// `e` about the row constructor `node` when it does not fit a composite type.

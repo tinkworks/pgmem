@@ -228,8 +228,12 @@ fn bind_level(b: &Binder, view: &ViewDef, input: impl Fn(&str) -> Scope) -> SqlR
         return Err(SqlError::internal("a view without a table is not updatable"));
     };
     let mut scope = input(alias.map_or(name.base(), |a| a.name.as_str()));
-    if let Some(a) = alias {
-        super::select::apply_column_aliases(&mut scope.cols, &a.columns, &a.name)?;
+    match crate::stored_names::of_item(name, alias.map_or(&[], |a| &a.columns)) {
+        Some(names) => {
+            let row = scope.cols.iter().position(|c| c.system).unwrap_or(scope.cols.len());
+            crate::stored_names::name_row(&mut scope.cols[..row], &names);
+        }
+        None => alias.map_or(Ok(()), |a| super::select::apply_column_aliases(&mut scope.cols, &a.columns, &a.name))?,
     }
     let level = Level::new(scope);
     let ctx = Ctx::new(&level);

@@ -220,7 +220,7 @@ fn when_functions(catalog: &Catalog, rel: Oid, when: &ir::Expr) -> Option<Vec<Oi
     let level = Level::new(scope);
     b.bind_expr(when, &Ctx::new(&level).with_clause(Clause::Check)).ok()?;
     let mut functions = Vec::new();
-    for (_, f) in b.function_names() {
+    for f in b.functions_called() {
         if !functions.contains(&f) {
             functions.push(f);
         }
@@ -959,8 +959,11 @@ pub(crate) fn instead_of(
                         out
                     }
                     ir::InsertSource::Query(q) => {
-                        let bound = binder.bind_query(q, &ctx)?;
-                        crate::run::run_query(bound.rel, &ectx)?
+                        let bound = binder.bind_query(q, &ctx.with_clause(crate::bind::Clause::InsertSource))?;
+                        // Without a column list, the query fills the leading columns.
+                        let given = if i.columns.is_empty() { bound.columns.len().min(width) } else { slots.len() };
+                        let rel = crate::bind::dml::assign_columns(&binder, bound, &table, &slots[..given])?;
+                        crate::run::run_query(rel, &ectx)?
                     }
                 };
                 sources

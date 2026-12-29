@@ -103,6 +103,8 @@ pub struct Context {
     /// `bytea_output = escape` (the default is hex).
     pub bytea_escape: bool,
     pub search_path: SearchPath,
+    /// The database the session is connected to; empty outside a session.
+    pub database: String,
     /// While a stored expression is analyzed: what some of its names stand for.
     pub pins: Option<Arc<Pins>>,
     /// Functions under made-up names that no search path or stored expression has, while it is found out
@@ -114,7 +116,8 @@ pub struct Context {
 
 /// The relations and functions the names in a stored expression stand for, by OID, as resolved
 /// when it was stored: they are found whatever they are called now. A function name can stand
-/// for several overloads.
+/// for several overloads; one that is used without being
+/// called by name (by a cast, or a `regproc` constant) has an empty name.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Pins {
     pub relations: Vec<(Vec<String>, u32)>,
@@ -192,6 +195,7 @@ impl Default for Context {
             types: Arc::default(),
             bytea_escape: false,
             search_path: SearchPath::default(),
+            database: String::new(),
             pins: None,
             stand_ins: None,
             reg_names: None,
@@ -232,6 +236,11 @@ pub fn output_style() -> OutputStyle {
 /// The search path in effect on this thread.
 pub fn search_path() -> SearchPath {
     CURRENT.with(|c| c.borrow().as_ref().map(|ctx| ctx.search_path.clone()).unwrap_or_default())
+}
+
+/// Whether `name` is the database of the session on this thread. Any name is outside a session.
+pub fn is_current_database(name: &str) -> bool {
+    CURRENT.with(|c| c.borrow().as_ref().is_none_or(|ctx| ctx.database.is_empty() || ctx.database == name))
 }
 
 /// Runs `f` with the search path replaced by `entries` (resolving a stored view's names as

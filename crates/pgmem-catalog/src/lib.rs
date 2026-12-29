@@ -9,7 +9,7 @@ use pgmem_ir::Expr;
 pub use pgmem_ir::GeneratedKind;
 use pgmem_types::usertype::{EnumLabel, Field, UserKind, UserType};
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -19,26 +19,32 @@ mod collations;
 mod event_triggers;
 mod extmembers;
 mod inherit;
+mod map;
 mod merge;
 pub use merge::{EXTENSION_PROC_OID_BASE, EXTENSION_PROCS, EXTENSION_TYPE_NAMES};
+mod named;
 mod names;
 mod partitions;
 mod policies;
 mod rewrite;
 mod roles;
 mod rules;
+mod shared;
 pub use aggregates::{AggregateDef, AggregateSteps, MovingAggregate};
 pub use arraynames::default_array_name;
 pub use collations::CollationDef;
 pub use event_triggers::EventTriggerDef;
 pub use extmembers::{ExtMember, ExtMemberClass};
 pub use inherit::Inherited;
+use map::Map;
 pub use merge::{FunctionRename, SchemaRename};
+use named::{ArrayNames, By, Named, Object};
 pub use names::{CLASS_NAME_INDEX, CatalogName, CatalogRow};
 pub use partitions::{PartitionBound, PartitionKey, PartitionKeyPart, PartitionOf, PartitionStrategy, RangeDatum};
 pub use policies::{PolicyDef, PolicyExpr};
 pub use roles::{DefaultItem, DefaultPrivilege, ExtensionDef, Grant, GrantObject, RoleDef};
 pub use rules::RuleDef;
+use shared::Shared;
 
 pub type Oid = u32;
 
@@ -76,7 +82,11 @@ pub struct ColumnDef {
     pub not_null_no_inherit: bool,
     /// False for a NOT NULL constraint added `NOT VALID` and not validated since.
     pub not_null_validated: bool,
+    /// For an identity column, `nextval` of its sequence.
     pub default: Option<Expr>,
+    /// The default a partition's column had before it took the identity of the partitioned table's.
+    /// Postgres keeps it (`pg_attrdef`), unused until the identity goes.
+    pub own_default: Option<Expr>,
     /// `GENERATED ALWAYS AS (expr) { VIRTUAL | STORED }`.
     pub generated: Option<Expr>,
     /// Whether a generated column is stored or virtual (`pg_attribute.attgenerated`).
@@ -102,6 +112,16 @@ pub struct ColumnDef {
 }
 
 impl ColumnDef {
+    /// The default `pg_attrdef` holds: not the sequence of an identity column.
+    pub fn written_default(&self) -> Option<&Expr> {
+        if self.identity.is_some() { self.own_default.as_ref() } else { self.default.as_ref() }
+    }
+
+    /// Drops [`ColumnDef::written_default`].
+    pub fn drop_written_default(&mut self) {
+        if self.identity.is_some() { self.own_default = None } else { self.default = None }
+    }
+
     pub fn new(name: impl Into<String>, ty: Type) -> ColumnDef {
         ColumnDef {
             name: name.into(),
@@ -112,6 +132,7 @@ impl ColumnDef {
             not_null_no_inherit: false,
             not_null_validated: true,
             default: None,
+            own_default: None,
             generated: None,
             generated_kind: GeneratedKind::Stored,
             identity: None,
@@ -350,6 +371,11 @@ pub struct TableDef {
 }
 
 impl TableDef {
+    /// The name of a column's NOT NULL constraint.
+    pub fn not_null_name(&self, c: &ColumnDef) -> String {
+        c.not_null_name.clone().unwrap_or_else(|| default_constraint_name(&self.name, &[&c.name], "not_null"))
+    }
+
     /// A table without columns, not in the catalog yet (OID 0).
     pub fn empty(schema: &str, name: &str) -> TableDef {
         TableDef {
@@ -446,16 +472,13 @@ pub struct ViewDef {
     /// The type and typmod of each output column, fixed when the view is created (they are
     /// the fields of its row type).
     pub column_types: Vec<(Type, i32)>,
-    /// Its `reg*` constants are OIDs (`'16384'::regclass`), as Postgres stores them.
+    /// Its `reg*` constants are OIDs (`'16384'::regclass`), as Postgres stores them, and so are the relations it
+    /// reads ([`stored_relation`](pgmem_ir::ObjectName::stored_relation)).
     pub query: pgmem_ir::Query,
     /// The user objects those constants name: the view depends on them.
     pub constants: Vec<Oid>,
-    /// The effective search path when the view was created: its names resolve against it,
-    /// as Postgres binds a view's relations at creation.
+    /// The effective search path when the view was created: the names of its functions resolve against it.
     pub search_path: Vec<String>,
-    /// How many columns (dropped ones included) each relation it reads had when the view was
-    /// created: a `*` stands for no column added since.
-    pub columns_seen: Vec<(Oid, usize)>,
     /// `WITH CHECK OPTION`: rows written through the view must stay visible in it.
     pub check_option: bool,
     /// `pg_class.reloptions` (`name=value`, in Postgres' order); empty means NULL.
@@ -469,8 +492,6 @@ pub struct MatView {
     /// As [`ViewDef::constants`].
     pub constants: Vec<Oid>,
     pub search_path: Vec<String>,
-    /// As in [`ViewDef`].
-    pub columns_seen: Vec<(Oid, usize)>,
     pub populated: bool,
 }
 
@@ -577,7 +598,8 @@ pub struct SqlBody {
     /// The name of the function when it was created, which can qualify its arguments.
     pub function: String,
     /// The statements of `BEGIN ATOMIC ... END`, or the one `SELECT expr` of `RETURN expr`, their
-    /// relations and user functions schema-qualified.
+    /// user functions schema-qualified and their relations stored as OIDs
+    /// ([`stored_relation`](pgmem_ir::ObjectName::stored_relation)).
     pub statements: Vec<pgmem_ir::Statement>,
     /// Whether it was written `RETURN expr`.
     pub is_return: bool,
@@ -968,65 +990,66 @@ pub enum PathEntry {
     Schema(String),
 }
 
-/// The set of user objects visible to a transaction.
+/// The set of user objects visible to a transaction. Copies share what neither has changed
+/// ([`Map`], [`Shared`]).
 #[derive(Clone, Debug)]
 pub struct Catalog {
-    schemas: BTreeMap<String, SchemaDef>,
-    tables: BTreeMap<QualName, Arc<TableDef>>,
-    views: BTreeMap<QualName, Arc<ViewDef>>,
-    sequences: BTreeMap<QualName, Arc<SequenceDef>>,
-    types: BTreeMap<QualName, Arc<TypeDef>>,
+    schemas: Map<String, SchemaDef>,
+    tables: Named<TableDef>,
+    views: Named<ViewDef>,
+    sequences: Named<SequenceDef>,
+    types: Named<TypeDef>,
     /// User functions and procedures by OID (names are overloaded).
-    functions: BTreeMap<Oid, Arc<FunctionDef>>,
+    functions: Map<Oid, Arc<FunctionDef>>,
     /// Triggers by OID.
-    triggers: BTreeMap<Oid, Arc<TriggerDef>>,
+    triggers: Map<Oid, Arc<TriggerDef>>,
     /// Extended statistics objects by OID.
-    statistics: BTreeMap<Oid, Arc<StatisticsDef>>,
+    statistics: Map<Oid, Arc<StatisticsDef>>,
     /// User-defined casts by OID.
-    casts: BTreeMap<Oid, Arc<CastDef>>,
+    casts: Map<Oid, Arc<CastDef>>,
     /// Collations made by CREATE COLLATION, by OID.
-    collations: BTreeMap<Oid, Arc<CollationDef>>,
+    collations: Map<Oid, Arc<CollationDef>>,
     /// Event triggers by OID.
-    event_triggers: BTreeMap<Oid, Arc<EventTriggerDef>>,
+    event_triggers: Map<Oid, Arc<EventTriggerDef>>,
     /// Rules made by CREATE RULE, by OID.
-    rules: BTreeMap<Oid, Arc<RuleDef>>,
+    rules: Map<Oid, Arc<RuleDef>>,
     /// Roles created with CREATE ROLE (the session user and predefined roles are implicit).
-    roles: BTreeMap<String, Arc<RoleDef>>,
+    roles: Map<String, Arc<RoleDef>>,
     /// (role, member, admin option).
-    members: Vec<(String, String, bool)>,
-    grants: Vec<Grant>,
-    default_privileges: Vec<DefaultPrivilege>,
+    members: Shared<Vec<(String, String, bool)>>,
+    grants: Shared<Vec<Grant>>,
+    default_privileges: Shared<Vec<DefaultPrivilege>>,
     /// `pg_db_role_setting`: `name=value` entries of ALTER ROLE / ALTER DATABASE ... SET, by
     /// (database name, "" for all; role OID, 0 for all).
-    db_role_settings: BTreeMap<(String, Oid), Vec<String>>,
+    db_role_settings: Map<(String, Oid), Vec<String>>,
     /// The owners of databases (`pg_database.datdba`), by database name; the bootstrap superuser's
     /// are left out.
-    database_owners: BTreeMap<String, String>,
+    database_owners: Map<String, String>,
     /// The owners of created objects, by OID.
-    owners: BTreeMap<Oid, String>,
+    owners: Map<Oid, String>,
     /// Installed extensions (plpgsql is implicit).
-    extensions: BTreeMap<String, ExtensionDef>,
+    extensions: Map<String, ExtensionDef>,
     /// Objects attached to an extension (`ALTER EXTENSION ... ADD`), by object OID.
-    ext_members: BTreeMap<Oid, ExtMember>,
+    ext_members: Map<Oid, ExtMember>,
     /// `COMMENT ON` text by (classoid, objoid, objsubid), as in `pg_description`.
-    comments: BTreeMap<(Oid, Oid, i32), String>,
+    comments: Map<(Oid, Oid, i32), String>,
     /// Partition keys of partitioned tables, by table OID.
-    partition_keys: BTreeMap<Oid, PartitionKey>,
+    partition_keys: Map<Oid, PartitionKey>,
     /// Partitions' parents and bounds, by partition OID.
-    partition_bounds: BTreeMap<Oid, PartitionOf>,
+    partition_bounds: Map<Oid, PartitionOf>,
     /// Regular table inheritance (`INHERITS`).
-    inheritance: inherit::Inheritance,
+    inheritance: Shared<inherit::Inheritance>,
     /// Row-level security policies by OID.
-    policies: BTreeMap<Oid, Arc<PolicyDef>>,
+    policies: Map<Oid, Arc<PolicyDef>>,
     /// (`relrowsecurity`, `relforcerowsecurity`) of tables with either set, by OID.
-    row_security: BTreeMap<Oid, (bool, bool)>,
+    row_security: Map<Oid, (bool, bool)>,
     /// Partition indexes' parent indexes (`pg_inherits` of indexes), by child index OID.
-    index_parents: BTreeMap<Oid, Oid>,
+    index_parents: Map<Oid, Oid>,
     /// Partitions' foreign keys: the parent's foreign key each was cloned from or attached to
     /// (`pg_constraint.conparentid`), by constraint OID.
-    constraint_parents: BTreeMap<Oid, Oid>,
+    constraint_parents: Map<Oid, Oid>,
     /// Array type names of tables, views and user types, by owner OID (see `arraynames`).
-    array_names: BTreeMap<Oid, String>,
+    array_names: ArrayNames,
     /// Relation names other open transactions are creating, which a generated name avoids
     /// ([`Catalog::set_names_in_flight`]). Never part of a committed catalog.
     names_in_flight: Arc<BTreeSet<QualName>>,
@@ -1055,7 +1078,7 @@ pub fn is_system_schema(name: &str) -> bool {
 
 impl Catalog {
     pub fn new() -> Catalog {
-        let mut schemas = BTreeMap::new();
+        let mut schemas = Map::default();
         schemas.insert(
             PUBLIC_SCHEMA.to_owned(),
             SchemaDef { oid: PUBLIC_NAMESPACE_OID, name: PUBLIC_SCHEMA.to_owned(), owner: PUBLIC_SCHEMA_OWNER.to_owned() },
@@ -1066,38 +1089,38 @@ impl Catalog {
             (PG_TOAST_NAMESPACE_OID, "reserved schema for TOAST tables"),
             (PUBLIC_NAMESPACE_OID, "standard public schema"),
         ];
-        let comments = comments.into_iter().map(|(schema, text)| ((NAMESPACE_CLASS_OID, schema, 0), text.to_owned())).collect();
+        let comments: Map<_, _> = comments.into_iter().map(|(schema, text)| ((NAMESPACE_CLASS_OID, schema, 0), text.to_owned())).collect();
         let mut catalog = Catalog {
             schemas,
-            tables: BTreeMap::new(),
-            views: BTreeMap::new(),
-            sequences: BTreeMap::new(),
-            types: BTreeMap::new(),
-            functions: BTreeMap::new(),
-            triggers: BTreeMap::new(),
-            statistics: BTreeMap::new(),
-            casts: BTreeMap::new(),
-            collations: BTreeMap::new(),
-            event_triggers: BTreeMap::new(),
-            rules: BTreeMap::new(),
-            roles: BTreeMap::new(),
-            members: Vec::new(),
-            grants: Vec::new(),
-            default_privileges: Vec::new(),
-            db_role_settings: BTreeMap::new(),
-            database_owners: BTreeMap::new(),
-            owners: BTreeMap::new(),
-            extensions: BTreeMap::new(),
-            ext_members: BTreeMap::new(),
+            tables: Named::default(),
+            views: Named::default(),
+            sequences: Named::default(),
+            types: Named::default(),
+            functions: Map::default(),
+            triggers: Map::default(),
+            statistics: Map::default(),
+            casts: Map::default(),
+            collations: Map::default(),
+            event_triggers: Map::default(),
+            rules: Map::default(),
+            roles: Map::default(),
+            members: Shared::default(),
+            grants: Shared::default(),
+            default_privileges: Shared::default(),
+            db_role_settings: Map::default(),
+            database_owners: Map::default(),
+            owners: Map::default(),
+            extensions: Map::default(),
+            ext_members: Map::default(),
             comments,
-            partition_keys: BTreeMap::new(),
-            partition_bounds: BTreeMap::new(),
-            inheritance: inherit::Inheritance::default(),
-            policies: BTreeMap::new(),
-            row_security: BTreeMap::new(),
-            index_parents: BTreeMap::new(),
-            constraint_parents: BTreeMap::new(),
-            array_names: BTreeMap::new(),
+            partition_keys: Map::default(),
+            partition_bounds: Map::default(),
+            inheritance: Shared::default(),
+            policies: Map::default(),
+            row_security: Map::default(),
+            index_parents: Map::default(),
+            constraint_parents: Map::default(),
+            array_names: ArrayNames::default(),
             names_in_flight: Arc::default(),
             next_oid: Arc::new(AtomicU32::new(FIRST_USER_OID)),
         };
@@ -1175,23 +1198,23 @@ impl Catalog {
         let mut def = self.schemas.remove(old).ok_or_else(|| undefined_schema(old))?;
         def.name = new.to_owned();
         self.schemas.insert(new.to_owned(), def);
-        for g in &mut self.grants {
+        for g in self.grants.iter_mut() {
             if matches!(&g.object, GrantObject::Schema(s) if s == old) {
                 g.object = GrantObject::Schema(new.to_owned());
             }
         }
-        for d in &mut self.default_privileges {
+        for d in self.default_privileges.iter_mut() {
             if d.schema.as_deref() == Some(old) {
                 d.schema = Some(new.to_owned());
             }
         }
-        fn moved<T: Clone>(map: &mut BTreeMap<QualName, Arc<T>>, old: &str, new: &str, set: impl Fn(&mut T)) {
-            let keys: Vec<QualName> = map.keys().filter(|k| k.schema == old).cloned().collect();
+        fn moved<T: Object>(objects: &mut Named<T>, old: &str, new: &str, set: impl Fn(&mut T)) {
+            let keys: Vec<QualName> = objects.keys().filter(|k| k.schema == old).cloned().collect();
             for k in keys {
-                if let Some(v) = map.remove(&k) {
+                if let Some(v) = objects.remove(&k) {
                     let mut v = (*v).clone();
                     set(&mut v);
-                    map.insert(QualName::new(new, &k.name), Arc::new(v));
+                    objects.insert(QualName::new(new, &k.name), Arc::new(v));
                 }
             }
         }
@@ -1221,17 +1244,18 @@ impl Catalog {
             }
         }
         // Foreign keys name their referenced table by schema.
-        for t in self.tables.values_mut() {
-            if t.constraints.iter().any(|c| matches!(&c.kind, ConstraintKind::ForeignKey { ref_table, .. } if ref_table.schema == old)) {
-                let def = Arc::make_mut(t);
-                for c in &mut def.constraints {
-                    if let ConstraintKind::ForeignKey { ref_table, .. } = &mut c.kind
-                        && ref_table.schema == old
-                    {
-                        ref_table.schema = new.to_owned();
-                    }
+        let refers = |c: &Constraint| matches!(&c.kind, ConstraintKind::ForeignKey { ref_table, .. } if ref_table.schema == old);
+        let referring: Vec<_> = self.tables.values().filter(|t| t.constraints.iter().any(refers)).cloned().collect();
+        for t in referring {
+            let mut def = (*t).clone();
+            for c in &mut def.constraints {
+                if let ConstraintKind::ForeignKey { ref_table, .. } = &mut c.kind
+                    && ref_table.schema == old
+                {
+                    ref_table.schema = new.to_owned();
                 }
             }
+            self.tables.insert(def.qualified(), Arc::new(def));
         }
         Ok(())
     }
@@ -1390,9 +1414,10 @@ impl Catalog {
         }
     }
 
-    /// The relation a name in the stored expression being analyzed is pinned to.
+    /// The relation a name in a stored query or expression stands for: the one whose OID it has, or the
+    /// one it is pinned to in the expression being analyzed.
     pub fn pinned_relation(&self, name: &pgmem_ir::ObjectName) -> Option<Relation> {
-        self.relation_by_oid(pgmem_types::context::pinned_relation(&name.0)?)
+        self.relation_by_oid(name.relation_oid().or_else(|| pgmem_types::context::pinned_relation(&name.0))?)
     }
 
     /// Looks up a relation by possibly qualified name through the search path.
@@ -1503,7 +1528,7 @@ impl Catalog {
     }
 
     pub fn table_by_oid(&self, oid: Oid) -> Option<&Arc<TableDef>> {
-        self.tables.values().find(|t| t.oid == oid)
+        self.tables.by_oid(oid)
     }
 
     pub fn view(&self, schema: &str, name: &str) -> Option<&Arc<ViewDef>> {
@@ -1528,7 +1553,7 @@ impl Catalog {
 
     /// Sequences OWNED BY a column of `table`.
     pub fn owned_sequences<'a>(&'a self, table: &'a TableDef) -> impl Iterator<Item = &'a Arc<SequenceDef>> {
-        self.sequences.values().filter(move |s| s.schema == table.schema && s.owned_by.as_ref().is_some_and(|(t, _)| *t == table.name))
+        self.sequences.in_schema(By::Owner(table.name.clone()), &table.schema)
     }
 
     /// The sequence that the identity of `column` of `table` made. Others can be OWNED BY the
@@ -1550,9 +1575,20 @@ impl Catalog {
         if let Some(s) = self.sequences.get(&key) {
             return Some(Relation::Sequence(Arc::clone(s)));
         }
-        self.tables.values().filter(|t| t.schema == schema).find_map(|t| {
+        self.tables.in_schema(By::Index(name.to_owned()), schema).find_map(|t| {
             t.indexes.iter().find(|i| i.name == name).map(|i| Relation::Index { table: t.qualified(), index: Box::new(i.clone()) })
         })
+    }
+
+    /// Whether a table or domain in `schema` has a constraint of this name, NOT NULL included.
+    pub fn has_constraint_named(&self, schema: &str, name: &str) -> bool {
+        let by = By::Constraint(name.to_owned());
+        self.tables.in_schema(by.clone(), schema).next().is_some() || self.types.in_schema(by, schema).next().is_some()
+    }
+
+    /// The tables with a foreign key to the table `name`.
+    pub fn tables_referring_to(&self, name: &QualName) -> impl Iterator<Item = &Arc<TableDef>> {
+        self.tables.referring_to(name)
     }
 
     /// Sets (or with `None` removes) the comment on an object.
@@ -1588,14 +1624,10 @@ impl Catalog {
 
     /// The relation (table, view, sequence or index) with this OID.
     pub fn relation_by_oid(&self, oid: Oid) -> Option<Relation> {
-        let t = self.tables.values().find(|t| t.oid == oid).map(|t| Relation::Table(Arc::clone(t)));
-        t.or_else(|| self.views.values().find(|v| v.oid == oid).map(|v| Relation::View(Arc::clone(v))))
-            .or_else(|| self.sequences.values().find(|s| s.oid == oid).map(|s| Relation::Sequence(Arc::clone(s))))
-            .or_else(|| {
-                self.tables.values().find_map(|t| {
-                    t.indexes.iter().find(|i| i.oid == oid).map(|i| Relation::Index { table: t.qualified(), index: Box::new(i.clone()) })
-                })
-            })
+        let t = self.tables.by_oid(oid).map(|t| Relation::Table(Arc::clone(t)));
+        t.or_else(|| self.views.by_oid(oid).map(|v| Relation::View(Arc::clone(v))))
+            .or_else(|| self.sequences.by_oid(oid).map(|s| Relation::Sequence(Arc::clone(s))))
+            .or_else(|| self.index_by_oid(oid).map(|(t, i)| Relation::Index { table: t.qualified(), index: Box::new(i) }))
     }
 
     fn ensure_free(&self, schema: &str, name: &str) -> SqlResult<()> {
@@ -1615,7 +1647,7 @@ impl Catalog {
 
     /// The composite type owning `pg_class` entry `relid` (`typrelid`).
     pub fn composite_by_relid(&self, relid: Oid) -> Option<&Arc<TypeDef>> {
-        self.types.values().find(|t| matches!(t.kind, TypeDefKind::Composite { relid: r, .. } if r == relid))
+        self.types.by_part_oid(relid)
     }
 
     /// [`Catalog::lookup_relation`] for composite types' relations; like
@@ -1632,7 +1664,7 @@ impl Catalog {
     }
 
     pub fn type_by_oid(&self, oid: Oid) -> Option<&Arc<TypeDef>> {
-        self.types.values().find(|t| t.oid == oid || t.array_oid == oid)
+        self.types.by_oid(oid)
     }
 
     pub fn types(&self) -> impl Iterator<Item = &Arc<TypeDef>> {
@@ -1823,8 +1855,7 @@ impl Catalog {
         if old.schema == def.schema && old.name != def.name {
             self.rename_array_type(def.oid, &def.schema, &def.name);
         }
-        self.types.remove(old);
-        self.types.insert(QualName::new(&def.schema, &def.name), Arc::new(def));
+        self.types.replace(old, QualName::new(&def.schema, &def.name), def);
     }
 
     /// Drops a type. A range type and its multirange type go together, with their constructor
@@ -1884,12 +1915,12 @@ impl Catalog {
         if old.schema == def.schema && old.name != def.name {
             self.rename_array_type(def.oid, &def.schema, &def.name);
         }
-        if let Some(before) = self.tables.remove(old) {
+        if let Some(before) = self.tables.get(old) {
             for c in before.constraints.iter().filter(|c| def.constraints.iter().all(|n| n.oid != c.oid)) {
                 self.constraint_parents.remove(&c.oid);
             }
         }
-        self.tables.insert(def.qualified(), Arc::new(def));
+        self.tables.replace(old, def.qualified(), def);
     }
 
     pub fn drop_table(&mut self, name: &QualName) -> Option<Arc<TableDef>> {
@@ -1915,7 +1946,10 @@ impl Catalog {
         self.grants.retain(|g| g.object.relation_oid() != Some(dropped.oid));
         self.owners.remove(&dropped.oid);
         // Sequences owned by the table's columns go with it.
-        self.sequences.retain(|_, s| s.schema != name.schema || s.owned_by.as_ref().is_none_or(|(t, _)| *t != name.name));
+        let owned: Vec<QualName> = self.owned_sequences(&dropped).map(|s| QualName::new(&s.schema, &s.name)).collect();
+        for s in owned {
+            self.sequences.remove(&s);
+        }
         Some(dropped)
     }
 
@@ -1939,8 +1973,7 @@ impl Catalog {
         if old.schema == def.schema && old.name != def.name {
             self.rename_array_type(def.oid, &def.schema, &def.name);
         }
-        self.views.remove(old);
-        self.views.insert(QualName::new(&def.schema, &def.name), Arc::new(def));
+        self.views.replace(old, QualName::new(&def.schema, &def.name), def);
     }
 
     pub fn drop_view(&mut self, name: &QualName) -> Option<Arc<ViewDef>> {
@@ -1962,8 +1995,7 @@ impl Catalog {
 
     /// Replaces a sequence definition (ALTER SEQUENCE, OWNED BY); the name may change.
     pub fn replace_sequence(&mut self, old: &QualName, def: SequenceDef) {
-        self.sequences.remove(old);
-        self.sequences.insert(QualName::new(&def.schema, &def.name), Arc::new(def));
+        self.sequences.replace(old, QualName::new(&def.schema, &def.name), def);
     }
 
     pub fn drop_sequence(&mut self, name: &QualName) -> Option<Arc<SequenceDef>> {
@@ -2117,6 +2149,128 @@ mod tests {
             reloptions: Vec::new(),
             toast_reloptions: Vec::new(),
             has_toast_relation: false,
+        }
+    }
+
+    /// Every statement copies the catalog: that must not copy what is in it (#435).
+    #[test]
+    fn a_copy_shares_what_it_does_not_change() {
+        let mut c = Catalog::new();
+        c.create_table(table("a")).expect("a");
+        let mut copy = c.clone();
+        assert!(c.tables.shares_all(&copy.tables) && c.array_names.shares_all(&copy.array_names));
+        copy.create_sequence(SequenceDef::new("public", "s", Type::Int8)).expect("s");
+        assert!(c.tables.shares_all(&copy.tables) && !c.sequences.shares_all(&copy.sequences));
+        copy.create_table(table("b")).expect("b");
+        assert_eq!((c.tables().count(), copy.tables().count()), (1, 2));
+        assert_eq!((c.sequences().count(), copy.sequences().count()), (0, 1));
+    }
+
+    /// What the catalog looks up by OID or by name is what a search of every object finds, after
+    /// any changes, also in a copy made before them (#435).
+    #[test]
+    fn lookups_find_what_a_search_finds() {
+        let mut seed = 7_u64;
+        let mut random = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut c = Catalog::new();
+        let mut copies = Vec::new();
+        for (i, schema) in ["s0", "s1"].into_iter().enumerate() {
+            c.create_schema(SchemaDef { oid: 10 + i as Oid, name: schema.into(), owner: "o".into() }).expect(schema);
+        }
+        for step in 0..3_000 {
+            let schema = format!("s{}", random(3));
+            let (name, other) = (format!("t{}", random(8)), format!("t{}", random(8)));
+            let q = QualName::new(&schema, &name);
+            let mut def = c.table_q(&q).map_or_else(|| table(&name), |t| (**t).clone());
+            match random(9) {
+                0 | 1 => {
+                    (def.oid, def.schema) = (c.alloc_oid(), schema);
+                    let _ = c.create_table(def);
+                }
+                2 => {
+                    c.drop_table(&q);
+                }
+                3 if c.relation(&schema, &other).is_none() => {
+                    def.name = other;
+                    if def.schema == schema && c.table_q(&q).is_some() {
+                        c.replace_table(&q, def);
+                    }
+                }
+                4 | 5 if c.table_q(&q).is_some() => {
+                    let kind = if random(2) == 0 {
+                        ConstraintKind::ForeignKey {
+                            columns: vec![0],
+                            ref_table: QualName::new(&format!("s{}", random(3)), &other),
+                            ref_columns: vec![0],
+                            on_delete: FkAction::NoAction,
+                            on_update: FkAction::NoAction,
+                            match_full: false,
+                            delete_set_columns: vec![],
+                            ref_index: 0,
+                        }
+                    } else {
+                        ConstraintKind::Check { expr: Expr::Default }
+                    };
+                    let constraint = Constraint {
+                        oid: c.alloc_oid(),
+                        name: format!("c{}", random(6)),
+                        kind,
+                        deferrable: false,
+                        initially_deferred: false,
+                        validated: true,
+                    };
+                    def.constraints.truncate(random(3) as usize);
+                    def.constraints.push(constraint);
+                    def.columns[0].not_null = random(2) == 0;
+                    c.replace_table(&q, def);
+                }
+                6 => {
+                    let mut s = SequenceDef::new(&schema, format!("q{}", random(6)), Type::Int8);
+                    (s.oid, s.owned_by) = (c.alloc_oid(), Some((name, "id".into())));
+                    let _ = c.create_sequence(s);
+                }
+                7 if step % 5 == 0 => {
+                    let _ = c.rename_schema(&schema, &format!("s{}", random(3)));
+                }
+                _ if step % 50 == 0 => copies.push(c.clone()),
+                _ => {}
+            }
+        }
+        copies.push(c);
+        assert!(copies.iter().any(|c| c.sequences().count() > 3 && c.tables().count() > 6), "the changes left something");
+        for c in &copies {
+            for oid in FIRST_USER_OID..c.alloc_oid() {
+                assert_eq!(c.table_by_oid(oid), c.tables().find(|t| t.oid == oid));
+                let sequence = c.sequences().find(|s| s.oid == oid).map(|s| Relation::Sequence(Arc::clone(s)));
+                assert_eq!(c.relation_by_oid(oid), c.table_by_oid(oid).map(|t| Relation::Table(Arc::clone(t))).or(sequence));
+            }
+            for schema in ["s0", "s1", "s2"] {
+                for i in 0..8 {
+                    let q = QualName::new(schema, &format!("t{i}"));
+                    let refers = |t: &&Arc<TableDef>| {
+                        t.constraints.iter().any(|c| matches!(&c.kind, ConstraintKind::ForeignKey { ref_table, .. } if *ref_table == q))
+                    };
+                    assert!(c.tables_referring_to(&q).eq(c.tables().filter(refers)));
+                    let array = format!("_t{i}");
+                    let owner = c.tables().find(|t| t.schema == schema && c.array_type_name(t.oid, &t.name) == array);
+                    assert_eq!(c.array_type_owner(schema, &array), owner.map(|t| t.oid));
+                    for name in [format!("c{i}"), format!("t{i}_id_not_null")] {
+                        let has = |t: &Arc<TableDef>| {
+                            t.has_constraint(&name) || t.live_columns().any(|(_, c)| c.not_null && t.not_null_name(c) == name)
+                        };
+                        assert_eq!(c.has_constraint_named(schema, &name), c.tables().any(|t| t.schema == schema && has(t)));
+                    }
+                }
+            }
+            for t in c.tables() {
+                let owned = |s: &&Arc<SequenceDef>| s.schema == t.schema && s.owned_by.as_ref().is_some_and(|(o, _)| *o == t.name);
+                assert!(c.owned_sequences(t).eq(c.sequences().filter(owned)));
+            }
         }
     }
 

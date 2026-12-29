@@ -561,6 +561,7 @@ impl Conn {
             let raw = r.bytes(usize::try_from(len).unwrap_or(0))?;
             params.push(pgmem_types::decode(raw, ty, format_for(&param_formats, i))?);
         }
+        self.session.check_domain_params(&stmt.param_types, &mut params)?;
         let nres = usize::try_from(r.i16()?).unwrap_or(0);
         let mut result_formats = Vec::with_capacity(nres);
         for _ in 0..nres {

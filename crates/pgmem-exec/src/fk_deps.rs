@@ -41,7 +41,7 @@ pub(crate) fn drop_dependents(
     let members: Vec<String> = fks.iter().map(|(t, con)| format!("constraint {con} on table {}", display_name(txn.catalog(), t))).collect();
     if !cascade {
         let lines: Vec<String> = members.iter().map(|m| format!("{m} depends on {on}")).collect();
-        return Err(dependents_error(what, name, lines.join("\n")));
+        return Err(dependents_error(what, name, lines));
     }
     for (t, con) in fks {
         drop_fk(txn, t, con);

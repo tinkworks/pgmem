@@ -322,18 +322,17 @@ pub(crate) fn create_function(cf: &ir::CreateFunction, txn: &mut Txn, env: &Sess
 
 /// Parses and analyzes the SQL-standard body of `def` (`interpret_AS_clause`).
 fn standard_body(body: &ir::StandardBody, def: &FunctionDef, catalog: &Catalog) -> SqlResult<SqlBody> {
-    let (text, is_return) = match body {
-        ir::StandardBody::Return(text) => (text, true),
-        ir::StandardBody::Atomic(text) => (text, false),
-    };
-    let mut statements = pgmem_parse::parse(text).map_err(SqlError::without_position)?;
+    let is_return = matches!(body, ir::StandardBody::Return(_));
+    let mut statements = pgmem_parse::parse(body.text()).map_err(SqlError::without_position)?;
     statements.retain(|s| !matches!(s, ir::Statement::Empty));
     let (arguments, types) = standard_arguments(def);
     for s in &mut statements {
         crate::usertypes::canonicalize_type_names(s, catalog);
         crate::bind::in_body(Some(Rc::clone(&arguments)), || {
             analyze(s, &types, catalog)?;
-            crate::usertypes::qualify_names(s, catalog);
+            crate::fielddeps::expand_body_stars(catalog, s, &types);
+            crate::usertypes::qualify_functions(s, catalog);
+            crate::usertypes::store_relations(s, catalog);
             crate::enum_labels::store_body_constants(catalog, s, &types)
         })
         .map_err(SqlError::without_position)?;
@@ -660,10 +659,18 @@ pub(crate) fn find_for_drop(
 
 /// 2BP01 for a `DROP` of `what`, on which `users` depend.
 pub(crate) fn still_used(what: &str, users: &[crate::catalog_views::Dependent]) -> SqlError {
-    let lines: Vec<String> = users.iter().map(crate::catalog_views::Dependent::line).collect();
     SqlError::new(code::DEPENDENT_OBJECTS_STILL_EXIST, format!("cannot drop {what} because other objects depend on it"))
-        .with_detail(lines.join("\n"))
+        .with_detail(crate::ddl::reported(users.iter().map(crate::catalog_views::Dependent::line)))
         .with_hint("Use DROP ... CASCADE to drop the dependent objects too.")
+}
+
+/// [`still_used`] for a statement that drops `count` objects, which names `what` only if there is no other.
+pub(crate) fn still_used_by(what: &str, count: usize, users: &[crate::catalog_views::Dependent]) -> SqlError {
+    let mut e = still_used(what, users);
+    if count > 1 {
+        "cannot drop desired object(s) because other objects depend on them".clone_into(&mut e.message);
+    }
+    e
 }
 
 /// How the lists of what a statement drops name `f`, which can share its name with a relation or type.
@@ -1167,6 +1174,7 @@ fn write_statement_once(
     state: &StatementState,
 ) -> SqlResult<QueryResult> {
     let mut catalog = txn.catalog().clone();
+    let stmt = &*crate::stored_names::to_run(stmt, &catalog);
     let ddl = !matches!(
         stmt,
         ir::Statement::Query(_) | ir::Statement::Insert(_) | ir::Statement::Update(_) | ir::Statement::Delete(_) | ir::Statement::Merge(_)
@@ -1189,10 +1197,13 @@ fn write_statement_once(
         binder = binder.with_locker(txn.locker());
     }
     if ddl {
-        crate::ddl_claims::lock_before(stmt, &catalog, txn)?;
+        crate::ddl_claims::lock_before(stmt, &catalog, txn, env)?;
     }
     let top = Level::new(Scope::default());
-    let result = crate::statement::exec_statement(stmt, &binder, &binder.statement_ctx(&top), txn, params, env, state)?;
+    let result = match stmt {
+        ir::Statement::CreateSchema(cs) => crate::session::create_schema(cs, txn, env, state)?,
+        _ => crate::statement::exec_statement(stmt, &binder, &binder.statement_ctx(&top), txn, params, env, state)?,
+    };
     if ddl {
         crate::ddl_claims::lock_created(stmt, &catalog, txn)?;
     }

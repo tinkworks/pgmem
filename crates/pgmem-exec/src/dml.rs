@@ -20,11 +20,14 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 
+mod arbiters;
 pub(crate) mod commit_unique;
+pub(crate) mod defaults;
 mod exclusion;
 mod indexed;
 mod unique;
 
+use arbiters::{Arbiters, Conflict};
 use unique::Inserter;
 
 use crate::functions::Exec;
@@ -281,10 +284,10 @@ fn unique_violation(table: &TableDef, u: &UniqueCheck, row: &Row, ctx: &EvalCtx)
         .with_constraint(&u.name)
 }
 
-/// Whether a unique index enforces a DEFERRABLE constraint (checked at statement end or
+/// Whether the index `name` enforces a DEFERRABLE constraint (checked at statement end or
 /// commit rather than row by row).
-fn deferrable(rules: &RowRules, u: &UniqueCheck) -> bool {
-    rules.table.constraints.iter().any(|c| c.name == u.name && c.deferrable)
+fn deferrable(rules: &RowRules, name: &str) -> bool {
+    rules.table.constraints.iter().any(|c| c.name == name && c.deferrable)
 }
 
 fn key_equal(a: &[Value], b: &[Value]) -> bool {
@@ -651,7 +654,7 @@ fn finish_acted_row(rules: &RowRules, row: &mut Row, txn: &Txn, ck: Checks) -> S
 fn referencing_keys(catalog: &pgmem_catalog::Catalog, table: &TableDef) -> Vec<ReferencingKey> {
     let qualified = table.qualified();
     let mut keys: Vec<ReferencingKey> = Vec::new();
-    for child in catalog.tables() {
+    for child in catalog.tables_referring_to(&qualified) {
         for con in &child.constraints {
             if matches!(&con.kind, ConstraintKind::ForeignKey { ref_table, .. } if *ref_table == qualified) {
                 // The violation names the foreign key as declared, not a referencing partition's copy.
@@ -1039,6 +1042,7 @@ pub(crate) fn insert_preview(
     at: &Progress,
 ) -> SqlResult<Vec<Row>> {
     let ctx = EvalCtx::new(txn, params, env, state);
+    defaults::check_insert(plan, &ctx)?;
     let table = Arc::clone(&plan.rules.table);
     let mut rows = Vec::new();
     for (n, src) in insert_sources(plan, &ctx, at)?.into_iter().enumerate() {
@@ -1070,6 +1074,7 @@ fn insert(
     copying: bool,
 ) -> SqlResult<DmlResult> {
     plan.check_arbiter()?;
+    defaults::check_insert(plan, &EvalCtx::new(txn, params, env, state))?;
     let table = Arc::clone(&plan.rules.table);
     let width = table.columns.len();
     let routed = state.routed_leaf.get();
@@ -1096,6 +1101,7 @@ fn insert(
     {
         let ctx = EvalCtx::new(txn, params, env, state);
         let mut inserter = Inserter::new(&plan.rules, plan.on_conflict.is_some());
+        let on_conflict = plan.on_conflict.as_ref().map(|oc| (oc, Arbiters::new(&plan.rules, oc)));
         // The new versions of the rows ON CONFLICT DO UPDATE updated.
         let mut updated: BTreeMap<RowId, Row> = BTreeMap::new();
         let mut pending: Vec<Row> = Vec::new();
@@ -1120,114 +1126,96 @@ fn insert(
                 return Err(crate::partition::constraint_error(&table, &row));
             }
             // ON CONFLICT: look for a row (existing or inserted by this statement) clashing on
-            // the arbiter index (or, for bare DO NOTHING, on any unique index).
-            if let Some(oc) = &plan.on_conflict {
-                let arbiters: Vec<&UniqueCheck> = match &oc.arbiter {
-                    Some(a) => vec![a],
-                    None => plan.rules.uniques.iter().collect(),
-                };
-                let mut conflict: Option<(Option<RowId>, Row)> = None;
-                'find: for a in arbiters {
-                    let Some(k) = unique_key(a, &row, &ctx)? else { continue };
-                    if let Some((id, r)) = indexed::first_match(&inserter.stored, &updated, a, &k, &row, &ctx)? {
-                        conflict = Some((Some(id), r));
-                        break 'find;
-                    }
-                    for r in &pending {
-                        if unique_key(a, r, &ctx)?.as_ref() == Some(&k) {
-                            conflict = Some((None, r.clone()));
-                            break 'find;
+            // an arbiter index (for bare DO NOTHING, any unique index).
+            if let Some((oc, arbiters)) = &on_conflict
+                && let Some(conflict) = arbiters.conflict(&mut inserter, &updated, &pending, &row, &ctx)?
+            {
+                match &oc.update {
+                    None => return Ok(()),
+                    Some(up) => {
+                        let (assigns, filter) = (&up.assignments, &up.filter);
+                        let Conflict::Stored(id, existing_row) = conflict else {
+                            return Err(SqlError::new(
+                                code::CARDINALITY_VIOLATION,
+                                "ON CONFLICT DO UPDATE command cannot affect row a second time",
+                            )
+                            .with_hint(
+                                "Ensure that no rows proposed for insertion within the same command have duplicate constrained values.",
+                            ));
+                        };
+                        if updated.contains_key(&id) {
+                            return Err(SqlError::new(
+                                code::CARDINALITY_VIOLATION,
+                                "ON CONFLICT DO UPDATE command cannot affect row a second time",
+                            )
+                            .with_hint(
+                                "Ensure that no rows proposed for insertion within the same command have duplicate constrained values.",
+                            ));
                         }
-                    }
-                }
-                if let Some((id, existing_row)) = conflict {
-                    match &oc.update {
-                        None => return Ok(()),
-                        Some(up) => {
-                            let (assigns, filter) = (&up.assignments, &up.filter);
-                            let Some(id) = id else {
-                                return Err(SqlError::new(
-                                    code::CARDINALITY_VIOLATION,
-                                    "ON CONFLICT DO UPDATE command cannot affect row a second time",
-                                )
-                                .with_hint(
-                                    "Ensure that no rows proposed for insertion within the same command have duplicate constrained values.",
-                                ));
-                            };
-                            if updated.contains_key(&id) {
-                                return Err(SqlError::new(
-                                    code::CARDINALITY_VIOLATION,
-                                    "ON CONFLICT DO UPDATE command cannot affect row a second time",
-                                )
-                                .with_hint(
-                                    "Ensure that no rows proposed for insertion within the same command have duplicate constrained values.",
-                                ));
-                            }
-                            // Before the WHERE, as in Postgres: the statement fails even when
-                            // the condition would leave the row alone.
-                            crate::rls::check_row(&up.policies.existing, &existing_row, &ctx)?;
-                            let mut combined = existing_row.clone();
-                            combined.extend(row.iter().cloned());
-                            if let Some(f) = filter
-                                && !eval_pred(f, &combined, &ctx)?
-                            {
-                                return Ok(());
-                            }
-                            let mut new_row = existing_row.clone();
-                            for (slot, e) in assigns {
-                                new_row[*slot] = match e {
-                                    Some(e) => eval(e, &combined, &ctx)?,
-                                    None => match &plan.rules.defaults[*slot] {
-                                        Some(d) => eval(d, &[], &ctx)?,
-                                        None => Value::Null,
-                                    },
-                                };
-                            }
-                            // Locks the row it updates, waiting for a concurrent holder.
-                            let mode = upsert_lock_mode(&plan.rules, &existing_row, &new_row, &ctx);
-                            ctx.txn.lock_conflicting_row(table.oid, id, mode)?;
-                            if let Some(on_update) = on_update.as_ref().filter(|t| !t.before_row.is_empty()) {
-                                let mut exec = Exec::Read(&ctx);
-                                let was_self_modified = self_modified(&table, id, &ctx);
-                                let fired = &on_update.before_row;
-                                match triggers::fire_row(fired, &table, Event::Update, Some(new_row), Some(&existing_row), &mut exec)? {
-                                    Some(r) => new_row = r,
-                                    None => return Ok(()),
-                                }
-                                if !was_self_modified && self_modified(&table, id, &ctx) {
-                                    return Err(modified_by_trigger("updated"));
-                                }
-                                // A trigger may have changed the key.
-                                let changed = upsert_lock_mode(&plan.rules, &existing_row, &new_row, &ctx);
-                                if changed > mode {
-                                    ctx.txn.lock_conflicting_row(table.oid, id, changed)?;
-                                }
-                            }
-                            apply_generated(&plan.rules, &mut new_row, &ctx)?;
-                            crate::rls::check_row(&up.policies.updated, &new_row, &ctx)?;
-                            check_not_null(&table, &new_row)?;
-                            check_checks(&plan.rules, &new_row, &ctx)?;
-                            inserter.add(Some((id, &existing_row)), &new_row, &ctx)?;
-                            updated.insert(id, new_row.clone());
-                            if !plan.returning.is_empty() {
-                                // The locked-then-updated row version: xmax is the updating transaction.
-                                let mut current = new_row.clone();
-                                current.extend(system_values(table.oid, Some(id), env.txid));
-                                let system = system_of(&current, width);
-                                let versions = (Some((&existing_row, system)), Some((&new_row, system)));
-                                let r = target_returning_row(&table, plan.returning_root.as_ref(), &current, versions.0, versions.1);
-                                returning_rows.push(plan.returning.iter().map(|e| eval(e, &r, &ctx)).collect::<SqlResult<Vec<_>>>()?);
-                            }
-                            effects.push(Effect::Update(id, existing_row, new_row));
+                        // Before the WHERE, as in Postgres: the statement fails even when
+                        // the condition would leave the row alone.
+                        crate::rls::check_row(&up.policies.existing, &existing_row, &ctx)?;
+                        let mut combined = existing_row.clone();
+                        combined.extend(row.iter().cloned());
+                        if let Some(f) = filter
+                            && !eval_pred(f, &combined, &ctx)?
+                        {
                             return Ok(());
                         }
+                        let mut new_row = existing_row.clone();
+                        for (slot, e) in assigns {
+                            new_row[*slot] = match e {
+                                Some(e) => eval(e, &combined, &ctx)?,
+                                None => match &plan.rules.defaults[*slot] {
+                                    Some(d) => eval(d, &[], &ctx)?,
+                                    None => Value::Null,
+                                },
+                            };
+                        }
+                        // Locks the row it updates, waiting for a concurrent holder.
+                        let mode = upsert_lock_mode(&plan.rules, &existing_row, &new_row, &ctx);
+                        ctx.txn.lock_conflicting_row(table.oid, id, mode)?;
+                        if let Some(on_update) = on_update.as_ref().filter(|t| !t.before_row.is_empty()) {
+                            let mut exec = Exec::Read(&ctx);
+                            let was_self_modified = self_modified(&table, id, &ctx);
+                            let fired = &on_update.before_row;
+                            match triggers::fire_row(fired, &table, Event::Update, Some(new_row), Some(&existing_row), &mut exec)? {
+                                Some(r) => new_row = r,
+                                None => return Ok(()),
+                            }
+                            if !was_self_modified && self_modified(&table, id, &ctx) {
+                                return Err(modified_by_trigger("updated"));
+                            }
+                            // A trigger may have changed the key.
+                            let changed = upsert_lock_mode(&plan.rules, &existing_row, &new_row, &ctx);
+                            if changed > mode {
+                                ctx.txn.lock_conflicting_row(table.oid, id, changed)?;
+                            }
+                        }
+                        apply_generated(&plan.rules, &mut new_row, &ctx)?;
+                        crate::rls::check_row(&up.policies.updated, &new_row, &ctx)?;
+                        check_not_null(&table, &new_row)?;
+                        check_checks(&plan.rules, &new_row, &ctx)?;
+                        inserter.add(Some((id, &existing_row)), &new_row, &ctx)?;
+                        updated.insert(id, new_row.clone());
+                        if !plan.returning.is_empty() {
+                            // The locked-then-updated row version: xmax is the updating transaction.
+                            let mut current = new_row.clone();
+                            current.extend(system_values(table.oid, Some(id), env.txid));
+                            let system = system_of(&current, width);
+                            let versions = (Some((&existing_row, system)), Some((&new_row, system)));
+                            let r = target_returning_row(&table, plan.returning_root.as_ref(), &current, versions.0, versions.1);
+                            returning_rows.push(plan.returning.iter().map(|e| eval(e, &r, &ctx)).collect::<SqlResult<Vec<_>>>()?);
+                        }
+                        effects.push(Effect::Update(id, existing_row, new_row));
+                        return Ok(());
                     }
                 }
             }
             check_view_options(&table, &plan.view_checks, &row, &ctx)?;
             // Without a target, DO NOTHING also skips a row an exclusion constraint refuses.
             if let Some(oc) = &plan.on_conflict
-                && !inserter.place(&row, oc.arbiter.as_ref(), &ctx)?
+                && !inserter.place(&row, oc.arbiters.as_deref(), &ctx)?
             {
                 return Ok(());
             }
@@ -1363,6 +1351,7 @@ fn matching_rows(
 }
 
 pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &SessionEnv, state: &StatementState) -> SqlResult<DmlResult> {
+    defaults::check_update(plan, &EvalCtx::new(txn, params, env, state))?;
     let table = Arc::clone(&plan.rules.table);
     let set_columns: Vec<String> = plan.assignments.iter().map(|(slot, _)| table.columns[*slot].name.clone()).collect();
     let trig = Triggers::load(txn, &table, Event::Update, Some(&set_columns), env, state);

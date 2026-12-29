@@ -176,6 +176,11 @@ fn hint(e: &postgres::Error) -> String {
 #[test]
 fn concat_with_char_is_ambiguous() {
     let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE EXTENSION IF NOT EXISTS citext; CREATE DOMAIN ff_text AS text; CREATE DOMAIN ff_char AS \"char\";
+         CREATE DOMAIN ff_citext AS citext",
+    )
+    .expect("types");
     for (sql, signature) in [
         ("SELECT 'a'::text || 'b'::\"char\"", "text || \"char\""),
         ("SELECT 'a'::\"char\" || 'b'::text", "\"char\" || text"),
@@ -186,10 +191,47 @@ fn concat_with_char_is_ambiguous() {
         ("SELECT 'a'::\"char\" || 'b'::varchar", "\"char\" || character varying"),
         ("SELECT 'a'::\"char\" || 'b'", "\"char\" || unknown"),
         ("SELECT 'a'::\"char\" || NULL", "\"char\" || unknown"),
+        ("SELECT 'a'::\"char\" || 'b'::citext", "\"char\" || citext"),
+        ("SELECT 'a'::citext || 'b'::\"char\"", "citext || \"char\""),
+        ("SELECT 'a'::ff_text || 'b'::\"char\"", "ff_text || \"char\""),
+        ("SELECT 'a'::ff_char || 'b'::ff_citext", "ff_char || ff_citext"),
+        ("SELECT 'a'::ff_char || 'b'", "ff_char || unknown"),
     ] {
         let e = expect_code(c.simple_query(sql), "42725");
         assert_eq!(message(&e), format!("operator is not unique: {signature}"), "{sql}");
         assert_eq!(hint(&e), "Could not choose a best candidate operator. You might need to add explicit type casts.", "{sql}");
+    }
+}
+
+/// An operator is looked up with a domain's base type, but the error names the operand's own type.
+#[test]
+fn operator_errors_name_the_declared_types() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE EXTENSION IF NOT EXISTS citext; CREATE DOMAIN ff_text AS text; CREATE DOMAIN ff_nested AS ff_text;
+         CREATE DOMAIN ff_int AS int; CREATE DOMAIN ff_json AS jsonb; CREATE DOMAIN ff_date AS date;
+         CREATE DOMAIN ff_range AS int4range; CREATE DOMAIN ff_array AS int[]; CREATE DOMAIN ff_bool AS bool;
+         CREATE SCHEMA ff_s; CREATE DOMAIN ff_s.i AS int",
+    )
+    .expect("types");
+    for (expr, signature) in [
+        ("1::ff_int = 'x'::text", "ff_int = text"),
+        ("'x'::ff_text + 1", "ff_text + integer"),
+        ("1 + 'x'::ff_nested", "integer + ff_nested"),
+        ("1::ff_int || 2::ff_int", "ff_int || ff_int"),
+        ("1::ff_s.i || 2", "ff_s.i || integer"),
+        ("'{}'::ff_json + 1", "ff_json + integer"),
+        ("'2020-01-01'::ff_date * 2", "ff_date * integer"),
+        ("'[1,2)'::ff_range * true", "ff_range * boolean"),
+        ("'{1}'::ff_array && '{a}'::text[]", "ff_array && text[]"),
+        ("'x'::ff_text ~ ANY (ARRAY[1])", "ff_text ~ integer"),
+        ("'x'::varchar + 1", "character varying + integer"),
+        ("'x'::citext + 1", "citext + integer"),
+        ("-'x'::ff_text", "- ff_text"),
+        ("~true::ff_bool", "~ ff_bool"),
+    ] {
+        let e = expect_code(c.simple_query(&format!("SELECT {expr}")), "42883");
+        assert_eq!(message(&e), format!("operator does not exist: {signature}"), "{expr}");
     }
 }
 
