@@ -906,8 +906,8 @@ fn item_columns(def: &FunctionDef, name: &str) -> Vec<(String, Type)> {
         (FuncReturn::Scalar(_), [_, _, ..]) => {
             outs.iter().enumerate().map(|(i, a)| (a.name.clone().unwrap_or_else(|| format!("column{}", i + 1)), a.ty.clone())).collect()
         }
-        (FuncReturn::Scalar(Type::Composite(oid)), _) => {
-            crate::usertypes::composite_fields(*oid).into_iter().map(|f| (f.name, f.ty)).collect()
+        (FuncReturn::Scalar(t) | FuncReturn::SetOf(t), _) if let Type::Composite(oid) = t.base() => {
+            crate::usertypes::composite_fields(oid).into_iter().map(|f| (f.name, f.ty)).collect()
         }
         _ => result_columns(def, name),
     }
@@ -1374,11 +1374,13 @@ fn run_function_in(def: &FunctionDef, args: &[Value], planned: bool, exec: &mut 
             })]]
         }
         FuncReturn::Scalar(t) => {
-            let v = rows.into_iter().next().and_then(|r| r.into_iter().next()).unwrap_or(Value::Null);
+            let row = rows.into_iter().next().map(|r| as_composite(def, r, t)).transpose()?;
+            let v = row.and_then(|r| r.into_iter().next()).unwrap_or(Value::Null);
             vec![vec![crate::cast::cast_value(v, t, -1)?]]
         }
         FuncReturn::SetOf(t) => {
-            rows.into_iter().map(|r| coerce_row(r.into_iter().take(1).collect(), std::slice::from_ref(t))).collect::<SqlResult<_>>()?
+            let one = |r: Row| coerce_row(as_composite(def, r, t)?.into_iter().take(1).collect(), std::slice::from_ref(t));
+            rows.into_iter().map(one).collect::<SqlResult<_>>()?
         }
         FuncReturn::Table(cols) => {
             let types: Vec<Type> = cols.iter().map(|(_, t)| t.clone()).collect();
@@ -1387,6 +1389,32 @@ fn run_function_in(def: &FunctionDef, args: &[Value], planned: bool, exec: &mut 
         // A procedure's output arguments, as its CALL returns them.
         FuncReturn::EventTrigger | FuncReturn::None => rows,
     })
+}
+
+/// `row`, a result of a function that returns `t`: a row with a column for each attribute of a composite type as one
+/// value of it (`check_sql_fn_retval`).
+fn as_composite(def: &FunctionDef, row: Row, t: &Type) -> SqlResult<Row> {
+    let Type::Composite(oid) = t.base() else { return Ok(row) };
+    let fields = crate::usertypes::composite_fields(oid);
+    // One column can be the value itself.
+    let value = match row.as_slice() {
+        [Value::Record(ty, _)] => fields.len() != 1 || *ty == oid || !matches!(fields[0].ty.base(), Type::Composite(_)),
+        [Value::Null] => fields.len() != 1,
+        _ => false,
+    };
+    if value || (row.len() != fields.len() && def.language != "sql") {
+        return Ok(row);
+    }
+    if row.len() != fields.len() {
+        let detail = if row.len() < fields.len() { "few" } else { "many" };
+        return Err(SqlError::new(
+            code::INVALID_FUNCTION_DEFINITION,
+            format!("return type mismatch in function declared to return {}", t.name()),
+        )
+        .with_detail(format!("Final statement returns too {detail} columns.")));
+    }
+    let values = row.into_iter().zip(&fields).map(|(v, f)| crate::cast::cast_value(v, &f.ty, f.typmod)).collect::<SqlResult<_>>()?;
+    Ok(vec![Value::Record(oid, values)])
 }
 
 fn function_of(ctx: &EvalCtx, a: &[Value]) -> SqlResult<Arc<FunctionDef>> {

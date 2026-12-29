@@ -416,6 +416,8 @@ pub(super) struct ScopeCol {
     pub shown: String,
     /// The name it has in its relation, subquery or function.
     pub real: String,
+    /// What the attribute is called now that a column of a function shows.
+    pub attribute: Option<String>,
     pub ty: Type,
     pub typmod: i32,
     /// The right-hand copy of a `JOIN ... USING` column: not addressable unqualified.
@@ -424,7 +426,7 @@ pub(super) struct ScopeCol {
 
 impl ScopeCol {
     pub fn new(name: &str, ty: Type, typmod: i32) -> ScopeCol {
-        ScopeCol { name: name.to_owned(), shown: name.to_owned(), real: name.to_owned(), ty, typmod, hidden: false }
+        ScopeCol { name: name.to_owned(), shown: name.to_owned(), real: name.to_owned(), attribute: None, ty, typmod, hidden: false }
     }
 
     pub fn var(&self, refname: &str) -> Node {
@@ -733,7 +735,7 @@ impl Analyzer<'_> {
             && let Some(item) = parts.iter().rfind(|p| *p != "*")
         {
             // By the name it has in the row type.
-            let named = |r: &Rte| r.cols.iter().find(|c| c.real == field).map(|c| c.var(&r.refname));
+            let named = |r: &Rte| r.cols.iter().find(|c| c.attribute.as_ref().unwrap_or(&c.real) == field).map(|c| c.var(&r.refname));
             let rte = self.levels.iter().rev().find_map(|l| l.rtes.iter().find(|r| r.qualifier == *item));
             return rte.and_then(named).unwrap_or_else(|| self.column(&[item.clone(), field.to_owned()]));
         }

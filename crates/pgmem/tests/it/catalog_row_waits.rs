@@ -15,6 +15,7 @@ const SETUP: &str = "CREATE SCHEMA sc; CREATE TYPE co AS (a int, b int); CREATE 
     CREATE FUNCTION f(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 1'; \
     CREATE FUNCTION fc() RETURNS co LANGUAGE sql AS 'SELECT ROW(1, 2)::co'; \
     CREATE FUNCTION trig() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; \
+    CREATE TABLE own (i int); CREATE SEQUENCE os OWNED BY own.i; \
     ALTER TABLE t ADD CONSTRAINT unchecked CHECK (i > 0) NOT VALID";
 
 /// B runs `b_sql` while A's transaction, which ran `a_sql`, is open, and commits after it. Returns whether B
@@ -362,7 +363,7 @@ fn a_definition_that_starts_over_is_undone_first() {
     let mut b = w.join();
     let count = |c: &mut Client, sql: &str| c.query_one(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}")).get::<_, i64>(0);
     b.batch_execute("COMMIT").expect("B commits");
-    assert_eq!(count(&mut a, "SELECT count(*) FROM pg_class WHERE relkind = 'S' AND relname <> 's'"), 2);
+    assert_eq!(count(&mut a, "SELECT count(*) FROM pg_class WHERE relkind = 'S' AND relname NOT IN ('s', 'os')"), 2);
     assert_eq!(count(&mut a, "SELECT sum(i * 10 + s) FROM mine"), 33);
     assert_eq!(count(&mut a, "SELECT sum(id * 100 + (x).a * 10 + (x).y) FROM n"), 134);
     assert_eq!(count(&mut a, "SELECT count(*) FROM u"), 1);
@@ -384,4 +385,44 @@ fn an_undone_attempt_leaves_no_lock() {
     let sql = "SELECT count(*) FROM pg_locks l WHERE locktype = 'relation' AND pid = pg_backend_pid() \
         AND NOT EXISTS (SELECT FROM pg_class WHERE oid = l.relation)";
     assert_eq!(b.query_one(sql, &[]).expect("locks").get::<_, i64>(0), 0);
+}
+
+/// A definition locks the relations its constants name. Dropping one failed at COMMIT with 40001, or the definition did.
+#[test]
+fn a_dropped_sequence_and_a_new_use_of_it_wait_for_each_other() {
+    for create in [
+        "CREATE VIEW n AS SELECT nextval('s')",
+        "CREATE VIEW n AS SELECT 's'::regclass",
+        "CREATE TABLE n (i int DEFAULT nextval('s'))",
+        "ALTER TABLE u ALTER i SET DEFAULT nextval('s')",
+        "ALTER TABLE t ADD n bigint DEFAULT nextval('s')",
+        "CREATE DOMAIN n AS bigint DEFAULT nextval('s')",
+        "CREATE POLICY n ON u USING (nextval('s') > 0)",
+        "CREATE FUNCTION n() RETURNS bigint LANGUAGE sql RETURN nextval('s')",
+        "CREATE RULE n AS ON INSERT TO u DO ALSO SELECT nextval('s')",
+    ] {
+        check(&[
+            ("DROP SEQUENCE s", create, true, "42704"),
+            (create, "DROP SEQUENCE s", true, "2BP01"),
+            (create, "DROP SEQUENCE s CASCADE", true, ""),
+            (create, "ALTER SEQUENCE s RENAME TO s2", true, ""),
+            ("ALTER SEQUENCE s RENAME TO s2", create, true, ""),
+        ]);
+    }
+}
+
+/// An owned sequence goes with its column or table. Other changes of it don't touch the table.
+#[test]
+fn an_owned_sequence_and_a_new_use_of_it() {
+    const CREATE: &str = "CREATE TABLE n (i int DEFAULT nextval('os'))";
+    const DEFAULT: &str = "ALTER TABLE own ALTER i SET DEFAULT nextval('os')";
+    check(&[
+        ("DROP TABLE own", CREATE, true, "42704"),
+        (CREATE, "DROP TABLE own", true, "2BP01"),
+        (CREATE, "DROP TABLE own CASCADE", true, ""),
+        ("ALTER TABLE own DROP COLUMN i", CREATE, true, "42704"),
+        (CREATE, "ALTER TABLE own DROP COLUMN i", true, "2BP01"),
+        ("ALTER SEQUENCE os INCREMENT 5", DEFAULT, false, ""),
+        (DEFAULT, "ALTER SEQUENCE os INCREMENT 5", false, ""),
+    ]);
 }

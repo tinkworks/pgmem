@@ -62,7 +62,7 @@ fn is_matview(rel: &Relation) -> bool {
 }
 
 /// How messages name a table, view or materialized view.
-fn describe_relation(cat: &Catalog, rel: &Relation) -> String {
+pub(crate) fn describe_relation(cat: &Catalog, rel: &Relation) -> String {
     let kind = if is_matview(rel) { "materialized view" } else { rel.kind_name() };
     format!("{kind} {}", crate::ddl::display_name(cat, &pgmem_catalog::QualName::new(rel.schema(), rel.name())))
 }
@@ -175,7 +175,7 @@ fn move_note<T>(notes: &RefCell<Option<HashMap<usize, T>>>, from: &usize, to: &u
     }
 }
 
-/// The keys of the field names and `(expr).*` items of a rule's actions, in an order that putting in
+/// The keys of the field names, `(expr).*` items and functions in FROM of a rule's actions, in an order that putting in
 /// parameters for the rule's rows ([`policy_refs::row_params`]) keeps.
 pub(crate) fn action_keys(actions: &mut [ir::Statement]) -> Vec<usize> {
     let mut keys = Vec::new();
@@ -183,6 +183,7 @@ pub(crate) fn action_keys(actions: &mut [ir::Statement]) -> Vec<usize> {
         action.walk_leaves_mut(&mut |leaf| match leaf {
             ir::Leaf::Field(name) | ir::Leaf::String(name) => keys.push(bind::name_key(name)),
             ir::Leaf::SetTarget(path) => keys.extend(path.iter().map(|name| bind::name_key(name))),
+            ir::Leaf::FromFunction(call, ..) => keys.push(bind::function_item_key(call)),
             ir::Leaf::Projection(items) => keys.extend(items.iter().filter_map(|i| match i {
                 ir::SelectItem::FieldStar(e) => Some(bind::expr_key(e)),
                 _ => None,
