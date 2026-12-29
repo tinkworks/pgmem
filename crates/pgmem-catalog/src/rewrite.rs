@@ -5,6 +5,7 @@
 use super::{Catalog, ColumnDef, Constraint, ConstraintKind, FunctionDef, IndexDef, PartitionKeyPart, PolicyDef, QualName, RuleDef};
 use super::{StatisticsDef, TableDef, TriggerDef, TypeDef, TypeDefKind, ViewDef};
 use pgmem_ir::{Expr, Leaf, ObjectName, Query};
+use pgmem_types::context::Pins;
 use std::sync::Arc;
 
 /// An old name and the new one.
@@ -90,10 +91,31 @@ impl Catalog {
                 self.put_function(def);
             }
         }
+        let pinned = |pins: &mut Arc<Pins>| {
+            let names = |pins: &Pins| pins.relations.iter().chain(&pins.functions).any(|(n, _)| n.len() > 1 && n[0] == old);
+            if names(pins) {
+                let pins = Arc::make_mut(pins);
+                for (name, _) in pins.relations.iter_mut().chain(&mut pins.functions).filter(|(n, _)| n.len() > 1 && n[0] == old) {
+                    new.clone_into(&mut name[0]);
+                }
+            }
+        };
         for p in snapshot.policies() {
             let mut def = (**p).clone();
-            if def.exprs_mut().filter_map(|e| replace(&mut e.search_path).then_some(())).count() > 0 {
+            for e in def.exprs_mut() {
+                replace(&mut e.search_path);
+                pinned(&mut e.pins);
+            }
+            if def != **p {
                 self.put_policy(def);
+            }
+        }
+        for r in snapshot.rules() {
+            let mut def = (**r).clone();
+            replace(&mut def.search_path);
+            pinned(&mut def.pins);
+            if def != **r {
+                self.put_rule(def);
             }
         }
     }
@@ -137,7 +159,7 @@ fn visit_query_names(q: &mut Query, f: &mut dyn FnMut(Leaf)) {
 }
 
 fn rewrite_column_names(col: &mut ColumnDef, f: &mut dyn FnMut(Leaf)) {
-    if let Some(e) = &mut col.default {
+    for e in col.default.iter_mut().chain(&mut col.own_default) {
         visit_expr_names(e, f);
     }
     if let Some(e) = &mut col.generated {

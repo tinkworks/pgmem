@@ -1,0 +1,86 @@
+# Boolean and enum parameters and options take no spaces around their value (parse_bool_with_len compares the
+# whole length), unlike the input of type boolean.
+
+statement error 22023 parameter "enable_partition_pruning" requires a Boolean value
+SET enable_partition_pruning = 'Off '
+
+statement error 22023 parameter "enable_partition_pruning" requires a Boolean value
+SET enable_partition_pruning = ' off'
+
+statement error 22023 parameter "enable_partition_pruning" requires a Boolean value
+SET enable_partition_pruning = ''
+
+statement error 22023 parameter "enable_partition_pruning" requires a Boolean value
+SET enable_partition_pruning = 'o'
+
+statement ok
+SET enable_partition_pruning = 'Of'
+
+query
+SHOW enable_partition_pruning
+----
+enable_partition_pruning:text
+off
+
+statement ok
+SET enable_partition_pruning = 'TR'
+
+query
+SHOW enable_partition_pruning
+----
+enable_partition_pruning:text
+on
+
+statement error 22023 parameter "enable_seqscan" requires a Boolean value
+SELECT set_config('enable_seqscan', 'on ', false)
+
+statement error 22023 parameter "transaction_read_only" requires a Boolean value
+SET transaction_read_only = 'on '
+
+statement error 22023 parameter "enable_seqscan" requires a Boolean value
+ALTER ROLE CURRENT_USER SET enable_seqscan = 'on '
+
+query
+SELECT 'on '::boolean AS a, ' off'::boolean AS b
+----
+a:bool | b:bool
+t | f
+
+# Enum parameters, also those with boolean spellings
+statement error 22023 invalid value for parameter "bytea_output": "hex "
+SET bytea_output = 'hex '
+
+statement error 22023 invalid value for parameter "client_min_messages": " notice"
+SET client_min_messages = ' notice'
+
+statement error 22023 invalid value for parameter "synchronous_commit": "on "
+SET synchronous_commit = 'on '
+
+statement error 22023 invalid value for parameter "synchronous_commit": " true"
+SET synchronous_commit = ' true'
+
+# Numbers do
+statement ok
+SET work_mem = ' 4MB '
+
+query
+SHOW work_mem
+----
+work_mem:text
+4MB
+
+# Storage parameters and view options
+statement error 22023 invalid value for boolean option "autovacuum_enabled": on 
+CREATE TABLE bo (a int) WITH (autovacuum_enabled = 'on ')
+
+statement ok
+CREATE TABLE bo (a int) WITH (autovacuum_enabled = 'on')
+
+statement error 22023 invalid value for boolean option "autovacuum_enabled":  off
+ALTER TABLE bo SET (autovacuum_enabled = ' off')
+
+statement error 22023 invalid value for boolean option "security_barrier": true 
+CREATE VIEW bv WITH (security_barrier = 'true ') AS SELECT 1 AS x
+
+statement error 22023 invalid value for boolean option "security_invoker":  true
+CREATE VIEW bv WITH (security_invoker = ' true') AS SELECT 1 AS x

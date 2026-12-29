@@ -522,3 +522,20 @@ SELECT '5'::jsonb -> 0, '5'::jsonb -> -1, '"a"'::jsonb ->> 0, 'null'::jsonb -> 0
 ----
 ?column?:jsonb | ?column?:jsonb | ?column?:text | ?column?:jsonb | ?column?:text | ?column?:jsonb | ?column?:jsonb | ?column?:jsonb | jsonb:jsonb | ?column?:json | ?column?:jsonb
 5 | 5 | a | null | NULL | NULL | NULL | NULL | NULL | NULL | NULL
+
+# xid and cid columns
+query
+SELECT * FROM json_to_record('{"x":"5","y":["6"],"z":7}') AS t(x xid, y xid[], z cid)
+----
+x:xid | y:_xid | z:cid
+5 | {6} | 7
+
+query
+SELECT * FROM jsonb_to_recordset('[{"x": "5", "z": 7}, {"x": 4294967295}]') AS t(x xid, z cid)
+----
+x:xid | z:cid
+5 | 7
+4294967295 | NULL
+
+statement error 22P02 invalid input syntax for type xid: "a"
+SELECT * FROM json_to_record('{"x": "a"}') AS t(x xid)

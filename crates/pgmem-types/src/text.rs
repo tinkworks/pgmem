@@ -3,7 +3,8 @@
 //! `IntervalStyle=postgres`, `extra_float_digits=1`, `bytea_output=hex`).
 
 use crate::datetime::{
-    format_time, format_timetz, parse_date, parse_interval, parse_time, parse_timestamp, parse_timestamptz, parse_timetz,
+    IntervalRange, format_time, format_timetz, parse_date, parse_interval_fields, parse_time, parse_timestamp, parse_timestamptz,
+    parse_timetz,
 };
 use crate::json::Jsonb;
 use crate::{SqlError, SqlResult, Type, Value, code};
@@ -78,6 +79,13 @@ pub(crate) fn render(v: &Value, ty: &Type) -> SqlResult<String> {
 
 /// Parses Postgres text input for `ty`.
 pub fn decode(s: &str, ty: &Type) -> SqlResult<Value> {
+    decode_typmod(s, ty, -1)
+}
+
+/// What the input function of `ty` reads when it is given a type modifier. Only that of `interval` reads
+/// the text differently for it; `array_in` hands it to the elements, and a domain has its own. The caller
+/// still applies the modifier to the value.
+pub fn decode_typmod(s: &str, ty: &Type, typmod: i32) -> SqlResult<Value> {
     match ty {
         Type::Unknown | Type::Text | Type::Varchar | Type::Bpchar => Ok(Value::Text(s.to_owned())),
         Type::Void => Ok(Value::Text(String::new())),
@@ -95,7 +103,7 @@ pub fn decode(s: &str, ty: &Type) -> SqlResult<Value> {
             Ok(Value::Json(s.to_owned()))
         }
         Type::Oid => parse_oid(s).map(Value::Oid),
-        Type::Xid | Type::Cid => parse_oid(s).map(|n| Value::Int8(i64::from(n))),
+        Type::Xid | Type::Cid => parse_u32(s, &ty.name()).map(|n| Value::Int8(i64::from(n))),
         Type::Tid => parse_tid(s),
         // reg* input reads the session's catalog; outside a session only an OID means something.
         Type::Reg(kind) => match crate::context::read_reg(*kind, s) {
@@ -116,17 +124,20 @@ pub fn decode(s: &str, ty: &Type) -> SqlResult<Value> {
         Type::Date => parse_date(s).map(Value::Date),
         Type::Time => parse_time(s).map(Value::Time),
         Type::TimeTz => parse_timetz(s).map(|(t, z)| Value::TimeTz(t, z)),
-        Type::Interval => parse_interval(s).map(Value::Interval),
+        Type::Interval => parse_interval_fields(s, IntervalRange::of_typmod(typmod).0).map(Value::Interval),
         Type::Jsonb => Jsonb::parse(s).map(Value::Jsonb),
         Type::JsonPath => crate::jsonpath::normalize(s).map(Value::Text),
         Type::TsVector => crate::tsvector::TsVector::parse(s).map(Value::TsVector),
         Type::TsQuery => crate::tsquery::TsQuery::parse(s).map(Value::TsQuery),
         Type::AclItem => crate::acl::AclItem::parse(s).map(|i| Value::Text(i.to_string())),
-        Type::Array(elem) => parse_bounded_array(s, elem),
+        Type::Array(elem) => parse_bounded_array(s, elem, typmod),
         Type::Enum(oid) => crate::usertype::parse_enum(s, *oid),
         Type::Composite(oid) => crate::usertype::parse_record(s, *oid),
         // Domain input is the base type's; the executor checks the constraints.
-        Type::Domain(_) => decode(s, &ty.base()),
+        Type::Domain(oid) => {
+            let own = crate::usertype::domain_base(*oid).map_or(-1, |(_, m)| m);
+            decode_typmod(s, &ty.base(), if typmod >= 0 { typmod } else { own })
+        }
         Type::Record => Err(SqlError::feature_not_supported("input of anonymous composite types is not implemented")),
         Type::Range(o) => {
             let sub = crate::range::subtype(*o);
@@ -178,12 +189,38 @@ pub fn truncate_name(s: &str) -> String {
 
 /// `oidin`: an unsigned 32-bit integer; negative input wraps, as in Postgres.
 pub fn parse_oid(s: &str) -> SqlResult<u32> {
-    let n = parse_int(s, "oid")?;
-    if !(-2_147_483_648..=4_294_967_295).contains(&n) {
-        return Err(out_of_range(s, "oid"));
+    parse_u32(s, "oid")
+}
+
+/// `uint32in_subr`: the input of `oid`, `xid` and `cid`, whose errors name the type `ty`.
+///
+/// It reads with `strtoul`, unlike the integer types: a leading zero means octal and `_` is no digit.
+fn parse_u32(s: &str, ty: &str) -> SqlResult<u32> {
+    let t = s.trim();
+    let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
+    let (radix, body) = match digits.get(..2).map(str::to_ascii_lowercase).as_deref() {
+        Some("0x") => (16, &digits[2..]),
+        Some("0b") => (2, &digits[2..]),
+        _ if digits.starts_with('0') => (8, digits),
+        _ => (10, digits),
+    };
+    let end = body.find(|c: char| !c.is_digit(radix)).unwrap_or(body.len());
+    if end == 0 {
+        return Err(SqlError::invalid_text(ty, s));
     }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    Ok(n as u32)
+    // Overflow is reported before trailing junk, as `strtoul` sets ERANGE.
+    let n = u64::from_str_radix(&body[..end], radix).map_err(|_| out_of_range(s, ty))?;
+    if end != body.len() {
+        return Err(SqlError::invalid_text(ty, s));
+    }
+    let n = if t.starts_with('-') { n.wrapping_neg() } else { n };
+    #[allow(clippy::cast_possible_truncation)]
+    let low = n as u32;
+    // Either the value itself or a sign-extended negative `int`.
+    if n != u64::from(low) && n != i64::from(low.cast_signed()).cast_unsigned() {
+        return Err(out_of_range(s, ty));
+    }
+    Ok(low)
 }
 
 fn out_of_range(s: &str, ty: &str) -> SqlError {
@@ -549,10 +586,10 @@ pub(crate) fn array_elem_needs_quotes(s: &str) -> bool {
 /// are returned as inner dimensions). An optional `[lo:hi]=` dimension decoration is accepted
 /// and ignored.
 /// `array_in` with an optional dimension decoration (`[2:4]={...}`).
-pub fn parse_bounded_array(s: &str, elem: &Type) -> SqlResult<Value> {
+fn parse_bounded_array(s: &str, elem: &Type, typmod: i32) -> SqlResult<Value> {
     let t = s.trim_start();
     if !t.starts_with('[') {
-        return parse_array(s, elem).map(Value::Array);
+        return parse_array_typmod(s, elem, typmod).map(Value::Array);
     }
     let err = || SqlError::new(code::INVALID_TEXT_REPRESENTATION, format!("malformed array literal: \"{s}\""));
     let eq = t.find('=').ok_or_else(|| err().with_detail("Missing \"=\" after array dimensions."))?;
@@ -574,7 +611,7 @@ pub fn parse_bounded_array(s: &str, elem: &Type) -> SqlResult<Value> {
     if !rest.is_empty() {
         return Err(err());
     }
-    let items = parse_array(&t[eq + 1..], elem)?;
+    let items = parse_array_typmod(&t[eq + 1..], elem, typmod)?;
     let dims = crate::binary::array_dims(&items);
     let expected: Vec<usize> = bounds.iter().map(|(l, h)| usize::try_from(i64::from(*h) - i64::from(*l) + 1).unwrap_or(0)).collect();
     if dims != expected {
@@ -584,6 +621,10 @@ pub fn parse_bounded_array(s: &str, elem: &Type) -> SqlResult<Value> {
 }
 
 pub fn parse_array(s: &str, elem: &Type) -> SqlResult<Vec<Value>> {
+    parse_array_typmod(s, elem, -1)
+}
+
+fn parse_array_typmod(s: &str, elem: &Type, typmod: i32) -> SqlResult<Vec<Value>> {
     let err = || SqlError::new(code::INVALID_TEXT_REPRESENTATION, format!("malformed array literal: \"{s}\""));
     let mut t = s.trim();
     if t.starts_with('[') {
@@ -592,7 +633,7 @@ pub fn parse_array(s: &str, elem: &Type) -> SqlResult<Vec<Value>> {
     }
     let chars: Vec<char> = t.chars().collect();
     let mut i = 0;
-    let v = parse_array_level(&chars, &mut i, elem, &err)?;
+    let v = parse_array_level(&chars, &mut i, elem, typmod, &err)?;
     while i < chars.len() && chars[i].is_whitespace() {
         i += 1;
     }
@@ -627,7 +668,7 @@ pub fn rectangular(items: &[Value]) -> bool {
             <= 1
 }
 
-fn parse_array_level(chars: &[char], i: &mut usize, elem: &Type, err: &dyn Fn() -> SqlError) -> SqlResult<Value> {
+fn parse_array_level(chars: &[char], i: &mut usize, elem: &Type, typmod: i32, err: &dyn Fn() -> SqlError) -> SqlResult<Value> {
     let skip_ws = |i: &mut usize| {
         while *i < chars.len() && chars[*i].is_whitespace() {
             *i += 1;
@@ -647,7 +688,7 @@ fn parse_array_level(chars: &[char], i: &mut usize, elem: &Type, err: &dyn Fn() 
     loop {
         skip_ws(i);
         if chars.get(*i) == Some(&'{') {
-            out.push(parse_array_level(chars, i, elem, err)?);
+            out.push(parse_array_level(chars, i, elem, typmod, err)?);
         } else {
             let mut buf = String::new();
             let mut quoted = false;
@@ -687,7 +728,7 @@ fn parse_array_level(chars: &[char], i: &mut usize, elem: &Type, err: &dyn Fn() 
             if !quoted && buf.eq_ignore_ascii_case("null") {
                 out.push(Value::Null);
             } else {
-                out.push(decode(&buf, elem)?);
+                out.push(decode_typmod(&buf, elem, typmod)?);
             }
         }
         skip_ws(i);

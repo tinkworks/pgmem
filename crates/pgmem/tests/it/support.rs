@@ -340,6 +340,26 @@ impl RawConn {
         self.reply()
     }
 
+    /// Parse, Bind with `values` all in one format (0 text, 1 binary), Execute and Sync, unnamed.
+    pub fn bound(&mut self, sql: &str, format: i16, values: &[Option<&[u8]>]) -> RawReply {
+        let mut parse = vec![0u8];
+        parse.extend_from_slice(sql.as_bytes());
+        parse.extend_from_slice(&[0, 0, 0]);
+        self.send(Some(b'P'), &parse);
+        let mut bind = vec![0u8, 0, 0, 1];
+        bind.extend_from_slice(&format.to_be_bytes());
+        bind.extend_from_slice(&u16::try_from(values.len()).expect("parameter count").to_be_bytes());
+        for v in values {
+            bind.extend_from_slice(&v.map_or(-1, |v| i32::try_from(v.len()).expect("value length")).to_be_bytes());
+            bind.extend_from_slice(v.unwrap_or_default());
+        }
+        bind.extend_from_slice(&[0, 0]);
+        self.send(Some(b'B'), &bind);
+        self.send(Some(b'E'), &[0, 0, 0, 0, 0]);
+        self.send(Some(b'S'), &[]);
+        self.reply()
+    }
+
     /// Parse (unnamed), Bind (unnamed, no parameters) and Execute for each statement, then
     /// one Sync: the extended-protocol pipeline.
     pub fn pipeline(&mut self, sqls: &[&str]) -> RawReply {

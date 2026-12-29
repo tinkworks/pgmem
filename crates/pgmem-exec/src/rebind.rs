@@ -53,7 +53,7 @@ pub(crate) fn still_valid(base: &Catalog, side: &Catalog, merged: &mut Catalog) 
 }
 
 /// The context stored definitions bind in with `catalog`.
-fn enter_types_of(catalog: &Catalog) -> context::Guard {
+pub(crate) fn enter_types_of(catalog: &Catalog) -> context::Guard {
     let mut search_path = context::search_path();
     // Who runs the statement does not matter to what others stored.
     search_path.no_usage.clear();
@@ -184,7 +184,7 @@ impl Definitions {
     fn table(&mut self, catalog: &Catalog, table: &TableDef) {
         for (slot, c) in table.live_columns() {
             let target = Some((&c.ty, c.typmod));
-            if let Some(e) = &c.default {
+            if let Some(e) = c.written_default() {
                 self.expr(catalog, (table.oid, 2 * slot), e, Scope::default(), target);
             }
             if let Some(e) = &c.generated {

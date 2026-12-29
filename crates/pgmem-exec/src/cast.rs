@@ -1,6 +1,8 @@
 //! Casts and coercion rules (`pg_cast`).
 
 use pgmem_types::datetime::{DATE_INFINITY, DATE_NEG_INFINITY, END_TIMESTAMP, MIN_TIMESTAMP, TS_INFINITY, TS_NEG_INFINITY, USECS_PER_DAY};
+use pgmem_types::typmod::apply_typmod;
+pub use pgmem_types::typmod::{numeric_typmod, numeric_typmod_parts, varchar_typmod};
 use pgmem_types::{Numeric, RegKind, SqlError, SqlResult, Type, Value, code, text, zone};
 
 /// Midnight of a date (`date2timestamp`): dates go further than timestamps do.
@@ -124,6 +126,13 @@ pub fn can_coerce(from: &Type, to: &Type, ctx: CoercionContext) -> bool {
 /// `explicit` controls varchar truncation: explicit casts truncate, assignments error.
 pub fn cast_value(v: Value, to: &Type, typmod: i32) -> SqlResult<Value> {
     cast_value_ctx(v, to, typmod, true)
+}
+
+/// The value of the untyped literal `s` for a type with this modifier. Like `coerce_type`, only `interval`
+/// gets the modifier as it is read, not an array of them. A value of type `text` never does: it is read as
+/// a plain `interval`, and `cast_value_ctx` cuts that.
+pub fn decode(s: &str, to: &Type, typmod: i32) -> SqlResult<Value> {
+    text::decode_typmod(s, to, if *to == Type::Interval { typmod } else { -1 })
 }
 
 pub fn cast_value_ctx(v: Value, to: &Type, typmod: i32, explicit: bool) -> SqlResult<Value> {
@@ -282,6 +291,9 @@ fn convert(v: Value, to: &Type) -> SqlResult<Value> {
         #[allow(clippy::cast_possible_wrap)]
         (V::Oid(o) | V::Reg(_, o, _), Type::Int4) => V::Int4(o as i32),
         (v @ (V::Int2(_) | V::Int4(_) | V::Int8(_)), Type::Oid) => V::Oid(int_to_oid(v.as_i64().unwrap_or_default())?),
+        // `text::decode` reads both as an `Int8`, which reads back as itself. PL/pgSQL also passes a
+        // `bigint` no binder has checked: PostgreSQL converts it through the type's text input.
+        (V::Int8(n), t @ (Type::Xid | Type::Cid)) => text::decode(&n.to_string(), t)?,
         (v, t @ (Type::Varchar | Type::Bpchar | Type::Name | Type::Char | Type::Json)) => {
             let s = match &v {
                 V::Bool(b) => (if *b { "true" } else { "false" }).to_owned(),
@@ -381,101 +393,6 @@ fn jsonb_to_scalar(j: &pgmem_types::Jsonb, to: &Type) -> SqlResult<Value> {
             cast_value(Value::Numeric(Numeric::parse(&n.to_string())?), t, -1)
         }
         (_, t) => Err(wrong(&t.name())),
-    }
-}
-
-/// Postgres typmod encodings: `varchar(n)` is `n + 4`; `numeric(p, s)` is
-/// `((p << 16) | (s & 0x7ff)) + 4` (the scale may be negative, as of Postgres 15).
-pub fn varchar_typmod(n: i64) -> i32 {
-    i32::try_from(n + 4).unwrap_or(-1)
-}
-
-pub fn numeric_typmod(p: i64, s: i64) -> i32 {
-    i32::try_from(((p << 16) | (s & 0x7ff)) + 4).unwrap_or(-1)
-}
-
-/// `(precision, scale)` of a `numeric` typmod (`numeric_typmod_precision` / `_scale`).
-pub fn numeric_typmod_parts(typmod: i32) -> (i32, i32) {
-    let t = typmod - 4;
-    ((t >> 16) & 0xffff, ((t & 0x7ff) ^ 1024) - 1024)
-}
-
-/// Rounds microseconds to `precision` fractional digits (0..=6).
-fn round_micros(t: i64, precision: i32) -> i64 {
-    let Ok(p) = u32::try_from(precision) else { return t };
-    if p >= 6 {
-        return t;
-    }
-    let scale = 10i64.pow(6 - p);
-    let half = scale / 2;
-    if t >= 0 { (t + half) / scale * scale } else { -((-t + half) / scale * scale) }
-}
-
-fn apply_typmod(v: Value, to: &Type, typmod: i32, explicit: bool) -> SqlResult<Value> {
-    if typmod < 0 {
-        return Ok(v);
-    }
-    match (v, to) {
-        (Value::Text(s), Type::Bpchar) => {
-            let len = usize::try_from(typmod - 4).unwrap_or(usize::MAX);
-            let n = s.chars().count();
-            if n <= len {
-                return Ok(Value::Text(format!("{s}{}", " ".repeat(len - n))));
-            }
-            if explicit || s.chars().skip(len).all(|c| c == ' ') {
-                Ok(Value::Text(s.chars().take(len).collect()))
-            } else {
-                Err(SqlError::new(code::STRING_DATA_RIGHT_TRUNCATION, format!("value too long for type character({len})")))
-            }
-        }
-        (Value::Text(s), Type::Text | Type::Varchar) => {
-            let max = usize::try_from(typmod - 4).unwrap_or(usize::MAX);
-            if s.chars().count() <= max {
-                return Ok(Value::Text(s));
-            }
-            let truncated: String = s.chars().take(max).collect();
-            // Trailing spaces may be dropped silently even on assignment.
-            if explicit || s.chars().skip(max).all(|c| c == ' ') {
-                Ok(Value::Text(truncated))
-            } else {
-                Err(SqlError::new(code::STRING_DATA_RIGHT_TRUNCATION, format!("value too long for type character varying({max})")))
-            }
-        }
-        (Value::Numeric(n), Type::Numeric) => {
-            let (precision, scale) = numeric_typmod_parts(typmod);
-            Ok(Value::Numeric(n.apply_typmod(precision, scale)?))
-        }
-        // Fractional-second precision (`AdjustTimestampForTypmod`): round half away from zero.
-        (Value::Timestamp(t), Type::Timestamp) if t != i64::MAX && t != i64::MIN => Ok(Value::Timestamp(round_micros(t, typmod))),
-        (Value::Timestamptz(t), Type::Timestamptz) if t != i64::MAX && t != i64::MIN => Ok(Value::Timestamptz(round_micros(t, typmod))),
-        (Value::Time(t), Type::Time) => Ok(Value::Time(round_micros(t, typmod))),
-        (Value::TimeTz(t, z), Type::TimeTz) => Ok(Value::TimeTz(round_micros(t, typmod), z)),
-        (Value::Bit(b), Type::Bit | Type::VarBit) => {
-            let n = usize::try_from(typmod).unwrap_or(usize::MAX);
-            let fixed = *to == Type::Bit;
-            if b.len() == n || (!fixed && b.len() < n) {
-                return Ok(Value::Bit(b));
-            }
-            if explicit {
-                // Explicit casts truncate (and bit(n) pads with zeros).
-                let mut out: String = b.chars().take(n).collect();
-                if fixed {
-                    while out.len() < n {
-                        out.push('0');
-                    }
-                }
-                return Ok(Value::Bit(out));
-            }
-            Err(if fixed {
-                SqlError::new(code::STRING_DATA_LENGTH_MISMATCH, format!("bit string length {} does not match type bit({n})", b.len()))
-            } else {
-                SqlError::new(code::STRING_DATA_RIGHT_TRUNCATION, format!("bit string too long for type bit varying({n})"))
-            })
-        }
-        (Value::Interval(iv), Type::Interval) => {
-            Ok(Value::Interval(pgmem_types::Interval { micros: round_micros(iv.micros, typmod & 0xFFFF), ..iv }))
-        }
-        (v, _) => Ok(v),
     }
 }
 

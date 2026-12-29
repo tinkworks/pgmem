@@ -3,6 +3,7 @@
 use crate::query::{lower_order_by_expr, lower_query, lower_window_spec};
 use crate::{ident, note_ref, object_name, token_location, unsupported};
 use pgmem_ir::{AnyAllRight, CallForm, Expr, FunctionCall, Literal, Subscript, TypeName, UnaryOp};
+use pgmem_types::datetime::IntervalRange;
 use pgmem_types::{ErrorRef, SqlError, SqlResult};
 use sqlparser::ast as sq;
 use sqlparser::ast::Spanned;
@@ -216,7 +217,15 @@ fn lower_expr_node(e: sq::Expr) -> SqlResult<Expr> {
         E::Cast { expr, data_type, .. } => Expr::Cast { expr: b(lower_expr(*expr)?), ty: lower_type(&data_type)? },
         E::AtTimeZone { timestamp, time_zone } => Expr::AtTimeZone { expr: b(lower_expr(*timestamp)?), zone: b(lower_expr(*time_zone)?) },
         E::Extract { field, expr, .. } => {
-            sql_syntax_call("extract", vec![Expr::Literal(Literal::String(datetime_field(&field))), lower_expr(*expr)?])
+            let at = crate::word_before("extract", expr.span().start);
+            let call = sql_syntax_call("extract", vec![Expr::Literal(Literal::String(datetime_field(&field))), lower_expr(*expr)?]);
+            // An error about the call points at EXTRACT.
+            if let (Some(at), Expr::Function(f)) = (at, &call)
+                && let Some(key) = pgmem_types::node_key(f.as_ref())
+            {
+                note_ref(ErrorRef::Keyed(Box::new(ErrorRef::Function("extract".into())), key), at);
+            }
+            call
         }
         E::Ceil { expr, field } => lower_ceil_floor("ceil", *expr, field)?,
         E::Floor { expr, field } => lower_ceil_floor("floor", *expr, field)?,
@@ -860,12 +869,27 @@ fn lower_interval(iv: sq::Interval) -> SqlResult<Expr> {
         _ => None,
     }
     .ok_or_else(|| unsupported("non-literal INTERVAL expression"))?;
-    // `interval '1' day` means one day; `interval '1' day to second` keeps the literal.
-    let value = match (&iv.leading_field, &iv.last_field) {
-        (Some(field), None) if value.trim().parse::<f64>().is_ok() => format!("{value} {}", datetime_field(field)),
-        _ => value,
+    let precision = iv.fractional_seconds_precision.or(iv.leading_precision);
+    let Some(first) = iv.leading_field.as_ref().map(datetime_field) else {
+        return Ok(Expr::TypedString { ty: interval_type(None, precision), value });
     };
-    Ok(Expr::TypedString { ty: TypeName::simple("interval"), value })
+    let last = iv.last_field.as_ref().map_or_else(|| first.clone(), datetime_field);
+    Ok(match IntervalRange::between(&first, &last) {
+        Some(fields) => Expr::TypedString { ty: interval_type(Some(fields), precision), value },
+        // A unit no type has (`interval '1' week`).
+        None => Expr::TypedString { ty: TypeName::simple("interval"), value: format!("{value} {first}") },
+    })
+}
+
+/// `interval [fields] [(precision)]`: like Postgres' grammar, the modifiers of one with fields are their
+/// bits and the precision.
+fn interval_type(fields: Option<IntervalRange>, precision: Option<u64>) -> TypeName {
+    let precision = precision.map(|p| i64::try_from(p).unwrap_or(i64::MAX));
+    let modifiers = match fields {
+        Some(f) => vec![i64::from(f.0), precision.unwrap_or(i64::from(IntervalRange::FULL_PRECISION))],
+        None => precision.into_iter().collect(),
+    };
+    TypeName { modifiers, ..TypeName::simple("interval") }
 }
 
 /// Lowers an SQL/JSON constructor to the internal function implementing its NULL handling,
@@ -1092,8 +1116,13 @@ pub(crate) fn lower_type(dt: &sq::DataType) -> SqlResult<TypeName> {
             ..simple(if matches!(tz, sq::TimezoneInfo::WithTimeZone | sq::TimezoneInfo::Tz) { "timetz" } else { "time" })
         },
         D::Date => simple("date"),
-        D::Interval { precision, .. } => {
-            TypeName { modifiers: precision.iter().filter_map(|n| i64::try_from(*n).ok()).collect(), ..simple("interval") }
+        D::Interval { fields, precision } => {
+            let fields = fields.as_ref().and_then(|f| {
+                let name = f.to_string().to_ascii_lowercase();
+                let (first, last) = name.split_once(" to ").unwrap_or((&name, &name));
+                IntervalRange::between(first, last)
+            });
+            interval_type(fields, *precision)
         }
         D::JSON => simple("json"),
         D::JSONB => simple("jsonb"),

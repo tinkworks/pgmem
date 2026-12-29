@@ -80,11 +80,20 @@ and that is no faster than the whole workspace. Exit code 125 is "can't tell", n
 changed file that no crate covers, such as this one, ends in it. The corpus and `clients/` aren't covered:
 also run `cargo run -p pgmem-conformance`.
 
+`.github/workflows/consumers.yml` runs pgmig's corpus and mek's `*_on_test_backend` tests on this pgmem, every night,
+by hand and before a release tags (RELEASING.md). Its script changes the consumer's checkout, so give it a fresh one:
+`python3 scripts/consumers.py pgmig --consumer <pgmig checkout> --pgmem .`
+
 CI is `.github/workflows/ci.yml` (`ci` is the one check to require): `rust` runs fmt, clippy and the
 workspace tests; `policy` runs cargo-deny, repo-rules (`repo-rules.toml`), lock-rules, cargo-shear,
 actionlint, zizmor, shellcheck and typos; `pgx-examples`, `clients`, `postgres-fidelity`,
 `conformance`, `parity` and `build` run the rest. `ci/tools.txt` and `ci/tools.sha256` pin
 repo-rules, lock-rules and release-plan, downloaded and checked by `scripts/pinned-binary.sh`.
+
+`ci-verdict.toml` says which paths need the check `rust`. `mek/pull-request.js` holds a copy for mek's `plan()`:
+change both, then run `scripts/check-mek-plan.py` (in `policy`; needs node).
+A pull request that touches only files under `nothing` (docs, `parity/`) skips mek's `lockRules`, not `repoRules`,
+and no job of `ci.yml`. A file that no pattern covers runs every check: give a new top-level path a pattern.
 
 pgmem's library crates must not enable features on crates a consumer shares (cargo unifies them across
 the consumer's whole graph): no `serde_json` dependency, jsonb numbers and key order live in

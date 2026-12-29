@@ -204,8 +204,7 @@ fn toggles_row_trigger(catalog: &Catalog, table: &TableDef, name: Option<&str>, 
 fn is_referenced(catalog: &Catalog, table: &TableDef) -> bool {
     let mut names = vec![table.qualified()];
     names.extend(catalog.partition_ancestors(table.oid).into_iter().filter_map(|a| catalog.table_by_oid(a)).map(|t| t.qualified()));
-    let refers = |c: &pgmem_catalog::Constraint| matches!(&c.kind, pgmem_catalog::ConstraintKind::ForeignKey { ref_table, .. } if names.contains(ref_table));
-    catalog.tables().any(|t| t.constraints.iter().any(refers))
+    names.iter().any(|n| catalog.tables_referring_to(n).next().is_some())
 }
 
 /// Whether the constraint `name` of `table` holds for every row already.
@@ -230,7 +229,7 @@ fn table_of(catalog: &Catalog, name: &ir::ObjectName) -> Option<std::sync::Arc<T
 /// Those of [`ddl_locks`] a `CREATE TABLE` has when it waits for its name: the parents' and `LIKE`
 /// tables'. Postgres locks the default partition and the tables of foreign keys later.
 pub fn locks_before_name(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode)> {
-    let mut l = Locks { catalog, out: Vec::new() };
+    let mut l = Locks { catalog, out: Vec::new(), going: Vec::new() };
     if let Statement::CreateTable(ct) = stmt {
         l.parents(ct);
     }
@@ -239,7 +238,7 @@ pub fn locks_before_name(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, Table
 
 /// The locks a DDL statement takes on relations that exist before it runs.
 pub fn ddl_locks(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode)> {
-    let mut l = Locks { catalog, out: Vec::new() };
+    let mut l = Locks { catalog, out: Vec::new(), going: Vec::new() };
     match stmt {
         Statement::AlterTable(at) => l.alter_table(at),
         Statement::CreateTable(ct) => l.create_table(ct),
@@ -299,7 +298,24 @@ pub fn ddl_locks(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode
                 l.drop_types(&types);
             }
         }
-        Statement::Drop(d) => l.drop(&d.names, d.concurrently),
+        Statement::Drop(d) => {
+            // A schema's name is no relation's.
+            if d.object_type != ir::ObjectType::Schema {
+                l.drop(&d.names, d.concurrently);
+            }
+            if d.cascade && matches!(d.object_type, ir::ObjectType::Table | ir::ObjectType::View | ir::ObjectType::MaterializedView) {
+                // What uses the row types goes too.
+                let relations = d.names.iter().filter_map(|n| catalog.find_relation(n).ok().flatten());
+                let relations = relations.flat_map(|r| {
+                    let partitions = crate::readers::partitions(catalog, r.oid());
+                    [r.oid()].into_iter().chain(partitions.into_iter().map(|p| p.oid)).collect::<Vec<_>>()
+                });
+                let relations: Vec<Oid> = relations.collect();
+                let rowtypes: Vec<Oid> = relations.iter().copied().map(crate::catalog_views::rowtype_oid_of).collect();
+                l.drop_types(&rowtypes);
+                l.drop_relations(relations);
+            }
+        }
         Statement::DropCollation { names, cascade: true, .. } => l.drop_collations(names),
         Statement::DropFunction { items, cascade: true, kind, .. } => {
             let found = |(name, types): &(ir::ObjectName, Option<Vec<ir::TypeName>>)| {
@@ -324,6 +340,12 @@ pub fn ddl_locks(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode
                 }
             }
         }
+        // So does that of a SQL-standard body. One that does not parse is refused later.
+        Statement::CreateFunction(cf) => {
+            for mut s in cf.standard_body.iter().flat_map(|b| pgmem_parse::parse(b.text()).unwrap_or_default()) {
+                crate::usertypes::each_relation(&mut s, |name, written| l.on(name, if written { ROW_EXCLUSIVE } else { ACCESS_SHARE }));
+            }
+        }
         _ => {}
     }
     l.out
@@ -332,6 +354,8 @@ pub fn ddl_locks(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode
 struct Locks<'a> {
     catalog: &'a Catalog,
     out: Vec<(Oid, TableLockMode)>,
+    /// The functions of a cascade whose users are locked already.
+    going: Vec<Oid>,
 }
 
 impl Locks<'_> {
@@ -504,13 +528,29 @@ impl Locks<'_> {
     fn drop_types(&mut self, types: &[Oid]) {
         let mut listed = Vec::new();
         types.iter().for_each(|t| crate::typeddl::listed_objects(self.catalog, *t, &[], &mut listed));
+        let mut functions = Vec::new();
         for (oid, column) in listed {
             if column != 0 {
                 self.lose_field(oid);
-            } else if self.catalog.table_by_oid(oid).is_some() {
+            } else if self.catalog.table_by_oid(oid).is_some() || self.catalog.views().any(|v| v.oid == oid) {
                 self.out.push((oid, ACCESS_EXCLUSIVE));
+            } else if self.catalog.function_by_oid(oid).is_some() {
+                functions.push(oid);
             }
         }
+        self.drop_functions(functions);
+    }
+
+    /// The relations that go with `relations`, with the tables of the policies and rules that read them, and what
+    /// uses the functions that go.
+    fn drop_relations(&mut self, relations: Vec<Oid>) {
+        let going = crate::relation_drop::Going::with(self.catalog, relations, Vec::new());
+        for oid in going.relations {
+            self.out.push((oid, ACCESS_EXCLUSIVE));
+            self.out.extend(self.catalog.policies_reading(oid).iter().map(|p| (p.table, ACCESS_EXCLUSIVE)));
+            self.out.extend(self.catalog.rules_reading(oid).iter().map(|r| (r.table, ACCESS_EXCLUSIVE)));
+        }
+        self.drop_functions(going.functions);
     }
 
     /// The table or composite type's relation `oid` loses a column or attribute.
@@ -547,12 +587,40 @@ impl Locks<'_> {
         }
         self.drop_types(&types);
         tables.into_iter().chain(composites).for_each(|oid| self.lose_field(oid));
+        self.drop_constant_users(&dropped);
+    }
+
+    /// What a `CASCADE` drops or takes a part from because a definition names one of the schemas or collations
+    /// `dropped`.
+    fn drop_constant_users(&mut self, dropped: &[Oid]) {
+        let users = crate::constant_users::ConstantUsers::of(self.catalog, dropped);
+        for oid in users.relations {
+            match self.catalog.table_by_oid(oid).cloned() {
+                Some(t) => self.lose_part(&t),
+                None => self.out.push((oid, ACCESS_EXCLUSIVE)),
+            }
+        }
+        self.drop_types(&users.domains);
+        self.drop_functions(users.functions);
+    }
+
+    /// A default, generated column, constraint or the like of table `t` goes.
+    fn lose_part(&mut self, t: &pgmem_catalog::TableDef) {
+        // A generated column may go.
+        if t.live_columns().any(|(_, c)| c.generated.is_some()) {
+            self.lose_field(t.oid);
+        } else {
+            self.out.push((t.oid, ACCESS_EXCLUSIVE));
+        }
+        self.partitions(t.oid, ACCESS_EXCLUSIVE);
+        self.out.extend(self.catalog.inherit_descendants(t.oid).iter().map(|c| (c.oid, ACCESS_EXCLUSIVE)));
     }
 
     /// What `DROP FUNCTION ... CASCADE` drops or takes a part from: views, and the tables of defaults,
     /// constraints, indexes, triggers, policies and rules.
     fn drop_functions(&mut self, mut dropped: Vec<Oid>) {
         use crate::catalog_views as views;
+        dropped.retain(|f| !self.going.contains(f));
         if dropped.is_empty() {
             return;
         }
@@ -563,17 +631,11 @@ impl Locks<'_> {
         while let Some(i) = others.iter().position(|(_, uses)| uses.iter().any(|o| dropped.contains(o))) {
             dropped.push(others.swap_remove(i).0);
         }
+        self.going.extend(&dropped);
         let goes = |uses: Vec<Oid>| uses.iter().any(|o| dropped.contains(o));
         for t in catalog.tables() {
             if goes(views::functions_of_table(catalog, t)) {
-                // A generated column may go.
-                if t.live_columns().any(|(_, c)| c.generated.is_some()) {
-                    self.lose_field(t.oid);
-                } else {
-                    self.out.push((t.oid, ACCESS_EXCLUSIVE));
-                }
-                self.partitions(t.oid, ACCESS_EXCLUSIVE);
-                self.out.extend(catalog.inherit_descendants(t.oid).iter().map(|c| (c.oid, ACCESS_EXCLUSIVE)));
+                self.lose_part(t);
             }
         }
         for v in catalog.views() {

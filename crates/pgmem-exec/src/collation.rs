@@ -592,7 +592,7 @@ pub(crate) fn drop_collations(
     if !users.is_empty() && !cascade {
         let shown = found.first().and_then(|oid| display(txn.catalog(), *oid)).unwrap_or_default();
         let lines: Vec<String> = users.iter().map(Dependent::line).collect();
-        let mut e = crate::ddl::dependents_error("collation", &shown, lines.join("\n"));
+        let mut e = crate::ddl::dependents_error("collation", &shown, lines);
         if found.len() > 1 {
             "cannot drop desired object(s) because other objects depend on them".clone_into(&mut e.message);
         }
@@ -672,9 +672,8 @@ fn drop_user(user: &Dependent, txn: &mut Txn, env: &SessionEnv, state: &Statemen
         }
         views::CONSTRAINT_CLASS_OID => drop_constraint(user.oid, txn, env, state)?,
         views::ATTRDEF_CLASS_OID => {
-            let owner = views::default_column(txn.catalog(), env, user.oid);
-            if let Some((t, column)) = owner {
-                crate::ddl::alter_table_action(txn, &t, &ir::AlterTableAction::DropDefault { column }, false, env, state)?;
+            if let Some((table, column)) = views::default_column(txn.catalog(), env, user.oid) {
+                crate::column_drop::drop_default(txn, &table, &column);
             }
         }
         crate::rls::POLICY_CLASS_OID => {
@@ -690,6 +689,18 @@ fn drop_user(user: &Dependent, txn: &mut Txn, env: &SessionEnv, state: &Statemen
         }
         crate::statistics::STATISTIC_EXT_CLASS_OID => {
             txn.catalog_mut().drop_statistics(user.oid);
+        }
+        crate::usercast::CAST_CLASS_OID => {
+            txn.catalog_mut().drop_cast(user.oid);
+        }
+        views::EVENT_TRIGGER_CLASS_OID => {
+            txn.catalog_mut().drop_event_trigger(user.oid);
+        }
+        views::EXTENSION_CLASS_OID => {
+            let name = txn.catalog().extensions().find(|e| e.oid == user.oid).map(|e| e.name.clone());
+            if let Some(name) = name {
+                crate::extensions::drop_one(&name, true, &[], txn, env, state)?;
+            }
         }
         _ => {}
     }

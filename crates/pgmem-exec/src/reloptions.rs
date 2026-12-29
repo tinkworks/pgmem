@@ -132,9 +132,10 @@ pub(crate) fn bool_option(reloptions: &[String], name: &str) -> bool {
     reloptions.iter().any(|o| o.split_once('=').is_some_and(|(n, v)| n == name && parse_bool(v) == Some(true)))
 }
 
-/// `parse_bool`: `true`/`false`/`yes`/`no`/`on`/`off`/`1`/`0`, the words by unique prefix.
+/// `parse_bool`: `true`/`false`/`yes`/`no`/`on`/`off`/`1`/`0`, the words by unique prefix,
+/// without spaces around them.
 pub(crate) fn parse_bool(text: &str) -> Option<bool> {
-    let t = text.trim().to_ascii_lowercase();
+    let t = text.to_ascii_lowercase();
     let prefix = |full: &str, min: usize| t.len() >= min && full.starts_with(&t);
     if prefix("true", 1) || prefix("yes", 1) || t == "on" || t == "1" {
         Some(true)

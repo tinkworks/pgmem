@@ -18,17 +18,26 @@ use std::rc::Rc;
 
 /// The relations a query has read so far, and those it has read some rows of by OID.
 #[derive(Default)]
-pub struct CatalogCache(RefCell<Vec<(VirtualRows, Rc<Relation>)>>, RefCell<Vec<VirtualRows>>);
+pub struct CatalogCache(RefCell<Vec<(VirtualRows, Rc<Relation>)>>, RefCell<Vec<(VirtualRows, usize)>>);
+
+/// The lookups by OID a query makes in one relation before it makes the whole of it. A query names
+/// a few objects; one that asks more often asks for each row of an enclosing query.
+pub(crate) const LOOKUPS_BY_OID: usize = 8;
 
 impl CatalogCache {
     /// Whether the query may make rows of `source` by OID ([`VirtualRows::keyed`]) instead of
-    /// all of them: once. A lookup the query makes again (a correlated subquery's, for each row
-    /// of the enclosing query) reads the whole relation, made once, through an index.
+    /// all of them: [`LOOKUPS_BY_OID`] times. Later ones (a correlated subquery's, for each row of
+    /// the enclosing query) read the whole relation, made once, through an index.
     pub fn by_oid(&self, source: VirtualRows) -> bool {
-        if source.keyed.is_none() || self.0.borrow().iter().any(|(s, _)| *s == source) || self.1.borrow().contains(&source) {
+        if source.keyed.is_none() || self.0.borrow().iter().any(|(s, _)| *s == source) {
             return false;
         }
-        self.1.borrow_mut().push(source);
+        let mut made = self.1.borrow_mut();
+        match made.iter_mut().find(|(s, _)| *s == source) {
+            Some((_, n)) if *n == LOOKUPS_BY_OID => return false,
+            Some((_, n)) => *n += 1,
+            None => made.push((source, 1)),
+        }
         true
     }
 

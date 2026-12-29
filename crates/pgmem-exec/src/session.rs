@@ -397,6 +397,7 @@ impl Session {
         db.session_started();
         db.set_definition_check(crate::rebind::still_valid);
         db.set_schema_rename(crate::ddl::rename_schema);
+        db.set_function_rename(crate::body_moves::rename_functions);
         let mut settings = default_settings();
         settings.insert("session_authorization".into(), user.to_owned());
         let now = clock.now_micros();
@@ -669,6 +670,7 @@ impl Session {
         };
         Context {
             pins: None,
+            stand_ins: None,
             zone,
             date_order,
             date_style,
@@ -678,6 +680,7 @@ impl Session {
             types,
             bytea_escape,
             search_path,
+            database: self.database.clone(),
             reg_names: Some(crate::reg::names(catalog, self.user.clone())),
         }
     }
@@ -747,6 +750,7 @@ impl Session {
             }
             _ => None,
         };
+        binder.check_untyped_args()?;
         let params = binder.params.borrow().clone();
         Ok(Description { param_types: params, columns })
     }
@@ -787,7 +791,7 @@ impl Session {
     /// Marks an explicit transaction block failed when a statement returned an error before
     /// `run_in_txn`; releases locks as the regular error arm does. Implicit simple-query
     /// batches and pipelines are rolled back by their caller, so they are left alone.
-    fn abort_explicit_block(&mut self) {
+    pub(crate) fn abort_explicit_block(&mut self) {
         if self.implicit_block || self.pipeline || self.txn.is_none() || self.status != TxStatus::InBlock {
             return;
         }
@@ -1093,16 +1097,9 @@ impl Session {
                 &temp_stmt
             }
             (Statement::CreateSchema(cs), _) => {
-                // A new schema is owned by the current role (SET ROLE's), not the session user.
-                let owner = crate::roles::current_role(&env);
                 crate::ownership::check_ddl(stmt, txn.catalog(), &env)?;
                 let before = txn.catalog().clone();
-                // Before the schema exists: from then on a statement that waited cannot start over.
-                let locker = txn.locker();
-                for (oid, mode) in schema_element_locks(cs, &before, &owner, &env) {
-                    locker.lock(oid, mode)?;
-                }
-                let result = create_schema_with_elements(cs, txn, &owner, &env, state)?;
+                let result = create_schema(cs, txn, &env, state)?;
                 crate::ddl_claims::claim_changes(&before, txn)?;
                 return Ok(result);
             }
@@ -1141,7 +1138,7 @@ impl Session {
         let ctx = Ctx::new(&top);
         crate::roles::check_statement(stmt, &catalog, &env, param_types)?;
         // Waiting for a lock a concurrent DDL holds restarts the statement on what it committed.
-        crate::ddl_claims::lock_before(stmt, &catalog, txn)?;
+        crate::ddl_claims::lock_before(stmt, &catalog, txn, &env)?;
         let result = crate::detail_privileges::as_viewer(&catalog, &env, stmt, || {
             crate::statement::exec_statement(stmt, &binder, &ctx, txn, params, &env, state)
         });
@@ -2083,6 +2080,18 @@ fn schema_element_locks(cs: &ir::CreateSchema, catalog: &Catalog, user: &str, en
     }
     locks.retain(|(oid, _)| *oid != 0);
     locks
+}
+
+/// Runs `CREATE SCHEMA`, as a statement of its own or in a function body. The new schema is owned by
+/// the current role (`SET ROLE`'s, or the owner of a `SECURITY DEFINER` function), not the session user.
+pub(crate) fn create_schema(cs: &ir::CreateSchema, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<QueryResult> {
+    let owner = crate::roles::current_role(env);
+    // Before the schema exists: from then on a statement that waited cannot start over.
+    let locker = txn.locker();
+    for (oid, mode) in schema_element_locks(cs, txn.catalog(), &owner, env) {
+        locker.lock(oid, mode)?;
+    }
+    create_schema_with_elements(cs, txn, &owner, env, state)
 }
 
 /// `CREATE SCHEMA s CREATE TABLE ... CREATE VIEW ...`: the elements are created by the schema's

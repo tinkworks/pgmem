@@ -156,6 +156,14 @@ struct DropOptions {
     cascade: bool,
 }
 
+/// The relation and number of attribute `attr` of composite type `def`, if anything reads it: that look comes first,
+/// as working out the whole graph takes longer.
+pub(crate) fn used_attribute(cat: &Catalog, def: &TypeDef, attr: &str) -> Option<(pgmem_catalog::Oid, i32)> {
+    let TypeDefKind::Composite { relid, .. } = &def.kind else { return None };
+    let attnum = def.kind.attnum(attr)?;
+    (!fielddeps::readers(cat, def.oid, attr).is_empty()).then_some((*relid, attnum))
+}
+
 fn drop_attribute(
     txn: &mut Txn,
     name: &ir::ObjectName,
@@ -178,16 +186,15 @@ fn drop_attribute(
         }
         return Err(missing_column(attr, ty_name));
     }
-    // Expressions reading the attribute (CHECKs, indexes, generated columns, views) need CASCADE.
-    let users = fielddeps::users(txn.catalog(), def.oid, attr);
+    // What reads the attribute (CHECKs, indexes, generated columns, views, functions) needs CASCADE.
+    let used = used_attribute(txn.catalog(), &def, attr);
+    let users = used.map_or_else(Vec::new, |a| crate::catalog_views::dependents_of_attribute(txn.catalog(), env, a));
     if !users.is_empty() {
         if !cascade {
-            let on = format!("column {attr} of composite type {ty_name}");
-            let lines = fielddeps::lines(txn.catalog(), &users, &on);
-            return Err(crate::ddl::dependents_error("column", &format!("{attr} of composite type {ty_name}"), lines.join("\n")));
+            return Err(crate::functions::still_used(&format!("column {attr} of composite type {ty_name}"), &users));
         }
-        let described = fielddeps::drop_all(txn, users, env, state)?;
-        notices.push(crate::ddl::cascade_notice(&described));
+        crate::collation::drop_with_users(&[], &users, txn, env, state)?;
+        notices.push(crate::ddl::cascade_notice(&users.into_iter().map(|u| u.label).collect::<Vec<_>>()));
     }
     let mut def = composite(txn.catalog(), name)?;
     let Some((i, attnum)) = def.kind.drop_field(attr) else { return Ok(()) };

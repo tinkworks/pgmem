@@ -6,6 +6,7 @@ use super::dml::{RowRules, bind_assignments, lookup_table, target_scope};
 use super::merge_view::{self, MergeView, ViewTarget};
 use super::{Binder, Clause, Ctx, Level, Scope, coerce_assignment};
 use crate::plan::{Expr, OutCol, Rel};
+use crate::stored_names;
 use pgmem_catalog::{Identity, Relation, TableDef};
 use pgmem_ir as ir;
 use pgmem_types::{SqlError, SqlResult, code};
@@ -53,6 +54,7 @@ pub struct MergePlan {
 }
 
 pub fn bind_merge(b: &Binder, m: &ir::Merge, outer: &Ctx) -> SqlResult<MergePlan> {
+    crate::transition::check_target(&m.table)?;
     let _marks = b.marking_rows(true);
     match b.catalog.find_relation(&m.table)? {
         Some(Relation::View(v)) => {
@@ -89,9 +91,10 @@ fn bind_actions(b: &Binder, m: &ir::Merge, table: &Arc<TableDef>, view: Option<&
             b.lock_inherit_children(target, crate::lock_levels::ROW_EXCLUSIVE)?;
         }
     }
-    let qualifier = m.alias.clone().unwrap_or_else(|| table.name.clone());
+    let qualifier = m.alias.clone().unwrap_or_else(|| m.table.base().to_owned());
     let rules = b.bind_row_rules(target)?;
     let tscope = if view.is_some() { merge_view::shown_scope(table, &qualifier) } else { target_scope(table, &qualifier) };
+    let tscope = stored_names::name_target(tscope, &m.table, table, table);
     let width = tscope.width();
     let empty = Level::new(Scope::default());
     let (source, sscope) = b.bind_from(std::slice::from_ref(&m.source), &outer.from_item(&[&empty]))?;
@@ -105,6 +108,8 @@ fn bind_actions(b: &Binder, m: &ir::Merge, table: &Arc<TableDef>, view: Option<&
     let level = Level::new(Scope { cols, star });
     let ctx = outer.from_item(&[&level]);
     let on = b.bind_predicate(&m.on, "JOIN/ON", &ctx.with_clause(Clause::JoinOn))?;
+    // Before the actions: a parameter gets its type from its first use.
+    let (returning, returning_cols) = b.bind_returning(&m.returning, &ctx, table)?;
     let mut clauses = Vec::with_capacity(m.clauses.len());
     for c in &m.clauses {
         let condition = c.condition.as_ref().map(|e| b.bind_predicate(e, "WHEN", &ctx.with_clause(Clause::MergeWhen))).transpose()?;
@@ -112,7 +117,7 @@ fn bind_actions(b: &Binder, m: &ir::Merge, table: &Arc<TableDef>, view: Option<&
             ir::MergeAction::Delete => MergeActionPlan::Delete,
             ir::MergeAction::DoNothing => MergeActionPlan::DoNothing,
             ir::MergeAction::Update(assignments) => {
-                let bound = bind_assignments(b, table, assignments, &ctx)?;
+                let bound = bind_assignments(b, (&m.table, table), assignments, &ctx)?;
                 MergeActionPlan::Update(match view {
                     Some(v) => target_assignments(v, bound)?,
                     None => bound,
@@ -126,7 +131,7 @@ fn bind_actions(b: &Binder, m: &ir::Merge, table: &Arc<TableDef>, view: Option<&
                 } else {
                     let mut out = Vec::new();
                     for c in columns {
-                        let idx = table.column_index(c).ok_or_else(|| {
+                        let idx = stored_names::listed_slot(&m.table, table, c).ok_or_else(|| {
                             SqlError::undefined_column(&format!("\"{c}\" of relation \"{}\"", table.name))
                                 .about(pgmem_types::ErrorRef::Target(c.clone()))
                         })?;
@@ -151,14 +156,18 @@ fn bind_actions(b: &Binder, m: &ir::Merge, table: &Arc<TableDef>, view: Option<&
                             return Err(SqlError::syntax("INSERT has more target columns than expressions"));
                         }
                         let vctx = ctx.with_clause(Clause::Values);
+                        // The whole row is bound before a column gives a parameter its type.
+                        let row = vals
+                            .iter()
+                            .map(|e| if matches!(e, ir::Expr::Default) { Ok(None) } else { b.bind_expr(e, &vctx).map(Some) })
+                            .collect::<SqlResult<Vec<_>>>()?;
                         let mut bound = Vec::with_capacity(vals.len());
-                        for (e, &slot) in vals.iter().zip(&slots) {
-                            if matches!(e, ir::Expr::Default) {
+                        for (value, &slot) in row.into_iter().zip(&slots) {
+                            let Some((x, t)) = value else {
                                 bound.push(None);
                                 continue;
-                            }
+                            };
                             let col = &table.columns[slot];
-                            let (x, t) = b.bind_expr(e, &vctx)?;
                             bound.push(Some(coerce_assignment(b, x, &t, &col.ty, col.typmod, &col.name)?));
                         }
                         Some(bound)
@@ -175,7 +184,6 @@ fn bind_actions(b: &Binder, m: &ir::Merge, table: &Arc<TableDef>, view: Option<&
         };
         clauses.push(MergeClausePlan { kind: c.kind, condition, action });
     }
-    let (returning, returning_cols) = b.bind_returning(&m.returning, &ctx, table)?;
     Ok(MergePlan {
         rules,
         instead_of: None,

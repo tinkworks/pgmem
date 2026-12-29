@@ -147,6 +147,8 @@ fn copy_columns(
                 col.default = Some(super::ddl::nextval_default(&table.schema, &seq.name));
                 col.identity = c.identity;
                 sequences.push(seq);
+            } else if like.defaults {
+                col.default.clone_from(&c.own_default);
             }
         } else if like.defaults && c.generated.is_none() {
             col.default.clone_from(&c.default);

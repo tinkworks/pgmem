@@ -114,7 +114,19 @@ impl Session {
 
     /// A prepared statement by name (the unnamed one is `""`).
     pub fn prepared(&self, name: &str) -> Option<Arc<PreparedStatement>> {
-        self.prepared.get(name).cloned()
+        self.prepared.get(name).map(|p| self.with_labels(p))
+    }
+
+    /// `p` with the enum values its constants had when it was prepared, by the names they have now.
+    fn with_labels(&self, p: &Arc<PreparedStatement>) -> Arc<PreparedStatement> {
+        if p.enums.is_empty() {
+            return Arc::clone(p);
+        }
+        let (catalog, _) = self.next_catalog();
+        match crate::enum_labels::with_labels_of(&catalog, &p.enums, &p.stmt, &p.param_types, self.format_context()) {
+            Some(stmt) => Arc::new(PreparedStatement { stmt, ..PreparedStatement::clone(p) }),
+            None => Arc::clone(p),
+        }
     }
 
     /// The result columns of an open SQL cursor and whether it is BINARY (`Describe` of a portal
@@ -131,6 +143,7 @@ impl Session {
         let (catalog, checked) = self.next_catalog();
         let desc = self.describe_in(&catalog, &stmt, declared)?;
         let p = Arc::new(PreparedStatement {
+            enums: crate::enum_labels::enums_named(&catalog, &stmt),
             stmt,
             param_types: desc.param_types,
             columns: desc.columns,
@@ -221,12 +234,11 @@ impl Session {
             let _ctx = pgmem_types::context::enter(self.format_context());
             p.param_types.iter().map(|t| bind::resolve_type_name(&catalog, t).map(|(ty, _)| ty)).collect::<SqlResult<Vec<_>>>()?
         };
-        // Parameters whose type the statement leaves open are text, as in Postgres.
-        let desc = self.describe_lenient(&catalog, &p.statement, &declared)?;
-        let param_types = desc.param_types.into_iter().map(|t| if t == Type::Unknown { Type::Text } else { t }).collect();
+        let desc = self.describe_in(&catalog, &p.statement, &declared)?;
         let prepared = PreparedStatement {
+            enums: crate::enum_labels::enums_named(&catalog, &p.statement),
             stmt: p.statement.clone(),
-            param_types,
+            param_types: desc.param_types,
             columns: desc.columns,
             text: p.text.clone(),
             from_sql: true,
@@ -283,7 +295,7 @@ impl Session {
     /// The prepared statement an EXECUTE names and the values of its arguments, with the plan
     /// chosen for them.
     fn prepared_with(&mut self, name: &str, args: &[ir::Expr]) -> SqlResult<(Arc<PreparedStatement>, Vec<Value>)> {
-        let p = self.prepared.get(name).cloned().ok_or_else(|| no_prepared(name))?;
+        let p = self.prepared(name).ok_or_else(|| no_prepared(name))?;
         if args.len() != p.param_types.len() {
             return Err(SqlError::syntax(format!("wrong number of parameters for prepared statement \"{name}\"")).with_detail(format!(
                 "Expected {} parameters but got {}.",
@@ -310,6 +322,37 @@ impl Session {
         Ok(r)
     }
 
+    /// `domain_in` / `domain_recv` for the values `Bind` supplies: those of a domain, decoded as its base
+    /// type, get its type modifier and must satisfy its constraints, whether or not a row uses them. An error fails the
+    /// transaction block.
+    pub fn check_domain_params(&mut self, types: &[Type], values: &mut [Value]) -> SqlResult<()> {
+        if self.status == super::TxStatus::Failed || !types.iter().any(Type::is_domain) {
+            return Ok(());
+        }
+        let checked = self.domain_input(types, values);
+        if checked.is_err() {
+            self.abort_explicit_block();
+        }
+        checked
+    }
+
+    fn domain_input(&self, types: &[Type], values: &mut [Value]) -> SqlResult<()> {
+        let (catalog, _) = self.next_catalog();
+        let binder = Binder::new(&catalog, &[]);
+        let env = self.env();
+        let state = StatementState::default();
+        // Outside a transaction block, the statement's own transaction starts when it runs.
+        let own = self.txn.is_none().then(|| self.db.begin(self.default_isolation));
+        let txn = self.txn.as_ref().or(own.as_ref()).ok_or_else(|| SqlError::internal("no transaction"))?;
+        let ectx = EvalCtx::new(txn, &[], &env, &state);
+        for (ty, value) in types.iter().zip(values).filter(|(ty, _)| ty.is_domain()) {
+            let given = crate::plan::Expr::Const(std::mem::replace(value, Value::Null));
+            let checked = bind::coerce_assignment(&binder, given, &ty.base(), ty, -1, "")?;
+            *value = crate::eval::eval(&checked, &[], &ectx)?;
+        }
+        Ok(())
+    }
+
     fn eval_args(&self, args: &[ir::Expr], types: &[Type]) -> SqlResult<Vec<Value>> {
         let env = self.env();
         let state = StatementState::default();
@@ -332,7 +375,8 @@ impl Session {
                 ))
                 .with_hint("You will need to rewrite or cast the expression."));
             }
-            let e = bind::coerce(&binder, e, &from, ty, CoercionContext::Assignment)?;
+            // Not an explicit cast: a value too long for a domain is an error, not cut.
+            let e = bind::coerce_assignment(&binder, e, &from, ty, -1, "")?;
             values.push(crate::eval::eval(&e, &[], &ectx)?);
         }
         Ok(values)
@@ -827,7 +871,15 @@ impl Session {
     pub(super) fn discard(&mut self, kind: ir::DiscardKind) -> SqlResult<QueryResult> {
         use ir::DiscardKind as K;
         match kind {
-            K::Plans => Ok(tag("DISCARD PLANS")),
+            K::Plans => {
+                // Each statement is analyzed again from its text: an enum label means what it does now.
+                let (catalog, _) = self.next_catalog();
+                for p in self.prepared.values_mut().filter(|p| !p.enums.is_empty()) {
+                    let enums = crate::enum_labels::enums_named(&catalog, &p.stmt);
+                    *p = Arc::new(PreparedStatement { enums, ..PreparedStatement::clone(p) });
+                }
+                Ok(tag("DISCARD PLANS"))
+            }
             K::Sequences => {
                 self.currval.clear();
                 self.lastval = None;

@@ -6,6 +6,7 @@ use super::{Resolved, lenient, resolved, strict};
 use crate::catalog_views::{CLASS_CLASS_OID, CONSTRAINT_CLASS_OID, Model, NAMESPACE_CLASS_OID, constraint_def, index_def};
 use crate::eval::EvalCtx;
 use crate::funcs::string::{quote_ident, quote_literal};
+use pgmem_types::datetime::IntervalRange;
 use pgmem_types::{RegKind, SqlError, SqlResult, Type, Value, code};
 
 fn oid_arg(v: &Value) -> Option<u32> {
@@ -52,10 +53,20 @@ pub(crate) fn with_typmod(ty: &Type, typmod: i32) -> String {
         Type::Timestamptz => format!("timestamp({typmod}) with time zone"),
         Type::Time => format!("time({typmod}) without time zone"),
         Type::TimeTz => format!("time({typmod}) with time zone"),
-        Type::Interval => format!("interval({typmod})"),
+        Type::Interval => interval_name(typmod),
         Type::Bit | Type::VarBit => format!("{}({typmod})", ty.name()),
         other => other.name(),
     }
+}
+
+/// `interval day to second(2)` (`intervaltypmodout`).
+fn interval_name(typmod: i32) -> String {
+    let (fields, precision) = IntervalRange::of_typmod(typmod);
+    let fields = match fields.name() {
+        name if name.is_empty() => name,
+        name => format!(" {name}"),
+    };
+    if precision == IntervalRange::FULL_PRECISION { format!("interval{fields}") } else { format!("interval{fields}({precision})") }
 }
 
 fn format_type_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
@@ -734,7 +745,7 @@ fn to_reg_fn(kind: RegKind) -> crate::plan::ScalarFn {
         ($($kind:ident),*) => {
             match kind {
                 $(RegKind::$kind => |a, ctx| {
-                    Ok(crate::reg::to_reg(a[0].clone(), RegKind::$kind, ctx.txn.catalog(), &ctx.env.user).unwrap_or(Value::Null))
+                    crate::reg::to_reg_or_null(a[0].clone(), RegKind::$kind, ctx.txn.catalog(), &ctx.env.user)
                 },)*
             }
         };

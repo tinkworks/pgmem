@@ -29,16 +29,14 @@ use std::sync::OnceLock;
 
 pub use builtin::{BuiltinProc, builtin_proc, builtin_procs};
 pub(crate) use depend::{
-    COLLATION_CLASS_OID, Dependencies, Dependent, EVENT_TRIGGER_CLASS_OID, REWRITE_CLASS_OID, TYPE_CLASS_OID, default_column,
-    dependents_of, silent_users,
+    COLLATION_CLASS_OID, Dependencies, Dependent, EVENT_TRIGGER_CLASS_OID, EXTENSION_CLASS_OID, REWRITE_CLASS_OID, TYPE_CLASS_OID,
+    default_column, dependents_of, dependents_of_attribute,
 };
 pub use depend::{PLPGSQL_EXTENSION_OID, describe_object_fn, identify_object_as_address_fn, identify_object_fn, rule_oid, ruledef};
+pub(crate) use depend::{functions_of_function, functions_of_query, functions_of_statistics, functions_of_table, functions_of_type};
 pub(crate) use depend::{
-    columns_seen, matview_reads_column, policy_reads_column, rule_reads_column, rule_types, trigger_when_users, type_name_text,
-    view_reads_column,
-};
-pub(crate) use depend::{
-    functions_of_default, functions_of_function, functions_of_query, functions_of_statistics, functions_of_table, functions_of_type,
+    matview_reads_column, policy_reads_column, relations_of_body, rowtype_relation, rule_objects, rule_reads_column,
+    trigger_when_relations, trigger_when_users, type_name_text, view_reads_column,
 };
 pub(crate) use model::attrdef_oid;
 pub use model::rowtype_oid as rowtype_oid_of;

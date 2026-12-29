@@ -376,7 +376,10 @@ pub(crate) fn drop_for_column(txn: &mut Txn, table: &TableDef, slot: usize, colu
     let users: Vec<u32> = txn
         .catalog()
         .statistics()
-        .filter(|s| s.table == table.oid && (s.columns.contains(&slot) || s.exprs.iter().any(|e| mentions_column(e, column))))
+        .filter(|s| {
+            s.table == table.oid
+                && (s.columns.contains(&slot) || s.exprs.iter().any(|e| e.referenced_columns().iter().any(|c| c == column)))
+        })
         .map(|s| s.oid)
         .collect();
     for oid in users {
@@ -393,10 +396,4 @@ pub(crate) fn rename_column(txn: &mut Txn, table: &TableDef, old: &str, new: &st
         }
         txn.catalog_mut().put_statistics(st);
     }
-}
-
-fn mentions_column(e: &ir::Expr, column: &str) -> bool {
-    let mut probe = e.clone();
-    crate::ddl::rename_in_expr(&mut probe, "", column, "\0renamed");
-    probe != *e
 }

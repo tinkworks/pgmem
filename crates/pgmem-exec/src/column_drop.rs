@@ -3,8 +3,8 @@
 //! inheritance children and partitions lose with it, and CASCADE drops the dependents too. One
 //! error or notice covers the whole drop.
 
-use crate::catalog_views::rowtype_oid_of;
-use crate::ddl::{cascade_notice, dependents_error, display_name, drop_fk};
+use crate::catalog_views::{Dependent, rowtype_oid_of};
+use crate::ddl::{cascade_notice, display_name, drop_fk};
 use crate::eval::StatementState;
 use crate::session::SessionEnv;
 use pgmem_catalog::{Catalog, Constraint, ConstraintKind, Oid, PartitionKeyPart, QualName, TableDef};
@@ -17,8 +17,7 @@ pub(crate) type Column = (Oid, usize);
 
 /// Before ALTER TABLE ... DROP COLUMN `name` of `table` (and, with `recurse`, of its children):
 /// refuses the drop of a partition key column, or of one other objects depend on. With CASCADE
-/// drops those objects, except the generated columns reading a dropped one: they go with it in
-/// `ddl::alter_table_action`.
+/// drops those objects.
 pub(crate) fn prepare(
     txn: &mut Txn,
     table: &TableDef,
@@ -31,26 +30,44 @@ pub(crate) fn prepare(
     let cat = txn.catalog();
     let mut dropped = Dropped { cat, checked: true, recurse, parents: HashMap::new(), columns: Vec::new() };
     dropped.add(table.oid, name)?;
-    let columns = dropped.columns;
-    let found = Walk::run(cat, &columns, &[]);
+    let users = dropped.users(env);
+    if users.is_empty() {
+        return Ok(());
+    }
     if !cascade {
-        let lines = found_lines(cat, &found, &columns, &[]);
-        return match columns.as_slice() {
-            _ if lines.is_empty() => Ok(()),
-            [_] => Err(dependents_error("column", &format!("{name} of table {}", display_name(cat, &table.qualified())), lines.join("\n"))),
-            _ => Err(SqlError::new(
-                code::DEPENDENT_OBJECTS_STILL_EXIST,
-                "cannot drop desired object(s) because other objects depend on them",
-            )
-            .with_detail(lines.join("\n"))
-            .with_hint("Use DROP ... CASCADE to drop the dependent objects too.")),
-        };
+        let what = format!("column {name} of table {}", display_name(cat, &table.qualified()));
+        let mut e = crate::functions::still_used(&what, &users);
+        if dropped.columns.len() > 1 {
+            "cannot drop desired object(s) because other objects depend on them".clone_into(&mut e.message);
+        }
+        return Err(e);
     }
-    let members = drop_found(txn, &found, &columns, &[], env, state)?;
-    if !members.is_empty() {
-        state.notices.borrow_mut().push(cascade_notice(&members));
-    }
+    crate::collation::drop_with_users(&[], &users, txn, env, state)?;
+    state.notices.borrow_mut().push(cascade_notice(&users.into_iter().map(|u| u.label).collect::<Vec<_>>()));
     Ok(())
+}
+
+/// The columns `DROP COLUMN name` takes, as OIDs and column numbers, or none if nothing depends on them. Refuses nothing.
+pub(crate) fn used_columns(cat: &Catalog, table: &TableDef, name: &str, recurse: bool) -> Vec<(Oid, i32)> {
+    let mut dropped = Dropped { cat, checked: false, recurse, parents: HashMap::new(), columns: Vec::new() };
+    // Unchecked, it refuses nothing.
+    let _ = dropped.add(table.oid, name);
+    if crate::relation_drop::may_columns_be_used(cat, &dropped.columns) { dropped.roots() } else { Vec::new() }
+}
+
+/// Drops the default written for a column, also one an identity hides: `ALTER ... DROP DEFAULT` refuses that.
+pub(crate) fn drop_default(txn: &mut Txn, table: &QualName, column: &str) {
+    if let Some(mut def) = txn.catalog().table_q(table).map(|t| (**t).clone())
+        && let Some(slot) = def.column_index(column)
+    {
+        def.columns[slot].drop_written_default();
+        txn.catalog_mut().replace_table(table, def);
+    }
+}
+
+/// Whether anything but a function depends on one of `columns`.
+pub(crate) fn are_used(cat: &Catalog, columns: &[Column]) -> bool {
+    !Walk::run(cat, columns, &[]).is_empty()
 }
 
 /// Before the CASCADE of another DROP takes column `name` of `table`: drops what depends on it and
@@ -196,10 +213,11 @@ fn drop_found(
             continue;
         }
         members.extend(description);
-        node.drop(txn);
+        // `listed` has the view itself, which can use its own row type.
         if let Node::View(oid) | Node::MatView(oid) = node {
             crate::typeddl::drop_dependents(txn, rowtype_oid_of(oid), &listed, &mut members, env, state)?;
         }
+        node.drop(txn);
     }
     Ok(members)
 }
@@ -216,6 +234,16 @@ struct Dropped<'a> {
 }
 
 impl Dropped<'_> {
+    /// What depends on the columns.
+    fn users(&self, env: &SessionEnv) -> Vec<Dependent> {
+        crate::relation_drop::column_users(self.cat, env, &self.columns, &self.roots())
+    }
+
+    /// The columns as OIDs and column numbers.
+    fn roots(&self) -> Vec<(Oid, i32)> {
+        self.columns.iter().map(|(t, slot)| (*t, i32::try_from(slot + 1).unwrap_or(0))).collect()
+    }
+
     fn add(&mut self, oid: Oid, name: &str) -> SqlResult<()> {
         let Some(table) = self.cat.table_by_oid(oid) else { return Ok(()) };
         let Some(slot) = table.column_index(name) else { return Ok(()) };
@@ -410,7 +438,7 @@ impl Node {
         let column = |(table, slot): Column| cat.table_by_oid(table).and_then(|t| t.columns.get(slot)).filter(|c| !c.dropped);
         match self {
             Node::Column(c) => column(c).is_some(),
-            Node::Default(c) => column(c).is_some_and(|c| c.default.is_some()),
+            Node::Default(c) => column(c).is_some_and(|c| c.written_default().is_some()),
             Node::Sequence(_) | Node::Index(_) => true,
             Node::View(_) | Node::MatView(_) => self.view(cat).is_some(),
             Node::Policy(oid) => cat.policies().any(|p| p.oid == oid),
@@ -488,10 +516,8 @@ impl Node {
         match self {
             Node::Column(_) | Node::Sequence(_) | Node::Index(_) => {}
             Node::Default((table, slot)) => {
-                if let Some(mut def) = txn.catalog().table_by_oid(table).map(|t| (**t).clone()) {
-                    def.columns[slot].default = None;
-                    let name = def.qualified();
-                    txn.catalog_mut().replace_table(&name, def);
+                if let Some(t) = txn.catalog().table_by_oid(table).cloned() {
+                    drop_default(txn, &t.qualified(), &t.columns[slot].name);
                 }
             }
             Node::View(oid) => {

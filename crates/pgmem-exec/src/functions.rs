@@ -12,6 +12,7 @@ use crate::cast::{CoercionContext, can_coerce};
 use crate::eval::{EvalCtx, StatementState};
 use crate::plan::{Expr, Row};
 use crate::session::{QueryResult, SessionEnv};
+use crate::transition::TransitionTables;
 use pgmem_catalog::{ArgMode, Catalog, FuncArg, FuncReturn, FunctionDef, INTERNAL_LANGUAGE, Oid, QualName, SqlBody};
 use pgmem_ir as ir;
 use pgmem_storage::{Locker, Txn};
@@ -319,23 +320,22 @@ pub(crate) fn create_function(cf: &ir::CreateFunction, txn: &mut Txn, env: &Sess
 
 /// Parses and analyzes the SQL-standard body of `def` (`interpret_AS_clause`).
 fn standard_body(body: &ir::StandardBody, def: &FunctionDef, catalog: &Catalog) -> SqlResult<SqlBody> {
-    let (text, is_return) = match body {
-        ir::StandardBody::Return(text) => (text, true),
-        ir::StandardBody::Atomic(text) => (text, false),
-    };
-    let mut statements = pgmem_parse::parse(text).map_err(SqlError::without_position)?;
+    let is_return = matches!(body, ir::StandardBody::Return(_));
+    let mut statements = pgmem_parse::parse(body.text()).map_err(SqlError::without_position)?;
     statements.retain(|s| !matches!(s, ir::Statement::Empty));
     let (arguments, types) = standard_arguments(def);
     for s in &mut statements {
         crate::usertypes::canonicalize_type_names(s, catalog);
         crate::bind::in_body(Some(Rc::clone(&arguments)), || {
             analyze(s, &types, catalog)?;
-            crate::usertypes::qualify_names(s, catalog);
+            crate::fielddeps::expand_body_stars(catalog, s, &types);
+            crate::usertypes::qualify_functions(s, catalog);
+            crate::usertypes::store_relations(s, catalog);
             crate::enum_labels::store_body_constants(catalog, s, &types)
         })
         .map_err(SqlError::without_position)?;
     }
-    Ok(SqlBody { statements, is_return, search_path: catalog.resolved_search_path() })
+    Ok(SqlBody { function: def.name.clone(), statements, is_return, search_path: catalog.resolved_search_path() })
 }
 
 /// Checks that statement `s` of a SQL-standard body, whose parameters have these `types`, can be bound.
@@ -390,7 +390,8 @@ pub(crate) fn bind_statement(binder: &Binder, s: &ir::Statement, purpose: Purpos
 pub(crate) fn standard_arguments(def: &FunctionDef) -> (Rc<BodyArguments>, Vec<Type>) {
     let types = def.input_types();
     let names = def.args.iter().take(types.len()).map(|a| a.name.clone()).collect();
-    (Rc::new(BodyArguments { function: def.name.clone(), names }), types)
+    let function = def.sql_body.as_ref().map_or(&def.name, |b| &b.function).clone();
+    (Rc::new(BodyArguments { function, names }), types)
 }
 
 fn procedure_attribute() -> SqlError {
@@ -538,9 +539,11 @@ pub(crate) fn alter_function(
                     return Err(pgmem_catalog::undefined_schema(&schema));
                 }
                 let inputs = def.input_types();
-                let clash =
-                    catalog.functions().any(|g| g.oid != def.oid && g.schema == schema && g.name == base && g.input_types() == inputs)
-                        || crate::extensions::provided_function(&catalog, &schema, &base, &inputs).is_some();
+                // A new name has to be another one; the schema can be the one it is in.
+                let same = matches!(a, A::RenameTo(_)) && base == def.name;
+                let clash = same
+                    || catalog.functions().any(|g| g.oid != def.oid && g.schema == schema && g.name == base && g.input_types() == inputs)
+                    || crate::extensions::provided_function(&catalog, &schema, &base, &inputs).is_some();
                 if clash {
                     return Err(exists_in_schema(&base, &inputs, &schema));
                 }
@@ -575,14 +578,12 @@ pub(crate) fn alter_function(
         }
     }
     let oid = def.oid;
-    let schema = def.schema.clone();
     let new = QualName::new(&def.schema, &def.name);
+    let renamed = new != QualName::new(&f.schema, &f.name);
+    (def.schema, def.name) = (f.schema.clone(), f.name.clone());
     txn.catalog_mut().put_function(def);
-    if new != QualName::new(&f.schema, &f.name) {
-        crate::body_moves::follow_in_expressions(txn, &f, &new);
-    }
-    if schema != f.schema {
-        crate::body_moves::follow_function(txn, &f, &schema);
+    if renamed {
+        crate::body_moves::rename_functions(txn.catalog_mut(), &[(oid, new)]);
     }
     if let Some(role) = owner {
         crate::roles::set_owner(txn, env, oid, role)?;
@@ -656,10 +657,24 @@ pub(crate) fn find_for_drop(
 
 /// 2BP01 for a `DROP` of `what`, on which `users` depend.
 pub(crate) fn still_used(what: &str, users: &[crate::catalog_views::Dependent]) -> SqlError {
-    let lines: Vec<String> = users.iter().map(crate::catalog_views::Dependent::line).collect();
     SqlError::new(code::DEPENDENT_OBJECTS_STILL_EXIST, format!("cannot drop {what} because other objects depend on it"))
-        .with_detail(lines.join("\n"))
+        .with_detail(crate::ddl::reported(users.iter().map(crate::catalog_views::Dependent::line)))
         .with_hint("Use DROP ... CASCADE to drop the dependent objects too.")
+}
+
+/// [`still_used`] for a statement that drops `count` objects, which names `what` only if there is no other.
+pub(crate) fn still_used_by(what: &str, count: usize, users: &[crate::catalog_views::Dependent]) -> SqlError {
+    let mut e = still_used(what, users);
+    if count > 1 {
+        "cannot drop desired object(s) because other objects depend on them".clone_into(&mut e.message);
+    }
+    e
+}
+
+/// How the lists of what a statement drops name `f`, which can share its name with a relation or type.
+/// No identifier has a NUL.
+pub(crate) fn dropped_name(f: &FunctionDef) -> QualName {
+    QualName::new(&f.schema, &format!("\0{}", f.oid))
 }
 
 /// Drops `functions`, on which nothing depends any more.
@@ -877,18 +892,18 @@ pub fn precedes_text_search(name: &str, cands: &[Arc<FunctionDef>], types: &[Typ
     unknown.clone().any(|(u, b)| string(u) && !string(b)) && unknown.all(|(u, b)| string(u) || !string(b))
 }
 
-/// The columns of `def` as a FROM item, by its declaration.
-pub fn item_columns(def: &FunctionDef) -> Vec<(String, Type)> {
+/// The columns of `def` as a FROM item called `name`, by its declaration.
+fn item_columns(def: &FunctionDef, name: &str) -> Vec<(String, Type)> {
     let outs: Vec<&FuncArg> = def.args.iter().filter(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut)).collect();
     match (&def.ret, outs.as_slice()) {
-        (FuncReturn::Scalar(t), [out]) => vec![(out.name.clone().unwrap_or_else(|| def.name.clone()), t.clone())],
+        (FuncReturn::Scalar(t), [out]) => vec![(out.name.clone().unwrap_or_else(|| name.to_owned()), t.clone())],
         (FuncReturn::Scalar(_), [_, _, ..]) => {
             outs.iter().enumerate().map(|(i, a)| (a.name.clone().unwrap_or_else(|| format!("column{}", i + 1)), a.ty.clone())).collect()
         }
         (FuncReturn::Scalar(Type::Composite(oid)), _) => {
             crate::usertypes::composite_fields(*oid).into_iter().map(|f| (f.name, f.ty)).collect()
         }
-        _ => result_columns(def),
+        _ => result_columns(def, name),
     }
 }
 
@@ -903,10 +918,10 @@ pub(crate) fn declared_columns(
     let item = alias.map_or_else(|| call.name.base().to_owned(), |a| a.name.clone());
     let candidates = catalog.find_functions(&call.name);
     let def = candidates.iter().find(|f| f.input_types().len() == call.args.len()).or_else(|| candidates.first());
-    let mut cols: Vec<(String, Type)> = def.map(|f| item_columns(f)).unwrap_or_default();
+    let mut cols: Vec<(String, Type)> = def.map(|f| item_columns(f, call.name.base())).unwrap_or_default();
     match cols.as_mut_slice() {
         [] => cols.push((item.clone(), Type::Unknown)),
-        [(name, _)] if def.is_some_and(|f| *name == f.name) => name.clone_from(&item),
+        [(name, _)] if def.is_some() && name == call.name.base() => name.clone_from(&item),
         _ => {}
     }
     if ordinality {
@@ -918,11 +933,12 @@ pub(crate) fn declared_columns(
     cols.into_iter().map(|(name, ty)| crate::bind::ScopeCol::new(Some(item.clone()), name, ty)).collect()
 }
 
-/// The columns a set-returning (or table) function yields.
-pub fn result_columns(def: &FunctionDef) -> Vec<(String, Type)> {
+/// The columns a set-returning (or table) function yields when it is called `name`, which can be an
+/// earlier name of the function in a stored definition.
+pub fn result_columns(def: &FunctionDef, name: &str) -> Vec<(String, Type)> {
     match &def.ret {
         FuncReturn::Table(cols) => cols.clone(),
-        FuncReturn::SetOf(t) | FuncReturn::Scalar(t) => vec![(def.name.clone(), t.clone())],
+        FuncReturn::SetOf(t) | FuncReturn::Scalar(t) => vec![(name.to_owned(), t.clone())],
         FuncReturn::EventTrigger | FuncReturn::None => Vec::new(),
     }
 }
@@ -984,28 +1000,41 @@ impl Exec<'_, '_> {
     }
 
     /// Runs one statement with `params` ($1, $2, ... of `types`). It caches its own CTEs and
-    /// subqueries, and collects its own partition row movement and AFTER ROW events: the calling statement's are
+    /// subqueries, and collects its own partition row movement and AFTER trigger events: the calling statement's are
     /// set aside (CTE and subquery ids come from another binder).
     pub fn statement(&mut self, stmt: &ir::Statement, types: &[Type], params: &[Value]) -> SqlResult<QueryResult> {
-        self.body_statement(None, stmt, types, params)
+        self.body_statement(None, Rc::new([]), stmt, types, params)
+    }
+
+    /// [`Self::statement`] of the body of a trigger function, which may read `tables`.
+    pub fn trigger_statement(
+        &mut self,
+        tables: TransitionTables,
+        stmt: &ir::Statement,
+        types: &[Type],
+        params: &[Value],
+    ) -> SqlResult<QueryResult> {
+        self.body_statement(None, tables, stmt, types, params)
     }
 
     /// [`Self::statement`] of the body of a SQL function, which names its `arguments`.
     fn body_statement(
         &mut self,
         arguments: Option<Rc<BodyArguments>>,
+        tables: TransitionTables,
         stmt: &ir::Statement,
         types: &[Type],
         params: &[Value],
     ) -> SqlResult<QueryResult> {
         let state = self.state();
-        let saved = (state.ctes.take(), state.subqueries.take(), state.moved_rows.take(), state.after_rows.take());
-        let result = crate::bind::in_body(arguments, || self.statement_inner(stmt, types, params));
+        let saved = (state.ctes.take(), state.subqueries.take(), state.moved_rows.take(), state.after.take());
+        let result =
+            crate::transition::with_tables(tables, || crate::bind::in_body(arguments, || self.statement_inner(stmt, types, params)));
         let state = self.state();
         *state.ctes.borrow_mut() = saved.0;
         *state.subqueries.borrow_mut() = saved.1;
         *state.moved_rows.borrow_mut() = saved.2;
-        *state.after_rows.borrow_mut() = saved.3;
+        *state.after.borrow_mut() = saved.3;
         result
     }
 
@@ -1121,7 +1150,7 @@ impl StateMark {
         state.ctes.take();
         state.subqueries.take();
         state.moved_rows.take();
-        state.after_rows.take();
+        state.after.take();
     }
 }
 
@@ -1134,6 +1163,7 @@ fn write_statement_once(
     state: &StatementState,
 ) -> SqlResult<QueryResult> {
     let mut catalog = txn.catalog().clone();
+    let stmt = &*crate::stored_names::to_run(stmt, &catalog);
     let ddl = !matches!(
         stmt,
         ir::Statement::Query(_) | ir::Statement::Insert(_) | ir::Statement::Update(_) | ir::Statement::Delete(_) | ir::Statement::Merge(_)
@@ -1156,10 +1186,13 @@ fn write_statement_once(
         binder = binder.with_locker(txn.locker());
     }
     if ddl {
-        crate::ddl_claims::lock_before(stmt, &catalog, txn)?;
+        crate::ddl_claims::lock_before(stmt, &catalog, txn, env)?;
     }
     let top = Level::new(Scope::default());
-    let result = crate::statement::exec_statement(stmt, &binder, &Ctx::new(&top), txn, params, env, state)?;
+    let result = match stmt {
+        ir::Statement::CreateSchema(cs) => crate::session::create_schema(cs, txn, env, state)?,
+        _ => crate::statement::exec_statement(stmt, &binder, &binder.statement_ctx(&top), txn, params, env, state)?,
+    };
     if ddl {
         crate::ddl_claims::lock_created(stmt, &catalog, txn)?;
     }
@@ -1189,7 +1222,7 @@ fn read_query(stmt: &ir::Statement, types: &[Type], params: &[Value], c: &EvalCt
     crate::roles::check_statement(stmt, &catalog, c.env, types)?;
     let binder = function_binder(&catalog, types, params, c.env).with_locker(locker);
     let top = Level::new(Scope::default());
-    let bound = binder.bind_query(q, &Ctx::new(&top))?;
+    let bound = binder.bind_query(q, &binder.statement_ctx(&top))?;
     let ectx = EvalCtx::new(c.txn, params, c.env, c.state);
     let rows = crate::run::run(&bound.rel, &ectx)?;
     Ok(QueryResult { tag: format!("SELECT {}", rows.len()), columns: bound.columns, returns_rows: true, rows, ..Default::default() })
@@ -1211,7 +1244,7 @@ fn run_sql(def: &FunctionDef, args: &[Value], exec: &mut Exec) -> SqlResult<Vec<
         let (arguments, types) = standard_arguments(def);
         let mut last = Vec::new();
         for s in &body.statements {
-            last = exec.body_statement(Some(Rc::clone(&arguments)), s, &types, args)?.rows;
+            last = exec.body_statement(Some(Rc::clone(&arguments)), Rc::new([]), s, &types, args)?.rows;
         }
         return Ok(last);
     }

@@ -2,6 +2,7 @@
 //! into a system catalog, or updated the same row of one. Postgres meets both when it writes the
 //! row; pgmem compares the catalog before and after the statement and claims what is new.
 
+use crate::session::SessionEnv;
 use pgmem_catalog::{Catalog, CatalogName, CatalogRow, Oid, QualName};
 use pgmem_ir::{self as ir, CommentTarget, ObjectType, Statement};
 use pgmem_storage::{Isolation, Txn};
@@ -20,7 +21,7 @@ fn row_key(row: &CatalogRow) -> Key {
 
 /// The names of relations other open transactions have created.
 pub fn relations_in_flight(txn: &Txn, catalog: &Catalog) -> BTreeSet<QualName> {
-    txn.keys_of_others(0, pgmem_catalog::CLASS_NAME_INDEX).iter().filter_map(|k| catalog.relation_name_of(k)).collect()
+    txn.catalog_keys_of_others(pgmem_catalog::CLASS_NAME_INDEX).iter().filter_map(|k| catalog.relation_name_of(k)).collect()
 }
 
 /// A unique violation in a system catalog.
@@ -46,7 +47,12 @@ fn locked_objects(stmt: &Statement, catalog: &Catalog) -> Vec<Oid> {
             ObjectType::Schema => d.names.iter().filter_map(|n| schema(n.base())).collect(),
             _ => Vec::new(),
         },
-        Statement::DropFunction { items, .. } => items.iter().flat_map(|(n, _)| functions(n)).collect(),
+        Statement::DropFunction { items, kind, .. } => {
+            let found = |(name, types): &(ir::ObjectName, Option<Vec<ir::TypeName>>)| {
+                crate::functions::find_for_drop(catalog, name, types.as_deref(), *kind).ok().flatten()
+            };
+            items.iter().filter_map(found).map(|f| f.oid).collect()
+        }
         Statement::AlterType(at) => types(std::slice::from_ref(&at.name)),
         Statement::AlterDomain(ad) => types(std::slice::from_ref(&ad.name)),
         Statement::AlterSchema { name, .. } => schema(name).into_iter().collect(),
@@ -72,8 +78,18 @@ pub fn lock_objects(stmt: &Statement, catalog: &Catalog, txn: &Txn) -> SqlResult
     crate::object_locks::before(stmt, catalog).into_iter().try_for_each(|(oid, mode)| locker.lock(oid, mode))
 }
 
-/// The rows that differ. Renaming a schema updates its own, not those of the objects in it.
+/// The rows that differ. Renaming a schema, function or attribute updates its own, not those of the objects that use it.
 fn updated_rows(before: &Catalog, after: &Catalog) -> BTreeSet<CatalogRow> {
+    let followed = crate::fielddeps::with_field_names_of(before, after);
+    let before = followed.as_ref().unwrap_or(before);
+    let functions = after.renamed_functions(before);
+    if !functions.is_empty() && before.with_schemas_of(after, crate::ddl::rename_schema).is_none() {
+        let mut followed = before.clone();
+        crate::body_moves::rename_functions(&mut followed, &functions);
+        let mut rows = after.updated_rows(&followed);
+        rows.extend(functions.into_iter().map(|(oid, _)| CatalogRow::Object(oid)));
+        return rows;
+    }
     match before.with_schemas_of(after, crate::ddl::rename_schema) {
         None => after.updated_rows(before),
         Some((followed, schemas)) => {
@@ -150,14 +166,28 @@ pub fn claim_created_name(stmt: &Statement, catalog: &Catalog, txn: &Txn) -> Sql
 }
 
 /// The locks and names a DDL statement takes before it runs. One that had to wait is restarted.
-pub fn lock_before(stmt: &Statement, catalog: &Catalog, txn: &Txn) -> SqlResult<()> {
+pub fn lock_before(stmt: &Statement, catalog: &Catalog, txn: &Txn, env: &SessionEnv) -> SqlResult<()> {
     let locker = txn.locker();
     for (oid, mode) in crate::lock_levels::locks_before_name(stmt, catalog) {
         locker.lock(oid, mode)?;
     }
     claim_created_name(stmt, catalog, txn)?;
-    lock_objects(stmt, catalog, txn)?;
+    // `RemoveRelations` locks the relation before what depends on it, its row type too: one that waits for
+    // a user of the relation must not keep that user from the type.
+    let relations_first = matches!(
+        stmt,
+        Statement::Drop(d) if matches!(d.object_type, ObjectType::Table | ObjectType::View | ObjectType::MaterializedView)
+    );
+    if !relations_first {
+        lock_objects(stmt, catalog, txn)?;
+    }
     for (oid, mode) in crate::lock_levels::ddl_locks(stmt, catalog) {
+        locker.lock(oid, mode)?;
+    }
+    if relations_first {
+        lock_objects(stmt, catalog, txn)?;
+    }
+    for (oid, mode) in crate::cascade_locks::locks(stmt, catalog, env) {
         locker.lock(oid, mode)?;
     }
     Ok(())

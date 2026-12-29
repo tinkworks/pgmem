@@ -134,10 +134,14 @@ fn create_from_query(
     let schema = binder.catalog.creation_schema(name)?;
     let base = name.base().to_owned();
     let top = Level::new(Scope::default());
-    let bound = binder.bind_query(query, &Ctx::new(&top))?;
+    let bound = binder.bind_query(query, &binder.statement_ctx(&top))?;
+    if matview && let Some(name) = binder.transition_read.borrow().as_ref() {
+        return Err(SqlError::feature_not_supported(format!("transition table \"{name}\" cannot be referenced in a persistent object")));
+    }
     let search_path = binder.catalog.resolved_search_path();
     let mut stored = query.clone();
     crate::fielddeps::expand_stars(binder.catalog, &mut stored);
+    crate::usertypes::store_relations(&mut stored, binder.catalog);
     let types = if with_data && !matview {
         let mut planned = stored.clone();
         drop_null_arguments(&mut planned);
@@ -150,9 +154,8 @@ fn create_from_query(
     let rows = if with_data { run(&bound.rel, &EvalCtx::new(txn, &[], env, state))? } else { Vec::new() };
     let oid = txn.catalog_mut().alloc_oid();
     let matview = if matview {
-        let columns_seen = crate::catalog_views::columns_seen(binder.catalog, query, &search_path);
         let constants = crate::enum_labels::store_reg_constants(binder.catalog, &mut stored)?;
-        Some(Box::new(MatView { query: stored, constants, search_path, columns_seen, populated: with_data }))
+        Some(Box::new(MatView { query: stored, constants, search_path, populated: with_data }))
     } else {
         None
     };

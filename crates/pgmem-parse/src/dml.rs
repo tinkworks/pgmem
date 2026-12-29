@@ -203,8 +203,9 @@ pub(crate) fn lower_delete(d: sq::Delete) -> SqlResult<Delete> {
     if d.limit.is_some() {
         return Err(SqlError::syntax("syntax error at or near \"LIMIT\""));
     }
-    if !d.tables.is_empty() {
-        return Err(unsupported("this DELETE syntax"));
+    // MySQL's `DELETE t FROM ...`.
+    if let Some(table) = d.tables.first() {
+        return Err(crate::name_start(table).map_or_else(|| unsupported("this DELETE syntax"), crate::syntax_error_at));
     }
     let mut from = match d.from {
         sq::FromTable::WithFromKeyword(items) | sq::FromTable::WithoutKeyword(items) => items,

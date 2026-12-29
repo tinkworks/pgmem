@@ -183,9 +183,10 @@ fn json_of(node: &Node) -> Value {
     Value::Json(node.text().to_owned())
 }
 
-/// Arguments of a variadic "any" function: unknown literals are text.
-fn any_args(args: &[Type]) -> Vec<Type> {
-    args.iter().map(|t| if *t == Type::Unknown { Type::Text } else { t.clone() }).collect()
+/// Arguments of a SQL/JSON constructor whose values are at the positions `value` accepts. Values
+/// of unknown type are text; keys stay unknown, as arguments of a VARIADIC "any" function do.
+fn sql_json_args(args: &[Type], value: impl Fn(usize) -> bool) -> Vec<Type> {
+    args.iter().enumerate().map(|(i, t)| if *t == Type::Unknown && value(i) { Type::Text } else { t.clone() }).collect()
 }
 
 fn is_json(t: &Type) -> bool {
@@ -335,9 +336,9 @@ fn resolve_constructor(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>>
                 return Err(SqlError::datatype_mismatch("could not determine polymorphic type because input has type unknown"));
             }
             if name == "to_jsonb" {
-                resolved(strict("to_jsonb", |a, _| to_jsonb(&a[0])), any_args(args), Type::Jsonb)
+                resolved(strict("to_jsonb", |a, _| to_jsonb(&a[0])), args.to_vec(), Type::Jsonb)
             } else {
-                resolved(strict("to_json", |a, _| Ok(Value::Json(datum_json(&a[0])?))), any_args(args), Type::Json)
+                resolved(strict("to_json", |a, _| Ok(Value::Json(datum_json(&a[0])?))), args.to_vec(), Type::Json)
             }
         }
         "row_to_json" if (n == 1 || n == 2) && matches!(args[0], Type::Record | Type::Composite(_)) => {
@@ -359,19 +360,19 @@ fn resolve_constructor(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>>
                 return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, "argument list must have even number of elements")
                     .with_hint(format!("The arguments of {name}() must consist of alternating keys and values.")));
             }
-            if name == "jsonb_build_object" {
-                resolved(lenient("jsonb_build_object", build_object_b), any_args(args), Type::Jsonb)
-            } else {
-                resolved(lenient("json_build_object", build_object), any_args(args), Type::Json)
+            match name {
+                "jsonb_build_object" => resolved(lenient("jsonb_build_object", build_object_b), args.to_vec(), Type::Jsonb),
+                "json_build_object" => resolved(lenient("json_build_object", build_object), args.to_vec(), Type::Json),
+                _ => resolved(lenient("json_build_object", build_object), sql_json_args(args, |i| i % 2 == 1), Type::Json),
             }
         }
-        "jsonb_build_array" => resolved(lenient("jsonb_build_array", build_array_b), any_args(args), Type::Jsonb),
+        "jsonb_build_array" => resolved(lenient("jsonb_build_array", build_array_b), args.to_vec(), Type::Jsonb),
         "__pgmem_json_array_absent" => resolved(
             lenient("json_array", |a, c| {
                 let kept: Vec<Value> = a.iter().filter(|v| !v.is_null()).cloned().collect();
                 build_array(&kept, c)
             }),
-            any_args(args),
+            sql_json_args(args, |_| true),
             Type::Json,
         ),
         "__pgmem_json_object_absent" => {
@@ -383,7 +384,7 @@ fn resolve_constructor(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>>
                     let kept: Vec<Value> = a.chunks(2).filter(|p| !p[1].is_null()).flat_map(|p| p.to_vec()).collect();
                     build_object(&kept, c)
                 }),
-                any_args(args),
+                sql_json_args(args, |i| i % 2 == 1),
                 Type::Json,
             )
         }
@@ -397,7 +398,8 @@ fn resolve_constructor(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>>
             };
             resolved(strict("is_json", is_json_fn), vec![input, Type::Text, Type::Bool], Type::Bool)
         }
-        "json_build_array" | "__pgmem_json_array" => resolved(lenient("json_build_array", build_array), any_args(args), Type::Json),
+        "json_build_array" => resolved(lenient("json_build_array", build_array), args.to_vec(), Type::Json),
+        "__pgmem_json_array" => resolved(lenient("json_build_array", build_array), sql_json_args(args, |_| true), Type::Json),
         "json_object" | "jsonb_object" if n == 1 || n == 2 => {
             let t = vec![Type::array_of(Type::Text); n];
             if name == "json_object" {
@@ -1395,8 +1397,13 @@ fn json_to_field(v: &J, ty: &Type, typmod: i32) -> SqlResult<Value> {
                 format!("expected JSON array or object for a value of type {}", t.name()),
             ));
         }
-        (J::String(s), t) => crate::cast::cast_value_ctx(Value::Text(s.clone()), t, typmod, false)?,
-        (other, t) => crate::cast::cast_value_ctx(Value::Text(Jsonb::from_value(other.clone())?.to_string()), t, typmod, false)?,
+        (scalar, t) => {
+            let s = match scalar {
+                J::String(s) => s.clone(),
+                other => Jsonb::from_value(other.clone())?.to_string(),
+            };
+            pgmem_types::typmod::input(&s, t, typmod)?
+        }
     })
 }
 

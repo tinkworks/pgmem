@@ -58,6 +58,9 @@ pub(super) struct Printer<'a> {
     pub buf: String,
     indent: i32,
     varprefix: bool,
+    /// The output columns of the query being printed, with the FROM column (item, name) each is, if any.
+    outputs: Vec<(String, Option<(String, String)>)>,
+    in_group_by: bool,
     /// `PRETTYFLAG_PAREN` (`pg_get_viewdef(v, true)` and friends): parentheses only where
     /// precedence needs them.
     pretty: bool,
@@ -276,6 +279,8 @@ impl<'a> Printer<'a> {
             buf: String::new(),
             indent: 0,
             varprefix,
+            outputs: Vec::new(),
+            in_group_by: false,
             pretty: PRETTY.with(std::cell::Cell::get),
             catalog,
             def_path,
@@ -867,7 +872,17 @@ impl<'a> Printer<'a> {
                 let s = self.const_text(ty, *typmod, value.as_deref(), 1);
                 self.push(&s);
             }
-            Node::Var { .. } | Node::Raw { .. } => self.expr(n, false),
+            Node::Var { refname, name, .. } => {
+                // Alone, the name would be that of another output column (`get_variable`).
+                let other = |(output, var): &(String, Option<(String, String)>)| {
+                    output == name && var.as_ref().is_none_or(|(item, column)| item != refname || column != name)
+                };
+                let prefix = self.varprefix || (!self.in_group_by && self.outputs.iter().any(other));
+                let saved = std::mem::replace(&mut self.varprefix, prefix);
+                self.expr(n, false);
+                self.varprefix = saved;
+            }
+            Node::Raw { .. } => self.expr(n, false),
             _ => {
                 let wrap = self.pretty
                     || matches!(n, Node::Func { syntax, .. } if *syntax != Syntax::Grouping)
@@ -986,7 +1001,16 @@ impl<'a> Printer<'a> {
         if super::out_of_stack() {
             return;
         }
-        let saved = (self.indent, self.varprefix);
+        let saved = (self.indent, self.varprefix, std::mem::take(&mut self.in_group_by));
+        let outputs = std::mem::take(&mut self.outputs);
+        if let Body::Select(s) = &q.body {
+            let output = |(i, t): (usize, &Target)| {
+                let name = result_desc.and_then(|d| d.get(i)).unwrap_or(&t.resname).clone();
+                let var = if let Node::Var { refname, name, .. } = &t.expr { Some((refname.clone(), name.clone())) } else { None };
+                (name, var)
+            };
+            self.outputs = s.targets.iter().enumerate().map(output).collect();
+        }
         self.indent = start_indent;
         self.varprefix = q.varprefix;
         self.relations.push(q.has_relations());
@@ -1026,7 +1050,8 @@ impl<'a> Printer<'a> {
             }
         }
         self.relations.pop();
-        (self.indent, self.varprefix) = saved;
+        (self.indent, self.varprefix, self.in_group_by) = saved;
+        self.outputs = outputs;
     }
 
     pub(super) fn shift(&mut self, by: i32) {
@@ -1144,6 +1169,7 @@ impl<'a> Printer<'a> {
             self.keyword(" WHERE ", -INDENT_STD, INDENT_STD, 1);
             self.expr(w, false);
         }
+        self.in_group_by = true;
         if !s.group_items.is_empty() {
             self.keyword(" GROUP BY ", -INDENT_STD, INDENT_STD, 1);
             self.group_items(&s.group_items, &s.group_by, true);
@@ -1156,6 +1182,7 @@ impl<'a> Printer<'a> {
                 self.sortgroup(g);
             }
         }
+        self.in_group_by = false;
         if let Some(h) = &s.having {
             self.keyword(" HAVING ", -INDENT_STD, INDENT_STD, 0);
             self.expr(h, false);

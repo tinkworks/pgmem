@@ -3,16 +3,19 @@
 //! enforcement, DDL), the builtin function library, and the per-connection [`Session`].
 
 pub mod acl;
+mod after_triggers;
 mod agg;
 mod aggregates;
 mod alter_table;
 pub mod bind;
 mod body_moves;
+mod cascade_locks;
 pub mod cast;
 pub mod catalog_views;
 mod cluster;
 mod collation;
 mod column_drop;
+mod constant_users;
 pub mod copy;
 mod copy_rows;
 pub mod ddl;
@@ -57,6 +60,7 @@ mod readers;
 mod rebind;
 pub mod reg;
 mod reindex;
+mod relation_drop;
 mod reloptions;
 pub mod rls;
 pub mod roles;
@@ -70,6 +74,8 @@ pub mod settings;
 mod statement;
 pub mod statistics;
 mod stored_exprs;
+mod stored_names;
+mod transition;
 mod triggers;
 mod tsearch;
 mod typeattrs;
