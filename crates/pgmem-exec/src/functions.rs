@@ -906,8 +906,8 @@ fn item_columns(def: &FunctionDef, name: &str) -> Vec<(String, Type)> {
         (FuncReturn::Scalar(_), [_, _, ..]) => {
             outs.iter().enumerate().map(|(i, a)| (a.name.clone().unwrap_or_else(|| format!("column{}", i + 1)), a.ty.clone())).collect()
         }
-        (FuncReturn::Scalar(Type::Composite(oid)), _) => {
-            crate::usertypes::composite_fields(*oid).into_iter().map(|f| (f.name, f.ty)).collect()
+        (FuncReturn::Scalar(t) | FuncReturn::SetOf(t), _) if let Type::Composite(oid) = t.base() => {
+            crate::usertypes::composite_fields(oid).into_iter().map(|f| (f.name, f.ty)).collect()
         }
         _ => result_columns(def, name),
     }
@@ -1283,15 +1283,20 @@ pub(crate) fn bind_body(def: &FunctionDef, ctx: &EvalCtx) -> Option<(Rel, usize)
     Some((bound.rel, bound.columns.len()))
 }
 
-/// Runs a SQL function body; the rows of its last statement.
-fn run_sql(def: &FunctionDef, args: &[Value], planned: bool, exec: &mut Exec) -> SqlResult<Vec<Row>> {
+/// Runs a SQL function body; the rows of its last statement, and whether their column is the whole result
+/// ([`is_whole_result`]).
+fn run_sql(def: &FunctionDef, args: &[Value], planned: bool, exec: &mut Exec) -> SqlResult<(Vec<Row>, bool)> {
     let (statements, arguments, types) = body_statements(def)?;
     let body = if planned || statements.len() != 1 { Body::Statement } else { Body::of(def) };
-    let mut last = Vec::new();
+    let mut last = QueryResult::default();
     for s in &*statements {
-        last = exec.body_statement(body, arguments.clone(), Rc::new([]), s, &types, args)?.rows;
+        last = exec.body_statement(body, arguments.clone(), Rc::new([]), s, &types, args)?;
     }
-    Ok(last)
+    let whole = match (&def.ret, last.columns.as_slice()) {
+        (FuncReturn::Scalar(t) | FuncReturn::SetOf(t), [column]) => is_whole_result(&column.ty, t),
+        _ => false,
+    };
+    Ok((last.rows, whole))
 }
 
 /// Runs function `def` on `args`: its result rows (one row for a scalar function).
@@ -1352,11 +1357,12 @@ fn run_function_in(def: &FunctionDef, args: &[Value], planned: bool, exec: &mut 
         return Ok(if def.returns_set() { Vec::new() } else { vec![vec![Value::Null]] });
     }
     // Errors inside the body point into the body, not into the calling query.
-    let rows = exec
+    let (rows, whole) = exec
         .for_function(def, |exec| match def.language.as_str() {
-            "plpgsql" => crate::plpgsql::run_function(def, args, exec),
+            // RETURN gives the value itself. The rows of a set have a column for each attribute.
+            "plpgsql" => Ok((crate::plpgsql::run_function(def, args, exec)?, !def.returns_set())),
             INTERNAL_LANGUAGE => match &def.ret {
-                FuncReturn::Scalar(t) => Ok(vec![vec![crate::funcs::range::run_constructor(t, args)?]]),
+                FuncReturn::Scalar(t) => Ok((vec![vec![crate::funcs::range::run_constructor(t, args)?]], true)),
                 _ => Err(SqlError::internal("not a range constructor")),
             },
             _ => run_sql(def, args, planned, exec),
@@ -1374,11 +1380,16 @@ fn run_function_in(def: &FunctionDef, args: &[Value], planned: bool, exec: &mut 
             })]]
         }
         FuncReturn::Scalar(t) => {
-            let v = rows.into_iter().next().and_then(|r| r.into_iter().next()).unwrap_or(Value::Null);
+            let row = rows.into_iter().next().map(|r| if whole { Ok(r) } else { as_composite(def, r, t) }).transpose()?;
+            let v = row.and_then(|r| r.into_iter().next()).unwrap_or(Value::Null);
             vec![vec![crate::cast::cast_value(v, t, -1)?]]
         }
         FuncReturn::SetOf(t) => {
-            rows.into_iter().map(|r| coerce_row(r.into_iter().take(1).collect(), std::slice::from_ref(t))).collect::<SqlResult<_>>()?
+            let one = |r: Row| {
+                let r = if whole { r } else { as_composite(def, r, t)? };
+                coerce_row(r.into_iter().take(1).collect(), std::slice::from_ref(t))
+            };
+            rows.into_iter().map(one).collect::<SqlResult<_>>()?
         }
         FuncReturn::Table(cols) => {
             let types: Vec<Type> = cols.iter().map(|(_, t)| t.clone()).collect();
@@ -1387,6 +1398,39 @@ fn run_function_in(def: &FunctionDef, args: &[Value], planned: bool, exec: &mut 
         // A procedure's output arguments, as its CALL returns them.
         FuncReturn::EventTrigger | FuncReturn::None => rows,
     })
+}
+
+/// Whether the only column of a SQL function's final statement, of type `column`, is the value of the result type `t`
+/// and not its only attribute. Its type decides, as a NULL can be either (`check_sql_fn_retval`).
+fn is_whole_result(column: &Type, t: &Type) -> bool {
+    let Type::Composite(oid) = t.base() else { return true };
+    match column.base() {
+        Type::Record => true,
+        Type::Composite(c) => {
+            c == oid || !matches!(crate::usertypes::composite_fields(oid).as_slice(), [f] if f.ty.base() == column.base())
+        }
+        _ => false,
+    }
+}
+
+/// `row`, a result of a function that returns `t`: a row with a column for each attribute of a composite type as one
+/// value of it (`check_sql_fn_retval`).
+fn as_composite(def: &FunctionDef, row: Row, t: &Type) -> SqlResult<Row> {
+    let Type::Composite(oid) = t.base() else { return Ok(row) };
+    let fields = crate::usertypes::composite_fields(oid);
+    if row.len() != fields.len() && def.language != "sql" {
+        return Ok(row);
+    }
+    if row.len() != fields.len() {
+        let detail = if row.len() < fields.len() { "few" } else { "many" };
+        return Err(SqlError::new(
+            code::INVALID_FUNCTION_DEFINITION,
+            format!("return type mismatch in function declared to return {}", t.name()),
+        )
+        .with_detail(format!("Final statement returns too {detail} columns.")));
+    }
+    let values = row.into_iter().zip(&fields).map(|(v, f)| crate::cast::cast_value(v, &f.ty, f.typmod)).collect::<SqlResult<_>>()?;
+    Ok(vec![Value::Record(oid, values)])
 }
 
 fn function_of(ctx: &EvalCtx, a: &[Value]) -> SqlResult<Arc<FunctionDef>> {

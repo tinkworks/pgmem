@@ -638,19 +638,31 @@ impl Analyzer<'_> {
 
     /// The columns of a function item as the binder has them, with the type of its whole row, and
     /// whether that is its only column.
-    fn function_columns(&self, call: &ir::FunctionCall, alias: Option<&ir::TableAlias>, ordinality: bool) -> (Vec<ScopeCol>, Type, bool) {
+    fn function_columns(
+        &self,
+        item: &ir::TableRef,
+        call: &ir::FunctionCall,
+        alias: Option<&ir::TableAlias>,
+        ordinality: bool,
+    ) -> (Vec<ScopeCol>, Type, bool) {
         let binder = || crate::bind::Binder::new(self.catalog, &self.param_types);
         let items = self.function_items.get_or_init(|| self.root.map(|q| binder().function_items(q)).unwrap_or_default());
         let bound = items.get(&crate::bind::function_item_key(call)).cloned().or_else(|| {
             // A query inside another expression (a policy's) has only the scopes known here.
             let mut scopes: Vec<crate::bind::Scope> = self.levels.iter().map(binder_scope).collect();
             let left = scopes.pop().unwrap_or_default();
-            binder().function_item_columns(call, alias, ordinality, scopes, &left).ok()
+            binder().function_item_columns(item, scopes, &left).ok()
         });
         let cols = bound.unwrap_or_else(|| crate::functions::declared_columns(self.catalog, call, alias, ordinality));
         let whole = cols.iter().find(|c| c.whole_item);
         let (row_type, is_value) = whole.map_or((Type::Record, false), |c| (c.ty.clone(), !c.dropped));
-        let cols = cols.into_iter().filter(|c| !c.dropped).map(|c| ScopeCol::new(&c.name, c.ty, c.typmod)).collect();
+        let shown = cols.into_iter().filter(|c| !c.dropped && !is_unseen(&c.name));
+        // `(f).a` names the attribute as it is called now.
+        let column = |c: crate::bind::ScopeCol| {
+            let attribute = c.attribute_name();
+            ScopeCol { attribute, ..ScopeCol::new(&c.name, c.ty, c.typmod) }
+        };
+        let cols = shown.map(column).collect();
         (cols, row_type, is_value)
     }
 
@@ -698,10 +710,10 @@ impl Analyzer<'_> {
                 let (_, star) = self.push_rte(qualifier, refname.clone(), cols);
                 Built { item: FromItem::Sub { query: Box::new(q), refname, colaliases, lateral: *lateral }, star, rtes: 1 }
             }
-            ir::TableRef::Function { call, alias, lateral, with_ordinality } => {
+            ir::TableRef::Function { call, alias, lateral, with_ordinality, .. } => {
                 let refname = names.pop_front().unwrap_or_default();
                 let node = self.function(call);
-                let (mut cols, row_type, is_value) = self.function_columns(call, alias.as_ref(), *with_ordinality);
+                let (mut cols, row_type, is_value) = self.function_columns(t, call, alias.as_ref(), *with_ordinality);
                 self.settle_names(&mut cols);
                 let colnames = cols.iter().map(|c| c.shown.clone()).collect();
                 let qualifier = alias.as_ref().map_or_else(|| refname.clone(), |a| a.name.clone());

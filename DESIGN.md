@@ -300,8 +300,14 @@ So does a definition that reads an attribute or writes a composite value (`field
 does is known once it is made, so these locks come after the statement ran (`object_locks::after`). If the attributes
 have changed since, it starts over (`Txn::restart_definitions`): its undo log has the rows and the changed tables, and
 the transaction's catalog goes back to what it was before the statement. A statement that truncated or in which a
-function wrote cannot be undone, and goes on to be refused by the merge if its definitions no longer hold. The columns
-of a function in FROM are not looked for (#640).
+function wrote cannot be undone, and goes on to be refused by the merge if its definitions no longer hold.
+
+A function in FROM with a composite result has a column for each attribute. A stored query holds what it calls them by the
+number of the attribute (`ir::ItemColumns`, written by `fielddeps::expand_stars`), as it does for the columns of a relation:
+a rename rewrites nothing, and `fielddeps::readers` finds such a column like `(x).a`.
+
+A definition also locks the relations that its constants name, such as the sequence of `nextval('s')`, in ACCESS SHARE, and
+the drop of a table or column locks the sequences it owns.
 
 Schemas, types, functions and collations are locked like relations, by OID (`pgmem-exec/src/object_locks.rs`): a
 new definition keeps others from dropping what it uses, and waits for one that is dropping it, then

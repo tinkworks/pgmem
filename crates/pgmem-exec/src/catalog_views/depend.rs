@@ -526,7 +526,7 @@ impl<'a> Analyzer<'a> {
                     self.cast(ty, None);
                 }
                 let alias_name = alias.as_ref().map_or_else(|| call.name.base().to_owned(), |a| a.name.clone());
-                let cols = self.function_columns(call, alias.as_ref(), *with_ordinality, &levels);
+                let cols = self.function_columns(t, call, alias.as_ref(), *with_ordinality, &levels);
                 items.push(Item { alias: alias_name, rel: None, cols });
             }
             ir::TableRef::Join { left, right, constraint, alias, .. } => {
@@ -583,6 +583,7 @@ impl<'a> Analyzer<'a> {
     /// before it.
     fn function_columns(
         &self,
+        item: &ir::TableRef,
         call: &ir::FunctionCall,
         alias: Option<&ir::TableAlias>,
         ordinality: bool,
@@ -593,10 +594,15 @@ impl<'a> Analyzer<'a> {
             // Not reached when the whole query was bound: only the scopes known here.
             let mut scopes: Vec<Scope> = levels.iter().map(|items| self.binder_scope(items)).collect();
             let left = scopes.pop().unwrap_or_default();
-            binder().function_item_columns(call, alias, ordinality, scopes, &left).ok()
+            binder().function_item_columns(item, scopes, &left).ok()
         });
         let cols = bound.unwrap_or_else(|| crate::functions::declared_columns(self.catalog, call, alias, ordinality));
-        cols.iter().filter(|c| !c.dropped).map(|c| ItemColumn::new(&c.name, None)).collect()
+        let shown = cols.iter().filter(|c| !c.dropped && !crate::stored_names::is_unseen(&c.name));
+        let column = |c: &ScopeCol| {
+            let item = ItemColumn::new(&c.name, c.attribute.and_then(|a| attribute_column(self.catalog, a)));
+            ItemColumn { now: c.attribute_name().unwrap_or_else(|| c.name.clone()), ..item }
+        };
+        shown.map(column).collect()
     }
 
     /// `items` for the binder. Only the columns of tables have a known type.
@@ -1695,6 +1701,17 @@ fn functions_in<'e>(
         exprs.into_iter().flat_map(|(e, ty)| refs(e, ty).funcs).for_each(|o| push(&mut out, o));
     }
     out
+}
+
+/// The relation column (relation, attnum) that the attribute numbered `id` of the composite or row type `ty` is.
+fn attribute_column(catalog: &Catalog, (ty, id): (Oid, u32)) -> Option<(Oid, i32)> {
+    if let Some(TypeDefKind::Composite { relid, .. }) = catalog.type_by_oid(ty).map(|t| &t.kind) {
+        let kind = &catalog.type_by_oid(ty)?.kind;
+        let place = kind.attributes().iter().position(|(f, dropped)| !dropped && f.id == id)?;
+        return Some((*relid, attnum(place)));
+    }
+    let (relation, _) = rowtype_relation(catalog, ty)?;
+    Some((relation, i32::try_from(id).ok()?))
 }
 
 /// What reads the attributes of composite types that a drop can take: those with a type or collation that

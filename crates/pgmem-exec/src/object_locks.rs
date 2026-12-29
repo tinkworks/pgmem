@@ -10,7 +10,8 @@
 //! runs afterwards.
 
 use crate::catalog_views::{
-    self as views, COLLATION_CLASS_OID, NAMESPACE_CLASS_OID, PROC_CLASS_OID, TYPE_CLASS_OID, rule_objects, trigger_when_users,
+    self as views, COLLATION_CLASS_OID, NAMESPACE_CLASS_OID, PROC_CLASS_OID, TYPE_CLASS_OID, rule_objects, trigger_when_relations,
+    trigger_when_users,
 };
 use crate::lock_levels::{ACCESS_EXCLUSIVE, ACCESS_SHARE, ROW_EXCLUSIVE, SHARE};
 use pgmem_catalog::{Catalog, FuncReturn, Oid, SubtypeDiff, TableDef, TypeDef, TypeDefKind};
@@ -246,6 +247,12 @@ pub(crate) fn after(before: &Catalog, txn: &Txn) -> SqlResult<()> {
             return Err(SqlError::new(code::UNDEFINED_OBJECT, format!("referenced {what} was concurrently dropped")));
         }
     }
+    for oid in uses.relations.difference(&had.relations).filter(|oid| base.relation_by_oid(**oid).is_some()) {
+        txn.lock_relation(*oid, USE)?;
+        if txn.committed_catalog().relation_by_oid(*oid).is_none() {
+            return Err(SqlError::new(code::UNDEFINED_OBJECT, "referenced relation was concurrently dropped"));
+        }
+    }
     composites.into_iter().try_for_each(|oid| lock_attributes(txn, base, oid))
 }
 
@@ -295,11 +302,12 @@ fn kind(catalog: &Catalog, oid: Oid) -> Option<&'static str> {
 #[derive(Default)]
 struct Uses {
     objects: BTreeSet<(Oid, TableLockMode)>,
+    /// The relations that constants name (`nextval('s')`, `'t'::regclass`). What a query reads is locked before.
+    relations: BTreeSet<Oid>,
     /// The tables, views and composite types' relations whose rows are, or are part of, the values of a column
     /// (`CheckAttributeType`) or of a constant.
     rowtypes: BTreeSet<Oid>,
-    /// Those a column of which an expression reads as an attribute (`(x).a`). A column of a function in FROM is not
-    /// among them: a change of the attribute does not find it either (#640), so the merge has to refuse one of the two.
+    /// Those a column of which a definition reads as an attribute (`(x).a`), or as a column of a function in FROM.
     read: BTreeSet<Oid>,
 }
 
@@ -350,6 +358,7 @@ impl Uses {
         for t in defs.triggers().filter(|t| t.parent == 0) {
             let (functions, types) = trigger_when_users(catalog, t);
             let types = types.into_iter().filter_map(|oid| locked(catalog, oid));
+            out.relations.extend(trigger_when_relations(catalog, t).into_iter().filter(|oid| *oid != t.table));
             out.oids(functions.into_iter().chain(types).chain([t.function]));
         }
         out.oids(defs.event_triggers().map(|t| t.function));
@@ -357,8 +366,10 @@ impl Uses {
             out.oids(p.exprs().flat_map(|e| e.pins.functions.iter().map(|(_, oid)| *oid)));
         }
         for r in defs.rules() {
+            out.oids(r.pins.functions.iter().map(|(_, oid)| *oid));
             let types = rule_objects(catalog, r).into_iter().filter_map(|oid| locked(catalog, oid));
-            out.oids(r.pins.functions.iter().map(|(_, oid)| *oid).chain(types));
+            out.oids(types);
+            out.constants(catalog, &r.constants);
         }
         // CHECK constraints, indexes, generated columns, partition keys, statistics objects and policies.
         let exprs = std::cell::RefCell::new(&mut out);
@@ -432,7 +443,10 @@ impl Uses {
                 }
             }
             ir::Leaf::Collation(name) => self.oids(crate::collation::find(catalog, name).ok().flatten()),
-            ir::Leaf::String(s) => self.oids(crate::reg::stored_oid(s).and_then(|oid| locked(catalog, oid))),
+            ir::Leaf::String(s) => match crate::reg::stored_oid(s) {
+                Some(oid) => self.oids(locked(catalog, oid)),
+                None => self.relations.extend(s.parse().ok().filter(|oid| catalog.relation_by_oid(*oid).is_some())),
+            },
             _ => {}
         }
     }
@@ -443,7 +457,13 @@ impl Uses {
 
     fn query(&mut self, catalog: &Catalog, query: &ir::Query, constants: &[Oid]) {
         query.clone().walk_leaves_mut(&mut |leaf| self.leaf(catalog, &leaf));
+        self.constants(catalog, constants);
+    }
+
+    /// What the constants of a query or rule name.
+    fn constants(&mut self, catalog: &Catalog, constants: &[Oid]) {
         self.oids(constants.iter().filter_map(|oid| locked(catalog, *oid)));
+        self.relations.extend(constants.iter().filter(|oid| catalog.relation_by_oid(**oid).is_some()));
     }
 
     fn table(&mut self, catalog: &Catalog, t: &TableDef) {

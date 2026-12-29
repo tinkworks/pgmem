@@ -6,7 +6,7 @@
 
 use crate::bind::{Scope, ScopeCol};
 use pgmem_catalog::{Catalog, Relation, TableDef, ViewDef};
-use pgmem_ir::{self as ir, ObjectName};
+use pgmem_ir::{self as ir, ItemColumns, ObjectName};
 use std::borrow::Cow;
 
 /// Starts the name of a column that the query being bound does not know.
@@ -36,6 +36,32 @@ pub(crate) fn of_item(name: &ObjectName, aliases: &[String]) -> Option<Vec<Strin
     let mut names = name.stored_columns()?.to_vec();
     names.iter_mut().filter(|n| !n.is_empty()).zip(aliases).for_each(|(n, alias)| n.clone_from(alias));
     Some(names)
+}
+
+/// What a query being stored calls the columns of a function in FROM, `cols`. `None` if its result is not composite.
+pub(crate) fn of_function(cols: &[ScopeCol]) -> Option<ItemColumns> {
+    let ty = cols.iter().find_map(|c| c.attribute)?.0;
+    let attributes = cols.iter().filter_map(|c| Some((c.attribute?.1, c.name.clone()))).collect();
+    let ordinality = cols.iter().find(|c| c.attribute.is_none() && !c.dropped).map(|c| c.name.clone());
+    Some(ItemColumns { ty, attributes, ordinality })
+}
+
+/// The scope of a function in FROM for the stored query that calls its columns `names`.
+pub(crate) fn name_function(mut scope: Scope, names: &ItemColumns) -> Scope {
+    for c in scope.cols.iter_mut().filter(|c| !c.dropped) {
+        match c.attribute {
+            Some((_, id)) => {
+                let known = names.attributes.iter().find(|(n, _)| *n == id);
+                c.name = known.map_or_else(|| format!("{UNSEEN}{id}"), |(_, name)| name.clone());
+            }
+            None => {
+                if let Some(name) = &names.ordinality {
+                    c.name.clone_from(name);
+                }
+            }
+        }
+    }
+    Scope::from_cols(scope.cols)
 }
 
 /// The name in `names` of the column in `slot`.

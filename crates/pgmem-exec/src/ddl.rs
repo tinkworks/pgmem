@@ -668,7 +668,7 @@ fn column_view_dependencies(txn: &mut Txn, table: &TableDef, action: &ir::AlterT
                     None => match crate::triggers::column_dependents(txn.catalog(), table, column).first() {
                         Some(t) => Err(SqlError::feature_not_supported("cannot alter type of a column used in a trigger definition")
                             .with_detail(format!("trigger {} on table {} depends on column \"{column}\"", t.name, table.name))),
-                        None => Ok(()),
+                        None => crate::fielddeps::check_retyped(txn.catalog(), crate::catalog_views::rowtype_oid_of(table.oid), column),
                     },
                 },
             }
