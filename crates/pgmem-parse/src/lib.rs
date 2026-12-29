@@ -2380,8 +2380,9 @@ fn map_parser_error(err: &ParserError, sql: &str, positions: &Positions, failed_
         let what = if text.contains("found: DEFERRABLE") { "DEFERRABLE" } else { "INITIALLY" };
         return SqlError::syntax(format!("misplaced {what} clause"));
     }
-    if text.contains("Expected: FROM, found: ")
-        && let Some((token, at)) = after_delete(sql, error_location(&text))
+    let wants_name = text.contains("Expected: identifier, found: ");
+    if (wants_name || text.contains("Expected: FROM, found: "))
+        && let Some((token, at)) = after_delete(sql, error_location(&text), wants_name)
     {
         let e = SqlError::syntax(format!("syntax error at or near \"{token}\""));
         return match positions.at(at) {
@@ -2414,9 +2415,15 @@ fn map_parser_error(err: &ParserError, sql: &str, positions: &Positions, failed_
 }
 
 /// The token after `DELETE`, where Postgres expects `FROM`, and where it starts, when sqlparser
-/// read a list of names there (MySQL's `DELETE t, u FROM ...`) and failed at the token after it, at
-/// `failed` (`None`: the end of the text).
-fn after_delete(sql: &str, failed: Option<sqlparser::tokenizer::Location>) -> Option<(String, sqlparser::tokenizer::Location)> {
+/// read a list of names there (MySQL's `DELETE t, u FROM ...`; a string is a name too) and failed at the
+/// token after it or, as in `DELETE t.*`, after one of its periods and commas, at `failed` (`None`: the
+/// end of the text). `wants_name`: sqlparser wanted a name there. Unless a period or a comma comes before
+/// it, that is the name after `DELETE FROM` or a trigger's `DELETE ON`, and the error is where it says.
+fn after_delete(
+    sql: &str,
+    failed: Option<sqlparser::tokenizer::Location>,
+    wants_name: bool,
+) -> Option<(String, sqlparser::tokenizer::Location)> {
     use sqlparser::tokenizer::{Token, Tokenizer};
     let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize_with_location().ok()?;
     let read: Vec<_> = tokens
@@ -2426,19 +2433,42 @@ fn after_delete(sql: &str, failed: Option<sqlparser::tokenizer::Location>) -> Op
         .collect();
     // Names and the periods and commas between them alternate, back to the keyword.
     let mut first = read.len();
+    let in_list = matches!(read.last()?.token, Token::Period | Token::Comma);
+    if wants_name && !in_list {
+        return None;
+    }
+    if in_list {
+        first -= 1;
+    }
     loop {
         first = first.checked_sub(1)?;
-        if !matches!(read[first].token, Token::Word(_)) {
+        if !matches!(read[first].token, Token::Word(_) | Token::SingleQuotedString(_)) {
             return None;
         }
         let before = first.checked_sub(1)?;
         match &read[before].token {
             Token::Period | Token::Comma => first = before,
             Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("DELETE") => {
-                return Some((read[first].token.to_string(), read[first].span.start));
+                // A list with commas follows other uses of DELETE too: `REFERENCES u ON DELETE CASCADE, 5`.
+                if in_list && !starts_statement(before.checked_sub(1).map(|k| &read[k].token)) {
+                    return None;
+                }
+                return Some((token_sql(&read[first].token), read[first].span.start));
             }
             _ => return None,
         }
+    }
+}
+
+/// Whether a DELETE after the token `before` (`None`: at the start) is a statement, not a column, a
+/// privilege, or the event of a trigger, a rule or a foreign key.
+fn starts_statement(before: Option<&sqlparser::tokenizer::Token>) -> bool {
+    use sqlparser::tokenizer::Token;
+    const KEYWORDS: &[&str] = &["ALSO", "ANALYSE", "ANALYZE", "AS", "ATOMIC", "DO", "EXPLAIN", "INSTEAD", "VERBOSE"];
+    match before {
+        None | Some(Token::SemiColon | Token::LParen | Token::RParen) => true,
+        Some(Token::Word(w)) => w.quote_style.is_none() && KEYWORDS.iter().any(|k| w.value.eq_ignore_ascii_case(k)),
+        Some(_) => false,
     }
 }
 
