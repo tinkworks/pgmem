@@ -75,7 +75,7 @@ fn spec_type(name: &str) -> Type {
         None => (name, false),
     };
     let t = match base {
-        "pg_node_tree" | "anyarray" | "inet" | "pg_lsn" => Type::Text,
+        "pg_node_tree" | "anyarray" | "pg_lsn" => Type::Text,
         "xid" | "cid" => Type::Oid,
         other => Type::from_sql_name(other).unwrap_or(Type::Text),
     };

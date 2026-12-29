@@ -59,7 +59,7 @@ impl Described {
     }
 
     /// The modifier PostgreSQL has (-1: none), its planner if need be. None if pgmem doesn't know.
-    pub(super) fn found(self) -> Option<i32> {
+    pub(crate) fn found(self) -> Option<i32> {
         match self.doubt {
             Doubt::None => Some(self.typmod),
             Doubt::Planner(typmod) => typmod,
@@ -193,7 +193,7 @@ impl ScopeCol {
 }
 
 impl OutCol {
-    pub(super) fn described(&self) -> Described {
+    pub(crate) fn described(&self) -> Described {
         Described { typmod: self.typmod, doubt: self.doubt, origin: (self.table_oid, self.attnum) }
     }
 

@@ -35,6 +35,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - `RowDescription` has the type modifier of `JSON_VALUE` and `JSON_QUERY` with one in `RETURNING`, such as `numeric(5,2)`, and of a field of `ROW(...)` whose item is no plain column: `(ROW(n::numeric(5,1))).f1` (#633). They were described with -1. A view's or `CREATE TABLE AS`'s column made by `JSON_VALUE` or `JSON_QUERY` keeps the modifier too.
 - `(n).*` and `(n).col` of a subquery, `WITH` query, join or transition table use the names of its columns (#650): `WITH n AS (SELECT k FROM t) SELECT (n).* FROM n` named its column `f1`, and `(n).k` failed with `42703`. In a trigger function, `CREATE TABLE AS SELECT (n).* FROM n` takes the columns of the transition table `n`, not those of a table it hides.
 - `CREATE TABLE AS` stores the length or precision that is left of a `CASE` with a constant condition (#650), such as `CASE WHEN true THEN p END`, and of the call of a SQL function that returns its argument.
+- PL/pgSQL: `RETURN QUERY` fails with `42804` `structure of query does not match function result type` when the number of columns, a type or a type modifier differs from the function's result (#647): `SELECT 5` in a function that returns `SETOF bigint`. pgmem converted the values. `pg_stat_activity.client_addr` is an `inet`, not `text`.
 
 ## [0.2.4] - 2026-12-29
 

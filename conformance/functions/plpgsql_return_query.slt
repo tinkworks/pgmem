@@ -1,0 +1,166 @@
+# RETURN QUERY converts nothing: the columns of its query must have the types of the function's result (#647).
+
+statement ok
+CREATE TYPE c2 AS (a int, b varchar(5)); CREATE DOMAIN di AS int; CREATE DOMAIN dc AS c2; CREATE TYPE en AS ENUM ('x'); CREATE TABLE t (a int, b varchar(5)); INSERT INTO t VALUES (1, 'x')
+
+statement ok
+CREATE FUNCTION mk(name text, ret text, query text) RETURNS void LANGUAGE plpgsql AS $$BEGIN EXECUTE format('CREATE FUNCTION %s() RETURNS %s LANGUAGE plpgsql AS %L', name, ret, 'BEGIN RETURN QUERY ' || query || '; END'); END$$
+
+statement ok
+SELECT mk('to_xid', 'SETOF xid', 'SELECT 5'), mk('narrower', 'SETOF int', 'SELECT 5::bigint'), mk('wider', 'SETOF bigint', 'SELECT 5'), mk('dynamic', 'SETOF int', 'EXECUTE ''SELECT 5::bigint'''), mk('no_rows', 'SETOF int', 'SELECT b FROM t WHERE false'), mk('elements', 'SETOF int[]', 'SELECT ARRAY[1::bigint]')
+
+statement error 42804 structure of query does not match function result type
+SELECT * FROM to_xid()
+
+statement error 42804 structure of query does not match function result type
+SELECT * FROM narrower()
+
+statement error 42804 structure of query does not match function result type
+SELECT * FROM wider()
+
+statement error 42804 structure of query does not match function result type
+SELECT * FROM dynamic()
+
+statement error 42804 structure of query does not match function result type
+SELECT * FROM no_rows()
+
+statement error 42804 structure of query does not match function result type
+SELECT * FROM elements()
+
+# The number of columns, and text types
+
+statement ok
+SELECT mk('many', 'SETOF int', 'SELECT 5, 6'), mk('few', 'TABLE (x int, y text)', 'SELECT 5'), mk('vc', 'TABLE (x int, y text)', 'SELECT 5, ''q''::varchar(3)'), mk('literal', 'TABLE (x int, y text)', 'SELECT 5, ''q'' UNION ALL SELECT 6, NULL'), mk('lab', 'SETOF en', 'SELECT ''x''')
+
+statement error 42804 structure of query does not match function result type
+SELECT * FROM many()
+
+statement error 42804 structure of query does not match function result type
+SELECT * FROM few()
+
+statement error 42804 structure of query does not match function result type
+SELECT * FROM vc()
+
+query
+SELECT * FROM literal()
+----
+x:int4 | y:text
+5 | q
+6 | NULL
+
+statement error 42804 structure of query does not match function result type
+SELECT * FROM lab()
+
+# Domains are types of their own; a composite type is its attributes, with their modifiers
+
+statement ok
+SELECT mk('d1', 'SETOF di', 'SELECT 1'), mk('d2', 'SETOF di', 'SELECT 1::di'), mk('d3', 'SETOF int', 'SELECT 1::di'), mk('c_mod', 'SETOF c2', 'SELECT 1, ''q''::varchar'), mk('c_ok', 'SETOF c2', 'SELECT 1, ''q''::varchar(5)'), mk('c_row', 'SETOF c2', 'SELECT ROW(1, ''q'')::c2'), mk('c_domain', 'SETOF dc', 'SELECT 1, ''q''::varchar(5)'), mk('c_null', 'SETOF t', 'SELECT a, NULL FROM t')
+
+statement error 42804 structure of query does not match function result type
+SELECT * FROM d1()
+
+query
+SELECT * FROM d2()
+----
+d2:int4
+1
+
+statement error 42804 structure of query does not match function result type
+SELECT * FROM d3()
+
+statement error 42804 structure of query does not match function result type
+SELECT * FROM c_mod()
+
+query
+SELECT * FROM c_ok()
+----
+a:int4 | b:varchar
+1 | q
+
+statement error 42804 structure of query does not match function result type
+SELECT * FROM c_row()
+
+query
+SELECT * FROM c_domain()
+----
+a:int4 | b:varchar
+1 | q
+
+statement error 42804 structure of query does not match function result type
+SELECT * FROM c_null()
+
+# A variable has its declared modifier, not as a value of USING, and COALESCE that of what the planner leaves
+
+statement ok
+CREATE FUNCTION vars() RETURNS SETOF c2 LANGUAGE plpgsql AS $$DECLARE v varchar(5) := 'k'; BEGIN RETURN QUERY SELECT 1, v; RETURN QUERY SELECT a, coalesce(b, NULL) FROM t; END$$; CREATE FUNCTION using_var() RETURNS SETOF c2 LANGUAGE plpgsql AS $$DECLARE v varchar(5) := 'k'; BEGIN RETURN QUERY EXECUTE 'SELECT 2, $1' USING v; END$$
+
+query
+SELECT * FROM vars()
+----
+a:int4 | b:varchar
+1 | k
+1 | x
+
+statement error 42804 structure of query does not match function result type
+SELECT * FROM using_var()
+
+# OUT arguments
+
+statement ok
+CREATE FUNCTION o1(OUT x int, OUT y text) RETURNS SETOF record LANGUAGE plpgsql AS $$BEGIN RETURN QUERY SELECT 1, 2; END$$; CREATE FUNCTION o2(OUT x int) RETURNS SETOF int LANGUAGE plpgsql AS $$BEGIN RETURN QUERY SELECT 2::bigint; END$$
+
+statement error 42804 structure of query does not match function result type
+SELECT * FROM o1()
+
+statement error 42804 structure of query does not match function result type
+SELECT * FROM o2()
+
+# RETURNING: what a refused one wrote is undone
+
+statement ok
+SELECT mk('ins', 'SETOF t', 'INSERT INTO t VALUES (2, ''y'') RETURNING *'), mk('ins_bad', 'SETOF int', 'INSERT INTO t VALUES (3, ''z'') RETURNING b')
+
+query
+SELECT * FROM ins()
+----
+a:int4 | b:varchar
+2 | y
+
+statement error 42804 structure of query does not match function result type
+SELECT * FROM ins_bad()
+
+query
+SELECT count(*) FROM t
+----
+count:int8
+2
+
+# A handler catches it, and the rows before it stay
+
+statement ok
+CREATE FUNCTION h() RETURNS SETOF int LANGUAGE plpgsql AS $$BEGIN RETURN NEXT 1; BEGIN RETURN QUERY SELECT 'a'::text; EXCEPTION WHEN datatype_mismatch THEN RETURN NEXT 2; END; RETURN QUERY SELECT 3; END$$
+
+query
+SELECT * FROM h()
+----
+h:int4
+1
+2
+3
+
+# System views: client_addr is an inet
+
+statement ok
+SELECT mk('addr', 'SETOF inet', 'SELECT client_addr FROM pg_stat_activity WHERE false'), mk('rels', 'SETOF pg_class', 'SELECT * FROM pg_class WHERE relname = ''t''')
+
+query
+SELECT * FROM addr()
+----
+addr:inet
+
+query
+SELECT relname FROM rels()
+----
+relname:name
+t
+
