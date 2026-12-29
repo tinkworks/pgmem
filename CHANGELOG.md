@@ -8,6 +8,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
+- `pg_stat_ssl` (#469): one row per session, `ssl` false, as pgmem has no TLS.
 - `pgmem --version` (and `-V`) prints `pgmem` and the version, and exits with 0.
 - `pg_terminate_backend(pid [, timeout])` ends a session (#467); it returned `false`. The session's locks are free when it returns if the session was idle, and the client gets `FATAL 57P01` and is disconnected. `DROP DATABASE ... WITH (FORCE)` ends sessions the same way.
 - `idle_in_transaction_session_timeout` ends a session that is idle in a transaction for longer, with `FATAL 25P03` (#467), also an embedded one.
@@ -56,6 +57,10 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- `information_schema.columns` lists the columns of `pg_catalog` and `information_schema` (#469): filter by `table_schema`, as on PostgreSQL. `identity_cycle` is `NO`, not NULL, for a column that is no identity. The `yes_or_no` columns of `information_schema` are described as `varchar(3)` (type modifier 7), its time stamps as `timestamptz(2)`.
+- A deferred foreign key broken by a `DELETE` or `UPDATE` of the referenced table names that side (`update or delete on table "p" violates ...`) (#469), also when a rollback to a savepoint undid the row that mended it, and when the referencing row came later.
+- `pg_advisory_unlock` and `pg_advisory_unlock_shared` warn (`01000`) about a lock the session does not hold (#469).
+- A binary `jsonb` or `jsonpath` of an unknown version fails with `XX000`, not `22P03`, and a binary infinite `numeric` has the display scale 32 that PostgreSQL sends (#469).
 - `DEFERRABLE` and `NOT DEFERRABLE` in `BEGIN`, `START TRANSACTION`, `SET TRANSACTION` and `SET SESSION CHARACTERISTICS AS TRANSACTION` (#468); they failed with `42601`. `transaction_deferrable` shows it. `SET SESSION CHARACTERISTICS` sets every mode it names, not only the first, and a malformed `SET [LOCAL | SESSION] TRANSACTION` or `SET SESSION CHARACTERISTICS` is a syntax error.
 - The implicit transaction of a multi-statement query or a pipeline keeps the isolation level and access mode it started with (#468): `SET default_transaction_isolation = 'serializable'; BEGIN` in one query stays `read committed`. Statements after a `COMMIT` in the query share an implicit transaction again: a later error rolls them back. A `BEGIN` whose isolation level or `DEFERRABLE` is refused after a query (`25001`) rolls back the implicit transaction; it stayed open.
 - `to_timestamp` and `to_date` read a template as PostgreSQL does (#466), with the parser `.datetime(template)` uses: ISO weeks (`IYYY-IW-ID`), `CC` with `YY`, `W`, `FX`, separators and fields of the wrong width, and PostgreSQL's errors for fields that contradict each other, mixed calendars and times such as `24:00`.
