@@ -7,7 +7,6 @@
 
 // Not every helper is used by every module.
 #[allow(dead_code)]
-mod snapshot_catalog;
 mod support;
 
 mod agg_distinct;
@@ -178,6 +177,7 @@ mod setnow;
 mod settings_fidelity;
 mod skip_notices;
 mod smoke;
+mod snapshot_catalog;
 mod stack_depth;
 mod startup_settings;
 mod string_agg;
