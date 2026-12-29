@@ -42,8 +42,11 @@ impl ConstantTypes {
 }
 
 impl Binder<'_> {
-    /// Notes `e`, a column of the operand of a UNION, as read as `ty` if it is a string constant.
+    /// Notes `e`, a column of the operand of a UNION, as read as `ty` if it is a string constant or `NULL`.
     pub(crate) fn note_constant(&self, e: &plan::Expr, ty: &Type) {
+        if matches!(e, plan::Expr::Const(Value::Text(_) | Value::Null)) {
+            self.note_constant_read(ty);
+        }
         if let plan::Expr::Const(Value::Text(s)) = e {
             self.note_written(ty);
             if let Some(types) = &self.constant_types {
