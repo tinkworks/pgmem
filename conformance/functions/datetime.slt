@@ -717,3 +717,132 @@ Y | 0 | 0 | 3 | 0
 Y,YYY | 0,000 | 0,000 | 0,003 | 0,250
 CC | 00 | 00 | 00 | 02
 FMCC | 0 | 0 | 0 | 2
+
+# The fields of an interval have a sign, and its month and day can be 0
+query
+SELECT to_char(interval '-1 year -44 mons', 'YYYY'), to_char(interval '-250 years', 'CC'), to_char(interval '-5 mons', 'MM'), to_char(interval '1 year', 'MM'), to_char(interval '-3 days -5 hours', 'DD HH24')
+----
+to_char:text | to_char:text | to_char:text | to_char:text | to_char:text
+-0004 | -02 | -05 | 00 | -3 -05
+
+query
+SELECT f, to_char(interval '-1 year -44 mons', f), to_char(interval '-250 years', f), to_char(interval '-5 mons', f), to_char(interval '1 year', f), to_char(interval '0', f), to_char(interval '-3 days -5 hours', f), to_char(interval '-13:02:03.456789', f), to_char(interval '400 days 100 hours', f), to_char(interval '-1234 years -11 mons -40 days -30:59:59.5', f), to_char(interval '-12:00:00.005', f), to_char(interval '-1000 years', f) FROM unnest(ARRAY['YYYY', 'FMYYYY', 'YYYYth', 'YYY', 'YY', 'Y', 'Y,YYY', 'CC', 'FMCC', 'CCth', 'MM', 'FMMM', 'MMTH', 'DD', 'FMDD', 'DDth']) WITH ORDINALITY u(f, n) ORDER BY n
+----
+f:text | to_char:text | to_char:text | to_char:text | to_char:text | to_char:text | to_char:text | to_char:text | to_char:text | to_char:text | to_char:text | to_char:text
+YYYY | -0004 | -0250 | 0000 | 0001 | 0000 | 0000 | 0000 | 0000 | -1234 | 0000 | -1000
+FMYYYY | -4 | -250 | 0 | 1 | 0 | 0 | 0 | 0 | -1234 | 0 | -1000
+YYYYth | -0004th | -0250th | 0000th | 0001st | 0000th | 0000th | 0000th | 0000th | -1234th | 0000th | -1000th
+YYY | -004 | -250 | 000 | 001 | 000 | 000 | 000 | 000 | -234 | 000 | 0000
+YY | -04 | -50 | 00 | 01 | 00 | 00 | 00 | 00 | -34 | 00 | 000
+Y | -4 | 0 | 0 | 1 | 0 | 0 | 0 | 0 | -4 | 0 | 0
+Y,YYY | 0,-04 | 0,-250 | 0,000 | 0,001 | 0,000 | 0,000 | 0,000 | 0,000 | -1,-234 | 0,000 | -1,000
+CC | 00 | -02 | 00 | 00 | 00 | 00 | 00 | 00 | -12 | 00 | -10
+FMCC | 0 | -2 | 0 | 0 | 0 | 0 | 0 | 0 | -12 | 0 | -10
+CCth | 00th | -02nd | 00th | 00th | 00th | 00th | 00th | 00th | -12th | 00th | -10th
+MM | -08 | 00 | -05 | 00 | 00 | 00 | 00 | 00 | -11 | 00 | 00
+FMMM | -8 | 0 | -5 | 0 | 0 | 0 | 0 | 0 | -11 | 0 | 0
+MMTH | -08TH | 00TH | -05TH | 00TH | 00TH | 00TH | 00TH | 00TH | -11TH | 00TH | 00TH
+DD | 00 | 00 | 00 | 00 | 00 | -3 | 00 | 400 | -40 | 00 | 00
+FMDD | 0 | 0 | 0 | 0 | 0 | -3 | 0 | 400 | -40 | 0 | 0
+DDth | 00th | 00th | 00th | 00th | 00th | -3rd | 00th | 400th | -40th | 00th | 00th
+
+query
+SELECT f, to_char(interval '-1 year -44 mons', f), to_char(interval '-250 years', f), to_char(interval '-5 mons', f), to_char(interval '1 year', f), to_char(interval '0', f), to_char(interval '-3 days -5 hours', f), to_char(interval '-13:02:03.456789', f), to_char(interval '400 days 100 hours', f), to_char(interval '-1234 years -11 mons -40 days -30:59:59.5', f), to_char(interval '-12:00:00.005', f), to_char(interval '-1000 years', f) FROM unnest(ARRAY['HH24', 'FMHH24', 'HH24th', 'HH12', 'FMHH12', 'HH', 'MI', 'FMMI', 'MIth', 'SS', 'FMSS', 'SSth', 'MS', 'FMMS', 'MSth', 'US', 'FMUS', 'USth', 'SSSS', 'SSSSSth', 'AM', 'p.m.']) WITH ORDINALITY u(f, n) ORDER BY n
+----
+f:text | to_char:text | to_char:text | to_char:text | to_char:text | to_char:text | to_char:text | to_char:text | to_char:text | to_char:text | to_char:text | to_char:text
+HH24 | 00 | 00 | 00 | 00 | 00 | -05 | -13 | 100 | -30 | -12 | 00
+FMHH24 | 0 | 0 | 0 | 0 | 0 | -5 | -13 | 100 | -30 | -12 | 0
+HH24th | 00th | 00th | 00th | 00th | 00th | -05th | -13th | 100th | -30th | -12th | 00th
+HH12 | 12 | 12 | 12 | 12 | 12 | -05 | -01 | 04 | -06 | 012 | 12
+FMHH12 | 12 | 12 | 12 | 12 | 12 | -5 | -1 | 4 | -6 | 12 | 12
+HH | 12 | 12 | 12 | 12 | 12 | -05 | -01 | 04 | -06 | 012 | 12
+MI | 00 | 00 | 00 | 00 | 00 | 00 | -02 | 00 | -59 | 00 | 00
+FMMI | 0 | 0 | 0 | 0 | 0 | 0 | -2 | 0 | -59 | 0 | 0
+MIth | 00th | 00th | 00th | 00th | 00th | 00th | -02nd | 00th | -59th | 00th | 00th
+SS | 00 | 00 | 00 | 00 | 00 | 00 | -03 | 00 | -59 | 00 | 00
+FMSS | 0 | 0 | 0 | 0 | 0 | 0 | -3 | 0 | -59 | 0 | 0
+SSth | 00th | 00th | 00th | 00th | 00th | 00th | -03rd | 00th | -59th | 00th | 00th
+MS | 000 | 000 | 000 | 000 | 000 | 000 | -456 | 000 | -500 | -05 | 000
+FMMS | 000 | 000 | 000 | 000 | 000 | 000 | -456 | 000 | -500 | -05 | 000
+MSth | 000th | 000th | 000th | 000th | 000th | 000th | -456th | 000th | -500th | -05th | 000th
+US | 000000 | 000000 | 000000 | 000000 | 000000 | 000000 | -456789 | 000000 | -500000 | -05000 | 000000
+FMUS | 000000 | 000000 | 000000 | 000000 | 000000 | 000000 | -456789 | 000000 | -500000 | -05000 | 000000
+USth | 000000th | 000000th | 000000th | 000000th | 000000th | 000000th | -456789th | 000000th | -500000th | -05000th | 000000th
+SSSS | 0 | 0 | 0 | 0 | 0 | -18000 | -46923 | 360000 | -111599 | -43200 | 0
+SSSSSth | 0th | 0th | 0th | 0th | 0th | -18000th | -46923rd | 360000th | -111599th | -43200th | 0th
+AM | AM | AM | AM | AM | AM | AM | AM | AM | AM | AM | AM
+p.m. | a.m. | a.m. | a.m. | a.m. | a.m. | a.m. | a.m. | a.m. | a.m. | a.m. | a.m.
+
+query
+SELECT f, to_char(interval '-1 year -44 mons', f), to_char(interval '-250 years', f), to_char(interval '-5 mons', f), to_char(interval '1 year', f), to_char(interval '0', f), to_char(interval '-3 days -5 hours', f), to_char(interval '-13:02:03.456789', f), to_char(interval '400 days 100 hours', f), to_char(interval '-1234 years -11 mons -40 days -30:59:59.5', f), to_char(interval '-12:00:00.005', f), to_char(interval '-1000 years', f) FROM unnest(ARRAY['Q', 'Qth', 'RM', 'rm', 'FMRM', 'DDD', 'FMDDD', 'DDDth', 'WW', 'FMWW', 'WWth', 'W', 'Wth']) WITH ORDINALITY u(f, n) ORDER BY n
+----
+f:text | to_char:text | to_char:text | to_char:text | to_char:text | to_char:text | to_char:text | to_char:text | to_char:text | to_char:text | to_char:text | to_char:text
+Q | -2 | (empty) | -1 | (empty) | (empty) | (empty) | (empty) | (empty) | -3 | (empty) | (empty)
+Qth | -2nd | (empty) | -1st | (empty) | (empty) | (empty) | (empty) | (empty) | -3rd | (empty) | (empty)
+RM | V    | I    | VIII | XII  | (empty) | (empty) | (empty) | (empty) | II   | (empty) | I   
+rm | v    | i    | viii | xii  | (empty) | (empty) | (empty) | (empty) | ii   | (empty) | i   
+FMRM | V | I | VIII | XII | (empty) | (empty) | (empty) | (empty) | II | (empty) | I
+DDD | -1680 | -90000 | -150 | 360 | 000 | -03 | 000 | 400 | -444610 | 000 | -360000
+FMDDD | -1680 | -90000 | -150 | 360 | 0 | -3 | 0 | 400 | -444610 | 0 | -360000
+DDDth | -1680th | -90000th | -150th | 360th | 000th | -03rd | 000th | 400th | -444610th | 000th | -360000th
+WW | -239 | -12856 | -20 | 52 | 01 | 01 | 01 | 58 | -63514 | 01 | -51427
+FMWW | -239 | -12856 | -20 | 52 | 1 | 1 | 1 | 58 | -63514 | 1 | -51427
+WWth | -239th | -12856th | -20th | 52nd | 01st | 01st | 01st | 58th | -63514th | 01st | -51427th
+W | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 58 | -4 | 1 | 1
+Wth | 1st | 1st | 1st | 1st | 1st | 1st | 1st | 58th | -4th | 1st | 1st
+
+# PostgreSQL runs its calendar arithmetic on the fields
+query
+SELECT f, to_char(interval '-1 year -44 mons', f), to_char(interval '-250 years', f), to_char(interval '-5 mons', f), to_char(interval '1 year', f), to_char(interval '0', f), to_char(interval '-3 days -5 hours', f), to_char(interval '-13:02:03.456789', f), to_char(interval '400 days 100 hours', f), to_char(interval '-1234 years -11 mons -40 days -30:59:59.5', f), to_char(interval '-12:00:00.005', f), to_char(interval '-1000 years', f) FROM unnest(ARRAY['IYYY', 'FMIYYY', 'IYYYth', 'IYY', 'IY', 'I', 'IDDD', 'FMIDDD', 'IW', 'IWth', 'J', 'Jth']) WITH ORDINALITY u(f, n) ORDER BY n
+----
+f:text | to_char:text | to_char:text | to_char:text | to_char:text | to_char:text | to_char:text | to_char:text | to_char:text | to_char:text | to_char:text | to_char:text
+IYYY | -0005 | -0251 | -001 | 0000 | -001 | -001 | -001 | 0001 | -1235 | -001 | -1001
+FMIYYY | -5 | -251 | -1 | 0 | -1 | -1 | -1 | 1 | -1235 | -1 | -1001
+IYYYth | -0005th | -0251st | -001st | 0000th | -001st | -001st | -001st | 0001st | -1235th | -001st | -1001st
+IYY | -005 | -251 | -01 | 000 | -01 | -01 | -01 | 001 | -235 | -01 | -001
+IY | -05 | -51 | -1 | 00 | -1 | -1 | -1 | 01 | -35 | -1 | -01
+I | -5 | -1 | -1 | 0 | -1 | -1 | -1 | 1 | -5 | -1 | -1
+IDDD | 089 | 336 | 178 | 333 | 331 | 328 | 331 | 003 | -45 | 331 | 335
+FMIDDD | 89 | 336 | 178 | 333 | 331 | 328 | 331 | 3 | -45 | 331 | 335
+IW | 13 | 48 | 26 | 48 | 48 | 47 | 48 | 01 | -5 | 48 | 48
+IWth | 13th | 48th | 26th | 48th | 48th | 47th | 48th | 01st | -5th | 48th | 48th
+J | 1719323 | 1629718 | 1720875 | 1721394 | 1721028 | 1721025 | 1721028 | 1721428 | 1269943 | 1721028 | 1355786
+Jth | 1719323rd | 1629718th | 1720875th | 1721394th | 1721028th | 1721025th | 1721028th | 1721428th | 1269943rd | 1721028th | 1355786th
+
+# Nothing that needs a date
+statement error 22007 invalid format specification for an interval value
+SELECT to_char(interval '1 mon 1 day', 'AD')
+
+statement error 22007 invalid format specification for an interval value
+SELECT to_char(interval '1 mon 1 day', 'a.d.')
+
+statement error 22007 invalid format specification for an interval value
+SELECT to_char(interval '1 mon 1 day', 'Month')
+
+statement error 22007 invalid format specification for an interval value
+SELECT to_char(interval '1 mon 1 day', 'mon')
+
+statement error 22007 invalid format specification for an interval value
+SELECT to_char(interval '1 mon 1 day', 'Day')
+
+statement error 22007 invalid format specification for an interval value
+SELECT to_char(interval '1 mon 1 day', 'dy')
+
+statement error 22007 invalid format specification for an interval value
+SELECT to_char(interval '1 mon 1 day', 'D')
+
+statement error 22007 invalid format specification for an interval value
+SELECT to_char(interval '1 mon 1 day', 'ID')
+
+statement error 22007 invalid format specification for an interval value
+SELECT to_char(interval '1 mon 1 day', 'TZ')
+
+statement error 22007 invalid format specification for an interval value
+SELECT to_char(interval '1 mon 1 day', 'TZH')
+
+statement error 22007 invalid format specification for an interval value
+SELECT to_char(interval '1 mon 1 day', 'TZM')
+
+statement error 22007 invalid format specification for an interval value
+SELECT to_char(interval '1 mon 1 day', 'OF')
+
