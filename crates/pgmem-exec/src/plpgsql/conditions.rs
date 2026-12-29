@@ -65,6 +65,7 @@ const CONDITIONS: &[(&str, &str)] = &[
     ("datatype_mismatch", "42804"),
     ("wrong_object_type", "42809"),
     ("invalid_column_reference", "42P10"),
+    ("invalid_schema_definition", "42P15"),
     ("invalid_table_definition", "42P16"),
     ("invalid_object_definition", "42P17"),
     ("insufficient_resources", "53000"),

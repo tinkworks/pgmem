@@ -7,6 +7,8 @@
 //! - Comparisons do not associate (`%nonassoc '<' '>' '=' ...`): `a = b = c` is a syntax error.
 //! - `NOT` and `CASE` are reserved words, never the name of a column. sqlparser tries them as one
 //!   when what follows does not parse, which turned its recursion limit into a syntax error.
+//! - `CREATE` and `GRANT` are reserved words, an alias only after `AS`: after a view's query they start
+//!   the next element of a `CREATE SCHEMA`.
 
 use sqlparser::ast::{BinaryOperator, ColumnOption, DataType, Expr, GranteesType, Ident, ObjectNamePart, Statement, UnaryOperator};
 use sqlparser::dialect::{Dialect, PostgreSqlDialect, Precedence};
@@ -30,6 +32,10 @@ const BASE: PostgreSqlDialect = PostgreSqlDialect {};
 /// Methods without arguments that say whether the dialect has a feature.
 macro_rules! delegate_flags {
     ($($name:ident)*) => { $(fn $name(&self) -> bool { BASE.$name() })* };
+}
+
+fn starts_schema_element(kw: &Keyword) -> bool {
+    matches!(kw, Keyword::CREATE | Keyword::GRANT)
 }
 
 fn is_comparison(op: &BinaryOperator) -> bool {
@@ -164,11 +170,11 @@ impl Dialect for PgDialect {
     }
 
     fn is_column_alias(&self, kw: &Keyword, parser: &mut Parser) -> bool {
-        BASE.is_column_alias(kw, parser)
+        !starts_schema_element(kw) && BASE.is_column_alias(kw, parser)
     }
 
     fn is_select_item_alias(&self, explicit: bool, kw: &Keyword, parser: &mut Parser) -> bool {
-        BASE.is_select_item_alias(explicit, kw, parser)
+        explicit || self.is_column_alias(kw, parser)
     }
 
     fn is_table_factor(&self, kw: &Keyword, parser: &mut Parser) -> bool {
@@ -176,11 +182,11 @@ impl Dialect for PgDialect {
     }
 
     fn is_table_alias(&self, kw: &Keyword, parser: &mut Parser) -> bool {
-        BASE.is_table_alias(kw, parser)
+        !starts_schema_element(kw) && BASE.is_table_alias(kw, parser)
     }
 
     fn is_table_factor_alias(&self, explicit: bool, kw: &Keyword, parser: &mut Parser) -> bool {
-        BASE.is_table_factor_alias(explicit, kw, parser)
+        explicit || self.is_table_alias(kw, parser)
     }
 
     fn supports_string_literal_column_alias(&self, explicit: bool) -> bool {
