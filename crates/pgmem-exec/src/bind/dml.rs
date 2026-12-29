@@ -575,7 +575,7 @@ impl Binder<'_> {
                         items.insert(super::expr_key(expr), cols.collect());
                     }
                     for (fe, name, ty) in fields {
-                        let described = self.describe_field(item.as_deref(), &t, &name, &fe, &rctx);
+                        let described = self.describe_field(expr, item.as_deref(), &t, &name, &fe, &rctx);
                         exprs.push(fe);
                         let mut col = OutCol::new(name, ty);
                         col.describe(described);

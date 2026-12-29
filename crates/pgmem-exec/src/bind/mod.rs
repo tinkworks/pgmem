@@ -567,6 +567,8 @@ pub struct Binder<'a> {
     last_collation: Cell<collate::Collation>,
     /// The type modifier and source column of the expression bound last.
     described: Cell<describe::Described>,
+    /// The same of each item of the `ROW(...)` bound last.
+    row_items: RefCell<Vec<describe::Described>>,
     /// The SQL function whose body is bound: its name and its arguments' names (`None`: unnamed).
     /// A name that is no column can be one of them.
     arguments: Option<Rc<BodyArguments>>,
@@ -679,6 +681,7 @@ impl<'a> Binder<'a> {
             collation: Cell::new(collate::Collation::None),
             last_collation: Cell::new(collate::Collation::None),
             described: Cell::default(),
+            row_items: RefCell::default(),
             constant_types: None,
             constants_read: RefCell::new(None),
             checks_constants: false,

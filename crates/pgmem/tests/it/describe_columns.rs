@@ -143,6 +143,62 @@ fn expressions_whose_parts_agree() {
     ]);
 }
 
+/// The modifier of the `RETURNING` type.
+#[test]
+fn sql_json_query_functions() {
+    check(&[
+        (
+            "SELECT JSON_VALUE('{\"a\":1.5}', '$.a' RETURNING numeric(5,2)), JSON_QUERY('\"ab\"', '$' RETURNING varchar(5) OMIT QUOTES)",
+            "327686, 9",
+        ),
+        (
+            "SELECT JSON_VALUE(j, '$.a' RETURNING varchar(5) DEFAULT 'x' ON EMPTY DEFAULT 'y' ON ERROR), JSON_QUERY(j, '$' RETURNING char(4)) FROM m",
+            "9, 8",
+        ),
+        (
+            "SELECT JSON_VALUE(j, '$.a'), JSON_VALUE(j, '$.a' RETURNING numeric), JSON_QUERY(j, '$.a'), JSON_EXISTS(j, '$.a') FROM m",
+            "-1, -1, -1, -1",
+        ),
+        // Not what an argument has.
+        ("SELECT JSON_VALUE(j, '$.a' PASSING n AS x), JSON_QUERY(j, '$.a' PASSING v AS x) FROM m", "-1, -1"),
+        (
+            "SELECT JSON_VALUE(j, '$.a' RETURNING numeric(5,2))::numeric(5,2), JSON_VALUE(j, '$.a' RETURNING numeric(5,2)) + 1 FROM m",
+            "327686, -1",
+        ),
+        ("SELECT s.x FROM (SELECT JSON_VALUE(j, '$.a' RETURNING numeric(5,2)) AS x FROM m) s", "327686"),
+        ("SELECT coalesce(JSON_VALUE(j, '$.a' RETURNING numeric(10,2)), n) FROM m", "655366"),
+    ]);
+}
+
+/// A view and `CREATE TABLE AS` store the modifiers that Describe gives.
+#[test]
+fn stored_modifiers_of_json_and_row_fields() {
+    let (_db, mut c) = setup();
+    c.batch_execute(SCHEMA).expect("schema");
+    let query = "SELECT JSON_VALUE(j, '$.a' RETURNING numeric(5,2)) AS a, JSON_QUERY(j, '$' RETURNING char(4)) AS b,
+        JSON_QUERY(j, '$' RETURNING numeric(4,1)) AS c, (ROW(n::numeric(5,1))).f1 AS d FROM m";
+    c.batch_execute(&format!("CREATE VIEW jv AS {query}; CREATE TABLE jt AS {query}")).expect("create");
+    assert_eq!(described(&mut c, query), "327686, 8, 262149, 327685");
+    assert_eq!(described(&mut c, "SELECT * FROM jv"), "327686 jv.1, 8 jv.2, 262149 jv.3, 327685 jv.4");
+    assert_eq!(described(&mut c, "SELECT * FROM jt"), "327686 jt.1, 8 jt.2, 262149 jt.3, 327685 jt.4");
+}
+
+/// The modifier of the item, whatever it is.
+#[test]
+fn fields_of_row_constructors() {
+    check(&[
+        ("SELECT (ROW(n::numeric(5,1))).f1, (ROW(n::numeric(5,1))).* FROM m", "327685, 327685"),
+        ("SELECT (ROW(n, v, i, n + 1, v::varchar(2))).* FROM m", "655366, 9, -1, -1, 6"),
+        ("SELECT (ROW(1, v::varchar(2))).f2, (ROW(v::varchar(2), 1)).f2, ((n, b::char(2))).f2 FROM m", "6, -1, 6"),
+        ("SELECT (ROW(coalesce(n, n), (SELECT v FROM m), a[1], (c).q)).* FROM m", "655366, 9, 524295, 7"),
+        // The row bound last is another one.
+        ("SELECT (ROW(v, ROW(n), (ROW(b, n)).f1)).* FROM m", "9, -1, 8"),
+        ("SELECT (ROW(v, ROW(n), (ROW(b, n)).f1)).f1 FROM m", "9"),
+        ("SELECT (ROW(n, v)::pair).p, (ROW(n, v)::pair).* FROM m", "393221, 393221, 7"),
+        ("UPDATE m SET n = 1 RETURNING (ROW(v, n::numeric(5,1))).f2, (ROW(v, n)).f1", "327685, 9"),
+    ]);
+}
+
 #[test]
 fn fields_and_whole_rows() {
     check(&[

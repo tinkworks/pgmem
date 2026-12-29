@@ -224,7 +224,7 @@ impl Binder<'_> {
             | ir::Expr::Case { .. }
             | ir::Expr::Array(_)
             | ir::Expr::Subscript { .. } => return,
-            ir::Expr::Function(f) if matches!(f.name.0.as_slice(), [n] if matches!(n.as_str(), "coalesce" | "greatest" | "least" | "nullif")) =>
+            ir::Expr::Function(f) if matches!(f.name.0.as_slice(), [n] if matches!(n.as_str(), "coalesce" | "greatest" | "least" | "nullif" | "__pgmem_json_value" | "__pgmem_json_query")) =>
             {
                 return;
             }
@@ -319,9 +319,15 @@ impl Binder<'_> {
         found && e.is_constant()
     }
 
-    /// The field `name` of a value of type `row`, bound to `field`. That of the whole row of the FROM item
-    /// `item` (`(t).a`) is the item's column.
-    pub(super) fn describe_field(&self, item: Option<&str>, row: &Type, name: &str, field: &Expr, ctx: &Ctx) -> Described {
+    /// The field `name` of `e`, the expression bound last: a value of type `row`. The field is bound to `field`.
+    /// That of the whole row of the FROM item `item` (`(t).a`) is the item's column.
+    pub(super) fn describe_field(&self, e: &ir::Expr, item: Option<&str>, row: &Type, name: &str, field: &Expr, ctx: &Ctx) -> Described {
+        if matches!(e, ir::Expr::Row(_)) {
+            // f1, f2, ...: the modifier that the parser has for the item, which the planner doesn't change.
+            let at = name.strip_prefix('f').and_then(|n| n.parse::<usize>().ok()?.checked_sub(1));
+            let part = at.and_then(|i| self.row_items.borrow().get(i).copied());
+            return part.unwrap_or_default().without_origin().as_parsed();
+        }
         if let Type::Composite(oid) = row.base() {
             let fields = crate::usertypes::composite_fields(oid);
             let Some(at) = fields.iter().position(|f| f.name == name) else { return Described::default() };

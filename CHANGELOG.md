@@ -31,6 +31,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - An `INSERT` or `UPDATE` through a view `WITH CHECK OPTION` fails on a constant error in the view's condition, such as `a > 1 / 0`, also when it writes no row, and before one in `RETURNING` or `ON CONFLICT` (#632), as in PostgreSQL.
 - PL/pgSQL: `INTO` a `%ROWTYPE` or `record` variable that finds no row gives it a row of NULLs, not NULL (#664): a function that returns it returns `(,)`, and a field of the `record` is NULL (it failed with `55000`).
 - `numeric` and `jsonb` input takes at most 131072 digits before the decimal point (#661): `1e200000` fails with `22003` `value overflows numeric format`, and `1e1000000000` no longer computes a billion digits. A number too large in a `jsonpath` fails with the same error, not `42601`.
+- `RowDescription` has the type modifier of `JSON_VALUE` and `JSON_QUERY` with one in `RETURNING`, such as `numeric(5,2)`, and of a field of `ROW(...)` whose item is no plain column: `(ROW(n::numeric(5,1))).f1` (#633). They were described with -1. A view's or `CREATE TABLE AS`'s column made by `JSON_VALUE` or `JSON_QUERY` keeps the modifier too.
 
 ## [0.2.4] - 2026-12-29
 
