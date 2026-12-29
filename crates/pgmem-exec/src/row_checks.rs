@@ -103,7 +103,7 @@ impl RowChecks {
         for t in &self.0 {
             let Some(def) = txn.catalog().table_by_oid(t.table) else { continue };
             for con in t.foreign_keys.iter().filter_map(|n| def.constraints.iter().find(|c| c.name == *n)) {
-                if let Some((_, violation)) = fk_orphan(txn, def, con, true)? {
+                if let Some(violation) = fk_orphan(txn, def, con)? {
                     return Err(violation);
                 }
             }

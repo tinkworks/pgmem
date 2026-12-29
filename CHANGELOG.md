@@ -6,8 +6,16 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ## [Unreleased]
 
+### Added
+
+- `pg_stat_ssl` (#469): one row per session, `ssl` false, as pgmem has no TLS.
+
 ### Fixed
 
+- `information_schema.columns` lists the columns of `pg_catalog` and `information_schema` (#469): filter by `table_schema`, as on PostgreSQL. `identity_cycle` is `NO`, not NULL, for a column that is no identity. The `yes_or_no` columns of `information_schema` are described as `varchar(3)` (type modifier 7), its time stamps as `timestamptz(2)`.
+- A deferred foreign key broken by a `DELETE` or `UPDATE` of the referenced table names that side (`update or delete on table "p" violates ...`) (#469), also when a rollback to a savepoint undid the row that mended it, and when the referencing row came later.
+- `pg_advisory_unlock` and `pg_advisory_unlock_shared` warn (`01000`) about a lock the session does not hold (#469).
+- A binary `jsonb` or `jsonpath` of an unknown version fails with `XX000`, not `22P03`, and a binary infinite `numeric` has the display scale 32 that PostgreSQL sends (#469).
 - `DEFERRABLE` and `NOT DEFERRABLE` in `BEGIN`, `START TRANSACTION`, `SET TRANSACTION` and `SET SESSION CHARACTERISTICS AS TRANSACTION` (#468); they failed with `42601`. `transaction_deferrable` shows it. `SET SESSION CHARACTERISTICS` sets every mode it names, not only the first, and a malformed `SET [LOCAL | SESSION] TRANSACTION` or `SET SESSION CHARACTERISTICS` is a syntax error.
 - The implicit transaction of a multi-statement query or a pipeline keeps the isolation level and access mode it started with (#468): `SET default_transaction_isolation = 'serializable'; BEGIN` in one query stays `read committed`. Statements after a `COMMIT` in the query share an implicit transaction again: a later error rolls them back. A `BEGIN` whose isolation level or `DEFERRABLE` is refused after a query (`25001`) rolls back the implicit transaction; it stayed open.
 - `pg_get_viewdef`: in the recursive term of a view's CTE, a literal compared with one of its columns has the type of the whole non-recursive term (#646): after `SELECT d ... UNION ALL SELECT ts ...` a timestamp printed as a `date`, without its time. A set operation in parentheses without clauses of its own prints as an operand, not as a subquery.

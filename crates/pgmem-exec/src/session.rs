@@ -1270,7 +1270,7 @@ impl Session {
         }
         for d in state.deferred.take() {
             // One check covers all the rows of its table; each event is its own.
-            if matches!(d, Deferred::Trigger(_)) || !self.pending.contains(&d) {
+            if !matches!(d, Deferred::Check { .. }) || !self.pending.contains(&d) {
                 self.pending.push(d);
             }
         }
@@ -1288,7 +1288,7 @@ impl Session {
             .iter()
             .filter_map(|d| match d {
                 Deferred::Trigger(e) => Some(e.table),
-                Deferred::Check { .. } => None,
+                Deferred::Check { .. } | Deferred::Referenced(_) => None,
             })
             .collect()
     }

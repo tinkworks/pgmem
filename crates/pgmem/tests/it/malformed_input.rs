@@ -79,3 +79,16 @@ fn regression_an_aggregate_adds_each_row_before_it_evaluates_the_next() {
                || ' ' || string_agg(i::text, ',' order by i desc) filter (where i <> 2) from generate_series(1, 3) as i";
     assert_eq!(text_value(&mut c, sql).as_deref(), Some("3,2,1 1,2,3 3,1"));
 }
+
+#[test]
+fn an_unknown_version_of_binary_jsonb_or_jsonpath_is_an_internal_error() {
+    let (_db, mut c) = setup();
+    for (sql, message) in [
+        ("select $1::jsonb is null", "unsupported jsonb version number 2"),
+        ("select $1::jsonpath is null", "unsupported jsonpath version number: 2"),
+    ] {
+        let e = expect_code(c.query(sql, &[&Raw(b"\x02{}".to_vec())]), "XX000");
+        assert_eq!(e.as_db_error().map(postgres::error::DbError::message), Some(message));
+    }
+    assert_eq!(text_value(&mut c, "select 1").as_deref(), Some("1"));
+}
