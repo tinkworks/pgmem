@@ -10,13 +10,15 @@
 use crate::bind::{Binder, BodyArguments, Ctx, Level, Purpose, Scope};
 use crate::cast::{CoercionContext, can_coerce};
 use crate::eval::{EvalCtx, StatementState};
-use crate::plan::{Expr, Row};
+use crate::fold::Body;
+use crate::plan::{Expr, Rel, Row};
 use crate::session::{QueryResult, SessionEnv};
 use crate::transition::TransitionTables;
 use pgmem_catalog::{ArgMode, Catalog, FuncArg, FuncReturn, FunctionDef, INTERNAL_LANGUAGE, Oid, QualName, SqlBody};
 use pgmem_ir as ir;
 use pgmem_storage::{Locker, Txn};
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
+use std::borrow::Cow;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -1003,23 +1005,27 @@ impl Exec<'_, '_> {
     /// subqueries, and collects its own partition row movement and AFTER trigger events: the calling statement's are
     /// set aside (CTE and subquery ids come from another binder).
     pub fn statement(&mut self, stmt: &ir::Statement, types: &[Type], params: &[Value]) -> SqlResult<QueryResult> {
-        self.body_statement(None, Rc::new([]), stmt, types, params)
+        self.body_statement(Body::Statement, None, Rc::new([]), stmt, types, params)
     }
 
-    /// [`Self::statement`] of the body of a trigger function, which may read `tables`.
-    pub fn trigger_statement(
+    /// [`Self::statement`] of the body of a PL/pgSQL function, which may read `tables` if it is a
+    /// trigger function; `expression`: the statement is `SELECT` and an expression of the function.
+    pub(crate) fn plpgsql_statement(
         &mut self,
         tables: TransitionTables,
+        expression: bool,
         stmt: &ir::Statement,
         types: &[Type],
         params: &[Value],
     ) -> SqlResult<QueryResult> {
-        self.body_statement(None, tables, stmt, types, params)
+        let body = if expression { Body::Expression } else { Body::Statement };
+        self.body_statement(body, None, tables, stmt, types, params)
     }
 
     /// [`Self::statement`] of the body of a SQL function, which names its `arguments`.
     fn body_statement(
         &mut self,
+        body: Body,
         arguments: Option<Rc<BodyArguments>>,
         tables: TransitionTables,
         stmt: &ir::Statement,
@@ -1027,10 +1033,14 @@ impl Exec<'_, '_> {
         params: &[Value],
     ) -> SqlResult<QueryResult> {
         let state = self.state();
+        let constants = state.cte_constants.take();
         let saved = (state.ctes.take(), state.subqueries.take(), state.moved_rows.take(), state.after.take());
+        let outer = state.body.replace(body);
         let result =
             crate::transition::with_tables(tables, || crate::bind::in_body(arguments, || self.statement_inner(stmt, types, params)));
         let state = self.state();
+        state.body.set(outer);
+        *state.cte_constants.borrow_mut() = constants;
         *state.ctes.borrow_mut() = saved.0;
         *state.subqueries.borrow_mut() = saved.1;
         *state.moved_rows.borrow_mut() = saved.2;
@@ -1148,6 +1158,7 @@ impl StateMark {
         state.deferred.borrow_mut().truncate(self.deferred);
         state.routed_leaf.set(self.routed_leaf);
         state.ctes.take();
+        state.cte_constants.take();
         state.subqueries.take();
         state.moved_rows.take();
         state.after.take();
@@ -1224,7 +1235,7 @@ fn read_query(stmt: &ir::Statement, types: &[Type], params: &[Value], c: &EvalCt
     let top = Level::new(Scope::default());
     let bound = binder.bind_query(q, &binder.statement_ctx(&top))?;
     let ectx = EvalCtx::new(c.txn, params, c.env, c.state);
-    let rows = crate::run::run(&bound.rel, &ectx)?;
+    let rows = crate::run::run_query(bound.rel, &ectx)?;
     Ok(QueryResult { tag: format!("SELECT {}", rows.len()), columns: bound.columns, returns_rows: true, rows, ..Default::default() })
 }
 
@@ -1238,33 +1249,49 @@ fn input_names(def: &FunctionDef) -> Vec<(String, Type)> {
         .collect()
 }
 
-/// Runs a SQL function body; the rows of its last statement.
-fn run_sql(def: &FunctionDef, args: &[Value], exec: &mut Exec) -> SqlResult<Vec<Row>> {
+/// The statements of a SQL function, the names its body has for its arguments and their types.
+type BodyStatements<'a> = (Cow<'a, [ir::Statement]>, Option<Rc<BodyArguments>>, Vec<Type>);
+
+/// The statements of the SQL function `def`, with its arguments as parameters: the names that a
+/// SQL-standard body has for them, and their types.
+fn body_statements(def: &FunctionDef) -> SqlResult<BodyStatements<'_>> {
     if let Some(body) = &def.sql_body {
         let (arguments, types) = standard_arguments(def);
-        let mut last = Vec::new();
-        for s in &body.statements {
-            last = exec.body_statement(Some(Rc::clone(&arguments)), Rc::new([]), s, &types, args)?.rows;
-        }
-        return Ok(last);
+        return Ok((Cow::Borrowed(&body.statements), Some(arguments), types));
     }
-    let names = input_names(def);
-    let text = crate::plpgsql::substitute(&def.body, &names.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>());
-    let stmts = pgmem_parse::parse(&text)?;
-    let types: Vec<Type> = names.iter().map(|(_, t)| t.clone()).collect();
+    let (names, types): (Vec<String>, Vec<Type>) = input_names(def).into_iter().unzip();
+    let mut statements = pgmem_parse::parse(&crate::plpgsql::substitute(&def.body, &names))?;
+    statements.retain(|s| !matches!(s, ir::Statement::Empty));
+    Ok((Cow::Owned(statements), None, types))
+}
+
+/// The query that is the whole body of the SQL function `def`, bound, and its number of columns. None
+/// if it is something else, does not bind, or the current user may not call the function.
+pub(crate) fn bind_body(def: &FunctionDef, ctx: &EvalCtx) -> Option<(Rel, usize)> {
+    let catalog = ctx.txn.catalog();
+    crate::roles::check_execute(catalog, ctx.env, def).ok()?;
+    let (statements, arguments, types) = body_statements(def).ok()?;
+    let [ir::Statement::Query(q)] = &*statements else { return None };
+    // The binder takes the names of the arguments when it is made.
+    let bind = || function_binder(catalog, &types, &[], ctx.env).bind_query(q, &Ctx::new(&Level::new(Scope::default())));
+    let bound = crate::transition::with_tables(Rc::new([]), || crate::bind::in_body(arguments, bind)).ok()?;
+    Some((bound.rel, bound.columns.len()))
+}
+
+/// Runs a SQL function body; the rows of its last statement.
+fn run_sql(def: &FunctionDef, args: &[Value], planned: bool, exec: &mut Exec) -> SqlResult<Vec<Row>> {
+    let (statements, arguments, types) = body_statements(def)?;
+    let body = if planned || statements.len() != 1 { Body::Statement } else { Body::of(def) };
     let mut last = Vec::new();
-    for s in &stmts {
-        if matches!(s, ir::Statement::Empty) {
-            continue;
-        }
-        last = exec.statement(s, &types, args)?.rows;
+    for s in &*statements {
+        last = exec.body_statement(body, arguments.clone(), Rc::new([]), s, &types, args)?.rows;
     }
     Ok(last)
 }
 
 /// Runs function `def` on `args`: its result rows (one row for a scalar function).
 pub fn run_function(def: &FunctionDef, args: &[Value], exec: &mut Exec) -> SqlResult<Vec<Row>> {
-    in_function_env(def, exec, |exec| run_function_in(def, args, exec))
+    in_function_env(def, exec, |exec| run_function_in(def, args, false, exec))
 }
 
 /// Runs `f` (the body of `def`) in the function's environment (`fmgr_security_definer`):
@@ -1313,7 +1340,8 @@ pub fn in_function_env<R>(def: &FunctionDef, exec: &mut Exec, f: impl FnOnce(&mu
     }
 }
 
-fn run_function_in(def: &FunctionDef, args: &[Value], exec: &mut Exec) -> SqlResult<Vec<Row>> {
+/// `planned`: the statements of a SQL function are planned for `args` in any case.
+fn run_function_in(def: &FunctionDef, args: &[Value], planned: bool, exec: &mut Exec) -> SqlResult<Vec<Row>> {
     let _guard = enter_call()?;
     if def.strict && args.iter().any(Value::is_null) {
         return Ok(if def.returns_set() { Vec::new() } else { vec![vec![Value::Null]] });
@@ -1326,7 +1354,7 @@ fn run_function_in(def: &FunctionDef, args: &[Value], exec: &mut Exec) -> SqlRes
                 FuncReturn::Scalar(t) => Ok(vec![vec![crate::funcs::range::run_constructor(t, args)?]]),
                 _ => Err(SqlError::internal("not a range constructor")),
             },
-            _ => run_sql(def, args, exec),
+            _ => run_sql(def, args, planned, exec),
         })
         .map_err(SqlError::without_position)?;
     let coerce_row = |row: Row, types: &[Type]| -> SqlResult<Row> {
@@ -1367,17 +1395,36 @@ fn function_of(ctx: &EvalCtx, a: &[Value]) -> SqlResult<Arc<FunctionDef>> {
 
 /// `Expr::Call` implementation of a scalar user function (argument 0 is its OID).
 pub fn call_scalar(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
+    scalar(a, false, ctx)
+}
+
+/// [`call_scalar`] of a SQL function that PostgreSQL does not inline because of its arguments.
+pub(crate) fn call_scalar_planned(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
+    scalar(a, true, ctx)
+}
+
+fn scalar(a: &[Value], planned: bool, ctx: &EvalCtx) -> SqlResult<Value> {
     let def = function_of(ctx, a)?;
-    let mut exec = Exec::Read(ctx);
-    let rows = run_function(&def, &a[1..], &mut exec)?;
+    let rows = in_function_env(&def, &mut Exec::Read(ctx), |exec| run_function_in(&def, &a[1..], planned, exec))?;
     Ok(rows.into_iter().next().and_then(|r| r.into_iter().next()).unwrap_or(Value::Null))
 }
 
+/// A set-returning user function: argument 0 is its OID.
+pub(crate) const USER_SRF: crate::plan::Srf = crate::plan::Srf { name: "user function", f: call_set };
+
 /// Function-scan implementation of a set-returning user function (argument 0 is its OID).
 pub fn call_set(a: &[Value], ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
+    set(a, false, ctx)
+}
+
+/// [`call_set`] of a SQL function that PostgreSQL does not inline because of its arguments.
+pub(crate) fn call_set_planned(a: &[Value], ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
+    set(a, true, ctx)
+}
+
+fn set(a: &[Value], planned: bool, ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let def = function_of(ctx, a)?;
-    let mut exec = Exec::Read(ctx);
-    run_function(&def, &a[1..], &mut exec)
+    in_function_env(&def, &mut Exec::Read(ctx), |exec| run_function_in(&def, &a[1..], planned, exec))
 }
 
 /// An OUT or INOUT argument of a CALL: its position among the arguments, and the column of the

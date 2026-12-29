@@ -934,11 +934,14 @@ impl Session {
                 Statement::Execute { name, args } => {
                     let (p, values) = self.prepared_with(name, args)?;
                     // Only the plan is made: what runs next is not a generic plan because of it.
-                    self.generic_plan = false;
+                    let generic = std::mem::take(&mut self.generic_plan)
+                        || self.env().setting("plan_cache_mode").is_some_and(|m| m.eq_ignore_ascii_case("force_generic_plan"));
+                    self.check_plan(&p.stmt, &p.param_types, if generic { &[] } else { &values })?;
                     self.plan_of(&p.stmt, &p.param_types, &values, true)?
                 }
                 stmt => {
                     let types = self.describe_lenient(&self.next_catalog().0, stmt, param_types)?.param_types;
+                    self.check_plan(stmt, &types, params)?;
                     self.plan_of(stmt, &types, params, false)?
                 }
             };
@@ -955,6 +958,21 @@ impl Session {
             rows: lines.into_iter().map(|l| vec![value(l)]).collect(),
             ..Default::default()
         })
+    }
+
+    /// Fails as PostgreSQL's planner does on `stmt` with these parameters (none for a generic plan).
+    fn check_plan(&mut self, stmt: &Statement, types: &[Type], params: &[Value]) -> SqlResult<()> {
+        let _ctx = pgmem_types::context::enter(self.format_context());
+        let (catalog, _) = self.next_catalog();
+        let env = self.env();
+        let state = StatementState::default();
+        let Some(txn) = self.txn.as_ref() else { return Ok(()) };
+        let binder = Binder::new(&catalog, types);
+        let top = Level::new(Scope::default());
+        let planned = crate::statement::plan_statement(stmt, &binder, &Ctx::new(&top), txn, params, &env, &state);
+        // An immutable function of the user's may have raised some.
+        self.pending_notices.extend(state.notices.take());
+        planned.map(drop)
     }
 
     /// The plan of a statement run with `values`; `prepared`: it may be a generic plan.

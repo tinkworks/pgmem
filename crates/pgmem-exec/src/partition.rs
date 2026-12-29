@@ -1451,13 +1451,17 @@ pub(crate) fn exec_insert(
     let mut stripped = i.clone();
     stripped.returning.clear();
     stripped.on_conflict = None;
-    let plan = crate::bind::bind_insert(binder, &stripped, ctx)?;
-    let full = if i.returning.is_empty() { None } else { Some(crate::bind::bind_insert(binder, i, ctx)?) };
-    let columns = full.as_ref().map_or_else(Vec::new, |p| p.returning_cols.clone());
-    if full.is_none() && i.on_conflict.is_some() {
-        // The clause is the partitioned table's: its errors and the locks on that table's indexes.
-        crate::bind::bind_insert(binder, &clauses_of(i), ctx)?;
+    let mut plan = crate::bind::bind_insert(binder, &stripped, ctx)?;
+    let mut full = if i.returning.is_empty() && i.on_conflict.is_none() { None } else { Some(crate::bind::bind_insert(binder, i, ctx)?) };
+    // The ON CONFLICT is the partitioned table's: its errors and the locks on that table's indexes.
+    if let Some(full) = &mut full {
+        crate::fold::insert(full, &EvalCtx::new(txn, params, env, state))?;
+        full.check_arbiter()?;
     }
+    if copy.is_none() {
+        crate::fold::insert(&mut plan, &EvalCtx::new(txn, params, env, state))?;
+    }
+    let columns = full.as_ref().map_or_else(Vec::new, |p| p.returning_cols.clone());
     // The columns ON CONFLICT DO UPDATE sets: it fires the UPDATE triggers too.
     let set_columns: Option<Vec<String>> = match &i.on_conflict {
         Some(ir::OnConflict { action: ir::ConflictAction::Update { assignments, .. }, .. }) => {
@@ -1531,12 +1535,9 @@ pub(crate) fn exec_update(
 ) -> SqlResult<QueryResult> {
     // RETURNING bound over the root (its columns, system columns, FROM, old / new): moved rows
     // are evaluated against it, with their FROM row.
-    let (columns, returning) = if u.returning.is_empty() {
-        (Vec::new(), Vec::new())
-    } else {
-        let plan = crate::bind::bind_update(binder, u, ctx)?;
-        (plan.returning_cols, plan.returning)
-    };
+    let mut plan = crate::bind::bind_update(binder, u, ctx)?;
+    crate::fold::update(&mut plan, &EvalCtx::new(txn, params, env, state))?;
+    let (columns, returning) = (plan.returning_cols, plan.returning);
     let alias = u.alias.clone().unwrap_or_else(|| u.table.base().to_owned());
     let set_columns: Vec<String> = u.assignments.iter().flat_map(|a| a.columns.iter().filter_map(|c| c.first().cloned())).collect();
     crate::triggers::root_statement(txn, root, Event::Update, TriggerTiming::Before, Some(&set_columns), env, state)?;
@@ -1807,7 +1808,9 @@ pub(crate) fn exec_delete(
     env: &SessionEnv,
     state: &StatementState,
 ) -> SqlResult<QueryResult> {
-    let columns = if d.returning.is_empty() { Vec::new() } else { crate::bind::bind_delete(binder, d, ctx)?.returning_cols };
+    let mut plan = crate::bind::bind_delete(binder, d, ctx)?;
+    crate::fold::delete(&mut plan, &EvalCtx::new(txn, params, env, state))?;
+    let columns = plan.returning_cols;
     let alias = d.alias.clone().unwrap_or_else(|| d.table.base().to_owned());
     crate::triggers::root_statement(txn, root, Event::Delete, TriggerTiming::Before, None, env, state)?;
     let (hint, _) = crate::partition_prune::dml_hints(

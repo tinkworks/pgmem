@@ -698,13 +698,18 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
 
     /// Runs one SQL statement (variables substituted).
     fn run_sql(&mut self, text: &str) -> SqlResult<crate::session::QueryResult> {
+        self.run_text(text, false)
+    }
+
+    /// [`Self::run_sql`]; `expression`: the statement is `SELECT` and an expression of the function.
+    fn run_text(&mut self, text: &str, expression: bool) -> SqlResult<crate::session::QueryResult> {
         let (sql, types, values) = self.substitute(text)?;
         let mut stmts = pgmem_parse::parse(&sql)?;
         if stmts.len() != 1 {
             return Err(SqlError::syntax(format!("syntax error at or near \"{sql}\"")));
         }
         let stmt = stmts.remove(0);
-        let r = self.exec.trigger_statement(Rc::clone(&self.transitions), &stmt, &types, &values)?;
+        let r = self.exec.plpgsql_statement(Rc::clone(&self.transitions), expression, &stmt, &types, &values)?;
         self.row_count = row_count(&r);
         Ok(r)
     }
@@ -743,7 +748,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
 
     /// Evaluates an expression: its value and type.
     fn eval_typed(&mut self, expr: &str) -> SqlResult<(Value, Type)> {
-        let r = self.run_sql(&format!("SELECT {expr}"))?;
+        let r = self.run_text(&format!("SELECT {expr}"), true)?;
         let ty = r.columns.first().map_or(Type::Unknown, |c| c.ty.clone());
         if r.columns.len() > 1 {
             return Err(SqlError::syntax(format!("query \"SELECT {expr}\" returned {} columns", r.columns.len())));
@@ -1303,7 +1308,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
         if stmts.len() != 1 {
             return Err(SqlError::syntax("cannot insert multiple commands into a prepared statement"));
         }
-        let r = self.exec.trigger_statement(Rc::clone(&self.transitions), &stmts.remove(0), &types, &values)?;
+        let r = self.exec.plpgsql_statement(Rc::clone(&self.transitions), false, &stmts.remove(0), &types, &values)?;
         self.row_count = row_count(&r);
         Ok(r)
     }

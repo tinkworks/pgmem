@@ -1,0 +1,411 @@
+# Where the constants of a subquery in FROM are seen: a branch they rule out never fails, one they do not always does.
+
+statement ok
+create table t(id int)
+
+statement ok
+create table m(g int)
+
+statement ok
+insert into m values(1)
+
+statement ok
+create table r(id int, n int)
+
+statement ok
+insert into r values (1,0),(2,5)
+
+statement ok
+create view v as select id, n, 1 as k, 0 as z from r
+
+query rowsort
+select 'a1', sum(case when k = 2 then 1/0 else id end) from v
+----
+?column?:text | sum:int8
+a1 | 3
+
+statement error 22012 division by zero
+select 'a2', sum(case when id = 9 then 1/z else id end) from v
+
+query rowsort
+select 'a3', count(*) filter (where case when k = 2 then 1/0 = 1 else true end) from v
+----
+?column?:text | count:int8
+a3 | 2
+
+query rowsort
+select 'a4', case when k = 2 then 1/0 else 1 end as c, count(*) from v group by case when k = 2 then 1/0 else 1 end
+----
+?column?:text | c:int4 | count:int8
+a4 | 1 | 2
+
+statement error 22012 division by zero
+select 'a5', count(*) from v group by case when id = 9 then 1/z else 1 end
+
+query rowsort
+select 'a6', array_agg(id order by case when k = 2 then 1/0 else id end) from v
+----
+?column?:text | array_agg:_int4
+a6 | {1,2}
+
+statement error 22012 division by zero
+select 'a7', array_agg(id order by case when id = 9 then 1/z else id end) from v
+
+query rowsort
+select 'a8', k, count(*) from v group by k
+----
+?column?:text | k:int4 | count:int8
+a8 | 1 | 2
+
+query rowsort
+select 'a9', k + 1, count(*) from v group by k + 1
+----
+?column?:text | ?column?:int4 | count:int8
+a9 | 2 | 2
+
+query rowsort
+select 'a10', k + 1, z from v group by k, z
+----
+?column?:text | ?column?:int4 | z:int4
+a10 | 2 | 0
+
+query rowsort
+select 'a11', count(*) from v where false group by k + 1
+----
+?column?:text | count:int8
+
+query rowsort
+select 'a12', count(*), k+1 from v where false group by grouping sets ((), (k+1))
+----
+?column?:text | count:int8 | ?column?:int4
+a12 | 0 | NULL
+
+query rowsort
+select 'a13', count(*), k+1, z from v group by rollup (k+1, z) order by 2, 3
+----
+?column?:text | count:int8 | ?column?:int4 | z:int4
+a13 | 2 | 2 | 0
+a13 | 2 | 2 | NULL
+a13 | 2 | NULL | NULL
+
+query rowsort
+select 'w1', sum(case when k = 2 then 1/0 else id end) over () from v
+----
+?column?:text | sum:int8
+w1 | 3
+w1 | 3
+
+query rowsort
+select 'w2', sum(id) over (order by case when k = 2 then 1/0 else id end) from v
+----
+?column?:text | sum:int8
+w2 | 1
+w2 | 3
+
+statement error 22012 division by zero
+select 'w3', sum(id) over (order by case when id = 9 then 1/z else id end) from v
+
+statement error 22012 division by zero
+select 'w4', sum(id) over (partition by case when id = 9 then 1/z else id end) from v
+
+query rowsort
+select 'w5', sum(id) over (partition by case when k = 2 then 1/0 else id end) from v
+----
+?column?:text | sum:int8
+w5 | 1
+w5 | 2
+
+statement error 22012 division by zero
+select 'w6', sum(case when id = 9 then 1/z else id end) over () from v
+
+query rowsort
+select 'w7', lag(id, k) over (order by id), ntile(k + 1) over (order by id) from v
+----
+?column?:text | lag:int4 | ntile:int4
+w7 | NULL | 1
+w7 | 1 | 2
+
+query rowsort
+select 's1', id from v order by case when k = 2 then 1/0 else id end
+----
+?column?:text | id:int4
+s1 | 1
+s1 | 2
+
+statement error 22012 division by zero
+select 's2', id from v order by case when id = 9 then 1/z else id end
+
+query rowsort
+select 's3', id from v order by k + 1, id
+----
+?column?:text | id:int4
+s3 | 1
+s3 | 2
+
+query rowsort
+select 'd1', id from (select distinct on (case when k = 2 then 1/0 else id end) id from v) s order by 1
+----
+?column?:text | id:int4
+d1 | 1
+d1 | 2
+
+query rowsort
+select 'p1', generate_series(1, case when k = 2 then 1/0 else 1 end) from v
+----
+?column?:text | generate_series:int4
+p1 | 1
+p1 | 1
+
+statement error 22012 division by zero
+select 'p2', generate_series(1, case when id = 9 then 1/z else 1 end) from v
+
+query rowsort
+select 'j1', v.id from v join m on case when k = 2 then 1/0 else v.id end = g
+----
+?column?:text | id:int4
+j1 | 1
+
+statement error 22012 division by zero
+select 'j2', v.id from v join m on case when v.id = 9 then 1/z else v.id end = g
+
+query rowsort
+select 'j3', v.id from v left join m on case when k = 2 then 1/0 else v.id end = g order by 2
+----
+?column?:text | id:int4
+j3 | 1
+j3 | 2
+
+statement error 22012 division by zero
+select 'j4', v.id from v left join m on case when v.id = 9 then 1/z else v.id end = g order by 2
+
+query rowsort
+select 'j5', v.id from m left join v on case when k = 2 then 1/0 else v.id end = g
+----
+?column?:text | id:int4
+j5 | 1
+
+statement error 22012 division by zero
+select 'j6', v.id from m left join v on case when v.id = 9 then 1/z else v.id end = g
+
+query rowsort
+select 'j7', v.id from m right join v on case when k = 2 then 1/0 else v.id end = g order by 2
+----
+?column?:text | id:int4
+j7 | 1
+j7 | 2
+
+statement error 22012 division by zero
+select 'j8', v.id from m right join v on case when v.id = 9 then 1/z else v.id end = g order by 2
+
+statement error 22012 division by zero
+select 'j9', v.id from m full join v on case when k = 2 then 1/0 else v.id end = g order by 2
+
+query rowsort
+select 'j10', v.id from m full join v on g = v.id and case when v.id = 9 then 1/z else v.id end = 1 order by 2
+----
+?column?:text | id:int4
+j10 | 1
+j10 | 2
+
+query rowsort
+select 'j11', a.id from v a join v b on case when a.k = 2 then 1/0 else a.id end = b.id order by 2
+----
+?column?:text | id:int4
+j11 | 1
+j11 | 2
+
+query rowsort
+select 'j12', a.id from r a left join (m join v on case when v.k = 2 then 1/0 else v.id end = g) on a.id = v.id order by 2
+----
+?column?:text | id:int4
+j12 | 1
+j12 | 2
+
+statement error 22012 division by zero
+select 'j13', a.id from r a left join (m join v on case when v.id = 9 then 1/v.z else v.id end = g) on a.id = v.id order by 2
+
+query rowsort
+select 'j14', a.id from r a left join v on a.id = v.id and case when v.k = 2 then 1/0 else a.id end = 1 order by 2
+----
+?column?:text | id:int4
+j14 | 1
+j14 | 2
+
+statement error 22012 division by zero
+select 'j15', a.id from r a left join v on a.id = v.id join m on case when v.k = 2 then 1/0 else a.id end = 1 order by 2
+
+statement error 22012 division by zero
+select 'j16', a.id from r a left join v on a.id = v.id left join m on case when v.k = 2 then 1/0 else a.id end = 1 order by 2
+
+query rowsort
+select 'j17', a.id from r a left join v on a.id = v.id left join m on case when a.id = 9 then 1/v.z else a.id end = 1 order by 2
+----
+?column?:text | id:int4
+j17 | 1
+j17 | 2
+
+query rowsort
+select 'l1', x.* from v, lateral (select case when v.k = 2 then 1/0 else v.id end) x order by 2
+----
+?column?:text | id:int4
+l1 | 1
+l1 | 2
+
+statement error 22012 division by zero
+select 'l2', x.* from v, lateral (select case when v.id = 9 then 1/v.z else v.id end) x order by 2
+
+statement error 22012 division by zero
+select 'l3', x.* from v, lateral (select case when v.id = 9 then 1/v.z else v.id end offset 0) x order by 2
+
+query rowsort
+select 'l4', x.* from v, lateral (select case when v.k = 2 then 1/0 else v.id end offset 0) x order by 2
+----
+?column?:text | id:int4
+l4 | 1
+l4 | 2
+
+statement error 22012 division by zero
+select 'l5', x from v, lateral generate_series(1, case when v.k = 2 then 1/0 else 1 end) x
+
+statement error 22012 division by zero
+select 'l6', x from v, lateral generate_series(1, case when v.id = 9 then 1/v.z else 1 end) x
+
+query rowsort
+select 'l7', x.* from v left join lateral (select case when v.k = 2 then 1/0 else v.id end) x on true order by 2
+----
+?column?:text | id:int4
+l7 | 1
+l7 | 2
+
+query rowsort
+select 'q1', id from v where exists (select from m where case when v.k = 2 then 1/0 else v.id end = g)
+----
+?column?:text | id:int4
+q1 | 1
+
+statement error 22012 division by zero
+select 'q2', id from v where exists (select from m where case when v.id = 9 then 1/v.z else v.id end = g)
+
+query rowsort
+select 'q3', id, (select case when v.k = 2 then 1/0 else v.id end from m) from v order by 2
+----
+?column?:text | id:int4 | id:int4
+q3 | 1 | 1
+q3 | 2 | 2
+
+statement error 22012 division by zero
+select 'q4', id, (select case when v.id = 9 then 1/v.z else v.id end from m) from v
+
+query rowsort
+select 'q5', id, (select (select case when v.k = 2 then 1/0 else v.id end from m) from m) from v order by 2
+----
+?column?:text | id:int4 | id:int4
+q5 | 1 | 1
+q5 | 2 | 2
+
+query rowsort
+select 'q6', id, (select sum(case when v.k = 2 then 1/0 else g end) from m) from v order by 2
+----
+?column?:text | id:int4 | sum:int8
+q6 | 1 | 1
+q6 | 2 | 1
+
+query rowsort
+select 'q7', sum((select case when v.k = 2 then 1/0 else v.id end from m)) from v
+----
+?column?:text | sum:int8
+q7 | 3
+
+query rowsort
+select 'q8', id from v order by (select case when v.k = 2 then 1/0 else v.id end from m)
+----
+?column?:text | id:int4
+q8 | 1
+q8 | 2
+
+query rowsort
+select 'q9', id from (select id, 0 + 1 as k from r) v where exists (select from m where case when v.k = 2 then 1/0 else v.id end = g)
+----
+?column?:text | id:int4
+q9 | 1
+
+query rowsort
+select 'q10', id from (select id, 0 + 1 as k from r) v where case when v.k = 2 then 1/0 else v.id end = 1
+----
+?column?:text | id:int4
+q10 | 1
+
+query rowsort
+select 'q11', sum(case when k = 2 then 1/0 else id end) from (select id, 0 + 1 as k from r) v
+----
+?column?:text | sum:int8
+q11 | 3
+
+query rowsort
+select 'q12', id, (select case when k = 2 then 1/0 else v.id end from (select 1 as k) s, m) from v order by 2
+----
+?column?:text | id:int4 | id:int4
+q12 | 1 | 1
+q12 | 2 | 2
+
+query rowsort
+select 'q13', id, (select case when k = 2 then 1/0 else v.id end from (select v.k as k) s, m) from v order by 2
+----
+?column?:text | id:int4 | id:int4
+q13 | 1 | 1
+q13 | 2 | 2
+
+statement error 22012 division by zero
+select 'q14', v.id from r left join v on r.id = v.id where exists (select from m where case when v.k = 2 then 1/0 else r.id end = g)
+
+query rowsort
+select 'q15', id, id in (select case when v.k = 2 then 1/0 else g end from m) from v order by 2
+----
+?column?:text | id:int4 | ?column?:bool
+q15 | 1 | t
+q15 | 2 | f
+
+statement error 22012 division by zero
+select 'q16', id from (select id, 1 as k from r offset 0) v where exists (select from m where case when v.k = 2 then 1/0 else v.id end = g)
+
+statement error 22012 division by zero
+select 'h1', id from v group by id, k having case when k = 2 then 1/0 else 1 end = 1 order by 2
+
+statement error 22012 division by zero
+select 'h2', s from (select id, 1 as k, sum(n) as s from r group by id) v where case when k = 2 then 1/0 else 1 end = 1 order by 2
+
+statement error 22012 division by zero
+select 'h4', case when k = 2 then 1/0 else 1 end from (select id, 1 as k, sum(n) as s from r group by id) v
+
+statement error 22012 division by zero
+select 'u1', id from (select id, 1 as k from r union all select 1, 2) v where case when k = 3 then 1/0 else 1 end = 1 order by 2
+
+query rowsort
+with c as (select id, 1 as k from r) select 'c1', sum(case when k = 2 then 1/0 else id end) from c
+----
+?column?:text | sum:int8
+c1 | 3
+
+query rowsort
+with c as (select id, 1 as k from r) select 'c2', id from c where exists (select from m where case when c.k = 2 then 1/0 else c.id end = g)
+----
+?column?:text | id:int4
+c2 | 1
+
+statement error 22012 division by zero
+with c as materialized (select id, 1 as k from r) select 'c3', sum(case when k = 2 then 1/0 else id end) from c
+
+statement ok
+update r set n = n from (select 1 as k, id from r) q where q.id = r.id and case when q.k = 2 then 1/0 else 1 end = 1
+
+statement ok
+update r set n = case when q.k = 2 then 1/0 else r.n end from (select 1 as k, id from r) q where q.id = r.id
+
+statement ok
+delete from r using (select 1 as k, id from r) q where q.id = r.id and case when q.k = 2 then 1/0 else 1 end = 2
+
+statement ok
+merge into r using (select 1 as k, id from r) q on q.id = r.id and case when q.k = 2 then 1/0 else 1 end = 1 when matched and case when q.k = 2 then 1/0 else 1 end = 1 then update set n = case when q.k = 2 then 1/0 else r.n end
+
+statement ok
+insert into r select case when k = 2 then 1/0 else 7 end, 1 from v where id = 1

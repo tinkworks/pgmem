@@ -1,0 +1,126 @@
+# Views keep reading a column that is renamed, and keep the names of their own.
+
+statement ok
+create table u(id int primary key, a int, s text)
+
+statement ok
+create view v1 as select x.s from u x
+
+statement ok
+create view v2 as select l.whole from u x, lateral (select x.*::text as whole) l where l.whole in (x.s)
+
+statement ok
+create view v3 as select s from u where s > 'a' order by s
+
+statement ok
+create view v4 as select x.a from u x, lateral (select x.s as q) l where l.q = x.s
+
+statement ok
+alter table u rename s to ren2
+
+query rowsort
+select * from v1
+----
+s:text
+
+query rowsort
+select * from v2
+----
+whole:text
+
+query rowsort
+select * from v3
+----
+s:text
+
+query rowsort
+select * from v4
+----
+a:int4
+
+query rowsort
+select relname, pg_get_viewdef(oid) from pg_class where relkind in ('v','m') and relnamespace = current_schema()::regnamespace
+----
+relname:name | pg_get_viewdef:text
+v1 |  SELECT ren2 AS s\n   FROM u x;
+v2 |  SELECT l.whole\n   FROM u x,\n    LATERAL ( SELECT (x.*)::text AS whole) l\n  WHERE (l.whole = x.ren2);
+v3 |  SELECT ren2 AS s\n   FROM u\n  WHERE (ren2 > 'a'::text)\n  ORDER BY ren2;
+v4 |  SELECT x.a\n   FROM u x,\n    LATERAL ( SELECT x.ren2 AS q) l\n  WHERE (l.q = x.ren2);
+
+statement ok
+create table b(id int, s text, c int)
+
+statement ok
+create view w1 as select * from b
+
+statement ok
+create view w2 as select q.s, q.id from (select * from b) q
+
+statement ok
+create view w4 as select x.*, (select max(s) from b where b.id = x.id) from b x
+
+statement ok
+create view w5 as select * from w2
+
+statement ok
+create view w6 as select s as id2 from b union select s from b order by 1
+
+statement ok
+create view w7 as select s from b group by s having s > 'a' order by s
+
+statement ok
+create view w8 as select row_number() over (partition by s order by b.s) from b
+
+statement ok
+create materialized view m1 as select s, c from b
+
+statement ok
+alter table b add column d int
+
+statement ok
+alter table b rename column s to z
+
+statement ok
+alter table b rename column id to idd
+
+query rowsort
+select relname, pg_get_viewdef(oid) from pg_class where relkind in ('v','m') and relnamespace = current_schema()::regnamespace
+----
+relname:name | pg_get_viewdef:text
+v1 |  SELECT ren2 AS s\n   FROM u x;
+v2 |  SELECT l.whole\n   FROM u x,\n    LATERAL ( SELECT (x.*)::text AS whole) l\n  WHERE (l.whole = x.ren2);
+v3 |  SELECT ren2 AS s\n   FROM u\n  WHERE (ren2 > 'a'::text)\n  ORDER BY ren2;
+v4 |  SELECT x.a\n   FROM u x,\n    LATERAL ( SELECT x.ren2 AS q) l\n  WHERE (l.q = x.ren2);
+w1 |  SELECT idd AS id,\n    z AS s,\n    c\n   FROM b;
+w2 |  SELECT s,\n    id\n   FROM ( SELECT b.idd AS id,\n            b.z AS s,\n            b.c\n           FROM b) q;
+w4 |  SELECT idd AS id,\n    z AS s,\n    c,\n    ( SELECT max(b.z) AS max\n           FROM b\n          WHERE (b.idd = x.idd)) AS max\n   FROM b x;
+w5 |  SELECT s,\n    id\n   FROM w2;
+w6 |  SELECT b.z AS id2\n   FROM b\nUNION\n SELECT b.z AS id2\n   FROM b\n  ORDER BY 1;
+w7 |  SELECT z AS s\n   FROM b\n  GROUP BY z\n HAVING (z > 'a'::text)\n  ORDER BY z;
+w8 |  SELECT row_number() OVER (PARTITION BY z ORDER BY z) AS row_number\n   FROM b;
+m1 |  SELECT z AS s,\n    c\n   FROM b;
+
+statement ok
+refresh materialized view m1
+
+query rowsort
+select * from w1, w2, w4, w5, w6, w7, w8
+----
+id:int4 | s:text | c:int4 | s:text | id:int4 | id:int4 | s:text | c:int4 | max:text | s:text | id:int4 | id2:text | s:text | row_number:int8
+
+query rowsort
+select relname, pg_get_viewdef(oid) from pg_class where relkind in ('v','m') and relnamespace = current_schema()::regnamespace
+----
+relname:name | pg_get_viewdef:text
+v1 |  SELECT ren2 AS s\n   FROM u x;
+v2 |  SELECT l.whole\n   FROM u x,\n    LATERAL ( SELECT (x.*)::text AS whole) l\n  WHERE (l.whole = x.ren2);
+v3 |  SELECT ren2 AS s\n   FROM u\n  WHERE (ren2 > 'a'::text)\n  ORDER BY ren2;
+v4 |  SELECT x.a\n   FROM u x,\n    LATERAL ( SELECT x.ren2 AS q) l\n  WHERE (l.q = x.ren2);
+w1 |  SELECT idd AS id,\n    z AS s,\n    c\n   FROM b;
+w2 |  SELECT s,\n    id\n   FROM ( SELECT b.idd AS id,\n            b.z AS s,\n            b.c\n           FROM b) q;
+w4 |  SELECT idd AS id,\n    z AS s,\n    c,\n    ( SELECT max(b.z) AS max\n           FROM b\n          WHERE (b.idd = x.idd)) AS max\n   FROM b x;
+w5 |  SELECT s,\n    id\n   FROM w2;
+w6 |  SELECT b.z AS id2\n   FROM b\nUNION\n SELECT b.z AS id2\n   FROM b\n  ORDER BY 1;
+w7 |  SELECT z AS s\n   FROM b\n  GROUP BY z\n HAVING (z > 'a'::text)\n  ORDER BY z;
+w8 |  SELECT row_number() OVER (PARTITION BY z ORDER BY z) AS row_number\n   FROM b;
+m1 |  SELECT z AS s,\n    c\n   FROM b;

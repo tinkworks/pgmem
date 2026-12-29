@@ -165,9 +165,9 @@ fn resolve_constructors(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>
         }
         "justify_days" | "justify_hours" | "justify_interval" if n == 1 => {
             let f = match name {
-                "justify_days" => strict("justify_days", |a, _| Ok(Value::Interval(justify_days(iv(&a[0]))))),
-                "justify_hours" => strict("justify_hours", |a, _| Ok(Value::Interval(justify_hours(iv(&a[0]))))),
-                _ => strict("justify_interval", |a, _| Ok(Value::Interval(justify_interval(iv(&a[0]))))),
+                "justify_days" => strict("justify_days", |a, _| justify_days(iv(&a[0])).map(Value::Interval)),
+                "justify_hours" => strict("justify_hours", |a, _| justify_hours(iv(&a[0])).map(Value::Interval)),
+                _ => strict("justify_interval", |a, _| justify_interval(iv(&a[0])).map(Value::Interval)),
             };
             resolved(f, vec![Type::Interval], Type::Interval)
         }
@@ -1395,15 +1395,20 @@ fn to_date_fn(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     Ok(Value::Date(dt::date_from_ymd(t.year, t.month, t.day)?))
 }
 
+/// A field of an interval with what a smaller one carries into it.
+fn carried(field: i32, more: i64) -> SqlResult<i32> {
+    i64::from(field).checked_add(more).and_then(|n| i32::try_from(n).ok()).ok_or_else(|| SqlError::out_of_range("interval"))
+}
+
 /// `interval_justify_interval`.
-fn justify_interval(i: Interval) -> Interval {
+fn justify_interval(i: Interval) -> SqlResult<Interval> {
     if i.is_infinite() {
-        return i;
+        return Ok(i);
     }
     let mut out = i;
-    out.days += i32::try_from(out.micros / USECS_PER_DAY).unwrap_or(0);
+    out.days = carried(out.days, out.micros / USECS_PER_DAY)?;
     out.micros %= USECS_PER_DAY;
-    out.months += out.days / 30;
+    out.months = carried(out.months, i64::from(out.days / 30))?;
     out.days %= 30;
     if out.months > 0 && (out.days < 0 || (out.days == 0 && out.micros < 0)) {
         out.days += 30;
@@ -1419,15 +1424,15 @@ fn justify_interval(i: Interval) -> Interval {
         out.micros -= USECS_PER_DAY;
         out.days += 1;
     }
-    out
+    Ok(out)
 }
 
-fn justify_hours(i: Interval) -> Interval {
+fn justify_hours(i: Interval) -> SqlResult<Interval> {
     if i.is_infinite() {
-        return i;
+        return Ok(i);
     }
     let mut out = i;
-    out.days += i32::try_from(i.micros / USECS_PER_DAY).unwrap_or(0);
+    out.days = carried(out.days, i.micros / USECS_PER_DAY)?;
     out.micros %= USECS_PER_DAY;
     if out.days > 0 && out.micros < 0 {
         out.micros += USECS_PER_DAY;
@@ -1436,15 +1441,15 @@ fn justify_hours(i: Interval) -> Interval {
         out.micros -= USECS_PER_DAY;
         out.days += 1;
     }
-    out
+    Ok(out)
 }
 
-fn justify_days(i: Interval) -> Interval {
+fn justify_days(i: Interval) -> SqlResult<Interval> {
     if i.is_infinite() {
-        return i;
+        return Ok(i);
     }
     let mut out = i;
-    out.months += i.days / 30;
+    out.months = carried(out.months, i64::from(i.days / 30))?;
     out.days %= 30;
     if out.months > 0 && out.days < 0 {
         out.days += 30;
@@ -1453,7 +1458,7 @@ fn justify_days(i: Interval) -> Interval {
         out.days -= 30;
         out.months += 1;
     }
-    out
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------------------------

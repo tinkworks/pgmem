@@ -963,7 +963,7 @@ pub(crate) fn instead_of(
                         // Without a column list, the query fills the leading columns.
                         let given = if i.columns.is_empty() { bound.columns.len().min(width) } else { slots.len() };
                         let rel = crate::bind::dml::assign_columns(&binder, bound, &table, &slots[..given])?;
-                        crate::run::run(&rel, &ectx)?
+                        crate::run::run_query(rel, &ectx)?
                     }
                 };
                 sources
@@ -1001,7 +1001,7 @@ pub(crate) fn instead_of(
                 }
                 let q = select_from(&u.table, u.alias.as_ref(), exprs, u.selection.clone());
                 let bound = binder.bind_query(&q, &ctx)?;
-                crate::run::run(&bound.rel, &ectx)?
+                crate::run::run_query(bound.rel, &ectx)?
                     .into_iter()
                     .map(|r| {
                         let old: Row = r[..width].to_vec();
@@ -1016,7 +1016,7 @@ pub(crate) fn instead_of(
             ir::Statement::Delete(d) => {
                 let q = select_from(&d.table, d.alias.as_ref(), Vec::new(), d.selection.clone());
                 let bound = binder.bind_query(&q, &ctx)?;
-                crate::run::run(&bound.rel, &ectx)?.into_iter().map(|r| (Some(r), None)).collect()
+                crate::run::run_query(bound.rel, &ectx)?.into_iter().map(|r| (Some(r), None)).collect()
             }
             _ => Vec::new(),
         }

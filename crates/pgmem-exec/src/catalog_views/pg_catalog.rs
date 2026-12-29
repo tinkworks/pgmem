@@ -404,6 +404,12 @@ impl BuiltinType<'_> {
     pub fn is_preferred(&self) -> bool {
         self.field(6) == "t"
     }
+    pub fn input_function(&self) -> &str {
+        self.field(9)
+    }
+    pub fn output_function(&self) -> &str {
+        self.field(10)
+    }
     pub fn collation(&self) -> u32 {
         self.field(17).parse().unwrap_or(0)
     }
@@ -2161,6 +2167,21 @@ fn builtin_casts() -> &'static HashMap<(u32, u32), (u32, char)> {
             })
             .collect()
     })
+}
+
+/// The `castfunc` of the builtin `pg_cast` row from type OID `source` to `target`: 0 for types that
+/// are stored alike. None without a row, or for one that goes through text (`castmethod = 'i'`).
+pub fn builtin_cast_function(source: u32, target: u32) -> Option<u32> {
+    static FUNCTIONS: OnceLock<HashMap<(u32, u32), u32>> = OnceLock::new();
+    let functions = FUNCTIONS.get_or_init(|| {
+        let row = |l: &str| {
+            let f: Vec<&str> = l.split('\t').collect();
+            let [_, source, target, function, _, "f" | "b"] = f[..] else { return None };
+            Some(((source.parse().ok()?, target.parse().ok()?), function.parse().ok()?))
+        };
+        PG_CAST_DATA.lines().filter_map(row).collect()
+    });
+    functions.get(&(source, target)).copied()
 }
 
 /// Whether pg_catalog casts type OID `source` to `target` implicitly (`castcontext = 'i'`).

@@ -1,0 +1,361 @@
+# The constants of WITH queries and LATERAL items, as in guarded_constants.slt.
+
+statement ok
+create table t(id int)
+
+statement ok
+create table m(g int)
+
+statement ok
+insert into m values(1)
+
+statement ok
+create table r(id int, n int)
+
+statement ok
+insert into r values (1,0),(2,5)
+
+statement ok
+create function has(a int) returns bool language plpgsql as 'begin return a > 0; end'
+
+statement ok
+create function sl(k int, d int) returns int language sql as 'select case when k = 2 then 1 / d else 7 end'
+
+statement ok
+with c as (select id, 1 as k from r) update r set n = case when c.k = 2 then 1/0 else 3 end from c where c.id = r.id
+
+statement ok
+with c as (select id, 1 as k from r) insert into r select case when k = 2 then 1/0 else 8 end from c where id = 1
+
+statement ok
+with c as (select id, 1 as k from r) delete from r using c where c.id = r.id and case when k = 2 then 1/0 else 8 end = 1
+
+query rowsort
+with c as (select id, 1 as k from r), d as (insert into m values (3) returning g) select 'dd', sum(case when k = 2 then 1/0 else 8 end) from c
+----
+?column?:text | sum:int8
+dd | 24
+
+query rowsort
+select 'z1', sl(k, z), sum(sl(k, z)) over () from (select 1 as k, 0 as z from r) v
+----
+?column?:text | sl:int4 | sum:int8
+z1 | 7 | 21
+z1 | 7 | 21
+z1 | 7 | 21
+
+query rowsort
+select 'z2', sum(sl(k, 0)) from (select 1 as k from r) v
+----
+?column?:text | sum:int8
+z2 | 21
+
+statement error 22012 division by zero
+select 'z3', sum(sl(id, 0)) from (select id from t) v
+
+statement error 22012 division by zero
+select 'z4', sum(sl(k, 0)) from (select 1 as k from r offset 0) v
+
+query rowsort
+with a as (select id, 1 as k from r), b as (select id, k + 1 as k from a) select 'y1', case when k = 3 then 1/0 else k end from b
+----
+?column?:text | k:int4
+y1 | 2
+y1 | 2
+y1 | 2
+
+query rowsort
+with a as (select id, 1 as k from r), b as (select id, k + 1 as k from a), c as (select 1) select 'y2', count(*) from b where case when k = 3 then 1/0 else k end = 2
+----
+?column?:text | count:int8
+y2 | 3
+
+statement error 22012 division by zero
+with a as (select id, 1 as k from r) select 'y3', count(*) from a, a b where case when a.k = 3 then 1/0 else a.k end = 1
+
+query rowsort
+with a as not materialized (select id, 1 as k from r) select 'y4', count(*) from a, a b where case when a.k = 3 then 1/0 else b.k end = 1
+----
+?column?:text | count:int8
+y4 | 9
+
+statement error 22012 division by zero
+with recursive a as (select 1 as k union all select k + 1 from a where k < 3) select 'y5', sum(case when k = 9 then 1/0 else k end) from a
+
+statement error 21000 more than one row returned by a subquery used as an expression
+with a as (select id, 1 as k from r) select 'y6', (select sum(case when a.k = 3 then 1/0 else 1 end) from m) from a
+
+query rowsort
+with a as (select id, 1 as k from r) select 'y7', (with b as (select a.k as q from m) select sum(case when b.q = 3 then 1/0 else 1 end) from b) from a
+----
+?column?:text | sum:int8
+y7 | 2
+y7 | 2
+y7 | 2
+
+query rowsort
+with a as (select id, 1 as k from r) select 'y8', x.* from a, lateral (with b as (select a.k as q from m) select sum(case when b.q = 3 then 1/0 else 1 end) from b) x
+----
+?column?:text | sum:int8
+y8 | 2
+y8 | 2
+y8 | 2
+
+query rowsort
+select 'y9', x.* from (select id, 1 as k from r) a, lateral (select 1 from m group by case when a.k = 3 then 1/0 else 1 end) x
+----
+?column?:text | ?column?:int4
+y9 | 1
+y9 | 1
+y9 | 1
+
+query rowsort
+select 'v1', y.* from (select id, 1 as k from r) a, lateral (select a.k + 1 as k2 from m) x, lateral (select case when x.k2 = 3 then 1/0 else a.k end from m) y
+----
+?column?:text | k:int4
+v1 | 1
+v1 | 1
+v1 | 1
+v1 | 1
+v1 | 1
+v1 | 1
+v1 | 1
+v1 | 1
+v1 | 1
+v1 | 1
+v1 | 1
+v1 | 1
+
+statement error 22012 division by zero
+select 'v2', y.* from (select id, 1 as k from r) a, lateral (select a.k + 1 as k2 from m offset 0) x, lateral (select case when x.k2 = 3 then 1/0 else a.k end from m) y
+
+query rowsort
+select 'v3', id from (select id, 1 as k from r) a where id in (select case when a.k = 3 then 1/0 else b.g end from m b where exists (select from m c where case when a.k = 3 then 1/0 else b.g end = c.g))
+----
+?column?:text | id:int4
+v3 | 1
+
+query rowsort
+select 'v4', a.id from (select id, 1 as k from r) a left join (select id, 2 as k from r where id = 1) b on a.id = b.id where case when b.k = 3 then false else true end order by 2
+----
+?column?:text | id:int4
+v4 | 1
+v4 | 2
+v4 | 8
+
+query rowsort
+select 'v5', a.id, case when b.k is null then 0 else b.k end from (select id, 1 as k from r) a left join (select id, 2 as k from r where id = 1) b on a.id = b.id order by 2
+----
+?column?:text | id:int4 | k:int4
+v5 | 1 | 2
+v5 | 2 | 0
+v5 | 8 | 0
+
+query rowsort
+select 'v6', a.id, (select b.k from m where g=1) from (select id, 1 as k from r) a left join (select id, 2 as k from r where id = 1) b on a.id = b.id order by 2
+----
+?column?:text | id:int4 | k:int4
+v6 | 1 | 2
+v6 | 2 | NULL
+v6 | 8 | NULL
+
+query rowsort
+select 'v7', a.id, (select b.k from m where g=1) from (select id, 1 as k from r) a full join (select id, 2 as k from r where id = 1) b on a.id = b.id and a.k = 1 and b.k = 2 order by 2
+----
+?column?:text | id:int4 | k:int4
+v7 | 1 | 2
+v7 | 2 | NULL
+v7 | 8 | NULL
+
+query rowsort
+select 'v8', b.k, count(*) from (select id, 1 as k from r) a left join (select id, 2 as k from r where id = 1) b on a.id = b.id group by b.k order by 2
+----
+?column?:text | k:int4 | count:int8
+v8 | 2 | 1
+v8 | NULL | 2
+
+query rowsort
+select 'v9', k, sum(id), grouping(k) from (select id, 1 as k from r) a group by cube(k) order by 2
+----
+?column?:text | k:int4 | sum:int8 | grouping:int4
+v9 | 1 | 11 | 0
+v9 | NULL | 11 | 1
+
+query rowsort
+select 'v10', k + 1, sum(id), grouping(k + 1) from (select id, 1 as k from r) a group by cube((k + 1)) order by 2
+----
+?column?:text | ?column?:int4 | sum:int8 | grouping:int4
+v10 | 2 | 11 | 0
+v10 | NULL | 11 | 1
+
+query rowsort
+select 'v11', array_agg(k order by k desc), string_agg(k::text, ',') , count(distinct k + 1) from (select id, 1 as k from r) a
+----
+?column?:text | array_agg:_int4 | string_agg:text | count:int8
+v11 | {1,1,1} | 1,1,1 | 1
+
+query rowsort
+select 'v12', percentile_cont(p) within group (order by id) from (select id, 0.5 as p from r) a group by p
+----
+?column?:text | percentile_cont:float8
+v12 | 2
+
+query rowsort
+select 'v13', id, first_value(k + 1) over (order by k + 1 range between 1 preceding and current row) from (select id, 1 as k from r) a order by 2
+----
+?column?:text | id:int4 | first_value:int4
+v13 | 1 | 2
+v13 | 2 | 2
+v13 | 8 | 2
+
+query rowsort
+select 'v14', id, sum(id) over (order by k * 2 groups between 1 preceding and current row) from (select id, 1 as k from r) a order by 2
+----
+?column?:text | id:int4 | sum:int8
+v14 | 1 | 11
+v14 | 2 | 11
+v14 | 8 | 11
+
+query rowsort
+select 'v15', unnest(array[k, k + 1]), id from (select id, 1 as k from r) a order by 3, 2
+----
+?column?:text | unnest:int4 | id:int4
+v15 | 1 | 1
+v15 | 2 | 1
+v15 | 1 | 2
+v15 | 2 | 2
+v15 | 1 | 8
+v15 | 2 | 8
+
+query rowsort
+select 'v16', a.k, x from (select id, 1 as k from r) a, generate_series(a.k, a.k + 1) x order by 3
+----
+?column?:text | k:int4 | x:int4
+v16 | 1 | 1
+v16 | 1 | 1
+v16 | 1 | 1
+v16 | 1 | 2
+v16 | 1 | 2
+v16 | 1 | 2
+
+query rowsort
+select 'v17', id from (select id, null::int as k from r) a where not exists (select from m where a.k = g) order by 2
+----
+?column?:text | id:int4
+v17 | 1
+v17 | 2
+v17 | 8
+
+statement error 42803 column "a.id" must appear in the GROUP BY clause or be used in an aggregate function
+select 'v18', id, (select count(a.k) from m) from (select id, null::int as k from r) a order by 2
+
+query rowsort
+select 'v19', id from (select id, now() as k, random() as v from r) a where exists (select from m where a.k is not null and a.v < 2) order by 2
+----
+?column?:text | id:int4
+v19 | 1
+v19 | 2
+v19 | 8
+
+query rowsort
+select 'v20', distinct_k from (select distinct k as distinct_k from (select id, 1 as k from r) a) b
+----
+?column?:text | distinct_k:int4
+v20 | 1
+
+statement ok
+prepare pp(int) as select sum(case when k = 2 then 1/$1 else id end) from (select id, 1 as k from r) a
+
+query rowsort
+execute pp(0)
+----
+sum:int8
+11
+
+statement ok
+prepare pq(int, int) as select sum(case when k = 2 then 1/$2 else id end) from (select id, $1 as k from r) a
+
+query rowsort
+execute pq(1, 0)
+----
+sum:int8
+11
+
+statement error 22012 division by zero
+execute pq(2, 0)
+
+query rowsort
+with recursive c as (select id, 1 as k from r), d as (select k + 1 as k, id from c) update r set n = (select case when d.k = 3 then 1/0 else 4 end from d where d.id = r.id) returning *
+----
+id:int4 | n:int4
+1 | 4
+2 | 4
+8 | 4
+
+statement error 22012 division by zero
+with c as (select id, 0 as k from r) update r set n = case when c.id = 99 then 1/c.k else 3 end from c where c.id = r.id
+
+statement ok
+with c as materialized (select id, 0 as k from r) update r set n = case when c.id = 99 then 1/c.k else 3 end from c where c.id = r.id
+
+query rowsort
+with c as (select id, 0 as k from r) merge into r using c on c.id = r.id when matched and case when c.k = 2 then 1/0 else 1 end = 1 then update set n = 9 returning r.*
+----
+id:int4 | n:int4
+1 | 9
+2 | 9
+8 | 9
+
+query rowsort
+with c as (select 1 as k), d as (update r set n = 5 where case when (select k from c) = 2 then false else true end returning id) select 'e1', * from d order by 2
+----
+?column?:text | id:int4
+e1 | 1
+e1 | 2
+e1 | 8
+
+query rowsort
+with c as (select id, 1 as k from r), d as (update r set n = case when k = 2 then 1/0 else 6 end from c where c.id = r.id returning r.id) select 'e2', count(*) from d
+----
+?column?:text | count:int8
+e2 | 3
+
+query rowsort
+select 'e3', q.k, x.* from (select 7 as k, id from r) q, lateral (select q.k as kk, (select q.k + p.id from r p where p.id = q.id limit 1) as s) x order by 4
+----
+?column?:text | k:int4 | kk:int4 | s:int4
+e3 | 7 | 7 | 8
+e3 | 7 | 7 | 9
+e3 | 7 | 7 | 15
+
+query rowsort
+select 'e4', (select (select b.k * 10 + a.k from (select 3 as k) b) from (select 5 as k) c) from (select 2 as k from r) a
+----
+?column?:text | ?column?:int4
+e4 | 32
+e4 | 32
+e4 | 32
+
+query rowsort
+select 'e5', (select x.v from (select 1 as p, 2 as q) i, lateral (select i.q as v) x) from (select 8 as a, 9 as b from r) o
+----
+?column?:text | v:int4
+e5 | 2
+e5 | 2
+e5 | 2
+
+query rowsort
+select 'e6', (select x.v from (select 1 as p, id as q from r where id = 1) i, lateral (select i.q as v) x) from (select 8 as a, 9 as b from r) o
+----
+?column?:text | v:int4
+e6 | 1
+e6 | 1
+e6 | 1
+
+query rowsort
+select 'e7', (select x.v from (select id as p, id as q from r where id = 1) i, lateral (select i.q + o.b as v, 1 as c) x where case when x.c = 2 then 1/0 = 1 else true end) from (select 8 as a, 9 as b from r) o
+----
+?column?:text | v:int4
+e7 | 10
+e7 | 10
+e7 | 10

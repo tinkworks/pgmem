@@ -2,7 +2,7 @@
 
 use crate::bind::{self, Binder, Ctx, Level, Scope};
 use crate::eval::{EvalCtx, StatementState};
-use crate::run::run;
+use crate::run::run_query;
 use crate::session::{QueryResult, SessionEnv};
 use pgmem_catalog::{ColumnDef, MatView, QualName, Relation, TableDef};
 use pgmem_ir as ir;
@@ -152,7 +152,7 @@ fn create_from_query(
     };
     let columns = query_columns(names, &bound.columns, types)?;
     crate::ownership::check_column_types(binder.catalog, env, &bound.columns)?;
-    let rows = if with_data { run(&bound.rel, &EvalCtx::new(txn, &[], env, state))? } else { Vec::new() };
+    let rows = if with_data { run_query(bound.rel, &EvalCtx::new(txn, &[], env, state))? } else { Vec::new() };
     let oid = txn.catalog_mut().alloc_oid();
     let matview = if matview {
         let constants = crate::enum_labels::store_reg_constants(binder.catalog, &mut stored)?;
@@ -308,7 +308,7 @@ pub(crate) fn refresh_matview(
         binder.set_rls(crate::rls::RlsUser::from_env(&catalog, env).as_owner_of(&catalog, def.oid));
         let top = Level::new(Scope::default());
         let bound = pgmem_types::context::with_search_path(&mv.search_path, || binder.bind_query(&mv.query, &Ctx::new(&top)))?;
-        run(&bound.rel, &EvalCtx::new(txn, &[], env, state))?
+        run_query(bound.rel, &EvalCtx::new(txn, &[], env, state))?
     } else {
         Vec::new()
     };

@@ -537,9 +537,12 @@ const NOT_IMMUTABLE: &[&str] = &[
     "get_current_ts_config",
 ];
 
-/// Whether an expression, bound in `ctx` as `bound`, is not immutable.
-fn is_not_immutable(b: &Binder, expr: &ir::Expr, bound: &crate::plan::Expr, ctx: &Ctx) -> bool {
-    expr_calls_non_immutable_builtin(expr) || bound_expr_calls_non_immutable(b, bound) || casts_text_to_reg(b, expr, ctx)
+/// Whether an expression over the columns of `table`, bound in `ctx` as `bound`, is not immutable.
+fn is_not_immutable(b: &Binder, table: &TableDef, expr: &ir::Expr, bound: &crate::plan::Expr, ctx: &Ctx) -> bool {
+    crate::deparse::calls_mutable_builtin(b.catalog, table, expr)
+        || expr_calls_non_immutable_builtin(expr)
+        || bound_expr_calls_non_immutable(b, bound)
+        || casts_text_to_reg(b, expr, ctx)
 }
 
 /// Whether an expression casts text to a `reg*` type, which looks the name up when it runs. A
@@ -610,7 +613,7 @@ pub(crate) fn check_generated(b: &Binder, table: &TableDef, slot: usize) -> SqlR
             .with_detail("A generated column cannot reference another generated column."));
         }
     }
-    if is_not_immutable(b, g, &bound, &ctx) {
+    if is_not_immutable(b, table, g, &bound, &ctx) {
         return Err(SqlError::new(code::INVALID_OBJECT_DEFINITION, "generation expression is not immutable"));
     }
     Ok(())
@@ -935,14 +938,8 @@ pub fn add_constraint(
             });
             for (l, r) in local.iter().zip(&ref_cols) {
                 let (lt, rt) = (&table.columns[*l].ty, &parent.columns[*r].ty);
-                if crate::funcs::common_type(lt, rt).is_none() {
-                    return Err(SqlError::datatype_mismatch(format!("foreign key constraint \"{name}\" cannot be implemented")).with_detail(format!(
-                        "Key columns \"{}\" of the referencing table and \"{}\" of the referenced table are of incompatible types: {} and {}.",
-                        table.columns[*l].name,
-                        parent.columns[*r].name,
-                        lt.name(),
-                        rt.name()
-                    )));
+                if !crate::funcs::key_comparable(lt, rt) {
+                    return Err(incompatible_keys(&name, &table.columns[*l], &parent.columns[*r]));
                 }
                 let collation = |t: &TableDef, slot: usize| column_collation_oid(&t.columns[slot].ty, t.columns[slot].collation);
                 let (lc, rc) = (collation(table, *l), collation(&parent, *r));
@@ -995,6 +992,72 @@ pub fn add_constraint(
         }
     }
     Ok(())
+}
+
+/// The error for a foreign key `name` from column `from` to `to`, whose types have no `=`.
+fn incompatible_keys(name: &str, from: &ColumnDef, to: &ColumnDef) -> SqlError {
+    SqlError::datatype_mismatch(format!("foreign key constraint \"{name}\" cannot be implemented")).with_detail(format!(
+        "Key columns \"{}\" of the referencing table and \"{}\" of the referenced table are of incompatible types: {} and {}.",
+        from.name,
+        to.name,
+        from.ty.name(),
+        to.ty.name()
+    ))
+}
+
+/// Checks the foreign keys that use column `slot` of `def`, which has a new type: Postgres makes
+/// them again.
+fn check_retyped_keys(catalog: &Catalog, def: &TableDef, slot: usize) -> SqlResult<()> {
+    let own = def.qualified();
+    for table in catalog.tables() {
+        let table: &TableDef = if table.oid == def.oid { def } else { table };
+        for con in &table.constraints {
+            let ConstraintKind::ForeignKey { columns, ref_table, ref_columns, .. } = &con.kind else { continue };
+            let Some(parent) = (if *ref_table == own { Some(def) } else { catalog.table_q(ref_table).map(|t| &**t) }) else { continue };
+            // Between two columns of one table both may be about to change.
+            if (table.oid == def.oid) == (parent.oid == def.oid) {
+                continue;
+            }
+            for (l, r) in columns.iter().zip(ref_columns) {
+                let changed = if table.oid == def.oid { l } else { r };
+                let (from, to) = (&table.columns[*l], &parent.columns[*r]);
+                if *changed == slot && !crate::funcs::key_comparable(&from.ty, &to.ty) {
+                    return Err(incompatible_keys(&con.name, from, to));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reads the CHECK constraints and index expressions of `def` that use column `slot`, whose type
+/// is about to change, again from what they print as, as Postgres makes them again: the conversions
+/// the old type needed stay (`x >= 0` of a numeric becomes `x >= (0)::numeric`).
+fn reread_expressions(catalog: &Catalog, def: &mut TableDef, slot: usize) {
+    let old = def.clone();
+    let reread = |e: &mut ir::Expr| {
+        // One that names an object stored by OID stays as it is: what it prints as does not lead back.
+        let mut by_oid = false;
+        crate::stored_exprs::Stored::leaves(&mut e.clone(), &mut |leaf| {
+            if let pgmem_ir::Leaf::String(s) = leaf {
+                by_oid |= crate::reg::stored_oid(s).is_some();
+            }
+        });
+        if !by_oid
+            && crate::deparse::columns_read(catalog, &old, e).contains(&slot)
+            && let Some(read) = crate::deparse::reread(catalog, &old, e)
+        {
+            *e = read;
+        }
+    };
+    for con in &mut def.constraints {
+        if let ConstraintKind::Check { expr } = &mut con.kind {
+            reread(expr);
+        }
+    }
+    for index in &mut def.indexes {
+        index.exprs.iter_mut().chain(&mut index.predicate).for_each(reread);
+    }
 }
 
 /// The types and type modifiers a view, materialized view or `CREATE TABLE AS` stores for the columns of
@@ -1093,7 +1156,8 @@ pub fn bind_create_index(b: &Binder, ci: &ir::CreateIndex) -> SqlResult<Option<(
                 let level = Level::new(physical_scope(&table, &table.name));
                 let ctx = Ctx::new(&level).with_clause(Clause::IndexKey);
                 let (bound, ty) = b.bind_expr(e, &ctx)?;
-                immutable &= !is_not_immutable(b, e, &bound, &ctx);
+                crate::fold::check_stored(&bound)?;
+                immutable &= !is_not_immutable(b, &table, e, &bound, &ctx);
                 exprs.push(e.clone());
                 names.push(super::like::index_key_name(e));
                 ty
@@ -1134,7 +1198,8 @@ pub fn bind_create_index(b: &Binder, ci: &ir::CreateIndex) -> SqlResult<Option<(
         let level = Level::new(physical_scope(&table, &table.name));
         let ctx = Ctx::new(&level).with_clause(Clause::IndexPredicate);
         let (bound, _) = b.bind_expr(p, &ctx)?;
-        if is_not_immutable(b, p, &bound, &ctx) {
+        crate::fold::check_stored(&bound)?;
+        if is_not_immutable(b, &table, p, &bound, &ctx) {
             return Err(SqlError::new(code::INVALID_OBJECT_DEFINITION, "functions in index predicate must be marked IMMUTABLE"));
         }
     }
@@ -1364,7 +1429,7 @@ fn add_column_action(
         let empty = Level::new(Scope::default());
         let ctx = Ctx::new(&empty);
         let (e, t) = b.bind_expr(d, &ctx)?;
-        let e = super::coerce_assignment(b, e, &t, &col.ty, col.typmod, &col.name)?;
+        let e = super::expr::convert_constants(super::coerce_assignment(b, e, &t, &col.ty, col.typmod, &col.name)?)?;
         // A partitioned table holds no rows of its own: only its partitions get the fast
         // default (the ALTER recurses into them).
         if let crate::plan::Expr::Const(v) = e
@@ -1693,6 +1758,7 @@ pub fn bind_alter_table(
                 super::coerce_assignment(b, e, &ut, &t, typmod, column)?;
             }
             convert_column_default(b, &mut def.columns[slot], &t)?;
+            reread_expressions(b.catalog, &mut def, slot);
             def.columns[slot].ty = t;
             def.columns[slot].typmod = typmod;
             def.columns[slot].ndims = ty.attndims();
@@ -1705,6 +1771,7 @@ pub fn bind_alter_table(
                 def.toast_reloptions.clear();
             }
             update_index_collations(b, &mut def, slot)?;
+            check_retyped_keys(b.catalog, &def, slot)?;
             // Postgres rebuilds the column's indexes from their definitions, which do not
             // include statistics targets.
             for i in def.indexes.iter_mut().filter(|i| index_uses(i, slot, column)) {

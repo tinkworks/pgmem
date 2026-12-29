@@ -17,7 +17,7 @@ pub mod merge_view;
 pub(crate) mod own_type;
 mod rls;
 pub(crate) mod select;
-mod sublink;
+pub(crate) mod sublink;
 mod view_row;
 
 pub(crate) use ddl::stored_column_types;
@@ -559,6 +559,8 @@ pub struct Binder<'a> {
     /// The one of them read last, if any was.
     pub(crate) transition_read: RefCell<Option<String>>,
     pub(crate) purpose: Cell<Purpose>,
+    /// The statement is a rule's action being created: it is rewritten once the rule fires.
+    pub(crate) rule_action: Cell<bool>,
     /// Set to learn which types an expression's string constants are read as.
     pub(crate) constant_types: Option<crate::enum_labels::ConstantTypes>,
     /// Set to learn the types that untyped string constants are read as, outside of the views that
@@ -663,6 +665,7 @@ impl<'a> Binder<'a> {
             checks_constants: false,
             attributes: RefCell::new(None),
             purpose: Cell::new(Purpose::Run),
+            rule_action: Cell::new(false),
             locker: None,
             row_share: RefCell::new(None),
             prune: RefCell::new(Vec::new()),

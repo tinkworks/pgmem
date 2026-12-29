@@ -10,9 +10,9 @@ use crate::bind::{Binder, DeletePlan, InsertPlan, InsertRows, SYSTEM_COLUMNS, Up
 use crate::copy_rows::{Progress, Stage};
 use crate::eval::{EvalCtx, StatementState, eval, eval_pred};
 use crate::plan::Row;
-use crate::run::run;
+use crate::run::{each_row, run};
 use crate::session::SessionEnv;
-use pgmem_catalog::{ConstraintKind, FkAction, Identity, Oid, TableDef};
+use pgmem_catalog::{ConstraintKind, FkAction, Oid, TableDef};
 use pgmem_storage::locks::RowLockMode;
 use pgmem_storage::{Isolation, LockWait, RowId, Txn};
 use pgmem_types::{GroupKey, SqlError, SqlResult, Value, code, text};
@@ -977,14 +977,7 @@ fn system_of(combined: &[Value], width: usize) -> &[Value] {
     &combined[width..width + SYSTEM_COLUMNS.len()]
 }
 
-fn identity_always_error(col: &str) -> SqlError {
-    SqlError::new(code::GENERATED_ALWAYS, format!("cannot insert a non-DEFAULT value into column \"{col}\""))
-        .with_detail(format!("Column \"{col}\" is an identity column defined as GENERATED ALWAYS."))
-        .with_hint("Use OVERRIDING SYSTEM VALUE to override.")
-}
-
-/// INSERT row `n` from its source values: explicit values in their slots (with the generated
-/// and identity column rules), defaults elsewhere.
+/// INSERT row `n` from its source values: explicit values in their slots, defaults elsewhere.
 fn source_row(plan: &InsertPlan, table: &TableDef, n: usize, src: Vec<Option<Value>>, ctx: &EvalCtx, at: &Progress) -> SqlResult<Row> {
     at.set(Stage::Row(n));
     // The columns the source gives DEFAULT for: COPY evaluates those as it reads the field.
@@ -996,16 +989,6 @@ fn source_row(plan: &InsertPlan, table: &TableDef, n: usize, src: Vec<Option<Val
         let slot = plan.columns[pos];
         if let Some(v) = v {
             let col = &table.columns[slot];
-            if col.generated.is_some() {
-                return Err(SqlError::new(
-                    code::GENERATED_ALWAYS,
-                    format!("cannot insert a non-DEFAULT value into column \"{}\"", col.name),
-                )
-                .with_detail(format!("Column \"{}\" is a generated column.", col.name)));
-            }
-            if col.identity == Some(Identity::Always) && !plan.overriding_system_value && !plan.overriding_user_value {
-                return Err(identity_always_error(&col.name));
-            }
             if col.identity.is_some() && plan.overriding_user_value {
                 continue;
             }
@@ -1027,20 +1010,31 @@ fn source_row(plan: &InsertPlan, table: &TableDef, n: usize, src: Vec<Option<Val
     Ok(row)
 }
 
-fn insert_sources(plan: &InsertPlan, ctx: &EvalCtx, at: &Progress) -> SqlResult<Vec<Vec<Option<Value>>>> {
+/// Runs `f` on the values of each source row, before those of the next are evaluated.
+fn each_source(plan: &InsertPlan, ctx: &EvalCtx, at: &Progress, f: &mut dyn FnMut(Vec<Option<Value>>) -> SqlResult<()>) -> SqlResult<()> {
     let value = |row: usize, pos: usize, e: &Option<crate::plan::Expr>| {
         at.set(Stage::Value { row, slot: plan.columns[pos] });
         e.as_ref().map(|e| eval(e, &[], ctx)).transpose()
     };
-    Ok(match &plan.rows {
-        InsertRows::DefaultValues => vec![vec![]],
-        InsertRows::Values(rows) => rows
-            .iter()
-            .enumerate()
-            .map(|(n, r)| r.iter().enumerate().map(|(pos, e)| value(n, pos, e)).collect::<SqlResult<Vec<_>>>())
-            .collect::<SqlResult<Vec<_>>>()?,
-        InsertRows::Query(rel) => run(rel, ctx)?.into_iter().map(|r| r.into_iter().map(Some).collect()).collect(),
-    })
+    match &plan.rows {
+        InsertRows::DefaultValues => f(Vec::new()),
+        InsertRows::Values(rows) => {
+            for (n, r) in rows.iter().enumerate() {
+                f(r.iter().enumerate().map(|(pos, e)| value(n, pos, e)).collect::<SqlResult<_>>()?)?;
+            }
+            Ok(())
+        }
+        InsertRows::Query(rel) => each_row(rel, ctx, &mut |r| f(r.into_iter().map(Some).collect())),
+    }
+}
+
+fn insert_sources(plan: &InsertPlan, ctx: &EvalCtx, at: &Progress) -> SqlResult<Vec<Vec<Option<Value>>>> {
+    let mut sources = Vec::new();
+    each_source(plan, ctx, at, &mut |src| {
+        sources.push(src);
+        Ok(())
+    })?;
+    Ok(sources)
 }
 
 /// The rows an INSERT would add (explicit values and defaults; generated columns left NULL),
@@ -1067,7 +1061,7 @@ pub(crate) fn insert_preview(
 pub fn exec_insert(plan: &InsertPlan, txn: &mut Txn, params: &[Value], env: &SessionEnv, state: &StatementState) -> SqlResult<DmlResult> {
     let copy = state.copy_rows.take();
     let at = Progress::default();
-    insert(plan, txn, params, env, state, &at).map_err(|e| match &copy {
+    insert(plan, txn, params, env, state, &at, copy.is_some()).map_err(|e| match &copy {
         Some(copy) => {
             let table = &plan.rules.table;
             copy.locate(e, at.get(), table, triggers::has_before_insert_row(txn.catalog(), table.oid))
@@ -1083,7 +1077,9 @@ fn insert(
     env: &SessionEnv,
     state: &StatementState,
     at: &Progress,
+    copying: bool,
 ) -> SqlResult<DmlResult> {
+    plan.check_arbiter()?;
     defaults::check_insert(plan, &EvalCtx::new(txn, params, env, state))?;
     let table = Arc::clone(&plan.rules.table);
     let width = table.columns.len();
@@ -1110,19 +1106,20 @@ fn insert(
     let mut returning_rows = Vec::new();
     {
         let ctx = EvalCtx::new(txn, params, env, state);
-        let sources = insert_sources(plan, &ctx, at)?;
         let mut inserter = Inserter::new(&plan.rules, plan.on_conflict.is_some());
         let on_conflict = plan.on_conflict.as_ref().map(|oc| (oc, Arbiters::new(&plan.rules, oc)));
         // The new versions of the rows ON CONFLICT DO UPDATE updated.
         let mut updated: BTreeMap<RowId, Row> = BTreeMap::new();
         let mut pending: Vec<Row> = Vec::new();
-        for (n, src) in sources.into_iter().enumerate() {
+        let mut numbers = 0..;
+        let mut store = |src: Vec<Option<Value>>| -> SqlResult<()> {
+            let n = numbers.next().unwrap_or(usize::MAX);
             let mut row = source_row(plan, &table, n, src, &ctx, at)?;
             if !trig.before_row.is_empty() {
                 let mut exec = Exec::Read(&ctx);
                 match triggers::fire_row(&trig.before_row, &table, Event::Insert, Some(row), None, &mut exec)? {
                     Some(r) => row = r,
-                    None => continue,
+                    None => return Ok(()),
                 }
             }
             apply_generated(&plan.rules, &mut row, &ctx)?;
@@ -1140,7 +1137,7 @@ fn insert(
                 && let Some(conflict) = arbiters.conflict(&mut inserter, &updated, &pending, &row, &ctx)?
             {
                 match &oc.update {
-                    None => continue,
+                    None => return Ok(()),
                     Some(up) => {
                         let (assigns, filter) = (&up.assignments, &up.filter);
                         let Conflict::Stored(id, existing_row) = conflict else {
@@ -1171,7 +1168,7 @@ fn insert(
                         if let Some(f) = filter
                             && !eval_pred(f, &combined, &ctx)?
                         {
-                            continue;
+                            return Ok(());
                         }
                         let mut new_row = existing_row.clone();
                         for (slot, e) in assigns {
@@ -1192,7 +1189,7 @@ fn insert(
                             let fired = &on_update.before_row;
                             match triggers::fire_row(fired, &table, Event::Update, Some(new_row), Some(&existing_row), &mut exec)? {
                                 Some(r) => new_row = r,
-                                None => continue,
+                                None => return Ok(()),
                             }
                             if !was_self_modified && self_modified(&table, id, &ctx) {
                                 return Err(modified_by_trigger("updated"));
@@ -1219,7 +1216,7 @@ fn insert(
                             returning_rows.push(plan.returning.iter().map(|e| eval(e, &r, &ctx)).collect::<SqlResult<Vec<_>>>()?);
                         }
                         effects.push(Effect::Update(id, existing_row, new_row));
-                        continue;
+                        return Ok(());
                     }
                 }
             }
@@ -1228,7 +1225,7 @@ fn insert(
             if let Some(oc) = &plan.on_conflict
                 && !inserter.place(&row, oc.arbiters.as_deref(), &ctx)?
             {
-                continue;
+                return Ok(());
             }
             if !plan.returning.is_empty() {
                 let mut current = row.clone();
@@ -1241,6 +1238,13 @@ fn insert(
             inserter.add(None, &row, &ctx)?;
             pending.push(row.clone());
             effects.push(Effect::Insert(row));
+            Ok(())
+        };
+        if copying {
+            // COPY reads its rows ahead of storing them.
+            insert_sources(plan, &ctx, at)?.into_iter().try_for_each(&mut store)?;
+        } else {
+            each_source(plan, &ctx, at, &mut store)?;
         }
         at.set(Stage::Statement);
         let new_rows: Vec<&Row> = effects
@@ -1381,6 +1385,7 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
         targets.retain(|(id, _, _)| !ctx.txn.self_modified(table.oid, *id));
         let width = table.columns.len();
         let mut before_delete: Option<TriggerList> = None;
+        let mut inserter = Inserter::new(&plan.rules, false);
         for (id, old, combined) in targets {
             let was_self_modified = self_modified(&table, id, &ctx);
             let mut new_row = old.clone();
@@ -1443,6 +1448,16 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
             check_view_options(&table, &plan.view_checks, &new_row, &ctx)?;
             if at_once {
                 ctx.txn.with_statement_side(|txn| store_update(&plan.rules, (id, &old), &new_row, txn, params, env, state))?;
+            } else {
+                // Row by row, as Postgres updates them: a row is locked, given up in its old version
+                // and checked in its new one before the next is looked at.
+                let mode = update_lock_mode(&plan.rules, &old, &new_row);
+                if !ctx.txn.lock_row(table.oid, &table.name, id, mode, LockWait::Block)? {
+                    // This transaction already replaced or deleted it in the same statement:
+                    // Postgres skips a TM_SelfModified row.
+                    continue;
+                }
+                inserter.add(Some((id, &old)), &new_row, &ctx)?;
             }
             if !plan.returning.is_empty() {
                 let mut out_row = new_row.clone();
@@ -1454,32 +1469,14 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
             }
             changes.push((id, old, new_row));
         }
+        if !at_once {
+            inserter.finish(&changes.iter().map(|(_, _, new)| new).collect::<Vec<_>>(), &ctx)?;
+        }
     }
-    let changes = if at_once {
+    if at_once {
         txn.settle();
         check_deferrable(&plan.rules, &EvalCtx::new(txn, params, env, state))?;
-        changes
-    } else {
-        // Row by row, as Postgres updates them: a row is locked, given up in its old version and
-        // checked in its new one before the next is locked.
-        let mut keep = Vec::with_capacity(changes.len());
-        {
-            let ctx = EvalCtx::new(txn, params, env, state);
-            let mut inserter = Inserter::new(&plan.rules, false);
-            let mut new_rows = Vec::with_capacity(changes.len());
-            for (id, old, new) in &changes {
-                let mode = update_lock_mode(&plan.rules, old, new);
-                let locked = ctx.txn.lock_row(table.oid, &table.name, *id, mode, LockWait::Block)?;
-                keep.push(locked);
-                if locked {
-                    inserter.add(Some((*id, old)), new, &ctx)?;
-                    new_rows.push(new);
-                }
-            }
-            inserter.finish(&new_rows, &ctx)?;
-        }
-        skip_self_modified(changes, &keep, &mut returning_rows)
-    };
+    }
     let count = changes.len() as u64;
     let mut old_versions = Vec::new();
     let mut new_versions = Vec::new();

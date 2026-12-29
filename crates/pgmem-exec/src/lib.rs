@@ -35,6 +35,7 @@ mod ext_alter;
 mod extensions;
 mod fielddeps;
 mod fk_deps;
+mod fold;
 pub mod funcs;
 mod function_deps;
 pub mod functions;

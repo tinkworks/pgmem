@@ -2,12 +2,12 @@
 //! followed by the source row. When the target is a view, over the view's row instead
 //! ([`super::merge_view`]).
 
-use super::dml::{RowRules, bind_assignments, lookup_table, target_scope};
+use super::dml::{RowRules, bind_assignments, check_inserted, check_updated, lookup_table, target_scope};
 use super::merge_view::{self, MergeView, ViewTarget};
 use super::{Binder, Clause, Ctx, Level, Scope, coerce_assignment};
 use crate::plan::{Expr, OutCol, Rel};
 use crate::stored_names;
-use pgmem_catalog::{Identity, Relation, TableDef};
+use pgmem_catalog::{Relation, TableDef};
 use pgmem_ir as ir;
 use pgmem_types::{SqlError, SqlResult, code};
 use std::sync::Arc;
@@ -43,6 +43,8 @@ pub struct MergePlan {
     pub view: Option<MergeView>,
     /// `ONLY`: the target's inheritance children are not merged into.
     pub only: bool,
+    /// The columns before the source's in the row the expressions read.
+    pub target_width: usize,
     pub source: Rel,
     pub source_width: usize,
     pub on: Expr,
@@ -184,11 +186,22 @@ fn bind_actions(b: &Binder, m: &ir::Merge, table: &Arc<TableDef>, view: Option<&
         };
         clauses.push(MergeClausePlan { kind: c.kind, condition, action });
     }
+    for clause in &clauses {
+        match &clause.action {
+            MergeActionPlan::Update(assignments) => check_updated(b, target, assignments)?,
+            MergeActionPlan::Insert { columns, values: Some(values), overriding_system_value } => {
+                let given = columns.iter().zip(values).filter(|(_, v)| v.is_some()).map(|(slot, _)| *slot);
+                check_inserted(b, target, given, *overriding_system_value)?;
+            }
+            _ => {}
+        }
+    }
     Ok(MergePlan {
         rules,
         instead_of: None,
         view: None,
         only,
+        target_width: width,
         source,
         source_width,
         on,
@@ -218,18 +231,6 @@ fn target_assignments(view: &ViewTarget, bound: Vec<(usize, Option<Expr>)>) -> S
     let slots = target_slots(view, &bound.iter().map(|(slot, _)| *slot).collect::<Vec<_>>())?;
     let mut out = Vec::with_capacity(bound.len());
     for (to, (_, value)) in slots.into_iter().zip(bound) {
-        let col = &view.table.columns[to];
-        let kind = if col.generated.is_some() {
-            Some("a generated column")
-        } else if col.identity == Some(Identity::Always) {
-            Some("an identity column defined as GENERATED ALWAYS")
-        } else {
-            None
-        };
-        if let Some(kind) = kind {
-            return Err(SqlError::new(code::GENERATED_ALWAYS, format!("column \"{}\" can only be updated to DEFAULT", col.name))
-                .with_detail(format!("Column \"{}\" is {kind}.", col.name)));
-        }
         out.push((to, Some(value.unwrap_or_else(Expr::null))));
     }
     Ok(out)

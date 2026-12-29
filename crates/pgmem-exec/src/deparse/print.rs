@@ -646,6 +646,10 @@ impl<'a> Printer<'a> {
                 self.push(&format!(" COLLATE {}", crate::collation::display_name(self.catalog, collation)));
                 self.close();
             }
+            Node::Named { name, arg } => {
+                self.push(&format!("{} => ", quote_ident(name)));
+                self.expr(arg, true);
+            }
             Node::Raw { text, .. } => self.push(text),
             _ => {}
         }
