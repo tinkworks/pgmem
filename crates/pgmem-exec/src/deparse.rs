@@ -26,7 +26,8 @@ mod rule;
 #[cfg(test)]
 mod tests;
 
-use node::{Analyzer, Level, Node, Rte, ScopeCol, coerce};
+use crate::transition::TransitionTable;
+use node::{Analyzer, CteScope, Level, Node, Rte, ScopeCol, coerce};
 use pgmem_catalog::{
     Catalog, ColumnDef, Constraint, ConstraintKind, FkAction, FuncReturn, FunctionDef, IndexDef, SqlBody, TableDef, ViewDef,
 };
@@ -535,7 +536,7 @@ pub fn deparse_matview(catalog: &Catalog, table: &TableDef) -> Option<SqlResult<
 
 fn deparse_view_query<'a>(catalog: &'a Catalog, query: &'a ir::Query, columns: &[String], search_path: &[String]) -> SqlResult<String> {
     guarded(|| {
-        let q = analyze_view_query(catalog, query, search_path);
+        let q = analyze_view_query(catalog, query, search_path, &[]);
         let mut p = Printer::new(q.varprefix, catalog, Some(search_path));
         p.query_def(&q, Some(columns), true, 0);
         p.buf.push(';');
@@ -543,10 +544,25 @@ fn deparse_view_query<'a>(catalog: &'a Catalog, query: &'a ir::Query, columns: &
     })
 }
 
-fn analyze_view_query<'a>(catalog: &'a Catalog, query: &'a ir::Query, search_path: &[String]) -> query::Query {
+/// `transitions`, the transition tables that `query` may read, are names around it, as its WITH queries are in it.
+fn analyze_view_query<'a>(
+    catalog: &'a Catalog,
+    query: &'a ir::Query,
+    search_path: &[String],
+    transitions: &[TransitionTable],
+) -> query::Query {
+    let scope = |t: &TransitionTable| CteScope {
+        name: t.name().to_owned(),
+        cols: t.columns().map(|(name, ty, typmod)| ScopeCol::new(name, ty.clone(), typmod)).collect(),
+    };
+    // A view's query has no level around it.
+    let levels = match transitions {
+        [] => Vec::new(),
+        some => vec![Level { ctes: some.iter().map(scope).collect(), ..Level::default() }],
+    };
     let mut a = Analyzer {
         catalog,
-        levels: Vec::new(),
+        levels,
         display_path: Some(pgmem_types::context::search_path().entries),
         function_path: None,
         root: Some(query),
@@ -560,8 +576,13 @@ fn analyze_view_query<'a>(catalog: &'a Catalog, query: &'a ir::Query, search_pat
 
 /// The types and type modifiers of the columns of a view's query, by PostgreSQL's `exprTypmod`: the
 /// binder forgets the modifiers of casts, subqueries and set operations. Empty if it nests too deep.
-pub(crate) fn view_column_types(catalog: &Catalog, query: &ir::Query, search_path: &[String]) -> Vec<(Type, i32)> {
-    let q = guarded(|| Ok(analyze_view_query(catalog, query, search_path)));
+pub(crate) fn view_column_types(
+    catalog: &Catalog,
+    query: &ir::Query,
+    search_path: &[String],
+    transitions: &[TransitionTable],
+) -> Vec<(Type, i32)> {
+    let q = guarded(|| Ok(analyze_view_query(catalog, query, search_path, transitions)));
     q.map(|q| q.columns.into_iter().map(|c| (c.ty, c.typmod)).collect()).unwrap_or_default()
 }
 
