@@ -52,7 +52,7 @@ pub fn numeric_typmod_parts(typmod: i32) -> (i32, i32) {
 }
 
 /// Rounds microseconds to `precision` fractional digits (0..=6).
-fn round_micros(t: i64, precision: i32) -> i64 {
+pub(crate) fn round_micros(t: i64, precision: i32) -> i64 {
     let Ok(p) = u32::try_from(precision) else { return t };
     if p >= 6 {
         return t;

@@ -15,6 +15,7 @@ use crate::bind::{Binder, coerce_assignment};
 use crate::eval::EvalCtx;
 use crate::plan::{Expr, Row};
 use crate::rowtype_deps::domain_has_constraints;
+use pgmem_types::jsonpath::Item;
 use pgmem_types::jsonval::J;
 use pgmem_types::{Jsonb, SqlError, SqlResult, Type, Value, code};
 
@@ -240,9 +241,9 @@ fn no_item() -> SqlError {
     SqlError::new("22035", "no SQL/JSON item found for specified path")
 }
 
-/// Evaluates the path; Err carries the evaluation error.
-fn items(ctx: &Value, path: &Value, vars: &Value) -> SqlResult<Vec<J>> {
-    Ok(super::json::run_path(ctx, path, (!vars.is_null()).then_some(vars), false)?.unwrap_or_default())
+/// Evaluates the path; the inner error is one `ON ERROR` handles.
+fn items(ctx: &Value, path: &Value, vars: &Value) -> SqlResult<SqlResult<Vec<Item>>> {
+    super::json::path_items(ctx, path, (!vars.is_null()).then_some(vars), true)
 }
 
 /// The call of `name` ([`Expr::JsonDefaults`]) with its `DEFAULT` expressions, for `row`.
@@ -271,7 +272,7 @@ fn value(a: &[Value], [empty, error]: [Option<DefaultExpr>; 2], ctx: &EvalCtx) -
     if a[0].is_null() || a[1].is_null() {
         return target.finish(Ok(Value::Null), &on_error, ctx);
     }
-    let found = match items(&a[0], &a[1], &a[2]) {
+    let found = match items(&a[0], &a[1], &a[2])? {
         Ok(v) => v,
         Err(e) => return on_error.apply(&target, e, ctx),
     };
@@ -281,6 +282,12 @@ fn value(a: &[Value], [empty, error]: [Option<DefaultExpr>; 2], ctx: &EvalCtx) -
         _ => {
             return on_error.apply(&target, SqlError::new("22034", "JSON path expression in JSON_VALUE must return single item"), ctx);
         }
+    };
+    let item = match item {
+        Item::Json(v) => v,
+        // The text of its type, but in JSON the one jsonpath gives it.
+        Item::Datetime(d) if !target.reads_json() => J::String(pgmem_types::text::encode(&d.value, &d.value.natural_type())?),
+        datetime => datetime.into_json(),
     };
     let text = match item {
         J::Null => return target.finish(Ok(Value::Null), &on_error, ctx),
@@ -308,10 +315,11 @@ fn query(a: &[Value], [empty, error]: [Option<DefaultExpr>; 2], ctx: &EvalCtx) -
     if a[0].is_null() || a[1].is_null() {
         return target.finish(Ok(Value::Null), &on_error, ctx);
     }
-    let found = match items(&a[0], &a[1], &a[2]) {
+    let found = match items(&a[0], &a[1], &a[2])? {
         Ok(v) => v,
         Err(e) => return on_error.apply(&target, e, ctx),
     };
+    let found: Vec<J> = found.into_iter().map(Item::into_json).collect();
     if found.is_empty() {
         return on_empty.apply(&target, no_item(), ctx);
     }
@@ -356,7 +364,7 @@ fn json_exists(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
     if a[0].is_null() || a[1].is_null() {
         return target.finish(Ok(Value::Null), &on_error, ctx);
     }
-    match items(&a[0], &a[1], &a[2]) {
+    match items(&a[0], &a[1], &a[2])? {
         Ok(found) => target.finish(target.coerce(Value::Bool(!found.is_empty())), &on_error, ctx),
         Err(e) => on_error.apply(&target, e, ctx),
     }
@@ -380,8 +388,8 @@ pub fn json_table(a: &[Value], ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
         pgmem_types::json::parse_json(a[3].as_str().unwrap_or("[]")).map_err(|e| SqlError::internal(format!("JSON_TABLE spec: {e}")))?;
     let error_code = code_of(&a[4]);
     let vars = (!a[2].is_null()).then_some(&a[2]);
-    let rows = match super::json::run_path(&a[0], &a[1], vars, false) {
-        Ok(found) => found.unwrap_or_default(),
+    let rows: Vec<J> = match super::json::path_items(&a[0], &a[1], vars, true)? {
+        Ok(found) => found.into_iter().map(Item::into_json).collect(),
         Err(e) if error_code == ON_ERROR_RAISE => return Err(e),
         Err(_) => Vec::new(),
     };
@@ -417,7 +425,7 @@ fn table_rows(
                 let n = count_fields(&inner);
                 let path = col.get("p").and_then(J::as_str).unwrap_or("$");
                 let doc = Value::Jsonb(Jsonb::from_value(item.clone())?);
-                let items = super::json::run_path(&doc, &Value::Text(path.to_owned()), None, true)?.unwrap_or_default();
+                let items = super::json::run_path(&doc, &Value::Text(path.to_owned()), None, true, true)?.unwrap_or_default();
                 let mut rows = Vec::new();
                 for (j, sub) in items.iter().enumerate() {
                     rows.extend(table_rows(sub, &inner, fields, start + pos, j + 1, ctx)?);
