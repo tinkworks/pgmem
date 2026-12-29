@@ -3,6 +3,7 @@
 mod conditions;
 mod exec;
 mod parse;
+mod returned;
 
 use crate::functions::Exec;
 use crate::plan::Row;
@@ -97,6 +98,7 @@ pub fn run_function(def: &FunctionDef, args: &[Value], exec: &mut Exec) -> SqlRe
     let block = parse_src(&def.body)?;
     let vars = arg_vars(def, args);
     let mut it = Interp::new(exec, vars);
+    it.returns = Some(&def.ret);
     let flow = it.run_block(&block)?;
     let outs: Vec<&pgmem_catalog::FuncArg> = def.args.iter().filter(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut)).collect();
     if def.returns_set() {
