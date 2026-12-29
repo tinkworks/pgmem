@@ -187,6 +187,17 @@ struct Rename<'a> {
 
 impl Rewriter for Rename<'_> {
     fn apply<S: Stored>(&self, stored: &mut S, bind: impl Fn(&Binder, &S) -> SqlResult<()>) {
+        self.rewrite(stored, &[], bind);
+    }
+
+    fn body(&self, s: &mut ir::Statement, params: &[Type], bind: impl Fn(&Binder, &ir::Statement) -> SqlResult<()>) {
+        self.rewrite(s, params, bind);
+    }
+}
+
+impl Rename<'_> {
+    /// Rewrites `stored`, which `bind` binds with parameters of the types `params`.
+    fn rewrite<S: Stored>(&self, stored: &mut S, params: &[Type], bind: impl Fn(&Binder, &S) -> SqlResult<()>) {
         let mut holds = false;
         let is_old = |name: &String| self.fields.iter().any(|(_, from, _)| from == name);
         stored.leaves(&mut |leaf| {
@@ -199,7 +210,7 @@ impl Rewriter for Rename<'_> {
         if !holds {
             return;
         }
-        let b = Binder::new(self.catalog, &[]);
+        let b = Binder::new(self.catalog, params);
         *b.field_reads.borrow_mut() = Some(HashMap::new());
         // What was bound before an error counts.
         let _ = b.deferring_conversions(|| bind(&b, stored));
@@ -258,10 +269,19 @@ pub(crate) fn keep_output_names<S: Stored>(stored: &mut S, names: &[String]) {
     });
 }
 
-/// The objects reading attribute `field` of composite type `ty`: those a rename would change.
+/// The objects reading attribute `field` of composite type `ty`: those a rename would change. [`readers`] has
+/// functions and domains too.
 pub(crate) fn users(cat: &Catalog, ty: Oid, field: &str) -> Vec<FieldUser> {
-    let changes = stored_exprs::changes(cat, &Rename { catalog: cat, fields: &[(ty, field.to_owned(), String::new())] });
-    changed_objects(cat, changes)
+    changed_objects(cat, read_by(cat, ty, field))
+}
+
+fn read_by(cat: &Catalog, ty: Oid, field: &str) -> Vec<Change> {
+    stored_exprs::changes(cat, &Rename { catalog: cat, fields: &[(ty, field.to_owned(), String::new())] })
+}
+
+/// Everything that reads attribute `field` of composite type `ty`.
+pub(crate) fn readers(cat: &Catalog, ty: Oid, field: &str) -> Users {
+    Users::of(cat, read_by(cat, ty, field))
 }
 
 /// The objects `changes` are to, the parts of tables and domains on their own, in creation order.
@@ -319,41 +339,51 @@ impl Rewriter for Calls<'_> {
     }
 }
 
-/// What the stored expressions calling a function belong to.
-pub(crate) struct Callers {
+/// What the stored expressions that use a function or an attribute belong to.
+pub(crate) struct Users {
     pub users: Vec<FieldUser>,
-    /// The domains with a default that calls it.
+    /// The domains whose default does.
     pub domains: Vec<Arc<TypeDef>>,
-    /// The functions with an argument default that calls it.
+    /// The functions with an argument default, or for an attribute a SQL-standard body, that does.
     pub functions: Vec<Oid>,
+}
+
+impl Users {
+    fn of(cat: &Catalog, changes: Vec<Change>) -> Users {
+        let (mut domains, mut functions) = (Vec::new(), Vec::new());
+        for change in &changes {
+            match change {
+                Change::Function(def) => functions.push(def.oid),
+                Change::Type(old, new) => {
+                    if let (TypeDefKind::Domain { default: before, .. }, TypeDefKind::Domain { default: after, .. }) =
+                        (&old.kind, &new.kind)
+                        && before != after
+                    {
+                        domains.push(Arc::clone(old));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Users { users: changed_objects(cat, changes), domains, functions }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.users.is_empty() && self.domains.is_empty() && self.functions.is_empty()
+    }
 }
 
 /// The objects whose stored expressions call `f` itself, not another function of its name. An
 /// index goes with its constraint and with its parent's index.
-pub(crate) fn callers(cat: &Catalog, f: &FunctionDef) -> Callers {
-    let changes = stored_exprs::changes(cat, &Calls { catalog: cat, function: f });
-    let (mut domains, mut functions) = (Vec::new(), Vec::new());
-    for change in &changes {
-        match change {
-            Change::Function(def) => functions.push(def.oid),
-            Change::Type(old, new) => {
-                if let (TypeDefKind::Domain { default: before, .. }, TypeDefKind::Domain { default: after, .. }) = (&old.kind, &new.kind)
-                    && before != after
-                {
-                    domains.push(Arc::clone(old));
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut users = changed_objects(cat, changes);
-    users.retain(|u| match u {
+pub(crate) fn callers(cat: &Catalog, f: &FunctionDef) -> Users {
+    let mut found = Users::of(cat, stored_exprs::changes(cat, &Calls { catalog: cat, function: f }));
+    found.users.retain(|u| match u {
         FieldUser::Index { table, name, oid } => {
             cat.index_parent(*oid).is_none() && !cat.table_q(table).is_some_and(|t| t.has_constraint(name))
         }
         _ => true,
     });
-    Callers { users, domains, functions }
+    found
 }
 
 /// The parts of tables and domains whose expressions `names` finds something in, with what it
@@ -560,15 +590,15 @@ pub(crate) fn rename(txn: &mut Txn, ty: Oid, from: &str, to: &str) {
 type Numbered = Vec<(u64, String)>;
 
 /// The fields of composite and row types that have another name in `now` than in `before`, without
-/// those whose old or new name another field has in either.
+/// those whose old or new name another field has in either. Every DDL statement asks, so this looks only at what differs.
 fn renamed_fields(before: &Catalog, now: &Catalog) -> Vec<(Oid, String, String)> {
     let attributes = |kind: &TypeDefKind| -> Numbered {
         let TypeDefKind::Composite { fields, .. } = kind else { return Vec::new() };
         fields.iter().map(|f| (f.id.into(), f.name.clone())).collect()
     };
     let columns = |t: &TableDef| -> Numbered { t.live_columns().map(|(slot, c)| (slot as u64, c.name.clone())).collect() };
-    let types = before.types().filter_map(|b| Some((b, now.type_by_oid(b.oid)?))).filter(|(b, n)| b.kind != n.kind);
-    let tables = before.tables().filter_map(|b| Some((b, now.table_by_oid(b.oid)?))).filter(|(b, n)| b.columns != n.columns);
+    let types = before.types_unlike(now).filter_map(|b| Some((b, now.type_by_oid(b.oid)?))).filter(|(b, n)| b.kind != n.kind);
+    let tables = before.tables_unlike(now).filter_map(|b| Some((b, now.table_by_oid(b.oid)?))).filter(|(b, n)| b.columns != n.columns);
     let types = types.map(|(b, n)| (b.oid, attributes(&b.kind), attributes(&n.kind)));
     let tables = tables.map(|(b, n)| (crate::catalog_views::rowtype_oid_of(b.oid), columns(b), columns(n)));
     let mut out = Vec::new();
@@ -582,6 +612,20 @@ fn renamed_fields(before: &Catalog, now: &Catalog) -> Vec<(Oid, String, String)>
         }
     }
     out
+}
+
+/// `before` with the functions that read attributes `after` has renamed as the rename leaves them. None if it renamed none
+/// that a function reads.
+pub(crate) fn with_field_names_of(before: &Catalog, after: &Catalog) -> Option<Catalog> {
+    let fields = renamed_fields(before, after);
+    if fields.is_empty() {
+        return None;
+    }
+    let mut changes = stored_exprs::changes(before, &Rename { catalog: before, fields: &fields });
+    changes.retain(|c| matches!(c, Change::Function(_)));
+    let mut out = before.clone();
+    stored_exprs::store_in(&mut out, changes);
+    Some(out)
 }
 
 /// Gives the views and rules of `side` that are in `merged` as they were the names the fields they read
@@ -684,6 +728,17 @@ pub(crate) fn expand_rule_stars(catalog: &Catalog, table: &TableDef, body: &mut 
         *b.function_items.borrow_mut() = Some(FunctionItems::new());
         // The rule was bound before.
         let _ = crate::rules::bind_body_noting(&b, table, body, &keys);
+        b.function_items.take().unwrap_or_default()
+    });
+}
+
+/// [`expand_stars`] in statement `s` of a SQL-standard function body, whose parameters have the types `params`.
+pub(crate) fn expand_body_stars(catalog: &Catalog, s: &mut ir::Statement, params: &[Type]) {
+    expand_stars_in(s, |s| {
+        let b = Binder::new(catalog, params);
+        *b.function_items.borrow_mut() = Some(FunctionItems::new());
+        // The statement was analyzed before.
+        let _ = crate::functions::bind_statement(&b, s, crate::bind::Purpose::Read);
         b.function_items.take().unwrap_or_default()
     });
 }

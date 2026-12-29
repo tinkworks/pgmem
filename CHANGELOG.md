@@ -230,6 +230,17 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - A column added later is not taken for one that a view or body names without its table, for a common column of a `NATURAL JOIN`, or for part of a `*` or of an `INSERT` without a column list.
   - `pg_get_viewdef`, `\d+` and `pg_get_function_sqlbody` show the new names, and `USING` keeps the old one with column aliases, as PostgreSQL prints them.
   - A column renamed in one open transaction and a change of a view, materialized view or function that uses it in another both commit, at every isolation level. One of the two failed at COMMIT with `40001`.
+- `DROP TYPE` and `DROP DOMAIN` find everything that uses the type, as in PostgreSQL (#404).
+  - SQL-standard function bodies and materialized views that read a column, table or view that goes with the type count, with what uses those in turn. They were left behind, and failed when used.
+  - So do the types in a column definition list (`json_to_recordset(...) AS x(a ty)`) and in the columns of `JSON_TABLE`; `pg_depend` lists them.
+  - The `DETAIL` of the error and of the `CASCADE` notice list the objects in PostgreSQL's order.
+  - `DROP TYPE`, `DROP DOMAIN`, `ALTER TABLE ... DROP COLUMN` and `ALTER TYPE ... DROP ATTRIBUTE` with `CASCADE` and a change or new use of a function, view or materialized view that goes along wait for each other's transaction. One of them failed at COMMIT with `40001`.
+- DDL in two open transactions no longer fails at COMMIT with `40001` because one drops, renames or moves an object that is called like a word pgmem uses inside, such as `ty`, `name`, `columns`, `default` or `kind` (#404). Any new table or view in the other transaction was enough.
+- SQL-standard function bodies and the attributes of composite types (#404):
+  - `ALTER TYPE ... RENAME ATTRIBUTE` keeps bodies that read the attribute working. They failed with `42703`.
+  - `ALTER TYPE ... DROP ATTRIBUTE` finds the bodies, argument defaults and domain defaults that read it: without `CASCADE` it fails with `2BP01`, with it they go too.
+  - `(value).*` in a body stands for the attributes the type had when the function was created, and `pg_get_function_sqlbody` prints them.
+- `ALTER TABLE ... RENAME COLUMN` keeps CHECK constraints, indexes, generated columns and statistics objects working that read a field or array element of the column (`(c).x`, `a[1]`), or use it in `AT TIME ZONE` or `ESCAPE`. They kept the old name. `DROP COLUMN` drops the statistics objects among them.
 - `INSERT`, `UPDATE` and `DELETE` through a view know its columns by the view's names, also in `WHERE`, `ON CONFLICT` and `RETURNING`, and no longer the table's columns it does not show. A view with other names than its table's failed with `42703`. A computed column still cannot be named there, and one that the view shows twice only by one of its names; `RETURNING *` leaves out the rest.
 - A view with column aliases (`FROM t AS x (p, q)`) still works after a column of the table that it does not use is dropped. Its columns moved by one, or it failed with `42P10`.
 - `pg_get_viewdef` and the like qualify a column in `ORDER BY`, `DISTINCT ON` and window definitions where its name alone would be that of another output column.

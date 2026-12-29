@@ -9,6 +9,7 @@ mod aggregates;
 mod alter_table;
 pub mod bind;
 mod body_moves;
+mod cascade_locks;
 pub mod cast;
 pub mod catalog_views;
 mod cluster;

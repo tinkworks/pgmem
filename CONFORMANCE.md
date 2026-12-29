@@ -7,13 +7,13 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **18318 / 18318 records (100.0%)**.
+pgmem passes **19061 / 19061 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
 | catalog | 827 | 827 | 100.0% |
 | constraints | 464 | 464 | 100.0% |
-| ddl | 10261 | 10261 | 100.0% |
+| ddl | 11004 | 11004 | 100.0% |
 | dml | 759 | 759 | 100.0% |
 | functions | 1246 | 1246 | 100.0% |
 | queries | 1197 | 1197 | 100.0% |
@@ -63,6 +63,7 @@ pgmem passes **18318 / 18318 records (100.0%)**.
 | ddl/alter_table_attrs.slt | 39 | 39 | 100.0% |
 | ddl/alter_table_combined.slt | 142 | 142 | 100.0% |
 | ddl/argument_defaults.slt | 21 | 21 | 100.0% |
+| ddl/attribute_readers.slt | 48 | 48 | 100.0% |
 | ddl/casts.slt | 39 | 39 | 100.0% |
 | ddl/cluster.slt | 36 | 36 | 100.0% |
 | ddl/collations.slt | 155 | 155 | 100.0% |
@@ -131,6 +132,7 @@ pgmem passes **18318 / 18318 records (100.0%)**.
 | ddl/trigger_missing_row.slt | 11 | 11 | 100.0% |
 | ddl/triggers.slt | 32 | 32 | 100.0% |
 | ddl/truncate_comment.slt | 14 | 14 | 100.0% |
+| ddl/type_dependents.slt | 695 | 695 | 100.0% |
 | ddl/type_users_functions.slt | 53 | 53 | 100.0% |
 | ddl/typed_tables.slt | 55 | 55 | 100.0% |
 | ddl/unnamed_function_users.slt | 518 | 518 | 100.0% |

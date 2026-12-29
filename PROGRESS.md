@@ -11,11 +11,11 @@ one that closes or finds a gap edits the list below.
 | Metric | Value | How it is checked |
 |---|---|---|
 | pgmem-go parity | **565 / 565** Go tests ported | `scripts/parity.py check` ([PARITY.md](PARITY.md); CI `parity`) |
-| Integration suite | **1829** tests, the same on pgmem and on PostgreSQL 18 (4 benchmarks are ignored) | `cargo nextest run -p pgmem --test it` (CI `rust`); with `PGMEM_TEST_DSN` (CI `postgres-fidelity`) |
+| Integration suite | **1837** tests, the same on pgmem and on PostgreSQL 18 (4 benchmarks are ignored) | `cargo nextest run -p pgmem --test it` (CI `rust`); with `PGMEM_TEST_DSN` (CI `postgres-fidelity`) |
 | Go pgx example suites (sqlc) against the `pgmem` binary | **28** tests | `make examples` (CI `pgx-examples`) |
 | psql | **4** scripts print exactly what they print on PostgreSQL | `clients/psql/compare.sh` (CI `clients`) |
 | Client test functions, run on pgmem and on PostgreSQL | tokio-postgres **6**, sqlx **3**, node-postgres **18**, psycopg 3 **16**, pgjdbc **27** | `clients/` (CI `clients`) |
-| **SQL conformance corpus** | **18318 / 18318** records in 10 areas pass on pgmem; all pass on PostgreSQL 18 | `cargo run -p pgmem-conformance` ([CONFORMANCE.md](CONFORMANCE.md); CI `conformance`, `postgres-fidelity`) |
+| **SQL conformance corpus** | **19061 / 19061** records in 10 areas pass on pgmem; all pass on PostgreSQL 18 | `cargo run -p pgmem-conformance` ([CONFORMANCE.md](CONFORMANCE.md); CI `conformance`, `postgres-fidelity`) |
 
 <!-- /metrics -->
 
@@ -293,8 +293,6 @@ Each gap was run against `main` on 2026-12-27, except the list of ICU locales. I
 - **Aggregates**: user-defined ones take no polymorphic arguments and no `internal` state, ordered-set and
   hypothetical-set ones are stored but calls of them fail (0A000), and so do calls of an aggregate over a
   builtin function that pgmem has neither as a function nor as an operator (`int4_avg_accum`)
-  (*no issue yet*).
-- **Dependencies**: `DROP TYPE` and `DROP DOMAIN` do not see the functions and aggregates over the type
   (*no issue yet*).
 - **Rules** are stored but do not rewrite statements (*no issue yet*). `DO [ALSO | INSTEAD] NOTHING` without
   a condition is applied; an INSERT, UPDATE or DELETE that would fire another enabled rule fails (0A000).

@@ -328,6 +328,7 @@ fn standard_body(body: &ir::StandardBody, def: &FunctionDef, catalog: &Catalog) 
         crate::usertypes::canonicalize_type_names(s, catalog);
         crate::bind::in_body(Some(Rc::clone(&arguments)), || {
             analyze(s, &types, catalog)?;
+            crate::fielddeps::expand_body_stars(catalog, s, &types);
             crate::usertypes::qualify_functions(s, catalog);
             crate::usertypes::store_relations(s, catalog);
             crate::enum_labels::store_body_constants(catalog, s, &types)
@@ -1177,7 +1178,7 @@ fn write_statement_once(
         binder = binder.with_locker(txn.locker());
     }
     if ddl {
-        crate::ddl_claims::lock_before(stmt, &catalog, txn)?;
+        crate::ddl_claims::lock_before(stmt, &catalog, txn, env)?;
     }
     let top = Level::new(Scope::default());
     let result = match stmt {
