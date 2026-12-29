@@ -1740,7 +1740,7 @@ fn compare_datetimes(a: &Value, b: &Value, use_tz: bool) -> PathResult<Option<Or
                 .with_hint("Use *_tz() function for time zone support."),
         ))
     };
-    // A date after the last timestamp is later than all of them.
+    // A date after the last timestamp is later than all of them, whatever the zone (`date2timestamptz_opt_overflow`).
     let midnight = |d: i32| i64::from(d).saturating_mul(crate::datetime::USECS_PER_DAY);
     let timetz = |t: i64, east: i32| (t - i64::from(east) * crate::datetime::USECS_PER_SEC, -east);
     Ok(Some(match (a, b) {
@@ -1748,7 +1748,8 @@ fn compare_datetimes(a: &Value, b: &Value, use_tz: bool) -> PathResult<Option<Or
         (Date(x), Timestamp(y)) => midnight(*x).cmp(y),
         (Date(x), Timestamptz(y)) => {
             zoned("date", "timestamptz")?;
-            from_local(midnight(*x)).cmp(y)
+            let local = midnight(*x);
+            if local >= crate::datetime::END_TIMESTAMP { Ordering::Greater } else { from_local(local).cmp(y) }
         }
         (Timestamp(x), Timestamp(y)) | (Timestamptz(x), Timestamptz(y)) | (Time(x), Time(y)) => x.cmp(y),
         (Timestamp(x), Timestamptz(y)) => {
