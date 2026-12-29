@@ -74,6 +74,47 @@ fn create_schema_runs_in_do_blocks() {
     assert_eq!(message(&e), "schema \"direct\" already exists");
 }
 
+/// #612: what `CREATE SCHEMA` refuses in its elements, leaving no schema behind.
+#[test]
+fn create_schema_refuses_elements_it_cannot_hold() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE outside (a int)").expect("setup");
+    for (sql, code, text) in [
+        ("CREATE SCHEMA s CREATE TEMP TABLE t (id int)", "42P16", "cannot create temporary relation in non-temporary schema"),
+        ("CREATE SCHEMA IF NOT EXISTS s CREATE TABLE t (a int)", "0A000", "CREATE SCHEMA IF NOT EXISTS cannot include schema elements"),
+        (
+            "CREATE SCHEMA s CREATE TABLE t (a nosuch) CREATE TABLE other.t (a int)",
+            "42P15",
+            "CREATE specifies a schema (other) different from the one being created (s)",
+        ),
+        ("CREATE SCHEMA s CREATE INDEX ON outside (a)", "42P01", "relation \"s.outside\" does not exist"),
+        ("CREATE SCHEMA s GRANT a TO b", "42601", "syntax error at or near \"TO\""),
+    ] {
+        let e = expect_code(c.simple_query(sql), code);
+        assert_eq!(message(&e), text, "{sql}");
+        assert_eq!(text_value(&mut c, "SELECT count(*) FROM pg_namespace WHERE nspname = 's'"), Some("0".into()), "{sql}");
+    }
+}
+
+/// #612: a `GRANT` element was `0A000`. It runs last, as the schema's owner.
+#[test]
+fn create_schema_runs_grants() {
+    let (_db, mut c) = setup();
+    c.batch_execute("DROP ROLE IF EXISTS se_owner, se_reader; CREATE ROLE se_owner; CREATE ROLE se_reader").expect("roles");
+    c.batch_execute(
+        "CREATE SCHEMA s AUTHORIZATION se_owner
+           GRANT SELECT ON v TO se_reader WITH GRANT OPTION GRANT INSERT ON t TO PUBLIC
+           CREATE VIEW v AS SELECT id FROM t CREATE TABLE t (id int)",
+    )
+    .expect("grants");
+    let acl = "SELECT string_agg(relname || relacl::text, ' ' ORDER BY relname) FROM pg_class WHERE relnamespace = 's'::regnamespace";
+    assert_eq!(
+        text_value(&mut c, acl),
+        Some("t{se_owner=arwdDxtm/se_owner,=a/se_owner} v{se_owner=arwdDxtm/se_owner,se_reader=r*/se_owner}".into())
+    );
+    c.batch_execute("DROP SCHEMA s CASCADE; DROP ROLE se_owner; DROP ROLE se_reader").expect("cleanup");
+}
+
 #[test]
 fn drop_and_rename_schemas() {
     let (_db, mut c) = setup();

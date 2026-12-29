@@ -438,6 +438,7 @@ pub mod code {
     pub const AMBIGUOUS_PARAMETER: &str = "42P08";
     pub const INVALID_COLUMN_REFERENCE: &str = "42P10";
     pub const INVALID_COLUMN_DEFINITION: &str = "42611";
+    pub const INVALID_SCHEMA_DEFINITION: &str = "42P15";
     pub const INVALID_TABLE_DEFINITION: &str = "42P16";
     pub const DEPENDENT_OBJECTS_STILL_EXIST: &str = "2BP01";
     pub const INVALID_OBJECT_DEFINITION: &str = "42P17";
