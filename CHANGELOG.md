@@ -6,6 +6,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-29
+
 ### Added
 
 - `pgmem --version` (and `-V`) prints `pgmem` and the version, and exits with 0.
