@@ -488,3 +488,60 @@ fn interval_fields() {
          7 days\t\\N\t\\N\t\\N\t\\N\t\\N\n"
     );
 }
+
+/// The input function applies the column's modifier: WHERE sees the value as it would be stored, and a
+/// value the modifier refuses is an error also in a row WHERE leaves out.
+#[test]
+fn where_sees_the_modifier() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE DOMAIN days AS interval day;
+         CREATE TABLE n (id int, a numeric(5,1), iv interval day, c char(4), v varchar(3), ts timestamp(0), r numeric(5,1)[], d days,
+             ds days[], b bit(3))",
+    )
+    .expect("setup");
+    for (column, value, condition) in [
+        ("a", "1.24", "a = 1.2"),
+        ("iv", "1 day 2:00", "iv = '1 day'"),
+        ("c", "ab", "octet_length(c) = 4"),
+        ("v", "abc  ", "length(v) = 3"),
+        ("ts", "2024-01-01 00:00:00.7", "ts = '2024-01-01 00:00:01'"),
+        ("r", "{1.24,3.46}", "r = '{1.2,3.5}'"),
+        ("d", "1 day 2:00", "d = '1 day'"),
+        ("ds", "{1 day 2:00}", "ds[1] = '1 day'"),
+    ] {
+        let sql = format!("COPY n ({column}) FROM STDIN WHERE {condition}");
+        assert_eq!(copy_in(&mut c, &sql, &format!("{value}\n")).expect("copy"), 1, "{sql}");
+        let sql = format!("COPY n ({column}) FROM STDIN WHERE NOT ({condition})");
+        assert_eq!(copy_in(&mut c, &sql, &format!("{value}\n")).expect("copy"), 0, "{sql}");
+    }
+    check_contexts(
+        &mut c,
+        &[
+            ("COPY n (id, v) FROM STDIN WHERE id > 5", "1\tabcd\n", "22001", Some("COPY n, line 1, column v: \"abcd\"")),
+            ("COPY n (id, a) FROM STDIN WHERE id > 5", "1\t1\n2\t12345\n", "22003", Some("COPY n, line 2, column a: \"12345\"")),
+            ("COPY n (id, r) FROM STDIN WHERE id > 5", "1\t{12345}\n", "22003", Some("COPY n, line 1, column r: \"{12345}\"")),
+            ("COPY n (id, b) FROM STDIN WHERE id > 5", "1\t10\n", "22026", Some("COPY n, line 1, column b: \"10\"")),
+            // The fields of a line are read in order.
+            ("COPY n (v, id) FROM STDIN", "abcd\tx\n", "22001", Some("COPY n, line 1, column v: \"abcd\"")),
+        ],
+    );
+    // ON_ERROR ignore skips those rows.
+    c.batch_execute("TRUNCATE n").expect("truncate");
+    let rows = "1\tabcd\t1\n2\tabc\t12345\n3\tabc\t1.26\n";
+    assert_eq!(copy_in(&mut c, "COPY n (id, v, a) FROM STDIN (ON_ERROR ignore)", rows).expect("ignore"), 1);
+    assert_eq!(copy_in(&mut c, "COPY n (id, v, a) FROM STDIN (ON_ERROR ignore) WHERE a = 1.3", rows).expect("ignore, where"), 1);
+    assert_eq!(copy_out(&mut c, "COPY n (id, v, a) TO STDOUT"), "3\tabc\t1.3\n3\tabc\t1.3\n");
+    // Binary input is cut the same way.
+    let mut binary = |value: &str| {
+        let mut out = Vec::new();
+        c.copy_out(&format!("COPY (SELECT 1, {value}::numeric) TO STDOUT (FORMAT binary)"))
+            .expect("copy out")
+            .read_to_end(&mut out)
+            .expect("read copy data");
+        copy_in_bytes(&mut c, "COPY n (id, a) FROM STDIN (FORMAT binary) WHERE a = 1.2", &out)
+    };
+    assert_eq!(binary("1.24").expect("binary"), 1);
+    let e = expect_code(binary("12345"), "22003");
+    assert_eq!(copy_context(&e), Some("COPY n, line 1, column a"));
+}

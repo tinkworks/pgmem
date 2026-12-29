@@ -50,6 +50,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- `COPY FROM` applies a column's type modifier as it reads the value (#606): `WHERE` compared the uncut, unrounded one, so `COPY n (a) FROM STDIN WHERE a = 1.2` left out `1.24` for a `numeric(5,1)`. A value the modifier refuses fails also in a row `WHERE` leaves out, and `ON_ERROR ignore` skips it. Arrays of a domain with a modifier are cut too.
 - `CREATE SCHEMA` runs in `DO` blocks, functions and procedures, directly or with `EXECUTE` (#505); it failed with `0A000`.
 - Strings, comments and intervals as PostgreSQL reads them (#481): a string goes on after a line break (`'a'` newline `'b'`), `U&'...'` and `U&"..."` take `UESCAPE` and surrogate pairs, and a comment can follow an operator directly (`||/* c */`); these were syntax errors. `interval day`, `interval year to month` and the other fields cut off what is smaller (`'1 day 2 hours'::interval day` is `1 day`), say what a bare number counts, and show in `format_type` and `information_schema`. `COMMENT ON ... IS $$...$$` stores the comment; it was accepted and dropped.
 - `ALTER TYPE ... RENAME VALUE` reaches function bodies written as `RETURN ...` or `BEGIN ATOMIC`, labels with `"` or `\` in array and composite constants, and prepared statements, which keep their values (#481).
