@@ -4355,7 +4355,10 @@ const DEFINITIONS: &str = "SELECT string_agg(btrim(regexp_replace(d, '\\s+', ' '
 /// `create`, and `rename` in another open transaction, both commit, and the new definition is `expected`: it has the
 /// new name of what it was written with, although something else has the old name now.
 fn follows(rename: &'static str, cases: &[(&'static str, &str)], rename_first: bool) {
-    let setup = format!("{TYPES}; CREATE FUNCTION tg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'");
+    let setup = format!(
+        "{TYPES}; CREATE FUNCTION tg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; CREATE DOMAIN den AS en; \
+         CREATE DOMAIN dden AS den; CREATE DOMAIN dens AS en[]; CREATE DOMAIN dtc AS tc"
+    );
     for (create, expected) in cases {
         let orders = [(*create, rename), (rename, *create)];
         for (a, b) in orders.into_iter().take(if rename_first { 2 } else { 1 }) {
@@ -4376,6 +4379,11 @@ fn a_new_definition_follows_an_enum_label_renamed_meanwhile() {
         ("CREATE VIEW n AS SELECT COALESCE(e, 'a')::text AS y FROM tc", "SELECT (COALESCE(e, 'z'::en))::text AS y FROM tc;"),
         ("CREATE VIEW n AS SELECT 'a'::en AS c", "SELECT 'z'::en AS c;"),
         ("CREATE VIEW n AS SELECT '{b,a}'::en[] AS c", "SELECT '{a,z}'::en[] AS c;"),
+        ("CREATE VIEW n AS SELECT den 'a' AS c", "SELECT ('z'::en)::den AS c;"),
+        ("CREATE VIEW n AS SELECT dden 'a' AS c", "SELECT ('z'::en)::dden AS c;"),
+        ("CREATE VIEW n AS SELECT dens '{b,a}' AS c", "SELECT ('{a,z}'::en[])::dens AS c;"),
+        ("CREATE VIEW n AS SELECT dtc '(,a,1)' AS c", "SELECT ('(,z,1)'::tc)::dtc AS c;"),
+        ("CREATE TABLE n (x en DEFAULT den 'a')", "('z'::en)::den"),
         ("CREATE VIEW n AS SELECT ROW(NULL, 'a', 1)::tc AS c", "SELECT ROW(NULL::comp, 'z'::en, (1)::dom)::tc AS c;"),
         ("CREATE VIEW n AS SELECT e FROM tc UNION ALL SELECT 'a'", "SELECT tc.e FROM tc UNION ALL SELECT 'z'::en AS e;"),
         ("CREATE VIEW n AS SELECT e, CASE e WHEN 'a' THEN 1 ELSE 2 END AS c FROM tc", "SELECT e, CASE e WHEN 'z'::en THEN 1 ELSE 2 END AS c FROM tc;"),

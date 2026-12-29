@@ -160,7 +160,8 @@ pub(crate) fn constants_stay<S: Stored>(
 
 /// Whether the text of a value of `ty` can hold enum labels.
 fn holds_labels(ty: &Type) -> bool {
-    matches!(ty, Type::Enum(_) | Type::Array(_) | Type::Composite(_) | Type::Range(_) | Type::Multirange(_))
+    // `d 'a'` is read as the domain, `'a'::d` as its base type.
+    matches!(ty.base(), Type::Enum(_) | Type::Array(_) | Type::Composite(_) | Type::Range(_) | Type::Multirange(_))
 }
 
 /// Replaces the `reg*` constants of a view's query, written under the current search path, with
