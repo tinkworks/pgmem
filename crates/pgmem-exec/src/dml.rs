@@ -489,7 +489,9 @@ fn still_referenced_error(table: &TableDef, ref_columns: &[usize], key: &[Value]
 /// (`RI_FKey_noaction_del`): no row may reference a key of `gone` that no row has by now.
 pub(crate) fn check_referenced(gone: &triggers::ReferencedKeys, txn: &Txn) -> SqlResult<()> {
     let catalog = txn.catalog().clone();
-    let (Some(table), Some(leaf)) = (catalog.table_by_oid(gone.table), catalog.table_by_oid(gone.leaf)) else { return Ok(()) };
+    let Some(table) = catalog.table_by_oid(gone.table) else { return Ok(()) };
+    // Only for the error: the partition may be detached and dropped by now.
+    let leaf = catalog.table_by_oid(gone.leaf).unwrap_or(table);
     let mut keys = referencing_keys(&catalog, table).into_iter();
     let Some(ReferencingKey { child, con, owner, declared, .. }) =
         keys.find(|k| k.child.oid == gone.child && k.con.name == gone.constraint)

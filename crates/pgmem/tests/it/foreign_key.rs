@@ -162,3 +162,22 @@ fn a_deferred_foreign_key_to_a_partitioned_table_names_the_partition() {
     assert_eq!(outcome.as_deref(), Some("update or delete on table \"p2\" violates foreign key constraint \"cfk_2\" on table \"c\""));
     assert_eq!(deferred_outcome(&mut c, "BEGIN; DELETE FROM p1; INSERT INTO p VALUES (1); COMMIT"), None);
 }
+
+/// PostgreSQL refuses the DROP, pgmem the COMMIT.
+#[test]
+fn a_deferred_foreign_key_is_checked_when_the_partition_the_key_left_is_gone() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE p (a int PRIMARY KEY) PARTITION BY LIST (a);
+         CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1);
+         CREATE TABLE c (a int CONSTRAINT cfk REFERENCES p DEFERRABLE INITIALLY DEFERRED);
+         INSERT INTO p VALUES (1);
+         INSERT INTO c VALUES (1)",
+    )
+    .expect("setup");
+    let r = c.batch_execute("BEGIN; DELETE FROM p WHERE a = 1; ALTER TABLE p DETACH PARTITION p1; DROP TABLE p1; COMMIT");
+    c.batch_execute("ROLLBACK").expect("ROLLBACK");
+    r.expect_err("the row of c references nothing");
+    let kept: i64 = c.query_one("SELECT count(*) FROM p JOIN c USING (a)", &[]).expect("count").get(0);
+    assert_eq!(kept, 1);
+}
