@@ -118,6 +118,111 @@ cols:text | pg_get_viewdef:text
 x character varying(10), y character varying(5) |  SELECT l.a AS x,\n    l.b AS y\n   FROM ( SELECT t.k,\n            t.o AS k\n           FROM t) s(k, k_1),\n    LATERAL ( SELECT s.k,\n            s.k_1 AS k) l(a, b);
 
 statement ok
+CREATE TABLE subt AS SELECT (s).* FROM (SELECT k, o FROM t) s(o, k); CREATE VIEW subv AS SELECT (s).* FROM (SELECT k, o FROM t) s(o, k)
+
+query
+SELECT cols('subt'), cols('subv'), pg_get_viewdef('subv'::regclass)
+----
+cols:text | cols:text | pg_get_viewdef:text
+o character varying(10), k character varying(5) | o character varying(10), k character varying(5) |  SELECT o,\n    k\n   FROM ( SELECT t.k,\n            t.o\n           FROM t) s(o, k);
+
+query
+SELECT * FROM subv
+----
+o:varchar | k:varchar
+abcd | xy
+
+statement ok
+CREATE TABLE partt AS SELECT (s).*, (s).k AS again FROM (SELECT k, o FROM t) s(x, k); CREATE VIEW partv AS SELECT (s).*, (s).k AS again FROM (SELECT k, o FROM t) s(x, k)
+
+query
+SELECT cols('partt'), cols('partv'), pg_get_viewdef('partv'::regclass)
+----
+cols:text | cols:text | pg_get_viewdef:text
+x character varying(10), k character varying(5), again character varying(5) | x character varying(10), k character varying(5), again character varying(5) |  SELECT x,\n    k,\n    k AS again\n   FROM ( SELECT t.k,\n            t.o\n           FROM t) s(x, k);
+
+query
+SELECT * FROM partv
+----
+x:varchar | k:varchar | again:varchar
+abcd | xy | xy
+
+statement ok
+CREATE TABLE onet AS SELECT (s).o FROM (SELECT k, o FROM t) s(o, k); CREATE VIEW onev AS SELECT (s).o FROM (SELECT k, o FROM t) s(o, k)
+
+query
+SELECT cols('onet'), cols('onev'), pg_get_viewdef('onev'::regclass)
+----
+cols:text | cols:text | pg_get_viewdef:text
+o character varying(10) | o character varying(10) |  SELECT o\n   FROM ( SELECT t.k,\n            t.o\n           FROM t) s(o, k);
+
+query
+SELECT * FROM onev
+----
+o:varchar
+abcd
+
+statement ok
+CREATE TABLE jnt AS SELECT (s).* FROM ((SELECT k FROM t) a CROSS JOIN (SELECT o FROM t) b) s(o, k); CREATE VIEW jnv AS SELECT (s).* FROM ((SELECT k FROM t) a CROSS JOIN (SELECT o FROM t) b) s(o, k)
+
+query
+SELECT cols('jnt'), cols('jnv'), pg_get_viewdef('jnv'::regclass)
+----
+cols:text | cols:text | pg_get_viewdef:text
+o character varying(10), k character varying(5) | o character varying(10), k character varying(5) |  SELECT s.o,\n    s.k\n   FROM (( SELECT t.k\n           FROM t) a\n     CROSS JOIN ( SELECT t.o\n           FROM t) b) s(o, k);
+
+query
+SELECT * FROM jnv
+----
+o:varchar | k:varchar
+abcd | xy
+
+statement ok
+CREATE TABLE ctet AS WITH n AS (SELECT k, o FROM t) SELECT (s).* FROM n s(o, k); CREATE VIEW ctev AS WITH n AS (SELECT k, o FROM t) SELECT (s).* FROM n s(o, k)
+
+query
+SELECT cols('ctet'), cols('ctev'), pg_get_viewdef('ctev'::regclass)
+----
+cols:text | cols:text | pg_get_viewdef:text
+o character varying(10), k character varying(5) | o character varying(10), k character varying(5) |  WITH n AS (\n         SELECT t.k,\n            t.o\n           FROM t\n        )\n SELECT o,\n    k\n   FROM n s(o, k);
+
+query
+SELECT * FROM ctev
+----
+o:varchar | k:varchar
+abcd | xy
+
+statement ok
+CREATE TABLE valst AS SELECT (s).* FROM (VALUES ('a'::varchar(10), 'b'::varchar(5))) s(column2, column1); CREATE VIEW valsv AS SELECT (s).* FROM (VALUES ('a'::varchar(10), 'b'::varchar(5))) s(column2, column1)
+
+query
+SELECT cols('valst'), cols('valsv'), pg_get_viewdef('valsv'::regclass)
+----
+cols:text | cols:text | pg_get_viewdef:text
+column2 character varying(10), column1 character varying(5) | column2 character varying(10), column1 character varying(5) |  SELECT column2,\n    column1\n   FROM ( VALUES ('a'::character varying(10),'b'::character varying(5))) s(column2, column1);
+
+query
+SELECT * FROM valsv
+----
+column2:varchar | column1:varchar
+a | b
+
+statement ok
+CREATE TABLE tjt AS SELECT (s).* FROM (t a CROSS JOIN (SELECT 1 AS one) b) s(o, one, k, p); CREATE VIEW tjv AS SELECT (s).* FROM (t a CROSS JOIN (SELECT 1 AS one) b) s(o, one, k, p)
+
+query
+SELECT cols('tjt'), cols('tjv'), pg_get_viewdef('tjv'::regclass)
+----
+cols:text | cols:text | pg_get_viewdef:text
+o character varying(10), one numeric(8,3), k character varying(5), p integer | o character varying(10), one numeric(8,3), k character varying(5), p integer |  SELECT s.o,\n    s.one,\n    s.k,\n    s.p\n   FROM (t a\n     CROSS JOIN ( SELECT 1 AS one) b) s(o, one, k, p);
+
+query
+SELECT * FROM tjv
+----
+o:varchar | one:numeric | k:varchar | p:int4
+abcd | 12345.678 | xy | 1
+
+statement ok
 CREATE MATERIALIZED VIEW m(x, y) AS SELECT (s).* FROM (SELECT 1 AS a, 2 AS a) s; REFRESH MATERIALIZED VIEW m
 
 query

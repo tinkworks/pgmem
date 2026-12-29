@@ -744,8 +744,12 @@ impl Analyzer<'_> {
     fn field(&mut self, expr: &ir::Expr, field: &str) -> Node {
         let arg = self.expr(expr);
         if let Some(item) = whole_row_name(&arg, expr) {
-            // By the name it has in the row type.
-            let named = |r: &Rte| r.cols.iter().find(|c| c.attribute.as_ref().unwrap_or(&c.real) == field).map(|c| c.var(&r.refname));
+            // By the name it has in the row type. A row without a type of its own has the names of the query.
+            let called = |r: &Rte, c: &ScopeCol| match r.row_type {
+                Type::Record => c.name == field,
+                _ => c.attribute.as_ref().unwrap_or(&c.real) == field,
+            };
+            let named = |r: &Rte| r.cols.iter().find(|c| called(r, c)).map(|c| c.var(&r.refname));
             return self.item(item).and_then(named).unwrap_or_else(|| self.column(&[item.to_owned(), field.to_owned()]));
         }
         field_of(arg, field)
