@@ -24,6 +24,17 @@ pub struct TransitionTable {
 /// The transition tables a trigger function sees (none for most).
 pub type TransitionTables = Rc<[TransitionTable]>;
 
+impl TransitionTable {
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The name, type and typmod of each column.
+    pub(crate) fn columns(&self) -> impl Iterator<Item = (&str, &Type, i32)> {
+        self.columns.iter().map(|(name, ty, typmod, _)| (name.as_str(), ty, *typmod))
+    }
+}
+
 /// The tables `trigger` of `table` names, with the rows (of live columns) collected for them.
 pub(crate) fn tables_of(trigger: &TriggerDef, table: &TableDef, old: &Rc<Vec<Row>>, new: &Rc<Vec<Row>>) -> TransitionTables {
     let named = |name: &Option<String>, rows: &Rc<Vec<Row>>| {

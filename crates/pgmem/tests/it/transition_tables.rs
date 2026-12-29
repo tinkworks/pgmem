@@ -319,3 +319,53 @@ fn a_key_set_by_an_action_is_checked_when_a_trigger_updates_the_row_again() {
     c.batch_execute("INSERT INTO p VALUES (98); DELETE FROM p WHERE id = 1").expect("the key has a parent");
     assert_eq!(ints(&mut c, "SELECT id FROM c UNION ALL SELECT n FROM c"), [98, 1]);
 }
+
+/// The columns of table `name`, with their types.
+fn column_types(c: &mut Client, name: &str) -> String {
+    let sql = "SELECT string_agg(attname || ' ' || format_type(atttypid, atttypmod), ', ' ORDER BY attnum)
+               FROM pg_attribute WHERE attrelid = $1::text::regclass AND attnum > 0";
+    c.query_one(sql, &[&name]).expect("pg_attribute").get(0)
+}
+
+#[test]
+fn create_table_as_takes_the_lengths_of_a_transition_table_that_hides_a_table() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE t (k varchar(10), p numeric(8,3)); CREATE TABLE n (k varchar(3), p numeric(4,1));
+         CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+           CREATE TABLE plain AS SELECT k, p FROM n;
+           CREATE TABLE star AS SELECT * FROM n;
+           CREATE TABLE aliased AS SELECT x.k AS a, x.p AS b FROM n AS x;
+           CREATE TABLE computed AS SELECT COALESCE(k, NULL) AS k, CASE WHEN k > 'b' THEN p ELSE p END AS p FROM n;
+           CREATE TABLE nested AS SELECT (SELECT max(s.k) FROM n s) AS m, (SELECT s.k FROM n s LIMIT 1) AS k, d.p FROM (SELECT p FROM n) d;
+           CREATE TABLE united AS SELECT k FROM n UNION ALL SELECT k FROM n;
+           CREATE TABLE no_data AS SELECT k, p FROM n WITH NO DATA;
+           CREATE TABLE qualified AS SELECT k, p FROM public.n;
+           CREATE TABLE own_with AS WITH n AS (SELECT 'a'::varchar(5) AS k) SELECT k FROM n;
+           CREATE TABLE around_with AS WITH w AS (SELECT k FROM n) SELECT k FROM w;
+           CREATE VIEW v AS SELECT k, p FROM n;
+           RETURN NULL;
+         END $$;
+         CREATE TRIGGER tr AFTER INSERT ON t REFERENCING NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION f();
+         INSERT INTO t VALUES ('abcdefgh', 12345.678)",
+    )
+    .expect("insert");
+    for (table, types) in [
+        ("plain", "k character varying(10), p numeric(8,3)"),
+        ("star", "k character varying(10), p numeric(8,3)"),
+        ("aliased", "a character varying(10), b numeric(8,3)"),
+        ("computed", "k character varying(10), p numeric(8,3)"),
+        ("nested", "m text, k character varying(10), p numeric(8,3)"),
+        ("united", "k character varying(10)"),
+        ("no_data", "k character varying(10), p numeric(8,3)"),
+        // These don't read the transition table.
+        ("qualified", "k character varying(3), p numeric(4,1)"),
+        ("own_with", "k character varying(5)"),
+        ("v", "k character varying(3), p numeric(4,1)"),
+        ("around_with", "k character varying(10)"),
+    ] {
+        assert_eq!(column_types(&mut c, table), types, "{table}");
+    }
+    // The rows fit the columns they are in.
+    c.batch_execute("UPDATE plain SET k = k, p = p").expect("update");
+}
