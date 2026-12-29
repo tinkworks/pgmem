@@ -6,6 +6,11 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ## [Unreleased]
 
+### Fixed
+
+- `DEFERRABLE` and `NOT DEFERRABLE` in `BEGIN`, `START TRANSACTION`, `SET TRANSACTION` and `SET SESSION CHARACTERISTICS AS TRANSACTION` (#468); they failed with `42601`. `transaction_deferrable` shows it. `SET SESSION CHARACTERISTICS` sets every mode it names, not only the first, and a malformed `SET [LOCAL | SESSION] TRANSACTION` or `SET SESSION CHARACTERISTICS` is a syntax error.
+- The implicit transaction of a multi-statement query or a pipeline keeps the isolation level and access mode it started with (#468): `SET default_transaction_isolation = 'serializable'; BEGIN` in one query stays `read committed`. Statements after a `COMMIT` in the query share an implicit transaction again: a later error rolls them back. A `BEGIN` whose isolation level or `DEFERRABLE` is refused after a query (`25001`) rolls back the implicit transaction; it stayed open.
+
 ## [0.2.4] - 2026-12-29
 
 ### Added

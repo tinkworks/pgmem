@@ -1,9 +1,9 @@
 //! Utility statements whose grammar sqlparser covers only partly, parsed here following
 //! Postgres' gram.y: `FETCH` / `MOVE` (`fetch_args`), `VACUUM` / `ANALYZE` with option lists,
-//! `REINDEX` and `CLUSTER`.
+//! `REINDEX`, `CLUSTER`, and `BEGIN` / `SET TRANSACTION` (`transaction_mode_list`).
 
 use crate::object_name;
-use pgmem_ir::{FetchDirection, ObjectName, Statement};
+use pgmem_ir::{FetchDirection, IsolationLevel, ObjectName, Statement, TransactionModes, TransactionStmt};
 use pgmem_types::SqlResult;
 use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::{Token, TokenWithSpan};
@@ -25,6 +25,7 @@ pub(crate) enum Utility {
         tables: Vec<sqlparser::ast::ObjectName>,
         in_block_ok: bool,
     },
+    Transaction(TransactionStmt),
     SetConstraints {
         names: Vec<sqlparser::ast::ObjectName>,
         deferred: bool,
@@ -110,6 +111,7 @@ pub(crate) fn lower(u: Utility) -> SqlResult<Statement> {
             tables: tables.iter().map(object_name).collect::<SqlResult<Vec<ObjectName>>>()?,
             in_block_ok,
         },
+        Utility::Transaction(t) => Statement::Transaction(t),
         Utility::SetConstraints { names, deferred } => {
             Statement::SetConstraints { names: names.iter().map(object_name).collect::<SqlResult<Vec<_>>>()?, deferred }
         }
@@ -180,6 +182,9 @@ pub(crate) fn try_parse(p: &mut Parser) -> Result<Option<Utility>, ParserError> 
         p.next_token();
         p.next_token();
         return set_constraints(p).map(Some);
+    }
+    if let Some(t) = transaction(p)? {
+        return Ok(Some(Utility::Transaction(t)));
     }
     // `ALTER SEQUENCE name OWNER TO role` and `SET SCHEMA` are parsed with those of other objects.
     if word_at(p, 0, "ALTER") && word_at(p, 1, "SEQUENCE") && !sequence_owner_or_schema_ahead(p) {
@@ -480,6 +485,85 @@ fn cluster(p: &mut Parser) -> Result<Utility, ParserError> {
     let table = p.parse_object_name(false)?;
     let index = if eat_word(p, "USING") { Some(p.parse_identifier()?) } else { None };
     Ok(Utility::Cluster { table, index })
+}
+
+/// `BEGIN [WORK | TRANSACTION] [modes]`, `START TRANSACTION [modes]`, `SET [LOCAL | SESSION]
+/// TRANSACTION modes` and `SET SESSION CHARACTERISTICS AS TRANSACTION modes`.
+fn transaction(p: &mut Parser) -> Result<Option<TransactionStmt>, ParserError> {
+    if eat_word(p, "BEGIN") {
+        let _ = eat_word(p, "WORK") || eat_word(p, "TRANSACTION");
+        return transaction_modes(p, false).map(|m| Some(TransactionStmt::Begin(m)));
+    }
+    if word_at(p, 0, "START") && word_at(p, 1, "TRANSACTION") {
+        skip(p, 2);
+        return transaction_modes(p, false).map(|m| Some(TransactionStmt::Begin(m)));
+    }
+    if !word_at(p, 0, "SET") {
+        return Ok(None);
+    }
+    if word_at(p, 1, "SESSION") && word_at(p, 2, "CHARACTERISTICS") && word_at(p, 3, "AS") && word_at(p, 4, "TRANSACTION") {
+        skip(p, 5);
+        return transaction_modes(p, true).map(|m| Some(TransactionStmt::SetSessionCharacteristics(m)));
+    }
+    let n = if word_at(p, 1, "LOCAL") || word_at(p, 1, "SESSION") { 2 } else { 1 };
+    // sqlparser reads `SET TRANSACTION SNAPSHOT id`.
+    if !word_at(p, n, "TRANSACTION") || word_at(p, n + 1, "SNAPSHOT") {
+        return Ok(None);
+    }
+    skip(p, n + 1);
+    transaction_modes(p, true).map(|m| Some(TransactionStmt::SetTransaction(m)))
+}
+
+fn skip(p: &mut Parser, tokens: usize) {
+    for _ in 0..tokens {
+        p.next_token();
+    }
+}
+
+/// `transaction_mode_list`, whose commas are optional. Unless `required`, it may be empty.
+fn transaction_modes(p: &mut Parser, mut required: bool) -> Result<TransactionModes, ParserError> {
+    let mut modes = TransactionModes::default();
+    loop {
+        if eat_word(p, "ISOLATION") {
+            expect_word(p, "LEVEL")?;
+            modes.isolation = Some(isolation_level(p)?);
+        } else if eat_word(p, "READ") {
+            modes.read_only = Some(eat_word(p, "ONLY"));
+            if modes.read_only == Some(false) {
+                expect_word(p, "WRITE")?;
+            }
+        } else if eat_word(p, "DEFERRABLE") {
+            modes.deferrable = Some(true);
+        } else if eat_word(p, "NOT") {
+            expect_word(p, "DEFERRABLE")?;
+            modes.deferrable = Some(false);
+        } else if required {
+            return p.expected("transaction mode", p.peek_token());
+        } else {
+            return Ok(modes);
+        }
+        required = p.consume_token(&Token::Comma);
+    }
+}
+
+fn isolation_level(p: &mut Parser) -> Result<IsolationLevel, ParserError> {
+    if eat_word(p, "SERIALIZABLE") {
+        return Ok(IsolationLevel::Serializable);
+    }
+    if eat_word(p, "REPEATABLE") {
+        expect_word(p, "READ")?;
+        return Ok(IsolationLevel::RepeatableRead);
+    }
+    expect_word(p, "READ")?;
+    if eat_word(p, "UNCOMMITTED") {
+        return Ok(IsolationLevel::ReadUncommitted);
+    }
+    expect_word(p, "COMMITTED")?;
+    Ok(IsolationLevel::ReadCommitted)
+}
+
+fn expect_word(p: &mut Parser, w: &str) -> Result<(), ParserError> {
+    if eat_word(p, w) { Ok(()) } else { p.expected(w, p.peek_token()) }
 }
 
 /// `SET CONSTRAINTS {ALL | name [, ...]} {DEFERRED | IMMEDIATE}`.

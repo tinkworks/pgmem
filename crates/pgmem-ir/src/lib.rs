@@ -655,13 +655,27 @@ pub enum CommentTarget {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TransactionStmt {
-    Begin { isolation: Option<IsolationLevel>, read_only: Option<bool> },
-    Commit { chain: bool },
-    Rollback { chain: bool },
+    Begin(TransactionModes),
+    Commit {
+        chain: bool,
+    },
+    Rollback {
+        chain: bool,
+    },
     Savepoint(String),
     Release(String),
     RollbackTo(String),
-    SetTransaction { isolation: Option<IsolationLevel>, read_only: Option<bool> },
+    SetTransaction(TransactionModes),
+    /// `SET SESSION CHARACTERISTICS AS TRANSACTION`: the defaults of later transactions.
+    SetSessionCharacteristics(TransactionModes),
+}
+
+/// The transaction modes a statement names; the last one of a kind counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TransactionModes {
+    pub isolation: Option<IsolationLevel>,
+    pub read_only: Option<bool>,
+    pub deferrable: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -670,6 +684,18 @@ pub enum IsolationLevel {
     ReadCommitted,
     RepeatableRead,
     Serializable,
+}
+
+impl IsolationLevel {
+    /// As `SHOW transaction_isolation` prints it.
+    pub fn name(self) -> &'static str {
+        match self {
+            IsolationLevel::ReadUncommitted => "read uncommitted",
+            IsolationLevel::ReadCommitted => "read committed",
+            IsolationLevel::RepeatableRead => "repeatable read",
+            IsolationLevel::Serializable => "serializable",
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
