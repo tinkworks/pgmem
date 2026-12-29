@@ -1440,6 +1440,20 @@ fn uses_a_changed_type_breaks() {
         ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW n AS SELECT ((1, 2)::comp).a", "42846", "2BP01"),
         ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE TABLE n (x comp CHECK ((x).a > 0))", "42703", "2BP01"),
         ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW n AS SELECT (fc()).a", "42703", "2BP01"),
+        // So has a column of a function in FROM.
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW n AS SELECT a FROM fc()", "42703", "2BP01"),
+        ("ALTER TYPE comp DROP ATTRIBUTE a CASCADE", "CREATE VIEW n AS SELECT a FROM fc()", "42703", ""),
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW n AS SELECT b FROM fc()", "", ""),
+        ("ALTER TYPE comp RENAME ATTRIBUTE a TO z", "CREATE VIEW n AS SELECT a FROM fc()", "42703", ""),
+        ("ALTER TYPE cv ALTER ATTRIBUTE a TYPE text", "CREATE VIEW n AS SELECT a FROM json_populate_record(NULL::cv, '{}')", "", "0A000"),
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE POLICY n ON u USING (EXISTS (SELECT FROM fc() WHERE a = i))", "42703", "2BP01"),
+        (
+            "ALTER TYPE comp DROP ATTRIBUTE a CASCADE",
+            "CREATE FUNCTION n() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT a FROM fc(); END",
+            "42703",
+            "",
+        ),
+        ("ALTER TABLE t DROP COLUMN i", "CREATE VIEW n AS SELECT i FROM unnest(ARRAY[]::t[])", "42703", "2BP01"),
         (
             "ALTER TYPE comp DROP ATTRIBUTE a",
             "CREATE FUNCTION n() RETURNS bigint LANGUAGE sql RETURN (SELECT sum((x).a) FROM tc)",
@@ -4443,6 +4457,13 @@ fn a_new_definition_follows_an_attribute_renamed_meanwhile() {
         ("CREATE FUNCTION n(c comp) RETURNS int LANGUAGE sql RETURN (SELECT s.a FROM (SELECT (c).*) s)", "CREATE OR REPLACE FUNCTION public.n(c comp) RETURNS integer LANGUAGE sql RETURN (SELECT s.a FROM (SELECT (n.c).z AS a, (n.c).a AS b) s)"),
         ("CREATE VIEW n AS SELECT s.a AS y FROM (SELECT (x).* FROM tc) s", "SELECT a AS y FROM ( SELECT (tc.x).z AS a, (tc.x).a AS b FROM tc) s;"),
         ("CREATE POLICY n ON tc USING ((SELECT s.a FROM (SELECT (x).*) s) = 1)", "(( SELECT s.a FROM ( SELECT (tc.x).z AS a, (tc.x).a AS b) s) = 1)"),
+        // The columns of a function in FROM keep the names they had.
+        ("CREATE VIEW n AS SELECT a FROM fc()", "SELECT a FROM fc() fc(a, b);"),
+        ("CREATE VIEW n AS SELECT f.b FROM fc() WITH ORDINALITY f", "SELECT b FROM fc() WITH ORDINALITY f(a, b, ordinality);"),
+        ("CREATE VIEW n AS SELECT a FROM unnest(ARRAY[]::comp[])", "SELECT a FROM unnest(ARRAY[]::comp[]) unnest(a, b);"),
+        ("CREATE POLICY n ON tc USING (EXISTS (SELECT FROM fc() WHERE a = d))", "(EXISTS ( SELECT FROM fc() fc(a, b) WHERE (fc.a = (tc.d)::integer)))"),
+        ("CREATE RULE n AS ON INSERT TO tc DO ALSO SELECT a FROM fc()", "CREATE RULE n AS ON INSERT TO public.tc DO SELECT fc.a FROM fc() fc(a, b);"),
+        ("CREATE FUNCTION n() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT a FROM fc(); END", "CREATE OR REPLACE FUNCTION public.n() RETURNS integer LANGUAGE sql BEGIN ATOMIC SELECT fc.a FROM fc() fc(a, b); END"),
     ], false);
     follows("ALTER TABLE t RENAME i TO z; ALTER TABLE t ADD COLUMN i int", &[
         ("CREATE TABLE n (r t CHECK ((r).i > 0))", "CHECK (((r).z > 0))"),
@@ -4462,4 +4483,55 @@ fn two_transactions_follow_each_others_renames() {
     );
     let check = "SELECT pg_get_viewdef('n') || pg_get_viewdef('m')";
     assert_eq!(after_both(a, b, check), [" SELECT (ROW(1, 2)::comp).w AS y; SELECT 'z'::en AS y;"]);
+}
+
+/// What one transaction drops, renames or moves is told from what the other uses by its schema too.
+#[test]
+fn functions_and_collations_of_the_same_name_in_two_schemas() {
+    const SETUP: &str = "CREATE SCHEMA sa; CREATE SCHEMA sb; CREATE FUNCTION sa.f() RETURNS int LANGUAGE sql AS 'SELECT 1'; \
+        CREATE FUNCTION sb.f() RETURNS int LANGUAGE sql AS 'SELECT 2'; CREATE COLLATION sa.co FROM \"C\"; \
+        CREATE COLLATION sb.co FROM \"C\"; CREATE TABLE t (i int)";
+    let both = |a: &'static str, b: &'static str| {
+        for (a, b) in [(a, b), (b, a)] {
+            let (stmt, commit, _db, _c) = race(SETUP, a, b, "CREATE TABLE zz_b (i int)");
+            assert_eq!(stmt.and(commit), Ok(()), "A `{a}`, B `{b}`");
+        }
+    };
+    for change in ["DROP FUNCTION sa.f()", "ALTER FUNCTION sa.f() SET SCHEMA public"] {
+        for create in [
+            "CREATE VIEW n AS SELECT sb.f()",
+            "CREATE VIEW n AS SELECT 1 AS f",
+            "CREATE TABLE n (i int DEFAULT sb.f())",
+            "CREATE TABLE n (i int CHECK (i > sb.f()))",
+            "CREATE TABLE n (x text DEFAULT 'f')",
+            "CREATE FUNCTION n() RETURNS int LANGUAGE sql RETURN sb.f()",
+            "CREATE POLICY n ON t USING (sb.f() = 1)",
+        ] {
+            both(change, create);
+        }
+    }
+    for create in ["CREATE TABLE n (x text DEFAULT 'co')", "CREATE TABLE n (x text COLLATE sb.co)"] {
+        both("DROP COLLATION sa.co", create);
+    }
+}
+
+/// A privilege revoked while a transaction is open counts for its next statement, also if it is granted again before the
+/// transaction commits.
+#[test]
+fn a_revoked_privilege_counts_until_it_is_granted_again() {
+    let (db, mut a) = setup();
+    let role = format!("cta_{}", std::process::id());
+    a.batch_execute(&format!(
+        "CREATE ROLE {role}; CREATE TABLE t (a text); GRANT SELECT ON t TO {role}; GRANT CREATE, USAGE ON SCHEMA public TO {role}"
+    ))
+    .expect("setup");
+    let mut b = db.connect();
+    b.batch_execute(&format!("BEGIN; SET LOCAL ROLE {role}; CREATE TABLE w (i int); SAVEPOINT s")).expect("B");
+    a.batch_execute(&format!("BEGIN; REVOKE SELECT ON t FROM {role}; INSERT INTO t VALUES ('secret'); COMMIT")).expect("revoke");
+    let denied = b.batch_execute("CREATE TABLE n AS SELECT a FROM t").map_err(|e| crate::support::sqlstate(&e));
+    assert_eq!(denied, Err("42501".to_owned()));
+    a.batch_execute(&format!("BEGIN; DELETE FROM t; GRANT SELECT ON t TO {role}; COMMIT")).expect("grant");
+    b.batch_execute("ROLLBACK TO s; CREATE TABLE n AS SELECT a FROM t; COMMIT").expect("B again");
+    assert!(texts(&mut a, "SELECT a FROM n").is_empty());
+    a.batch_execute(&format!("DROP OWNED BY {role}; DROP ROLE {role}")).expect("clean up");
 }

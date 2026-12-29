@@ -97,7 +97,7 @@ impl Calls<'_> {
         let mut n = 0;
         // A function in FROM comes right before the leaf with its name.
         stored.leaves(&mut |leaf| match leaf {
-            Leaf::FromFunction(call, alias) if self.may_call(&call.name) => {
+            Leaf::FromFunction(call, alias, _) if self.may_call(&call.name) => {
                 let new = called[n].and_then(|oid| self.new_name(oid));
                 if alias.is_none() && new.is_some_and(|new| new.name != call.name.base()) {
                     *alias = Some(TableAlias { name: call.name.base().to_owned(), columns: Vec::new(), column_types: Vec::new() });

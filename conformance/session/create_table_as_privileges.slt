@@ -1,0 +1,92 @@
+# CREATE TABLE ... AS and CREATE MATERIALIZED VIEW need SELECT on what their query reads, unless they only analyze it (#404).
+
+statement ok
+CREATE ROLE ctas_reader; GRANT CREATE, USAGE ON SCHEMA public TO ctas_reader
+
+statement ok
+CREATE TABLE t (a int, b int); INSERT INTO t VALUES (1, 2); GRANT SELECT (a) ON t TO ctas_reader; CREATE VIEW v AS SELECT * FROM t
+
+statement ok
+CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'; REVOKE EXECUTE ON FUNCTION f() FROM PUBLIC
+
+statement ok
+SET ROLE ctas_reader
+
+statement error 42501 permission denied for table t
+CREATE TABLE n AS SELECT * FROM t
+
+statement ok
+CREATE TABLE n1 AS SELECT a FROM t
+
+statement error 42501 permission denied for table t
+CREATE TABLE n AS SELECT a FROM t WHERE b = 2
+
+statement error 42501 permission denied for view v
+CREATE TABLE n AS SELECT * FROM v
+
+statement error 42501 permission denied for table t
+CREATE TABLE n AS SELECT 1 AS x FROM (SELECT b FROM t) q
+
+statement error 42501 permission denied for table t
+CREATE TABLE n AS TABLE t
+
+statement error 42501 permission denied for function f
+CREATE TABLE n AS SELECT f()
+
+statement error 42501 permission denied for table t
+SELECT * INTO n FROM t
+
+statement error 42501 permission denied for table t
+CREATE TEMP TABLE n AS SELECT b FROM t
+
+statement error 42501 permission denied for table t
+CREATE MATERIALIZED VIEW n AS SELECT b FROM t
+
+statement ok
+CREATE MATERIALIZED VIEW m1 AS SELECT a FROM t
+
+statement ok
+CREATE TABLE n2 AS SELECT b FROM t WITH NO DATA
+
+statement ok
+CREATE MATERIALIZED VIEW m2 AS SELECT b FROM t WITH NO DATA
+
+statement ok
+CREATE TABLE IF NOT EXISTS n1 AS SELECT b FROM t
+
+# Only a relation in the schema the table would be created in stops the statement.
+statement ok
+CREATE TEMP TABLE n (i int)
+
+statement error 42501 permission denied for table t
+CREATE TABLE IF NOT EXISTS n AS SELECT * FROM t
+
+statement ok
+CREATE TEMP TABLE IF NOT EXISTS n AS SELECT * FROM t
+
+statement ok
+DROP TABLE n; RESET ROLE; CREATE SCHEMA ctas_s; GRANT CREATE, USAGE ON SCHEMA ctas_s TO ctas_reader; SET ROLE ctas_reader; SET search_path = ctas_s, public
+
+statement error 42501 permission denied for table t
+CREATE TABLE IF NOT EXISTS n1 AS SELECT * FROM t
+
+statement ok
+CREATE TABLE IF NOT EXISTS public.n1 AS SELECT * FROM t
+
+statement ok
+RESET search_path
+
+statement ok
+RESET ROLE
+
+query
+SELECT relname FROM pg_class WHERE relname ~ '^(n|m)[0-9]*$' AND relnamespace = 'public'::regnamespace ORDER BY 1
+----
+relname:name
+m1
+m2
+n1
+n2
+
+statement ok
+DROP OWNED BY ctas_reader; DROP ROLE ctas_reader; DROP SCHEMA ctas_s

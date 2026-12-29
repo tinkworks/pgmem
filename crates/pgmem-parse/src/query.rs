@@ -529,7 +529,7 @@ pub(crate) fn lower_table_factor(f: sq::TableFactor) -> SqlResult<TableRef> {
                     crate::note_function(&written, &call.name);
                     call.args = lower_table_function_args(args.args)?;
                     crate::expr::note_keyed_call(&written, &call);
-                    TableRef::Function { call, alias: lower_alias(alias), lateral: false, with_ordinality }
+                    TableRef::Function { call, alias: lower_alias(alias), lateral: false, with_ordinality, columns: None }
                 }
             }
         }
@@ -544,17 +544,19 @@ pub(crate) fn lower_table_factor(f: sq::TableFactor) -> SqlResult<TableRef> {
             crate::note_function(&written, &call.name);
             call.args = lower_table_function_args(args)?;
             crate::expr::note_keyed_call(&written, &call);
-            TableRef::Function { call, alias: lower_alias(alias), lateral, with_ordinality }
+            TableRef::Function { call, alias: lower_alias(alias), lateral, with_ordinality, columns: None }
         }
         sq::TableFactor::UNNEST { alias, array_exprs, with_ordinality, with_offset, .. } => {
             if with_offset {
                 return Err(unsupported("UNNEST WITH OFFSET"));
             }
             let call = FunctionCall::new("unnest", lower_exprs(array_exprs)?);
-            TableRef::Function { call, alias: lower_alias(alias), lateral: false, with_ordinality }
+            TableRef::Function { call, alias: lower_alias(alias), lateral: false, with_ordinality, columns: None }
         }
         sq::TableFactor::TableFunction { expr, alias } => match lower_expr(expr)? {
-            Expr::Function(call) => TableRef::Function { call: *call, alias: lower_alias(alias), lateral: false, with_ordinality: false },
+            Expr::Function(call) => {
+                TableRef::Function { call: *call, alias: lower_alias(alias), lateral: false, with_ordinality: false, columns: None }
+            }
             _ => return Err(unsupported("this table function")),
         },
         sq::TableFactor::NestedJoin { table_with_joins, alias } => {

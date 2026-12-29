@@ -16,8 +16,8 @@
 //! - an object both sides changed, except added indexes of one table and a comment (ours is the
 //!   later one);
 //! - an object one side dropped or renamed that a change of the other mentions, by OID or by name
-//!   as a word in one of its strings (stored expressions name what they use), for relations and types together
-//!   with the schema's. Relation references that are stored as
+//!   as a word in one of its strings (stored expressions name what they use), for relations, types, functions
+//!   and collations together with the schema's. Relation references that are stored as
 //!   names (foreign keys, owned sequences) are compared with their schema, and an object's own
 //!   name, its columns' names and a function's untracked body are not mentions. Nor is what the query of a
 //!   changed view, materialized view or SQL-standard body names, if it is the base's: the other side knew the
@@ -492,10 +492,10 @@ fn merge_database_owners(base: &Catalog, owners: &Catalog, rest: &Catalog, is_cu
 struct Gone {
     /// Dropped objects.
     oids: BTreeSet<Oid>,
-    /// Old names of dropped and renamed objects, of relations and types only in `qualified`.
+    /// Old names of dropped and renamed roles and extensions, and of the functions of extensions.
     names: BTreeSet<String>,
-    /// Old names of dropped, renamed and moved relations and types. What is stored by name (a type, a row
-    /// type) has the schema's too, so another object of that name in another schema is not meant.
+    /// Old names of dropped, renamed and moved relations, types, functions and collations. What is stored by name (a
+    /// type, a row type, a call) has the schema's too, so another object of that name in another schema is not meant.
     qualified: BTreeSet<QualName>,
     /// The types of extensions, which have no quotes in the text ([`extension_type_refs`]).
     variants: BTreeSet<String>,
@@ -784,17 +784,17 @@ impl Gone {
             }
         }
         for (b, now) in replaced(&base.functions, &side.functions) {
-            g.object(b.oid, &b.name, now.map(|n| (n.schema == b.schema).then_some(n.name.as_str())));
+            g.member(b.oid, (&b.schema, &b.name), now.map(|n| (n.schema.as_str(), n.name.as_str())));
         }
         for (b, now) in replaced(&base.collations, &side.collations) {
-            g.object(b.oid, &b.name, now.map(|n| (n.schema == b.schema).then_some(n.name.as_str())));
+            g.member(b.oid, (&b.schema, &b.name), now.map(|n| (n.schema.as_str(), n.name.as_str())));
         }
         for (b, now) in replaced(&base.roles, &side.roles) {
-            g.object(b.oid, &b.name, now.filter(|n| n.oid == b.oid).map(|n| Some(n.name.as_str())));
+            g.object(b.oid, &b.name, now.filter(|n| n.oid == b.oid).map(|n| n.name.as_str()));
         }
         for (b, now) in replaced(&base.extensions, &side.extensions) {
             let still = now.filter(|n| n.oid == b.oid);
-            g.object(b.oid, &b.name, still.map(|n| Some(n.name.as_str())));
+            g.object(b.oid, &b.name, still.map(|n| n.name.as_str()));
             // Its functions are called by name, so a call does not follow them.
             if still.is_none_or(|n| n.schema != b.schema) {
                 g.names.extend(extension_names(&b.name));
@@ -806,17 +806,27 @@ impl Gone {
         g
     }
 
-    /// An object that is dropped (`now` is None), or now has a name (None: it moved to another schema).
-    fn object(&mut self, oid: Oid, name: &str, now: Option<Option<&str>>) {
+    /// A role or extension that is dropped (`now` is None), or now has a name.
+    fn object(&mut self, oid: Oid, name: &str, now: Option<&str>) {
         match now {
             None => {
                 self.oids.insert(oid);
                 self.names.insert(name.to_owned());
             }
-            Some(now) if now != Some(name) => {
+            Some(now) if now != name => {
                 self.names.insert(name.to_owned());
             }
             Some(_) => {}
+        }
+    }
+
+    /// A function or collation called `old` (its schema and name) that is dropped (`now` is None), or is called `now`.
+    fn member(&mut self, oid: Oid, old: (&str, &str), now: Option<(&str, &str)>) {
+        if now.is_none() {
+            self.oids.insert(oid);
+        }
+        if now != Some(old) {
+            self.qualified.insert(QualName::new(old.0, old.1));
         }
     }
 
@@ -894,7 +904,10 @@ impl Refs {
         }
         for (_, s) in changed(&base.sequences, &side.sequences) {
             schemas.insert(s.schema.clone());
-            relations.extend(s.owned_by.iter().map(|(t, _)| QualName::new(&s.schema, t)));
+            // The base's owner is no news: a change of its name, or its drop, changes the sequence too.
+            if !base.sequences.values().any(|b| b.oid == s.oid && b.owned_by == s.owned_by) {
+                relations.extend(s.owned_by.iter().map(|(t, _)| QualName::new(&s.schema, t)));
+            }
         }
         for (_, t) in changed(&base.types, &side.types) {
             schemas.insert(t.schema.clone());
