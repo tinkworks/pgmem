@@ -304,8 +304,10 @@ by the OID (`Catalog::pinned_relation`), so a rename or move rewrites nothing; `
 The name also has what each column of the relation was called, by attribute number, and the query is bound with those
 names (`stored_names.rs`): a renamed column is found, and one added later cannot be named. A statement of a body that
 runs gets the current names in its column lists (`stored_names::to_run`), as rules, triggers and errors go by them;
-its expressions keep the stored ones. Writes through a view use the same means: the base table is a stored relation
-whose columns are called what the view calls them.
+its expressions keep the stored ones. Writes through a view use the same means for the columns they set: the base
+table is a stored relation. In `WHERE`, `SET`, `RETURNING` and `ON CONFLICT` the names are the view's own columns, each
+standing for its expression over the table's row (`bind/view_row.rs`, `ScopeCol::stands_for`), whatever views are in
+between; so a column can be shown twice or computed.
 Policies and rules keep names with a list of OIDs (`Pins`), which a rename rewrites. In the merge, a changed view or
 function whose query is the base's conflicts only with a drop of a relation it reads. `CREATE FUNCTION` locks the
 relations of such a body, as `CREATE VIEW` locks those of its query.
@@ -313,8 +315,7 @@ relations of such a body, as `CREATE VIEW` locks those of its query.
 Differences from Postgres: only uses that `DROP` finds are locked. A sequence in a default is not: when
 another transaction drops it meanwhile, the later COMMIT fails with `40001`. A `regclass`
 constant outside of views and rules does not keep its relation from being dropped, nor does a SQL-standard
-body. A computed column of a view cannot be named in an UPDATE or DELETE through it, and one that the view shows
-twice only by one of its names; `RETURNING *` leaves out the rest.
+body.
 
 - READ COMMITTED takes a fresh snapshot per statement; REPEATABLE READ and SERIALIZABLE keep the
   rows of the snapshot of their first statement.

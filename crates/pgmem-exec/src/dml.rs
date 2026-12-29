@@ -217,8 +217,14 @@ fn check_option_violation(table: &TableDef, view: &str, row: &Row) -> SqlError {
 
 /// WITH CHECK OPTION: a row written through a view must satisfy its WHERE.
 fn check_view_options(table: &TableDef, checks: &[(String, crate::plan::Expr)], row: &Row, ctx: &EvalCtx) -> SqlResult<()> {
+    if checks.is_empty() {
+        return Ok(());
+    }
+    // A view's condition can read the system columns.
+    let mut whole = row.clone();
+    whole.extend(system_values(table.oid, None, 0));
     for (view, pred) in checks {
-        if !eval_pred(pred, row, ctx)? {
+        if !eval_pred(pred, &whole, ctx)? {
             return Err(check_option_violation(table, view, row));
         }
     }
@@ -1160,6 +1166,8 @@ fn insert(
                         crate::rls::check_row(&up.policies.existing, &existing_row, &ctx)?;
                         let mut combined = existing_row.clone();
                         combined.extend(row.iter().cloned());
+                        // A column of the view named may show one of these.
+                        combined.extend(system_values(table.oid, Some(id), 0));
                         if let Some(f) = filter
                             && !eval_pred(f, &combined, &ctx)?
                         {

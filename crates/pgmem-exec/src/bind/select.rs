@@ -1,7 +1,7 @@
 //! Query binding: WITH, SELECT, VALUES, set operations, FROM, ORDER BY, LIMIT.
 
 use super::collate::Collation;
-use super::describe::{Described, common_typmod, converted_typmod, is_whole_row};
+use super::describe::{Described, common_typmod, converted_typmod, whole_row_item};
 use super::expr::{common_of, contains_agg, contains_window, output_name};
 use super::{Binder, Clause, CteBinding, Ctx, Level, Scope, ScopeCol, collate};
 use crate::cast::CoercionContext;
@@ -506,14 +506,14 @@ impl Binder<'_> {
                 }
                 ir::SelectItem::FieldStar(expr) => {
                     let (e, t) = self.bind_expr(expr, &list_ctx)?;
-                    let whole = is_whole_row(&e);
+                    let item = whole_row_item(&e);
                     let fields = super::expr::expand_fields(self, e, &t)?;
                     if let Some(items) = self.function_items.borrow_mut().as_mut() {
                         let cols = fields.iter().map(|(_, name, ty)| ScopeCol::new(None, name.clone(), ty.clone()));
                         items.insert(super::expr_key(expr), cols.collect());
                     }
                     for (fe, name, ty) in fields {
-                        let described = self.describe_field(whole, &t, &name, &fe, &list_ctx);
+                        let described = self.describe_field(item.as_deref(), &t, &name, &fe, &list_ctx);
                         exprs.push(fe);
                         let mut col = OutCol::new(name, ty);
                         col.describe(described);

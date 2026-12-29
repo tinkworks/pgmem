@@ -9,6 +9,7 @@ const SCHEMA: &str = "CREATE DOMAIN dom AS varchar(7);
     CREATE TABLE m (n numeric(10,2), v varchar(5), a numeric(8,3)[], i int, d dom, c pair, b char(4), j jsonb);
     CREATE TABLE o (n numeric(10,2), v varchar(9), k int);
     CREATE VIEW w AS SELECT i, n AS wn, upper(v) AS u FROM m;
+    CREATE VIEW twice AS SELECT i AS k, n AS x, n AS y, n + 1 AS c FROM m;
     CREATE FUNCTION fp() RETURNS pair LANGUAGE sql AS 'SELECT 1::numeric, ''x''::varchar'";
 
 /// `typmod` or `typmod table.attnum` of each result column of `sql`.
@@ -83,6 +84,24 @@ fn derived_tables_and_views() {
         ("SELECT z.wn FROM (SELECT * FROM w) z", "655366 w.2"),
         ("UPDATE w SET wn = 1 RETURNING wn, i", "655366 w.2, -1 w.1"),
         ("DELETE FROM m USING (SELECT v AS sv FROM o) s RETURNING s.sv, m.n", "13 o.2, 655366 m.1"),
+    ]);
+}
+
+/// The view's columns, whatever they stand for in the row of the table written.
+#[test]
+fn writes_through_a_view() {
+    check(&[
+        ("UPDATE w SET wn = 1 RETURNING *", "-1 w.1, 655366 w.2, -1 w.3"),
+        ("UPDATE w SET wn = 1 RETURNING w.u, u || 'x', wn::numeric(10,2), wn::numeric", "-1 w.3, -1, 655366 w.2, -1"),
+        ("UPDATE w SET wn = 1 RETURNING coalesce(wn, wn), (SELECT wn), u COLLATE \"C\"", "655366, 655366, -1"),
+        ("UPDATE w SET wn = 1 RETURNING (w).wn, (w).u, w", "655366 w.2, -1 w.3, -1 w.0"),
+        ("INSERT INTO w (i) VALUES (1) RETURNING wn, u", "655366 w.2, -1 w.3"),
+        ("DELETE FROM w USING o RETURNING w.wn, o.v, w.*", "655366 w.2, 13 o.2, -1 w.1, 655366 w.2, -1 w.3"),
+        // A view that shows a column twice.
+        ("UPDATE twice SET k = 1 RETURNING x, y, c", "655366 twice.2, 655366 twice.3, -1 twice.4"),
+        ("UPDATE twice SET k = 1 RETURNING (twice).x, (twice).y, (twice).c", "655366 twice.2, 655366 twice.3, -1 twice.4"),
+        ("UPDATE twice AS t SET k = 1 RETURNING t.y, (t).y, (SELECT (t).y)", "655366 twice.3, 655366 twice.3, 655366"),
+        ("WITH q AS (UPDATE twice SET k = 1 RETURNING x, (twice).y) SELECT * FROM q", "655366 twice.2, 655366 twice.3"),
     ]);
 }
 

@@ -106,26 +106,33 @@ impl Binder<'_> {
         self.described.set(d);
     }
 
-    /// The field `name` of a value of type `row`, bound to `field`. That of a FROM item's whole row
-    /// (`(t).a`, `whole`) is the item's column.
-    pub(super) fn describe_field(&self, whole: bool, row: &Type, name: &str, field: &Expr, ctx: &Ctx) -> Described {
+    /// The field `name` of a value of type `row`, bound to `field`. That of the whole row of the FROM item
+    /// `item` (`(t).a`) is the item's column.
+    pub(super) fn describe_field(&self, item: Option<&str>, row: &Type, name: &str, field: &Expr, ctx: &Ctx) -> Described {
+        if let Type::Composite(oid) = row.base() {
+            let fields = crate::usertypes::composite_fields(oid);
+            let Some(at) = fields.iter().position(|f| f.name == name) else { return Described::default() };
+            // By its place: the item can name its columns otherwise, and a view's can stand for an expression.
+            let column = item.and_then(|item| {
+                let scope = ctx.levels.iter().rev().map(|l| &l.scope).find(|s| s.has_qualifier(item))?;
+                scope.row_of(item).get(at).map(|&i| scope.cols[i].described())
+            });
+            return column.unwrap_or_else(|| Described::computed(fields[at].typmod));
+        }
         let column = match field {
             Expr::Col(i) => ctx.current().scope.cols.get(*i),
             Expr::Outer { depth, idx } => ctx.levels.iter().rev().nth(*depth).and_then(|l| l.scope.cols.get(*idx)),
             _ => None,
         };
-        match (column, row.base()) {
-            (Some(c), _) if whole => c.described(),
-            (_, Type::Composite(oid)) => {
-                let field = crate::usertypes::composite_fields(oid).into_iter().find(|f| f.name == name);
-                Described::computed(field.map_or(-1, |f| f.typmod))
-            }
-            (c, _) => Described::computed(c.map_or(-1, |c| c.typmod)),
-        }
+        let described = column.map(ScopeCol::described).unwrap_or_default();
+        if item.is_some() { described } else { Described::computed(described.typmod) }
     }
 }
 
-/// Whether `e` is the whole row of a FROM item.
-pub(super) fn is_whole_row(e: &Expr) -> bool {
-    matches!(e, Expr::Row { whole: Some(_), .. })
+/// The FROM item that `e` is the whole row of.
+pub(super) fn whole_row_item(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Row { whole: Some(w), .. } => Some(w.item.clone()),
+        _ => None,
+    }
 }

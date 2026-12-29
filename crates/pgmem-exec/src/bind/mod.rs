@@ -19,6 +19,7 @@ pub(crate) mod own_type;
 mod rls;
 pub(crate) mod select;
 mod sublink;
+mod view_row;
 
 pub(crate) use ddl::stored_column_types;
 pub use ddl::{bind_alter_table, bind_create_index, bind_create_sequence, bind_create_table, bind_create_view};
@@ -65,6 +66,9 @@ pub struct ScopeCol {
     /// For a virtual generated table column: its unbound generation expression, evaluated
     /// where the column is read.
     pub generated: Option<pgmem_ir::Expr>,
+    /// For a column of the view a statement is written through: its expression over the row. It has no place
+    /// in the row itself.
+    pub stands_for: Option<std::sync::Arc<Expr>>,
     /// On the side of an outer join that may have no row: every column is NULL then.
     pub nullable: bool,
     /// The column holds the value of its whole FROM item, a function: its only column, or for
@@ -96,6 +100,7 @@ impl ScopeCol {
             perm: None,
             source: (0, 0),
             generated: None,
+            stands_for: None,
             nullable: false,
             whole_item: false,
             merged: None,
@@ -468,10 +473,10 @@ pub struct Binder<'a> {
     /// Nonzero while binding what runs with other privileges (a view's query) or reads no
     /// user data (defaults, CHECK constraints, generated columns).
     quiet: Cell<u32>,
-    /// While binding DML through an automatically updatable view: (base table, view, the view
-    /// attnum of each base column, 0 when the view does not show it). Uses of the target's
-    /// columns are noted on the view, whose privileges Postgres checks for the target.
-    target_view: RefCell<Option<(Oid, Oid, Vec<i16>)>>,
+    /// While binding DML through an automatically updatable view: what the statement sees of the
+    /// base table. Uses of the target's columns are noted on the view, whose privileges Postgres
+    /// checks for the target.
+    target_view: RefCell<Option<view_row::TargetView>>,
     /// Row-level security: the role whose policies apply (None: policies are not applied)
     /// and the tables whose policies are being expanded (to detect recursion).
     rls: RefCell<Option<crate::rls::RlsUser>>,
@@ -822,9 +827,10 @@ impl<'a> Binder<'a> {
         out
     }
 
-    /// Runs `f` with the DML target's column uses noted on `view` instead of `base`.
-    pub(crate) fn with_target_view<T>(&self, map: (Oid, Oid, Vec<i16>), f: impl FnOnce() -> T) -> T {
-        let previous = self.target_view.replace(Some(map));
+    /// Runs `f`, which binds a statement on a view's base table, with the view's columns as the
+    /// target's and their uses noted on the view.
+    pub(crate) fn with_target_view<T>(&self, target: view_row::TargetView, f: impl FnOnce() -> T) -> T {
+        let previous = self.target_view.replace(Some(target));
         let r = f();
         *self.target_view.borrow_mut() = previous;
         r
@@ -833,17 +839,21 @@ impl<'a> Binder<'a> {
     /// The relation column a use of DML target column (`rel`, `attnum`) is checked on.
     fn target_perm(&self, rel: Oid, attnum: i16) -> (Oid, i16) {
         match &*self.target_view.borrow() {
-            Some((base, view, map)) if *base == rel => {
-                let mapped = usize::try_from(attnum - 1).ok().and_then(|i| map.get(i).copied());
+            Some(t) if t.base == rel => {
+                let mapped = usize::try_from(attnum - 1).ok().and_then(|i| t.attnums.get(i).copied());
                 // System columns and base columns the view does not show: no column grant.
-                (*view, if attnum < 0 { attnum } else { mapped.unwrap_or(0) })
+                (t.view, if attnum < 0 { attnum } else { mapped.unwrap_or(0) })
             }
             _ => (rel, attnum),
         }
     }
 
-    /// Notes a use of DML target column `attnum` of `rel` for privilege `p`.
+    /// Notes a use of DML target column `attnum` of `rel` for privilege `p`. Through a view, the columns
+    /// written are noted where the statement still names the view's: it can show one column twice.
     pub(crate) fn note_target_use(&self, rel: Oid, attnum: i16, p: char) {
+        if p != 'r' && self.target_view.borrow().as_ref().is_some_and(|t| t.base == rel) {
+            return;
+        }
         let (rel, attnum) = self.target_perm(rel, attnum);
         self.note_use(rel, attnum, p);
     }

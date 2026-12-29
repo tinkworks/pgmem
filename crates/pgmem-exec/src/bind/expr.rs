@@ -1,7 +1,7 @@
 //! Expression binding.
 
 use super::collate::Collation;
-use super::describe::{Described, converted_typmod, is_whole_row};
+use super::describe::{Described, converted_typmod, whole_row_item};
 use super::{Binder, Clause, Ctx, Level, agg_misuse, resolve_cast_type, resolve_type_name, window_misuse};
 use crate::cast::{CoercionContext, cast_context, cast_value, cast_value_ctx};
 use crate::collation::{self, Linguistic};
@@ -825,9 +825,9 @@ impl Binder<'_> {
                 self.note_field(&t, field);
                 self.note_field_collation(&t, field);
                 self.note_attribute(&t, field);
-                let whole = is_whole_row(&e);
+                let item = whole_row_item(&e);
                 let bound = select_field(e, &t, field)?;
-                self.described.set(self.describe_field(whole, &t, field, &bound.0, ctx));
+                self.described.set(self.describe_field(item.as_deref(), &t, field, &bound.0, ctx));
                 Ok(bound)
             }
             ir::Expr::Collate { expr, collation } => self.bind_collate(expr, collation, ctx),
@@ -968,7 +968,7 @@ impl Binder<'_> {
                     let aliased = level.scope.cols.iter().find(|c| {
                         c.table_oid != 0
                             && c.qualifier.as_deref() != Some(q)
-                            && self.catalog.table_by_oid(c.table_oid).is_some_and(|t| t.name == q)
+                            && self.catalog.relation_by_oid(c.table_oid).is_some_and(|r| r.name() == q)
                     });
                     if let Some(c) = aliased {
                         return Err(SqlError::new(
@@ -988,11 +988,15 @@ impl Binder<'_> {
         }
     }
 
-    /// The expression a reference to column `i` of `scope` evaluates: the column itself, or
+    /// The expression a reference to column `i` of `scope` evaluates: the column itself, what a
+    /// view's column stands for, or
     /// for a virtual generated column its generation expression, bound to the same row
     /// positions so it is evaluated only when the column is actually read.
     pub(crate) fn column_expr(&self, scope: &super::Scope, i: usize, depth: usize) -> SqlResult<Expr> {
         let col = &scope.cols[i];
+        if let Some(e) = col.stood_for(depth) {
+            return e;
+        }
         let Some(g) = &col.generated else {
             return Ok(if depth == 0 { Expr::Col(i) } else { Expr::Outer { depth, idx: i } });
         };
