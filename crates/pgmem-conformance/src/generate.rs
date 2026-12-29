@@ -7,7 +7,11 @@
 //! - a value equal to another but printed differently (`1.0` and `1.00`, `1 day` and
 //!   `24:00:00`) is cast to text before it is grouped, deduplicated or compared by min/max;
 //! - at most one expression per statement can fail on some rows only, and never in a condition
-//!   or below a LIMIT: which of several failures comes first depends on the plan.
+//!   or below a LIMIT: which of several failures comes first depends on the plan. For the same
+//!   reason it fails in one way only, whatever the row;
+//! - in a transaction no index key can fail: PostgreSQL also computes the keys of row versions the
+//!   transaction replaced, but not of those it could update in place (HOT), which depends on the
+//!   space left in the page.
 
 /// xorshift64*, seeded through splitmix64 so that neighbouring cases have unrelated streams.
 pub struct Rng(u64);
@@ -148,17 +152,21 @@ pub struct Generator {
     probes: Vec<Statement>,
     /// Whether this statement may still use an expression that fails on some rows only.
     risk: bool,
+    /// Whether the case runs inside one transaction.
+    in_transaction: bool,
     /// Names new columns, constraints, indexes and views.
     named: usize,
 }
 
 impl Generator {
     pub fn new(rng: Rng) -> Generator {
-        Generator { rng, probes: Vec::new(), risk: false, named: 0 }
+        Generator { rng, probes: Vec::new(), risk: false, in_transaction: false, named: 0 }
     }
 
-    pub fn chance(&mut self, percent: usize) -> bool {
-        self.rng.chance(percent)
+    /// Decides whether the case runs inside one transaction. Call it first.
+    pub fn begin(&mut self) -> bool {
+        self.in_transaction = self.rng.chance(30);
+        self.in_transaction
     }
 
     fn name(&mut self, prefix: &str) -> String {
@@ -715,6 +723,7 @@ impl Generator {
                 format!("ALTER TABLE {name} RENAME COLUMN {column} TO {new}")
             }
             9..12 => {
+                self.risk &= !self.in_transaction;
                 let index = self.name("idx");
                 let unique = self.rng.pick(&["", "", "UNIQUE "]);
                 let key = if self.rng.chance(35) { format!("({})", self.expr(ty, &scope, 1)) } else { column };
@@ -784,6 +793,13 @@ impl Generator {
         if plain { if literal.starts_with('-') { format!("({literal})") } else { literal } } else { format!("{literal}::{}", ty.sql()) }
     }
 
+    /// A leaf that is not negative in any row, for a function that refuses zero and negative
+    /// numbers with different errors.
+    fn unsigned_leaf(&mut self, ty: Ty, scope: &Scope) -> String {
+        let leaf = self.leaf(ty, scope);
+        if scope.iter().any(|(column, _)| *column == leaf) { format!("abs({leaf})") } else { leaf }
+    }
+
     /// An expression that fails on some values: used once per statement at most.
     fn risky(&mut self, ty: Ty, scope: &Scope) -> Option<String> {
         let e = match ty {
@@ -797,13 +813,13 @@ impl Generator {
             Num => match self.rng.below(4) {
                 0 => format!("({} / {})", self.leaf(Num, scope), self.leaf(Num, scope)),
                 1 => format!("sqrt({})", self.leaf(Num, scope)),
-                2 => format!("ln({})", self.leaf(Num, scope)),
+                2 => format!("ln({})", self.unsigned_leaf(Num, scope)),
                 _ => format!("({})::numeric(4,2)", self.leaf(Num, scope)),
             },
             Text => match self.rng.below(3) {
                 0 => format!("substring({}, {}, {})", self.leaf(Text, scope), self.leaf(Int, scope), self.leaf(Int, scope)),
                 1 => format!("split_part({}, 'b', {})", self.leaf(Text, scope), self.leaf(Int, scope)),
-                _ => format!("chr({})", self.leaf(Int, scope)),
+                _ => format!("chr({})", self.unsigned_leaf(Int, scope)),
             },
             Date => format!("{}::date", self.rng.pick(&["'2023-02-29'", "'junk'", "'Jan 5 2024'", "'20240105'", "'2024-13-01'"])),
             Json => format!("{}::jsonb", self.rng.pick(&["'{a}'", "'[1,'", "'1 2'", "''", "'{\"a\":1,\"a\":2}'"])),

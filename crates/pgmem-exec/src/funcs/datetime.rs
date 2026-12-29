@@ -901,7 +901,10 @@ fn format_template_tz(t: &Tm, fmt: &str, tz: Option<(i32, String)>) -> String {
         } else {
             (false, false)
         };
-        let year = i64::from(if t.year <= 0 { 1 - t.year } else { t.year });
+        // Years are counted from 1 on both sides of the era: year 0 is 1 BC.
+        let of_era = |year: i32| i64::from(if year <= 0 { 1 - year } else { year });
+        let year = of_era(t.year);
+        let iso_year = of_era(t.iso_week().0);
         let num = |v: i64, width: usize| if fill { format!("{v:0width$}") } else { v.to_string() };
         let hour12 = i64::from(if t.hour.is_multiple_of(12) { 12 } else { t.hour % 12 });
         let upper = pat.chars().all(|c| !c.is_ascii_lowercase());
@@ -925,10 +928,10 @@ fn format_template_tz(t: &Tm, fmt: &str, tz: Option<(i32, String)>) -> String {
             "YYY" => (num(year % 1000, 3), Some(year % 1000)),
             "YY" => (num(year % 100, 2), Some(year % 100)),
             "Y" => ((year % 10).to_string(), Some(year % 10)),
-            "IYYY" => (num(i64::from(t.iso_week().0), 4), Some(i64::from(t.iso_week().0))),
-            "IYY" => (num(i64::from(t.iso_week().0) % 1000, 3), None),
-            "IY" => (num(i64::from(t.iso_week().0) % 100, 2), None),
-            "I" => ((i64::from(t.iso_week().0) % 10).to_string(), None),
+            "IYYY" => (num(iso_year, 4), Some(iso_year)),
+            "IYY" => (num(iso_year % 1000, 3), Some(iso_year % 1000)),
+            "IY" => (num(iso_year % 100, 2), Some(iso_year % 100)),
+            "I" => ((iso_year % 10).to_string(), Some(iso_year % 10)),
             "MONTH" => {
                 let name = MONTHS[(t.month - 1) as usize];
                 (if fill { format!("{:<9}", cased(name, pat)) } else { cased(name, pat) }, None)
@@ -955,7 +958,8 @@ fn format_template_tz(t: &Tm, fmt: &str, tz: Option<(i32, String)>) -> String {
             "IW" => (num(i64::from(t.iso_week().1), 2), Some(i64::from(t.iso_week().1))),
             "CC" => {
                 let c = (year + 99) / 100;
-                (num(c, 2), Some(c))
+                // Unlike a year, a century BC has a sign.
+                if t.year <= 0 { (format!("-{}", num(c, 2)), Some(c)) } else { (num(c, 2), Some(c)) }
             }
             "J" => (t.julian().to_string(), Some(t.julian())),
             "Q" => (((t.month - 1) / 3 + 1).to_string(), Some(i64::from((t.month - 1) / 3 + 1))),

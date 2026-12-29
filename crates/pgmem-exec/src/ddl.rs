@@ -757,6 +757,8 @@ fn scan_index_keys(
     let Some(u) = rules.uniques.iter().find(|u| u.name == index) else { return Ok(()) };
     let ctx = EvalCtx::new(txn, &[], env, state);
     let mut seen = std::collections::HashSet::new();
+    // PostgreSQL sorts the keys once it has them all: a key that fails comes before a duplicate.
+    let mut duplicate = None;
     for (_, row) in rows_to_check(txn, def) {
         if let Some(p) = &u.predicate
             && !eval_pred(p, &row, &ctx)?
@@ -772,17 +774,17 @@ fn scan_index_keys(
             continue;
         }
         let key: Vec<GroupKey> = vals.iter().map(Value::group_key).collect();
-        if enforce_unique && !seen.insert(key) {
+        if enforce_unique && !seen.insert(key) && duplicate.is_none() {
             let cols: Vec<String> =
                 if u.exprs.is_empty() { u.columns.iter().map(|c| def.columns[*c].name.clone()).collect() } else { vec!["expr".into()] };
             let keys: Vec<Option<usize>> = if u.exprs.is_empty() { u.columns.iter().map(|c| Some(*c)).collect() } else { vec![None] };
             let detail = crate::detail_privileges::key_visible(def.oid, keys)
                 .then(|| format!("Key ({})=({}) is duplicated.", cols.join(", "), vals.iter().map(display).collect::<Vec<_>>().join(", ")));
             let e = SqlError::new(code::UNIQUE_VIOLATION, format!("could not create unique index \"{index}\""));
-            return Err(crate::dml::with_detail(e, detail));
+            duplicate = Some(crate::dml::with_detail(e, detail));
         }
     }
-    Ok(())
+    duplicate.map_or(Ok(()), Err)
 }
 
 /// Whether PostgreSQL rewrites the table for a converted or added column (`slot` of `old`, now

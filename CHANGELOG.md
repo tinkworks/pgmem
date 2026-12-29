@@ -50,6 +50,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- `to_char` of a date BC (#439): `IYYY`, `IYY`, `IY` and `I` count ISO years BC from 1, as `YYYY` does (`0044`; it was `-043`), and `CC` has a minus sign. `IYY`, `IY` and `I` take the `TH` suffix.
+- `CREATE UNIQUE INDEX` and `ADD UNIQUE` compute every key before they look for duplicates (#439): an expression that fails for a later row is the error, not `23505`.
 - Type modifiers (`interval day`, `numeric(p,s)`, `varchar(n)`) apply to more values as PostgreSQL applies them (#607): the fields of a composite literal or binary value (`'(1)'::ct` is `("1 day")` for an attribute `interval day`), `JSON_VALUE` and `JSON_QUERY ... RETURNING`, the columns of `JSON_TABLE`, and PL/pgSQL variables and the fields of `%ROWTYPE` variables, `NEW` and `OLD` when they are assigned. They were ignored; a value that does not fit is now cut, rounded or refused.
 - `JSON_VALUE`, `JSON_QUERY` and `JSON_TABLE` check the constraints of a domain they return (#607): a value that violates one goes to `ON ERROR`, and an `ON EMPTY` / `ON ERROR` value that does fails with `42804`. `JSON_VALUE ... RETURNING json` or `jsonb` gives a JSON string as JSON; it was `NULL`.
 - `JSON_VALUE` gives a JSON boolean as `t` or `f` (as JSON for `json`, `jsonb` and a domain with constraints), and returns the character type named in `RETURNING` instead of `text`; `JSON_QUERY` reads a JSON string into types jsonb has no cast to, such as `date` (#607).
