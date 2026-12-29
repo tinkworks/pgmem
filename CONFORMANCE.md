@@ -7,20 +7,20 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **20022 / 20022 records (100.0%)**.
+pgmem passes **21371 / 21371 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
 | catalog | 827 | 827 | 100.0% |
-| constraints | 464 | 464 | 100.0% |
-| ddl | 11742 | 11742 | 100.0% |
-| dml | 898 | 898 | 100.0% |
-| functions | 1246 | 1246 | 100.0% |
-| queries | 1197 | 1197 | 100.0% |
+| constraints | 498 | 498 | 100.0% |
+| ddl | 11866 | 11866 | 100.0% |
+| dml | 1081 | 1081 | 100.0% |
+| functions | 1474 | 1474 | 100.0% |
+| queries | 1957 | 1957 | 100.0% |
 | session | 1963 | 1963 | 100.0% |
 | smoke | 7 | 7 | 100.0% |
 | transactions | 569 | 569 | 100.0% |
-| types | 1109 | 1109 | 100.0% |
+| types | 1129 | 1129 | 100.0% |
 
 ## By file
 
@@ -56,6 +56,7 @@ pgmem passes **20022 / 20022 records (100.0%)**.
 | constraints/fk_dependencies.slt | 42 | 42 | 100.0% |
 | constraints/foreign_keys.slt | 84 | 84 | 100.0% |
 | constraints/include.slt | 16 | 16 | 100.0% |
+| constraints/key_types.slt | 34 | 34 | 100.0% |
 | constraints/keys_unique.slt | 32 | 32 | 100.0% |
 | constraints/not_null_names.slt | 48 | 48 | 100.0% |
 | ddl/aggregates.slt | 210 | 210 | 100.0% |
@@ -96,6 +97,8 @@ pgmem passes **20022 / 20022 records (100.0%)**.
 | ddl/generated.slt | 23 | 23 | 100.0% |
 | ddl/identity.slt | 38 | 38 | 100.0% |
 | ddl/identity_alter_type.slt | 72 | 72 | 100.0% |
+| ddl/immutable_casts.slt | 49 | 49 | 100.0% |
+| ddl/immutable_expressions.slt | 48 | 48 | 100.0% |
 | ddl/imported_collations.slt | 48 | 48 | 100.0% |
 | ddl/index_access_methods.slt | 22 | 22 | 100.0% |
 | ddl/index_deparse.slt | 28 | 28 | 100.0% |
@@ -138,13 +141,16 @@ pgmem passes **20022 / 20022 records (100.0%)**.
 | ddl/typed_tables.slt | 55 | 55 | 100.0% |
 | ddl/unnamed_function_users.slt | 518 | 518 | 100.0% |
 | ddl/view_clauses.slt | 217 | 217 | 100.0% |
+| ddl/view_renamed_columns.slt | 27 | 27 | 100.0% |
 | ddl/view_row_types.slt | 50 | 50 | 100.0% |
 | ddl/views.slt | 33 | 33 | 100.0% |
 | dml/delete.slt | 32 | 32 | 100.0% |
+| dml/generated_writes.slt | 30 | 30 | 100.0% |
 | dml/insert.slt | 45 | 45 | 100.0% |
 | dml/insert_select_untyped.slt | 114 | 114 | 100.0% |
 | dml/keyed_lookups.slt | 37 | 37 | 100.0% |
 | dml/merge.slt | 92 | 92 | 100.0% |
+| dml/merge_source_constants.slt | 108 | 108 | 100.0% |
 | dml/merge_views.slt | 78 | 78 | 100.0% |
 | dml/on_conflict.slt | 46 | 46 | 100.0% |
 | dml/orm_patterns.slt | 29 | 29 | 100.0% |
@@ -152,6 +158,7 @@ pgmem passes **20022 / 20022 records (100.0%)**.
 | dml/partition_on_conflict.slt | 15 | 15 | 100.0% |
 | dml/partition_row_movement.slt | 42 | 42 | 100.0% |
 | dml/returning_order.slt | 7 | 7 | 100.0% |
+| dml/row_by_row.slt | 45 | 45 | 100.0% |
 | dml/subscripted_targets.slt | 42 | 42 | 100.0% |
 | dml/truncate.slt | 37 | 37 | 100.0% |
 | dml/unusable_defaults.slt | 40 | 40 | 100.0% |
@@ -166,6 +173,8 @@ pgmem passes **20022 / 20022 records (100.0%)**.
 | functions/function_attributes.slt | 34 | 34 | 100.0% |
 | functions/function_writes.slt | 19 | 19 | 100.0% |
 | functions/function_writes_guards.slt | 36 | 36 | 100.0% |
+| functions/inlined_bodies.slt | 104 | 104 | 100.0% |
+| functions/inlined_calls.slt | 124 | 124 | 100.0% |
 | functions/json.slt | 89 | 89 | 100.0% |
 | functions/math.slt | 62 | 62 | 100.0% |
 | functions/plpgsql_rows.slt | 183 | 183 | 100.0% |
@@ -181,15 +190,20 @@ pgmem passes **20022 / 20022 records (100.0%)**.
 | queries/aggregate_misuse.slt | 26 | 26 | 100.0% |
 | queries/aggregates.slt | 56 | 56 | 100.0% |
 | queries/collation_order.slt | 203 | 203 | 100.0% |
+| queries/constant_folding.slt | 176 | 176 | 100.0% |
 | queries/correlated_subqueries.slt | 45 | 45 | 100.0% |
 | queries/cte.slt | 36 | 36 | 100.0% |
 | queries/errors.slt | 60 | 60 | 100.0% |
 | queries/exists_first_row.slt | 64 | 64 | 100.0% |
+| queries/explain_errors.slt | 56 | 56 | 100.0% |
 | queries/explain_partitions.slt | 89 | 89 | 100.0% |
 | queries/group_key_copies.slt | 45 | 45 | 100.0% |
 | queries/grouped_subqueries.slt | 72 | 72 | 100.0% |
 | queries/grouping_levels.slt | 26 | 26 | 100.0% |
+| queries/guarded_constants.slt | 84 | 84 | 100.0% |
+| queries/guarded_constants_with.slt | 60 | 60 | 100.0% |
 | queries/joins.slt | 45 | 45 | 100.0% |
+| queries/lateral_chain.slt | 4 | 4 | 100.0% |
 | queries/numeric_junk.slt | 30 | 30 | 100.0% |
 | queries/operator_binding.slt | 9 | 9 | 100.0% |
 | queries/ordering_limits.slt | 44 | 44 | 100.0% |
@@ -199,9 +213,13 @@ pgmem passes **20022 / 20022 records (100.0%)**.
 | queries/set_operations.slt | 36 | 36 | 100.0% |
 | queries/string_syntax.slt | 54 | 54 | 100.0% |
 | queries/subqueries.slt | 39 | 39 | 100.0% |
+| queries/subquery_pullup.slt | 82 | 82 | 100.0% |
+| queries/unread_columns.slt | 182 | 182 | 100.0% |
+| queries/unread_outer_columns.slt | 51 | 51 | 100.0% |
 | queries/where_operators.slt | 52 | 52 | 100.0% |
 | queries/whole_rows.slt | 23 | 23 | 100.0% |
 | queries/windows.slt | 39 | 39 | 100.0% |
+| queries/with_inlining.slt | 65 | 65 | 100.0% |
 | session/alter_extension.slt | 29 | 29 | 100.0% |
 | session/boolean_values.slt | 23 | 23 | 100.0% |
 | session/column_privileges.slt | 63 | 63 | 100.0% |
@@ -242,8 +260,9 @@ pgmem passes **20022 / 20022 records (100.0%)**.
 | types/boolean.slt | 17 | 17 | 100.0% |
 | types/bytea.slt | 18 | 18 | 100.0% |
 | types/casts.slt | 79 | 79 | 100.0% |
+| types/common_types.slt | 16 | 16 | 100.0% |
 | types/composite_comparison_types.slt | 17 | 17 | 100.0% |
-| types/datetime.slt | 58 | 58 | 100.0% |
+| types/datetime.slt | 62 | 62 | 100.0% |
 | types/domain_catalog.slt | 51 | 51 | 100.0% |
 | types/domain_defaults.slt | 27 | 27 | 100.0% |
 | types/enum_uncommitted.slt | 63 | 63 | 100.0% |

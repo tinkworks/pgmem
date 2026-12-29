@@ -55,6 +55,11 @@ pub(crate) fn operator_operands(name: &str) -> impl Iterator<Item = (u32, u32)> 
     operators_named(name).map(|o| (o.left, o.right))
 }
 
+/// The function of the binary operator on types `left` and `right`.
+pub(crate) fn binary_operator_function(name: &str, left: u32, right: u32) -> Option<&'static str> {
+    operators_named(name).find(|o| o.left == left && o.right == right).map(|o| o.function)
+}
+
 /// The binary operator on types `left` and `right`.
 pub(crate) fn binary_operator(name: &str, left: u32, right: u32) -> Option<u32> {
     operators_named(name).find(|o| o.left == left && o.right == right).map(|o| o.oid)

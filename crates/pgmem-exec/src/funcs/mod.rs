@@ -37,6 +37,9 @@ pub struct Resolved {
 /// are immutable; named functions use `pg_proc.provolatile` recorded from Postgres 18. User
 /// functions and names absent from that data are not considered immutable.
 pub fn is_immutable(func: &Func) -> bool {
+    if let Some(immutable) = func.immutable {
+        return immutable;
+    }
     if let Some(immutable) = tsearch::is_immutable(func) {
         return immutable;
     }
@@ -73,11 +76,11 @@ pub fn is_fixed(func: &Func) -> bool {
 }
 
 pub(crate) const fn strict(name: &'static str, f: crate::plan::ScalarFn) -> Func {
-    Func { name, f, strict: true }
+    Func { name, f, strict: true, immutable: None }
 }
 
 pub(crate) const fn lenient(name: &'static str, f: crate::plan::ScalarFn) -> Func {
-    Func { name, f, strict: false }
+    Func { name, f, strict: false, immutable: None }
 }
 
 pub(crate) fn resolved(func: Func, args: Vec<Type>, ret: Type) -> SqlResult<Option<Resolved>> {
@@ -252,12 +255,38 @@ pub fn common_type(l: &Type, r: &Type) -> Option<Type> {
 
 /// The type two expressions of one set have in common (`select_common_type`). `real` takes integers
 /// and numerics, which convert to it implicitly and not back; the operators, which [`common_type`] is
-/// about, compare and compute with both as double precision.
+/// about, compare and compute with both as double precision. Of two string types the first stays,
+/// unless only it converts to the other implicitly: varchar and text convert both ways.
 pub fn selected_type(l: &Type, r: &Type) -> Option<Type> {
+    let one_way = |l: &Type, r: &Type| {
+        let implicit = |from: &Type, to: &Type| match (from, to) {
+            (Type::CiText, _) | (_, Type::CiText) => can_coerce(from, to, CoercionContext::Implicit),
+            _ => crate::catalog_views::builtin_implicit_cast(from.oid(), to.oid()),
+        };
+        implicit(l, r) && !implicit(r, l)
+    };
     match (l.base(), r.base()) {
+        (a, b) if a != b && a.is_string() && b.is_string() => Some(if a != Type::Text && one_way(&a, &b) { b } else { a }),
+        (Type::Array(a), Type::Array(b)) if a != b && a.base().is_string() && b.base().is_string() => {
+            selected_type(&a, &b).map(Type::array_of)
+        }
         (Type::Float4, t) | (t, Type::Float4) if t.is_integer() || t == Type::Numeric => Some(Type::Float4),
         _ => common_type(l, r),
     }
+}
+
+/// Whether a foreign key column of type `fk` can reference a key of type `pk`: the key's index has an
+/// equality operator for the two, or `fk` converts to `pk` implicitly (`ATAddForeignKeyConstraint`).
+pub fn key_comparable(fk: &Type, pk: &Type) -> bool {
+    let (fk, pk) = (fk.base(), pk.base());
+    let one_family = |in_it: fn(&Type) -> bool| in_it(&fk) && in_it(&pk);
+    fk == pk
+        || one_family(Type::is_integer)
+        || one_family(|t| matches!(t, Type::Float4 | Type::Float8))
+        || one_family(|t| matches!(t, Type::Date | Type::Timestamp | Type::Timestamptz))
+        || one_family(|t| matches!(t, Type::Text | Type::Varchar | Type::Name))
+        // One operator serves all arrays, but only for two of the same type.
+        || fk.element().is_none() && pk.element().is_none() && can_coerce(&fk, &pk, CoercionContext::Implicit)
 }
 
 /// The type the operands of a comparison operator are compared as. A `reg*` type has no

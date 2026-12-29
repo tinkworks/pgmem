@@ -569,18 +569,12 @@ mod tests {
         assert!(entry("SELECT x.j FROM t x ORDER BY 1, (x.j)::text LIMIT 1", &cut, &first).is_some_and(|t| t.starts_with("#465")));
         assert_eq!(entry("SELECT x.j FROM t x ORDER BY 1, (x.j)::text LIMIT 1", &cut, &rows("j:jsonb", &["2"])), None);
 
+        // Bugs that were listed once, and are fixed.
         let typed = |columns: &str| rows(columns, &["x | 1"]);
-        let sql = "SELECT max(x.note), x.id FROM c x";
-        assert!(entry(sql, &typed("max:text | id:int4"), &typed("max:varchar | id:int4")).is_some());
-        assert_eq!(entry(sql, &typed("max:text | id:int4"), &typed("max:text | id:int8")), None);
-        assert_eq!(entry(sql, &typed("max:text | id:int4"), &typed("max:varchar | id:int8")), None);
-        assert_eq!(entry(sql, &typed("max:text | id:int4"), &rows("max:varchar | id:int4", &["y | 1"])), None);
-
+        assert_eq!(entry("SELECT max(x.note), x.id FROM c x", &typed("max:text | id:int4"), &typed("max:varchar | id:int4")), None);
         let (unique, null) = (error("23505", "duplicate key value"), error("23502", "null value in column \"id\""));
-        assert!(entry("UPDATE u SET id = a", &unique, &null).is_some());
-        assert_eq!(entry("UPDATE u SET id = a", &null, &unique), None);
-        assert_eq!(entry("UPDATE u SET id = a", &unique, &error("22012", "division by zero")), None);
-        assert_eq!(entry("INSERT INTO u VALUES (1)", &null, &error("23502", "null value in column \"a\"")), None);
+        assert_eq!(entry("UPDATE u SET id = a", &unique, &null), None);
+        assert_eq!(entry("SELECT 1 / 0 FROM t x", &error("22012", "division by zero"), &rows("a:int4", &[])), None);
     }
 
     /// pgmem against itself: a difference is a statement without one right answer, or a run

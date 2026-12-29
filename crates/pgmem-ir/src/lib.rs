@@ -1186,13 +1186,16 @@ pub struct FunctionCall {
 }
 
 /// How a call was written, for printing it back.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub enum CallForm {
     /// `name(args)`.
     #[default]
     Call,
     /// The syntax SQL has for the function: `TRIM(LEADING 'x' FROM s)`, `SUBSTRING(s FROM 2)`.
     SqlSyntax,
+    /// `name(1, days => 2)`: the arguments as written, each by its index in
+    /// [`FunctionCall::args`], which has the defaults of the others too.
+    Named(std::sync::Arc<[(usize, Option<String>)]>),
 }
 
 /// Two calls are the same however they are written (PostgreSQL's `equal` skips `CoercionForm`):

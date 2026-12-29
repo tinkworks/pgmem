@@ -1,0 +1,241 @@
+# Which WITH queries are inlined: a column of one that nothing reads is not planned.
+
+statement ok
+create table t(id int, name text)
+
+statement ok
+create table u(a int)
+
+# A nested WITH with a constant.
+query rowsort
+with c as (select id, 1 / 0 as x from t) select * from (with k as (select 1 as n) select c.id + k.n as v from c, k) s
+----
+v:int4
+
+statement error 22012 division by zero
+with c as (select id, 1 / 0 as x from t) select * from (with k as (select 1 as n) select c.x + k.n as v from c, k) s
+
+query rowsort
+with c as (select id, 1 / 0 as x from t) select * from (with k as (select 1 as n) select * from (with j as (select n + 1 as m from k) select c.id + j.m as v from c, j) r) s
+----
+v:int4
+
+statement error 22012 division by zero
+with c as (select 0 as z from t) select * from (with k as (select z + 0 as n from c) select 1 / k.n as v from k) s
+
+statement error 22012 division by zero
+with k as (select 0 as z), c as (select id, 1 / 0 as x from t) select * from (with j as (select 1 as n) select a.id + n as v from c a, c b, j, k) s
+
+query rowsort
+with a as (select 1 as n) select * from (with b as (select n + 1 as n from a) select * from (with c as (select n + 1 as n from b) select * from (with d as (select n + 1 as n from c) select n + 1 as n from d) r3) r2) r1
+----
+n:int4
+5
+
+# NOT MATERIALIZED inlines a query however often it is read.
+query rowsort
+with q as not materialized (select id, 1 / 0 as x from t) select a.id from q a, q b
+----
+id:int4
+
+statement error 22012 division by zero
+with q as not materialized (select id, 1 / 0 as x from t) select a.id from q a, q b where b.x = 1
+
+statement error 22012 division by zero
+with q as (select id, 1 / 0 as x from t) select a.id from q a, q b
+
+statement error 22012 division by zero
+with q as materialized (select id, 1 / 0 as x from t) select id from q
+
+statement error 22012 division by zero
+with q as not materialized (select id, 1 / 0 as x, random() as r from t) select a.id from q a, q b
+
+statement error 22012 division by zero
+with q as not materialized (select id, 0 as z from t) select 1 / a.z from q a, q b
+
+query rowsort
+with q as (select id, 0 as z from t) select 1 / a.z from q a, q b
+----
+?column?:int4
+
+statement error 22012 division by zero
+with recursive q as not materialized (select 1 as n, 1 / 0 as x from t union all select n + 1, x from q where n < 3) select n from q
+
+# A collation is no volatile function.
+query rowsort
+with q as (select id, 1 / 0 as x from t order by name collate "en-x-icu") select id from q
+----
+id:int4
+
+query rowsort
+with q as (select id, 1 / 0 as x from t where name collate "en-x-icu" < 'b') select id from q
+----
+id:int4
+
+statement ok
+select case when 'a' collate "en-x-icu" < 'B' then 1 else 1 / 0 end from t
+
+statement error 22012 division by zero
+select 1 / 0 from t where 'a' collate "en-x-icu" > 'B'
+
+query rowsort
+select id from t where 'a' collate "en-x-icu" > 'B' and 1 / 0 = 1
+----
+id:int4
+
+# The WITH of a statement that changes data.
+statement ok
+insert into t values (1, 'a')
+
+statement ok
+with c as (select id, 1 / 0 as x from t) insert into u select id from c
+
+statement ok
+with c as (select 1 / 0 as x) insert into u values (2)
+
+statement error 22012 division by zero
+with c as (select 1 / 0 as x from t) insert into u select x from c
+
+statement error 22012 division by zero
+with c as materialized (select id, 1 / 0 as x from t) insert into u select id from c
+
+statement ok
+with c as (select id, 1 / 0 as x from t) update u set a = a + 10 from c where c.id = u.a
+
+statement ok
+with c as (select id, 1 / 0 as x from t) delete from u where a in (select id + 1 from c)
+
+statement ok
+with d as (select id, 1 / 0 as x from t), c as (insert into u select id from d returning a) select a from c
+
+query rowsort
+select a from u
+----
+a:int4
+11
+1
+
+# The FROM of an UPDATE or DELETE and the source of a MERGE.
+statement ok
+delete from t
+
+statement ok
+update u set a = 1 from (select id, 1 / 0 as x from t) c where c.id = u.a
+
+statement error 22012 division by zero
+update u set a = c.x from (select id, 1 / 0 as x from t) c where c.id = u.a
+
+statement error 22012 division by zero
+update u set a = 1 from (select id, 1 / 0 as x from t) c where c.x = u.a
+
+query rowsort
+update u set a = 1 from (select id, 1 / 0 as x from t) c where c.id = u.a returning u.a, c.id
+----
+a:int4 | id:int4
+
+statement error 22012 division by zero
+update u set a = 1 from (select id, 1 / 0 as x from t) c where c.id = u.a returning c.x
+
+query rowsort
+update u set a = 1 from (select id, 1 / 0 as x from t) c where c.id = u.a returning old.a as o, new.a as n
+----
+o:int4 | n:int4
+
+statement ok
+delete from u using (select id, 1 / 0 as x from t) c where c.id = u.a
+
+statement error 22012 division by zero
+delete from u using (select id, 1 / 0 as x from t) c where c.x = u.a
+
+statement error 22012 division by zero
+delete from u using (select id, 1 / 0 as x from t) c where c.id = u.a returning c.x
+
+statement ok
+merge into u using (select id, 1 / 0 as x from t) c on c.id = u.a when matched then delete
+
+statement ok
+merge into u using (select id, 1 / 0 as x from t) c on c.id = u.a when not matched then insert values (c.id)
+
+statement error 22012 division by zero
+merge into u using (select id, 1 / 0 as x from t) c on c.id = u.a when not matched then insert values (c.x)
+
+statement error 22012 division by zero
+merge into u using (select id, 1 / 0 as x from t) c on c.id = u.a when matched then update set a = c.x
+
+statement error 22012 division by zero
+merge into u using (select id, 1 / 0 as x from t) c on c.id = u.a when matched and c.x = 1 then delete
+
+statement error 22012 division by zero
+merge into u using (select id, 1 / 0 as x from t) c on c.id = u.a when matched then delete returning c.x
+
+statement ok
+create table pt(b text, a int) partition by list (a)
+
+statement ok
+create table pt1(a int, x int, b text)
+
+statement ok
+alter table pt1 drop column x
+
+statement ok
+alter table pt attach partition pt1 for values in (1)
+
+statement ok
+update pt set b = 'n' from (select id, 1 / 0 as x from t) c where c.id = pt.a
+
+statement error 22012 division by zero
+update pt set b = c.x from (select id, 1 / 0 as x from t) c where c.id = pt.a
+
+query rowsort
+update pt set b = 'n' from (select id, 1 / 0 as x from t) c where c.id = pt.a returning pt.*, c.id
+----
+b:text | a:int4 | id:int4
+
+statement error 22012 division by zero
+update pt set b = 'n' from (select id, 1 / 0 as x from t) c where c.id = pt.a returning c.x
+
+statement ok
+insert into pt values ('p', 1)
+
+statement ok
+insert into t values (1, 'q')
+
+query rowsort
+update pt set b = c.name from (select 1 / 0 as x, id, name, 7 as s from t) c where c.id = pt.a returning pt.*, c.id, c.name, c.s
+----
+b:text | a:int4 | id:int4 | name:text | s:int4
+q | 1 | 1 | q | 7
+
+query rowsort
+delete from pt using (select 1 / 0 as x, id, name, 7 as s from t) c where c.id = pt.a returning c.s, c.name, pt.*
+----
+s:int4 | name:text | b:text | a:int4
+7 | q | q | 1
+
+# A subquery with ORDER BY passes its columns on.
+statement ok
+delete from t
+
+query rowsort
+select id from (select id, 1 / 0 as x from t order by name) q
+----
+id:int4
+
+query rowsort
+with q as (select id, 1 / 0 as x from t order by lower(name)) select id from q
+----
+id:int4
+
+query rowsort
+select id from (select id, 1 / 0 as x from t order by name limit 1) q
+----
+id:int4
+
+statement error 22012 division by zero
+select id from (select id, 1 / 0 as x from t order by x) q
+
+statement error 22012 division by zero
+select x from (select id, 1 / 0 as x from t order by name) q
+
+statement error 22012 division by zero
+select id from (select distinct id, 1 / 0 as x from t) q

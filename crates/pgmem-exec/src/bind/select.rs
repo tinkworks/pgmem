@@ -158,7 +158,7 @@ impl Binder<'_> {
                 &step.columns.iter().map(|c| c.ty.clone()).collect::<Vec<_>>(),
                 &columns.iter().map(|c| c.1.clone()).collect::<Vec<_>>(),
             )?;
-            return Ok((CtePlan { id, plan: base.rel, recursive: Some((step_rel, *all)) }, binding));
+            return Ok((CtePlan { id, plan: base.rel, materialized: cte.materialized, recursive: Some((step_rel, *all)) }, binding));
         }
         if let ir::SetExpr::Dml(_) = cte.query.body {
             return Err(dml_not_top_level());
@@ -168,7 +168,7 @@ impl Binder<'_> {
         let mut columns: Vec<(String, Type)> = bound.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect();
         rename_columns(&mut columns, &cte.columns, &cte.name)?;
         let binding = CteBinding::new(&cte.name, id, columns, &bound.columns);
-        Ok((CtePlan { id, plan: bound.rel, recursive: None }, binding))
+        Ok((CtePlan { id, plan: bound.rel, materialized: cte.materialized, recursive: None }, binding))
     }
 
     /// Binds a set-expression operand (SELECT, VALUES, nested set op, parenthesized query).
@@ -723,7 +723,7 @@ impl Binder<'_> {
             exprs = exprs.into_iter().map(&replace).collect::<SqlResult<Vec<_>>>()?;
             order_keys = order_keys.into_iter().map(|k| k.try_map(replace)).collect::<SqlResult<Vec<_>>>()?;
             distinct_on = distinct_on.map(|d| d.into_iter().map(|k| k.try_map(replace)).collect::<SqlResult<Vec<_>>>()).transpose()?;
-            rel = Rel::Window { input: Box::new(rel), calls: wins.clone() };
+            rel = Rel::Window { input: Box::new(rel), width: input_width, calls: wins.clone() };
         }
         // Set-returning functions in the select list, innermost first: each level is a
         // ProjectSet appending one column per function.
@@ -759,7 +759,7 @@ impl Binder<'_> {
                     _ => None,
                 })
                 .collect();
-            rel = Rel::ProjectSet { input: Box::new(rel), srfs };
+            rel = Rel::ProjectSet { input: Box::new(rel), width: base, srfs };
         }
         let visible = exprs.len();
         let is_distinct = !matches!(distinct, ir::Distinct::All);
@@ -1147,7 +1147,7 @@ impl Binder<'_> {
                 c.whole_item = true;
             }
             let correlated = !left.cols.is_empty() && own_level.correlated.get();
-            let srf = crate::plan::Srf { name: "user function", f: crate::functions::call_set };
+            let srf = crate::functions::USER_SRF;
             return Ok((Rel::FuncScan { srf, args: uargs, ordinality }, Scope::from_cols(cols), correlated));
         } else {
             let (rel, scope) = self.bind_scalar_function_scan(call, alias, ordinality, &fctx)?;
@@ -1534,7 +1534,9 @@ impl Binder<'_> {
                     Some(names) => crate::stored_names::name_row(&mut cols, &names),
                     None => alias.map_or(Ok(()), |a| apply_column_aliases(&mut cols, &a.columns, &a.name))?,
                 }
-                Ok((bound.rel, Scope::from_cols(cols)))
+                let barrier = crate::views::security_barrier(&view);
+                let rel = if barrier { Rel::Barrier { input: Box::new(bound.rel) } } else { bound.rel };
+                Ok((rel, Scope::from_cols(cols)))
             }
             Some(Relation::Sequence(seq)) => {
                 self.lock(seq.oid, self.read_lock_mode(&qualifier))?;
@@ -1545,7 +1547,7 @@ impl Binder<'_> {
                     ScopeCol::new(Some(qualifier), "is_called", Type::Bool),
                 ];
                 let field = |name: &'static str, f: crate::plan::ScalarFn| Expr::Call {
-                    func: crate::plan::Func { name, f, strict: true },
+                    func: crate::plan::Func { name, f, strict: true, immutable: Some(false) },
                     args: vec![Expr::Const(Value::Oid(seq.oid))],
                 };
                 let row = vec![

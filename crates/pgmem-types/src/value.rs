@@ -382,8 +382,11 @@ impl Value {
             Value::Tid(..) => Type::Tid,
             Value::Reg(k, ..) => Type::Reg(*k),
             Value::Array(items) | Value::BoundedArray(_, items) => {
-                let elem = items.iter().find(|v| !v.is_null()).map_or(Type::Text, Value::natural_type);
-                Type::array_of(elem)
+                match items.iter().find(|v| !v.is_null()).map_or(Type::Text, Value::natural_type) {
+                    // A dimension more is no other type.
+                    array @ Type::Array(_) => array,
+                    elem => Type::array_of(elem),
+                }
             }
             Value::Enum(t, _) => Type::Enum(*t),
             Value::Record(crate::usertype::RECORD_OID, _) => Type::Record,
