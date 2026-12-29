@@ -574,3 +574,24 @@ fn reads_of_a_row_type_follow_a_renamed_column() {
     assert_eq!(rows(&mut c, "SELECT pg_get_indexdef('ix'::regclass)"), ["CREATE INDEX ix ON public.tr USING btree (((r).w))"]);
     expect_code(c.batch_execute("INSERT INTO tr VALUES (ROW(3, 'a'), 3)"), "23514");
 }
+
+/// Rows from before `ADD COLUMN` read its default, which follows the type like stored values do.
+#[test]
+fn defaults_of_added_columns_follow_attributes() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TYPE c AS (a int, b int); CREATE TABLE r (a int, b int); CREATE TABLE t (i int); INSERT INTO t VALUES (1);
+         ALTER TABLE t ADD x c DEFAULT ROW(1, 2)::c, ADD y c DEFAULT '(1,2)', ADD z c[] DEFAULT ARRAY[ROW(3, 4)::c],
+           ADD w r DEFAULT ROW(5, 6)::r;
+         ALTER TYPE c DROP ATTRIBUTE a; ALTER TABLE r DROP a;",
+    )
+    .expect("drop");
+    assert_eq!(rows(&mut c, "SELECT (x).b, (y).b, (z[1]).b, (w).b FROM t"), ["2|2|4|6"]);
+    c.batch_execute(
+        "ALTER TABLE t ALTER x DROP DEFAULT, ALTER y DROP DEFAULT, ALTER z DROP DEFAULT, ALTER w DROP DEFAULT;
+         ALTER TYPE c ADD ATTRIBUTE n int; INSERT INTO t (i, x) VALUES (2, (7, 8))",
+    )
+    .expect("add");
+    assert_eq!(rows(&mut c, "SELECT x::text, y::text, z::text FROM t WHERE i = 1"), ["(2,)|(2,)|{\"(4,)\"}"]);
+    assert_eq!(rows(&mut c, "SELECT (x).n FROM t ORDER BY i"), ["NULL", "8"]);
+}

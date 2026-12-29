@@ -220,7 +220,7 @@ Every copy of a catalog shares one OID counter, so open transactions never give 
 objects the same OID (relation locks are keyed by OID); a rollback does not return OIDs, a fork
 gets a counter of its own.
 
-When other transactions commit DDL meanwhile (theirs), a READ COMMITTED transaction's own catalog
+When other transactions commit DDL meanwhile (theirs), a transaction's own catalog
 copy (ours) is replayed onto the new catalog before each of its statements and once more at COMMIT
 (`Txn::refresh_catalog`, `Catalog::rebase` in `pgmem-catalog/src/merge.rs`; its header is the
 rule). So a statement reads the newest catalog, as Postgres' catalog reads do, and what may change
@@ -233,11 +233,21 @@ foreign keys, partition bounds, domains or composite types changed: the writers'
 others from changing most of these. A new catalog field does not compile until someone
 decides how it merges.
 
-REPEATABLE READ and SERIALIZABLE transactions keep the catalog of their snapshot. The catalog does
-not record what a transaction read, so theirs is merged into their DDL only if every commit since
-the snapshot just **added closed tables and sequences** (`Catalog::only_adds_closed_objects`,
-`DbState::changed_version`): built-in column types, expressions over their own columns and
-built-in functions, foreign keys among themselves. Everything else is `40001`.
+REPEATABLE READ and SERIALIZABLE transactions keep the rows of their snapshot, not its catalog, as in
+Postgres: before each statement the newest catalog is put over those rows (`Txn::read_newest_catalog`).
+So they see tables, columns, functions and constraints added since, and their DDL merges by the same rule
+as at READ COMMITTED. What that means for the rows:
+
+- Rows written before an `ADD COLUMN` are shorter and read the column's missing value, as after any
+  `ADD COLUMN`. Composite values get the attributes their type has now (`rowtype_deps::reshape`).
+- A table that was created or rewritten since (`TRUNCATE`, a converted column) is empty: Postgres' new file
+  holds no row the snapshot sees. A materialized view that was refreshed shows its new rows, which Postgres
+  stores frozen.
+- Queries of `pg_class` and the other system catalogs read rows, so they show the snapshot's catalog with the
+  transaction's own changes (`Txn::catalog_rows`), while `to_regclass`, casts and name lookup go by the
+  newest one.
+- A statement that waited for a lock starts over at these levels too, by the catalog the holder left, with the
+  same rows.
 
 DDL also waits where Postgres waits on its system catalogs (`pgmem-exec/src/ddl_claims.rs`). The
 names a statement created (relations with indexes and implicit sequences, types, functions,
@@ -254,13 +264,13 @@ Schemas, types, functions and collations are locked like relations, by OID (`pgm
 new definition keeps others from dropping what it uses, and waits for one that is dropping it, then
 fails with `42704`; the `DROP` waits, starts over and is refused, or with CASCADE takes the new object
 along. `CREATE TABLE`, `VIEW` and `SEQUENCE` also wait for a rename of their schema. Everything else
-follows a renamed schema, at READ COMMITTED: before the merge each side's catalog gets the schema
+follows a renamed schema: before the merge each side's catalog gets the schema
 names the other gave (`Catalog::follow_schemas`).
 
 `ALTER FUNCTION ... RENAME`, `SET SCHEMA` and `OWNER TO` lock the function as `DROP` does. A rename rewrites
 the calls in every stored definition (`body_moves::rename_functions`): each call is bound to find out which
 overload it is of, and items without an alias get the old name as one, as their columns keep it. Policies and
-rules store OIDs instead. The same code runs before the merge, at every isolation level, on the catalog of the
+rules store OIDs instead. The same code runs before the merge on the catalog of the
 side that did not rename the function (`Catalog::follow_functions`), so new uses follow it.
 
 Stored expressions name a user function with its schema (`usertypes::qualify_stored_functions`), so they mean
@@ -285,7 +295,7 @@ a statement drops is passed on as a list of names, where a function goes by its 
 A `regclass` constant is stored as the relation's OID, without a mark, and so is the sequence of a `nextval`,
 `currval` or `setval` (`bind::ddl::store_regclass_literals`, `enum_labels::store_definition_constants`; the
 sequences of serial and identity columns get theirs in `bind::ddl::own_sequences`). A sequence that is renamed or
-moved needs no rewriting, and at every isolation level the merge lets others start to use it meanwhile.
+moved needs no rewriting, and the merge lets others start to use it meanwhile.
 
 The relations a view, materialized view or SQL-standard body reads and writes are stored as OIDs too, in the schema
 part of their names (`ObjectName::stored_relation`, `usertypes::store_relations`). The rest of the name stays as it
@@ -305,12 +315,10 @@ relations of such a body, as `CREATE VIEW` locks those of its query.
 Differences from Postgres: only uses that `DROP` finds are locked. A sequence in a default is not: when
 another transaction drops it meanwhile, the later COMMIT fails with `40001`. A `regclass`
 constant outside of views and rules does not keep its relation from being dropped, nor does a SQL-standard
-body. Two REPEATABLE READ or SERIALIZABLE
-transactions that each rename a function fail with `40001`, where Postgres commits both, when a definition that
-one of them made or changed, which includes rewriting its calls, uses the function the other renamed.
+body.
 
 - READ COMMITTED takes a fresh snapshot per statement; REPEATABLE READ and SERIALIZABLE keep the
-  snapshot of their first statement.
+  rows of the snapshot of their first statement.
 - Row locks block. UPDATE, DELETE, `ON CONFLICT DO UPDATE` and `SELECT ... FOR UPDATE / SHARE`
   lock their rows (Postgres' conflict matrix) and wait for a conflicting holder's transaction
   to end; NOWAIT fails with `55P03`, SKIP LOCKED skips. Waits block the session's thread (`block_in_place` on the wire server); on a
