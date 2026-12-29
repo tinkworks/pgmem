@@ -69,7 +69,15 @@ impl CopyColumn {
 
     /// Like the type's input function, cuts or rounds a value to the column's modifier, or refuses it:
     /// WHERE sees the value that would be stored.
+    ///
+    /// Not for elements that are arrays themselves (a domain over an array, `int2vector`): `cast_value_ctx`
+    /// takes them for inner dimensions.
     fn apply_modifier(&self, v: Value) -> SqlResult<Value> {
+        if let Type::Array(elem) = &self.ty
+            && matches!(elem.base(), Type::Array(_) | Type::Int2Vector | Type::OidVector)
+        {
+            return Ok(v);
+        }
         crate::cast::cast_value_ctx(v, &self.ty, self.typmod, false)
     }
 }

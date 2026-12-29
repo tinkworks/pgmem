@@ -544,4 +544,14 @@ fn where_sees_the_modifier() {
     assert_eq!(binary("1.24").expect("binary"), 1);
     let e = expect_code(binary("12345"), "22003");
     assert_eq!(copy_context(&e), Some("COPY n, line 1, column a"));
+    // Elements that are arrays themselves are not taken for inner dimensions.
+    c.batch_execute(
+        "CREATE DOMAIN ia AS int[];
+         CREATE TABLE e (x ia[], v int2vector[], o oidvector[])",
+    )
+    .expect("arrays of arrays");
+    let rows = "{\"{1,2}\",\"{3,4}\"}\t{\"1 2\",\"3 4\"}\t{\"4 5\"}\n{{\"{1}\"},{\"{2}\"}}\t\\N\t\\N\n";
+    for options in ["", " (ON_ERROR ignore)"] {
+        assert_eq!(copy_in(&mut c, &format!("COPY e FROM STDIN{options}"), rows).expect("copy"), 2, "{options}");
+    }
 }
