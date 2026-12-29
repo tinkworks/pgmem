@@ -531,7 +531,7 @@ impl Analyzer<'_> {
 
     fn setop_query(&mut self, body: &ir::SetExpr, q: &ir::Query) -> Query {
         let mut tree = self.set_tree(body);
-        type_literal_columns(&mut tree);
+        let types = type_literal_columns(&mut tree);
         let mut first = &tree;
         while let SetTree::Op { left, .. } = first {
             first = left;
@@ -540,6 +540,10 @@ impl Analyzer<'_> {
             SetTree::Leaf(l) => l.columns.clone(),
             SetTree::Op { .. } => Vec::new(),
         };
+        // The names are the first operand's, the types those of the whole operation.
+        for (c, ty) in columns.iter_mut().zip(types) {
+            c.ty = ty;
+        }
         for (i, c) in columns.iter_mut().enumerate() {
             if !tree.all_leaves(&|q| q.columns.get(i).is_some_and(|o| o.ty == c.ty && o.typmod == c.typmod)) {
                 c.typmod = -1;
