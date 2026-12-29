@@ -78,6 +78,9 @@ pub struct ScopeCol {
     /// For a merged USING column that is neither side's own: its expression over the scope's other
     /// columns. A grouped query may read it when it may read those.
     pub merged: Option<Box<Expr>>,
+    /// For a column of a function in FROM with a composite result: the type, and the number of the attribute
+    /// ([`Field::id`](pgmem_types::usertype::Field)).
+    pub attribute: Option<(Oid, u32)>,
 }
 
 impl ScopeCol {
@@ -106,6 +109,24 @@ impl ScopeCol {
             nullable: false,
             whole_item: false,
             merged: None,
+            attribute: None,
+        }
+    }
+
+    /// What the attribute that the column shows is called now, whatever the query calls it.
+    pub(crate) fn attribute_name(&self) -> Option<String> {
+        let (ty, id) = self.attribute?;
+        crate::usertypes::composite_fields(ty).into_iter().find(|f| f.id == id).map(|f| f.name)
+    }
+
+    /// The column of the function item `qualifier` that shows the attribute `f` of its result, of the composite
+    /// type `ty`.
+    pub(crate) fn of_attribute(qualifier: &str, ty: Oid, f: &pgmem_types::usertype::Field) -> ScopeCol {
+        ScopeCol {
+            typmod: f.typmod,
+            collation: f.collation,
+            attribute: Some((ty, f.id)),
+            ..ScopeCol::new(Some(qualifier.to_owned()), f.name.clone(), f.ty.clone())
         }
     }
 }
@@ -115,6 +136,8 @@ impl ScopeCol {
 pub(crate) struct AttributeUses {
     /// The types an attribute of which is read by name.
     pub read: std::collections::BTreeSet<Oid>,
+    /// The attributes read as a column of a function in FROM: the type and the attribute's number.
+    pub of_items: std::collections::BTreeSet<(Oid, u32)>,
     /// The types constants and rows are converted to.
     pub written: Vec<Type>,
 }
@@ -924,6 +947,23 @@ impl<'a> Binder<'a> {
 
     /// Notes that a scope column is read.
     pub(crate) fn note_read(&self, c: &ScopeCol) {
+        self.note_relation_read(c);
+        if let Some((ty, id)) = c.attribute {
+            self.note_attribute_use(|u| {
+                u.read.insert(ty);
+                u.of_items.insert((ty, id));
+            });
+            if let Some(noted) = self.attributes.borrow_mut().as_mut()
+                && let Some(name) = c.attribute_name()
+            {
+                noted.insert((ty, name), id);
+            }
+        }
+    }
+
+    /// Notes that a scope column is read as part of its row, for which it does not matter which attribute of a
+    /// function's result it is.
+    pub(crate) fn note_relation_read(&self, c: &ScopeCol) {
         if let Some((rel, attnum)) = c.perm {
             self.note_use(rel, attnum, 'r');
         }

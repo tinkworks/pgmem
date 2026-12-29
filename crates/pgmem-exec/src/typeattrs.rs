@@ -127,6 +127,7 @@ pub(crate) fn alter_attributes(
             return Err(SqlError::new(code::FEATURE_NOT_SUPPORTED, format!("cannot alter type of column \"{attr}\" twice")));
         }
         retyped.push(attr);
+        fielddeps::check_retyped(txn.catalog(), def.oid, attr)?;
         *f = Field { id: f.id, name: attr.clone(), ty: r.ty.clone(), typmod: r.typmod, collation: r.collation, ndims: r.ndims };
         put_fields(txn, &mut def, fields);
     }

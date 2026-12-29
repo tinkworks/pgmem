@@ -1066,7 +1066,7 @@ impl Binder<'_> {
         let positions = level.scope.row_of(name);
         let cols: Vec<&super::ScopeCol> = positions.iter().map(|&i| &level.scope.cols[i]).collect();
         for c in &cols {
-            self.note_read(c);
+            self.note_relation_read(c);
         }
         let fields = positions.iter().map(|&i| self.column_expr(&level.scope, i, depth)).collect::<SqlResult<Vec<_>>>()?;
         let types = cols.iter().map(|c| c.ty.clone()).collect();

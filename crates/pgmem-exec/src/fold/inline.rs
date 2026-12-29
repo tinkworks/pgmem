@@ -171,8 +171,10 @@ impl<'c> Folder<'_, 'c> {
             return Ok(Expr::Call { func: Func { f: crate::functions::call_scalar_planned, ..func }, args });
         }
         let inlined = self.within(def, &args).simplify(e.clone()).map_err(SqlError::without_position)?;
+        // A constant that is not of the composite result type can be its only attribute: the call tells.
+        let is_value = |v: &Value, t: &Type| !matches!(t.base(), Type::Composite(oid) if !matches!(v, Value::Record(o, _) if *o == oid));
         Ok(match (inlined, &def.ret) {
-            (Expr::Const(v), FuncReturn::Scalar(t)) => match crate::cast::cast_value(v, t, -1) {
+            (Expr::Const(v), FuncReturn::Scalar(t)) if is_value(&v, t) => match crate::cast::cast_value(v, t, -1) {
                 Ok(v) => Expr::Const(v),
                 Err(_) => Expr::Call { func, args },
             },

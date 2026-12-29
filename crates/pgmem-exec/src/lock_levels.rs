@@ -408,6 +408,9 @@ impl Locks<'_> {
         }
         for a in &at.actions {
             match a {
+                AlterTableAction::DropColumn { name, .. } => {
+                    self.owned_sequences(table_of(self.catalog, &at.name), |column| column == name);
+                }
                 AlterTableAction::AddConstraint(c) => {
                     if let Some(ft) = foreign_table(c) {
                         self.on(&at.name, ACCESS_SHARE);
@@ -793,7 +796,15 @@ impl Locks<'_> {
                 self.out.push((t.oid, if concurrently { SHARE_UPDATE_EXCLUSIVE } else { ACCESS_EXCLUSIVE }));
             }
             self.on(n, ACCESS_EXCLUSIVE);
+            self.owned_sequences(table_of(self.catalog, n), |_| true);
         }
+    }
+
+    /// The sequences owned by columns of `table` that go with them, which others may use.
+    fn owned_sequences(&mut self, table: Option<std::sync::Arc<pgmem_catalog::TableDef>>, goes: impl Fn(&str) -> bool) {
+        let Some(t) = table else { return };
+        let owned = self.catalog.owned_sequences(&t).filter(|s| s.owned_by.as_ref().is_some_and(|(_, column)| goes(column)));
+        self.out.extend(owned.map(|s| (s.oid, ACCESS_EXCLUSIVE)));
     }
 }
 

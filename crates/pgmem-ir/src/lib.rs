@@ -843,6 +843,8 @@ pub enum TableRef {
         alias: Option<TableAlias>,
         lateral: bool,
         with_ordinality: bool,
+        /// In a stored query, what it calls the columns of a function with a composite result.
+        columns: Option<ItemColumns>,
     },
     Join {
         left: Box<TableRef>,
@@ -854,6 +856,25 @@ pub enum TableRef {
         /// `(a JOIN b) AS j(x, y)`: hides the inner table names behind one alias.
         alias: Option<TableAlias>,
     },
+}
+
+/// What a stored query calls the columns of a function in FROM with a composite result. PostgreSQL stores the numbers
+/// of the attributes: one that is renamed is still found, and one added later is not taken for another of its name.
+#[derive(Clone, PartialEq)]
+pub struct ItemColumns {
+    /// The OID of the composite or row type.
+    pub ty: u32,
+    /// The attributes, by the number that tells each from every other one its type has or had.
+    pub attributes: Vec<(u32, String)>,
+    /// The column that `WITH ORDINALITY` adds.
+    pub ordinality: Option<String>,
+}
+
+/// Without the names: what holds it does not use them, as in [`ObjectName::stored_relation`].
+impl std::fmt::Debug for ItemColumns {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ItemColumns").field("ty", &self.ty).finish_non_exhaustive()
+    }
 }
 
 /// `TABLESAMPLE method (percent) [REPEATABLE (seed)]`.
@@ -1015,8 +1036,8 @@ pub enum Leaf<'a> {
     Target(&'a mut ObjectName),
     /// The function a call names, and whether its schema was added to the name.
     Function(&'a mut ObjectName, &'a mut SchemaAdded),
-    /// A function in FROM and its alias, before the leaves of the call.
-    FromFunction(&'a FunctionCall, &'a mut Option<TableAlias>),
+    /// A function in FROM, its alias and what a stored query calls its columns, before the leaves of the call.
+    FromFunction(&'a FunctionCall, &'a mut Option<TableAlias>, &'a mut Option<ItemColumns>),
     /// The schema and table a column reference (`s.t.c`) or `s.t.*` is qualified with.
     ColumnTable(&'a mut [String]),
     /// From here on this WITH query is in scope.
@@ -2917,8 +2938,8 @@ impl TableRef {
                     a.walk_leaves_mut(f);
                 }
             }
-            TableRef::Function { call, alias, .. } => {
-                f(Leaf::FromFunction(call, alias));
+            TableRef::Function { call, alias, columns, .. } => {
+                f(Leaf::FromFunction(call, alias, columns));
                 call.walk_leaves_mut(f);
                 if let Some(a) = alias {
                     a.walk_leaves_mut(f);

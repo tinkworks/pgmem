@@ -2,7 +2,9 @@
 //! that attribute, so `ALTER TYPE ... DROP ATTRIBUTE` needs CASCADE for them and takes them
 //! along with it, and `RENAME ATTRIBUTE` keeps them reading it.
 
-use crate::bind::{AttributeUses, Binder, Clause, Ctx, FunctionItems, Level, Scope, expr_key, name_key, output_name, resolve_type_name};
+use crate::bind::{
+    AttributeUses, Binder, Clause, Ctx, FunctionItems, Level, Scope, expr_key, function_item_key, name_key, output_name, resolve_type_name,
+};
 use crate::column_drop::Node;
 use crate::eval::StatementState;
 use crate::policy_refs::RuleBody;
@@ -12,7 +14,7 @@ use crate::stored_exprs::{self, Change, Rewriter, Stored};
 use pgmem_catalog::{Catalog, ConstraintKind, FunctionDef, Oid, PartitionKeyPart, QualName, Relation, TableDef, TypeDef, TypeDefKind};
 use pgmem_ir::{self as ir, Leaf, SelectItem};
 use pgmem_storage::Txn;
-use pgmem_types::{SqlResult, Type};
+use pgmem_types::{SqlError, SqlResult, Type};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -42,7 +44,7 @@ impl FieldUser {
     pub(crate) fn describe(&self, cat: &Catalog) -> String {
         let shown = |name: &QualName| crate::ddl::display_name(cat, name);
         match self {
-            FieldUser::Object(_) => String::new(),
+            FieldUser::Object(node) => node.describe(cat),
             FieldUser::Statistics { name, .. } => format!("statistics object {}", crate::statistics::display_name(cat, name)),
             FieldUser::Partitioned { table, .. } => format!("table {}", shown(table)),
             FieldUser::Check { table, name, .. } => format!("constraint {name} on table {}", shown(table)),
@@ -184,6 +186,9 @@ fn reader_node(cat: &Catalog, oid: Oid) -> Option<Node> {
 struct Rename<'a> {
     catalog: &'a Catalog,
     fields: &'a [(Oid, String, String)],
+    /// Whether to change also what reads them as a column of a function in FROM. It knows the number of the attribute
+    /// ([`ir::ItemColumns`]), so a rename leaves it alone: this is to find what reads them.
+    items: bool,
 }
 
 impl Rewriter for Rename<'_> {
@@ -205,6 +210,7 @@ impl Rename<'_> {
             holds |= match leaf {
                 Leaf::Field(f) | Leaf::ColumnName(f) | Leaf::String(f) => is_old(f),
                 Leaf::SetTarget(path) => path.iter().any(is_old),
+                Leaf::FromFunction(_, _, Some(columns)) => self.items && self.fields.iter().any(|(ty, ..)| *ty == columns.ty),
                 _ => false,
             }
         });
@@ -213,9 +219,15 @@ impl Rename<'_> {
         }
         let b = Binder::new(self.catalog, params);
         *b.field_reads.borrow_mut() = Some(HashMap::new());
+        *b.attribute_uses.borrow_mut() = self.items.then(AttributeUses::default);
         // What was bound before an error counts.
         let _ = b.deferring_conversions(|| bind(&b, stored));
         let reads = b.field_reads.take().unwrap_or_default();
+        let of_items = b.attribute_uses.take().unwrap_or_default().of_items;
+        let of_item = |ty: Oid, id: u32| {
+            let is_field = |from: &String| crate::usertypes::composite_fields(ty).iter().any(|f| f.id == id && f.name == *from);
+            of_items.contains(&(ty, id)) && self.fields.iter().any(|(t, from, _)| *t == ty && is_field(from))
+        };
         // An output column named after the field keeps its name.
         let names = output_names(stored);
         let mut renamed = false;
@@ -231,6 +243,10 @@ impl Rename<'_> {
                 // A string: a field after a subscript of a SET target.
                 Leaf::Field(f) | Leaf::ColumnName(f) | Leaf::String(f) => rename(f),
                 Leaf::SetTarget(path) => path.iter_mut().for_each(rename),
+                Leaf::FromFunction(_, _, Some(columns)) => {
+                    let ty = columns.ty;
+                    columns.attributes.retain(|(id, _)| !of_item(ty, *id));
+                }
                 _ => {}
             }
         });
@@ -277,12 +293,38 @@ pub(crate) fn users(cat: &Catalog, ty: Oid, field: &str) -> Vec<FieldUser> {
 }
 
 fn read_by(cat: &Catalog, ty: Oid, field: &str) -> Vec<Change> {
-    stored_exprs::changes(cat, &Rename { catalog: cat, fields: &[(ty, field.to_owned(), String::new())] })
+    stored_exprs::changes(cat, &Rename { catalog: cat, fields: &[(ty, field.to_owned(), String::new())], items: true })
 }
 
 /// Everything that reads attribute `field` of composite type `ty`.
 pub(crate) fn readers(cat: &Catalog, ty: Oid, field: &str) -> Users {
     Users::of(cat, read_by(cat, ty, field))
+}
+
+/// The error of a change of the type of `column`, the attribute of that name of composite or row type `ty`, if a view,
+/// rule, policy or SQL-standard body reads it as an attribute.
+pub(crate) fn check_retyped(cat: &Catalog, ty: Oid, column: &str) -> SqlResult<()> {
+    let found = readers(cat, ty, column);
+    let used = |by: &str, user: String| {
+        Err(SqlError::feature_not_supported(format!("cannot alter type of a column used {by}"))
+            .with_detail(format!("{user} depends on column \"{column}\"")))
+    };
+    let shown = |oid: Oid| cat.relation_by_oid(oid).map(|r| crate::rules::describe_relation(cat, &r)).unwrap_or_default();
+    for user in &found.users {
+        let FieldUser::Object(node) = user else { continue };
+        match node {
+            Node::View(oid) | Node::MatView(oid) => return used("by a view or rule", format!("rule _RETURN on {}", shown(*oid))),
+            Node::Rule(_) => return used("by a view or rule", user.describe(cat)),
+            Node::Policy(_) => return used("in a policy definition", user.describe(cat)),
+            _ => {}
+        }
+    }
+    match found.functions.first().and_then(|f| cat.function_by_oid(*f)) {
+        Some(f) if f.sql_body.is_some() => {
+            used("by a function or procedure", format!("function {}", crate::functions::qualified_signature(cat, f)))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The objects `changes` are to, the parts of tables and domains on their own, in creation order.
@@ -352,7 +394,7 @@ impl Rewriter for Attributes<'_> {
     fn apply<S: Stored>(&self, stored: &mut S, bind: impl Fn(&Binder, &S) -> SqlResult<()>) {
         let mut may_use = self.composites;
         stored.leaves(&mut |leaf| {
-            may_use |= matches!(leaf, Leaf::Field(_) | Leaf::SetTarget(_) | Leaf::Row(..) | Leaf::Type(_));
+            may_use |= matches!(leaf, Leaf::Field(_) | Leaf::SetTarget(_) | Leaf::Row(..) | Leaf::Type(_) | Leaf::FromFunction(..));
         });
         if may_use {
             self.collect(&[], |b| bind(b, stored));
@@ -628,7 +670,8 @@ pub(crate) fn drop_user(
 /// after the rename to `to` (Postgres stores attribute numbers).
 pub(crate) fn rename(txn: &mut Txn, ty: Oid, from: &str, to: &str) {
     let catalog = txn.catalog().clone();
-    let changes = stored_exprs::changes(&catalog, &Rename { catalog: &catalog, fields: &[(ty, from.to_owned(), to.to_owned())] });
+    let changes =
+        stored_exprs::changes(&catalog, &Rename { catalog: &catalog, fields: &[(ty, from.to_owned(), to.to_owned())], items: false });
     stored_exprs::store(txn, changes);
 }
 
@@ -697,7 +740,7 @@ pub(crate) fn rename_fields(catalog: &mut Catalog, renamed: &[FieldRename]) -> O
         return Some(());
     }
     let _guard = crate::rebind::enter_types_of(catalog);
-    let changes = stored_exprs::changes(catalog, &Rename { catalog, fields: &names });
+    let changes = stored_exprs::changes(catalog, &Rename { catalog, fields: &names, items: false });
     stored_exprs::store_in(catalog, changes);
     // Old names are unique in their type, so they tell the fields apart, also when names are swapped.
     let new_name = |ty: Oid, name: &mut String| {
@@ -748,7 +791,7 @@ pub(crate) fn with_field_names_of(before: &Catalog, after: &Catalog) -> Option<C
     if fields.is_empty() {
         return None;
     }
-    let mut changes = stored_exprs::changes(before, &Rename { catalog: before, fields: &fields });
+    let mut changes = stored_exprs::changes(before, &Rename { catalog: before, fields: &fields, items: false });
     changes.retain(|c| matches!(c, Change::Function(_)));
     let mut out = before.clone();
     stored_exprs::store_in(&mut out, changes);
@@ -830,7 +873,7 @@ pub(crate) fn fit_values(txn: &mut Txn, ty: Oid, change: FieldChange) -> SqlResu
 }
 
 /// Replaces every `(expr).*` in the select lists of `q`, a view's query being stored, with the
-/// fields it stands for now, as Postgres does.
+/// fields it stands for now, and notes what the columns of functions with a composite result are called, as Postgres does.
 pub(crate) fn expand_stars(catalog: &Catalog, q: &mut ir::Query) {
     expand_stars_in(q, |q| Binder::new(catalog, &[]).function_items(q));
 }
@@ -873,12 +916,22 @@ pub(crate) fn expand_body_stars(catalog: &Catalog, s: &mut ir::Statement, params
 fn expand_stars_in<S: Stored>(stored: &mut S, fields: impl FnOnce(&mut S) -> FunctionItems) {
     let mut holds = false;
     stored.leaves(&mut |leaf| {
-        holds |= matches!(leaf, Leaf::Projection(items) if items.iter().any(|i| matches!(i, SelectItem::FieldStar(_))));
+        holds |= match leaf {
+            Leaf::Projection(items) => items.iter().any(|i| matches!(i, SelectItem::FieldStar(_))),
+            Leaf::FromFunction(..) => true,
+            _ => false,
+        }
     });
     if !holds {
         return;
     }
     let fields = fields(stored);
+    // Before any star is replaced: the expression of one can have such a function too.
+    stored.leaves(&mut |leaf| {
+        if let Leaf::FromFunction(call, _, columns) = leaf {
+            *columns = fields.get(&function_item_key(call)).and_then(|cols| crate::stored_names::of_function(cols));
+        }
+    });
     stored.leaves(&mut |leaf| {
         let Leaf::Projection(items) = leaf else { return };
         // The keys are the addresses of the expressions: look them up before any moves.
