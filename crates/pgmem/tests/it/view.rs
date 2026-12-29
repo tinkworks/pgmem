@@ -59,3 +59,627 @@ fn create_view_conflict_with_table_name() {
     let (_db, mut c) = view_setup();
     expect_code(c.batch_execute("CREATE VIEW orders AS SELECT * FROM orders"), "42P07");
 }
+
+/// Tables `app.t` and `other.t` with the same column names and other types, and views made with
+/// `app` alone on the `search_path`.
+fn views_in_app(c: &mut Client) {
+    c.batch_execute(
+        "CREATE SCHEMA app;
+         CREATE SCHEMA other;
+         CREATE TABLE app.t (id int, name varchar(7), price numeric(10,2));
+         CREATE TABLE other.t (id text, name bool, price date);
+         SET search_path = app;
+         CREATE VIEW v AS SELECT id, name, price FROM t;
+         CREATE VIEW vv AS SELECT * FROM v;
+         CREATE MATERIALIZED VIEW m AS SELECT * FROM t;
+         CREATE MATERIALIZED VIEW mvv AS SELECT * FROM vv;
+         CREATE VIEW vm AS SELECT * FROM m;",
+    )
+    .expect("setup");
+}
+
+#[test]
+fn view_column_types_do_not_depend_on_the_search_path() {
+    let (_db, mut c) = setup();
+    views_in_app(&mut c);
+    for path in ["''", "other, app", "app"] {
+        c.batch_execute(&format!("SET search_path = {path}")).expect("set");
+        for view in ["v", "vv", "m", "mvv", "vm"] {
+            let attributes: String = c
+                .query_one(
+                    "SELECT string_agg(attname || ' ' || format_type(atttypid, atttypmod), ', ' ORDER BY attnum)
+                     FROM pg_attribute WHERE attrelid = ('app.' || $1::text)::regclass AND attnum > 0",
+                    &[&view],
+                )
+                .expect("pg_attribute")
+                .get(0);
+            assert_eq!(attributes, "id integer, name character varying(7), price numeric(10,2)", "{view} with search_path {path}");
+        }
+        for view in ["v", "vv", "vm"] {
+            let columns: String = c
+                .query_one(
+                    "SELECT string_agg(concat_ws(' ', data_type, character_maximum_length, numeric_scale), ', ' ORDER BY ordinal_position)
+                     FROM information_schema.columns WHERE table_schema = 'app' AND table_name = $1::text",
+                    &[&view],
+                )
+                .expect("information_schema.columns")
+                .get(0);
+            assert_eq!(columns, "integer 0, character varying 7, numeric 2", "{view} with search_path {path}");
+        }
+    }
+}
+
+#[test]
+fn definition_of_a_view_over_a_view_with_another_search_path() {
+    let (_db, mut c) = setup();
+    views_in_app(&mut c);
+    // `app.v` reads `t`, which is `other.t` on the path of `w` and not there on that of `x`.
+    c.batch_execute(
+        "SET search_path = other;
+         CREATE VIEW app.w AS SELECT COALESCE(name, 'q') AS n FROM app.v WHERE price > 3;
+         SET search_path = '';
+         CREATE VIEW app.x AS SELECT id FROM app.v WHERE name = 'a' AND price > 3;",
+    )
+    .expect("views");
+    let mut definition = |view: &str| -> String {
+        let sql = "SELECT regexp_replace(pg_get_viewdef(('app.' || $1::text)::regclass), '\\s+', ' ', 'g')";
+        c.query_one(sql, &[&view]).expect("pg_get_viewdef").get(0)
+    };
+    assert_eq!(definition("w"), " SELECT COALESCE(name, 'q'::character varying) AS n FROM app.v WHERE (price > (3)::numeric);");
+    assert_eq!(definition("x"), " SELECT id FROM app.v WHERE (((name)::text = 'a'::text) AND (price > (3)::numeric));");
+}
+
+#[test]
+fn replacing_a_view_keeps_the_length_and_precision_of_its_columns() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE t (price numeric(10,2), raw numeric, name varchar(3), long text);
+         INSERT INTO t VALUES (1.23, 1.23456, 'abc', 'abcdefgh');
+         CREATE VIEW v AS SELECT price, name FROM t;
+         CREATE VIEW vv AS SELECT price, name FROM v;",
+    )
+    .expect("setup");
+    for (query, message) in [
+        ("SELECT raw AS price, name FROM t", "cannot change data type of view column \"price\" from numeric(10,2) to numeric"),
+        ("SELECT price::numeric, name FROM t", "cannot change data type of view column \"price\" from numeric(10,2) to numeric"),
+        (
+            "SELECT COALESCE(price, 0) AS price, name FROM t",
+            "cannot change data type of view column \"price\" from numeric(10,2) to numeric",
+        ),
+        (
+            "SELECT price, name FROM t UNION SELECT raw, name FROM t",
+            "cannot change data type of view column \"price\" from numeric(10,2) to numeric",
+        ),
+        (
+            "SELECT price, long::varchar(10) AS name FROM t",
+            "cannot change data type of view column \"name\" from character varying(3) to character varying(10)",
+        ),
+    ] {
+        let err = c.batch_execute(&format!("CREATE OR REPLACE VIEW v AS {query}")).expect_err(query);
+        let err = err.as_db_error().expect("database error");
+        assert_eq!((err.code().code(), err.message()), ("42P16", message), "{query}");
+    }
+    for query in [
+        "SELECT raw::numeric(10,2) AS price, long::varchar(3) AS name FROM t",
+        "SELECT price, name FROM (SELECT * FROM t) x",
+        "WITH x AS (SELECT * FROM t) SELECT price, name FROM x",
+        "SELECT price, name FROM t UNION ALL SELECT price, name FROM t",
+        "SELECT (SELECT price FROM t LIMIT 1) AS price, COALESCE(name, name) AS name FROM t",
+        "SELECT CASE WHEN raw > 1 THEN price ELSE raw::numeric(10,2) END AS price, name FROM t",
+        "SELECT NULLIF(price, 1) AS price, name FROM t",
+    ] {
+        c.batch_execute(&format!("CREATE OR REPLACE VIEW v AS {query}")).expect(query);
+        c.batch_execute("CREATE TABLE k AS SELECT * FROM vv; UPDATE k SET price = price, name = name; DROP TABLE k").expect(query);
+    }
+}
+
+#[test]
+fn definitions_keep_a_cast_that_drops_the_length_or_precision() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE t (p numeric(10,2) CHECK (p::numeric > 0), n varchar(7));
+         CREATE VIEW v AS SELECT p::numeric AS p, n::varchar AS n, p::numeric(10,2) AS same FROM t;",
+    )
+    .expect("setup");
+    let row = c
+        .query_one(
+            "SELECT pg_get_viewdef('v'::regclass), pg_get_viewdef('v'::regclass, true),
+                    (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 't'::regclass AND contype = 'c')",
+            &[],
+        )
+        .expect("definitions");
+    let definitions: Vec<String> = (0..3).map(|i| row.get(i)).collect();
+    assert_eq!(definitions[0], " SELECT (p)::numeric AS p,\n    (n)::character varying AS n,\n    p AS same\n   FROM t;");
+    assert_eq!(definitions[1], " SELECT p::numeric AS p,\n    n::character varying AS n,\n    p AS same\n   FROM t;");
+    assert_eq!(definitions[2], "CHECK (((p)::numeric > (0)::numeric))");
+}
+
+#[test]
+fn using_columns_have_a_length_or_precision_only_if_both_sides_have_it() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE a (k varchar(3), n numeric(10,2), s varchar(3), i int);
+         CREATE TABLE b (k varchar(10), n numeric(12,4), s varchar(3), i bigint);
+         INSERT INTO a VALUES ('abc', 1.23, 'a', 1);
+         INSERT INTO b VALUES ('abc', 1.23, 'b', 1), ('abcdefgh', 1.2345, 'b', 2);
+         CREATE VIEW replaced AS SELECT k::varchar AS k, n::numeric AS n FROM a;",
+    )
+    .expect("setup");
+    // The columns of `USING (k)` and `USING (n)` are neither side's; that of `USING (s)` is one side's
+    // but for FULL JOIN.
+    for (join, s, i) in [("JOIN", "a.s", "b.i"), ("LEFT JOIN", "a.s", "i"), ("RIGHT JOIN", "b.s", "b.i"), ("FULL JOIN", "s", "i")] {
+        c.batch_execute(&format!(
+            "CREATE VIEW vk AS SELECT k FROM a {join} b USING (k);
+             CREATE VIEW vn AS SELECT n FROM a {join} b USING (n);
+             CREATE VIEW vs AS SELECT s FROM a {join} b USING (s);
+             CREATE VIEW vi AS SELECT i FROM a {join} b USING (i);
+             CREATE VIEW natural_k AS SELECT k FROM a NATURAL {join} (SELECT k FROM b) q;
+             CREATE TABLE copy AS SELECT vk.k, vn.n FROM vk FULL JOIN vn ON false;
+             UPDATE copy SET k = k, n = n;
+             CREATE OR REPLACE VIEW replaced AS SELECT k, q.n::numeric AS n FROM a {join} b USING (k) CROSS JOIN (SELECT n FROM a) q;"
+        ))
+        .expect(join);
+        for (view, ty, column) in [
+            ("vk", "character varying", "k"),
+            ("vn", "numeric", "n"),
+            ("vs", "character varying(3)", s),
+            ("vi", "bigint", i),
+            ("natural_k", "character varying", "k"),
+        ] {
+            let row = c
+                .query_one(
+                    "SELECT format_type(atttypid, atttypmod), split_part(pg_get_viewdef(attrelid), E'\n', 1)
+                     FROM pg_attribute WHERE attrelid = ($1::text)::regclass AND attnum = 1",
+                    &[&view],
+                )
+                .expect(view);
+            assert_eq!((row.get(0), row.get(1)), (ty, format!(" SELECT {column}").as_str()), "{view} with {join}");
+        }
+        c.batch_execute("DROP TABLE copy; DROP VIEW vk, vn, vs, vi, natural_k").expect("drop");
+    }
+}
+
+#[test]
+fn a_cast_of_an_array_constructor_gives_its_elements_the_length_or_precision() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE t (n numeric(10,2), k varchar(3), ns numeric(10,2)[], raws numeric[]);
+         CREATE VIEW replaced AS SELECT ARRAY[n]::numeric[] AS x FROM t;
+         CREATE OR REPLACE VIEW replaced AS SELECT raws AS x FROM t;",
+    )
+    .expect("setup");
+    for (query, ty, definition) in [
+        ("ARRAY[n]", "numeric(10,2)[]", "ARRAY[n]"),
+        ("ARRAY[n]::numeric[]", "numeric[]", "ARRAY[(n)::numeric]"),
+        ("ARRAY[n]::numeric(10,2)[]", "numeric(10,2)[]", "ARRAY[n]"),
+        ("ARRAY[n, 1]::numeric(6,1)[]", "numeric(6,1)[]", "ARRAY[(n)::numeric(6,1), (1)::numeric(6,1)]"),
+        ("ARRAY[k]::varchar[]", "character varying[]", "ARRAY[(k)::character varying]"),
+        ("ARRAY[ARRAY[n]]", "numeric(10,2)[]", "ARRAY[ARRAY[n]]"),
+        ("ARRAY[ARRAY[n]]::numeric[]", "numeric[]", "ARRAY[ARRAY[(n)::numeric]]"),
+        ("ARRAY[ARRAY[n]]::numeric(6,1)[]", "numeric(6,1)[]", "ARRAY[ARRAY[(n)::numeric(6,1)]]"),
+        ("ARRAY[ns]::numeric[]", "numeric[]", "ARRAY[(ns)::numeric[]]"),
+        ("ARRAY[]::numeric(10,2)[]", "numeric(10,2)[]", "(ARRAY[]::numeric[])::numeric(10,2)[]"),
+    ] {
+        c.batch_execute(&format!("CREATE VIEW v AS SELECT {query} AS x FROM t")).expect(query);
+        let row = c
+            .query_one(
+                "SELECT format_type(atttypid, atttypmod), split_part(pg_get_viewdef(attrelid), E'\n', 1)
+                 FROM pg_attribute WHERE attrelid = 'v'::regclass AND attnum = 1",
+                &[],
+            )
+            .expect(query);
+        assert_eq!((row.get(0), row.get(1)), (ty, format!(" SELECT {definition} AS x").as_str()), "{query}");
+        c.batch_execute("DROP VIEW v").expect("drop");
+    }
+}
+
+/// `format_type` of the first column of `relation`.
+fn first_column_type(c: &mut Client, relation: &str) -> String {
+    let sql = "SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = ($1::text)::regclass AND attnum = 1";
+    c.query_one(sql, &[&relation]).expect(relation).get(0)
+}
+
+#[test]
+fn a_table_made_from_a_join_of_views_has_a_length_only_if_both_sides_have_it() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE a (k varchar(3), n numeric(10,2));
+         CREATE TABLE b (k varchar(10), n numeric(12,4));
+         INSERT INTO a VALUES ('abc', 1.23);
+         INSERT INTO b VALUES ('abcdefgh', 1.2345), ('abc', 1.23);
+         CREATE VIEW va AS SELECT * FROM a;
+         CREATE VIEW vb AS SELECT * FROM b;",
+    )
+    .expect("setup");
+    for join in ["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"] {
+        for (from, ty) in [
+            (format!("va {join} vb USING (k)"), "character varying"),
+            (format!("vb {join} va USING (k)"), "character varying"),
+            (format!("a {join} b USING (k)"), "character varying"),
+            (format!("va {join} vb USING (k) {join} (SELECT k FROM a) q USING (k)"), "character varying"),
+            (format!("(SELECT k FROM va) q NATURAL {join} (SELECT k FROM vb) r"), "character varying"),
+            (format!("va {join} a USING (k)"), "character varying(3)"),
+            (format!("a {join} (SELECT k FROM va) q USING (k)"), "character varying(3)"),
+        ] {
+            c.batch_execute(&format!(
+                "CREATE TABLE copy AS SELECT k FROM {from};
+                 CREATE MATERIALIZED VIEW m AS SELECT k FROM {from};
+                 UPDATE copy SET k = k;"
+            ))
+            .expect(&from);
+            assert_eq!(first_column_type(&mut c, "copy"), ty, "table from {from}");
+            assert_eq!(first_column_type(&mut c, "m"), ty, "materialized view from {from}");
+            c.batch_execute("DROP TABLE copy; DROP MATERIALIZED VIEW m").expect("drop");
+        }
+        c.batch_execute(&format!(
+            "CREATE TABLE copy AS SELECT n FROM va {join} vb USING (n);
+             UPDATE copy SET n = n;
+             CREATE TABLE from_with AS WITH q AS (SELECT k FROM va) SELECT k FROM a {join} q USING (k);"
+        ))
+        .expect(join);
+        assert_eq!(first_column_type(&mut c, "copy"), "numeric", "{join}");
+        assert_eq!(first_column_type(&mut c, "from_with"), "character varying(3)", "{join}");
+        c.batch_execute("DROP TABLE copy, from_with").expect("drop");
+    }
+}
+
+#[test]
+fn a_table_made_from_a_cast_that_drops_the_length_or_precision_has_none() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE a (k varchar(3), n numeric(10,2));
+         INSERT INTO a VALUES ('abc', 1.23);
+         CREATE VIEW va AS SELECT * FROM a;",
+    )
+    .expect("setup");
+    for (query, ty) in [
+        ("SELECT k::varchar FROM va", "character varying"),
+        ("SELECT k::varchar::varchar FROM va", "character varying"),
+        ("SELECT k::varchar COLLATE \"C\" FROM va", "character varying"),
+        ("SELECT CAST(k AS varchar) FROM a", "character varying"),
+        ("SELECT k FROM (SELECT k::varchar FROM va) q", "character varying"),
+        ("SELECT k::varchar FROM va GROUP BY k::varchar", "character varying"),
+        ("SELECT n::numeric FROM va", "numeric"),
+        ("SELECT k FROM va", "character varying(3)"),
+        ("SELECT k COLLATE \"C\" FROM va", "character varying(3)"),
+    ] {
+        c.batch_execute(&format!("CREATE TABLE copy AS {query}; CREATE MATERIALIZED VIEW m AS {query}")).expect(query);
+        assert_eq!(first_column_type(&mut c, "copy"), ty, "table from {query}");
+        assert_eq!(first_column_type(&mut c, "m"), ty, "materialized view from {query}");
+        c.batch_execute("DROP TABLE copy; DROP MATERIALIZED VIEW m").expect("drop");
+    }
+    c.batch_execute("CREATE TABLE copy AS SELECT k::varchar FROM va; INSERT INTO copy VALUES ('abcdefgh')").expect("longer value");
+}
+
+#[test]
+fn a_cast_of_an_interval_constant_to_interval_drops_its_precision() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE t (p interval, ps interval[])").expect("setup");
+    for (query, ty, definition, column) in [
+        ("'1 day'::interval(0)::interval", "interval", "'1 day'::interval", "p"),
+        ("(interval(0) '1 day')::interval", "interval", "'1 day'::interval", "p"),
+        ("ARRAY['1 day'::interval(0)]::interval[]", "interval[]", "ARRAY['1 day'::interval]", "ps"),
+        ("'1 day'::interval(0)", "interval(0)", "'1 day'::interval(0)", "p::interval(0)"),
+    ] {
+        c.batch_execute(&format!("CREATE VIEW v AS SELECT {query} AS x")).expect(query);
+        assert_eq!(first_column_type(&mut c, "v"), ty, "{query}");
+        let sql = "SELECT split_part(pg_get_viewdef('v'::regclass), E'\n', 1)";
+        let printed: String = c.query_one(sql, &[]).expect(query).get(0);
+        assert_eq!(printed.trim_end_matches(';'), format!(" SELECT {definition} AS x"), "{query}");
+        c.batch_execute(&format!("CREATE OR REPLACE VIEW v AS SELECT {column} AS x FROM t; DROP VIEW v")).expect(query);
+    }
+}
+
+#[test]
+fn using_a_query_with_the_key_s_length_keeps_the_primary_key() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE a (k varchar(10) PRIMARY KEY, name text);
+         CREATE TABLE b (k varchar(10), s varchar(3), c text);
+         CREATE TABLE d (k varchar(10));
+         INSERT INTO a VALUES ('abcdefgh', 'x'), ('q', 'y');
+         INSERT INTO b VALUES ('abcdefgh', 'abc', 'abcdefgh');
+         INSERT INTO d VALUES ('q'), ('abcdefgh');",
+    )
+    .expect("setup");
+    let recursive = "WITH RECURSIVE r AS (SELECT k FROM b UNION SELECT d.k FROM d JOIN r ON r.k = d.k)";
+    for (with, q, full) in [
+        ("", "(SELECT k FROM b UNION SELECT k FROM d)", true),
+        ("", "(SELECT k FROM b UNION ALL (SELECT k FROM d EXCEPT SELECT k FROM d))", true),
+        ("", "(SELECT c::varchar(10) AS k FROM b)", true),
+        ("", "(VALUES ('abcdefgh'::varchar(10)), ('q'::varchar(10)))", true),
+        (recursive, "(SELECT k FROM r)", true),
+        ("WITH RECURSIVE r AS (SELECT k FROM b UNION ALL SELECT r.k FROM r WHERE false)", "(SELECT k FROM r)", true),
+        ("", "(SELECT varchar(10) 'q')", true),
+        // The binder doesn't work these out.
+        ("", "(SELECT COALESCE(k, k) AS k FROM b)", false),
+        ("", "(SELECT (SELECT max(k)::varchar(10) FROM b) AS k)", false),
+        ("", "(SELECT (ARRAY[k])[1] AS k FROM b)", false),
+    ] {
+        for join in ["JOIN", "LEFT JOIN"] {
+            let grouped = c.query(&format!("{with} SELECT k, a.name FROM a {join} {q} q(k) USING (k) GROUP BY k"), &[]);
+            assert!(!grouped.expect(q).is_empty(), "{join} {q}");
+            c.batch_execute(&format!("CREATE TABLE copy AS {with} SELECT k FROM a {join} {q} q(k) USING (k)")).expect(q);
+            assert_eq!(first_column_type(&mut c, "copy"), "character varying(10)", "{join} {q}");
+            c.batch_execute("DROP TABLE copy").expect("drop");
+        }
+        if full {
+            c.batch_execute(&format!("CREATE TABLE copy AS {with} SELECT k FROM a FULL JOIN {q} q(k) USING (k)")).expect(q);
+            assert_eq!(first_column_type(&mut c, "copy"), "character varying(10)", "FULL JOIN {q}");
+            c.batch_execute("DROP TABLE copy").expect("drop");
+        }
+    }
+    // Lengths that differ make a column that isn't the key.
+    for q in [
+        "(SELECT s FROM b)",
+        "(SELECT k FROM b UNION SELECT s FROM b)",
+        "(SELECT k::varchar FROM b)",
+        "(VALUES ('q'::varchar(10)), ('q'::varchar(3)))",
+    ] {
+        expect_code(c.query(&format!("SELECT k, a.name FROM a JOIN {q} q(k) USING (k) GROUP BY k"), &[]), "42803");
+        c.batch_execute(&format!("CREATE TABLE copy AS SELECT k FROM a FULL JOIN {q} q(k) USING (k); UPDATE copy SET k = k")).expect(q);
+        assert_eq!(first_column_type(&mut c, "copy"), "character varying", "{q}");
+        c.batch_execute("DROP TABLE copy").expect("drop");
+    }
+}
+
+#[test]
+fn a_using_column_whose_length_or_type_differs_leaves_the_others_alone() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE a (extra int, id int PRIMARY KEY, code varchar(3), name text);
+         CREATE TABLE b (id int PRIMARY KEY, code varchar(10), more int);
+         CREATE TABLE d (id int, code text);
+         INSERT INTO a VALUES (7, 1, 'abc', 'x'), (8, 2, 'q', 'y');
+         INSERT INTO b VALUES (1, 'abc', 5), (2, 'abcdefgh', 6);
+         INSERT INTO d VALUES (1, 'abc');",
+    )
+    .expect("setup");
+    for query in [
+        "SELECT id, a.name FROM a JOIN b USING (id, code) GROUP BY id",
+        "SELECT id, a.name FROM a JOIN b USING (code, id) GROUP BY id",
+        "SELECT id, a.name FROM a NATURAL JOIN b GROUP BY id",
+        "SELECT id, a.name FROM b RIGHT JOIN a USING (id, code) WHERE id = 1 GROUP BY id",
+        "SELECT id, a.name FROM a LEFT JOIN b USING (id, code) WHERE id = 1 GROUP BY id",
+        "SELECT id, a.name FROM a JOIN d USING (id, code) GROUP BY id",
+        "SELECT id, max(a.name) FROM a JOIN b USING (id, code) GROUP BY a.id",
+        "SELECT a.id, max(a.name) FROM a JOIN b USING (id, code) GROUP BY id",
+        "SELECT DISTINCT id, a.name FROM a JOIN b USING (id, code) ORDER BY a.id",
+    ] {
+        let rows = c.query(query, &[]).expect(query);
+        let rows: Vec<(i32, &str)> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
+        assert_eq!(rows, [(1, "x")], "{query}");
+    }
+    // The column whose length differs is neither side's own.
+    expect_code(c.query("SELECT code, a.id FROM a JOIN b USING (id, code) GROUP BY code, a.code", &[]), "42803");
+    expect_code(c.query("SELECT a.code FROM a JOIN b USING (id, code) GROUP BY code", &[]), "42803");
+    // `*` has the USING columns first, in the order written.
+    for (using, columns) in [("id, code", ["id", "code", "extra", "name", "more"]), ("code, id", ["code", "id", "extra", "name", "more"])] {
+        let query = format!("SELECT * FROM a JOIN b USING ({using})");
+        let row = c.query_one(&query, &[]).expect(&query);
+        assert_eq!(row.columns().iter().map(postgres::Column::name).collect::<Vec<_>>(), columns, "{query}");
+        assert_eq!((row.get("id"), row.get("code"), row.get("extra"), row.get("more")), (1, "abc", 7, 5), "{query}");
+        for column in row.columns() {
+            assert_eq!(column.table_oid().is_none(), column.name() == "code", "{query}: {}", column.name());
+        }
+    }
+    // Unlike a FULL JOIN's.
+    expect_code(c.query("SELECT id, a.name FROM a FULL JOIN b USING (id, code) GROUP BY id", &[]), "42803");
+}
+
+#[test]
+fn a_cast_made_with_create_cast_applies_the_length_or_precision() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TYPE mood AS ENUM ('abcdefgh');
+         CREATE TYPE tone AS ENUM ('abcdefgh');
+         CREATE TYPE pair AS (n numeric);
+         CREATE FUNCTION tone_name(tone) RETURNS varchar LANGUAGE sql AS 'SELECT $1::text::varchar';
+         CREATE FUNCTION pair_numeric(pair) RETURNS numeric LANGUAGE sql AS 'SELECT $1.n';
+         CREATE CAST (mood AS varchar) WITH INOUT AS ASSIGNMENT;
+         CREATE CAST (tone AS varchar) WITH FUNCTION tone_name(tone) AS ASSIGNMENT;
+         CREATE CAST (pair AS numeric) WITH FUNCTION pair_numeric(pair) AS ASSIGNMENT;
+         CREATE DOMAIN short AS varchar(3);
+         CREATE TABLE x (m mood, t tone, p pair);
+         INSERT INTO x VALUES ('abcdefgh', 'abcdefgh', ROW(1.2345));
+         CREATE TABLE narrow (s varchar(3));",
+    )
+    .expect("setup");
+    for (cast, ty, value) in [
+        ("m::varchar(3)", "character varying(3)", "abc"),
+        ("t::varchar(3)", "character varying(3)", "abc"),
+        ("p::numeric(6,1)", "numeric(6,1)", "1.2"),
+        ("m::short", "short", "abc"),
+        ("m::varchar", "character varying", "abcdefgh"),
+        ("t::varchar", "character varying", "abcdefgh"),
+        ("p::numeric", "numeric", "1.2345"),
+    ] {
+        c.batch_execute(&format!("CREATE TABLE copy AS SELECT {cast} AS s FROM x; UPDATE copy SET s = s")).expect(cast);
+        assert_eq!(first_column_type(&mut c, "copy"), ty, "{cast}");
+        let stored: String = c.query_one("SELECT s::text FROM copy", &[]).expect(cast).get(0);
+        assert_eq!(stored, value, "{cast}");
+        c.batch_execute("DROP TABLE copy").expect("drop");
+    }
+    // An assignment doesn't cut the value.
+    expect_code(c.batch_execute("INSERT INTO narrow SELECT m FROM x"), "22001");
+    expect_code(c.batch_execute("INSERT INTO narrow SELECT t FROM x"), "22001");
+}
+
+#[test]
+fn a_merged_using_column_is_grouped_with_the_columns_it_is_made_of() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE a (id int PRIMARY KEY, k varchar(3), n int);
+         CREATE TABLE b (id int, k varchar(10), n bigint);
+         CREATE TABLE plain (id int PRIMARY KEY, k varchar);
+         CREATE TABLE one (o int);
+         INSERT INTO a VALUES (1, 'abc', 5);
+         INSERT INTO b VALUES (1, 'abc', 5);
+         INSERT INTO plain VALUES (1, 'abc');
+         INSERT INTO one VALUES (1);",
+    )
+    .expect("setup");
+    for query in [
+        // The primary key determines the column.
+        "SELECT k FROM a JOIN b USING (id, k) GROUP BY id",
+        "SELECT k FROM a JOIN b USING (id, k) GROUP BY id HAVING k > 'a' ORDER BY k",
+        "SELECT (SELECT k) FROM a JOIN b USING (id, k) GROUP BY id",
+        "SELECT k FROM a LEFT JOIN b USING (k) GROUP BY a.k",
+        "SELECT k FROM a RIGHT JOIN b USING (k) GROUP BY b.k",
+        "SELECT k FROM a FULL JOIN b USING (k) GROUP BY a.k, b.k",
+        // Right of another join, the columns are further along the row.
+        "SELECT k FROM one CROSS JOIN (a JOIN b USING (k)) GROUP BY a.k",
+        "SELECT k FROM one, a JOIN b USING (k) GROUP BY a.k",
+        "SELECT (SELECT max(k) || '' FROM one) FROM one x, a JOIN b USING (k) GROUP BY a.k",
+        // The side without a length is the column.
+        "SELECT plain.k FROM b JOIN plain USING (k) GROUP BY k",
+        "SELECT DISTINCT k FROM b JOIN plain USING (k) ORDER BY plain.k",
+        "SELECT k FROM b JOIN plain USING (k) GROUP BY plain.id",
+    ] {
+        let rows = c.query(query, &[]).expect(query);
+        assert_eq!(rows.iter().map(|r| r.get(0)).collect::<Vec<&str>>(), ["abc"], "{query}");
+    }
+    let n: i64 = c.query_one("SELECT n FROM a JOIN b USING (n) GROUP BY b.n", &[]).expect("bigint side").get(0);
+    assert_eq!(n, 5);
+    for (query, column) in [
+        ("SELECT k FROM a FULL JOIN b USING (k) GROUP BY a.k", "b.k"),
+        ("SELECT a.k FROM a JOIN b USING (k) GROUP BY k", "a.k"),
+        ("SELECT k FROM one CROSS JOIN (a JOIN b USING (k)) GROUP BY b.k", "a.k"),
+        ("SELECT n FROM a JOIN b USING (n) GROUP BY a.n", "b.n"),
+    ] {
+        let error = c.query(query, &[]).expect_err(query);
+        let message = error.as_db_error().expect(query).message().to_owned();
+        assert_eq!(message, format!("column \"{column}\" must appear in the GROUP BY clause or be used in an aggregate function"));
+    }
+}
+
+#[test]
+fn a_join_s_alias_keeps_what_its_using_columns_are_made_of() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE a (id int PRIMARY KEY, k varchar(3), n numeric(5,2), name text);
+         CREATE TABLE b (id int, k varchar(10), n numeric(8,2), more int);
+         CREATE TABLE plain (id int PRIMARY KEY, k varchar);
+         CREATE TABLE target (id int, k text);
+         INSERT INTO a VALUES (1, 'abc', 1.25, 'x');
+         INSERT INTO b VALUES (1, 'abc', 1.25, 5);
+         INSERT INTO plain VALUES (1, 'abc');
+         INSERT INTO target VALUES (1, 'old');",
+    )
+    .expect("setup");
+    for query in [
+        "SELECT z.k FROM (a JOIN b USING (id, k)) AS z GROUP BY z.id",
+        "SELECT k, count(*) FROM (a LEFT JOIN b USING (id, k)) AS z GROUP BY id",
+        "SELECT k FROM (SELECT z.* FROM (a NATURAL JOIN (SELECT id, k FROM b) s) AS z GROUP BY z.id) q",
+        "SELECT z.k FROM (b RIGHT JOIN a USING (id, k)) AS z GROUP BY z.id HAVING z.k > 'a' ORDER BY z.k",
+        "SELECT z.key FROM (a JOIN b USING (id, k)) AS z(i, key) GROUP BY z.i",
+        "SELECT (SELECT z.k) FROM (a JOIN b USING (id, k)) AS z GROUP BY z.id",
+        // The alias is joined again, on either side, or has an alias around it.
+        "SELECT z.k FROM plain CROSS JOIN (a JOIN b USING (id, k)) AS z GROUP BY z.id",
+        "SELECT z.k FROM (a JOIN b USING (id, k)) AS z JOIN plain USING (id) GROUP BY z.id",
+        "SELECT y.k FROM ((a JOIN b USING (id, k)) AS z JOIN (SELECT id FROM plain) p USING (id)) AS y GROUP BY y.id",
+    ] {
+        let rows = c.query(query, &[]).expect(query);
+        assert_eq!(rows.iter().map(|r| r.get(0)).collect::<Vec<&str>>(), ["abc"], "{query}");
+    }
+    // No name or `*` finds the columns the alias doesn't show.
+    let row = c.query_one("SELECT * FROM (a JOIN b USING (id, k)) AS z(id, key)", &[]).expect("star");
+    assert_eq!(row.columns().iter().map(postgres::Column::name).collect::<Vec<_>>(), ["id", "key", "n", "name", "n", "more"]);
+    expect_code(c.query("SELECT k FROM (a JOIN b USING (id, k)) AS z(id, key)", &[]), "42703");
+    expect_code(c.query("SELECT a.k FROM (a JOIN b USING (id, k)) AS z", &[]), "42P01");
+    // `id` is no table's own column here, and `more` determines nothing.
+    expect_code(c.query("SELECT z.k FROM (a FULL JOIN b USING (id, k)) AS z GROUP BY z.id", &[]), "42803");
+    expect_code(c.query("SELECT z.k FROM (a JOIN b USING (id, k)) AS z GROUP BY z.more", &[]), "42803");
+    // An UPDATE's row has the target's columns before the join's.
+    let update = "UPDATE target SET k = z.k::varchar FROM (a JOIN b USING (id, k)) AS z WHERE z.id = target.id RETURNING target.k";
+    assert_eq!(c.query_one(update, &[]).expect(update).get::<_, &str>(0), "abc");
+    let update = "UPDATE target SET k = a.k::varchar || a.name FROM a JOIN b USING (id, k) WHERE a.id = target.id RETURNING target.k";
+    assert_eq!(c.query_one(update, &[]).expect(update).get::<_, &str>(0), "abcx");
+}
+
+#[test]
+fn a_cast_that_takes_the_length_away_is_the_merged_using_column() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE a (k varchar(3), n numeric(5,2), i int);
+         CREATE TABLE b (k varchar(10), n numeric(8,2), i bigint);
+         INSERT INTO a VALUES ('abc', 1.25, 7);
+         INSERT INTO b VALUES ('abc', 1.25, 7);",
+    )
+    .expect("setup");
+    for (query, value) in [
+        ("SELECT (a.k::varchar)::text, count(*) FROM a JOIN b USING (k) GROUP BY k", "abc"),
+        ("SELECT k::text, count(*) FROM a JOIN b USING (k) GROUP BY a.k::varchar", "abc"),
+        ("SELECT (a.k::varchar)::text FROM a JOIN b USING (k) GROUP BY a.k", "abc"),
+        ("SELECT (b.k::varchar)::text FROM a RIGHT JOIN b USING (k) GROUP BY k", "abc"),
+        ("SELECT (a.n::numeric)::text FROM a LEFT JOIN b USING (n) GROUP BY n", "1.25"),
+        ("SELECT (a.i::bigint)::text FROM a LEFT JOIN b USING (i) GROUP BY i", "7"),
+        ("SELECT max(k) FROM a JOIN b USING (k) GROUP BY k HAVING a.k::varchar = 'abc' ORDER BY a.k::varchar", "abc"),
+    ] {
+        assert_eq!(c.query_one(query, &[]).expect(query).get::<_, &str>(0), value, "{query}");
+    }
+    for query in [
+        "SELECT a.k FROM a JOIN b USING (k) GROUP BY k",
+        "SELECT a.k FROM a JOIN b USING (k) GROUP BY a.k::varchar",
+        "SELECT b.k::varchar FROM a JOIN b USING (k) GROUP BY k",
+        "SELECT a.k::varchar FROM a FULL JOIN b USING (k) GROUP BY k",
+    ] {
+        expect_code(c.query(query, &[]), "42803");
+    }
+}
+
+#[test]
+fn a_stored_column_made_by_coalesce_or_case_joins_like_its_source() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE q (k varchar(10), n numeric(8,2), other varchar(5));
+         CREATE TABLE e (k varchar(10) PRIMARY KEY, n numeric(8,2), name text);
+         INSERT INTO q VALUES ('abc', 1.25, 'abc');
+         INSERT INTO e VALUES ('abc', 1.25, 'x');",
+    )
+    .expect("setup");
+    for (query, ty) in [
+        ("SELECT COALESCE(x.k, y.k) AS k FROM q x FULL JOIN q y ON x.k = y.k", "character varying(10)"),
+        ("SELECT CASE WHEN n > 0 THEN k ELSE k END AS k FROM q", "character varying(10)"),
+        ("SELECT (SELECT k FROM q) AS k", "character varying(10)"),
+        ("SELECT (ARRAY[k])[1] AS k FROM q", "character varying(10)"),
+        ("SELECT GREATEST(k, k) AS k FROM q", "character varying(10)"),
+        ("SELECT s.* FROM (SELECT COALESCE(k, k) AS k FROM q) s", "character varying(10)"),
+        ("WITH s AS (SELECT COALESCE(k, k) AS k FROM q) SELECT k FROM s UNION SELECT k FROM q", "character varying(10)"),
+        // The lengths differ.
+        ("SELECT COALESCE(k, other) AS k FROM q", "character varying"),
+        ("SELECT CASE WHEN n > 0 THEN k ELSE other END AS k FROM q", "character varying"),
+    ] {
+        c.batch_execute(&format!(
+            "CREATE TABLE t AS {query};
+             CREATE MATERIALIZED VIEW m AS {query};
+             UPDATE t SET k = k;"
+        ))
+        .expect(query);
+        for relation in ["t", "m"] {
+            assert_eq!(first_column_type(&mut c, relation), ty, "{relation}: {query}");
+            if ty != "character varying" {
+                let name = format!("SELECT k, e.name FROM e JOIN {relation} USING (k) GROUP BY k");
+                assert_eq!(c.query_one(&name, &[]).expect(query).get::<_, &str>(1), "x", "{relation}: {query}");
+                let count = format!("SELECT e.k, count(*) FROM e JOIN {relation} USING (k) GROUP BY k");
+                assert_eq!(c.query_one(&count, &[]).expect(query).get::<_, i64>(1), 1, "{relation}: {query}");
+            }
+        }
+        c.batch_execute("DROP TABLE t; DROP MATERIALIZED VIEW m").expect("drop");
+    }
+    c.batch_execute("CREATE TABLE t AS SELECT COALESCE(n, n) AS n FROM q").expect("numeric");
+    assert_eq!(first_column_type(&mut c, "t"), "numeric(8,2)");
+    c.query_one("SELECT n, count(*) FROM e JOIN t USING (n) GROUP BY e.n", &[]).expect("numeric key");
+    // The planner leaves out a constant NULL before the table gets its columns.
+    for query in ["COALESCE(k, NULL)", "COALESCE(NULL, NULL::varchar, k)", "CASE WHEN n > 0 THEN COALESCE(k, NULL) ELSE k END"] {
+        c.batch_execute(&format!(
+            "DROP TABLE t; CREATE TABLE t AS SELECT {query} AS k FROM q; CREATE TABLE empty AS SELECT {query} AS k FROM q WITH NO DATA"
+        ))
+        .expect(query);
+        assert_eq!(first_column_type(&mut c, "t"), "character varying(10)", "{query}");
+        assert_eq!(first_column_type(&mut c, "empty"), "character varying", "{query} WITH NO DATA");
+        let name: String = c.query_one("SELECT k, e.name FROM e JOIN t USING (k) GROUP BY k", &[]).expect(query).get(1);
+        assert_eq!(name, "x", "{query}");
+        c.batch_execute("DROP TABLE empty").expect("drop");
+    }
+}

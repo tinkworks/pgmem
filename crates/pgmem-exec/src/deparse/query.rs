@@ -2,7 +2,7 @@
 //! (`set_rtable_names`: unique across enclosing levels), `*` expansion, GROUP BY / ORDER BY
 //! references to the select list, set operations and CTEs.
 
-use super::node::{Analyzer, CteScope, Level, Node, Rte, ScopeCol, Sort, WinSpec, coerce};
+use super::node::{Analyzer, CteScope, Level, Node, Rte, ScopeCol, Sort, WinSpec, coerce, common_typmod};
 use crate::catalog_views::FromRelation;
 use crate::stored_names::is_unseen;
 use pgmem_ir as ir;
@@ -113,6 +113,15 @@ pub(super) enum Body {
 pub(super) enum SetTree {
     Leaf(Box<Query>),
     Op { op: ir::SetOperator, all: bool, left: Box<SetTree>, right: Box<SetTree> },
+}
+
+impl SetTree {
+    fn all_leaves(&self, f: &impl Fn(&Query) -> bool) -> bool {
+        match self {
+            SetTree::Leaf(q) => f(q),
+            SetTree::Op { left, right, .. } => left.all_leaves(f) && right.all_leaves(f),
+        }
+    }
 }
 
 /// `transformSetOperationTree`: a select-list item that is just a string literal or NULL takes the type
@@ -528,10 +537,15 @@ impl Analyzer<'_> {
         while let SetTree::Op { left, .. } = first {
             first = left;
         }
-        let columns = match first {
+        let mut columns = match first {
             SetTree::Leaf(l) => l.columns.clone(),
             SetTree::Op { .. } => Vec::new(),
         };
+        for (i, c) in columns.iter_mut().enumerate() {
+            if !tree.all_leaves(&|q| q.columns.get(i).is_some_and(|o| o.ty == c.ty && o.typmod == c.typmod)) {
+                c.typmod = -1;
+            }
+        }
         let order_by = q
             .order_by
             .iter()
@@ -605,7 +619,8 @@ impl Analyzer<'_> {
                     *slot = coerce(n, &t, -1, false);
                 }
             }
-            columns.push(OutCol { name: format!("column{}", i + 1), ty: t, typmod: -1 });
+            let typmod = common_typmod(&t, rows.iter().filter_map(|r| r.get(i)));
+            columns.push(OutCol { name: format!("column{}", i + 1), ty: t, typmod });
         }
         Query { columns, ..Query::new(Body::Values { rows, refname: VALUES_NAME.to_owned(), extra_keys: false }) }
     }
@@ -884,17 +899,13 @@ impl Analyzer<'_> {
             return t.live_columns().map(|(slot, c)| named(slot, &c.name, c.ty.clone(), c.typmod)).collect();
         }
         if let Some(pgmem_catalog::Relation::View(v)) = &rel {
-            let binder = crate::bind::Binder::new(self.catalog, &[]);
-            let top = crate::bind::Level::new(crate::bind::Scope::default());
-            let types = binder.bind_query(&v.query, &crate::bind::Ctx::new(&top)).map(|b| b.columns).unwrap_or_default();
+            // Its stored types: the query binds to other relations on a `search_path` that isn't its own.
             return v
                 .columns
                 .iter()
+                .zip(&v.column_types)
                 .enumerate()
-                .map(|(i, n)| {
-                    let (ty, typmod) = types.get(i).map_or((Type::Unknown, -1), |c| (c.ty.clone(), c.typmod));
-                    named(i, n, ty, typmod)
-                })
+                .map(|(i, (n, (ty, typmod)))| named(i, n, ty.clone(), *typmod))
                 .collect();
         }
         Vec::new()

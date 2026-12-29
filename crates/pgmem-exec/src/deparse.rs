@@ -533,24 +533,34 @@ pub fn deparse_matview(catalog: &Catalog, table: &TableDef) -> Option<SqlResult<
 
 fn deparse_view_query<'a>(catalog: &'a Catalog, query: &'a ir::Query, columns: &[String], search_path: &[String]) -> SqlResult<String> {
     guarded(|| {
-        let display_path = Some(pgmem_types::context::search_path().entries);
-        let mut a = Analyzer {
-            catalog,
-            levels: Vec::new(),
-            display_path,
-            function_path: None,
-            root: Some(query),
-            function_items: OnceCell::new(),
-            param_types: Vec::new(),
-            arguments: None,
-            keep_unknown: None,
-        };
-        let q = pgmem_types::context::with_search_path(search_path, || a.query(query, false));
+        let q = analyze_view_query(catalog, query, search_path);
         let mut p = Printer::new(q.varprefix, catalog, Some(search_path));
         p.query_def(&q, Some(columns), true, 0);
         p.buf.push(';');
         Ok(p.buf)
     })
+}
+
+fn analyze_view_query<'a>(catalog: &'a Catalog, query: &'a ir::Query, search_path: &[String]) -> query::Query {
+    let mut a = Analyzer {
+        catalog,
+        levels: Vec::new(),
+        display_path: Some(pgmem_types::context::search_path().entries),
+        function_path: None,
+        root: Some(query),
+        function_items: OnceCell::new(),
+        param_types: Vec::new(),
+        arguments: None,
+        keep_unknown: None,
+    };
+    pgmem_types::context::with_search_path(search_path, || a.query(query, false))
+}
+
+/// The types and type modifiers of the columns of a view's query, by PostgreSQL's `exprTypmod`: the
+/// binder forgets the modifiers of casts, subqueries and set operations. Empty if it nests too deep.
+pub(crate) fn view_column_types(catalog: &Catalog, query: &ir::Query, search_path: &[String]) -> Vec<(Type, i32)> {
+    let q = guarded(|| Ok(analyze_view_query(catalog, query, search_path)));
+    q.map(|q| q.columns.into_iter().map(|c| (c.ty, c.typmod)).collect()).unwrap_or_default()
 }
 
 /// The SQL-standard body of `function` as `pg_get_function_sqlbody` prints it:
