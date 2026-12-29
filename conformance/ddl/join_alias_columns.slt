@@ -1,0 +1,305 @@
+# The names of the columns that a join merges, in pg_get_viewdef, when the alias of the join renames them (#609)
+
+statement ok
+create table j1 (id int, a int)
+
+statement ok
+create table j2 (id int, b int)
+
+statement ok
+create table j3 (id int, a int, c int)
+
+statement ok
+create view v1 as select * from (j1 join j2 using (id)) j (x, y)
+
+statement ok
+create view v2 as select * from (j1 join j2 using (id)) j (x)
+
+statement ok
+create view v3 as select * from (j1 join j2 on j1.id = j2.id) j (p, a, q)
+
+statement ok
+create view v4 as select * from (j1 join j2 on j1.id = j2.id) j (id, a, q)
+
+statement ok
+create view v5 as select * from (j1 natural join j2) j (x, y)
+
+statement ok
+create view v6 as select x, j.b from (j1 full join j2 using (id)) j (x)
+
+statement ok
+create view v7 as select * from (j1 join j3 using (id, a)) j (a, id)
+
+statement ok
+create view v8 as select j.x, j.c from ((j1 join j2 using (id)) join j3 using (id)) j (x)
+
+statement ok
+create view v9 as select j.x, j.c from ((j1 join j2 using (id)) join j3 using (a)) j (x)
+
+statement ok
+create view v10 as select j.id, j.c from ((j1 join j2 using (id)) join j3 using (a)) j (id, k, b, i3)
+
+statement ok
+create view v11 as select x, a, b from (j1 join j2 using (id)) j (x) join (select 1 as x) s using (x)
+
+statement ok
+create view v12 as select k.z, k.c from ((j1 join j2 using (id)) j join j3 using (id)) k (z)
+
+statement ok
+create view v13 as select k.z, k.id2 from ((j1 join j2 using (id)) j join j3 using (a)) k (z, id2)
+
+statement ok
+create view v14 as select * from ((j1 join j2 using (id)) j (x, y) join (select 1 as y) s using (y)) k (x, y)
+
+statement ok
+create view v15 as select * from (j1 join j2 using (id) as u) j (x)
+
+statement ok
+create view v16 as select * from (j1 join generate_series(1, 3) g(id) using (id)) j (x)
+
+statement ok
+create view v17 as select * from (j1 t join j1 u using (id, a)) j ("X y", "select")
+
+statement ok
+create view v18 as select j.p, j.q from ((j1 natural join j2) i (x) natural join j3) j (p, q)
+
+statement ok
+create view v19 as select j.x from (j1 join j2 using (id)) j (x) where j.x > 1 order by j.x
+
+query
+select pg_get_viewdef('v1')
+----
+pg_get_viewdef:text
+ SELECT j.x,\n    j.y,\n    j.b\n   FROM (j1 j1(x, a)\n     JOIN j2 j2(x, b) USING (x)) j(x, y, b);
+
+query
+select pg_get_viewdef('v2')
+----
+pg_get_viewdef:text
+ SELECT j.x,\n    j.a,\n    j.b\n   FROM (j1 j1(x, a)\n     JOIN j2 j2(x, b) USING (x)) j;
+
+query
+select pg_get_viewdef('v3')
+----
+pg_get_viewdef:text
+ SELECT j.p,\n    j.a,\n    j.q,\n    j.b\n   FROM (j1\n     JOIN j2 ON ((j1.id = j2.id))) j(p, a, q, b);
+
+query
+select pg_get_viewdef('v4')
+----
+pg_get_viewdef:text
+ SELECT j.id,\n    j.a,\n    j.q,\n    j.b\n   FROM (j1\n     JOIN j2 ON ((j1.id = j2.id))) j(id, a, q, b);
+
+query
+select pg_get_viewdef('v5')
+----
+pg_get_viewdef:text
+ SELECT j.x,\n    j.y,\n    j.b\n   FROM (j1 j1(x, a)\n     JOIN j2 j2(x, b) USING (x)) j(x, y, b);
+
+query
+select pg_get_viewdef('v6')
+----
+pg_get_viewdef:text
+ SELECT j.x,\n    j.b\n   FROM (j1 j1(x, a)\n     FULL JOIN j2 j2(x, b) USING (x)) j;
+
+query
+select pg_get_viewdef('v7')
+----
+pg_get_viewdef:text
+ SELECT j.a,\n    j.id,\n    j.c\n   FROM (j1 j1(a, id)\n     JOIN j3 j3(a, id, c) USING (a, id)) j;
+
+query
+select pg_get_viewdef('v8')
+----
+pg_get_viewdef:text
+ SELECT j.x,\n    j.c\n   FROM ((j1 j1(x, a)\n     JOIN j2 j2(x, b) USING (x))\n     JOIN j3 j3(x, a, c) USING (x)) j(x, a, b, a_1, c);
+
+query
+select pg_get_viewdef('v9')
+----
+pg_get_viewdef:text
+ SELECT j.x,\n    j.c\n   FROM ((j1 j1(id, x)\n     JOIN j2 USING (id))\n     JOIN j3 j3(id, x, c) USING (x)) j(x, id, b, id_1, c);
+
+query
+select pg_get_viewdef('v10')
+----
+pg_get_viewdef:text
+ SELECT j.id,\n    j.c\n   FROM ((j1 j1(id_1, id)\n     JOIN j2 j2(id_1, b) USING (id_1))\n     JOIN j3 j3(id_1, id, c) USING (id)) j(id, k, b, i3, c);
+
+query
+select pg_get_viewdef('v11')
+----
+pg_get_viewdef:text
+ SELECT j.x,\n    j.a,\n    j.b\n   FROM ((j1 j1(x, a)\n     JOIN j2 j2(x, b) USING (x)) j\n     JOIN ( SELECT 1 AS x) s USING (x));
+
+query
+select pg_get_viewdef('v12')
+----
+pg_get_viewdef:text
+ SELECT k.z,\n    k.c\n   FROM ((j1 j1(z, a)\n     JOIN j2 j2(z, b) USING (z)) j\n     JOIN j3 j3(z, a, c) USING (z)) k(z, a, b, a_1, c);
+
+query
+select pg_get_viewdef('v13')
+----
+pg_get_viewdef:text
+ SELECT k.z,\n    k.id2\n   FROM ((j1\n     JOIN j2 USING (id)) j(id, z, b)\n     JOIN j3 j3(id, z, c) USING (z)) k(z, id2, b, id, c);
+
+query
+select pg_get_viewdef('v14')
+----
+pg_get_viewdef:text
+ SELECT k.x,\n    k.y,\n    k.b\n   FROM ((j1 j1(x_1, a)\n     JOIN j2 j2(x_1, b) USING (x_1)) j(x_1, x, b)\n     JOIN ( SELECT 1 AS y) s(x) USING (x)) k(x, y, b);
+
+query
+select pg_get_viewdef('v15')
+----
+pg_get_viewdef:text
+ SELECT j.x,\n    j.a,\n    j.b\n   FROM (j1 j1(x, a)\n     JOIN j2 j2(x, b) USING (x) AS u) j;
+
+query
+select pg_get_viewdef('v16')
+----
+pg_get_viewdef:text
+ SELECT j.x,\n    j.a\n   FROM (j1 j1(x, a)\n     JOIN generate_series(1, 3) g(x) USING (x)) j;
+
+query
+select pg_get_viewdef('v17')
+----
+pg_get_viewdef:text
+ SELECT j."X y",\n    j."select"\n   FROM (j1 t("X y", "select")\n     JOIN j1 u("X y", "select") USING ("X y", "select")) j;
+
+query
+select pg_get_viewdef('v18')
+----
+pg_get_viewdef:text
+ SELECT j.p,\n    j.q\n   FROM ((j1 j1(x, a)\n     JOIN j2 j2(x, b) USING (x)) i(x, p, b)\n     JOIN j3 j3(id, p, c) USING (p)) j(p, q, b, id, c);
+
+query
+select pg_get_viewdef('v19')
+----
+pg_get_viewdef:text
+ SELECT j.x\n   FROM (j1 j1(x, a)\n     JOIN j2 j2(x, b) USING (x)) j\n  WHERE (j.x > 1)\n  ORDER BY j.x;
+
+# Also after the columns of the tables changed
+statement ok
+alter table j1 rename id to k
+
+statement ok
+alter table j3 rename a to x
+
+statement ok
+alter table j2 add column x int
+
+query
+select pg_get_viewdef('v1')
+----
+pg_get_viewdef:text
+ SELECT j.x,\n    j.y,\n    j.b\n   FROM (j1 j1(x, a)\n     JOIN j2 j2(x, b, x_1) USING (x)) j(x, y, b, x_1);
+
+query
+select pg_get_viewdef('v2')
+----
+pg_get_viewdef:text
+ SELECT j.x,\n    j.a,\n    j.b\n   FROM (j1 j1(x, a)\n     JOIN j2 j2(x, b, x_1) USING (x)) j;
+
+query
+select pg_get_viewdef('v3')
+----
+pg_get_viewdef:text
+ SELECT j.p,\n    j.a,\n    j.q,\n    j.b\n   FROM (j1\n     JOIN j2 ON ((j1.k = j2.id))) j(p, a, q, b, x);
+
+query
+select pg_get_viewdef('v4')
+----
+pg_get_viewdef:text
+ SELECT j.id,\n    j.a,\n    j.q,\n    j.b\n   FROM (j1\n     JOIN j2 ON ((j1.k = j2.id))) j(id, a, q, b, x);
+
+query
+select pg_get_viewdef('v5')
+----
+pg_get_viewdef:text
+ SELECT j.x,\n    j.y,\n    j.b\n   FROM (j1 j1(x, a)\n     JOIN j2 j2(x, b, x_1) USING (x)) j(x, y, b, x_1);
+
+query
+select pg_get_viewdef('v6')
+----
+pg_get_viewdef:text
+ SELECT j.x,\n    j.b\n   FROM (j1 j1(x, a)\n     FULL JOIN j2 j2(x, b, x_1) USING (x)) j;
+
+query
+select pg_get_viewdef('v7')
+----
+pg_get_viewdef:text
+ SELECT j.a,\n    j.id,\n    j.c\n   FROM (j1 j1(a, id)\n     JOIN j3 j3(a, id, c) USING (a, id)) j;
+
+query
+select pg_get_viewdef('v8')
+----
+pg_get_viewdef:text
+ SELECT j.x,\n    j.c\n   FROM ((j1 j1(x, a)\n     JOIN j2 j2(x, b, x_1) USING (x))\n     JOIN j3 j3(x, x_1, c) USING (x)) j(x, a, b, x_1_1, x_1, c);
+
+query
+select pg_get_viewdef('v9')
+----
+pg_get_viewdef:text
+ SELECT j.x,\n    j.c\n   FROM ((j1 j1(id, x)\n     JOIN j2 j2(id, b, x_1) USING (id))\n     JOIN j3 USING (x)) j(x, id, b, x_1, id_1, c);
+
+query
+select pg_get_viewdef('v10')
+----
+pg_get_viewdef:text
+ SELECT j.id,\n    j.c\n   FROM ((j1 j1(id_1, id)\n     JOIN j2 j2(id_1, b, x) USING (id_1))\n     JOIN j3 j3(id_1, id, c) USING (id)) j(id, k, b, x, i3, c);
+
+query
+select pg_get_viewdef('v11')
+----
+pg_get_viewdef:text
+ SELECT j.x,\n    j.a,\n    j.b\n   FROM ((j1 j1(x, a)\n     JOIN j2 j2(x, b, x_1) USING (x)) j\n     JOIN ( SELECT 1 AS x) s USING (x));
+
+query
+select pg_get_viewdef('v12')
+----
+pg_get_viewdef:text
+ SELECT k.z,\n    k.c\n   FROM ((j1 j1(z, a)\n     JOIN j2 j2(z, b, x) USING (z)) j\n     JOIN j3 j3(z, x, c) USING (z)) k(z, a, b, x_1, x, c);
+
+query
+select pg_get_viewdef('v13')
+----
+pg_get_viewdef:text
+ SELECT k.z,\n    k.id2\n   FROM ((j1 j1(id, a)\n     JOIN j2 USING (id)) j(id, z, b, x)\n     JOIN j3 j3(id, z, c) USING (z)) k(z, id2, b, x, id, c);
+
+query
+select pg_get_viewdef('v14')
+----
+pg_get_viewdef:text
+ SELECT k.x,\n    k.y,\n    k.b\n   FROM ((j1 j1(x_1, a)\n     JOIN j2 j2(x_1, b, x_2) USING (x_1)) j(x_1, x, b, x_2)\n     JOIN ( SELECT 1 AS y) s(x) USING (x)) k(x, y, b, x_2);
+
+query
+select pg_get_viewdef('v15')
+----
+pg_get_viewdef:text
+ SELECT j.x,\n    j.a,\n    j.b\n   FROM (j1 j1(x, a)\n     JOIN j2 j2(x, b, x_1) USING (x) AS u) j;
+
+query
+select pg_get_viewdef('v16')
+----
+pg_get_viewdef:text
+ SELECT j.x,\n    j.a\n   FROM (j1 j1(x, a)\n     JOIN generate_series(1, 3) g(x) USING (x)) j;
+
+query
+select pg_get_viewdef('v17')
+----
+pg_get_viewdef:text
+ SELECT j."X y",\n    j."select"\n   FROM (j1 t("X y", "select")\n     JOIN j1 u("X y", "select") USING ("X y", "select")) j;
+
+query
+select pg_get_viewdef('v18')
+----
+pg_get_viewdef:text
+ SELECT j.p,\n    j.q\n   FROM ((j1 j1(x, a)\n     JOIN j2 j2(x, b, x_1) USING (x)) i(x, p, b, x_1)\n     JOIN j3 j3(id, p, c) USING (p)) j(p, q, b, x_1, id, c);
+
+query
+select pg_get_viewdef('v19')
+----
+pg_get_viewdef:text
+ SELECT j.x\n   FROM (j1 j1(x, a)\n     JOIN j2 j2(x, b, x_1) USING (x)) j\n  WHERE (j.x > 1)\n  ORDER BY j.x;
