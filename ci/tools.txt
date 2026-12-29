@@ -3,5 +3,6 @@
 # tool                 version   -
 lock-rules             0.5.1     -
 nagz                   0.1.0     -
+perf-report            600df4b4a79df0e3cf1f9120ac86586c32b2f5d2    # a commit: no release yet, scripts/perf.sh builds it
 release-plan           0.4.8     -
 repo-rules             0.4.0     -
