@@ -24,6 +24,7 @@ pub mod text;
 mod text_size;
 pub mod tsquery;
 pub mod tsvector;
+pub mod typmod;
 pub mod usertype;
 mod value;
 pub mod zone;

@@ -488,7 +488,7 @@ pub fn parse_record(s: &str, type_oid: u32) -> SqlResult<Value> {
                 other => buf.push(other),
             }
         }
-        values.push(crate::text::decode(&buf, &field.ty)?);
+        values.push(crate::typmod::input(&buf, &field.ty, field.typmod)?);
     }
     match chars.get(i) {
         Some(')') => i += 1,
@@ -544,6 +544,7 @@ pub fn format_record(type_oid: u32, values: &[Value]) -> SqlResult<String> {
 mod tests {
     use super::*;
     use crate::context::{self, Context};
+    use crate::datetime::IntervalRange;
 
     fn registry() -> Arc<Registry> {
         let mood = UserType {
@@ -599,5 +600,38 @@ mod tests {
         assert_eq!(parse_record("(a)", 20010).expect_err("few").detail(), Some("Too few columns."));
         assert_eq!(parse_record("(a,1,2)", 20010).expect_err("many").detail(), Some("Too many columns."));
         assert_eq!(parse_record("a,1", 20010).expect_err("paren").detail(), Some("Missing left parenthesis."));
+    }
+
+    /// `record_in` and `record_recv` give each field's input function the attribute's modifier.
+    #[test]
+    fn fields_are_read_with_their_modifiers() {
+        let day = IntervalRange(IntervalRange::DAY).typmod(IntervalRange::FULL_PRECISION);
+        let field = |id, name: &str, ty, typmod| Field { id, name: name.into(), ty, typmod, collation: None, ndims: 0 };
+        let fields = vec![
+            field(1, "a", Type::Interval, day),
+            field(2, "b", Type::Numeric, crate::typmod::numeric_typmod(3, 1)),
+            field(3, "c", Type::Varchar, crate::typmod::varchar_typmod(2)),
+        ];
+        let ty = UserType {
+            oid: 20020,
+            array_oid: 20021,
+            name: "ct".into(),
+            schema: "public".into(),
+            kind: UserKind::Composite { fields, relid: 0 },
+        };
+        let _g = context::enter(Context { types: Arc::new(Registry::new([Arc::new(ty)])), ..Context::default() });
+        let v = parse_record("(1,1.26,ab)", 20020).expect("parse");
+        let Value::Record(oid, values) = &v else { panic!("{v:?}") };
+        assert_eq!(format_record(*oid, values).ok().as_deref(), Some("(\"1 day\",1.3,ab)"));
+        assert_eq!(parse_record("(,,abc)", 20020).expect_err("too long").code, "22001");
+
+        let read = |values: Vec<Value>| {
+            let sent = crate::binary::encode(&Value::Record(20020, values), &Type::Composite(20020)).expect("encode");
+            crate::binary::decode(&sent, &Type::Composite(20020))
+        };
+        let uncut = crate::Interval { months: 0, days: 1, micros: 7_200_000_000 };
+        let sent = vec![Value::Interval(uncut), Value::Numeric(crate::Numeric::parse("1.26").expect("numeric")), Value::Text("ab".into())];
+        assert_eq!(read(sent).ok(), Some(v));
+        assert_eq!(read(vec![Value::Null, Value::Null, Value::Text("abc".into())]).expect_err("too long").code, "22001");
     }
 }

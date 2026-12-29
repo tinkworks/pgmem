@@ -1529,12 +1529,22 @@ impl Binder<'_> {
             }
         }
         // SQL/JSON query functions also get their RETURNING type's OID (the 4th argument's
-        // type), to coerce results at run time under ON ERROR.
-        if matches!(name, "__pgmem_json_value" | "__pgmem_json_query" | "__pgmem_json_exists")
-            && let Some((_, t)) = bound.get(3)
-        {
+        // type) and its modifier, to coerce results at run time under ON ERROR.
+        let sql_json = matches!(name, "__pgmem_json_value" | "__pgmem_json_query" | "__pgmem_json_exists");
+        if sql_json && let Some((_, t)) = bound.get(3) {
             let oid = t.oid();
+            let typmod = match f.args.get(3) {
+                Some(ir::Expr::Cast { ty, .. }) => resolve_cast_type(self.catalog, ty)?.1,
+                _ => -1,
+            };
+            // The call checks a domain, under ON ERROR: neither the typed NULL nor a DEFAULT is checked here.
+            for (e, _) in bound.iter_mut().skip(3) {
+                while let Expr::CoerceToDomain(d) = e {
+                    *e = std::mem::replace(&mut d.expr, Expr::null());
+                }
+            }
             bound.push((Expr::Const(Value::Oid(oid)), Type::Oid));
+            bound.push((Expr::Const(Value::Int4(typmod)), Type::Int4));
         }
         match name {
             "coalesce" | "greatest" | "least" => {
@@ -1607,7 +1617,9 @@ impl Binder<'_> {
         if let Some((outs, targets, f)) = select_list_srf(name, &types)? {
             return self.bind_srf_call(name, outs, targets, f, bound, ctx);
         }
-        let res = match resolve_function(name, &types) {
+        // They return the very type named (`char(4)`), not the one a function lookup sees (`text`).
+        let builtin = if sql_json { funcs::sqljson::resolve(name, &types) } else { resolve_function(name, &types) };
+        let res = match builtin {
             Ok(Some(r)) => r,
             builtin => match self.bind_user_call(f, bound.clone(), ctx)? {
                 Some(b) => return Ok(b),

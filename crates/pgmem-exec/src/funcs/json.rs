@@ -1402,7 +1402,7 @@ fn json_to_field(v: &J, ty: &Type, typmod: i32) -> SqlResult<Value> {
                 J::String(s) => s.clone(),
                 other => Jsonb::from_value(other.clone())?.to_string(),
             };
-            crate::cast::cast_value_ctx(pgmem_types::text::decode_typmod(&s, t, typmod)?, t, typmod, false)?
+            pgmem_types::typmod::input(&s, t, typmod)?
         }
     })
 }
