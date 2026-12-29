@@ -19,7 +19,9 @@ pub(crate) fn locks(stmt: &Statement, cat: &Catalog, env: &SessionEnv) -> Vec<(O
     let mut rewritten: Vec<Oid> = Vec::new();
     for (class, oid, sub) in going(stmt, cat, env) {
         match class {
-            views::TYPE_CLASS_OID | views::PROC_CLASS_OID | views::COLLATION_CLASS_OID | views::NAMESPACE_CLASS_OID => objects.push(oid),
+            // An array type goes with its element type.
+            views::TYPE_CLASS_OID => objects.extend(crate::object_locks::locked(cat, oid)),
+            views::PROC_CLASS_OID | views::COLLATION_CLASS_OID | views::NAMESPACE_CLASS_OID => objects.push(oid),
             // Its name is no relation's. `RemoveStatisticsById` locks the table as `ANALYZE` does.
             crate::statistics::STATISTIC_EXT_CLASS_OID => analyzed.extend(cat.statistics_by_oid(oid).map(|s| s.table)),
             _ => {
@@ -42,18 +44,21 @@ pub(crate) fn locks(stmt: &Statement, cat: &Catalog, env: &SessionEnv) -> Vec<(O
     dropped.chain(stored).chain(analyzed.into_iter().map(|oid| (oid, SHARE_UPDATE_EXCLUSIVE))).collect()
 }
 
-/// What goes, as class, OID and column number.
+/// What goes, reported or not, as class, OID and column number.
 fn going(stmt: &Statement, cat: &Catalog, env: &SessionEnv) -> Vec<(Oid, Oid, i32)> {
     let address = |u: Dependent| (u.class, u.oid, u.sub);
     match stmt {
         Statement::Drop(d) if d.cascade && d.object_type == ObjectType::Schema => {
             let schemas: Vec<_> = d.names.iter().filter_map(|n| cat.schema(n.base())).cloned().collect();
-            crate::ddl::schema_users(cat, env, &schemas).into_iter().map(address).collect()
+            if crate::ddl::schema_users(cat, env, &schemas).is_empty() {
+                return Vec::new();
+            }
+            views::Dependencies::new(cat, env).all_of(&schemas.iter().map(|s| (views::NAMESPACE_CLASS_OID, s.oid)).collect::<Vec<_>>())
         }
-        Statement::DropOwned { roles, cascade } => {
+        // Partitions of others go without CASCADE too. PostgreSQL also locks what then keeps it from dropping anything.
+        Statement::DropOwned { roles, .. } => {
             let owned = crate::roles::owned_by_named(cat, env, roles);
-            let users = if *cascade { views::Dependencies::new(cat, env).of_objects(&owned) } else { Vec::new() };
-            owned.into_iter().map(|(class, oid)| (class, oid, 0)).chain(users.into_iter().map(address)).collect()
+            if owned.is_empty() { Vec::new() } else { views::Dependencies::new(cat, env).all_of(&owned) }
         }
         _ => part_users(stmt, cat, env).into_iter().map(address).collect(),
     }

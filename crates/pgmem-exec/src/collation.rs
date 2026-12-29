@@ -592,7 +592,7 @@ pub(crate) fn drop_collations(
     if !users.is_empty() && !cascade {
         let shown = found.first().and_then(|oid| display(txn.catalog(), *oid)).unwrap_or_default();
         let lines: Vec<String> = users.iter().map(Dependent::line).collect();
-        let mut e = crate::ddl::dependents_error("collation", &shown, lines.join("\n"));
+        let mut e = crate::ddl::dependents_error("collation", &shown, lines);
         if found.len() > 1 {
             "cannot drop desired object(s) because other objects depend on them".clone_into(&mut e.message);
         }

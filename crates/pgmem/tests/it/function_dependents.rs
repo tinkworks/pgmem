@@ -668,3 +668,21 @@ fn long_lists_are_cut() {
         assert_eq!(lines.iter().copied().find(|l| l.starts_with("and ")), more);
     }
 }
+
+/// So are those that other drops list.
+#[test]
+fn long_lists_of_other_drops_are_cut() {
+    let tables = |column: &str| -> String { (0..102).map(|i| format!("CREATE TABLE t{i} (i int, {column}); ")).collect() };
+    for (setup_sql, drop) in [
+        (format!("CREATE COLLATION co FROM \"C\"; {}", tables("x text COLLATE co")), "DROP COLLATION co"),
+        (format!("CREATE EXTENSION citext; {}", tables("x citext")), "DROP EXTENSION citext"),
+        (format!("CREATE TABLE k (i int CONSTRAINT kp PRIMARY KEY); {}", tables("x int REFERENCES k")), "ALTER TABLE k DROP CONSTRAINT kp"),
+    ] {
+        let (_db, mut c) = setup();
+        c.batch_execute(&setup_sql).expect("setup");
+        let e = expect_code(c.batch_execute(drop), "2BP01");
+        let detail = e.as_db_error().and_then(|d| d.detail()).unwrap_or_default();
+        assert_eq!(detail.lines().count(), 101, "{drop}");
+        assert_eq!(detail.lines().last(), Some("and 2 other objects (see server log for list)"), "{drop}");
+    }
+}

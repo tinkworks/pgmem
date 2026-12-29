@@ -1574,7 +1574,18 @@ impl<'a> Dependencies<'a> {
         self.of_roots(&objects.iter().map(|(class, o)| Addr(*class, *o, 0)).collect::<Vec<_>>())
     }
 
+    /// Everything that goes with `objects`, themselves included, as class, OID and column number: also what goes
+    /// silently, such as the partitions of a table or the parts of a constraint on them.
+    pub(crate) fn all_of(&self, objects: &[(Oid, Oid)]) -> Vec<(Oid, Oid, i32)> {
+        let walk = self.walk(&objects.iter().map(|(class, o)| Addr(*class, *o, 0)).collect::<Vec<_>>());
+        walk.found.iter().map(|f| (f.object.0, f.object.1, f.object.2)).collect()
+    }
+
     fn of_roots(&self, roots: &[Addr]) -> Vec<Dependent> {
+        self.shown(&self.walk(roots), roots)
+    }
+
+    fn walk(&self, roots: &[Addr]) -> Walk<'_> {
         let mut walk = Walk { edges: self.edges(), path: Vec::new(), found: Vec::new(), at: HashMap::new() };
         for root in roots {
             // One that depends on another of them has been visited with it, and a part of another goes with that.
@@ -1583,7 +1594,7 @@ impl<'a> Dependencies<'a> {
                 walk.add(Found { object: *root, on: *root, silent: false });
             }
         }
-        self.shown(&walk, roots)
+        walk
     }
 
     /// `pg_describe_object`'s text for an object.

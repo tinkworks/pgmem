@@ -1152,7 +1152,7 @@ pub fn drop_types(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state: &Stateme
         crate::ddl::keep_last_lines(&mut lines);
         if !lines.is_empty() {
             let shown = defs.first().map(|t| display(t.oid, &t.name)).unwrap_or_default();
-            let mut e = crate::ddl::dependents_error("type", &shown, lines.join("\n"));
+            let mut e = crate::ddl::dependents_error("type", &shown, lines);
             if defs.len() > 1 {
                 "cannot drop desired object(s) because other objects depend on them".clone_into(&mut e.message);
             }
@@ -1192,7 +1192,7 @@ pub(crate) fn drop_one(
         let name = display(def.oid, &def.name);
         let mut lines = Vec::new();
         dependent_lines(txn.catalog(), def.oid, &name, &[], &mut lines);
-        return Err(crate::ddl::dependents_error("type", &name, lines.join("\n")));
+        return Err(crate::ddl::dependents_error("type", &name, lines));
     }
     drop_dependents(txn, def.oid, dropping, dropped, env, state)?;
     let commented = commented_parts(txn.catalog(), def);

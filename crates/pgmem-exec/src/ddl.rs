@@ -1031,9 +1031,9 @@ fn rename_table_refs(cat: &mut Catalog, old: &QualName, new: &str) {
     }
 }
 
-pub(crate) fn dependents_error(what: &str, name: &str, detail: String) -> SqlError {
+pub(crate) fn dependents_error(what: &str, name: &str, lines: Vec<String>) -> SqlError {
     SqlError::new(code::DEPENDENT_OBJECTS_STILL_EXIST, format!("cannot drop {what} {name} because other objects depend on it"))
-        .with_detail(detail)
+        .with_detail(reported(lines.into_iter()))
         .with_hint("Use DROP ... CASCADE to drop the dependent objects too.")
 }
 

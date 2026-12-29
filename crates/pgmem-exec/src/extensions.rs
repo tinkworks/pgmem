@@ -373,7 +373,7 @@ fn drop_with_dependents(
     if !cascade {
         let lines = crate::readers::user_lines(cat, oid, &dropping);
         if !lines.is_empty() {
-            return Err(crate::ddl::dependents_error("extension", name, lines.join("\n")));
+            return Err(crate::ddl::dependents_error("extension", name, lines));
         }
     }
     let mut cascaded: Vec<String> = Vec::new();

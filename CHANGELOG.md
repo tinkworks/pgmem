@@ -238,7 +238,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - `DROP SCHEMA` and `DROP OWNED` find everything that goes along by `pg_depend`, as in PostgreSQL (#404).
   - With `CASCADE` they also drop SQL-standard function bodies that read a column that goes with a type. They left these behind, broken.
   - Several schemas in one statement go together: one error or notice for all, with what each object depends on in PostgreSQL's order. Only the first one's objects were in the error, and each had a notice of its own.
-  - With `CASCADE` they and a change or new use of anything outside that goes along or loses a part (a column, default, constraint, policy, trigger or foreign key of a table, a view, a function) wait for each other's transaction. One of them failed at COMMIT with `40001`, or both committed and left a broken object. `DROP OWNED` also waits for transactions that use what the role owns.
+  - They and a change or new use of anything outside that goes along or loses a part (a partition, a column, default, constraint, policy, trigger or foreign key of a table, a view, a function) wait for each other's transaction. One of them failed at COMMIT with `40001`, or both committed and left a broken object. `DROP OWNED` also waits for transactions that use what the role owns.
   - They drop the comments on views, sequences, types, indexes and constraints that go. These stayed in `pg_description`.
   - Dropping schemas with hundreds of tables and views is several times faster.
 - The `DETAIL` of a refused drop and the notice of a `CASCADE` list 100 objects, then `and N other objects (see server log for list)`, as in PostgreSQL. They listed all.

@@ -4129,7 +4129,9 @@ const USED_SCHEMA: &str = "CREATE SCHEMA sc; CREATE SCHEMA se; CREATE TABLE sc.t
     CREATE TABLE t (i int, c sc.co, d int DEFAULT sc.twice(1)); CREATE TABLE u (i int); CREATE TABLE fk (i int REFERENCES sc.tab); \
     CREATE TABLE w (i int, CONSTRAINT wc CHECK (sc.twice(i) > 0)); CREATE POLICY pol ON u USING (sc.twice(i) > 0); \
     CREATE VIEW v AS SELECT id FROM sc.tab; CREATE VIEW vv AS SELECT id FROM v; CREATE MATERIALIZED VIEW mv AS SELECT id FROM sc.tab; \
-    CREATE FUNCTION rd() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT (c).p FROM t; END; CREATE TABLE ct (x text COLLATE sc.coll, y int)";
+    CREATE FUNCTION rd() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT (c).p FROM t; END; CREATE TABLE ct (x text COLLATE sc.coll, y int); \
+    CREATE TABLE sc.par (i int) PARTITION BY RANGE (i); CREATE TABLE p PARTITION OF sc.par FOR VALUES FROM (0) TO (10); \
+    CREATE TABLE fp (i int REFERENCES sc.tab, k int) PARTITION BY RANGE (k); CREATE TABLE fp1 PARTITION OF fp FOR VALUES FROM (0) TO (10)";
 
 /// `drop` takes parts of tables, views and functions outside of what it names: it and a change or new use of one of
 /// them wait for each other. For each other statement: how it ends after the drop, and how the drop ends after it.
@@ -4152,6 +4154,11 @@ fn cascade_and_others(setup_sql: &str, drop: &'static str) {
         ("ALTER FUNCTION rd() COST 5", is("XX000"), is("XX000")),
         ("CREATE TABLE n (k sc.kind)", is("42704"), ok()),
         ("INSERT INTO sc.tab VALUES (9)", is("42P01"), ok()),
+        // These go, or lose their part, with the partitioned table: no message has them.
+        ("INSERT INTO p VALUES (1)", is("42P01"), ok()),
+        ("CREATE VIEW n AS SELECT i FROM p", is("42P01"), ok()),
+        ("INSERT INTO fp1 (k) VALUES (1)", ok(), ok()),
+        ("ALTER TABLE fp1 ADD CHECK (k < 50)", ok(), ok()),
     ] {
         for (a, b, expected) in [(drop, other, after), (other, drop, before)] {
             let (db, mut first) = setup();
@@ -4192,7 +4199,28 @@ fn drop_owned_and_changes_of_what_goes_along_wait_for_each_other() {
          DROP ROLE it_drop_owned_404; END IF; END $$; CREATE ROLE it_drop_owned_404; {USED_SCHEMA}; \
          ALTER TABLE sc.tab OWNER TO it_drop_owned_404; ALTER TYPE sc.kind OWNER TO it_drop_owned_404; \
          ALTER TYPE sc.co OWNER TO it_drop_owned_404; ALTER FUNCTION sc.twice(int) OWNER TO it_drop_owned_404; \
-         ALTER COLLATION sc.coll OWNER TO it_drop_owned_404"
+         ALTER COLLATION sc.coll OWNER TO it_drop_owned_404; ALTER TABLE sc.par OWNER TO it_drop_owned_404"
     );
     cascade_and_others(&owned, "DROP OWNED BY it_drop_owned_404 CASCADE");
+}
+
+/// Its members go with an extension, and the partitions of others with a table, without being reported.
+#[test]
+fn a_drop_waits_for_what_goes_silently() {
+    const MEMBER: &str =
+        "CREATE SCHEMA sc; CREATE EXTENSION hstore SCHEMA sc; CREATE TABLE em (i int); ALTER EXTENSION hstore ADD TABLE em";
+    const PARTITION: &str = "DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'it_silent_404') THEN DROP OWNED BY it_silent_404; \
+        DROP ROLE it_silent_404; END IF; END $$; CREATE ROLE it_silent_404; CREATE TABLE par (i int) PARTITION BY RANGE (i); \
+        CREATE TABLE em PARTITION OF par FOR VALUES FROM (0) TO (10); ALTER TABLE par OWNER TO it_silent_404";
+    const INSERT: &str = "INSERT INTO em VALUES (1)";
+    for (setup_sql, drop) in [(MEMBER, "DROP SCHEMA sc CASCADE"), (PARTITION, "DROP OWNED BY it_silent_404")] {
+        assert_eq!(outcome(setup_sql, drop, INSERT), Err("42P01".into()), "A `{drop}`, B `{INSERT}`");
+        let (db, mut a) = setup();
+        a.batch_execute(setup_sql).expect("setup");
+        a.batch_execute("BEGIN; INSERT INTO em VALUES (1)").expect("A");
+        let w = spawn(db.connect(), drop);
+        assert!(w.outcome_within(Duration::from_millis(150)).is_none(), "`{drop}` does not wait");
+        a.batch_execute("SELECT * FROM em; COMMIT").expect("the table is still there");
+        w.outcome().expect("the drop goes on");
+    }
 }
