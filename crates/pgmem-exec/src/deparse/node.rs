@@ -266,6 +266,10 @@ impl Node {
             }
             Node::NullIf { left: arg, .. } | Node::Subscript { arg, .. } | Node::Collate { arg, .. } => arg.typmod(),
             Node::SubLink { kind: SubLinkKind::Expr | SubLinkKind::Array, query, .. } => query.columns.first().map_or(-1, |c| c.typmod),
+            // Their fourth argument is a NULL of the `RETURNING` type.
+            Node::Func { name, user: None, args, .. } if matches!(name.as_str(), "__pgmem_json_value" | "__pgmem_json_query") => {
+                args.get(3).map_or(-1, Node::typmod)
+            }
             _ => -1,
         }
     }
