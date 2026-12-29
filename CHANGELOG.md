@@ -22,6 +22,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - `pg_get_viewdef`: in the recursive term of a view's CTE, a literal compared with one of its columns has the type of the whole non-recursive term (#646): after `SELECT d ... UNION ALL SELECT ts ...` a timestamp printed as a `date`, without its time. A set operation in parentheses without clauses of its own prints as an operand, not as a subquery.
 - `SELECT 1_000$` and `1.5_0$a` fail with `trailing junk after numeric literal` at the number, and `DELETE 't'` and `DELETE t.*` at the token after `DELETE` (#601), as in PostgreSQL.
 - `pg_depend` has the enum or other user type that a view, constraint or default reads an untyped constant as in more places (#502): a literal in an operand of `UNION`, `INTERSECT` or `EXCEPT`, a `NULL`, and the missing `ELSE` of a `CASE`. `DROP TYPE` is then refused.
+- The error for an exclusion constraint's missing operator names a domain, not its base type (`operator does not exist: dr ~ dr`), and `~` on an untyped literal, `NULL` or parameter fails with `42725` `operator is not unique: ~ unknown` (#615), as in PostgreSQL.
 
 ## [0.2.4] - 2026-12-29
 

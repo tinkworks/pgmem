@@ -235,6 +235,49 @@ fn operator_errors_name_the_declared_types() {
     }
 }
 
+/// The operator of an exclusion constraint is looked up like any other: the error names the domain.
+#[test]
+fn exclusion_operator_errors_name_the_declared_types() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE DOMAIN fx_range AS int4range; CREATE DOMAIN fx_nested AS fx_range; CREATE DOMAIN fx_int AS int;
+         CREATE TABLE fx_later (r fx_range)",
+    )
+    .expect("types");
+    for (sql, signature) in [
+        ("CREATE TABLE fx (r fx_range, EXCLUDE USING gist (r WITH ~))", "fx_range ~ fx_range"),
+        ("CREATE TABLE fx (r fx_nested, EXCLUDE USING gist (r WITH ~))", "fx_nested ~ fx_nested"),
+        ("CREATE TABLE fx (r int4range, EXCLUDE USING gist ((r::fx_range) WITH ~))", "fx_range ~ fx_range"),
+        ("CREATE TABLE fx (i fx_int, EXCLUDE USING btree (i WITH &&))", "fx_int && fx_int"),
+        ("CREATE TABLE fx (r int4range, EXCLUDE USING gist (r WITH ~))", "int4range ~ int4range"),
+        ("ALTER TABLE fx_later ADD EXCLUDE USING gist (r WITH ~)", "fx_range ~ fx_range"),
+    ] {
+        let e = expect_code(c.batch_execute(sql), "42883");
+        assert_eq!(message(&e), format!("operator does not exist: {signature}"), "{sql}");
+    }
+    // The base type's operators still apply to a domain.
+    c.batch_execute("ALTER TABLE fx_later ADD EXCLUDE USING gist (r WITH &&); INSERT INTO fx_later VALUES ('[1,3)')").expect("overlap");
+    expect_code(c.batch_execute("INSERT INTO fx_later VALUES ('[2,4)')"), "23P01");
+}
+
+/// PostgreSQL has `~` for integers, bit strings, inet and macaddr, and prefers none for an untyped operand.
+#[test]
+fn bitwise_not_of_an_untyped_operand_is_ambiguous() {
+    let (_db, mut c) = setup();
+    for sql in ["SELECT ~ 'x'", "SELECT ~ '5'", "SELECT ~ NULL", "PREPARE fx AS SELECT ~ $1"] {
+        let e = expect_code(c.batch_execute(sql), "42725");
+        assert_eq!(message(&e), "operator is not unique: ~ unknown", "{sql}");
+        assert_eq!(hint(&e), "Could not choose a best candidate operator. You might need to add explicit type casts.", "{sql}");
+        let at = sql.find('~').map(|i| u32::try_from(i + 1).expect("position"));
+        let position = match e.as_db_error().and_then(|d| d.position()) {
+            Some(postgres::error::ErrorPosition::Original(p)) => Some(*p),
+            _ => None,
+        };
+        assert_eq!(position, at, "{sql}");
+    }
+    assert_eq!(row(&mut c, "SELECT ~ '5'::int, ~ 5"), ["-6", "-6"]);
+}
+
 #[test]
 fn concat_that_stays_unambiguous() {
     let (_db, mut c) = setup();

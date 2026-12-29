@@ -2053,7 +2053,7 @@ fn add_exclusion(
             )
             .with_hint("You must specify an operator class for the index or define a default operator class for the data type."));
         }
-        crate::funcs::resolve_binary(op, &base, &base)?;
+        crate::funcs::resolve_binary(op, &ty, &ty)?;
     }
     if let Some(p) = &predicate {
         check_expr_binds(b, table, p, Clause::Where)?;
