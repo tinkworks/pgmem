@@ -345,12 +345,13 @@ impl Binder<'_> {
     /// `e` with the constants of the subqueries that the planner pulls up in the place of their columns.
     fn pull_up(&self, e: &Expr, ctx: &Ctx) -> Expr {
         put_constants(e, |x| {
-            let col = match x {
-                Expr::Col(i) => ctx.current().scope.cols.get(*i),
-                Expr::Outer { depth, idx } => ctx.levels.iter().rev().nth(*depth).and_then(|l| l.scope.cols.get(*idx)),
-                _ => None,
+            let (depth, idx) = match x {
+                Expr::Col(i) => (0, *i),
+                Expr::Outer { depth, idx } => (*depth, *idx),
+                _ => return None,
             };
-            col?.computed.as_ref()?.constant(self).cloned()
+            let level = ctx.levels.iter().rev().nth(depth).filter(|l| !l.reads_groups.get())?;
+            level.scope.cols.get(idx)?.computed.as_ref()?.constant(self).cloned()
         })
     }
 

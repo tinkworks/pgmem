@@ -896,7 +896,12 @@ fn a_using_column_from_a_case_on_a_subquery_s_constant_is_still_the_key() {
         ("SELECT CASE WHEN s.b THEN k ELSE other END AS k FROM (SELECT yes() AS b, k, other FROM q) s", true),
         ("SELECT COALESCE(s.n, k) AS k FROM (SELECT NULL::varchar AS n, k FROM q) s", true),
         ("SELECT (SELECT CASE WHEN s.b THEN s.k ELSE s.other END) AS k FROM (SELECT true AS b, k, other FROM q) s", true),
-        ("SELECT CASE WHEN s.b THEN k ELSE other END AS k FROM (SELECT true AS b, k, other FROM q) s GROUP BY s.b, k, other", true),
+        (
+            "SELECT CASE WHEN s.b THEN k ELSE other END AS k FROM (SELECT true AS b, k, other FROM q) s GROUP BY CASE WHEN s.b THEN k ELSE other END",
+            true,
+        ),
+        ("SELECT CASE WHEN s.b THEN k ELSE other END AS k FROM (SELECT true AS b, k, other FROM q) s GROUP BY 1, s.b", true),
+        ("SELECT CASE WHEN true OR s.b THEN k ELSE other END AS k FROM (SELECT true AS b, k, other FROM q) s GROUP BY s.b, k, other", true),
         ("SELECT CASE WHEN s.b THEN k ELSE other END AS k FROM q, LATERAL (SELECT true AS b WHERE q.k <> '') s", true),
         // PostgreSQL finds another length.
         ("SELECT CASE WHEN s.b THEN other ELSE k END AS k FROM (SELECT true AS b, k, other FROM q) s", false),
@@ -916,6 +921,17 @@ fn a_using_column_from_a_case_on_a_subquery_s_constant_is_still_the_key() {
             false,
         ),
         ("SELECT CASE WHEN b THEN k ELSE other END AS k FROM barrier", false),
+        // PostgreSQL 18 reads a grouped column from its group (16 finds the constant).
+        ("SELECT CASE WHEN s.b THEN k ELSE other END AS k FROM (SELECT true AS b, k, other FROM q) s GROUP BY s.b, k, other", false),
+        (
+            "SELECT CASE WHEN NOT s.b THEN other ELSE k END AS k FROM (SELECT true AS b, k, other FROM q) s GROUP BY NOT s.b, k, other",
+            false,
+        ),
+        ("SELECT COALESCE(s.n, k) AS k FROM (SELECT NULL::varchar AS n, k FROM q) s GROUP BY s.n, k", false),
+        (
+            "SELECT (SELECT CASE WHEN s.b THEN s.k ELSE s.other END) AS k FROM (SELECT true AS b, k, other FROM q) s GROUP BY s.b, k, other",
+            false,
+        ),
         (
             "SELECT CASE WHEN s.b THEN k ELSE other END AS k FROM (SELECT true AS b, k, other FROM q) s GROUP BY GROUPING SETS ((s.b, k, other), (k, other))",
             false,

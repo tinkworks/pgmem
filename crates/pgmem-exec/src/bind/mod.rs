@@ -350,6 +350,9 @@ pub struct Level {
     /// decides whether an aggregate of this level is allowed there. None for a level that
     /// stands for a FROM item's left side.
     pub sublink_clause: Cell<Option<Clause>>,
+    /// Set while an item of a grouped query's select list is bound that isn't a GROUP BY item itself: PostgreSQL
+    /// reads its columns from the groups, so it doesn't put a subquery's constants in their place.
+    pub(crate) reads_groups: Cell<bool>,
     pub windows: RefCell<Vec<WinCall>>,
 }
 
@@ -360,6 +363,7 @@ impl Level {
             correlated: Rc::new(Cell::new(false)),
             sublink_aggs: Cell::new(false),
             sublink_clause: Cell::new(None),
+            reads_groups: Cell::new(false),
             windows: RefCell::new(Vec::new()),
         }
     }
@@ -371,6 +375,7 @@ impl Level {
             correlated: Rc::clone(&other.correlated),
             sublink_aggs: Cell::new(false),
             sublink_clause: Cell::new(None),
+            reads_groups: Cell::new(false),
             windows: RefCell::new(Vec::new()),
         }
     }

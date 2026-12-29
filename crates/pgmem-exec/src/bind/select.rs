@@ -526,7 +526,11 @@ impl Binder<'_> {
                     }
                 }
                 ir::SelectItem::Expr { expr, alias } => {
-                    let ((e, t), collation) = self.bind_with_collation(expr, &list_ctx)?;
+                    let name = || alias.clone().unwrap_or_else(|| output_name(expr));
+                    level.reads_groups.set(s.has_group_by() && !is_group_item(&s.group_by, expr, exprs.len(), name, &level.scope));
+                    let bound = self.bind_with_collation(expr, &list_ctx);
+                    level.reads_groups.set(false);
+                    let ((e, t), collation) = bound?;
                     let described = self.described.get();
                     // An untyped literal in the select list becomes text, as in Postgres (a set
                     // operation operand leaves it to the set operation, an INSERT to its columns).
@@ -546,7 +550,7 @@ impl Binder<'_> {
                     } else {
                         (e, t)
                     };
-                    let mut col = OutCol::new(alias.clone().unwrap_or_else(|| output_name(expr)), t);
+                    let mut col = OutCol::new(name(), t);
                     col.collation = collation.of_output();
                     col.describe(described);
                     exprs.push(e);
@@ -1747,6 +1751,13 @@ fn bare_name(e: &ir::Expr) -> Option<String> {
         ir::Expr::Column(parts) if parts.len() == 1 => Some(parts[0].clone()),
         _ => None,
     }
+}
+
+/// Whether GROUP BY names the select-list item `expr`, output column `at`: as it is written, by position or by `name`.
+fn is_group_item(group_by: &[ir::Expr], expr: &ir::Expr, at: usize, name: impl Fn() -> String, scope: &Scope) -> bool {
+    group_by.iter().any(|g| {
+        g == expr || ordinal(g) == Some(at + 1) || bare_name(g).is_some_and(|n| n == name() && !scope.cols.iter().any(|c| c.name == n))
+    })
 }
 
 fn contains_column(e: &Expr) -> bool {
