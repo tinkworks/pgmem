@@ -43,6 +43,7 @@ pub struct ScopeCol {
     pub name: String,
     pub ty: Type,
     pub typmod: i32,
+    pub(crate) doubt: describe::Doubt,
     /// Its collation, when known not to be its type's default one (0: none, see
     /// [`collate::Collation::of_output`]).
     pub collation: Option<Oid>,
@@ -91,6 +92,7 @@ impl ScopeCol {
             name: name.into(),
             ty,
             typmod: -1,
+            doubt: describe::Doubt::None,
             collation: None,
             table_oid: 0,
             attnum: 0,

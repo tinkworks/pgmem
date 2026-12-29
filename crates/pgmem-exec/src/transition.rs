@@ -16,8 +16,8 @@ use std::rc::Rc;
 #[derive(Clone, Debug)]
 pub struct TransitionTable {
     name: String,
-    /// The live columns of the trigger's table: name, type, typmod and collation.
-    columns: Vec<(String, Type, i32, Option<Oid>)>,
+    /// The live columns of the trigger's table: name, type, modifier and collation.
+    columns: Vec<(String, Type, Described, Option<Oid>)>,
     rows: Rc<Vec<Row>>,
 }
 
@@ -31,7 +31,7 @@ impl TransitionTable {
 
     /// The name, type and typmod of each column.
     pub(crate) fn columns(&self) -> impl Iterator<Item = (&str, &Type, i32)> {
-        self.columns.iter().map(|(name, ty, typmod, _)| (name.as_str(), ty, *typmod))
+        self.columns.iter().map(|(name, ty, described, _)| (name.as_str(), ty, described.typmod))
     }
 }
 
@@ -40,7 +40,7 @@ pub(crate) fn tables_of(trigger: &TriggerDef, table: &TableDef, old: &Rc<Vec<Row
     let named = |name: &Option<String>, rows: &Rc<Vec<Row>>| {
         name.as_ref().map(|name| TransitionTable {
             name: name.clone(),
-            columns: table.live_columns().map(|(_, c)| (c.name.clone(), c.ty.clone(), c.typmod, c.collation)).collect(),
+            columns: table.live_columns().map(|(_, c)| (c.name.clone(), c.ty.clone(), Described::stored(c), c.collation)).collect(),
             rows: Rc::clone(rows),
         })
     };
@@ -107,7 +107,7 @@ impl Binder<'_> {
                 id: scan_id(i),
                 columns: t.columns.iter().map(|(n, ty, ..)| (n.clone(), ty.clone())).collect(),
                 collations: t.columns.iter().map(|c| c.3).collect(),
-                described: t.columns.iter().map(|c| Described::computed(c.2)).collect(),
+                described: t.columns.iter().map(|c| c.2).collect(),
                 no_returning: false,
                 transition: true,
             })

@@ -423,6 +423,96 @@ fn using_a_query_with_the_key_s_length_keeps_the_primary_key() {
     }
 }
 
+/// `CREATE TABLE AS` stores the lengths PostgreSQL's planner finds. pgmem doesn't find these, and doesn't take
+/// the column's missing length for a different one (#628).
+#[test]
+fn a_using_column_that_create_table_as_stored_without_its_length_is_still_the_key() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE q (k varchar(10), other varchar(5));
+         CREATE TABLE e (k varchar(10) PRIMARY KEY, name text);
+         INSERT INTO q VALUES ('a', 'b');
+         INSERT INTO e VALUES ('a', 'x');
+         CREATE FUNCTION same(x varchar) RETURNS varchar LANGUAGE sql IMMUTABLE AS 'SELECT x';
+         CREATE FUNCTION yes() RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT true';
+         CREATE FUNCTION body(x varchar) RETURNS varchar LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN x; END';
+         CREATE VIEW v AS SELECT COALESCE(k, NULL) AS k FROM q;
+         CREATE TABLE stored AS SELECT same(k) AS k FROM q;
+         CREATE VIEW over_stored AS SELECT k FROM stored;",
+    )
+    .expect("setup");
+    let grouped = "SELECT k, e.name FROM e JOIN t USING (k) GROUP BY k";
+    for (create, is_key) in [
+        ("CREATE TABLE t AS SELECT same(k) AS k FROM q", true),
+        ("CREATE TABLE t AS SELECT same(k)::varchar AS k FROM q", true),
+        ("CREATE TABLE t AS SELECT s.k FROM (SELECT COALESCE(k, NULL) AS k FROM q) s", true),
+        ("CREATE TABLE t AS WITH s AS (SELECT COALESCE(k, NULL) AS k FROM q) SELECT k FROM s", true),
+        ("CREATE TABLE t AS SELECT CASE WHEN true THEN k ELSE other END AS k FROM q", true),
+        ("CREATE TABLE t AS SELECT CASE WHEN true THEN k END AS k FROM q", true),
+        ("CREATE TABLE t AS SELECT CASE WHEN k = '' OR 1 = 1 THEN k ELSE other END AS k FROM q", true),
+        ("CREATE TABLE t AS SELECT CASE WHEN NULL THEN other ELSE k END AS k FROM q", true),
+        ("CREATE TABLE t AS SELECT CASE WHEN k = '' THEN k WHEN true THEN k ELSE other END AS k FROM q", true),
+        ("CREATE TABLE t AS SELECT CASE WHEN yes() THEN k ELSE other END AS k FROM q", true),
+        ("CREATE TABLE t AS SELECT CASE WHEN NOT yes() THEN other ELSE k END AS k FROM q", true),
+        ("CREATE TABLE t AS SELECT s.k FROM (SELECT COALESCE(k, 'x'::varchar(10), other) AS k FROM q) s", true),
+        ("CREATE TABLE t AS SELECT COALESCE(k, NULL) AS k FROM q UNION SELECT k FROM q", true),
+        ("CREATE TABLE t AS SELECT (SELECT COALESCE(k, NULL) FROM q) AS k", true),
+        ("CREATE TABLE t AS SELECT k FROM v", true),
+        // What is made from such a column has its length, whether or not the planner looks.
+        ("CREATE TABLE t AS SELECT k FROM stored", true),
+        ("CREATE TABLE t AS SELECT k FROM stored WITH NO DATA; INSERT INTO t VALUES ('a')", true),
+        ("CREATE TABLE t AS SELECT COALESCE(k, k) AS k FROM stored UNION ALL SELECT k FROM q", true),
+        ("CREATE TABLE t AS SELECT k FROM over_stored", true),
+        ("CREATE MATERIALIZED VIEW t AS SELECT k FROM stored", true),
+        ("CREATE TABLE t (LIKE stored); INSERT INTO t VALUES ('a')", true),
+        ("CREATE TABLE t AS SELECT same(k) AS k FROM q; ALTER TABLE t ALTER COLUMN k TYPE varchar(10)", true),
+        // PostgreSQL finds no length either.
+        ("CREATE TABLE t AS SELECT COALESCE(k, '') AS k FROM q", false),
+        ("CREATE TABLE t AS SELECT COALESCE(k, NULL, '') AS k FROM q", false),
+        ("CREATE TABLE t AS SELECT COALESCE(k, other) AS k FROM q", false),
+        ("CREATE TABLE t AS SELECT COALESCE(same(k), '') AS k FROM q", false),
+        ("CREATE TABLE t AS SELECT CASE WHEN k = 'a' THEN k ELSE '' END AS k FROM q", false),
+        ("CREATE TABLE t AS SELECT CASE WHEN k = 'a' THEN k END AS k FROM q", false),
+        ("CREATE TABLE t AS SELECT CASE WHEN same(k) = 'a' THEN k ELSE other END AS k FROM q", false),
+        ("CREATE TABLE t AS SELECT CASE WHEN k = 'a' THEN other WHEN true THEN k END AS k FROM q", false),
+        ("CREATE TABLE t AS SELECT same(k) AS k FROM q; ALTER TABLE t ALTER COLUMN k TYPE varchar", false),
+        ("CREATE TABLE t AS SELECT same(k) AS k FROM q WITH NO DATA", false),
+        ("CREATE TABLE t AS SELECT k::varchar AS k FROM q", false),
+        ("CREATE TABLE t AS SELECT k::varchar AS k FROM stored", false),
+        ("CREATE TABLE t AS SELECT s.k FROM (SELECT k::varchar AS k FROM q) s", false),
+        ("CREATE TABLE t AS SELECT COALESCE(k, NULL) AS k FROM q UNION ALL SELECT k FROM q", false),
+        ("CREATE TABLE t AS SELECT COALESCE(k, NULL) AS k FROM q UNION SELECT k::varchar FROM q", false),
+        ("CREATE TABLE t AS SELECT k FROM q UNION SELECT other FROM q", false),
+        ("CREATE TABLE t AS SELECT body(k) AS k FROM q", false),
+        ("CREATE TABLE t AS SELECT max(k) AS k FROM q", false),
+        ("CREATE TABLE t AS SELECT (ARRAY[same(k)])[1] AS k FROM q", false),
+        ("CREATE TABLE t AS SELECT f.k FROM q, LATERAL same(q.k) f(k)", false),
+    ] {
+        c.batch_execute("BEGIN").expect("begin");
+        c.batch_execute(create).expect(create);
+        if is_key {
+            for from in ["e JOIN t", "e LEFT JOIN t", "t RIGHT JOIN e", "e JOIN (SELECT k FROM t) t"] {
+                let sql = format!("SELECT k, e.name FROM {from} USING (k) GROUP BY k");
+                let rows = c.query(&sql, &[]).unwrap_or_else(|e| panic!("{create}; {sql}: {e:?}"));
+                let rows: Vec<(&str, &str)> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
+                assert_eq!(rows, [("a", "x")], "{create}; {sql}");
+            }
+        } else {
+            expect_code(c.query(grouped, &[]), "42803");
+        }
+        c.batch_execute("ROLLBACK").expect("rollback");
+    }
+    // A join in a query, and one in a trigger function with a transition table of such a column.
+    expect_code(c.query("SELECT k, e.name FROM e JOIN (SELECT COALESCE(k, NULL) AS k FROM q) t USING (k) GROUP BY k", &[]), "42803");
+    c.batch_execute(
+        "CREATE FUNCTION joins() RETURNS trigger LANGUAGE plpgsql AS
+             'BEGIN PERFORM k, e.name FROM e JOIN added USING (k) GROUP BY k; RETURN NULL; END';
+         CREATE TRIGGER tr AFTER INSERT ON stored REFERENCING NEW TABLE AS added EXECUTE FUNCTION joins();
+         INSERT INTO stored VALUES ('a');",
+    )
+    .expect("trigger");
+}
+
 #[test]
 fn a_using_column_whose_length_or_type_differs_leaves_the_others_alone() {
     let (_db, mut c) = setup();
