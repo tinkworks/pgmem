@@ -743,16 +743,17 @@ impl Analyzer<'_> {
     /// `(expr).field`; of a FROM item (`(t).c`) it is the column `t.c`.
     fn field(&mut self, expr: &ir::Expr, field: &str) -> Node {
         let arg = self.expr(expr);
-        if let (Node::Var { name, .. }, ir::Expr::Column(parts)) = (&arg, expr)
-            && name == super::WHOLE_ROW
-            && let Some(item) = parts.iter().rfind(|p| *p != "*")
-        {
+        if let Some(item) = whole_row_name(&arg, expr) {
             // By the name it has in the row type.
             let named = |r: &Rte| r.cols.iter().find(|c| c.attribute.as_ref().unwrap_or(&c.real) == field).map(|c| c.var(&r.refname));
-            let rte = self.levels.iter().rev().find_map(|l| l.rtes.iter().find(|r| r.qualifier == *item));
-            return rte.and_then(named).unwrap_or_else(|| self.column(&[item.clone(), field.to_owned()]));
+            return self.item(item).and_then(named).unwrap_or_else(|| self.column(&[item.to_owned(), field.to_owned()]));
         }
         field_of(arg, field)
+    }
+
+    /// The FROM item called `name`, of the innermost query that has one.
+    pub(super) fn item(&self, name: &str) -> Option<&Rte> {
+        self.levels.iter().rev().find_map(|l| l.rtes.iter().find(|r| r.qualifier == name))
     }
 
     fn unary(&mut self, op: ir::UnaryOp, expr: &ir::Expr) -> Node {
@@ -1138,6 +1139,16 @@ impl Analyzer<'_> {
     fn frame_offset(&mut self, units: ir::FrameUnits, e: &ir::Expr) -> Node {
         let n = self.expr(e);
         if units == ir::FrameUnits::Range { n } else { implicit(n, &Type::Int8) }
+    }
+}
+
+/// The name of the FROM item whose whole row `expr` is, which was analyzed as `node`.
+pub(super) fn whole_row_name<'e>(node: &Node, expr: &'e ir::Expr) -> Option<&'e str> {
+    match (node, expr) {
+        (Node::Var { name, .. }, ir::Expr::Column(parts)) if name == super::WHOLE_ROW => {
+            parts.iter().rfind(|p| *p != "*").map(String::as_str)
+        }
+        _ => None,
     }
 }
 

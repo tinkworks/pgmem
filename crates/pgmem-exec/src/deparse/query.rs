@@ -973,6 +973,12 @@ impl Analyzer<'_> {
                 }
                 ir::SelectItem::FieldStar(expr) => {
                     let inner = self.expr(expr);
+                    // `(n).*` stays where columns of `n` have one name (`expand_stars`): it is `n.*`.
+                    if let Some(r) = super::node::whole_row_name(&inner, expr).and_then(|name| self.item(name)) {
+                        let known = r.cols.iter().filter(|c| !is_unseen(&c.name));
+                        out.extend(known.map(|c| Target { expr: c.var(&r.refname), resname: c.name.clone() }));
+                        continue;
+                    }
                     let text = format!("({}).*", super::print::expr_text(self.catalog, &inner));
                     out.push(Target { expr: Node::Raw { text, ty: Type::Unknown }, resname: "?column?".into() });
                 }

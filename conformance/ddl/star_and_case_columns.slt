@@ -1,0 +1,181 @@
+# The columns that CREATE TABLE AS and views get from `(item).*` and from a constant CASE (#650).
+statement ok
+CREATE TABLE t (k varchar(10), p numeric(8,3), o varchar(5)); INSERT INTO t VALUES ('abcd', 12345.678, 'xy'); CREATE FUNCTION cols(r regclass) RETURNS text LANGUAGE sql AS $$SELECT string_agg(attname || ' ' || format_type(atttypid, atttypmod), ', ' ORDER BY attnum) FROM pg_attribute WHERE attrelid = r AND attnum > 0$$
+
+query
+WITH n AS (SELECT k, p AS "P q" FROM t) SELECT (n).* FROM n
+----
+k:varchar | P q:numeric
+abcd | 12345.678
+
+query
+WITH n(z) AS (SELECT k FROM t) SELECT (n).*, (n).z || '!' AS more FROM n
+----
+z:varchar | more:text
+abcd | abcd!
+
+query
+SELECT (s).f1, (s).* FROM (SELECT p AS f2, k AS f1 FROM t) s
+----
+f1:varchar | f2:numeric | f1:varchar
+abcd | 12345.678 | abcd
+
+query
+SELECT (v).* FROM (VALUES (1, 'a')) v
+----
+column1:int4 | column2:text
+1 | a
+
+query
+SELECT (v).w FROM (VALUES (1, 'a')) v(i, w)
+----
+w:text
+a
+
+query
+SELECT (g).* FROM generate_series(1, 2) WITH ORDINALITY g(x, y)
+----
+x:int4 | y:int8
+1 | 1
+2 | 2
+
+query
+SELECT (j).* FROM (t a CROSS JOIN (SELECT 1 AS one) b) j
+----
+k:varchar | p:numeric | o:varchar | one:int4
+abcd | 12345.678 | xy | 1
+
+query
+SELECT (ROW(k, p)).*, (ROW(k, p)).f2 FROM t
+----
+f1:varchar | f2:numeric | f2:numeric
+abcd | 12345.678 | 12345.678
+
+query
+SELECT x.* FROM (SELECT k FROM t) s, LATERAL (SELECT (s).*) x
+----
+k:varchar
+abcd
+
+query
+SELECT (s).* FROM (SELECT 1 AS a, 2 AS a) s
+----
+a:int4 | a:int4
+1 | 2
+
+statement error 42703 column s.f1 does not exist
+SELECT (s).f1 FROM (SELECT k FROM t) s
+
+statement error 42702 column reference "a" is ambiguous
+SELECT (s).a FROM (SELECT 1 AS a, 2 AS a) s
+
+statement ok
+CREATE TABLE q1 AS WITH n AS (SELECT k, p FROM t) SELECT (n).* FROM n
+
+query
+SELECT cols('q1')
+----
+cols:text
+k character varying(10), p numeric(8,3)
+
+statement ok
+CREATE VIEW v1 AS SELECT (s).* FROM (SELECT k, p FROM t) s
+
+query
+SELECT cols('v1'), pg_get_viewdef('v1'::regclass)
+----
+cols:text | pg_get_viewdef:text
+k character varying(10), p numeric(8,3) |  SELECT k,\n    p\n   FROM ( SELECT t.k,\n            t.p\n           FROM t) s;
+
+statement ok
+CREATE VIEW v2(x, y) AS SELECT (s).* FROM (SELECT k, o AS k FROM t) s
+
+query
+SELECT * FROM v2
+----
+x:varchar | y:varchar
+abcd | xy
+
+query
+SELECT cols('v2'), pg_get_viewdef('v2'::regclass)
+----
+cols:text | pg_get_viewdef:text
+x character varying(10), y character varying(5) |  SELECT k AS x,\n    k_1 AS y\n   FROM ( SELECT t.k,\n            t.o AS k\n           FROM t) s(k, k_1);
+
+statement ok
+CREATE VIEW v3(x, y) AS SELECT l.* FROM (SELECT k, o AS k FROM t) s, LATERAL (SELECT (s).*) l(a, b)
+
+query
+SELECT * FROM v3
+----
+x:varchar | y:varchar
+abcd | xy
+
+query
+SELECT cols('v3'), pg_get_viewdef('v3'::regclass)
+----
+cols:text | pg_get_viewdef:text
+x character varying(10), y character varying(5) |  SELECT l.a AS x,\n    l.b AS y\n   FROM ( SELECT t.k,\n            t.o AS k\n           FROM t) s(k, k_1),\n    LATERAL ( SELECT s.k,\n            s.k_1 AS k) l(a, b);
+
+statement ok
+CREATE MATERIALIZED VIEW m(x, y) AS SELECT (s).* FROM (SELECT 1 AS a, 2 AS a) s; REFRESH MATERIALIZED VIEW m
+
+query
+SELECT * FROM m
+----
+x:int4 | y:int4
+1 | 2
+
+statement ok
+CREATE FUNCTION f() RETURNS TABLE (x int, y int) LANGUAGE sql BEGIN ATOMIC SELECT (s).* FROM (SELECT 1 AS a, 2 AS a) s; END
+
+query
+SELECT * FROM f()
+----
+x:int4 | y:int4
+1 | 2
+
+statement ok
+CREATE TABLE c1 AS SELECT CASE WHEN true THEN p END AS a, CASE WHEN true THEN k ELSE o END AS b, CASE WHEN NULL THEN k ELSE o END AS c, CASE 1 WHEN 2 THEN o ELSE k END AS d, CASE WHEN k = '' OR 1 = 1 THEN p END AS e, CASE WHEN k = 'q' THEN k WHEN true THEN k ELSE o END AS f, CASE WHEN true THEN CASE WHEN false THEN o ELSE COALESCE(k, NULL) END END AS g, COALESCE(CASE WHEN true THEN p END, NULL) AS h FROM t
+
+query
+SELECT cols('c1')
+----
+cols:text
+a numeric(8,3), b character varying(10), c character varying(5), d character varying(10), e numeric(8,3), f character varying(10), g character varying(10), h numeric(8,3)
+
+statement ok
+CREATE TABLE c2 AS SELECT CASE WHEN k = 'q' THEN p END AS a, CASE WHEN k = 'q' THEN k ELSE o END AS b, CASE WHEN true THEN NULL ELSE p END AS c, CASE WHEN k = 'q' THEN o WHEN true THEN k END AS d FROM t
+
+query
+SELECT cols('c2')
+----
+cols:text
+a numeric, b character varying, c numeric, d character varying
+
+statement ok
+CREATE TABLE c3 AS SELECT CASE WHEN true THEN p END AS a FROM t WITH NO DATA; CREATE VIEW c4 AS SELECT CASE WHEN true THEN p END AS a FROM t; CREATE MATERIALIZED VIEW c5 AS SELECT CASE WHEN true THEN p END AS a FROM t
+
+query
+SELECT cols('c3'), cols('c4'), cols('c5')
+----
+cols:text | cols:text | cols:text
+a numeric | a numeric | a numeric
+
+statement error 22001 value too long for type character varying(10)
+INSERT INTO c1 (b) VALUES ('12345678901')
+
+statement ok
+CREATE TABLE src (a varchar(10), b varchar(3)); CREATE TABLE n (b varchar(3), a varchar(10)); INSERT INTO n VALUES ('nb', 'na'); CREATE FUNCTION copy() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN CREATE TABLE n1 AS SELECT (n).* FROM n; CREATE TABLE n2 AS SELECT s.* FROM (SELECT (x).* FROM n x) s; CREATE TABLE n3 AS SELECT (n).* FROM public.n; CREATE VIEW n4 AS SELECT (n).* FROM n; RETURN NULL; END $$; CREATE TRIGGER tr AFTER INSERT ON src REFERENCING NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION copy(); INSERT INTO src VALUES ('abcdefgh', 'xyz')
+
+query
+SELECT cols('n1'), cols('n2'), cols('n3'), cols('n4')
+----
+cols:text | cols:text | cols:text | cols:text
+a character varying(10), b character varying(3) | a character varying(10), b character varying(3) | b character varying(3), a character varying(10) | b character varying(3), a character varying(10)
+
+query
+SELECT n1.*, n4.* FROM n1, n4
+----
+a:varchar | b:varchar | b:varchar | a:varchar
+abcdefgh | xyz | nb | na

@@ -369,3 +369,29 @@ fn create_table_as_takes_the_lengths_of_a_transition_table_that_hides_a_table() 
     // The rows fit the columns they are in.
     c.batch_execute("UPDATE plain SET k = k, p = p").expect("update");
 }
+
+/// `(n).*` has the columns of the transition table, not those of the table it hides, which has the same types in
+/// another order (#650).
+#[test]
+fn a_row_star_over_a_transition_table_that_hides_a_table_has_its_columns() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE t (a varchar(10), b varchar(3)); CREATE TABLE n (b varchar(3), a varchar(10));
+         CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+           CREATE TABLE star AS SELECT (n).* FROM n;
+           CREATE TABLE nested AS SELECT s.* FROM (SELECT (x).* FROM n x) s;
+           CREATE TABLE no_data AS SELECT (n).* FROM n WITH NO DATA;
+           CREATE TABLE qualified AS SELECT (n).* FROM public.n;
+           CREATE VIEW v AS SELECT (n).* FROM n;
+           RETURN NULL;
+         END $$;
+         CREATE TRIGGER tr AFTER INSERT ON t REFERENCING NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION f();
+         INSERT INTO t VALUES ('abcdefgh', 'xyz')",
+    )
+    .expect("insert");
+    let (added, hidden) = ("a character varying(10), b character varying(3)", "b character varying(3), a character varying(10)");
+    for (table, types) in [("star", added), ("nested", added), ("no_data", added), ("qualified", hidden), ("v", hidden)] {
+        assert_eq!(column_types(&mut c, table), types, "{table}");
+    }
+    c.batch_execute("UPDATE star SET a = a, b = b").expect("the values fit");
+}
