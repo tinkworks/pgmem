@@ -29,6 +29,7 @@ mod catalog_inspect;
 mod catalog_lookups;
 mod catalog_row_waits;
 mod check;
+mod cli;
 mod coalesce_nullif;
 mod column_default;
 mod column_dependencies;
