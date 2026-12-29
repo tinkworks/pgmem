@@ -126,9 +126,7 @@ fn run_with(
                     bind::rename_columns(&mut columns, &cte.columns, &cte.name)?;
                 }
                 state.ctes.borrow_mut().insert(id.0, Rc::new(r.rows));
-                let collations = r.columns.iter().map(|c| c.collation).collect();
-                let typmods = r.columns.iter().map(|c| c.known_typmod()).collect();
-                CteBinding { name: cte.name.clone(), id, columns, collations, typmods, no_returning: !r.returns_rows, transition: false }
+                CteBinding { no_returning: !r.returns_rows, ..CteBinding::new(&cte.name, id, columns, &r.columns) }
             }
             _ => {
                 let (plan, binding) = binder.bind_cte(cte, with.recursive, &ctx)?;
@@ -247,16 +245,7 @@ fn dml_binding(cte: &ir::Cte, cols: &[OutCol], binder: &Binder) -> SqlResult<Cte
     if !columns.is_empty() {
         bind::rename_columns(&mut columns, &cte.columns, &cte.name)?;
     }
-    let collations = cols.iter().map(|c| c.collation).collect();
-    Ok(CteBinding {
-        name: cte.name.clone(),
-        id: binder.fresh_id(),
-        no_returning: columns.is_empty(),
-        columns,
-        collations,
-        typmods: cols.iter().map(|c| c.known_typmod()).collect(),
-        transition: false,
-    })
+    Ok(CteBinding { no_returning: columns.is_empty(), ..CteBinding::new(&cte.name, binder.fresh_id(), columns, cols) })
 }
 
 /// Whether WITH query `name` is read by a later WITH query or by the main statement: a
