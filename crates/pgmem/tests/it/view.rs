@@ -434,6 +434,7 @@ fn a_using_column_that_create_table_as_stored_without_its_length_is_still_the_ke
          INSERT INTO q VALUES ('a', 'b');
          INSERT INTO e VALUES ('a', 'x');
          CREATE FUNCTION same(x varchar) RETURNS varchar LANGUAGE sql IMMUTABLE AS 'SELECT x';
+         CREATE FUNCTION yes() RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT true';
          CREATE FUNCTION body(x varchar) RETURNS varchar LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN x; END';
          CREATE VIEW v AS SELECT COALESCE(k, NULL) AS k FROM q;
          CREATE TABLE stored AS SELECT same(k) AS k FROM q;
@@ -447,6 +448,13 @@ fn a_using_column_that_create_table_as_stored_without_its_length_is_still_the_ke
         ("CREATE TABLE t AS SELECT s.k FROM (SELECT COALESCE(k, NULL) AS k FROM q) s", true),
         ("CREATE TABLE t AS WITH s AS (SELECT COALESCE(k, NULL) AS k FROM q) SELECT k FROM s", true),
         ("CREATE TABLE t AS SELECT CASE WHEN true THEN k ELSE other END AS k FROM q", true),
+        ("CREATE TABLE t AS SELECT CASE WHEN true THEN k END AS k FROM q", true),
+        ("CREATE TABLE t AS SELECT CASE WHEN k = '' OR 1 = 1 THEN k ELSE other END AS k FROM q", true),
+        ("CREATE TABLE t AS SELECT CASE WHEN NULL THEN other ELSE k END AS k FROM q", true),
+        ("CREATE TABLE t AS SELECT CASE WHEN k = '' THEN k WHEN true THEN k ELSE other END AS k FROM q", true),
+        ("CREATE TABLE t AS SELECT CASE WHEN yes() THEN k ELSE other END AS k FROM q", true),
+        ("CREATE TABLE t AS SELECT CASE WHEN NOT yes() THEN other ELSE k END AS k FROM q", true),
+        ("CREATE TABLE t AS SELECT s.k FROM (SELECT COALESCE(k, 'x'::varchar(10), other) AS k FROM q) s", true),
         ("CREATE TABLE t AS SELECT COALESCE(k, NULL) AS k FROM q UNION SELECT k FROM q", true),
         ("CREATE TABLE t AS SELECT (SELECT COALESCE(k, NULL) FROM q) AS k", true),
         ("CREATE TABLE t AS SELECT k FROM v", true),
@@ -459,6 +467,14 @@ fn a_using_column_that_create_table_as_stored_without_its_length_is_still_the_ke
         ("CREATE TABLE t (LIKE stored); INSERT INTO t VALUES ('a')", true),
         ("CREATE TABLE t AS SELECT same(k) AS k FROM q; ALTER TABLE t ALTER COLUMN k TYPE varchar(10)", true),
         // PostgreSQL finds no length either.
+        ("CREATE TABLE t AS SELECT COALESCE(k, '') AS k FROM q", false),
+        ("CREATE TABLE t AS SELECT COALESCE(k, NULL, '') AS k FROM q", false),
+        ("CREATE TABLE t AS SELECT COALESCE(k, other) AS k FROM q", false),
+        ("CREATE TABLE t AS SELECT COALESCE(same(k), '') AS k FROM q", false),
+        ("CREATE TABLE t AS SELECT CASE WHEN k = 'a' THEN k ELSE '' END AS k FROM q", false),
+        ("CREATE TABLE t AS SELECT CASE WHEN k = 'a' THEN k END AS k FROM q", false),
+        ("CREATE TABLE t AS SELECT CASE WHEN same(k) = 'a' THEN k ELSE other END AS k FROM q", false),
+        ("CREATE TABLE t AS SELECT CASE WHEN k = 'a' THEN other WHEN true THEN k END AS k FROM q", false),
         ("CREATE TABLE t AS SELECT same(k) AS k FROM q; ALTER TABLE t ALTER COLUMN k TYPE varchar", false),
         ("CREATE TABLE t AS SELECT same(k) AS k FROM q WITH NO DATA", false),
         ("CREATE TABLE t AS SELECT k::varchar AS k FROM q", false),

@@ -3,7 +3,7 @@
 
 use super::{Binder, Ctx, ScopeCol};
 use crate::plan::{Expr, OutCol};
-use pgmem_catalog::{ColumnDef, Oid};
+use pgmem_catalog::{ColumnDef, FunctionDef, Oid};
 use pgmem_ir as ir;
 use pgmem_types::{Type, Value};
 
@@ -18,6 +18,18 @@ pub(crate) enum Doubt {
     Planner,
     /// Its parser may have one: this is a table's column that was stored with the doubt above.
     Parser,
+}
+
+/// What PostgreSQL's planner does with a part of a `CASE` or `COALESCE` (`eval_const_expressions`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Left {
+    /// Leaves it out: a NULL in a `COALESCE`, a result whose condition is never true.
+    Out,
+    In,
+    /// Leaves out what follows it: another constant in a `COALESCE`, a result whose condition is always true.
+    Last,
+    /// One of these, by a constant that pgmem doesn't compute here: the call of a user function.
+    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,14 +89,40 @@ impl Described {
         }
     }
 
-    /// [`Described::common`] of a `CASE` or `COALESCE`, of which the planner may leave only some of `parts`.
-    pub(super) fn simplified<'t>(ty: &Type, parts: impl IntoIterator<Item = (&'t Type, Described)> + Clone) -> Described {
+    /// [`Described::common`] of all `parts` of a `CASE` or `COALESCE`. Where these have no modifier in common,
+    /// the planner finds one if those it leaves do: `left` says for each part, in the order the planner takes
+    /// them, whether it does.
+    pub(super) fn simplified<'t>(
+        ty: &Type,
+        parts: impl IntoIterator<Item = (&'t Type, Described)> + Clone,
+        left: impl Fn(usize) -> Left,
+    ) -> Described {
         let all = Described::common(ty, parts.clone());
         let may_find = |(t, part): (&Type, Described)| t == ty && (part.typmod >= 0 || part.doubt != Doubt::None);
-        if all == Described::default() && parts.into_iter().any(may_find) {
-            return Described { doubt: Doubt::Planner, ..all };
+        if all != Described::default() || !parts.clone().into_iter().any(may_find) {
+            return all;
         }
-        all
+        let found = |parts: &[(&Type, Described)]| Described::common(ty, parts.iter().copied()) != Described::default();
+        let mut kept = Vec::new();
+        for (i, part) in parts.into_iter().enumerate() {
+            match left(i) {
+                Left::Out => continue,
+                Left::In => kept.push(part),
+                Left::Last => {
+                    kept.push(part);
+                    break;
+                }
+                Left::Unknown => {
+                    // The last one if the condition is true, none if it is false.
+                    kept.push(part);
+                    if found(&kept) {
+                        break;
+                    }
+                    kept.pop();
+                }
+            }
+        }
+        if found(&kept) { Described { doubt: Doubt::Planner, ..all } } else { all }
     }
 
     /// A cast to `to` with `typmod` of a value of type `from`: the value itself when it is that already. If the
@@ -166,12 +204,50 @@ impl Binder<'_> {
     /// Whether `e` is the call of a user function whose body PostgreSQL's planner may put in its place
     /// (`inline_function`).
     fn is_inlinable(&self, e: &Expr) -> bool {
-        let Expr::Call { func, args } = e else { return false };
+        self.user_function(e).is_some_and(|f| f.language == "sql" && !f.security_definer && f.config.is_empty())
+    }
+
+    /// The user function that `e` calls.
+    fn user_function(&self, e: &Expr) -> Option<&FunctionDef> {
+        let Expr::Call { func, args } = e else { return None };
         // The function's OID is the first argument.
         let Some(Expr::Const(Value::Oid(oid))) = args.first().filter(|_| func.name == super::expr::USER_FUNCTION) else {
-            return false;
+            return None;
         };
-        self.catalog.function_by_oid(*oid).is_some_and(|f| f.language == "sql" && !f.security_definer && f.config.is_empty())
+        self.catalog.function_by_oid(*oid).map(|f| &**f)
+    }
+
+    /// What the planner does with the argument `e` of a `COALESCE`.
+    pub(super) fn argument_left(e: &Expr) -> Left {
+        match crate::fold::check_stored(e) {
+            Ok(Expr::Const(Value::Null)) => Left::Out,
+            Ok(Expr::Const(_)) => Left::Last,
+            _ => Left::In,
+        }
+    }
+
+    /// What the planner does with the result of a `CASE` for the condition `e`.
+    pub(super) fn result_left(&self, e: &Expr) -> Left {
+        match crate::fold::check_stored(e) {
+            Ok(Expr::Const(Value::Bool(true))) => Left::Last,
+            Ok(Expr::Const(_)) => Left::Out,
+            Ok(e) if self.may_be_constant(&e) => Left::Unknown,
+            _ => Left::In,
+        }
+    }
+
+    /// Whether the planner may compute `e`, which folding left: it reads no column, but a parameter or a user
+    /// function that is immutable or inlined.
+    fn may_be_constant(&self, e: &Expr) -> bool {
+        let mut found = false;
+        e.walk(&mut |x| {
+            found |= match x {
+                Expr::Param(_) => true,
+                Expr::Call { .. } => self.user_function(x).is_some_and(|f| f.volatility == 'i') || self.is_inlinable(x),
+                _ => false,
+            };
+        });
+        found && e.is_constant()
     }
 
     /// The field `name` of a value of type `row`, bound to `field`. That of the whole row of the FROM item

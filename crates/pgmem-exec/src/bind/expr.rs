@@ -1,7 +1,7 @@
 //! Expression binding.
 
 use super::collate::Collation;
-use super::describe::{Described, whole_row_item};
+use super::describe::{Described, Left, whole_row_item};
 use super::{Binder, Clause, Ctx, Level, agg_misuse, resolve_cast_type, resolve_type_name, window_misuse};
 use crate::cast::{CoercionContext, cast_context, cast_value, cast_value_ctx};
 use crate::collation::{self, Linguistic};
@@ -1417,14 +1417,15 @@ impl Binder<'_> {
         }
         let else_bound = else_result.map(|e| self.bind_expr(e, ctx)).transpose()?;
         // Without an ELSE, the result can be a NULL, which has no modifier.
-        parts.insert(0, if else_bound.is_some() { self.described.get() } else { Described::default() });
+        parts.push(if else_bound.is_some() { self.described.get() } else { Described::default() });
         // Postgres considers the ELSE result first (it heads transformCaseExpr's list).
         let mut types: Vec<Type> = else_bound.iter().map(|(_, t)| t.clone()).collect();
         types.extend(results.iter().map(|(_, t)| t.clone()));
         let branches: Vec<&ir::Expr> = else_result.into_iter().chain(whens.iter().map(|(_, t)| t)).collect();
         let t = common_of_exprs(&types, "CASE", super::expr_ref(node), &branches)?;
-        let result_types = std::iter::once(else_bound.as_ref().map_or(&t, |(_, t)| t)).chain(results.iter().map(|(_, t)| t));
-        let described = Described::simplified(&t, result_types.zip(parts));
+        let result_types = results.iter().map(|(_, t)| t).chain([else_bound.as_ref().map_or(&t, |(_, t)| t)]);
+        let left = |i: usize| conds.get(i).map_or(Left::Last, |cond| self.result_left(cond));
+        let described = Described::simplified(&t, result_types.zip(parts), left);
         let mut out_whens = Vec::new();
         for (c, (r, rt)) in conds.into_iter().zip(results) {
             out_whens.push((c, coerce(self, r, &rt, &t, CoercionContext::Implicit)?));
@@ -1640,7 +1641,10 @@ impl Binder<'_> {
                 let args =
                     bound.into_iter().map(|(e, et)| coerce(self, e, &et, &t, CoercionContext::Implicit)).collect::<SqlResult<Vec<_>>>()?;
                 let parts = types.iter().zip(parts);
-                self.described.set(if name == "coalesce" { Described::simplified(&t, parts) } else { Described::common(&t, parts) });
+                self.described.set(match name {
+                    "coalesce" => Described::simplified(&t, parts, |i| Self::argument_left(&args[i])),
+                    _ => Described::common(&t, parts),
+                });
                 let e = match name {
                     "coalesce" => Expr::Coalesce(args),
                     _ if let Some(order) = Linguistic::of(self.collation.get(), &t) => {
