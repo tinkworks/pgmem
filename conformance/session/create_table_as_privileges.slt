@@ -54,6 +54,28 @@ CREATE MATERIALIZED VIEW m2 AS SELECT b FROM t WITH NO DATA
 statement ok
 CREATE TABLE IF NOT EXISTS n1 AS SELECT b FROM t
 
+# Only a relation in the schema the table would be created in stops the statement.
+statement ok
+CREATE TEMP TABLE n (i int)
+
+statement error 42501 permission denied for table t
+CREATE TABLE IF NOT EXISTS n AS SELECT * FROM t
+
+statement ok
+CREATE TEMP TABLE IF NOT EXISTS n AS SELECT * FROM t
+
+statement ok
+DROP TABLE n; RESET ROLE; CREATE SCHEMA ctas_s; GRANT CREATE, USAGE ON SCHEMA ctas_s TO ctas_reader; SET ROLE ctas_reader; SET search_path = ctas_s, public
+
+statement error 42501 permission denied for table t
+CREATE TABLE IF NOT EXISTS n1 AS SELECT * FROM t
+
+statement ok
+CREATE TABLE IF NOT EXISTS public.n1 AS SELECT * FROM t
+
+statement ok
+RESET search_path
+
 statement ok
 RESET ROLE
 
@@ -67,4 +89,4 @@ n1
 n2
 
 statement ok
-DROP OWNED BY ctas_reader; DROP ROLE ctas_reader
+DROP OWNED BY ctas_reader; DROP ROLE ctas_reader; DROP SCHEMA ctas_s

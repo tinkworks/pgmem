@@ -1551,12 +1551,14 @@ pub(crate) fn check_statement(
 }
 
 /// The query that `CREATE TABLE ... AS` or `CREATE MATERIALIZED VIEW` runs. Not `WITH NO DATA`, which only analyzes
-/// it, nor with `IF NOT EXISTS` when there is such a relation.
+/// it, nor with `IF NOT EXISTS` when the schema it would be created in has such a relation: one that is elsewhere in the
+/// search path does not stop it.
 fn stored_result<'s>(stmt: &'s ir::Statement, catalog: &Catalog) -> Option<&'s ir::Query> {
     match stmt {
         ir::Statement::CreateTable(ct) if ct.options.with_data => {
             let query = ct.as_query.as_deref()?;
-            let exists = ct.if_not_exists && catalog.lookup_relation(&ct.name).ok().flatten().is_some();
+            let in_schema = |schema: String| catalog.relation(&schema, ct.name.base()).is_some();
+            let exists = ct.if_not_exists && catalog.creation_schema(&ct.name).is_ok_and(in_schema);
             (!exists).then_some(query)
         }
         ir::Statement::CreateView(cv) if cv.materialized && cv.with_data => Some(&cv.query),

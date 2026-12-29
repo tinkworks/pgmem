@@ -7,17 +7,17 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **21687 / 21687 records (100.0%)**.
+pgmem passes **21713 / 21713 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
 | catalog | 827 | 827 | 100.0% |
 | constraints | 498 | 498 | 100.0% |
-| ddl | 12071 | 12071 | 100.0% |
+| ddl | 12090 | 12090 | 100.0% |
 | dml | 1081 | 1081 | 100.0% |
 | functions | 1477 | 1477 | 100.0% |
 | queries | 1957 | 1957 | 100.0% |
-| session | 2038 | 2038 | 100.0% |
+| session | 2045 | 2045 | 100.0% |
 | smoke | 7 | 7 | 100.0% |
 | transactions | 569 | 569 | 100.0% |
 | types | 1162 | 1162 | 100.0% |
@@ -95,6 +95,7 @@ pgmem passes **21687 / 21687 records (100.0%)**.
 | ddl/expression_deparse.slt | 116 | 116 | 100.0% |
 | ddl/function_dependents.slt | 128 | 128 | 100.0% |
 | ddl/function_item_columns.slt | 88 | 88 | 100.0% |
+| ddl/function_one_attribute_result.slt | 19 | 19 | 100.0% |
 | ddl/function_renames.slt | 115 | 115 | 100.0% |
 | ddl/generated.slt | 23 | 23 | 100.0% |
 | ddl/identity.slt | 38 | 38 | 100.0% |
@@ -229,7 +230,7 @@ pgmem passes **21687 / 21687 records (100.0%)**.
 | session/composite_ownership.slt | 55 | 55 | 100.0% |
 | session/config_functions.slt | 45 | 45 | 100.0% |
 | session/connection_info.slt | 6 | 6 | 100.0% |
-| session/create_table_as_privileges.slt | 21 | 21 | 100.0% |
+| session/create_table_as_privileges.slt | 28 | 28 | 100.0% |
 | session/dml_privileges.slt | 53 | 53 | 100.0% |
 | session/enum_booleans.slt | 60 | 60 | 100.0% |
 | session/extensions.slt | 46 | 46 | 100.0% |
