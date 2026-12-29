@@ -839,6 +839,10 @@ impl Fields {
     }
 }
 
+fn in_range(t: &i64) -> bool {
+    (MIN_TIMESTAMP..END_TIMESTAMP).contains(t)
+}
+
 impl Moment {
     /// The time of day, in microseconds.
     fn time(&self) -> i64 {
@@ -846,11 +850,20 @@ impl Moment {
         i64::from((tm.hour * 60 + tm.minute) * 60 + tm.second) * USECS_PER_SEC + i64::from(tm.micros)
     }
 
+    /// Microseconds since 2000 of the local time; `None` only on overflow.
+    fn local(&self) -> Option<i64> {
+        let days = calendar::days_from_ymd(self.tm.year, self.tm.month, self.tm.day);
+        days.checked_mul(USECS_PER_DAY)?.checked_add(self.time())
+    }
+
     /// Microseconds since 2000 of the time `east` seconds east of UTC; `None` outside the range of timestamps.
     fn timestamp(&self, east: i32) -> Option<i64> {
-        let days = calendar::days_from_ymd(self.tm.year, self.tm.month, self.tm.day);
-        let t = days.checked_mul(USECS_PER_DAY)?.checked_add(self.time())?.checked_sub(i64::from(east) * USECS_PER_SEC)?;
-        (MIN_TIMESTAMP..END_TIMESTAMP).contains(&t).then_some(t)
+        self.local()?.checked_sub(i64::from(east) * USECS_PER_SEC).filter(in_range)
+    }
+
+    /// The same in the session's zone. Only the UTC time has to be in range, as in `tm2timestamp`.
+    fn session_timestamp(&self) -> Option<i64> {
+        self.local().map(crate::zone::from_local).filter(in_range)
     }
 
     /// Days since 2000. `src` is for the error.
@@ -869,11 +882,10 @@ impl Moment {
 /// `to_timestamp(text, text)`: without a zone in the template, the time is in the session's.
 pub fn to_timestamp(src: &str, format: &str) -> SqlResult<i64> {
     let m = Template::parse(format, false)?.read(src)?;
-    let range = || SqlError::new(code::DATETIME_FIELD_OVERFLOW, "timestamp out of range");
-    let t = match m.zone {
-        Some(zone) => m.timestamp(zone).ok_or_else(range)?,
-        None => crate::zone::from_local(m.timestamp(0).ok_or_else(range)?),
-    };
+    let t = m
+        .zone
+        .map_or_else(|| m.session_timestamp(), |zone| m.timestamp(zone))
+        .ok_or_else(|| SqlError::new(code::DATETIME_FIELD_OVERFLOW, "timestamp out of range"))?;
     Ok(crate::typmod::round_micros(t, m.precision.unwrap_or(-1)))
 }
 

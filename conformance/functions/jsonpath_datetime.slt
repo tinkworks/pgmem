@@ -155,5 +155,33 @@ SELECT to_date('06 07', 'MM MM')
 statement error 22008 date/time field value out of range: "24:00"
 SELECT to_timestamp('24:00', 'HH24:MI')
 
+# The offset is applied before the range is checked, and a date after the last timestamp is later than all of them
+query
+SELECT jsonb_path_match_tz('"294277-01-09"', '$.datetime() > "2026-01-01 00:00:00+00".datetime()'), jsonb_path_match_tz('"2026-01-01 00:00:00+00"', '$.datetime() < "294277-01-09".datetime()'), JSON_EXISTS('"294277-01-09"', '$.datetime() ? (@ > "2026-01-01 00:00:00+00".datetime())')
+----
+jsonb_path_match_tz:bool | jsonb_path_match_tz:bool | json_exists:bool
+t | t | t
+
+statement error 22008 timestamp out of range
+SELECT to_timestamp('294276-12-31 23:00', 'YYYY-MM-DD HH24:MI')
+
+query
+SELECT to_timestamp('294276-12-31 18:59:59', 'YYYY-MM-DD HH24:MI:SS'), to_timestamp('4714-11-24 BC', 'YYYY-MM-DD BC')
+----
+to_timestamp:timestamptz | to_timestamp:timestamptz
+294276-12-31 18:59:59-05 | 4714-11-24 00:00:00-04:56:02 BC
+
+statement ok
+SET timezone = 'Asia/Tokyo'
+
+query
+SELECT to_timestamp('294277-01-01 08:00', 'YYYY-MM-DD HH24:MI'), jsonb_path_match_tz('"4714-11-24 BC"', '$.datetime("YYYY-MM-DD BC") < "4714-11-24 00:00+00 BC".datetime("YYYY-MM-DD HH24:MITZH BC")')
+----
+to_timestamp:timestamptz | jsonb_path_match_tz:bool
+294277-01-01 08:00:00+09 | t
+
+statement error 22008 timestamp out of range
+SELECT to_timestamp('4714-11-24 BC', 'YYYY-MM-DD BC')
+
 statement ok
 RESET timezone

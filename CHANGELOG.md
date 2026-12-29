@@ -34,6 +34,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - A second superuser that logs in can name the bootstrap superuser, such as `postgres`, in `CREATE SCHEMA ... AUTHORIZATION`, `OWNER TO`, `GRANT` and `SET ROLE` (#643), once that one has created a role in the database; it failed with `role "postgres" does not exist`.
 - `RowDescription` has the type modifier of `JSON_VALUE` and `JSON_QUERY` with one in `RETURNING`, such as `numeric(5,2)`, and of a field of `ROW(...)` whose item is no plain column: `(ROW(n::numeric(5,1))).f1` (#633). They were described with -1. A view's or `CREATE TABLE AS`'s column made by `JSON_VALUE` or `JSON_QUERY` keeps the modifier too.
 - PL/pgSQL: `RETURN QUERY` fails with `42804` `structure of query does not match function result type` when the number of columns, a type or a type modifier differs from the function's result (#647): `SELECT 5` in a function that returns `SETOF bigint`. pgmem converted the values. `pg_stat_activity.client_addr` is an `inet`, not `text`.
+- `to_timestamp(text, text)` without a zone in the template checks the range after it applies the session's zone (#660): west of UTC, `294276-12-31 23:00` fails with `22008` `timestamp out of range` (it gave a value past the last timestamp), and east of UTC, `294277-01-01 08:00` is accepted. A `date` after the last timestamp is later than every `timestamptz` in the `_tz` jsonpath functions and the SQL/JSON functions in every zone; west of UTC the comparison overflowed.
 
 ## [0.2.4] - 2026-12-29
 
