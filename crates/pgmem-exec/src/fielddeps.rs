@@ -2,7 +2,7 @@
 //! that attribute, so `ALTER TYPE ... DROP ATTRIBUTE` needs CASCADE for them and takes them
 //! along with it, and `RENAME ATTRIBUTE` keeps them reading it.
 
-use crate::bind::{Binder, Clause, Ctx, FunctionItems, Level, Scope, expr_key, name_key, output_name, resolve_type_name};
+use crate::bind::{AttributeUses, Binder, Clause, Ctx, FunctionItems, Level, Scope, expr_key, name_key, output_name, resolve_type_name};
 use crate::column_drop::Node;
 use crate::eval::StatementState;
 use crate::policy_refs::RuleBody;
@@ -13,6 +13,7 @@ use pgmem_catalog::{Catalog, ConstraintKind, FunctionDef, Oid, PartitionKeyPart,
 use pgmem_ir::{self as ir, Leaf, SelectItem};
 use pgmem_storage::Txn;
 use pgmem_types::{SqlResult, Type};
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -337,6 +338,51 @@ impl Rewriter for Calls<'_> {
             }
         });
     }
+}
+
+/// Collects what expressions need the attributes of composite types for.
+struct Attributes<'a> {
+    catalog: &'a Catalog,
+    /// Whether an expression without a field can have a composite value.
+    composites: bool,
+    uses: RefCell<AttributeUses>,
+}
+
+impl Rewriter for Attributes<'_> {
+    fn apply<S: Stored>(&self, stored: &mut S, bind: impl Fn(&Binder, &S) -> SqlResult<()>) {
+        let mut may_use = self.composites;
+        stored.leaves(&mut |leaf| {
+            may_use |= matches!(leaf, Leaf::Field(_) | Leaf::SetTarget(_) | Leaf::Row(..) | Leaf::Type(_));
+        });
+        if may_use {
+            self.collect(&[], |b| bind(b, stored));
+        }
+    }
+
+    fn body(&self, s: &mut ir::Statement, params: &[Type], bind: impl Fn(&Binder, &ir::Statement) -> SqlResult<()>) {
+        self.collect(params, |b| bind(b, s));
+    }
+}
+
+impl Attributes<'_> {
+    fn collect(&self, params: &[Type], bind: impl Fn(&Binder) -> SqlResult<()>) {
+        let b = Binder::new(self.catalog, params);
+        *b.attribute_uses.borrow_mut() = Some(AttributeUses::default());
+        // What was bound before an error counts.
+        let _ = b.deferring_conversions(|| bind(&b));
+        let found = b.attribute_uses.take().unwrap_or_default();
+        let mut uses = self.uses.borrow_mut();
+        uses.read.extend(found.read);
+        uses.written.extend(found.written);
+    }
+}
+
+/// What the definitions in `defs`, which are of `catalog`, need the attributes of composite and row types for.
+pub(crate) fn attribute_uses(defs: &Catalog, catalog: &Catalog) -> AttributeUses {
+    let composites = catalog.types().any(|t| matches!(t.kind, TypeDefKind::Composite { .. }));
+    let found = Attributes { catalog, composites, uses: RefCell::default() };
+    stored_exprs::changes_of(defs, catalog, &found);
+    found.uses.into_inner()
 }
 
 /// What the stored expressions that use a function or an attribute belong to.

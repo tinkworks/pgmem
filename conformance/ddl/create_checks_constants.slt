@@ -1,0 +1,120 @@
+# CREATE FUNCTION checks the defaults of its arguments and a ROW it returns, CREATE VIEW the constants of a UNION, and
+# CREATE TRIGGER its condition (#404).
+
+statement ok
+CREATE TYPE ccc_c AS (a int, b int, c int)
+
+statement ok
+CREATE TYPE ccc_e AS ENUM ('a')
+
+statement ok
+CREATE TABLE ccc_t (x ccc_c, i int, e ccc_e)
+
+statement error 22P02 malformed record literal: "(1,2)"
+CREATE FUNCTION ccc_f(x ccc_c DEFAULT '(1,2)') RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement error 42846 cannot cast type record to ccc_c
+CREATE FUNCTION ccc_f(x ccc_c DEFAULT ROW(1, 2)) RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement error 22P02 invalid input syntax for type integer: "zz"
+CREATE FUNCTION ccc_f(x int DEFAULT 'zz') RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement error 22P02 invalid input value for enum ccc_e: "zz"
+CREATE FUNCTION ccc_f(x ccc_e DEFAULT 'zz') RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement error 42804 argument of DEFAULT must be type integer, not type boolean
+CREATE FUNCTION ccc_f(x int DEFAULT true) RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement error 42703 column "zz" does not exist
+CREATE FUNCTION ccc_f(x int DEFAULT zz) RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement error 0A000 cannot use subquery in DEFAULT expression
+CREATE FUNCTION ccc_f(x int DEFAULT (SELECT 1)) RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement error 42803 aggregate functions are not allowed in DEFAULT expressions
+CREATE FUNCTION ccc_f(x int DEFAULT sum(1)) RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+# A conversion that is made when the function is called.
+statement ok
+CREATE FUNCTION ccc_f(x smallint DEFAULT 100000) RETURNS int LANGUAGE sql AS 'SELECT x'
+
+statement error 22003 smallint out of range
+SELECT ccc_f()
+
+statement ok
+CREATE FUNCTION ccc_g(x ccc_c DEFAULT ROW(1, 2, 3), y int[] DEFAULT '{4,5}', z int DEFAULT 1.5) RETURNS int LANGUAGE sql AS 'SELECT (x).c * 100 + y[2] * 10 + z'
+
+query I
+SELECT ccc_g()
+
+statement error 42846 cannot cast type record to ccc_c
+CREATE FUNCTION ccc_h() RETURNS ccc_c LANGUAGE sql RETURN ROW(1, 2)
+
+statement error 42846 cannot cast type record to ccc_c
+CREATE FUNCTION ccc_h() RETURNS SETOF ccc_c LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT ROW(1, 2); END
+
+statement ok
+CREATE FUNCTION ccc_h() RETURNS ccc_c LANGUAGE sql RETURN ROW(1, 2, 3)
+
+query T
+SELECT ccc_h()
+
+statement error 22P02 malformed record literal: "(1,2)"
+CREATE VIEW ccc_v AS SELECT x FROM ccc_t UNION ALL SELECT '(1,2)'
+
+statement error 22P02 invalid input syntax for type integer: "zz"
+CREATE VIEW ccc_v AS SELECT i FROM ccc_t UNION ALL SELECT 'zz'
+
+statement error 22P02 invalid input value for enum ccc_e: "zz"
+CREATE VIEW ccc_v AS SELECT e FROM ccc_t UNION SELECT 'zz' ORDER BY 1
+
+statement error 22P02 invalid input syntax for type integer: "zz"
+CREATE MATERIALIZED VIEW ccc_v AS SELECT i FROM ccc_t UNION ALL SELECT 'zz' WITH NO DATA
+
+statement ok
+CREATE VIEW ccc_v AS SELECT x FROM ccc_t UNION ALL SELECT '(1,2,3)'
+
+query T
+SELECT * FROM ccc_v
+
+statement ok
+CREATE FUNCTION ccc_trig() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.i := NEW.i + 1; RETURN NEW; END'
+
+statement error 42703 column "q" not found in data type ccc_c
+CREATE TRIGGER ccc_w BEFORE INSERT ON ccc_t FOR EACH ROW WHEN ((NEW.x).q = 1) EXECUTE FUNCTION ccc_trig()
+
+statement error 42703 column new.zz does not exist
+CREATE TRIGGER ccc_w BEFORE INSERT ON ccc_t FOR EACH ROW WHEN (NEW.zz = 1) EXECUTE FUNCTION ccc_trig()
+
+statement error 22P02 malformed record literal: "(1,2)"
+CREATE TRIGGER ccc_w BEFORE INSERT ON ccc_t FOR EACH ROW WHEN ('(1,2)'::ccc_c IS NULL) EXECUTE FUNCTION ccc_trig()
+
+statement error 42804 argument of WHEN must be type boolean, not type integer
+CREATE TRIGGER ccc_w BEFORE INSERT ON ccc_t FOR EACH ROW WHEN (NEW.i) EXECUTE FUNCTION ccc_trig()
+
+statement error 42883 function ccc_none(integer) does not exist
+CREATE TRIGGER ccc_w BEFORE INSERT ON ccc_t FOR EACH ROW WHEN (ccc_none(NEW.i)) EXECUTE FUNCTION ccc_trig()
+
+statement ok
+CREATE TRIGGER ccc_w1 BEFORE INSERT ON ccc_t FOR EACH ROW WHEN (NEW IS NOT NULL OR NEW.* IS NOT NULL OR (NEW.x).b = 2) EXECUTE FUNCTION ccc_trig()
+
+statement ok
+CREATE TRIGGER ccc_w2 BEFORE UPDATE ON ccc_t FOR EACH ROW WHEN (OLD.* IS DISTINCT FROM NEW.* AND OLD IS DISTINCT FROM NEW AND (NEW.x).a IN (1, 5)) EXECUTE FUNCTION ccc_trig()
+
+statement ok
+CREATE TRIGGER ccc_w3 AFTER UPDATE ON ccc_t FOR EACH ROW WHEN (NEW.tableoid = 'ccc_t'::regclass AND pg_trigger_depth() < 1 AND current_user <> '') EXECUTE FUNCTION ccc_trig()
+
+statement ok
+DROP TRIGGER ccc_w3 ON ccc_t
+
+statement ok
+CREATE TRIGGER ccc_w4 BEFORE UPDATE ON ccc_t FOR EACH STATEMENT WHEN (pg_trigger_depth() > 5) EXECUTE FUNCTION ccc_trig()
+
+statement ok
+INSERT INTO ccc_t VALUES (ROW(1, 2, 3), 1, 'a')
+
+statement ok
+UPDATE ccc_t SET i = 10
+
+query I
+SELECT i FROM ccc_t

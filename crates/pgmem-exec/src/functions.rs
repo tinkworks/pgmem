@@ -202,12 +202,11 @@ pub(crate) fn create_function(cf: &ir::CreateFunction, txn: &mut Txn, env: &Sess
                 SqlError::feature_not_supported("PL/pgSQL functions cannot accept type event_trigger")
             });
         }
-        args.push(FuncArg {
-            name: a.name.clone(),
-            ty: resolve_param_type(&catalog, &a.ty)?,
-            mode: arg_mode(a.mode),
-            default: a.default.clone(),
-        });
+        let ty = resolve_param_type(&catalog, &a.ty)?;
+        if let Some(e) = &a.default {
+            crate::bind::ddl::check_argument_default(&Binder::new(&catalog, &[]), e, &ty)?;
+        }
+        args.push(FuncArg { name: a.name.clone(), ty, mode: arg_mode(a.mode), default: a.default.clone() });
     }
     let outs: Vec<(String, Type)> = args
         .iter()
@@ -326,10 +325,14 @@ fn standard_body(body: &ir::StandardBody, def: &FunctionDef, catalog: &Catalog) 
     let mut statements = pgmem_parse::parse(body.text()).map_err(SqlError::without_position)?;
     statements.retain(|s| !matches!(s, ir::Statement::Empty));
     let (arguments, types) = standard_arguments(def);
-    for s in &mut statements {
+    let last = statements.len().saturating_sub(1);
+    for (i, s) in statements.iter_mut().enumerate() {
         crate::usertypes::canonicalize_type_names(s, catalog);
         crate::bind::in_body(Some(Rc::clone(&arguments)), || {
             analyze(s, &types, catalog)?;
+            if i == last {
+                crate::rebind::check_returned_row(&Binder::new(catalog, &types), s, &def.ret)?;
+            }
             crate::fielddeps::expand_body_stars(catalog, s, &types);
             crate::usertypes::qualify_functions(s, catalog);
             crate::usertypes::store_relations(s, catalog);
@@ -1196,6 +1199,7 @@ fn write_statement_once(
     if !matches!(stmt, ir::Statement::CreateView(cv) if !cv.materialized) {
         binder = binder.with_locker(txn.locker());
     }
+    binder.checks_constants = matches!(stmt, ir::Statement::CreateView(_));
     if ddl {
         crate::ddl_claims::lock_before(stmt, &catalog, txn, env)?;
     }

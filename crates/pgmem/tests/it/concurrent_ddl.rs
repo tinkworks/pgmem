@@ -1376,16 +1376,13 @@ fn a_query_that_reads_a_renamed_attribute_follows_it() {
         (rename, "CREATE RULE n AS ON INSERT TO tc WHERE (new.x).a > 0 DO ALSO NOTHING", rule, "true"),
         ("ALTER TABLE t RENAME COLUMN i TO w", "CREATE VIEW n AS SELECT (r).i, s FROM tr", "SELECT i::text || s FROM n", "1a"),
     ] {
-        let (stmt, commit, db, mut c) = race(&setup, create, alter, "CREATE TABLE zz_b (i int)");
+        let (stmt, commit, _db, mut c) = race(&setup, create, alter, "CREATE TABLE zz_b (i int)");
         assert_eq!(stmt.and(commit), Ok(()), "A `{create}`, B `{alter}`");
         assert_eq!(texts(&mut c, check), [expected], "A `{create}`, B `{alter}`");
-        if db.is_real_postgres() {
-            // The other way round the new object waits for the ALTER, and the old name is gone.
-            continue;
-        }
-        let (stmt, commit, _db, mut c) = race(&setup, alter, create, "CREATE TABLE zz_b (i int)");
-        assert_eq!(stmt.and(commit), Ok(()), "A `{alter}`, B `{create}`");
-        assert_eq!(texts(&mut c, check), [expected], "A `{alter}`, B `{create}`");
+        // The other way round the new object waits for the ALTER, and the old name is gone.
+        let (stmt, commit, _db, _c) = race(&setup, alter, create, "CREATE TABLE zz_b (i int)");
+        let outcome = if create.contains("(x).*") { Ok(()) } else { Err("42703".to_owned()) };
+        assert_eq!(stmt.and(commit), outcome, "A `{alter}`, B `{create}`");
     }
 }
 
@@ -1405,8 +1402,7 @@ fn a_type_named_like_an_array_type_is_not_renamed_with_the_element() {
 }
 
 /// What was made for a type as it was, and would be wrong for what it is now, is refused or follows. Each pair has
-/// the SQLSTATE of the second transaction when the change commits first, and when the new object does; 40001 is
-/// pgmem's only (PostgreSQL's change waits, or follows with the new object).
+/// the SQLSTATE of the second transaction when the change commits first, and when the new object does.
 #[test]
 fn uses_a_changed_type_breaks() {
     let real = self::setup().0.is_real_postgres();
@@ -1440,15 +1436,15 @@ fn uses_a_changed_type_breaks() {
             "",
         ),
         // An expression has the name of what is gone.
-        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW n AS SELECT (x).a FROM tc", "40001", "40001"),
-        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW n AS SELECT ((1, 2)::comp).a", "40001", "40001"),
-        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE TABLE n (x comp CHECK ((x).a > 0))", "40001", "2BP01"),
-        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW n AS SELECT (fc()).a", "40001", "40001"),
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW n AS SELECT (x).a FROM tc", "42703", "2BP01"),
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW n AS SELECT ((1, 2)::comp).a", "42846", "2BP01"),
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE TABLE n (x comp CHECK ((x).a > 0))", "42703", "2BP01"),
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW n AS SELECT (fc()).a", "42703", "2BP01"),
         (
             "ALTER TYPE comp DROP ATTRIBUTE a",
             "CREATE FUNCTION n() RETURNS bigint LANGUAGE sql RETURN (SELECT sum((x).a) FROM tc)",
-            "40001",
-            "40001",
+            "42703",
+            "2BP01",
         ),
         // A value that is not one of the new type.
         (
@@ -1459,120 +1455,104 @@ fn uses_a_changed_type_breaks() {
         ),
         ("ALTER TABLE tv ALTER v TYPE varchar(3)", "CREATE TABLE n (x tv); INSERT INTO n VALUES (ROW('abcdefgh'))", "22001", "0A000"),
         // A value written with the old number of attributes.
-        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT ROW(1, 2)::comp AS x", "40001", ""),
-        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT '{\"(1,2)\"}'::comp[] AS x", "40001", ""),
-        ("ALTER TYPE comp DROP ATTRIBUTE b", "CREATE VIEW n AS SELECT '(1,2)'::comp AS x", "40001", ""),
-        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT ROW(ROW(1, 2))::outr AS x", "40001", ""),
-        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE TABLE n (x comp DEFAULT '(1,2)')", "40001", ""),
-        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT COALESCE(x, '(1,2)') AS y FROM tc", "40001", ""),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT ROW(1, 2)::comp AS x", "42846", ""),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT '{\"(1,2)\"}'::comp[] AS x", "22P02", ""),
+        ("ALTER TYPE comp DROP ATTRIBUTE b", "CREATE VIEW n AS SELECT '(1,2)'::comp AS x", "22P02", ""),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT ROW(ROW(1, 2))::outr AS x", "42846", ""),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE TABLE n (x comp DEFAULT '(1,2)')", "22P02", ""),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT COALESCE(x, '(1,2)') AS y FROM tc", "22P02", ""),
         (
             "ALTER TYPE comp DROP ATTRIBUTE b",
             "CREATE MATERIALIZED VIEW n AS SELECT COALESCE(x, ROW(1, 2)::comp) AS y FROM tc WITH NO DATA",
-            "40001",
+            "42846",
             "",
         ),
-        ("ALTER TABLE t ADD COLUMN k int", "CREATE VIEW n AS SELECT ROW(1, 'a')::t AS x", "40001", ""),
+        ("ALTER TABLE t ADD COLUMN k int", "CREATE VIEW n AS SELECT ROW(1, 'a')::t AS x", "42846", ""),
         (
             "ALTER TYPE comp ADD ATTRIBUTE c int",
             "CREATE VIEW n AS SELECT CASE WHEN d = 3 THEN x ELSE '(1,2)' END AS y FROM tc",
-            "40001",
+            "22P02",
             "",
         ),
         (
             "ALTER TYPE comp ADD ATTRIBUTE c int",
             "CREATE VIEW n AS SELECT q.y FROM (SELECT COALESCE(x, '(1,2)') AS y FROM tc) q",
-            "40001",
+            "22P02",
             "",
         ),
         (
             "ALTER TYPE comp ADD ATTRIBUTE c int",
             "CREATE VIEW n AS WITH q(z) AS (SELECT COALESCE(x, '(1,2)') FROM tc) SELECT * FROM q",
-            "40001",
+            "22P02",
             "",
         ),
         (
             "ALTER TYPE comp ADD ATTRIBUTE c int",
             "CREATE VIEW n AS SELECT q.* FROM tc, (SELECT COALESCE(x, '(1,2)') AS y FROM tc) q",
-            "40001",
+            "22P02",
             "",
         ),
-        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT x FROM tc UNION ALL SELECT '(1,2)'", "40001", ""),
-        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT g FROM tc, unnest(ARRAY[x, '(1,2)']) g", "40001", ""),
-        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT ARRAY[x] || '{\"(1,2)\"}' AS y FROM tc", "40001", ""),
-        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT lag(x, 1, '(1,2)') OVER () AS y FROM tc", "40001", ""),
-        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE TABLE n (x comp DEFAULT ROW(1, 2))", "40001", ""),
-        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT x FROM tc UNION ALL SELECT ROW(1, 2)::comp", "40001", ""),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT x FROM tc UNION ALL SELECT '(1,2)'", "22P02", ""),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT g FROM tc, unnest(ARRAY[x, '(1,2)']) g", "22P02", ""),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT ARRAY[x] || '{\"(1,2)\"}' AS y FROM tc", "22P02", ""),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT lag(x, 1, '(1,2)') OVER () AS y FROM tc", "22P02", ""),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE TABLE n (x comp DEFAULT ROW(1, 2))", "42846", ""),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT x FROM tc UNION ALL SELECT ROW(1, 2)::comp", "42846", ""),
         // It need not be what the query returns.
-        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT x, COALESCE(x, '(1,2)')::text AS a FROM tc", "40001", ""),
-        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT x, (COALESCE(x, '(1,2)')).a AS a FROM tc", "40001", ""),
-        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT x FROM tc WHERE COALESCE(x, '(1,2)') IS NOT NULL", "40001", ""),
-        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT x FROM tc ORDER BY COALESCE(x, '(1,2)')", "40001", ""),
-        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT DISTINCT ON (COALESCE(x, '(1,2)')) x FROM tc", "40001", ""),
-        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT 1 AS one FROM tc WHERE x = '(1,2)'", "40001", "40001"),
-        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE TABLE n (i int CHECK ('(1,2)'::comp IS NOT NULL))", "40001", "40001"),
-        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE INDEX n ON u ((('(1,2)'::comp).a + i))", "40001", "40001"),
-        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE POLICY n ON u USING (i > ('(1,2)'::comp).a)", "40001", "40001"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT x, COALESCE(x, '(1,2)')::text AS a FROM tc", "22P02", ""),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT x, (COALESCE(x, '(1,2)')).a AS a FROM tc", "22P02", ""),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT x FROM tc WHERE COALESCE(x, '(1,2)') IS NOT NULL", "22P02", ""),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT x FROM tc ORDER BY COALESCE(x, '(1,2)')", "22P02", ""),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT DISTINCT ON (COALESCE(x, '(1,2)')) x FROM tc", "22P02", ""),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE TABLE n (i int CHECK ('(1,2)'::comp IS NOT NULL))", "22P02", ""),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE INDEX n ON u ((('(1,2)'::comp).a + i))", "22P02", ""),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE POLICY n ON u USING (i > ('(1,2)'::comp).a)", "22P02", ""),
         (
             "ALTER TYPE comp ADD ATTRIBUTE c int",
             "CREATE FUNCTION n(x comp DEFAULT '(1,2)') RETURNS int LANGUAGE sql AS 'SELECT 1'",
-            "40001",
-            "40001",
+            "22P02",
+            "",
         ),
-        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE FUNCTION n() RETURNS comp LANGUAGE sql RETURN ROW(1, 2)", "40001", "40001"),
-        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE DOMAIN n AS comp DEFAULT '(1,2)'", "40001", "40001"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE FUNCTION n() RETURNS comp LANGUAGE sql RETURN ROW(1, 2)", "42846", ""),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE DOMAIN n AS comp DEFAULT '(1,2)'", "22P02", ""),
         (
             "ALTER TYPE comp ADD ATTRIBUTE c int",
             "CREATE RULE n AS ON INSERT TO u WHERE NEW.i > ('(1,2)'::comp).a DO ALSO NOTHING",
-            "40001",
-            "40001",
+            "22P02",
+            "",
         ),
         // A function's body names its parameter.
-        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE FUNCTION n(c comp) RETURNS int LANGUAGE sql RETURN (c).a", "40001", "40001"),
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE FUNCTION n(c comp) RETURNS int LANGUAGE sql RETURN (c).a", "42703", "2BP01"),
         (
             "ALTER TYPE comp DROP ATTRIBUTE a",
             "CREATE FUNCTION n(c comp) RETURNS int BEGIN ATOMIC SELECT 1; SELECT (c).a; END",
-            "40001",
-            "40001",
+            "42703",
+            "2BP01",
         ),
         (
             "ALTER TYPE comp ADD ATTRIBUTE c int",
             "CREATE FUNCTION n(c comp) RETURNS comp LANGUAGE sql RETURN COALESCE(c, '(1,2)')",
-            "40001",
-            "40001",
+            "22P02",
+            "",
         ),
-        (
-            "ALTER TYPE comp ADD ATTRIBUTE c int",
-            "CREATE FUNCTION n(k int) RETURNS comp LANGUAGE sql RETURN ROW(k, 2)::comp",
-            "40001",
-            "40001",
-        ),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE FUNCTION n(k int) RETURNS comp LANGUAGE sql RETURN ROW(k, 2)::comp", "42846", ""),
         // The attribute's name is another one's now, also when it comes from `(x).*`.
         (
             "ALTER TYPE o2 DROP ATTRIBUTE p; ALTER TYPE o2 ADD ATTRIBUTE p int",
             "CREATE FUNCTION n(c o2) RETURNS int LANGUAGE sql RETURN (SELECT s.p FROM (SELECT (c).*) s)",
-            "40001",
-            "40001",
-        ),
-        (
-            "ALTER TYPE o2 DROP ATTRIBUTE p; ALTER TYPE o2 ADD ATTRIBUTE p int",
-            "CREATE DOMAIN n AS o2 CHECK ((value).p = 1)",
-            "40001",
-            "40001",
-        ),
-        (
-            "ALTER TYPE comp DROP ATTRIBUTE b; ALTER TYPE comp ADD ATTRIBUTE b int",
-            "CREATE TABLE n (x comp CHECK ((x).b = 1))",
-            "40001",
+            "",
             "2BP01",
         ),
+        ("ALTER TYPE o2 DROP ATTRIBUTE p; ALTER TYPE o2 ADD ATTRIBUTE p int", "CREATE DOMAIN n AS o2 CHECK ((value).p = 1)", "", "2BP01"),
+        ("ALTER TYPE comp DROP ATTRIBUTE b; ALTER TYPE comp ADD ATTRIBUTE b int", "CREATE TABLE n (x comp CHECK ((x).b = 1))", "", "2BP01"),
         // Each type would contain the other.
         ("ALTER TYPE comp ADD ATTRIBUTE c o2", "ALTER TYPE o2 ADD ATTRIBUTE q comp", "42P16", "42P16"),
         ("ALTER TYPE comp ADD ATTRIBUTE c o2[]", "CREATE DOMAIN n AS comp; ALTER TYPE o2 ADD ATTRIBUTE q n", "42P16", "42P16"),
         ("ALTER TYPE comp ADD ATTRIBUTE c u", "ALTER TABLE u ADD COLUMN q comp", "42P16", "42P16"),
         // A NULL has no attributes, but this one is named; `(x).*` is all of them.
-        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW n AS SELECT (NULL::comp).a AS y", "40001", "40001"),
-        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW n AS SELECT (x).* FROM tc", "40001", "40001"),
-        ("ALTER TYPE comp DROP ATTRIBUTE a, ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT (x).* FROM tc", "40001", "40001"),
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW n AS SELECT (NULL::comp).a AS y", "42703", "2BP01"),
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW n AS SELECT (x).* FROM tc", "", "2BP01"),
+        ("ALTER TYPE comp DROP ATTRIBUTE a, ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT (x).* FROM tc", "", "2BP01"),
         // The new name is taken.
         ("ALTER DOMAIN dom RENAME TO dom2", "CREATE DOMAIN dom2 AS dom", "23505", "23505"),
         (
@@ -1583,9 +1563,6 @@ fn uses_a_changed_type_breaks() {
         ),
     ] {
         for (a, b, code) in [(alter, create, after_change), (create, alter, after_create)] {
-            if code == "40001" && real {
-                continue;
-            }
             let (stmt, commit, _db, mut c) = race(TYPES, a, b, "CREATE TABLE zz_b (i int)");
             let got = stmt.and(commit).err().unwrap_or_default();
             // PostgreSQL looks for the name of a collation again after the wait.
@@ -4417,7 +4394,6 @@ fn a_new_definition_follows_an_enum_label_renamed_meanwhile() {
 #[test]
 #[rustfmt::skip]
 fn a_new_definition_follows_an_attribute_renamed_meanwhile() {
-    let rename_first = !self::setup().0.is_real_postgres();
     follows(SWAP, &[
         ("CREATE DOMAIN n AS comp CHECK ((value).a = 1)", "CHECK (((VALUE).z = 1))"),
         ("ALTER TABLE tc ADD CONSTRAINT nc CHECK ((x).a = 1)", "CHECK (((x).z = 1))"),
@@ -4442,14 +4418,14 @@ fn a_new_definition_follows_an_attribute_renamed_meanwhile() {
         ("CREATE FUNCTION n(c comp) RETURNS int LANGUAGE sql RETURN (SELECT s.a FROM (SELECT (c).*) s)", "CREATE OR REPLACE FUNCTION public.n(c comp) RETURNS integer LANGUAGE sql RETURN (SELECT s.a FROM (SELECT (n.c).z AS a, (n.c).a AS b) s)"),
         ("CREATE VIEW n AS SELECT s.a AS y FROM (SELECT (x).* FROM tc) s", "SELECT a AS y FROM ( SELECT (tc.x).z AS a, (tc.x).a AS b FROM tc) s;"),
         ("CREATE POLICY n ON tc USING ((SELECT s.a FROM (SELECT (x).*) s) = 1)", "(( SELECT s.a FROM ( SELECT (tc.x).z AS a, (tc.x).a AS b) s) = 1)"),
-    ], rename_first);
+    ], false);
     follows("ALTER TABLE t RENAME i TO z; ALTER TABLE t ADD COLUMN i int", &[
         ("CREATE TABLE n (r t CHECK ((r).i > 0))", "CHECK (((r).z > 0))"),
         ("CREATE DOMAIN n AS t CHECK ((value).i > 0)", "CHECK (((VALUE).z > 0))"),
         ("CREATE VIEW n AS SELECT (NULL::t).i AS y", "SELECT (NULL::t).z AS y;"),
         ("CREATE FUNCTION n(c t) RETURNS int LANGUAGE sql RETURN (c).i", "CREATE OR REPLACE FUNCTION public.n(c t) RETURNS integer LANGUAGE sql RETURN (c).z"),
         ("CREATE FUNCTION n(c t) RETURNS int LANGUAGE sql RETURN c.i", "CREATE OR REPLACE FUNCTION public.n(c t) RETURNS integer LANGUAGE sql RETURN (c).z"),
-    ], rename_first);
+    ], false);
 }
 
 /// Both sides renamed something the other one uses.

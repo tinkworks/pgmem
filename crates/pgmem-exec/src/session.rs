@@ -1103,6 +1103,7 @@ impl Session {
                 crate::ownership::check_ddl(stmt, txn.catalog(), &env)?;
                 let before = txn.catalog().clone();
                 let result = create_schema(cs, txn, &env, state)?;
+                crate::object_locks::after(&before, txn)?;
                 crate::ddl_claims::claim_changes(&before, txn)?;
                 return Ok(result);
             }
@@ -1112,6 +1113,7 @@ impl Session {
                 crate::ddl_claims::lock_objects(stmt, &before, txn)?;
                 let Some(new) = rename_to else { return Ok(QueryResult { tag: "ALTER SCHEMA".into(), ..Default::default() }) };
                 let result = crate::ddl::alter_schema(name, new, txn)?;
+                crate::object_locks::after(&before, txn)?;
                 crate::ddl_claims::claim_changes(&before, txn)?;
                 return Ok(result);
             }
@@ -1129,13 +1131,14 @@ impl Session {
         // generic plan locks every partition it may scan (PostgreSQL 18 `AcquireExecutorLocks`).
         let generic = self.generic_plan || env.setting("plan_cache_mode").is_some_and(|m| m.eq_ignore_ascii_case("force_generic_plan"));
         let bound = if generic { &[][..] } else { params };
-        let binder = match stmt {
+        let mut binder = match stmt {
             Statement::CreateView(cv) if !cv.materialized => Binder::new(&catalog, param_types),
             _ => Binder::new(&catalog, param_types)
                 .with_locker(txn.locker())
                 .with_bound_params(bound)
                 .with_pruning(env.setting("enable_partition_pruning").is_none_or(|v| v != "off")),
         };
+        binder.checks_constants = matches!(stmt, Statement::CreateView(_));
         binder.set_rls(crate::rls::RlsUser::from_env(&catalog, &env));
         let top = Level::new(Scope::default());
         let ctx = Ctx::new(&top);
