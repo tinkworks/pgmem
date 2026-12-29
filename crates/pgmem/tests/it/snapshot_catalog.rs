@@ -247,3 +247,58 @@ fn a_statement_that_waited_for_ddl_runs_by_the_new_definition() {
         }
     }
 }
+
+/// A stable default is evaluated once and is there for every row, also those the transaction that adds the
+/// column does not see, and those only an older snapshot sees.
+#[test]
+fn a_stable_default_reaches_rows_outside_the_snapshot() {
+    let empty = "CREATE TABLE t (i int)";
+    let row = "INSERT INTO t VALUES (1)";
+    for level in LEVELS {
+        for not_null in ["", " NOT NULL"] {
+            let add = format!("ALTER TABLE t ADD x text{not_null} DEFAULT current_setting('server_encoding')");
+            let (_db, mut a, mut b) = after(level, empty, row);
+            b.batch_execute(&format!("{add}; COMMIT")).unwrap_or_else(|e| panic!("{level}, `{add}`: {e}"));
+            assert_eq!(shown(&mut a, ALL), "1|UTF8", "{level}, `{add}`");
+
+            let (_db, _a, mut b) = after(level, &format!("{empty}; {row}"), &format!("DELETE FROM t; {add}"));
+            assert_eq!(shown(&mut b, ALL), "1|UTF8", "{level}, older snapshot, `{add}`");
+        }
+    }
+}
+
+/// PostgreSQL evaluates it without rows too, but checks one of a domain with constraints row by row.
+#[test]
+fn a_stable_default_is_evaluated_in_an_empty_table() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE DOMAIN d AS int CHECK (value > 0); CREATE TABLE t (i int); CREATE TABLE p (i int) PARTITION BY RANGE (i)")
+        .expect("setup");
+    assert_eq!(shown(&mut c, "ALTER TABLE t ADD x text DEFAULT current_setting('no.such')"), "42704");
+    assert_eq!(shown(&mut c, "ALTER TABLE p ADD x text DEFAULT current_setting('no.such')"), "");
+    assert_eq!(shown(&mut c, "ALTER TABLE t ADD x d DEFAULT -length('a')"), "");
+    c.batch_execute("INSERT INTO t VALUES (1, 1)").expect("row");
+    assert_eq!(shown(&mut c, "ALTER TABLE t ADD y d DEFAULT -length('a')"), "23514");
+    assert_eq!(shown(&mut c, "ALTER TABLE t ADD y d DEFAULT length('a')"), "");
+    assert_eq!(shown(&mut c, ALL), "1|1|1");
+}
+
+/// A longer or unlimited string type leaves the rows alone, so others' rows are no conflict.
+#[test]
+fn a_longer_string_type_commits_next_to_new_rows() {
+    let rows = "INSERT INTO t VALUES (3, 'c'); DELETE FROM t WHERE i = 2";
+    for ty in ["varchar(9)", "varchar", "text"] {
+        let alter = format!("ALTER TABLE t ALTER v TYPE {ty}");
+        check(
+            &format!("{T}; CREATE UNIQUE INDEX ON t (lower(v))"),
+            rows,
+            &[
+                (&alter, ""),
+                (ALL, "1|a 2|b"),
+                ("INSERT INTO t VALUES (4, 'd')", ""),
+                ("COMMIT", ""),
+                ("SELECT * FROM t ORDER BY 1", "1|a 3|c 4|d"),
+                ("INSERT INTO t VALUES (5, 'C')", "23505"),
+            ],
+        );
+    }
+}

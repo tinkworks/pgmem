@@ -786,13 +786,15 @@ fn scan_index_keys(
 }
 
 /// Whether PostgreSQL rewrites the table for a converted or added column (`slot` of `old`, now
-/// `column`): not for a stable default, a virtual column, or a longer or unlimited string type.
+/// `column`): not for a stable default, a virtual column, or a longer or unlimited string type. A default
+/// of a domain with constraints is checked for each row, so none fails in an empty table.
 fn rewrites_table(catalog: &Catalog, old: &TableDef, column: &ColumnDef, slot: usize, using: bool) -> bool {
     if column.generated.is_some() {
         return column.generated_kind == ir::GeneratedKind::Stored;
     }
     let Some(before) = old.columns.get(slot) else {
-        return column.default.as_ref().is_some_and(|d| bind::ddl::expr_is_volatile(catalog, d));
+        return crate::rowtype_deps::domain_has_constraints(catalog, &column.ty)
+            || column.default.as_ref().is_some_and(|d| bind::ddl::expr_is_volatile(catalog, d));
     };
     let string = |t: &Type| matches!(t, Type::Text | Type::Varchar);
     let relabels = before.ty == column.ty || (string(&before.ty) && string(&column.ty));
@@ -875,6 +877,17 @@ fn apply_validation(
                 let rules = b2.bind_row_rules(&rules_def)?;
                 (u, rules.defaults[slot].clone(), rules.generated[slot].clone())
             };
+            if !rewrites && column.generated.is_none() {
+                // The rows stay as they are, also for older snapshots. A stable default is evaluated once,
+                // whether or not this transaction sees rows; a partitioned table has none of its own.
+                if new_slot
+                    && !snapshot.is_partitioned(def.oid)
+                    && let Some(d) = &default_expr
+                {
+                    def.columns[slot].missing = eval(d, &[], &EvalCtx::new(txn, &[], env, state))?;
+                }
+                return Ok(());
+            }
             let rows = if rewrites { padded(txn.scan_to_rewrite(old.oid), old) } else { padded_rows(txn, old) };
             let mut new_values = Vec::with_capacity(rows.len());
             // Converting into a domain checks its constraints on every value.
@@ -926,10 +939,6 @@ fn apply_validation(
                 }
             }
             if new_slot && !rewrites {
-                // The rows stay as they are, also for older snapshots: a stable default is the same for each.
-                if let (None, Some(v)) = (&generated_expr, new_values.pop()) {
-                    def.columns[slot].missing = v;
-                }
                 return Ok(());
             }
             let mut i = 0;

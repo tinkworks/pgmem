@@ -49,7 +49,7 @@ fn needs_rewrite(cat: &Catalog, column: &ir::ColumnDef) -> bool {
     filled || serial || crate::bind::resolve_type_name(cat, &column.ty).is_ok_and(|(ty, _)| domain_has_constraints(cat, &ty))
 }
 
-fn domain_has_constraints(cat: &Catalog, ty: &Type) -> bool {
+pub(crate) fn domain_has_constraints(cat: &Catalog, ty: &Type) -> bool {
     let Type::Domain(oid) = ty else { return false };
     match cat.type_by_oid(*oid).map(|t| &t.kind) {
         Some(TypeDefKind::Domain { base, not_null, checks, .. }) => {
@@ -155,7 +155,7 @@ pub(crate) fn stored_in(cat: &Catalog, rowtype: Oid) -> Vec<(Oid, Vec<(usize, Ty
 }
 
 /// Rewrites the values of row type `rowtype` stored in other tables' columns ([`stored_in`]) after
-/// `change`. A statement that names the type or its table locked them before it started
+/// `change`, and the missing values that rows written before `ADD COLUMN` read. A statement that names the type or its table locked them before it started
 /// (`lock_levels::ddl_locks`), as `DROP TYPE` and `DROP COLLATION ... CASCADE` do. Another `CASCADE`
 /// that gets here locks them now; if it has to wait for rows it did not see, its COMMIT fails
 /// (`Txn::rewrite`).
@@ -170,6 +170,15 @@ pub(crate) fn rewrite_stored(txn: &mut pgmem_storage::Txn, rowtype: Oid, change:
                 }
             }
         });
+        let Some(def) = cat.table_by_oid(table) else { continue };
+        if slots.iter().all(|(slot, _)| def.columns[*slot].missing.is_null()) {
+            continue;
+        }
+        let mut changed = (**def).clone();
+        for (slot, ty) in &slots {
+            rewrite_value(&cat, ty, &mut changed.columns[*slot].missing, rowtype, change, 0);
+        }
+        txn.catalog_mut().replace_table(&def.qualified(), changed);
     }
     Ok(())
 }

@@ -1454,8 +1454,8 @@ impl Txn {
         if self.isolation == Isolation::ReadCommitted { self.scan(table) } else { self.scan_current(table) }
     }
 
-    /// [`Txn::rewrite`] where PostgreSQL keeps the rows as they are (a longer varchar, another attribute of a
-    /// composite type), so transactions with an older snapshot go on reading and updating them.
+    /// [`Txn::rewrite`] where PostgreSQL keeps the rows as they are (another attribute of a composite
+    /// type), so transactions with an older snapshot go on reading and updating them.
     pub fn relabel(&mut self, table: Oid, f: impl FnMut(&mut Row)) {
         self.replace_rows(table, true, f);
     }
