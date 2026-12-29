@@ -2401,6 +2401,9 @@ pub(super) fn map_children(e: Expr, f: &mut dyn FnMut(Expr) -> SqlResult<Expr>) 
             d.expr = f(d.expr)?;
             Expr::CoerceToDomain(d)
         }
+        Expr::JsonDefaults { call, defaults } => {
+            Expr::JsonDefaults { call: b(call, f)?, defaults: defaults.into_iter().map(&mut *f).collect::<SqlResult<Vec<_>>>()? }
+        }
     })
 }
 

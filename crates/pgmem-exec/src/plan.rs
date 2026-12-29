@@ -346,6 +346,12 @@ pub enum Expr {
     /// Coercion to a domain (`CoerceToDomain`): the value passes through after the domain's
     /// NOT NULL and CHECK constraints accept it.
     CoerceToDomain(Box<DomainCoercion>),
+    /// A `JSON_VALUE` or `JSON_QUERY` call with its `DEFAULT` expressions, ON EMPTY's and ON ERROR's (NULL
+    /// for a clause without one). They are no arguments: only the one the call needs is evaluated.
+    JsonDefaults {
+        call: Box<Expr>,
+        defaults: Vec<Expr>,
+    },
     /// Placeholder for an aggregate call while binding a grouped select list; replaced by a
     /// column reference into the aggregate's output before execution.
     AggCall(Box<AggCall>),
@@ -361,6 +367,8 @@ pub struct DomainCoercion {
     pub domain: String,
     pub not_null: bool,
     pub checks: Vec<(String, Expr)>,
+    /// The clause (`ON EMPTY`) in whose DEFAULT the coercion is: a violation is that clause's error.
+    pub json_default: Option<&'static str>,
 }
 
 impl Expr {
@@ -408,6 +416,10 @@ impl Expr {
             }
             // The CHECK expressions run against their own one-column row.
             Expr::CoerceToDomain(d) => d.expr.walk(f),
+            Expr::JsonDefaults { call, defaults } => {
+                call.walk(f);
+                defaults.iter().for_each(|d| d.walk(f));
+            }
             Expr::IsDistinct { left, right, .. } | Expr::NullIf(left, right) => {
                 left.walk(f);
                 right.walk(f);
@@ -479,6 +491,10 @@ impl Expr {
                 out.push(value);
             }
             Expr::CoerceToDomain(d) => out.push(&d.expr),
+            Expr::JsonDefaults { call, defaults } => {
+                out.push(call);
+                out.extend(defaults);
+            }
             Expr::IsDistinct { left, right, .. } | Expr::NullIf(left, right) => {
                 out.push(left);
                 out.push(right);
@@ -597,6 +613,7 @@ impl Expr {
                 d.expr = d.expr.transform(f)?;
                 Expr::CoerceToDomain(d)
             }
+            Expr::JsonDefaults { call, defaults } => Expr::JsonDefaults { call: boxed(call, f)?, defaults: vec(defaults, f)? },
         };
         f(node)
     }

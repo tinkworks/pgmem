@@ -180,6 +180,16 @@ pub fn check_constant_errors(expr: &Expr, ctx: &EvalCtx) -> SqlResult<()> {
     }
     match expr {
         Expr::Subquery { .. } | Expr::AggCall(_) | Expr::WindowCall(_) => Ok(()),
+        // The domains of a DEFAULT are checked when the call needs it.
+        Expr::JsonDefaults { call, defaults } => {
+            let has_domain = |d: &Expr| {
+                let mut found = false;
+                d.walk(&mut |e| found |= matches!(e, Expr::CoerceToDomain(_)));
+                found
+            };
+            check_constant_errors(call, ctx)?;
+            defaults.iter().filter(|d| !has_domain(d)).try_for_each(|d| check_constant_errors(d, ctx))
+        }
         _ => {
             for child in expr.children() {
                 check_constant_errors(child, ctx)?;
@@ -492,6 +502,11 @@ pub fn eval(expr: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
             check_domain(d, &v, ctx)?;
             v
         }
+        Expr::JsonDefaults { call, defaults } => {
+            let Expr::Call { func, args } = &**call else { return Err(SqlError::internal("DEFAULT without an SQL/JSON call")) };
+            let args = args.iter().map(|a| Ok(eval(a, row, ctx)?.unbounded())).collect::<SqlResult<Vec<_>>>()?;
+            crate::funcs::sqljson::with_defaults(func.name, &args, defaults, row, ctx)?
+        }
         Expr::AggCall(_) | Expr::WindowCall(_) => return Err(SqlError::internal("unresolved aggregate or window call")),
     })
 }
@@ -624,17 +639,18 @@ fn array_slice(items: &[Value], subs: &[(Option<i64>, Option<i64>, bool)]) -> Va
 /// Evaluates a predicate: true only for SQL TRUE.
 /// `ExecEvalConstraintNotNull` / `ExecEvalConstraintCheck`: a CHECK that yields NULL passes.
 fn check_domain(d: &crate::plan::DomainCoercion, v: &Value, ctx: &EvalCtx) -> SqlResult<()> {
+    let violated = |e: SqlError| match d.json_default {
+        Some(clause) => crate::funcs::sqljson::unfit(clause, "DEFAULT", e),
+        None => e,
+    };
     if d.not_null && v.is_null() {
-        return Err(SqlError::new(code::NOT_NULL_VIOLATION, format!("domain {} does not allow null values", d.domain)));
+        return Err(violated(SqlError::new(code::NOT_NULL_VIOLATION, format!("domain {} does not allow null values", d.domain))));
     }
     let one = std::slice::from_ref(v);
     for (name, check) in &d.checks {
         if matches!(eval(check, one, ctx)?, Value::Bool(false)) {
-            return Err(SqlError::new(
-                code::CHECK_VIOLATION,
-                format!("value for domain {} violates check constraint \"{name}\"", d.domain),
-            )
-            .with_constraint(name.clone()));
+            let e = SqlError::new(code::CHECK_VIOLATION, format!("value for domain {} violates check constraint \"{name}\"", d.domain));
+            return Err(violated(e.with_constraint(name.clone())));
         }
     }
     Ok(())
