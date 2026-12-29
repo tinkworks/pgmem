@@ -642,6 +642,8 @@ impl Session {
         if !std::mem::take(&mut self.pipeline) {
             return Ok(());
         }
+        // The commit may run deferred triggers, which a cancel request ends.
+        self.db.statement_started(self.backend_pid);
         self.limit_commit_waits();
         let commit = !failed || keep;
         let owed = if commit { self.run_owed().map(drop) } else { Ok(()) };
@@ -851,8 +853,12 @@ impl Session {
         // A batch or pipeline stays active until its implicit transaction ends, and a COPY FROM
         // STDIN until its data is there.
         let copies = result.as_ref().is_ok_and(|r| r.copy_in.is_some());
-        if !self.implicit_block && !self.pipeline && !copies {
-            self.publish_idle();
+        if !self.implicit_block && !copies {
+            if self.pipeline {
+                self.db.pipeline_waits(self.backend_pid);
+            } else {
+                self.publish_idle();
+            }
         }
         result
     }
@@ -948,6 +954,9 @@ impl Session {
                 Ok(r)
             }
             Err(e) => {
+                if let Some(txn) = self.txn.as_ref().filter(|_| e.code == code::QUERY_CANCELED) {
+                    txn.cancel_seen();
+                }
                 let keep = std::mem::take(&mut self.keep_on_error);
                 if (implicit && !self.implicit_block && !self.pipeline) || self.txn.is_none() {
                     if let Some(txn) = self.txn.take() {

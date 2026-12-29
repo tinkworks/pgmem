@@ -1,7 +1,7 @@
 //! Sessions that others end or interrupt (#467): `pg_terminate_backend`, `pg_cancel_backend` and
 //! `idle_in_transaction_session_timeout`.
 
-use crate::support::{RawConn, TestDb, expect_code, message, setup, text_value, texts};
+use crate::support::{RawConn, TestDb, expect_code, message, setup, text_value, texts, wait_for_end};
 use postgres::Client;
 use std::time::{Duration, Instant};
 
@@ -56,7 +56,7 @@ fn terminating_an_idle_session_releases_what_it_holds() {
     until("the lock is free", || is(&mut b, "SELECT pg_try_advisory_lock(5)"));
     b.batch_execute("SET lock_timeout = '10s'; INSERT INTO t VALUES (2); DELETE FROM t WHERE id = 1").expect("the locks are free");
     assert_eq!(texts(&mut b, "SELECT id FROM t"), [[Some("2".to_owned())]], "rolled back");
-    assert_eq!(message(&expect_code(a.batch_execute("SELECT 1"), "57P01")), TERMINATED);
+    assert_eq!(message(&expect_code(Err::<(), _>(wait_for_end(&mut a)), "57P01")), TERMINATED);
     assert!(a.is_closed());
 }
 
@@ -109,6 +109,100 @@ fn a_running_statement_is_cancelled_and_its_session_goes_on() {
         assert_eq!(raw.reply().errors, ["57014"], "{sql}");
         assert_eq!(raw.simple_query("SELECT 1"), (vec!["SELECT 1".to_owned()], vec![]));
     }
+}
+
+/// Waits until session `pid` waits for an advisory lock.
+fn wait_until_blocked(c: &mut Client, pid: i32) {
+    let sql = format!("SELECT count(*) = 1 FROM pg_locks WHERE pid = {pid} AND locktype = 'advisory' AND NOT granted");
+    until("the session waits for the lock", || is(c, &sql));
+}
+
+/// #663 review: the planner calls an immutable function, and some of its errors don't count.
+/// One request is enough all the same.
+#[test]
+fn one_cancel_ends_a_statement_whose_constants_are_folded() {
+    let (db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE t (v int); INSERT INTO t VALUES (1); SELECT pg_advisory_lock(7);
+         CREATE FUNCTION f(i int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_lock(7); RETURN i; END $$;
+         CREATE FUNCTION s() RETURNS SETOF int STABLE LANGUAGE sql AS 'SELECT f(1)'",
+    )
+    .expect("setup");
+    let mut statements = vec![
+        "WITH x AS (SELECT f(1) AS v) INSERT INTO t SELECT v FROM x",
+        "WITH x AS (SELECT f(1) AS v) SELECT v FROM x",
+        "SELECT * FROM s()",
+        // A subquery that reads a constant of the row, and a condition over a relation with a call of its own.
+        "SELECT (SELECT f(1) FROM t WHERE k.a = 1) FROM (SELECT 1 AS a) k",
+        "SELECT * FROM (SELECT f(1) AS v FROM t OFFSET 0) k WHERE v = f(2)",
+        "SELECT * FROM t JOIN (SELECT f(1) AS v FROM t OFFSET 0) k ON k.v = f(2)",
+    ];
+    if !db.is_real_postgres() {
+        // Postgres never calls f here: nothing reads the column.
+        statements.push("SELECT count(*) FROM s()");
+    }
+    for sql in statements {
+        let mut raw = RawConn::connect(&db, &mut c);
+        let pid = raw_pid(&mut raw);
+        // A lost request would show as 55P03.
+        raw.simple_query("SET lock_timeout = '5s'");
+        raw.send(Some(b'Q'), format!("{sql}\0").as_bytes());
+        wait_until_blocked(&mut c, pid);
+        assert!(is(&mut c, &format!("SELECT pg_cancel_backend({pid})")));
+        assert_eq!(raw.reply().errors, ["57014"], "{sql}");
+        assert_eq!(raw.simple_query("SELECT 1"), (vec!["SELECT 1".to_owned()], vec![]));
+    }
+    assert_eq!(text_value(&mut c, "SELECT count(*) FROM t").as_deref(), Some("1"));
+}
+
+/// #663 review: between the messages of a pipeline the session waits for its client, though its
+/// implicit transaction is open. A late request must not fail the next statement.
+#[test]
+fn a_cancel_between_the_messages_of_a_pipeline_is_ignored() {
+    let (db, mut c) = setup();
+    c.batch_execute("CREATE TABLE t (id int)").expect("setup");
+    let mut raw = RawConn::connect(&db, &mut c);
+    let pid = raw_pid(&mut raw);
+    raw.execute_unsynced("INSERT INTO t VALUES (1)");
+    raw.flush_to(b'C');
+    assert!(is(&mut c, &format!("SELECT pg_cancel_backend({pid})")));
+    std::thread::sleep(Duration::from_millis(50));
+    raw.execute_unsynced("INSERT INTO t VALUES (2)");
+    raw.send(Some(b'S'), b"");
+    let r = raw.reply();
+    assert_eq!((r.errors, r.status), (vec![], b'I'));
+    assert_eq!(text_value(&mut c, "SELECT count(*) FROM t").as_deref(), Some("2"));
+}
+
+/// The parts of a pipeline that do run something: a COPY that reads its data, and the Sync that commits.
+#[test]
+fn a_cancel_reaches_a_copy_and_the_commit_of_a_pipeline() {
+    let (db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE t (id int); SELECT pg_advisory_lock(7);
+         CREATE FUNCTION w() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_lock(7); RETURN NULL; END $$;
+         CREATE CONSTRAINT TRIGGER w AFTER INSERT ON t DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION w()",
+    )
+    .expect("setup");
+    let mut raw = RawConn::connect(&db, &mut c);
+    let pid = raw_pid(&mut raw);
+    let cancel = format!("SELECT pg_cancel_backend({pid})");
+    raw.execute_unsynced("COPY t FROM STDIN");
+    raw.flush_to(b'G');
+    assert!(is(&mut c, &cancel));
+    std::thread::sleep(Duration::from_millis(50));
+    raw.send(Some(b'd'), b"1\n");
+    raw.send(Some(b'c'), b"");
+    raw.send(Some(b'S'), b"");
+    assert_eq!(raw.reply().errors, ["57014"]);
+    raw.simple_query("SET lock_timeout = '5s'");
+    raw.execute_unsynced("INSERT INTO t VALUES (1)");
+    raw.flush_to(b'C');
+    raw.send(Some(b'S'), b"");
+    wait_until_blocked(&mut c, pid);
+    assert!(is(&mut c, &cancel));
+    assert_eq!(raw.reply().errors, ["57014"]);
+    assert_eq!(text_value(&mut c, "SELECT count(*) FROM t").as_deref(), Some("0"));
 }
 
 #[test]
@@ -285,7 +379,36 @@ fn a_session_of_another_database_can_be_ended() {
     expect_code(c.batch_execute(&format!("DROP DATABASE {name}")), "55006");
     assert!(is(&mut c, &format!("SELECT pg_terminate_backend({pid}, 20000)")));
     c.batch_execute(&format!("DROP DATABASE {name}")).expect("nobody is connected");
-    expect_code(other.batch_execute("SELECT 1"), "57P01");
+    expect_code(Err::<(), _>(wait_for_end(&mut other)), "57P01");
+}
+
+/// #663 review: pgmem keeps the roles of each database apart. One that only the other database has is
+/// no superuser there.
+#[test]
+fn a_role_of_another_database_is_looked_up_there() {
+    let (db, mut c) = setup();
+    let name = text_value(&mut c, "SELECT current_database()").expect("name");
+    let (other_db, me, theirs) = (format!("sig_{name}"), format!("sig_me_{name}"), format!("sig_theirs_{name}"));
+    c.batch_execute(&format!("CREATE ROLE {me} LOGIN; GRANT pg_signal_backend TO {me}")).expect("role");
+    c.batch_execute(&format!("CREATE DATABASE {other_db}")).expect("create");
+    let connect = |user: Option<&str>, dbname: Option<&str>| {
+        let mut config: postgres::Config = db.conninfo().parse().expect("conninfo");
+        user.map(|u| config.user(u));
+        dbname.map(|d| config.dbname(d));
+        config.connect(postgres::NoTls).expect("connect")
+    };
+    let mut admin = connect(None, Some(&other_db));
+    admin.batch_execute(&format!("CREATE ROLE {theirs} LOGIN")).expect("role");
+    let mut target = connect(Some(&theirs), Some(&other_db));
+    let (admin_pid, pid) = (pid_of(&mut admin), pid_of(&mut target));
+    let mut a = connect(Some(&me), None);
+    expect_code(a.batch_execute(&format!("SELECT pg_cancel_backend({admin_pid})")), "42501");
+    assert!(is(&mut a, &format!("SELECT pg_cancel_backend({pid})")));
+    assert!(is(&mut a, &format!("SELECT pg_terminate_backend({pid}, 20000)")));
+    admin.batch_execute(&format!("DROP ROLE {theirs}")).expect("drop");
+    drop((a, admin, target));
+    until("the database is free", || c.batch_execute(&format!("DROP DATABASE IF EXISTS {other_db}")).is_ok());
+    until("the role is free", || c.batch_execute(&format!("DROP ROLE IF EXISTS {me}")).is_ok());
 }
 
 /// The in-process API: no connection tells the session, so its next call does.

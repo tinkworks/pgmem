@@ -497,6 +497,11 @@ impl Database {
         self.waits.statement_started(pid);
     }
 
+    /// Session `pid` waits for the next message of a pipeline: a cancel request is not for it.
+    pub fn pipeline_waits(&self, pid: i32) {
+        self.waits.pipeline_waits(pid);
+    }
+
     /// Session `pid` waits for its client.
     pub fn statement_ended(&self, pid: i32) {
         self.waits.statement_ended(pid);
@@ -2419,6 +2424,11 @@ impl Txn {
     /// for long; it costs an atomic load while nobody asks anything.
     pub fn check_interrupts(&self) -> SqlResult<()> {
         self.db.waits.interrupted(self.pid)
+    }
+
+    /// The error of a cancel request was caught, or ended the statement: the session goes on.
+    pub fn cancel_seen(&self) {
+        self.db.waits.cancel_seen(self.pid);
     }
 
     /// Whether the row version this transaction sees is still the latest committed one (or

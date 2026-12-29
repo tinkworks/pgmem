@@ -114,8 +114,12 @@ impl Ending {
 /// A session, and what others asked of it.
 #[derive(Debug, Default)]
 struct Backend {
-    /// A statement runs. A cancel request reaches no other session.
+    /// A statement runs, or the implicit transaction of a pipeline is open: the session ends itself.
     running: bool,
+    /// It runs something that a cancel request is for. Not between two messages of a pipeline.
+    cancellable: bool,
+    /// The statement must end. This stays set until it has, or an `EXCEPTION` block caught the error:
+    /// some errors of constants don't count for the planner, and this one must not get lost there.
     cancel: bool,
     /// The session must end. This stays set.
     ending: Option<Ending>,
@@ -336,7 +340,8 @@ impl WaitGraph {
     }
 
     fn count_requests(&self, st: &GraphState) {
-        let asked = st.backends.values().filter(|b| b.cancel || b.ending.is_some()).count();
+        // One that has ended runs nothing that could ask, however long its owner keeps it.
+        let asked = st.backends.values().filter(|b| b.cancel || (b.running && b.ending.is_some())).count();
         self.requests.store(asked, Ordering::Release);
     }
 
@@ -359,19 +364,31 @@ impl WaitGraph {
         self.with_backend(pid, |b| b.transaction = transaction);
     }
 
-    /// `pid` runs a statement: until [`WaitGraph::statement_ended`] a cancel request reaches it.
+    /// `pid` runs a statement: until [`WaitGraph::statement_ended`] or
+    /// [`WaitGraph::pipeline_waits`] a cancel request reaches it.
     pub(crate) fn statement_started(&self, pid: i32) {
-        self.with_backend(pid, |b| b.running = true);
+        self.with_backend(pid, |b| (b.running, b.cancellable) = (true, true));
+    }
+
+    /// `pid` waits for the next message of a pipeline, whose transaction stays open. Postgres ignores
+    /// a cancel request while it reads a command.
+    pub(crate) fn pipeline_waits(&self, pid: i32) {
+        self.with_backend(pid, |b| (b.cancellable, b.cancel) = (false, false));
+    }
+
+    /// The error of `pid`'s cancel request has ended its statement, or was caught.
+    pub(crate) fn cancel_seen(&self, pid: i32) {
+        self.with_backend(pid, |b| b.cancel = false);
     }
 
     /// `pid` waits for its client. A cancel request its statement did not see is forgotten.
     pub(crate) fn statement_ended(&self, pid: i32) {
-        self.with_backend(pid, |b| (b.running, b.cancel) = (false, false));
+        self.with_backend(pid, |b| (b.running, b.cancellable, b.cancel) = (false, false, false));
     }
 
     /// Asks `pid`'s statement, if one runs, to end with `57014`. False when `pid` is no session.
     pub(crate) fn request_cancel(&self, pid: i32) -> bool {
-        self.with_backend(pid, |b| b.cancel |= b.running).is_some()
+        self.with_backend(pid, |b| b.cancel |= b.cancellable).is_some()
     }
 
     /// Asks `pid` to end. None when it is no session, or has ended already.
@@ -388,15 +405,15 @@ impl WaitGraph {
         self.lock().backends.get(&pid).and_then(|b| b.ending)
     }
 
-    /// Fails when `pid` was asked to end (each time) or to cancel its statement (once): Postgres'
-    /// `CHECK_FOR_INTERRUPTS`.
+    /// Fails when `pid` was asked to end or to cancel its statement (until
+    /// [`WaitGraph::cancel_seen`]): Postgres' `CHECK_FOR_INTERRUPTS`.
     pub(crate) fn interrupted(&self, pid: i32) -> SqlResult<()> {
         if self.requests.load(Ordering::Acquire) == 0 {
             return Ok(());
         }
         let asked = |b: &mut Backend| match b.ending {
             Some(why) => Err(why.error()),
-            None if std::mem::take(&mut b.cancel) => Err(SqlError::new(code::QUERY_CANCELED, "canceling statement due to user request")),
+            None if b.cancel => Err(SqlError::new(code::QUERY_CANCELED, "canceling statement due to user request")),
             None => Ok(()),
         };
         self.with_backend(pid, asked).unwrap_or(Ok(()))
@@ -767,12 +784,31 @@ mod tests {
         g.statement_started(1);
         assert_eq!(g.interrupted(1), Ok(()), "it was idle when the request came");
         assert!(g.request_cancel(1));
-        assert_eq!(code_of(g.interrupted(1)), Some(code::QUERY_CANCELED));
+        for _ in 0..2 {
+            assert_eq!(code_of(g.interrupted(1)), Some(code::QUERY_CANCELED), "until the statement has ended");
+        }
+        g.cancel_seen(1);
         assert_eq!(g.interrupted(1), Ok(()), "one request, one error");
         assert!(g.request_cancel(1));
         g.statement_ended(1);
         g.statement_started(1);
         assert_eq!(g.interrupted(1), Ok(()), "the next statement starts clean");
+    }
+
+    #[test]
+    fn between_the_messages_of_a_pipeline_a_session_can_be_ended_and_not_cancelled() {
+        let g = WaitGraph::default();
+        g.session_started(1);
+        g.statement_started(1);
+        g.request_cancel(1);
+        g.pipeline_waits(1);
+        g.request_cancel(1);
+        g.statement_started(1);
+        assert_eq!(g.interrupted(1), Ok(()));
+        g.pipeline_waits(1);
+        let r = g.request_end(1, Ending::Administrator).expect("a session");
+        assert!(!r.idle, "its transaction is its own to end");
+        assert_eq!(code_of(g.interrupted(1)), Some(code::ADMIN_SHUTDOWN));
     }
 
     #[test]
@@ -804,6 +840,7 @@ mod tests {
         }
         g.statement_ended(1);
         assert_eq!(g.live_sessions(), 0);
+        assert_eq!(g.requests.load(Ordering::Relaxed), 0, "the others need not look");
         assert!(g.request_end(1, Ending::Administrator).is_none(), "it has ended");
         g.session_started(2);
         g.transaction_started(2, 8);

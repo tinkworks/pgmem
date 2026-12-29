@@ -585,7 +585,10 @@ body.
   over because of another transaction's change, before each PL/pgSQL statement, and between the rows of
   filters, projections, joins and aggregates. A builtin that computes for long, such as
   `generate_series` over millions, or a sort, runs to its end first. `statement_timeout` ends
-  only a statement that waits, sleeps or starts over.
+  only a statement that waits, sleeps or starts over. The flag stays until the statement has ended or
+  an `EXCEPTION` block caught the error, so folding, which leaves out some errors of constants, can't lose it.
+  Between two messages of a pipeline the session waits for its client, and a request is ignored as in Postgres,
+  though the implicit transaction is open; a COPY that waits for its data and the commit at Sync are cancelled.
 - Ending a session (`Database::end_session`): `pg_terminate_backend`, `DROP DATABASE ... WITH (FORCE)`
   and `idle_in_transaction_session_timeout` set a flag that stays, so no statement of the session starts
   any more, and an `EXCEPTION` block that catches the error meets it again. An idle session's

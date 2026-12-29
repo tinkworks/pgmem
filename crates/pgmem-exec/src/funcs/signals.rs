@@ -39,8 +39,9 @@ fn target(pid: i32, what: &Request, ctx: &EvalCtx) -> SqlResult<Option<Arc<Datab
     if crate::roles::is_superuser(catalog, ctx.env, &me) {
         return Ok(Some(db));
     }
-    // A login name without a role row is the bootstrap superuser.
-    let detail = if catalog.role(&user).is_none_or(|r| r.superuser) {
+    // Each database has its own roles. A login name without a role row is the bootstrap superuser.
+    let theirs = (!Arc::ptr_eq(&db, ctx.txn.database())).then(|| db.current());
+    let detail = if theirs.as_ref().map_or(catalog, |d| &*d.catalog).role(&user).is_none_or(|r| r.superuser) {
         what.of_superuser
     } else if !catalog.roles_of(&me).iter().any(|r| *r == user || r == "pg_signal_backend") {
         what.of_other
