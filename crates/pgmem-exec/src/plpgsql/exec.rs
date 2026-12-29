@@ -89,6 +89,8 @@ pub struct Interp<'x, 'b, 'a> {
     /// The transition tables a trigger function's statements may read.
     pub transitions: crate::transition::TransitionTables,
     vars: Vec<Var>,
+    /// What the function returns, for RETURN QUERY (None in a trigger function or a DO block).
+    pub returns: Option<&'x pgmem_catalog::FuncReturn>,
     /// The function returns a set (RETURN NEXT / RETURN QUERY accumulate here).
     pub set: Vec<Row>,
     pub result: Option<Value>,
@@ -554,6 +556,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
             exec,
             transitions: Rc::new([]),
             vars,
+            returns: None,
             set: Vec::new(),
             result: None,
             result_row: None,
@@ -698,11 +701,12 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
 
     /// Runs one SQL statement (variables substituted).
     fn run_sql(&mut self, text: &str) -> SqlResult<crate::session::QueryResult> {
-        self.run_text(text, false)
+        Ok(self.run_text(text, false)?.0)
     }
 
-    /// [`Self::run_sql`]; `expression`: the statement is `SELECT` and an expression of the function.
-    fn run_text(&mut self, text: &str, expression: bool) -> SqlResult<crate::session::QueryResult> {
+    /// [`Self::run_sql`], with the types of the variables in the statement; `expression`: it is `SELECT` and an
+    /// expression of the function.
+    fn run_text(&mut self, text: &str, expression: bool) -> SqlResult<(crate::session::QueryResult, Vec<Type>)> {
         let (sql, types, values) = self.substitute(text)?;
         let mut stmts = pgmem_parse::parse(&sql)?;
         if stmts.len() != 1 {
@@ -711,7 +715,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
         let stmt = stmts.remove(0);
         let r = self.exec.plpgsql_statement(Rc::clone(&self.transitions), expression, &stmt, &types, &values)?;
         self.row_count = row_count(&r);
-        Ok(r)
+        Ok((r, types))
     }
 
     /// CALL: the procedure's output arguments are assigned to the variables passed for them.
@@ -748,7 +752,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
 
     /// Evaluates an expression: its value and type.
     fn eval_typed(&mut self, expr: &str) -> SqlResult<(Value, Type)> {
-        let r = self.run_text(&format!("SELECT {expr}"), true)?;
+        let (r, _) = self.run_text(&format!("SELECT {expr}"), true)?;
         let ty = r.columns.first().map_or(Type::Unknown, |c| c.ty.clone());
         if r.columns.len() > 1 {
             return Err(SqlError::syntax(format!("query \"SELECT {expr}\" returned {} columns", r.columns.len())));
@@ -1120,7 +1124,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
                 return Ok(flow);
             }
             Stmt::ForQuery { label, targets, query, body } => {
-                let r = self.run_query(query)?;
+                let (r, _) = self.run_query(query)?;
                 let cols: Vec<(String, Type)> = r.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect();
                 let mut found = false;
                 for row in r.rows {
@@ -1193,7 +1197,10 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
                 self.set.push(row);
             }
             Stmt::ReturnQuery(q) => {
-                let r = self.run_query(q)?;
+                let (r, variables) = self.run_query(q)?;
+                if let Some(ret) = self.returns.filter(|_| r.returns_rows) {
+                    super::returned::check(ret, &r.columns, &variables)?;
+                }
                 self.set_found(!r.rows.is_empty());
                 self.set.extend(r.rows);
             }
@@ -1303,12 +1310,13 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
         self.assign_row(targets, cols, Some(row))
     }
 
-    fn run_query(&mut self, q: &Query) -> SqlResult<crate::session::QueryResult> {
+    /// The rows of `q`, and the types of the variables in it (the `USING` values of `EXECUTE` are none).
+    fn run_query(&mut self, q: &Query) -> SqlResult<(crate::session::QueryResult, Vec<Type>)> {
         match q {
-            Query::Static(sql) => self.run_sql(sql),
+            Query::Static(sql) => self.run_text(sql, false),
             Query::Dynamic { sql, using } => {
                 let text = display(&self.eval(sql)?)?;
-                self.run_dynamic(&text, using)
+                Ok((self.run_dynamic(&text, using)?, Vec::new()))
             }
         }
     }

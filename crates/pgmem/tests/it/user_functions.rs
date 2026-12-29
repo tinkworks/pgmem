@@ -824,3 +824,29 @@ fn drop_function_leaves_what_calls_a_namesake_postgres_has_too() {
     .expect("drop");
     assert_eq!(texts(&mut c, "SELECT conname::text FROM pg_constraint WHERE conname = 'ck'"), [[Some("ck".to_owned())]]);
 }
+
+#[test]
+fn return_query_says_which_column_does_not_match() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TYPE rq AS (a int, b varchar(5));
+         CREATE FUNCTION rq_xid() RETURNS SETOF xid LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT 5; END $$;
+         CREATE FUNCTION rq_second() RETURNS TABLE (x int, y text) LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT 5, 6; END $$;
+         CREATE FUNCTION rq_modifier() RETURNS SETOF rq LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT 5, 'q'::varchar(3); END $$;
+         CREATE FUNCTION rq_count() RETURNS TABLE (x int, y text) LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT 5; END $$",
+    )
+    .expect("functions");
+    for (function, detail) in [
+        ("rq_xid", "Returned type integer does not match expected type xid in column \"\" (position 1)."),
+        ("rq_second", "Returned type integer does not match expected type text in column \"y\" (position 2)."),
+        (
+            "rq_modifier",
+            "Returned type character varying(3) does not match expected type character varying(5) in column \"b\" (position 2).",
+        ),
+        ("rq_count", "Number of returned columns (1) does not match expected column count (2)."),
+    ] {
+        let e = expect_code(c.batch_execute(&format!("SELECT * FROM {function}()")), "42804");
+        assert_eq!(crate::support::message(&e), "structure of query does not match function result type", "{function}");
+        assert_eq!(e.as_db_error().and_then(|d| d.detail()), Some(detail), "{function}");
+    }
+}
