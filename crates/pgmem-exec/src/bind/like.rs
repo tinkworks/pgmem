@@ -134,7 +134,6 @@ fn copy_columns(
         let mut col = ColumnDef::new(c.name.clone(), c.ty.clone());
         col.typmod = c.typmod;
         col.typmod_unknown = c.typmod_unknown;
-        col.planned_typmod = c.planned_typmod;
         col.collation = c.collation;
         if c.not_null {
             col.not_null = true;

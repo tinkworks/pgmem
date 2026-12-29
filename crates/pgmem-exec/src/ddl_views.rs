@@ -81,52 +81,15 @@ fn query_columns(
             return Err(SqlError::new(code::DUPLICATE_COLUMN, format!("column \"{name}\" specified more than once")));
         }
         let mut col = ColumnDef::new(name, ty);
-        col.typmod = typmod;
-        (col.typmod_unknown, col.planned_typmod) = match c.doubt {
-            Doubt::Parser(found) if typmod < 0 => (true, found),
-            Doubt::Planner(found) if typmod < 0 && planned => (true, found),
-            _ => (false, None),
+        (col.typmod, col.typmod_unknown) = match c.doubt {
+            Doubt::Planner(Some(found)) if typmod < 0 && planned => (found, false),
+            Doubt::Planner(None) => (typmod, typmod < 0 && planned),
+            Doubt::Parser => (typmod, typmod < 0),
+            _ => (typmod, false),
         };
         columns.push(col);
     }
     Ok(columns)
-}
-
-/// Leaves the constant NULLs out of each `COALESCE` that makes a column of `query`. PostgreSQL's planner
-/// does, and `CREATE TABLE AS` with data takes the columns' type modifiers from the plan: `COALESCE(k, NULL)`
-/// keeps the length of `k` there, but not in a view, a materialized view or `WITH NO DATA`.
-fn drop_null_arguments(query: &mut ir::Query) {
-    fn is_null(e: &ir::Expr) -> bool {
-        match e {
-            ir::Expr::Literal(ir::Literal::Null) => true,
-            ir::Expr::Cast { expr, .. } => is_null(expr),
-            _ => false,
-        }
-    }
-    fn simplify(e: &mut ir::Expr) {
-        match e {
-            ir::Expr::Function(call) if matches!(call.name.0.as_slice(), [name] if name == "coalesce") => {
-                if !call.args.iter().all(is_null) {
-                    call.args.retain(|a| !is_null(a));
-                }
-                call.args.iter_mut().for_each(simplify);
-            }
-            ir::Expr::Case { whens, else_result, .. } => {
-                whens.iter_mut().for_each(|(_, result)| simplify(result));
-                if let Some(e) = else_result {
-                    simplify(e);
-                }
-            }
-            _ => {}
-        }
-    }
-    if let ir::SetExpr::Select(select) = &mut query.body {
-        for item in &mut select.projection {
-            if let ir::SelectItem::Expr { expr, .. } = item {
-                simplify(expr);
-            }
-        }
-    }
 }
 
 /// Creates the table for a query result and fills it (`with_data`); returns the row count.
@@ -153,17 +116,11 @@ fn create_from_query(
     }
     let search_path = binder.catalog.resolved_search_path();
     let mut stored = query.clone();
-    crate::fielddeps::expand_stars(binder.catalog, &mut stored);
+    crate::fielddeps::expand_statement_stars(binder.catalog, &mut stored);
     // A transition table hides a table of its name.
     crate::usertypes::store_relations_except(&mut stored, binder.catalog, crate::transition::is_visible);
     let from_plan = with_data && !matview;
-    let types = if from_plan {
-        let mut planned = stored.clone();
-        drop_null_arguments(&mut planned);
-        bind::stored_column_types(binder.catalog, &planned, &search_path, &bound.columns, &binder.transitions)
-    } else {
-        bind::stored_column_types(binder.catalog, &stored, &search_path, &bound.columns, &binder.transitions)
-    };
+    let types = bind::stored_column_types(binder.catalog, &stored, &search_path, &bound.columns, &binder.transitions);
     let columns = query_columns(names, &bound.columns, types, from_plan)?;
     crate::ownership::check_column_types(binder.catalog, env, &bound.columns)?;
     let rows = if with_data { run_query(bound.rel, &EvalCtx::new(txn, &[], env, state))? } else { Vec::new() };

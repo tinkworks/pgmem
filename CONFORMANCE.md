@@ -7,13 +7,13 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **22099 / 22099 records (100.0%)**.
+pgmem passes **22157 / 22157 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
 | catalog | 827 | 827 | 100.0% |
 | constraints | 538 | 538 | 100.0% |
-| ddl | 12238 | 12238 | 100.0% |
+| ddl | 12296 | 12296 | 100.0% |
 | dml | 1118 | 1118 | 100.0% |
 | functions | 1601 | 1601 | 100.0% |
 | queries | 1957 | 1957 | 100.0% |
@@ -136,6 +136,7 @@ pgmem passes **22099 / 22099 records (100.0%)**.
 | ddl/sequence_state.slt | 74 | 74 | 100.0% |
 | ddl/sequences.slt | 34 | 34 | 100.0% |
 | ddl/set_schema_type_names.slt | 26 | 26 | 100.0% |
+| ddl/star_and_case_columns.slt | 58 | 58 | 100.0% |
 | ddl/statistics.slt | 50 | 50 | 100.0% |
 | ddl/temp_schema.slt | 4 | 4 | 100.0% |
 | ddl/text_search.slt | 53 | 53 | 100.0% |
@@ -185,7 +186,7 @@ pgmem passes **22099 / 22099 records (100.0%)**.
 | functions/inlined_bodies.slt | 104 | 104 | 100.0% |
 | functions/inlined_calls.slt | 124 | 124 | 100.0% |
 | functions/json.slt | 89 | 89 | 100.0% |
-| functions/jsonpath_datetime.slt | 41 | 41 | 100.0% |
+| functions/jsonpath_datetime.slt | 42 | 42 | 100.0% |
 | functions/math.slt | 62 | 62 | 100.0% |
 | functions/plpgsql_into_no_row.slt | 27 | 27 | 100.0% |
 | functions/plpgsql_return_query.slt | 39 | 39 | 100.0% |

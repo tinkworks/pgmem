@@ -878,6 +878,14 @@ pub(crate) fn expand_stars(catalog: &Catalog, q: &mut ir::Query) {
     expand_stars_in(q, |q| Binder::new(catalog, &[]).function_items(q));
 }
 
+/// [`expand_stars`] in the query of a `CREATE TABLE AS`, which may read the transition tables of a trigger function.
+pub(crate) fn expand_statement_stars(catalog: &Catalog, q: &mut ir::Query) {
+    expand_stars_in(q, |q| {
+        let b = Binder::new(catalog, &[]);
+        b.function_items_in(q, &b.statement_ctx(&Level::new(Scope::default())))
+    });
+}
+
 /// [`expand_stars`] in the subqueries of `e`, a policy's expression on a table with the columns of `scope`.
 pub(crate) fn expand_policy_stars(catalog: &Catalog, scope: &Scope, e: &mut ir::Expr) {
     expand_stars_in(e, |e| {
@@ -940,6 +948,10 @@ fn expand_stars_in<S: Stored>(stored: &mut S, fields: impl FnOnce(&mut S) -> Fun
             .map(|i| match i {
                 SelectItem::FieldStar(e) => fields.get(&expr_key(e)).map(|cols| cols.iter().map(|c| c.name.clone()).collect()),
                 _ => None,
+            })
+            // The columns of a subquery can share a name, which then stands for none of them. Its star stays.
+            .map(|names: Option<Vec<String>>| {
+                names.filter(|names| names.iter().collect::<std::collections::HashSet<_>>().len() == names.len())
             })
             .collect();
         for (item, names) in std::mem::take(items).into_iter().zip(names) {
