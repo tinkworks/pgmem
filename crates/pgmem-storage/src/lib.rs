@@ -18,6 +18,7 @@
 
 pub mod activity;
 pub mod advisory;
+mod idle;
 mod lineage;
 pub mod locks;
 pub mod notify;
@@ -25,13 +26,13 @@ pub mod wait;
 
 pub use locks::Claim;
 pub use notify::{Notification, NotifyHub};
-pub use wait::WaitLimits;
+pub use wait::{Ending, WaitLimits};
 
 use pgmem_catalog::{Catalog, FunctionRename, Oid, SchemaRename, SequenceDef, TableDef};
 use pgmem_types::{GroupKey, SqlError, SqlResult, Value, code};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 
 pub type RowId = u64;
@@ -220,7 +221,6 @@ const FIRST_BACKEND_PID: i32 = 10_000;
 pub struct Database {
     databases: DatabaseRegistry,
     next_database_oid: Arc<AtomicU32>,
-    live_sessions: AtomicUsize,
     dropped: AtomicBool,
     state: RwLock<Arc<DbState>>,
     commit_lock: Mutex<()>,
@@ -233,6 +233,8 @@ pub struct Database {
     locks: Arc<locks::LockTable>,
     /// Who waits for whom, for deadlock detection.
     waits: wait::WaitGraph,
+    /// When sessions idle in a transaction end.
+    idle: idle::IdleTimer,
     next_txn_id: AtomicU64,
     /// Bumped by every commit that wrote something.
     commit_seq: AtomicU64,
@@ -305,7 +307,6 @@ impl Database {
         Database {
             databases,
             next_database_oid,
-            live_sessions: AtomicUsize::new(0),
             dropped: AtomicBool::new(false),
             state: RwLock::new(Arc::new(DbState { catalog: Arc::new(Catalog::new()), ..Default::default() })),
             commit_lock: Mutex::new(()),
@@ -317,6 +318,7 @@ impl Database {
             activity: activity::Activity::default(),
             locks,
             waits,
+            idle: idle::IdleTimer::default(),
             next_txn_id: AtomicU64::new(1),
             commit_seq: AtomicU64::new(0),
             ssi: Mutex::new(Ssi::default()),
@@ -390,6 +392,9 @@ impl Database {
     pub fn drop_database(&self, name: &str) -> Option<Arc<Database>> {
         let (_, db) = self.databases.write().unwrap_or_else(PoisonError::into_inner).remove(name)?;
         db.dropped.store(true, Ordering::Release);
+        for session in db.activity.snapshot() {
+            db.end_session(session.pid, Ending::Administrator);
+        }
         Some(db)
     }
 
@@ -397,13 +402,14 @@ impl Database {
         self.dropped.load(Ordering::Acquire)
     }
     pub fn live_sessions(&self) -> usize {
-        self.live_sessions.load(Ordering::Acquire)
+        self.waits.live_sessions()
     }
-    pub fn session_started(&self) {
-        self.live_sessions.fetch_add(1, Ordering::AcqRel);
+    pub fn session_started(&self, pid: i32) {
+        self.waits.session_started(pid);
     }
-    pub fn session_ended(&self) {
-        self.live_sessions.fetch_sub(1, Ordering::AcqRel);
+    pub fn session_ended(&self, pid: i32) {
+        self.stop_idle_timer(pid);
+        self.waits.session_ended(pid);
     }
 
     /// An independent copy of the committed state: catalog (schemas, tables, views, types,
@@ -438,18 +444,77 @@ impl Database {
         fork
     }
 
-    /// `pg_cancel_backend` and a cancel request: ends the lock wait of backend `pid` with
-    /// `57014`, or its statement when that starts over ([`Txn::start_over`]) or sleeps
-    /// ([`Txn::sleep`]). Returns whether
-    /// `pid` is a backend of this database; any other has nothing to cancel (pgmem runs every
-    /// other statement to completion).
+    /// `pg_cancel_backend` and a cancel request: ends the statement session `pid` runs with
+    /// `57014`, where it waits, sleeps or asks ([`Txn::check_interrupts`]). Returns whether `pid` is a
+    /// session of this database.
     pub fn cancel_backend(&self, pid: i32) -> bool {
-        if self.waits.request_cancel(pid) {
+        let found = self.waits.request_cancel(pid);
+        if found {
             self.locks.wake_all();
             self.advisory.wake_all();
-            return true;
         }
-        self.activity.contains(pid)
+        found
+    }
+
+    /// `pg_terminate_backend`, `DROP DATABASE ... (FORCE)` and
+    /// `idle_in_transaction_session_timeout`: ends session `pid`. False when this database has none.
+    ///
+    /// An idle session holds no lock any more when this returns, and `pg_stat_activity` doesn't list
+    /// it: no statement of it can start, so its transaction is as good as rolled back before the
+    /// client hears of it. A running statement ends where a cancel request would end it, and the
+    /// session after it.
+    pub fn end_session(&self, pid: i32, why: Ending) -> bool {
+        let Some(found) = self.waits.request_end(pid, why) else { return false };
+        if found.idle {
+            self.activity.remove(pid);
+            self.locks.release_all(found.transaction, pid, &self.waits);
+            self.advisory_release(pid, true);
+            self.advisory_release(pid, false);
+        } else {
+            self.locks.wake_all();
+            self.advisory.wake_all();
+        }
+        self.notify.wake(pid);
+        true
+    }
+
+    /// Why session `pid` must end, if it must.
+    pub fn ending(&self, pid: i32) -> Option<Ending> {
+        self.waits.ending(pid)
+    }
+
+    /// The database of this server that session `pid` is connected to: this one, or another.
+    pub fn database_of(self: &Arc<Self>, pid: i32) -> Option<Arc<Database>> {
+        if self.activity.contains(pid) {
+            return Some(Arc::clone(self));
+        }
+        let databases = self.databases.read().unwrap_or_else(PoisonError::into_inner);
+        databases.values().map(|(_, db)| db).find(|db| db.activity.contains(pid)).map(Arc::clone)
+    }
+
+    /// Session `pid` runs a statement from here on, until [`Database::statement_ended`].
+    pub fn statement_started(&self, pid: i32) {
+        self.waits.statement_started(pid);
+    }
+
+    /// Session `pid` waits for its client.
+    pub fn statement_ended(&self, pid: i32) {
+        self.waits.statement_ended(pid);
+    }
+
+    /// Fails when session `pid` was asked to end, or to cancel its statement.
+    pub fn check_interrupts(&self, pid: i32) -> SqlResult<()> {
+        self.waits.interrupted(pid)
+    }
+
+    /// Ends session `pid` after `timeout` ([`Ending::IdleInTransaction`]) unless
+    /// [`Database::stop_idle_timer`] comes first.
+    pub fn start_idle_timer(self: &Arc<Self>, pid: i32, timeout: std::time::Duration) {
+        self.idle.start(Arc::downgrade(self), pid, timeout);
+    }
+
+    pub fn stop_idle_timer(&self, pid: i32) {
+        self.idle.stop(pid);
     }
 
     /// A fresh backend process id for a new session (`pg_backend_pid()`, temp schema names).
@@ -799,8 +864,6 @@ struct Undone {
     claims: HashSet<Claim>,
     /// Claimed again by the attempt that runs now.
     repeated: HashSet<Claim>,
-    /// The statement started over ([`Txn::start_over`]).
-    started_over: bool,
 }
 
 /// What [`Txn::begin_nested`] set aside of the calling statement.
@@ -2010,40 +2073,26 @@ impl Txn {
     /// transaction did: `statement_timeout` and a cancel request end it then also when it
     /// never waits.
     pub fn start_over(&self) -> SqlResult<()> {
-        lock(&self.undone).started_over = true;
-        let message = if self.db.waits.repeats(self.pid) {
-            "canceling statement due to user request"
-        } else if self.wait.statement_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-            "canceling statement due to statement timeout"
-        } else {
-            return Ok(());
-        };
-        Err(SqlError::new(code::QUERY_CANCELED, message))
-    }
-
-    /// Blocks the session for `want`, or until a cancel request ends its statement (`57014`).
-    pub fn sleep(&self, want: std::time::Duration) -> SqlResult<()> {
-        /// How long a cancel request may go unseen.
-        const STEP: std::time::Duration = std::time::Duration::from_millis(10);
-        let started = std::time::Instant::now();
-        let cancelled = loop {
-            if self.db.waits.repeats(self.pid) {
-                break true;
-            }
-            let left = want.saturating_sub(started.elapsed());
-            if left.is_zero() {
-                break false;
-            }
-            std::thread::sleep(left.min(STEP));
-        };
-        // A statement that started over is still open to cancel requests: it ends that itself.
-        if !lock(&self.undone).started_over {
-            self.db.waits.statement_ended(self.pid);
-        }
-        if cancelled {
-            return Err(SqlError::new(code::QUERY_CANCELED, "canceling statement due to user request"));
+        self.check_interrupts()?;
+        if self.wait.statement_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return Err(SqlError::new(code::QUERY_CANCELED, "canceling statement due to statement timeout"));
         }
         Ok(())
+    }
+
+    /// Blocks the session for `want`, or until it is asked to end or to cancel its statement.
+    pub fn sleep(&self, want: std::time::Duration) -> SqlResult<()> {
+        /// How long a request may go unseen.
+        const STEP: std::time::Duration = std::time::Duration::from_millis(10);
+        let started = std::time::Instant::now();
+        loop {
+            self.check_interrupts()?;
+            let left = want.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return Ok(());
+            }
+            std::thread::sleep(left.min(STEP));
+        }
     }
 
     /// A number that moves when a commit changes the rows of `table`, but not when it only
@@ -2171,10 +2220,7 @@ impl Txn {
     /// Stops recording ([`Txn::begin_restartable`]).
     pub fn end_restartable(&mut self) {
         self.stmt_undo = None;
-        let Undone { claims, repeated, started_over } = std::mem::take(&mut *lock(&self.undone));
-        if started_over {
-            self.db.waits.statement_ended(self.pid);
-        }
+        let Undone { claims, repeated } = std::mem::take(&mut *lock(&self.undone));
         let left: HashSet<Claim> = claims.difference(&repeated).cloned().collect();
         if !left.is_empty() {
             self.claims.get_mut().retain(|c| !left.contains(c));
@@ -2366,6 +2412,13 @@ impl Txn {
     /// Sets the backend that runs this transaction (`pg_locks.pid` of its locks).
     pub fn set_backend_pid(&mut self, pid: i32) {
         self.pid = pid;
+        self.db.waits.transaction_started(pid, self.id);
+    }
+
+    /// Fails when the session was asked to end, or to cancel its statement. For loops that can run
+    /// for long; it costs an atomic load while nobody asks anything.
+    pub fn check_interrupts(&self) -> SqlResult<()> {
+        self.db.waits.interrupted(self.pid)
     }
 
     /// Whether the row version this transaction sees is still the latest committed one (or
@@ -2482,10 +2535,6 @@ impl Drop for Txn {
         drop(self.side.get_mut().take());
         if self.forked {
             return;
-        }
-        // A check at COMMIT may have started over.
-        if lock(&self.undone).started_over {
-            self.db.waits.statement_ended(self.pid);
         }
         self.db.locks.release_all(self.id, self.pid, &self.db.waits);
         if self.isolation == Isolation::Serializable {

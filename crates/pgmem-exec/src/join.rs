@@ -564,6 +564,7 @@ impl Output<'_> {
 
     /// Adds the pair if it meets `on`; says whether it does.
     fn pair(&mut self, l: &Row, r: &Row, on: &[Cond]) -> SqlResult<bool> {
+        self.ctx.txn.check_interrupts()?;
         let mut row = Vec::with_capacity(self.join.lw + self.join.rw);
         row.extend_from_slice(l);
         row.extend_from_slice(r);

@@ -987,7 +987,10 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
     }
 
     fn run_stmts(&mut self, stmts: &[Stmt]) -> SqlResult<Flow> {
+        // Also for an empty body, whose loop may have no other end.
+        self.exec.txn().check_interrupts()?;
         for s in stmts {
+            self.exec.txn().check_interrupts()?;
             match self.run_stmt(s)? {
                 Flow::Normal => {}
                 other => return Ok(other),

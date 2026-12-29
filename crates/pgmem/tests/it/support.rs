@@ -326,6 +326,29 @@ impl RawConn {
         }
     }
 
+    /// What the server sends until it closes the connection: errors as `FATAL 57P01 message`, other
+    /// messages as their tag.
+    pub fn until_closed(&mut self) -> Vec<String> {
+        use std::io::Read;
+        self.0.set_read_timeout(Some(std::time::Duration::from_secs(30))).expect("read timeout");
+        let mut data = Vec::new();
+        self.0.read_to_end(&mut data).expect("the server closes the connection");
+        let mut out = Vec::new();
+        let mut rest = &data[..];
+        while !rest.is_empty() {
+            let len = i32::from_be_bytes(rest[1..5].try_into().expect("length")) as usize;
+            let body = &rest[5..=len];
+            out.push(if rest[0] == b'E' {
+                let field = |k: u8| body.split(|b| *b == 0).find_map(|f| f.strip_prefix(&[k][..])).unwrap_or_default();
+                (*b"VCM").map(|k| String::from_utf8_lossy(field(k)).into_owned()).join(" ")
+            } else {
+                char::from(rest[0]).to_string()
+            });
+            rest = &rest[len + 1..];
+        }
+        out
+    }
+
     /// The (tags, error SQLSTATEs) of a simple Query.
     pub fn simple_query(&mut self, sql: &str) -> (Vec<String>, Vec<String>) {
         let r = self.query(sql);

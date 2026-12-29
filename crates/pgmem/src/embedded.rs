@@ -165,7 +165,13 @@ impl EmbeddedSession {
         };
         let Some(mut session) = self.session.take() else { return vec![Err(lost())] };
         let call = move || {
+            session.client_sent();
             let out = run_caught(&mut session, task);
+            // Another session, or a timeout, ended this one: its locks don't wait for the drop.
+            if session.ending().is_some() {
+                session.end();
+            }
+            session.wait_for_client();
             (session, out)
         };
         let done = match worker {
