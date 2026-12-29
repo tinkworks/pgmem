@@ -75,3 +75,95 @@ ALTER TABLE ntc_n DROP w, ADD v ntc_d2
 
 statement ok
 ALTER DOMAIN ntc_d ADD CHECK (value > 1)
+
+# Through domains over an array, range or composite type, at any depth.
+statement ok
+CREATE DOMAIN ntc_s AS ntc_d[]
+
+statement ok
+CREATE DOMAIN ntc_s2 AS ntc_s
+
+statement ok
+CREATE DOMAIN ntc_s3 AS ntc_s2
+
+statement ok
+CREATE TABLE ntc_m (x ntc_s2)
+
+statement ok
+INSERT INTO ntc_m VALUES ('{5}')
+
+statement error 0A000 cannot alter type "ntc_d" because column "ntc_m.x" uses it
+ALTER DOMAIN ntc_d ADD CHECK (value > 7)
+
+statement error 0A000 cannot alter type "ntc_d" because column "ntc_m.x" uses it
+ALTER DOMAIN ntc_d SET NOT NULL
+
+statement ok
+ALTER TABLE ntc_m DROP x, ADD x ntc_s3
+
+statement error 0A000 cannot alter type "ntc_d" because column "ntc_m.x" uses it
+ALTER DOMAIN ntc_d ADD CHECK (value > 7)
+
+statement ok
+ALTER DOMAIN ntc_s ADD CHECK (cardinality(value) < 3)
+
+statement ok
+CREATE TYPE ntc_a AS (x ntc_s2)
+
+statement ok
+ALTER TABLE ntc_m DROP x, ADD x ntc_a
+
+statement error 0A000 cannot alter type "ntc_d" because column "ntc_m.x" uses it
+ALTER DOMAIN ntc_d ADD CHECK (value > 7)
+
+statement ok
+CREATE DOMAIN ntc_rd AS ntc_r
+
+statement ok
+CREATE DOMAIN ntc_rd2 AS ntc_rd
+
+statement ok
+ALTER TABLE ntc_m DROP x, ADD x ntc_rd2
+
+statement error 0A000 cannot alter type "ntc_d" because column "ntc_m.x" uses it
+ALTER DOMAIN ntc_d ADD CHECK (value > 7)
+
+statement ok
+CREATE DOMAIN ntc_od AS ntc_o
+
+statement ok
+CREATE DOMAIN ntc_od2 AS ntc_od
+
+statement ok
+ALTER TABLE ntc_m DROP x, ADD x ntc_od2
+
+statement error 0A000 cannot alter type "ntc_d2" because column "ntc_m.x" uses it
+ALTER DOMAIN ntc_d ADD CHECK (value > 7)
+
+statement ok
+ALTER TABLE ntc_m DROP x
+
+statement ok
+ALTER DOMAIN ntc_d ADD CHECK (value > 7)
+
+# A range or multirange over the row type.
+statement ok
+CREATE TYPE ntc_ur AS RANGE (subtype = ntc_u)
+
+statement error 42P16 composite type ntc_u cannot be made a member of itself
+ALTER TABLE ntc_u ADD q ntc_ur
+
+statement error 42P16 composite type ntc_u cannot be made a member of itself
+ALTER TABLE ntc_u ADD q ntc_ur[]
+
+statement error 42P16 composite type ntc_u cannot be made a member of itself
+ALTER TABLE ntc_u ADD q ntc_ur_multirange
+
+statement ok
+CREATE TYPE ntc_e AS (i int)
+
+statement ok
+CREATE TYPE ntc_er AS RANGE (subtype = ntc_e)
+
+statement error 42P16 composite type ntc_e cannot be made a member of itself
+ALTER TYPE ntc_e ADD ATTRIBUTE q ntc_er

@@ -541,15 +541,16 @@ pub(crate) fn checks_values(action: &ir::AlterDomainAction) -> bool {
     matches!(action, A::SetNotNull { .. } | A::AddCheck { not_valid: false, .. } | A::ValidateConstraint(_))
 }
 
-/// The row types and composite types with a column or attribute of domain `oid`, or of a domain over it
-/// (`get_rels_with_domain`): their values elsewhere are not checked, so there must be none.
-pub(crate) fn rows_with_domain(cat: &Catalog, oid: Oid) -> Vec<Oid> {
+/// The types whose values have values of domain `oid`, or of a domain over it, as a part: a new column of one would
+/// hide them from the check (`find_composite_type_dependencies` locks these).
+pub(crate) fn types_with_domain(cat: &Catalog, oid: Oid) -> Vec<Oid> {
     let domains = with_domains_over(cat, oid);
-    let is = |ty: &Type| matches!(ty, Type::Domain(d) if domains.contains(d));
-    let tables = cat.tables().filter(|t| t.live_columns().any(|(_, c)| is(&c.ty))).map(|t| t.oid);
-    let views = cat.views().filter(|v| v.column_types.iter().any(|(ty, _)| is(ty))).map(|v| v.oid);
-    let composites = cat.types().filter(|t| matches!(&t.kind, TypeDefKind::Composite { fields, .. } if fields.iter().any(|f| is(&f.ty))));
-    tables.chain(views).map(crate::catalog_views::rowtype_oid_of).chain(composites.map(|t| t.oid)).collect()
+    let has = |ty: &Type| domains.iter().any(|d| holds_inside(cat, ty, *d, false, 0));
+    let relations = cat.tables().map(|t| t.oid).chain(cat.views().map(|v| v.oid)).map(crate::catalog_views::rowtype_oid_of);
+    let rows = relations.filter(|oid| has(&Type::Composite(*oid)));
+    let types = cat.types().filter(|t| has(&t.as_type())).map(|t| t.oid);
+    let arrays = domains.iter().filter_map(|d| cat.type_by_oid(*d)).map(|t| t.array_oid);
+    rows.chain(types).chain(arrays).collect()
 }
 
 /// Refuses a constraint for domain `oid` when a column stores its values inside of others: in arrays, ranges,
@@ -570,6 +571,12 @@ fn check_nested_values(cat: &Catalog, oid: Oid) -> SqlResult<()> {
     Ok(())
 }
 
+/// Whether `ty` is `domain` or a domain over it, at any depth.
+fn is_over(cat: &Catalog, ty: &Type, domain: Oid) -> bool {
+    let Type::Domain(oid) = ty else { return false };
+    *oid == domain || crate::usertypes::domain_parent(cat, *oid).is_some_and(|(base, _)| is_over(cat, &base, domain))
+}
+
 /// Whether values of `ty` have values of `domain` as a part. `inside`: `ty` is that of a part.
 fn holds_inside(cat: &Catalog, ty: &Type, domain: Oid, inside: bool, depth: usize) -> bool {
     // Types cannot contain themselves; the limit is that of `rowtype_deps`.
@@ -581,8 +588,8 @@ fn holds_inside(cat: &Catalog, ty: &Type, domain: Oid, inside: bool, depth: usiz
     match ty {
         Type::Domain(o) if *o == domain => inside,
         Type::Domain(o) => match kind(*o) {
-            // A domain over another is searched for itself.
-            Some(TypeDefKind::Domain { base: Type::Domain(_), .. }) => false,
+            // A domain over `domain` is searched for itself.
+            Some(TypeDefKind::Domain { base, .. }) if is_over(cat, base, domain) => false,
             Some(TypeDefKind::Domain { base, .. }) => holds_inside(cat, base, domain, inside, depth + 1),
             _ => false,
         },

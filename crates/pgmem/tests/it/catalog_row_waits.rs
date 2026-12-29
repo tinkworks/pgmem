@@ -266,12 +266,27 @@ fn a_replaced_function_and_new_uses_of_it_wait_for_each_other() {
 /// them wait for each other.
 #[test]
 fn a_constraint_and_a_new_column_with_the_domain_inside_wait_for_each_other() {
-    let row = "ALTER TABLE u ADD d dom; INSERT INTO u VALUES (1, 1)";
+    let row = "ALTER TABLE u ADD d dom; INSERT INTO u VALUES (1, 1); CREATE DOMAIN over_u AS u; CREATE DOMAIN list AS dom[]; \
+        CREATE DOMAIN over_list AS list; CREATE TYPE has_list AS (x over_list); CREATE TYPE dom_range AS RANGE (subtype = dom)";
     for (a, b, code) in [
         ("ALTER DOMAIN dom ADD CHECK (VALUE > 0)", "CREATE TABLE n (r u); INSERT INTO n VALUES (ROW(1, -1))", "23514"),
         ("ALTER DOMAIN dom ADD CHECK (VALUE > 0)", "CREATE TABLE n (r u); INSERT INTO n VALUES (ROW(1, 1))", ""),
         ("CREATE TABLE n (r u)", "ALTER DOMAIN dom ADD CHECK (VALUE > 0)", "0A000"),
         ("CREATE TABLE n (r u)", "ALTER DOMAIN dom SET NOT NULL", "0A000"),
+        // The same through a domain over the row type.
+        ("ALTER DOMAIN dom ADD CHECK (VALUE > 0)", "CREATE TABLE n (r over_u); INSERT INTO n VALUES (ROW(1, -1))", "23514"),
+        ("ALTER DOMAIN dom ADD CHECK (VALUE > 0)", "CREATE TABLE n (r over_u); INSERT INTO n VALUES (ROW(1, 1))", ""),
+        ("CREATE TABLE n (r over_u)", "ALTER DOMAIN dom ADD CHECK (VALUE > 0)", "0A000"),
+        ("CREATE TABLE n (r over_u)", "ALTER DOMAIN dom SET NOT NULL", "0A000"),
+        // Arrays and ranges of the domain, and what has those.
+        ("ALTER DOMAIN dom ADD CHECK (VALUE > 0)", "CREATE TABLE n (r dom[])", ""),
+        ("CREATE TABLE n (r dom[])", "ALTER DOMAIN dom ADD CHECK (VALUE > 0)", "0A000"),
+        ("ALTER DOMAIN dom ADD CHECK (VALUE > 0)", "CREATE TABLE n (r over_list)", ""),
+        ("CREATE TABLE n (r over_list)", "ALTER DOMAIN dom ADD CHECK (VALUE > 0)", "0A000"),
+        ("ALTER DOMAIN dom ADD CHECK (VALUE > 0)", "CREATE TABLE n (r has_list)", ""),
+        ("CREATE TABLE n (r has_list)", "ALTER DOMAIN dom ADD CHECK (VALUE > 0)", "0A000"),
+        ("ALTER DOMAIN dom ADD CHECK (VALUE > 0)", "CREATE TABLE n (r dom_range)", ""),
+        ("CREATE TABLE n (r dom_range)", "ALTER DOMAIN dom ADD CHECK (VALUE > 0)", "0A000"),
     ] {
         let (db, mut first) = setup();
         let mut second = db.connect();

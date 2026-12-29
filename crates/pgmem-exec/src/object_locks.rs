@@ -94,8 +94,8 @@ pub(crate) fn before(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLock
         // New columns of these would hide values from the check.
         Statement::AlterDomain(ad) if crate::typeddl::checks_values(&ad.action) => {
             let domain = catalog.lookup_type(&ad.name).ok().flatten();
-            let rows = domain.map(|d| crate::typeddl::rows_with_domain(catalog, d.oid)).unwrap_or_default();
-            rows.into_iter().map(|oid| (oid, DROP)).collect()
+            let types = domain.map(|d| crate::typeddl::types_with_domain(catalog, d.oid)).unwrap_or_default();
+            types.into_iter().map(|oid| (oid, DROP)).collect()
         }
         Statement::DropCollation { names, .. } => {
             names.iter().filter_map(|n| crate::collation::find(catalog, n).ok().flatten()).map(|oid| (oid, DROP)).collect()
@@ -284,7 +284,7 @@ impl Uses {
         }
         for f in defs.functions() {
             out.schema(catalog, &f.schema, USE);
-            crate::typeddl::signature_types(f).into_iter().for_each(|ty| out.ty(ty));
+            crate::typeddl::signature_types(f).into_iter().for_each(|ty| out.ty(catalog, ty));
             f.args.iter().filter_map(|a| a.default.as_ref()).for_each(|e| out.expr(catalog, e));
             for mut statement in f.sql_body.iter().flat_map(|b| &b.statements).cloned() {
                 statement.walk_leaves_mut(&mut |leaf| out.leaf(catalog, &leaf));
@@ -299,8 +299,8 @@ impl Uses {
             out.schema(catalog, &c.schema, USE);
         }
         for c in defs.casts() {
-            out.ty(&c.source);
-            out.ty(&c.target);
+            out.ty(catalog, &c.source);
+            out.ty(catalog, &c.target);
             out.oids(c.function);
         }
         for t in defs.triggers().filter(|t| t.parent == 0) {
@@ -333,9 +333,15 @@ impl Uses {
         self.objects.extend(shared_schema(catalog, name).map(|oid| (oid, mode)));
     }
 
-    fn ty(&mut self, ty: &Type) {
+    fn ty(&mut self, catalog: &Catalog, ty: &Type) {
         match ty {
-            Type::Array(element) => self.ty(element),
+            Type::Array(element) => {
+                // `ALTER DOMAIN` keeps out new arrays of the domain, but not new columns of the domain itself.
+                if let Type::Domain(oid) = **element {
+                    self.oids(catalog.type_by_oid(oid).map(|t| t.array_oid));
+                }
+                self.ty(catalog, element);
+            }
             Type::Enum(oid) | Type::Domain(oid) | Type::Composite(oid) | Type::Range(oid) | Type::Multirange(oid) => self.oids([*oid]),
             _ => {}
         }
@@ -374,7 +380,7 @@ impl Uses {
         match leaf {
             ir::Leaf::Type(name) if name.schema.is_some() => {
                 if let Ok((ty, _)) = crate::bind::resolve_type_name(catalog, name) {
-                    self.ty(&ty);
+                    self.ty(catalog, &ty);
                 }
             }
             ir::Leaf::Collation(name) => self.oids(crate::collation::find(catalog, name).ok().flatten()),
@@ -400,7 +406,7 @@ impl Uses {
         self.oids(t.of_type);
         self.oids(t.indexes.iter().flat_map(|i| &i.key_options).map(|o| o.collation));
         for (_, c) in t.live_columns() {
-            self.ty(&c.ty);
+            self.ty(catalog, &c.ty);
             self.oids(c.collation);
             for default in c.default.iter().chain(&c.own_default) {
                 self.expr(catalog, default);
@@ -411,17 +417,17 @@ impl Uses {
     fn type_def(&mut self, catalog: &Catalog, t: &TypeDef) {
         match &t.kind {
             TypeDefKind::Domain { base, default, collation, .. } => {
-                self.ty(base);
+                self.ty(catalog, base);
                 self.oids([*collation]);
                 default.iter().for_each(|e| self.expr(catalog, e));
             }
             TypeDefKind::Range { subtype, subdiff, collation, .. } => {
-                self.ty(subtype);
+                self.ty(catalog, subtype);
                 self.oids([*collation]);
                 self.oids(subdiff.iter().filter_map(|d| if let SubtypeDiff::User(oid) = d { Some(*oid) } else { None }));
             }
             TypeDefKind::Composite { fields, .. } => fields.iter().for_each(|f| {
-                self.ty(&f.ty);
+                self.ty(catalog, &f.ty);
                 self.column(catalog, &f.ty);
                 self.oids(f.collation);
             }),

@@ -109,7 +109,7 @@ fn view_user(cat: &Catalog, oid: Oid, name: &QualName, node: Node) -> String {
         return format!("rule _RETURN on view {}", display_name(cat, name));
     };
     let stored = cat.table_by_oid(relid).and_then(|t| {
-        let (_, column) = t.live_columns().find(|(_, c)| contains(cat, &c.ty, oid, 0))?;
+        let (_, column) = t.live_columns().find(|(_, c)| contains(cat, &c.ty, oid, false, 0))?;
         Some(format!("column \"{}.{}\"", t.name, column.name))
     });
     stored.unwrap_or_else(|| format!("rule _RETURN on materialized view {}", display_name(cat, name)))
@@ -148,7 +148,7 @@ pub(crate) const REWRITE_LOCK: pgmem_storage::locks::TableLockMode = crate::lock
 pub(crate) fn stored_in(cat: &Catalog, rowtype: Oid) -> Vec<(Oid, Vec<(usize, Type)>)> {
     cat.tables()
         .map(|t| {
-            let slots = t.live_columns().filter(|(_, c)| contains(cat, &c.ty, rowtype, 0)).map(|(slot, c)| (slot, c.ty.clone()));
+            let slots = t.live_columns().filter(|(_, c)| contains(cat, &c.ty, rowtype, false, 0)).map(|(slot, c)| (slot, c.ty.clone()));
             (t.oid, slots.collect::<Vec<_>>())
         })
         .filter(|(_, slots)| !slots.is_empty())
@@ -184,24 +184,30 @@ pub(crate) fn rewrite_stored(txn: &mut pgmem_storage::Txn, rowtype: Oid, change:
     Ok(())
 }
 
-/// True if values of `ty` can hold values of row type `rowtype`.
+/// True if a column of `ty` would make row type `rowtype` a member of itself (`CheckAttributeType`).
 pub(crate) fn contains_rowtype(cat: &Catalog, ty: &Type, rowtype: Oid) -> bool {
-    contains(cat, ty, rowtype, 0)
+    contains(cat, ty, rowtype, true, 0)
 }
 
 /// Nesting deeper than this is not followed (composite types cannot contain themselves).
 const MAX_DEPTH: usize = 32;
 
-/// True if values of `ty` can hold values of row type `rowtype`.
-fn contains(cat: &Catalog, ty: &Type, rowtype: Oid, depth: usize) -> bool {
+/// True if values of `ty` can hold values of row type `rowtype`, as the bounds of ranges only if `in_ranges`:
+/// [`rewrite_value`] does not change those.
+fn contains(cat: &Catalog, ty: &Type, rowtype: Oid, in_ranges: bool, depth: usize) -> bool {
     if depth > MAX_DEPTH {
         return false;
     }
+    let part = |ty: &Type| contains(cat, ty, rowtype, in_ranges, depth + 1);
     match ty {
         Type::Composite(o) if *o == rowtype => true,
-        Type::Composite(o) => crate::usertypes::composite_fields(*o).iter().any(|f| contains(cat, &f.ty, rowtype, depth + 1)),
-        Type::Array(e) => contains(cat, e, rowtype, depth + 1),
-        Type::Domain(o) => crate::usertypes::domain_parent(cat, *o).is_some_and(|(base, _)| contains(cat, &base, rowtype, depth + 1)),
+        Type::Composite(o) => crate::usertypes::composite_fields(*o).iter().any(|f| part(&f.ty)),
+        Type::Array(e) => part(e),
+        Type::Domain(o) => crate::usertypes::domain_parent(cat, *o).is_some_and(|(base, _)| part(&base)),
+        Type::Range(o) | Type::Multirange(o) if in_ranges => match cat.type_by_oid(*o).map(|t| &t.kind) {
+            Some(TypeDefKind::Range { subtype, .. } | TypeDefKind::Multirange { subtype, .. }) => part(subtype),
+            _ => false,
+        },
         _ => false,
     }
 }
