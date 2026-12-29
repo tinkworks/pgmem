@@ -1,7 +1,7 @@
 //! Query binding: WITH, SELECT, VALUES, set operations, FROM, ORDER BY, LIMIT.
 
 use super::collate::Collation;
-use super::describe::{Described, Doubt, whole_row_item};
+use super::describe::{Computed, Described, Doubt, whole_row_item};
 use super::expr::{common_of, contains_agg, contains_window, output_name};
 use super::{Binder, Clause, CteBinding, Ctx, Level, Scope, ScopeCol, collate};
 use crate::cast::CoercionContext;
@@ -446,7 +446,7 @@ impl Binder<'_> {
         let _marks = self.marking_rows(lock_mode.is_some());
         let hints = self.prune_hints(s, order_by);
         let bind_from = || self.with_prune(hints, || self.with_lock_mode(lock_mode, || self.bind_from(&s.from, ctx)));
-        let (mut rel, scope) = if locking.is_empty() {
+        let (mut rel, mut scope) = if locking.is_empty() {
             bind_from()?
         } else {
             let targets = locking.iter().flat_map(|l| l.of.iter().map(|n| n.base().to_owned())).collect();
@@ -467,6 +467,10 @@ impl Binder<'_> {
             if let Some(what) = what {
                 return Err(lock_misuse(l, what));
             }
+        }
+        if s.grouping_sets.is_some() {
+            // Any column may be NULL for a set without it (`PlaceHolderVar`).
+            scope.cols.iter_mut().for_each(|c| c.computed = None);
         }
         let level = Level::sharing(scope, ctx.current());
         let mut sctx = ctx.nested_same_level(&level);
@@ -522,7 +526,11 @@ impl Binder<'_> {
                     }
                 }
                 ir::SelectItem::Expr { expr, alias } => {
-                    let ((e, t), collation) = self.bind_with_collation(expr, &list_ctx)?;
+                    let name = || alias.clone().unwrap_or_else(|| output_name(expr));
+                    level.reads_groups.set(s.has_group_by() && !is_group_item(&s.group_by, expr, exprs.len(), name, &level.scope));
+                    let bound = self.bind_with_collation(expr, &list_ctx);
+                    level.reads_groups.set(false);
+                    let ((e, t), collation) = bound?;
                     let described = self.described.get();
                     // An untyped literal in the select list becomes text, as in Postgres (a set
                     // operation operand leaves it to the set operation, an INSERT to its columns).
@@ -542,7 +550,7 @@ impl Binder<'_> {
                     } else {
                         (e, t)
                     };
-                    let mut col = OutCol::new(alias.clone().unwrap_or_else(|| output_name(expr)), t);
+                    let mut col = OutCol::new(name(), t);
                     col.collation = collation.of_output();
                     col.describe(described);
                     exprs.push(e);
@@ -551,6 +559,9 @@ impl Binder<'_> {
                 }
             }
             list_collations.extend(columns.iter().skip(list_collations.len()).map(collate::of_out_col));
+        }
+        for (c, e) in columns.iter_mut().zip(&exprs) {
+            c.computed = Computed::of(e, &level.scope.cols);
         }
         // What else tells two copies of a subquery apart: its range table and output names.
         for c in &level.scope.cols {
@@ -903,8 +914,12 @@ impl Binder<'_> {
                 // A lateral item that references anything outside itself is re-evaluated per
                 // left row (which also keeps outer-reference depths consistent).
                 let correlated = lateral && level.correlated.get();
-                if correlated || !self.is_pulled_up(query, &bound.rel) {
+                let pulled_up = self.is_pulled_up(query, &bound.rel);
+                if correlated || !pulled_up {
                     cols.iter_mut().for_each(|c| c.doubt = c.described().not_pulled_up().doubt);
+                }
+                if !pulled_up {
+                    cols.iter_mut().for_each(|c| c.computed = None);
                 }
                 if let Some(a) = alias {
                     apply_column_aliases(&mut cols, &a.columns, &a.name)?;
@@ -939,6 +954,7 @@ impl Binder<'_> {
                                 let c = &scope.cols[i];
                                 let mut n = ScopeCol::new(Some(a.name.clone()), c.name.clone(), c.ty.clone());
                                 (n.typmod, n.doubt) = (c.typmod, c.doubt);
+                                n.computed.clone_from(&c.computed);
                                 n.collation = c.collation;
                                 n.table_oid = c.table_oid;
                                 n.attnum = c.attnum;
@@ -1538,6 +1554,7 @@ impl Binder<'_> {
                         sc.typmod = *typmod;
                         let described = if pulled_up { c.described() } else { c.described().not_pulled_up() };
                         sc.doubt = if *typmod < 0 { described.doubt } else { Doubt::None };
+                        sc.computed = c.computed.clone().filter(|_| pulled_up);
                         sc.collation = c.collation;
                         sc
                     })
@@ -1740,6 +1757,13 @@ fn bare_name(e: &ir::Expr) -> Option<String> {
     }
 }
 
+/// Whether GROUP BY names the select-list item `expr`, output column `at`: as it is written, by position or by `name`.
+fn is_group_item(group_by: &[ir::Expr], expr: &ir::Expr, at: usize, name: impl Fn() -> String, scope: &Scope) -> bool {
+    group_by.iter().any(|g| {
+        g == expr || ordinal(g) == Some(at + 1) || bare_name(g).is_some_and(|n| n == name() && !scope.cols.iter().any(|c| c.name == n))
+    })
+}
+
 fn contains_column(e: &Expr) -> bool {
     let mut found = false;
     e.walk(&mut |x| {
@@ -1829,6 +1853,10 @@ fn join_scopes(l: Scope, r: Scope, using: &[String], kind: JoinKind) -> SqlResul
     for (i, c) in cols.iter_mut().enumerate() {
         c.nullable |=
             if i < lw { matches!(kind, JoinKind::Right | JoinKind::Full) } else { matches!(kind, JoinKind::Left | JoinKind::Full) };
+        if c.nullable {
+            // NULL in a row that the join adds (`PlaceHolderVar`).
+            c.computed = None;
+        }
     }
     let mut star = Vec::new();
     let mut merged_l = Vec::new();
