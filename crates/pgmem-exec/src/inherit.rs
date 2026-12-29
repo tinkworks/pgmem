@@ -730,6 +730,7 @@ pub(crate) fn alter(
                 let snapshot = txn.catalog().clone();
                 let table = snapshot.table_q(current).cloned().ok_or_else(|| SqlError::undefined_table(&current.name))?;
                 let b = Binder::new(&snapshot, &[]);
+                b.set_ddl_role(env);
                 crate::bind::bind_alter_table(&b, &table, action, state)?;
             }
             // Only CHECK and NOT NULL constraints have the same name on the children.

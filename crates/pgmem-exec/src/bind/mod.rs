@@ -477,6 +477,8 @@ pub struct Binder<'a> {
     /// base table. Uses of the target's columns are noted on the view, whose privileges Postgres
     /// checks for the target.
     target_view: RefCell<Option<view_row::TargetView>>,
+    /// The session whose current role the DDL bound is checked for (see [`Binder::set_ddl_role`]).
+    pub(crate) ddl_role: RefCell<Option<crate::session::SessionEnv>>,
     /// Row-level security: the role whose policies apply (None: policies are not applied)
     /// and the tables whose policies are being expanded (to detect recursion).
     rls: RefCell<Option<crate::rls::RlsUser>>,
@@ -610,6 +612,7 @@ impl<'a> Binder<'a> {
             column_use: RefCell::new(None),
             quiet: Cell::new(0),
             target_view: RefCell::new(None),
+            ddl_role: RefCell::new(None),
             rls: RefCell::new(None),
             rls_expanding: RefCell::new(Vec::new()),
             rls_root: RefCell::new(None),
@@ -702,6 +705,13 @@ impl<'a> Binder<'a> {
         if !used.contains(&oid) {
             used.push(oid);
         }
+    }
+
+    /// Checks what the DDL bound from now on needs of other tables (REFERENCES, for foreign keys) for
+    /// the current role of `env`. A superuser needs nothing.
+    pub(crate) fn set_ddl_role(&self, env: &crate::session::SessionEnv) {
+        let superuser = crate::roles::is_superuser(self.catalog, env, &crate::roles::current_role(env));
+        *self.ddl_role.borrow_mut() = (!superuser).then(|| env.clone());
     }
 
     /// A binder that takes the statement's relation locks for a transaction.

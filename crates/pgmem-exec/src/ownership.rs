@@ -256,6 +256,14 @@ impl Checker<'_> {
         Ok(crate::functions::find_routine(self.catalog, name, types).ok())
     }
 
+    /// Membership in `role`, which is to own something (`check_can_set_role`).
+    fn set_role_to(&self, role: &str) -> SqlResult<()> {
+        if self.owns(role) {
+            return Ok(());
+        }
+        Err(SqlError::new(code::INSUFFICIENT_PRIVILEGE, format!("must be able to SET ROLE \"{role}\"")))
+    }
+
     /// OWNER TO `new` of an object owned by `owner` in `schema` (`AlterObjectOwner`): nothing
     /// to check when the owner does not change; else ownership, membership in the new owner
     /// and CREATE on the schema.
@@ -271,9 +279,7 @@ impl Checker<'_> {
         if !self.owns(owner) {
             return Err(not_owned);
         }
-        if !self.owns(&new) {
-            return Err(SqlError::new(code::INSUFFICIENT_PRIVILEGE, format!("must be able to SET ROLE \"{new}\"")));
-        }
+        self.set_role_to(&new)?;
         // The new owner needs CREATE on the object's schema.
         if let Some(s) = schema
             && !has_privilege(self.catalog, self.env, &new, &GrantObject::Schema(s.to_owned()), 'C')
@@ -295,8 +301,13 @@ pub(crate) fn check_column_types(catalog: &Catalog, env: &SessionEnv, columns: &
 }
 
 /// Checks the current role may run DDL statement `stmt` (a no-op for other statements and
-/// for superusers). Objects that do not exist pass: the statement reports them.
+/// for superusers). Objects that do not exist pass: the statement reports them. Only the role of
+/// `CREATE SCHEMA ... AUTHORIZATION` has to exist first, for superusers too.
 pub(crate) fn check_ddl(stmt: &Statement, catalog: &Catalog, env: &SessionEnv) -> SqlResult<()> {
+    let schema_owner = match stmt {
+        Statement::CreateSchema(cs) => cs.authorization.as_deref().map(|a| crate::roles::resolve_role(catalog, env, a)).transpose()?,
+        _ => None,
+    };
     let role = current_role(env);
     if is_superuser(catalog, env, &role) {
         return Ok(());
@@ -358,7 +369,10 @@ pub(crate) fn check_ddl(stmt: &Statement, catalog: &Catalog, env: &SessionEnv) -
             ck.create_in(&cd.name)?;
             ck.type_privilege(&cd.ty)
         }
-        Statement::CreateSchema(_) => ck.database_create(),
+        Statement::CreateSchema(_) => {
+            ck.database_create()?;
+            schema_owner.map_or(Ok(()), |owner| ck.set_role_to(&owner))
+        }
         Statement::CreateView(cv) => {
             ck.create_in(&cv.name)?;
             if cv.or_replace {

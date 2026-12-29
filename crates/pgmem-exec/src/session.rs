@@ -2064,11 +2064,14 @@ fn schema_element_env(catalog: &Catalog, schema: &str, env: &SessionEnv) -> (pgm
 
 /// The locks the elements of a `CREATE SCHEMA` take on relations that exist before it runs. A name
 /// an earlier element creates hides one of another schema, so it is looked up with a stand-in for it.
-fn schema_element_locks(cs: &ir::CreateSchema, catalog: &Catalog, user: &str, env: &SessionEnv) -> Vec<(Oid, TableLockMode)> {
-    let Some(schema) = cs.name.as_ref().or(cs.authorization.as_ref()) else { return Vec::new() };
-    let owner = cs.authorization.clone().unwrap_or_else(|| user.to_owned());
+fn schema_element_locks(
+    cs: &ir::CreateSchema,
+    catalog: &Catalog,
+    (schema, owner): (&str, &str),
+    env: &SessionEnv,
+) -> Vec<(Oid, TableLockMode)> {
     let mut catalog = catalog.clone();
-    if cs.elements.is_empty() || catalog.create_schema(SchemaDef { oid: 0, name: schema.clone(), owner }).is_err() {
+    if cs.elements.is_empty() || catalog.create_schema(SchemaDef { oid: 0, name: schema.to_owned(), owner: owner.to_owned() }).is_err() {
         return Vec::new();
     }
     let (ctx, _) = schema_element_env(&catalog, schema, env);
@@ -2085,16 +2088,22 @@ fn schema_element_locks(cs: &ir::CreateSchema, catalog: &Catalog, user: &str, en
     locks
 }
 
-/// Runs `CREATE SCHEMA`, as a statement of its own or in a function body. The new schema is owned by
-/// the current role (`SET ROLE`'s, or the owner of a `SECURITY DEFINER` function), not the session user.
+/// Runs `CREATE SCHEMA`, as a statement of its own or in a function body. Without `AUTHORIZATION`, the
+/// new schema is owned by the current role (`SET ROLE`'s, or the owner of a `SECURITY DEFINER` function),
+/// not the session user.
 pub(crate) fn create_schema(cs: &ir::CreateSchema, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<QueryResult> {
-    let owner = crate::roles::current_role(env);
+    let owner = match &cs.authorization {
+        Some(role) => crate::roles::resolve_role(txn.catalog(), env, role)?,
+        None => crate::roles::current_role(env),
+    };
+    // A schema without a name has its owner's.
+    let schema = cs.name.clone().unwrap_or_else(|| owner.clone());
     // Before the schema exists: from then on a statement that waited cannot start over.
     let locker = txn.locker();
-    for (oid, mode) in schema_element_locks(cs, txn.catalog(), &owner, env) {
+    for (oid, mode) in schema_element_locks(cs, txn.catalog(), (&schema, &owner), env) {
         locker.lock(oid, mode)?;
     }
-    create_schema_with_elements(cs, txn, &owner, env, state)
+    create_schema_with_elements(cs, txn, (schema, owner), env, state)
 }
 
 /// `CREATE SCHEMA s CREATE TABLE ... CREATE VIEW ...`: the elements are created by the schema's
@@ -2102,12 +2111,11 @@ pub(crate) fn create_schema(cs: &ir::CreateSchema, txn: &mut Txn, env: &SessionE
 fn create_schema_with_elements(
     cs: &ir::CreateSchema,
     txn: &mut Txn,
-    user: &str,
+    (schema, owner): (String, String),
     env: &SessionEnv,
     state: &StatementState,
 ) -> SqlResult<QueryResult> {
-    let result = crate::ddl::create_schema(cs, txn, user)?;
-    let Some(schema) = cs.name.clone().or_else(|| cs.authorization.clone()) else { return Ok(result) };
+    let result = crate::ddl::create_schema(schema.clone(), owner, cs.if_not_exists, txn)?;
     if !result.notices.is_empty() {
         return Ok(result);
     }

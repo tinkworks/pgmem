@@ -313,6 +313,33 @@ fn direct_login_reads_policies_as_the_owner() {
     drop_login_roles(&mut c);
 }
 
+/// In a SECURITY DEFINER function of the bootstrap superuser, AUTHORIZATION takes the owner, as
+/// CURRENT_USER and by name, when another role is logged in. A missing role is still refused.
+#[test]
+fn definer_function_creates_a_schema_for_the_bootstrap_superuser() {
+    let _lock = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (db, mut c) = setup();
+    drop_login_roles(&mut c);
+    c.batch_execute(
+        "CREATE ROLE itr_app LOGIN;
+         CREATE FUNCTION itr_mk(who text) RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS
+         $$ BEGIN EXECUTE 'CREATE SCHEMA itr_l AUTHORIZATION ' || who; END $$",
+    )
+    .expect("setup");
+    let me = text_value(&mut c, "SELECT quote_ident(current_user)").unwrap_or_default();
+    let mut app = login(&db, "itr_app");
+    for who in ["CURRENT_USER", "CURRENT_ROLE", me.as_str()] {
+        app.batch_execute(&format!("SELECT itr_mk('{who}')")).expect(who);
+        assert_eq!(rows(&mut c, "SELECT nspowner::regrole FROM pg_namespace WHERE nspname = 'itr_l'"), [["ME"]], "{who}");
+        c.batch_execute("DROP SCHEMA itr_l").expect("drop schema");
+    }
+    let e = expect_code(app.batch_execute("SELECT itr_mk('itr_nobody')"), "42704");
+    assert_eq!(message(&e), "role \"itr_nobody\" does not exist");
+    drop(app);
+    c.batch_execute("DROP FUNCTION itr_mk(text)").expect("drop function");
+    drop_login_roles(&mut c);
+}
+
 /// OWNER TO by another superuser than the one that created the object rewrites its ACL.
 #[test]
 fn another_superuser_changes_the_owner() {
@@ -370,6 +397,37 @@ fn schema_elements_belong_to_the_authorized_role() {
     assert_eq!(message(&e), "permission denied for type mood");
     assert_eq!(rows(&mut c, "SELECT current_user"), [["ME"]]);
     c.batch_execute("DROP TYPE mood").expect("drop type");
+    drop_login_roles(&mut c);
+}
+
+/// The role of CREATE SCHEMA ... AUTHORIZATION has to exist and the current role be a member of it; the
+/// schema's owner needs REFERENCES on the tables its foreign keys name.
+#[test]
+fn schema_authorization_and_references_are_checked() {
+    let _lock = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_db, mut c) = setup();
+    drop_login_roles(&mut c);
+    c.batch_execute(
+        "CREATE ROLE itr_app; CREATE ROLE itr_aud; CREATE TABLE itr_base (a int PRIMARY KEY);
+         DO $$ BEGIN EXECUTE format('GRANT CREATE ON DATABASE %I TO itr_app', current_database()); END $$",
+    )
+    .expect("roles");
+    let mut refused = |sql: &str, code: &str, text: &str| {
+        let e = expect_code(c.batch_execute(sql), code);
+        assert_eq!(message(&e), text, "{sql}");
+    };
+    refused("CREATE SCHEMA itr_l AUTHORIZATION itr_nobody", "42704", "role \"itr_nobody\" does not exist");
+    let references = "CREATE TABLE t (a int REFERENCES public.itr_base)";
+    refused(&format!("CREATE SCHEMA itr_l AUTHORIZATION itr_app {references}"), "42501", "permission denied for table itr_base");
+    refused("SET ROLE itr_app; CREATE SCHEMA itr_l AUTHORIZATION itr_aud", "42501", "must be able to SET ROLE \"itr_aud\"");
+    refused(&format!("SET ROLE itr_app; CREATE SCHEMA itr_l {references}"), "42501", "permission denied for table itr_base");
+    c.batch_execute(&format!(
+        "RESET ROLE; GRANT REFERENCES (a) ON itr_base TO itr_app; SET ROLE itr_app; CREATE SCHEMA itr_l AUTHORIZATION CURRENT_USER {references};
+         RESET ROLE"
+    ))
+    .expect("a grant on the key's column is enough");
+    assert_eq!(rows(&mut c, "SELECT nspowner::regrole FROM pg_namespace WHERE nspname = 'itr_l'"), [["itr_app"]]);
+    c.batch_execute("DROP SCHEMA itr_l CASCADE; DROP TABLE itr_base").expect("drop");
     drop_login_roles(&mut c);
 }
 
