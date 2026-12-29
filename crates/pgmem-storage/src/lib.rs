@@ -246,13 +246,18 @@ pub struct Database {
     schema_rename: OnceLock<SchemaRename>,
     /// See [`Database::set_function_rename`].
     function_rename: OnceLock<FunctionRename>,
+    /// See [`Database::set_type_names`].
+    type_names: OnceLock<TypeNames>,
     /// See [`Database::set_row_reshape`].
     row_reshape: OnceLock<RowReshape>,
 }
 
-/// Whether what `side` defined since `base` is as valid in `merged`: `(base, side, merged)`. It may give
-/// what reads a renamed attribute the new name in `merged`.
-pub type DefinitionCheck = fn(&Catalog, &Catalog, &mut Catalog) -> bool;
+/// Whether what `side` defined since `base` is as valid in `merged`: `(base, side, merged)`.
+pub type DefinitionCheck = fn(&Catalog, &Catalog, &Catalog) -> bool;
+
+/// `(base, ours, theirs)`, each with the names the other side gave to enum labels, attributes and columns of row
+/// types, or None if there are none to give.
+pub type TypeNames = fn(&Catalog, &Catalog, &Catalog) -> Option<[Catalog; 3]>;
 
 /// How rows of a table stored under the first catalog become ones of the second, if a composite or row
 /// type in one of its columns has other fields there.
@@ -319,6 +324,7 @@ impl Database {
             definition_check: OnceLock::new(),
             schema_rename: OnceLock::new(),
             function_rename: OnceLock::new(),
+            type_names: OnceLock::new(),
             row_reshape: OnceLock::new(),
         }
     }
@@ -337,6 +343,11 @@ impl Database {
     /// Sets how functions are renamed in the catalog of a transaction that goes on next to the rename.
     pub fn set_function_rename(&self, rename: FunctionRename) {
         let _ = self.function_rename.set(rename);
+    }
+
+    /// Sets how what a transaction defined follows the labels, attributes and columns another one renamed.
+    pub fn set_type_names(&self, names: TypeNames) {
+        let _ = self.type_names.set(names);
     }
 
     /// Sets how the rows of an older snapshot are read by the newest catalog.
@@ -1238,6 +1249,12 @@ impl Txn {
             Some(Some([base, ours, theirs])) => (base, ours, theirs),
             Some(None) => return Err(concurrent_schema_change()),
         };
+        // And using the labels, attributes and columns the other renamed.
+        let named = db.type_names.get().and_then(|names| names(base, ours, theirs));
+        let (base, ours, theirs): (&Catalog, &Catalog, &Catalog) = match &named {
+            None => (base, ours, theirs),
+            Some([base, ours, theirs]) => (base, ours, theirs),
+        };
         let is_current = |name: &str| db.database_by_name(name).is_some_and(|(_, d)| Arc::ptr_eq(&d, db));
         // A backstop: the writers' relation locks keep others from changing these.
         let stale_rows = || self.changes.keys().any(|t| theirs.row_rules_changed(base, *t));
@@ -1251,11 +1268,11 @@ impl Txn {
         };
         let merged = if stale_rows() || other_types() { None } else { ours.rebase(base, theirs, &is_current) };
         // What one side defined is bound again when the other redefined types.
-        let valid = |merged: &mut Catalog| {
+        let valid = |merged: &Catalog| {
             let Some(check) = db.definition_check.get() else { return true };
             [(ours, theirs), (theirs, ours)].into_iter().all(|(side, other)| !other.redefines_types(base) || check(base, side, merged))
         };
-        merged.and_then(|mut merged| valid(&mut merged).then_some(merged)).map(Some).ok_or_else(concurrent_schema_change)
+        merged.filter(valid).map(Some).ok_or_else(concurrent_schema_change)
     }
 
     fn refresh_catalog(&mut self, cur: &DbState) -> SqlResult<()> {

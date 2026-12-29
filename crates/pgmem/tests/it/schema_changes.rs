@@ -537,6 +537,20 @@ fn issue_481_a_renamed_enum_value_in_checks_of_rows() {
     );
 }
 
+/// A constant written as `domain 'label'` follows too, in a domain over the enum, another domain, an array or a row.
+#[test]
+fn issue_404_a_renamed_enum_value_in_a_domain_constant() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TYPE e2 AS ENUM ('teal', 'red'); CREATE TYPE pair AS (n int, e e2);
+         CREATE DOMAIN d1 AS e2; CREATE DOMAIN d2 AS d1; CREATE DOMAIN d3 AS e2[]; CREATE DOMAIN d4 AS pair;
+         CREATE VIEW v AS SELECT d1 'teal' AS a, d2 'teal' AS b, d3 '{red,teal}' AS c, d4 '(1,teal)' AS d;
+         ALTER TYPE e2 RENAME VALUE 'teal' TO 'cyan'; ALTER TYPE e2 RENAME VALUE 'red' TO 'teal'",
+    )
+    .expect("setup");
+    assert_eq!(rows(&mut c, "SELECT a::text, b::text, c::text, d::text FROM v"), ["cyan|cyan|{teal,cyan}|(1,cyan)"]);
+}
+
 /// `COPY` prepares the defaults of the columns it is not given before it reads a row.
 #[test]
 fn issue_481_copy_of_no_rows_with_a_default_that_cannot_be_stored() {

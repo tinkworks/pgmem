@@ -2,7 +2,7 @@
 //! that attribute, so `ALTER TYPE ... DROP ATTRIBUTE` needs CASCADE for them and takes them
 //! along with it, and `RENAME ATTRIBUTE` keeps them reading it.
 
-use crate::bind::{Binder, FunctionItems, expr_key, name_key, output_name, resolve_type_name};
+use crate::bind::{Binder, Clause, Ctx, FunctionItems, Level, Scope, expr_key, name_key, output_name, resolve_type_name};
 use crate::column_drop::Node;
 use crate::eval::StatementState;
 use crate::policy_refs::RuleBody;
@@ -13,7 +13,7 @@ use pgmem_catalog::{Catalog, ConstraintKind, FunctionDef, Oid, PartitionKeyPart,
 use pgmem_ir::{self as ir, Leaf, SelectItem};
 use pgmem_storage::Txn;
 use pgmem_types::{SqlResult, Type};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 /// An object depending on an attribute of a composite type, or on a type its expressions name.
@@ -202,7 +202,7 @@ impl Rename<'_> {
         let is_old = |name: &String| self.fields.iter().any(|(_, from, _)| from == name);
         stored.leaves(&mut |leaf| {
             holds |= match leaf {
-                Leaf::Field(f) | Leaf::String(f) => is_old(f),
+                Leaf::Field(f) | Leaf::ColumnName(f) | Leaf::String(f) => is_old(f),
                 Leaf::SetTarget(path) => path.iter().any(is_old),
                 _ => false,
             }
@@ -228,7 +228,7 @@ impl Rename<'_> {
             };
             match leaf {
                 // A string: a field after a subscript of a SET target.
-                Leaf::Field(f) | Leaf::String(f) => rename(f),
+                Leaf::Field(f) | Leaf::ColumnName(f) | Leaf::String(f) => rename(f),
                 Leaf::SetTarget(path) => path.iter_mut().for_each(rename),
                 _ => {}
             }
@@ -589,20 +589,101 @@ pub(crate) fn rename(txn: &mut Txn, ty: Oid, from: &str, to: &str) {
 /// The fields of a composite type, or of a table's row type, by the number a rename keeps.
 type Numbered = Vec<(u64, String)>;
 
-/// The fields of composite and row types that have another name in `now` than in `before`, without
-/// those whose old or new name another field has in either. Every DDL statement asks, so this looks only at what differs.
-fn renamed_fields(before: &Catalog, now: &Catalog) -> Vec<(Oid, String, String)> {
-    let attributes = |kind: &TypeDefKind| -> Numbered {
-        let TypeDefKind::Composite { fields, .. } = kind else { return Vec::new() };
-        fields.iter().map(|f| (f.id.into(), f.name.clone())).collect()
-    };
-    let columns = |t: &TableDef| -> Numbered { t.live_columns().map(|(slot, c)| (slot as u64, c.name.clone())).collect() };
+/// A field of a composite type or of a table's row type that got another name.
+pub(crate) struct FieldRename {
+    ty: Oid,
+    number: u64,
+    to: String,
+}
+
+fn numbered_attributes(kind: &TypeDefKind) -> Numbered {
+    let TypeDefKind::Composite { fields, .. } = kind else { return Vec::new() };
+    fields.iter().map(|f| (f.id.into(), f.name.clone())).collect()
+}
+
+fn numbered_columns(t: &TableDef) -> Numbered {
+    t.live_columns().map(|(slot, c)| (slot as u64, c.name.clone())).collect()
+}
+
+/// The composite and row types whose fields differ, with those they have in `before` and in `now`. Every DDL
+/// statement asks, so this looks only at what differs.
+fn fields_unlike(before: &Catalog, now: &Catalog) -> Vec<(Oid, Numbered, Numbered)> {
     let types = before.types_unlike(now).filter_map(|b| Some((b, now.type_by_oid(b.oid)?))).filter(|(b, n)| b.kind != n.kind);
     let tables = before.tables_unlike(now).filter_map(|b| Some((b, now.table_by_oid(b.oid)?))).filter(|(b, n)| b.columns != n.columns);
-    let types = types.map(|(b, n)| (b.oid, attributes(&b.kind), attributes(&n.kind)));
-    let tables = tables.map(|(b, n)| (crate::catalog_views::rowtype_oid_of(b.oid), columns(b), columns(n)));
+    let types = types.map(|(b, n)| (b.oid, numbered_attributes(&b.kind), numbered_attributes(&n.kind)));
+    let tables = tables.map(|(b, n)| (crate::catalog_views::rowtype_oid_of(b.oid), numbered_columns(b), numbered_columns(n)));
+    types.chain(tables).collect()
+}
+
+/// The fields of composite and row types that have another name in `now` than in `before`.
+pub(crate) fn fields_renamed(before: &Catalog, now: &Catalog) -> Vec<FieldRename> {
     let mut out = Vec::new();
-    for (ty, had, has) in types.chain(tables) {
+    for (ty, had, has) in fields_unlike(before, now) {
+        let renamed = has.into_iter().filter(|(number, to)| had.iter().any(|(n, from)| n == number && from != to));
+        out.extend(renamed.map(|(number, to)| FieldRename { ty, number, to }));
+    }
+    out
+}
+
+/// Gives the fields their new names in `catalog`, all at once, in the types and tables that have them and in the
+/// expressions that read them as fields. What reads a column of the table itself is left alone: the locks on the
+/// table keep others from defining that meanwhile. None if a new name is another field's.
+pub(crate) fn rename_fields(catalog: &mut Catalog, renamed: &[FieldRename]) -> Option<()> {
+    let mut names: Vec<(Oid, String, String)> = Vec::new();
+    for ty in renamed.iter().map(|r| r.ty).collect::<BTreeSet<Oid>>() {
+        let fields = match (catalog.type_by_oid(ty), row_type_table(catalog, ty)) {
+            (Some(def), _) => numbered_attributes(&def.kind),
+            (None, Some(table)) => numbered_columns(table),
+            (None, None) => continue,
+        };
+        let mut seen = BTreeSet::new();
+        for (number, from) in &fields {
+            let to = renamed.iter().find(|r| r.ty == ty && r.number == *number).map_or(from, |r| &r.to);
+            if !seen.insert(to) {
+                return None;
+            }
+            if from != to {
+                names.push((ty, from.clone(), to.clone()));
+            }
+        }
+    }
+    if names.is_empty() {
+        return Some(());
+    }
+    let _guard = crate::rebind::enter_types_of(catalog);
+    let changes = stored_exprs::changes(catalog, &Rename { catalog, fields: &names });
+    stored_exprs::store_in(catalog, changes);
+    // Old names are unique in their type, so they tell the fields apart, also when names are swapped.
+    let new_name = |ty: Oid, name: &mut String| {
+        if let Some((.., to)) = names.iter().find(|(t, from, _)| *t == ty && from == name) {
+            to.clone_into(name);
+        }
+    };
+    for ty in names.iter().map(|(ty, ..)| *ty).collect::<BTreeSet<Oid>>() {
+        if let Some(def) = catalog.type_by_oid(ty) {
+            let mut def = TypeDef::clone(def);
+            if let TypeDefKind::Composite { fields, .. } = &mut def.kind {
+                fields.iter_mut().for_each(|f| new_name(ty, &mut f.name));
+            }
+            catalog.replace_type(&QualName::new(&def.schema, &def.name), def);
+        } else if let Some(table) = row_type_table(catalog, ty) {
+            let mut def = TableDef::clone(table);
+            def.columns.iter_mut().filter(|c| !c.dropped).for_each(|c| new_name(ty, &mut c.name));
+            catalog.replace_table(&def.qualified(), def);
+        }
+    }
+    Some(())
+}
+
+/// The table whose row type `ty` is.
+fn row_type_table(catalog: &Catalog, ty: Oid) -> Option<&Arc<TableDef>> {
+    crate::catalog_views::rowtype_relid(ty).and_then(|(oid, _)| catalog.table_by_oid(oid))
+}
+
+/// [`fields_renamed`] with their old and new names, without those whose old or new name another field has in either.
+fn renamed_fields(before: &Catalog, now: &Catalog) -> Vec<(Oid, String, String)> {
+    let mut out = Vec::new();
+    for (ty, had, has) in fields_unlike(before, now) {
         let named = |fields: &Numbered, name: &str| fields.iter().any(|(_, n)| n == name);
         for (number, from) in &had {
             let Some((_, to)) = has.iter().find(|(n, _)| n == number) else { continue };
@@ -626,18 +707,6 @@ pub(crate) fn with_field_names_of(before: &Catalog, after: &Catalog) -> Option<C
     let mut out = before.clone();
     stored_exprs::store_in(&mut out, changes);
     Some(out)
-}
-
-/// Gives the views and rules of `side` that are in `merged` as they were the names the fields they read
-/// have there: the other side of the merge renamed them. `(value).*` in them names each field.
-pub(crate) fn follow_renames(side: &Catalog, merged: &mut Catalog) {
-    let fields = renamed_fields(side, merged);
-    if fields.is_empty() {
-        return;
-    }
-    let mut changes = stored_exprs::changes(side, &Rename { catalog: side, fields: &fields });
-    changes.retain(|c| c.is_query_unchanged_in(side, merged));
-    stored_exprs::store_in(merged, changes);
 }
 
 /// Fits the row constructors stored as values of composite type `ty` to an attribute that was
@@ -718,6 +787,18 @@ pub(crate) fn fit_values(txn: &mut Txn, ty: Oid, change: FieldChange) -> SqlResu
 /// fields it stands for now, as Postgres does.
 pub(crate) fn expand_stars(catalog: &Catalog, q: &mut ir::Query) {
     expand_stars_in(q, |q| Binder::new(catalog, &[]).function_items(q));
+}
+
+/// [`expand_stars`] in the subqueries of `e`, a policy's expression on a table with the columns of `scope`.
+pub(crate) fn expand_policy_stars(catalog: &Catalog, scope: &Scope, e: &mut ir::Expr) {
+    expand_stars_in(e, |e| {
+        let b = Binder::new(catalog, &[]);
+        *b.function_items.borrow_mut() = Some(FunctionItems::new());
+        let level = Level::new(scope.clone());
+        // The expression was analyzed before.
+        let _ = b.bind_predicate(e, "POLICY", &Ctx::new(&level).with_clause(Clause::Policy));
+        b.function_items.take().unwrap_or_default()
+    });
 }
 
 /// [`expand_stars`] in the actions of a rule on `table`, and in their RETURNING lists.
