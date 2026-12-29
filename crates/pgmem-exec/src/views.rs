@@ -5,6 +5,7 @@
 use pgmem_catalog::{Catalog, Relation, ViewDef};
 use pgmem_ir as ir;
 use pgmem_types::{SqlError, SqlResult};
+use std::sync::Arc;
 
 const AGGREGATES: &[&str] = &[
     "count",
@@ -57,23 +58,13 @@ pub struct Updatable {
     pub base: ir::ObjectName,
     /// The view reads `ONLY` the base table: writes leave out its inheritance children too.
     pub only: bool,
-    /// The WHERE clauses of this view and the views below it, innermost first.
-    pub filters: Vec<Condition>,
+    /// A CHECK OPTION makes new rows satisfy the view's WHERE.
+    pub checked: bool,
+    /// The views between this one and the base table, outermost first, and whether a CHECK OPTION
+    /// applies to them.
+    pub below: Vec<(Arc<ViewDef>, bool)>,
     /// Per view column, in order: (view column name, the base column it is, if any).
     pub columns: Columns,
-}
-
-/// The WHERE clause of a simple view.
-#[derive(Clone, Debug)]
-pub struct Condition {
-    pub view: String,
-    pub condition: ir::Expr,
-    /// The FROM qualifier it is written against.
-    pub qualifier: String,
-    /// The columns it can name, with the base column each is, if any.
-    pub columns: Columns,
-    /// Whether a WITH CHECK OPTION applies it to new rows.
-    pub checked: bool,
 }
 
 fn contains_call(e: &ir::Expr, window: bool) -> bool {
@@ -201,10 +192,9 @@ fn resolve_below(catalog: &Catalog, v: &ViewDef, cascaded: bool) -> SqlResult<Re
     }
     let ir::SetExpr::Select(sel) = &v.query.body else { return Ok(Err("")) };
     let [ir::TableRef::Table { name, alias, only, .. }] = sel.from.as_slice() else { return Ok(Err("")) };
-    let qualifier = alias.as_ref().map_or_else(|| name.base().to_owned(), |a| a.name.clone());
     let rel = pgmem_types::context::with_search_path(&v.search_path, || catalog.find_relation(name))?;
     // The columns below this view, by name, and how to write them.
-    let (base, only, mut below_columns, mut filters): (ir::ObjectName, _, Columns, _) = match rel {
+    let (base, only, mut below_columns, below): (ir::ObjectName, _, Columns, _) = match rel {
         Some(Relation::Table(t)) => {
             let column =
                 |c: &pgmem_catalog::ColumnDef| if c.dropped { (String::new(), None) } else { (c.name.clone(), Some(c.name.clone())) };
@@ -212,7 +202,11 @@ fn resolve_below(catalog: &Catalog, v: &ViewDef, cascaded: bool) -> SqlResult<Re
             (ir::ObjectName(vec![t.schema.clone(), t.name.clone()]), *only, cols, Vec::new())
         }
         Some(Relation::View(inner)) => match resolve_below(catalog, &inner, cascaded_here)? {
-            Ok(u) => (u.base, u.only, u.columns, u.filters),
+            Ok(u) => {
+                let mut below = vec![(Arc::clone(&inner), u.checked)];
+                below.extend(u.below);
+                (u.base, u.only, u.columns, below)
+            }
             Err(reason) => return Ok(Err(reason)),
         },
         _ => return Ok(Err("Views that do not select from a single table or view are not automatically updatable.")),
@@ -246,11 +240,7 @@ fn resolve_below(catalog: &Catalog, v: &ViewDef, cascaded: bool) -> SqlResult<Re
             c.0.clone_from(out);
         }
     }
-    if let Some(w) = &sel.selection {
-        // The conditions of the views below it are checked before the view's own.
-        filters.push(Condition { view: v.name.clone(), condition: w.clone(), qualifier, columns: below_columns, checked });
-    }
-    Ok(Ok(Updatable { base, only, filters, columns }))
+    Ok(Ok(Updatable { base, only, checked, below, columns }))
 }
 
 /// What a view's query reads: relations as written (resolve them with the view's search
