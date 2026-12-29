@@ -1325,8 +1325,6 @@ impl Session {
                     return Ok(r);
                 }
                 self.ensure_txn();
-                self.implicit_block = false;
-                self.pipeline = false;
                 if let Some(ro) = modes.read_only {
                     self.set_read_only(ro);
                 }
@@ -1336,6 +1334,9 @@ impl Session {
                 if let Some(deferrable) = modes.deferrable {
                     self.set_deferrable(deferrable)?;
                 }
+                // Only now: a refused mode fails the implicit transaction, which its batch or Sync rolls back.
+                self.implicit_block = false;
+                self.pipeline = false;
                 self.status = TxStatus::InBlock;
                 Ok(tag("BEGIN"))
             }

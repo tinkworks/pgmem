@@ -2333,6 +2333,8 @@ fn fallback_statement(sql: &str) -> Option<Statement> {
     let tag = match (first, second) {
         // Parsed in full: an error is one.
         ("SET", "TRANSACTION") => return None,
+        ("SET", "LOCAL" | "SESSION") if words.get(2) == Some(&"TRANSACTION") => return None,
+        ("SET", "SESSION") if words.get(2) == Some(&"CHARACTERISTICS") => return None,
         ("SET", _) => "SET",
         ("RESET", _) => "RESET",
         ("DISCARD", "ALL") => "DISCARD ALL",

@@ -71,6 +71,9 @@ fn utility_statements() {
         one("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ DEFERRABLE"),
         Statement::Transaction(TransactionStmt::SetSessionCharacteristics(modes(Some(IsolationLevel::RepeatableRead), None, Some(true))))
     );
+    for sql in ["SET TRANSACTION SNAPSHOT '1-1'", "SET LOCAL TRANSACTION SNAPSHOT '1-1'", "SET SESSION TRANSACTION SNAPSHOT '1-1'"] {
+        assert!(parse_one(sql).is_ok(), "{sql}");
+    }
     assert!(matches!(one("END"), Statement::Transaction(TransactionStmt::Commit { .. })));
     assert!(matches!(one("ABORT"), Statement::Transaction(TransactionStmt::Rollback { .. })));
     assert_eq!(one("ROLLBACK TO SAVEPOINT sp1"), Statement::Transaction(TransactionStmt::RollbackTo("sp1".into())));

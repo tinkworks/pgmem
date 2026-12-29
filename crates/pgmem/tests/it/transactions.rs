@@ -195,7 +195,17 @@ fn deferrable_is_set_before_the_first_query() {
         assert_eq!(crate::support::message(&e), message, "{sql}");
         c.batch_execute("ROLLBACK").expect("ROLLBACK");
     }
-    for sql in ["BEGIN DEFERRABLE,", "BEGIN NOT READ ONLY", "SET TRANSACTION", "SET TRANSACTION ISOLATION LEVEL SNAPSHOT"] {
+    for sql in [
+        "BEGIN DEFERRABLE,",
+        "BEGIN NOT READ ONLY",
+        "SET TRANSACTION",
+        "SET TRANSACTION ISOLATION LEVEL SNAPSHOT",
+        "SET LOCAL TRANSACTION FOO",
+        "SET SESSION TRANSACTION FOO",
+        "SET SESSION CHARACTERISTICS AS TRANSACTION FOO",
+        "SET SESSION CHARACTERISTICS AS TRANSACTION",
+        "SET SESSION CHARACTERISTICS FOO",
+    ] {
         expect_code(c.batch_execute(sql), "42601");
     }
 }
@@ -256,4 +266,22 @@ fn statements_after_commit_in_a_batch_share_an_implicit_block() {
     expect_code(c.batch_execute("BEGIN; INSERT INTO t VALUES (1); COMMIT; INSERT INTO t VALUES (2); SELECT 1/0"), "22012");
     let ids: Vec<i32> = c.query("SELECT id FROM t", &[]).expect("SELECT").iter().map(|r| r.get(0)).collect();
     assert_eq!(ids, [1]);
+}
+
+#[test]
+fn refused_begin_rolls_back_the_implicit_transaction() {
+    let (db, mut c) = setup();
+    c.batch_execute("CREATE TABLE t (id int)").expect("CREATE TABLE");
+    let mut raw = RawConn::connect(&db, &mut c);
+    for begin in ["BEGIN DEFERRABLE", "BEGIN ISOLATION LEVEL SERIALIZABLE"] {
+        let simple = raw.query(&format!("INSERT INTO t VALUES (1); {begin}"));
+        assert_eq!((simple.errors, simple.status), (vec!["25001".to_owned()], b'I'), "simple query: {begin}");
+        let pipeline = raw.pipeline(&["INSERT INTO t VALUES (2)", begin]);
+        assert_eq!((pipeline.errors, pipeline.status), (vec!["25001".to_owned()], b'I'), "pipeline: {begin}");
+        // The session is out of the transaction: this commits by itself.
+        assert_eq!(raw.query("INSERT INTO t VALUES (3)").status, b'I', "after {begin}");
+        let ids: Vec<i32> = c.query("SELECT id FROM t", &[]).expect("SELECT").iter().map(|r| r.get(0)).collect();
+        assert_eq!(ids, [3], "{begin}");
+        c.batch_execute("TRUNCATE t").expect("TRUNCATE");
+    }
 }
