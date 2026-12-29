@@ -17,6 +17,9 @@ on:
         description: How many cases
         type: string
         default: "8000"
+      since:
+        description: "Also compare the benchmarks with this full commit id (empty: don't)"
+        type: string
 
 concurrency:
   group: generated-sql-${{ github.run_id }}
@@ -24,6 +27,7 @@ concurrency:
 
 permissions:
   contents: read
+  actions: read # which commit the last nightly run measured
 
 env:
   CARGO_TERM_COLOR: always
@@ -32,7 +36,7 @@ env:
 jobs:
   generated-sql:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     services:
       postgres:
         image: postgres:18
@@ -55,9 +59,29 @@ jobs:
           shared-key: test
           cache-on-failure: true
           save-if: false
-      - run: >-
+      - timeout-minutes: 25
+        run: >-
           cargo run --locked --profile ci -p pgmem-conformance -- --generate
           --dsn "host=127.0.0.1 port=5432 user=postgres" --seed "$SEED" --cases "$CASES"
         env:
           SEED: ${{ inputs.seed || 'random' }}
           CASES: ${{ inputs.cases || '8000' }}
+      # The benchmarks against the commit of the last nightly run, in turn on this machine, also after a difference above.
+      # Report only, in the run's summary: a slower pgmem fails nothing, and neither does a comparison that broke.
+      - name: speed since the last nightly run
+        if: ${{ !cancelled() && (github.event_name == 'schedule' || inputs.since) }}
+        continue-on-error: true
+        timeout-minutes: 30
+        run: |
+          base=$SINCE
+          if [[ -z "$base" ]]; then
+            base=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/generated-sql.yml/runs?event=schedule&status=completed&per_page=1" \
+              --jq '.workflow_runs[0].head_sha // empty')
+          fi
+          if [[ -z "$base" ]]; then echo "no earlier nightly run to compare with"; exit 0; fi
+          git fetch --quiet --depth 1 origin "$base"
+          # Ends the script, which then writes what it has, before the step's own limit would.
+          timeout --kill-after=1m 27m scripts/perf.sh "$base"
+        env:
+          SINCE: ${{ inputs.since }}
+          GH_TOKEN: ${{ github.token }}

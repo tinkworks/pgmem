@@ -177,6 +177,10 @@ in one transaction (#218), on fixed inputs. Each case has a process of its own; 
 process's, set-up included, and is read on Linux only. The `rust` CI job runs it with `--short` (small inputs,
 an unoptimized build), which checks that it works and not how long it takes.
 
+The nightly `Generated SQL` run compares the times with those of the commit that the nightly run before it measured, 8 runs of
+each in turn on one machine, with [perf-report](https://github.com/tinkworks/perf-report) (`scripts/perf.sh`). It has no
+limits and fails nothing: the answer is in the run's summary. `scripts/perf.sh <commit> [case]` does the same here.
+
 Measured 2026-12-27 on a 4-vCPU cloud VM (Intel Xeon 2.10 GHz, Linux), nothing else running:
 
 | Case | One run | Runs | First | Median | Peak memory |
