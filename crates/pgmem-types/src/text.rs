@@ -83,8 +83,9 @@ pub fn decode(s: &str, ty: &Type) -> SqlResult<Value> {
 }
 
 /// What the input function of `ty` reads when it is given a type modifier. Only that of `interval` reads
-/// the text differently for it; `array_in` hands it to the elements, and a domain has its own. The caller
-/// still applies the modifier to the value.
+/// the text differently for it, and that of `numeric` refuses a number too large with another error;
+/// `array_in` hands it to the elements, and a domain has its own. The caller still applies the modifier to
+/// the value.
 pub fn decode_typmod(s: &str, ty: &Type, typmod: i32) -> SqlResult<Value> {
     match ty {
         Type::Unknown | Type::Text | Type::Varchar | Type::Bpchar => Ok(Value::Text(s.to_owned())),
@@ -116,7 +117,7 @@ pub fn decode_typmod(s: &str, ty: &Type, typmod: i32) -> SqlResult<Value> {
         Type::Int8 => parse_int(s, "bigint").map(Value::Int8),
         Type::Float4 => parse_float4(s).map(Value::Float4),
         Type::Float8 => parse_float(s, "double precision").map(Value::Float8),
-        Type::Numeric => crate::Numeric::parse(s).map(Value::Numeric),
+        Type::Numeric => crate::Numeric::parse_typmod(s, typmod).map(Value::Numeric),
         Type::Bytea => parse_bytea(s).map(Value::Bytea),
         Type::Uuid => parse_uuid(s).map(Value::Uuid),
         Type::Timestamptz => parse_timestamptz(s).map(Value::Timestamptz),

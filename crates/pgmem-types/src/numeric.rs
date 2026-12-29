@@ -17,6 +17,9 @@ const NUMERIC_MAX_DISPLAY_SCALE: i64 = 1000;
 const NUMERIC_MAX_PRECISION: u32 = 1000;
 /// The largest display scale the storage format holds (`NUMERIC_DSCALE_MASK`).
 const NUMERIC_DSCALE_MAX: i64 = 0x3FFF;
+/// The most digits before the decimal point the storage format holds: its weight is an `int16`
+/// that counts groups of four digits (`NUMERIC_WEIGHT_MAX`).
+const NUMERIC_MAX_INT_DIGITS: i64 = (i16::MAX as i64 + 1) * 4;
 /// `set_var_from_str` refuses an exponent of this size or more, either way.
 const EXPONENT_LIMIT: i64 = (i32::MAX / 2) as i64;
 /// `numeric.c`'s literal for log10(e): Postgres' scale estimates truncate products with it, so
@@ -38,6 +41,15 @@ fn pow10(n: u32) -> BigInt {
 
 fn overflow() -> SqlError {
     SqlError::new(code::NUMERIC_VALUE_OUT_OF_RANGE, "value overflows numeric format")
+}
+
+/// A value with more digits before the decimal point than `numeric(precision, scale)` holds.
+fn field_overflow(precision: i32, scale: i32) -> SqlError {
+    let max_int = i64::from(precision) - i64::from(scale);
+    SqlError::new(code::NUMERIC_VALUE_OUT_OF_RANGE, "numeric field overflow").with_detail(format!(
+        "A field with precision {precision}, scale {scale} must round to an absolute value less than {}.",
+        if max_int == 0 { "1".to_owned() } else { format!("10^{max_int}") }
+    ))
 }
 
 /// The exponent of a numeric literal: `None` if it is not an integer, an error if it is too large.
@@ -89,6 +101,13 @@ impl Numeric {
 
     /// Parses Postgres numeric input: `123`, `-1.50`, `.5`, `1e3`, `NaN`.
     pub fn parse(input: &str) -> SqlResult<Numeric> {
+        Numeric::parse_typmod(input, -1)
+    }
+
+    /// Parses numeric input that is given a type modifier (-1 for none), which the caller still applies.
+    /// `numeric_in` applies it before it checks the storage format, so a number too large for both is
+    /// refused with the field's error.
+    pub fn parse_typmod(input: &str, typmod: i32) -> SqlResult<Numeric> {
         let err = || SqlError::invalid_text("numeric", input);
         let s = input.trim();
         if s.eq_ignore_ascii_case("nan") {
@@ -120,10 +139,21 @@ impl Numeric {
             return Err(err());
         }
         let digits = format!("{int_part}{frac_part}");
-        let mut mantissa = BigInt::parse_bytes(if digits.is_empty() { b"0" } else { digits.as_bytes() }, 10).ok_or_else(err)?;
+        let digits = digits.trim_start_matches('0');
         let mut scale = i64::try_from(frac_part.len()).map_err(|_| err())? - exp;
+        // Checked before the number is computed: a short literal can stand for a billion digits.
+        if !digits.is_empty() && i64::try_from(digits.len()).map_err(|_| err())? - scale > NUMERIC_MAX_INT_DIGITS {
+            if typmod < 0 {
+                return Err(overflow());
+            }
+            let (precision, field_scale) = crate::typmod::numeric_typmod_parts(typmod);
+            return Err(field_overflow(precision, field_scale));
+        }
+        let mut mantissa = if digits.is_empty() { BigInt::zero() } else { BigInt::parse_bytes(digits.as_bytes(), 10).ok_or_else(err)? };
         if scale < 0 {
-            mantissa *= pow10(u32::try_from(-scale).map_err(|_| err())?);
+            if !mantissa.is_zero() {
+                mantissa *= pow10(u32::try_from(-scale).map_err(|_| err())?);
+            }
             scale = 0;
         }
         if scale > NUMERIC_DSCALE_MAX {
@@ -464,10 +494,7 @@ impl Numeric {
             let int_digits = digits - i64::from(*shown);
             let max_int = i64::from(precision) - i64::from(scale);
             if int_digits > max_int {
-                return Err(SqlError::new(code::NUMERIC_VALUE_OUT_OF_RANGE, "numeric field overflow").with_detail(format!(
-                    "A field with precision {precision}, scale {scale} must round to an absolute value less than {}.",
-                    if max_int == 0 { "1".to_owned() } else { format!("10^{max_int}") }
-                )));
+                return Err(field_overflow(precision, scale));
             }
         }
         Ok(rounded)
@@ -992,6 +1019,23 @@ mod tests {
         assert_eq!(n("-0.05").to_string(), "-0.05");
         assert_eq!(n("1e3").to_string(), "1000");
         assert_eq!(n(".5").to_string(), "0.5");
+    }
+
+    /// `1e1000000000` used to compute the whole number, a billion digits.
+    #[test]
+    fn digits_before_the_point_are_limited() {
+        for s in ["1e131071", "0001e131071", "0.001e131074", "-1e131071", &"9".repeat(131_072)] {
+            assert_eq!(n(s).abs().to_string().len(), 131_072);
+        }
+        for s in ["1e131072", "0.001e131075", "-1e131072", "1e200000", "1e1000000000", &"9".repeat(131_073)] {
+            let e = Numeric::parse(s).expect_err("overflow");
+            assert_eq!((e.code, &*e.message), ("22003", "value overflows numeric format"));
+        }
+        for s in ["0e200000", "-0.00e200000", "0e1000000000"] {
+            assert_eq!(n(s).to_string(), "0", "{s}");
+        }
+        let e = Numeric::parse_typmod("1e1000000000", crate::typmod::numeric_typmod(10, 2)).expect_err("overflow");
+        assert_eq!((e.code, &*e.message), ("22003", "numeric field overflow"));
     }
 
     #[test]
