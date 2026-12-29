@@ -1173,7 +1173,7 @@ impl Session {
                     && schema != "pg_temp"
                     && schema != temp
                 {
-                    return Err(SqlError::new(code::INVALID_TABLE_DEFINITION, "cannot create temporary relation in non-temporary schema"));
+                    return Err(temporary_in_permanent_schema());
                 }
                 ensure_temp_schema(txn, temp, &user);
                 let mut ct = (**ct).clone();
@@ -2202,6 +2202,42 @@ pub(crate) fn record_new_owner(stmt: &Statement, before: &pgmem_catalog::Catalog
     }
 }
 
+fn temporary_in_permanent_schema() -> SqlError {
+    SqlError::new(code::INVALID_TABLE_DEFINITION, "cannot create temporary relation in non-temporary schema")
+}
+
+/// The elements of a `CREATE SCHEMA` in the order they run, whatever order they are written in, each named in
+/// the new `schema` (`transformCreateSchemaStmtElements`). A `GRANT` finds its objects by the search path.
+fn schema_elements(cs: &ir::CreateSchema, schema: &str) -> SqlResult<Vec<Statement>> {
+    let mut elements = cs.elements.clone();
+    for element in &mut elements {
+        let name = match element {
+            Statement::CreateSequence(cs) => &mut cs.name,
+            Statement::CreateTable(ct) => &mut ct.name,
+            Statement::CreateView(cv) => &mut cv.name,
+            Statement::CreateIndex(ci) => &mut ci.table,
+            _ => continue,
+        };
+        if let Some(other) = name.schema().filter(|s| *s != schema) {
+            return Err(SqlError::new(
+                code::INVALID_SCHEMA_DEFINITION,
+                format!("CREATE specifies a schema ({other}) different from the one being created ({schema})"),
+            ));
+        }
+        *name = ir::ObjectName(vec![schema.to_owned(), name.base().to_owned()]);
+    }
+    elements.sort_by_key(|element| match element {
+        Statement::CreateSequence(_) => 0,
+        Statement::CreateTable(_) => 1,
+        Statement::CreateView(_) => 2,
+        Statement::CreateIndex(_) => 3,
+        Statement::Grant(_) => 4,
+        // Not an element in PostgreSQL: a table can use it.
+        _ => 0,
+    });
+    Ok(elements)
+}
+
 /// What the elements of a `CREATE SCHEMA` run with: the new `schema`, which `catalog` has, first in the
 /// search path, and its owner as the user.
 fn schema_element_env(catalog: &Catalog, schema: &str, env: &SessionEnv) -> (pgmem_types::context::Context, SessionEnv) {
@@ -2219,19 +2255,22 @@ fn schema_element_env(catalog: &Catalog, schema: &str, env: &SessionEnv) -> (pgm
 /// The locks the elements of a `CREATE SCHEMA` take on relations that exist before it runs. A name
 /// an earlier element creates hides one of another schema, so it is looked up with a stand-in for it.
 fn schema_element_locks(
-    cs: &ir::CreateSchema,
+    elements: &[Statement],
     catalog: &Catalog,
     (schema, owner): (&str, &str),
     env: &SessionEnv,
 ) -> Vec<(Oid, TableLockMode)> {
     let mut catalog = catalog.clone();
-    if cs.elements.is_empty() || catalog.create_schema(SchemaDef { oid: 0, name: schema.to_owned(), owner: owner.to_owned() }).is_err() {
+    if elements.is_empty() || catalog.create_schema(SchemaDef { oid: 0, name: schema.to_owned(), owner: owner.to_owned() }).is_err() {
         return Vec::new();
     }
     let (ctx, _) = schema_element_env(&catalog, schema, env);
     let _g = pgmem_types::context::enter(ctx);
     let mut locks = Vec::new();
-    for element in &cs.elements {
+    for element in elements {
+        if matches!(element, Statement::Grant(_)) {
+            locks.extend(crate::object_locks::before(element, &catalog));
+        }
         locks.extend(crate::lock_levels::ddl_locks(element, &catalog));
         if let Some((schema, name, _)) = crate::lock_levels::created_name(element, &catalog) {
             // A name that is taken fails when the element runs.
@@ -2252,24 +2291,26 @@ pub(crate) fn create_schema(cs: &ir::CreateSchema, txn: &mut Txn, env: &SessionE
     };
     // A schema without a name has its owner's.
     let schema = cs.name.clone().unwrap_or_else(|| owner.clone());
+    let elements = schema_elements(cs, &schema);
     // Before the schema exists: from then on a statement that waited cannot start over.
     let locker = txn.locker();
-    for (oid, mode) in schema_element_locks(cs, txn.catalog(), (&schema, &owner), env) {
+    for (oid, mode) in schema_element_locks(elements.as_deref().unwrap_or_default(), txn.catalog(), (&schema, &owner), env) {
         locker.lock(oid, mode)?;
     }
-    create_schema_with_elements(cs, txn, (schema, owner), env, state)
+    create_schema_with_elements(cs.if_not_exists, elements, txn, (schema, owner), env, state)
 }
 
 /// `CREATE SCHEMA s CREATE TABLE ... CREATE VIEW ...`: the elements are created by the schema's
 /// owner, with the new schema first in the search path, as Postgres does.
 fn create_schema_with_elements(
-    cs: &ir::CreateSchema,
+    if_not_exists: bool,
+    elements: SqlResult<Vec<Statement>>,
     txn: &mut Txn,
     (schema, owner): (String, String),
     env: &SessionEnv,
     state: &StatementState,
 ) -> SqlResult<QueryResult> {
-    let result = crate::ddl::create_schema(schema.clone(), owner, cs.if_not_exists, txn)?;
+    let mut result = crate::ddl::create_schema(schema.clone(), owner, if_not_exists, txn)?;
     if !result.notices.is_empty() {
         return Ok(result);
     }
@@ -2277,12 +2318,16 @@ fn create_schema_with_elements(
     let (ctx, env) = schema_element_env(txn.catalog(), &schema, env);
     let env = &env;
     let _g = pgmem_types::context::enter(ctx);
-    for element in &cs.elements {
+    // An element of another schema is reported after what is wrong with the schema itself.
+    for element in &elements? {
+        if matches!(element, Statement::CreateTable(ct) if ct.temporary) {
+            return Err(temporary_in_permanent_schema());
+        }
         let catalog = Arc::new(txn.catalog().clone());
         let mut binder = Binder::new(&catalog, &[]);
         binder.checks_constants = true;
         crate::roles::check_statement(element, &catalog, env, &[])?;
-        crate::ddl::execute_ddl(element, txn, &binder, env, state)?;
+        result.notices.extend(crate::ddl::execute_ddl(element, txn, &binder, env, state)?.notices);
         crate::roles::record_new_relation(element, &catalog, txn, env);
     }
     Ok(result)
