@@ -457,6 +457,9 @@ pub fn bind_create_table(
     // Validate expressions now that every column is known.
     let own_type = super::own_type::enter(ct, catalog, &mut table)?;
     let with_own_type = own_type.as_ref().map(|(catalog, _)| Binder::new(catalog, &[]));
+    if let Some(own) = &with_own_type {
+        own.ddl_role.replace(b.ddl_role.borrow().clone());
+    }
     let b = with_own_type.as_ref().unwrap_or(b);
     for (slot, col) in table.columns.iter().enumerate() {
         if col.generated.is_some() {
@@ -877,9 +880,6 @@ pub fn add_constraint(
                     .about(pgmem_types::ErrorRef::Target(c.to_owned()))
             };
             let local = columns.iter().map(|c| table.column_index(c).ok_or_else(|| missing(c))).collect::<SqlResult<Vec<_>>>()?;
-            if local.iter().any(|&i| is_virtual_generated(&table.columns[i])) {
-                return Err(SqlError::feature_not_supported("foreign key constraints on virtual generated columns are not supported"));
-            }
             // A reference to the table itself (which isn't in the catalog yet when creating).
             let self_ref = references.table.base() == tname
                 && match references.table.0.as_slice() {
@@ -888,6 +888,18 @@ pub fn add_constraint(
                     _ => false,
                 };
             let parent: TableDef = if self_ref { table.clone() } else { (*catalog.lookup_table(&references.table)?).clone() };
+            let delete_set_columns = references
+                .delete_set_columns
+                .iter()
+                .map(|c| {
+                    table.column_index(c).filter(|i| local.contains(i)).ok_or_else(|| {
+                        SqlError::new(
+                            code::INVALID_COLUMN_REFERENCE,
+                            format!("column \"{c}\" referenced in ON DELETE SET action must be part of foreign key"),
+                        )
+                    })
+                })
+                .collect::<SqlResult<Vec<_>>>()?;
             let ref_name = parent.name.clone();
             let ref_q = QualName::new(&parent.schema, &parent.name);
             let ref_cols = if references.columns.is_empty() {
@@ -924,6 +936,15 @@ pub fn add_constraint(
                     format!("there is no unique constraint matching given keys for referenced table \"{ref_name}\""),
                 ));
             };
+            // Not for a table that is being created, which has no owner yet: it will be the current role's.
+            if let Some(env) = &*b.ddl_role.borrow()
+                && !(self_ref && catalog.owner(parent.oid).is_none())
+            {
+                crate::roles::check_references(catalog, env, &parent, &ref_cols)?;
+            }
+            if local.iter().any(|&i| is_virtual_generated(&table.columns[i])) {
+                return Err(SqlError::feature_not_supported("foreign key constraints on virtual generated columns are not supported"));
+            }
             if ref_cols.len() != local.len() {
                 return Err(SqlError::new(
                     code::INVALID_FOREIGN_KEY,
@@ -959,18 +980,6 @@ pub fn add_constraint(
                     )));
                 }
             }
-            let delete_set_columns = references
-                .delete_set_columns
-                .iter()
-                .map(|c| {
-                    table.column_index(c).filter(|i| local.contains(i)).ok_or_else(|| {
-                        SqlError::new(
-                            code::INVALID_COLUMN_REFERENCE,
-                            format!("column \"{c}\" referenced in ON DELETE SET action must be part of foreign key"),
-                        )
-                    })
-                })
-                .collect::<SqlResult<Vec<_>>>()?;
             taken.push(name.clone());
             table.constraints.push(Constraint {
                 oid: 0,
