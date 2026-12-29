@@ -165,6 +165,30 @@ jobs:
         run: |
           bin=$(scripts/pinned-binary.sh tinkworks/lock-rules)
           "$bin" --base HEAD^1 --lock Cargo.lock --lock clients/rust/Cargo.lock --warn duplicate --warn source --github
+      # Advisory: clippy's lints without compiling, for what the change adds. The clippy step decides: nagz also reads code
+      # that clippy's build leaves out. This step never fails the job, also when nagz can't be downloaded.
+      - name: nagz (advisory)
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          code=0
+          nagz=$(scripts/pinned-binary.sh tinkworks/nagz) || code=$?
+          if [[ $code != 0 ]]; then
+            echo "::warning title=nagz::nothing was checked: the pinned binary wasn't fetched (exit $code; 3: the download failed)"
+            exit 0
+          fi
+          "$nagz" . -D warnings --base HEAD^1 >"$RUNNER_TEMP/nagz.txt" 2>&1 || code=$?
+          # The output has file names and code of the pull request: none of it is a command to the runner.
+          token=$(uuidgen)
+          echo "::stop-commands::$token"
+          cat "$RUNNER_TEMP/nagz.txt"
+          printf '\n::%s::\n' "$token"
+          case $code in
+            0) ;;
+            1) echo "::warning title=nagz::it found something in this change; this step's log has it, and names any file it couldn't check" ;;
+            *) echo "::warning title=nagz::exit $code: it couldn't check everything; this step's log says what" ;;
+          esac
       - run: cargo shear
       - uses: tinkworks/ci-verdict@fa050c2a9458c2b3538033608dfc3c85d4619684 # v0.4.3
       - run: ci-verdict workflows
