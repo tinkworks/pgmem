@@ -12,6 +12,8 @@ base=$(git rev-parse --verify --quiet "${1:?usage: scripts/perf.sh BASE [CASE...
 shift
 work=$(mktemp -d)
 cleanup() {
+  # `timeout` signals the script and then its group: a second TERM must not end this half way.
+  trap '' TERM
   # Also after a failure or a timeout: what there is so far.
   if [[ -n "${GITHUB_STEP_SUMMARY:-}" && -s "$work/result" ]]; then
     { echo '### Speed since the last nightly run'; echo '```text'; cat "$work/result"; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
@@ -20,6 +22,7 @@ cleanup() {
   rm -rf "$work"
 }
 trap cleanup EXIT
+trap 'exit 143' TERM
 
 if git diff --quiet "$base" -- crates Cargo.toml Cargo.lock rust-toolchain.toml; then
   echo "perf.sh: nothing that the benchmarks build changed since $(git rev-parse --short "$base")" | tee "$work/result"
