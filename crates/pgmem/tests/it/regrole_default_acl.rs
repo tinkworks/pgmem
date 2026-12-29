@@ -340,6 +340,74 @@ fn definer_function_creates_a_schema_for_the_bootstrap_superuser() {
     drop_login_roles(&mut c);
 }
 
+/// A second superuser that logs in itself names the bootstrap superuser in AUTHORIZATION, OWNER TO and
+/// SET ROLE; a role that is no superuser may name it but gets nothing by it.
+#[test]
+fn another_superuser_names_the_bootstrap_superuser() {
+    let _lock = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (db, mut c) = setup();
+    drop_login_roles(&mut c);
+    c.batch_execute(
+        "CREATE ROLE itr_app LOGIN; CREATE ROLE itr_admin LOGIN SUPERUSER; CREATE SCHEMA itr_l; GRANT USAGE ON SCHEMA itr_l TO itr_app;
+         CREATE TABLE itr_l.t (a int); ALTER TABLE itr_l.t OWNER TO itr_app;
+         CREATE TABLE itr_l.p (a int); INSERT INTO itr_l.p VALUES (1); ALTER TABLE itr_l.p OWNER TO itr_app;
+         ALTER TABLE itr_l.p ENABLE ROW LEVEL SECURITY",
+    )
+    .expect("setup");
+    let me = text_value(&mut c, "SELECT quote_ident(current_user)").unwrap_or_default();
+    let bare = text_value(&mut c, "SELECT current_user").unwrap_or_default();
+    let mut admin = login(&db, "itr_admin");
+    admin.batch_execute(&format!("CREATE SCHEMA itr_l2 AUTHORIZATION {me}")).expect("authorization");
+    admin.batch_execute(&format!("ALTER TABLE itr_l.t OWNER TO {me}")).expect("owner to");
+    assert_eq!(rows(&mut c, "SELECT nspowner::regrole FROM pg_namespace WHERE nspname = 'itr_l2'"), [["ME"]]);
+    assert_eq!(rows(&mut c, "SELECT relowner::regrole FROM pg_class WHERE oid = 'itr_l.t'::regclass"), [["ME"]]);
+    admin.batch_execute(&format!("CREATE POLICY itr_pol ON itr_l.p TO {me}")).expect("policy");
+    assert_eq!(texts(&mut admin, "SELECT polroles FROM pg_policy WHERE polname = 'itr_pol'"), [[Some("{10}".to_owned())]]);
+    // As the bootstrap superuser it is still one: policies and missing grants do not stop it.
+    admin.batch_execute(&format!("SET ROLE {me}")).expect("set role");
+    assert_eq!(rows(&mut admin, "SELECT a FROM itr_l.p"), [["1"]]);
+    admin.batch_execute("RESET ROLE").expect("reset role");
+    let e = expect_code(admin.batch_execute("CREATE SCHEMA itr_l3 AUTHORIZATION itr_nobody"), "42704");
+    assert_eq!(message(&e), "role \"itr_nobody\" does not exist");
+    let e = expect_code(admin.batch_execute(&format!("CREATE ROLE {me}")), "42710");
+    assert_eq!(message(&e), format!("role \"{bare}\" already exists"));
+    drop(admin);
+    let mut app = login(&db, "itr_app");
+    let e = expect_code(app.batch_execute(&format!("SET ROLE {me}")), "42501");
+    assert_eq!(message(&e), format!("permission denied to set role \"{bare}\""));
+    let e = expect_code(app.batch_execute(&format!("ALTER TABLE itr_l.p OWNER TO {me}")), "42501");
+    assert_eq!(message(&e), format!("must be able to SET ROLE \"{bare}\""));
+    drop(app);
+    drop_login_roles(&mut c);
+}
+
+/// pgmem lets any name log in. One that connected before its role exists is not the bootstrap superuser's:
+/// a second superuser can still create the role. PostgreSQL refuses that connection, so this runs on pgmem
+/// alone.
+#[test]
+fn a_name_that_only_connected_is_free_for_another_superuser() {
+    let db = TestDb::pgmem();
+    let mut c = db.connect();
+    c.batch_execute("CREATE ROLE itr_admin LOGIN SUPERUSER CREATEDB; CREATE ROLE itr_old").expect("roles");
+    let mut early = login(&db, "itr_app");
+    // A role it did not commit does not count either.
+    early.batch_execute("BEGIN; CREATE ROLE itr_other; ROLLBACK").expect("rolled back");
+    let mut admin = login(&db, "itr_admin");
+    let e = expect_code(admin.batch_execute("SET ROLE itr_app"), "22023");
+    assert_eq!(message(&e), "role \"itr_app\" does not exist");
+    admin.batch_execute("CREATE ROLE itr_app LOGIN").expect("create");
+    admin.batch_execute("DROP ROLE itr_app").expect("drop");
+    drop(login(&db, "itr_app"));
+    admin.batch_execute("ALTER ROLE itr_old RENAME TO itr_app").expect("rename");
+    // The one that created roles is known, also from a function's CREATE ROLE.
+    let mut other = login(&db, "itr_boot");
+    other
+        .batch_execute("CREATE FUNCTION itr_f() RETURNS int LANGUAGE plpgsql AS 'BEGIN CREATE ROLE itr_new; RETURN 1; END'")
+        .expect("function");
+    other.batch_execute("SELECT itr_f()").expect("call");
+    admin.batch_execute("SET ROLE itr_boot").expect("set role");
+}
+
 /// OWNER TO by another superuser than the one that created the object rewrites its ACL.
 #[test]
 fn another_superuser_changes_the_owner() {
