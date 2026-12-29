@@ -396,7 +396,38 @@ fn delete_without_from_fails_at_the_token_after_it() {
         ("COPY (DELETE t) TO STDOUT", "t", 14),
         ("CREATE RULE r AS ON DELETE TO t DO DELETE t", "t", 43),
         ("DELETE t WHERE a = 10s", "t", 8),
+        ("DELETE 't'", "'t'", 8),
+        ("DELETE 'it''s'", "'it''s'", 8),
+        ("DELETE 't', u", "'t'", 8),
+        ("DELETE t.'x'", "t", 8),
+        ("DELETE t.*", "t", 8),
+        ("DELETE t.* FROM t", "t", 8),
+        ("DELETE 't'.* FROM t", "'t'", 8),
+        ("DELETE t, u.* FROM t", "t", 8),
+        ("DELETE *", "*", 8),
+        ("DELETE t.", "t", 8),
+        ("DELETE t,", "t", 8),
+        ("DELETE t, 5", "t", 8),
+        ("SELECT 'é'; DELETE t.*", "t", 20),
+        ("WITH x AS (DELETE t.* RETURNING *) SELECT * FROM x", "t", 19),
+        ("WITH x AS (SELECT 1) DELETE t.*", "t", 29),
+        ("PREPARE q AS DELETE t.*", "t", 21),
+        ("EXPLAIN ANALYZE VERBOSE DELETE t.*", "t", 32),
+        ("COPY (DELETE t.*) TO STDOUT", "t", 14),
+        ("CREATE RULE r AS ON DELETE TO t DO DELETE t.*", "t", 43),
+        ("CREATE RULE r AS ON DELETE TO t DO ALSO DELETE t.*", "t", 48),
+        ("CREATE RULE r AS ON DELETE TO t DO INSTEAD (SELECT 1; DELETE 't')", "'t'", 62),
     ] {
+        let e = parse(sql).expect_err(sql);
+        assert_eq!((e.message.as_str(), e.position()), (format!("syntax error at or near \"{token}\"").as_str(), Some(position)), "{sql}");
+    }
+}
+
+#[test]
+fn a_list_after_another_delete_fails_where_it_is_wrong() {
+    for (sql, token, position) in
+        [("SELECT delete a, t.( FROM t", "(", 20), ("CREATE TABLE z (a int REFERENCES u ON DELETE CASCADE, 5)", "5", 55)]
+    {
         let e = parse(sql).expect_err(sql);
         assert_eq!((e.message.as_str(), e.position()), (format!("syntax error at or near \"{token}\"").as_str(), Some(position)), "{sql}");
     }

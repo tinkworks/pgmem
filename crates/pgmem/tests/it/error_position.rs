@@ -333,6 +333,11 @@ fn numbers_with_letters_after_them_and_delete_without_from() {
         ("SELECT $1a", "trailing junk after parameter at or near \"$1a\"", 8),
         ("DELETE t", "syntax error at or near \"t\"", 8),
         ("DELETE t FROM t", "syntax error at or near \"t\"", 8),
+        ("SELECT 1_000$", "trailing junk after numeric literal at or near \"1_000$\"", 8),
+        ("SELECT 1.5_0$a", "trailing junk after numeric literal at or near \"1.5_0$a\"", 8),
+        ("DELETE 't'", "syntax error at or near \"'t'\"", 8),
+        ("DELETE t.*", "syntax error at or near \"t\"", 8),
+        ("DELETE t.* FROM t", "syntax error at or near \"t\"", 8),
     ] {
         assert_eq!(simple(&mut c, sql, "42601"), Some(position), "{sql}");
         assert_eq!(extended(&mut c, sql, "42601"), Some(position), "{sql}");
