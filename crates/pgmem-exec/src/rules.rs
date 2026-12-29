@@ -432,7 +432,8 @@ pub(crate) fn create_rule(cr: &ir::CreateRule, txn: &mut Txn) -> SqlResult<Query
     }
     check_kind(&rel)?;
     let table = event_table(&cat, rel.oid()).ok_or_else(|| SqlError::undefined_table(&cr.table.to_string()))?;
-    let b = Binder::new(&cat, &[]);
+    let mut b = Binder::new(&cat, &[]);
+    b.checks_constants = true;
     if let Some(e) = &cr.condition {
         check_condition(&b, &table, cr.event, e)?;
     }

@@ -182,6 +182,21 @@ fn check_default_binds_inner(b: &Binder, col: &ColumnDef, e: &ir::Expr) -> SqlRe
     Ok(())
 }
 
+/// Checks the default `e` of a function's argument of type `ty` (`interpret_function_parameter_list`).
+pub(crate) fn check_argument_default(b: &Binder, e: &ir::Expr, ty: &Type) -> SqlResult<()> {
+    let empty = Level::new(Scope::default());
+    b.deferring_conversions(|| {
+        let (bound, from) = b.bind_expr(e, &Ctx::new(&empty).with_clause(Clause::Default))?;
+        super::coerce_assignment(b, bound, &from, ty, -1, "").map(drop).map_err(|err| {
+            if err.code != code::DATATYPE_MISMATCH {
+                return err;
+            }
+            let message = format!("argument of DEFAULT must be type {}, not type {}", ty.name(), from.name());
+            super::at_expr(SqlError::datatype_mismatch(message), e)
+        })
+    })
+}
+
 /// Merges one NOT NULL declaration into a column's NOT NULL constraint, with Postgres 18's
 /// conflicts: different NO INHERIT status or two different explicit names.
 fn merge_not_null_decl(col: &mut ColumnDef, name: Option<String>, no_inherit: bool) -> SqlResult<()> {

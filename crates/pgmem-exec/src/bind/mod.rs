@@ -110,6 +110,23 @@ impl ScopeCol {
     }
 }
 
+/// What a definition needs the attributes of composite types for.
+#[derive(Debug, Default)]
+pub(crate) struct AttributeUses {
+    /// The types an attribute of which is read by name.
+    pub read: std::collections::BTreeSet<Oid>,
+    /// The types constants and rows are converted to.
+    pub written: Vec<Type>,
+}
+
+impl AttributeUses {
+    fn write(&mut self, ty: &Type) {
+        if !self.written.contains(ty) {
+            self.written.push(ty.clone());
+        }
+    }
+}
+
 /// A FROM-clause namespace.
 #[derive(Clone, Debug, Default)]
 pub struct Scope {
@@ -518,6 +535,8 @@ pub struct Binder<'a> {
     /// When recording: the composite type of each field that an `(expr).field` or a SET target
     /// outside views names, by [`name_key`] of its name.
     pub(crate) field_reads: RefCell<Option<std::collections::HashMap<usize, Oid>>>,
+    /// When recording: the uses of attributes outside views.
+    pub(crate) attribute_uses: RefCell<Option<AttributeUses>>,
     /// While an expression binds: the collation its children bound so far merge to.
     collation: Cell<collate::Collation>,
     /// The collation of the expression bound last.
@@ -629,6 +648,7 @@ impl<'a> Binder<'a> {
             policy_uses: RefCell::new(Vec::new()),
             defer_conversions: Cell::new(false),
             field_reads: RefCell::new(None),
+            attribute_uses: RefCell::new(None),
             arguments: BODY_ARGUMENTS.with_borrow(Clone::clone).filter(|a| a.names.len() <= declared.len()),
             transitions: crate::transition::visible(),
             transition_read: RefCell::new(None),
@@ -909,6 +929,20 @@ impl<'a> Binder<'a> {
         }
     }
 
+    /// Notes a use of attributes, for [`Self::attribute_uses`].
+    pub(crate) fn note_attribute_use(&self, note: impl FnOnce(&mut AttributeUses)) {
+        if let (0, Some(uses)) = (self.quiet.get(), self.attribute_uses.borrow_mut().as_mut()) {
+            note(uses);
+        }
+    }
+
+    /// Notes that a constant or a row is converted to `ty`: if that has composite values, they have its attributes.
+    pub(crate) fn note_written(&self, ty: &Type) {
+        if matches!(ty, Type::Composite(_) | Type::Array(_) | Type::Domain(_) | Type::Range(_) | Type::Multirange(_)) {
+            self.note_attribute_use(|u| u.write(ty));
+        }
+    }
+
     /// Runs `f` without noting column uses.
     pub(crate) fn quietly<T>(&self, f: impl FnOnce() -> T) -> T {
         self.quiet.set(self.quiet.get() + 1);
@@ -929,6 +963,7 @@ impl<'a> Binder<'a> {
 
     /// The text of a string constant that is read as `ty`.
     fn constant_text<'t>(&'t self, s: &'t str, ty: &Type) -> &'t str {
+        self.note_written(ty);
         if let (0, Some(read)) = (self.quiet.get(), self.constants_read.borrow_mut().as_mut())
             && !read.contains(ty)
         {

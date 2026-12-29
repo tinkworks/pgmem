@@ -239,7 +239,8 @@ fn resolve_roles(catalog: &Catalog, env: &SessionEnv, roles: &[ir::PolicyRole], 
 /// `EXPR_KIND_POLICY`): it must bind over the table's columns and be boolean. What its names
 /// stand for is kept with it.
 fn analyze(catalog: &Catalog, table: &TableDef, e: &ir::Expr) -> SqlResult<PolicyExpr> {
-    let b = Binder::new(catalog, &[]);
+    let mut b = Binder::new(catalog, &[]);
+    b.checks_constants = true;
     let level = Level::new(crate::bind::dml::physical_scope(table, &table.name));
     let ctx = Ctx::new(&level).with_clause(Clause::Policy);
     b.bind_predicate(e, "POLICY", &ctx)?;

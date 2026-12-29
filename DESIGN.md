@@ -296,6 +296,13 @@ A new column locks the relations of the composite and row types in its type in A
 `ALTER TYPE ... ATTRIBUTE` or `ALTER TABLE` of them wait for each other. A constraint added to a domain locks the
 row and composite types that have a column of it as a `DROP` does: values inside others are not checked, so it is refused.
 
+So does a definition that reads an attribute or writes a composite value (`fielddeps::attribute_uses`). Which ones it
+does is known once it is made, so these locks come after the statement ran (`object_locks::after`). If the attributes
+have changed since, it starts over (`Txn::restart_definitions`): its undo log has the rows and the changed tables, and
+the transaction's catalog goes back to what it was before the statement. A statement that truncated or in which a
+function wrote cannot be undone, and goes on to be refused by the merge if its definitions no longer hold. The columns
+of a function in FROM are not looked for (#640).
+
 Schemas, types, functions and collations are locked like relations, by OID (`pgmem-exec/src/object_locks.rs`): a
 new definition keeps others from dropping what it uses, and waits for one that is dropping it, then
 fails with `42704`; the `DROP` waits, starts over and is refused, or with CASCADE takes the new object
