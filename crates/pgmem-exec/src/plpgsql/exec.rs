@@ -829,18 +829,30 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
     }
 
     /// Assigns a result row to INTO targets: one row variable takes the whole row, scalars
-    /// take the columns in order.
+    /// take the columns in order. Without a row, a row variable holds a row of NULLs, not NULL:
+    /// one for each of its fields if it is of a row type, or for each column if it is a `record`.
     fn assign_row(&mut self, targets: &[String], cols: &[(String, Type)], row: Option<Row>) -> SqlResult<()> {
         if let [t] = targets
             && let Some(i) = self.var_index(t)
             && self.vars[i].fields.is_some()
         {
             let v = &mut self.vars[i];
+            let row = match row {
+                Some(row) => row,
+                None => {
+                    if v.row_type.is_none() {
+                        v.fields = Some(cols.to_vec());
+                    }
+                    let width = v.fields.as_ref().map_or(0, Vec::len);
+                    v.value = Value::Record(pgmem_types::usertype::RECORD_OID, vec![Value::Null; width]);
+                    return Ok(());
+                }
+            };
             if (v.fields.as_ref().is_some_and(Vec::is_empty) || v.ty == Type::Record) && v.fields.as_deref() != Some(cols) {
                 v.fields = Some(cols.to_vec());
                 v.row_type = None;
             }
-            v.value = row.map_or(Value::Null, |r| Value::Record(pgmem_types::usertype::RECORD_OID, r));
+            v.value = Value::Record(pgmem_types::usertype::RECORD_OID, row);
             return Ok(());
         }
         let row = row.unwrap_or_else(|| vec![Value::Null; targets.len()]);
