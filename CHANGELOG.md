@@ -502,6 +502,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - Operator errors name the operands' declared types, as PostgreSQL does (#431): a domain by its own name, and `character varying` or `citext`, not the type they are looked up as (`operator does not exist: my_domain + integer`, not `text + integer`).
 - `xid` and `cid` values are read from text (#605): `'5'::xid`, an `INSERT` of such a literal and `json_to_record` with `xid` or `cid` columns failed with `42846`. Errors about the input name the type, not `oid`.
 - `oid`, `xid` and `cid` input is read as PostgreSQL's `strtoul` does (#605): a leading zero means octal (`'010'::oid` is 8, not 10), and `'1_0'` and `'0o17'` fail with `22P02`.
+- PL/pgSQL stores an `integer` or `smallint` in an `xid` or `cid` (#620): `DECLARE x xid := 5`, an assignment, `INTO` and `RETURN` failed with `42846`.
 - Lookups by key (#433): `numeric` columns and columns with a `COLLATE` use them too, in `SELECT`, joins, `UPDATE` and `DELETE`; they read the whole table.
 
 ## [0.2.3] - 2026-12-21
