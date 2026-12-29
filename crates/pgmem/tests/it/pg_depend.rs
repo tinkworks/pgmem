@@ -299,3 +299,49 @@ fn object_descriptions_of_builtin_and_missing_objects() {
     );
     assert_eq!(got, vec![vec!["type", "pg_catalog", "text", "pg_catalog.text", "type", "{integer}", "{}"]]);
 }
+
+/// #502: an untyped literal or `NULL` is a constant of the type it is read as, on which the view depends as it
+/// does with the cast written out, the way `pg_get_viewdef` prints it.
+#[test]
+fn views_depend_on_the_types_of_untyped_constants() {
+    const TYPES: &str = "SELECT DISTINCT d.refobjid::regtype::text FROM pg_depend d JOIN pg_rewrite r ON r.oid = d.objid
+        WHERE d.classid = 'pg_rewrite'::regclass AND d.refclassid = 'pg_type'::regclass AND r.ev_class = 'v'::regclass";
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TYPE mood AS ENUM ('ok', 'sad');
+         CREATE TYPE pair AS (a int, b mood);
+         CREATE TABLE u (id int, m mood, ms mood[], p pair);",
+    )
+    .expect("schema");
+    let cases: &[(&str, &[&str])] = &[
+        ("SELECT 1 AS x FROM u WHERE m = 'ok'", &["mood"]),
+        ("SELECT 1 AS x FROM u WHERE m = 'ok'::mood", &["mood"]),
+        ("SELECT 1 AS x FROM u WHERE m = NULL", &["mood"]),
+        ("SELECT 1 AS x FROM u WHERE ms = NULL", &["mood[]"]),
+        ("SELECT m::text AS x FROM (SELECT m FROM u UNION ALL SELECT 'ok') s", &["mood"]),
+        ("SELECT x::text FROM (SELECT 'ok' AS x UNION SELECT m FROM u) s", &["mood"]),
+        ("SELECT m::text AS x FROM (SELECT m FROM u UNION ALL SELECT NULL) s", &["mood"]),
+        ("SELECT ms::text AS x FROM (SELECT ms FROM u UNION ALL SELECT '{ok}') s", &["mood[]"]),
+        ("SELECT (CASE WHEN id = 1 THEN m END)::text AS x FROM u", &["mood"]),
+        ("SELECT coalesce(p, NULL)::text AS x FROM u", &["pair"]),
+        // No constant has the type of the column.
+        ("SELECT 1 AS x FROM u WHERE m = m", &[]),
+        ("SELECT 1 AS x FROM u WHERE m IS NULL", &[]),
+        ("SELECT m::text AS x FROM (SELECT m FROM u UNION ALL SELECT m FROM u) s", &[]),
+    ];
+    for (query, want) in cases {
+        c.batch_execute(&format!("CREATE VIEW v AS {query}")).expect(query);
+        assert_eq!(sorted_rows(&mut c, TYPES).concat(), *want, "{query}");
+        // The view made again from its own definition has the same dependencies.
+        let printed = rows(&mut c, "SELECT pg_get_viewdef('v'::regclass)").concat().concat();
+        c.batch_execute(&format!("DROP VIEW v; CREATE VIEW v AS {printed}")).expect(&printed);
+        assert_eq!(sorted_rows(&mut c, TYPES).concat(), *want, "{query}, printed as {printed}");
+        c.batch_execute("DROP VIEW v").expect("drop");
+    }
+    // Composite values are compared as `record`.
+    for query in ["SELECT 1 AS x FROM u WHERE p = NULL", "SELECT 1 AS x FROM u WHERE p IS DISTINCT FROM NULL"] {
+        c.batch_execute(&format!("CREATE VIEW v AS {query}")).expect(query);
+        assert!(rows(&mut c, TYPES).is_empty(), "{query}");
+        c.batch_execute("DROP VIEW v").expect("drop");
+    }
+}
