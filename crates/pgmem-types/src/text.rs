@@ -193,13 +193,34 @@ pub fn parse_oid(s: &str) -> SqlResult<u32> {
 }
 
 /// `uint32in_subr`: the input of `oid`, `xid` and `cid`, whose errors name the type `ty`.
+///
+/// It reads with `strtoul`, unlike the integer types: a leading zero means octal and `_` is no digit.
 fn parse_u32(s: &str, ty: &str) -> SqlResult<u32> {
-    let n = parse_int(s, ty)?;
-    if !(-2_147_483_648..=4_294_967_295).contains(&n) {
+    let t = s.trim();
+    let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
+    let (radix, body) = match digits.get(..2).map(str::to_ascii_lowercase).as_deref() {
+        Some("0x") => (16, &digits[2..]),
+        Some("0b") => (2, &digits[2..]),
+        _ if digits.starts_with('0') => (8, digits),
+        _ => (10, digits),
+    };
+    let end = body.find(|c: char| !c.is_digit(radix)).unwrap_or(body.len());
+    if end == 0 {
+        return Err(SqlError::invalid_text(ty, s));
+    }
+    // Overflow is reported before trailing junk, as `strtoul` sets ERANGE.
+    let n = u64::from_str_radix(&body[..end], radix).map_err(|_| out_of_range(s, ty))?;
+    if end != body.len() {
+        return Err(SqlError::invalid_text(ty, s));
+    }
+    let n = if t.starts_with('-') { n.wrapping_neg() } else { n };
+    #[allow(clippy::cast_possible_truncation)]
+    let low = n as u32;
+    // Either the value itself or a sign-extended negative `int`.
+    if n != u64::from(low) && n != i64::from(low.cast_signed()).cast_unsigned() {
         return Err(out_of_range(s, ty));
     }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    Ok(n as u32)
+    Ok(low)
 }
 
 fn out_of_range(s: &str, ty: &str) -> SqlError {

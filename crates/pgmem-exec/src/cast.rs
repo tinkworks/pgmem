@@ -290,8 +290,9 @@ fn convert(v: Value, to: &Type) -> SqlResult<Value> {
         #[allow(clippy::cast_possible_wrap)]
         (V::Oid(o) | V::Reg(_, o, _), Type::Int4) => V::Int4(o as i32),
         (v @ (V::Int2(_) | V::Int4(_) | V::Int8(_)), Type::Oid) => V::Oid(int_to_oid(v.as_i64().unwrap_or_default())?),
-        // `text::decode` reads both as an `Int8`. The binder has already refused `bigint::xid`.
-        (v @ V::Int8(_), Type::Xid | Type::Cid) => v,
+        // `text::decode` reads both as an `Int8`, which reads back as itself. PL/pgSQL also passes a
+        // `bigint` no binder has checked: PostgreSQL converts it through the type's text input.
+        (V::Int8(n), t @ (Type::Xid | Type::Cid)) => text::decode(&n.to_string(), t)?,
         (v, t @ (Type::Varchar | Type::Bpchar | Type::Name | Type::Char | Type::Json)) => {
             let s = match &v {
                 V::Bool(b) => (if *b { "true" } else { "false" }).to_owned(),

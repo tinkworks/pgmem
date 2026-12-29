@@ -443,6 +443,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - `"char" || citext` fails with 42725 "operator is not unique", as `"char" || text` does, instead of concatenating (#431).
 - Operator errors name the operands' declared types, as PostgreSQL does (#431): a domain by its own name, and `character varying` or `citext`, not the type they are looked up as (`operator does not exist: my_domain + integer`, not `text + integer`).
 - `xid` and `cid` values are read from text (#605): `'5'::xid`, an `INSERT` of such a literal and `json_to_record` with `xid` or `cid` columns failed with `42846`. Errors about the input name the type, not `oid`.
+- `oid`, `xid` and `cid` input is read as PostgreSQL's `strtoul` does (#605): a leading zero means octal (`'010'::oid` is 8, not 10), and `'1_0'` and `'0o17'` fail with `22P02`.
 
 ## [0.2.3] - 2026-12-21
 
