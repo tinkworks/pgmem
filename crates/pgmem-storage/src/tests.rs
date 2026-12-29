@@ -632,6 +632,36 @@ fn a_statement_side_can_be_undone() {
     assert!(!a.undo_statement());
 }
 
+/// #404: a statement that changed definitions and rewrote a table is undone when it restarts for a lock, and only then.
+#[test]
+fn a_statement_that_changed_definitions_is_undone_after_a_lock_wait() {
+    let (db, oids) = db_with_tables(&["items"], &[(1, "x")]);
+    let t = oids[0];
+    let mut a = db.begin(Isolation::ReadCommitted);
+    a.begin_statement().expect("begin");
+    let before = a.insert(t, row(2));
+    let change = |a: &mut Txn| {
+        a.begin_restartable();
+        let new = a.catalog_mut().alloc_oid();
+        a.created_table(new);
+        a.insert(new, row(3));
+        a.rewrite(t, |r| r[0] = Value::Int4(9));
+        a.delete(t, before);
+        new
+    };
+    let new = change(&mut a);
+    assert!(a.restart_definitions().is_err_and(|e| e.code == code::STATEMENT_RESTART));
+    assert!(a.undo_statement() && a.take_lock_restart());
+    assert!(a.catalog_base().is_none(), "the statement had made the copy");
+    assert!(a.scan(new).is_empty());
+    assert_eq!(a.scan(t).iter().map(|(_, r)| r[0].clone()).collect::<Vec<_>>(), [Value::Int4(1), Value::Int4(2)]);
+    change(&mut a);
+    assert!(!a.undo_statement(), "it did not wait");
+    change(&mut a);
+    a.truncate(t);
+    assert!(a.restart_definitions().is_ok(), "it cannot start over");
+}
+
 /// A transaction that fails instead of waiting.
 fn impatient(db: &std::sync::Arc<Database>) -> Txn {
     let mut txn = db.begin(Isolation::ReadCommitted);
