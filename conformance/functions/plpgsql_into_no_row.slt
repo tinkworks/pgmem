@@ -1,0 +1,121 @@
+# INTO a row variable that finds no row: the variable holds a row of NULLs, not NULL (#664).
+
+statement ok
+CREATE TABLE t (a int, b text); CREATE TABLE o (a int)
+
+# %ROWTYPE, of two columns and of one
+statement ok
+CREATE FUNCTION two() RETURNS t LANGUAGE plpgsql AS $$ DECLARE r t%ROWTYPE; BEGIN SELECT * INTO r FROM t WHERE a = 1; RETURN r; END $$
+
+statement ok
+CREATE FUNCTION one() RETURNS o LANGUAGE plpgsql AS $$ DECLARE r o%ROWTYPE; BEGIN SELECT * INTO r FROM o WHERE a = 1; RETURN r; END $$
+
+query
+SELECT two(), coalesce(two(), ROW(5, 'x')::t), two() IS NULL
+----
+two:t | coalesce:t | ?column?:bool
+(,) | (,) | t
+
+query
+SELECT one(), coalesce(one(), ROW(5)::o), one() IS NULL
+----
+one:o | coalesce:o | ?column?:bool
+() | () | t
+
+query
+SELECT * FROM two()
+----
+a:int4 | b:text
+NULL | NULL
+
+# EXECUTE ... INTO, and RETURNING ... INTO
+statement ok
+CREATE FUNCTION ex() RETURNS t LANGUAGE plpgsql AS $$ DECLARE r t%ROWTYPE; BEGIN EXECUTE 'SELECT * FROM t WHERE a = $1' INTO r USING 1; RETURN r; END $$
+
+statement ok
+CREATE FUNCTION exo() RETURNS o LANGUAGE plpgsql AS $$ DECLARE r o%ROWTYPE; BEGIN EXECUTE 'SELECT * FROM o' INTO r; RETURN r; END $$
+
+statement ok
+CREATE FUNCTION upd() RETURNS t LANGUAGE plpgsql AS $$ DECLARE r t%ROWTYPE; BEGIN UPDATE t SET a = 1 RETURNING * INTO r; RETURN r; END $$
+
+query
+SELECT ex(), coalesce(ex(), ROW(5, 'x')::t), exo(), coalesce(exo(), ROW(5)::o)
+----
+ex:t | coalesce:t | exo:o | coalesce:o
+(,) | (,) | () | ()
+
+query
+SELECT upd()
+----
+upd:t
+(,)
+
+# A record takes the columns of the query
+statement ok
+CREATE FUNCTION rec() RETURNS t LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN SELECT * INTO r FROM t WHERE a = 1; RETURN r; END $$
+
+statement ok
+CREATE FUNCTION recx() RETURNS t LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN EXECUTE 'SELECT * FROM t' INTO r; RETURN r; END $$
+
+query
+SELECT rec(), coalesce(rec(), ROW(5, 'x')::t), recx()
+----
+rec:t | coalesce:t | recx:t
+(,) | (,) | (,)
+
+# A variable of a row type keeps its own fields, whatever the query's columns are
+statement ok
+CREATE FUNCTION few() RETURNS t LANGUAGE plpgsql AS $$ DECLARE r t%ROWTYPE; BEGIN SELECT a INTO r FROM t; RETURN r; END $$
+
+statement ok
+CREATE FUNCTION many() RETURNS t LANGUAGE plpgsql AS $$ DECLARE r t%ROWTYPE; BEGIN SELECT a, b, 3 INTO r FROM t; RETURN r; END $$
+
+query
+SELECT few(), many()
+----
+few:t | many:t
+(,) | (,)
+
+# The row that the variable held is gone; a variable never assigned to is NULL
+statement ok
+CREATE FUNCTION again() RETURNS t LANGUAGE plpgsql AS $$ DECLARE r t%ROWTYPE; BEGIN r.a := 7; SELECT * INTO r FROM t; RETURN r; END $$
+
+statement ok
+CREATE FUNCTION never() RETURNS t LANGUAGE plpgsql AS $$ DECLARE r t%ROWTYPE; BEGIN RETURN r; END $$
+
+query
+SELECT again(), never(), coalesce(never(), ROW(5, 'x')::t)
+----
+again:t | never:t | coalesce:t
+(,) | NULL | (5,x)
+
+# RETURN NEXT, and the variable in an expression
+statement ok
+CREATE FUNCTION rn() RETURNS SETOF t LANGUAGE plpgsql AS $$ DECLARE r t%ROWTYPE; BEGIN SELECT * INTO r FROM t; RETURN NEXT r; END $$
+
+query
+SELECT * FROM rn()
+----
+a:int4 | b:text
+NULL | NULL
+
+statement ok
+CREATE FUNCTION vals() RETURNS SETOF text LANGUAGE plpgsql AS $$ DECLARE r t%ROWTYPE; q record; BEGIN
+ SELECT * INTO r FROM t; RETURN NEXT concat_ws(' ', found, r IS NULL, r IS NOT DISTINCT FROM NULL, r::text, r.a IS NULL, to_jsonb(r));
+ SELECT * INTO q FROM t; RETURN NEXT concat_ws(' ', found, q IS NULL, q IS NOT DISTINCT FROM NULL, q::text, q.a IS NULL, to_jsonb(q)); END $$
+
+query
+SELECT * FROM vals()
+----
+vals:text
+f t f (,) t {"a": null, "b": null}
+f t f (,) t {"a": null, "b": null}
+
+statement error 42703 record "q" has no field "nosuch"
+DO $$ DECLARE q record; BEGIN SELECT * INTO q FROM t; RAISE NOTICE '%', q.nosuch; END $$
+
+statement ok
+DROP FUNCTION two, one, ex, exo, upd, rec, recx, few, many, again, never, rn, vals
+
+statement ok
+DROP TABLE t, o

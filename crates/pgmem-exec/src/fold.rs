@@ -22,7 +22,7 @@ use crate::plan::{
     SubscriptPart, WinCall, WinKind,
 };
 use crate::session::SessionEnv;
-use pgmem_catalog::TableDef;
+use pgmem_catalog::{Catalog, TableDef};
 use pgmem_ir::MergeMatch;
 use pgmem_storage::{Database, Isolation, Txn};
 use pgmem_types::{SqlResult, Type, Value, code};
@@ -415,12 +415,64 @@ fn part(live: &Live, start: usize, end: usize) -> Live {
 
 /// Whether a subquery that is a select list over `rel` has no grouping, window functions,
 /// set-returning functions or locking clause of its own. What else is there is its FROM and WHERE.
-fn is_flat(rel: &Rel) -> bool {
+pub(crate) fn is_flat(rel: &Rel) -> bool {
     match rel {
         Rel::Filter { input, .. } => is_flat(input),
         Rel::Aggregate { .. } | Rel::Window { .. } | Rel::ProjectSet { .. } | Rel::LockRows { .. } => false,
         _ => true,
     }
+}
+
+fn user_volatility(catalog: &Catalog, args: &[Expr]) -> char {
+    match args.first() {
+        Some(Expr::Const(Value::Oid(oid))) => catalog.function_by_oid(*oid).map_or('v', |f| f.volatility),
+        _ => 'v',
+    }
+}
+
+fn calls_volatile(catalog: &Catalog, func: &Func, args: &[Expr]) -> bool {
+    if func.name == USER_FUNCTION {
+        return user_volatility(catalog, args) == 'v';
+    }
+    func.immutable != Some(true) && (func.name.starts_with("__pgmem") || crate::catalog_views::builtin_function_volatile(func.name))
+}
+
+fn set_volatile(catalog: &Catalog, srf: &Srf, args: &[Expr]) -> bool {
+    if srf.name == crate::functions::USER_SRF.name {
+        return user_volatility(catalog, args) == 'v';
+    }
+    crate::catalog_views::builtin_function_volatile(srf.name)
+}
+
+/// Whether `rel` calls a volatile function anywhere, also in its subqueries
+/// (`contain_volatile_functions`).
+fn has_volatile(catalog: &Catalog, rel: &Rel) -> bool {
+    // Too deep to tell: folding it fails for the same reason.
+    if pgmem_types::stack::check().is_err() {
+        return true;
+    }
+    let sets = match rel {
+        Rel::FuncScan { srf, args, .. } => set_volatile(catalog, srf, args),
+        Rel::ProjectSet { srfs, .. } => srfs.iter().any(|(srf, args, _)| set_volatile(catalog, srf, args)),
+        _ => false,
+    };
+    let (rels, exprs) = rel.parts();
+    sets || exprs.into_iter().any(|e| calls_any_volatile(catalog, e)) || rels.into_iter().any(|r| has_volatile(catalog, r))
+}
+
+/// [`has_volatile`] for an expression.
+pub(crate) fn calls_any_volatile(catalog: &Catalog, e: &Expr) -> bool {
+    let mut volatile = false;
+    e.walk(&mut |x| {
+        volatile = volatile
+            || match x {
+                Expr::Call { func, args } => calls_volatile(catalog, func, args),
+                Expr::SrfCall { srf, args, .. } => set_volatile(catalog, srf, args),
+                Expr::Subquery { plan, .. } => has_volatile(catalog, plan),
+                _ => false,
+            };
+    });
+    volatile
 }
 
 /// An aggregate that nothing reads and that computes nothing, to keep the place of its column.
@@ -1316,56 +1368,14 @@ impl<'a, 'c> Folder<'a, 'c> {
         e.transform(&mut fold)
     }
 
-    fn user_volatility(&self, args: &[Expr]) -> char {
-        match args.first() {
-            Some(Expr::Const(Value::Oid(oid))) => self.ctx.txn.catalog().function_by_oid(*oid).map_or('v', |f| f.volatility),
-            _ => 'v',
-        }
-    }
-
-    fn calls_volatile(&self, func: &Func, args: &[Expr]) -> bool {
-        if func.name == USER_FUNCTION {
-            return self.user_volatility(args) == 'v';
-        }
-        func.immutable != Some(true) && (func.name.starts_with("__pgmem") || crate::catalog_views::builtin_function_volatile(func.name))
-    }
-
-    fn set_volatile(&self, srf: &Srf, args: &[Expr]) -> bool {
-        if srf.name == crate::functions::USER_SRF.name {
-            return self.user_volatility(args) == 'v';
-        }
-        crate::catalog_views::builtin_function_volatile(srf.name)
-    }
-
-    /// Whether `rel` calls a volatile function anywhere, also in its subqueries
-    /// (`contain_volatile_functions`).
-    fn has_volatile(&self, rel: &Rel) -> bool {
-        // Too deep to tell: folding it fails for the same reason.
-        if pgmem_types::stack::check().is_err() {
-            return true;
-        }
-        let sets = match rel {
-            Rel::FuncScan { srf, args, .. } => self.set_volatile(srf, args),
-            Rel::ProjectSet { srfs, .. } => srfs.iter().any(|(srf, args, _)| self.set_volatile(srf, args)),
-            _ => false,
-        };
-        let (rels, exprs) = rel.parts();
-        sets || exprs.into_iter().any(|e| self.calls_any_volatile(e)) || rels.into_iter().any(|r| self.has_volatile(r))
-    }
-
-    /// [`Self::has_volatile`] for an expression.
+    /// [`calls_any_volatile`] of an expression of this statement.
     fn calls_any_volatile(&self, e: &Expr) -> bool {
-        let mut volatile = false;
-        e.walk(&mut |x| {
-            volatile = volatile
-                || match x {
-                    Expr::Call { func, args } => self.calls_volatile(func, args),
-                    Expr::SrfCall { srf, args, .. } => self.set_volatile(srf, args),
-                    Expr::Subquery { plan, .. } => self.has_volatile(plan),
-                    _ => false,
-                };
-        });
-        volatile
+        calls_any_volatile(self.ctx.txn.catalog(), e)
+    }
+
+    /// [`has_volatile`] of a relation of this statement.
+    fn has_volatile(&self, rel: &Rel) -> bool {
+        has_volatile(self.ctx.txn.catalog(), rel)
     }
 
     /// Whether `e` calls a volatile function or returns a set: it is computed even if nothing reads it.

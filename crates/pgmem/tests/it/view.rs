@@ -435,10 +435,13 @@ fn a_using_column_that_create_table_as_stored_without_its_length_is_still_the_ke
          INSERT INTO e VALUES ('a', 'x');
          CREATE FUNCTION same(x varchar) RETURNS varchar LANGUAGE sql IMMUTABLE AS 'SELECT x';
          CREATE FUNCTION yes() RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT true';
+         CREATE FUNCTION second(x varchar, y varchar) RETURNS varchar LANGUAGE sql AS 'SELECT $2';
+         CREATE FUNCTION returned(x varchar) RETURNS varchar LANGUAGE sql IMMUTABLE RETURN x;
          CREATE FUNCTION body(x varchar) RETURNS varchar LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN x; END';
          CREATE VIEW v AS SELECT COALESCE(k, NULL) AS k FROM q;
          CREATE TABLE stored AS SELECT same(k) AS k FROM q;
-         CREATE VIEW over_stored AS SELECT k FROM stored;",
+         CREATE VIEW over_stored AS SELECT k FROM stored;
+         CREATE TABLE shorter AS SELECT same(other) AS k FROM q;",
     )
     .expect("setup");
     let grouped = "SELECT k, e.name FROM e JOIN t USING (k) GROUP BY k";
@@ -466,7 +469,26 @@ fn a_using_column_that_create_table_as_stored_without_its_length_is_still_the_ke
         ("CREATE MATERIALIZED VIEW t AS SELECT k FROM stored", true),
         ("CREATE TABLE t (LIKE stored); INSERT INTO t VALUES ('a')", true),
         ("CREATE TABLE t AS SELECT same(k) AS k FROM q; ALTER TABLE t ALTER COLUMN k TYPE varchar(10)", true),
+        ("CREATE TABLE t AS SELECT second(other, k) AS k FROM q", true),
+        ("CREATE TABLE t AS SELECT returned(k) AS k FROM q", true),
+        ("CREATE TABLE t AS SELECT public.same(same(k)) AS k FROM q", true),
+        // A call that the planner finds to be NULL is left out.
+        ("CREATE TABLE t AS SELECT COALESCE(same(NULL::varchar(5)), k) AS k FROM q", true),
+        ("CREATE TABLE t AS SELECT COALESCE(k, same(NULL::varchar(5))) AS k FROM q", true),
+        ("CREATE TABLE t AS SELECT COALESCE(NULLIF(same('a'), 'a')::varchar(5), k) AS k FROM q", true),
+        // PostgreSQL finds another length (#655).
+        ("CREATE TABLE t AS SELECT CASE WHEN true THEN other ELSE k END AS k FROM q", false),
+        ("CREATE TABLE t AS SELECT CASE WHEN false THEN k ELSE other END AS k FROM q", false),
+        ("CREATE TABLE t AS SELECT same(other) AS k FROM q", false),
+        ("CREATE TABLE t AS SELECT public.same(same(other)) AS k FROM q", false),
+        ("CREATE TABLE t AS SELECT second(k, other) AS k FROM q", false),
+        ("CREATE TABLE t AS SELECT returned(other) AS k FROM q", false),
+        ("CREATE TABLE t AS SELECT CASE WHEN true THEN same(other) ELSE k END AS k FROM q", false),
+        ("CREATE TABLE t AS SELECT s.k FROM (SELECT COALESCE(other, NULL) AS k FROM q) s", false),
+        ("CREATE TABLE t AS SELECT k FROM shorter", false),
+        ("CREATE TABLE t (LIKE shorter)", false),
         // PostgreSQL finds no length either.
+        ("CREATE TABLE t AS SELECT COALESCE(same(other), k) AS k FROM q", false),
         ("CREATE TABLE t AS SELECT COALESCE(k, '') AS k FROM q", false),
         ("CREATE TABLE t AS SELECT COALESCE(k, NULL, '') AS k FROM q", false),
         ("CREATE TABLE t AS SELECT COALESCE(k, other) AS k FROM q", false),
@@ -502,6 +524,10 @@ fn a_using_column_that_create_table_as_stored_without_its_length_is_still_the_ke
         }
         c.batch_execute("ROLLBACK").expect("rollback");
     }
+    // The other length can be that of the key.
+    c.batch_execute("CREATE TABLE five (k varchar(5) PRIMARY KEY, name text); INSERT INTO five VALUES ('b', 'y')").expect("five");
+    let row = c.query_one("SELECT k, five.name FROM five JOIN shorter USING (k) GROUP BY k", &[]).expect("the same length");
+    assert_eq!((row.get(0), row.get(1)), ("b", "y"));
     // A join in a query, and one in a trigger function with a transition table of such a column.
     expect_code(c.query("SELECT k, e.name FROM e JOIN (SELECT COALESCE(k, NULL) AS k FROM q) t USING (k) GROUP BY k", &[]), "42803");
     c.batch_execute(
@@ -511,6 +537,65 @@ fn a_using_column_that_create_table_as_stored_without_its_length_is_still_the_ke
          INSERT INTO stored VALUES ('a');",
     )
     .expect("trigger");
+}
+
+/// PostgreSQL's planner loses the length again where it doesn't pull a subquery up, or computes the call. The
+/// column that `CREATE TABLE AS` then stores without one is itself the merged column (#655).
+#[test]
+fn a_using_column_stored_from_a_subquery_that_is_not_pulled_up_is_still_the_key() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE q (k varchar(10), other varchar(5));
+         CREATE TABLE e (k varchar(10) PRIMARY KEY, name text);
+         INSERT INTO q VALUES ('b', 'b');
+         INSERT INTO e VALUES ('b', 'x');
+         CREATE FUNCTION same(x varchar) RETURNS varchar LANGUAGE sql IMMUTABLE AS 'SELECT x';
+         CREATE FUNCTION changing(x varchar) RETURNS varchar LANGUAGE sql VOLATILE AS 'SELECT x';
+         CREATE VIEW grouped AS SELECT same(other) AS k FROM q GROUP BY 1;
+         CREATE VIEW barrier WITH (security_barrier) AS SELECT same(other) AS k FROM q;
+         CREATE VIEW plain AS SELECT same(other) AS k FROM q;",
+    )
+    .expect("setup");
+    let keyed = "ALTER TABLE t ADD PRIMARY KEY (k); ALTER TABLE t ADD n int";
+    let grouped = "SELECT k, t.n FROM t JOIN e USING (k) GROUP BY k";
+    for (query, is_key) in [
+        ("SELECT s.k FROM (SELECT same(other) AS k, count(*) FROM q GROUP BY 1) s JOIN q ON s.k = q.other", true),
+        ("SELECT s.k FROM (SELECT DISTINCT same(other) AS k FROM q) s JOIN q ON s.k = q.other", true),
+        ("SELECT s.k FROM (SELECT same(other) AS k FROM q ORDER BY 1) s JOIN q ON s.k = q.other", true),
+        ("SELECT s.k FROM (SELECT same(other) AS k FROM q LIMIT 1) s JOIN q ON s.k = q.other", true),
+        ("SELECT s.k FROM (SELECT same(other) AS k FROM q OFFSET 0) s JOIN q ON s.k = q.other", true),
+        ("SELECT s.k FROM (SELECT same(other) AS k FROM q FOR UPDATE) s JOIN q ON s.k = q.other", true),
+        ("SELECT s.k FROM (SELECT same(other) AS k, row_number() OVER () FROM q) s JOIN q ON s.k = q.other", true),
+        ("SELECT s.k FROM (SELECT same(other) AS k, generate_series(1, 1) FROM q) s JOIN q ON s.k = q.other", true),
+        ("SELECT s.k FROM (SELECT same(other) AS k, random() FROM q) s JOIN q ON s.k = q.other", true),
+        ("SELECT s.k FROM (SELECT same(other) AS k, (SELECT random()) FROM q) s JOIN q ON s.k = q.other", true),
+        ("SELECT s.k FROM (SELECT changing(other) AS k FROM q) s JOIN q ON s.k = q.other", true),
+        ("SELECT s.k FROM (WITH z AS (SELECT 1) SELECT same(other) AS k FROM q, z) s JOIN q ON s.k = q.other", true),
+        ("SELECT z.k FROM (SELECT s.k FROM (SELECT same(other) AS k FROM q GROUP BY 1) s JOIN q ON s.k = q.other) z", true),
+        ("WITH s AS MATERIALIZED (SELECT same(other) AS k FROM q) SELECT k FROM s", true),
+        ("WITH s AS (SELECT same(other) AS k FROM q) SELECT a.k FROM s a JOIN s b USING (k)", true),
+        ("SELECT s.k FROM grouped s JOIN q ON s.k = q.other", true),
+        ("SELECT s.k FROM barrier s JOIN q ON s.k = q.other", true),
+        // The planner computes the call: the constant has no length.
+        ("SELECT same('b'::varchar(5)) AS k FROM q", true),
+        ("SELECT same(same('b'::varchar(5))) AS k FROM q", true),
+        // It pulls these up.
+        ("SELECT s.k FROM (SELECT same(other) AS k FROM q) s JOIN q ON s.k = q.other", false),
+        ("SELECT s.k FROM (SELECT same(other) AS k FROM q WHERE random() < 2) s JOIN q ON s.k = q.other", false),
+        ("SELECT s.k FROM q LEFT JOIN (SELECT same(other) AS k FROM q) s ON s.k = q.other", false),
+        ("SELECT s.k FROM plain s JOIN q ON s.k = q.other", false),
+        ("SELECT same(other) AS k FROM q GROUP BY 1", false),
+    ] {
+        c.batch_execute("BEGIN").expect("begin");
+        c.batch_execute(&format!("CREATE TABLE t AS {query}; {keyed}")).expect(query);
+        if is_key {
+            let row = c.query_one(grouped, &[]).unwrap_or_else(|e| panic!("{query}: {e:?}"));
+            assert_eq!((row.get(0), row.get(1)), ("b", None::<i32>), "{query}");
+        } else {
+            expect_code(c.query(grouped, &[]), "42803");
+        }
+        c.batch_execute("ROLLBACK").expect("rollback");
+    }
 }
 
 #[test]
