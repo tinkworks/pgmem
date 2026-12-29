@@ -9,6 +9,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 ### Added
 
 - `pg_stat_ssl` (#469): one row per session, `ssl` false, as pgmem has no TLS.
+- `pgmem --version` (and `-V`) prints `pgmem` and the version, and exits with 0.
 - `pg_terminate_backend(pid [, timeout])` ends a session (#467); it returned `false`. The session's locks are free when it returns if the session was idle, and the client gets `FATAL 57P01` and is disconnected. `DROP DATABASE ... WITH (FORCE)` ends sessions the same way.
 - `idle_in_transaction_session_timeout` ends a session that is idle in a transaction for longer, with `FATAL 25P03` (#467), also an embedded one.
 - `pg_cancel_backend` and cancel requests end a statement that computes (#467): PL/pgSQL loops, and queries between two rows. `pg_cancel_backend(pg_backend_pid())` fails with `57014`. They only ended a statement that waited or slept.
