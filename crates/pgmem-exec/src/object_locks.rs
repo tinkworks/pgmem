@@ -112,7 +112,6 @@ pub(crate) fn before(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLock
                 let mut out: Vec<Oid> = schemas.iter().map(|s| s.oid).collect();
                 if d.cascade {
                     schemas.iter().for_each(|s| members(catalog, &s.name, &mut out));
-                    users(catalog, &mut out);
                 }
                 out.into_iter().map(|oid| (oid, DROP)).collect()
             }

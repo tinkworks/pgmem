@@ -270,10 +270,11 @@ the same one under any `search_path`. What `DROP` finds and what is locked come 
 and so follows a rename. Policies, rules and triggers record them when they are created (`Binder::function_pins`).
 
 `DROP TYPE` follows the references of `pg_depend` too, after a quick look for the type's name in signatures, bodies
-and stored expressions (`typeddl.rs`). `DROP SCHEMA`, `DROP OWNED` and `DROP EXTENSION` still go by that look for the
-types they take, and for a range type by the calls of its constructors. What reads an attribute of a composite type is
+and stored expressions (`typeddl.rs`). `DROP SCHEMA` and `DROP OWNED` start the same walk from the schemas, or from
+everything the roles own, together (`Dependencies::of_objects`), so what is in a schema is found like what is outside
+of it. `DROP EXTENSION` still goes by that look for the types it takes. What reads an attribute of a composite type is
 found by binding the expressions and bodies that have its name (`fielddeps::readers`). With `CASCADE`, `DROP TYPE`,
-`DROP COLUMN` and `DROP ATTRIBUTE` lock everything that goes along before they start (`cascade_locks.rs`). A `regtype` constant is stored as the type's OID with a mark
+`DROP COLUMN`, `DROP ATTRIBUTE`, `DROP SCHEMA` and `DROP OWNED` lock everything that goes along before they start (`cascade_locks.rs`). A `regtype` constant is stored as the type's OID with a mark
 (`reg::stored_object`), so it is found there without binding the expression, and follows a rename; views and
 rules list theirs instead. So are `regcollation` and `regnamespace` constants, which `DROP COLLATION` and
 `DROP SCHEMA` find in the references of `pg_depend`. A `regrole` constant is refused with `0A000`. A

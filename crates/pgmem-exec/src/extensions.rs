@@ -38,6 +38,11 @@ pub(crate) fn types_of(cat: &Catalog, ext: Oid) -> Vec<Type> {
     EXTENSION_TYPES.iter().filter(|(name, ..)| of_ext(name)).filter_map(|(_, _, oid)| Type::from_oid(*oid)).collect()
 }
 
+/// Whether pgmem provides type or function `oid` for an extension. These have fixed OIDs.
+pub(crate) fn is_provided(oid: Oid) -> bool {
+    EXTENSION_TYPES.iter().any(|(_, _, o)| oid == *o || oid == o + 1) || is_extension_proc(oid)
+}
+
 /// The extension type with this OID (or array OID): its `typname`, schema and whether `oid`
 /// is the array type. Types of extensions that are not installed are not found.
 pub(crate) fn type_by_oid(cat: &Catalog, oid: u32) -> Option<(&'static str, String, bool)> {
@@ -384,7 +389,7 @@ fn drop_with_dependents(
     // The extension's dependents are visited from the newest.
     marked.sort_unstable_by_key(|oid| std::cmp::Reverse(*oid));
     let mut users = crate::catalog_views::dependents_of(&cat, env, crate::catalog_views::PROC_CLASS_OID, &marked);
-    users.retain(|u| crate::ddl::container(&cat, env, u).is_none_or(|c| !dropping.contains(&c)));
+    users.retain(|u| crate::ddl::container(&cat, env, u.class, u.oid).is_none_or(|c| !dropping.contains(&c)));
     if !users.is_empty() && !cascade {
         return Err(crate::functions::still_used(&format!("extension {name}"), &users));
     }

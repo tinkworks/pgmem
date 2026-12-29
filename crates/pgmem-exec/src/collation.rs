@@ -690,6 +690,18 @@ fn drop_user(user: &Dependent, txn: &mut Txn, env: &SessionEnv, state: &Statemen
         crate::statistics::STATISTIC_EXT_CLASS_OID => {
             txn.catalog_mut().drop_statistics(user.oid);
         }
+        crate::usercast::CAST_CLASS_OID => {
+            txn.catalog_mut().drop_cast(user.oid);
+        }
+        views::EVENT_TRIGGER_CLASS_OID => {
+            txn.catalog_mut().drop_event_trigger(user.oid);
+        }
+        views::EXTENSION_CLASS_OID => {
+            let name = txn.catalog().extensions().find(|e| e.oid == user.oid).map(|e| e.name.clone());
+            if let Some(name) = name {
+                crate::extensions::drop_one(&name, true, &[], txn, env, state)?;
+            }
+        }
         _ => {}
     }
     Ok(())

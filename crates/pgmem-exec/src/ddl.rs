@@ -3,11 +3,12 @@
 use crate::bind::ddl::{AlterOutcome, CreateTablePlan, Validation};
 use crate::bind::{self, Binder, Ctx, Level, Scope};
 use crate::cast::cast_value_ctx;
+use crate::catalog_views::Dependent;
 use crate::eval::{EvalCtx, StatementState, eval, eval_pred};
 use crate::row_checks::RowChecks;
 use crate::rowtype_deps::FieldChange;
 use crate::session::{Notice, QueryResult, SessionEnv};
-use pgmem_catalog::{Catalog, ColumnDef, ConstraintKind, QualName, Relation, TableDef};
+use pgmem_catalog::{Catalog, ColumnDef, ConstraintKind, Oid, QualName, Relation, SchemaDef, TableDef};
 use pgmem_ir::{self as ir, ObjectType, Statement};
 use pgmem_storage::Txn;
 use pgmem_types::{GroupKey, SqlError, SqlResult, Type, Value, code, text};
@@ -1381,170 +1382,25 @@ pub(crate) fn create_schema(cs: &ir::CreateSchema, txn: &mut Txn, user: &str) ->
     Ok(tag("CREATE SCHEMA"))
 }
 
-/// The objects in a schema, as `DROP SCHEMA ... CASCADE` reports them ("table app.items"), in
-/// creation (OID) order. Postgres names procedures "function" here too.
-fn schema_members(cat: &Catalog, schema: &str, dropping: &[QualName]) -> Vec<(pgmem_catalog::Oid, String)> {
-    let mut found: Vec<(pgmem_catalog::Oid, String)> = Vec::new();
-    // Partitions are dropped with their parent, and not listed if that goes too.
-    let with_parent = |t: &TableDef| {
-        let parent = cat.partition_of(t.oid).and_then(|of| cat.table_by_oid(of.parent));
-        parent.is_some_and(|p| p.schema == schema || dropping.contains(&p.qualified()))
-    };
-    for t in cat.tables().filter(|t| t.schema == schema && !with_parent(t)) {
-        let kind = if t.matview.is_some() { "materialized view" } else { "table" };
-        found.push((t.oid, format!("{kind} {}", display_name(cat, &t.qualified()))));
+/// What dropping `schemas` together takes along, their objects included, in the order Postgres reports it. It follows
+/// `pg_depend` (`catalog_views::Dependencies`). Working out the graph reads the whole catalog, so a quick look for
+/// anything in or naming the schemas comes first.
+pub(crate) fn schema_users(cat: &Catalog, env: &SessionEnv, schemas: &[SchemaDef]) -> Vec<Dependent> {
+    let oids: Vec<Oid> = schemas.iter().map(|s| s.oid).collect();
+    let is_used = schemas.iter().any(|s| !is_empty(cat, &s.name)) || !crate::constant_users::ConstantUsers::of(cat, &oids).is_empty();
+    if !is_used {
+        return Vec::new();
     }
-    for v in cat.views().filter(|v| v.schema == schema) {
-        found.push((v.oid, format!("view {}", display_name(cat, &QualName::new(schema, &v.name)))));
-    }
-    for s in cat.sequences().filter(|s| s.schema == schema && s.owned_by.is_none()) {
-        found.push((s.oid, format!("sequence {}", display_name(cat, &QualName::new(schema, &s.name)))));
-    }
-    let on_path = cat.resolved_search_path().iter().any(|p| p == schema);
-    let qual = |name: &str| if on_path { name.to_owned() } else { format!("{schema}.{name}") };
-    // Postgres labels domains (and enums, composites) "type".
-    for t in cat.types().filter(|t| t.schema == schema) {
-        // A multirange type goes with its range type, which is what is listed.
-        if let pgmem_catalog::TypeDefKind::Multirange { range, .. } = &t.kind {
-            if cat.type_by_oid(*range).is_some_and(|r| r.schema != schema) {
-                found.push((*range, format!("type {}", pgmem_types::Type::Range(*range).name())));
-            }
-            continue;
-        }
-        found.push((t.oid, format!("type {}", qual(&t.name))));
-    }
-    for f in cat.functions().filter(|f| f.schema == schema && cat.range_constructor(f.oid).is_none()) {
-        let args = f.input_types().iter().map(pgmem_types::Type::name).collect::<Vec<_>>().join(",");
-        found.push((f.oid, format!("function {}({args})", qual(&f.name))));
-    }
-    for e in cat.extensions().filter(|e| e.schema == schema) {
-        found.push((e.oid, format!("extension {}", e.name)));
-    }
-    // Those of the schema's own tables go with the tables.
-    let elsewhere = |st: &pgmem_catalog::StatisticsDef| cat.table_by_oid(st.table).is_none_or(|t| t.schema != schema);
-    for st in cat.statistics().filter(|st| st.schema == schema && elsewhere(st)) {
-        found.push((st.oid, format!("statistics object {}", qual(&st.name))));
-    }
-    for c in cat.collations().filter(|c| c.schema == schema) {
-        found.push((c.oid, format!("collation {}", crate::collation::display(cat, c.oid).unwrap_or_default())));
-    }
-    // PostgreSQL reports dependents in creation (OID) order.
-    found.sort_by_key(|(oid, _)| *oid);
-    found
+    crate::catalog_views::dependents_of(cat, env, crate::catalog_views::NAMESPACE_CLASS_OID, &oids)
 }
 
-/// The relations, types, functions and statistics objects in `schema`, by name.
-pub(crate) fn schema_names(cat: &Catalog, schema: &str) -> Vec<QualName> {
-    let relations = cat.tables().map(|t| (&t.schema, &t.name)).chain(cat.views().map(|v| (&v.schema, &v.name)));
-    let named = relations.chain(cat.types().map(|t| (&t.schema, &t.name)));
-    let named = named.chain(cat.statistics().map(|s| (&s.schema, &s.name)));
-    let functions = cat.functions().filter(|f| f.schema == schema).map(|f| crate::functions::dropped_name(f));
-    named.filter(|(s, _)| *s == schema).map(|(s, n)| QualName::new(s, n)).chain(functions).collect()
-}
-
-/// The DETAIL lines for `DROP SCHEMA` without CASCADE: the objects in it, each with what
-/// depends on it outside of `dropping`. What depends on several is with the last of them.
-pub(crate) fn schema_lines(cat: &Catalog, env: &SessionEnv, schema: &str, dropping: &[QualName]) -> Vec<String> {
-    let (groups, silent, _) = schema_users(cat, env, schema, dropping);
-    let mut out = Vec::new();
-    for (lines, users) in groups {
-        out.extend(lines);
-        out.extend(users.iter().filter(|u| !silent.contains(&(u.oid, u.sub))).map(crate::catalog_views::Dependent::line));
-    }
-    keep_last_lines(&mut out);
-    out
-}
-
-/// What goes with a schema.
-enum Member {
-    /// An object in it, as `DROP SCHEMA ... CASCADE` reports it.
-    Object(String),
-    /// A definition elsewhere that names the schema in a constant, and what depends on that.
-    Users(Vec<crate::catalog_views::Dependent>),
-}
-
-/// The members of `schema`, by age. What is in `dropping` does not count as a user.
-fn members(
-    cat: &Catalog,
-    env: &SessionEnv,
-    dependencies: &crate::catalog_views::Dependencies,
-    schema: &str,
-    dropping: &[QualName],
-) -> Vec<(pgmem_catalog::Oid, Member)> {
-    let mut out: Vec<_> = schema_members(cat, schema, dropping).into_iter().map(|(oid, label)| (oid, Member::Object(label))).collect();
-    if let Some(def) = cat.schema(schema)
-        && !crate::constant_users::ConstantUsers::of(cat, &[def.oid]).is_empty()
-    {
-        let is_part =
-            |u: &crate::catalog_views::Dependent| container(cat, env, u).is_none_or(|c| c.schema == schema || dropping.contains(&c));
-        out.extend(dependencies.naming_schema(def.oid, is_part).into_iter().map(|(oid, users)| (oid, Member::Users(users))));
-    }
-    out.sort_by_key(|(oid, _)| *oid);
-    out
-}
-
-/// The lines for one object of a schema, and what else uses it (see [`outside_users`]).
-type MemberUsers = (Vec<String>, Vec<crate::catalog_views::Dependent>);
-
-/// For each object in `schema`, what depends on it outside of `dropping`; and which of these users
-/// `DROP SCHEMA` does not report, as they go with another one. Last, the relations, functions and collations
-/// that have such users.
-fn schema_users(
-    cat: &Catalog,
-    env: &SessionEnv,
-    schema: &str,
-    dropping: &[QualName],
-) -> (Vec<MemberUsers>, Vec<(pgmem_catalog::Oid, i32)>, Vec<pgmem_catalog::Oid>) {
-    let dependencies = crate::catalog_views::Dependencies::new(cat, env);
-    let mut used = Vec::new();
-    let mut seen = Vec::new();
-    let mut groups = Vec::new();
-    let members = members(cat, env, &dependencies, schema, dropping);
-    // What the lines of the schema's types and of the row types of listed readers name, columns
-    // included. (A column has its relation's OID, which stands for the relation in `seen`.)
-    let mut listed = Vec::new();
-    let objects = || members.iter().filter(|(_, m)| matches!(m, Member::Object(_)));
-    for (oid, _) in objects().filter(|(oid, _)| cat.type_by_oid(*oid).is_some()) {
-        crate::typeddl::listed_objects(cat, *oid, dropping, &mut listed);
-    }
-    for (oid, _) in objects() {
-        crate::typeddl::with_extension(*oid, || {
-            for ty in crate::extensions::types_of(cat, *oid) {
-                crate::typeddl::listed_objects(cat, ty.oid(), dropping, &mut listed);
-            }
-        });
-    }
-    for (oid, member) in members.into_iter().rev() {
-        let (lines, mut users) = match member {
-            Member::Users(users) => (Vec::new(), users),
-            Member::Object(member) => {
-                let mut lines = vec![format!("{member} depends on schema {schema}")];
-                let before = seen.len();
-                if cat.relation_by_oid(oid).is_none() {
-                    lines.extend(crate::readers::more_user_lines(cat, oid, dropping, &mut seen));
-                }
-                for reader in &seen[before..] {
-                    crate::typeddl::listed_objects(cat, crate::catalog_views::rowtype_oid_of(*reader), dropping, &mut listed);
-                }
-                let users = outside_users(cat, env, &dependencies, schema, oid, dropping);
-                if !users.is_empty() {
-                    used.push(oid);
-                }
-                (lines, users)
-            }
-        };
-        // What a type lists too goes with the newer of the two, which `keep_last_lines` finds.
-        let relation = cat.relation_by_oid(oid).is_some();
-        users.retain(|u| (relation || !listed.contains(&(u.oid, u.sub))) && (u.sub != 0 || !seen.contains(&u.oid)));
-        seen.extend(users.iter().filter(|u| u.sub == 0).map(|u| u.oid));
-        listed.extend(users.iter().map(|u| (u.oid, u.sub)));
-        groups.push((lines, users));
-    }
-    groups.reverse();
-    // Only now is everything known that a user can go with.
-    listed.extend(seen.into_iter().map(|oid| (oid, 0)));
-    let silent = crate::catalog_views::silent_users(cat, env, groups.iter().flat_map(|(_, users)| users), &listed);
-    (groups, silent, used)
+/// Whether nothing is in `schema`.
+fn is_empty(cat: &Catalog, schema: &str) -> bool {
+    let relations = cat.tables().map(|t| &t.schema).chain(cat.views().map(|v| &v.schema)).chain(cat.sequences().map(|s| &s.schema));
+    let routines = cat.functions().map(|f| &f.schema).chain(cat.types().map(|t| &t.schema));
+    let others = cat.statistics().map(|s| &s.schema).chain(cat.collations().map(|c| &c.schema));
+    let extensions = cat.extensions().map(|e| &e.schema);
+    !relations.chain(routines).chain(others).chain(extensions).any(|s| s == schema)
 }
 
 /// Leaves one DETAIL line (`view v depends on type t`) of each object, the last one.
@@ -1556,150 +1412,112 @@ pub(crate) fn keep_last_lines(lines: &mut Vec<String>) {
     *lines = kept;
 }
 
-/// Drops the objects in `schema` and what depends on them; returns what the notice lists, in the
-/// order of [`schema_lines`].
-pub(crate) fn drop_schema_cascade(
+/// Drops `schemas` with everything in them, and `users`, what goes along ([`schema_users`]).
+pub(crate) fn drop_schemas_with(
+    schemas: &[&str],
+    users: Vec<Dependent>,
     txn: &mut Txn,
-    schema: &str,
-    dropping: &[QualName],
     env: &SessionEnv,
     state: &StatementState,
-) -> SqlResult<Vec<String>> {
-    let mut groups = Vec::new();
-    let (_, silent, used) = schema_users(txn.catalog(), env, schema, dropping);
-    let all = {
-        let cat = txn.catalog();
-        members(cat, env, &crate::catalog_views::Dependencies::new(cat, env), schema, dropping)
-    };
-    for (oid, member) in all.into_iter().rev() {
-        let mut dropped = match member {
-            Member::Object(member) => vec![member],
-            Member::Users(mut users) => {
-                // Without those that went with a newer one.
-                let named: Vec<_> = txn.catalog().schema(schema).map(|s| s.oid).into_iter().collect();
-                let left = crate::catalog_views::dependents_of(txn.catalog(), env, crate::catalog_views::NAMESPACE_CLASS_OID, &named);
-                users.retain(|u| left.iter().any(|l| (l.class, l.oid, l.sub) == (u.class, u.oid, u.sub)));
-                groups.push(users.iter().filter(|u| !silent.contains(&(u.oid, u.sub))).map(|u| u.label.clone()).collect());
-                crate::collation::drop_with_users(&[], &users, txn, env, state)?;
-                continue;
-            }
-        };
-        let extension = txn.catalog().extensions().find(|e| e.oid == oid).map(|e| e.name.clone());
-        if let Some(name) = extension {
-            dropped.extend(crate::extensions::drop_one(&name, true, dropping, txn, env, state)?);
-            groups.push(dropped);
-            continue;
-        }
-        if txn.catalog().relation_by_oid(oid).is_none() {
-            crate::readers::drop_users(txn, oid, dropping, &mut dropped, env, state)?;
-        }
-        if !used.contains(&oid) {
-            groups.push(dropped);
-            continue;
-        }
-        let cat = txn.catalog().clone();
-        let users = outside_users(&cat, env, &crate::catalog_views::Dependencies::new(&cat, env), schema, oid, dropping);
-        dropped.extend(users.iter().filter(|u| !silent.contains(&(u.oid, u.sub))).map(|u| u.label.clone()));
-        crate::collation::drop_with_users(cat.collation_by_oid(oid).map(|_| oid).as_slice(), &users, txn, env, state)?;
-        groups.push(dropped);
+) -> SqlResult<()> {
+    let cat = txn.catalog();
+    // What is in the schemas goes with them, all at once.
+    let outside = |u: &Dependent| container(cat, env, u.class, u.oid).is_none_or(|c| !schemas.contains(&c.schema.as_str()));
+    let users: Vec<Dependent> = users.into_iter().filter(outside).collect();
+    crate::collation::drop_with_users(&[], &users, txn, env, state)?;
+    for schema in schemas {
+        drop_schema_contents(txn, schema);
+        txn.catalog_mut().drop_schema(schema);
     }
-    drop_schema_contents(txn, schema);
-    Ok(groups.into_iter().rev().flatten().collect())
-}
-
-/// What outside `schema` and `dropping` uses its member `oid`, when that is a relation, a collation or a function.
-fn outside_users(
-    cat: &Catalog,
-    env: &SessionEnv,
-    dependencies: &crate::catalog_views::Dependencies,
-    schema: &str,
-    oid: pgmem_catalog::Oid,
-    dropping: &[QualName],
-) -> Vec<crate::catalog_views::Dependent> {
-    use crate::catalog_views::{CLASS_CLASS_OID, COLLATION_CLASS_OID, PROC_CLASS_OID};
-    let class = if cat.relation_by_oid(oid).is_some() {
-        CLASS_CLASS_OID
-    } else if cat.collation_by_oid(oid).is_some() {
-        COLLATION_CLASS_OID
-    } else if cat.function_by_oid(oid).is_some() {
-        PROC_CLASS_OID
-    } else {
-        return Vec::new();
-    };
-    let mut users = dependencies.of(class, &[oid]);
-    users.retain(|u| container(cat, env, u).is_none_or(|c| c.schema != schema && !dropping.contains(&c)));
-    users
+    Ok(())
 }
 
 /// What an object that can use a collation or function is dropped with: itself, or the table of a
 /// constraint, policy, trigger or default, or the domain of a check.
-pub(crate) fn container(cat: &Catalog, env: &SessionEnv, u: &crate::catalog_views::Dependent) -> Option<QualName> {
+pub(crate) fn container(cat: &Catalog, env: &SessionEnv, class: Oid, oid: Oid) -> Option<QualName> {
     use crate::catalog_views as views;
-    let table = |oid| cat.table_by_oid(oid).map(|t| t.qualified());
-    match u.class {
-        views::CLASS_CLASS_OID => match cat.relation_by_oid(u.oid) {
+    let table_of = |oid| cat.table_by_oid(oid).map(|t| t.qualified());
+    match class {
+        views::CLASS_CLASS_OID => match cat.relation_by_oid(oid) {
             Some(Relation::Index { table, .. }) => Some(table),
             Some(r) => Some(QualName::new(r.schema(), r.name())),
-            None => cat.composite_by_relid(u.oid).map(|t| QualName::new(&t.schema, &t.name)),
+            None => cat.composite_by_relid(oid).map(|t| QualName::new(&t.schema, &t.name)),
         },
-        views::TYPE_CLASS_OID => cat.type_by_oid(u.oid).map(|t| QualName::new(&t.schema, &t.name)),
-        views::ATTRDEF_CLASS_OID => views::default_column(cat, env, u.oid).map(|(t, _)| t),
+        views::TYPE_CLASS_OID => cat.type_by_oid(oid).map(|t| QualName::new(&t.schema, &t.name)),
+        views::ATTRDEF_CLASS_OID => views::default_column(cat, env, oid).map(|(t, _)| t),
         views::CONSTRAINT_CLASS_OID => {
-            let on_table = cat.tables().find(|t| t.constraints.iter().any(|c| c.oid == u.oid)).map(|t| t.qualified());
-            let checks = |t: &pgmem_catalog::TypeDef| matches!(&t.kind, pgmem_catalog::TypeDefKind::Domain { checks, .. } if checks.iter().any(|c| c.oid == u.oid));
+            let on_table = cat.tables().find(|t| t.constraints.iter().any(|c| c.oid == oid)).map(|t| t.qualified());
+            let checks = |t: &pgmem_catalog::TypeDef| matches!(&t.kind, pgmem_catalog::TypeDefKind::Domain { checks, .. } if checks.iter().any(|c| c.oid == oid));
             on_table.or_else(|| cat.types().find(|t| checks(t)).map(|t| QualName::new(&t.schema, &t.name)))
         }
         views::TRIGGER_CLASS_OID => {
-            let on = cat.triggers().find(|t| t.oid == u.oid)?.table;
+            let on = cat.triggers().find(|t| t.oid == oid)?.table;
             cat.relation_by_oid(on).map(|r| QualName::new(r.schema(), r.name()))
         }
-        crate::rls::POLICY_CLASS_OID => table(cat.policy_by_oid(u.oid)?.table),
-        crate::statistics::STATISTIC_EXT_CLASS_OID => cat.statistics_by_oid(u.oid).map(|s| QualName::new(&s.schema, &s.name)),
+        crate::rls::POLICY_CLASS_OID => table_of(cat.policy_by_oid(oid)?.table),
+        crate::statistics::STATISTIC_EXT_CLASS_OID => cat.statistics_by_oid(oid).map(|s| QualName::new(&s.schema, &s.name)),
         views::REWRITE_CLASS_OID => {
-            let on = cat.rule_by_oid(u.oid)?.table;
+            let on = cat.rule_by_oid(oid)?.table;
             cat.relation_by_oid(on).map(|r| QualName::new(r.schema(), r.name()))
         }
-        views::PROC_CLASS_OID => cat.function_by_oid(u.oid).map(|f| crate::functions::dropped_name(f)),
+        views::PROC_CLASS_OID => cat.function_by_oid(oid).map(|f| crate::functions::dropped_name(f)),
         _ => None,
     }
 }
 
 pub(crate) fn drop_schemas(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<QueryResult> {
     let mut notices = Vec::new();
-    let dropping: Vec<QualName> = d.names.iter().flat_map(|n| schema_names(txn.catalog(), n.base())).collect();
-    for name in &d.names {
-        let schema = name.base().to_owned();
-        if pgmem_catalog::is_system_schema(&schema) || schema == "pg_toast" {
-            return Err(SqlError::new(
-                code::DEPENDENT_OBJECTS_STILL_EXIST,
-                format!("cannot drop schema {schema} because it is required by the database system"),
-            ));
+    let mut schemas: Vec<SchemaDef> = Vec::new();
+    let mut system = None;
+    let mut count = 0;
+    for name in d.names.iter().map(ir::ObjectName::base) {
+        if pgmem_catalog::is_system_schema(name) || name == "pg_toast" {
+            system = system.or(Some(name));
+            continue;
         }
-        if txn.catalog().schema(&schema).is_none() {
-            if d.if_exists {
-                notices.push(Notice {
-                    severity: "NOTICE",
-                    code: "00000",
-                    message: format!("schema \"{schema}\" does not exist, skipping"),
-                });
-                continue;
+        match txn.catalog().schema(name) {
+            Some(schema) => {
+                // One named twice counts twice.
+                count += 1;
+                if !schemas.contains(schema) {
+                    schemas.push(schema.clone());
+                }
             }
-            return Err(pgmem_catalog::undefined_schema(&schema));
+            None if d.if_exists => {
+                notices.push(Notice { severity: "NOTICE", code: "00000", message: format!("schema \"{name}\" does not exist, skipping") });
+            }
+            None => return Err(pgmem_catalog::undefined_schema(name)),
         }
-        if d.cascade {
-            let dropped = drop_schema_cascade(txn, &schema, &dropping, env, state)?;
-            if !dropped.is_empty() {
-                notices.push(cascade_notice(&dropped));
-            }
-        } else {
-            let lines = schema_lines(txn.catalog(), env, &schema, &dropping);
-            if !lines.is_empty() {
-                return Err(dependents_error("schema", &schema, lines.join("\n")));
-            }
-        }
-        txn.catalog_mut().drop_schema(&schema);
     }
+    if let Some(name) = system {
+        return Err(SqlError::new(
+            code::DEPENDENT_OBJECTS_STILL_EXIST,
+            format!("cannot drop schema {name} because it is required by the database system"),
+        ));
+    }
+    let users = schema_users(txn.catalog(), env, &schemas);
+    let names: Vec<&str> = schemas.iter().map(|s| s.name.as_str()).collect();
+    if !users.is_empty() {
+        if !d.cascade {
+            state.notices.borrow_mut().append(&mut notices);
+            let what = format!("schema {}", names.first().copied().unwrap_or_default());
+            return Err(crate::functions::still_used_by(&what, count, &users));
+        }
+        notices.push(cascade_notice(&users.iter().map(|u| u.label.clone()).collect::<Vec<_>>()));
+    }
+    drop_schemas_with(&names, users, txn, env, state)?;
     Ok(QueryResult { tag: "DROP SCHEMA".into(), notices, ..Default::default() })
+}
+
+/// The lines about dependents that a client gets: 100 of them (`MAX_REPORTED_DEPS`), and how many more there are.
+pub(crate) fn reported(lines: impl ExactSizeIterator<Item = String>) -> String {
+    const MAX: usize = 100;
+    let more = lines.len().saturating_sub(MAX);
+    let mut shown: Vec<String> = lines.take(MAX).collect();
+    if more > 0 {
+        shown.push(format!("and {more} other object{} (see server log for list)", if more == 1 { "" } else { "s" }));
+    }
+    shown.join("\n")
 }
 
 /// Postgres' "drop cascades to ..." notice: one line, or a count with the list as detail.
@@ -1707,10 +1525,30 @@ pub(crate) fn cascade_notice(members: &[String]) -> Notice {
     let message = if members.len() == 1 {
         format!("drop cascades to {}", members[0])
     } else {
-        let lines: Vec<String> = members.iter().map(|m| format!("drop cascades to {m}")).collect();
-        format!("drop cascades to {} other objects\n{}", members.len(), lines.join("\n"))
+        let lines = reported(members.iter().map(|m| format!("drop cascades to {m}")));
+        format!("drop cascades to {} other objects\n{lines}", members.len())
     };
     Notice { severity: "NOTICE", code: "00000", message }
+}
+
+/// The objects with comments of their own that go with relation `rel`, itself included.
+pub(crate) fn commented_parts(rel: &Relation) -> Vec<Oid> {
+    let mut out = vec![rel.oid()];
+    if let Relation::Table(t) = rel {
+        out.extend(t.indexes.iter().map(|i| i.oid).chain(t.constraints.iter().map(|c| c.oid)));
+    }
+    out
+}
+
+/// Drops the comments on `schema` and on what is in it.
+fn drop_comments_in(cat: &mut Catalog, schema: &str) {
+    let tables = cat.tables().filter(|t| t.schema == schema).flat_map(|t| commented_parts(&Relation::Table(Arc::clone(t))));
+    let relations = cat.views().filter(|v| v.schema == schema).map(|v| v.oid);
+    let relations = tables.chain(relations).chain(cat.sequences().filter(|s| s.schema == schema).map(|s| s.oid));
+    let types = cat.types().filter(|t| t.schema == schema).flat_map(|t| crate::typeddl::commented_parts(cat, t));
+    let functions = cat.functions().filter(|f| f.schema == schema).map(|f| f.oid);
+    let gone: Vec<Oid> = relations.chain(types).chain(functions).chain(cat.schema(schema).map(|s| s.oid)).collect();
+    gone.into_iter().for_each(|oid| cat.drop_comments(oid));
 }
 
 /// Drops every object in a schema (foreign keys elsewhere that reference its tables go too).
@@ -1724,12 +1562,12 @@ pub(crate) fn drop_schema_contents(txn: &mut Txn, schema: &str) {
         }
     }
     let cat = txn.catalog_mut();
+    drop_comments_in(cat, schema);
     let stats: Vec<u32> = cat.statistics().filter(|s| s.schema == schema).map(|s| s.oid).collect();
     for oid in stats {
         cat.drop_statistics(oid);
     }
     for t in &tables {
-        cat.drop_comments(t.oid);
         drop_partitions(cat, t.oid);
         cat.drop_table(&t.qualified());
     }
@@ -1751,7 +1589,6 @@ pub(crate) fn drop_schema_contents(txn: &mut Txn, schema: &str) {
     }
     let funcs: Vec<pgmem_catalog::Oid> = cat.functions().filter(|f| f.schema == schema).map(|f| f.oid).collect();
     for oid in funcs {
-        cat.drop_comments(oid);
         cat.drop_function(oid);
     }
 }

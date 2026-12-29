@@ -1195,24 +1195,28 @@ pub(crate) fn drop_one(
         return Err(crate::ddl::dependents_error("type", &name, lines.join("\n")));
     }
     drop_dependents(txn, def.oid, dropping, dropped, env, state)?;
-    // The comments on the type, a composite's relation and its attributes, a domain's constraints.
-    let mut commented = vec![def.oid];
-    match &def.kind {
-        TypeDefKind::Composite { relid, .. } => commented.push(*relid),
-        TypeDefKind::Domain { .. } => {
-            commented.extend(crate::catalog_views::domain_constraints(txn.catalog(), def).iter().map(|c| c.oid));
-        }
-        TypeDefKind::Range { multirange, .. } => {
-            commented.push(*multirange);
-            commented.extend(txn.catalog().range_functions(def.oid).map(|f| f.oid));
-        }
-        TypeDefKind::Multirange { .. } | TypeDefKind::Enum { .. } => {}
-    }
+    let commented = commented_parts(txn.catalog(), def);
     txn.catalog_mut().drop_type(&QualName::new(&def.schema, &def.name));
     for oid in commented {
         txn.catalog_mut().drop_comments(oid);
     }
     Ok(())
+}
+
+/// The objects with comments of their own that go with a type, itself included: a composite's relation, a domain's
+/// constraints, a range's multirange type and constructors.
+pub(crate) fn commented_parts(cat: &Catalog, def: &TypeDef) -> Vec<Oid> {
+    let mut out = vec![def.oid];
+    match &def.kind {
+        TypeDefKind::Composite { relid, .. } => out.push(*relid),
+        TypeDefKind::Domain { .. } => out.extend(crate::catalog_views::domain_constraints(cat, def).iter().map(|c| c.oid)),
+        TypeDefKind::Range { multirange, .. } => {
+            out.push(*multirange);
+            out.extend(cat.range_functions(def.oid).map(|f| f.oid));
+        }
+        TypeDefKind::Multirange { .. } | TypeDefKind::Enum { .. } => {}
+    }
+    out
 }
 
 /// Whether `dep` is one of the relations and types in `dropping`, or a part of one.

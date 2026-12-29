@@ -27,6 +27,7 @@ use pgmem_catalog::{
 use pgmem_ir as ir;
 use pgmem_types::{SqlError, SqlResult, Type, Value};
 use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
 
 pub const TYPE_CLASS_OID: Oid = 1247;
 pub const REWRITE_CLASS_OID: Oid = 2618;
@@ -1032,7 +1033,7 @@ fn free_expr_refs(catalog: &Catalog, schema: &str, exprs: &[&ir::Expr], value: O
 // ---------------------------------------------------------------------------------------------
 
 /// An object address: (classid, objid, objsubid).
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Addr(Oid, Oid, i32);
 
 struct Deps(Vec<(Addr, Addr, char)>);
@@ -1511,7 +1512,38 @@ pub(crate) struct Dependencies<'a> {
     model: Model<'a>,
     /// An attribute of a composite type (its relation and number) that may go.
     attribute: Option<(Oid, i32)>,
-    edges: OnceCell<Vec<(Addr, Addr, char)>>,
+    edges: OnceCell<Edges>,
+}
+
+/// The rows of `pg_depend`, found by either side.
+struct Edges {
+    all: Vec<(Addr, Addr, char)>,
+    /// By the dependent object.
+    of: HashMap<Addr, Vec<usize>>,
+    /// By the class and OID of what is depended on.
+    on: HashMap<(Oid, Oid), Vec<usize>>,
+}
+
+impl Edges {
+    fn new(all: Vec<(Addr, Addr, char)>) -> Edges {
+        let (mut of, mut on) = (HashMap::<_, Vec<usize>>::new(), HashMap::<_, Vec<usize>>::new());
+        for (i, (from, to, _)) in all.iter().enumerate() {
+            of.entry(*from).or_default().push(i);
+            on.entry((to.0, to.1)).or_default().push(i);
+        }
+        Edges { all, of, on }
+    }
+
+    /// What `a` depends on, and how.
+    fn of(&self, a: Addr) -> impl Iterator<Item = (Addr, char)> {
+        self.of.get(&a).into_iter().flatten().filter_map(|i| self.all.get(*i)).map(|(_, to, deptype)| (*to, *deptype))
+    }
+
+    /// What depends on `a` or, if that is a whole relation, on a column of it, and how.
+    fn on(&self, a: Addr) -> impl Iterator<Item = (Addr, char)> {
+        let edges = self.on.get(&(a.0, a.1)).into_iter().flatten().filter_map(|i| self.all.get(*i));
+        edges.filter(move |(_, to, _)| a.2 == 0 || to.2 == a.2).map(|(from, _, deptype)| (*from, *deptype))
+    }
 }
 
 /// What dropping attribute number `attribute` of the composite type with relation `relid` takes along.
@@ -1534,62 +1566,49 @@ impl<'a> Dependencies<'a> {
 
     /// [`Dependencies::of`] for objects or columns, each an OID and a column number or 0.
     pub(crate) fn of_parts(&self, class: Oid, objects: &[(Oid, i32)]) -> Vec<Dependent> {
-        let edges = self.edges();
-        let mut walk = Walk { edges, path: Vec::new(), found: Vec::new() };
-        let roots: Vec<Addr> = objects.iter().map(|(o, sub)| Addr(class, *o, *sub)).collect();
-        for root in &roots {
-            // One that depends on another of them has been visited with it.
-            if !walk.found.iter().any(|f| f.object == *root) {
-                walk.dependents(*root);
-                walk.found.push(Found { object: *root, on: *root, silent: false });
-            }
-        }
-        self.shown(&walk.found, &roots)
+        self.of_roots(&objects.iter().map(|(o, sub)| Addr(class, *o, *sub)).collect::<Vec<_>>())
     }
 
-    fn edges(&self) -> &[(Addr, Addr, char)] {
+    /// [`Dependencies::of`] for objects of several classes, each a class and an OID.
+    pub(crate) fn of_objects(&self, objects: &[(Oid, Oid)]) -> Vec<Dependent> {
+        self.of_roots(&objects.iter().map(|(class, o)| Addr(*class, *o, 0)).collect::<Vec<_>>())
+    }
+
+    fn of_roots(&self, roots: &[Addr]) -> Vec<Dependent> {
+        let mut walk = Walk { edges: self.edges(), path: Vec::new(), found: Vec::new(), at: HashMap::new() };
+        for root in roots {
+            // One that depends on another of them has been visited with it, and a part of another goes with that.
+            if !walk.at.contains_key(root) && !walk.owner(*root).is_some_and(|o| roots.contains(&o)) {
+                walk.dependents(*root);
+                walk.add(Found { object: *root, on: *root, silent: false });
+            }
+        }
+        self.shown(&walk, roots)
+    }
+
+    /// `pg_describe_object`'s text for an object.
+    pub(crate) fn describe(&self, class: Oid, oid: Oid) -> String {
+        describe_object(&self.model, class, oid, 0).unwrap_or_default()
+    }
+
+    fn edges(&self) -> &Edges {
         self.edges.get_or_init(|| {
             let mut edges = dependencies(&self.model);
             edges.extend(attribute_readers(self.model.catalog, self.attribute));
             edges.extend(partition_references(self.model.catalog));
-            edges
+            Edges::new(edges)
         })
     }
 
-    /// What names schema `schema` in a constant, unless `is_part` says that it is in the schema or goes anyway:
-    /// each with what depends on it, the oldest first, and the OID that says how old it is (a default's is that
-    /// of its table). Of what depends on several, the newest lists it.
-    pub(crate) fn naming_schema(&self, schema: Oid, is_part: impl Fn(&Dependent) -> bool) -> Vec<(Oid, Vec<Dependent>)> {
-        let (edges, on) = (self.edges(), Addr(NAMESPACE_CLASS_OID, schema, 0));
-        let mut walk = Walk { edges, path: vec![on], found: Vec::new() };
-        let mut out = Vec::new();
-        for (object, silent, _) in walk.next(on) {
-            let start = walk.found.len();
-            let label = describe_object(&self.model, object.0, object.1, object.2).unwrap_or_default();
-            if !is_part(&Dependent { class: object.0, oid: object.1, sub: object.2, label, on: String::new() }) {
-                walk.visit(object, on, silent);
-                let mut users = self.shown(&walk.found[start..], &[]);
-                users.retain(|u| !is_part(u));
-                let of_column = |e: &&(Addr, Addr, char)| object.0 == ATTRDEF_CLASS_OID && e.0 == object && e.1.0 == CLASS_CLASS_OID;
-                let age = edges.iter().find(of_column).map_or(object.1, |(_, table, _)| table.1);
-                out.push((age, users));
-            }
-        }
-        out.reverse();
-        out
-    }
-
-    /// Those of `found` that are reported, in that order.
-    fn shown(&self, found: &[Found], roots: &[Addr]) -> Vec<Dependent> {
-        let (m, edges) = (&self.model, self.edges());
-        let whole = |a: Addr| found.iter().any(|f| a.2 != 0 && f.object == Addr(a.0, a.1, 0));
-        let describe = |a: Addr| describe_object(m, a.0, a.1, a.2).unwrap_or_default();
+    /// Those that `walk` found and that are reported, in that order.
+    fn shown(&self, walk: &Walk, roots: &[Addr]) -> Vec<Dependent> {
+        let whole = |a: Addr| a.2 != 0 && walk.at.contains_key(&Addr(a.0, a.1, 0));
+        let describe = |a: Addr| describe_object(&self.model, a.0, a.1, a.2).unwrap_or_default();
         // A partition's index, constraint or trigger goes silently with the parent's, when that is dropped too.
-        let with_parent = |a: Addr| {
-            let mut parents = edges.iter().filter(|(from, _, d)| *from == a && *d == 'P').map(|(_, to, _)| *to);
-            parents.any(|p| found.iter().any(|f| f.object == p))
-        };
-        let shown = found.iter().rev().filter(|f| !f.silent && !roots.contains(&f.object) && !whole(f.object) && !with_parent(f.object));
+        let with_parent = |a: Addr| walk.edges.of(a).any(|(to, deptype)| deptype == 'P' && walk.at.contains_key(&to));
+        let roots: HashSet<Addr> = roots.iter().copied().collect();
+        let shown =
+            walk.found.iter().rev().filter(|f| !f.silent && !roots.contains(&f.object) && !whole(f.object) && !with_parent(f.object));
         shown
             .map(|f| Dependent { class: f.object.0, oid: f.object.1, sub: f.object.2, label: describe(f.object), on: describe(f.on) })
             .collect()
@@ -1715,40 +1734,6 @@ fn partition_references(catalog: &Catalog) -> Vec<(Addr, Addr, char)> {
     out
 }
 
-/// Those of `users` that go silently with one of `listed` (both as OID and column number): a
-/// column with its relation, an index or a constraint with a column or domain it is on.
-pub(crate) fn silent_users<'a>(
-    catalog: &Catalog,
-    env: &crate::session::SessionEnv,
-    users: impl IntoIterator<Item = &'a Dependent>,
-    listed: &[(Oid, i32)],
-) -> Vec<(Oid, i32)> {
-    let mut users = users.into_iter().peekable();
-    if users.peek().is_none() || listed.is_empty() {
-        return Vec::new();
-    }
-    let edges = dependencies(&Model::new(catalog, env));
-    let goes = |a: &Addr| listed.contains(&(a.1, a.2)) || listed.contains(&(a.1, 0));
-    let silent = |u: &&Dependent| {
-        let mut wholes = vec![Addr(u.class, u.oid, u.sub)];
-        if u.sub != 0 {
-            wholes.push(Addr(u.class, u.oid, 0));
-        }
-        let mut next = 0;
-        while let Some(part) = wholes.get(next).copied() {
-            for (from, to, deptype) in &edges {
-                if *from == part && matches!(deptype, 'a' | 'i') && !wholes.contains(to) {
-                    wholes.push(*to);
-                }
-            }
-            next += 1;
-        }
-        // The user itself can be in `listed`.
-        wholes.iter().skip(1).any(goes)
-    };
-    users.filter(silent).map(|u| (u.oid, u.sub)).collect()
-}
-
 struct Found {
     object: Addr,
     on: Addr,
@@ -1759,26 +1744,41 @@ struct Found {
 /// `findDependentObjects`: an object is added after what depends on it, the newest dependent
 /// first, and is said to depend on the object it was first reached from.
 struct Walk<'a> {
-    edges: &'a [(Addr, Addr, char)],
+    edges: &'a Edges,
     /// The objects being visited, for dependency loops.
     path: Vec<Addr>,
     found: Vec<Found>,
+    /// Where each object is in `found`.
+    at: HashMap<Addr, usize>,
 }
 
 impl Walk<'_> {
-    /// An object `a` is an internal part of and that is not being visited, if any: `a` cannot be dropped without it.
-    /// (A cast to a multirange type is part of both types and of its function.)
+    /// An object `a` is an internal part or an extension's member of and that is not being visited, if any: `a` cannot
+    /// be dropped without it. (A cast to a multirange type is part of both types and of its function.)
     fn owner(&self, a: Addr) -> Option<Addr> {
         let visited = |to: &Addr| self.path.iter().any(|p| p == to || *p == Addr(to.0, to.1, 0));
-        self.edges.iter().find(|(from, to, d)| *from == a && *d == 'i' && !visited(to)).map(|(_, to, _)| *to)
+        self.edges.of(a).find(|(to, d)| matches!(d, 'i' | 'e') && !visited(to)).map(|(to, _)| to)
+    }
+
+    /// `a`, or what it is a part of in the end: a multirange type is one of its range type.
+    fn outermost(&self, mut a: Addr) -> Addr {
+        while let Some(owner) = self.owner(a) {
+            a = owner;
+        }
+        a
+    }
+
+    fn add(&mut self, found: Found) {
+        self.at.insert(found.object, self.found.len());
+        self.found.push(found);
     }
 
     fn visit(&mut self, object: Addr, on: Addr, silent: bool) {
-        if let Some(f) = self.found.iter_mut().find(|f| f.object == object) {
+        if let Some(f) = self.at.get(&object).and_then(|i| self.found.get_mut(*i)) {
             f.silent |= silent;
         } else if !self.path.contains(&object) {
             self.dependents(object);
-            self.found.push(Found { object, on, silent });
+            self.add(Found { object, on, silent });
         }
     }
 
@@ -1788,34 +1788,31 @@ impl Walk<'_> {
         use std::cmp::Reverse;
         let made_up = matches!(a.0, ATTRDEF_CLASS_OID | TYPE_CLASS_OID);
         // The array type of a row type is a part of that.
-        let a = self
-            .edges
-            .iter()
-            .find(|(from, to, d)| *from == a && a.0 == TYPE_CLASS_OID && to.0 == a.0 && *d == 'i')
-            .map_or(a, |(_, to, _)| *to);
-        let part_of = |(from, to, d): &&(Addr, Addr, char)| *from == a && to.0 == CLASS_CLASS_OID && (a.0 != TYPE_CLASS_OID || *d == 'i');
-        let column = self.edges.iter().filter(|_| made_up).find(part_of);
-        match column {
-            Some((_, to, _)) => (Reverse(to.1), Reverse(to.2), 0, 0),
-            None => (Reverse(a.1), Reverse(0), a.0, a.2),
+        let element = |(to, d): &(Addr, char)| a.0 == TYPE_CLASS_OID && to.0 == a.0 && *d == 'i';
+        let a = self.edges.of(a).find(element).map_or(a, |(to, _)| to);
+        // PostgreSQL makes the types and functions of an extension with it.
+        let extension = self.edges.of(a).find(|(to, d)| *d == 'e' && to.0 == EXTENSION_CLASS_OID && crate::extensions::is_provided(a.1));
+        if let Some((to, _)) = extension {
+            return (Reverse(to.1), Reverse(0), a.0, a.2, Reverse(a.1));
+        }
+        let part_of = |(to, d): &(Addr, char)| to.0 == CLASS_CLASS_OID && (a.0 != TYPE_CLASS_OID || *d == 'i');
+        match self.edges.of(a).filter(|_| made_up).find(part_of) {
+            Some((to, _)) => (Reverse(to.1), Reverse(to.2), 0, 0, Reverse(0)),
+            None => (Reverse(a.1), Reverse(0), a.0, a.2, Reverse(0)),
         }
     }
 
     /// What depends on `on`, the newest first, whether it goes silently, and through which part of it.
     fn next(&self, on: Addr) -> Vec<(Addr, bool, Addr)> {
-        let mut next: Vec<(Addr, bool, Addr)> = Vec::new();
-        for (from, to, deptype) in self.edges {
-            let same = to.0 == on.0 && to.1 == on.1 && (on.2 == 0 || to.2 == on.2);
-            // A partition's index goes with its table, which depends on the parent anyway.
-            if !same || matches!(deptype, 'P' | 'S') {
-                continue;
-            }
-            match self.owner(*from) {
+        // A partition's index goes with its table, which depends on the parent anyway.
+        let direct = self.edges.on(on).filter(|(_, deptype)| !matches!(deptype, 'P' | 'S'));
+        let mut next: Vec<(Addr, bool, Addr)> = direct
+            .map(|(from, deptype)| match self.owner(from) {
                 // Reached from outside its owner: the owner goes.
-                Some(owner) => next.push((owner, false, *from)),
-                _ => next.push((*from, matches!(deptype, 'a' | 'i'), *from)),
-            }
-        }
+                Some(owner) => (self.outermost(owner), false, from),
+                None => (from, matches!(deptype, 'a' | 'i' | 'e' | 'x'), from),
+            })
+            .collect();
         // Another column of the same relation (a generated one) goes on its own.
         next.retain(|(a, _, _)| (a.0, a.1) != (on.0, on.1) || (on.2 != 0 && a.2 != 0 && a.2 != on.2));
         // An object with an OID of its own is as old as that says, whatever its owner's.
