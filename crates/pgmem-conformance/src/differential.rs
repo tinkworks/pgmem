@@ -583,6 +583,10 @@ mod tests {
         let sql = "SELECT x.j FROM t x ORDER BY 1 DESC, (COALESCE(x.j, '1.50'::jsonb))::text LIMIT 1";
         assert!(entry(sql, &first, &cut).is_some_and(|t| t.starts_with("#465")));
         assert_eq!(entry(sql, &rows("j:jsonb", &["2"]), &cut), None);
+        // An error or a crash is another bug, whatever rows PostgreSQL has.
+        let sorted = "SELECT x.j FROM t x ORDER BY 1, (x.j)::text";
+        assert_eq!(entry(sorted, &first, &panicked), None);
+        assert_eq!(entry(sorted, &first, &error("0A000", "not supported")), None);
         // A sort of something else, and conditions that compare no jsonb.
         assert_eq!(entry("SELECT x.arr::text FROM t x ORDER BY 1, (x.n)::text LIMIT 1", &first, &cut), None);
         let ok = |n| Answer { expect: Expect::Ok, count: Some(n) };

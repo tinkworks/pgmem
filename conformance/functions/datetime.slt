@@ -698,3 +698,22 @@ IYYth | 044th | 002nd | 023rd
 IYTH | 44TH | 02ND | 23RD
 Ith | 4th | 2nd | 3rd
 CCth | -01st | 01st | 21st
+
+# An interval has no era: its years, ISO years and centuries are plain numbers from 0
+query
+SELECT f, to_char(interval '5 months', f), to_char(interval '11 months', f), to_char(interval '3 years 5 months', f), to_char(interval '250 years 5 months', f) FROM unnest(ARRAY['IYYY', 'IYY', 'IY', 'I', 'FMIYYY', 'IYYYth', 'YYYY', 'YYY', 'YY', 'Y', 'Y,YYY', 'CC', 'FMCC']) WITH ORDINALITY u(f, n) ORDER BY n
+----
+f:text | to_char:text | to_char:text | to_char:text | to_char:text
+IYYY | 0000 | 0000 | 0003 | 0250
+IYY | 000 | 000 | 003 | 250
+IY | 00 | 00 | 03 | 50
+I | 0 | 0 | 3 | 0
+FMIYYY | 0 | 0 | 3 | 250
+IYYYth | 0000th | 0000th | 0003rd | 0250th
+YYYY | 0000 | 0000 | 0003 | 0250
+YYY | 000 | 000 | 003 | 250
+YY | 00 | 00 | 03 | 50
+Y | 0 | 0 | 3 | 0
+Y,YYY | 0,000 | 0,000 | 0,003 | 0,250
+CC | 00 | 00 | 00 | 02
+FMCC | 0 | 0 | 0 | 2

@@ -793,11 +793,15 @@ impl Generator {
         if plain { if literal.starts_with('-') { format!("({literal})") } else { literal } } else { format!("{literal}::{}", ty.sql()) }
     }
 
-    /// A leaf that is not negative in any row, for a function that refuses zero and negative
-    /// numbers with different errors.
-    fn unsigned_leaf(&mut self, ty: Ty, scope: &Scope) -> String {
+    /// A leaf for a function that refuses zero, negative and large numbers with different errors:
+    /// a column is made positive or zero, and kept below `limit`.
+    fn unsigned_leaf(&mut self, ty: Ty, scope: &Scope, limit: Option<u32>) -> String {
         let leaf = self.leaf(ty, scope);
-        if scope.iter().any(|(column, _)| *column == leaf) { format!("abs({leaf})") } else { leaf }
+        if !scope.iter().any(|(column, _)| *column == leaf) {
+            return leaf;
+        }
+        // The remainder first: abs() fails for the smallest integer.
+        limit.map_or_else(|| format!("abs({leaf})"), |limit| format!("abs({leaf} % {limit})"))
     }
 
     /// An expression that fails on some values: used once per statement at most.
@@ -813,13 +817,13 @@ impl Generator {
             Num => match self.rng.below(4) {
                 0 => format!("({} / {})", self.leaf(Num, scope), self.leaf(Num, scope)),
                 1 => format!("sqrt({})", self.leaf(Num, scope)),
-                2 => format!("ln({})", self.unsigned_leaf(Num, scope)),
+                2 => format!("ln({})", self.unsigned_leaf(Num, scope, None)),
                 _ => format!("({})::numeric(4,2)", self.leaf(Num, scope)),
             },
             Text => match self.rng.below(3) {
                 0 => format!("substring({}, {}, {})", self.leaf(Text, scope), self.leaf(Int, scope), self.leaf(Int, scope)),
                 1 => format!("split_part({}, 'b', {})", self.leaf(Text, scope), self.leaf(Int, scope)),
-                _ => format!("chr({})", self.unsigned_leaf(Int, scope)),
+                _ => format!("chr({})", self.unsigned_leaf(Int, scope, Some(1000))),
             },
             Date => format!("{}::date", self.rng.pick(&["'2023-02-29'", "'junk'", "'Jan 5 2024'", "'20240105'", "'2024-13-01'"])),
             Json => format!("{}::jsonb", self.rng.pick(&["'{a}'", "'[1,'", "'1 2'", "''", "'{\"a\":1,\"a\":2}'"])),

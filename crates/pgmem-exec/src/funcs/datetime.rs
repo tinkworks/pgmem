@@ -845,12 +845,13 @@ fn cased(name: &str, pattern: &str) -> String {
 
 /// `to_char(timestamp, template)` (UTC session).
 fn format_template(t: &Tm, fmt: &str) -> String {
-    format_template_tz(t, fmt, None)
+    format_template_as(t, fmt, None, false)
 }
 
 /// `to_char` of broken-down time `t`; `tz` is the (offset east, abbreviation) for a
-/// timestamptz, whose TZ / TZH / TZM / OF patterns print it.
-fn format_template_tz(t: &Tm, fmt: &str, tz: Option<(i32, String)>) -> String {
+/// timestamptz, whose TZ / TZH / TZM / OF patterns print it. An `interval` has no era: its years
+/// are a plain number.
+fn format_template_as(t: &Tm, fmt: &str, tz: Option<(i32, String)>, interval: bool) -> String {
     let mut out = String::new();
     let mut rest = fmt;
     while !rest.is_empty() {
@@ -901,8 +902,8 @@ fn format_template_tz(t: &Tm, fmt: &str, tz: Option<(i32, String)>) -> String {
         } else {
             (false, false)
         };
-        // Years are counted from 1 on both sides of the era: year 0 is 1 BC.
-        let of_era = |year: i32| i64::from(if year <= 0 { 1 - year } else { year });
+        // Dates count years from 1 on both sides of the era: year 0 is 1 BC.
+        let of_era = |year: i32| i64::from(if year <= 0 && !interval { 1 - year } else { year });
         let year = of_era(t.year);
         let iso_year = of_era(t.iso_week().0);
         let num = |v: i64, width: usize| if fill { format!("{v:0width$}") } else { v.to_string() };
@@ -957,9 +958,9 @@ fn format_template_tz(t: &Tm, fmt: &str, tz: Option<(i32, String)>) -> String {
             "WW" => (num(i64::from((t.doy() - 1) / 7 + 1), 2), Some(i64::from((t.doy() - 1) / 7 + 1))),
             "IW" => (num(i64::from(t.iso_week().1), 2), Some(i64::from(t.iso_week().1))),
             "CC" => {
-                let c = (year + 99) / 100;
+                let c = if interval { year / 100 } else { (year + 99) / 100 };
                 // Unlike a year, a century BC has a sign.
-                if t.year <= 0 { (format!("-{}", num(c, 2)), Some(c)) } else { (num(c, 2), Some(c)) }
+                if t.year <= 0 && !interval { (format!("-{}", num(c, 2)), Some(c)) } else { (num(c, 2), Some(c)) }
             }
             "J" => (t.julian().to_string(), Some(t.julian())),
             "Q" => (((t.month - 1) / 3 + 1).to_string(), Some(i64::from((t.month - 1) / 3 + 1))),
@@ -1001,7 +1002,7 @@ fn to_char_fn(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
         Value::Timestamp(t) => Ok(Value::Text(format_template(&tm(*t)?, fmt))),
         Value::Timestamptz(t) => {
             let info = pgmem_types::context::with_zone(|z| (z.offset_at(*t), z.abbrev_at(*t)));
-            Ok(Value::Text(format_template_tz(&tm(zone::to_local(*t))?, fmt, Some(info))))
+            Ok(Value::Text(format_template_as(&tm(zone::to_local(*t))?, fmt, Some(info), false)))
         }
         Value::Interval(i) => {
             // Postgres formats intervals field-wise; hours may exceed 24.
@@ -1011,7 +1012,8 @@ fn to_char_fn(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
                 day: u32::try_from(i.days).unwrap_or(0),
                 ..Tm::from_micros(i.micros.rem_euclid(USECS_PER_DAY))
             };
-            Ok(Value::Text(format_template(&Tm { hour: u32::try_from(i.micros / USECS_PER_HOUR).unwrap_or(0), ..base }, fmt)))
+            let t = Tm { hour: u32::try_from(i.micros / USECS_PER_HOUR).unwrap_or(0), ..base };
+            Ok(Value::Text(format_template_as(&t, fmt, None, true)))
         }
         v => Ok(Value::Text(super::numfmt::to_char(v, fmt)?)),
     }

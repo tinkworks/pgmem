@@ -10,6 +10,7 @@
 #465 Jsonb ordering, in a sort: an empty top-level array sorts before null
   sql: ORDER BY .*\((\w+\.j|(jsonb_\w+|to_jsonb)\(.*\)|COALESCE\(.*(\w+\.j|::jsonb|jsonb_\w+\().*\))\)::text
   postgres: rows
+  pgmem: rows
   either: in another order|\[\]|\bnull\b
 #465 Jsonb ordering, in a comparison: an empty top-level array sorts before null
   sql: (::jsonb|\bj) (NOT )?(BETWEEN|[<>]=?) |( [<>]=?|BETWEEN) ('[^']*'::jsonb|\w+\.j\b|to_jsonb\(|jsonb_\w+\()| [<>]=? '(1\.50|\[\]|null)'|BETWEEN \S+ AND '[^']*'::jsonb
