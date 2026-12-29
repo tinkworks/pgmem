@@ -99,7 +99,7 @@ pub fn decode_typmod(s: &str, ty: &Type, typmod: i32) -> SqlResult<Value> {
         // "char" keeps the first byte (an ASCII character for every catalog use).
         Type::Char => Ok(Value::Text(s.chars().next().map(String::from).unwrap_or_default())),
         Type::Json => {
-            Jsonb::parse(s)?;
+            Jsonb::check_json(s)?;
             Ok(Value::Json(s.to_owned()))
         }
         Type::Oid => parse_oid(s).map(Value::Oid),
