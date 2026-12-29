@@ -2,22 +2,22 @@
 //! the table or view column it is (`markTargetListOrigin`), worked out while it is bound.
 
 use super::{Binder, Ctx, ScopeCol};
-use crate::plan::{Expr, OutCol};
+use crate::plan::{Expr, OutCol, Rel};
 use pgmem_catalog::{ColumnDef, FunctionDef, Oid};
 use pgmem_ir as ir;
 use pgmem_types::{Type, Value};
 
-/// Whether PostgreSQL has a type modifier where pgmem has none (-1).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+/// Whether PostgreSQL has a type modifier where pgmem has none (-1), and which, if pgmem can tell.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Doubt {
     /// It has none either.
     #[default]
     None,
     /// Its parser has none, its planner may find one: `COALESCE(k, NULL)` becomes `k`, the call of a SQL
     /// function its body. `CREATE TABLE AS` stores that one.
-    Planner,
+    Planner(Option<i32>),
     /// Its parser may have one: this is a table's column that was stored with the doubt above.
-    Parser,
+    Parser(Option<i32>),
 }
 
 /// What PostgreSQL's planner does with a part of a `CASE` or `COALESCE` (`eval_const_expressions`).
@@ -54,7 +54,30 @@ impl Described {
 
     /// The column `c` of a table, without saying which it is.
     pub(crate) fn stored(c: &ColumnDef) -> Described {
-        Described { doubt: if c.typmod_unknown { Doubt::Parser } else { Doubt::None }, ..Described::computed(c.typmod) }
+        let doubt = if c.typmod_unknown { Doubt::Parser(c.planned_typmod) } else { Doubt::None };
+        Described { doubt, ..Described::computed(c.typmod) }
+    }
+
+    /// The modifier PostgreSQL has (-1: none), its planner if need be. None if pgmem doesn't know.
+    pub(super) fn found(self) -> Option<i32> {
+        match self.doubt {
+            Doubt::None => Some(self.typmod),
+            Doubt::Planner(typmod) | Doubt::Parser(typmod) => typmod,
+        }
+    }
+
+    /// The value where only the planner finds the modifier: the parser sees the call of a function.
+    fn planned(self) -> Described {
+        match self.found() {
+            Some(typmod) if typmod < 0 => Described::default(),
+            found => Described { doubt: Doubt::Planner(found), ..Described::default() },
+        }
+    }
+
+    /// The column of a subquery or WITH query that PostgreSQL may not pull up: what reads it may see the
+    /// modifier that the parser has, not the planner's.
+    pub(super) fn not_pulled_up(self) -> Described {
+        Described { doubt: if matches!(self.doubt, Doubt::Planner(_)) { Doubt::Planner(None) } else { self.doubt }, ..self }
     }
 
     /// The same modifier, of a value that is no column.
@@ -65,33 +88,37 @@ impl Described {
     /// The modifier as the parser has it, where the planner looks no further: a function in FROM, `UNION ALL`,
     /// a subscript.
     pub(super) fn as_parsed(self) -> Described {
-        Described { doubt: if self.doubt == Doubt::Planner { Doubt::None } else { self.doubt }, ..self }
+        Described { doubt: if matches!(self.doubt, Doubt::Planner(_)) { Doubt::None } else { self.doubt }, ..self }
     }
 
     /// A value made of `parts`, converted to `ty` where they have another type (`select_common_typmod`).
     pub(super) fn common<'t>(ty: &Type, parts: impl IntoIterator<Item = (&'t Type, Described)>) -> Described {
         let mut known = None;
-        let mut doubt = Doubt::None;
+        let (mut all_known, mut planner, mut parser) = (true, false, false);
         for (t, part) in parts {
             let part = if t == ty { part } else { Described::default() };
-            if part.doubt != Doubt::None {
-                doubt = doubt.max(part.doubt);
-            } else if part.typmod < 0 || known.is_some_and(|k| k != part.typmod) {
+            planner |= matches!(part.doubt, Doubt::Planner(_));
+            parser |= matches!(part.doubt, Doubt::Parser(_));
+            match part.found() {
                 // None in common, whatever the others have.
-                return Described::default();
-            } else {
-                known = Some(part.typmod);
+                Some(typmod) if typmod < 0 || known.is_some_and(|k| k != typmod) => return Described::default(),
+                Some(typmod) => known = Some(typmod),
+                None => all_known = false,
             }
         }
-        match doubt {
-            Doubt::None => Described::computed(known.unwrap_or(-1)),
-            _ => Described { doubt, ..Described::default() },
-        }
+        let found = known.filter(|_| all_known);
+        let doubt = match (parser, planner) {
+            (true, false) => Doubt::Parser(found),
+            // The parser has none for one part, so none in common.
+            (_, true) => Doubt::Planner(found),
+            (false, false) => return Described::computed(known.unwrap_or(-1)),
+        };
+        Described { doubt, ..Described::default() }
     }
 
-    /// [`Described::common`] of all `parts` of a `CASE` or `COALESCE`. Where these have no modifier in common,
-    /// the planner finds one if those it leaves do: `left` says for each part, in the order the planner takes
-    /// them, whether it does.
+    /// [`Described::common`] of all `parts` of a `CASE` or `COALESCE`. Where these have no known modifier in
+    /// common, the planner finds that of those it leaves: `left` says for each part, in the order the planner
+    /// takes them, whether it does.
     pub(super) fn simplified<'t>(
         ty: &Type,
         parts: impl IntoIterator<Item = (&'t Type, Described)> + Clone,
@@ -99,11 +126,12 @@ impl Described {
     ) -> Described {
         let all = Described::common(ty, parts.clone());
         let may_find = |(t, part): (&Type, Described)| t == ty && (part.typmod >= 0 || part.doubt != Doubt::None);
-        if all != Described::default() || !parts.clone().into_iter().any(may_find) {
+        if all.found().is_some_and(|typmod| typmod >= 0) || !parts.clone().into_iter().any(may_find) {
             return all;
         }
-        let found = |parts: &[(&Type, Described)]| Described::common(ty, parts.iter().copied()) != Described::default();
+        let common = |parts: &[(&Type, Described)]| Described::common(ty, parts.iter().copied());
         let mut kept = Vec::new();
+        let mut certain = true;
         for (i, part) in parts.into_iter().enumerate() {
             match left(i) {
                 Left::Out => continue,
@@ -114,15 +142,23 @@ impl Described {
                 }
                 Left::Unknown => {
                     // The last one if the condition is true, none if it is false.
+                    certain = false;
                     kept.push(part);
-                    if found(&kept) {
+                    if common(&kept) != Described::default() {
                         break;
                     }
                     kept.pop();
                 }
             }
         }
-        if found(&kept) { Described { doubt: Doubt::Planner, ..all } } else { all }
+        let kept = common(&kept);
+        if kept == Described::default() {
+            return all;
+        }
+        let found = kept.found().filter(|_| certain);
+        // Where the parser may have one, it need not be the planner's.
+        let doubt = if matches!(all.doubt, Doubt::Parser(_)) { Doubt::Parser(None) } else { Doubt::Planner(found) };
+        Described { doubt, ..all }
     }
 
     /// A cast to `to` with `typmod` of a value of type `from`: the value itself when it is that already. If the
@@ -130,7 +166,7 @@ impl Described {
     pub(super) fn cast(self, from: &Type, to: &Type, typmod: i32) -> Described {
         match self.doubt {
             _ if from != to || self.typmod != typmod => Described::computed(typmod),
-            Doubt::Parser => Described { doubt: Doubt::None, ..self },
+            Doubt::Parser(_) => Described { doubt: Doubt::None, ..self },
             _ => self,
         }
     }
@@ -193,17 +229,32 @@ impl Binder<'_> {
                 return;
             }
             ir::Expr::Collate { .. } => self.described.get().without_origin(),
-            ir::Expr::Function(_) if bound.is_some_and(|b| self.is_inlinable(b)) => {
-                Described { doubt: Doubt::Planner, ..Described::default() }
-            }
+            // `bind_user_call` left what the planner finds.
+            ir::Expr::Function(_) if bound.is_some_and(|b| self.is_inlinable(b)) => return,
             _ => Described::default(),
         };
         self.described.set(d);
     }
 
+    /// What the planner finds for a call of `def`, of result type `ret`, once its body is in its place: that of
+    /// the argument that the body is. `args` are those passed, before they are converted.
+    pub(super) fn describe_inlined(def: &FunctionDef, ret: &Type, args: &[(Type, Described)]) -> Described {
+        let unknown = Described { doubt: Doubt::Planner(None), ..Described::default() };
+        // Without a modifier to keep, the body isn't worth parsing.
+        if !args.iter().any(|(ty, arg)| ty == ret && arg.found() != Some(-1)) {
+            return unknown;
+        }
+        match crate::functions::returned_argument(def).and_then(|i| args.get(i)) {
+            Some((ty, arg)) if ty == ret => arg.planned(),
+            // The conversion to the parameter's type has none.
+            Some(_) => Described::default(),
+            None => unknown,
+        }
+    }
+
     /// Whether `e` is the call of a user function whose body PostgreSQL's planner may put in its place
     /// (`inline_function`).
-    fn is_inlinable(&self, e: &Expr) -> bool {
+    pub(super) fn is_inlinable(&self, e: &Expr) -> bool {
         self.user_function(e).is_some_and(|f| f.language == "sql" && !f.security_definer && f.config.is_empty())
     }
 
@@ -217,11 +268,29 @@ impl Binder<'_> {
         self.catalog.function_by_oid(*oid).map(|f| &**f)
     }
 
+    /// Whether PostgreSQL's planner surely puts the subquery `q` of a FROM clause, bound to `rel`, in its place
+    /// there (`is_simple_subquery`).
+    pub(super) fn is_pulled_up(&self, q: &ir::Query, rel: &Rel) -> bool {
+        let ir::SetExpr::Select(select) = &q.body else { return false };
+        let plain_query = q.with.is_none() && q.order_by.is_empty() && q.limit.is_none() && q.offset.is_none() && q.locking.is_empty();
+        let plain_select = select.distinct == ir::Distinct::All
+            && select.group_by.is_empty()
+            && select.grouping_sets.is_none()
+            && select.having.is_none()
+            && select.windows.is_empty();
+        let Rel::Project { input, exprs } = rel else { return false };
+        plain_query
+            && plain_select
+            && crate::fold::is_flat(input)
+            && !exprs.iter().any(|e| crate::fold::calls_any_volatile(self.catalog, e))
+    }
+
     /// What the planner does with the argument `e` of a `COALESCE`.
-    pub(super) fn argument_left(e: &Expr) -> Left {
+    pub(super) fn argument_left(&self, e: &Expr) -> Left {
         match crate::fold::check_stored(e) {
             Ok(Expr::Const(Value::Null)) => Left::Out,
             Ok(Expr::Const(_)) => Left::Last,
+            Ok(e) if self.may_be_constant(&e) => Left::Unknown,
             _ => Left::In,
         }
     }
@@ -238,7 +307,7 @@ impl Binder<'_> {
 
     /// Whether the planner may compute `e`, which folding left: it reads no column, but a parameter or a user
     /// function that is immutable or inlined.
-    fn may_be_constant(&self, e: &Expr) -> bool {
+    pub(super) fn may_be_constant(&self, e: &Expr) -> bool {
         let mut found = false;
         e.walk(&mut |x| {
             found |= match x {

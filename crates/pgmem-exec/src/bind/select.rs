@@ -900,12 +900,15 @@ impl Binder<'_> {
                 };
                 let alias_name = alias.as_ref().map(|a| a.name.clone());
                 let mut cols: Vec<ScopeCol> = bound.columns.iter().map(|c| ScopeCol::of_output(alias_name.clone(), c)).collect();
-                if let Some(a) = alias {
-                    apply_column_aliases(&mut cols, &a.columns, &a.name)?;
-                }
                 // A lateral item that references anything outside itself is re-evaluated per
                 // left row (which also keeps outer-reference depths consistent).
                 let correlated = lateral && level.correlated.get();
+                if correlated || !self.is_pulled_up(query, &bound.rel) {
+                    cols.iter_mut().for_each(|c| c.doubt = c.described().not_pulled_up().doubt);
+                }
+                if let Some(a) = alias {
+                    apply_column_aliases(&mut cols, &a.columns, &a.name)?;
+                }
                 Ok((bound.rel, Scope::from_cols(cols), correlated))
             }
             ir::TableRef::Function { call, alias, with_ordinality, columns, .. } => {
@@ -1053,9 +1056,10 @@ impl Binder<'_> {
             let (li, ri) = (*li, lw + ri);
             let sides = [scope.cols[li].described(), scope.cols[ri].described()];
             // A modifier pgmem doesn't know is not taken to differ: the column would lose its table and its
-            // primary key.
-            let unknown = sides.iter().any(|d| d.doubt == Doubt::Parser);
-            let typmods = sides.map(|d| d.typmod);
+            // primary key. One that only the planner finds is not there yet.
+            let stored = sides.map(|d| d.as_parsed().found());
+            let unknown = stored.contains(&None);
+            let typmods = stored.map(|typmod| typmod.unwrap_or(-1));
             let same = lt == rt && (unknown || typmods[0] == typmods[1]);
             let as_is = |ty: &Type, typmod: i32| ty == common && (same || typmod < 0);
             let right = match kind {
@@ -1517,6 +1521,8 @@ impl Binder<'_> {
                 let own = crate::views::security_invoker(&view) && self.constants_read.borrow().is_none();
                 let bound = if own { run() } else { self.quietly(run) }?;
                 self.attributes.replace(attributes);
+                let barrier = crate::views::security_barrier(&view);
+                let pulled_up = !barrier && self.is_pulled_up(&view.query, &bound.rel);
                 let mut cols: Vec<ScopeCol> = bound
                     .columns
                     .iter()
@@ -1526,7 +1532,8 @@ impl Binder<'_> {
                         let mut sc = ScopeCol::new(Some(qualifier.clone()), n.clone(), c.ty.clone());
                         sc.perm = Some((view.oid, i16::try_from(i + 1).unwrap_or(i16::MAX)));
                         sc.typmod = *typmod;
-                        sc.doubt = if *typmod < 0 { c.doubt } else { Doubt::None };
+                        let described = if pulled_up { c.described() } else { c.described().not_pulled_up() };
+                        sc.doubt = if *typmod < 0 { described.doubt } else { Doubt::None };
                         sc.collation = c.collation;
                         sc
                     })
@@ -1535,7 +1542,6 @@ impl Binder<'_> {
                     Some(names) => crate::stored_names::name_row(&mut cols, &names),
                     None => alias.map_or(Ok(()), |a| apply_column_aliases(&mut cols, &a.columns, &a.name))?,
                 }
-                let barrier = crate::views::security_barrier(&view);
                 let rel = if barrier { Rel::Barrier { input: Box::new(bound.rel) } } else { bound.rel };
                 Ok((rel, Scope::from_cols(cols)))
             }

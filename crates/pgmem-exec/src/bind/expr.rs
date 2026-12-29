@@ -1542,9 +1542,10 @@ impl Binder<'_> {
             // Another schema: user functions, and an extension's builtin functions in the
             // schema the extension was installed in.
             _ => {
-                let bound = without_void_params(f.args.iter().map(|a| self.bind_expr(a, ctx)).collect::<SqlResult<Vec<_>>>()?);
+                let (bound, parts) = self.bind_parts(&f.args, ctx)?;
+                let bound = without_void_params(bound);
                 let types: Vec<Type> = bound.iter().map(|(_, t)| t.clone()).collect();
-                if let Some(b) = self.bind_user_call(f, bound, ctx)? {
+                if let Some(b) = self.bind_user_call(f, bound, &parts, ctx)? {
                     return Ok(b);
                 }
                 if let [schema, name] = f.name.0.as_slice()
@@ -1606,7 +1607,7 @@ impl Binder<'_> {
         // A user VARIADIC function takes the array as it is.
         if f.variadic
             && matches!(bound.last(), Some((_, Type::Array(_) | Type::Unknown)))
-            && let Some(b) = self.bind_user_call(f, bound.clone(), ctx)?
+            && let Some(b) = self.bind_user_call(f, bound.clone(), &parts, ctx)?
         {
             return Ok(b);
         }
@@ -1661,7 +1662,7 @@ impl Binder<'_> {
                     bound.into_iter().map(|(e, et)| coerce(self, e, &et, &t, CoercionContext::Implicit)).collect::<SqlResult<Vec<_>>>()?;
                 let parts = types.iter().zip(parts);
                 self.described.set(match name {
-                    "coalesce" => Described::simplified(&t, parts, |i| Self::argument_left(&args[i])),
+                    "coalesce" => Described::simplified(&t, parts, |i| self.argument_left(&args[i])),
                     _ => Described::common(&t, parts),
                 });
                 let e = match name {
@@ -1724,7 +1725,7 @@ impl Binder<'_> {
         // An extension's function that `CREATE OR REPLACE` redefined is no longer the built-in one.
         let redefined = named.iter().any(|f| crate::extensions::is_extension_proc(f.oid));
         if (redefined || crate::functions::precedes_text_search(name, &named, &types, f.variadic))
-            && let Some(b) = self.bind_user_call(f, bound.clone(), ctx)?
+            && let Some(b) = self.bind_user_call(f, bound.clone(), &parts, ctx)?
         {
             return Ok(b);
         }
@@ -1735,7 +1736,7 @@ impl Binder<'_> {
         let builtin = if sql_json { funcs::sqljson::resolve(name, &types) } else { resolve_function(name, &types) };
         let res = match builtin {
             Ok(Some(r)) => r,
-            builtin => match self.bind_user_call(f, bound.clone(), ctx)? {
+            builtin => match self.bind_user_call(f, bound.clone(), &parts, ctx)? {
                 Some(b) => return Ok(b),
                 None => builtin?.ok_or_else(|| funcs::no_function(name, &types))?,
             },
@@ -1787,8 +1788,11 @@ impl Binder<'_> {
     }
 
     /// A call of a user function: its arguments coerced, omitted ones defaulted, the
-    /// function's OID first. None when no user function has the name.
-    pub(crate) fn bind_user_call(&self, f: &ir::FunctionCall, bound: Vec<Bound>, ctx: &Ctx) -> SqlResult<Option<Bound>> {
+    /// function's OID first. None when no user function has the name. `parts` describes the arguments.
+    fn bind_user_call(&self, f: &ir::FunctionCall, bound: Vec<Bound>, parts: &[Described], ctx: &Ctx) -> SqlResult<Option<Bound>> {
+        // An argument that was left out moves the others.
+        let parts = if parts.len() == bound.len() { parts } else { &[] };
+        let passed: Vec<(Type, Described)> = bound.iter().map(|(_, t)| t.clone()).zip(parts.iter().copied()).collect();
         let Some((def, args)) = self.user_call_args(f, bound, ctx)? else { return Ok(None) };
         if def.returns_set() {
             return Err(SqlError::feature_not_supported(format!(
@@ -1804,7 +1808,13 @@ impl Binder<'_> {
             _ => Type::Record,
         };
         let func = funcs::lenient(USER_FUNCTION, crate::functions::call_scalar);
-        Ok(Some((Expr::Call { func, args }, ret)))
+        let call = Expr::Call { func, args };
+        if self.is_inlinable(&call) {
+            let found = Self::describe_inlined(&def, &ret, &passed);
+            // A call that the planner computes loses the argument's modifier.
+            self.described.set(if self.may_be_constant(&call) { found.not_pulled_up() } else { found });
+        }
+        Ok(Some((call, ret)))
     }
 
     /// Resolves a user function call: the function and its argument expressions (OID first).

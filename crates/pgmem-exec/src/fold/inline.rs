@@ -118,7 +118,7 @@ impl<'c> Folder<'_, 'c> {
         let mut mutable = false;
         e.walk(&mut |x| {
             mutable |= match x {
-                Expr::Call { func, args } if func.name == USER_FUNCTION => self.user_volatility(args) != 'i',
+                Expr::Call { func, args } if func.name == USER_FUNCTION => super::user_volatility(self.ctx.txn.catalog(), args) != 'i',
                 Expr::Call { func, .. } => !crate::funcs::is_immutable(func),
                 _ => false,
             };
