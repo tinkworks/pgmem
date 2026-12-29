@@ -198,3 +198,21 @@ a:int4
 
 statement error 42804 could not coerce ON EMPTY expression (DEFAULT) to the RETURNING type
 SELECT a FROM jdefv
+
+# A DEFAULT of a JSON_TABLE column.
+query
+SELECT * FROM JSON_TABLE('[{}, {"a": 1, "b": [2]}, {"a": "x"}]', '$[*]' COLUMNS (a int PATH '$.a' DEFAULT NULL ON EMPTY DEFAULT NULL ON ERROR, b jsonb PATH '$.b' DEFAULT NULL ON EMPTY, NESTED PATH '$' COLUMNS (c jposint PATH '$.a' DEFAULT NULL ON EMPTY)))
+----
+a:int4 | b:jsonb | c:int4
+NULL | NULL | NULL
+1 | [2] | 1
+NULL | NULL | NULL
+
+query
+SELECT * FROM JSON_TABLE('[{"a": 1}]', '$[*]' COLUMNS (a int PATH '$.a' DEFAULT 5 ON EMPTY DEFAULT 6 ON ERROR))
+----
+a:int4
+1
+
+statement error 42804 could not coerce ON EMPTY expression (DEFAULT) to the RETURNING type
+SELECT * FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a jnn PATH '$.a' DEFAULT NULL ON EMPTY))

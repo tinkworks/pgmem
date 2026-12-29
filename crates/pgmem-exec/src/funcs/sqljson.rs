@@ -29,6 +29,7 @@ const ON_EMPTY_OBJECT: i64 = 4;
 const ON_TRUE: i64 = 5;
 const ON_FALSE: i64 = 6;
 const ON_UNKNOWN: i64 = 7;
+const ON_COLUMN_DEFAULT: i64 = 8;
 
 /// The context item type: json and character input are read as jsonb.
 fn context_type(t: &Type) -> Type {
@@ -211,6 +212,12 @@ impl Behavior<'_> {
             ON_DEFAULT => {
                 let Some(DefaultExpr { expr, row }) = self.default else { return Err(SqlError::internal("DEFAULT without an expression")) };
                 ("DEFAULT", crate::eval::eval(expr, row, ctx)?.unbounded())
+            }
+            ON_COLUMN_DEFAULT => {
+                return Err(SqlError::feature_not_supported(format!(
+                    "a DEFAULT other than NULL {} is not supported in a JSON_TABLE column",
+                    self.clause
+                )));
             }
             ON_EMPTY_ARRAY => ("EMPTY ARRAY", target.coerce(Value::Jsonb(Jsonb::from_value(J::Array(vec![]))?))?),
             ON_EMPTY_OBJECT => {
@@ -467,12 +474,16 @@ fn column_value(item: &J, col: &J, kind: &str, ty: &Type, typmod: i32, ctx: &Eva
     let code = |k: &str, default: i64| col.get(k).and_then(J::as_i64).unwrap_or(default);
     let oid = Value::Oid(ty.oid());
     let typmod = Value::Int4(typmod);
+    // The spec's `ON_DEFAULT` is a DEFAULT NULL.
+    let null = Expr::null();
+    let default = |k: &str| (code(k, ON_NULL) == ON_DEFAULT).then_some(DefaultExpr { expr: &null, row: &[] });
+    let defaults = [default("e"), default("r")];
     match kind {
         "exists" => json_exists(
             &[doc, pathv, Value::Null, Value::Null, Value::Int4(i32::try_from(code("r", ON_FALSE)).unwrap_or(0)), oid, typmod],
             ctx,
         ),
-        "query" => json_query(
+        "query" => query(
             &[
                 doc,
                 pathv,
@@ -485,9 +496,10 @@ fn column_value(item: &J, col: &J, kind: &str, ty: &Type, typmod: i32, ctx: &Eva
                 oid,
                 typmod,
             ],
+            defaults,
             ctx,
         ),
-        _ => json_value(
+        _ => value(
             &[
                 doc,
                 pathv,
@@ -498,6 +510,7 @@ fn column_value(item: &J, col: &J, kind: &str, ty: &Type, typmod: i32, ctx: &Eva
                 oid,
                 typmod,
             ],
+            defaults,
             ctx,
         ),
     }
