@@ -59,7 +59,8 @@ jobs:
           shared-key: test
           cache-on-failure: true
           save-if: false
-      - run: >-
+      - timeout-minutes: 25
+        run: >-
           cargo run --locked --profile ci -p pgmem-conformance -- --generate
           --dsn "host=127.0.0.1 port=5432 user=postgres" --seed "$SEED" --cases "$CASES"
         env:
@@ -70,7 +71,7 @@ jobs:
       - name: speed since the last nightly run
         if: ${{ !cancelled() && (github.event_name == 'schedule' || inputs.since) }}
         continue-on-error: true
-        timeout-minutes: 45
+        timeout-minutes: 30
         run: |
           base=$SINCE
           if [[ -z "$base" ]]; then
@@ -79,7 +80,8 @@ jobs:
           fi
           if [[ -z "$base" ]]; then echo "no earlier nightly run to compare with"; exit 0; fi
           git fetch --quiet --depth 1 origin "$base"
-          scripts/perf.sh "$base"
+          # Ends the script, which then writes what it has, before the step's own limit would.
+          timeout --kill-after=1m 27m scripts/perf.sh "$base"
         env:
           SINCE: ${{ inputs.since }}
           GH_TOKEN: ${{ github.token }}

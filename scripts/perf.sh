@@ -10,17 +10,21 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 base=$(git rev-parse --verify --quiet "${1:?usage: scripts/perf.sh BASE [CASE...]}^{commit}") || { echo "perf.sh: no commit $1" >&2; exit 2; }
 shift
-if git diff --quiet "$base" -- crates Cargo.toml Cargo.lock rust-toolchain.toml; then
-  echo "perf.sh: nothing that the benchmarks build changed since $(git rev-parse --short "$base")"
-  exit 0
-fi
-
 work=$(mktemp -d)
 cleanup() {
+  # Also after a failure or a timeout: what there is so far.
+  if [[ -n "${GITHUB_STEP_SUMMARY:-}" && -s "$work/result" ]]; then
+    { echo '### Speed since the last nightly run'; echo '```text'; cat "$work/result"; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
+  fi
   git worktree remove --force "$work/main" 2>/dev/null || true
   rm -rf "$work"
 }
 trap cleanup EXIT
+
+if git diff --quiet "$base" -- crates Cargo.toml Cargo.lock rust-toolchain.toml; then
+  echo "perf.sh: nothing that the benchmarks build changed since $(git rev-parse --short "$base")" | tee "$work/result"
+  exit 0
+fi
 
 # perf-report has no release, so its pin is a commit, built once.
 rev=$(awk '$1 == "perf-report" { print $2 }' ci/tools.txt)
@@ -35,6 +39,3 @@ git worktree add --quiet --detach "$work/main" "$base"
   "$tool/bin/perf-report" run --runs "${PERF_RUNS:-8}" --main "$work/main" --change . -- \
     cargo bench --locked -p pgmem -- "$@"
 } | tee "$work/result"
-if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
-  { echo '### Speed since the last nightly run'; echo '```text'; cat "$work/result"; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
-fi
