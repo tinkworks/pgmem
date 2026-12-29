@@ -1,5 +1,6 @@
 //! CREATE [OR REPLACE] VIEW, materialized views (CREATE / REFRESH), ALTER VIEW RENAME.
 
+use crate::bind::describe::Doubt;
 use crate::bind::{self, Binder, Ctx, Level, Scope};
 use crate::eval::{EvalCtx, StatementState};
 use crate::run::run_query;
@@ -62,8 +63,14 @@ pub(crate) fn create_view(cv: &ir::CreateView, txn: &mut Txn, binder: &Binder, e
 }
 
 /// The columns a CREATE TABLE AS / materialized view gets from its query: named by `names`
-/// first, then by the query, with the `types` that `stored_column_types` gives them.
-fn query_columns(names: &[String], bound: &[crate::plan::OutCol], types: Vec<(pgmem_types::Type, i32)>) -> SqlResult<Vec<ColumnDef>> {
+/// first, then by the query, with the `types` that `stored_column_types` gives them. `planned` when PostgreSQL
+/// takes the type modifiers from the plan.
+fn query_columns(
+    names: &[String],
+    bound: &[crate::plan::OutCol],
+    types: Vec<(pgmem_types::Type, i32)>,
+    planned: bool,
+) -> SqlResult<Vec<ColumnDef>> {
     if names.len() > bound.len() {
         return Err(SqlError::syntax("too many column names were specified"));
     }
@@ -75,6 +82,7 @@ fn query_columns(names: &[String], bound: &[crate::plan::OutCol], types: Vec<(pg
         }
         let mut col = ColumnDef::new(name, ty);
         col.typmod = typmod;
+        col.typmod_unknown = typmod < 0 && c.doubt >= if planned { Doubt::Planner } else { Doubt::Parser };
         columns.push(col);
     }
     Ok(columns)
@@ -144,14 +152,15 @@ fn create_from_query(
     crate::fielddeps::expand_stars(binder.catalog, &mut stored);
     // A transition table hides a table of its name.
     crate::usertypes::store_relations_except(&mut stored, binder.catalog, crate::transition::is_visible);
-    let types = if with_data && !matview {
+    let from_plan = with_data && !matview;
+    let types = if from_plan {
         let mut planned = stored.clone();
         drop_null_arguments(&mut planned);
         bind::stored_column_types(binder.catalog, &planned, &search_path, &bound.columns, &binder.transitions)
     } else {
         bind::stored_column_types(binder.catalog, &stored, &search_path, &bound.columns, &binder.transitions)
     };
-    let columns = query_columns(names, &bound.columns, types)?;
+    let columns = query_columns(names, &bound.columns, types, from_plan)?;
     crate::ownership::check_column_types(binder.catalog, env, &bound.columns)?;
     let rows = if with_data { run_query(bound.rel, &EvalCtx::new(txn, &[], env, state))? } else { Vec::new() };
     let oid = txn.catalog_mut().alloc_oid();

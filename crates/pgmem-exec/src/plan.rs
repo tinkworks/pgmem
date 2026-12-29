@@ -19,13 +19,14 @@ pub struct OutCol {
     pub table_oid: Oid,
     pub attnum: i16,
     pub typmod: i32,
+    pub(crate) doubt: crate::bind::describe::Doubt,
     /// See `ScopeCol::collation`.
     pub collation: Option<Oid>,
 }
 
 impl OutCol {
     pub fn new(name: impl Into<String>, ty: Type) -> OutCol {
-        OutCol { name: name.into(), ty, table_oid: 0, attnum: 0, typmod: -1, collation: None }
+        OutCol { name: name.into(), ty, table_oid: 0, attnum: 0, typmod: -1, doubt: Default::default(), collation: None }
     }
 }
 
