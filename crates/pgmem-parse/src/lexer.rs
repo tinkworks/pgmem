@@ -63,7 +63,12 @@ const JUNK: &str = "trailing junk after numeric literal";
 /// The numeric literal at `i` (a digit, or a period before one): where the token the scanner
 /// matches ends (it takes the longest), and what is wrong with it.
 fn number(b: &[u8], i: usize) -> (usize, Option<&'static str>) {
-    let ident_at = |k: usize| b.get(k).copied().is_some_and(ident_start);
+    // Whether an identifier follows the digits `from..to`. In `1_000$` it is `_000$`: with the `1` before
+    // it, that is longer than the number `1_000`.
+    let junk_at = |from: usize, to: usize| match b.get(to) {
+        Some(b'$') => b[from..to].contains(&b'_'),
+        next => next.copied().is_some_and(ident_start),
+    };
     let radix = match (b[i], b.get(i + 1)) {
         (b'0', Some(b'x' | b'X')) => Some((16, "invalid hexadecimal integer")),
         (b'0', Some(b'o' | b'O')) => Some((8, "invalid octal integer")),
@@ -87,13 +92,15 @@ fn number(b: &[u8], i: usize) -> (usize, Option<&'static str>) {
         let word = ident_end(b, i + 1);
         return if word > end { (word, Some(JUNK)) } else { (end, empty.then_some(invalid)) };
     }
+    let mut digits = i;
     let mut end = digits_end(b, i);
     if b.get(end) == Some(&b'.') {
         // `1..10` is an integer and `..`.
         if b.get(end + 1) == Some(&b'.') {
             return (end, None);
         }
-        end = digits_end(b, end + 1);
+        digits = end + 1;
+        end = digits_end(b, digits);
     }
     if matches!(b.get(end), Some(b'e' | b'E')) {
         let signed = matches!(b.get(end + 1), Some(b'+' | b'-'));
@@ -102,7 +109,7 @@ fn number(b: &[u8], i: usize) -> (usize, Option<&'static str>) {
         if signed {
             return if real == exponent {
                 (real, Some(JUNK))
-            } else if ident_at(real) {
+            } else if junk_at(exponent, real) {
                 (ident_end(b, real), Some(JUNK))
             } else {
                 (real, None)
@@ -111,7 +118,7 @@ fn number(b: &[u8], i: usize) -> (usize, Option<&'static str>) {
         let word = ident_end(b, end);
         return if real > exponent && word == real { (real, None) } else { (word, Some(JUNK)) };
     }
-    if ident_at(end) { (ident_end(b, end), Some(JUNK)) } else { (end, None) }
+    if junk_at(digits, end) { (ident_end(b, end), Some(JUNK)) } else { (end, None) }
 }
 
 /// The first thing in `sql` that Postgres' scanner rejects.
@@ -265,6 +272,13 @@ mod tests {
             "1.FROM",
             "1a$b",
             "1é",
+            "1_000$",
+            "1_000$1",
+            "1_000$$a$$",
+            "1.5_0$a",
+            ".5_0$",
+            "1e5_0$",
+            "1e+5_0$a",
         ] {
             for (before, after) in [("SELECT ", ""), ("SELECT 'é', a1, (", ") 'open"), ("", "/* open"), ("", "*2x")] {
                 let sql = format!("{before}{junk}{after}");
@@ -298,6 +312,7 @@ mod tests {
             "1 1. .5 1.5 1e5 1.e5 1.5E-3 1e+5 1_000.5e0_1 0x1F 0XfF 0x_1 0b11 0b_1_0 0o17",
             "a[1..10] a1 a$1 _1_000 é1x t.a1b",
             "1$1 $1::int $1,$2 $ $a",
+            "1$ 1_0.5$ 1_0.$ 1_0e+5$",
             "1\"a\" 1'a' 1/**/s 1--x\ns",
             "'10s' \"10s\" $$10s$$ $a$10s$$10s$a$ /* 10s /* 10s */ 10s */ -- 10s",
             r"E'\'10s' e'a''10s' U&'10s' U&'' B'1' x'1g' N'10s' 'a\'",
