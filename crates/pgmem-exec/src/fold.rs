@@ -191,7 +191,7 @@ impl Part {
             Part::Nothing => (Vec::new(), Vec::new()),
             Part::Query(rel) => (vec![rel], Vec::new()),
             Part::Insert(plan) => {
-                let mut exprs: Vec<&Expr> = plan.returning.iter().collect();
+                let mut exprs: Vec<&Expr> = plan.view_checks.iter().map(|(_, e)| e).chain(&plan.returning).collect();
                 if let Some(update) = plan.on_conflict.as_ref().and_then(|c| c.update.as_ref()) {
                     exprs.extend(set(&update.assignments).chain(&update.filter));
                 }
@@ -202,7 +202,8 @@ impl Part {
                 }
             }
             Part::Update(plan) => {
-                let exprs = set(&plan.assignments).chain(&plan.returning).chain(&plan.filter);
+                let checks = plan.view_checks.iter().map(|(_, e)| e);
+                let exprs = set(&plan.assignments).chain(checks).chain(&plan.returning).chain(&plan.filter);
                 (plan.from.iter().map(|(rel, _)| rel).collect(), exprs.collect())
             }
             Part::Delete(plan) => (plan.using.iter().map(|(rel, _)| rel).collect(), plan.returning.iter().chain(&plan.filter).collect()),
@@ -464,7 +465,8 @@ impl<'a, 'c> Folder<'a, 'c> {
         }
     }
 
-    /// Folds the expressions of an INSERT: its rows, RETURNING, then ON CONFLICT.
+    /// Folds the expressions of an INSERT: its rows, the conditions of a view WITH CHECK OPTION,
+    /// RETURNING, then ON CONFLICT.
     fn insert(&mut self, plan: &mut InsertPlan) -> SqlResult<()> {
         match &mut plan.rows {
             InsertRows::DefaultValues => {}
@@ -475,6 +477,7 @@ impl<'a, 'c> Folder<'a, 'c> {
             }
             InsertRows::Query(rel) => take_rel(rel, |r| self.rel(r, None))?,
         }
+        self.view_checks(&mut plan.view_checks)?;
         self.fold_all(&mut plan.returning)?;
         if let Some(update) = plan.on_conflict.as_mut().and_then(|c| c.update.as_mut()) {
             self.assignments(&mut update.assignments, &Vec::new())?;
@@ -487,9 +490,15 @@ impl<'a, 'c> Folder<'a, 'c> {
         let table = &plan.rules.table;
         let from = self.constants_of_from(plan.from.as_ref());
         self.assignments(&mut plan.assignments, &after(from_start(table), &from))?;
+        self.view_checks(&mut plan.view_checks)?;
         let set = columns_of(plan.assignments.iter().filter_map(|(_, e)| e.as_ref()));
         let returning = (&mut *plan.returning, plan.returning_root.as_ref().unwrap_or(table));
         self.fold_from_and_filter(plan.from.as_mut(), &mut plan.filter, table, set, returning, &from)
+    }
+
+    /// Folds the conditions a new row must meet for the views WITH CHECK OPTION it is written through.
+    fn view_checks(&mut self, checks: &mut [(String, Expr)]) -> SqlResult<()> {
+        checks.iter_mut().try_for_each(|(_, e)| self.fold(e))
     }
 
     fn delete(&mut self, plan: &mut DeletePlan) -> SqlResult<()> {

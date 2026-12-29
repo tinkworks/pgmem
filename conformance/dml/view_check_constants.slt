@@ -1,0 +1,120 @@
+# The conditions of a view WITH CHECK OPTION are planned with the statement: a constant in them that fails does so when no row is written (#632)
+statement ok
+CREATE TABLE t (a int PRIMARY KEY, b int)
+
+statement ok
+CREATE VIEW v AS SELECT a, b FROM t WHERE a > 1 / 0 WITH CHECK OPTION
+
+statement error 22012 division by zero
+INSERT INTO v SELECT 1 WHERE false
+
+statement error 22012 division by zero
+WITH w AS (INSERT INTO v SELECT 1 WHERE false RETURNING a) SELECT 1
+
+statement error 22012 division by zero
+EXPLAIN INSERT INTO v SELECT 1 WHERE false
+
+statement error 22012 division by zero
+UPDATE v SET b = 1 WHERE false
+
+# After the rows and SET, before RETURNING, ON CONFLICT and the search for its index.
+statement error 2201F cannot take square root of a negative number
+INSERT INTO v SELECT sqrt(-1)::int WHERE false
+
+statement error 22012 division by zero
+INSERT INTO v SELECT 1 WHERE false RETURNING sqrt(-1)
+
+statement error 22012 division by zero
+INSERT INTO v SELECT 1 WHERE false ON CONFLICT (a) DO UPDATE SET b = sqrt(-1)::int
+
+statement error 22012 division by zero
+INSERT INTO v SELECT 1 WHERE false ON CONFLICT (b) DO NOTHING
+
+statement error 2201F cannot take square root of a negative number
+UPDATE v SET b = sqrt(-1)::int WHERE false
+
+statement error 22012 division by zero
+UPDATE v SET b = 1 WHERE false RETURNING sqrt(-1)
+
+# Only the views whose condition is checked.
+statement ok
+CREATE VIEW plain AS SELECT a, b FROM t WHERE a > 1 / 0
+
+statement ok
+CREATE VIEW loc AS SELECT * FROM plain WITH LOCAL CHECK OPTION
+
+statement ok
+CREATE VIEW casc AS SELECT * FROM plain WITH CASCADED CHECK OPTION
+
+statement ok
+INSERT INTO plain SELECT 1 WHERE false
+
+statement ok
+INSERT INTO loc SELECT 1 WHERE false
+
+statement error 22012 division by zero
+INSERT INTO casc SELECT 1 WHERE false
+
+statement ok
+UPDATE loc SET b = 1 WHERE false
+
+statement error 22012 division by zero
+UPDATE casc SET b = 1 WHERE false
+
+# A subquery in the condition, and a branch that folding drops.
+statement ok
+CREATE VIEW sub AS SELECT a, b FROM t WHERE a > (SELECT 1 / 0) WITH CHECK OPTION
+
+statement error 22012 division by zero
+INSERT INTO sub SELECT 1 WHERE false
+
+statement ok
+CREATE VIEW dropped AS SELECT a, b FROM t WHERE a > CASE WHEN true THEN 0 ELSE 1 / 0 END WITH CHECK OPTION
+
+statement ok
+INSERT INTO dropped VALUES (1, 1)
+
+statement error 44000 new row violates check option for view "dropped"
+INSERT INTO dropped VALUES (0, 1)
+
+# What is folded still checks the rows.
+statement ok
+CREATE VIEW w AS SELECT a, b FROM t WHERE a > (WITH q AS (SELECT 1 + 1 AS x) SELECT q.x + r.x FROM q, q r) AND b < 5 + 5 WITH CHECK OPTION
+
+statement ok
+INSERT INTO w VALUES (5, 9)
+
+statement error 44000 new row violates check option for view "w"
+INSERT INTO w VALUES (4, 9)
+
+statement error 44000 new row violates check option for view "w"
+INSERT INTO w VALUES (6, 10)
+
+statement ok
+UPDATE w SET b = 8
+
+statement error 44000 new row violates check option for view "w"
+UPDATE w SET b = 10
+
+query rowsort
+SELECT * FROM t
+----
+a:int4 | b:int4
+1 | 1
+5 | 8
+
+# Each partition of the table below the view.
+statement ok
+CREATE TABLE p (a int, b int) PARTITION BY LIST (a)
+
+statement ok
+CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1)
+
+statement ok
+CREATE VIEW pv AS SELECT * FROM p WHERE a > 1 / 0 WITH CHECK OPTION
+
+statement error 22012 division by zero
+INSERT INTO pv SELECT 1 WHERE false
+
+statement error 22012 division by zero
+UPDATE pv SET b = 1 WHERE false
