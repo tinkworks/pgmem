@@ -103,7 +103,7 @@ pub fn decode_typmod(s: &str, ty: &Type, typmod: i32) -> SqlResult<Value> {
             Ok(Value::Json(s.to_owned()))
         }
         Type::Oid => parse_oid(s).map(Value::Oid),
-        Type::Xid | Type::Cid => parse_oid(s).map(|n| Value::Int8(i64::from(n))),
+        Type::Xid | Type::Cid => parse_u32(s, &ty.name()).map(|n| Value::Int8(i64::from(n))),
         Type::Tid => parse_tid(s),
         // reg* input reads the session's catalog; outside a session only an OID means something.
         Type::Reg(kind) => match crate::context::read_reg(*kind, s) {
@@ -189,12 +189,38 @@ pub fn truncate_name(s: &str) -> String {
 
 /// `oidin`: an unsigned 32-bit integer; negative input wraps, as in Postgres.
 pub fn parse_oid(s: &str) -> SqlResult<u32> {
-    let n = parse_int(s, "oid")?;
-    if !(-2_147_483_648..=4_294_967_295).contains(&n) {
-        return Err(out_of_range(s, "oid"));
+    parse_u32(s, "oid")
+}
+
+/// `uint32in_subr`: the input of `oid`, `xid` and `cid`, whose errors name the type `ty`.
+///
+/// It reads with `strtoul`, unlike the integer types: a leading zero means octal and `_` is no digit.
+fn parse_u32(s: &str, ty: &str) -> SqlResult<u32> {
+    let t = s.trim();
+    let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
+    let (radix, body) = match digits.get(..2).map(str::to_ascii_lowercase).as_deref() {
+        Some("0x") => (16, &digits[2..]),
+        Some("0b") => (2, &digits[2..]),
+        _ if digits.starts_with('0') => (8, digits),
+        _ => (10, digits),
+    };
+    let end = body.find(|c: char| !c.is_digit(radix)).unwrap_or(body.len());
+    if end == 0 {
+        return Err(SqlError::invalid_text(ty, s));
     }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    Ok(n as u32)
+    // Overflow is reported before trailing junk, as `strtoul` sets ERANGE.
+    let n = u64::from_str_radix(&body[..end], radix).map_err(|_| out_of_range(s, ty))?;
+    if end != body.len() {
+        return Err(SqlError::invalid_text(ty, s));
+    }
+    let n = if t.starts_with('-') { n.wrapping_neg() } else { n };
+    #[allow(clippy::cast_possible_truncation)]
+    let low = n as u32;
+    // Either the value itself or a sign-extended negative `int`.
+    if n != u64::from(low) && n != i64::from(low.cast_signed()).cast_unsigned() {
+        return Err(out_of_range(s, ty));
+    }
+    Ok(low)
 }
 
 fn out_of_range(s: &str, ty: &str) -> SqlError {
