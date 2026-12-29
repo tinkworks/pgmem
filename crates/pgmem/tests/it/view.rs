@@ -859,6 +859,96 @@ fn a_stored_column_made_by_coalesce_or_case_joins_like_its_source() {
     }
 }
 
+/// The planner puts the constant that a column of a subquery is in the place of the column before it folds a
+/// `CASE` or `COALESCE` (#656).
+#[test]
+fn a_using_column_from_a_case_on_a_subquery_s_constant_is_still_the_key() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE q (k varchar(10), other varchar(5));
+         CREATE TABLE e (k varchar(10) PRIMARY KEY, name text);
+         INSERT INTO q VALUES ('a', 'a');
+         INSERT INTO e VALUES ('a', 'x');
+         CREATE FUNCTION yes() RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT true';
+         CREATE VIEW constant AS SELECT true AS b, k, other FROM q;
+         CREATE VIEW barrier WITH (security_barrier) AS SELECT true AS b, k, other FROM q;",
+    )
+    .expect("setup");
+    for (query, is_key) in [
+        ("SELECT CASE WHEN s.b THEN k ELSE other END AS k FROM (SELECT true AS b, k, other FROM q) s", true),
+        ("SELECT CASE WHEN s.b THEN other ELSE k END AS k FROM (SELECT false AS b, k, other FROM q) s", true),
+        ("SELECT CASE WHEN s.b THEN other ELSE k END AS k FROM (SELECT NULL::bool AS b, k, other FROM q) s", true),
+        ("SELECT CASE WHEN s.b THEN k END AS k FROM (SELECT 1 = 1 OR k = '' AS b, k FROM q) s", true),
+        ("SELECT CASE s.n WHEN 1 THEN k ELSE other END AS k FROM (SELECT 1 AS n, k, other FROM q) s", true),
+        ("SELECT CASE WHEN s.n + 1 = 2 AND s.b THEN k ELSE other END AS k FROM (SELECT 1 AS n, true AS b, k, other FROM q) s", true),
+        (
+            "SELECT CASE WHEN r.c THEN k ELSE other END AS k FROM (SELECT NOT s.b AS c, k, other FROM (SELECT false AS b, k, other FROM q) s) r",
+            true,
+        ),
+        (
+            "SELECT CASE WHEN r.b THEN k ELSE other END AS k FROM (SELECT * FROM (SELECT true AS b, k, other FROM q WHERE k <> '') s) r",
+            true,
+        ),
+        ("SELECT CASE WHEN s.b THEN k ELSE other END AS k FROM q, (SELECT true AS b) s", true),
+        ("SELECT CASE WHEN s.b THEN q.k ELSE other END AS k FROM (SELECT true AS b, k FROM q) s LEFT JOIN q ON true", true),
+        ("SELECT CASE WHEN j.b THEN j.k ELSE j.other END AS k FROM (q CROSS JOIN (SELECT true AS b) s) j", true),
+        ("SELECT CASE WHEN b THEN k ELSE other END AS k FROM constant", true),
+        ("SELECT CASE WHEN s.b THEN k ELSE other END AS k FROM (SELECT yes() AS b, k, other FROM q) s", true),
+        ("SELECT COALESCE(s.n, k) AS k FROM (SELECT NULL::varchar AS n, k FROM q) s", true),
+        ("SELECT (SELECT CASE WHEN s.b THEN s.k ELSE s.other END) AS k FROM (SELECT true AS b, k, other FROM q) s", true),
+        (
+            "SELECT CASE WHEN s.b THEN k ELSE other END AS k FROM (SELECT true AS b, k, other FROM q) s GROUP BY CASE WHEN s.b THEN k ELSE other END",
+            true,
+        ),
+        ("SELECT CASE WHEN s.b THEN k ELSE other END AS k FROM (SELECT true AS b, k, other FROM q) s GROUP BY 1, s.b", true),
+        ("SELECT CASE WHEN true OR s.b THEN k ELSE other END AS k FROM (SELECT true AS b, k, other FROM q) s GROUP BY s.b, k, other", true),
+        ("SELECT CASE WHEN s.b THEN k ELSE other END AS k FROM q, LATERAL (SELECT true AS b WHERE q.k <> '') s", true),
+        // PostgreSQL finds another length.
+        ("SELECT CASE WHEN s.b THEN other ELSE k END AS k FROM (SELECT true AS b, k, other FROM q) s", false),
+        // It finds none: no constant, the side of an outer join that may have no row, a subquery it doesn't pull up.
+        ("SELECT CASE WHEN s.b THEN k ELSE other END AS k FROM (SELECT k <> '' AS b, k, other FROM q) s", false),
+        ("SELECT CASE WHEN s.b THEN k ELSE other END AS k FROM q LEFT JOIN (SELECT true AS b) s ON true", false),
+        ("SELECT CASE WHEN s.b THEN k ELSE other END AS k FROM (SELECT true AS b) s RIGHT JOIN q ON true", false),
+        ("SELECT CASE WHEN s.b THEN k ELSE other END AS k FROM (SELECT true AS b, k, other FROM q LIMIT 1) s", false),
+        ("SELECT CASE WHEN s.b THEN k ELSE other END AS k FROM (SELECT DISTINCT true AS b, k, other FROM q) s", false),
+        ("SELECT CASE WHEN s.b THEN k ELSE other END AS k FROM (SELECT true AS b, k, other, random() FROM q) s", false),
+        (
+            "SELECT CASE WHEN s.b THEN k ELSE other END AS k FROM (SELECT bool_and(true) AS b, max(k)::varchar(10) AS k, max(other)::varchar(5) AS other FROM q) s",
+            false,
+        ),
+        (
+            "SELECT CASE WHEN s.b THEN k ELSE other END AS k FROM (SELECT true AS b, k, other FROM q UNION ALL SELECT true, k, other FROM q) s",
+            false,
+        ),
+        ("SELECT CASE WHEN b THEN k ELSE other END AS k FROM barrier", false),
+        // PostgreSQL 18 reads a grouped column from its group (16 finds the constant).
+        ("SELECT CASE WHEN s.b THEN k ELSE other END AS k FROM (SELECT true AS b, k, other FROM q) s GROUP BY s.b, k, other", false),
+        (
+            "SELECT CASE WHEN NOT s.b THEN other ELSE k END AS k FROM (SELECT true AS b, k, other FROM q) s GROUP BY NOT s.b, k, other",
+            false,
+        ),
+        ("SELECT COALESCE(s.n, k) AS k FROM (SELECT NULL::varchar AS n, k FROM q) s GROUP BY s.n, k", false),
+        (
+            "SELECT (SELECT CASE WHEN s.b THEN s.k ELSE s.other END) AS k FROM (SELECT true AS b, k, other FROM q) s GROUP BY s.b, k, other",
+            false,
+        ),
+        (
+            "SELECT CASE WHEN s.b THEN k ELSE other END AS k FROM (SELECT true AS b, k, other FROM q) s GROUP BY GROUPING SETS ((s.b, k, other), (k, other))",
+            false,
+        ),
+    ] {
+        c.batch_execute(&format!("CREATE TABLE t AS {query}")).expect(query);
+        let grouped = c.query("SELECT k, e.name FROM e JOIN t USING (k) GROUP BY k", &[]);
+        if is_key {
+            assert_eq!(grouped.expect(query)[0].get::<_, &str>(1), "x", "{query}");
+        } else {
+            assert!(grouped.is_err(), "{query}");
+            expect_code(grouped, "42803");
+        }
+        c.batch_execute("DROP TABLE t").expect("drop");
+    }
+}
+
 /// The planner folds a `CASE` whose condition is constant, and `CREATE TABLE AS` with data stores the length or
 /// precision of the result it leaves (#650).
 #[test]

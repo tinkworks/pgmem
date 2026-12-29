@@ -6,6 +6,7 @@ use crate::plan::{Expr, OutCol, Rel};
 use pgmem_catalog::{ColumnDef, FunctionDef, Oid};
 use pgmem_ir as ir;
 use pgmem_types::{Type, Value};
+use std::sync::{Arc, OnceLock};
 
 /// Whether PostgreSQL has a type modifier where pgmem has none (-1), and which, if pgmem can tell.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -30,6 +31,61 @@ pub(super) enum Left {
     Last,
     /// One of these, by a constant that pgmem doesn't compute here: the call of a user function.
     Unknown,
+}
+
+/// The expression of a query's output column. It is folded when a query above asks for the constant it is.
+#[derive(Debug)]
+pub(crate) struct Computed {
+    expr: Expr,
+    /// The columns it reads that may be constants themselves.
+    reads: Vec<(usize, Arc<Computed>)>,
+    constant: OnceLock<Option<Expr>>,
+}
+
+impl PartialEq for Computed {
+    fn eq(&self, other: &Computed) -> bool {
+        self.expr == other.expr
+    }
+}
+
+impl Computed {
+    /// Of the output `e` of a query whose FROM clause has the columns `cols`. None if it is surely no constant.
+    pub(super) fn of(e: &Expr, cols: &[ScopeCol]) -> Option<Arc<Computed>> {
+        let computed = |i: usize| cols.get(i).and_then(|c| c.computed.clone());
+        if let Expr::Col(i) = e {
+            return computed(*i);
+        }
+        let mut reads: Vec<(usize, Arc<Computed>)> = Vec::new();
+        let mut may_fold = false;
+        e.walk(&mut |x| match x {
+            Expr::Const(_) | Expr::Param(_) => may_fold = true,
+            Expr::Col(i) if !reads.iter().any(|(read, _)| read == i) => reads.extend(computed(*i).map(|c| (*i, c))),
+            _ => {}
+        });
+        (may_fold || !reads.is_empty()).then(|| Arc::new(Computed { expr: e.clone(), reads, constant: OnceLock::new() }))
+    }
+
+    /// The constant it is; a parameter stands for one that pgmem doesn't compute here ([`Left::Unknown`]).
+    fn constant(&self, b: &Binder) -> Option<&Expr> {
+        let fold = || {
+            pgmem_types::stack::check().ok()?;
+            let read = |x: &Expr| match x {
+                Expr::Col(i) => self.reads.iter().find(|(read, _)| read == i)?.1.constant(b).cloned(),
+                _ => None,
+            };
+            match crate::fold::check_stored(&put_constants(&self.expr, read)).ok()? {
+                e @ Expr::Const(_) => Some(e),
+                e => b.may_be_constant(&e).then_some(Expr::Param(0)),
+            }
+        };
+        self.constant.get_or_init(fold).as_ref()
+    }
+}
+
+/// `e` with what `constant` finds for a part of it in the place of that part.
+fn put_constants(e: &Expr, constant: impl Fn(&Expr) -> Option<Expr>) -> Expr {
+    let put = e.clone().transform(&mut |x| Ok(constant(&x).unwrap_or(x)));
+    put.unwrap_or_else(|_| e.clone())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,6 +235,7 @@ impl ScopeCol {
         ScopeCol {
             typmod: c.typmod,
             doubt: c.doubt,
+            computed: c.computed.clone(),
             collation: c.collation,
             source: (c.table_oid, c.attnum),
             ..ScopeCol::new(qualifier, c.name.clone(), c.ty.clone())
@@ -286,9 +343,22 @@ impl Binder<'_> {
             && !exprs.iter().any(|e| crate::fold::calls_any_volatile(self.catalog, e))
     }
 
+    /// `e` with the constants of the subqueries that the planner pulls up in the place of their columns.
+    fn pull_up(&self, e: &Expr, ctx: &Ctx) -> Expr {
+        put_constants(e, |x| {
+            let (depth, idx) = match x {
+                Expr::Col(i) => (0, *i),
+                Expr::Outer { depth, idx } => (*depth, *idx),
+                _ => return None,
+            };
+            let level = ctx.levels.iter().rev().nth(depth).filter(|l| !l.reads_groups.get())?;
+            level.scope.cols.get(idx)?.computed.as_ref()?.constant(self).cloned()
+        })
+    }
+
     /// What the planner does with the argument `e` of a `COALESCE`.
-    pub(super) fn argument_left(&self, e: &Expr) -> Left {
-        match crate::fold::check_stored(e) {
+    pub(super) fn argument_left(&self, e: &Expr, ctx: &Ctx) -> Left {
+        match crate::fold::check_stored(&self.pull_up(e, ctx)) {
             Ok(Expr::Const(Value::Null)) => Left::Out,
             Ok(Expr::Const(_)) => Left::Last,
             Ok(e) if self.may_be_constant(&e) => Left::Unknown,
@@ -297,8 +367,8 @@ impl Binder<'_> {
     }
 
     /// What the planner does with the result of a `CASE` for the condition `e`.
-    pub(super) fn result_left(&self, e: &Expr) -> Left {
-        match crate::fold::check_stored(e) {
+    pub(super) fn result_left(&self, e: &Expr, ctx: &Ctx) -> Left {
+        match crate::fold::check_stored(&self.pull_up(e, ctx)) {
             Ok(Expr::Const(Value::Bool(true))) => Left::Last,
             Ok(Expr::Const(_)) => Left::Out,
             Ok(e) if self.may_be_constant(&e) => Left::Unknown,
