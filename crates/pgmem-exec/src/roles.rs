@@ -418,6 +418,11 @@ pub(crate) fn create_role(name: &str, o: &ir::RoleOptions, if_not_exists: bool, 
             return Err(missing_role(r));
         }
     }
+    // Any login name connects, also one whose role is yet to be created: only a session that creates a
+    // role shows that its name is the bootstrap superuser's.
+    if is_bootstrap(txn.catalog(), &env.user) {
+        txn.set_superuser_login(&env.user);
+    }
     let oid = txn.catalog_mut().alloc_oid();
     let mut role = RoleDef::new(oid, name);
     apply_options(&mut role, o);

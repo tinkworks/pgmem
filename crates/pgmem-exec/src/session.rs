@@ -405,9 +405,6 @@ fn record_database_owner(db: &Arc<Database>, name: &str, owner: Option<&str>) ->
 impl Session {
     pub fn new(db: Arc<Database>, clock: Arc<dyn Clock>, user: &str, database: &str, backend_pid: i32) -> Session {
         db.session_started(backend_pid);
-        if crate::roles::is_bootstrap(&db.current().catalog, user) {
-            db.add_superuser_login(user);
-        }
         db.set_definition_check(crate::rebind::still_valid);
         db.set_schema_rename(crate::ddl::rename_schema);
         db.set_function_rename(crate::body_moves::rename_functions);

@@ -230,7 +230,7 @@ pub struct Database {
     notify: notify::NotifyHub,
     advisory: advisory::AdvisoryLocks,
     activity: activity::Activity,
-    /// See [`Database::add_superuser_login`].
+    /// See [`Database::superuser_logins`].
     superuser_logins: Mutex<Arc<BTreeSet<String>>>,
     locks: Arc<locks::LockTable>,
     /// Who waits for whom, for deadlock detection.
@@ -360,16 +360,9 @@ impl Database {
         let _ = self.row_reshape.set(reshape);
     }
 
-    /// Records a name the bootstrap superuser logged in with. It has no role in the catalog, so sessions
-    /// of other roles know its name only from here.
-    pub fn add_superuser_login(&self, name: &str) {
-        let mut logins = lock(&self.superuser_logins);
-        if !logins.contains(name) {
-            Arc::make_mut(&mut logins).insert(name.to_owned());
-        }
-    }
-
-    /// The names given to [`Database::add_superuser_login`], on this database or the one it was copied from.
+    /// The names the bootstrap superuser logged in with ([`Txn::set_superuser_login`]), on this database or
+    /// the one it was copied from. It has no role in the catalog, so sessions of other roles know its name
+    /// only from here.
     pub fn superuser_logins(&self) -> Arc<BTreeSet<String>> {
         Arc::clone(&lock(&self.superuser_logins))
     }
@@ -654,6 +647,7 @@ impl Database {
             uncommitted_enum_types: HashSet::new(),
             uncommitted_enum_values: HashSet::new(),
             cache_resets: Vec::new(),
+            superuser_login: None,
         }
     }
 
@@ -976,6 +970,8 @@ pub struct Txn {
     uncommitted_enum_values: HashSet<Oid>,
     /// Expression-key caches to invalidate after this transaction publishes its changes.
     cache_resets: Vec<Oid>,
+    /// See [`Txn::set_superuser_login`].
+    superuser_login: Option<String>,
 }
 
 impl Txn {
@@ -1035,6 +1031,7 @@ impl Txn {
                 uncommitted_enum_types: self.uncommitted_enum_types.clone(),
                 uncommitted_enum_values: self.uncommitted_enum_values.clone(),
                 cache_resets: Vec::new(),
+                superuser_login: None,
             })
         });
         f(fork)
@@ -1134,6 +1131,13 @@ impl Txn {
         self.uncommitted_enum_types = std::mem::take(&mut fork.uncommitted_enum_types);
         self.uncommitted_enum_values = std::mem::take(&mut fork.uncommitted_enum_values);
         self.cache_resets.append(&mut fork.cache_resets);
+        self.superuser_login = fork.superuser_login.take().or(self.superuser_login.take());
+    }
+
+    /// Adds `name` to [`Database::superuser_logins`] when this transaction commits.
+    pub fn set_superuser_login(&mut self, name: &str) {
+        self.settle();
+        self.superuser_login = Some(name.to_owned());
     }
 
     /// Until [`Txn::thaw_reads`], reads see this transaction's changes as of now; writes and
@@ -1792,6 +1796,9 @@ impl Txn {
         // A rollback-to-savepoint may leave a harmless pending reset; only successful commits drain it.
         for table in self.cache_resets.drain(..) {
             db.clear_expr_keys(table);
+        }
+        if let Some(name) = self.superuser_login.take() {
+            Arc::make_mut(&mut lock(&db.superuser_logins)).insert(name);
         }
         let seq = db.commit_seq.fetch_add(1, Ordering::SeqCst) + 1;
         if self.isolation == Isolation::Serializable {
