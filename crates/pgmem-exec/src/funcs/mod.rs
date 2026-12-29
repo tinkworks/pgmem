@@ -7,6 +7,7 @@ pub mod array;
 pub mod catalog;
 pub mod datetime;
 pub mod hstore;
+mod interval_format;
 pub mod json;
 pub mod math;
 pub mod misc;
