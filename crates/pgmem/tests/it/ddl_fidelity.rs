@@ -120,6 +120,18 @@ fn view_definitions_type_the_literals_of_set_operations() {
         ("(SELECT DISTINCT ON (1) 'a' AS x FROM lit) UNION ALL SELECT v FROM lit", "'a'::text AS x"),
         // GROUP BY prefers the input column of that name.
         ("SELECT 'a' AS s FROM lit GROUP BY s UNION ALL SELECT v FROM lit", "SELECT 'a'::character varying AS s"),
+        // Each operation gives its own operands their type: two literals are text before the third operand counts.
+        (
+            "SELECT NULL AS x UNION ALL SELECT NULL AS x UNION ALL SELECT v FROM lit",
+            " SELECT NULL::text AS x\nUNION ALL\n SELECT NULL::text AS x\n",
+        ),
+        (
+            "SELECT 'p' AS x UNION ALL SELECT 'q' AS x UNION ALL SELECT v FROM lit",
+            " SELECT 'p'::text AS x\nUNION ALL\n SELECT 'q'::text AS x\n",
+        ),
+        ("SELECT v AS x FROM lit UNION ALL (SELECT NULL AS x UNION SELECT 'q' AS x)", "SELECT NULL::text AS x\n"),
+        ("SELECT 'a' AS x UNION ALL SELECT v FROM lit UNION ALL SELECT s FROM lit", "SELECT 'a'::character varying AS x"),
+        ("SELECT s AS x FROM lit UNION ALL SELECT v FROM lit UNION ALL SELECT 'a' AS x", "SELECT 'a'::text AS x"),
     ] {
         c.batch_execute(&format!("CREATE VIEW lit_v AS {query}")).expect(query);
         let definition = rows(&mut c, "SELECT pg_get_viewdef('lit_v'::regclass)").remove(0).remove(0);

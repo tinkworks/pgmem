@@ -125,37 +125,36 @@ impl SetTree {
 }
 
 /// `transformSetOperationTree`: a select-list item that is just a string literal or NULL takes the type
-/// its column has in the other operands (`SELECT 't'::regclass UNION SELECT 'u'`).
-fn type_literal_columns(tree: &mut SetTree) {
-    fn leaves<'a>(tree: &'a mut SetTree, out: &mut Vec<&'a mut Query>) {
-        match tree {
-            SetTree::Op { left, right, .. } => {
-                leaves(left, out);
-                leaves(right, out);
-            }
-            SetTree::Leaf(q) => out.push(q),
+/// its column has in the other operand (`SELECT 't'::regclass UNION SELECT 'u'`), or `text` when it is
+/// untyped there too. Each operation settles its types by itself, before the one it is an operand of.
+/// Returns the types of the columns, `Unknown` for the untyped ones of a single query.
+fn type_literal_columns(tree: &mut SetTree) -> Vec<Type> {
+    let (left, right) = match tree {
+        SetTree::Leaf(q) => {
+            let ty = |(i, c): (usize, &OutCol)| if q.untyped.contains(&i) { Type::Unknown } else { c.ty.clone() };
+            return q.columns.iter().enumerate().map(ty).collect();
+        }
+        SetTree::Op { left, right, .. } => (left, right),
+    };
+    let (l, r) = (type_literal_columns(left), type_literal_columns(right));
+    let types: Vec<Type> = l.into_iter().zip(r).map(|(l, r)| super::pg::common_type(&[l, r])).collect();
+    for side in [left, right] {
+        if let SetTree::Leaf(q) = &mut **side {
+            type_literals(q, &types);
         }
     }
-    let mut all = Vec::new();
-    leaves(tree, &mut all);
-    for i in 0..all.first().map_or(0, |q| q.columns.len()) {
-        let types: Vec<Type> =
-            all.iter().filter(|q| !q.untyped.contains(&i)).filter_map(|q| q.columns.get(i).map(|c| c.ty.clone())).collect();
-        if types.is_empty() {
-            continue;
-        }
-        // An untyped literal is not of the others' domain: the column has the base type.
-        let ty = super::pg::common_type(&types).base();
-        for q in all.iter_mut().filter(|q| q.untyped.contains(&i)) {
-            if let Body::Select(s) = &mut q.body
-                && let Some(Target { expr, .. }) = s.targets.get_mut(i)
-                && let Node::Const { value, .. } = expr
-            {
-                *expr = coerce(Node::Const { ty: Type::Unknown, typmod: -1, value: value.take() }, &ty, -1, false);
-                if let Some(c) = q.columns.get_mut(i) {
-                    c.ty = ty.clone();
-                }
-            }
+    types
+}
+
+/// Gives the untyped columns of an operand the types its set operation has.
+fn type_literals(q: &mut Query, types: &[Type]) {
+    let Body::Select(s) = &mut q.body else { return };
+    for &i in &q.untyped {
+        if let (Some(ty), Some(target), Some(column)) = (types.get(i), s.targets.get_mut(i), q.columns.get_mut(i))
+            && let Node::Const { value, .. } = &mut target.expr
+        {
+            target.expr = coerce(Node::Const { ty: Type::Unknown, typmod: -1, value: value.take() }, ty, -1, false);
+            column.ty = ty.clone();
         }
     }
 }
