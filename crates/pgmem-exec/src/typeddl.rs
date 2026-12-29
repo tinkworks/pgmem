@@ -1169,14 +1169,18 @@ pub fn drop_types(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state: &Stateme
 }
 
 /// What dropping `types` together takes along, in the order Postgres reports it (`catalog_views::Dependencies`).
-/// Most types that are dropped have no dependents, so a quick look comes first: working out the graph reads the
-/// whole catalog.
 pub(crate) fn users(cat: &Catalog, env: &SessionEnv, types: &[Oid]) -> Vec<crate::catalog_views::Dependent> {
-    // A constant without a type of its own (`f('a')`) gets it from one of these.
-    if types.iter().all(|t| dependents(cat, *t).is_empty()) {
+    if !are_used(cat, types) {
         return Vec::new();
     }
     crate::catalog_views::dependents_of(cat, env, crate::catalog_views::TYPE_CLASS_OID, types)
+}
+
+/// Whether anything depends on one of `types`. Most types that are dropped have no dependents, so this quick look
+/// comes first: working out the graph reads the whole catalog.
+pub(crate) fn are_used(cat: &Catalog, types: &[Oid]) -> bool {
+    // A constant without a type of its own (`f('a')`) gets it from one of these.
+    types.iter().any(|t| !dependents(cat, *t).is_empty())
 }
 
 pub(crate) fn drop_one(

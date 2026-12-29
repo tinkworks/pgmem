@@ -47,12 +47,12 @@ pub(crate) fn prepare(
     Ok(())
 }
 
-/// What `DROP COLUMN name ... CASCADE` takes along. Refuses nothing.
-pub(crate) fn users(cat: &Catalog, env: &SessionEnv, table: &TableDef, name: &str, recurse: bool) -> Vec<Dependent> {
+/// The columns `DROP COLUMN name` takes, as OIDs and column numbers, or none if nothing depends on them. Refuses nothing.
+pub(crate) fn used_columns(cat: &Catalog, table: &TableDef, name: &str, recurse: bool) -> Vec<(Oid, i32)> {
     let mut dropped = Dropped { cat, checked: false, recurse, parents: HashMap::new(), columns: Vec::new() };
     // Unchecked, it refuses nothing.
     let _ = dropped.add(table.oid, name);
-    dropped.users(env)
+    if crate::relation_drop::may_columns_be_used(cat, &dropped.columns) { dropped.roots() } else { Vec::new() }
 }
 
 /// Drops the default written for a column, also one an identity hides: `ALTER ... DROP DEFAULT` refuses that.
@@ -236,8 +236,12 @@ struct Dropped<'a> {
 impl Dropped<'_> {
     /// What depends on the columns.
     fn users(&self, env: &SessionEnv) -> Vec<Dependent> {
-        let roots: Vec<(Oid, i32)> = self.columns.iter().map(|(t, slot)| (*t, i32::try_from(slot + 1).unwrap_or(0))).collect();
-        crate::relation_drop::column_users(self.cat, env, &self.columns, &roots)
+        crate::relation_drop::column_users(self.cat, env, &self.columns, &self.roots())
+    }
+
+    /// The columns as OIDs and column numbers.
+    fn roots(&self) -> Vec<(Oid, i32)> {
+        self.columns.iter().map(|(t, slot)| (*t, i32::try_from(slot + 1).unwrap_or(0))).collect()
     }
 
     fn add(&mut self, oid: Oid, name: &str) -> SqlResult<()> {

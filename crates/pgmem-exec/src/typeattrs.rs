@@ -156,14 +156,12 @@ struct DropOptions {
     cascade: bool,
 }
 
-/// What dropping attribute `attr` of composite type `def` takes along. A look at what reads it comes first, as
-/// working out the whole graph takes longer.
-pub(crate) fn attribute_users(cat: &Catalog, env: &SessionEnv, def: &TypeDef, attr: &str) -> Vec<crate::catalog_views::Dependent> {
-    let (TypeDefKind::Composite { relid, .. }, Some(attnum)) = (&def.kind, def.kind.attnum(attr)) else { return Vec::new() };
-    if fielddeps::readers(cat, def.oid, attr).is_empty() {
-        return Vec::new();
-    }
-    crate::catalog_views::dependents_of_attribute(cat, env, *relid, attnum)
+/// The relation and number of attribute `attr` of composite type `def`, if anything reads it: that look comes first,
+/// as working out the whole graph takes longer.
+pub(crate) fn used_attribute(cat: &Catalog, def: &TypeDef, attr: &str) -> Option<(pgmem_catalog::Oid, i32)> {
+    let TypeDefKind::Composite { relid, .. } = &def.kind else { return None };
+    let attnum = def.kind.attnum(attr)?;
+    (!fielddeps::readers(cat, def.oid, attr).is_empty()).then_some((*relid, attnum))
 }
 
 fn drop_attribute(
@@ -189,7 +187,8 @@ fn drop_attribute(
         return Err(missing_column(attr, ty_name));
     }
     // What reads the attribute (CHECKs, indexes, generated columns, views, functions) needs CASCADE.
-    let users = attribute_users(txn.catalog(), env, &def, attr);
+    let used = used_attribute(txn.catalog(), &def, attr);
+    let users = used.map_or_else(Vec::new, |a| crate::catalog_views::dependents_of_attribute(txn.catalog(), env, a));
     if !users.is_empty() {
         if !cascade {
             return Err(crate::functions::still_used(&format!("column {attr} of composite type {ty_name}"), &users));

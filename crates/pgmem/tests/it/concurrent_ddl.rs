@@ -4224,3 +4224,59 @@ fn a_drop_waits_for_what_goes_silently() {
         w.outcome().expect("the drop goes on");
     }
 }
+
+/// A drop locks the tables that go or lose a part without being reported.
+#[test]
+fn a_drop_locks_what_goes_silently() {
+    let partitions = "CREATE SCHEMA sc; CREATE TABLE sc.par (i int) PARTITION BY RANGE (i); \
+        CREATE TABLE p PARTITION OF sc.par FOR VALUES FROM (0) TO (10); \
+        CREATE TABLE sc.sub PARTITION OF sc.par FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (i); \
+        CREATE TABLE pp PARTITION OF sc.sub FOR VALUES FROM (10) TO (15)";
+    let owned = format!(
+        "DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'it_silent_404') THEN DROP OWNED BY it_silent_404; \
+         DROP ROLE it_silent_404; END IF; END $$; CREATE ROLE it_silent_404; {partitions}; ALTER TABLE sc.par OWNER TO it_silent_404"
+    );
+    let on_parent = "CREATE TABLE par (i int) PARTITION BY RANGE (i); CREATE TABLE p PARTITION OF par FOR VALUES FROM (0) TO (10)";
+    let trigger = format!(
+        "CREATE SCHEMA sc; CREATE FUNCTION sc.f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; {on_parent}; \
+         CREATE TRIGGER t BEFORE INSERT ON par FOR EACH ROW EXECUTE FUNCTION sc.f()"
+    );
+    let index = format!(
+        "CREATE SCHEMA sc; CREATE FUNCTION sc.f(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 1'; {on_parent}; \
+         CREATE INDEX ix ON par (sc.f(i))"
+    );
+    for (setup_sql, drop, expected) in [
+        (partitions, "DROP SCHEMA sc CASCADE", vec!["p", "pp"]),
+        (owned.as_str(), "DROP OWNED BY it_silent_404 CASCADE", vec!["p", "pp"]),
+        // Nothing that is reported depends on the table, so this is not refused.
+        (owned.as_str(), "DROP OWNED BY it_silent_404", vec!["p", "pp"]),
+        (trigger.as_str(), "DROP SCHEMA sc CASCADE", vec!["p", "par"]),
+        (index.as_str(), "DROP SCHEMA sc CASCADE", vec!["p", "par"]),
+        (
+            "CREATE TYPE co AS (i int); CREATE TABLE par OF co PARTITION BY RANGE (i); \
+             CREATE TABLE p PARTITION OF par FOR VALUES FROM (0) TO (10)",
+            "DROP TYPE co CASCADE",
+            vec!["p", "par"],
+        ),
+        (
+            "CREATE TABLE t (i int PRIMARY KEY); CREATE TABLE par (i int REFERENCES t) PARTITION BY RANGE (i); \
+             CREATE TABLE p PARTITION OF par FOR VALUES FROM (0) TO (10)",
+            "ALTER TABLE t DROP COLUMN i CASCADE",
+            vec!["p", "par", "t"],
+        ),
+        (
+            "CREATE SCHEMA sc; CREATE EXTENSION citext SCHEMA sc; CREATE TABLE m (i int); ALTER EXTENSION citext ADD TABLE m",
+            "DROP SCHEMA sc CASCADE",
+            vec!["m"],
+        ),
+    ] {
+        let (db, mut a) = setup();
+        a.batch_execute(setup_sql).expect("setup");
+        a.batch_execute(&format!("BEGIN; {drop}")).unwrap_or_else(|e| panic!("{drop}: {e}"));
+        let locked = "SELECT DISTINCT relname FROM pg_locks JOIN pg_class c ON c.oid = relation \
+            WHERE locktype = 'relation' AND mode = 'AccessExclusiveLock' AND granted AND relkind IN ('r', 'p') \
+            AND relnamespace = 'public'::regnamespace AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+            ORDER BY relname";
+        assert_eq!(texts(&mut db.connect(), locked), expected, "`{drop}` after `{setup_sql}`");
+    }
+}

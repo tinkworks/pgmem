@@ -1546,15 +1546,19 @@ impl Edges {
     }
 }
 
-/// What dropping attribute number `attribute` of the composite type with relation `relid` takes along.
-pub(crate) fn dependents_of_attribute(catalog: &Catalog, env: &crate::session::SessionEnv, relid: Oid, attribute: i32) -> Vec<Dependent> {
-    let dependencies = Dependencies { attribute: Some((relid, attribute)), ..Dependencies::new(catalog, env) };
-    dependencies.of_parts(CLASS_CLASS_OID, &[(relid, attribute)])
+/// What dropping `attribute` of a composite type, its relation and number, takes along.
+pub(crate) fn dependents_of_attribute(catalog: &Catalog, env: &crate::session::SessionEnv, attribute: (Oid, i32)) -> Vec<Dependent> {
+    Dependencies::with_attribute(catalog, env, attribute).of_parts(CLASS_CLASS_OID, &[attribute])
 }
 
 impl<'a> Dependencies<'a> {
     pub(crate) fn new(catalog: &'a Catalog, env: &'a crate::session::SessionEnv) -> Dependencies<'a> {
         Dependencies { model: Model::new(catalog, env), attribute: None, edges: OnceCell::new() }
+    }
+
+    /// With what reads `attribute` of a composite type, its relation and number.
+    pub(crate) fn with_attribute(catalog: &'a Catalog, env: &'a crate::session::SessionEnv, attribute: (Oid, i32)) -> Dependencies<'a> {
+        Dependencies { attribute: Some(attribute), ..Dependencies::new(catalog, env) }
     }
 
     /// What dropping `objects` of class `class` together takes along, in the order Postgres reports
@@ -1574,11 +1578,14 @@ impl<'a> Dependencies<'a> {
         self.of_roots(&objects.iter().map(|(class, o)| Addr(*class, *o, 0)).collect::<Vec<_>>())
     }
 
-    /// Everything that goes with `objects`, themselves included, as class, OID and column number: also what goes
-    /// silently, such as the partitions of a table or the parts of a constraint on them.
-    pub(crate) fn all_of(&self, objects: &[(Oid, Oid)]) -> Vec<(Oid, Oid, i32)> {
-        let walk = self.walk(&objects.iter().map(|(class, o)| Addr(*class, *o, 0)).collect::<Vec<_>>());
-        walk.found.iter().map(|f| (f.object.0, f.object.1, f.object.2)).collect()
+    /// Everything that goes along with `objects`, each a class, an OID and a column number or 0. Unlike
+    /// [`Dependencies::of`] it has what goes silently too, except for parts of a relation that goes itself.
+    pub(crate) fn everything(&self, objects: &[(Oid, Oid, i32)]) -> Vec<(Oid, Oid, i32)> {
+        let roots: Vec<Addr> = objects.iter().map(|(class, o, sub)| Addr(*class, *o, *sub)).collect();
+        let walk = self.walk(&roots);
+        let roots: HashSet<Addr> = roots.into_iter().collect();
+        let along = walk.found.iter().map(|f| f.object).filter(|a| !roots.contains(a) && !walk.has_whole(*a));
+        along.map(|a| (a.0, a.1, a.2)).collect()
     }
 
     fn of_roots(&self, roots: &[Addr]) -> Vec<Dependent> {
@@ -1613,13 +1620,15 @@ impl<'a> Dependencies<'a> {
 
     /// Those that `walk` found and that are reported, in that order.
     fn shown(&self, walk: &Walk, roots: &[Addr]) -> Vec<Dependent> {
-        let whole = |a: Addr| a.2 != 0 && walk.at.contains_key(&Addr(a.0, a.1, 0));
         let describe = |a: Addr| describe_object(&self.model, a.0, a.1, a.2).unwrap_or_default();
         // A partition's index, constraint or trigger goes silently with the parent's, when that is dropped too.
         let with_parent = |a: Addr| walk.edges.of(a).any(|(to, deptype)| deptype == 'P' && walk.at.contains_key(&to));
         let roots: HashSet<Addr> = roots.iter().copied().collect();
-        let shown =
-            walk.found.iter().rev().filter(|f| !f.silent && !roots.contains(&f.object) && !whole(f.object) && !with_parent(f.object));
+        let shown = walk
+            .found
+            .iter()
+            .rev()
+            .filter(|f| !f.silent && !roots.contains(&f.object) && !walk.has_whole(f.object) && !with_parent(f.object));
         shown
             .map(|f| Dependent { class: f.object.0, oid: f.object.1, sub: f.object.2, label: describe(f.object), on: describe(f.on) })
             .collect()
@@ -1777,6 +1786,11 @@ impl Walk<'_> {
             a = owner;
         }
         a
+    }
+
+    /// Whether `a` is a column of a relation that goes itself.
+    fn has_whole(&self, a: Addr) -> bool {
+        a.2 != 0 && self.at.contains_key(&Addr(a.0, a.1, 0))
     }
 
     fn add(&mut self, found: Found) {

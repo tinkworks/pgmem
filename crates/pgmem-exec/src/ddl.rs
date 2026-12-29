@@ -1031,6 +1031,7 @@ fn rename_table_refs(cat: &mut Catalog, old: &QualName, new: &str) {
     }
 }
 
+/// 2BP01 for a `DROP` of `what` called `name`, with a DETAIL line for each object that depends on it.
 pub(crate) fn dependents_error(what: &str, name: &str, lines: Vec<String>) -> SqlError {
     SqlError::new(code::DEPENDENT_OBJECTS_STILL_EXIST, format!("cannot drop {what} {name} because other objects depend on it"))
         .with_detail(reported(lines.into_iter()))
@@ -1383,15 +1384,20 @@ pub(crate) fn create_schema(cs: &ir::CreateSchema, txn: &mut Txn, user: &str) ->
 }
 
 /// What dropping `schemas` together takes along, their objects included, in the order Postgres reports it. It follows
-/// `pg_depend` (`catalog_views::Dependencies`). Working out the graph reads the whole catalog, so a quick look for
-/// anything in or naming the schemas comes first.
+/// `pg_depend` (`catalog_views::Dependencies`).
 pub(crate) fn schema_users(cat: &Catalog, env: &SessionEnv, schemas: &[SchemaDef]) -> Vec<Dependent> {
-    let oids: Vec<Oid> = schemas.iter().map(|s| s.oid).collect();
-    let is_used = schemas.iter().any(|s| !is_empty(cat, &s.name)) || !crate::constant_users::ConstantUsers::of(cat, &oids).is_empty();
-    if !is_used {
+    if !are_used(cat, schemas) {
         return Vec::new();
     }
+    let oids: Vec<Oid> = schemas.iter().map(|s| s.oid).collect();
     crate::catalog_views::dependents_of(cat, env, crate::catalog_views::NAMESPACE_CLASS_OID, &oids)
+}
+
+/// Whether anything is in or names one of `schemas`: a quick look before the graph of dependencies, which takes
+/// reading the whole catalog.
+pub(crate) fn are_used(cat: &Catalog, schemas: &[SchemaDef]) -> bool {
+    let oids: Vec<Oid> = schemas.iter().map(|s| s.oid).collect();
+    schemas.iter().any(|s| !is_empty(cat, &s.name)) || !crate::constant_users::ConstantUsers::of(cat, &oids).is_empty()
 }
 
 /// Whether nothing is in `schema`.
