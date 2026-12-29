@@ -1377,6 +1377,9 @@ fn add_column_action(
     };
     let probe = bind_create_table(b, &ct, state, false)?.ok_or_else(|| SqlError::internal("ALTER TABLE ADD COLUMN analysis"))?;
     let mut col = probe.table.columns.into_iter().next().ok_or_else(|| SqlError::internal("no column"))?;
+    if crate::rowtype_deps::contains_rowtype(b.catalog, &col.ty, crate::catalog_views::rowtype_oid_of(def.oid)) {
+        return Err(crate::rowtype_deps::self_member(&tname));
+    }
     if col.not_null && col.not_null_no_inherit && b.catalog.is_partitioned(def.oid) {
         return Err(SqlError::feature_not_supported("not-null constraints on partitioned tables cannot be NO INHERIT"));
     }

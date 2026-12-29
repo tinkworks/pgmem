@@ -3,7 +3,7 @@
 //! row; pgmem compares the catalog before and after the statement and claims what is new.
 
 use crate::session::SessionEnv;
-use pgmem_catalog::{Catalog, CatalogName, CatalogRow, Oid, QualName};
+use pgmem_catalog::{Catalog, CatalogName, CatalogRow, Oid, QualName, Relation};
 use pgmem_ir::{self as ir, CommentTarget, ObjectType, Statement};
 use pgmem_storage::Txn;
 use pgmem_types::{SqlError, SqlResult, Value, code};
@@ -55,6 +55,7 @@ fn locked_objects(stmt: &Statement, catalog: &Catalog) -> Vec<Oid> {
         }
         Statement::AlterType(at) => types(std::slice::from_ref(&at.name)),
         Statement::AlterDomain(ad) => types(std::slice::from_ref(&ad.name)),
+        Statement::SetSchema { object_type: ObjectType::Type | ObjectType::Domain, name, .. } => types(std::slice::from_ref(name)),
         Statement::AlterSchema { name, .. } => schema(name).into_iter().collect(),
         Statement::DropRole { names, .. } => names.iter().filter_map(|n| catalog.role(n).map(|r| r.oid)).collect(),
         Statement::Comment { target, name, .. } => match target {
@@ -67,12 +68,65 @@ fn locked_objects(stmt: &Statement, catalog: &Catalog) -> Vec<Oid> {
     }
 }
 
+/// An `ALTER DOMAIN` that adds a constraint has chosen its name before it waits for another that adds one
+/// of that name, on the unique index of `pg_constraint`.
+fn constraint_taken(ad: &ir::AlterDomain, catalog: &Catalog, committed: &Catalog) -> SqlResult<()> {
+    let (Ok(Some(domain)), Some(name)) = (catalog.lookup_type(&ad.name), crate::typeddl::added_constraint(ad, catalog)) else {
+        return Ok(());
+    };
+    let now = committed.type_by_oid(domain.oid).map(|t| &t.kind);
+    let Some(pgmem_catalog::TypeDefKind::Domain { not_null, checks, .. }) = now else { return Ok(()) };
+    if not_null.as_ref() != Some(&name) && checks.iter().all(|c| c.name != name) {
+        return Ok(());
+    }
+    Err(exists(&CatalogName {
+        index: "pg_constraint_conrelid_contypid_conname_index",
+        shown: format!("(conrelid, contypid, conname)=(0, {}, {name})", domain.oid),
+        key: name,
+    }))
+}
+
+/// A statement that updates the `pg_type` row of a type or domain fails if the transaction it waited for did
+/// too, or dropped it. One that adds an attribute, a label or a constraint does not.
+fn type_row_updated(stmt: &Statement, base: &Catalog, committed: &Catalog) -> SqlResult<()> {
+    use ir::AlterDomainAction as A;
+    let name = match stmt {
+        Statement::AlterDomain(ad) => match ad.action {
+            A::SetDefault(_) | A::DropDefault | A::SetNotNull { .. } | A::DropNotNull | A::Rename(_) => &ad.name,
+            _ => return Ok(()),
+        },
+        Statement::AlterType(at) if matches!(at.action, ir::AlterTypeAction::Rename(_)) => &at.name,
+        Statement::SetSchema { object_type: ObjectType::Type | ObjectType::Domain, name, .. } => name,
+        _ => return Ok(()),
+    };
+    let Ok(Some(ty)) = base.lookup_type(name) else { return Ok(()) };
+    let row = CatalogRow::Object(ty.oid);
+    // The new constraint is what finds no domain.
+    let adds_constraint = matches!(stmt, Statement::AlterDomain(ad) if matches!(ad.action, A::SetNotNull { .. }));
+    if adds_constraint && !committed.has_row(&row) {
+        return Ok(());
+    }
+    if updated_rows(base, committed).contains(&row) { Err(concurrently_updated(committed, &row)) } else { Ok(()) }
+}
+
+fn concurrently_updated(committed: &Catalog, row: &CatalogRow) -> SqlError {
+    SqlError::internal(if committed.has_row(row) { "tuple concurrently updated" } else { "tuple concurrently deleted" })
+}
+
 /// Before the statement runs: waits for the transactions that have an object it locks. One that
 /// waited is restarted, to start from what they committed.
 pub fn lock_objects(stmt: &Statement, catalog: &Catalog, txn: &Txn) -> SqlResult<()> {
     let objects = locked_objects(stmt, catalog);
     if !objects.is_empty() {
-        txn.claim_keys_or_restart(objects.into_iter().map(|o| row_key(&CatalogRow::Object(o))).collect())?;
+        let waited = txn.claim_keys(0, objects.into_iter().map(|o| row_key(&CatalogRow::Object(o))).collect())?;
+        if waited {
+            let committed = txn.committed_catalog();
+            if let Statement::AlterDomain(ad) = stmt {
+                constraint_taken(ad, catalog, &committed)?;
+            }
+            type_row_updated(stmt, txn.catalog_base().map_or(catalog, |b| b), &committed)?;
+            txn.restart_after_wait()?;
+        }
     }
     let locker = txn.locker();
     crate::object_locks::before(stmt, catalog).into_iter().try_for_each(|(oid, mode)| locker.lock(oid, mode))
@@ -125,8 +179,7 @@ pub fn claim_changes(before: &Catalog, txn: &Txn) -> SqlResult<()> {
         None => Ok(()),
         Some(row) => match after.default_privileges_name(row) {
             Some(name) if !base.has_row(row) => Err(exists(&name)),
-            _ if committed.has_row(row) => Err(SqlError::internal("tuple concurrently updated")),
-            _ => Err(SqlError::internal("tuple concurrently deleted")),
+            _ => Err(concurrently_updated(&committed, row)),
         },
     }
 }
@@ -189,8 +242,41 @@ pub fn lock_before(stmt: &Statement, catalog: &Catalog, txn: &Txn, env: &Session
     Ok(())
 }
 
+/// The tables whose `pg_class` row the statement that ran on `before` updates in place
+/// (`index_update_stats`): it waits for a transaction that has updated the row, and keeps nothing.
+fn updated_in_place(stmt: &Statement, before: &Catalog, after: &Catalog) -> Vec<Oid> {
+    let relation = |name: &ir::ObjectName| before.find_relation(name).ok().flatten();
+    match stmt {
+        Statement::CreateIndex(ci) => match relation(&ci.table) {
+            Some(Relation::Table(t)) => {
+                let tables = std::iter::once(t.oid).chain(before.partition_descendants(t.oid).into_iter().map(|p| p.oid));
+                let indexes = |c: &Catalog, t: Oid| c.table_by_oid(t).map_or(0, |t| t.indexes.len());
+                tables.filter(|t| indexes(after, *t) != indexes(before, *t)).collect()
+            }
+            _ => Vec::new(),
+        },
+        Statement::Reindex(r) => match r.name.as_ref().filter(|_| r.kind != ir::ReindexKind::Schema).and_then(relation) {
+            Some(Relation::Table(t)) => {
+                std::iter::once(&t).chain(&before.partition_descendants(t.oid)).filter(|t| !t.indexes.is_empty()).map(|t| t.oid).collect()
+            }
+            Some(Relation::Index { table, .. }) => before.table_q(&table).map(|t| t.oid).into_iter().collect(),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+/// Waits for a transaction that updated the `pg_class` row of `relation`, as an update in place does.
+pub(crate) fn await_relation_row(txn: &Txn, relation: Oid) -> SqlResult<()> {
+    let (index, key) = row_key(&CatalogRow::Object(relation));
+    txn.await_key(&std::sync::Arc::new((0, index.into(), key)))
+}
+
 /// The locks a DDL statement that ran on `before` keeps on what it created.
 pub fn lock_created(stmt: &Statement, before: &Catalog, txn: &Txn) -> SqlResult<()> {
+    for table in updated_in_place(stmt, before, txn.catalog()) {
+        await_relation_row(txn, table)?;
+    }
     for (oid, mode) in crate::lock_levels::created_locks(stmt, before, txn.catalog()) {
         txn.lock_relation(oid, mode)?;
     }

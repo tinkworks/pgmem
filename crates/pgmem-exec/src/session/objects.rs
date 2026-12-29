@@ -41,6 +41,13 @@ fn no_cursor(name: &str) -> SqlError {
     SqlError::new(code::INVALID_CURSOR_NAME, format!("cursor \"{name}\" does not exist"))
 }
 
+fn exist(catalog: &pgmem_catalog::Catalog, relations: &[ir::ObjectName]) -> SqlResult<()> {
+    match relations.iter().find_map(|t| catalog.find_relation(t).map(|r| r.is_none().then_some(t)).transpose()) {
+        Some(missing) => Err(SqlError::undefined_table(&missing?.to_string())),
+        None => Ok(()),
+    }
+}
+
 /// Without SCROLL or NO SCROLL, Postgres allows backward fetches when the plan supports
 /// them; a query without FROM (a bare Result node) does not.
 fn default_scrollable(q: &ir::Query) -> bool {
@@ -1007,13 +1014,21 @@ impl Session {
             let catalog = self.catalog_snapshot();
             let Some(txn) = self.txn.as_mut() else { return Ok(tag(tag_name)) };
             txn.set_wait_limits(limits);
+            let mut waited = false;
             for t in tables {
                 if let Ok(Some(pgmem_catalog::Relation::Table(def))) = catalog.find_relation(t) {
-                    txn.lock_relation(def.oid, crate::lock_levels::SHARE_UPDATE_EXCLUSIVE)?;
+                    waited |= txn.lock_relation(def.oid, crate::lock_levels::SHARE_UPDATE_EXCLUSIVE)?;
                     for i in &def.indexes {
                         txn.lock_relation(i.oid, crate::lock_levels::ACCESS_SHARE)?;
                     }
+                    crate::ddl_claims::await_relation_row(txn, def.oid)?;
                 }
+            }
+            // One that was dropped or renamed meanwhile is not there any more.
+            if waited {
+                let (catalog, _) = self.next_catalog();
+                let _ctx = pgmem_types::context::enter(self.format_context());
+                exist(&catalog, tables)?;
             }
         }
         Ok(tag(tag_name))
@@ -1040,13 +1055,7 @@ impl Session {
 
     fn check_relations(&self, tables: &[ir::ObjectName]) -> SqlResult<()> {
         let _ctx = pgmem_types::context::enter(self.format_context());
-        let catalog = self.catalog_snapshot();
-        for t in tables {
-            if catalog.find_relation(t)?.is_none() {
-                return Err(SqlError::undefined_table(&t.to_string()));
-            }
-        }
-        Ok(())
+        exist(&self.catalog_snapshot(), tables)
     }
 
     /// Whether the session is outside any transaction (notifications are delivered then).

@@ -261,6 +261,13 @@ pub fn ddl_locks(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode
             l.on(table, ACCESS_EXCLUSIVE);
         }
         Statement::CreateRule(cr) => l.create_rule(cr),
+        Statement::Reindex(r) => l.reindex(r),
+        // `ALL TABLES IN SCHEMA` takes none.
+        Statement::Grant(g) => {
+            if let ir::GrantTarget::Tables(names) | ir::GrantTarget::Sequences(names) = &g.target {
+                names.iter().for_each(|n| l.on(n, ACCESS_SHARE));
+            }
+        }
         Statement::Comment { target, name, .. } => l.comment(target, name),
         Statement::AlterRelOptions { name, options, .. } => l.on(name, relopts_level(options)),
         Statement::RenameIndex { name, .. } => l.on(name, SHARE_UPDATE_EXCLUSIVE),
@@ -501,6 +508,13 @@ impl Locks<'_> {
             ir::AlterTypeAction::RenameAttribute { from, to, .. } => {
                 vec![AlterTableAction::RenameColumn { old: from.clone(), new: to.clone() }]
             }
+            // `RenameTypeInternal` renames the relation of a composite type.
+            ir::AlterTypeAction::Rename(_) => {
+                if let Ok(Some(ty)) = self.catalog.lookup_type(&at.name) {
+                    self.composite(ty.oid, ACCESS_EXCLUSIVE);
+                }
+                return;
+            }
             _ => return,
         };
         // `RENAME ATTRIBUTE` of a table is `ALTER TABLE ... RENAME COLUMN`.
@@ -683,6 +697,26 @@ impl Locks<'_> {
         }
     }
 
+    /// The table and the indexes that are built again. Those of a schema or database are done one by one,
+    /// each in a transaction of its own.
+    fn reindex(&mut self, r: &ir::Reindex) {
+        let Some(name) = r.name.as_ref().filter(|_| matches!(r.kind, ir::ReindexKind::Index | ir::ReindexKind::Table)) else { return };
+        let modes = if r.concurrently { (SHARE_UPDATE_EXCLUSIVE, SHARE_UPDATE_EXCLUSIVE) } else { (SHARE, ACCESS_EXCLUSIVE) };
+        match self.catalog.find_relation(name).ok().flatten() {
+            Some(Relation::Index { table, index }) => {
+                self.out.extend(self.catalog.table_q(&table).map(|t| (t.oid, modes.0)));
+                self.out.push((index.oid, modes.1));
+            }
+            Some(Relation::Table(t)) => {
+                for t in std::iter::once(&t).chain(&self.catalog.partition_descendants(t.oid)) {
+                    self.out.push((t.oid, modes.0));
+                    self.out.extend(t.indexes.iter().map(|i| (i.oid, modes.1)));
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// ACCESS EXCLUSIVE on the default partition of `parent` and what is below it: a new partition
     /// takes over part of its rows, and must find none.
     fn default_partition(&mut self, parent: &ir::ObjectName) {
@@ -697,8 +731,7 @@ impl Locks<'_> {
 
     /// SHARE on the tables whose rows a constraint added to a domain is checked against.
     fn alter_domain(&mut self, ad: &ir::AlterDomain) {
-        use ir::AlterDomainAction as A;
-        if !matches!(ad.action, A::SetNotNull { .. } | A::AddCheck { not_valid: false, .. } | A::ValidateConstraint(_)) {
+        if !crate::typeddl::checks_values(&ad.action) {
             return;
         }
         if let Ok(Some(domain)) = self.catalog.lookup_type(&ad.name) {
