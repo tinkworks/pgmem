@@ -4121,3 +4121,162 @@ fn a_dropped_statistics_object_locks_its_own_table() {
         AND mode <> 'ShareRowExclusiveLock' AND relation IN ('ts'::regclass, 'st'::regclass)";
     assert_eq!(texts(&mut c, locks), ["ts ShareUpdateExclusiveLock"]);
 }
+
+/// What `sc` has, and what outside of it uses that.
+const USED_SCHEMA: &str = "CREATE SCHEMA sc; CREATE SCHEMA se; CREATE TABLE sc.tab (id int PRIMARY KEY); \
+    CREATE TYPE sc.kind AS ENUM ('a'); CREATE TYPE sc.co AS (p int, q int); CREATE COLLATION sc.coll FROM \"C\"; \
+    CREATE FUNCTION sc.twice(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 2 * $1'; \
+    CREATE TABLE t (i int, c sc.co, d int DEFAULT sc.twice(1)); CREATE TABLE u (i int); CREATE TABLE fk (i int REFERENCES sc.tab); \
+    CREATE TABLE w (i int, CONSTRAINT wc CHECK (sc.twice(i) > 0)); CREATE POLICY pol ON u USING (sc.twice(i) > 0); \
+    CREATE VIEW v AS SELECT id FROM sc.tab; CREATE VIEW vv AS SELECT id FROM v; CREATE MATERIALIZED VIEW mv AS SELECT id FROM sc.tab; \
+    CREATE FUNCTION rd() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT (c).p FROM t; END; CREATE TABLE ct (x text COLLATE sc.coll, y int); \
+    CREATE TABLE sc.par (i int) PARTITION BY RANGE (i); CREATE TABLE p PARTITION OF sc.par FOR VALUES FROM (0) TO (10); \
+    CREATE TABLE fp (i int REFERENCES sc.tab, k int) PARTITION BY RANGE (k); CREATE TABLE fp1 PARTITION OF fp FOR VALUES FROM (0) TO (10)";
+
+/// `drop` takes parts of tables, views and functions outside of what it names: it and a change or new use of one of
+/// them wait for each other. For each other statement: how it ends after the drop, and how the drop ends after it.
+fn cascade_and_others(setup_sql: &str, drop: &'static str) {
+    let ok = || Ok(());
+    let is = |code: &str| Err(code.to_owned());
+    for (other, after, before) in [
+        ("ALTER TABLE t ADD z int", ok(), ok()),
+        ("INSERT INTO t (i) VALUES (1)", ok(), ok()),
+        ("INSERT INTO u VALUES (1)", ok(), ok()),
+        ("INSERT INTO w VALUES (1)", ok(), ok()),
+        ("ALTER TABLE fk ADD z int", ok(), ok()),
+        ("INSERT INTO ct (y) VALUES (1)", ok(), ok()),
+        ("ALTER VIEW vv SET (security_barrier = true)", is("42P01"), ok()),
+        ("CREATE INDEX n ON mv (id)", is("42P01"), ok()),
+        ("CREATE VIEW n AS SELECT id FROM vv", is("42P01"), ok()),
+        ("CREATE VIEW n AS SELECT rd()", is("42704"), ok()),
+        ("CREATE FUNCTION n() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT rd(); END", is("42704"), ok()),
+        ("GRANT EXECUTE ON FUNCTION rd() TO pg_monitor", is("42883"), ok()),
+        ("ALTER FUNCTION rd() COST 5", is("XX000"), is("XX000")),
+        ("CREATE TABLE n (k sc.kind)", is("42704"), ok()),
+        ("INSERT INTO sc.tab VALUES (9)", is("42P01"), ok()),
+        // These go, or lose their part, with the partitioned table: no message has them.
+        ("INSERT INTO p VALUES (1)", is("42P01"), ok()),
+        ("CREATE VIEW n AS SELECT i FROM p", is("42P01"), ok()),
+        ("INSERT INTO fp1 (k) VALUES (1)", ok(), ok()),
+        ("ALTER TABLE fp1 ADD CHECK (k < 50)", ok(), ok()),
+    ] {
+        for (a, b, expected) in [(drop, other, after), (other, drop, before)] {
+            let (db, mut first) = setup();
+            let mut second = db.connect();
+            first.batch_execute(setup_sql).expect("setup");
+            first.batch_execute("BEGIN").and_then(|()| first.batch_execute(a)).expect("A");
+            second.batch_execute("BEGIN; CREATE TABLE zz_b (i int)").expect("B begins");
+            let w = spawn(second, b);
+            assert!(w.outcome_within(Duration::from_millis(150)).is_none(), "A `{a}`, B `{b}` does not wait");
+            first.batch_execute("COMMIT").expect("A commits");
+            let stmt = w.outcome().map(|_| ());
+            let commit = w.join().batch_execute("COMMIT").map_err(|e| crate::support::sqlstate(&e));
+            assert_eq!(stmt.clone().and(commit), expected, "A `{a}`, B `{b}`");
+            if stmt.is_ok() {
+                let left = "SELECT (NOT EXISTS (SELECT 1 FROM pg_proc WHERE proname IN ('rd', 'n')) AND to_regclass('vv') IS NULL \
+                    AND NOT EXISTS (SELECT 1 FROM pg_policy))::int";
+                holds(&mut first, left);
+                first.batch_execute("INSERT INTO t (i) VALUES (2); SELECT * FROM t, u, w, fk, ct").expect("what is left works");
+            }
+        }
+    }
+    // It has nothing to do with these.
+    for other in ["CREATE TABLE n (i int)", "CREATE TABLE se.n (i int)"] {
+        assert_eq!(outcome(setup_sql, drop, other), Ok(()), "A `{drop}`, B `{other}`");
+        assert_eq!(outcome(setup_sql, other, drop), Ok(()), "A `{other}`, B `{drop}`");
+    }
+}
+
+#[test]
+fn a_dropped_schema_and_changes_of_what_uses_it_wait_for_each_other() {
+    cascade_and_others(USED_SCHEMA, "DROP SCHEMA sc CASCADE");
+}
+
+#[test]
+fn drop_owned_and_changes_of_what_goes_along_wait_for_each_other() {
+    let owned = format!(
+        "DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'it_drop_owned_404') THEN DROP OWNED BY it_drop_owned_404; \
+         DROP ROLE it_drop_owned_404; END IF; END $$; CREATE ROLE it_drop_owned_404; {USED_SCHEMA}; \
+         ALTER TABLE sc.tab OWNER TO it_drop_owned_404; ALTER TYPE sc.kind OWNER TO it_drop_owned_404; \
+         ALTER TYPE sc.co OWNER TO it_drop_owned_404; ALTER FUNCTION sc.twice(int) OWNER TO it_drop_owned_404; \
+         ALTER COLLATION sc.coll OWNER TO it_drop_owned_404; ALTER TABLE sc.par OWNER TO it_drop_owned_404"
+    );
+    cascade_and_others(&owned, "DROP OWNED BY it_drop_owned_404 CASCADE");
+}
+
+/// Its members go with an extension, and the partitions of others with a table, without being reported.
+#[test]
+fn a_drop_waits_for_what_goes_silently() {
+    const MEMBER: &str =
+        "CREATE SCHEMA sc; CREATE EXTENSION hstore SCHEMA sc; CREATE TABLE em (i int); ALTER EXTENSION hstore ADD TABLE em";
+    const PARTITION: &str = "DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'it_silent_404') THEN DROP OWNED BY it_silent_404; \
+        DROP ROLE it_silent_404; END IF; END $$; CREATE ROLE it_silent_404; CREATE TABLE par (i int) PARTITION BY RANGE (i); \
+        CREATE TABLE em PARTITION OF par FOR VALUES FROM (0) TO (10); ALTER TABLE par OWNER TO it_silent_404";
+    const INSERT: &str = "INSERT INTO em VALUES (1)";
+    for (setup_sql, drop) in [(MEMBER, "DROP SCHEMA sc CASCADE"), (PARTITION, "DROP OWNED BY it_silent_404")] {
+        assert_eq!(outcome(setup_sql, drop, INSERT), Err("42P01".into()), "A `{drop}`, B `{INSERT}`");
+        let (db, mut a) = setup();
+        a.batch_execute(setup_sql).expect("setup");
+        a.batch_execute("BEGIN; INSERT INTO em VALUES (1)").expect("A");
+        let w = spawn(db.connect(), drop);
+        assert!(w.outcome_within(Duration::from_millis(150)).is_none(), "`{drop}` does not wait");
+        a.batch_execute("SELECT * FROM em; COMMIT").expect("the table is still there");
+        w.outcome().expect("the drop goes on");
+    }
+}
+
+/// A drop locks the tables that go or lose a part without being reported.
+#[test]
+fn a_drop_locks_what_goes_silently() {
+    let partitions = "CREATE SCHEMA sc; CREATE TABLE sc.par (i int) PARTITION BY RANGE (i); \
+        CREATE TABLE p PARTITION OF sc.par FOR VALUES FROM (0) TO (10); \
+        CREATE TABLE sc.sub PARTITION OF sc.par FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (i); \
+        CREATE TABLE pp PARTITION OF sc.sub FOR VALUES FROM (10) TO (15)";
+    let owned = format!(
+        "DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'it_silent_404') THEN DROP OWNED BY it_silent_404; \
+         DROP ROLE it_silent_404; END IF; END $$; CREATE ROLE it_silent_404; {partitions}; ALTER TABLE sc.par OWNER TO it_silent_404"
+    );
+    let on_parent = "CREATE TABLE par (i int) PARTITION BY RANGE (i); CREATE TABLE p PARTITION OF par FOR VALUES FROM (0) TO (10)";
+    let trigger = format!(
+        "CREATE SCHEMA sc; CREATE FUNCTION sc.f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; {on_parent}; \
+         CREATE TRIGGER t BEFORE INSERT ON par FOR EACH ROW EXECUTE FUNCTION sc.f()"
+    );
+    let index = format!(
+        "CREATE SCHEMA sc; CREATE FUNCTION sc.f(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 1'; {on_parent}; \
+         CREATE INDEX ix ON par (sc.f(i))"
+    );
+    for (setup_sql, drop, expected) in [
+        (partitions, "DROP SCHEMA sc CASCADE", vec!["p", "pp"]),
+        (owned.as_str(), "DROP OWNED BY it_silent_404 CASCADE", vec!["p", "pp"]),
+        // Nothing that is reported depends on the table, so this is not refused.
+        (owned.as_str(), "DROP OWNED BY it_silent_404", vec!["p", "pp"]),
+        (trigger.as_str(), "DROP SCHEMA sc CASCADE", vec!["p", "par"]),
+        (index.as_str(), "DROP SCHEMA sc CASCADE", vec!["p", "par"]),
+        (
+            "CREATE TYPE co AS (i int); CREATE TABLE par OF co PARTITION BY RANGE (i); \
+             CREATE TABLE p PARTITION OF par FOR VALUES FROM (0) TO (10)",
+            "DROP TYPE co CASCADE",
+            vec!["p", "par"],
+        ),
+        (
+            "CREATE TABLE t (i int PRIMARY KEY); CREATE TABLE par (i int REFERENCES t) PARTITION BY RANGE (i); \
+             CREATE TABLE p PARTITION OF par FOR VALUES FROM (0) TO (10)",
+            "ALTER TABLE t DROP COLUMN i CASCADE",
+            vec!["p", "par", "t"],
+        ),
+        (
+            "CREATE SCHEMA sc; CREATE EXTENSION citext SCHEMA sc; CREATE TABLE m (i int); ALTER EXTENSION citext ADD TABLE m",
+            "DROP SCHEMA sc CASCADE",
+            vec!["m"],
+        ),
+    ] {
+        let (db, mut a) = setup();
+        a.batch_execute(setup_sql).expect("setup");
+        a.batch_execute(&format!("BEGIN; {drop}")).unwrap_or_else(|e| panic!("{drop}: {e}"));
+        let locked = "SELECT DISTINCT relname FROM pg_locks JOIN pg_class c ON c.oid = relation \
+            WHERE locktype = 'relation' AND mode = 'AccessExclusiveLock' AND granted AND relkind IN ('r', 'p') \
+            AND relnamespace = 'public'::regnamespace AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+            ORDER BY relname";
+        assert_eq!(texts(&mut db.connect(), locked), expected, "`{drop}` after `{setup_sql}`");
+    }
+}

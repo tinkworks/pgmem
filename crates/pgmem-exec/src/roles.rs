@@ -1198,8 +1198,38 @@ fn refuse_pinned(catalog: &Catalog, role: &str, what: &str) -> SqlResult<()> {
     ))
 }
 
-/// `DROP OWNED`: revokes what the roles were granted and drops what they own; types and schemas
-/// other objects depend on only with CASCADE.
+/// What `roles` own in this database, as class and OID, the newest first (`sort_object_addresses`).
+fn owned_objects(cat: &Catalog, roles: &[String]) -> Vec<(Oid, Oid)> {
+    use crate::catalog_views as views;
+    let class = |oid: Oid| {
+        if cat.relation_by_oid(oid).is_some() {
+            views::CLASS_CLASS_OID
+        } else if cat.types().any(|t| t.oid == oid) {
+            views::TYPE_CLASS_OID
+        } else if cat.collation_by_oid(oid).is_some() {
+            views::COLLATION_CLASS_OID
+        } else if cat.statistics_by_oid(oid).is_some() {
+            crate::statistics::STATISTIC_EXT_CLASS_OID
+        } else if cat.event_trigger_by_oid(oid).is_some() {
+            views::EVENT_TRIGGER_CLASS_OID
+        } else {
+            views::PROC_CLASS_OID
+        }
+    };
+    let mut out: Vec<(Oid, Oid)> = roles.iter().flat_map(|r| cat.owned_by(r)).map(|oid| (class(oid), oid)).collect();
+    out.extend(cat.schemas().filter(|s| roles.contains(&s.owner)).map(|s| (views::NAMESPACE_CLASS_OID, s.oid)));
+    out.sort_unstable_by_key(|(_, oid)| std::cmp::Reverse(*oid));
+    out.dedup();
+    out
+}
+
+/// [`owned_objects`] of the roles a statement names. One that does not exist fails later.
+pub(crate) fn owned_by_named(cat: &Catalog, env: &SessionEnv, roles: &[String]) -> Vec<(Oid, Oid)> {
+    owned_objects(cat, &roles.iter().filter_map(|r| resolve_role(cat, env, r).ok()).collect::<Vec<_>>())
+}
+
+/// `DROP OWNED`: revokes what the roles were granted and drops what they own, with everything that depends on it
+/// (`pg_depend`) if `cascade`.
 pub(crate) fn drop_owned(
     roles: &[String],
     cascade: bool,
@@ -1218,175 +1248,67 @@ pub(crate) fn drop_owned(
     }
     let policies = policies - txn.catalog().policies().count();
     let catalog = txn.catalog().clone();
-    let schemas: Vec<&str> = catalog.schemas().filter(|s| roles.contains(&s.owner)).map(|s| s.name.as_str()).collect();
-    // What the owned relations take along, everything the statement drops itself aside.
-    let mut relations: Vec<Relation> = roles.iter().flat_map(|r| catalog.owned_by(r)).filter_map(|o| catalog.relation_by_oid(o)).collect();
-    relations.sort_by_key(Relation::oid);
-    let mut dropping: Vec<pgmem_catalog::QualName> = schemas.iter().flat_map(|s| crate::ddl::schema_names(&catalog, s)).collect();
-    dropping.extend(relations.iter().map(|r| pgmem_catalog::QualName::new(r.schema(), r.name())));
-    dropping.extend(
-        roles
-            .iter()
-            .flat_map(|r| catalog.owned_by(r))
-            .filter_map(|o| catalog.type_by_oid(o).filter(|t| t.oid == o))
-            .map(|t| pgmem_catalog::QualName::new(&t.schema, &t.name)),
-    );
-    dropping.extend(
-        roles
-            .iter()
-            .flat_map(|r| catalog.owned_by(r))
-            .filter_map(|o| catalog.function_by_oid(o))
-            .map(|f| crate::functions::dropped_name(f)),
-    );
-    // What to report, by the OID of the owned object it depends on; what depends on several
-    // goes with the last.
-    let mut blockers: Vec<(Oid, Vec<String>)> = Vec::new();
-    let mut cascaded: Vec<(Oid, Vec<String>)> = Vec::new();
-    let mut seen = Vec::new();
-    // What the owned relations and functions take along.
-    let owned: Vec<Oid> = roles.iter().flat_map(|r| catalog.owned_by(r)).collect();
-    let functions: Vec<Oid> = owned.iter().copied().filter(|o| catalog.function_by_oid(*o).is_some()).collect();
+    let owned = owned_objects(&catalog, &roles);
     let dependencies = crate::catalog_views::Dependencies::new(&catalog, env);
-    use crate::catalog_views::{CLASS_CLASS_OID, Dependent, PROC_CLASS_OID};
-    let mut used: Vec<(Oid, Oid)> = relations.iter().map(|r| (CLASS_CLASS_OID, r.oid())).collect();
-    used.extend(functions.iter().map(|f| (PROC_CLASS_OID, *f)));
-    used.sort_unstable_by_key(|(_, oid)| std::cmp::Reverse(*oid));
-    for (class, oid) in used {
-        let goes = |u: &Dependent| {
-            let statistics = catalog.statistics_by_oid(u.oid).filter(|_| u.class == crate::statistics::STATISTIC_EXT_CLASS_OID);
-            let named = statistics.is_none();
-            owned.contains(&u.oid)
-                || statistics.and_then(|s| catalog.table_by_oid(s.table)).is_some_and(|t| dropping.contains(&t.qualified()))
-                || crate::ddl::container(&catalog, env, u)
-                    .is_some_and(|c| schemas.contains(&c.schema.as_str()) || named && dropping.contains(&c))
-        };
-        let mut users = dependencies.of(class, &[oid]);
-        users.retain(|u| !goes(u) && (u.sub != 0 || !seen.contains(&u.oid)));
-        seen.extend(users.iter().filter(|u| u.sub == 0).map(|u| u.oid));
-        if cascade && !users.is_empty() {
-            // Some went with the others.
-            let left = crate::catalog_views::dependents_of(txn.catalog(), env, class, &[oid]);
-            users.retain(|u| left.iter().any(|l| (l.class, l.oid, l.sub) == (u.class, u.oid, u.sub)));
-            crate::collation::drop_with_users(&[], &users, txn, env, state)?;
-            cascaded.push((oid, users.into_iter().map(|u| u.label).collect()));
-        } else if !cascade {
-            blockers.push((oid, users.iter().map(Dependent::line).collect()));
-        }
+    let users = if owned.is_empty() { Vec::new() } else { dependencies.of_objects(&owned) };
+    if let Some((class, oid)) = owned.first().filter(|_| !users.is_empty() && !cascade) {
+        // The error names the object only when there is no other to drop.
+        let count = owned.len() + policies + catalog.default_privileges().iter().filter(|d| roles.contains(&d.role)).count();
+        return Err(crate::functions::still_used_by(&dependencies.describe(*class, *oid), count, &users));
     }
+    let cascaded: Vec<String> = users.iter().map(|u| u.label.clone()).collect();
+    let schemas: Vec<&str> = catalog.schemas().filter(|s| roles.contains(&s.owner)).map(|s| s.name.as_str()).collect();
+    crate::ddl::drop_schemas_with(&schemas, users, txn, env, state)?;
     for r in &roles {
         let cat = txn.catalog_mut();
         cat.revoke_all_from(r);
         drop_default_parameter_acls(cat);
         cat.drop_default_privileges_of(r);
-        // Owned objects are dropped.
-        for oid in catalog.owned_by(r) {
-            match catalog.relation_by_oid(oid) {
-                Some(Relation::Table(t)) => {
-                    crate::ddl::drop_partitions(cat, t.oid);
-                    cat.drop_table(&t.qualified());
-                }
-                Some(Relation::View(v)) => {
-                    cat.drop_view(&pgmem_catalog::QualName::new(&v.schema, &v.name));
-                }
-                Some(Relation::Sequence(s)) => {
-                    cat.drop_sequence(&pgmem_catalog::QualName::new(&s.schema, &s.name));
-                }
-                // Types are dropped below, after the owned objects that use them.
-                _ if catalog.types().any(|t| t.oid == oid) => continue,
-                // So are collations.
-                _ if catalog.collation_by_oid(oid).is_some() => continue,
-                _ if catalog.statistics_by_oid(oid).is_some() => {
-                    cat.drop_statistics(oid);
-                }
-                _ if catalog.event_trigger_by_oid(oid).is_some() => {
-                    cat.drop_event_trigger(oid);
-                }
-                _ => {
-                    cat.drop_function(oid);
-                }
-            }
-            cat.set_owner(oid, None);
-        }
     }
-    // Types and schemas go together: one that another owned object uses is no obstacle.
-    let types: Vec<Oid> = roles.iter().flat_map(|r| catalog.owned_by(r)).filter(|o| catalog.types().any(|t| t.oid == *o)).collect();
-    if !cascade {
-        blockers.extend(crate::typeddl::outside_dependents(txn.catalog(), &types));
+    // Only what else is owned uses these now.
+    for (class, oid) in &owned {
+        drop_owned_object(txn.catalog_mut(), *class, *oid);
+        txn.catalog_mut().set_owner(*oid, None);
     }
-    // What the roles own is gone by now, but for the types and the schemas. What goes with these
-    // is left to them, and so is what depends on the types.
-    let mut listed = Vec::new();
-    for oid in &types {
-        crate::typeddl::listed_objects(txn.catalog(), *oid, &[], &mut listed);
-    }
-    let mut collations: Vec<Oid> =
-        roles.iter().flat_map(|r| catalog.owned_by(r)).filter(|o| catalog.collation_by_oid(*o).is_some()).collect();
-    collations.sort_unstable_by_key(|oid| std::cmp::Reverse(*oid));
-    for oid in collations {
-        use crate::catalog_views::{COLLATION_CLASS_OID, dependents_of};
-        let users = dependents_of(txn.catalog(), env, COLLATION_CLASS_OID, &[oid]);
-        // Statistics objects can have the name of a type.
-        let names_type = |class: Oid| class != crate::statistics::STATISTIC_EXT_CLASS_OID;
-        let goes = |u: &crate::catalog_views::Dependent| {
-            crate::ddl::container(txn.catalog(), env, u)
-                .is_some_and(|c| schemas.contains(&c.schema.as_str()) || names_type(u.class) && dropping.contains(&c))
-        };
-        let mut others: Vec<_> = users.into_iter().filter(|u| !goes(u) && !listed.contains(&(u.oid, u.sub))).collect();
-        let silent = crate::catalog_views::silent_users(txn.catalog(), env, &others, &listed);
-        others.retain(|u| !silent.contains(&(u.oid, u.sub)));
-        listed.extend(others.iter().map(|u| (u.oid, u.sub)));
-        if cascade {
-            cascaded.push((oid, others.iter().map(|u| u.label.clone()).collect()));
-        } else {
-            blockers.push((oid, others.iter().map(crate::catalog_views::Dependent::line).collect()));
-        }
-        // With users left and no CASCADE, the statement fails below.
-        if cascade || others.is_empty() {
-            crate::collation::drop_with_users(&[oid], &others, txn, env, state)?;
-        }
-    }
-    if blockers.iter().all(|(_, lines)| lines.is_empty()) {
-        cascaded.extend(crate::typeddl::drop_together(txn, types.clone(), env, state)?);
-        for schema in &schemas {
-            let oid = catalog.schema(schema).map_or(0, |s| s.oid);
-            if cascade {
-                cascaded.push((oid, crate::ddl::drop_schema_cascade(txn, schema, &dropping, env, state)?));
-            } else {
-                blockers.push((oid, crate::ddl::schema_lines(txn.catalog(), env, schema, &dropping)));
-            }
-            txn.catalog_mut().drop_schema(schema);
-        }
-    }
-    let in_order = |mut groups: Vec<(Oid, Vec<String>)>| -> Vec<String> {
-        groups.sort_by_key(|(oid, _)| *oid);
-        groups.into_iter().flat_map(|(_, lines)| lines).collect()
-    };
-    let (mut blockers, cascaded) = (in_order(blockers), in_order(cascaded));
-    crate::ddl::keep_last_lines(&mut blockers);
-    if !blockers.is_empty() {
-        // The error names the object only when there is no other to drop.
-        let owned = roles.iter().map(|r| catalog.owned_by(r).len()).sum::<usize>()
-            + schemas.len()
-            + policies
-            + catalog.default_privileges().iter().filter(|d| roles.contains(&d.role)).count();
-        let collation = roles.iter().flat_map(|r| catalog.owned_by(r)).find_map(|o| catalog.collation_by_oid(o));
-        let (what, name) = match (types.first(), schemas.first()) {
-            _ if let Some(r) = relations.first() => (r.kind_name(), r.name().to_owned()),
-            (Some(t), _) => ("type", pgmem_types::Type::from_oid(*t).map(|t| t.name()).unwrap_or_default()),
-            (None, Some(s)) => ("schema", (*s).to_owned()),
-            (None, None) if let Some(f) = functions.first().and_then(|o| catalog.function_by_oid(*o)) => {
-                ("function", crate::functions::qualified_signature(&catalog, f))
-            }
-            (None, None) => ("collation", collation.and_then(|c| crate::collation::display(&catalog, c.oid)).unwrap_or_default()),
-        };
-        let mut e = crate::ddl::dependents_error(what, &name, blockers.join("\n"));
-        if owned > 1 {
-            "cannot drop desired object(s) because other objects depend on them".clone_into(&mut e.message);
-        }
-        return Err(e);
-    }
+    let types: Vec<Oid> = owned.iter().map(|(_, oid)| *oid).filter(|o| txn.catalog().types().any(|t| t.oid == *o)).collect();
+    crate::typeddl::drop_together(txn, types, env, state)?;
     let notices = if cascaded.is_empty() { Vec::new() } else { vec![crate::ddl::cascade_notice(&cascaded)] };
     Ok(QueryResult { tag: "DROP OWNED".into(), notices, ..Default::default() })
+}
+
+/// Drops an owned object that is left, but for types: they go together.
+fn drop_owned_object(cat: &mut Catalog, class: Oid, oid: Oid) {
+    use crate::catalog_views as views;
+    let relation = cat.relation_by_oid(oid);
+    let commented = relation.as_ref().map_or_else(|| vec![oid], crate::ddl::commented_parts);
+    if class != views::TYPE_CLASS_OID {
+        commented.into_iter().for_each(|oid| cat.drop_comments(oid));
+    }
+    match (class, relation) {
+        (_, Some(Relation::Table(t))) => {
+            crate::ddl::drop_partitions(cat, t.oid);
+            cat.drop_table(&t.qualified());
+        }
+        (_, Some(Relation::View(v))) => {
+            cat.drop_view(&pgmem_catalog::QualName::new(&v.schema, &v.name));
+        }
+        (_, Some(Relation::Sequence(s))) => {
+            cat.drop_sequence(&pgmem_catalog::QualName::new(&s.schema, &s.name));
+        }
+        (views::COLLATION_CLASS_OID, _) => {
+            cat.drop_collation(oid);
+        }
+        (crate::statistics::STATISTIC_EXT_CLASS_OID, _) => {
+            cat.drop_statistics(oid);
+        }
+        (views::EVENT_TRIGGER_CLASS_OID, _) => {
+            cat.drop_event_trigger(oid);
+        }
+        (views::PROC_CLASS_OID, _) => {
+            cat.drop_function(oid);
+        }
+        _ => {}
+    }
 }
 
 pub(crate) fn reassign_owned(roles: &[String], to: &str, txn: &mut Txn, env: &SessionEnv) -> SqlResult<QueryResult> {

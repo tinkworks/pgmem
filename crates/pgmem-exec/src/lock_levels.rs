@@ -299,12 +299,9 @@ pub fn ddl_locks(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode
             }
         }
         Statement::Drop(d) => {
-            l.drop(&d.names, d.concurrently);
-            if d.cascade && d.object_type == ir::ObjectType::Schema {
-                let schemas: Vec<_> = d.names.iter().filter_map(|n| catalog.schema(n.base())).collect();
-                let collations = catalog.collations().filter(|c| schemas.iter().any(|s| s.name == c.schema)).map(|c| c.oid);
-                let named: Vec<Oid> = schemas.iter().map(|s| s.oid).chain(collations).collect();
-                l.drop_constant_users(&named);
+            // A schema's name is no relation's.
+            if d.object_type != ir::ObjectType::Schema {
+                l.drop(&d.names, d.concurrently);
             }
             if d.cascade && matches!(d.object_type, ir::ObjectType::Table | ir::ObjectType::View | ir::ObjectType::MaterializedView) {
                 // What uses the row types goes too.

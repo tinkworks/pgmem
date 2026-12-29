@@ -236,6 +236,13 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - So do the types in a column definition list (`json_to_recordset(...) AS x(a ty)`) and in the columns of `JSON_TABLE`; `pg_depend` lists them.
   - The `DETAIL` of the error and of the `CASCADE` notice list the objects in PostgreSQL's order.
   - `DROP TYPE`, `DROP DOMAIN`, `ALTER TABLE ... DROP COLUMN` and `ALTER TYPE ... DROP ATTRIBUTE` with `CASCADE` and a change or new use of a function, view or materialized view that goes along wait for each other's transaction. One of them failed at COMMIT with `40001`.
+- `DROP SCHEMA` and `DROP OWNED` find everything that goes along by `pg_depend`, as in PostgreSQL (#404).
+  - With `CASCADE` they also drop SQL-standard function bodies that read a column that goes with a type. They left these behind, broken.
+  - Several schemas in one statement go together: one error or notice for all, with what each object depends on in PostgreSQL's order. Only the first one's objects were in the error, and each had a notice of its own.
+  - They and a change or new use of anything outside that goes along or loses a part (a partition, a column, default, constraint, policy, trigger or foreign key of a table, a view, a function) wait for each other's transaction. One of them failed at COMMIT with `40001`, or both committed and left a broken object. `DROP OWNED` also waits for transactions that use what the role owns.
+  - They drop the comments on views, sequences, types, indexes and constraints that go. These stayed in `pg_description`.
+  - Dropping schemas with hundreds of tables and views is several times faster.
+- The `DETAIL` of a refused drop and the notice of a `CASCADE` list 100 objects, then `and N other objects (see server log for list)`, as in PostgreSQL. They listed all.
 - DDL in two open transactions no longer fails at COMMIT with `40001` because one drops, renames or moves an object that is called like a word pgmem uses inside, such as `ty`, `name`, `columns`, `default` or `kind` (#404). Any new table or view in the other transaction was enough.
 - SQL-standard function bodies and the attributes of composite types (#404):
   - `ALTER TYPE ... RENAME ATTRIBUTE` keeps bodies that read the attribute working. They failed with `42703`.

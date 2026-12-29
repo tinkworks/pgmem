@@ -1152,7 +1152,7 @@ pub fn drop_types(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state: &Stateme
         crate::ddl::keep_last_lines(&mut lines);
         if !lines.is_empty() {
             let shown = defs.first().map(|t| display(t.oid, &t.name)).unwrap_or_default();
-            let mut e = crate::ddl::dependents_error("type", &shown, lines.join("\n"));
+            let mut e = crate::ddl::dependents_error("type", &shown, lines);
             if defs.len() > 1 {
                 "cannot drop desired object(s) because other objects depend on them".clone_into(&mut e.message);
             }
@@ -1169,14 +1169,18 @@ pub fn drop_types(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state: &Stateme
 }
 
 /// What dropping `types` together takes along, in the order Postgres reports it (`catalog_views::Dependencies`).
-/// Most types that are dropped have no dependents, so a quick look comes first: working out the graph reads the
-/// whole catalog.
 pub(crate) fn users(cat: &Catalog, env: &SessionEnv, types: &[Oid]) -> Vec<crate::catalog_views::Dependent> {
-    // A constant without a type of its own (`f('a')`) gets it from one of these.
-    if types.iter().all(|t| dependents(cat, *t).is_empty()) {
+    if !are_used(cat, types) {
         return Vec::new();
     }
     crate::catalog_views::dependents_of(cat, env, crate::catalog_views::TYPE_CLASS_OID, types)
+}
+
+/// Whether anything depends on one of `types`. Most types that are dropped have no dependents, so this quick look
+/// comes first: working out the graph reads the whole catalog.
+pub(crate) fn are_used(cat: &Catalog, types: &[Oid]) -> bool {
+    // A constant without a type of its own (`f('a')`) gets it from one of these.
+    types.iter().any(|t| !dependents(cat, *t).is_empty())
 }
 
 pub(crate) fn drop_one(
@@ -1192,27 +1196,31 @@ pub(crate) fn drop_one(
         let name = display(def.oid, &def.name);
         let mut lines = Vec::new();
         dependent_lines(txn.catalog(), def.oid, &name, &[], &mut lines);
-        return Err(crate::ddl::dependents_error("type", &name, lines.join("\n")));
+        return Err(crate::ddl::dependents_error("type", &name, lines));
     }
     drop_dependents(txn, def.oid, dropping, dropped, env, state)?;
-    // The comments on the type, a composite's relation and its attributes, a domain's constraints.
-    let mut commented = vec![def.oid];
-    match &def.kind {
-        TypeDefKind::Composite { relid, .. } => commented.push(*relid),
-        TypeDefKind::Domain { .. } => {
-            commented.extend(crate::catalog_views::domain_constraints(txn.catalog(), def).iter().map(|c| c.oid));
-        }
-        TypeDefKind::Range { multirange, .. } => {
-            commented.push(*multirange);
-            commented.extend(txn.catalog().range_functions(def.oid).map(|f| f.oid));
-        }
-        TypeDefKind::Multirange { .. } | TypeDefKind::Enum { .. } => {}
-    }
+    let commented = commented_parts(txn.catalog(), def);
     txn.catalog_mut().drop_type(&QualName::new(&def.schema, &def.name));
     for oid in commented {
         txn.catalog_mut().drop_comments(oid);
     }
     Ok(())
+}
+
+/// The objects with comments of their own that go with a type, itself included: a composite's relation, a domain's
+/// constraints, a range's multirange type and constructors.
+pub(crate) fn commented_parts(cat: &Catalog, def: &TypeDef) -> Vec<Oid> {
+    let mut out = vec![def.oid];
+    match &def.kind {
+        TypeDefKind::Composite { relid, .. } => out.push(*relid),
+        TypeDefKind::Domain { .. } => out.extend(crate::catalog_views::domain_constraints(cat, def).iter().map(|c| c.oid)),
+        TypeDefKind::Range { multirange, .. } => {
+            out.push(*multirange);
+            out.extend(cat.range_functions(def.oid).map(|f| f.oid));
+        }
+        TypeDefKind::Multirange { .. } | TypeDefKind::Enum { .. } => {}
+    }
+    out
 }
 
 /// Whether `dep` is one of the relations and types in `dropping`, or a part of one.

@@ -657,10 +657,18 @@ pub(crate) fn find_for_drop(
 
 /// 2BP01 for a `DROP` of `what`, on which `users` depend.
 pub(crate) fn still_used(what: &str, users: &[crate::catalog_views::Dependent]) -> SqlError {
-    let lines: Vec<String> = users.iter().map(crate::catalog_views::Dependent::line).collect();
     SqlError::new(code::DEPENDENT_OBJECTS_STILL_EXIST, format!("cannot drop {what} because other objects depend on it"))
-        .with_detail(lines.join("\n"))
+        .with_detail(crate::ddl::reported(users.iter().map(crate::catalog_views::Dependent::line)))
         .with_hint("Use DROP ... CASCADE to drop the dependent objects too.")
+}
+
+/// [`still_used`] for a statement that drops `count` objects, which names `what` only if there is no other.
+pub(crate) fn still_used_by(what: &str, count: usize, users: &[crate::catalog_views::Dependent]) -> SqlError {
+    let mut e = still_used(what, users);
+    if count > 1 {
+        "cannot drop desired object(s) because other objects depend on them".clone_into(&mut e.message);
+    }
+    e
 }
 
 /// How the lists of what a statement drops name `f`, which can share its name with a relation or type.
