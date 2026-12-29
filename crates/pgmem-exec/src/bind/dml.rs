@@ -255,8 +255,8 @@ impl ViewTarget {
         Ok(Through { plan, filters: row.filters.into_iter().map(|(view, e, _)| (view, e)).collect(), checks })
     }
 
-    /// Notes that the statement writes the view's columns `names`, for privilege `p`.
-    fn note_written<'n>(&self, b: &Binder, names: impl IntoIterator<Item = &'n String>, p: char) {
+    /// Notes that the statement uses the view's columns `names`, for privilege `p`.
+    fn note_named<'n>(&self, b: &Binder, names: impl IntoIterator<Item = &'n String>, p: char) {
         for name in names {
             if let Some(i) = self.u.columns.iter().position(|(n, _)| n == name) {
                 b.note_use(self.view.oid, i16::try_from(i + 1).unwrap_or(i16::MAX), p);
@@ -278,7 +278,7 @@ impl ViewTarget {
 
     /// Makes a SET list name the base table's columns.
     fn assign_to_base(&self, b: &Binder, assignments: &mut [ir::Assignment]) -> SqlResult<()> {
-        self.note_written(b, assignments.iter().flat_map(|a| &a.columns).filter_map(|path| path.first()), 'w');
+        self.note_named(b, assignments.iter().flat_map(|a| &a.columns).filter_map(|path| path.first()), 'w');
         // Two columns of the view can be one of the table: that is reported as the table's column.
         let mut whole: Vec<String> = Vec::new();
         for a in assignments {
@@ -299,9 +299,19 @@ impl ViewTarget {
         Ok(())
     }
 
+    /// [`Self::insert_columns`] of an INSERT without a column list whose rows have `width` values.
+    fn leading_columns(&self, b: &Binder, width: usize) -> SqlResult<Vec<String>> {
+        // Postgres counts them before it looks at what the view's columns are.
+        if width > self.u.columns.len() {
+            return Err(SqlError::syntax("INSERT has more expressions than target columns"));
+        }
+        let names: Vec<String> = self.u.columns.iter().take(width).map(|(n, _)| n.clone()).collect();
+        self.insert_columns(b, &names)
+    }
+
     /// The base table's columns that an INSERT into the view's columns `names` writes.
     fn insert_columns(&self, b: &Binder, names: &[String]) -> SqlResult<Vec<String>> {
-        self.note_written(b, names, 'a');
+        self.note_named(b, names, 'a');
         let mut columns: Vec<String> = Vec::with_capacity(names.len());
         for (n, name) in names.iter().enumerate() {
             let base = self.base_column(name, "insert into")?;
@@ -631,6 +641,7 @@ fn arbiters_for(
     table: &Arc<TableDef>,
     row_scope: &Scope,
     target: &ir::ConflictTarget,
+    via: Option<(&ViewTarget, &ir::Insert)>,
 ) -> SqlResult<Option<Vec<UniqueCheck>>> {
     match target {
         ir::ConflictTarget::None => Ok(None),
@@ -648,9 +659,14 @@ fn arbiters_for(
                 let slot = stored_names::listed_slot(&ins.table, table, c);
                 wanted.push(slot.ok_or_else(|| SqlError::undefined_column(&format!("\"{c}\"")))?);
             }
-            // The arbiter's columns are read.
-            for &i in &wanted {
-                b.note_target_use(table.oid, i16::try_from(i + 1).unwrap_or(i16::MAX), 'r');
+            // The arbiter's columns are read: a view's by the names the statement gives them.
+            match via.map(|(vt, written)| (vt, written.on_conflict.as_ref().map(|oc| &oc.target))) {
+                Some((vt, Some(ir::ConflictTarget::Columns { columns, .. }))) => vt.note_named(b, columns, 'r'),
+                _ => {
+                    for &i in &wanted {
+                        b.note_target_use(table.oid, i16::try_from(i + 1).unwrap_or(i16::MAX), 'r');
+                    }
+                }
             }
             wanted.sort_unstable();
             wanted.dedup();
@@ -727,13 +743,17 @@ pub fn bind_insert(b: &Binder, ins: &ir::Insert, outer: &Ctx) -> SqlResult<Inser
         let mut base = ins.clone();
         base.table = vt.base_target(b, &ins.table)?;
         base.alias = Some(ins.alias.clone().unwrap_or_else(|| ins.table.base().to_owned()));
-        let names: Vec<String> =
-            if ins.columns.is_empty() { vt.u.columns.iter().map(|(n, _)| n.clone()).collect() } else { ins.columns.clone() };
-        let needed = match &ins.source {
-            ir::InsertSource::Values(rows) => rows.first().map_or(names.len(), Vec::len),
-            _ => names.len(),
+        base.columns = match &ins.source {
+            _ if !ins.columns.is_empty() => vt.insert_columns(b, &ins.columns)?,
+            ir::InsertSource::Values(rows) => {
+                let width = rows.first().map_or(0, Vec::len);
+                let shown = vt.u.columns.len();
+                let at = |e: SqlError| if width > shown { e.about(pgmem_types::ErrorRef::ValuesItem(0, shown)) } else { e };
+                vt.leading_columns(b, width).map_err(at)?
+            }
+            // A query's width is known once it is bound; DEFAULT VALUES names no column.
+            ir::InsertSource::Query(_) | ir::InsertSource::DefaultValues => Vec::new(),
         };
-        base.columns = vt.insert_columns(b, &names[..needed.min(names.len())])?;
         if let Some(conflict) = &mut base.on_conflict {
             if let ir::ConflictTarget::Columns { columns, .. } = &mut conflict.target {
                 for c in columns {
@@ -744,15 +764,26 @@ pub fn bind_insert(b: &Binder, ins: &ir::Insert, outer: &Ctx) -> SqlResult<Inser
                 vt.assign_to_base(b, assignments)?;
             }
         }
-        let mut bound = vt.bind_through(b, &ins.table, "insert", || bind_insert(b, &base, outer))?;
+        let mut bound = vt.bind_through(b, &ins.table, "insert", || bind_table_insert(b, &base, outer, Some((&vt, ins))))?;
         bound.plan.view_checks.append(&mut bound.checks);
         return Ok(bound.plan);
     }
+    bind_table_insert(b, ins, outer, None)
+}
+
+/// An INSERT into a table, `via` the view that the statement as it was written names.
+fn bind_table_insert(b: &Binder, ins: &ir::Insert, outer: &Ctx, via: Option<(&ViewTarget, &ir::Insert)>) -> SqlResult<InsertPlan> {
     let table = lookup_table(b, &ins.table)?;
     b.lock(table.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
     let qualifier = ins.alias.clone().unwrap_or_else(|| ins.table.base().to_owned());
     let rules = b.bind_row_rules(&table)?;
-    let columns: Vec<usize> = if ins.columns.is_empty() {
+    let slot_of = |c: &str| {
+        stored_names::listed_slot(&ins.table, &table, c).ok_or_else(|| {
+            SqlError::undefined_column(&format!("\"{c}\" of relation \"{}\"", table.name))
+                .about(pgmem_types::ErrorRef::Target(c.to_owned()))
+        })
+    };
+    let mut columns: Vec<usize> = if ins.columns.is_empty() {
         // Without a column list, the source fills the leading columns (the rest get defaults).
         let n = match &ins.source {
             ir::InsertSource::Values(rows) => rows.first().map_or(usize::MAX, Vec::len),
@@ -762,10 +793,7 @@ pub fn bind_insert(b: &Binder, ins: &ir::Insert, outer: &Ctx) -> SqlResult<Inser
     } else {
         let mut out = Vec::new();
         for (n, c) in ins.columns.iter().enumerate() {
-            let idx = stored_names::listed_slot(&ins.table, &table, c).ok_or_else(|| {
-                SqlError::undefined_column(&format!("\"{c}\" of relation \"{}\"", table.name))
-                    .about(pgmem_types::ErrorRef::Target(c.clone()))
-            })?;
+            let idx = slot_of(c)?;
             if out.contains(&idx) {
                 return Err(specified_twice(c, ins.columns[..n].iter().filter(|e| *e == c).count()));
             }
@@ -828,8 +856,15 @@ pub fn bind_insert(b: &Binder, ins: &ir::Insert, outer: &Ctx) -> SqlResult<Inser
         }
         ir::InsertSource::Query(q) => {
             let bound = b.bind_query(q, &vctx.with_clause(Clause::InsertSource))?;
-            let columns =
-                if ins.columns.is_empty() { columns.iter().copied().take(bound.columns.len()).collect() } else { columns.clone() };
+            if ins.columns.is_empty() {
+                match via {
+                    Some((vt, _)) => {
+                        let names = vt.leading_columns(b, bound.columns.len())?;
+                        columns = names.iter().map(|c| slot_of(c)).collect::<SqlResult<_>>()?;
+                    }
+                    None => columns.truncate(bound.columns.len()),
+                }
+            }
             let rel = assign_columns(b, bound, &table, &columns)?;
             note_inserted(&columns);
             InsertRows::Query(rel)
@@ -839,7 +874,7 @@ pub fn bind_insert(b: &Binder, ins: &ir::Insert, outer: &Ctx) -> SqlResult<Inser
     let row_scope = b.show_target(row_scope, &table, &qualifier, table.columns.len());
     let returning_root = b.returning_root(&table);
     let ((mut on_conflict, (returning, returning_cols)), reads) = b.tracking_target_reads(table.oid, || {
-        let on_conflict = bind_on_conflict(b, ins, &rules, &table, &row_scope)?;
+        let on_conflict = bind_on_conflict(b, ins, &rules, &table, &row_scope, via)?;
         let shown = returning_root.as_ref().unwrap_or(&table);
         let returning_scope = b.statement_scope(&ins.table, &table, shown, &qualifier);
         let width = returning_scope.width();
@@ -922,11 +957,12 @@ fn bind_on_conflict(
     rules: &RowRules,
     table: &Arc<TableDef>,
     row_scope: &Scope,
+    via: Option<(&ViewTarget, &ir::Insert)>,
 ) -> SqlResult<Option<OnConflictPlan>> {
     Ok(match &ins.on_conflict {
         None => None,
         Some(oc) => {
-            let arbiters = arbiters_for(b, ins, rules, table, row_scope, &oc.target)?;
+            let arbiters = arbiters_for(b, ins, rules, table, row_scope, &oc.target, via)?;
             lock_arbiters(b, table, &oc.target)?;
             let update = match &oc.action {
                 ir::ConflictAction::Nothing => None,

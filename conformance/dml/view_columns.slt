@@ -401,3 +401,177 @@ DROP OWNED BY view_twice
 
 statement ok
 DROP ROLE view_twice
+
+# INSERT without a column list, and rows shorter than the list
+statement ok
+CREATE TABLE w (id int DEFAULT 7, a int DEFAULT 8, b text DEFAULT 'dflt')
+
+statement ok
+CREATE VIEW w_twice AS SELECT b, a AS p, a AS q, id FROM w
+
+statement ok
+CREATE VIEW w_computed AS SELECT id, a * 2 AS dbl, a FROM w
+
+query rowsort
+INSERT INTO w_twice DEFAULT VALUES RETURNING *
+----
+b:text | p:int4 | q:int4 | id:int4
+dflt | 8 | 8 | 7
+
+query rowsort
+INSERT INTO w_computed DEFAULT VALUES RETURNING *
+----
+id:int4 | dbl:int4 | a:int4
+7 | 16 | 8
+
+query rowsort
+INSERT INTO w_twice SELECT 'x', 1 RETURNING *
+----
+b:text | p:int4 | q:int4 | id:int4
+x | 1 | 1 | 7
+
+query rowsort
+INSERT INTO w_twice VALUES ('y', 2), ('z', 3) RETURNING *
+----
+b:text | p:int4 | q:int4 | id:int4
+y | 2 | 2 | 7
+z | 3 | 3 | 7
+
+query rowsort
+INSERT INTO w_computed SELECT 5 RETURNING *
+----
+id:int4 | dbl:int4 | a:int4
+5 | 16 | 8
+
+statement error 42601 multiple assignments to same column "a"
+INSERT INTO w_twice SELECT 'x', 1, 2
+
+statement error 0A000 cannot insert into column "dbl" of view "w_computed"
+INSERT INTO w_computed SELECT 5, 6
+
+statement error 42601 INSERT has more expressions than target columns
+INSERT INTO w_twice SELECT 'x', 1, 2, 3, 4
+
+statement error 42601 INSERT has more expressions than target columns
+INSERT INTO w_twice VALUES ('x', 1, 2, 3, 4)
+
+statement error 42601 INSERT has more target columns than expressions
+INSERT INTO w_twice (b, p) VALUES ('x')
+
+statement error 42601 INSERT has more target columns than expressions
+INSERT INTO w_twice (b, p) SELECT 'x'
+
+statement error 42601 INSERT has more expressions than target columns
+INSERT INTO w_twice (b) VALUES ('x', 1)
+
+query rowsort
+SELECT * FROM w
+----
+id:int4 | a:int4 | b:text
+7 | 8 | dflt
+7 | 8 | dflt
+7 | 1 | x
+7 | 2 | y
+7 | 3 | z
+5 | 8 | dflt
+
+statement ok
+CREATE TABLE wp (id int DEFAULT 1, a int DEFAULT 2) PARTITION BY LIST (id)
+
+statement ok
+CREATE TABLE wp1 (a int, id int)
+
+statement ok
+ALTER TABLE wp ATTACH PARTITION wp1 FOR VALUES IN (1)
+
+statement ok
+CREATE VIEW wp_twice AS SELECT id, a AS p, a AS q FROM wp
+
+query rowsort
+INSERT INTO wp_twice DEFAULT VALUES RETURNING *
+----
+id:int4 | p:int4 | q:int4
+1 | 2 | 2
+
+query rowsort
+INSERT INTO wp_twice SELECT 1, 5 RETURNING *
+----
+id:int4 | p:int4 | q:int4
+1 | 5 | 5
+
+# Privileges: DEFAULT VALUES needs INSERT on any column, a conflict target SELECT on the name it gives
+statement ok
+CREATE TABLE k (id int PRIMARY KEY DEFAULT 1, a int)
+
+statement ok
+CREATE VIEW k_twice AS SELECT id AS p, id AS q, a FROM k
+
+statement ok
+CREATE ROLE view_target
+
+statement ok
+GRANT INSERT (q), SELECT (q) ON k_twice TO view_target
+
+statement ok
+GRANT INSERT (id) ON w_computed TO view_target
+
+statement ok
+SET ROLE view_target
+
+statement ok
+INSERT INTO k_twice DEFAULT VALUES
+
+statement ok
+INSERT INTO w_computed DEFAULT VALUES
+
+statement ok
+INSERT INTO w_computed SELECT 5
+
+statement error 42501 permission denied for view w_twice
+INSERT INTO w_twice DEFAULT VALUES
+
+statement ok
+INSERT INTO k_twice (q) VALUES (1) ON CONFLICT (q) DO NOTHING
+
+statement error 42501 permission denied for view k_twice
+INSERT INTO k_twice (q) VALUES (1) ON CONFLICT (p) DO NOTHING
+
+statement ok
+RESET ROLE
+
+# The conflict target reads the table, so its SELECT policies check the new row
+statement ok
+GRANT SELECT, INSERT ON k TO view_target
+
+statement ok
+ALTER TABLE k ENABLE ROW LEVEL SECURITY
+
+statement ok
+CREATE POLICY k_insert ON k FOR INSERT WITH CHECK (true)
+
+statement ok
+CREATE POLICY k_select ON k FOR SELECT USING (id < 10)
+
+statement ok
+CREATE VIEW k_invoker WITH (security_invoker) AS SELECT id AS p, id AS q FROM k
+
+statement ok
+GRANT SELECT, INSERT ON k_invoker TO view_target
+
+statement ok
+SET ROLE view_target
+
+statement ok
+INSERT INTO k_invoker (q) VALUES (20)
+
+statement error 42501 new row violates row-level security policy for table "k"
+INSERT INTO k_invoker (q) VALUES (21) ON CONFLICT (q) DO NOTHING
+
+statement ok
+RESET ROLE
+
+statement ok
+DROP OWNED BY view_target
+
+statement ok
+DROP ROLE view_target
