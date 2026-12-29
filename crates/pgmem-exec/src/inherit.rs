@@ -708,6 +708,11 @@ pub(crate) fn alter(
     if only && has_children && matches!(action, A::DropExpression { .. }) {
         return Err(SqlError::feature_not_supported("ALTER TABLE / DROP EXPRESSION must be applied to child tables too"));
     }
+    if let A::RenameConstraint { old, .. } = action
+        && renames_children(txn.catalog(), &table, old)
+    {
+        return rename_constraint(txn, &table, action, old, only, env, state);
+    }
     check_inherited(txn.catalog(), &table, action)?;
     if let A::DropColumn { name, .. } = action
         && only
@@ -733,10 +738,7 @@ pub(crate) fn alter(
                 b.set_ddl_role(env);
                 crate::bind::bind_alter_table(&b, &table, action, state)?;
             }
-            // Only CHECK and NOT NULL constraints have the same name on the children.
-            if !matches!(action, A::RenameConstraint { old, .. } if !renames_children(txn.catalog(), &table, old)) {
-                check_only(action)?;
-            }
+            check_only(action)?;
         }
     }
     if let A::DropColumn { name, cascade, .. } = action {
@@ -757,6 +759,62 @@ pub(crate) fn alter(
 pub(crate) fn renames_children(catalog: &Catalog, table: &TableDef, name: &str) -> bool {
     inheritable_checks(catalog, table).any(|c| c.name == name)
         || table.live_columns().any(|(_, c)| c.not_null && !c.not_null_no_inherit && not_null_name(table, c) == name)
+}
+
+/// Renames a CHECK or NOT NULL constraint that children inherit (`rename_constraint_internal`): on
+/// every table below `table`, each once and by the constraint's name there, then on `table`. A table
+/// that also inherits it from a parent outside this tree refuses.
+fn rename_constraint(
+    txn: &mut Txn,
+    table: &TableDef,
+    action: &A,
+    old: &str,
+    only: bool,
+    env: &SessionEnv,
+    state: &StatementState,
+) -> SqlResult<QualName> {
+    let descendants = tables_below(txn.catalog(), table.oid);
+    if only && !descendants.is_empty() {
+        return Err(table_def_error(format!("inherited constraint \"{old}\" must be renamed in child tables too")));
+    }
+    let tree: Vec<Oid> = std::iter::once(table.oid).chain(descendants.iter().map(|t| t.oid)).collect();
+    for t in descendants.iter().map(|t| &**t).chain(std::iter::once(table)) {
+        let catalog = txn.catalog();
+        let expected = if t.oid == table.oid {
+            0
+        } else if catalog.partition_of(t.oid).is_some() {
+            1
+        } else {
+            catalog.inherit_parents(t.oid).iter().filter(|p| tree.contains(p)).count()
+        };
+        if inherited_count(catalog, t, old).is_some_and(|count| usize::try_from(count).is_ok_and(|count| count > expected)) {
+            return Err(table_def_error(format!("cannot rename inherited constraint \"{old}\"")));
+        }
+        crate::ddl::alter_table_action(txn, &t.qualified(), action, false, env, state)?;
+    }
+    Ok(table.qualified())
+}
+
+/// How many parents constraint `name` of `table`, a NOT NULL one too, is inherited from.
+fn inherited_count(catalog: &Catalog, table: &TableDef, name: &str) -> Option<i16> {
+    if let Some(con) = table.constraints.iter().find(|c| c.name == name) {
+        return Some(catalog.table_constraint_inheritance(table.oid, con).count);
+    }
+    let (slot, _) = table.live_columns().find(|(_, c)| c.not_null && not_null_name(table, c) == name)?;
+    Some(catalog.not_null_inheritance(table.oid, slot).count)
+}
+
+/// The partitions or inheritance children below `table`, each once, nearest first.
+fn tables_below(catalog: &Catalog, table: Oid) -> Vec<Arc<TableDef>> {
+    let mut below = catalog.inherit_descendants(table);
+    let mut parent = Some(table);
+    let mut visited = 0;
+    while let Some(oid) = parent {
+        below.extend(catalog.partitions(oid).into_iter().map(|(part, _)| part));
+        parent = below.get(visited).map(|t| t.oid);
+        visited += 1;
+    }
+    below
 }
 
 /// Whether `ALTER TABLE ONLY ... VALIDATE CONSTRAINT` would skip inherited CHECK or NOT NULL
@@ -827,19 +885,7 @@ fn merge_added_check(
 fn check_inherited(catalog: &Catalog, table: &TableDef, action: &A) -> SqlResult<()> {
     let column = |name: &str| table.column_index(name).map(|s| (s, catalog.column_inheritance(table.oid, s)));
     let inherited_col = |name: &str| column(name).is_some_and(|(_, i)| i.count > 0);
-    let inherited_con = |name: &str, renaming: bool| {
-        // Renaming an inherited foreign key or index-backed constraint is allowed.
-        let renamable = |c: &Constraint| renaming && !matches!(c.kind, ConstraintKind::Check { .. });
-        let con = table
-            .constraints
-            .iter()
-            .any(|c| c.name == name && !renamable(c) && catalog.table_constraint_inheritance(table.oid, c).count > 0);
-        // A NOT NULL constraint, by its name.
-        let not_null = table
-            .live_columns()
-            .any(|(s, c)| c.not_null && not_null_name(table, c) == name && catalog.not_null_inheritance(table.oid, s).count > 0);
-        con || not_null
-    };
+    let inherited_con = |name: &str| inherited_count(catalog, table, name).is_some_and(|count| count > 0);
     let partition = catalog.partition_of(table.oid).is_some();
     match action {
         A::DropColumn { name, .. } if inherited_col(name) => Err(table_def_error(format!("cannot drop inherited column \"{name}\""))),
@@ -850,11 +896,8 @@ fn check_inherited(catalog: &Catalog, table: &TableDef, action: &A) -> SqlResult
         A::DropExpression { column, .. } if inherited_col(column) => {
             Err(table_def_error("cannot drop generation expression from inherited column"))
         }
-        A::DropConstraint { name, .. } if inherited_con(name, false) => {
+        A::DropConstraint { name, .. } if inherited_con(name) => {
             Err(table_def_error(format!("cannot drop inherited constraint \"{name}\" of relation \"{}\"", table.name)))
-        }
-        A::RenameConstraint { old, .. } if inherited_con(old, true) => {
-            Err(table_def_error(format!("cannot rename inherited constraint \"{old}\"")))
         }
         A::DropNotNull { column } => match table.column_index(column) {
             Some(s) if partition && catalog.not_null_inheritance(table.oid, s).count > 0 => {
@@ -878,9 +921,6 @@ fn check_only(action: &A) -> SqlResult<()> {
         A::RenameColumn { old, .. } => Err(table_def_error(format!("inherited column \"{old}\" must be renamed in child tables too"))),
         A::AlterType { column, .. } => {
             Err(table_def_error(format!("type of inherited column \"{column}\" must be changed in child tables too")))
-        }
-        A::RenameConstraint { old, .. } => {
-            Err(table_def_error(format!("inherited constraint \"{old}\" must be renamed in child tables too")))
         }
         A::AddConstraint(c)
             if matches!(c.kind, ir::TableConstraintKind::Check(_) | ir::TableConstraintKind::NotNull(_)) && !c.timing.no_inherit =>
@@ -986,28 +1026,6 @@ fn propagate(txn: &mut Txn, s: &Step, action: &A, env: &SessionEnv, state: &Stat
         }
         A::DropNotNull { column } if s.before.column(column).is_some_and(|c| c.not_null && !c.not_null_no_inherit) => {
             drop_not_null(txn, s, column, env, state)
-        }
-        A::RenameConstraint { old, .. } => {
-            if let Some((_, pcol)) = s.before.live_columns().find(|(_, c)| c.not_null && not_null_name(s.before, c) == *old) {
-                if pcol.not_null_no_inherit {
-                    return Ok(());
-                }
-                if let Some((cslot, ccol)) = s.child.live_columns().find(|(_, c)| c.name == pcol.name)
-                    && ccol.not_null
-                    && txn.catalog().not_null_inheritance(s.child.oid, cslot).count > 0
-                {
-                    if not_null_name(s.child, ccol) != *old {
-                        return Err(SqlError::new(
-                            code::UNDEFINED_OBJECT,
-                            format!("constraint \"{old}\" for table \"{}\" does not exist", s.child.name),
-                        ));
-                    }
-                    return alter_tree(txn, &q, action, true, env, state).map(|_| ());
-                }
-                return Ok(());
-            }
-            let inherited = s.child.constraints.iter().any(|c| c.name == *old && txn.catalog().constraint_inheritance(c.oid).count > 0);
-            if inherited { alter_tree(txn, &q, action, true, env, state).map(|_| ()) } else { Ok(()) }
         }
         A::RenameColumn { .. }
         | A::AlterType { .. }
