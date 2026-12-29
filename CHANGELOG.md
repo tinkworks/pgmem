@@ -21,6 +21,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - The implicit transaction of a multi-statement query or a pipeline keeps the isolation level and access mode it started with (#468): `SET default_transaction_isolation = 'serializable'; BEGIN` in one query stays `read committed`. Statements after a `COMMIT` in the query share an implicit transaction again: a later error rolls them back. A `BEGIN` whose isolation level or `DEFERRABLE` is refused after a query (`25001`) rolls back the implicit transaction; it stayed open.
 - `pg_get_viewdef`: in the recursive term of a view's CTE, a literal compared with one of its columns has the type of the whole non-recursive term (#646): after `SELECT d ... UNION ALL SELECT ts ...` a timestamp printed as a `date`, without its time. A set operation in parentheses without clauses of its own prints as an operand, not as a subquery.
 - `SELECT 1_000$` and `1.5_0$a` fail with `trailing junk after numeric literal` at the number, and `DELETE 't'` and `DELETE t.*` at the token after `DELETE` (#601), as in PostgreSQL.
+- `pg_depend` has the enum or other user type that a view, constraint or default reads an untyped constant as in more places (#502): a literal in an operand of `UNION`, `INTERSECT` or `EXCEPT`, a `NULL`, and the missing `ELSE` of a `CASE`. `DROP TYPE` is then refused.
 
 ## [0.2.4] - 2026-12-29
 

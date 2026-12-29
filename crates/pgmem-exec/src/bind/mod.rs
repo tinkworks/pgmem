@@ -578,8 +578,8 @@ pub struct Binder<'a> {
     pub(crate) rule_action: Cell<bool>,
     /// Set to learn which types an expression's string constants are read as.
     pub(crate) constant_types: Option<crate::enum_labels::ConstantTypes>,
-    /// Set to learn the types that untyped string constants are read as, outside of the views that
-    /// are read.
+    /// Set to learn the types that untyped string constants and `NULL`s are read as, outside of the
+    /// views that are read.
     pub(crate) constants_read: RefCell<Option<Vec<Type>>>,
     /// Set to have the constants among the rows of a set operation converted while it binds, to learn
     /// whether they are valid. Otherwise that happens when it runs.
@@ -1004,12 +1004,17 @@ impl<'a> Binder<'a> {
     /// The text of a string constant that is read as `ty`.
     fn constant_text<'t>(&'t self, s: &'t str, ty: &Type) -> &'t str {
         self.note_written(ty);
+        self.note_constant_read(ty);
+        self.constant_types.as_ref().map_or(s, |c| c.read(s, ty))
+    }
+
+    /// Notes that an untyped string constant or `NULL` is read as `ty`.
+    pub(crate) fn note_constant_read(&self, ty: &Type) {
         if let (0, Some(read)) = (self.quiet.get(), self.constants_read.borrow_mut().as_mut())
             && !read.contains(ty)
         {
             read.push(ty.clone());
         }
-        self.constant_types.as_ref().map_or(s, |c| c.read(s, ty))
     }
 
     /// Notes that `name`, an attribute of the composite type `ty`, is named.

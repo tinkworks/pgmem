@@ -24,6 +24,10 @@ pub fn coerce(b: &Binder, e: Expr, from: &Type, to: &Type, context: CoercionCont
 /// `text` keeps its value: without a cast around it, a column is still found by its index.
 fn coerce_operand(b: &Binder, e: Expr, from: &Type, t: &Type) -> SqlResult<Expr> {
     if *from == Type::Unknown {
+        // Composite values are compared as `record`: a `NULL` next to one doesn't have its type.
+        if matches!(t.base(), Type::Composite(_)) && matches!(e, Expr::Const(Value::Null)) {
+            return Ok(e);
+        }
         return coerce(b, e, from, &funcs::untyped_operand(t), CoercionContext::Implicit);
     }
     if from.base() != *t && funcs::untyped_operand(from) == *t {
@@ -188,7 +192,12 @@ fn coerce_inner(b: &Binder, mut e: Expr, from: &Type, to: &Type, typmod: i32, co
             let v = crate::cast::decode(s, to, typmod).map_err(|e| e.about(ErrorRef::Literal(s.to_owned())))?;
             return Ok(convert_const(v, to, typmod, explicit));
         }
-        (Expr::Const(Value::Null), _) => return Ok(Expr::Const(Value::Null)),
+        (Expr::Const(Value::Null), _) => {
+            if *from == Type::Unknown {
+                b.note_constant_read(to);
+            }
+            return Ok(Expr::Const(Value::Null));
+        }
         _ => {}
     }
     if *from != Type::Unknown && cast_context(from, to).is_none_or(|c| c > context) {
@@ -770,8 +779,13 @@ impl Binder<'_> {
                 let (l, lt) = self.bind_expr(left, ctx)?;
                 let (r, rt) = self.bind_expr(right, ctx)?;
                 let t = funcs::comparison_type(&lt, &rt).ok_or_else(|| funcs::no_operator("=", Some(&lt), &rt))?;
-                let l = coerce_operand(self, l, &lt, &t)?;
-                let r = coerce_operand(self, r, &rt, &t)?;
+                // PostgreSQL makes a null test of one written with a bare `NULL`, which then has no type.
+                let operand = |written: &ir::Expr, e, from| match written {
+                    ir::Expr::Literal(ir::Literal::Null) => Ok(e),
+                    _ => coerce_operand(self, e, from, &t),
+                };
+                let l = operand(left, l, &lt)?;
+                let r = operand(right, r, &rt)?;
                 Ok((Expr::IsDistinct { left: Box::new(l), right: Box::new(r), negated: *negated }, Type::Bool))
             }
             ir::Expr::Between { expr, low, high, negated, symmetric } => {
@@ -1432,6 +1446,10 @@ impl Binder<'_> {
             out_whens.push((c, coerce(self, r, &rt, &t, CoercionContext::Implicit)?));
         }
         let else_expr = else_bound.map(|(e, et)| coerce(self, e, &et, &t, CoercionContext::Implicit)).transpose()?;
+        if else_expr.is_none() {
+            // `ELSE NULL::type`, as PostgreSQL stores and prints it: a domain's base type.
+            self.note_constant_read(&t.base());
+        }
         self.described.set(described);
         Ok((Expr::Case { operand: None, whens: out_whens, else_result: else_expr.map(Box::new) }, t))
     }
