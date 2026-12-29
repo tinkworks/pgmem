@@ -178,6 +178,7 @@ mod setnow;
 mod settings_fidelity;
 mod skip_notices;
 mod smoke;
+mod snapshot_catalog;
 mod stack_depth;
 mod startup_settings;
 mod string_agg;

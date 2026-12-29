@@ -156,7 +156,7 @@ pub(crate) fn stored_in(cat: &Catalog, rowtype: Oid) -> Vec<(Oid, Vec<(usize, Ty
 }
 
 /// Rewrites the values of row type `rowtype` stored in other tables' columns ([`stored_in`]) after
-/// `change`. A statement that names the type or its table locked them before it started
+/// `change`, and the missing values that rows written before `ADD COLUMN` read. A statement that names the type or its table locked them before it started
 /// (`lock_levels::ddl_locks`), as `DROP TYPE` and `DROP COLLATION ... CASCADE` do. Another `CASCADE`
 /// that gets here locks them now; if it has to wait for rows it did not see, its COMMIT fails
 /// (`Txn::rewrite`).
@@ -164,13 +164,22 @@ pub(crate) fn rewrite_stored(txn: &mut pgmem_storage::Txn, rowtype: Oid, change:
     for (table, slots) in stored_in(txn.catalog(), rowtype) {
         txn.lock_relation(table, REWRITE_LOCK)?;
         let cat = txn.catalog().clone();
-        txn.rewrite(table, |row| {
+        txn.relabel(table, |row| {
             for (slot, ty) in &slots {
                 if let Some(v) = row.get_mut(*slot) {
                     rewrite_value(&cat, ty, v, rowtype, change, 0);
                 }
             }
         });
+        let Some(def) = cat.table_by_oid(table) else { continue };
+        if slots.iter().all(|(slot, _)| def.columns[*slot].missing.is_null()) {
+            continue;
+        }
+        let mut changed = (**def).clone();
+        for (slot, ty) in &slots {
+            rewrite_value(&cat, ty, &mut changed.columns[*slot].missing, rowtype, change, 0);
+        }
+        txn.catalog_mut().replace_table(&def.qualified(), changed);
     }
     Ok(())
 }
@@ -227,4 +236,79 @@ fn rewrite_value(cat: &Catalog, ty: &Type, v: &mut Value, rowtype: Oid, change: 
         }
         _ => {}
     }
+}
+
+/// The fields of the composite or row type `oid` as stored values have them: an identity that a rename
+/// keeps, and the type.
+fn stored_fields(cat: &Catalog, oid: Oid) -> Vec<(usize, Type)> {
+    if let Some(t) = cat.type_by_oid(oid) {
+        let pgmem_catalog::TypeDefKind::Composite { fields, .. } = &t.kind else { return Vec::new() };
+        return fields.iter().map(|f| (f.id as usize, f.ty.clone())).collect();
+    }
+    match cat.relation_by_oid(oid.wrapping_sub(pgmem_catalog::rowtype_oid(0))) {
+        Some(pgmem_catalog::Relation::Table(t)) => t.live_columns().map(|(slot, c)| (slot, c.ty.clone())).collect(),
+        Some(pgmem_catalog::Relation::View(v)) => v.column_types.iter().map(|(ty, _)| ty.clone()).enumerate().collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether values of `ty` have other fields in `new` than in `old`.
+fn reshaped(old: &Catalog, new: &Catalog, ty: &Type, depth: usize) -> bool {
+    if depth > MAX_DEPTH {
+        return false;
+    }
+    match ty {
+        Type::Composite(o) => {
+            let (had, has) = (stored_fields(old, *o), stored_fields(new, *o));
+            !had.iter().map(|(id, _)| id).eq(has.iter().map(|(id, _)| id)) || has.iter().any(|(_, ty)| reshaped(old, new, ty, depth + 1))
+        }
+        Type::Array(e) => reshaped(old, new, e, depth + 1),
+        Type::Domain(o) => crate::usertypes::domain_parent(new, *o).is_some_and(|(base, _)| reshaped(old, new, &base, depth + 1)),
+        _ => false,
+    }
+}
+
+fn reshape_value(old: &Catalog, new: &Catalog, ty: &Type, v: &mut Value, depth: usize) {
+    if depth > MAX_DEPTH {
+        return;
+    }
+    match (ty, v) {
+        (Type::Composite(o), Value::Record(_, fields)) => {
+            let had = stored_fields(old, *o);
+            let mut before: Vec<Value> = std::mem::take(fields);
+            fields.extend(stored_fields(new, *o).into_iter().map(|(id, ty)| {
+                let at = had.iter().position(|(h, _)| *h == id);
+                let mut v = at.and_then(|i| before.get_mut(i)).map_or(Value::Null, |v| std::mem::replace(v, Value::Null));
+                reshape_value(old, new, &ty, &mut v, depth + 1);
+                v
+            }));
+        }
+        (Type::Array(e), Value::Array(items) | Value::BoundedArray(_, items)) => {
+            items.iter_mut().for_each(|v| reshape_value(old, new, e, v, depth + 1));
+        }
+        (Type::Domain(o), v) => {
+            if let Some((base, _)) = crate::usertypes::domain_parent(new, *o) {
+                reshape_value(old, new, &base, v, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// How rows of `table` stored under the catalog `old` are read by `new`, if composite values in them have
+/// other fields there: what [`rewrite_stored`] did to the newest rows, for those of an older snapshot.
+pub(crate) fn reshape(old: &Catalog, new: &Catalog, table: &TableDef) -> Option<pgmem_storage::ReshapeRow> {
+    let columns = table.live_columns().filter(|(_, c)| reshaped(old, new, &c.ty, 0));
+    let columns: Vec<(usize, Type)> = columns.map(|(slot, c)| (slot, c.ty.clone())).collect();
+    if columns.is_empty() {
+        return None;
+    }
+    let (old, new) = (old.clone(), new.clone());
+    Some(Box::new(move |row| {
+        for (slot, ty) in &columns {
+            if let Some(v) = row.get_mut(*slot) {
+                reshape_value(&old, &new, ty, v, 0);
+            }
+        }
+    }))
 }

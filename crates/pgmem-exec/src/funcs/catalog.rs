@@ -663,12 +663,21 @@ fn view_definition(catalog: &pgmem_catalog::Catalog, rel: &pgmem_catalog::Relati
 fn ruledef_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
     let pretty = a.get(1).and_then(Value::as_bool) == Some(true);
     let Some(o) = oid_arg(&a[0]) else { return Ok(Value::Null) };
-    Ok(crate::catalog_views::ruledef(ctx.txn.catalog(), o, pretty)?.map_or(Value::Null, Value::Text))
+    // It finds the rule with a query, which reads the snapshot.
+    let (catalog, seen) = (ctx.txn.catalog(), ctx.txn.catalog_rows());
+    if !std::ptr::eq(catalog, seen) && crate::catalog_views::ruledef(seen, o, pretty)?.is_none() {
+        return Ok(Value::Null);
+    }
+    Ok(crate::catalog_views::ruledef(catalog, o, pretty)?.map_or(Value::Null, Value::Text))
 }
 
 fn viewdef_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
     let catalog = ctx.txn.catalog();
     let pretty = a.get(1).and_then(Value::as_bool) == Some(true);
+    // It finds the definition with a query, which reads the snapshot.
+    let view_definition = |catalog: &_, rel: &pgmem_catalog::Relation| {
+        ctx.txn.catalog_rows().relation_by_oid(rel.oid()).and_then(|_| view_definition(catalog, rel))
+    };
     let view = match &a[0] {
         Value::Text(s) => match crate::reg::relation_from_text(s, catalog)? {
             Some(rel) => crate::deparse::with_pretty(pretty, || view_definition(catalog, &rel)),
