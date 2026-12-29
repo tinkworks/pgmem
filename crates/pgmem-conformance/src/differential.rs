@@ -552,7 +552,8 @@ mod tests {
     #[test]
     fn the_committed_list_parses() {
         let text = include_str!("../../../conformance/known_differences.txt");
-        assert!(!parse_known(text).expect("parse").is_empty());
+        // It may be empty: then every generated statement agrees.
+        parse_known(text).expect("parse");
     }
 
     /// Differences that resemble a listed bug but are others: no entry may take them.
@@ -570,18 +571,12 @@ mod tests {
         }
 
         let (yes, no) = (rows("j:jsonb", &["1"]), rows("j:jsonb", &[]));
-        assert!(entry("SELECT x.j FROM t x WHERE (x.j < '[]'::jsonb)", &yes, &no).is_some_and(|t| t.starts_with("#465")));
         assert_eq!(entry("SELECT x.j FROM t x WHERE (x.j @> '[]'::jsonb)", &yes, &no), None);
         assert_eq!(entry("SELECT jsonb_strip_nulls(x.j) FROM t x", &yes, &no), None);
 
-        // PostgreSQL's LIMIT can leave out the empty array that pgmem sorts first.
         let (cut, first) = (rows("j:jsonb", &["1.50"]), rows("j:jsonb", &["[]"]));
-        assert!(entry("SELECT x.j FROM t x ORDER BY 1, (x.j)::text LIMIT 1", &cut, &first).is_some_and(|t| t.starts_with("#465")));
         assert_eq!(entry("SELECT x.j FROM t x ORDER BY 1, (x.j)::text LIMIT 1", &cut, &rows("j:jsonb", &["2"])), None);
-
-        // Or keep it, where pgmem's leaves it out.
         let sql = "SELECT x.j FROM t x ORDER BY 1 DESC, (COALESCE(x.j, '1.50'::jsonb))::text LIMIT 1";
-        assert!(entry(sql, &first, &cut).is_some_and(|t| t.starts_with("#465")));
         assert_eq!(entry(sql, &rows("j:jsonb", &["2"]), &cut), None);
         // An error or a crash is another bug, whatever rows PostgreSQL has.
         let sorted = "SELECT x.j FROM t x ORDER BY 1, (x.j)::text";
@@ -592,9 +587,12 @@ mod tests {
         let ok = |n| Answer { expect: Expect::Ok, count: Some(n) };
         assert_eq!(entry("DELETE FROM t WHERE (arr > '{}'::integer[])", &ok(0), &ok(5)), None);
         assert_eq!(entry("DELETE FROM t WHERE (id BETWEEN 1 AND 2)", &ok(0), &ok(5)), None);
-        assert!(entry("DELETE FROM t WHERE (jsonb_strip_nulls('[]'::jsonb) > to_jsonb(d))", &ok(0), &ok(5)).is_some());
 
         // Bugs that were listed once, and are fixed.
+        assert_eq!(entry("SELECT x.j FROM t x WHERE (x.j < '[]'::jsonb)", &yes, &no), None);
+        assert_eq!(entry("SELECT x.j FROM t x ORDER BY 1, (x.j)::text LIMIT 1", &cut, &first), None);
+        assert_eq!(entry(sql, &first, &cut), None);
+        assert_eq!(entry("DELETE FROM t WHERE (jsonb_strip_nulls('[]'::jsonb) > to_jsonb(d))", &ok(0), &ok(5)), None);
         let typed = |columns: &str| rows(columns, &["x | 1"]);
         assert_eq!(entry("SELECT max(x.note), x.id FROM c x", &typed("max:text | id:int4"), &typed("max:varchar | id:int4")), None);
         let (unique, null) = (error("23505", "duplicate key value"), error("23502", "null value in column \"id\""));

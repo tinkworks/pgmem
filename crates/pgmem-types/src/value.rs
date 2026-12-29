@@ -198,7 +198,7 @@ impl Value {
             Value::Date(d) => GroupKey::Int(i64::from(*d)),
             Value::TimeTz(t, z) => GroupKey::Int(*t - i64::from(*z) * 1_000_000),
             Value::Interval(iv) => GroupKey::Int128(iv.total_micros_i128()),
-            Value::Jsonb(j) => GroupKey::Text(j.to_string()),
+            Value::Jsonb(j) => GroupKey::Text(j.group_text()),
             Value::Json(s) => GroupKey::Text(s.clone()),
             Value::Oid(o) | Value::Reg(_, o, _) => GroupKey::Int(i64::from(*o)),
             Value::Tid(b, i) => GroupKey::Int((i64::from(*b) << 16) | i64::from(*i)),

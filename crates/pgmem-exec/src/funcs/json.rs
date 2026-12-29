@@ -210,7 +210,7 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
     }
     match name {
         "jsonb_typeof" | "json_typeof" if n == 1 => {
-            if is_json(&args[0]) {
+            if is_json(&args[0]) || (name == "json_typeof" && args[0] == Type::Unknown) {
                 resolved(
                     strict("json_typeof", |a, _| Ok(Value::Text(jsontext::parse(json_text(&a[0])?)?.type_name().into()))),
                     vec![Type::Json],
@@ -1387,11 +1387,17 @@ fn record_rows(a: &[Value], _: &EvalCtx, set: bool, fname: &str) -> SqlResult<Ve
     }
 }
 
+/// The text of a JSON value for a `json` or scalar column. A `json` document can hold a number that
+/// numeric, and so jsonb, can't: it is written as it is.
+fn field_text(v: &J) -> String {
+    Jsonb::from_value(v.clone()).map_or_else(|_| v.to_string(), |j| j.to_string())
+}
+
 /// `populate_record_field`: a JSON value converted to a column's type.
 fn json_to_field(v: &J, ty: &Type, typmod: i32) -> SqlResult<Value> {
     Ok(match (v, ty) {
         (J::Null, _) => Value::Null,
-        (_, Type::Json) => Value::Json(Jsonb::from_value(v.clone())?.to_string()),
+        (_, Type::Json) => Value::Json(field_text(v)),
         (_, Type::Jsonb) => Value::Jsonb(Jsonb::from_value(v.clone())?),
         (J::Array(items), Type::Array(elem)) => {
             Value::Array(items.iter().map(|i| json_to_field(i, elem, typmod)).collect::<SqlResult<_>>()?)
@@ -1415,7 +1421,7 @@ fn json_to_field(v: &J, ty: &Type, typmod: i32) -> SqlResult<Value> {
         (scalar, t) => {
             let s = match scalar {
                 J::String(s) => s.clone(),
-                other => Jsonb::from_value(other.clone())?.to_string(),
+                other => field_text(other),
             };
             pgmem_types::typmod::input(&s, t, typmod)?
         }

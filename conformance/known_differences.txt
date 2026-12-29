@@ -6,13 +6,3 @@
 # out before matching. With the default seed an entry that matches nothing fails: delete it with the
 # fix. A new difference needs its own issue before it is listed. Keep the patterns as narrow as the
 # bug: what an entry matches by accident is a bug nobody hears of.
-
-#465 Jsonb ordering, in a sort: an empty top-level array sorts before null
-  sql: ORDER BY .*\((\w+\.j|(jsonb_\w+|to_jsonb)\(.*\)|COALESCE\(.*(\w+\.j|::jsonb|jsonb_\w+\().*\))\)::text
-  postgres: rows
-  pgmem: rows
-  either: in another order|\[\]|\bnull\b
-#465 Jsonb ordering, in a comparison: an empty top-level array sorts before null
-  sql: (::jsonb|\bj) (NOT )?(BETWEEN|[<>]=?) |( [<>]=?|BETWEEN) ('[^']*'::jsonb|\w+\.j\b|to_jsonb\(|jsonb_\w+\()| [<>]=? '(1\.50|\[\]|null)'|BETWEEN \S+ AND '[^']*'::jsonb
-  postgres: rows|^error 2[123]
-  pgmem: rows|^error 2[123]
