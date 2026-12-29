@@ -22,11 +22,13 @@ pub struct OutCol {
     pub(crate) doubt: crate::bind::describe::Doubt,
     /// See `ScopeCol::collation`.
     pub collation: Option<Oid>,
+    /// Its expression, where the planner may find a constant.
+    pub(crate) computed: Option<std::sync::Arc<crate::bind::describe::Computed>>,
 }
 
 impl OutCol {
     pub fn new(name: impl Into<String>, ty: Type) -> OutCol {
-        OutCol { name: name.into(), ty, table_oid: 0, attnum: 0, typmod: -1, doubt: Default::default(), collation: None }
+        OutCol { name: name.into(), ty, table_oid: 0, attnum: 0, typmod: -1, doubt: Default::default(), collation: None, computed: None }
     }
 }
 

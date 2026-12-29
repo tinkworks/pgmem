@@ -37,6 +37,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - `CREATE TABLE AS` stores the length or precision that is left of a `CASE` with a constant condition (#650), such as `CASE WHEN true THEN p END`, and of the call of a SQL function that returns its argument.
 - PL/pgSQL: `RETURN QUERY` fails with `42804` `structure of query does not match function result type` when the number of columns, a type or a type modifier differs from the function's result (#647): `SELECT 5` in a function that returns `SETOF bigint`. pgmem converted the values. `pg_stat_activity.client_addr` is an `inet`, not `text`.
 - `to_timestamp(text, text)` without a zone in the template checks the range after it applies the session's zone (#660): west of UTC, `294276-12-31 23:00` fails with `22008` `timestamp out of range` (it gave a value past the last timestamp), and east of UTC, `294277-01-01 08:00` is accepted. A `date` after the last timestamp is later than every `timestamptz` in the `_tz` jsonpath functions and the SQL/JSON functions in every zone; west of UTC the comparison overflowed.
+- `GROUP BY` over `JOIN ... USING` takes the primary key for a column that `CREATE TABLE AS` made with a `CASE` or `COALESCE` on a constant column of a subquery or view (#656): `CASE WHEN s.b THEN k ELSE other END` over `(SELECT true AS b, k, other FROM q) s`; it failed with `42803`.
 
 ## [0.2.4] - 2026-12-29
 

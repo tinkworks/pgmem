@@ -44,6 +44,9 @@ pub struct ScopeCol {
     pub ty: Type,
     pub typmod: i32,
     pub(crate) doubt: describe::Doubt,
+    /// For a column of a subquery or view that the planner pulls up: what it puts in the column's place, where
+    /// that may be a constant.
+    pub(crate) computed: Option<std::sync::Arc<describe::Computed>>,
     /// Its collation, when known not to be its type's default one (0: none, see
     /// [`collate::Collation::of_output`]).
     pub collation: Option<Oid>,
@@ -96,6 +99,7 @@ impl ScopeCol {
             ty,
             typmod: -1,
             doubt: describe::Doubt::None,
+            computed: None,
             collation: None,
             table_oid: 0,
             attnum: 0,
@@ -346,6 +350,9 @@ pub struct Level {
     /// decides whether an aggregate of this level is allowed there. None for a level that
     /// stands for a FROM item's left side.
     pub sublink_clause: Cell<Option<Clause>>,
+    /// Set while an item of a grouped query's select list is bound that isn't a GROUP BY item itself: PostgreSQL
+    /// reads its columns from the groups, so it doesn't put a subquery's constants in their place.
+    pub(crate) reads_groups: Cell<bool>,
     pub windows: RefCell<Vec<WinCall>>,
 }
 
@@ -356,6 +363,7 @@ impl Level {
             correlated: Rc::new(Cell::new(false)),
             sublink_aggs: Cell::new(false),
             sublink_clause: Cell::new(None),
+            reads_groups: Cell::new(false),
             windows: RefCell::new(Vec::new()),
         }
     }
@@ -367,6 +375,7 @@ impl Level {
             correlated: Rc::clone(&other.correlated),
             sublink_aggs: Cell::new(false),
             sublink_clause: Cell::new(None),
+            reads_groups: Cell::new(false),
             windows: RefCell::new(Vec::new()),
         }
     }
