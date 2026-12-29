@@ -315,3 +315,16 @@ fn refresh_concurrently_keeps_a_row_with_nan() {
     a.batch_execute("REFRESH MATERIALIZED VIEW CONCURRENTLY m").expect("refresh");
     assert_eq!(shown(&mut a, "SELECT i, xmin::text FROM m ORDER BY i"), before);
 }
+
+#[test]
+fn refresh_concurrently_replaces_a_row_that_differs_in_scale() {
+    let (_db, mut a) = setup();
+    a.batch_execute(
+        "CREATE TABLE n (i int, x numeric); INSERT INTO n VALUES (1, 1.0);
+         CREATE MATERIALIZED VIEW m AS SELECT * FROM n; CREATE UNIQUE INDEX ON m (i);
+         UPDATE n SET x = 1.00",
+    )
+    .expect("setup");
+    a.batch_execute("REFRESH MATERIALIZED VIEW CONCURRENTLY m").expect("refresh");
+    assert_eq!(shown(&mut a, "SELECT x::text FROM m"), "1.00");
+}

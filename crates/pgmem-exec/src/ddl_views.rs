@@ -214,7 +214,7 @@ fn replace_different_rows(txn: &mut Txn, matview: pgmem_catalog::Oid, rows: Vec<
     }
     let mut new = Vec::new();
     for row in rows {
-        // Of equal rows (`1.0` and `1.00`) the same one. A NaN is equal to itself, as in the image comparison
+        // Rows are equal as images: `1.0` and `1.00` differ, so the new one is stored. A NaN is equal to itself, as in the image comparison
         // PostgreSQL makes, though `Value`'s `==` says otherwise (also inside an array or a record).
         let same_row = |r: &Vec<Value>| *r == row || format!("{r:?}") == format!("{row:?}");
         let same = stored.get_mut(&key(&row)).and_then(|of| Some(of.swap_remove(of.iter().position(|(_, r)| same_row(r))?)));
