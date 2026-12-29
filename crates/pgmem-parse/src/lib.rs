@@ -34,7 +34,7 @@ mod tokens;
 mod typeddl;
 mod utility;
 
-use pgmem_ir::{IsolationLevel, ObjectName, ObjectType, Statement, TransactionStmt};
+use pgmem_ir::{ObjectName, ObjectType, Statement, TransactionStmt};
 use pgmem_types::{ErrorRef, SourceRefs, SqlError, SqlResult, code};
 use positions::Positions;
 use sqlparser::ast as sq;
@@ -2331,6 +2331,8 @@ fn fallback_statement(sql: &str) -> Option<Statement> {
     let first = *words.first()?;
     let second = words.get(1).copied().unwrap_or("");
     let tag = match (first, second) {
+        // Parsed in full: an error is one.
+        ("SET", "TRANSACTION") => return None,
         ("SET", _) => "SET",
         ("RESET", _) => "RESET",
         ("DISCARD", "ALL") => "DISCARD ALL",
@@ -2652,10 +2654,6 @@ pub(crate) fn lower_statement(stmt: sq::Statement) -> SqlResult<Statement> {
             restart_identity: matches!(t.identity, Some(sq::TruncateIdentityOption::Restart)),
             cascade: matches!(t.cascade, Some(sq::CascadeOption::Cascade)),
         })),
-        S::StartTransaction { modes, .. } => {
-            let (isolation, read_only) = transaction_modes(&modes);
-            Statement::Transaction(TransactionStmt::Begin { isolation, read_only })
-        }
         S::Commit { chain, .. } => Statement::Transaction(TransactionStmt::Commit { chain }),
         S::Rollback { chain, savepoint } => match savepoint {
             Some(name) => Statement::Transaction(TransactionStmt::RollbackTo(ident(&name))),
@@ -2869,27 +2867,6 @@ fn explain_format(f: &str) -> pgmem_ir::ExplainFormat {
     }
 }
 
-fn transaction_modes(modes: &[sq::TransactionMode]) -> (Option<IsolationLevel>, Option<bool>) {
-    let mut isolation = None;
-    let mut read_only = None;
-    for m in modes {
-        match m {
-            sq::TransactionMode::IsolationLevel(level) => {
-                isolation = Some(match level {
-                    sq::TransactionIsolationLevel::ReadUncommitted => IsolationLevel::ReadUncommitted,
-                    sq::TransactionIsolationLevel::ReadCommitted => IsolationLevel::ReadCommitted,
-                    sq::TransactionIsolationLevel::RepeatableRead | sq::TransactionIsolationLevel::Snapshot => {
-                        IsolationLevel::RepeatableRead
-                    }
-                    sq::TransactionIsolationLevel::Serializable => IsolationLevel::Serializable,
-                });
-            }
-            sq::TransactionMode::AccessMode(mode) => read_only = Some(matches!(mode, sq::TransactionAccessMode::ReadOnly)),
-        }
-    }
-    (isolation, read_only)
-}
-
 /// The text form of a SET value: identifiers and strings by value, everything else as written.
 fn set_value(e: &sq::Expr) -> String {
     match e {
@@ -2947,32 +2924,8 @@ pub(crate) fn lower_set(set: sq::Set) -> SqlResult<Statement> {
         sq::Set::SetNames { charset_name, .. } => {
             Statement::Set { name: "client_encoding".into(), value: vec![ident(&charset_name)], local: false }
         }
-        // SET SESSION CHARACTERISTICS AS TRANSACTION sets the session defaults.
-        sq::Set::SetTransaction { modes, session: true, .. } => match transaction_modes(&modes) {
-            (Some(level), _) => Statement::Set {
-                name: "default_transaction_isolation".into(),
-                value: vec![
-                    match level {
-                        IsolationLevel::ReadUncommitted => "read uncommitted",
-                        IsolationLevel::ReadCommitted => "read committed",
-                        IsolationLevel::RepeatableRead => "repeatable read",
-                        IsolationLevel::Serializable => "serializable",
-                    }
-                    .into(),
-                ],
-                local: false,
-            },
-            (None, Some(ro)) => Statement::Set {
-                name: "default_transaction_read_only".into(),
-                value: vec![if ro { "on" } else { "off" }.into()],
-                local: false,
-            },
-            (None, None) => Statement::NoOp { tag: "SET".into() },
-        },
-        sq::Set::SetTransaction { modes, .. } => {
-            let (isolation, read_only) = transaction_modes(&modes);
-            Statement::Transaction(TransactionStmt::SetTransaction { isolation, read_only })
-        }
+        // Only `SET TRANSACTION SNAPSHOT`: `utility` parses the modes.
+        sq::Set::SetTransaction { .. } => Statement::Transaction(TransactionStmt::SetTransaction(pgmem_ir::TransactionModes::default())),
         sq::Set::SetRole { context_modifier, role_name } => Statement::Set {
             name: "role".into(),
             value: vec![role_name.as_ref().map_or_else(|| "none".to_owned(), ident)],

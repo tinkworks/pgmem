@@ -1,5 +1,5 @@
 use super::*;
-use pgmem_ir::{Expr, Literal, SelectItem, SetExpr};
+use pgmem_ir::{Expr, IsolationLevel, Literal, SelectItem, SetExpr, TransactionModes};
 
 fn one(sql: &str) -> Statement {
     parse_one(sql).unwrap_or_else(|e| panic!("{sql}: {e}"))
@@ -53,11 +53,24 @@ fn special_forms_become_functions() {
 
 #[test]
 fn utility_statements() {
-    assert!(matches!(one("BEGIN"), Statement::Transaction(TransactionStmt::Begin { .. })));
+    assert!(matches!(one("BEGIN"), Statement::Transaction(TransactionStmt::Begin(_))));
     assert!(matches!(
         one("START TRANSACTION ISOLATION LEVEL SERIALIZABLE"),
-        Statement::Transaction(TransactionStmt::Begin { isolation: Some(IsolationLevel::Serializable), .. })
+        Statement::Transaction(TransactionStmt::Begin(TransactionModes { isolation: Some(IsolationLevel::Serializable), .. }))
     ));
+    let modes = |isolation, read_only, deferrable| TransactionModes { isolation, read_only, deferrable };
+    assert_eq!(
+        one("BEGIN WORK ISOLATION LEVEL READ UNCOMMITTED, READ WRITE NOT DEFERRABLE"),
+        Statement::Transaction(TransactionStmt::Begin(modes(Some(IsolationLevel::ReadUncommitted), Some(false), Some(false))))
+    );
+    assert_eq!(
+        one("SET LOCAL TRANSACTION READ ONLY NOT DEFERRABLE, DEFERRABLE"),
+        Statement::Transaction(TransactionStmt::SetTransaction(modes(None, Some(true), Some(true))))
+    );
+    assert_eq!(
+        one("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ DEFERRABLE"),
+        Statement::Transaction(TransactionStmt::SetSessionCharacteristics(modes(Some(IsolationLevel::RepeatableRead), None, Some(true))))
+    );
     assert!(matches!(one("END"), Statement::Transaction(TransactionStmt::Commit { .. })));
     assert!(matches!(one("ABORT"), Statement::Transaction(TransactionStmt::Rollback { .. })));
     assert_eq!(one("ROLLBACK TO SAVEPOINT sp1"), Statement::Transaction(TransactionStmt::RollbackTo("sp1".into())));

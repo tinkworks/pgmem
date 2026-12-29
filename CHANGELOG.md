@@ -51,6 +51,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- `DEFERRABLE` and `NOT DEFERRABLE` in `BEGIN`, `START TRANSACTION`, `SET TRANSACTION` and `SET SESSION CHARACTERISTICS AS TRANSACTION` (#468); they failed with `42601`. `transaction_deferrable` shows it. `SET SESSION CHARACTERISTICS` sets every mode it names, not only the first, and a malformed `SET TRANSACTION` is a syntax error.
+- The implicit transaction of a multi-statement query or a pipeline keeps the isolation level and access mode it started with (#468): `SET default_transaction_isolation = 'serializable'; BEGIN` in one query stays `read committed`. Statements after a `COMMIT` in the query share an implicit transaction again: a later error rolls them back.
 - `to_timestamp` and `to_date` read a template as PostgreSQL does (#466), with the parser `.datetime(template)` uses: ISO weeks (`IYYY-IW-ID`), `CC` with `YY`, `W`, `FX`, separators and fields of the wrong width, and PostgreSQL's errors for fields that contradict each other, mixed calendars and times such as `24:00`.
 - In a jsonpath predicate, or with `silent` or `ON ERROR`, an error the document doesn't cause is raised (#466): an unknown variable (`42704`) was `unknown` in a predicate. Division by zero is suppressed. `&&` and `||` don't evaluate their right side when the left one decides, and an item method unwraps one level of arrays.
 - `jsonb_path_query_tz` in `FROM` names its column `jsonb_path_query_tz` (#466).
