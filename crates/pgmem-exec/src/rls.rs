@@ -102,10 +102,8 @@ pub(crate) fn check_row(checks: &[RlsCheck], row: &Row, ctx: &EvalCtx) -> SqlRes
 
 /// The role taken for the bootstrap superuser in `env`.
 pub(crate) fn bootstrap(catalog: &Catalog, env: &SessionEnv) -> String {
-    match &env.security_definer {
-        Some(owner) if crate::roles::is_bootstrap(catalog, owner) => owner.clone(),
-        _ => env.user.clone(),
-    }
+    let role = crate::roles::current_role(env);
+    if crate::roles::is_bootstrap(catalog, &role) && crate::roles::is_superuser(catalog, env, &role) { role } else { env.user.clone() }
 }
 
 fn is_superuser(catalog: &Catalog, bootstrap: &str, role: &str) -> bool {
@@ -170,12 +168,13 @@ pub fn command_name(cmd: char) -> &'static str {
     }
 }
 
-/// The OID of a role (the bootstrap superuser is 10).
+/// The OID of a role a policy stores. The bootstrap superuser is 10, also when another role is logged
+/// in: it is the only one without a role row.
 pub fn role_oid(catalog: &Catalog, bootstrap: &str, role: &str) -> Oid {
     if role == bootstrap {
         return crate::catalog_views::SUPERUSER_OID;
     }
-    catalog.role(role).map(|r| r.oid).or_else(|| crate::catalog_views::predefined_role(role)).unwrap_or(0)
+    catalog.role(role).map(|r| r.oid).or_else(|| crate::catalog_views::predefined_role(role)).unwrap_or(crate::catalog_views::SUPERUSER_OID)
 }
 
 fn tag(t: &str) -> QueryResult {

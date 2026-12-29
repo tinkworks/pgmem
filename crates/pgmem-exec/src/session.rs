@@ -10,7 +10,7 @@ use pgmem_storage::activity::{BackendActivity, BackendState};
 use pgmem_storage::locks::TableLockMode;
 use pgmem_storage::{Database, Ending, Isolation, Txn, WaitLimits};
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -68,6 +68,8 @@ pub struct SessionEnv {
     pub stmt_start: i64,
     pub clock: Arc<dyn Clock>,
     pub user: String,
+    /// The names the bootstrap superuser logged in with ([`Database::superuser_logins`]).
+    pub superuser_logins: Arc<BTreeSet<String>>,
     pub database: String,
     pub settings: BTreeMap<String, String>,
     /// What RESET restores, where it differs from the built-in default: see
@@ -125,6 +127,7 @@ impl SessionEnv {
             stmt_start: now,
             clock,
             user: "pgmem".into(),
+            superuser_logins: Arc::default(),
             database: "pgmem".into(),
             settings: default_settings(),
             session_defaults: Arc::default(),
@@ -573,6 +576,7 @@ impl Session {
             stmt_start: self.clock.now_micros(),
             clock: Arc::clone(&self.clock),
             user: self.user.clone(),
+            superuser_logins: self.db.superuser_logins(),
             database: self.database.clone(),
             settings: self.settings.clone(),
             session_defaults: Arc::clone(&self.session_defaults),
@@ -757,7 +761,7 @@ impl Session {
                 &current.catalog
             }
         };
-        let env = SessionEnv { user: self.user.clone(), ..SessionEnv::detached() };
+        let env = SessionEnv { user: self.user.clone(), superuser_logins: self.db.superuser_logins(), ..SessionEnv::detached() };
         if !crate::roles::is_superuser(catalog, &env, &role) {
             no_usage = crate::roles::schemas_without_usage(catalog, &env, &role);
             entries.retain(|e| {

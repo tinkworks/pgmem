@@ -230,6 +230,8 @@ pub struct Database {
     notify: notify::NotifyHub,
     advisory: advisory::AdvisoryLocks,
     activity: activity::Activity,
+    /// See [`Database::superuser_logins`].
+    superuser_logins: Mutex<Arc<BTreeSet<String>>>,
     locks: Arc<locks::LockTable>,
     /// Who waits for whom, for deadlock detection.
     waits: wait::WaitGraph,
@@ -316,6 +318,7 @@ impl Database {
             notify: notify::NotifyHub::default(),
             advisory: advisory::AdvisoryLocks::default(),
             activity: activity::Activity::default(),
+            superuser_logins: Mutex::default(),
             locks,
             waits,
             idle: idle::IdleTimer::default(),
@@ -355,6 +358,13 @@ impl Database {
     /// Sets how the rows of an older snapshot are read by the newest catalog.
     pub fn set_row_reshape(&self, reshape: RowReshape) {
         let _ = self.row_reshape.set(reshape);
+    }
+
+    /// The names the bootstrap superuser logged in with ([`Txn::set_superuser_login`]), on this database or
+    /// the one it was copied from. It has no role in the catalog, so sessions of other roles know its name
+    /// only from here.
+    pub fn superuser_logins(&self) -> Arc<BTreeSet<String>> {
+        Arc::clone(&lock(&self.superuser_logins))
     }
 
     /// Registers a database name, allocating a stable server-local OID.
@@ -438,6 +448,7 @@ impl Database {
         state.later = lineage::Lineage::default();
         *fork.state.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(state);
         *lock(&fork.sequences) = lock(&self.sequences).clone();
+        *lock(&fork.superuser_logins) = self.superuser_logins();
         // Row ids only need to be unique within a database: continue after the source's.
         fork.next_row_id.store(self.next_row_id.load(Ordering::Relaxed), Ordering::Relaxed);
         fork.commit_seq.store(self.commit_seq.load(Ordering::SeqCst), Ordering::SeqCst);
@@ -636,6 +647,7 @@ impl Database {
             uncommitted_enum_types: HashSet::new(),
             uncommitted_enum_values: HashSet::new(),
             cache_resets: Vec::new(),
+            superuser_login: None,
         }
     }
 
@@ -958,6 +970,8 @@ pub struct Txn {
     uncommitted_enum_values: HashSet<Oid>,
     /// Expression-key caches to invalidate after this transaction publishes its changes.
     cache_resets: Vec<Oid>,
+    /// See [`Txn::set_superuser_login`].
+    superuser_login: Option<String>,
 }
 
 impl Txn {
@@ -1017,6 +1031,7 @@ impl Txn {
                 uncommitted_enum_types: self.uncommitted_enum_types.clone(),
                 uncommitted_enum_values: self.uncommitted_enum_values.clone(),
                 cache_resets: Vec::new(),
+                superuser_login: None,
             })
         });
         f(fork)
@@ -1116,6 +1131,13 @@ impl Txn {
         self.uncommitted_enum_types = std::mem::take(&mut fork.uncommitted_enum_types);
         self.uncommitted_enum_values = std::mem::take(&mut fork.uncommitted_enum_values);
         self.cache_resets.append(&mut fork.cache_resets);
+        self.superuser_login = fork.superuser_login.take().or(self.superuser_login.take());
+    }
+
+    /// Adds `name` to [`Database::superuser_logins`] when this transaction commits.
+    pub fn set_superuser_login(&mut self, name: &str) {
+        self.settle();
+        self.superuser_login = Some(name.to_owned());
     }
 
     /// Until [`Txn::thaw_reads`], reads see this transaction's changes as of now; writes and
@@ -1774,6 +1796,9 @@ impl Txn {
         // A rollback-to-savepoint may leave a harmless pending reset; only successful commits drain it.
         for table in self.cache_resets.drain(..) {
             db.clear_expr_keys(table);
+        }
+        if let Some(name) = self.superuser_login.take() {
+            Arc::make_mut(&mut lock(&db.superuser_logins)).insert(name);
         }
         let seq = db.commit_seq.fetch_add(1, Ordering::SeqCst) + 1;
         if self.isolation == Isolation::Serializable {
