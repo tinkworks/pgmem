@@ -25,6 +25,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - `pg_depend` has the enum or other user type that a view, constraint or default reads an untyped constant as in more places (#502): a literal in an operand of `UNION`, `INTERSECT` or `EXCEPT`, a `NULL`, and the missing `ELSE` of a `CASE`. `DROP TYPE` is then refused.
 - `CREATE SCHEMA` with elements (#612): a `GRANT` runs (it was `0A000`), also after a view. A temporary table is refused (`42P16`; it became a permanent one), and so are elements after `IF NOT EXISTS` (`0A000`) and an element that names another schema (`42P15`). The elements run in PostgreSQL's order: sequences, tables, views, indexes, grants. An index is only made on a table of the new schema. `CREATE` and `GRANT` are an alias only after `AS`.
 - `ALTER TABLE ... ALTER COLUMN ... TYPE` keeps the old type's conversions in `CHECK` constraints and index expressions with a `regtype`, `regcollation` or `regnamespace` constant of a user's object too (#631): `x >= 0 AND r <> 'mood'::regtype` of a `numeric` that becomes an `integer` prints with `(x)::numeric >= (0)::numeric`.
+- `COPY FROM` applies the modifier of a domain over an array to an array of that domain (#622): with `va` a domain over `varchar(3)[]`, a `va[]` column stored `{"{abcd}"}`; it fails with `22001`.
 
 ## [0.2.4] - 2026-12-29
 
