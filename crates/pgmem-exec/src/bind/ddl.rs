@@ -1055,21 +1055,18 @@ fn check_retyped_keys(catalog: &Catalog, def: &TableDef, slot: usize) -> SqlResu
 }
 
 /// Reads the CHECK constraints and index expressions of `def` that use column `slot`, whose type
-/// is about to change, again from what they print as, as Postgres makes them again: the conversions
-/// the old type needed stay (`x >= 0` of a numeric becomes `x >= (0)::numeric`).
-fn reread_expressions(catalog: &Catalog, def: &mut TableDef, slot: usize) {
-    let old = def.clone();
+/// changed, again from what they print as with the table as it was, `old`, as Postgres makes them again: the
+/// conversions the old type needed stay (`x >= 0` of a numeric becomes `x >= (0)::numeric`). One that lost none
+/// stays as it is written, which is what a child's constraint of the same name is compared with. A `reg*`
+/// constant prints as the name of its object on the current search path; `qualify_shared_in_table` stores its
+/// OID again.
+fn reread_expressions(catalog: &Catalog, old: &TableDef, def: &mut TableDef, slot: usize) {
+    let new = def.clone();
     let reread = |e: &mut ir::Expr| {
-        // One that names an object stored by OID stays as it is: what it prints as does not lead back.
-        let mut by_oid = false;
-        crate::stored_exprs::Stored::leaves(&mut e.clone(), &mut |leaf| {
-            if let pgmem_ir::Leaf::String(s) = leaf {
-                by_oid |= crate::reg::stored_oid(s).is_some();
-            }
-        });
-        if !by_oid
-            && crate::deparse::columns_read(catalog, &old, e).contains(&slot)
-            && let Some(read) = crate::deparse::reread(catalog, &old, e)
+        let prints = |e: &ir::Expr| crate::deparse::deparse_expr(catalog, &new, e).ok();
+        if crate::deparse::columns_read(catalog, old, e).contains(&slot)
+            && let Some(read) = crate::deparse::reread(catalog, old, e)
+            && prints(&read).is_none_or(|text| prints(e) != Some(text))
         {
             *e = read;
         }
@@ -1786,12 +1783,13 @@ pub fn bind_alter_table(
                 super::coerce_assignment(b, e, &ut, &t, typmod, column)?;
             }
             convert_column_default(b, &mut def.columns[slot], &t)?;
-            reread_expressions(b.catalog, &mut def, slot);
+            let old = def.clone();
             def.columns[slot].ty = t;
             def.columns[slot].typmod = typmod;
             def.columns[slot].typmod_unknown = false;
             def.columns[slot].ndims = ty.attndims();
             def.columns[slot].collation = collation;
+            reread_expressions(b.catalog, &old, &mut def, slot);
             // The column takes the new type's storage and compression defaults.
             def.columns[slot].storage = None;
             def.columns[slot].compression = None;
