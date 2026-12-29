@@ -274,7 +274,7 @@ impl Pair<'_> {
     /// whether it succeeded.
     fn case(&mut self, seed: u64, case: u64, ran: &mut dyn FnMut(bool)) -> Result<Option<Difference>, String> {
         let mut generator = Generator::new(Rng::for_case(seed, case));
-        let transaction = generator.chance(30);
+        let transaction = generator.begin();
         self.start(transaction)?;
         let mut done: Vec<Statement> = Vec::new();
         let mut queue = generator.setup();
@@ -378,18 +378,24 @@ struct Known {
     sql: Option<Regex>,
     postgres: Option<Regex>,
     pgmem: Option<Regex>,
+    /// Matches at least one of the two answers.
+    either: Option<Regex>,
 }
 
 impl Known {
     fn covers(&self, sql: &str, postgres: &str, pgmem: &str) -> bool {
         let fits = |pattern: &Option<Regex>, text: &str| pattern.as_ref().is_none_or(|p| p.is_match(text));
-        fits(&self.sql, sql) && fits(&self.postgres, postgres) && fits(&self.pgmem, pgmem)
+        fits(&self.sql, sql)
+            && fits(&self.postgres, postgres)
+            && fits(&self.pgmem, pgmem)
+            && (fits(&self.either, postgres) || fits(&self.either, pgmem))
     }
 }
 
-/// Reads the list: a `#ISSUE title` line, then indented `sql:`, `postgres:` and `pgmem:`
+/// Reads the list: a `#ISSUE title` line, then indented `sql:`, `postgres:`, `pgmem:` and `either:`
 /// patterns, at least two of them so that an entry can't hide unrelated bugs. `# ` starts a comment.
 fn parse_known(text: &str) -> Result<Vec<Known>, String> {
+    const FIELDS: &str = "expected `sql:`, `postgres:`, `pgmem:` or `either:`";
     let mut out: Vec<Known> = Vec::new();
     for (i, line) in text.lines().enumerate() {
         let bad = |what: &str| format!("{KNOWN}:{}: {what}", i + 1);
@@ -401,23 +407,24 @@ fn parse_known(text: &str) -> Result<Vec<Known>, String> {
             if issue.parse::<u32>().is_err() || rest.len() == issue.len() {
                 return Err(bad("expected `#ISSUE what differs`"));
             }
-            out.push(Known { line: i + 1, title: line.to_owned(), sql: None, postgres: None, pgmem: None });
+            out.push(Known { line: i + 1, title: line.to_owned(), sql: None, postgres: None, pgmem: None, either: None });
             continue;
         }
         let entry = out.last_mut().ok_or_else(|| bad("a pattern before the first `#ISSUE` line"))?;
-        let (field, pattern) = line.trim().split_once(": ").ok_or_else(|| bad("expected `sql:`, `postgres:` or `pgmem:`"))?;
+        let (field, pattern) = line.trim().split_once(": ").ok_or_else(|| bad(FIELDS))?;
         let slot = match field {
             "sql" => &mut entry.sql,
             "postgres" => &mut entry.postgres,
             "pgmem" => &mut entry.pgmem,
-            _ => return Err(bad("expected `sql:`, `postgres:` or `pgmem:`")),
+            "either" => &mut entry.either,
+            _ => return Err(bad(FIELDS)),
         };
         if slot.replace(Regex::new(pattern).map_err(|e| bad(&e.to_string()))?).is_some() {
             return Err(bad("a second pattern of one kind"));
         }
     }
     for k in &out {
-        if [&k.sql, &k.postgres, &k.pgmem].into_iter().flatten().count() < 2 {
+        if [&k.sql, &k.postgres, &k.pgmem, &k.either].into_iter().flatten().count() < 2 {
             return Err(format!("{KNOWN}:{}: {} needs two patterns", k.line, k.title));
         }
     }
@@ -526,6 +533,9 @@ mod tests {
         assert!(known[0].covers("SELECT chr(-1)", "error 22023 x", "error 54000 y"));
         assert!(!known[0].covers("SELECT ascii('a')", "error 22023 x", "error 54000 y"));
         assert!(!known[0].covers("SELECT chr(-1)", "error 22023 x", "1 rows"));
+        let either = parse_known("#7 one side shows it\n  sql: x\n  either: \\[\\]\n").expect("parse");
+        assert!(either[0].covers("x", "1 rows\n []", "1 rows\n 1") && either[0].covers("x", "1 rows\n 1", "1 rows\n []"));
+        assert!(!either[0].covers("x", "1 rows\n 1", "1 rows\n 2"));
         for bad in [
             "#? no issue\n  sql: a\n  pgmem: b\n",
             "#7\n  sql: a\n  pgmem: b\n",
@@ -568,6 +578,21 @@ mod tests {
         let (cut, first) = (rows("j:jsonb", &["1.50"]), rows("j:jsonb", &["[]"]));
         assert!(entry("SELECT x.j FROM t x ORDER BY 1, (x.j)::text LIMIT 1", &cut, &first).is_some_and(|t| t.starts_with("#465")));
         assert_eq!(entry("SELECT x.j FROM t x ORDER BY 1, (x.j)::text LIMIT 1", &cut, &rows("j:jsonb", &["2"])), None);
+
+        // Or keep it, where pgmem's leaves it out.
+        let sql = "SELECT x.j FROM t x ORDER BY 1 DESC, (COALESCE(x.j, '1.50'::jsonb))::text LIMIT 1";
+        assert!(entry(sql, &first, &cut).is_some_and(|t| t.starts_with("#465")));
+        assert_eq!(entry(sql, &rows("j:jsonb", &["2"]), &cut), None);
+        // An error or a crash is another bug, whatever rows PostgreSQL has.
+        let sorted = "SELECT x.j FROM t x ORDER BY 1, (x.j)::text";
+        assert_eq!(entry(sorted, &first, &panicked), None);
+        assert_eq!(entry(sorted, &first, &error("0A000", "not supported")), None);
+        // A sort of something else, and conditions that compare no jsonb.
+        assert_eq!(entry("SELECT x.arr::text FROM t x ORDER BY 1, (x.n)::text LIMIT 1", &first, &cut), None);
+        let ok = |n| Answer { expect: Expect::Ok, count: Some(n) };
+        assert_eq!(entry("DELETE FROM t WHERE (arr > '{}'::integer[])", &ok(0), &ok(5)), None);
+        assert_eq!(entry("DELETE FROM t WHERE (id BETWEEN 1 AND 2)", &ok(0), &ok(5)), None);
+        assert!(entry("DELETE FROM t WHERE (jsonb_strip_nulls('[]'::jsonb) > to_jsonb(d))", &ok(0), &ok(5)).is_some());
 
         // Bugs that were listed once, and are fixed.
         let typed = |columns: &str| rows(columns, &["x | 1"]);

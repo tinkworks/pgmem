@@ -1,16 +1,18 @@
 # Bugs that `pgmem-conformance --generate` finds in pgmem, compared with PostgreSQL 18: the issue
-# and what differs, then regular expressions for the statement and for each server's answer
-# (`error CODE message`, `ok, N rows`, or `N rows` with the columns and rows). The first entry whose
+# and what differs, then regular expressions for the statement (`sql:`), for a server's answer
+# (`postgres:`, `pgmem:`) and for at least one of the two (`either:`). An answer is
+# `error CODE message`, `ok, N rows`, or `N rows` with the columns and rows. The first entry whose
 # patterns all match takes a difference. Rows both answers have, and columns that agree, are left
 # out before matching. With the default seed an entry that matches nothing fails: delete it with the
 # fix. A new difference needs its own issue before it is listed. Keep the patterns as narrow as the
 # bug: what an entry matches by accident is a bug nobody hears of.
 
 #465 Jsonb ordering, in a sort: an empty top-level array sorts before null
-  sql: ORDER BY .*\((\w+\.j|jsonb_strip_nulls\(\w+\.j\))\)::text
+  sql: ORDER BY .*\((\w+\.j|(jsonb_\w+|to_jsonb)\(.*\)|COALESCE\(.*(\w+\.j|::jsonb|jsonb_\w+\().*\))\)::text
   postgres: rows
-  pgmem: in another order|\[\]|\bnull\b
+  pgmem: rows
+  either: in another order|\[\]|\bnull\b
 #465 Jsonb ordering, in a comparison: an empty top-level array sorts before null
-  sql: (::jsonb|\bj) (NOT )?(BETWEEN|[<>]=?) |( [<>]=?|BETWEEN) ('[^']*'::jsonb|\w+\.j\b)| [<>]=? '(1\.50|\[\]|null)'
-  postgres: rows|^error 2[23]
-  pgmem: rows|^error 2[23]
+  sql: (::jsonb|\bj) (NOT )?(BETWEEN|[<>]=?) |( [<>]=?|BETWEEN) ('[^']*'::jsonb|\w+\.j\b|to_jsonb\(|jsonb_\w+\()| [<>]=? '(1\.50|\[\]|null)'|BETWEEN \S+ AND '[^']*'::jsonb
+  postgres: rows|^error 2[123]
+  pgmem: rows|^error 2[123]

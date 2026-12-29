@@ -673,3 +673,47 @@ SELECT '5874897-12-31'::date + time '01:00'
 
 statement error 22008 date out of range for timestamp
 SELECT date_trunc('day', '5874897-12-31'::date)
+
+# to_char counts ISO years BC from 1, as it does years, and gives a century BC a sign
+query
+SELECT f, to_char('0044-03-15 BC'::timestamp, f), to_char('0001-01-01 BC'::timestamp, f), to_char('0101-06-01 BC'::timestamp, f), to_char('2024-12-30'::timestamp, f) FROM unnest(ARRAY['IYYY-IW', 'IYY', 'IY', 'I', 'FMIYYY', 'FMIYY', 'FMIY', 'CC', 'FMCC']) WITH ORDINALITY u(f, n) ORDER BY n
+----
+f:text | to_char:text | to_char:text | to_char:text | to_char:text
+IYYY-IW | 0044-11 | 0002-52 | 0101-22 | 2025-01
+IYY | 044 | 002 | 101 | 025
+IY | 44 | 02 | 01 | 25
+I | 4 | 2 | 1 | 5
+FMIYYY | 44 | 2 | 101 | 2025
+FMIYY | 44 | 2 | 101 | 25
+FMIY | 44 | 2 | 1 | 25
+CC | -01 | -01 | -02 | 21
+FMCC | -1 | -1 | -2 | 21
+
+query
+SELECT f, to_char('0044-03-15 BC'::timestamp, f), to_char('0002-01-01'::timestamp, f), to_char('2023-05-01'::timestamp, f) FROM unnest(ARRAY['IYYYth', 'IYYth', 'IYTH', 'Ith', 'CCth']) WITH ORDINALITY u(f, n) ORDER BY n
+----
+f:text | to_char:text | to_char:text | to_char:text
+IYYYth | 0044th | 0002nd | 2023rd
+IYYth | 044th | 002nd | 023rd
+IYTH | 44TH | 02ND | 23RD
+Ith | 4th | 2nd | 3rd
+CCth | -01st | 01st | 21st
+
+# An interval has no era: its years, ISO years and centuries are plain numbers from 0
+query
+SELECT f, to_char(interval '5 months', f), to_char(interval '11 months', f), to_char(interval '3 years 5 months', f), to_char(interval '250 years 5 months', f) FROM unnest(ARRAY['IYYY', 'IYY', 'IY', 'I', 'FMIYYY', 'IYYYth', 'YYYY', 'YYY', 'YY', 'Y', 'Y,YYY', 'CC', 'FMCC']) WITH ORDINALITY u(f, n) ORDER BY n
+----
+f:text | to_char:text | to_char:text | to_char:text | to_char:text
+IYYY | 0000 | 0000 | 0003 | 0250
+IYY | 000 | 000 | 003 | 250
+IY | 00 | 00 | 03 | 50
+I | 0 | 0 | 3 | 0
+FMIYYY | 0 | 0 | 3 | 250
+IYYYth | 0000th | 0000th | 0003rd | 0250th
+YYYY | 0000 | 0000 | 0003 | 0250
+YYY | 000 | 000 | 003 | 250
+YY | 00 | 00 | 03 | 50
+Y | 0 | 0 | 3 | 0
+Y,YYY | 0,000 | 0,000 | 0,003 | 0,250
+CC | 00 | 00 | 00 | 02
+FMCC | 0 | 0 | 0 | 2
