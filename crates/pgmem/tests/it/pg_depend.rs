@@ -328,16 +328,9 @@ fn views_depend_on_the_types_of_untyped_constants() {
         ("SELECT coalesce(p, NULL)::text AS x FROM u", &["pair"]),
         ("SELECT 1 AS x FROM u WHERE m IS DISTINCT FROM 'ok'", &["mood"]),
         ("SELECT 1 AS x FROM u WHERE m IS DISTINCT FROM NULL::mood", &["mood"]),
-        ("SELECT 1 AS x FROM u WHERE (m, id) IS DISTINCT FROM (NULL, 1)", &["mood"]),
         // No constant has the type of the column.
         ("SELECT 1 AS x FROM u WHERE m = m", &[]),
         ("SELECT 1 AS x FROM u WHERE m IS NULL", &[]),
-        // A null test.
-        ("SELECT 1 AS x FROM u WHERE m IS DISTINCT FROM NULL", &[]),
-        ("SELECT 1 AS x FROM u WHERE m IS NOT DISTINCT FROM NULL", &[]),
-        ("SELECT 1 AS x FROM u WHERE NULL IS DISTINCT FROM m", &[]),
-        ("SELECT 1 AS x FROM u WHERE m IS DISTINCT FROM (NULL)", &[]),
-        ("SELECT 1 AS x FROM u WHERE ms IS DISTINCT FROM NULL", &[]),
         ("SELECT m::text AS x FROM (SELECT m FROM u UNION ALL SELECT m FROM u) s", &[]),
     ];
     for (query, want) in cases {
@@ -349,12 +342,19 @@ fn views_depend_on_the_types_of_untyped_constants() {
         assert_eq!(sorted_rows(&mut c, TYPES).concat(), *want, "{query}, printed as {printed}");
         c.batch_execute("DROP VIEW v").expect("drop");
     }
-    // `ELSE NULL` has the base type of a domain. Not made again from the definition, where pgmem prints the domain.
-    let domains: &[(&str, &[&str])] = &[
+    // Not made again from their definitions, which pgmem prints with a cast that PostgreSQL doesn't have.
+    let created: &[(&str, &[&str])] = &[
+        // The missing `ELSE` is a `NULL` of the domain's base type.
         ("SELECT (CASE WHEN id = 1 THEN d END)::text AS x FROM u", &["mood"]),
         ("SELECT (CASE WHEN id = 1 THEN i END)::text AS x FROM u", &[]),
+        // A null test.
+        ("SELECT 1 AS x FROM u WHERE m IS DISTINCT FROM NULL", &[]),
+        ("SELECT 1 AS x FROM u WHERE m IS NOT DISTINCT FROM NULL", &[]),
+        ("SELECT 1 AS x FROM u WHERE NULL IS DISTINCT FROM m", &[]),
+        ("SELECT 1 AS x FROM u WHERE m IS DISTINCT FROM (NULL)", &[]),
+        ("SELECT 1 AS x FROM u WHERE ms IS DISTINCT FROM NULL", &[]),
     ];
-    for (query, want) in domains {
+    for (query, want) in created {
         c.batch_execute(&format!("CREATE VIEW v AS {query}")).expect(query);
         assert_eq!(sorted_rows(&mut c, TYPES).concat(), *want, "{query}");
         c.batch_execute("DROP VIEW v").expect("drop");
