@@ -344,12 +344,12 @@ impl Analyzer<'_> {
         for cte in &with.ctes {
             if with.recursive {
                 // The recursive term refers to the CTE itself: its columns come from the
-                // non-recursive term.
-                let mut first = &cte.query.body;
-                while let ir::SetExpr::SetOp { left, .. } = first {
-                    first = left;
-                }
-                let seed = self.query(&ir::Query::from_body(first.clone()), true);
+                // non-recursive term, the whole left side of the outermost operation.
+                let term = match &cte.query.body {
+                    ir::SetExpr::SetOp { left, .. } => left,
+                    body => body,
+                };
+                let seed = self.query(&ir::Query::from_body(term.clone()), true);
                 let cols = cte_cols(&seed, &cte.columns);
                 self.level().ctes.push(CteScope { name: cte.name.clone(), cols });
             }
@@ -582,6 +582,8 @@ impl Analyzer<'_> {
             ir::SetExpr::SetOp { op, all, left, right } => {
                 SetTree::Op { op: *op, all: *all, left: Box::new(self.set_tree(left)), right: Box::new(self.set_tree(right)) }
             }
+            // Parentheses alone make no subquery of a set operation (`transformSetOperationTree`).
+            ir::SetExpr::Query(q) if matches!(q.body, ir::SetExpr::SetOp { .. }) && is_bare(q) => self.set_tree(&q.body),
             ir::SetExpr::Query(q) => SetTree::Leaf(Box::new(self.query(q, true))),
             other => SetTree::Leaf(Box::new(self.query(&ir::Query::from_body(other.clone()), true))),
         }
@@ -1066,4 +1068,9 @@ fn cte_cols(q: &Query, aliases: &[String]) -> Vec<ScopeCol> {
     rename(&mut cols, aliases);
     cols.iter_mut().for_each(|c| c.real.clone_from(&c.name));
     cols
+}
+
+/// Whether `q` is its body alone, without a clause of its own.
+fn is_bare(q: &ir::Query) -> bool {
+    q.with.is_none() && q.order_by.is_empty() && q.limit.is_none() && q.offset.is_none() && q.locking.is_empty()
 }
