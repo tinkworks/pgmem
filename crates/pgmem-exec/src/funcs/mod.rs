@@ -105,8 +105,9 @@ pub fn ambiguous_function(name: &str, types: &[Type]) -> SqlError {
 }
 
 /// No best candidate among the operators `op` that take `l` and `r`.
-fn ambiguous_operator(op: &str, l: &Type, r: &Type) -> SqlError {
-    SqlError::new(code::AMBIGUOUS_FUNCTION, format!("operator is not unique: {} {op} {}", l.name(), r.name()))
+fn ambiguous_operator(op: &str, l: Option<&Type>, r: &Type) -> SqlError {
+    let left = l.map(|l| format!("{} ", l.name())).unwrap_or_default();
+    SqlError::new(code::AMBIGUOUS_FUNCTION, format!("operator is not unique: {left}{op} {}", r.name()))
         .with_hint("Could not choose a best candidate operator. You might need to add explicit type casts.")
 }
 
@@ -367,8 +368,10 @@ pub fn comparison_for(op: &str, t: &Type) -> Option<Func> {
 }
 
 fn comparable(t: &Type, op: &str) -> bool {
-    // json has no equality or ordering operators (jsonb does); aclitem has `=` alone.
-    !matches!(t, Type::Unknown | Type::Json) && (*t != Type::AclItem || op == "=")
+    // json has no equality or ordering operators (jsonb does); aclitem has `=` alone. A domain has
+    // its base type's.
+    let t = t.base();
+    !matches!(t, Type::Unknown | Type::Json) && (t != Type::AclItem || op == "=")
 }
 
 /// bpchar comparisons ignore trailing spaces (`bpchareq`, `bpcharlt`, ...).
@@ -569,6 +572,10 @@ fn resolve_base_unary(op: &str, t: &Type) -> SqlResult<Resolved> {
     if op == "!!" {
         return tsearch::resolve_not(&t.base());
     }
+    // `~` takes integers, bit strings, inet and macaddr, none of them preferred.
+    if op == "~" && *t == Type::Unknown {
+        return Err(ambiguous_operator(op, None, t));
+    }
     let t = if *t == Type::Unknown { Type::Numeric } else { t.base() };
     let ok = |func: Func| Ok(Resolved { func, args: vec![t.clone()], ret: t.clone() });
     match op {
@@ -588,7 +595,7 @@ fn resolve_base_unary(op: &str, t: &Type) -> SqlResult<Resolved> {
 pub fn resolve_binary(op: &str, l: &Type, r: &Type) -> SqlResult<Resolved> {
     resolve_base_binary(op, l, r).map_err(|e| match e.code {
         code::UNDEFINED_FUNCTION => no_operator(op, Some(l), r),
-        code::AMBIGUOUS_FUNCTION => ambiguous_operator(op, l, r),
+        code::AMBIGUOUS_FUNCTION => ambiguous_operator(op, Some(l), r),
         _ => e,
     })
 }
@@ -658,7 +665,7 @@ fn resolve_base_binary(op: &str, l: &Type, r: &Type) -> SqlResult<Resolved> {
         "+" | "-" | "*" | "/" | "%" => {
             let t = match (l, r) {
                 (Unknown, Unknown) => {
-                    return Err(ambiguous_operator(op, l, r));
+                    return Err(ambiguous_operator(op, Some(l), r));
                 }
                 (Unknown, t) | (t, Unknown) if t.is_numeric() => t.clone(),
                 _ => numeric_common(l, r).ok_or_else(|| no_operator(op, Some(l), r))?,
@@ -704,7 +711,7 @@ fn resolve_base_binary(op: &str, l: &Type, r: &Type) -> SqlResult<Resolved> {
             };
             res(func, t.clone(), t.clone(), t)
         }
-        "||" if concat_is_ambiguous(&declared_l, &declared_r) => Err(ambiguous_operator(op, &declared_l, &declared_r)),
+        "||" if concat_is_ambiguous(&declared_l, &declared_r) => Err(ambiguous_operator(op, Some(&declared_l), &declared_r)),
         "||" => match (l, r) {
             (Bytea, Bytea) => res(strict("||", op_concat), Bytea, Bytea, Bytea),
             (Array(_), _) | (_, Array(_)) => Err(no_operator(op, Some(l), r)),
