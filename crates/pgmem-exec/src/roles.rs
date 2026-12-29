@@ -41,7 +41,9 @@ pub(crate) fn resolve_role(catalog: &Catalog, env: &SessionEnv, name: &str) -> S
         "session_user" => env.user.clone(),
         other => other.to_owned(),
     };
-    if !role_exists(catalog, env, &n) {
+    // The owner of the SECURITY DEFINER function running exists, also when it is the bootstrap
+    // superuser, which has no role row, and another role is logged in.
+    if env.security_definer.as_deref() != Some(n.as_str()) && !role_exists(catalog, env, &n) {
         return Err(missing_role(&n));
     }
     Ok(n)

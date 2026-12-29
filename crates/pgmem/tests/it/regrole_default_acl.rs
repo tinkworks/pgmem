@@ -313,6 +313,33 @@ fn direct_login_reads_policies_as_the_owner() {
     drop_login_roles(&mut c);
 }
 
+/// In a SECURITY DEFINER function of the bootstrap superuser, AUTHORIZATION takes the owner, as
+/// CURRENT_USER and by name, when another role is logged in. A missing role is still refused.
+#[test]
+fn definer_function_creates_a_schema_for_the_bootstrap_superuser() {
+    let _lock = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (db, mut c) = setup();
+    drop_login_roles(&mut c);
+    c.batch_execute(
+        "CREATE ROLE itr_app LOGIN;
+         CREATE FUNCTION itr_mk(who text) RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS
+         $$ BEGIN EXECUTE 'CREATE SCHEMA itr_l AUTHORIZATION ' || who; END $$",
+    )
+    .expect("setup");
+    let me = text_value(&mut c, "SELECT quote_ident(current_user)").unwrap_or_default();
+    let mut app = login(&db, "itr_app");
+    for who in ["CURRENT_USER", "CURRENT_ROLE", me.as_str()] {
+        app.batch_execute(&format!("SELECT itr_mk('{who}')")).expect(who);
+        assert_eq!(rows(&mut c, "SELECT nspowner::regrole FROM pg_namespace WHERE nspname = 'itr_l'"), [["ME"]], "{who}");
+        c.batch_execute("DROP SCHEMA itr_l").expect("drop schema");
+    }
+    let e = expect_code(app.batch_execute("SELECT itr_mk('itr_nobody')"), "42704");
+    assert_eq!(message(&e), "role \"itr_nobody\" does not exist");
+    drop(app);
+    c.batch_execute("DROP FUNCTION itr_mk(text)").expect("drop function");
+    drop_login_roles(&mut c);
+}
+
 /// OWNER TO by another superuser than the one that created the object rewrites its ACL.
 #[test]
 fn another_superuser_changes_the_owner() {
