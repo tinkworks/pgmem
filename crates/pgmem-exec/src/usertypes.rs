@@ -233,9 +233,20 @@ pub(crate) fn qualify_functions(stmt: &mut pgmem_ir::Statement, catalog: &Catalo
 /// ([`ObjectName::stored_relation`](pgmem_ir::ObjectName::stored_relation)), as the current search path finds
 /// them.
 pub(crate) fn store_relations<S: crate::stored_exprs::Stored>(stored: &mut S, catalog: &Catalog) {
+    store_relations_except(stored, catalog, |_| false);
+}
+
+/// [`store_relations`], but the names that `hidden` holds for stay as they are: they stand for something else.
+pub(crate) fn store_relations_except<S: crate::stored_exprs::Stored>(
+    stored: &mut S,
+    catalog: &Catalog,
+    hidden: impl Fn(&pgmem_ir::ObjectName) -> bool,
+) {
     use crate::catalog_views::{FromRelation, from_relation};
     each_relation(stored, |name, _| {
-        if let Ok(Some(FromRelation::User(rel))) = from_relation(catalog, name) {
+        if !hidden(name)
+            && let Ok(Some(FromRelation::User(rel))) = from_relation(catalog, name)
+        {
             *name = pgmem_ir::ObjectName::stored_relation(rel.oid(), name.base(), crate::stored_names::columns_of(&rel));
         }
     });
