@@ -142,13 +142,14 @@ fn create_from_query(
     let search_path = binder.catalog.resolved_search_path();
     let mut stored = query.clone();
     crate::fielddeps::expand_stars(binder.catalog, &mut stored);
-    crate::usertypes::store_relations(&mut stored, binder.catalog);
+    // A transition table hides a table of its name.
+    crate::usertypes::store_relations_except(&mut stored, binder.catalog, crate::transition::is_visible);
     let types = if with_data && !matview {
         let mut planned = stored.clone();
         drop_null_arguments(&mut planned);
-        bind::stored_column_types(binder.catalog, &planned, &search_path, &bound.columns)
+        bind::stored_column_types(binder.catalog, &planned, &search_path, &bound.columns, &binder.transitions)
     } else {
-        bind::stored_column_types(binder.catalog, &stored, &search_path, &bound.columns)
+        bind::stored_column_types(binder.catalog, &stored, &search_path, &bound.columns, &binder.transitions)
     };
     let columns = query_columns(names, &bound.columns, types)?;
     crate::ownership::check_column_types(binder.catalog, env, &bound.columns)?;
