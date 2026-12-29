@@ -555,3 +555,69 @@ fn where_sees_the_modifier() {
         assert_eq!(copy_in(&mut c, &format!("COPY e FROM STDIN{options}"), rows).expect("copy"), 2, "{options}");
     }
 }
+
+/// The modifier of a domain over an array applies to an array of that domain, down to the innermost elements.
+#[test]
+fn modifiers_of_domains_over_arrays() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE DOMAIN va AS varchar(3)[];
+         CREATE DOMAIN va2 AS va;
+         CREATE DOMAIN vaa AS va[];
+         CREATE DOMAIN na AS numeric(5,1)[];
+         CREATE DOMAIN ca AS char(3)[];
+         CREATE DOMAIN ds AS interval day[];
+         CREATE TABLE t (v va[], v2 va2[], vaa vaa[], n na[], c ca[], d ds[])",
+    )
+    .expect("setup");
+    // Without the braces and quotes: pgmem prints elements that are arrays as inner dimensions (#547).
+    let bare = |column: &str| format!("translate({column}::text, '{{}}\"\\', '')");
+    for (column, value, stored) in [
+        ("n", r#"{"{1.26,2.34}","{123.45,NULL}"}"#, "1.3,2.3,123.5,NULL"),
+        ("n", r#"{"{{1.26,2.34},{3.46,4}}"}"#, "1.3,2.3,3.5,4.0"),
+        ("n", r#"{{"{1.26}","{2.34}"},{"{3.46}","{4}"}}"#, "1.3,2.3,3.5,4.0"),
+        ("n", r#"{"[2:3]={1.26,2.34}"}"#, "[2:3]=1.3,2.3"),
+        ("n", "{NULL}", "NULL"),
+        ("n", "{}", ""),
+        // Text input reads `\\` as one backslash. The quotes keep the blanks, which the modifier cuts.
+        ("v", r#"{"{\\"abc  \\"}"}"#, "abc"),
+        ("v2", r#"{"{\\"abc  \\"}"}"#, "abc"),
+        ("c", r#"{"{a}"}"#, "a  "),
+        ("d", r#"{"{1 day 2:00}"}"#, "1 day"),
+    ] {
+        c.batch_execute("TRUNCATE t").expect("truncate");
+        assert_eq!(copy_in(&mut c, &format!("COPY t ({column}) FROM STDIN"), &format!("{value}\n")).expect("copy"), 1, "{value}");
+        assert_eq!(texts(&mut c, &format!("SELECT {} FROM t", bare(column))), [[Some(stored.to_owned())]], "{value}");
+    }
+    for (column, value, code) in [
+        ("v", r#"{"{abcd}"}"#, "22001"),
+        ("v", r#"{{"{ab}"},{"{abcd}"}}"#, "22001"),
+        ("v2", r#"{"{abcd}"}"#, "22001"),
+        ("n", r#"{"{12345.6}"}"#, "22003"),
+    ] {
+        let e = expect_code(copy_in(&mut c, &format!("COPY t ({column}) FROM STDIN"), &format!("{value}\n")), code);
+        assert_eq!(copy_context(&e), Some(&*format!("COPY t, line 1, column {column}: \"{value}\"")));
+    }
+    expect_code(copy_in(&mut c, "COPY t (vaa) FROM STDIN", "{\"{\\\\\"{abcd}\\\\\"}\"}\n"), "22001");
+    // Binary input is cut the same way. The data names the element type by its OID.
+    let na = c.query_one("SELECT 'na'::regtype::oid", &[]).expect("oid").get::<_, u32>(0);
+    let array = |elem: u32, item: &[u8]| {
+        // One dimension, no nulls, the element type, one element from 1, its length.
+        let len = u32::try_from(item.len()).expect("length");
+        [1, 0, elem, 1, 1, len].iter().flat_map(|n| n.to_be_bytes()).chain(item.iter().copied()).collect::<Vec<u8>>()
+    };
+    // `numeric` 1.26: two digits, weight 0, positive, scale 2.
+    let digits: Vec<u8> = [2u16, 0, 0, 2, 1, 2600].iter().flat_map(|n| n.to_be_bytes()).collect();
+    let value = array(na, &array(1700, &digits));
+    let mut data = b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0\0\x01".to_vec();
+    data.extend(u32::try_from(value.len()).expect("length").to_be_bytes());
+    data.extend(value);
+    data.extend([0xff, 0xff]);
+    c.batch_execute("TRUNCATE t").expect("truncate");
+    assert_eq!(copy_in_bytes(&mut c, "COPY t (n) FROM STDIN (FORMAT binary)", &data).expect("binary"), 1);
+    assert_eq!(texts(&mut c, &format!("SELECT {} FROM t", bare("n"))), [[Some("1.3".to_owned())]]);
+    // ON_ERROR ignore skips a refused row, and WHERE sees the rounded value.
+    let rows = "{\"{12345.6}\"}\n{\"{1.26}\"}\n";
+    let sql = format!("COPY t (n) FROM STDIN (ON_ERROR ignore) WHERE {} = '1.3'", bare("n"));
+    assert_eq!(copy_in(&mut c, &sql, rows).expect("ignore"), 1);
+}

@@ -69,16 +69,37 @@ impl CopyColumn {
 
     /// Like the type's input function, cuts or rounds a value to the column's modifier, or refuses it:
     /// WHERE sees the value that would be stored.
-    ///
-    /// Not for elements that are arrays themselves (a domain over an array, `int2vector`): `cast_value_ctx`
-    /// takes them for inner dimensions.
     fn apply_modifier(&self, v: Value) -> SqlResult<Value> {
         if let Type::Array(elem) = &self.ty
             && matches!(elem.base(), Type::Array(_) | Type::Int2Vector | Type::OidVector)
         {
-            return Ok(v);
+            let (ty, typmod) = innermost(&self.ty, self.typmod);
+            return if typmod >= 0 { modify_innermost(v, &ty, typmod) } else { Ok(v) };
         }
         crate::cast::cast_value_ctx(v, &self.ty, self.typmod, false)
+    }
+}
+
+/// What is left of a type without its arrays and domains, and the modifier they give it.
+fn innermost(ty: &Type, typmod: i32) -> (Type, i32) {
+    match ty {
+        Type::Array(elem) => innermost(elem, typmod),
+        Type::Domain(oid) => match pgmem_types::usertype::domain_base(*oid) {
+            Some((base, own)) => innermost(&base, if typmod >= 0 { typmod } else { own }),
+            None => (ty.clone(), typmod),
+        },
+        _ => (ty.clone(), typmod),
+    }
+}
+
+/// Applies a modifier to the innermost elements of an array whose elements are arrays themselves (a domain
+/// over an array). `cast_value_ctx` takes those for inner dimensions, and drops the bounds they have.
+fn modify_innermost(v: Value, ty: &Type, typmod: i32) -> SqlResult<Value> {
+    let all = |items: Vec<Value>| items.into_iter().map(|i| modify_innermost(i, ty, typmod)).collect::<SqlResult<Vec<_>>>();
+    match v {
+        Value::Array(items) => all(items).map(Value::Array),
+        Value::BoundedArray(lower, items) => Ok(Value::BoundedArray(lower, all(items)?)),
+        v => crate::cast::cast_value_ctx(v, ty, typmod, false),
     }
 }
 
