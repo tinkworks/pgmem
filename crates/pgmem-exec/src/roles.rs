@@ -27,7 +27,17 @@ pub fn current_role(env: &SessionEnv) -> String {
 }
 
 pub fn role_exists(catalog: &Catalog, env: &SessionEnv, name: &str) -> bool {
-    name == env.user || catalog.role(name).is_some() || crate::catalog_views::predefined_role(name).is_some()
+    name == env.user
+        || catalog.role(name).is_some()
+        || crate::catalog_views::predefined_role(name).is_some()
+        || is_other_bootstrap(catalog, env, name)
+}
+
+/// Whether `name` is the bootstrap superuser, in a session of a role that has a row. The bootstrap
+/// superuser's own session knows it by its login name alone: a client that logged in under a name
+/// before `CREATE ROLE` made it one did not take the name.
+fn is_other_bootstrap(catalog: &Catalog, env: &SessionEnv, name: &str) -> bool {
+    env.superuser_logins.contains(name) && is_bootstrap(catalog, name) && !is_bootstrap(catalog, &env.user)
 }
 
 fn missing_role(name: &str) -> SqlError {
@@ -52,9 +62,13 @@ pub(crate) fn resolve_role(catalog: &Catalog, env: &SessionEnv, name: &str) -> S
 pub fn is_superuser(catalog: &Catalog, env: &SessionEnv, role: &str) -> bool {
     match catalog.role(role) {
         Some(r) => r.superuser,
-        // The bootstrap superuser has no role row: it is the session user, or the owner of the
-        // SECURITY DEFINER function a session of another role runs.
-        None => role == env.user || (env.security_definer.as_deref() == Some(role) && is_bootstrap(catalog, role)),
+        // The bootstrap superuser has no role row: it is the session user, a name it logged in with, or
+        // the owner of the SECURITY DEFINER function a session of another role runs.
+        None => {
+            role == env.user
+                || is_other_bootstrap(catalog, env, role)
+                || (env.security_definer.as_deref() == Some(role) && is_bootstrap(catalog, role))
+        }
     }
 }
 
@@ -403,6 +417,11 @@ pub(crate) fn create_role(name: &str, o: &ir::RoleOptions, if_not_exists: bool, 
         if !role_exists(txn.catalog(), env, r) {
             return Err(missing_role(r));
         }
+    }
+    // Any login name connects, also one whose role is yet to be created: only a session that creates a
+    // role shows that its name is the bootstrap superuser's.
+    if is_bootstrap(txn.catalog(), &env.user) {
+        txn.set_superuser_login(&env.user);
     }
     let oid = txn.catalog_mut().alloc_oid();
     let mut role = RoleDef::new(oid, name);
