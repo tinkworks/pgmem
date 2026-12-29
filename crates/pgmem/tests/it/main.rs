@@ -54,6 +54,7 @@ mod deferred_triggers;
 mod delete;
 mod deparse_shapes;
 mod derived_table;
+mod describe_columns;
 mod distinct;
 mod distinct_on;
 mod dml_scaling;

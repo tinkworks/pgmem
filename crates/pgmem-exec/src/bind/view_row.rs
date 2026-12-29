@@ -101,22 +101,6 @@ impl Scope {
     pub(super) fn row_width(&self) -> usize {
         self.cols.iter().position(|c| c.stands_for.is_some()).unwrap_or(self.cols.len())
     }
-
-    /// The column that `parts` name here, if one that stands for an expression.
-    pub(super) fn view_column(&self, parts: &[String]) -> Option<&ScopeCol> {
-        let (name, qualifier) = match parts {
-            [n] => (n, None),
-            [.., q, n] => (n, Some(q)),
-            [] => return None,
-        };
-        let named = |c: &&ScopeCol| {
-            c.stands_for.is_some()
-                && !c.dropped
-                && c.name == *name
-                && qualifier.map_or(!c.hidden_unqualified, |q| c.qualifier.as_ref() == Some(q))
-        };
-        self.cols.iter().find(named)
-    }
 }
 
 /// The columns of `root` in the row of `table`, that table or a child of it, and the system columns.

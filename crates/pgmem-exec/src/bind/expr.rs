@@ -1,6 +1,7 @@
 //! Expression binding.
 
 use super::collate::Collation;
+use super::describe::{Described, converted_typmod, whole_row_item};
 use super::{Binder, Clause, Ctx, Level, agg_misuse, resolve_cast_type, resolve_type_name, window_misuse};
 use crate::cast::{CoercionContext, cast_context, cast_value, cast_value_ctx};
 use crate::collation::{self, Linguistic};
@@ -224,7 +225,7 @@ fn merged_column(e: Expr, ty: &Type, ctx: &Ctx) -> Expr {
     }
     // Grouping by the cast is not grouping by the column, which another merged column may read.
     match e {
-        Expr::Col(i) if cols[i].known_typmod().is_some_and(|m| m >= 0) && cols.iter().any(|c| c.merged.is_some()) => without_typmod(e, ty),
+        Expr::Col(i) if cols[i].typmod >= 0 && cols.iter().any(|c| c.merged.is_some()) => without_typmod(e, ty),
         e => e,
     }
 }
@@ -663,6 +664,7 @@ impl Binder<'_> {
         let siblings = self.collation.replace(Collation::None);
         let bound = self.bind_node(e, ctx);
         self.leave_node(e, bound.as_ref().map_or(&Type::Unknown, |(_, t)| t), siblings);
+        self.leave_described(e);
         bound
     }
 
@@ -670,35 +672,6 @@ impl Binder<'_> {
     pub(crate) fn bind_with_collation(&self, e: &ir::Expr, ctx: &Ctx) -> SqlResult<(Bound, Collation)> {
         let bound = self.bind_expr(e, ctx)?;
         Ok((bound, self.last_collation.get()))
-    }
-
-    /// `exprTypmod` of `e`, which was written as `written`, if known. For a column see `OutCol::read_from`.
-    pub(super) fn expr_typmod(&self, written: &ir::Expr, e: &Expr) -> Option<i32> {
-        match written {
-            ir::Expr::Collate { expr, .. } => self.expr_typmod(expr, e),
-            ir::Expr::Cast { ty, .. } => resolve_cast_type(self.catalog, ty).ok().map(|(_, typmod)| typmod),
-            ir::Expr::TypedString { ty, .. } => {
-                resolve_type_name(self.catalog, ty).ok().filter(|(t, _)| *t != Type::Interval).map(|(_, typmod)| typmod)
-            }
-            ir::Expr::Literal(_) => Some(-1),
-            // Of an enclosing query, or generated.
-            ir::Expr::Column(_) => None,
-            _ => match e {
-                Expr::Const(_)
-                | Expr::Cast { .. }
-                | Expr::Col(_)
-                | Expr::Outer { .. }
-                | Expr::Case { .. }
-                | Expr::Coalesce(_)
-                | Expr::MinMax { .. }
-                | Expr::NullIf(..)
-                | Expr::Subquery { .. }
-                | Expr::Array(_)
-                | Expr::Subscript { .. }
-                | Expr::Field { .. } => None,
-                _ => Some(-1),
-            },
-        }
     }
 
     fn bind_node(&self, e: &ir::Expr, ctx: &Ctx) -> SqlResult<Bound> {
@@ -735,6 +708,7 @@ impl Binder<'_> {
             }
             ir::Expr::TypedString { ty, value } => {
                 let (t, typmod) = resolve_type_name(self.catalog, ty)?;
+                self.described.set(Described::computed(typmod));
                 if resolved_at_run_time(&t) {
                     check_reg_constant(self, self.constant_text(value, &t), &t)?;
                     let e = Expr::Cast {
@@ -844,11 +818,12 @@ impl Binder<'_> {
                     return Err(SqlError::new(code::INDETERMINATE_DATATYPE, "cannot determine type of empty array")
                         .with_hint("Explicitly cast to the desired type, for example ARRAY[]::integer[]."));
                 }
-                let bound = items.iter().map(|i| self.bind_expr(i, ctx)).collect::<SqlResult<Vec<_>>>()?;
+                let (bound, typmods) = self.bind_parts(items, ctx)?;
                 let types: Vec<Type> = bound.iter().map(|(_, t)| t.clone()).collect();
                 let t = common_of_exprs(&types, "ARRAY", super::expr_ref(e), &items.iter().collect::<Vec<_>>())?;
                 let items =
                     bound.into_iter().map(|(e, et)| coerce(self, e, &et, &t, CoercionContext::Implicit)).collect::<SqlResult<Vec<_>>>()?;
+                self.described.set(Described::computed(converted_typmod(&t, types.iter().zip(typmods))));
                 // ARRAY[ARRAY[...], ...] builds a multidimensional array of the same type.
                 let ty = if matches!(t, Type::Array(_)) { t } else { Type::array_of(t) };
                 Ok((fold(Expr::Array(items)), ty))
@@ -864,7 +839,10 @@ impl Binder<'_> {
                 self.note_field(&t, field);
                 self.note_field_collation(&t, field);
                 self.note_attribute(&t, field);
-                select_field(e, &t, field)
+                let item = whole_row_item(&e);
+                let bound = select_field(e, &t, field)?;
+                self.described.set(self.describe_field(item.as_deref(), &t, field, &bound.0, ctx));
+                Ok(bound)
             }
             ir::Expr::Collate { expr, collation } => self.bind_collate(expr, collation, ctx),
             ir::Expr::AtTimeZone { expr, zone } => {
@@ -932,6 +910,7 @@ impl Binder<'_> {
     }
 
     fn bind_column(&self, parts: &[String], ctx: &Ctx) -> SqlResult<Bound> {
+        self.described.set(Described::default());
         let (qualifier, name) = match parts {
             [n] => (None, n.as_str()),
             [q, n] => (Some(q.as_str()), n.as_str()),
@@ -984,6 +963,7 @@ impl Binder<'_> {
                 ctx.note_outer_reference(depth);
                 let e = self.column_expr(scope, i, depth)?;
                 self.note_column_collation(&scope.cols[i]);
+                self.described.set(scope.cols[i].described());
                 return Ok((e, t));
             }
         }
@@ -1093,7 +1073,9 @@ impl Binder<'_> {
         let whole = Some(Box::new(crate::plan::WholeRow { item: name.to_owned(), present }));
         let table = cols.first().map(|c| c.table_oid).filter(|&t| t != 0 && cols.iter().all(|c| c.table_oid == t));
         let table = table.and_then(|t| self.catalog.table_by_oid(t)).filter(|t| t.live_columns().count() == cols.len());
-        Ok(match table.map(|t| t.oid).or_else(|| self.whole_view(&cols)) {
+        let relation = table.map(|t| t.oid).or_else(|| self.whole_view(&cols));
+        self.described.set(Described { typmod: -1, origin: (relation.unwrap_or(0), 0) });
+        Ok(match relation {
             Some(relation) => {
                 let oid = crate::catalog_views::rowtype_oid_of(relation);
                 (Expr::Row { fields, types, type_oid: oid, whole }, Type::Composite(oid))
@@ -1416,6 +1398,7 @@ impl Binder<'_> {
     ) -> SqlResult<Bound> {
         let mut conds = Vec::with_capacity(whens.len());
         let mut results = Vec::with_capacity(whens.len() + 1);
+        let mut typmods = Vec::with_capacity(whens.len() + 1);
         for (w, t) in whens {
             let cond = match operand {
                 Some(op) => self.apart(|| self.bind_binary("=", op, w, ctx))?.0,
@@ -1423,18 +1406,24 @@ impl Binder<'_> {
             };
             conds.push(cond);
             results.push(self.bind_expr(t, ctx)?);
+            typmods.push(self.described.get().typmod);
         }
         let else_bound = else_result.map(|e| self.bind_expr(e, ctx)).transpose()?;
+        typmods.insert(0, self.described.get().typmod);
         // Postgres considers the ELSE result first (it heads transformCaseExpr's list).
         let mut types: Vec<Type> = else_bound.iter().map(|(_, t)| t.clone()).collect();
         types.extend(results.iter().map(|(_, t)| t.clone()));
         let branches: Vec<&ir::Expr> = else_result.into_iter().chain(whens.iter().map(|(_, t)| t)).collect();
         let t = common_of_exprs(&types, "CASE", super::expr_ref(node), &branches)?;
+        // Without an ELSE, the result can be a NULL, which has no modifier.
+        let result_types = else_bound.iter().chain(&results).map(|(_, t)| t);
+        let typmod = if else_bound.is_some() { converted_typmod(&t, result_types.zip(typmods)) } else { -1 };
         let mut out_whens = Vec::new();
         for (c, (r, rt)) in conds.into_iter().zip(results) {
             out_whens.push((c, coerce(self, r, &rt, &t, CoercionContext::Implicit)?));
         }
         let else_expr = else_bound.map(|(e, et)| coerce(self, e, &et, &t, CoercionContext::Implicit)).transpose()?;
+        self.described.set(Described::computed(typmod));
         Ok((Expr::Case { operand: None, whens: out_whens, else_result: else_expr.map(Box::new) }, t))
     }
 
@@ -1444,11 +1433,14 @@ impl Binder<'_> {
             && items.is_empty()
             && matches!(t, Type::Array(_))
         {
+            self.described.set(Described::computed(typmod));
             return Ok((Expr::Const(Value::Array(Vec::new())), t));
         }
-        let (e, et) = match (expr, t.base()) {
-            (ir::Expr::Array(items), Type::Array(element)) => self.bind_array_of(items, &element, typmod, ctx)?,
-            _ => self.bind_expr(expr, ctx)?,
+        let ((e, et), described) = match (expr, t.base()) {
+            (ir::Expr::Array(items), Type::Array(element)) => {
+                (self.bind_array_of(items, &element, typmod, ctx)?, Described::computed(typmod))
+            }
+            _ => (self.bind_expr(expr, ctx)?, self.described.get()),
         };
         if et != Type::Unknown
             && cast_context(&et, &t).is_none()
@@ -1457,8 +1449,15 @@ impl Binder<'_> {
             return Err(SqlError::cannot_coerce(&et.name(), &t.name()));
         }
         let out = coerce_inner(self, e, &et, &t, typmod, CoercionContext::Explicit, true)?;
+        self.described.set(described.cast(&et, &t, typmod));
         // A cast always produces the target type even when no conversion was needed.
         Ok((if typmod < 0 { merged_column(out, &t, ctx) } else { out }, t))
+    }
+
+    /// Binds `items`, whose common type is that of the node they are parts of, with their type modifiers.
+    fn bind_parts(&self, items: &[ir::Expr], ctx: &Ctx) -> SqlResult<(Vec<Bound>, Vec<i32>)> {
+        let part = |i| Ok((self.bind_expr(i, ctx)?, self.described.get().typmod));
+        Ok(items.iter().map(part).collect::<SqlResult<Vec<_>>>()?.into_iter().unzip())
     }
 
     /// `ARRAY[items]::element[]`: each item is cast to the element type on its own
@@ -1576,7 +1575,7 @@ impl Binder<'_> {
         if f.star {
             return Err(SqlError::syntax(format!("{name}(*) specified, but {name} is not an aggregate function")));
         }
-        let mut bound = f.args.iter().map(|a| self.bind_expr(a, ctx)).collect::<SqlResult<Vec<_>>>()?;
+        let (mut bound, typmods) = self.bind_parts(&f.args, ctx)?;
         // A user VARIADIC function takes the array as it is.
         if f.variadic
             && matches!(bound.last(), Some((_, Type::Array(_) | Type::Unknown)))
@@ -1633,6 +1632,7 @@ impl Binder<'_> {
                 let t = common_of_exprs(&types, &name.to_ascii_uppercase(), super::call_ref(f), &f.args.iter().collect::<Vec<_>>())?;
                 let args =
                     bound.into_iter().map(|(e, et)| coerce(self, e, &et, &t, CoercionContext::Implicit)).collect::<SqlResult<Vec<_>>>()?;
+                self.described.set(Described::computed(converted_typmod(&t, types.iter().zip(typmods))));
                 let e = match name {
                     "coalesce" => Expr::Coalesce(args),
                     _ if let Some(order) = Linguistic::of(self.collation.get(), &t) => {
@@ -1654,12 +1654,16 @@ impl Binder<'_> {
                 let t = funcs::comparison_type(&at, &bt).ok_or_else(|| funcs::no_operator("=", Some(&at), &bt))?;
                 if t == Type::Record {
                     // The result keeps the first row's own type.
+                    self.described.set(Described::default());
                     return Ok((Expr::NullIf(Box::new(a), Box::new(b)), at));
                 }
                 // The result has the type of `=`'s left operand, and varchars are compared as text.
                 let t = if matches!(t.base(), Type::Unknown | Type::Varchar) { Type::Text } else { t };
                 let a = coerce_operand(self, a, &at, &t)?;
                 let b = coerce_operand(self, b, &bt, &t)?;
+                // The first operand as `=` takes it, which is text for a varchar.
+                let typmod = typmods.first().copied().filter(|_| at == t && t != Type::Varchar);
+                self.described.set(Described::computed(typmod.unwrap_or(-1)));
                 return Ok((Expr::NullIf(Box::new(a), Box::new(b)), t));
             }
             "pg_collation_for" if bound.len() == 1 => {
@@ -2395,6 +2399,7 @@ impl Binder<'_> {
         }
         chain.reverse();
         let (mut base, t) = self.bind_expr(cur, ctx)?;
+        let typmod = self.described.get().typmod;
         if t == Type::Jsonb {
             for index in chain {
                 let ir::Subscript::Index(i) = index else {
@@ -2413,6 +2418,7 @@ impl Binder<'_> {
                 let func = funcs::lenient("jsonb_subscript", |a, _| crate::funcs::json::subscript(&a[0], &a[1]));
                 base = Expr::Call { func, args: vec![base, k] };
             }
+            self.described.set(Described::default());
             return Ok((base, Type::Jsonb));
         }
         let zero_based = matches!(t, Type::Int2Vector | Type::OidVector);
@@ -2452,6 +2458,8 @@ impl Binder<'_> {
                 },
             });
         }
+        // An element has the array's modifier.
+        self.described.set(Described::computed(typmod));
         let ty = if slice { t.clone() } else { elem };
         Ok((Expr::Subscript { expr: Box::new(base), subs, slice }, ty))
     }
@@ -2547,6 +2555,7 @@ impl Binder<'_> {
         }
         let column = &bound.columns[0];
         self.collation.set(Collation::of_column(column.collation, &column.ty));
+        self.described.set(Described::computed(column.typmod));
         Ok(Sublink { ty: column.ty.clone(), plan: bound.rel, correlated, names })
     }
 }

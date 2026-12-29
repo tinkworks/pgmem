@@ -351,8 +351,8 @@ pub struct Column {
     pub type_name: String,
     /// The type modifier (`-1` for none), e.g. `numeric(10,2)`'s.
     pub typmod: i32,
-    /// The source table's OID and the column's attribute number, when the column is a plain
-    /// table column (else 0).
+    /// The source table's or view's OID and the column's attribute number, when the column is a
+    /// plain one of it, also through subqueries and `WITH` queries (else 0).
     pub table_oid: u32,
     pub attnum: i16,
 }
