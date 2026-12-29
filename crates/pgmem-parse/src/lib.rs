@@ -2440,7 +2440,7 @@ fn after_delete(sql: &str, failed: Option<sqlparser::tokenizer::Location>) -> Op
         match &read[before].token {
             Token::Period | Token::Comma => first = before,
             Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("DELETE") => {
-                // Lists with commas follow other DELETEs too: `REFERENCES u ON DELETE CASCADE, 5`.
+                // A list with commas follows other uses of DELETE too: `REFERENCES u ON DELETE CASCADE, 5`.
                 if in_list && !starts_statement(before.checked_sub(1).map(|k| &read[k].token)) {
                     return None;
                 }
