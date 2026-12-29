@@ -596,8 +596,23 @@ fn call_trigger(f: &FunctionDef, call: &TriggerCall, exec: &mut Exec) -> SqlResu
 pub enum Deferred {
     /// The check of a deferred constraint over the rows the transaction wrote to its table.
     Check { table: Oid, constraint: String },
+    /// The check of a deferred foreign key after a statement on the table it references.
+    Referenced(Arc<ReferencedKeys>),
     /// A deferred constraint trigger, for one row.
     Trigger(Arc<DeferredEvent>),
+}
+
+/// Keys that a statement took from the table a deferred foreign key references
+/// (`RI_FKey_noaction_del`, `RI_FKey_noaction_upd`).
+#[derive(Debug, PartialEq)]
+pub struct ReferencedKeys {
+    /// The referencing table, and the foreign key's name there.
+    pub child: Oid,
+    pub constraint: String,
+    /// The referenced table, and the partition of it that the rows were in, or itself.
+    pub table: Oid,
+    pub leaf: Oid,
+    pub keys: Vec<Vec<Value>>,
 }
 
 /// An event of a deferred constraint trigger (`AfterTriggerEventData`). Its WHEN condition held
