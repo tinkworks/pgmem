@@ -25,7 +25,7 @@ pub(crate) fn create_view(cv: &ir::CreateView, txn: &mut Txn, binder: &Binder, e
             if def.columns.len() < old.columns.len() {
                 return Err(SqlError::new(code::INVALID_TABLE_DEFINITION, "cannot drop columns from view"));
             }
-            for (i, (old_name, (old_ty, _))) in old.columns.iter().zip(&old.column_types).enumerate() {
+            for (i, (old_name, old_type)) in old.columns.iter().zip(&old.column_types).enumerate() {
                 if def.columns[i] != *old_name {
                     return Err(SqlError::new(
                         code::INVALID_TABLE_DEFINITION,
@@ -33,12 +33,13 @@ pub(crate) fn create_view(cv: &ir::CreateView, txn: &mut Txn, binder: &Binder, e
                     )
                     .with_hint("Use ALTER VIEW ... RENAME COLUMN ... to change name of view column instead."));
                 }
-                if let Some((new_ty, _)) = def.column_types.get(i)
-                    && new_ty != old_ty
+                if let Some(new_type) = def.column_types.get(i)
+                    && new_type != old_type
                 {
+                    let name = |(ty, typmod): &(pgmem_types::Type, i32)| crate::deparse::format_type(ty, *typmod);
                     return Err(SqlError::new(
                         code::INVALID_TABLE_DEFINITION,
-                        format!("cannot change data type of view column \"{old_name}\" from {} to {}", old_ty.name(), new_ty.name()),
+                        format!("cannot change data type of view column \"{old_name}\" from {} to {}", name(old_type), name(new_type)),
                     ));
                 }
             }
@@ -60,23 +61,59 @@ pub(crate) fn create_view(cv: &ir::CreateView, txn: &mut Txn, binder: &Binder, e
 }
 
 /// The columns a CREATE TABLE AS / materialized view gets from its query: named by `names`
-/// first, then by the query; unknown-typed literals become text.
-fn query_columns(names: &[String], bound: &[crate::plan::OutCol]) -> SqlResult<Vec<ColumnDef>> {
+/// first, then by the query, with the `types` that `stored_column_types` gives them.
+fn query_columns(names: &[String], bound: &[crate::plan::OutCol], types: Vec<(pgmem_types::Type, i32)>) -> SqlResult<Vec<ColumnDef>> {
     if names.len() > bound.len() {
         return Err(SqlError::syntax("too many column names were specified"));
     }
     let mut columns: Vec<ColumnDef> = Vec::with_capacity(bound.len());
-    for (i, c) in bound.iter().enumerate() {
-        let ty = if c.ty == pgmem_types::Type::Unknown { pgmem_types::Type::Text } else { c.ty.clone() };
+    for (i, (c, (ty, typmod))) in bound.iter().zip(types).enumerate() {
         let name = names.get(i).cloned().unwrap_or_else(|| c.name.clone());
         if columns.iter().any(|x| x.name == name) {
             return Err(SqlError::new(code::DUPLICATE_COLUMN, format!("column \"{name}\" specified more than once")));
         }
         let mut col = ColumnDef::new(name, ty);
-        col.typmod = c.typmod;
+        col.typmod = typmod;
         columns.push(col);
     }
     Ok(columns)
+}
+
+/// Leaves the constant NULLs out of each `COALESCE` that makes a column of `query`. PostgreSQL's planner
+/// does, and `CREATE TABLE AS` with data takes the columns' type modifiers from the plan: `COALESCE(k, NULL)`
+/// keeps the length of `k` there, but not in a view, a materialized view or `WITH NO DATA`.
+fn drop_null_arguments(query: &mut ir::Query) {
+    fn is_null(e: &ir::Expr) -> bool {
+        match e {
+            ir::Expr::Literal(ir::Literal::Null) => true,
+            ir::Expr::Cast { expr, .. } => is_null(expr),
+            _ => false,
+        }
+    }
+    fn simplify(e: &mut ir::Expr) {
+        match e {
+            ir::Expr::Function(call) if matches!(call.name.0.as_slice(), [name] if name == "coalesce") => {
+                if !call.args.iter().all(is_null) {
+                    call.args.retain(|a| !is_null(a));
+                }
+                call.args.iter_mut().for_each(simplify);
+            }
+            ir::Expr::Case { whens, else_result, .. } => {
+                whens.iter_mut().for_each(|(_, result)| simplify(result));
+                if let Some(e) = else_result {
+                    simplify(e);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let ir::SetExpr::Select(select) = &mut query.body {
+        for item in &mut select.projection {
+            if let ir::SelectItem::Expr { expr, .. } = item {
+                simplify(expr);
+            }
+        }
+    }
 }
 
 /// Creates the table for a query result and fills it (`with_data`); returns the row count.
@@ -101,17 +138,24 @@ fn create_from_query(
     if matview && let Some(name) = binder.transition_read.borrow().as_ref() {
         return Err(SqlError::feature_not_supported(format!("transition table \"{name}\" cannot be referenced in a persistent object")));
     }
-    let columns = query_columns(names, &bound.columns)?;
+    let search_path = binder.catalog.resolved_search_path();
+    let mut stored = query.clone();
+    crate::fielddeps::expand_stars(binder.catalog, &mut stored);
+    crate::usertypes::store_relations(&mut stored, binder.catalog);
+    let types = if with_data && !matview {
+        let mut planned = stored.clone();
+        drop_null_arguments(&mut planned);
+        bind::stored_column_types(binder.catalog, &planned, &search_path, &bound.columns)
+    } else {
+        bind::stored_column_types(binder.catalog, &stored, &search_path, &bound.columns)
+    };
+    let columns = query_columns(names, &bound.columns, types)?;
     crate::ownership::check_column_types(binder.catalog, env, &bound.columns)?;
     let rows = if with_data { run(&bound.rel, &EvalCtx::new(txn, &[], env, state))? } else { Vec::new() };
     let oid = txn.catalog_mut().alloc_oid();
     let matview = if matview {
-        let search_path = binder.catalog.resolved_search_path();
-        let mut query = query.clone();
-        crate::fielddeps::expand_stars(binder.catalog, &mut query);
-        crate::usertypes::store_relations(&mut query, binder.catalog);
-        let constants = crate::enum_labels::store_reg_constants(binder.catalog, &mut query)?;
-        Some(Box::new(MatView { query, constants, search_path, populated: with_data }))
+        let constants = crate::enum_labels::store_reg_constants(binder.catalog, &mut stored)?;
+        Some(Box::new(MatView { query: stored, constants, search_path, populated: with_data }))
     } else {
         None
     };

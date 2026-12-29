@@ -135,6 +135,11 @@ fn coerce_inner(b: &Binder, mut e: Expr, from: &Type, to: &Type, typmod: i32, co
     if let Some(cast) = crate::usercast::find(b.catalog, from, to, context) {
         b.note_cast(&cast);
         e = apply_user_cast(e, &cast, to, typmod, context);
+        // A function with a second argument gets the length or precision; after any other conversion it
+        // is applied to the result (`coerce_type_typmod`).
+        if typmod >= 0 && (cast.function.is_none() || cast.function_args < 2) {
+            e = Expr::Cast { expr: Box::new(e), to: to.clone(), typmod, explicit, total: false };
+        }
         return Ok(e);
     }
     if let Type::Composite(oid) = to
@@ -192,6 +197,32 @@ fn coerce_inner(b: &Binder, mut e: Expr, from: &Type, to: &Type, typmod: i32, co
     }
     let total = typmod < 0 && crate::cast::is_total(from, to);
     Ok(Expr::Cast { expr: Box::new(e), to: to.clone(), typmod, explicit, total })
+}
+
+/// `e`, of type `ty` with a length or precision, without that (`applyRelabelType`): the same value, but not
+/// the same expression.
+pub(super) fn without_typmod(e: Expr, ty: &Type) -> Expr {
+    Expr::Cast { expr: Box::new(e), to: ty.clone(), typmod: -1, explicit: true, total: true }
+}
+
+/// What a written cast to `ty` bound to, `e`, or the merged USING column that is this cast of one side's
+/// column: a query grouped by the one may read the other. A cast that only takes the length or precision
+/// away has bound to its operand, which is another expression than the cast.
+fn merged_column(e: Expr, ty: &Type, ctx: &Ctx) -> Expr {
+    let is_cast = |merged: &Expr| match merged {
+        Expr::Col(_) | Expr::Const(_) => false,
+        Expr::Cast { expr, to, typmod: -1, .. } if to == ty && **expr == e => true,
+        _ => *merged == e,
+    };
+    let cols = &ctx.current().scope.cols;
+    if let Some(i) = cols.iter().position(|c| c.ty == *ty && c.merged.as_deref().is_some_and(is_cast)) {
+        return Expr::Col(i);
+    }
+    // Grouping by the cast is not grouping by the column, which another merged column may read.
+    match e {
+        Expr::Col(i) if cols[i].known_typmod().is_some_and(|m| m >= 0) && cols.iter().any(|c| c.merged.is_some()) => without_typmod(e, ty),
+        e => e,
+    }
 }
 
 /// The constant `v` converted now, or by the row that needs it when that fails and the binder
@@ -625,6 +656,35 @@ impl Binder<'_> {
     pub(crate) fn bind_with_collation(&self, e: &ir::Expr, ctx: &Ctx) -> SqlResult<(Bound, Collation)> {
         let bound = self.bind_expr(e, ctx)?;
         Ok((bound, self.last_collation.get()))
+    }
+
+    /// `exprTypmod` of `e`, which was written as `written`, if known. For a column see `OutCol::read_from`.
+    pub(super) fn expr_typmod(&self, written: &ir::Expr, e: &Expr) -> Option<i32> {
+        match written {
+            ir::Expr::Collate { expr, .. } => self.expr_typmod(expr, e),
+            ir::Expr::Cast { ty, .. } => resolve_cast_type(self.catalog, ty).ok().map(|(_, typmod)| typmod),
+            ir::Expr::TypedString { ty, .. } => {
+                resolve_type_name(self.catalog, ty).ok().filter(|(t, _)| *t != Type::Interval).map(|(_, typmod)| typmod)
+            }
+            ir::Expr::Literal(_) => Some(-1),
+            // Of an enclosing query, or generated.
+            ir::Expr::Column(_) => None,
+            _ => match e {
+                Expr::Const(_)
+                | Expr::Cast { .. }
+                | Expr::Col(_)
+                | Expr::Outer { .. }
+                | Expr::Case { .. }
+                | Expr::Coalesce(_)
+                | Expr::MinMax { .. }
+                | Expr::NullIf(..)
+                | Expr::Subquery { .. }
+                | Expr::Array(_)
+                | Expr::Subscript { .. }
+                | Expr::Field { .. } => None,
+                _ => Some(-1),
+            },
+        }
     }
 
     fn bind_node(&self, e: &ir::Expr, ctx: &Ctx) -> SqlResult<Bound> {
@@ -1384,7 +1444,7 @@ impl Binder<'_> {
         }
         let out = coerce_inner(self, e, &et, &t, typmod, CoercionContext::Explicit, true)?;
         // A cast always produces the target type even when no conversion was needed.
-        Ok((out, t))
+        Ok((if typmod < 0 { merged_column(out, &t, ctx) } else { out }, t))
     }
 
     /// `ARRAY[items]::element[]`: each item is cast to the element type on its own

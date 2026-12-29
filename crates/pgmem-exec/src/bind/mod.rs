@@ -20,6 +20,7 @@ pub(crate) mod select;
 mod sublink;
 mod view_row;
 
+pub(crate) use ddl::stored_column_types;
 pub use ddl::{bind_alter_table, bind_create_index, bind_create_sequence, bind_create_table, bind_create_view};
 pub(crate) use dml::returning_aliases;
 pub use dml::{DeletePlan, InsertPlan, InsertRows, OnConflictPlan, UpdatePlan, bind_delete, bind_insert, bind_update};
@@ -27,12 +28,54 @@ pub(crate) use dml::{TargetStep, target_steps};
 pub use select::BoundQuery;
 pub(crate) use select::{dml_not_top_level, rename_columns};
 
-use crate::plan::{Expr, WinCall};
+use crate::plan::{Expr, OutCol, WinCall};
 use pgmem_catalog::{Catalog, Oid};
 use pgmem_types::datetime::IntervalRange;
 use pgmem_types::{SqlError, SqlResult, Type, code};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+
+impl OutCol {
+    /// Describes the output `expr`, which bound to the column `c`. A cast written over a column with a
+    /// length or precision takes that away, and is not the column itself (`applyRelabelType`), though
+    /// it has nothing to convert.
+    fn read_from(&mut self, c: &ScopeCol, expr: &pgmem_ir::Expr) {
+        let mut inner = expr;
+        while let pgmem_ir::Expr::Collate { expr, .. } = inner {
+            inner = expr;
+        }
+        if matches!(inner, pgmem_ir::Expr::Cast { .. }) && c.known_typmod() != Some(-1) {
+            return;
+        }
+        self.table_oid = c.table_oid;
+        self.attnum = c.attnum;
+        self.set_typmod(c.known_typmod());
+    }
+
+    pub(crate) fn known_typmod(&self) -> Option<i32> {
+        (!self.typmod_unknown).then_some(self.typmod)
+    }
+
+    pub(crate) fn set_typmod(&mut self, typmod: Option<i32>) {
+        (self.typmod, self.typmod_unknown) = (typmod.unwrap_or(-1), typmod.is_none());
+    }
+}
+
+/// The type modifier of a column made of expressions of its type with these ones, `None` being one the
+/// binder doesn't know (`select_common_typmod`).
+fn common_typmod(typmods: impl IntoIterator<Item = Option<i32>>) -> Option<i32> {
+    let mut common = None;
+    let mut unknown = false;
+    for typmod in typmods {
+        match (typmod, common) {
+            (None, _) => unknown = true,
+            (Some(-1), _) => return Some(-1),
+            (Some(t), Some(c)) if t != c => return Some(-1),
+            (Some(t), _) => common = Some(t),
+        }
+    }
+    if unknown { None } else { common.or(Some(-1)) }
+}
 
 /// One column visible in a FROM scope. Its position in the scope is its position in the row.
 #[derive(Clone, Debug)]
@@ -41,6 +84,8 @@ pub struct ScopeCol {
     pub name: String,
     pub ty: Type,
     pub typmod: i32,
+    /// `typmod` is -1 because the binder didn't work it out: PostgreSQL's may be another.
+    pub typmod_unknown: bool,
     /// Its collation, when known not to be its type's default one (0: none, see
     /// [`collate::Collation::of_output`]).
     pub collation: Option<Oid>,
@@ -69,6 +114,9 @@ pub struct ScopeCol {
     /// The column holds the value of its whole FROM item, a function: its only column, or for
     /// a composite result an extra `dropped` one next to the fields.
     pub whole_item: bool,
+    /// For a merged USING column that is neither side's own: its expression over the scope's other
+    /// columns. A grouped query may read it when it may read those.
+    pub merged: Option<Box<Expr>>,
 }
 
 impl ScopeCol {
@@ -83,6 +131,7 @@ impl ScopeCol {
             name: name.into(),
             ty,
             typmod: -1,
+            typmod_unknown: false,
             collation: None,
             table_oid: 0,
             attnum: 0,
@@ -94,7 +143,16 @@ impl ScopeCol {
             stands_for: None,
             nullable: false,
             whole_item: false,
+            merged: None,
         }
+    }
+
+    fn known_typmod(&self) -> Option<i32> {
+        (!self.typmod_unknown).then_some(self.typmod)
+    }
+
+    fn set_typmod(&mut self, typmod: Option<i32>) {
+        (self.typmod, self.typmod_unknown) = (typmod.unwrap_or(-1), typmod.is_none());
     }
 }
 
@@ -136,6 +194,13 @@ impl Scope {
         self.cols.len()
     }
 
+    /// For the row of a statement that puts its target's columns before these: the numbers in
+    /// [`ScopeCol::merged`] would be wrong there, and only a grouped query needs it.
+    fn without_merged(mut self) -> Scope {
+        self.cols.iter_mut().for_each(|c| c.merged = None);
+        self
+    }
+
     /// Positions of `qualifier.*`.
     pub fn qualified_star(&self, qualifier: &str) -> Vec<usize> {
         let mut star = self.row_of(qualifier);
@@ -166,8 +231,8 @@ pub struct CteBinding {
     pub columns: Vec<(String, Type)>,
     /// The columns' collations (see [`ScopeCol::collation`]).
     pub collations: Vec<Option<Oid>>,
-    /// The columns' type modifiers (empty: none has one).
-    pub typmods: Vec<i32>,
+    /// The columns' type modifiers, where known.
+    pub typmods: Vec<Option<i32>>,
     /// A data-modifying WITH query without RETURNING (it cannot be read).
     pub no_returning: bool,
     /// Not a WITH query but a transition table of the trigger function the statement is in.
