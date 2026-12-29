@@ -297,8 +297,10 @@ its writer (`ddl_claims::await_relation_row`) and claim nothing. A type's row do
 and constraints (`CatalogRow::TypeParts`).
 
 A new column locks the relations of the composite and row types in its type in ACCESS SHARE (`Uses::column`), so it and
-`ALTER TYPE ... ATTRIBUTE` or `ALTER TABLE` of them wait for each other. A constraint added to a domain locks the
-row and composite types that have a column of it as a `DROP` does: values inside others are not checked, so it is refused.
+`ALTER TYPE ... ATTRIBUTE` or `ALTER TABLE` of them wait for each other. A constraint added to a domain locks
+the types that have its values inside, at any depth, as a `DROP` does (`typeddl::types_with_domain`): row and composite
+types, ranges, multiranges, and domains over those or over arrays, and the array types of the domain and of each domain
+over it. Values inside others are not checked, so a constraint is refused when a column has one of these types.
 
 So does a definition that reads an attribute or writes a composite value (`fielddeps::attribute_uses`). Which ones it
 does is known once it is made, so these locks come after the statement ran (`object_locks::after`). If the attributes
