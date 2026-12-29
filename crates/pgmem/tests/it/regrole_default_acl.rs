@@ -340,6 +340,45 @@ fn definer_function_creates_a_schema_for_the_bootstrap_superuser() {
     drop_login_roles(&mut c);
 }
 
+/// A second superuser that logs in itself names the bootstrap superuser in AUTHORIZATION, OWNER TO and
+/// SET ROLE; a role that is no superuser may name it but gets nothing by it.
+#[test]
+fn another_superuser_names_the_bootstrap_superuser() {
+    let _lock = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (db, mut c) = setup();
+    drop_login_roles(&mut c);
+    c.batch_execute(
+        "CREATE ROLE itr_app LOGIN; CREATE ROLE itr_admin LOGIN SUPERUSER; CREATE SCHEMA itr_l; GRANT USAGE ON SCHEMA itr_l TO itr_app;
+         CREATE TABLE itr_l.t (a int); ALTER TABLE itr_l.t OWNER TO itr_app;
+         CREATE TABLE itr_l.p (a int); INSERT INTO itr_l.p VALUES (1); ALTER TABLE itr_l.p OWNER TO itr_app;
+         ALTER TABLE itr_l.p ENABLE ROW LEVEL SECURITY",
+    )
+    .expect("setup");
+    let me = text_value(&mut c, "SELECT quote_ident(current_user)").unwrap_or_default();
+    let bare = text_value(&mut c, "SELECT current_user").unwrap_or_default();
+    let mut admin = login(&db, "itr_admin");
+    admin.batch_execute(&format!("CREATE SCHEMA itr_l2 AUTHORIZATION {me}")).expect("authorization");
+    admin.batch_execute(&format!("ALTER TABLE itr_l.t OWNER TO {me}")).expect("owner to");
+    assert_eq!(rows(&mut c, "SELECT nspowner::regrole FROM pg_namespace WHERE nspname = 'itr_l2'"), [["ME"]]);
+    assert_eq!(rows(&mut c, "SELECT relowner::regrole FROM pg_class WHERE oid = 'itr_l.t'::regclass"), [["ME"]]);
+    // As the bootstrap superuser it is still one: policies and missing grants do not stop it.
+    admin.batch_execute(&format!("SET ROLE {me}")).expect("set role");
+    assert_eq!(rows(&mut admin, "SELECT a FROM itr_l.p"), [["1"]]);
+    admin.batch_execute("RESET ROLE").expect("reset role");
+    let e = expect_code(admin.batch_execute("CREATE SCHEMA itr_l3 AUTHORIZATION itr_nobody"), "42704");
+    assert_eq!(message(&e), "role \"itr_nobody\" does not exist");
+    let e = expect_code(admin.batch_execute(&format!("CREATE ROLE {me}")), "42710");
+    assert_eq!(message(&e), format!("role \"{bare}\" already exists"));
+    drop(admin);
+    let mut app = login(&db, "itr_app");
+    let e = expect_code(app.batch_execute(&format!("SET ROLE {me}")), "42501");
+    assert_eq!(message(&e), format!("permission denied to set role \"{bare}\""));
+    let e = expect_code(app.batch_execute(&format!("ALTER TABLE itr_l.p OWNER TO {me}")), "42501");
+    assert_eq!(message(&e), format!("must be able to SET ROLE \"{bare}\""));
+    drop(app);
+    drop_login_roles(&mut c);
+}
+
 /// OWNER TO by another superuser than the one that created the object rewrites its ACL.
 #[test]
 fn another_superuser_changes_the_owner() {

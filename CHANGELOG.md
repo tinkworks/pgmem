@@ -31,6 +31,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - An `INSERT` or `UPDATE` through a view `WITH CHECK OPTION` fails on a constant error in the view's condition, such as `a > 1 / 0`, also when it writes no row, and before one in `RETURNING` or `ON CONFLICT` (#632), as in PostgreSQL.
 - PL/pgSQL: `INTO` a `%ROWTYPE` or `record` variable that finds no row gives it a row of NULLs, not NULL (#664): a function that returns it returns `(,)`, and a field of the `record` is NULL (it failed with `55000`).
 - `numeric` and `jsonb` input takes at most 131072 digits before the decimal point (#661): `1e200000` fails with `22003` `value overflows numeric format`, and `1e1000000000` no longer computes a billion digits. A number too large in a `jsonpath` fails with the same error, not `42601`.
+- A second superuser that logs in can name the bootstrap superuser, such as `postgres`, in `CREATE SCHEMA ... AUTHORIZATION`, `OWNER TO`, `GRANT` and `SET ROLE` (#643), once that one has logged in to the database; it failed with `role "postgres" does not exist`.
 
 ## [0.2.4] - 2026-12-29
 

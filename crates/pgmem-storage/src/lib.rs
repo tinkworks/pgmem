@@ -230,6 +230,8 @@ pub struct Database {
     notify: notify::NotifyHub,
     advisory: advisory::AdvisoryLocks,
     activity: activity::Activity,
+    /// See [`Database::add_superuser_login`].
+    superuser_logins: Mutex<Arc<BTreeSet<String>>>,
     locks: Arc<locks::LockTable>,
     /// Who waits for whom, for deadlock detection.
     waits: wait::WaitGraph,
@@ -316,6 +318,7 @@ impl Database {
             notify: notify::NotifyHub::default(),
             advisory: advisory::AdvisoryLocks::default(),
             activity: activity::Activity::default(),
+            superuser_logins: Mutex::default(),
             locks,
             waits,
             idle: idle::IdleTimer::default(),
@@ -355,6 +358,20 @@ impl Database {
     /// Sets how the rows of an older snapshot are read by the newest catalog.
     pub fn set_row_reshape(&self, reshape: RowReshape) {
         let _ = self.row_reshape.set(reshape);
+    }
+
+    /// Records a name the bootstrap superuser logged in with. It has no role in the catalog, so sessions
+    /// of other roles know its name only from here.
+    pub fn add_superuser_login(&self, name: &str) {
+        let mut logins = lock(&self.superuser_logins);
+        if !logins.contains(name) {
+            Arc::make_mut(&mut logins).insert(name.to_owned());
+        }
+    }
+
+    /// The names given to [`Database::add_superuser_login`], on this database or the one it was copied from.
+    pub fn superuser_logins(&self) -> Arc<BTreeSet<String>> {
+        Arc::clone(&lock(&self.superuser_logins))
     }
 
     /// Registers a database name, allocating a stable server-local OID.
@@ -438,6 +455,7 @@ impl Database {
         state.later = lineage::Lineage::default();
         *fork.state.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(state);
         *lock(&fork.sequences) = lock(&self.sequences).clone();
+        *lock(&fork.superuser_logins) = self.superuser_logins();
         // Row ids only need to be unique within a database: continue after the source's.
         fork.next_row_id.store(self.next_row_id.load(Ordering::Relaxed), Ordering::Relaxed);
         fork.commit_seq.store(self.commit_seq.load(Ordering::SeqCst), Ordering::SeqCst);
