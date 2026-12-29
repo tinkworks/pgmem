@@ -315,9 +315,13 @@ impl Checks<'_> {
         self.env.setting("session_replication_role").is_some_and(|r| r.eq_ignore_ascii_case("replica"))
     }
 
+    fn is_deferred(&self, con: &pgmem_catalog::Constraint) -> bool {
+        self.env.constraint_modes.deferred(con)
+    }
+
     /// True (and the check queued for commit) when `con` of `table` is deferred.
     fn defer(&self, table: &TableDef, con: &pgmem_catalog::Constraint) -> bool {
-        if !self.env.constraint_modes.deferred(con) {
+        if !self.is_deferred(con) {
             return false;
         }
         let key = triggers::Deferred::Check { table: table.oid, constraint: con.name.clone() };
@@ -465,6 +469,76 @@ fn still_referenced(table: &TableDef, ref_columns: &[usize], names: &[&str], val
     } else {
         format!("Key is still referenced from table \"{child}\".")
     }
+}
+
+/// The violation of foreign key `constraint` of table `child` by a change of a row of `rel` (`table` or a
+/// partition of it) that had `key`.
+fn still_referenced_error(table: &TableDef, ref_columns: &[usize], key: &[Value], rel: &str, constraint: &str, child: &str) -> SqlError {
+    let names: Vec<&str> = ref_columns.iter().map(|c| table.columns[*c].name.as_str()).collect();
+    let vals: Vec<String> = key.iter().map(display).collect();
+    SqlError::new(
+        code::FOREIGN_KEY_VIOLATION,
+        format!("update or delete on table \"{rel}\" violates foreign key constraint \"{constraint}\" on table \"{child}\""),
+    )
+    .with_detail(still_referenced(table, ref_columns, &names, &vals, child))
+    .with_table(child)
+    .with_constraint(constraint)
+}
+
+/// The deferred check of a foreign key after rows of the table it references went
+/// (`RI_FKey_noaction_del`): no row may reference a key of `gone` that no row has by now.
+pub(crate) fn check_referenced(gone: &triggers::ReferencedKeys, txn: &Txn) -> SqlResult<()> {
+    let catalog = txn.catalog().clone();
+    let (Some(table), Some(leaf)) = (catalog.table_by_oid(gone.table), catalog.table_by_oid(gone.leaf)) else { return Ok(()) };
+    let mut keys = referencing_keys(&catalog, table).into_iter();
+    let Some(ReferencingKey { child, con, owner, declared, .. }) =
+        keys.find(|k| k.child.oid == gone.child && k.con.name == gone.constraint)
+    else {
+        return Ok(());
+    };
+    let ConstraintKind::ForeignKey { columns, ref_columns, .. } = &con.kind else { return Ok(()) };
+    // READ COMMITTED reads the latest committed state (the check may have waited for another
+    // transaction), the stricter levels their snapshot.
+    let scan = |t: &TableDef| {
+        let mut rows = if txn.isolation() == Isolation::ReadCommitted { txn.scan_current(t.oid) } else { txn.scan(t.oid) };
+        rows.iter_mut().for_each(|(_, r)| pad(r, t));
+        rows
+    };
+    let key_of = |r: &Row, columns: &[usize]| columns.iter().map(|c| r.get(*c).cloned().unwrap_or(Value::Null)).collect::<Vec<_>>();
+    // The first of the keys that a row references and no parent row has, with that row.
+    let orphan = || {
+        let mut found: Vec<(usize, RowId)> = scan(&child)
+            .iter()
+            .filter_map(|(id, r)| {
+                let key = key_of(r, columns);
+                gone.keys.iter().position(|g| key_equal(g, &key)).map(|at| (at, *id))
+            })
+            .collect();
+        if found.is_empty() {
+            return None;
+        }
+        found.sort_unstable();
+        let parts = if catalog.is_partitioned(table.oid) { catalog.partition_leaves(table.oid) } else { vec![Arc::clone(table)] };
+        let mut present: Vec<Vec<Value>> = Vec::new();
+        for part in &parts {
+            for (_, r) in scan(part) {
+                let r = if part.oid == table.oid { r } else { crate::partition::remap(&r, part, table) };
+                present.push(key_of(&r, ref_columns));
+            }
+        }
+        let mut at_present: BTreeMap<usize, bool> = BTreeMap::new();
+        found.into_iter().find(|(at, _)| !*at_present.entry(*at).or_insert_with(|| present.iter().any(|p| key_equal(&gone.keys[*at], p))))
+    };
+    // Another transaction may be deleting the row that references the key.
+    let mut met = std::collections::HashSet::new();
+    while let Some((at, id)) = orphan() {
+        if txn.lock_found(child.oid, id, RowLockMode::KeyShare)? || !met.insert(id) {
+            let name = crate::partition::fk_clone_name(&catalog, table, leaf, &owner, &declared);
+            return Err(still_referenced_error(table, ref_columns, &gone.keys[at], &leaf.name, &name, &owner.name));
+        }
+        txn.start_over()?;
+    }
+    Ok(())
 }
 
 /// Rows of `table` that a foreign key's action changed, whose own referential actions are due.
@@ -775,6 +849,13 @@ fn referential_actions_from(
         if gone.is_empty() {
             continue;
         }
+        // Whether a row references them is for the check to find out: one may be inserted before it.
+        if action == FkAction::NoAction && ck.is_deferred(&con) {
+            let (constraint, keys) = (con.name.clone(), gone);
+            let event = triggers::ReferencedKeys { child: child.oid, constraint, table: table.oid, leaf: leaf.oid, keys };
+            ck.state.deferred.borrow_mut().push(triggers::Deferred::Referenced(Arc::new(event)));
+            continue;
+        }
         // The action is an UPDATE or DELETE of the referencing table (`ri_PerformCheck`).
         let changes = !matches!(action, FkAction::NoAction | FkAction::Restrict);
         if changes {
@@ -807,9 +888,6 @@ fn referential_actions_from(
             }
             continue;
         }
-        if action == FkAction::NoAction && ck.defer(&child, &con) {
-            continue;
-        }
         // Each is locked as the action needs, waiting for a transaction that changes it;
         // one that is gone after the wait may have a new version that still references.
         let mode = match action {
@@ -829,20 +907,7 @@ fn referential_actions_from(
         let catalog = if event == Event::Update && changes { Some(txn.catalog().clone()) } else { None };
         let binder = catalog.as_ref().map(|c| Binder::new(c, &[]));
         let rules = binder.as_ref().map(|b| b.bind_row_rules(&child)).transpose()?;
-        let still_referenced_error = |at: usize| {
-            let names: Vec<&str> = ref_columns.iter().map(|c| table.columns[*c].name.as_str()).collect();
-            let vals: Vec<String> = gone[at].iter().map(display).collect();
-            SqlError::new(
-                code::FOREIGN_KEY_VIOLATION,
-                format!(
-                    "update or delete on table \"{}\" violates foreign key constraint \"{}\" on table \"{}\"",
-                    rel, con_name, owner.name
-                ),
-            )
-            .with_detail(still_referenced(table, ref_columns, &names, &vals, &owner.name))
-            .with_table(&owner.name)
-            .with_constraint(&con_name)
-        };
+        let still_referenced_error = |at: usize| still_referenced_error(table, ref_columns, &gone[at], rel, &con_name, &owner.name);
         match action {
             FkAction::Restrict => {
                 let names: Vec<&str> = ref_columns.iter().map(|c| table.columns[*c].name.as_str()).collect();

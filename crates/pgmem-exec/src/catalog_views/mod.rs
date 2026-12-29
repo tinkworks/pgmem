@@ -20,6 +20,7 @@ mod policies;
 pub mod routines;
 mod rowtypes;
 
+use self::pg_catalog::BuiltinType;
 use crate::eval::EvalCtx;
 use crate::plan::{KeyedRowsFn, Row, VirtualRows, VirtualRowsFn};
 use pgmem_catalog::{Catalog, PG_CATALOG, Relation};
@@ -54,6 +55,8 @@ pub use rowtypes::system_row_types;
 
 pub struct VirtualTable {
     pub columns: Vec<(String, Type)>,
+    /// The type modifier of each column: that of its domain (`yes_or_no` is a `varchar(3)`).
+    pub typmods: Vec<i32>,
     pub rows: VirtualRows,
 }
 
@@ -155,6 +158,10 @@ fn all_defs() -> impl Iterator<Item = &'static Def> {
 pub fn lookup(schema: &str, name: &str) -> Option<VirtualTable> {
     all_defs().find(|d| d.schema == schema && d.name == name).map(|d| VirtualTable {
         columns: Spec::parse(d.spec).columns(),
+        typmods: builtin::system_columns(d.oid)
+            .iter()
+            .map(|c| pg_catalog::builtin_type(c.type_oid).and_then(BuiltinType::domain_base).map_or(-1, |(_, typmod)| typmod))
+            .collect(),
         rows: VirtualRows { rows: d.rows, fixed: d.fixed, keyed: d.keyed },
     })
 }

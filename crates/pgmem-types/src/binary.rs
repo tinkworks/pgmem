@@ -385,7 +385,7 @@ pub fn decode(b: &[u8], ty: &Type) -> SqlResult<Value> {
         Type::Jsonb => {
             let (version, rest) = b.split_first().ok_or_else(|| bad(ty, "empty"))?;
             if *version != 1 {
-                return Err(SqlError::new(code::INVALID_BINARY_REPRESENTATION, format!("unsupported jsonb version number {version}")));
+                return Err(SqlError::internal(format!("unsupported jsonb version number {version}")));
             }
             let text = std::str::from_utf8(rest).map_err(|_| bad(ty, "invalid UTF-8"))?;
             Value::Jsonb(Jsonb::parse(text)?)
@@ -396,7 +396,7 @@ pub fn decode(b: &[u8], ty: &Type) -> SqlResult<Value> {
         Type::JsonPath => {
             let (version, rest) = b.split_first().ok_or_else(|| bad(ty, "empty"))?;
             if *version != 1 {
-                return Err(SqlError::new(code::INVALID_BINARY_REPRESENTATION, format!("unsupported jsonpath version number: {version}")));
+                return Err(SqlError::internal(format!("unsupported jsonpath version number: {version}")));
             }
             let text = std::str::from_utf8(rest).map_err(|_| bad(ty, "invalid UTF-8"))?;
             crate::text::decode(text, ty)?

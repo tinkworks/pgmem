@@ -103,3 +103,62 @@ fn replica_role_skips_foreign_key_enforcement_and_actions() {
     c.batch_execute("SET session_replication_role = replica").expect("replica");
     expect_code(c.batch_execute("ALTER TABLE rn ADD CONSTRAINT rn_fk2 FOREIGN KEY (id) REFERENCES rp"), "23503");
 }
+
+/// The message of the error that ends `sql`, None when it commits.
+fn deferred_outcome(c: &mut Client, sql: &str) -> Option<String> {
+    let r = c.batch_execute(sql);
+    c.batch_execute("ROLLBACK").expect("ROLLBACK");
+    r.err().map(|e| message(&expect_code(Err::<(), _>(e), "23503")))
+}
+
+#[test]
+fn a_deferred_foreign_key_names_the_side_that_broke_it() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE p (a int PRIMARY KEY);
+         CREATE TABLE c (a int CONSTRAINT cfk REFERENCES p DEFERRABLE INITIALLY DEFERRED);
+         INSERT INTO p VALUES (1), (2);
+         INSERT INTO c VALUES (1)",
+    )
+    .expect("setup");
+    let parent = Some("update or delete on table \"p\" violates foreign key constraint \"cfk\" on table \"c\"");
+    let child = Some("insert or update on table \"c\" violates foreign key constraint \"cfk\"");
+    for (sql, expected) in [
+        ("DELETE FROM p WHERE a = 1; SAVEPOINT s; INSERT INTO p VALUES (1); ROLLBACK TO s", parent),
+        ("DELETE FROM p WHERE a = 1; SAVEPOINT s; INSERT INTO p VALUES (1); ROLLBACK TO s; SET CONSTRAINTS cfk IMMEDIATE", parent),
+        ("DELETE FROM p WHERE a = 1", parent),
+        ("UPDATE p SET a = 5 WHERE a = 1", parent),
+        // The first check to fail is that of the first statement.
+        ("DELETE FROM p WHERE a = 2; INSERT INTO c VALUES (2)", parent),
+        ("INSERT INTO c VALUES (2); DELETE FROM p WHERE a = 2", child),
+        ("INSERT INTO c VALUES (2); DELETE FROM p WHERE a = 1", parent),
+        ("DELETE FROM p WHERE a = 1; INSERT INTO c VALUES (9)", parent),
+        ("INSERT INTO c VALUES (9); DELETE FROM p WHERE a = 1", child),
+        ("DELETE FROM p WHERE a = 1; INSERT INTO p VALUES (1)", None),
+        ("DELETE FROM p WHERE a = 1; DELETE FROM c", None),
+        ("DELETE FROM p WHERE a = 1; UPDATE c SET a = 2", None),
+    ] {
+        // Each leaves the tables as they were.
+        let reset = "BEGIN; SET CONSTRAINTS ALL DEFERRED; DELETE FROM c; DELETE FROM p; INSERT INTO p VALUES (1), (2); \
+                     INSERT INTO c VALUES (1); COMMIT";
+        c.batch_execute(reset).expect("reset");
+        assert_eq!(deferred_outcome(&mut c, &format!("BEGIN; {sql}; COMMIT")).as_deref(), expected, "{sql}");
+    }
+}
+
+#[test]
+fn a_deferred_foreign_key_to_a_partitioned_table_names_the_partition() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE p (a int PRIMARY KEY) PARTITION BY LIST (a);
+         CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1);
+         CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2);
+         CREATE TABLE c (a int CONSTRAINT cfk REFERENCES p DEFERRABLE INITIALLY DEFERRED);
+         INSERT INTO p VALUES (1), (2);
+         INSERT INTO c VALUES (1), (2)",
+    )
+    .expect("setup");
+    let outcome = deferred_outcome(&mut c, "BEGIN; DELETE FROM p WHERE a = 2; COMMIT");
+    assert_eq!(outcome.as_deref(), Some("update or delete on table \"p2\" violates foreign key constraint \"cfk_2\" on table \"c\""));
+    assert_eq!(deferred_outcome(&mut c, "BEGIN; DELETE FROM p1; INSERT INTO p VALUES (1); COMMIT"), None);
+}

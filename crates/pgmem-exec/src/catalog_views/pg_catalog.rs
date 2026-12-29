@@ -114,6 +114,8 @@ const PG_STAT_ACTIVITY: &str = "datid:oid, datname:name, pid:int4, leader_pid:in
     client_addr:inet, client_hostname:text, client_port:int4, backend_start:timestamptz, xact_start:timestamptz, \
     query_start:timestamptz, state_change:timestamptz, wait_event_type:text, wait_event:text, state:text, backend_xid:xid, \
     backend_xmin:xid, query_id:int8, query:text, backend_type:text";
+const PG_STAT_SSL: &str =
+    "pid:int4, ssl:bool=f, version:text, cipher:text, bits:int4, client_dn:text, client_serial:numeric, issuer_dn:text";
 
 macro_rules! def {
     ($name:literal, $oid:expr, $kind:literal, $spec:expr, $rows:expr) => {
@@ -182,6 +184,7 @@ pub static DEFS: &[Def] = &[
     live!("pg_cursors", 12_077, 'v', PG_CURSORS, pg_cursors),
     live!("pg_locks", 12_073, 'v', PG_LOCKS, pg_locks),
     live!("pg_stat_activity", 12_226, 'v', PG_STAT_ACTIVITY, pg_stat_activity),
+    live!("pg_stat_ssl", 12_253, 'v', PG_STAT_SSL, pg_stat_ssl),
     def!("pg_rules", 12_023, 'v', super::depend::PG_RULES, super::depend::pg_rules),
     def!("pg_policies", 12_018, 'v', super::policies::PG_POLICIES, super::policies::pg_policies),
 ];
@@ -412,6 +415,14 @@ impl BuiltinType<'_> {
     }
     pub fn collation(&self) -> u32 {
         self.field(17).parse().unwrap_or(0)
+    }
+    /// Whether it is an array type (`typelem <> 0 AND typlen = -1`).
+    pub fn is_array(&self) -> bool {
+        self.len() == -1 && !matches!(self.field(7), "" | "0")
+    }
+    /// The type a domain is over, and the type modifier it gives it.
+    pub fn domain_base(&self) -> Option<(&'static BuiltinType<'static>, i32)> {
+        Some((builtin_type(self.field(22).parse().ok()?)?, self.field(23).parse().unwrap_or(-1)))
     }
 }
 
@@ -2142,6 +2153,18 @@ fn pg_stat_activity(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
             })
             .collect()
     }))
+}
+
+/// Every session, none of which uses TLS: pgmem has none. As in `pg_stat_get_activity`, a role sees
+/// the connections of the roles it is a member of, and all with `pg_read_all_stats`.
+fn pg_stat_ssl(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
+    let catalog = ctx.txn.catalog_rows();
+    let me = crate::roles::current_role(ctx.env);
+    let mine = catalog.roles_of(&me);
+    let all = crate::roles::is_superuser(catalog, ctx.env, &me) || mine.iter().any(|r| r == "pg_read_all_stats");
+    let mut sessions = ctx.txn.database().activity().snapshot();
+    sessions.retain(|a| all || mine.contains(&a.user));
+    Ok(rows_of(PG_STAT_SSL, |s| sessions.iter().map(|a| s.row(vec![("pid", Value::Int4(a.pid))])).collect()))
 }
 
 /// The (source, target) type OIDs of the builtin `pg_cast` row with OID `o`.

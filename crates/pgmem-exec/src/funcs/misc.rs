@@ -482,7 +482,13 @@ fn advisory_lock(a: &[Value], ctx: &EvalCtx, shared: bool, xact: bool) -> SqlRes
 }
 
 fn advisory_unlock(a: &[Value], ctx: &EvalCtx, shared: bool) -> SqlResult<Value> {
-    Ok(Value::Bool(ctx.txn.database().advisory_unlock(advisory_key(a), ctx.env.backend_pid, shared)))
+    let released = ctx.txn.database().advisory_unlock(advisory_key(a), ctx.env.backend_pid, shared);
+    if !released {
+        let mode = if shared { "ShareLock" } else { "ExclusiveLock" };
+        let message = format!("you don't own a lock of type {mode}");
+        ctx.state.notices.borrow_mut().push(crate::session::Notice { severity: "WARNING", code: code::WARNING, message });
+    }
+    Ok(Value::Bool(released))
 }
 
 /// `pg_notify(channel, payload)`: queued for the transaction's commit.

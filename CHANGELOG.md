@@ -8,6 +8,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
+- `pg_stat_ssl` (#469): one row per session, `ssl` false, as pgmem has no TLS.
 - jsonpath `.datetime()` and `.datetime(template)` (#466): dates, times and timestamps as items, their `.type()` and `.string()`, and comparisons between them. The `_tz` path functions and the SQL/JSON functions convert between types with and without a time zone; the others fail with `0A000`, as in PostgreSQL. `JSON_VALUE` returns the value itself, so `RETURNING date` works with a template.
 - Transition tables (#407): the queries of a trigger function, `EXECUTE` included, read the tables of `REFERENCING OLD TABLE AS ... NEW TABLE AS ...`; they failed with `42P01`. The tables hold the rows of the whole statement: of every partition or inheritance child in the columns of the table named, of all `WITH` queries, and what foreign key actions change in the same table. They hide tables of the same name, not in views or in functions the trigger calls. Writing to one, and a materialized view of one, fail with `0A000`.
 - Foreign key actions (`CASCADE`, `SET NULL`, `SET DEFAULT`) fire the triggers of the referencing table (#407), as its owner. BEFORE triggers can change the row or keep it. The actions compute generated columns and check `CHECK` constraints and the row's own foreign keys too. `SET DEFAULT` fails at once when the default is the key that is gone, for a deferred foreign key too.
@@ -51,6 +52,10 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- `information_schema.columns` lists the columns of `pg_catalog` and `information_schema` (#469): filter by `table_schema`, as on PostgreSQL. `identity_cycle` is `NO`, not NULL, for a column that is no identity. The `yes_or_no` columns of `information_schema` are described as `varchar(3)` (type modifier 7), its time stamps as `timestamptz(2)`.
+- A deferred foreign key broken by a `DELETE` or `UPDATE` of the referenced table names that side (`update or delete on table "p" violates ...`) (#469), also when a rollback to a savepoint undid the row that mended it, and when the referencing row came later.
+- `pg_advisory_unlock` and `pg_advisory_unlock_shared` warn (`01000`) about a lock the session does not hold (#469).
+- A binary `jsonb` or `jsonpath` of an unknown version fails with `XX000`, not `22P03`, and a binary infinite `numeric` has the display scale 32 that PostgreSQL sends (#469).
 - `to_timestamp` and `to_date` read a template as PostgreSQL does (#466), with the parser `.datetime(template)` uses: ISO weeks (`IYYY-IW-ID`), `CC` with `YY`, `W`, `FX`, separators and fields of the wrong width, and PostgreSQL's errors for fields that contradict each other, mixed calendars and times such as `24:00`.
 - In a jsonpath predicate, or with `silent` or `ON ERROR`, an error the document doesn't cause is raised (#466): an unknown variable (`42704`) was `unknown` in a predicate. Division by zero is suppressed. `&&` and `||` don't evaluate their right side when the left one decides, and an item method unwraps one level of arrays.
 - `jsonb_path_query_tz` in `FROM` names its column `jsonb_path_query_tz` (#466).

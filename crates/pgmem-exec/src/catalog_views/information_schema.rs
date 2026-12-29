@@ -2,6 +2,7 @@
 //! (`sql_identifier` → name, `cardinal_number` → int4, `character_data` / `yes_or_no` →
 //! varchar, `time_stamp` → timestamptz), as they do in RowDescription.
 
+use super::builtin::SystemColumn;
 use super::model::{self, Att, Con, Model, fk_action_rule};
 use super::{Def, Spec, int4, name, snapshot, txt, yes_no};
 use crate::eval::EvalCtx;
@@ -9,7 +10,9 @@ use crate::funcs::string::quote_ident;
 use crate::plan::Row;
 use pgmem_catalog::{ConstraintKind, Identity, TableDef, ViewDef};
 use pgmem_types::datetime::IntervalRange;
+use pgmem_types::usertype::UserKind;
 use pgmem_types::{SqlResult, Type, Value};
+use std::sync::OnceLock;
 
 const ID: &str = "name";
 const CARD: &str = "int4";
@@ -27,7 +30,7 @@ const COLUMNS: &str = "table_catalog:name, table_schema:name, table_name:name, c
     collation_schema:name, collation_name:name, domain_catalog:name, domain_schema:name, domain_name:name, udt_catalog:name, \
     udt_schema:name, udt_name:name, scope_catalog:name, scope_schema:name, scope_name:name, maximum_cardinality:int4, \
     dtd_identifier:name, is_self_referencing:varchar=NO, is_identity:varchar=NO, identity_generation:varchar, identity_start:varchar, \
-    identity_increment:varchar, identity_maximum:varchar, identity_minimum:varchar, identity_cycle:varchar, \
+    identity_increment:varchar, identity_maximum:varchar, identity_minimum:varchar, identity_cycle:varchar=NO, \
     is_generated:varchar=NEVER, generation_expression:varchar, is_updatable:varchar";
 const TABLE_CONSTRAINTS: &str = "constraint_catalog:name, constraint_schema:name, constraint_name:name, table_catalog:name, \
     table_schema:name, table_name:name, constraint_type:varchar, is_deferrable:varchar=NO, initially_deferred:varchar=NO, \
@@ -460,10 +463,79 @@ fn column_row(ctx: &EvalCtx, m: &Model, s: &Spec, schema: &str, rel: &str, table
     s.row(vals)
 }
 
+/// The columns of pg_catalog and information_schema, whose rows differ between databases only in the
+/// database's name: it goes where the `*_catalog` columns are not NULL.
+fn system_column_rows(s: &Spec, database: &Value) -> Vec<Row> {
+    static ROWS: OnceLock<(Vec<Row>, Vec<usize>)> = OnceLock::new();
+    let (rows, named) = ROWS.get_or_init(|| {
+        let mut rows = Vec::new();
+        for t in super::system_row_types() {
+            let UserKind::Composite { relid, .. } = &t.kind else { continue };
+            for (i, c) in super::builtin::system_columns(*relid).iter().enumerate() {
+                rows.push(system_column_row(s, &t.schema, &t.name, i + 1, c));
+            }
+        }
+        let catalogs = ["table_catalog", "collation_catalog", "domain_catalog", "udt_catalog"];
+        (rows, catalogs.iter().filter_map(|c| s.position(c)).collect())
+    });
+    let mut rows = rows.clone();
+    for row in &mut rows {
+        for &i in named {
+            if !row[i].is_null() {
+                row[i] = database.clone();
+            }
+        }
+    }
+    rows
+}
+
+/// A row of [`system_column_rows`]: `columns` of the view as PostgreSQL computes it.
+fn system_column_row(s: &Spec, schema: &str, relation: &str, attnum: usize, c: &SystemColumn) -> Row {
+    let database = name("");
+    // The only views that are automatically updatable, and their columns that are.
+    let updatable = c.stored
+        || matches!((relation, c.name), ("pg_group", "groname" | "grosysid") | ("pg_stat_database_conflicts", "datid" | "datname"));
+    let mut vals = vec![
+        ("table_catalog", database.clone()),
+        ("table_schema", name(schema)),
+        ("table_name", name(relation)),
+        ("column_name", name(c.name)),
+        ("ordinal_position", int4(i64::try_from(attnum).unwrap_or(0))),
+        ("is_nullable", yes_no(!c.not_null)),
+        ("udt_catalog", database.clone()),
+        ("dtd_identifier", name(&attnum.to_string())),
+        ("is_updatable", yes_no(updatable)),
+    ];
+    let declared = super::pg_catalog::builtin_type(c.type_oid);
+    let domain = declared.and_then(super::pg_catalog::BuiltinType::domain_base);
+    let (ty, typmod) = domain.map_or((declared, -1), |(base, typmod)| (Some(base), typmod));
+    let type_oid = ty.map_or(c.type_oid, super::pg_catalog::BuiltinType::oid);
+    // The lengths and precisions of the types that have them, which pgmem models.
+    if let Some(t) = Type::from_oid(type_oid).filter(|t| t.oid() == type_oid) {
+        vals.extend(type_columns(&t, typmod, &database));
+    }
+    let type_name = |o: u32| super::builtin_type_name(|oid, _| oid == o).map_or(("", ""), |(_, typname, formatted)| (typname, formatted));
+    let (typname, formatted) = type_name(type_oid);
+    // The array of a row type is the only type without a `BuiltinType`.
+    let data_type = if ty.is_none_or(super::pg_catalog::BuiltinType::is_array) { "ARRAY" } else { formatted };
+    vals.extend([("data_type", txt(data_type)), ("udt_schema", name("pg_catalog")), ("udt_name", name(typname))]);
+    if domain.is_some() {
+        vals.extend([
+            ("domain_catalog", database.clone()),
+            ("domain_schema", name("information_schema")),
+            ("domain_name", name(type_name(c.type_oid).0)),
+        ]);
+    }
+    if c.collation == crate::bind::ddl::C_COLLATION {
+        vals.extend([("collation_catalog", database), ("collation_schema", name("pg_catalog")), ("collation_name", name("C"))]);
+    }
+    s.row(vals)
+}
+
 fn columns(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let m = snapshot(ctx);
     let s = Spec::parse(COLUMNS);
-    let mut rows = Vec::new();
+    let mut rows = system_column_rows(&s, &catalog_name(ctx));
     for t in m.tables().into_iter().filter(|t| t.matview.is_none()) {
         for a in Model::table_atts(t).iter().filter(|a| !a.dropped) {
             rows.push(column_row(ctx, &m, &s, &t.schema, &t.name, Some(t), a, true));

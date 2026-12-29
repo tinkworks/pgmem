@@ -12,7 +12,6 @@ use crate::triggers::{Deferred, DeferredEvent};
 use pgmem_catalog::{ConstraintKind, Oid};
 use pgmem_ir::{self as ir, Statement};
 use pgmem_storage::Txn;
-use pgmem_storage::locks::RowLockMode;
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -706,10 +705,10 @@ impl Session {
             let mut events = Vec::new();
             // Runs of checks, and of triggers, share a statement.
             match next {
-                Deferred::Check { table, constraint } => {
-                    checks.push((table, constraint));
-                    while let Some(Deferred::Check { table, constraint }) = due.next_if(|d| matches!(d, Deferred::Check { .. })) {
-                        checks.push((table, constraint));
+                check @ (Deferred::Check { .. } | Deferred::Referenced(_)) => {
+                    checks.push(check);
+                    while let Some(check) = due.next_if(|d| !matches!(d, Deferred::Trigger(_))) {
+                        checks.push(check);
                     }
                 }
                 Deferred::Trigger(e) => {
@@ -741,9 +740,9 @@ impl Session {
         Ok(reported)
     }
 
-    /// Runs deferred constraint checks: (table OID, constraint name) against the table's rows.
+    /// Runs deferred constraint checks.
     /// The caller has set how long all of them together may wait ([`Txn::set_wait_limits`]).
-    fn check_constraints(&self, txn: &mut Txn, checks: Vec<(pgmem_catalog::Oid, String)>) -> SqlResult<()> {
+    fn check_constraints(&self, txn: &mut Txn, checks: Vec<Deferred>) -> SqlResult<()> {
         if checks.is_empty() {
             return Ok(());
         }
@@ -769,14 +768,16 @@ impl Session {
         result
     }
 
-    fn run_checks(
-        &self,
-        txn: &mut Txn,
-        checks: Vec<(pgmem_catalog::Oid, String)>,
-        env: &SessionEnv,
-        state: &StatementState,
-    ) -> SqlResult<()> {
-        for (oid, name) in checks {
+    fn run_checks(&self, txn: &mut Txn, checks: Vec<Deferred>, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
+        for check in checks {
+            let (oid, name) = match check {
+                Deferred::Check { table, constraint } => (table, constraint),
+                Deferred::Referenced(gone) => {
+                    crate::dml::check_referenced(&gone, txn)?;
+                    continue;
+                }
+                Deferred::Trigger(_) => continue,
+            };
             let catalog = txn.catalog().clone();
             let Some(def) = catalog.table_by_oid(oid).cloned() else { continue };
             let Some(con) = def.constraints.iter().find(|c| c.name == name) else { continue };
@@ -791,14 +792,6 @@ impl Session {
             rows.iter_mut().for_each(|r| crate::dml::pad(r, &def));
             let ck = crate::dml::Checks { env, state };
             crate::dml::check_foreign_keys(&def, &rows.iter().map(|r| (None, r)).collect::<Vec<_>>(), txn, Some(&name), ck)?;
-            // Rows whose parent this transaction deleted: another one may be deleting them.
-            let mut met = std::collections::HashSet::new();
-            while let Some((id, violation)) = crate::ddl::fk_orphan(txn, &def, con, false)? {
-                if txn.lock_found(oid, id, RowLockMode::KeyShare)? || !met.insert(id) {
-                    return Err(violation);
-                }
-                txn.start_over()?;
-            }
         }
         Ok(())
     }
@@ -851,6 +844,7 @@ impl Session {
                 names.is_empty()
                     || match d {
                         Deferred::Check { table, constraint } => chosen.iter().any(|(t, _, c)| t == table && c == constraint),
+                        Deferred::Referenced(e) => chosen.iter().any(|(t, _, c)| *t == e.child && *c == e.constraint),
                         Deferred::Trigger(e) => chosen.iter().any(|(_, c, _)| *c == e.constraint),
                     }
             };

@@ -1745,11 +1745,9 @@ pub(crate) fn set_schema(kind: ObjectType, name: &ir::ObjectName, if_exists: boo
 #[allow(dead_code)]
 fn unused(_: Scope) {}
 
-/// The first row of `def` that references no parent row by foreign key `con`, with its error.
-/// READ COMMITTED reads the latest committed state (a check deferred to commit may have waited
-/// for another transaction), the stricter levels their snapshot, unless the foreign key is `new`:
-/// PostgreSQL checks the newest rows then.
-pub(crate) fn fk_orphan(txn: &Txn, def: &TableDef, con: &pgmem_catalog::Constraint, new: bool) -> SqlResult<Option<(u64, SqlError)>> {
+/// The violation of the first row of `def` that references no parent row by the new foreign key `con`.
+/// It reads the newest rows at every isolation level, as PostgreSQL does.
+pub(crate) fn fk_orphan(txn: &Txn, def: &TableDef, con: &pgmem_catalog::Constraint) -> SqlResult<Option<SqlError>> {
     let ConstraintKind::ForeignKey { columns, ref_table, ref_columns, .. } = &con.kind else { return Ok(None) };
     let parent = if *ref_table == def.qualified() {
         Arc::new(def.clone())
@@ -1765,17 +1763,15 @@ pub(crate) fn fk_orphan(txn: &Txn, def: &TableDef, con: &pgmem_catalog::Constrai
     let oids: Vec<u32> = tables.iter().map(|t| t.oid).collect();
     let scanned = if txn.isolation() == pgmem_storage::Isolation::ReadCommitted {
         oids.iter().map(|t| txn.scan_current(*t)).collect()
-    } else if new {
-        txn.scan_to_check(&oids)
     } else {
-        oids.iter().map(|t| txn.scan(*t)).collect()
+        txn.scan_to_check(&oids)
     };
     let mut scanned = tables.iter().zip(scanned).map(|(t, rows)| (t, padded(rows, t)));
     let children = scanned.next().map(|(_, rows)| rows).unwrap_or_default();
     let parents: Vec<Vec<Value>> = scanned
         .flat_map(|(t, rows)| rows.into_iter().map(|(_, r)| if t.oid == parent.oid { r } else { crate::partition::remap(&r, t, &parent) }))
         .collect();
-    for (id, row) in children {
+    for (_, row) in children {
         let key: Vec<Value> = columns.iter().map(|c| row[*c].clone()).collect();
         if key.iter().any(Value::is_null) {
             continue;
@@ -1798,7 +1794,7 @@ pub(crate) fn fk_orphan(txn: &Txn, def: &TableDef, con: &pgmem_catalog::Constrai
                 code::FOREIGN_KEY_VIOLATION,
                 format!("insert or update on table \"{}\" violates foreign key constraint \"{}\"", def.name, con.name),
             );
-            return Ok(Some((id, e.with_detail(detail))));
+            return Ok(Some(e.with_detail(detail)));
         }
     }
     Ok(None)

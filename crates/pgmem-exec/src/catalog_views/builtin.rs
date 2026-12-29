@@ -243,6 +243,37 @@ pub(super) fn proc_rows(superuser: &str, want: impl Fn(u32) -> bool) -> Vec<Row>
         .collect()
 }
 
+/// A column of a system table or view, whether pgmem has the relation or not.
+pub(super) struct SystemColumn {
+    pub name: &'static str,
+    pub type_oid: u32,
+    pub not_null: bool,
+    /// Of a table, not a view.
+    pub stored: bool,
+    pub collation: u32,
+}
+
+/// The columns of the system relation with OID `relid`, in order.
+pub(super) fn system_columns(relid: u32) -> &'static [SystemColumn] {
+    static COLUMNS: OnceLock<HashMap<u32, Vec<SystemColumn>>> = OnceLock::new();
+    let columns = COLUMNS.get_or_init(|| {
+        let mut relations: HashMap<u32, Vec<SystemColumn>> = HashMap::new();
+        for line in PG_ATTRIBUTE_DATA.lines() {
+            let fields: Vec<&str> = line.split('\t').collect();
+            let field = |i: usize| fields.get(i).copied().unwrap_or("");
+            relations.entry(field(0).parse().unwrap_or(0)).or_default().push(SystemColumn {
+                name: field(1),
+                type_oid: field(2).parse().unwrap_or(0),
+                not_null: field(3).contains('n'),
+                stored: field(3).contains('t'),
+                collation: field(5).parse().unwrap_or(0),
+            });
+        }
+        relations
+    });
+    columns.get(&relid).map_or(&[], Vec::as_slice)
+}
+
 /// The `pg_attribute` rows of the system relations whose OID `want` accepts.
 pub(super) fn attribute_rows(want: impl Fn(u32) -> bool) -> Vec<Row> {
     static ROWS: OnceLock<Vec<(u32, Vec<Row>)>> = OnceLock::new();
