@@ -889,10 +889,17 @@ fn lower_parsed(p: Parsed) -> SqlResult<Statement> {
         Parsed::CatalogDdl(s) => Ok(*s),
         Parsed::ExtDdl(e) => extddl::lower(*e),
         Parsed::Utility(u) => utility::lower(*u),
-        Parsed::Schema(s, elements) => {
+        Parsed::Schema(s, elements, at) => {
             let sq::Statement::CreateSchema { schema_name, if_not_exists, .. } = *s else {
                 return Err(SqlError::internal("schema elements without CREATE SCHEMA"));
             };
+            if if_not_exists && !elements.is_empty() {
+                let e = SqlError::feature_not_supported("CREATE SCHEMA IF NOT EXISTS cannot include schema elements");
+                return Err(match position_in_parsed(at) {
+                    Some(p) => e.with_position(p),
+                    None => e,
+                });
+            }
             let elements = elements.into_iter().map(lower_parsed).collect::<SqlResult<Vec<_>>>()?;
             lower_create_schema(schema_name, if_not_exists, elements)
         }
@@ -942,8 +949,8 @@ enum Parsed {
     CatalogDdl(Box<Statement>),
     ExtDdl(Box<extddl::ExtDdl>),
     Utility(Box<utility::Utility>),
-    /// `CREATE SCHEMA ...` followed by its schema elements.
-    Schema(Box<sq::Statement>, Vec<Parsed>),
+    /// `CREATE SCHEMA ...` followed by its schema elements, and where they start.
+    Schema(Box<sq::Statement>, Vec<Parsed>, sqlparser::tokenizer::Location),
 }
 
 /// `Parser::parse_statements`, with the statements sqlparser models incompletely (domains,
@@ -1006,15 +1013,20 @@ fn parse_statements(sql: &str) -> Result<Vec<Parsed>, ParserError> {
                     if matches!(stmt, sq::Statement::CreateSchema { .. }) {
                         // Schema elements follow without a delimiter (CREATE TABLE/VIEW/INDEX/
                         // SEQUENCE/TRIGGER, GRANT).
+                        let at = p.peek_token().span.start;
                         let mut elements = Vec::new();
                         while matches!(&p.peek_token().token, Token::Word(w) if w.value.eq_ignore_ascii_case("CREATE") || w.value.eq_ignore_ascii_case("GRANT"))
                         {
+                            if matches!(&p.peek_token().token, Token::Word(w) if w.value.eq_ignore_ascii_case("GRANT")) {
+                                elements.push(Parsed::Role(Box::new(roles::schema_element(&mut p)?)));
+                                continue;
+                            }
                             match typeddl::try_parse(&mut p)? {
                                 Some(t) => elements.push(Parsed::TypeDdl(Box::new(t))),
                                 None => elements.push(Parsed::Sql(Box::new(p.parse_statement()?))),
                             }
                         }
-                        out.push(Parsed::Schema(Box::new(stmt), elements));
+                        out.push(Parsed::Schema(Box::new(stmt), elements, at));
                     } else {
                         out.push(Parsed::Sql(Box::new(stmt)));
                     }

@@ -1,0 +1,165 @@
+# What CREATE SCHEMA refuses in its elements, their order, and GRANT among them (#612).
+# Roles are cluster-wide on PostgreSQL, so names are unique and dropped at the end.
+
+statement ok
+DROP ROLE IF EXISTS conf_se_a; DROP ROLE IF EXISTS conf_se_b
+
+statement ok
+CREATE ROLE conf_se_a; CREATE ROLE conf_se_b; CREATE TABLE se_public (a int); CREATE SCHEMA se_other
+
+# A temporary table has no place in the new schema
+statement error 42P16 cannot create temporary relation in non-temporary schema
+CREATE SCHEMA se_s CREATE TEMP TABLE t (id int)
+
+statement error 42P16 cannot create temporary relation in non-temporary schema
+CREATE SCHEMA se_s CREATE TEMP TABLE se_s.t (id int)
+
+statement error 42P15 CREATE specifies a schema (pg_temp) different from the one being created (se_s)
+CREATE SCHEMA se_s CREATE TEMP TABLE pg_temp.t (id int)
+
+statement error 42704 type "se_nosuch" does not exist
+CREATE SCHEMA se_s CREATE TABLE t (id se_nosuch) CREATE TEMP TABLE u (id int)
+
+statement error 42P16 cannot create temporary relation in non-temporary schema
+DO $$ BEGIN CREATE SCHEMA se_s CREATE TEMP TABLE t (id int); END $$
+
+# IF NOT EXISTS takes no elements, whether the schema exists or not
+statement error 0A000 CREATE SCHEMA IF NOT EXISTS cannot include schema elements
+CREATE SCHEMA IF NOT EXISTS se_s CREATE TABLE t (a int)
+
+statement error 0A000 CREATE SCHEMA IF NOT EXISTS cannot include schema elements
+CREATE SCHEMA IF NOT EXISTS se_other CREATE TABLE t (a int)
+
+statement error 0A000 CREATE SCHEMA IF NOT EXISTS cannot include schema elements
+CREATE SCHEMA IF NOT EXISTS se_s AUTHORIZATION conf_se_nobody CREATE TABLE se_other.t (a int)
+
+statement error 0A000 CREATE SCHEMA IF NOT EXISTS cannot include schema elements
+CREATE SCHEMA IF NOT EXISTS se_s GRANT SELECT ON se_public TO conf_se_a
+
+statement error 0A000 CREATE SCHEMA IF NOT EXISTS cannot include schema elements
+DO $$ BEGIN CREATE SCHEMA IF NOT EXISTS se_s CREATE TABLE t (a int); END $$
+
+# An element names the new schema or none
+statement error 42P15 CREATE specifies a schema (other) different from the one being created (se_s)
+CREATE SCHEMA se_s CREATE TABLE other.t (a int)
+
+statement error 42P15 CREATE specifies a schema (se_other) different from the one being created (se_s)
+CREATE SCHEMA se_s CREATE TABLE se_other.t (a int)
+
+statement error 42P15 CREATE specifies a schema (public) different from the one being created (se_s)
+CREATE SCHEMA se_s CREATE VIEW public.v AS SELECT 1 AS a
+
+statement error 42P15 CREATE specifies a schema (public) different from the one being created (se_s)
+CREATE SCHEMA se_s CREATE SEQUENCE public.q
+
+statement error 42P15 CREATE specifies a schema (public) different from the one being created (se_s)
+CREATE SCHEMA se_s CREATE INDEX ON public.se_public (a)
+
+statement error 42P01 relation "se_s.se_public" does not exist
+CREATE SCHEMA se_s CREATE INDEX ON se_public (a)
+
+statement error 42P15 CREATE specifies a schema (se_s) different from the one being created (conf_se_a)
+CREATE SCHEMA AUTHORIZATION conf_se_a CREATE TABLE se_s.t (a int)
+
+statement error 42P15 CREATE specifies a schema (other) different from the one being created (se_s)
+DO $$ BEGIN CREATE SCHEMA se_s CREATE TABLE other.t (a int); END $$
+
+# That is checked before any element runs, and after the schema's own name and owner
+statement error 42P15 CREATE specifies a schema (other) different from the one being created (se_s)
+CREATE SCHEMA se_s CREATE TABLE t (a se_nosuch) CREATE TABLE other.t (a int)
+
+statement error 42P06 schema "se_other" already exists
+CREATE SCHEMA se_other CREATE TABLE other.t (a int)
+
+statement error 42939 unacceptable schema name "pg_se"
+CREATE SCHEMA pg_se CREATE TABLE other.t (a int)
+
+statement error 42704 role "conf_se_nobody" does not exist
+CREATE SCHEMA se_s AUTHORIZATION conf_se_nobody CREATE TABLE other.t (a int)
+
+# Nothing is left of those
+query
+SELECT nspname FROM pg_namespace WHERE nspname IN ('se_s', 'conf_se_a')
+----
+nspname:name
+
+# GRANT
+statement ok
+CREATE SCHEMA se_s CREATE TABLE t (id int) GRANT SELECT ON t TO conf_se_a
+
+statement ok
+CREATE SCHEMA se_named CREATE TABLE se_named.t (id int) CREATE VIEW se_named.v AS SELECT id FROM t GRANT SELECT ON v TO conf_se_a
+
+# The elements run by kind: sequences, tables, views, indexes, grants
+statement ok
+CREATE SCHEMA se_order GRANT SELECT, UPDATE (id) ON t TO conf_se_a WITH GRANT OPTION GRANT SELECT ON v TO PUBLIC, conf_se_b CREATE VIEW v AS SELECT id FROM t CREATE INDEX i ON t (id) CREATE TABLE t (id int DEFAULT nextval('q')) CREATE SEQUENCE q
+
+statement error 42P01 relation "v" does not exist
+CREATE SCHEMA se_views CREATE VIEW w AS SELECT * FROM v CREATE VIEW v AS SELECT 1 AS a
+
+# As the schema's owner
+statement ok
+CREATE SCHEMA se_auth AUTHORIZATION conf_se_a CREATE TABLE t (a int) GRANT INSERT ON t TO conf_se_b GRANTED BY conf_se_a GRANT USAGE ON SCHEMA se_auth TO PUBLIC
+
+statement ok
+DO $$ BEGIN CREATE SCHEMA se_do CREATE TABLE t (id int) GRANT SELECT ON t TO conf_se_a; END $$
+
+query
+SELECT nspname, nspacl FROM pg_namespace WHERE nspname LIKE 'se\_%' ORDER BY nspname COLLATE "C"
+----
+nspname:name | nspacl:_aclitem
+se_auth | {conf_se_a=UC/conf_se_a,=U/conf_se_a}
+se_do | NULL
+se_named | NULL
+se_order | NULL
+se_other | NULL
+se_s | NULL
+
+query
+SELECT n.nspname, c.relname, a.grantor = c.relowner AS by_owner, CASE a.grantee WHEN 0 THEN 'public' ELSE a.grantee::regrole::text END AS grantee, a.privilege_type, a.is_grantable FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace, aclexplode(c.relacl) a WHERE n.nspname LIKE 'se\_%' AND a.grantee <> c.relowner AND a.grantee <> 10 ORDER BY 1, 2, 4, 5
+----
+nspname:name | relname:name | by_owner:bool | grantee:text | privilege_type:text | is_grantable:bool
+se_auth | t | t | conf_se_b | INSERT | f
+se_do | t | t | conf_se_a | SELECT | f
+se_named | v | t | conf_se_a | SELECT | f
+se_order | t | t | conf_se_a | SELECT | t
+se_order | v | t | conf_se_b | SELECT | f
+se_order | v | t | public | SELECT | f
+se_s | t | t | conf_se_a | SELECT | f
+
+query
+SELECT has_column_privilege('conf_se_a', 'se_order.t', 'id', 'UPDATE WITH GRANT OPTION')
+----
+has_column_privilege:bool
+t
+
+statement error 42P01 relation "se_nosuch" does not exist
+CREATE SCHEMA se_e GRANT SELECT ON se_nosuch TO conf_se_a
+
+statement error 42704 role "conf_se_nobody" does not exist
+CREATE SCHEMA se_e GRANT SELECT ON t TO conf_se_nobody CREATE TABLE t (a int)
+
+# Only a GRANT of privileges is an element
+statement error 42601 syntax error at or near "TO"
+CREATE SCHEMA se_e CREATE TABLE t (id int) GRANT conf_se_a TO conf_se_b
+
+statement error 42601 syntax error at or near "REVOKE"
+CREATE SCHEMA se_e CREATE TABLE t (id int) REVOKE SELECT ON t FROM conf_se_a
+
+# CREATE and GRANT are reserved: an alias only after AS
+statement error 42601 syntax error at or near "grant"
+SELECT 1 grant
+
+query
+SELECT 1 AS grant, "create".a AS create FROM se_public AS "create"
+----
+grant:int4 | create:int4
+
+statement error 42601 syntax error at or near "create"
+SELECT a FROM se_public create
+
+statement ok
+DROP SCHEMA se_other, se_s, se_named, se_order, se_auth, se_do CASCADE; DROP TABLE se_public
+
+statement ok
+DROP OWNED BY conf_se_a, conf_se_b; DROP ROLE conf_se_a, conf_se_b
