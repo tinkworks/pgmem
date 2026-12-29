@@ -12,6 +12,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- `ALTER TABLE ... RENAME CONSTRAINT` of a `CHECK` or `NOT NULL` constraint (#528) is refused with `cannot rename inherited constraint` (`42P16`) when a child also inherits it from a parent that is not renamed. A `NOT NULL` constraint that a child inherits twice from the renamed table is renamed; it failed with `42704`.
 - `information_schema.columns` lists the columns of `pg_catalog` and `information_schema` (#469): filter by `table_schema`, as on PostgreSQL. `identity_cycle` is `NO`, not NULL, for a column that is no identity. The `yes_or_no` columns of `information_schema` are described as `varchar(3)` (type modifier 7), its time stamps as `timestamptz(2)`.
 - A deferred foreign key broken by a `DELETE` or `UPDATE` of the referenced table names that side (`update or delete on table "p" violates ...`) (#469), also when a rollback to a savepoint undid the row that mended it, and when the referencing row came later.
 - `pg_advisory_unlock` and `pg_advisory_unlock_shared` warn (`01000`) about a lock the session does not hold (#469).

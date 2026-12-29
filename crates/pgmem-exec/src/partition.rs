@@ -1985,15 +1985,6 @@ pub(crate) fn recurses(
             catalog.set_not_null_inheritance(child.oid, slot, Inherited::default());
             A::DropNotNull { column: column.clone() }
         }
-        A::RenameConstraint { old, .. } => {
-            // CHECK and NOT NULL constraints have one name in the whole tree; the others have
-            // their own on each partition.
-            let check = parent.constraints.iter().any(|c| c.name == *old && matches!(c.kind, ConstraintKind::Check { .. }));
-            if !check && parent.has_constraint(old) {
-                return None;
-            }
-            action.clone()
-        }
         A::AlterConstraint { name, timing } => {
             let con = parent.constraints.iter().find(|c| c.name == *name)?;
             A::AlterConstraint { name: catalog.partition_constraint_name(parent, con, child)?, timing: *timing }
