@@ -72,6 +72,28 @@ fn jsonpath_queries_and_canonical_text() {
 }
 
 #[test]
+fn jsonpath_datetime() {
+    let (_db, mut c) = setup();
+    c.batch_execute("SET timezone = 'America/New_York'").expect("timezone");
+    let mut first = |doc: &str, path: &str| one(&mut c, &format!("SELECT jsonb_path_query('{doc}', '{path}')"));
+    assert_eq!(first(r#""2026-06-01""#, "$.datetime()"), r#""2026-06-01""#);
+    assert_eq!(first(r#""12:30""#, r#"$.datetime("HH24:MI")"#), r#""12:30:00""#);
+    assert_eq!(first(r#""2026-06-01 12:30:00+02""#, "$.datetime()"), r#""2026-06-01T12:30:00+02:00""#);
+    assert_eq!(first(r#""2026-06-01 12:30:00+02""#, "$.datetime().type()"), r#""timestamp with time zone""#);
+    let e = expect_code(c.simple_query(r#"SELECT jsonb_path_query('"2026"', '$.datetime("yyyy_")', '{}', true)"#), "22007");
+    assert_eq!(message(&e), "invalid datetime format separator: \"_\"");
+
+    // A date filter, and one that needs the session's time zone.
+    let events = r#"'[{"at": "2026-06-01"}, {"at": "2026-06-03"}]'"#;
+    let before = |f: &str, t: &str| format!(r#"SELECT {f}({events}, '$[*].at ? (@.datetime() < "{t}".datetime())')"#);
+    assert_eq!(one(&mut c, &before("jsonb_path_query_array", "2026-06-02")), r#"["2026-06-01"]"#);
+    let e = expect_code(c.simple_query(&before("jsonb_path_query_array", "2026-06-01 04:00:01+00")), "0A000");
+    assert_eq!(message(&e), "cannot convert value from date to timestamptz without time zone usage");
+    assert_eq!(one(&mut c, &before("jsonb_path_query_array_tz", "2026-06-01 04:00:01+00")), r#"["2026-06-01"]"#);
+    assert_eq!(one(&mut c, &before("jsonb_path_query_array_tz", "2026-06-01 04:00:00+00")), "[]");
+}
+
+#[test]
 fn sql_json_functions() {
     let (_db, mut c) = setup();
     assert_eq!(

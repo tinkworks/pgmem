@@ -20,6 +20,7 @@ pub mod netbits;
 pub mod numeric;
 pub mod range;
 pub mod stack;
+pub mod template;
 pub mod text;
 mod text_size;
 pub mod tsquery;

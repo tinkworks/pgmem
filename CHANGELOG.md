@@ -8,6 +8,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
+- jsonpath `.datetime()` and `.datetime(template)` (#466): dates, times and timestamps as items, their `.type()` and `.string()`, and comparisons between them. The `_tz` path functions and the SQL/JSON functions convert between types with and without a time zone; the others fail with `0A000`, as in PostgreSQL. `JSON_VALUE` returns the value itself, so `RETURNING date` works with a template.
 - Transition tables (#407): the queries of a trigger function, `EXECUTE` included, read the tables of `REFERENCING OLD TABLE AS ... NEW TABLE AS ...`; they failed with `42P01`. The tables hold the rows of the whole statement: of every partition or inheritance child in the columns of the table named, of all `WITH` queries, and what foreign key actions change in the same table. They hide tables of the same name, not in views or in functions the trigger calls. Writing to one, and a materialized view of one, fail with `0A000`.
 - Foreign key actions (`CASCADE`, `SET NULL`, `SET DEFAULT`) fire the triggers of the referencing table (#407), as its owner. BEFORE triggers can change the row or keep it. The actions compute generated columns and check `CHECK` constraints and the row's own foreign keys too. `SET DEFAULT` fails at once when the default is the key that is gone, for a deferred foreign key too.
 - Typed tables (#302): `CREATE TABLE ... OF type`, with column options and constraints, and `ALTER TABLE ... [NOT] OF`. `ALTER TYPE ... ATTRIBUTE ... CASCADE` changes the typed tables too, and is refused without `CASCADE`. `pg_class.reloftype`, `pg_depend` and `information_schema.tables` show the type.
@@ -50,6 +51,9 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- `to_timestamp` and `to_date` read a template as PostgreSQL does (#466), with the parser `.datetime(template)` uses: ISO weeks (`IYYY-IW-ID`), `CC` with `YY`, `W`, `FX`, separators and fields of the wrong width, and PostgreSQL's errors for fields that contradict each other, mixed calendars and times such as `24:00`.
+- In a jsonpath predicate, or with `silent` or `ON ERROR`, an error the document doesn't cause is raised (#466): an unknown variable (`42704`) was `unknown` in a predicate. Division by zero is suppressed. `&&` and `||` don't evaluate their right side when the left one decides, and an item method unwraps one level of arrays.
+- `jsonb_path_query_tz` in `FROM` names its column `jsonb_path_query_tz` (#466).
 - `CREATE SCHEMA ... AUTHORIZATION` (#611) fails for a role that does not exist (`42704`) and for one the current role is not a member of (`42501`), and takes `CURRENT_USER`, `CURRENT_ROLE` and `SESSION_USER`, which it took for the name of a role.
 - A foreign key needs `REFERENCES` on the table it names, or on the columns of its key (#611): in `CREATE SCHEMA ... CREATE TABLE`, `CREATE TABLE` and `ALTER TABLE`. Without it they fail with `42501`.
 - `to_char` of a date BC (#439): `IYYY`, `IYY`, `IY` and `I` count ISO years BC from 1, as `YYYY` does (`0044`; it was `-043`), and `CC` has a minus sign. `IYY`, `IY` and `I` take the `TH` suffix.

@@ -10,6 +10,7 @@ use crate::eval::EvalCtx;
 use crate::plan::Row;
 use pgmem_types::datetime::{format_date, format_time, format_timestamp, format_timestamptz, format_timetz};
 use pgmem_types::json::write_json_string;
+use pgmem_types::jsonpath::{Evaluator, Item, PathError};
 use pgmem_types::jsontext::{self, Node};
 use pgmem_types::jsonval::{J, Map, Number};
 use pgmem_types::usertype::{self, RECORD_OID};
@@ -1178,9 +1179,9 @@ pub fn subscript(doc: &Value, key: &Value) -> SqlResult<Value> {
 // SQL/JSON path functions
 // ---------------------------------------------------------------------------------------------
 
-/// Runs a jsonpath over a jsonb document with `vars` (a jsonb object). With `silent`, the
-/// errors Postgres suppresses become an empty result (`None`).
-pub fn run_path(doc: &Value, path: &Value, vars: Option<&Value>, silent: bool) -> SqlResult<Option<Vec<J>>> {
+/// Runs a jsonpath over a jsonb document with `vars` (a jsonb object). The inner error is one the document causes, which
+/// `silent` and `ON ERROR` handle; the outer one is always raised. `use_tz`: see [`Evaluator::use_tz`].
+pub fn path_items(doc: &Value, path: &Value, vars: Option<&Value>, use_tz: bool) -> SqlResult<SqlResult<Vec<Item>>> {
     let doc = jsonb(doc)?.as_value();
     let path = pgmem_types::jsonpath::parse(path.as_str().unwrap_or(""))?;
     let empty = Map::new();
@@ -1194,10 +1195,18 @@ pub fn run_path(doc: &Value, path: &Value, vars: Option<&Value>, silent: bool) -
             }
         },
     };
-    let ev = pgmem_types::jsonpath::Evaluator { strict: path.strict, root: doc, vars };
-    match ev.eval(&path) {
-        Ok(items) => Ok(Some(items)),
-        Err(e) if silent && pgmem_types::jsonpath::is_suppressible(&e) => Ok(None),
+    match (Evaluator { strict: path.strict, root: doc, vars, use_tz }).eval(&path) {
+        Ok(items) => Ok(Ok(items)),
+        Err(PathError::Soft(e)) => Ok(Err(e)),
+        Err(PathError::Hard(e)) => Err(e),
+    }
+}
+
+/// [`path_items`] as JSON values. With `silent`, an error the document causes is an empty result (`None`).
+pub fn run_path(doc: &Value, path: &Value, vars: Option<&Value>, silent: bool, use_tz: bool) -> SqlResult<Option<Vec<J>>> {
+    match path_items(doc, path, vars, use_tz)? {
+        Ok(items) => Ok(Some(items.into_iter().map(Item::into_json).collect())),
+        Err(_) if silent => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -1206,16 +1215,16 @@ fn silent_arg(a: &[Value], i: usize) -> bool {
     a.get(i).and_then(Value::as_bool) == Some(true)
 }
 
-fn path_exists(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    Ok(match run_path(&a[0], &a[1], a.get(2), silent_arg(a, 3))? {
+fn path_exists<const TZ: bool>(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
+    Ok(match run_path(&a[0], &a[1], a.get(2), silent_arg(a, 3), TZ)? {
         Some(items) => Value::Bool(!items.is_empty()),
         None => Value::Null,
     })
 }
 
-fn path_match(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
+fn path_match<const TZ: bool>(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     let silent = silent_arg(a, 3);
-    let Some(items) = run_path(&a[0], &a[1], a.get(2), silent)? else { return Ok(Value::Null) };
+    let Some(items) = run_path(&a[0], &a[1], a.get(2), silent, TZ)? else { return Ok(Value::Null) };
     match items.as_slice() {
         [J::Bool(b)] => Ok(Value::Bool(*b)),
         [J::Null] => Ok(Value::Null),
@@ -1224,19 +1233,19 @@ fn path_match(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     }
 }
 
-fn path_query_array(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    run_path(&a[0], &a[1], a.get(2), silent_arg(a, 3))?.map_or(Ok(Value::Null), |items| wrap(J::Array(items)))
+fn path_query_array<const TZ: bool>(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
+    run_path(&a[0], &a[1], a.get(2), silent_arg(a, 3), TZ)?.map_or(Ok(Value::Null), |items| wrap(J::Array(items)))
 }
 
-fn path_query_first(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    run_path(&a[0], &a[1], a.get(2), silent_arg(a, 3))?.and_then(|items| items.into_iter().next()).map_or(Ok(Value::Null), wrap)
+fn path_query_first<const TZ: bool>(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
+    run_path(&a[0], &a[1], a.get(2), silent_arg(a, 3), TZ)?.and_then(|items| items.into_iter().next()).map_or(Ok(Value::Null), wrap)
 }
 
-fn path_query(a: &[Value], _: &EvalCtx) -> SqlResult<Vec<Row>> {
+fn path_query<const TZ: bool>(a: &[Value], _: &EvalCtx) -> SqlResult<Vec<Row>> {
     if a[0].is_null() || a[1].is_null() {
         return Ok(Vec::new());
     }
-    run_path(&a[0], &a[1], a.get(2), silent_arg(a, 3))?.unwrap_or_default().into_iter().map(|v| Ok(vec![wrap(v)?])).collect()
+    run_path(&a[0], &a[1], a.get(2), silent_arg(a, 3), TZ)?.unwrap_or_default().into_iter().map(|v| Ok(vec![wrap(v)?])).collect()
 }
 
 /// `jsonb_path_*` signatures: (target, path [, vars [, silent]]).
@@ -1251,13 +1260,16 @@ pub fn resolve_path_function(name: &str, args: &[Type]) -> SqlResult<Option<Reso
     if !(2..=4).contains(&n) {
         return Ok(None);
     }
-    let base = name.strip_suffix("_tz").unwrap_or(name);
-    match base {
-        "jsonb_path_exists" => resolved(strict("jsonb_path_exists", path_exists), path_args(n), Type::Bool),
-        "jsonb_path_match" => resolved(strict("jsonb_path_match", path_match), path_args(n), Type::Bool),
-        "jsonb_path_query_array" => resolved(strict("jsonb_path_query_array", path_query_array), path_args(n), Type::Jsonb),
-        "jsonb_path_query_first" => resolved(strict("jsonb_path_query_first", path_query_first), path_args(n), Type::Jsonb),
-        "jsonb_path_query" => Err(SqlError::feature_not_supported(
+    match name {
+        "jsonb_path_exists" => resolved(strict("jsonb_path_exists", path_exists::<false>), path_args(n), Type::Bool),
+        "jsonb_path_exists_tz" => resolved(strict("jsonb_path_exists_tz", path_exists::<true>), path_args(n), Type::Bool),
+        "jsonb_path_match" => resolved(strict("jsonb_path_match", path_match::<false>), path_args(n), Type::Bool),
+        "jsonb_path_match_tz" => resolved(strict("jsonb_path_match_tz", path_match::<true>), path_args(n), Type::Bool),
+        "jsonb_path_query_array" => resolved(strict("jsonb_path_query_array", path_query_array::<false>), path_args(n), Type::Jsonb),
+        "jsonb_path_query_array_tz" => resolved(strict("jsonb_path_query_array_tz", path_query_array::<true>), path_args(n), Type::Jsonb),
+        "jsonb_path_query_first" => resolved(strict("jsonb_path_query_first", path_query_first::<false>), path_args(n), Type::Jsonb),
+        "jsonb_path_query_first_tz" => resolved(strict("jsonb_path_query_first_tz", path_query_first::<true>), path_args(n), Type::Jsonb),
+        "jsonb_path_query" | "jsonb_path_query_tz" => Err(SqlError::feature_not_supported(
             "jsonb_path_query() must be used in FROM (set-returning functions in the select list are not supported by pgmem yet)",
         )),
         _ => Ok(None),
@@ -1269,17 +1281,20 @@ pub fn resolve_path_function(name: &str, args: &[Type]) -> SqlResult<Option<Reso
 pub type SrfSpec = (Vec<(&'static str, Type)>, Vec<Type>, crate::plan::SrfFn);
 
 pub fn resolve_path_srf(name: &str, args: &[Type]) -> Option<SrfSpec> {
-    let base = name.strip_suffix("_tz").unwrap_or(name);
-    (base == "jsonb_path_query" && (2..=4).contains(&args.len()))
-        .then(|| (vec![("jsonb_path_query", Type::Jsonb)], path_args(args.len()), path_query as crate::plan::SrfFn))
+    let (column, run): (_, crate::plan::SrfFn) = match name {
+        "jsonb_path_query" => ("jsonb_path_query", path_query::<false>),
+        "jsonb_path_query_tz" => ("jsonb_path_query_tz", path_query::<true>),
+        _ => return None,
+    };
+    (2..=4).contains(&args.len()).then(|| (vec![(column, Type::Jsonb)], path_args(args.len()), run))
 }
 
 fn op_path_exists(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    Ok(run_path(&a[0], &a[1], None, true)?.map_or(Value::Null, |items| Value::Bool(!items.is_empty())))
+    Ok(run_path(&a[0], &a[1], None, true, false)?.map_or(Value::Null, |items| Value::Bool(!items.is_empty())))
 }
 
 fn op_path_match(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    Ok(match run_path(&a[0], &a[1], None, true)?.as_deref() {
+    Ok(match run_path(&a[0], &a[1], None, true, false)?.as_deref() {
         Some([J::Bool(b)]) => Value::Bool(*b),
         _ => Value::Null,
     })
