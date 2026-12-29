@@ -134,6 +134,7 @@ fn run_with(
                 let before = state.notices.borrow().len();
                 let (plan, binding) = match crate::fold::cte(plan, None, &ectx) {
                     Ok(plan) => (plan, binding),
+                    Err(e) if e.code == code::QUERY_CANCELED => return Err(e),
                     // An error of a column nothing reads is none if the query is inlined.
                     Err(_) => {
                         let live = plan_ahead(txn, before)?.into_iter().nth(i).and_then(|u| u.live);

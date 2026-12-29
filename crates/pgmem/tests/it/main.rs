@@ -174,6 +174,7 @@ mod sequence_identity;
 mod serial;
 mod serialization;
 mod server;
+mod session_end;
 mod session_statements;
 mod setnow;
 mod settings_fidelity;

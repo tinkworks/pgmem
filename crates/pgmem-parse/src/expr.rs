@@ -532,6 +532,7 @@ fn builtin_params(name: &str) -> Option<&'static [(&'static str, Option<Literal>
     static JSONB_PATH: std::sync::LazyLock<Vec<(&str, Option<Literal>)>> = std::sync::LazyLock::new(|| {
         vec![("target", None), ("path", None), ("vars", Some(L::String("{}".into()))), ("silent", Some(L::Bool(false)))]
     });
+    static PG_TERMINATE_BACKEND: [(&str, Option<Literal>); 2] = [("pid", None), ("timeout", None)];
     Some(match name {
         "make_interval" => MAKE_INTERVAL.as_slice(),
         "make_date" => &MAKE_DATE,
@@ -540,6 +541,7 @@ fn builtin_params(name: &str) -> Option<&'static [(&'static str, Option<Literal>
         "make_timestamptz" => &MAKE_TIMESTAMPTZ,
         "jsonb_set" => &JSONB_SET,
         "jsonb_insert" => &JSONB_INSERT,
+        "pg_terminate_backend" => &PG_TERMINATE_BACKEND,
         "jsonb_path_exists"
         | "jsonb_path_match"
         | "jsonb_path_query"

@@ -1029,17 +1029,10 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
         "inet_client_addr" if n == 0 => resolved(lenient("inet_client_addr", |_, c| Ok(socket_ip(c.env.client_addr))), vec![], Type::Inet),
         "inet_server_port" if n == 0 => resolved(lenient("inet_server_port", |_, c| Ok(socket_port(c.env.server_addr))), vec![], Int4),
         "inet_client_port" if n == 0 => resolved(lenient("inet_client_port", |_, c| Ok(socket_port(c.env.client_addr))), vec![], Int4),
-        // Cancelling ends a lock wait with 57014 (pgmem runs every other statement to
-        // completion); terminating a backend is not implemented.
-        "pg_cancel_backend" if n == 1 => resolved(
-            strict("pg_cancel_backend", |a, c| {
-                let pid = a[0].as_i64().and_then(|p| i32::try_from(p).ok());
-                Ok(Value::Bool(pid.is_some_and(|p| c.txn.database().cancel_backend(p))))
-            }),
-            vec![Int4],
-            Bool,
-        ),
-        "pg_terminate_backend" if n == 1 => resolved(strict("pg_terminate_backend", always_false), vec![Int4], Bool),
+        "pg_cancel_backend" if n == 1 => resolved(strict("pg_cancel_backend", super::signals::cancel), vec![Int4], Bool),
+        "pg_terminate_backend" if n == 1 || n == 2 => {
+            resolved(strict("pg_terminate_backend", super::signals::terminate), [Int4, Type::Int8][..n].to_vec(), Bool)
+        }
         _ => {
             let _ = code::UNDEFINED_FUNCTION;
             Ok(None)

@@ -596,6 +596,7 @@ pub fn aggregate_rows(call: &AggCall, rows: &[&Row], sorted_by: &[SortKey], ctx:
     // inputs of a large `string_agg` next to its result would take twice the memory.
     if !call.distinct && call.user.is_none() && (call.order_by.is_empty() || call.order_by == sorted_by) {
         for row in rows {
+            ctx.txn.check_interrupts()?;
             if let Some(f) = &call.filter
                 && !eval_pred(f, row, ctx)?
             {
@@ -610,6 +611,7 @@ pub fn aggregate_rows(call: &AggCall, rows: &[&Row], sorted_by: &[SortKey], ctx:
     let mut inputs: Vec<Vec<Value>> = Vec::new();
     let mut sort_input: Vec<Row> = Vec::new();
     for row in rows {
+        ctx.txn.check_interrupts()?;
         if let Some(f) = &call.filter
             && !eval_pred(f, row, ctx)?
         {
