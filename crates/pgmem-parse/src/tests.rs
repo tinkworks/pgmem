@@ -434,6 +434,19 @@ fn a_list_after_another_delete_fails_where_it_is_wrong() {
 }
 
 #[test]
+fn a_missing_name_after_delete_from_fails_where_it_is_missing() {
+    for (sql, message, position) in [
+        ("DELETE FROM 5", "syntax error at or near \"5\"", 13),
+        ("DELETE FROM $1", "syntax error at or near \"$1\"", 13),
+        ("DELETE FROM", "syntax error at end of input", 12),
+        ("CREATE TRIGGER g AFTER DELETE ON 5 FOR EACH ROW EXECUTE FUNCTION f()", "syntax error at or near \"5\"", 34),
+    ] {
+        let e = parse(sql).expect_err(sql);
+        assert_eq!((e.message.as_str(), e.position()), (message, Some(position)), "{sql}");
+    }
+}
+
+#[test]
 fn a_syntax_error_before_a_number_with_junk_comes_first() {
     for (sql, message, position) in [
         ("SELEC 10s", "syntax error at or near \"SELEC\"", 1),

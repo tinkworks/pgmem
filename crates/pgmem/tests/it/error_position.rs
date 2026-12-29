@@ -338,6 +338,8 @@ fn numbers_with_letters_after_them_and_delete_without_from() {
         ("DELETE 't'", "syntax error at or near \"'t'\"", 8),
         ("DELETE t.*", "syntax error at or near \"t\"", 8),
         ("DELETE t.* FROM t", "syntax error at or near \"t\"", 8),
+        ("DELETE FROM 5", "syntax error at or near \"5\"", 13),
+        ("DELETE FROM", "syntax error at end of input", 12),
     ] {
         assert_eq!(simple(&mut c, sql, "42601"), Some(position), "{sql}");
         assert_eq!(extended(&mut c, sql, "42601"), Some(position), "{sql}");
