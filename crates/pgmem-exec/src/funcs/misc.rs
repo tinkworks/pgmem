@@ -535,6 +535,9 @@ fn set_config(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
         let new = stored == "on";
         crate::session::check_read_only_transition(current, new, ctx.txn)?;
     }
+    if name == "transaction_deferrable" {
+        crate::session::check_deferrable(ctx.txn)?;
+    }
     let shown = crate::settings::show(crate::settings::lookup(&name), &stored);
     ctx.state.settings.borrow_mut().push((name, stored, local));
     Ok(Value::Text(shown))

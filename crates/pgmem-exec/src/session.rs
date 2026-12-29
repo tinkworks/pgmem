@@ -171,6 +171,7 @@ pub fn default_settings() -> BTreeMap<String, String> {
         ("datestyle", "ISO, MDY"),
         // What initdb writes for an English locale, as in the postgres Docker image.
         ("default_text_search_config", "pg_catalog.english"),
+        ("default_transaction_deferrable", "off"),
         ("default_transaction_isolation", "read committed"),
         ("default_transaction_read_only", "off"),
         ("extra_float_digits", "1"),
@@ -190,6 +191,7 @@ pub fn default_settings() -> BTreeMap<String, String> {
         ("lock_timeout", "0"),
         ("idle_in_transaction_session_timeout", "0"),
         ("timezone", "UTC"),
+        ("transaction_deferrable", "off"),
         ("transaction_isolation", "read committed"),
         ("transaction_read_only", "off"),
         ("row_security", "on"),
@@ -287,6 +289,9 @@ pub struct Session {
     txn_start: i64,
     /// Running an implicit multi-statement block from a simple Query message.
     implicit_block: bool,
+    /// Running a simple Query message of several statements: those outside an explicit block
+    /// share an implicit one.
+    batch: bool,
     currval: HashMap<Oid, i64>,
     lastval: Option<i64>,
     pub backend_pid: i32,
@@ -431,6 +436,7 @@ impl Session {
             status: TxStatus::Idle,
             txn_start: 0,
             implicit_block: false,
+            batch: false,
             currval: HashMap::new(),
             lastval: None,
             backend_pid,
@@ -585,11 +591,16 @@ impl Session {
 
     /// Starts a simple-query batch: multiple statements share one implicit transaction.
     pub fn begin_implicit_block(&mut self, statements: usize) {
-        self.implicit_block = statements > 1 && self.txn.is_none();
+        self.batch = statements > 1;
+        self.implicit_block = self.batch && self.txn.is_none();
+        if self.implicit_block {
+            self.start_transaction_settings();
+        }
     }
 
     /// Ends a simple-query batch: commits (or discards, after an error) the implicit block.
     pub fn end_implicit_block(&mut self, failed: bool) -> SqlResult<()> {
+        self.batch = false;
         if !self.implicit_block {
             return Ok(());
         }
@@ -631,8 +642,9 @@ impl Session {
     /// An extended-protocol Execute: without an open transaction, the statements up to the
     /// next Sync share one implicit transaction.
     pub fn begin_pipeline(&mut self) {
-        if self.txn.is_none() {
+        if self.txn.is_none() && !self.pipeline {
             self.pipeline = true;
+            self.start_transaction_settings();
         }
     }
 
@@ -804,12 +816,24 @@ impl Session {
         }
         self.txn_start = self.clock.now_micros();
         self.txid_counter += 1;
-        let mut txn = self.db.begin(self.default_isolation);
+        // An implicit block or pipeline began with its first statement, which may have been a SET.
+        if !self.implicit_block && !self.pipeline {
+            self.start_transaction_settings();
+        }
+        let mut txn = self.db.begin(isolation_of(self.settings.get("transaction_isolation").map_or("", String::as_str)));
         txn.set_backend_pid(self.backend_pid);
         self.txn = Some(txn);
-        let read_only = self.settings.get("default_transaction_read_only").is_some_and(|v| v == "on");
-        self.set_read_only(read_only);
+        self.txn_read_only = self.settings.get("transaction_read_only").is_some_and(|v| v == "on");
         true
+    }
+
+    /// Gives the transaction that starts now the session's default characteristics (Postgres'
+    /// `StartTransaction`).
+    fn start_transaction_settings(&mut self) {
+        for (name, default) in TRANSACTION_SETTINGS {
+            let value = self.setting_value(default).unwrap_or_default();
+            self.settings.insert(name.into(), value);
+        }
     }
 
     /// Ends the transaction's setting changes: a commit keeps plain SETs and undoes SET LOCAL;
@@ -824,11 +848,8 @@ impl Session {
             }
             self.restore_setting(&u.name, u.old.clone());
         }
-        self.settings
-            .insert("transaction_isolation".into(), self.settings.get("default_transaction_isolation").cloned().unwrap_or_default());
         self.txn_read_only = false;
-        let ro = self.settings.get("default_transaction_read_only").cloned().unwrap_or_else(|| "off".into());
-        self.settings.insert("transaction_read_only".into(), ro);
+        self.start_transaction_settings();
     }
 
     /// Marks an explicit transaction block failed when a statement returned an error before
@@ -1297,21 +1318,25 @@ impl Session {
         let tag = |s: &str| QueryResult { tag: s.to_owned(), ..Default::default() };
         let warning = |msg: &str, c: &'static str| Notice { severity: "WARNING", code: c, message: msg.to_owned() };
         match t {
-            TransactionStmt::Begin { isolation, read_only } => {
+            TransactionStmt::Begin(modes) => {
                 if self.txn.is_some() && !self.implicit_block && !self.pipeline {
                     let mut r = tag("BEGIN");
                     r.notices.push(warning("there is already a transaction in progress", code::ACTIVE_SQL_TRANSACTION));
                     return Ok(r);
                 }
+                self.ensure_txn();
+                if let Some(ro) = modes.read_only {
+                    self.set_read_only(ro);
+                }
+                if let Some(level) = modes.isolation {
+                    self.set_isolation(level)?;
+                }
+                if let Some(deferrable) = modes.deferrable {
+                    self.set_deferrable(deferrable)?;
+                }
+                // Only now: a refused mode fails the implicit transaction, which its batch or Sync rolls back.
                 self.implicit_block = false;
                 self.pipeline = false;
-                self.ensure_txn();
-                if let Some(ro) = read_only {
-                    self.set_read_only(*ro);
-                }
-                if let Some(level) = isolation {
-                    self.set_isolation(*level)?;
-                }
                 self.status = TxStatus::InBlock;
                 Ok(tag("BEGIN"))
             }
@@ -1385,18 +1410,42 @@ impl Session {
                 }
                 Ok(tag("ROLLBACK"))
             }
-            TransactionStmt::SetTransaction { isolation, read_only } => {
-                if self.txn.is_none() {
+            TransactionStmt::SetTransaction(_) | TransactionStmt::SetSessionCharacteristics(_) if self.status == TxStatus::Failed => {
+                Err(SqlError::new(
+                    code::IN_FAILED_SQL_TRANSACTION,
+                    "current transaction is aborted, commands ignored until end of transaction block",
+                ))
+            }
+            TransactionStmt::SetSessionCharacteristics(modes) => {
+                let on_off = |on: bool| if on { "on" } else { "off" };
+                let values = [
+                    ("default_transaction_isolation", modes.isolation.map(ir::IsolationLevel::name)),
+                    ("default_transaction_read_only", modes.read_only.map(on_off)),
+                    ("default_transaction_deferrable", modes.deferrable.map(on_off)),
+                ];
+                let mut r = tag("SET");
+                for (name, value) in values {
+                    if let Some(value) = value {
+                        r.changed_settings.extend(self.set(name, &[value.to_owned()], false)?.changed_settings);
+                    }
+                }
+                Ok(r)
+            }
+            TransactionStmt::SetTransaction(modes) => {
+                if self.txn.is_none() && !self.implicit_block {
                     let mut r = tag("SET");
                     r.notices.push(warning("SET TRANSACTION can only be used in transaction blocks", code::NO_ACTIVE_SQL_TRANSACTION));
                     return Ok(r);
                 }
-                if let Some(level) = isolation {
-                    self.set_isolation(*level)?;
+                if let Some(level) = modes.isolation {
+                    self.set_isolation(level)?;
                 }
-                if let Some(ro) = read_only {
-                    self.check_transaction_read_only(*ro)?;
-                    self.set_read_only(*ro);
+                if let Some(ro) = modes.read_only {
+                    self.check_transaction_read_only(ro)?;
+                    self.set_read_only(ro);
+                }
+                if let Some(deferrable) = modes.deferrable {
+                    self.set_deferrable(deferrable)?;
                 }
                 Ok(tag("SET"))
             }
@@ -1409,6 +1458,10 @@ impl Session {
         let name = if commit { "COMMIT" } else { "ROLLBACK" };
         self.limit_commit_waits();
         let Some(txn) = self.txn.take() else {
+            if self.implicit_block && !chain {
+                // The next statement of the batch starts another implicit block.
+                self.start_transaction_settings();
+            }
             if chain {
                 return Err(SqlError::new(
                     code::NO_ACTIVE_SQL_TRANSACTION,
@@ -1428,6 +1481,7 @@ impl Session {
         let failed = self.status == TxStatus::Failed;
         let isolation = self.settings.get("transaction_isolation").cloned().unwrap_or_default();
         let read_only = self.txn_read_only;
+        let deferrable = self.settings.get("transaction_deferrable").is_some_and(|v| v == "on");
         // What the transaction set with SET LOCAL still holds for the deferred triggers.
         self.txn = Some(txn);
         let owed = if commit && !failed { self.run_owed() } else { Ok(Vec::new()) };
@@ -1439,6 +1493,8 @@ impl Session {
         self.finish_txn(txn, committed)?;
         let changed_settings = owed?;
         let notices = std::mem::take(&mut self.pending_notices);
+        // What follows an explicit block in the same simple query is an implicit one.
+        self.implicit_block |= self.batch && !chain;
         if chain {
             self.ensure_txn();
             self.status = TxStatus::InBlock;
@@ -1453,6 +1509,7 @@ impl Session {
                 };
                 self.set_isolation(level)?;
                 self.set_read_only(read_only);
+                self.set_deferrable(deferrable)?;
             }
         }
         Ok(QueryResult { tag: if commit && failed { "ROLLBACK" } else { name }.into(), notices, changed_settings, ..Default::default() })
@@ -1462,6 +1519,16 @@ impl Session {
     fn set_read_only(&mut self, read_only: bool) {
         self.txn_read_only = read_only;
         self.settings.insert("transaction_read_only".into(), if read_only { "on" } else { "off" }.into());
+    }
+
+    /// \[NOT\] DEFERRABLE for the current transaction. Only shown: a read-only SERIALIZABLE
+    /// transaction never fails here, so there is no safe snapshot to wait for.
+    fn set_deferrable(&mut self, deferrable: bool) -> SqlResult<()> {
+        if let Some(txn) = self.txn.as_ref() {
+            check_deferrable(txn)?;
+        }
+        self.settings.insert("transaction_deferrable".into(), if deferrable { "on" } else { "off" }.into());
+        Ok(())
     }
 
     /// Postgres' `check_transaction_read_only` for the current transaction.
@@ -1481,21 +1548,21 @@ impl Session {
         if let Some(t) = self.txn.as_mut() {
             t.set_isolation(iso)?;
         }
-        let name = match level {
-            ir::IsolationLevel::ReadUncommitted => "read uncommitted",
-            other => match other {
-                ir::IsolationLevel::RepeatableRead => "repeatable read",
-                ir::IsolationLevel::Serializable => "serializable",
-                _ => "read committed",
-            },
-        };
-        self.settings.insert("transaction_isolation".into(), name.into());
+        self.settings.insert("transaction_isolation".into(), level.name().into());
         Ok(())
     }
 
     /// The stored value of a setting: set in the session, else its default.
     pub fn setting_value(&self, name: &str) -> Option<String> {
-        let key = name.to_ascii_lowercase();
+        let mut key = name.to_ascii_lowercase();
+        // Outside a transaction, the characteristics are those the next one starts with.
+        if self.txn.is_none()
+            && !self.implicit_block
+            && !self.pipeline
+            && let Some((_, default)) = TRANSACTION_SETTINGS.iter().find(|(name, _)| *name == key)
+        {
+            key = (*default).to_owned();
+        }
         self.settings.get(&key).cloned().or_else(|| crate::settings::lookup(&key).and_then(|d| d.boot).map(str::to_owned))
     }
 
@@ -1657,9 +1724,6 @@ impl Session {
             if is_default { reset_value(&self.session_defaults, &name).unwrap_or_default() } else { self.validate_setting(&name, &flat)? };
         if name == "default_transaction_isolation" {
             self.default_isolation = isolation_of(&stored);
-            if self.txn.is_none() {
-                self.settings.insert("transaction_isolation".into(), stored.clone());
-            }
         }
         if name == "transaction_read_only" {
             let read_only = stored == "on";
@@ -1667,6 +1731,11 @@ impl Session {
             if self.txn.is_some() {
                 self.txn_read_only = read_only;
             }
+        }
+        if name == "transaction_deferrable"
+            && let Some(txn) = self.txn.as_ref()
+        {
+            check_deferrable(txn)?;
         }
         self.store_setting(&name, stored.clone(), local);
         let reported =
@@ -1843,6 +1912,14 @@ fn show_key(name: &str) -> String {
     }
 }
 
+/// The settings that hold the current transaction's characteristics, each with the one it
+/// starts from.
+const TRANSACTION_SETTINGS: [(&str, &str); 3] = [
+    ("transaction_deferrable", "default_transaction_deferrable"),
+    ("transaction_isolation", "default_transaction_isolation"),
+    ("transaction_read_only", "default_transaction_read_only"),
+];
+
 /// One setting change inside a transaction block, for undo.
 struct SettingUndo {
     name: String,
@@ -1918,6 +1995,19 @@ pub(crate) fn check_read_only_transition(current: bool, new: bool, txn: &Txn) ->
         return Err(SqlError::new(code::ACTIVE_SQL_TRANSACTION, "transaction read-write mode must be set before any query"));
     }
     Ok(())
+}
+
+/// Postgres' `check_transaction_deferrable`: refused inside a subtransaction and after the first
+/// snapshot, also when nothing changes.
+pub(crate) fn check_deferrable(txn: &Txn) -> SqlResult<()> {
+    let when = if txn.in_subtransaction() {
+        "cannot be called within a subtransaction"
+    } else if txn.has_snapshot() {
+        "must be called before any query"
+    } else {
+        return Ok(());
+    };
+    Err(SqlError::new(code::ACTIVE_SQL_TRANSACTION, format!("SET TRANSACTION [NOT] DEFERRABLE {when}")))
 }
 
 /// The command a READ ONLY transaction may not run: writes to the session's temporary
