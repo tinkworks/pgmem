@@ -1537,6 +1537,12 @@ impl Binder<'_> {
                 Some(ir::Expr::Cast { ty, .. }) => resolve_cast_type(self.catalog, ty)?.1,
                 _ => -1,
             };
+            // The call checks a domain, under ON ERROR: neither the typed NULL nor a DEFAULT is checked here.
+            for (e, _) in bound.iter_mut().skip(3) {
+                while let Expr::CoerceToDomain(d) = e {
+                    *e = std::mem::replace(&mut d.expr, Expr::null());
+                }
+            }
             bound.push((Expr::Const(Value::Oid(oid)), Type::Oid));
             bound.push((Expr::Const(Value::Int4(typmod)), Type::Int4));
         }
