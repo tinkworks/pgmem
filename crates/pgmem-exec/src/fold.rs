@@ -110,7 +110,10 @@ pub(crate) fn query(rel: Rel, ctx: &EvalCtx) -> SqlResult<Rel> {
     // The calling query was checked for the constants that fail (`Folder::set_call`), without the
     // columns that it does not read.
     let written = rel.clone();
-    Ok(f.rel(rel, None).unwrap_or(written))
+    match f.rel(rel, None) {
+        Err(e) if e.code != code::QUERY_CANCELED => Ok(written),
+        done => done,
+    }
 }
 
 /// [`query`] for a WITH query that is computed on its own, of whose columns only `live` are read.

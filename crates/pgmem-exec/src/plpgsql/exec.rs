@@ -974,6 +974,9 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
                 let Some(h) = b.handlers.iter().find(|h| h.conditions.iter().any(|c| condition_matches(c, e.code))) else {
                     return Err(e);
                 };
+                if e.code == code::QUERY_CANCELED {
+                    self.exec.txn().cancel_seen();
+                }
                 self.current_error.push(e.clone());
                 let mark = self.vars.len();
                 self.vars.push(Var::scalar("sqlstate", Type::Text, Value::Text(e.code.to_owned())));
@@ -987,7 +990,10 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
     }
 
     fn run_stmts(&mut self, stmts: &[Stmt]) -> SqlResult<Flow> {
+        // Also for an empty body, whose loop may have no other end.
+        self.exec.txn().check_interrupts()?;
         for s in stmts {
+            self.exec.txn().check_interrupts()?;
             match self.run_stmt(s)? {
                 Flow::Normal => {}
                 other => return Ok(other),
