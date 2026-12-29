@@ -1301,10 +1301,14 @@ impl Binder<'_> {
 
     /// The scope columns of every function item of `q`, for the printer of view definitions.
     pub(crate) fn function_items(self, q: &ir::Query) -> super::FunctionItems {
+        self.function_items_in(q, &Ctx::new(&Level::new(Scope::default())))
+    }
+
+    /// [`Self::function_items`] of a query that binds in `ctx`.
+    pub(crate) fn function_items_in(&self, q: &ir::Query, ctx: &Ctx) -> super::FunctionItems {
         *self.function_items.borrow_mut() = Some(super::FunctionItems::new());
-        let top = Level::new(Scope::default());
         // What was bound before an error counts: the printer has no use for the error.
-        let _ = self.bind_query(q, &Ctx::new(&top));
+        let _ = self.bind_query(q, ctx);
         self.function_items.take().unwrap_or_default()
     }
 

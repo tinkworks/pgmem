@@ -423,7 +423,7 @@ fn using_a_query_with_the_key_s_length_keeps_the_primary_key() {
     }
 }
 
-/// `CREATE TABLE AS` stores the lengths PostgreSQL's planner finds. pgmem doesn't find these, and doesn't take
+/// `CREATE TABLE AS` stores the lengths PostgreSQL's planner finds. Where pgmem can't tell one, it doesn't take
 /// the column's missing length for a different one (#628).
 #[test]
 fn a_using_column_that_create_table_as_stored_without_its_length_is_still_the_key() {
@@ -946,5 +946,41 @@ fn a_using_column_from_a_case_on_a_subquery_s_constant_is_still_the_key() {
             expect_code(grouped, "42803");
         }
         c.batch_execute("DROP TABLE t").expect("drop");
+    }
+}
+
+/// The planner folds a `CASE` whose condition is constant, and `CREATE TABLE AS` with data stores the length or
+/// precision of the result it leaves (#650).
+#[test]
+fn a_table_made_from_a_constant_case_keeps_the_length_or_precision_of_the_result() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE q (k varchar(10), p numeric(8,3), o varchar(5)); INSERT INTO q VALUES ('abcd', 12345.678, 'xy')")
+        .expect("setup");
+    for (expr, ty) in [
+        ("CASE WHEN true THEN p END", "numeric(8,3)"),
+        ("CASE WHEN true THEN k ELSE o END", "character varying(10)"),
+        ("CASE WHEN false THEN k ELSE o END", "character varying(5)"),
+        ("CASE WHEN NULL THEN k ELSE o END", "character varying(5)"),
+        ("CASE 1 WHEN 1 THEN k ELSE o END", "character varying(10)"),
+        ("CASE WHEN k = '' OR 1 = 1 THEN p END", "numeric(8,3)"),
+        ("CASE WHEN k = 'q' THEN k WHEN true THEN k ELSE o END", "character varying(10)"),
+        ("COALESCE(CASE WHEN true THEN p END, NULL)", "numeric(8,3)"),
+        ("CASE WHEN true THEN NULL ELSE p END", "numeric"),
+        ("CASE WHEN k = 'q' THEN p END", "numeric"),
+        ("CASE WHEN k = 'q' THEN o WHEN true THEN k END", "character varying"),
+    ] {
+        c.batch_execute(&format!("CREATE TABLE made AS SELECT {expr} AS c FROM q; UPDATE made SET c = c")).expect(expr);
+        assert_eq!(first_column_type(&mut c, "made"), ty, "{expr}");
+        c.batch_execute("DROP TABLE made").expect("drop");
+    }
+    for create in [
+        "CREATE TABLE made AS SELECT CASE WHEN true THEN p END AS c FROM q WITH NO DATA",
+        "CREATE TABLE made AS SELECT CASE WHEN true THEN p END AS c FROM q UNION ALL SELECT p FROM q",
+        "CREATE VIEW made AS SELECT CASE WHEN true THEN p END AS c FROM q",
+        "CREATE MATERIALIZED VIEW made AS SELECT CASE WHEN true THEN p END AS c FROM q",
+    ] {
+        c.batch_execute(&format!("BEGIN; {create}")).expect(create);
+        assert_eq!(first_column_type(&mut c, "made"), "numeric", "{create}");
+        c.batch_execute("ROLLBACK").expect("rollback");
     }
 }

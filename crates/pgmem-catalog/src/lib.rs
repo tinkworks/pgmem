@@ -75,10 +75,8 @@ pub struct ColumnDef {
     /// Declared type modifier (`varchar(20)` → 20); -1 when absent.
     pub typmod: i32,
     /// `typmod` is -1, but PostgreSQL may have stored one: `CREATE TABLE AS` takes the modifiers its planner
-    /// finds (`COALESCE(k, NULL)` is `k`), which pgmem doesn't store.
+    /// finds, and pgmem can't always tell which (that of a subquery the planner may not pull up).
     pub typmod_unknown: bool,
-    /// With `typmod_unknown`, the modifier PostgreSQL stored, if pgmem can tell.
-    pub planned_typmod: Option<i32>,
     pub not_null: bool,
     /// The name given to the NOT NULL constraint (`CONSTRAINT a_required NOT NULL`); None
     /// for the default `<table>_<column>_not_null`.
@@ -133,7 +131,6 @@ impl ColumnDef {
             ty,
             typmod: -1,
             typmod_unknown: false,
-            planned_typmod: None,
             not_null: false,
             not_null_name: None,
             not_null_no_inherit: false,

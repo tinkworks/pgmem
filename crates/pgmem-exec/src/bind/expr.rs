@@ -2653,21 +2653,29 @@ pub fn select_field(e: Expr, t: &Type, field: &str) -> SqlResult<Bound> {
             let ty = fields[idx].ty.clone();
             Ok((field_of(e, idx), ty))
         }
-        // The fields of ROW(...) are f1, f2, ...
         Type::Record => {
+            if let Expr::Row { types, type_oid, whole: Some(whole), .. } = &e {
+                let columns = crate::usertypes::composite_fields(*type_oid);
+                let mut named = (0..types.len()).filter(|&i| columns.get(i).is_some_and(|c| c.name == field));
+                let i = named.next().ok_or_else(|| SqlError::undefined_column(&format!("{}.{field}", whole.item)))?;
+                if named.next().is_some() {
+                    return Err(SqlError::new(code::AMBIGUOUS_COLUMN, format!("column reference \"{field}\" is ambiguous")));
+                }
+                return Ok(record_item(e, i));
+            }
             let unknown = || SqlError::new(code::UNDEFINED_COLUMN, format!("could not identify column \"{field}\" in record data type"));
             if let Some(columns) = srf_record_columns(&e) {
                 let i = columns.iter().position(|(n, _)| *n == field).ok_or_else(unknown)?;
                 return Ok((field_of(e, i), columns[i].1.clone()));
             }
             let Expr::Row { types, .. } = &e else { return Err(unknown()) };
+            // The fields of ROW(...) are f1, f2, ...
             let n = field
                 .strip_prefix('f')
                 .and_then(|n| n.parse::<usize>().ok())
                 .filter(|n| (1..=types.len()).contains(n))
                 .ok_or_else(unknown)?;
-            let ty = types[n - 1].clone();
-            Ok((field_of(e, n - 1), if ty == Type::Unknown { Type::Text } else { ty }))
+            Ok(record_item(e, n - 1))
         }
         Type::Domain(_) => select_field(e, &t.base(), field),
         other => Err(SqlError::new(
@@ -2677,11 +2685,29 @@ pub fn select_field(e: Expr, t: &Type, field: &str) -> SqlResult<Bound> {
     }
 }
 
+/// Item `i` of the row constructor or whole row `e` of type `record`.
+fn record_item(e: Expr, i: usize) -> Bound {
+    let ty = match &e {
+        Expr::Row { types, .. } if types[i] != Type::Unknown => types[i].clone(),
+        _ => Type::Text,
+    };
+    (field_of(e, i), ty)
+}
+
 /// `(expr).*`: one (expression, name, type) per field of a composite expression.
 pub fn expand_fields(b: &Binder, e: Expr, t: &Type) -> SqlResult<Vec<(Expr, String, Type)>> {
     let names: Vec<String> = match t {
         Type::Composite(oid) => crate::usertypes::composite_fields(*oid).into_iter().map(|f| f.name).collect(),
         Type::Record => match &e {
+            // By place: two columns of a FROM item can have one name.
+            Expr::Row { fields, type_oid, whole: Some(_), .. } => {
+                let columns = crate::usertypes::composite_fields(*type_oid);
+                let item = |(i, c): (usize, pgmem_types::usertype::Field)| {
+                    let (fe, ty) = record_item(e.clone(), i);
+                    (fe, c.name, ty)
+                };
+                return Ok(columns.into_iter().take(fields.len()).enumerate().map(item).collect());
+            }
             Expr::Row { fields, .. } => (1..=fields.len()).map(|n| format!("f{n}")).collect(),
             _ => match srf_record_columns(&e) {
                 Some(columns) => columns.into_iter().map(|(n, _)| n.to_owned()).collect(),
