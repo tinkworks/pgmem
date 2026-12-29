@@ -4,7 +4,7 @@
 
 use crate::map::{Map, unlike};
 use crate::merge::{extension_functions, extension_type_names};
-use crate::{Catalog, Grant, GrantObject, Oid, QualName, TypeDefKind};
+use crate::{Catalog, Grant, GrantObject, Oid, QualName, TableDef, TypeDef, TypeDefKind};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -193,6 +193,16 @@ impl Catalog {
             }
         }
         out
+    }
+
+    /// The tables that `other` does not have or has otherwise. What both share is not looked at.
+    pub fn tables_unlike<'a>(&'a self, other: &'a Catalog) -> impl Iterator<Item = &'a TableDef> {
+        differing(&self.tables, &other.tables)
+    }
+
+    /// As [`Catalog::tables_unlike`], for types.
+    pub fn types_unlike<'a>(&'a self, other: &'a Catalog) -> impl Iterator<Item = &'a TypeDef> {
+        differing(&self.types, &other.types)
     }
 
     /// Whether the object behind `row` is still in the catalog.

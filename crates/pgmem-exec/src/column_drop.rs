@@ -3,7 +3,7 @@
 //! inheritance children and partitions lose with it, and CASCADE drops the dependents too. One
 //! error or notice covers the whole drop.
 
-use crate::catalog_views::rowtype_oid_of;
+use crate::catalog_views::{Dependent, rowtype_oid_of};
 use crate::ddl::{cascade_notice, display_name, drop_fk};
 use crate::eval::StatementState;
 use crate::session::SessionEnv;
@@ -30,15 +30,14 @@ pub(crate) fn prepare(
     let cat = txn.catalog();
     let mut dropped = Dropped { cat, checked: true, recurse, parents: HashMap::new(), columns: Vec::new() };
     dropped.add(table.oid, name)?;
-    let roots: Vec<(Oid, i32)> = dropped.columns.iter().map(|(t, slot)| (*t, i32::try_from(slot + 1).unwrap_or(0))).collect();
-    let users = crate::relation_drop::column_users(cat, env, &dropped.columns, &roots);
+    let users = dropped.users(env);
     if users.is_empty() {
         return Ok(());
     }
     if !cascade {
         let what = format!("column {name} of table {}", display_name(cat, &table.qualified()));
         let mut e = crate::functions::still_used(&what, &users);
-        if roots.len() > 1 {
+        if dropped.columns.len() > 1 {
             "cannot drop desired object(s) because other objects depend on them".clone_into(&mut e.message);
         }
         return Err(e);
@@ -46,6 +45,14 @@ pub(crate) fn prepare(
     crate::collation::drop_with_users(&[], &users, txn, env, state)?;
     state.notices.borrow_mut().push(cascade_notice(&users.into_iter().map(|u| u.label).collect::<Vec<_>>()));
     Ok(())
+}
+
+/// What `DROP COLUMN name ... CASCADE` takes along. Refuses nothing.
+pub(crate) fn users(cat: &Catalog, env: &SessionEnv, table: &TableDef, name: &str, recurse: bool) -> Vec<Dependent> {
+    let mut dropped = Dropped { cat, checked: false, recurse, parents: HashMap::new(), columns: Vec::new() };
+    // Unchecked, it refuses nothing.
+    let _ = dropped.add(table.oid, name);
+    dropped.users(env)
 }
 
 /// Drops the default written for a column, also one an identity hides: `ALTER ... DROP DEFAULT` refuses that.
@@ -227,6 +234,12 @@ struct Dropped<'a> {
 }
 
 impl Dropped<'_> {
+    /// What depends on the columns.
+    fn users(&self, env: &SessionEnv) -> Vec<Dependent> {
+        let roots: Vec<(Oid, i32)> = self.columns.iter().map(|(t, slot)| (*t, i32::try_from(slot + 1).unwrap_or(0))).collect();
+        crate::relation_drop::column_users(self.cat, env, &self.columns, &roots)
+    }
+
     fn add(&mut self, oid: Oid, name: &str) -> SqlResult<()> {
         let Some(table) = self.cat.table_by_oid(oid) else { return Ok(()) };
         let Some(slot) = table.column_index(name) else { return Ok(()) };

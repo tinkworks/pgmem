@@ -156,6 +156,16 @@ struct DropOptions {
     cascade: bool,
 }
 
+/// What dropping attribute `attr` of composite type `def` takes along. A look at what reads it comes first, as
+/// working out the whole graph takes longer.
+pub(crate) fn attribute_users(cat: &Catalog, env: &SessionEnv, def: &TypeDef, attr: &str) -> Vec<crate::catalog_views::Dependent> {
+    let (TypeDefKind::Composite { relid, .. }, Some(attnum)) = (&def.kind, def.kind.attnum(attr)) else { return Vec::new() };
+    if fielddeps::readers(cat, def.oid, attr).is_empty() {
+        return Vec::new();
+    }
+    crate::catalog_views::dependents_of_attribute(cat, env, *relid, attnum)
+}
+
 fn drop_attribute(
     txn: &mut Txn,
     name: &ir::ObjectName,
@@ -178,16 +188,14 @@ fn drop_attribute(
         }
         return Err(missing_column(attr, ty_name));
     }
-    // Expressions reading the attribute (CHECKs, indexes, generated columns, views) need CASCADE.
-    let users = fielddeps::users(txn.catalog(), def.oid, attr);
+    // What reads the attribute (CHECKs, indexes, generated columns, views, functions) needs CASCADE.
+    let users = attribute_users(txn.catalog(), env, &def, attr);
     if !users.is_empty() {
         if !cascade {
-            let on = format!("column {attr} of composite type {ty_name}");
-            let lines = fielddeps::lines(txn.catalog(), &users, &on);
-            return Err(crate::ddl::dependents_error("column", &format!("{attr} of composite type {ty_name}"), lines.join("\n")));
+            return Err(crate::functions::still_used(&format!("column {attr} of composite type {ty_name}"), &users));
         }
-        let described = fielddeps::drop_all(txn, users, env, state)?;
-        notices.push(crate::ddl::cascade_notice(&described));
+        crate::collation::drop_with_users(&[], &users, txn, env, state)?;
+        notices.push(crate::ddl::cascade_notice(&users.into_iter().map(|u| u.label).collect::<Vec<_>>()));
     }
     let mut def = composite(txn.catalog(), name)?;
     let Some((i, attnum)) = def.kind.drop_field(attr) else { return Ok(()) };

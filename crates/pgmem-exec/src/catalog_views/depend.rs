@@ -520,6 +520,10 @@ impl<'a> Analyzer<'a> {
                 let mut levels = outer.to_vec();
                 levels.push(items.clone());
                 self.expr(&ir::Expr::Function(Box::new(call.clone())), &levels);
+                // Of a column definition list, or of the columns of `JSON_TABLE`.
+                for ty in alias.iter().flat_map(|a| &a.column_types) {
+                    self.cast(ty, None);
+                }
                 let alias_name = alias.as_ref().map_or_else(|| call.name.base().to_owned(), |a| a.name.clone());
                 let cols = self.function_columns(call, alias.as_ref(), *with_ordinality, &levels);
                 items.push(Item { alias: alias_name, rel: None, cols });
@@ -1505,12 +1509,20 @@ pub(crate) fn dependents_of(catalog: &Catalog, env: &crate::session::SessionEnv,
 /// What depends on what in a catalog, worked out when it is first asked for.
 pub(crate) struct Dependencies<'a> {
     model: Model<'a>,
+    /// An attribute of a composite type (its relation and number) that may go.
+    attribute: Option<(Oid, i32)>,
     edges: OnceCell<Vec<(Addr, Addr, char)>>,
+}
+
+/// What dropping attribute number `attribute` of the composite type with relation `relid` takes along.
+pub(crate) fn dependents_of_attribute(catalog: &Catalog, env: &crate::session::SessionEnv, relid: Oid, attribute: i32) -> Vec<Dependent> {
+    let dependencies = Dependencies { attribute: Some((relid, attribute)), ..Dependencies::new(catalog, env) };
+    dependencies.of_parts(CLASS_CLASS_OID, &[(relid, attribute)])
 }
 
 impl<'a> Dependencies<'a> {
     pub(crate) fn new(catalog: &'a Catalog, env: &'a crate::session::SessionEnv) -> Dependencies<'a> {
-        Dependencies { model: Model::new(catalog, env), edges: OnceCell::new() }
+        Dependencies { model: Model::new(catalog, env), attribute: None, edges: OnceCell::new() }
     }
 
     /// What dropping `objects` of class `class` together takes along, in the order Postgres reports
@@ -1538,7 +1550,7 @@ impl<'a> Dependencies<'a> {
     fn edges(&self) -> &[(Addr, Addr, char)] {
         self.edges.get_or_init(|| {
             let mut edges = dependencies(&self.model);
-            edges.extend(attribute_readers(self.model.catalog));
+            edges.extend(attribute_readers(self.model.catalog, self.attribute));
             edges.extend(partition_references(self.model.catalog));
             edges
         })
@@ -1646,21 +1658,24 @@ fn functions_in<'e>(
     out
 }
 
-/// What reads the attributes of composite types that have a collation of their own, with that
-/// collation, which Postgres records as used by each reader. `pg_depend` does not list these yet.
-fn attribute_readers(catalog: &Catalog) -> Vec<(Addr, Addr, char)> {
+/// What reads the attributes of composite types that a drop can take: those with a type or collation that
+/// can be dropped, and `named`. Postgres records the collation of the attribute for each reader too.
+/// `pg_depend` does not list these yet.
+fn attribute_readers(catalog: &Catalog, named: Option<(Oid, i32)>) -> Vec<(Addr, Addr, char)> {
     use crate::column_drop::Node;
     use crate::fielddeps::FieldUser as U;
     let mut out = Vec::new();
     for ty in catalog.types() {
-        let TypeDefKind::Composite { fields, .. } = &ty.kind else { continue };
-        for f in fields {
+        let TypeDefKind::Composite { relid, .. } = &ty.kind else { continue };
+        for (i, (f, _)) in ty.kind.attributes().into_iter().enumerate().filter(|(_, (_, dropped))| !dropped) {
             let collation = column_collation_oid(&f.ty, f.collation);
-            if collation < FIRST_USER_OID {
+            let has_collation = collation >= FIRST_USER_OID;
+            if !has_collation && !user_type(type_oid(catalog, &f.ty)) && named != Some((*relid, attnum(i))) {
                 continue;
             }
-            for user in crate::fielddeps::users(catalog, ty.oid, &f.name) {
-                let class = match &user {
+            let found = crate::fielddeps::readers(catalog, ty.oid, &f.name);
+            let users = found.users.iter().map(|user| {
+                let class = match user {
                     U::Check { .. } | U::DomainCheck { .. } => CONSTRAINT_CLASS_OID,
                     U::Statistics { .. } => STATISTIC_EXT_CLASS_OID,
                     U::Object(Node::Default(_)) => ATTRDEF_CLASS_OID,
@@ -1670,7 +1685,14 @@ fn attribute_readers(catalog: &Catalog) -> Vec<(Addr, Addr, char)> {
                     U::Index { .. } | U::Generated { .. } | U::Partitioned { .. } | U::Object(_) => CLASS_CLASS_OID,
                 };
                 let (oid, sub) = user.object(catalog);
-                out.push((Addr(class, oid, sub), Addr(COLLATION_CLASS_OID, collation, 0), 'n'));
+                Addr(class, oid, sub)
+            });
+            let domains = found.domains.iter().map(|d| Addr(TYPE_CLASS_OID, d.oid, 0));
+            for reader in users.chain(domains).chain(found.functions.iter().map(|o| Addr(PROC_CLASS_OID, *o, 0))) {
+                out.push((reader, Addr(CLASS_CLASS_OID, *relid, attnum(i)), 'n'));
+                if has_collation {
+                    out.push((reader, Addr(COLLATION_CLASS_OID, collation, 0), 'n'));
+                }
             }
         }
     }
@@ -1744,9 +1766,11 @@ struct Walk<'a> {
 }
 
 impl Walk<'_> {
-    /// The object `a` is an internal part of, if any: it cannot be dropped without that one.
+    /// An object `a` is an internal part of and that is not being visited, if any: `a` cannot be dropped without it.
+    /// (A cast to a multirange type is part of both types and of its function.)
     fn owner(&self, a: Addr) -> Option<Addr> {
-        self.edges.iter().find(|(from, _, d)| *from == a && *d == 'i').map(|(_, to, _)| *to)
+        let visited = |to: &Addr| self.path.iter().any(|p| p == to || *p == Addr(to.0, to.1, 0));
+        self.edges.iter().find(|(from, to, d)| *from == a && *d == 'i' && !visited(to)).map(|(_, to, _)| *to)
     }
 
     fn visit(&mut self, object: Addr, on: Addr, silent: bool) {
@@ -1788,13 +1812,15 @@ impl Walk<'_> {
             }
             match self.owner(*from) {
                 // Reached from outside its owner: the owner goes.
-                Some(owner) if *deptype != 'i' => next.push((owner, false, *from)),
+                Some(owner) => next.push((owner, false, *from)),
                 _ => next.push((*from, matches!(deptype, 'a' | 'i'), *from)),
             }
         }
         // Another column of the same relation (a generated one) goes on its own.
         next.retain(|(a, _, _)| (a.0, a.1) != (on.0, on.1) || (on.2 != 0 && a.2 != 0 && a.2 != on.2));
-        next.sort_by_cached_key(|(a, _, from)| self.order(if from.0 == ATTRDEF_CLASS_OID { *from } else { *a }));
+        // An object with an OID of its own is as old as that says, whatever its owner's.
+        let own = |from: Addr| matches!(from.0, ATTRDEF_CLASS_OID | PROC_CLASS_OID | CAST_CLASS_OID);
+        next.sort_by_cached_key(|(a, _, from)| self.order(if own(*from) { *from } else { *a }));
         next
     }
 

@@ -1136,8 +1136,18 @@ pub fn drop_types(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state: &Stateme
         }
     }
     let types: Vec<Oid> = defs.iter().map(|t| t.oid).collect();
-    // The dependents of the last type first; one of several types goes with the first of them.
-    if !d.cascade {
+    let users = users(txn.catalog(), env, &types);
+    if !users.is_empty() && !d.cascade {
+        let shown = defs.first().map(|t| display(t.oid, &t.name)).unwrap_or_default();
+        let mut e = crate::functions::still_used(&format!("type {shown}"), &users);
+        if defs.len() > 1 {
+            "cannot drop desired object(s) because other objects depend on them".clone_into(&mut e.message);
+        }
+        state.notices.borrow_mut().append(&mut notices);
+        return Err(e);
+    }
+    // `drop_together` takes what the search by name finds, so nothing that only it knows may go unannounced.
+    if users.is_empty() && !d.cascade {
         let mut lines: Vec<String> = outside_dependents(txn.catalog(), &types).into_iter().rev().flat_map(|(_, lines)| lines).collect();
         crate::ddl::keep_last_lines(&mut lines);
         if !lines.is_empty() {
@@ -1146,14 +1156,27 @@ pub fn drop_types(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state: &Stateme
             if defs.len() > 1 {
                 "cannot drop desired object(s) because other objects depend on them".clone_into(&mut e.message);
             }
+            state.notices.borrow_mut().append(&mut notices);
             return Err(e);
         }
     }
-    let dropped: Vec<String> = drop_together(txn, types, env, state)?.into_iter().rev().flat_map(|(_, lines)| lines).collect();
-    if !dropped.is_empty() {
-        notices.push(crate::ddl::cascade_notice(&dropped));
+    crate::collation::drop_with_users(&[], &users, txn, env, state)?;
+    drop_together(txn, types, env, state)?;
+    if !users.is_empty() {
+        notices.push(crate::ddl::cascade_notice(&users.into_iter().map(|u| u.label).collect::<Vec<_>>()));
     }
     Ok(QueryResult { tag: tag_name.into(), notices, ..Default::default() })
+}
+
+/// What dropping `types` together takes along, in the order Postgres reports it (`catalog_views::Dependencies`).
+/// Most types that are dropped have no dependents, so a quick look comes first: working out the graph reads the
+/// whole catalog.
+pub(crate) fn users(cat: &Catalog, env: &SessionEnv, types: &[Oid]) -> Vec<crate::catalog_views::Dependent> {
+    // A constant without a type of its own (`f('a')`) gets it from one of these.
+    if types.iter().all(|t| dependents(cat, *t).is_empty()) {
+        return Vec::new();
+    }
+    crate::catalog_views::dependents_of(cat, env, crate::catalog_views::TYPE_CLASS_OID, types)
 }
 
 pub(crate) fn drop_one(

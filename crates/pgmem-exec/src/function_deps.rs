@@ -1,6 +1,6 @@
-//! What depends on a user-defined function that goes with a type it uses: what keeps the drop of
-//! the type (also an extension's) from taking the function, and what goes along with CASCADE. A `DROP`
-//! of the function itself follows `pg_depend` instead (`catalog_views::Dependencies`).
+//! What depends on a user-defined function that goes with a type it uses, when the type goes with a schema, role or
+//! extension: what keeps the drop from taking the function, and what goes along with CASCADE. A `DROP`
+//! of the function or type itself follows `pg_depend` instead (`catalog_views::Dependencies`).
 
 use crate::catalog_views::attrdef_oid;
 use crate::column_drop::{self, Column, Node};
@@ -193,7 +193,7 @@ fn lines_below(cat: &Catalog, user: &FieldUser, known: &mut Known) -> Vec<String
 /// What uses `f` itself, without what goes with something in `known`, each with its place in
 /// creation order and its description.
 fn direct_dependents(cat: &Catalog, f: &FunctionDef, known: &mut Known) -> Vec<((Oid, usize), Part, String)> {
-    let fielddeps::Callers { mut users, domains, functions } = fielddeps::callers(cat, f);
+    let fielddeps::Users { mut users, domains, functions } = fielddeps::callers(cat, f);
     // Those of the kinds that record the functions they call, or run one.
     users.retain(|u| !matches!(u, FieldUser::Object(Node::Policy(_) | Node::Rule(_) | Node::Trigger(_))));
     let constant = cat.views().filter(|v| v.constants.contains(&f.oid)).map(|v| FieldUser::Object(Node::View(v.oid)));

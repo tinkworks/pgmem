@@ -15,7 +15,7 @@
 //! - an object both sides changed, except added indexes of one table and a comment (ours is the
 //!   later one);
 //! - an object one side dropped or renamed that a change of the other mentions, by OID or by name
-//!   as a word (stored expressions name what they use). Relation references that are stored as
+//!   as a word in one of its strings (stored expressions name what they use). Relation references that are stored as
 //!   names (foreign keys, owned sequences) are compared with their schema, and an object's own
 //!   name, its columns' names and a function's untracked body are not mentions. Nor is what the query of a
 //!   changed view, materialized view or SQL-standard body names, if it is the base's: the other side knew the
@@ -76,7 +76,7 @@
 //! `..`, `Type` and `Expr` are matched without a wildcard, so a new catalog field, type or
 //! expression does not compile until someone decides whether it may be merged.
 
-use super::{Catalog, ConstraintKind, Grant, GrantObject, IndexDef, Oid, QualName, SequenceDef, TableDef};
+use super::{Catalog, ConstraintKind, FunctionDef, Grant, GrantObject, IndexDef, Oid, QualName, SequenceDef, TableDef};
 use crate::map::{Map, unlike};
 use crate::named::{ArrayNames, Named, Object};
 use crate::names::not_in;
@@ -195,6 +195,20 @@ fn map<K: Ord, V: Same + Clone>(
         out.put(k, merged);
     }
     true
+}
+
+/// One side changed only what the function's definition names, as the rename of an attribute it reads does, the other
+/// something else. (Two changes of the function itself don't get here: the second waits for the first, and fails.)
+fn both_renamed(base: Option<&Arc<FunctionDef>>, ours: &Arc<FunctionDef>, theirs: &Arc<FunctionDef>) -> Option<Arc<FunctionDef>> {
+    let base = base?;
+    let with_code = |f: &FunctionDef, of: &FunctionDef| FunctionDef { sql_body: of.sql_body.clone(), args: of.args.clone(), ..f.clone() };
+    let same_code = |f: &FunctionDef| f.sql_body == base.sql_body && f.args == base.args;
+    let only_code = |f: &FunctionDef| with_code(f, base) == **base;
+    match (same_code(ours), same_code(theirs)) {
+        (true, false) if only_code(theirs) => Some(Arc::new(with_code(ours, theirs))),
+        (false, true) if only_code(ours) => Some(Arc::new(with_code(theirs, ours))),
+        _ => None,
+    }
 }
 
 fn never<V>(_: Option<&V>, _: &V, _: &V) -> Option<V> {
@@ -717,6 +731,8 @@ struct Touched {
     /// Relations and types, with the row types of relations.
     oids: BTreeSet<Oid>,
     names: BTreeSet<String>,
+    /// The types of extensions, which have no quotes in the text ([`extension_type_refs`]).
+    variants: BTreeSet<String>,
     relations: BTreeSet<QualName>,
     /// Objects a grant or an owner may be out of date for: relations whose columns changed (a grant
     /// on a column names it), and all with another owner (a first grant writes down the owner's).
@@ -776,7 +792,8 @@ impl Touched {
         for (b, _) in replaced(&base.extensions, &side.extensions) {
             out.oids.insert(b.oid);
             out.names.insert(b.name.clone());
-            out.names.extend(extension_names(&b.name).chain(extension_type_refs(&b.name)));
+            out.names.extend(extension_names(&b.name));
+            out.variants.extend(extension_type_refs(&b.name));
         }
         out.owners(base, side);
         let triggers = changed(&base.triggers, &side.triggers).chain(changed(&side.triggers, &base.triggers));
@@ -863,6 +880,10 @@ impl Touched {
 
     fn used_by(&self, refs: &Refs) -> bool {
         let shown = |text: &str, oids: &BTreeSet<Oid>| oids.iter().any(|o| mentions(text, &o.to_string()));
+        let named = |text: &str, names: &BTreeSet<String>| {
+            let text = quoted(text);
+            names.iter().any(|n| mentions(&text, n))
+        };
         !self.relations.is_disjoint(&refs.relations)
             || !self.oids.is_disjoint(&refs.rule_uses)
             || !self.oids.is_disjoint(&refs.attached)
@@ -874,8 +895,9 @@ impl Touched {
             || shown(&refs.parents, &self.oids)
             || shown(&refs.parents, &self.triggers)
             || shown(&refs.acl, &self.acl)
-            || self.schemas.iter().any(|n| mentions(&refs.acl, n))
-            || self.names.iter().any(|n| mentions(&refs.text, n))
+            || named(&refs.acl, &self.schemas)
+            || named(&refs.text, &self.names)
+            || self.variants.iter().any(|v| mentions(&refs.text, v))
     }
 }
 
@@ -1048,6 +1070,8 @@ struct Gone {
     oids: BTreeSet<Oid>,
     /// Old names of dropped and renamed objects.
     names: BTreeSet<String>,
+    /// The types of extensions, which have no quotes in the text ([`extension_type_refs`]).
+    variants: BTreeSet<String>,
     /// Old names of dropped, renamed and moved relations.
     relations: BTreeSet<QualName>,
     schemas: BTreeSet<String>,
@@ -1151,7 +1175,8 @@ impl Renames {
     /// of a `regtype` or `regcollation`: those are not followed.
     fn in_text(&self, refs: &Refs) -> bool {
         let reg = refs.text.contains("Reg(") || refs.exprs.contains("\"regtype\"") || refs.exprs.contains("\"regcollation\"");
-        reg && self.names().any(|(old, _)| mentions(&refs.exprs, &old.name))
+        let names = if reg { quoted(&refs.exprs) } else { String::new() };
+        reg && self.names().any(|(old, _)| mentions(&names, &old.name))
     }
 
     /// `to` with the new names, or None if it has another object of such a name, or one of these
@@ -1208,6 +1233,31 @@ fn mentions(text: &str, word: &str) -> bool {
         s[1..s.len() - 1].to_owned()
     };
     !word.is_empty() && (find(&shown(word)) || (word.contains('"') && find(&shown(&word.replace('"', "\"\"")))))
+}
+
+/// The strings in `text` (`{:?}` output), which has all names in quotes. The rest of it has the names of Rust's
+/// fields and variants (`ty`, `columns`, `Default`), which an object can have too.
+fn quoted(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars();
+    let mut inside = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                inside = !inside;
+                out.push_str(if inside { "\"" } else { "\" " });
+            }
+            '\\' if inside => out.extend([c].into_iter().chain(chars.next())),
+            // The character `'"'` starts no string.
+            '\'' if !inside && chars.as_str().starts_with("\"'") => {
+                chars.next();
+                chars.next();
+            }
+            _ if inside => out.push(c),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// The entries of `side` the base does not have or has otherwise.
@@ -1303,7 +1353,7 @@ impl Gone {
                 g.names.extend(extension_names(&b.name));
             }
             if still.is_none() {
-                g.names.extend(extension_type_refs(&b.name));
+                g.variants.extend(extension_type_refs(&b.name));
             }
         }
         g
@@ -1337,7 +1387,10 @@ impl Gone {
     /// Whether something the other side's changes refer to is gone or is another now.
     fn breaks(&self, refs: &Refs) -> bool {
         let oid = |text: &str, oids: &BTreeSet<Oid>| oids.iter().any(|o| mentions(text, &o.to_string()));
-        let name = |text: &str| self.names.iter().chain(&self.schemas).any(|n| mentions(text, n));
+        let name = |text: &str| {
+            let text = quoted(text);
+            self.names.iter().chain(&self.schemas).any(|n| mentions(&text, n))
+        };
         !self.schemas.is_disjoint(&refs.schemas)
             || !self.oids.is_disjoint(&refs.rule_uses)
             || !self.reshaped.is_disjoint(&refs.rule_uses)
@@ -1347,6 +1400,7 @@ impl Gone {
             || [&refs.text, &refs.acl, &refs.parents].into_iter().any(|t| oid(t, &self.oids) || name(t))
             || [&refs.text, &refs.parents].into_iter().any(|t| oid(t, &self.changed))
             || oid(&refs.parents, &self.indexed)
+            || self.variants.iter().any(|v| mentions(&refs.text, v))
     }
 }
 
@@ -1749,12 +1803,12 @@ impl Catalog {
             if theirs.in_text(&Refs::between(&new_base, &mine)) || ours.in_text(&Refs::between(&new_base, &cur)) {
                 return None;
             }
-            return mine.merge(&new_base, &cur, is_current);
+            return mine.merge(&new_base, &cur, strict, is_current);
         }
-        self.merge(base, cur, is_current)
+        self.merge(base, cur, strict, is_current)
     }
 
-    fn merge(&self, base: &Catalog, cur: &Catalog, is_current: &dyn Fn(&str) -> bool) -> Option<Catalog> {
+    fn merge(&self, base: &Catalog, cur: &Catalog, strict: bool, is_current: &dyn Fn(&str) -> bool) -> Option<Catalog> {
         if Gone::between(base, cur).breaks(&Refs::between(base, self)) || Gone::between(base, self).breaks(&Refs::between(base, cur)) {
             return None;
         }
@@ -1802,7 +1856,7 @@ impl Catalog {
             && map(&base.views, &self.views, views, never)
             && map(&base.sequences, &self.sequences, sequences, never)
             && map(&base.types, &self.types, types, never)
-            && map(&base.functions, &self.functions, functions, never)
+            && map(&base.functions, &self.functions, functions, |b, o, c| if strict { None } else { both_renamed(b, o, c) })
             && map(&base.triggers, &self.triggers, triggers, never)
             && map(&base.statistics, &self.statistics, statistics, never)
             && map(&base.casts, &self.casts, casts, never)
@@ -2215,9 +2269,20 @@ fn made_of(ty: &Type) -> Option<Oid> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Catalog, GrantObject, mentions};
+    use super::{Catalog, GrantObject, mentions, quoted};
     use crate::{ColumnDef, IndexDef, QualName, RoleDef, SequenceDef, TableDef};
     use pgmem_types::Type;
+
+    #[test]
+    fn names_are_looked_for_in_strings_only() {
+        let text = format!("{:?} {:?} {:?}", ColumnDef::new("a \"b\" c\\", Type::Int4), '"', Some("d"));
+        assert!(mentions(&text, "ty") && !mentions(&quoted(&text), "ty"), "{text}");
+        for name in ["a \"b\" c\\", "b", "d"] {
+            assert!(mentions(&quoted(&text), name), "{name} in {}", quoted(&text));
+        }
+        // Two strings are not one name.
+        assert!(!mentions(&quoted(r#"["a", "b"]"#), "a b"));
+    }
 
     fn with_roles() -> Catalog {
         let mut c = Catalog::new();
