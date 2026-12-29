@@ -14,6 +14,7 @@ pub mod netbits;
 pub mod numfmt;
 pub mod pgcrypto;
 pub mod range;
+mod signals;
 pub mod sqljson;
 pub mod string;
 pub mod trgm;

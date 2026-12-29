@@ -1,4 +1,4 @@
-use crate::support::{TestDb, expect_code};
+use crate::support::{TestDb, expect_code, wait_for_end};
 use postgres::{Client, NoTls};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -31,7 +31,7 @@ fn create_template_and_drop_databases() {
     let mut template_client = Client::connect(&dbname(db.conninfo(), &template), NoTls).expect("database test operation");
     expect_code(admin.batch_execute(&format!("DROP DATABASE {template}")), "55006");
     admin.batch_execute(&format!("DROP DATABASE {template} WITH (FORCE)")).expect("database test operation");
-    expect_code(template_client.simple_query("SELECT 1"), "57P01");
+    expect_code(Err::<(), _>(wait_for_end(&mut template_client)), "57P01");
     admin.batch_execute(&format!("DROP DATABASE {copy} WITH (FORCE)")).expect("database test operation");
 }
 
@@ -56,7 +56,7 @@ fn database_catalog_and_startup_selection() {
     assert!(names.contains(&"postgres".to_owned()));
     expect_code(admin.batch_execute(&format!("DROP DATABASE {target}")), "55006");
     admin.batch_execute(&format!("DROP DATABASE {target} WITH (FORCE)")).expect("database test operation");
-    expect_code(selected.simple_query("SELECT 1"), "57P01");
+    expect_code(Err::<(), _>(wait_for_end(&mut selected)), "57P01");
 }
 
 #[test]

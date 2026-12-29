@@ -585,12 +585,26 @@ body.
   of the new order (this is what makes Postgres fail the checker in some shapes where
   reordering cannot help); the queue then stays reordered and its waiters are woken.
   A cancel request (wire `CancelRequest` with the backend's key) or `pg_cancel_backend(pid)`
-  sets a flag on the waiting session's graph edge and wakes the lock waiters; the wait ends
-  with `57014` ("canceling statement due to user request"). A session that waits for nothing
-  is not cancelled: pgmem runs every other statement to completion. The exception is a statement,
-  or a constraint check in it, that has started over because of another transaction's change: a
-  cancel request that comes after that, or `statement_timeout`, ends it when it starts over
-  again (`Txn::start_over`). A client that goes away
+  sets a flag of the session, kept in the graph, if it runs a statement, and wakes the lock waiters.
+  The statement ends with `57014` ("canceling statement due to user request") where it looks
+  (`Txn::check_interrupts`, Postgres' `CHECK_FOR_INTERRUPTS`): in a wait or a sleep, when it starts
+  over because of another transaction's change, before each PL/pgSQL statement, and between the rows of
+  filters, projections, joins and aggregates. A builtin that computes for long, such as
+  `generate_series` over millions, or a sort, runs to its end first. `statement_timeout` ends
+  only a statement that waits, sleeps or starts over. The flag stays until the statement has ended or
+  an `EXCEPTION` block caught the error, so folding, which leaves out some errors of constants, can't lose it.
+  Between two messages of a pipeline the session waits for its client, and a request is ignored as in Postgres,
+  though the implicit transaction is open; a COPY that waits for its data and the commit at Sync are cancelled.
+- Ending a session (`Database::end_session`): `pg_terminate_backend`, `DROP DATABASE ... WITH (FORCE)`
+  and `idle_in_transaction_session_timeout` set a flag that stays, so no statement of the session starts
+  any more, and an `EXCEPTION` block that catches the error meets it again. An idle session's
+  locks are released right there, before its client hears of it; Postgres only sends a signal. A running statement
+  ends where a cancel request would end it, or at its end. The connection then sends the FATAL error
+  (`57P01`, `25P03`) and closes. An embedded session has no connection: each later call fails with that error,
+  and its temporary objects stay until its next call or its drop.
+  A thread per database waits for the idle deadlines (`idle.rs`); there is none while no session sets the timeout.
+  `pg_stat_activity` lists the sessions of one database, but both functions find a pid in any of them.
+- A client that goes away
   while its statement waits keeps its session and locks until the wait ends, as Postgres does
   with `client_connection_check_interval = 0`.
   An error releases the locks taken since the latest savepoint (all without one) at once.

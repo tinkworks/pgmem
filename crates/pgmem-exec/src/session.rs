@@ -8,7 +8,7 @@ use pgmem_catalog::{Catalog, ConstraintKind, Oid, Relation, SchemaDef, SequenceD
 use pgmem_ir::{self as ir, Statement, TransactionStmt};
 use pgmem_storage::activity::{BackendActivity, BackendState};
 use pgmem_storage::locks::TableLockMode;
-use pgmem_storage::{Database, Isolation, Txn, WaitLimits};
+use pgmem_storage::{Database, Ending, Isolation, Txn, WaitLimits};
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
@@ -295,6 +295,8 @@ pub struct Session {
     pub can_wait: bool,
     /// The text of the statement the client sent last, for `pg_stat_activity.query`.
     query_text: String,
+    /// `idle_in_transaction_session_timeout` counts.
+    idle_timer: bool,
     /// The connection's local and remote TCP addresses (`None` for in-process sessions).
     pub server_addr: Option<std::net::SocketAddr>,
     pub client_addr: Option<std::net::SocketAddr>,
@@ -394,7 +396,7 @@ fn record_database_owner(db: &Arc<Database>, name: &str, owner: Option<&str>) ->
 
 impl Session {
     pub fn new(db: Arc<Database>, clock: Arc<dyn Clock>, user: &str, database: &str, backend_pid: i32) -> Session {
-        db.session_started();
+        db.session_started(backend_pid);
         db.set_definition_check(crate::rebind::still_valid);
         db.set_schema_rename(crate::ddl::rename_schema);
         db.set_function_rename(crate::body_moves::rename_functions);
@@ -455,6 +457,7 @@ impl Session {
             pending_notices: Vec::new(),
             can_wait: true,
             query_text: String::new(),
+            idle_timer: false,
         };
         session.publish_activity(BackendState::Idle, None);
         session
@@ -498,6 +501,7 @@ impl Session {
     /// Publishes that the session waits for the client: idle, in a transaction, or in a
     /// failed one, as the status it reports in ReadyForQuery says.
     pub fn publish_idle(&self) {
+        self.db.statement_ended(self.backend_pid);
         self.publish_activity(
             match self.status {
                 TxStatus::Idle => BackendState::Idle,
@@ -510,6 +514,41 @@ impl Session {
 
     pub fn status(&self) -> TxStatus {
         self.status
+    }
+
+    /// Why this session must end, if it must: the caller tells the client and drops the session.
+    /// No statement runs any more.
+    pub fn ending(&self) -> Option<Ending> {
+        self.db.ending(self.backend_pid).or_else(|| self.db.is_dropped().then_some(Ending::Administrator))
+    }
+
+    /// The session waits for its client's next message: `idle_in_transaction_session_timeout`
+    /// counts from here until [`Session::client_sent`], in a failed transaction too.
+    pub fn wait_for_client(&mut self) {
+        if self.status == TxStatus::Idle {
+            return;
+        }
+        if let Some(timeout) = self.timeout("idle_in_transaction_session_timeout") {
+            self.db.start_idle_timer(self.backend_pid, timeout);
+            self.idle_timer = true;
+        }
+    }
+
+    /// The client sent a message.
+    pub fn client_sent(&mut self) {
+        if std::mem::take(&mut self.idle_timer) {
+            self.db.stop_idle_timer(self.backend_pid);
+        }
+    }
+
+    /// Ends the session as a disconnect does: rolls back, releases its locks and drops its temporary
+    /// objects.
+    pub fn end(&mut self) {
+        self.txn = None;
+        self.status = TxStatus::Idle;
+        self.unregister_listener();
+        self.drop_temp_objects();
+        self.db.activity().remove(self.backend_pid);
     }
 
     /// Notices raised by the statement that just failed, in order. The wire protocol and the
@@ -603,6 +642,8 @@ impl Session {
         if !std::mem::take(&mut self.pipeline) {
             return Ok(());
         }
+        // The commit may run deferred triggers, which a cancel request ends.
+        self.db.statement_started(self.backend_pid);
         self.limit_commit_waits();
         let commit = !failed || keep;
         let owed = if commit { self.run_owed().map(drop) } else { Ok(()) };
@@ -805,12 +846,19 @@ impl Session {
 
     /// Executes one statement with bound parameter values.
     pub fn execute(&mut self, stmt: &Statement, param_types: &[Type], params: &[Value]) -> SqlResult<QueryResult> {
+        self.db.statement_started(self.backend_pid);
         self.publish_activity(BackendState::Active, Some(self.clock.now_micros()));
         let result = self.execute_statement(stmt, param_types, params);
         self.generic_plan = false;
-        // A batch or pipeline stays active until its implicit transaction ends.
-        if !self.implicit_block && !self.pipeline {
-            self.publish_idle();
+        // A batch or pipeline stays active until its implicit transaction ends, and a COPY FROM
+        // STDIN until its data is there.
+        let copies = result.as_ref().is_ok_and(|r| r.copy_in.is_some());
+        if !self.implicit_block && !copies {
+            if self.pipeline {
+                self.db.pipeline_waits(self.backend_pid);
+            } else {
+                self.publish_idle();
+            }
         }
         result
     }
@@ -818,7 +866,12 @@ impl Session {
     fn execute_statement(&mut self, stmt: &Statement, param_types: &[Type], params: &[Value]) -> SqlResult<QueryResult> {
         let _ctx = pgmem_types::context::enter(self.format_context());
         if self.db.is_dropped() {
-            return Err(SqlError::new("57P01", "terminating connection due to administrator command"));
+            return Err(Ending::Administrator.error());
+        }
+        // A request that came during an earlier statement of the batch, or while a COPY read its data.
+        if let Err(e) = self.db.check_interrupts(self.backend_pid) {
+            self.abort_explicit_block();
+            return Err(e);
         }
         if let Statement::Transaction(t) = stmt {
             let result = self.transaction(t);
@@ -901,6 +954,9 @@ impl Session {
                 Ok(r)
             }
             Err(e) => {
+                if let Some(txn) = self.txn.as_ref().filter(|_| e.code == code::QUERY_CANCELED) {
+                    txn.cancel_seen();
+                }
                 let keep = std::mem::take(&mut self.keep_on_error);
                 if (implicit && !self.implicit_block && !self.pipeline) || self.txn.is_none() {
                     if let Some(txn) = self.txn.take() {
@@ -976,13 +1032,18 @@ impl Session {
     /// How long the statement starting now may wait for locks: `lock_timeout`,
     /// `deadlock_timeout` and `statement_timeout` (counted from now).
     fn wait_limits(&self) -> WaitLimits {
-        let ms = |name: &str| self.settings.get(name).and_then(|v| v.trim().parse::<u64>().ok()).filter(|ms| *ms > 0);
         WaitLimits {
             can_wait: self.can_wait,
-            lock_timeout: ms("lock_timeout").map(Duration::from_millis),
-            deadlock_timeout: Duration::from_millis(ms("deadlock_timeout").unwrap_or(1000)),
-            statement_deadline: ms("statement_timeout").map(|t| Instant::now() + Duration::from_millis(t)),
+            lock_timeout: self.timeout("lock_timeout"),
+            deadlock_timeout: self.timeout("deadlock_timeout").unwrap_or(Duration::from_secs(1)),
+            statement_deadline: self.timeout("statement_timeout").map(|t| Instant::now() + t),
         }
+    }
+
+    /// The setting `name`, in milliseconds; None when it is 0 (off).
+    fn timeout(&self, name: &str) -> Option<Duration> {
+        let ms = self.settings.get(name)?.trim().parse().ok().filter(|ms| *ms > 0)?;
+        Some(Duration::from_millis(ms))
     }
 
     /// Sets how long the checks at the commit may wait: `lock_timeout` as it is in the ending
@@ -2138,11 +2199,8 @@ fn create_schema_with_elements(
 }
 
 impl Drop for Session {
-    /// A session's temporary objects disappear when it ends.
     fn drop(&mut self) {
-        self.unregister_listener();
-        self.drop_temp_objects();
-        self.db.activity().remove(self.backend_pid);
-        self.db.session_ended();
+        self.end();
+        self.db.session_ended(self.backend_pid);
     }
 }

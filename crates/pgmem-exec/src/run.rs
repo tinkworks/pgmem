@@ -16,6 +16,7 @@ pub(crate) fn run_query(rel: Rel, ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
 }
 
 pub fn run(rel: &Rel, ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
+    ctx.txn.check_interrupts()?;
     match rel {
         Rel::Values { rows } => rows.iter().map(|r| r.iter().map(|e| eval(e, &[], ctx)).collect()).collect(),
         Rel::Virtual { rows } if rows.fixed => Ok(ctx.catalog_cache.relation(*rows, ctx)?.rows.clone()),
@@ -46,6 +47,7 @@ pub fn run(rel: &Rel, ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
             let rows = run(input, ctx)?;
             let mut out = Vec::with_capacity(rows.len());
             for r in rows {
+                ctx.txn.check_interrupts()?;
                 if eval_pred(pred, &r, ctx)? {
                     out.push(r);
                 }
@@ -55,7 +57,11 @@ pub fn run(rel: &Rel, ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
         Rel::Barrier { input } => run(input, ctx),
         Rel::Project { input, exprs } => {
             let rows = run(input, ctx)?;
-            rows.iter().map(|r| exprs.iter().map(|e| eval(e, r, ctx)).collect()).collect()
+            let project = |r: &Row| {
+                ctx.txn.check_interrupts()?;
+                exprs.iter().map(|e| eval(e, r, ctx)).collect()
+            };
+            rows.iter().map(project).collect()
         }
         Rel::Join { .. } => run_where(rel, Vec::new(), ctx),
         Rel::Aggregate { input, group, aggs, sets: None } => run_aggregate(&run(input, ctx)?, group, aggs, ctx),
@@ -163,9 +169,10 @@ fn stream(rel: &Rel, ctx: &EvalCtx, sink: &mut dyn FnMut(Row) -> SqlResult<Flow>
             stream(input, ctx, &mut |r| keep(r, &conds))
         }
         Rel::Barrier { input } => stream(input, ctx, sink),
-        Rel::Project { input, exprs } => {
-            stream(input, ctx, &mut |r| sink(exprs.iter().map(|e| eval(e, &r, ctx)).collect::<SqlResult<_>>()?))
-        }
+        Rel::Project { input, exprs } => stream(input, ctx, &mut |r| {
+            ctx.txn.check_interrupts()?;
+            sink(exprs.iter().map(|e| eval(e, &r, ctx)).collect::<SqlResult<_>>()?)
+        }),
         Rel::ProjectSet { input, srfs, .. } => stream(input, ctx, &mut |r| {
             for r in project_set(&r, srfs, ctx)? {
                 if sink(r)? == Flow::Done {
