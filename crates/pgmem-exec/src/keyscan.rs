@@ -32,19 +32,21 @@ use std::collections::HashMap;
 const MAX_KEYS: usize = 256;
 
 /// Whether every stored value of `col` equal (by `=`) to `v` has `v`'s group key, so an
-/// index lookup finds every row `col = v` accepts.
+/// index lookup finds every row `col = v` accepts. A numeric's group key leaves out trailing zeros
+/// (`1.0 = 1.00`), and `=` on text compares bytes whatever the collation ([`crate::collation`]).
 pub(crate) fn keyed_alike(col: &ColumnDef, v: &Value) -> bool {
-    match (&col.ty, v) {
+    matches!(
+        (&col.ty, v),
         (Type::Int2 | Type::Int4 | Type::Int8, Value::Int2(_) | Value::Int4(_) | Value::Int8(_))
-        | (Type::Uuid, Value::Uuid(_))
-        | (Type::Bool, Value::Bool(_))
-        | (Type::Date, Value::Date(_))
-        | (Type::Timestamp, Value::Timestamp(_))
-        | (Type::Timestamptz, Value::Timestamptz(_))
-        | (Type::Bytea, Value::Bytea(_)) => true,
-        (Type::Text | Type::Varchar, Value::Text(_)) => col.collation.is_none(),
-        _ => false,
-    }
+            | (Type::Uuid, Value::Uuid(_))
+            | (Type::Bool, Value::Bool(_))
+            | (Type::Date, Value::Date(_))
+            | (Type::Timestamp, Value::Timestamp(_))
+            | (Type::Timestamptz, Value::Timestamptz(_))
+            | (Type::Bytea, Value::Bytea(_))
+            | (Type::Numeric, Value::Numeric(_))
+            | (Type::Text | Type::Varchar, Value::Text(_))
+    )
 }
 
 /// A [`Rel::Scan`].
@@ -391,4 +393,4 @@ pub(crate) fn joined(scan: &Scan, left: &[Row], keys: &[(usize, &Expr)], ctx: &E
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
