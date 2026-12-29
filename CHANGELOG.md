@@ -431,6 +431,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - `CHECK` constraints of a table or domain run in name order, as in PostgreSQL (#463). Of several that a row breaks, the error named the first one declared.
 - `"char" || citext` fails with 42725 "operator is not unique", as `"char" || text` does, instead of concatenating (#431).
 - Operator errors name the operands' declared types, as PostgreSQL does (#431): a domain by its own name, and `character varying` or `citext`, not the type they are looked up as (`operator does not exist: my_domain + integer`, not `text + integer`).
+- `xid` and `cid` values are read from text (#605): `'5'::xid`, an `INSERT` of such a literal and `json_to_record` with `xid` or `cid` columns failed with `42846`. Errors about the input name the type, not `oid`.
 
 ## [0.2.3] - 2026-12-21
 

@@ -103,7 +103,7 @@ pub fn decode_typmod(s: &str, ty: &Type, typmod: i32) -> SqlResult<Value> {
             Ok(Value::Json(s.to_owned()))
         }
         Type::Oid => parse_oid(s).map(Value::Oid),
-        Type::Xid | Type::Cid => parse_oid(s).map(|n| Value::Int8(i64::from(n))),
+        Type::Xid | Type::Cid => parse_u32(s, &ty.name()).map(|n| Value::Int8(i64::from(n))),
         Type::Tid => parse_tid(s),
         // reg* input reads the session's catalog; outside a session only an OID means something.
         Type::Reg(kind) => match crate::context::read_reg(*kind, s) {
@@ -189,9 +189,14 @@ pub fn truncate_name(s: &str) -> String {
 
 /// `oidin`: an unsigned 32-bit integer; negative input wraps, as in Postgres.
 pub fn parse_oid(s: &str) -> SqlResult<u32> {
-    let n = parse_int(s, "oid")?;
+    parse_u32(s, "oid")
+}
+
+/// `uint32in_subr`: the input of `oid`, `xid` and `cid`, whose errors name the type `ty`.
+fn parse_u32(s: &str, ty: &str) -> SqlResult<u32> {
+    let n = parse_int(s, ty)?;
     if !(-2_147_483_648..=4_294_967_295).contains(&n) {
-        return Err(out_of_range(s, "oid"));
+        return Err(out_of_range(s, ty));
     }
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     Ok(n as u32)
