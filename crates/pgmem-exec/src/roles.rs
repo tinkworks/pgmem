@@ -1451,6 +1451,17 @@ fn permission_denied(kind: &str, name: &str) -> SqlError {
     SqlError::new(code::INSUFFICIENT_PRIVILEGE, format!("permission denied for {kind} {name}"))
 }
 
+/// A foreign key to the columns (slots) `columns` of `table`: REFERENCES on the table, or on each of
+/// them (`checkFkeyPermissions`).
+pub(crate) fn check_references(catalog: &Catalog, env: &SessionEnv, table: &pgmem_catalog::TableDef, columns: &[usize]) -> SqlResult<()> {
+    let role = current_role(env);
+    let granted = |slot: &usize| {
+        let attnum = i16::try_from(slot + 1).unwrap_or(i16::MAX);
+        has_privilege(catalog, env, &role, &GrantObject::Column(table.oid, attnum), 'x')
+    };
+    if columns.iter().all(granted) { Ok(()) } else { Err(permission_denied("table", &table.name)) }
+}
+
 /// `table`, `view`, `materialized view` or `sequence`, as privilege errors name a relation.
 fn relation_kind(rel: &Relation) -> &'static str {
     match rel {

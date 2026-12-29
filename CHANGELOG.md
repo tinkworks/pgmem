@@ -50,6 +50,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- `CREATE SCHEMA ... AUTHORIZATION` (#611) fails for a role that does not exist (`42704`) and for one the current role is not a member of (`42501`), and takes `CURRENT_USER`, `CURRENT_ROLE` and `SESSION_USER`, which it took for the name of a role.
+- A foreign key needs `REFERENCES` on the table it names, or on the columns of its key (#611): in `CREATE SCHEMA ... CREATE TABLE`, `CREATE TABLE` and `ALTER TABLE`. Without it they fail with `42501`.
 - `to_char` of a date BC (#439): `IYYY`, `IYY`, `IY` and `I` count ISO years BC from 1, as `YYYY` does (`0044`; it was `-043`), and `CC` has a minus sign. `IYY`, `IY` and `I` take the `TH` suffix.
 - `to_char` of an interval shorter than a year (#439): years count from 0 (`YYYY` of `5 months` is `0000`; it was `0001`), and `CC` is the whole centuries (`00`; it was `01`).
 - `CREATE UNIQUE INDEX` and `ADD UNIQUE` compute every key before they look for duplicates (#439): an expression that fails for a later row is the error, not `23505`.

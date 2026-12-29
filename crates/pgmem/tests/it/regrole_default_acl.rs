@@ -373,6 +373,37 @@ fn schema_elements_belong_to_the_authorized_role() {
     drop_login_roles(&mut c);
 }
 
+/// The role of CREATE SCHEMA ... AUTHORIZATION has to exist and the current role be a member of it; the
+/// schema's owner needs REFERENCES on the tables its foreign keys name.
+#[test]
+fn schema_authorization_and_references_are_checked() {
+    let _lock = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_db, mut c) = setup();
+    drop_login_roles(&mut c);
+    c.batch_execute(
+        "CREATE ROLE itr_app; CREATE ROLE itr_aud; CREATE TABLE itr_base (a int PRIMARY KEY);
+         DO $$ BEGIN EXECUTE format('GRANT CREATE ON DATABASE %I TO itr_app', current_database()); END $$",
+    )
+    .expect("roles");
+    let mut refused = |sql: &str, code: &str, text: &str| {
+        let e = expect_code(c.batch_execute(sql), code);
+        assert_eq!(message(&e), text, "{sql}");
+    };
+    refused("CREATE SCHEMA itr_l AUTHORIZATION itr_nobody", "42704", "role \"itr_nobody\" does not exist");
+    let references = "CREATE TABLE t (a int REFERENCES public.itr_base)";
+    refused(&format!("CREATE SCHEMA itr_l AUTHORIZATION itr_app {references}"), "42501", "permission denied for table itr_base");
+    refused("SET ROLE itr_app; CREATE SCHEMA itr_l AUTHORIZATION itr_aud", "42501", "must be able to SET ROLE \"itr_aud\"");
+    refused(&format!("SET ROLE itr_app; CREATE SCHEMA itr_l {references}"), "42501", "permission denied for table itr_base");
+    c.batch_execute(&format!(
+        "RESET ROLE; GRANT REFERENCES (a) ON itr_base TO itr_app; SET ROLE itr_app; CREATE SCHEMA itr_l AUTHORIZATION CURRENT_USER {references};
+         RESET ROLE"
+    ))
+    .expect("a grant on the key's column is enough");
+    assert_eq!(rows(&mut c, "SELECT nspowner::regrole FROM pg_namespace WHERE nspname = 'itr_l'"), [["itr_app"]]);
+    c.batch_execute("DROP SCHEMA itr_l CASCADE; DROP TABLE itr_base").expect("drop");
+    drop_login_roles(&mut c);
+}
+
 /// `DROP OWNED` names what outside the role's own objects keeps its types, all of it at once,
 /// and a range type counts as one object with its multirange type.
 #[test]

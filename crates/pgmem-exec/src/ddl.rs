@@ -202,6 +202,7 @@ fn run_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &SessionEnv, s
     crate::usertypes::canonicalize_type_names(&mut canonical, binder.catalog);
     crate::usertypes::qualify_stored_functions(&mut canonical, binder.catalog);
     let stmt = &canonical;
+    binder.set_ddl_role(env);
     crate::ext_alter::check_member_drop(stmt, txn.catalog())?;
     match stmt {
         Statement::Comment { target, name, text } => {
@@ -443,6 +444,7 @@ pub(crate) fn alter_table_action(
     }
     let snapshot = txn.catalog().clone();
     let b = Binder::new(&snapshot, &[]);
+    b.set_ddl_role(env);
     match bind::bind_alter_table(&b, &table, action, state)? {
         AlterOutcome::Nothing => {
             // Skipped here, but PostgreSQL still visits the partitions.
@@ -1377,25 +1379,20 @@ pub(crate) fn drop_fk(txn: &mut Txn, child: &QualName, con: &str) {
     }
 }
 
-pub(crate) fn create_schema(cs: &ir::CreateSchema, txn: &mut Txn, user: &str) -> SqlResult<QueryResult> {
-    let name = match (&cs.name, &cs.authorization) {
-        (Some(n), _) => n.clone(),
-        (None, Some(a)) => a.clone(),
-        (None, None) => return Err(SqlError::syntax("syntax error at or near \"SCHEMA\"")),
-    };
+/// Creates the schema `name` of `owner`, without the elements of `CREATE SCHEMA`.
+pub(crate) fn create_schema(name: String, owner: String, if_not_exists: bool, txn: &mut Txn) -> SqlResult<QueryResult> {
     if name.starts_with("pg_") {
         return Err(SqlError::new(code::RESERVED_NAME, format!("unacceptable schema name \"{name}\""))
             .with_detail("The prefix \"pg_\" is reserved for system schemas."));
     }
     if txn.catalog().schema_exists(&name) {
-        if cs.if_not_exists {
+        if if_not_exists {
             return Ok(notice("CREATE SCHEMA", code::DUPLICATE_SCHEMA, format!("schema \"{name}\" already exists, skipping")));
         }
         return Err(SqlError::new(code::DUPLICATE_SCHEMA, format!("schema \"{name}\" already exists")));
     }
     let cat = txn.catalog_mut();
     let oid = cat.alloc_oid();
-    let owner = cs.authorization.clone().unwrap_or_else(|| user.to_owned());
     cat.create_schema(pgmem_catalog::SchemaDef { oid, name, owner })?;
     Ok(tag("CREATE SCHEMA"))
 }
