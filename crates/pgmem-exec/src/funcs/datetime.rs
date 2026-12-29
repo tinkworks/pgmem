@@ -1,5 +1,6 @@
 //! Date/time functions and operators. The session time zone is UTC.
 
+use super::interval_format::IntervalFields;
 use super::{Resolved, ambiguous_function, lenient, no_function, no_operator, resolved, strict};
 use crate::cast::{date_to_micros, micros_to_date};
 use crate::eval::EvalCtx;
@@ -802,7 +803,7 @@ fn to_timestamp_fn(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
 const MONTHS: [&str; 12] =
     ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-const ROMAN: [&str; 12] = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII"];
+pub(super) const ROMAN: [&str; 12] = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII"];
 
 /// Template patterns in matching priority (longest first), as in Postgres' formatting.c.
 const PATTERNS: &[&str] = &[
@@ -814,6 +815,7 @@ const PATTERNS: &[&str] = &[
 ];
 
 fn ordinal_suffix(n: i64, upper: bool) -> &'static str {
+    let n = n.unsigned_abs();
     let s = match (n % 100, n % 10) {
         (11..=13, _) => "th",
         (_, 1) => "st",
@@ -844,15 +846,14 @@ fn cased(name: &str, pattern: &str) -> String {
     }
 }
 
-/// `to_char(timestamp, template)` (UTC session).
-fn format_template(t: &Tm, fmt: &str) -> String {
-    format_template_as(t, fmt, None, false)
+/// `to_char(timestamp, template)`.
+fn format_template(t: &Tm, fmt: &str) -> SqlResult<String> {
+    render_template(fmt, |pat, fill| Ok(date_field(t, None, pat, fill)))
 }
 
-/// `to_char` of broken-down time `t`; `tz` is the (offset east, abbreviation) for a
-/// timestamptz, whose TZ / TZH / TZM / OF patterns print it. An `interval` has no era: its years
-/// are a plain number.
-fn format_template_as(t: &Tm, fmt: &str, tz: Option<(i32, String)>, interval: bool) -> String {
+/// Fills in template `fmt`: `field` gives the text of a pattern (`fill` is false after `FM`) and the
+/// number a `TH` suffix counts.
+fn render_template(fmt: &str, field: impl Fn(&str, bool) -> SqlResult<(String, Option<i64>)>) -> SqlResult<String> {
     let mut out = String::new();
     let mut rest = fmt;
     while !rest.is_empty() {
@@ -903,85 +904,7 @@ fn format_template_as(t: &Tm, fmt: &str, tz: Option<(i32, String)>, interval: bo
         } else {
             (false, false)
         };
-        // Dates count years from 1 on both sides of the era: year 0 is 1 BC.
-        let of_era = |year: i32| i64::from(if year <= 0 && !interval { 1 - year } else { year });
-        let year = of_era(t.year);
-        let iso_year = of_era(t.iso_week().0);
-        let num = |v: i64, width: usize| if fill { format!("{v:0width$}") } else { v.to_string() };
-        let hour12 = i64::from(if t.hour.is_multiple_of(12) { 12 } else { t.hour % 12 });
-        let upper = pat.chars().all(|c| !c.is_ascii_lowercase());
-        let (piece, value): (String, Option<i64>) = match pat.to_ascii_uppercase().as_str() {
-            "HH24" => (num(i64::from(t.hour), 2), Some(i64::from(t.hour))),
-            "HH12" | "HH" => (num(hour12, 2), Some(hour12)),
-            "MI" => (num(i64::from(t.minute), 2), Some(i64::from(t.minute))),
-            "SS" => (num(i64::from(t.second), 2), Some(i64::from(t.second))),
-            "MS" => (num(i64::from(t.micros / 1000), 3), None),
-            "US" => (num(i64::from(t.micros), 6), None),
-            "SSSS" | "SSSSS" => {
-                let v = i64::from(t.hour) * 3600 + i64::from(t.minute) * 60 + i64::from(t.second);
-                (v.to_string(), Some(v))
-            }
-            "AM" | "PM" => ((if t.hour < 12 { "AM" } else { "PM" }).to_owned(), None),
-            "A.M." | "P.M." => ((if t.hour < 12 { "A.M." } else { "P.M." }).to_owned(), None),
-            "AD" | "BC" => ((if t.year <= 0 { "BC" } else { "AD" }).to_owned(), None),
-            "A.D." | "B.C." => ((if t.year <= 0 { "B.C." } else { "A.D." }).to_owned(), None),
-            "Y,YYY" => (format!("{},{:03}", year / 1000, year % 1000), Some(year)),
-            "YYYY" => (num(year, 4), Some(year)),
-            "YYY" => (num(year % 1000, 3), Some(year % 1000)),
-            "YY" => (num(year % 100, 2), Some(year % 100)),
-            "Y" => ((year % 10).to_string(), Some(year % 10)),
-            "IYYY" => (num(iso_year, 4), Some(iso_year)),
-            "IYY" => (num(iso_year % 1000, 3), Some(iso_year % 1000)),
-            "IY" => (num(iso_year % 100, 2), Some(iso_year % 100)),
-            "I" => ((iso_year % 10).to_string(), Some(iso_year % 10)),
-            "MONTH" => {
-                let name = MONTHS[(t.month - 1) as usize];
-                (if fill { format!("{:<9}", cased(name, pat)) } else { cased(name, pat) }, None)
-            }
-            "MON" => (cased(&MONTHS[(t.month - 1) as usize][..3], pat), None),
-            "MM" => (num(i64::from(t.month), 2), Some(i64::from(t.month))),
-            "DAY" => {
-                let name = DAYS[t.dow() as usize];
-                (if fill { format!("{:<9}", cased(name, pat)) } else { cased(name, pat) }, None)
-            }
-            "DY" => (cased(&DAYS[t.dow() as usize][..3], pat), None),
-            "DDD" => (num(i64::from(t.doy()), 3), Some(i64::from(t.doy()))),
-            "IDDD" => {
-                let (iy, iw) = t.iso_week();
-                let _ = iy;
-                let v = (i64::from(iw) - 1) * 7 + i64::from(t.isodow());
-                (num(v, 3), Some(v))
-            }
-            "DD" => (num(i64::from(t.day), 2), Some(i64::from(t.day))),
-            "D" => ((t.dow() + 1).to_string(), Some(i64::from(t.dow() + 1))),
-            "ID" => (t.isodow().to_string(), Some(i64::from(t.isodow()))),
-            "W" => (((t.day - 1) / 7 + 1).to_string(), Some(i64::from((t.day - 1) / 7 + 1))),
-            "WW" => (num(i64::from((t.doy() - 1) / 7 + 1), 2), Some(i64::from((t.doy() - 1) / 7 + 1))),
-            "IW" => (num(i64::from(t.iso_week().1), 2), Some(i64::from(t.iso_week().1))),
-            "CC" => {
-                let c = if interval { year / 100 } else { (year + 99) / 100 };
-                // Unlike a year, a century BC has a sign.
-                if t.year <= 0 && !interval { (format!("-{}", num(c, 2)), Some(c)) } else { (num(c, 2), Some(c)) }
-            }
-            "J" => (t.julian().to_string(), Some(t.julian())),
-            "Q" => (((t.month - 1) / 3 + 1).to_string(), Some(i64::from((t.month - 1) / 3 + 1))),
-            "RM" => {
-                let r = ROMAN[(t.month - 1) as usize];
-                let r = if fill { format!("{r:<4}") } else { r.to_owned() };
-                (if upper { r } else { r.to_lowercase() }, None)
-            }
-            "TZ" => {
-                let abbrev = tz.as_ref().map(|(_, a)| a.clone()).unwrap_or_default();
-                (if upper { abbrev } else { abbrev.to_lowercase() }, None)
-            }
-            "TZH" => {
-                let off = tz.as_ref().map_or(0, |(o, _)| *o);
-                (format!("{}{:02}", if off < 0 { '-' } else { '+' }, off.unsigned_abs() / 3600), None)
-            }
-            "TZM" => (format!("{:02}", tz.as_ref().map_or(0, |(o, _)| o.unsigned_abs() % 3600 / 60)), None),
-            "OF" => (pgmem_types::zone::format_offset(tz.as_ref().map_or(0, |(o, _)| *o)), None),
-            _ => (pat.to_string(), None),
-        };
+        let (piece, value) = field(pat, fill)?;
         let piece = match pat.as_bytes()[0] {
             b'a' | b'p' | b'b' => piece.to_lowercase(),
             _ => piece,
@@ -992,7 +915,91 @@ fn format_template_as(t: &Tm, fmt: &str, tz: Option<(i32, String)>, interval: bo
         }
         rest = after;
     }
-    out
+    Ok(out)
+}
+
+/// A template pattern's text for the date and time `t`; `tz` is the (offset east, abbreviation) for a
+/// timestamptz, whose TZ / TZH / TZM / OF patterns print it.
+fn date_field(t: &Tm, tz: Option<&(i32, String)>, pat: &str, fill: bool) -> (String, Option<i64>) {
+    // Dates count years from 1 on both sides of the era: year 0 is 1 BC.
+    let of_era = |year: i32| i64::from(if year <= 0 { 1 - year } else { year });
+    let year = of_era(t.year);
+    let iso_year = of_era(t.iso_week().0);
+    let num = |v: i64, width: usize| if fill { format!("{v:0width$}") } else { v.to_string() };
+    let hour12 = i64::from(if t.hour.is_multiple_of(12) { 12 } else { t.hour % 12 });
+    let upper = pat.chars().all(|c| !c.is_ascii_lowercase());
+    match pat.to_ascii_uppercase().as_str() {
+        "HH24" => (num(i64::from(t.hour), 2), Some(i64::from(t.hour))),
+        "HH12" | "HH" => (num(hour12, 2), Some(hour12)),
+        "MI" => (num(i64::from(t.minute), 2), Some(i64::from(t.minute))),
+        "SS" => (num(i64::from(t.second), 2), Some(i64::from(t.second))),
+        "MS" => (num(i64::from(t.micros / 1000), 3), None),
+        "US" => (num(i64::from(t.micros), 6), None),
+        "SSSS" | "SSSSS" => {
+            let v = i64::from(t.hour) * 3600 + i64::from(t.minute) * 60 + i64::from(t.second);
+            (v.to_string(), Some(v))
+        }
+        "AM" | "PM" => ((if t.hour < 12 { "AM" } else { "PM" }).to_owned(), None),
+        "A.M." | "P.M." => ((if t.hour < 12 { "A.M." } else { "P.M." }).to_owned(), None),
+        "AD" | "BC" => ((if t.year <= 0 { "BC" } else { "AD" }).to_owned(), None),
+        "A.D." | "B.C." => ((if t.year <= 0 { "B.C." } else { "A.D." }).to_owned(), None),
+        "Y,YYY" => (format!("{},{:03}", year / 1000, year % 1000), Some(year)),
+        "YYYY" => (num(year, 4), Some(year)),
+        "YYY" => (num(year % 1000, 3), Some(year % 1000)),
+        "YY" => (num(year % 100, 2), Some(year % 100)),
+        "Y" => ((year % 10).to_string(), Some(year % 10)),
+        "IYYY" => (num(iso_year, 4), Some(iso_year)),
+        "IYY" => (num(iso_year % 1000, 3), Some(iso_year % 1000)),
+        "IY" => (num(iso_year % 100, 2), Some(iso_year % 100)),
+        "I" => ((iso_year % 10).to_string(), Some(iso_year % 10)),
+        "MONTH" => {
+            let name = MONTHS[(t.month - 1) as usize];
+            (if fill { format!("{:<9}", cased(name, pat)) } else { cased(name, pat) }, None)
+        }
+        "MON" => (cased(&MONTHS[(t.month - 1) as usize][..3], pat), None),
+        "MM" => (num(i64::from(t.month), 2), Some(i64::from(t.month))),
+        "DAY" => {
+            let name = DAYS[t.dow() as usize];
+            (if fill { format!("{:<9}", cased(name, pat)) } else { cased(name, pat) }, None)
+        }
+        "DY" => (cased(&DAYS[t.dow() as usize][..3], pat), None),
+        "DDD" => (num(i64::from(t.doy()), 3), Some(i64::from(t.doy()))),
+        "IDDD" => {
+            let (iy, iw) = t.iso_week();
+            let _ = iy;
+            let v = (i64::from(iw) - 1) * 7 + i64::from(t.isodow());
+            (num(v, 3), Some(v))
+        }
+        "DD" => (num(i64::from(t.day), 2), Some(i64::from(t.day))),
+        "D" => ((t.dow() + 1).to_string(), Some(i64::from(t.dow() + 1))),
+        "ID" => (t.isodow().to_string(), Some(i64::from(t.isodow()))),
+        "W" => (((t.day - 1) / 7 + 1).to_string(), Some(i64::from((t.day - 1) / 7 + 1))),
+        "WW" => (num(i64::from((t.doy() - 1) / 7 + 1), 2), Some(i64::from((t.doy() - 1) / 7 + 1))),
+        "IW" => (num(i64::from(t.iso_week().1), 2), Some(i64::from(t.iso_week().1))),
+        "CC" => {
+            let c = (year + 99) / 100;
+            // Unlike a year, a century BC has a sign.
+            if t.year <= 0 { (format!("-{}", num(c, 2)), Some(c)) } else { (num(c, 2), Some(c)) }
+        }
+        "J" => (t.julian().to_string(), Some(t.julian())),
+        "Q" => (((t.month - 1) / 3 + 1).to_string(), Some(i64::from((t.month - 1) / 3 + 1))),
+        "RM" => {
+            let r = ROMAN[(t.month - 1) as usize];
+            let r = if fill { format!("{r:<4}") } else { r.to_owned() };
+            (if upper { r } else { r.to_lowercase() }, None)
+        }
+        "TZ" => {
+            let abbrev = tz.as_ref().map(|(_, a)| a.clone()).unwrap_or_default();
+            (if upper { abbrev } else { abbrev.to_lowercase() }, None)
+        }
+        "TZH" => {
+            let off = tz.as_ref().map_or(0, |(o, _)| *o);
+            (format!("{}{:02}", if off < 0 { '-' } else { '+' }, off.unsigned_abs() / 3600), None)
+        }
+        "TZM" => (format!("{:02}", tz.as_ref().map_or(0, |(o, _)| o.unsigned_abs() % 3600 / 60)), None),
+        "OF" => (pgmem_types::zone::format_offset(tz.as_ref().map_or(0, |(o, _)| *o)), None),
+        _ => (pat.to_string(), None),
+    }
 }
 
 fn to_char_fn(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
@@ -1000,21 +1007,15 @@ fn to_char_fn(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     match &a[0] {
         Value::Timestamp(TS_INFINITY | TS_NEG_INFINITY) | Value::Timestamptz(TS_INFINITY | TS_NEG_INFINITY) => Ok(Value::Null),
         Value::Interval(i) if i.is_infinite() => Ok(Value::Null),
-        Value::Timestamp(t) => Ok(Value::Text(format_template(&tm(*t)?, fmt))),
+        Value::Timestamp(t) => format_template(&tm(*t)?, fmt).map(Value::Text),
         Value::Timestamptz(t) => {
             let info = pgmem_types::context::with_zone(|z| (z.offset_at(*t), z.abbrev_at(*t)));
-            Ok(Value::Text(format_template_as(&tm(zone::to_local(*t))?, fmt, Some(info), false)))
+            let t = tm(zone::to_local(*t))?;
+            render_template(fmt, |pat, fill| Ok(date_field(&t, Some(&info), pat, fill))).map(Value::Text)
         }
         Value::Interval(i) => {
-            // Postgres formats intervals field-wise; hours may exceed 24.
-            let base = Tm {
-                year: i.months / 12,
-                month: u32::try_from(i.months % 12).unwrap_or(0).max(1),
-                day: u32::try_from(i.days).unwrap_or(0),
-                ..Tm::from_micros(i.micros.rem_euclid(USECS_PER_DAY))
-            };
-            let t = Tm { hour: u32::try_from(i.micros / USECS_PER_HOUR).unwrap_or(0), ..base };
-            Ok(Value::Text(format_template_as(&t, fmt, None, true)))
+            let fields = IntervalFields::from(i);
+            render_template(fmt, |pat, fill| fields.piece(pat, fill)).map(Value::Text)
         }
         v => Ok(Value::Text(super::numfmt::to_char(v, fmt)?)),
     }
@@ -1334,13 +1335,11 @@ mod tests {
     #[test]
     fn to_char_matches_postgres() {
         let t = |s: &str| tm(dt::parse_timestamptz(s).expect("ts")).expect("tm");
-        assert_eq!(format_template(&t("2024-07-05 14:03:09.123456+00"), "YYYY-MM-DD HH24:MI:SS.US"), "2024-07-05 14:03:09.123456");
-        assert_eq!(format_template(&t("2024-07-05 14:03:09+00"), "FMDay, FMMonth DDth YYYY HH12:MI AM"), "Friday, July 05th 2024 02:03 PM");
-        assert_eq!(
-            format_template(&t("2024-01-01 00:00:00+00"), "IYYY-IW ID DDD Q WW CC J RM \"lit\""),
-            "2024-01 1 001 1 01 21 2460311 I    lit"
-        );
-        assert_eq!(format_template(&t("2024-02-29 00:00:00+00"), "Dy Mon DD"), "Thu Feb 29");
+        let to_char = |t: &Tm, fmt: &str| format_template(t, fmt).expect("to_char");
+        assert_eq!(to_char(&t("2024-07-05 14:03:09.123456+00"), "YYYY-MM-DD HH24:MI:SS.US"), "2024-07-05 14:03:09.123456");
+        assert_eq!(to_char(&t("2024-07-05 14:03:09+00"), "FMDay, FMMonth DDth YYYY HH12:MI AM"), "Friday, July 05th 2024 02:03 PM");
+        assert_eq!(to_char(&t("2024-01-01 00:00:00+00"), "IYYY-IW ID DDD Q WW CC J RM \"lit\""), "2024-01 1 001 1 01 21 2460311 I    lit");
+        assert_eq!(to_char(&t("2024-02-29 00:00:00+00"), "Dy Mon DD"), "Thu Feb 29");
     }
 
     #[test]
