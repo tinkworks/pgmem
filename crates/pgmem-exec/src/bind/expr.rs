@@ -1440,7 +1440,7 @@ impl Binder<'_> {
         let branches: Vec<&ir::Expr> = else_result.into_iter().chain(whens.iter().map(|(_, t)| t)).collect();
         let t = common_of_exprs(&types, "CASE", super::expr_ref(node), &branches)?;
         let result_types = results.iter().map(|(_, t)| t).chain([else_bound.as_ref().map_or(&t, |(_, t)| t)]);
-        let left = |i: usize| conds.get(i).map_or(Left::Last, |cond| self.result_left(cond));
+        let left = |i: usize| conds.get(i).map_or(Left::Last, |cond| self.result_left(cond, ctx));
         let described = Described::simplified(&t, result_types.zip(parts), left);
         let mut out_whens = Vec::new();
         for (c, (r, rt)) in conds.into_iter().zip(results) {
@@ -1665,7 +1665,7 @@ impl Binder<'_> {
                     bound.into_iter().map(|(e, et)| coerce(self, e, &et, &t, CoercionContext::Implicit)).collect::<SqlResult<Vec<_>>>()?;
                 let parts = types.iter().zip(parts);
                 self.described.set(match name {
-                    "coalesce" => Described::simplified(&t, parts, |i| self.argument_left(&args[i])),
+                    "coalesce" => Described::simplified(&t, parts, |i| self.argument_left(&args[i], ctx)),
                     _ => Described::common(&t, parts),
                 });
                 let e = match name {

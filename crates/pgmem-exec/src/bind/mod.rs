@@ -44,6 +44,9 @@ pub struct ScopeCol {
     pub ty: Type,
     pub typmod: i32,
     pub(crate) doubt: describe::Doubt,
+    /// For a column of a subquery or view that the planner pulls up: what it puts in the column's place, where
+    /// that may be a constant.
+    pub(crate) computed: Option<std::sync::Arc<describe::Computed>>,
     /// Its collation, when known not to be its type's default one (0: none, see
     /// [`collate::Collation::of_output`]).
     pub collation: Option<Oid>,
@@ -96,6 +99,7 @@ impl ScopeCol {
             ty,
             typmod: -1,
             doubt: describe::Doubt::None,
+            computed: None,
             collation: None,
             table_oid: 0,
             attnum: 0,

@@ -34,6 +34,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - A second superuser that logs in can name the bootstrap superuser, such as `postgres`, in `CREATE SCHEMA ... AUTHORIZATION`, `OWNER TO`, `GRANT` and `SET ROLE` (#643), once that one has created a role in the database; it failed with `role "postgres" does not exist`.
 - `RowDescription` has the type modifier of `JSON_VALUE` and `JSON_QUERY` with one in `RETURNING`, such as `numeric(5,2)`, and of a field of `ROW(...)` whose item is no plain column: `(ROW(n::numeric(5,1))).f1` (#633). They were described with -1. A view's or `CREATE TABLE AS`'s column made by `JSON_VALUE` or `JSON_QUERY` keeps the modifier too.
 - PL/pgSQL: `RETURN QUERY` fails with `42804` `structure of query does not match function result type` when the number of columns, a type or a type modifier differs from the function's result (#647): `SELECT 5` in a function that returns `SETOF bigint`. pgmem converted the values. `pg_stat_activity.client_addr` is an `inet`, not `text`.
+- `GROUP BY` over `JOIN ... USING` takes the primary key for a column that `CREATE TABLE AS` made with a `CASE` or `COALESCE` on a constant column of a subquery or view (#656): `CASE WHEN s.b THEN k ELSE other END` over `(SELECT true AS b, k, other FROM q) s`; it failed with `42803`.
 
 ## [0.2.4] - 2026-12-29
 
