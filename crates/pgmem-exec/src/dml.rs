@@ -1332,6 +1332,8 @@ fn matching_rows(
             Some((slot, v)) => ctx.txn.lookup(table, &[slot], &[v]),
             None => ctx.txn.scan(table.oid),
         };
+        #[cfg(test)]
+        crate::keyscan::tests::count(rows.len());
         for (id, row, target) in rows.into_iter().map(|(id, row)| target_of(id, row)) {
             if pass(&target)? {
                 out.push((id, row, target));

@@ -83,9 +83,11 @@ with the outer row's. The storage's hash indexes find the rows (a prefix of a mu
 columns finds every row with that prefix), in the scan's order, and the whole condition then runs
 on them as on a scan, so rows, order, errors and `FOR UPDATE` locks are the scan's. A lookup is
 skipped where it could be seen: a condition before the key one that could fail, or one after it
-when the key column is nullable (the scan would evaluate it on a NULL key); a type or collation
-whose `=` the hash does not follow (`numeric`, `COLLATE` columns). `keyscan/tests.rs` compares
-lookups with scans on generated queries and counts the rows read.
+when the key column is nullable (the scan would evaluate it on a NULL key); a type that
+`keyed_alike` does not list, such as `char(n)`, whose `=` ignores trailing spaces. The hash follows
+`=` for `numeric` (`1.0` and `1.00` share a key) and for text under any collation, as `=` compares
+bytes. `keyscan/tests.rs` compares lookups with scans on generated queries,
+also with conditions that fail on some rows before and after the key, and counts the rows read.
 
 Measured 2026-12-20 on Apple silicon, release build, other builds running (load average 6 to
 10), through `pgmem::Embedded` on `t (id serial PRIMARY KEY, k int, v text)` with an index on
