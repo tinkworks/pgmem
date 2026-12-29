@@ -142,6 +142,20 @@ fn view_definitions_type_the_literals_of_set_operations() {
             "'2020-01-01 10:00:00'::timestamp without time zone",
         ),
         ("SELECT NULL AS x UNION ALL (SELECT d FROM lit UNION ALL SELECT ts FROM lit)", "SELECT NULL::timestamp without time zone AS x\n"),
+        // Parentheses alone make no subquery of an operand.
+        (
+            "(SELECT d AS x FROM lit UNION ALL SELECT ts FROM lit) UNION ALL SELECT NULL",
+            "UNION ALL\n SELECT lit.ts AS x\n   FROM lit\nUNION ALL\n SELECT NULL::timestamp without time zone AS x;",
+        ),
+        // So have those of a recursive CTE: the types of its whole non-recursive term.
+        (
+            "WITH RECURSIVE r AS (SELECT d AS x FROM lit UNION ALL SELECT ts FROM lit UNION SELECT x FROM r WHERE x > '2020-01-01 10:00') SELECT x FROM r",
+            "'2020-01-01 10:00:00'::timestamp without time zone",
+        ),
+        (
+            "WITH RECURSIVE r AS ((SELECT d AS x FROM lit UNION ALL SELECT ts FROM lit) UNION ALL SELECT x FROM r WHERE x > '2020-01-01 10:00') SELECT x FROM r",
+            "'2020-01-01 10:00:00'::timestamp without time zone",
+        ),
     ] {
         c.batch_execute(&format!("CREATE VIEW lit_v AS {query}")).expect(query);
         let definition = rows(&mut c, "SELECT pg_get_viewdef('lit_v'::regclass)").remove(0).remove(0);
