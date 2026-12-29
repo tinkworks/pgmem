@@ -270,7 +270,7 @@ fn decode_record(b: &[u8], type_oid: u32, ty: &Type) -> SqlResult<Value> {
             continue;
         }
         let chunk = r.bytes(usize::try_from(len).map_err(|_| bad(ty, "bad length"))?)?;
-        out.push(decode(chunk, &f.ty)?);
+        out.push(crate::typmod::apply(decode(chunk, &f.ty)?, &f.ty, f.typmod)?);
     }
     Ok(Value::Record(type_oid, out))
 }

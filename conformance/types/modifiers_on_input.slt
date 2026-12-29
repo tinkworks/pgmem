@@ -1,0 +1,166 @@
+# Type modifiers of composite fields, SQL/JSON results and PL/pgSQL variables. The input function gets the
+# modifier: the fields of an interval say what a bare number counts.
+
+statement ok
+CREATE DOMAIN mdd AS interval day
+
+statement ok
+CREATE TYPE mct AS (a interval day, b numeric(4,1), c varchar(2), d char(3), e interval day[])
+
+statement ok
+CREATE TYPE mc2 AS (a mdd, b mct, c mdd[])
+
+query
+SELECT '(1,1.26,ab,x,"{1,2}")'::mct, '("1 day 2:00",1.26,"ab  ",x,)'::mct
+----
+mct:mct | mct:mct
+("1 day",1.3,ab,"x  ","{""1 day"",""2 days""}") | ("1 day",1.3,ab,"x  ",)
+
+query
+SELECT '{"(1,1.26,ab,x,)"}'::mct[], '(1,"(1,1.26,,,)",{1})'::mc2, '(1,1.26,ab,x,)'::text::mct
+----
+mct:_mct | mc2:mc2 | mct:mct
+{"(\"1 day\",1.3,ab,\"x  \",)"} | ("1 day","(""1 day"",1.3,,,)","{""1 day""}") | ("1 day",1.3,ab,"x  ",)
+
+statement error 22001 value too long for type character varying(2)
+SELECT '(1,,abc,,)'::mct
+
+statement error 22003 numeric field overflow
+SELECT '(1,12345,,,)'::mct
+
+query
+SELECT JSON_VALUE('"1"', '$' RETURNING interval day), JSON_VALUE('1', '$' RETURNING interval day), JSON_VALUE('"1 day 2:00"', '$' RETURNING interval day), JSON_VALUE('"1:2"', '$' RETURNING interval minute to second), JSON_VALUE('"1"', '$' RETURNING mdd)
+----
+json_value:interval | json_value:interval | json_value:interval | json_value:interval | json_value:interval
+1 day | 1 day | 1 day | 00:01:02 | 1 day
+
+query
+SELECT JSON_VALUE('1.26', '$' RETURNING numeric(3,1)), JSON_VALUE('"1.26"', '$' RETURNING interval second(1)), JSON_VALUE('"2020-01-01 10:00:00.126"', '$' RETURNING timestamp(1))
+----
+json_value:numeric | json_value:interval | json_value:timestamp
+1.3 | 00:00:01.3 | 2020-01-01 10:00:00.1
+
+query
+SELECT JSON_VALUE('"abc"', '$' RETURNING varchar(2)), JSON_VALUE('12345', '$' RETURNING numeric(3,1)), JSON_VALUE('12345', '$' RETURNING numeric(3,1) DEFAULT 7.77 ON ERROR), JSON_VALUE('"101"', '$' RETURNING bit(2))
+----
+json_value:varchar | json_value:numeric | json_value:numeric | json_value:bit
+NULL | NULL | 7.8 | NULL
+
+query
+SELECT JSON_VALUE('"zz"', '$' RETURNING interval day DEFAULT '3' ON ERROR), JSON_VALUE('{}', '$.a' RETURNING interval day DEFAULT '3 days 2:00' ON EMPTY)
+----
+json_value:interval | json_value:interval
+3 days | 3 days
+
+query
+SELECT pg_typeof(JSON_VALUE('"ab"', '$' RETURNING char(4))), JSON_VALUE('"ab"', '$' RETURNING char(4)) || '|', JSON_VALUE('"ab"', '$' RETURNING varchar(4))
+----
+pg_typeof:regtype | ?column?:text | json_value:varchar
+character | ab| | ab
+
+query
+SELECT JSON_VALUE('true', '$'), JSON_VALUE('false', '$' RETURNING varchar(1)), JSON_VALUE('true', '$' RETURNING bool)
+----
+json_value:text | json_value:varchar | json_value:bool
+t | f | t
+
+statement error 22001 value too long for type character varying(2)
+SELECT JSON_VALUE('"abc"', '$' RETURNING varchar(2) ERROR ON ERROR)
+
+statement error 22001 value too long for type character(2)
+SELECT JSON_VALUE('"abc"', '$' RETURNING char(2) ERROR ON ERROR)
+
+statement error 22003 numeric field overflow
+SELECT JSON_VALUE('12345', '$' RETURNING numeric(3,1) ERROR ON ERROR)
+
+query
+SELECT JSON_QUERY('"1"', '$' RETURNING interval day), JSON_QUERY('"1 day 2:00"', '$' RETURNING interval day OMIT QUOTES), JSON_QUERY('"2020-01-01"', '$' RETURNING date)
+----
+json_query:interval | json_query:interval | json_query:date
+1 day | 1 day | 2020-01-01
+
+query
+SELECT JSON_QUERY('"abc"', '$' RETURNING varchar(2) OMIT QUOTES), JSON_QUERY('"ab"', '$' RETURNING varchar(4)), JSON_QUERY('[1, 2]', '$' RETURNING char(3)), JSON_QUERY('[1, 2]', '$' RETURNING char(8))
+----
+json_query:varchar | json_query:varchar | json_query:bpchar | json_query:bpchar
+NULL | "ab" | NULL | [1, 2]  
+
+statement error 22001 value too long for type character(3)
+SELECT JSON_QUERY('[1, 2]', '$' RETURNING char(3) ERROR ON ERROR)
+
+query
+SELECT * FROM JSON_TABLE('[{"a": "1", "b": 1.26, "c": "abc", "d": "x"}, {"a": "1 day 2:00"}]', '$[*]' COLUMNS (a interval day, a2 interval hour PATH '$.a', b numeric(3,1), c varchar(2), d char(3), e varchar(5) EXISTS PATH '$.b'))
+----
+a:interval | a2:interval | b:numeric | c:varchar | d:bpchar | e:varchar
+1 day | 01:00:00 | 1.3 | NULL | x   | true
+1 day | 1 day 02:00:00 | NULL | NULL | NULL | false
+
+query
+SELECT * FROM JSON_TABLE('[{"a": ["1", 2]}]', '$[*]' COLUMNS (n FOR ORDINALITY, NESTED PATH '$.a[*]' COLUMNS (z interval day PATH '$')))
+----
+n:int4 | z:interval
+1 | 1 day
+1 | 2 days
+
+statement error 22001 value too long for type character varying(2)
+SELECT * FROM JSON_TABLE('[{"c": "abc"}]', '$[*]' COLUMNS (c varchar(2) PATH '$.c' ERROR ON ERROR))
+
+# An assignment gives the variable's type to an untyped literal; any other string, and an initial value, is
+# read as a plain interval, which the fields then cut.
+statement ok
+CREATE FUNCTION mv() RETURNS text LANGUAGE plpgsql AS $$ DECLARE v interval day; i interval day := '1'; j v%TYPE := '2 days 3:00'; r text := ''; BEGIN
+ r := concat_ws(' | ', i, j);
+ v := '1'; r := concat_ws(' | ', r, v); v := ('2'); r := concat_ws(' | ', r, v); v := '1 day 2:00'; r := concat_ws(' | ', r, v);
+ v := '1'::text; r := concat_ws(' | ', r, v); v := '1' || ''; r := concat_ws(' | ', r, v); v := interval '3 days 2:00'; r := concat_ws(' | ', r, v);
+ SELECT '1' INTO v; r := concat_ws(' | ', r, v); SELECT '4 days 1:00' INTO v; r := concat_ws(' | ', r, v);
+ FOR v IN SELECT interval '5 days 1:00' LOOP r := concat_ws(' | ', r, v); END LOOP;
+ RETURN r; END $$
+
+query
+SELECT mv()
+----
+mv:text
+00:00:00 | 2 days | 1 day | 2 days | 1 day | 00:00:00 | 00:00:00 | 3 days | 00:00:00 | 4 days | 5 days
+
+statement ok
+CREATE FUNCTION mo() RETURNS text LANGUAGE plpgsql AS $$ DECLARE d mdd; a interval day[]; n numeric(3,1) := 1.26; c char(3); s varchar(2); BEGIN
+ d := '1'; a := '{1,1 day 2:00}'; c := 'a'; s := 'ab  '; RETURN concat_ws(' | ', d, a, n, s, octet_length(c)); END $$
+
+query
+SELECT mo()
+----
+mo:text
+1 day | {00:00:00,"1 day"} | 1.3 | ab | 3
+
+statement ok
+CREATE FUNCTION ml(x text) RETURNS text LANGUAGE plpgsql AS $$ DECLARE s varchar(2); BEGIN s := x; RETURN s; END $$
+
+query
+SELECT ml('ab')
+----
+ml:text
+ab
+
+statement error 22001 value too long for type character varying(2)
+SELECT ml('abc')
+
+statement ok
+CREATE TABLE mt (a interval day, b numeric(3,1), c varchar(2))
+
+statement ok
+CREATE FUNCTION mr() RETURNS text LANGUAGE plpgsql AS $$ DECLARE v mt%ROWTYPE; BEGIN v.a := '1'; v.b := 1.26; RETURN v::text; END $$
+
+query
+SELECT mr()
+----
+mr:text
+("1 day",1.3,)
+
+statement ok
+CREATE FUNCTION mg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.a := '1'; NEW.b := 1.26; NEW.c := NEW.a || '|' || NEW.b; RETURN NEW; END $$
+
+statement ok
+CREATE TRIGGER mg BEFORE INSERT ON mt FOR EACH ROW EXECUTE FUNCTION mg()
+
+statement error 22001 value too long for type character varying(2)
+INSERT INTO mt VALUES ('5', 5, 'x')
