@@ -254,18 +254,18 @@ impl Node {
         }
     }
 
+    /// `exprTypmod`.
     pub fn typmod(&self) -> i32 {
         match self {
             Node::Const { typmod, .. } | Node::Var { typmod, .. } | Node::Coerce { typmod, .. } | Node::Field { typmod, .. } => *typmod,
-            // The one its elements share (`exprTypmod`).
-            Node::Array { elems, ty } => {
-                let mut typmods = elems.iter().map(|e| {
-                    let nested = matches!(e, Node::Array { .. }) && e.ty() == *ty;
-                    if nested || ty.element() == Some(&e.ty()) { e.typmod() } else { -1 }
-                });
-                let first = typmods.next().unwrap_or(-1);
-                if typmods.all(|t| t == first) { first } else { -1 }
+            Node::Case { whens, default, ty, .. } => common_typmod(ty, whens.iter().map(|(_, then)| then).chain([&**default])),
+            Node::Coalesce { args, ty } | Node::MinMax { args, ty, .. } => common_typmod(ty, args),
+            // An array of arrays has elements of its own type.
+            Node::Array { elems, ty: ty @ Type::Array(element) } => {
+                common_typmod(if elems.iter().any(|e| e.ty() == *ty) { ty } else { element }, elems)
             }
+            Node::NullIf { left: arg, .. } | Node::Subscript { arg, .. } | Node::Collate { arg, .. } => arg.typmod(),
+            Node::SubLink { kind: SubLinkKind::Expr | SubLinkKind::Array, query, .. } => query.columns.first().map_or(-1, |c| c.typmod),
             _ => -1,
         }
     }
@@ -305,6 +305,13 @@ impl Node {
             }
         }
     }
+}
+
+/// The type modifier all of `nodes` have, if they are of type `ty`; otherwise -1.
+pub(super) fn common_typmod<'a>(ty: &Type, nodes: impl IntoIterator<Item = &'a Node>) -> i32 {
+    let mut typmods = nodes.into_iter().map(|n| if n.ty() == *ty { n.typmod() } else { -1 });
+    let first = typmods.next().unwrap_or(-1);
+    if typmods.all(|t| t == first) { first } else { -1 }
 }
 
 /// Output text of an untyped literal once typed as `ty` (the value Postgres stores in the
@@ -383,6 +390,17 @@ pub(super) fn coerce(n: Node, to: &Type, typmod: i32, explicit: bool) -> Node {
         return n;
     }
     Node::Coerce { arg: Box::new(n), ty: to.clone(), typmod, implicit: !explicit }
+}
+
+/// `coerce` for a cast that is written: one to the type without a modifier takes the modifier away
+/// (`applyRelabelType`).
+fn explicit(n: Node, to: &Type, typmod: i32) -> Node {
+    match coerce(n, to, typmod, true) {
+        // Only an interval constant has a modifier.
+        Node::Const { ty, value, .. } if typmod < 0 => Node::Const { ty, typmod, value },
+        n if typmod < 0 && n.typmod() >= 0 => Node::Coerce { arg: Box::new(n), ty: to.clone(), typmod, implicit: false },
+        n => n,
+    }
 }
 
 fn implicit(n: Node, to: &Type) -> Node {
@@ -596,7 +614,8 @@ impl Analyzer<'_> {
                 let elems: Vec<Node> = items.iter().map(|i| self.expr(i)).collect();
                 let t = pg::common_type(&elems.iter().map(Node::ty).collect::<Vec<_>>());
                 let elems = elems.into_iter().map(|n| implicit(n, &t)).collect();
-                Node::Array { elems, ty: Type::array_of(t) }
+                let ty = if matches!(t, Type::Array(_)) { t } else { Type::array_of(t) };
+                Node::Array { elems, ty }
             }
             ir::Expr::Subscript { .. } => {
                 let mut chain = Vec::new();
@@ -878,7 +897,7 @@ impl Analyzer<'_> {
             (ir::Expr::Array(items), Some(elem)) => self.array_of(items, &base, elem, base_typmod),
             _ => self.expr(expr),
         };
-        coerce(arg, &t, typmod, true)
+        explicit(arg, &t, typmod)
     }
 
     /// `ARRAY[...]` cast to the array type `ty`: its elements, also those of the arrays in it, are
@@ -886,7 +905,11 @@ impl Analyzer<'_> {
     fn array_of(&mut self, items: &[ir::Expr], ty: &Type, elem: &Type, typmod: i32) -> Node {
         let mut cast = |i: &ir::Expr| match i {
             ir::Expr::Array(nested) if !super::out_of_stack() => self.array_of(nested, ty, elem, typmod),
-            i => coerce(self.expr(i), elem, typmod, true),
+            i => {
+                let n = self.expr(i);
+                let to = if matches!(n.ty().base(), Type::Array(_)) { ty } else { elem };
+                explicit(n, to, typmod)
+            }
         };
         Node::Array { elems: items.iter().map(&mut cast).collect(), ty: ty.clone() }
     }

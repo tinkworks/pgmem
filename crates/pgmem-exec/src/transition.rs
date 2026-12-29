@@ -95,7 +95,7 @@ impl Binder<'_> {
                 id: scan_id(i),
                 columns: t.columns.iter().map(|(n, ty, ..)| (n.clone(), ty.clone())).collect(),
                 collations: t.columns.iter().map(|c| c.3).collect(),
-                typmods: t.columns.iter().map(|c| c.2).collect(),
+                typmods: t.columns.iter().map(|c| Some(c.2)).collect(),
                 no_returning: false,
                 transition: true,
             })

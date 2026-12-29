@@ -100,6 +100,7 @@ fn bind_actions(b: &Binder, m: &ir::Merge, table: &Arc<TableDef>, view: Option<&
     let width = tscope.width();
     let empty = Level::new(Scope::default());
     let (source, sscope) = b.bind_from(std::slice::from_ref(&m.source), &outer.from_item(&[&empty]))?;
+    let sscope = sscope.without_merged();
     let source_width = sscope.width();
     let mut cols = tscope.cols.clone();
     cols.extend(sscope.cols.iter().cloned());

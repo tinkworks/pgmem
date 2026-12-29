@@ -475,6 +475,7 @@ impl Binder<'_> {
                             table_oid: c.table_oid,
                             attnum: c.attnum,
                             typmod: c.typmod,
+                            typmod_unknown: c.typmod_unknown,
                             collation: c.collation,
                         });
                     }
@@ -495,6 +496,7 @@ impl Binder<'_> {
                             table_oid: c.table_oid,
                             attnum: c.attnum,
                             typmod: c.typmod,
+                            typmod_unknown: c.typmod_unknown,
                             collation: c.collation,
                         });
                     }
@@ -508,7 +510,7 @@ impl Binder<'_> {
                     }
                     for (fe, name, ty) in fields {
                         exprs.push(fe);
-                        cols.push(OutCol::new(name, ty));
+                        cols.push(OutCol { typmod_unknown: true, ..OutCol::new(name, ty) });
                     }
                 }
                 ir::SelectItem::Expr { expr, alias } => {
@@ -516,12 +518,11 @@ impl Binder<'_> {
                     let t = if t == Type::Unknown { Type::Text } else { t };
                     let mut col = OutCol::new(alias.clone().unwrap_or_else(|| output_name(expr)), t);
                     col.collation = collation.of_output();
+                    col.set_typmod(self.expr_typmod(expr, &e));
                     if let Expr::Col(i) = &e
                         && let Some(c) = scope.cols.get(*i)
                     {
-                        col.table_oid = c.table_oid;
-                        col.attnum = c.attnum;
-                        col.typmod = c.typmod;
+                        col.read_from(c, expr);
                     }
                     exprs.push(e);
                     cols.push(col);
@@ -1203,6 +1204,7 @@ pub(crate) fn bind_update_on(b: &Binder, upd: &ir::Update, outer: &Ctx, child: O
         let empty = Level::new(Scope::default());
         let fctx = outer.from_item(&[&empty]);
         let (rel, fscope) = b.with_prune(from_hints, || b.bind_from(&upd.from, &fctx))?;
+        let fscope = fscope.without_merged();
         let fw = fscope.width();
         let mut cols = target_scope.cols.clone();
         cols.extend(fscope.cols.iter().cloned());
@@ -1283,6 +1285,7 @@ pub(crate) fn bind_delete_on(b: &Binder, del: &ir::Delete, outer: &Ctx, child: O
         let empty = Level::new(Scope::default());
         let fctx = outer.from_item(&[&empty]);
         let (rel, uscope) = b.with_prune(using_hints, || b.bind_from(&del.using, &fctx))?;
+        let uscope = uscope.without_merged();
         let uw = uscope.width();
         let mut cols = target_scope.cols.clone();
         cols.extend(uscope.cols.iter().cloned());

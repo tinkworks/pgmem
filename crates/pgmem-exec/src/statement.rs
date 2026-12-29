@@ -127,15 +127,8 @@ fn run_with(
                 }
                 state.ctes.borrow_mut().insert(id.0, Rc::new(r.rows));
                 let collations = r.columns.iter().map(|c| c.collation).collect();
-                CteBinding {
-                    name: cte.name.clone(),
-                    id,
-                    columns,
-                    collations,
-                    no_returning: !r.returns_rows,
-                    typmods: Vec::new(),
-                    transition: false,
-                }
+                let typmods = r.columns.iter().map(|c| c.known_typmod()).collect();
+                CteBinding { name: cte.name.clone(), id, columns, collations, typmods, no_returning: !r.returns_rows, transition: false }
             }
             _ => {
                 let (plan, binding) = binder.bind_cte(cte, with.recursive, &ctx)?;
@@ -261,7 +254,7 @@ fn dml_binding(cte: &ir::Cte, cols: &[OutCol], binder: &Binder) -> SqlResult<Cte
         no_returning: columns.is_empty(),
         columns,
         collations,
-        typmods: Vec::new(),
+        typmods: cols.iter().map(|c| c.known_typmod()).collect(),
         transition: false,
     })
 }
