@@ -16,8 +16,8 @@ pub(crate) enum Doubt {
     /// Its parser has none, its planner may find one: `COALESCE(k, NULL)` becomes `k`, the call of a SQL
     /// function its body. `CREATE TABLE AS` stores that one.
     Planner(Option<i32>),
-    /// Its parser may have one: this is a table's column that was stored with the doubt above.
-    Parser(Option<i32>),
+    /// Its parser may have one: this is a table's column that was stored without the one above.
+    Parser,
 }
 
 /// What PostgreSQL's planner does with a part of a `CASE` or `COALESCE` (`eval_const_expressions`).
@@ -54,7 +54,7 @@ impl Described {
 
     /// The column `c` of a table, without saying which it is.
     pub(crate) fn stored(c: &ColumnDef) -> Described {
-        let doubt = if c.typmod_unknown { Doubt::Parser(c.planned_typmod) } else { Doubt::None };
+        let doubt = if c.typmod_unknown { Doubt::Parser } else { Doubt::None };
         Described { doubt, ..Described::computed(c.typmod) }
     }
 
@@ -62,7 +62,8 @@ impl Described {
     pub(crate) fn found(self) -> Option<i32> {
         match self.doubt {
             Doubt::None => Some(self.typmod),
-            Doubt::Planner(typmod) | Doubt::Parser(typmod) => typmod,
+            Doubt::Planner(typmod) => typmod,
+            Doubt::Parser => None,
         }
     }
 
@@ -98,7 +99,7 @@ impl Described {
         for (t, part) in parts {
             let part = if t == ty { part } else { Described::default() };
             planner |= matches!(part.doubt, Doubt::Planner(_));
-            parser |= matches!(part.doubt, Doubt::Parser(_));
+            parser |= part.doubt == Doubt::Parser;
             match part.found() {
                 // None in common, whatever the others have.
                 Some(typmod) if typmod < 0 || known.is_some_and(|k| k != typmod) => return Described::default(),
@@ -108,7 +109,7 @@ impl Described {
         }
         let found = known.filter(|_| all_known);
         let doubt = match (parser, planner) {
-            (true, false) => Doubt::Parser(found),
+            (true, false) => Doubt::Parser,
             // The parser has none for one part, so none in common.
             (_, true) => Doubt::Planner(found),
             (false, false) => return Described::computed(known.unwrap_or(-1)),
@@ -157,7 +158,7 @@ impl Described {
         }
         let found = kept.found().filter(|_| certain);
         // Where the parser may have one, it need not be the planner's.
-        let doubt = if matches!(all.doubt, Doubt::Parser(_)) { Doubt::Parser(None) } else { Doubt::Planner(found) };
+        let doubt = if all.doubt == Doubt::Parser { Doubt::Parser } else { Doubt::Planner(found) };
         Described { doubt, ..all }
     }
 
@@ -166,7 +167,7 @@ impl Described {
     pub(super) fn cast(self, from: &Type, to: &Type, typmod: i32) -> Described {
         match self.doubt {
             _ if from != to || self.typmod != typmod => Described::computed(typmod),
-            Doubt::Parser(_) => Described { doubt: Doubt::None, ..self },
+            Doubt::Parser => Described { doubt: Doubt::None, ..self },
             _ => self,
         }
     }
