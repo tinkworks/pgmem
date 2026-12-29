@@ -7,7 +7,7 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **21578 / 21578 records (100.0%)**.
+pgmem passes **21590 / 21590 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
@@ -20,7 +20,7 @@ pgmem passes **21578 / 21578 records (100.0%)**.
 | session | 2017 | 2017 | 100.0% |
 | smoke | 7 | 7 | 100.0% |
 | transactions | 569 | 569 | 100.0% |
-| types | 1162 | 1162 | 100.0% |
+| types | 1174 | 1174 | 100.0% |
 
 ## By file
 
@@ -275,6 +275,7 @@ pgmem passes **21578 / 21578 records (100.0%)**.
 | types/interval_fields.slt | 18 | 18 | 100.0% |
 | types/json.slt | 34 | 34 | 100.0% |
 | types/json_returning_domain.slt | 53 | 53 | 100.0% |
+| types/jsonb_order.slt | 12 | 12 | 100.0% |
 | types/modifiers_on_input.slt | 35 | 35 | 100.0% |
 | types/numeric.slt | 27 | 27 | 100.0% |
 | types/ranges.slt | 98 | 98 | 100.0% |

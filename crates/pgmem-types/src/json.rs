@@ -3,7 +3,7 @@
 //! uses Postgres' spacing (`{"a": 1, "b": [1, 2]}`).
 
 use crate::jsontext::{self, Node};
-use crate::jsonval::{J, MAX_DEPTH, Number, depth_error, key_order};
+use crate::jsonval::{J, MAX_DEPTH, Number, depth_error};
 use crate::{SqlError, SqlResult, code};
 use std::cmp::Ordering;
 use std::fmt;
@@ -184,11 +184,35 @@ fn normalize(v: &mut J, depth: usize) -> SqlResult<()> {
     Ok(())
 }
 
-fn number_f64(n: &Number) -> f64 {
-    n.as_f64().or_else(|| n.to_string().parse().ok()).unwrap_or(f64::NAN)
+/// Numbers compare as numeric, exactly: `1` equals `1.0`, and 2^53 is less than 2^53 + 1.
+fn cmp_number(a: &Number, b: &Number) -> Ordering {
+    if let (Some(x), Some(y)) = (a.as_i64(), b.as_i64()) {
+        return x.cmp(&y);
+    }
+    match (crate::Numeric::parse(&a.to_string()), crate::Numeric::parse(&b.to_string())) {
+        (Ok(x), Ok(y)) => x.cmp_num(&y),
+        // Not reached: `normalize_number` has parsed every number of a jsonb value.
+        _ => a.to_string().cmp(&b.to_string()),
+    }
 }
 
-/// Postgres' jsonb btree order: Object > Array > Boolean > Number > String > Null.
+/// `compareJsonbContainers`, the btree order of whole jsonb values. PostgreSQL stores a top-level
+/// scalar as an array of one element and compares the lengths of two arrays last, so an empty
+/// top-level array sorts before every scalar, null included. A nested one doesn't.
+fn cmp_root(a: &J, b: &J) -> Ordering {
+    let empty = |v: &J| matches!(v, J::Array(items) if items.is_empty());
+    let scalar = |v: &J| !matches!(v, J::Array(_) | J::Object(_));
+    if empty(a) && scalar(b) {
+        Ordering::Less
+    } else if scalar(a) && empty(b) {
+        Ordering::Greater
+    } else {
+        cmp_json(a, b)
+    }
+}
+
+/// The order of values inside a container: Object > Array > Boolean > Number > String > Null.
+/// Containers compare by size first, objects then key, value, key, value in stored order.
 fn cmp_json(a: &J, b: &J) -> Ordering {
     fn rank(v: &J) -> u8 {
         match v {
@@ -203,7 +227,7 @@ fn cmp_json(a: &J, b: &J) -> Ordering {
     match (a, b) {
         (J::Null, J::Null) => Ordering::Equal,
         (J::String(x), J::String(y)) => x.as_bytes().cmp(y.as_bytes()),
-        (J::Number(x), J::Number(y)) => crate::value::float_cmp(number_f64(x), number_f64(y)),
+        (J::Number(x), J::Number(y)) => cmp_number(x, y),
         (J::Bool(x), J::Bool(y)) => x.cmp(y),
         (J::Array(x), J::Array(y)) => x.len().cmp(&y.len()).then_with(|| {
             for (l, r) in x.iter().zip(y) {
@@ -216,7 +240,8 @@ fn cmp_json(a: &J, b: &J) -> Ordering {
         }),
         (J::Object(x), J::Object(y)) => x.len().cmp(&y.len()).then_with(|| {
             for ((lk, lv), (rk, rv)) in x.iter().zip(y) {
-                let o = key_order(lk, rk).then_with(|| cmp_json(lv, rv));
+                // As strings: `aa` is before `b`, though it is stored after it.
+                let o = lk.as_bytes().cmp(rk.as_bytes()).then_with(|| cmp_json(lv, rv));
                 if o != Ordering::Equal {
                     return o;
                 }
@@ -229,13 +254,38 @@ fn cmp_json(a: &J, b: &J) -> Ordering {
 
 impl PartialOrd for Jsonb {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(cmp_json(&self.0, &other.0))
+        Some(self.total_cmp(other))
     }
 }
 
 impl Jsonb {
     pub fn total_cmp(&self, other: &Self) -> Ordering {
-        cmp_json(&self.0, &other.0)
+        cmp_root(&self.0, &other.0)
+    }
+
+    /// Text that is the same for equal values only: `1.0` is written as `1`.
+    pub(crate) fn group_text(&self) -> String {
+        fn strip(v: &mut J) {
+            match v {
+                J::Number(n) => {
+                    let text = n.to_string();
+                    if let Some(short) = crate::Numeric::parse(&text).ok().and_then(|x| x.normalized().to_string().parse().ok()) {
+                        *n = short;
+                    }
+                }
+                J::Array(items) => items.iter_mut().for_each(strip),
+                J::Object(map) => map.values_mut().for_each(strip),
+                _ => {}
+            }
+        }
+        let text = self.to_string();
+        // Only a fraction can have zeros to strip.
+        if !text.contains('.') {
+            return text;
+        }
+        let mut v = self.clone();
+        strip(&mut v.0);
+        v.to_string()
     }
 }
 
@@ -324,6 +374,53 @@ mod tests {
         let mut out = String::new();
         write_pretty(&mut out, j.as_value(), 0);
         assert_eq!(out, "{\n    \"a\": 1,\n    \"b\": [\n        1,\n        2\n    ],\n    \"c\": {\n    }\n}");
+    }
+
+    #[test]
+    fn sorts_like_compare_jsonb_containers() {
+        let sorted = [
+            "[]",
+            "null",
+            r#""""#,
+            r#""a""#,
+            r#""aa""#,
+            r#""b""#,
+            "-1",
+            "1",
+            "1.5",
+            "9007199254740992",
+            "9007199254740993",
+            "false",
+            "true",
+            "[null]",
+            r#"["a"]"#,
+            "[1]",
+            "[true]",
+            "[[]]",
+            "[{}]",
+            "[1, 2]",
+            "{}",
+            r#"{"a": null}"#,
+            r#"{"a": []}"#,
+            r#"{"aa": 0}"#,
+            r#"{"b": 0}"#,
+            r#"{"a": 1, "b": 2}"#,
+            r#"{"b": 1, "aa": 2}"#,
+        ];
+        let sorted = sorted.map(|s| Jsonb::parse(s).expect("parse"));
+        for (i, a) in sorted.iter().enumerate() {
+            for (k, b) in sorted.iter().enumerate() {
+                assert_eq!(a.total_cmp(b), i.cmp(&k), "{a} and {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn equal_values_share_a_group_key() {
+        let key = |s: &str| Jsonb::parse(s).expect("parse").group_text();
+        assert_eq!(key(r#"{"a": [1.50, 2]}"#), key(r#"{"a": [1.5, 2.0]}"#));
+        assert_ne!(key("1.5"), key("15"));
+        assert_ne!(key(r#""1.0""#), key(r#""1""#));
     }
 
     #[test]

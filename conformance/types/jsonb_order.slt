@@ -1,0 +1,97 @@
+# The btree order of jsonb (compareJsonbContainers): an empty top-level array is first (#465)
+statement ok
+CREATE TABLE v (x jsonb)
+
+statement ok
+INSERT INTO v VALUES ('{"b": 1, "aa": 2}'), ('{"a": 1, "b": 2}'), ('{"b": 0}'), ('{"aa": 0}'), ('{"a": []}'), ('{"a": 1}'), ('{"a": null}'), ('{}'), ('[[], 1]'), ('[1, 2]'), ('[null, null]'), ('[{}]'), ('[[]]'), ('[true]'), ('[1]'), ('["z"]'), ('[null]'), ('[]'), ('true'), ('false'), ('9007199254740993'), ('9007199254740992'), ('1.5'), ('1'), ('0'), ('-1'), ('"b"'), ('"aa"'), ('"a"'), ('""'), ('null')
+
+query
+SELECT x FROM v ORDER BY x
+----
+x:jsonb
+[]
+null
+""
+"a"
+"aa"
+"b"
+-1
+0
+1
+1.5
+9007199254740992
+9007199254740993
+false
+true
+[null]
+["z"]
+[1]
+[true]
+[[]]
+[{}]
+[null, null]
+[1, 2]
+[[], 1]
+{}
+{"a": null}
+{"a": 1}
+{"a": []}
+{"aa": 0}
+{"b": 0}
+{"a": 1, "b": 2}
+{"b": 1, "aa": 2}
+
+query
+SELECT x FROM v WHERE x BETWEEN '[]' AND '1' ORDER BY x DESC
+----
+x:jsonb
+1
+0
+-1
+"b"
+"aa"
+"a"
+""
+null
+[]
+
+query
+SELECT '[]'::jsonb < 'null', '[]'::jsonb < '[]', '[[]]'::jsonb > '[null]', '{"a": []}'::jsonb > '{"a": null}', greatest('[]'::jsonb, 'null'), least('[]'::jsonb, 'null')
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | greatest:jsonb | least:jsonb
+t | f | t | t | null | []
+
+# keys compare as strings, not in the order they are stored in
+query
+SELECT '{"aa": 0}'::jsonb < '{"b": 0}', '{"b": 1, "aa": 2}'::jsonb > '{"a": 1, "b": 2}'
+----
+?column?:bool | ?column?:bool
+t | t
+
+# numbers compare as numeric
+query
+SELECT '9007199254740993'::jsonb = '9007199254740992', '[9007199254740993]'::jsonb @> '9007199254740992', '1'::jsonb = '1.0', '[1.0]'::jsonb @> '1'
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+f | f | t | t
+
+query
+SELECT count(DISTINCT x) FROM (VALUES ('[1]'::jsonb), ('[1.0]'), ('{"a": 1.50}'), ('{"a": 1.5}')) t(x)
+----
+count:int8
+2
+
+query
+SELECT count(*) FROM (SELECT '1'::jsonb UNION SELECT '1.0') s
+----
+count:int8
+1
+
+statement ok
+CREATE TABLE u (x jsonb UNIQUE)
+
+statement ok
+INSERT INTO u VALUES ('1'), ('9007199254740992'), ('9007199254740993'), ('[]'), ('null')
+
+statement error 23505 duplicate key value violates unique constraint "u_x_key"
+INSERT INTO u VALUES ('1.0')
