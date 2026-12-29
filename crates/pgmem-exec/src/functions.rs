@@ -361,7 +361,8 @@ fn analyze(s: &ir::Statement, types: &[Type], catalog: &Catalog) -> SqlResult<()
     if let Some(what) = utility {
         return Err(SqlError::feature_not_supported(format!("{what} is not yet supported in unquoted SQL function body")));
     }
-    let binder = Binder::new(catalog, types);
+    let mut binder = Binder::new(catalog, types);
+    binder.checks_constants = true;
     match bind_statement(&binder, s, Purpose::Create) {
         // What only pgmem cannot do fails when the function runs.
         Err(e) if !matches!(e.code, code::FEATURE_NOT_SUPPORTED | code::INTERNAL_ERROR) => return Err(e),

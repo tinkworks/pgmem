@@ -1498,6 +1498,31 @@ fn uses_a_changed_type_breaks() {
         ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT lag(x, 1, '(1,2)') OVER () AS y FROM tc", "22P02", ""),
         ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE TABLE n (x comp DEFAULT ROW(1, 2))", "42846", ""),
         ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT x FROM tc UNION ALL SELECT ROW(1, 2)::comp", "42846", ""),
+        // Not only the query of a view has such constants.
+        (
+            "ALTER TYPE comp ADD ATTRIBUTE c int",
+            "CREATE FUNCTION n() RETURNS SETOF comp LANGUAGE sql BEGIN ATOMIC SELECT x FROM tc UNION ALL SELECT '(1,2)'; END",
+            "22P02",
+            "",
+        ),
+        (
+            "ALTER TYPE comp ADD ATTRIBUTE c int",
+            "CREATE RULE n AS ON INSERT TO u DO ALSO SELECT x FROM tc UNION ALL SELECT '(1,2)'",
+            "22P02",
+            "",
+        ),
+        (
+            "ALTER TYPE comp ADD ATTRIBUTE c int",
+            "CREATE SCHEMA n CREATE VIEW v AS SELECT x FROM public.tc UNION ALL SELECT '(1,2)'",
+            "22P02",
+            "",
+        ),
+        (
+            "ALTER TYPE comp ADD ATTRIBUTE c int",
+            "CREATE POLICY n ON u USING (EXISTS (SELECT x FROM tc UNION ALL SELECT '(1,2)'))",
+            "22P02",
+            "",
+        ),
         // It need not be what the query returns.
         ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT x, COALESCE(x, '(1,2)')::text AS a FROM tc", "22P02", ""),
         ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT x, (COALESCE(x, '(1,2)')).a AS a FROM tc", "22P02", ""),

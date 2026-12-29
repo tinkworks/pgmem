@@ -2128,7 +2128,8 @@ fn create_schema_with_elements(
     let _g = pgmem_types::context::enter(ctx);
     for element in &cs.elements {
         let catalog = Arc::new(txn.catalog().clone());
-        let binder = Binder::new(&catalog, &[]);
+        let mut binder = Binder::new(&catalog, &[]);
+        binder.checks_constants = true;
         crate::roles::check_statement(element, &catalog, env, &[])?;
         crate::ddl::execute_ddl(element, txn, &binder, env, state)?;
         crate::roles::record_new_relation(element, &catalog, txn, env);
