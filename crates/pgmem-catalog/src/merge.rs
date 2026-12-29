@@ -34,7 +34,8 @@
 //!
 //! Before that, each side's catalog gets the names the other side gave to schemas
 //! ([`Catalog::follow_schemas`]) and the names and schemas it gave to functions
-//! ([`Catalog::follow_functions`]), so a renamed one is not a change here.
+//! ([`Catalog::follow_functions`]), so a renamed one is not a change here. So it does for enum labels, attributes and
+//! the columns that row types show (`Database::set_type_names`), unless a definition would then mean something else.
 //!
 //! `CREATE` / `DROP DATABASE` and `ALTER DATABASE ... OWNER TO` record the owners of databases: no object
 //! refers to one. They merge per database, unless one side changed the grants on the session's database while

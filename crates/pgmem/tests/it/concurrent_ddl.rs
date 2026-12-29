@@ -1439,7 +1439,7 @@ fn uses_a_changed_type_breaks() {
             "",
             "",
         ),
-        // An expression has the old name.
+        // An expression has the name of what is gone.
         ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW n AS SELECT (x).a FROM tc", "40001", "40001"),
         ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW n AS SELECT ((1, 2)::comp).a", "40001", "40001"),
         ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE TABLE n (x comp CHECK ((x).a > 0))", "40001", "2BP01"),
@@ -1450,11 +1450,7 @@ fn uses_a_changed_type_breaks() {
             "40001",
             "40001",
         ),
-        ("ALTER TYPE en RENAME VALUE 'a' TO 'z'", "CREATE VIEW n AS SELECT 1 AS one FROM tc WHERE e = 'a'", "40001", "40001"),
-        ("ALTER TYPE en RENAME VALUE 'a' TO 'z'", "CREATE VIEW n AS SELECT 1 AS one FROM vw WHERE y = 'a'", "40001", "40001"),
-        ("ALTER TYPE en RENAME VALUE 'a' TO 'z'", "CREATE TABLE n (x en DEFAULT 'a')", "40001", "40001"),
-        ("ALTER TABLE t RENAME COLUMN i TO k", "CREATE TABLE n (r t CHECK ((r).i > 0))", "40001", ""),
-        // So does a dropped type whose name another one got.
+        // A value that is not one of the new type.
         (
             "ALTER TYPE cv ALTER ATTRIBUTE a TYPE varchar(3)",
             "CREATE TABLE n (x cv); INSERT INTO n VALUES (ROW('abcdefgh'))",
@@ -1530,17 +1526,14 @@ fn uses_a_changed_type_breaks() {
             "40001",
             "40001",
         ),
-        ("ALTER TYPE en RENAME VALUE 'a' TO 'z'", "CREATE VIEW n AS SELECT COALESCE(e, 'a')::text AS y FROM tc", "40001", "40001"),
         // A function's body names its parameter.
         ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE FUNCTION n(c comp) RETURNS int LANGUAGE sql RETURN (c).a", "40001", "40001"),
-        ("ALTER TYPE comp RENAME ATTRIBUTE a TO z", "CREATE FUNCTION n(c comp) RETURNS int LANGUAGE sql RETURN (n.c).a", "40001", "40001"),
         (
             "ALTER TYPE comp DROP ATTRIBUTE a",
             "CREATE FUNCTION n(c comp) RETURNS int BEGIN ATOMIC SELECT 1; SELECT (c).a; END",
             "40001",
             "40001",
         ),
-        ("ALTER TYPE en RENAME VALUE 'a' TO 'z'", "CREATE FUNCTION n(c en) RETURNS boolean LANGUAGE sql RETURN c = 'a'", "40001", "40001"),
         (
             "ALTER TYPE comp ADD ATTRIBUTE c int",
             "CREATE FUNCTION n(c comp) RETURNS comp LANGUAGE sql RETURN COALESCE(c, '(1,2)')",
@@ -1553,45 +1546,7 @@ fn uses_a_changed_type_breaks() {
             "40001",
             "40001",
         ),
-        // The label is another value's now.
-        (REUSE, "CREATE VIEW n AS SELECT 'a'::en AS c", "40001", "40001"),
-        (REUSE, "CREATE VIEW n AS SELECT '{b,a}'::en[] AS c", "40001", "40001"),
-        (REUSE, "CREATE VIEW n AS SELECT ROW(NULL, 'a', 1)::tc AS c", "40001", "40001"),
-        (REUSE, "CREATE VIEW n AS SELECT e FROM tc UNION ALL SELECT 'a'", "40001", "40001"),
-        (REUSE, "CREATE VIEW n AS SELECT e, CASE e WHEN 'a' THEN 1 ELSE 2 END AS c FROM tc", "40001", "40001"),
-        (REUSE, "CREATE VIEW n AS SELECT e = 'a' AS c FROM tc GROUP BY e = 'a'", "40001", "40001"),
-        (REUSE, "CREATE TABLE n (k int, x en DEFAULT 'a')", "40001", "40001"),
-        (REUSE, "CREATE TABLE n (x en CHECK (x <> 'a'))", "40001", "40001"),
-        (REUSE, "CREATE INDEX n ON tc (d) WHERE e = 'a'", "40001", "40001"),
-        (REUSE, "CREATE POLICY n ON tc USING (e = 'a')", "40001", "40001"),
-        (REUSE, "CREATE RULE n AS ON INSERT TO tc WHERE NEW.e = 'a' DO ALSO NOTHING", "40001", "40001"),
-        (REUSE, "CREATE DOMAIN n AS en CHECK (value <> 'a')", "40001", "40001"),
-        (REUSE, "CREATE FUNCTION n(x en DEFAULT 'a') RETURNS int LANGUAGE sql AS 'SELECT 1'", "40001", "40001"),
-        (REUSE, "CREATE FUNCTION n(c en) RETURNS boolean LANGUAGE sql RETURN c = 'a'", "40001", "40001"),
-        (REUSE, "CREATE FUNCTION n() RETURNS en LANGUAGE sql RETURN 'a'::en", "40001", "40001"),
-        (
-            "ALTER TYPE en RENAME VALUE 'a' TO 'z'; ALTER TYPE en ADD VALUE 'a'",
-            "CREATE TABLE n (k int, x en DEFAULT 'a')",
-            "40001",
-            "40001",
-        ),
-        // The attribute's (or column's) name is another one's now.
-        (SWAP, "CREATE DOMAIN n AS comp CHECK ((value).a = 1)", "40001", "40001"),
-        (SWAP, "ALTER TABLE tc ADD CONSTRAINT nc CHECK ((x).a = 1)", "40001", "40001"),
-        (SWAP, "CREATE INDEX n ON tc (((x).a))", "40001", "40001"),
-        (SWAP, "CREATE UNIQUE INDEX n ON tc (((x).a))", "40001", "40001"),
-        (SWAP, "CREATE TABLE n (x comp, y int GENERATED ALWAYS AS ((x).a) STORED)", "40001", ""),
-        (SWAP, "CREATE TABLE n (x outr CHECK (((x).i).a = 1))", "40001", ""),
-        (SWAP, "CREATE TABLE n (x comp[] CHECK ((x[1]).a = 1))", "40001", ""),
-        (SWAP, "CREATE VIEW n AS SELECT (x).a AS y FROM tc", "40001", "40001"),
-        (SWAP, "CREATE POLICY n ON tc USING ((x).a = 1)", "40001", "40001"),
-        (SWAP, "CREATE FUNCTION n(c comp) RETURNS int LANGUAGE sql RETURN (c).a", "40001", "40001"),
-        (SWAP, "CREATE FUNCTION n(c comp) RETURNS int LANGUAGE sql RETURN c.a", "40001", "40001"),
-        (SWAP, "CREATE FUNCTION n() RETURNS void BEGIN ATOMIC UPDATE tc SET x.a = 1; END", "40001", "40001"),
-        // Also when the name comes from `(x).*`.
-        (SWAP, "CREATE FUNCTION n(c comp) RETURNS int LANGUAGE sql RETURN (SELECT s.a FROM (SELECT (c).*) s)", "40001", "40001"),
-        (SWAP, "CREATE VIEW n AS SELECT s.a AS y FROM (SELECT (x).* FROM tc) s", "40001", "40001"),
-        (SWAP, "CREATE POLICY n ON tc USING ((SELECT s.a FROM (SELECT (x).*) s) = 1)", "40001", "40001"),
+        // The attribute's name is another one's now, also when it comes from `(x).*`.
         (
             "ALTER TYPE o2 DROP ATTRIBUTE p; ALTER TYPE o2 ADD ATTRIBUTE p int",
             "CREATE FUNCTION n(c o2) RETURNS int LANGUAGE sql RETURN (SELECT s.p FROM (SELECT (c).*) s)",
@@ -1610,7 +1565,6 @@ fn uses_a_changed_type_breaks() {
             "40001",
             "2BP01",
         ),
-        ("ALTER TABLE t RENAME i TO z; ALTER TABLE t ADD COLUMN i int", "CREATE TABLE n (r t CHECK ((r).i = 1))", "40001", ""),
         // Each type would contain the other.
         ("ALTER TYPE comp ADD ATTRIBUTE c o2", "ALTER TYPE o2 ADD ATTRIBUTE q comp", "42P16", "42P16"),
         ("ALTER TYPE comp ADD ATTRIBUTE c o2[]", "CREATE DOMAIN n AS comp; ALTER TYPE o2 ADD ATTRIBUTE q n", "42P16", "42P16"),
@@ -4383,4 +4337,128 @@ fn a_drop_locks_what_goes_silently() {
             ORDER BY relname";
         assert_eq!(texts(&mut db.connect(), locked), expected, "`{drop}` after `{setup_sql}`");
     }
+}
+
+/// Every definition that the statements of [`follows`] make, on one line.
+const DEFINITIONS: &str = "SELECT string_agg(btrim(regexp_replace(d, '\\s+', ' ', 'g')), ' ') FROM ( \
+    SELECT pg_get_viewdef(oid) d FROM pg_class WHERE relname = 'n' AND relkind IN ('v', 'm') \
+    UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' \
+    UNION ALL SELECT pg_get_expr(relpartbound, oid) FROM pg_class WHERE relname = 'np' \
+    UNION ALL SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef \
+    UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'c' AND connamespace = 'public'::regnamespace \
+    UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy \
+    UNION ALL SELECT pg_get_ruledef(oid) FROM pg_rewrite WHERE rulename = 'n' \
+    UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' \
+    UNION ALL SELECT pg_get_statisticsobjdef(oid) FROM pg_statistic_ext \
+    UNION ALL SELECT pg_get_functiondef(oid) FROM pg_proc WHERE proname = 'n') q";
+
+/// `create`, and `rename` in another open transaction, both commit, and the new definition is `expected`: it has the
+/// new name of what it was written with, although something else has the old name now.
+fn follows(rename: &'static str, cases: &[(&'static str, &str)], rename_first: bool) {
+    let setup = format!(
+        "{TYPES}; CREATE FUNCTION tg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; CREATE DOMAIN den AS en; \
+         CREATE DOMAIN dden AS den; CREATE DOMAIN dens AS en[]; CREATE DOMAIN dtc AS tc"
+    );
+    for (create, expected) in cases {
+        let orders = [(*create, rename), (rename, *create)];
+        for (a, b) in orders.into_iter().take(if rename_first { 2 } else { 1 }) {
+            let (stmt, commit, _db, mut c) = race(&setup, a, b, "CREATE TABLE zz_b (i int)");
+            assert_eq!(stmt.and(commit), Ok(()), "A `{a}`, B `{b}`");
+            assert_eq!(texts(&mut c, DEFINITIONS), [*expected], "A `{a}`, B `{b}`");
+        }
+    }
+}
+
+/// PostgreSQL's expressions hold the OID of a label.
+#[test]
+#[rustfmt::skip]
+fn a_new_definition_follows_an_enum_label_renamed_meanwhile() {
+    follows(REUSE, &[
+        ("CREATE VIEW n AS SELECT 1 AS one FROM tc WHERE e = 'a'", "SELECT 1 AS one FROM tc WHERE (e = 'z'::en);"),
+        ("CREATE VIEW n AS SELECT 1 AS one FROM vw WHERE y = 'a'", "SELECT 1 AS one FROM vw WHERE (y = 'z'::en);"),
+        ("CREATE VIEW n AS SELECT COALESCE(e, 'a')::text AS y FROM tc", "SELECT (COALESCE(e, 'z'::en))::text AS y FROM tc;"),
+        ("CREATE VIEW n AS SELECT 'a'::en AS c", "SELECT 'z'::en AS c;"),
+        ("CREATE VIEW n AS SELECT '{b,a}'::en[] AS c", "SELECT '{a,z}'::en[] AS c;"),
+        ("CREATE VIEW n AS SELECT den 'a' AS c", "SELECT ('z'::en)::den AS c;"),
+        ("CREATE VIEW n AS SELECT dden 'a' AS c", "SELECT ('z'::en)::dden AS c;"),
+        ("CREATE VIEW n AS SELECT dens '{b,a}' AS c", "SELECT ('{a,z}'::en[])::dens AS c;"),
+        ("CREATE VIEW n AS SELECT dtc '(,a,1)' AS c", "SELECT ('(,z,1)'::tc)::dtc AS c;"),
+        ("CREATE TABLE n (x en DEFAULT den 'a')", "('z'::en)::den"),
+        ("CREATE VIEW n AS SELECT ROW(NULL, 'a', 1)::tc AS c", "SELECT ROW(NULL::comp, 'z'::en, (1)::dom)::tc AS c;"),
+        ("CREATE VIEW n AS SELECT e FROM tc UNION ALL SELECT 'a'", "SELECT tc.e FROM tc UNION ALL SELECT 'z'::en AS e;"),
+        ("CREATE VIEW n AS SELECT e, CASE e WHEN 'a' THEN 1 ELSE 2 END AS c FROM tc", "SELECT e, CASE e WHEN 'z'::en THEN 1 ELSE 2 END AS c FROM tc;"),
+        ("CREATE VIEW n AS SELECT e = 'a' AS c FROM tc GROUP BY e = 'a'", "SELECT (e = 'z'::en) AS c FROM tc GROUP BY (e = 'z'::en);"),
+        ("CREATE MATERIALIZED VIEW n AS SELECT 'a'::en AS c", "SELECT 'z'::en AS c;"),
+        ("CREATE TABLE n (k int, x en DEFAULT 'a')", "'z'::en"),
+        ("CREATE TABLE n (x en CHECK (x <> 'a'))", "CHECK ((x <> 'z'::en))"),
+        ("CREATE TABLE n (x en) PARTITION BY LIST (x); CREATE TABLE np PARTITION OF n FOR VALUES IN ('a')", "FOR VALUES IN ('z')"),
+        ("ALTER TABLE u ADD COLUMN x en DEFAULT 'a'", "'z'::en"),
+        ("CREATE INDEX n ON tc (d) WHERE e = 'a'", "CREATE INDEX n ON public.tc USING btree (d) WHERE (e = 'z'::en)"),
+        ("CREATE POLICY n ON tc USING (e = 'a')", "(e = 'z'::en)"),
+        ("CREATE RULE n AS ON INSERT TO tc WHERE NEW.e = 'a' DO ALSO NOTHING", "CREATE RULE n AS ON INSERT TO public.tc WHERE (new.e = 'z'::en) DO NOTHING;"),
+        ("CREATE DOMAIN n AS en CHECK (value <> 'a')", "CHECK ((VALUE <> 'z'::en))"),
+        ("CREATE FUNCTION n(x en DEFAULT 'a') RETURNS int LANGUAGE sql AS 'SELECT 1'", "CREATE OR REPLACE FUNCTION public.n(x en DEFAULT 'z'::en) RETURNS integer LANGUAGE sql AS $function$SELECT 1$function$"),
+        ("CREATE FUNCTION n(c en) RETURNS boolean LANGUAGE sql RETURN c = 'a'", "CREATE OR REPLACE FUNCTION public.n(c en) RETURNS boolean LANGUAGE sql RETURN (c = 'z'::en)"),
+        ("CREATE FUNCTION n() RETURNS en LANGUAGE sql RETURN 'a'::en", "CREATE OR REPLACE FUNCTION public.n() RETURNS en LANGUAGE sql RETURN 'z'::en"),
+        ("CREATE FUNCTION n() RETURNS void BEGIN ATOMIC INSERT INTO tc (e) VALUES ('a'); END", "CREATE OR REPLACE FUNCTION public.n() RETURNS void LANGUAGE sql BEGIN ATOMIC INSERT INTO tc (e) VALUES ('z'::en); END"),
+        ("CREATE STATISTICS n ON (e = 'a'), d FROM tc", "CREATE STATISTICS public.n ON d, (e = 'z'::en) FROM tc"),
+        ("CREATE TRIGGER n BEFORE UPDATE ON tc FOR EACH ROW WHEN (NEW.e = 'a') EXECUTE FUNCTION tg()", "CREATE TRIGGER n BEFORE UPDATE ON public.tc FOR EACH ROW WHEN ((new.e = 'z'::en)) EXECUTE FUNCTION tg()"),
+    ], true);
+    let add = "ALTER TYPE en RENAME VALUE 'a' TO 'z'; ALTER TYPE en ADD VALUE 'a'";
+    follows(add, &[("CREATE TABLE n (k int, x en DEFAULT 'a')", "'z'::en"), ("CREATE VIEW n AS SELECT 'a'::en AS c", "SELECT 'z'::en AS c;")], true);
+    let create = "CREATE DOMAIN n AS en DEFAULT 'a'; CREATE TABLE d (x n)";
+    for (a, b) in [(create, REUSE), (REUSE, create)] {
+        assert_eq!(after_both(a, b, "INSERT INTO d DEFAULT VALUES RETURNING x"), ["z"], "A `{a}`, B `{b}`");
+    }
+}
+
+/// PostgreSQL's expressions hold the number of an attribute or column. With the rename first, the new object waits there if
+/// the session has not used the type yet, and is then made with the new names; a session that has used it may follow.
+#[test]
+#[rustfmt::skip]
+fn a_new_definition_follows_an_attribute_renamed_meanwhile() {
+    let rename_first = !self::setup().0.is_real_postgres();
+    follows(SWAP, &[
+        ("CREATE DOMAIN n AS comp CHECK ((value).a = 1)", "CHECK (((VALUE).z = 1))"),
+        ("ALTER TABLE tc ADD CONSTRAINT nc CHECK ((x).a = 1)", "CHECK (((x).z = 1))"),
+        ("CREATE INDEX n ON tc (((x).a))", "CREATE INDEX n ON public.tc USING btree (((x).z))"),
+        ("CREATE UNIQUE INDEX n ON tc (((x).a))", "CREATE UNIQUE INDEX n ON public.tc USING btree (((x).z))"),
+        ("CREATE TABLE n (x comp, y int GENERATED ALWAYS AS ((x).a) STORED)", "(x).z"),
+        ("CREATE TABLE n (x comp CHECK ((x).a > 0))", "CHECK (((x).z > 0))"),
+        ("CREATE TABLE n (x outr CHECK (((x).i).a = 1))", "CHECK (((x).i.z = 1))"),
+        ("CREATE TABLE n (x comp[] CHECK ((x[1]).a = 1))", "CHECK ((x[1].z = 1))"),
+        ("CREATE VIEW n AS SELECT (x).a AS y FROM tc", "SELECT (x).z AS y FROM tc;"),
+        ("CREATE VIEW n AS SELECT (fc()).a AS y", "SELECT (fc()).z AS y;"),
+        ("CREATE VIEW n AS SELECT ((1, 2)::comp).a AS y", "SELECT (ROW(1, 2)::comp).z AS y;"),
+        ("CREATE POLICY n ON tc USING ((x).a = 1)", "((x).z = 1)"),
+        ("CREATE STATISTICS n ON ((x).a), d FROM tc", "CREATE STATISTICS public.n ON d, ((x).z) FROM tc"),
+        ("CREATE TRIGGER n BEFORE UPDATE ON tc FOR EACH ROW WHEN ((NEW.x).a = 1) EXECUTE FUNCTION tg()", "CREATE TRIGGER n BEFORE UPDATE ON public.tc FOR EACH ROW WHEN (((new.x).z = 1)) EXECUTE FUNCTION tg()"),
+        ("CREATE RULE n AS ON INSERT TO tc WHERE (NEW.x).a = 1 DO ALSO NOTHING", "CREATE RULE n AS ON INSERT TO public.tc WHERE ((new.x).z = 1) DO NOTHING;"),
+        ("CREATE FUNCTION n(c comp) RETURNS int LANGUAGE sql RETURN (c).a", "CREATE OR REPLACE FUNCTION public.n(c comp) RETURNS integer LANGUAGE sql RETURN (c).z"),
+        ("CREATE FUNCTION n(c comp) RETURNS int LANGUAGE sql RETURN c.a", "CREATE OR REPLACE FUNCTION public.n(c comp) RETURNS integer LANGUAGE sql RETURN (c).z"),
+        ("CREATE FUNCTION n(c comp) RETURNS int LANGUAGE sql RETURN (n.c).a", "CREATE OR REPLACE FUNCTION public.n(c comp) RETURNS integer LANGUAGE sql RETURN (c).z"),
+        ("CREATE FUNCTION n(x int DEFAULT ((1, 2)::comp).a) RETURNS int LANGUAGE sql AS 'SELECT 1'", "CREATE OR REPLACE FUNCTION public.n(x integer DEFAULT (ROW(1, 2)::comp).z) RETURNS integer LANGUAGE sql AS $function$SELECT 1$function$"),
+        ("CREATE FUNCTION n() RETURNS void BEGIN ATOMIC UPDATE tc SET x.a = 1; END", "CREATE OR REPLACE FUNCTION public.n() RETURNS void LANGUAGE sql BEGIN ATOMIC UPDATE tc SET x.z = 1; END"),
+        ("CREATE FUNCTION n(c comp) RETURNS int LANGUAGE sql RETURN (SELECT s.a FROM (SELECT (c).*) s)", "CREATE OR REPLACE FUNCTION public.n(c comp) RETURNS integer LANGUAGE sql RETURN (SELECT s.a FROM (SELECT (n.c).z AS a, (n.c).a AS b) s)"),
+        ("CREATE VIEW n AS SELECT s.a AS y FROM (SELECT (x).* FROM tc) s", "SELECT a AS y FROM ( SELECT (tc.x).z AS a, (tc.x).a AS b FROM tc) s;"),
+        ("CREATE POLICY n ON tc USING ((SELECT s.a FROM (SELECT (x).*) s) = 1)", "(( SELECT s.a FROM ( SELECT (tc.x).z AS a, (tc.x).a AS b) s) = 1)"),
+    ], rename_first);
+    follows("ALTER TABLE t RENAME i TO z; ALTER TABLE t ADD COLUMN i int", &[
+        ("CREATE TABLE n (r t CHECK ((r).i > 0))", "CHECK (((r).z > 0))"),
+        ("CREATE DOMAIN n AS t CHECK ((value).i > 0)", "CHECK (((VALUE).z > 0))"),
+        ("CREATE VIEW n AS SELECT (NULL::t).i AS y", "SELECT (NULL::t).z AS y;"),
+        ("CREATE FUNCTION n(c t) RETURNS int LANGUAGE sql RETURN (c).i", "CREATE OR REPLACE FUNCTION public.n(c t) RETURNS integer LANGUAGE sql RETURN (c).z"),
+        ("CREATE FUNCTION n(c t) RETURNS int LANGUAGE sql RETURN c.i", "CREATE OR REPLACE FUNCTION public.n(c t) RETURNS integer LANGUAGE sql RETURN (c).z"),
+    ], rename_first);
+}
+
+/// Both sides renamed something the other one uses.
+#[test]
+fn two_transactions_follow_each_others_renames() {
+    let (a, b) = (
+        "ALTER TYPE en RENAME VALUE 'a' TO 'z'; CREATE VIEW n AS SELECT ((1, 2)::comp).a AS y",
+        "CREATE VIEW m AS SELECT 'a'::en AS y; ALTER TYPE comp RENAME ATTRIBUTE a TO w",
+    );
+    let check = "SELECT pg_get_viewdef('n') || pg_get_viewdef('m')";
+    assert_eq!(after_both(a, b, check), [" SELECT (ROW(1, 2)::comp).w AS y; SELECT 'z'::en AS y;"]);
 }

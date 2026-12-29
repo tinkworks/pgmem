@@ -71,19 +71,6 @@ pub(crate) enum Change {
     Trigger(TriggerDef),
 }
 
-impl Change {
-    /// Whether this is a view, materialized view or rule that is in `other` as it was in `catalog`, the
-    /// one the change was made for.
-    pub(crate) fn is_query_unchanged_in(&self, catalog: &Catalog, other: &Catalog) -> bool {
-        match self {
-            Change::Table(old, _) => old.matview.is_some() && other.table_by_oid(old.oid) == Some(old),
-            Change::View(old, _) => other.views().any(|v| v == old),
-            Change::Rule(r) => other.rule_by_oid(r.oid) == catalog.rule_by_oid(r.oid),
-            _ => false,
-        }
-    }
-}
-
 struct Visitor<'a, R> {
     rewriter: &'a R,
 }

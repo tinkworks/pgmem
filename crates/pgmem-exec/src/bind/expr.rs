@@ -898,6 +898,7 @@ impl Binder<'_> {
         match field {
             // With no such field, the name is reported as the column it is not.
             Some(field) => {
+                self.note_field(&ty, field);
                 self.note_field_collation(&ty, field);
                 self.note_attribute(&ty, field);
                 select_field(Expr::Param(i), &ty, field).ok()

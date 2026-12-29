@@ -138,6 +138,25 @@ fn rename_attribute() {
     assert_eq!(rows(&mut c, "SELECT g, (c).a2, (c).b2 FROM t ORDER BY g"), vec!["2|1|2", "6|5|6"]);
 }
 
+/// An attribute of a function's parameter without parentheses, and `(x).*` in a policy.
+#[test]
+fn rename_attribute_read_by_a_body_or_policy() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TYPE p AS (a int, b int); CREATE TABLE t (x p, e int); INSERT INTO t VALUES ((1, 2), 5); \
+         CREATE FUNCTION f1(c p) RETURNS int LANGUAGE sql RETURN c.a; \
+         CREATE FUNCTION f2(c p) RETURNS int LANGUAGE sql RETURN f2.c.a; \
+         CREATE FUNCTION f3(c p) RETURNS int LANGUAGE sql RETURN (SELECT c.a + e FROM t); \
+         CREATE FUNCTION f4(c p) RETURNS int BEGIN ATOMIC SELECT c.a; END; \
+         CREATE POLICY pol ON t USING ((SELECT s.a FROM (SELECT (x).*) s) = 1); \
+         ALTER TYPE p RENAME ATTRIBUTE a TO z; ALTER TYPE p RENAME ATTRIBUTE b TO a",
+    )
+    .expect("setup");
+    assert_eq!(rows(&mut c, "SELECT f1(x), f2(x), f3(x), f4(x) FROM t"), ["1|1|6|1"]);
+    let qual = "SELECT regexp_replace(pg_get_expr(polqual, polrelid), '\\s+', ' ', 'g') FROM pg_policy";
+    assert_eq!(rows(&mut c, qual), ["(( SELECT s.a FROM ( SELECT (t.x).z AS a, (t.x).a AS b) s) = 1)"]);
+}
+
 #[test]
 fn alter_attribute_type_is_refused_while_a_column_uses_the_type() {
     let (_db, mut c) = setup();

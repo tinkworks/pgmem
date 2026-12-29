@@ -245,6 +245,9 @@ fn analyze(catalog: &Catalog, table: &TableDef, e: &ir::Expr) -> SqlResult<Polic
     b.bind_predicate(e, "POLICY", &ctx)?;
     let functions = b.function_pins();
     let search_path = catalog.resolved_search_path();
+    let mut written = e.clone();
+    crate::fielddeps::expand_policy_stars(catalog, &level.scope, &mut written);
+    let e = &written;
     let mut resolved = e.clone();
     let relations = policy_refs::resolve(catalog, table, &mut resolved);
     let resolved = PolicyExpr { expr: resolved, search_path, pins: Arc::new(Pins { relations, functions }) };

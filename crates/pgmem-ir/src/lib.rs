@@ -972,6 +972,8 @@ pub enum Leaf<'a> {
     String(&'a mut String),
     /// The field name of an [`Expr::FieldAccess`], before the leaves of the expression it is of.
     Field(&'a mut String),
+    /// The last part of a qualified column reference: `p.a` may be field `a` of a function's parameter `p`.
+    ColumnName(&'a mut String),
     /// The items of a `ROW(...)` cast to a type, before their leaves.
     Row(&'a mut TypeName, &'a mut Vec<Expr>),
     /// A SET target below a column (`c.x` in `SET c.x = 1`), before the leaves of its value. The
@@ -2728,10 +2730,13 @@ impl Expr {
         match self {
             Expr::Literal(Literal::String(s)) => f(Leaf::String(s)),
             Expr::Column(parts) => {
-                if let [table @ .., _] = parts.as_mut_slice()
-                    && table.len() == 2
+                if let [table @ .., name] = parts.as_mut_slice()
+                    && !table.is_empty()
                 {
-                    f(Leaf::ColumnTable(table));
+                    if table.len() == 2 {
+                        f(Leaf::ColumnTable(table));
+                    }
+                    f(Leaf::ColumnName(name));
                 }
             }
             Expr::Literal(_) | Expr::Param(_) | Expr::Default => {}
