@@ -66,6 +66,20 @@ impl CopyColumn {
         let (ty, typmod) = base.unwrap_or_else(|| (c.ty.clone(), c.typmod));
         CopyColumn { name: c.name.clone(), ty, typmod }
     }
+
+    /// Like the type's input function, cuts or rounds a value to the column's modifier, or refuses it:
+    /// WHERE sees the value that would be stored.
+    ///
+    /// Not for elements that are arrays themselves (a domain over an array, `int2vector`): `cast_value_ctx`
+    /// takes them for inner dimensions.
+    fn apply_modifier(&self, v: Value) -> SqlResult<Value> {
+        if let Type::Array(elem) = &self.ty
+            && matches!(elem.base(), Type::Array(_) | Type::Int2Vector | Type::OidVector)
+        {
+            return Ok(v);
+        }
+        crate::cast::cast_value_ctx(v, &self.ty, self.typmod, false)
+    }
 }
 
 /// The copied columns: the list given, or every column that is not generated.
@@ -131,7 +145,7 @@ fn decode_row(fields: Vec<Field>, cols: &[CopyColumn]) -> Result<Vec<Cell>, RowE
         out.push(match f {
             Field::Null => Cell::Value(Value::Null),
             Field::Default => Cell::Default,
-            Field::Text(s) => match pgmem_types::text::decode_typmod(&s, &col.ty, col.typmod) {
+            Field::Text(s) => match pgmem_types::text::decode_typmod(&s, &col.ty, col.typmod).and_then(|v| col.apply_modifier(v)) {
                 Ok(v) => Cell::Value(v),
                 Err(e) => return Err(RowError::Value(i, s, e)),
             },
@@ -374,6 +388,7 @@ impl Session {
                     row.push(Cell::Value(match f {
                         None => Value::Null,
                         Some(b) => pgmem_types::decode(b, &col.ty, Format::Binary)
+                            .and_then(|v| col.apply_modifier(v))
                             .map_err(|e| e.with_context(copy::copy_column_only(rel, line, &col.name)))?,
                     }));
                 }
