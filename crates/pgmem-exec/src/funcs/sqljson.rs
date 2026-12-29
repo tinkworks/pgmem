@@ -80,7 +80,7 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
     }
 }
 
-/// Takes the DEFAULTs, which follow the codes of ON EMPTY and ON ERROR, off the arguments the parser wrote:
+/// Takes the `DEFAULT` expressions, which follow the codes of ON EMPTY and ON ERROR, off the arguments the parser wrote:
 /// what [`Expr::JsonDefaults`] holds, or None when neither clause has one.
 pub fn take_defaults(args: &mut Vec<(Expr, Type)>) -> Option<Vec<Expr>> {
     let on_error = args.len().checked_sub(1)?;
@@ -94,7 +94,7 @@ pub fn take_defaults(args: &mut Vec<(Expr, Type)>) -> Option<Vec<Expr>> {
     (empty.is_some() || error.is_some()).then(|| [empty, error].map(|d| d.unwrap_or_else(Expr::null)).into())
 }
 
-/// The DEFAULTs of [`Expr::JsonDefaults`], with the domains they are cast to marked: a value that does not fit
+/// The `DEFAULT` expressions of [`Expr::JsonDefaults`], with the domains they are cast to marked: a value that does not fit
 /// one is the clause's error (`ExecInitJsonExpr` compiles a DEFAULT with the call's `escontext`). An error in
 /// a function that a DEFAULT calls stays that function's.
 pub fn mark_domains(defaults: Vec<Expr>) -> SqlResult<Vec<Expr>> {
@@ -238,7 +238,7 @@ fn items(ctx: &Value, path: &Value, vars: &Value) -> SqlResult<Vec<J>> {
     Ok(super::json::run_path(ctx, path, (!vars.is_null()).then_some(vars), false)?.unwrap_or_default())
 }
 
-/// The call of `name` ([`Expr::JsonDefaults`]) with its DEFAULTs, for `row`.
+/// The call of `name` ([`Expr::JsonDefaults`]) with its `DEFAULT` expressions, for `row`.
 pub fn with_defaults(name: &str, args: &[Value], defaults: &[Expr], row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
     let default = |i: usize| defaults.get(i).map(|expr| DefaultExpr { expr, row });
     let defaults = [default(0), default(1)];
