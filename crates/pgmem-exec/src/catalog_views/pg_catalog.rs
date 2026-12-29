@@ -330,7 +330,7 @@ fn pg_parameter_acl(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
 
 /// A role's `ALTER ROLE ... SET` entries (`rolconfig`, `useconfig`): NULL when none.
 fn role_config(ctx: &EvalCtx, role: u32) -> Value {
-    let config = ctx.txn.catalog().db_role_setting("", role);
+    let config = ctx.txn.catalog_rows().db_role_setting("", role);
     if config.is_empty() { Value::Null } else { Value::Array(config.iter().cloned().map(Value::Text).collect()) }
 }
 
@@ -1231,7 +1231,7 @@ fn pg_index(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
 
 /// `pg_statistic_ext`: the extended statistics objects.
 fn pg_statistic_ext(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
-    let cat = ctx.txn.catalog();
+    let cat = ctx.txn.catalog_rows();
     let s = Spec::parse(PG_STATISTIC_EXT);
     let all = roles(ctx);
     Ok(cat
@@ -1275,7 +1275,7 @@ fn pg_cast(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
             ])
         })
         .collect();
-    for c in ctx.txn.catalog().casts() {
+    for c in ctx.txn.catalog_rows().casts() {
         rows.push(s.row(vec![
             ("oid", oid(c.oid)),
             ("castsource", oid(c.source.oid())),
@@ -1557,7 +1557,7 @@ fn pg_event_trigger(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
 
 fn pg_database(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let dbs = ctx.txn.database().database_names();
-    let catalog = ctx.txn.catalog();
+    let catalog = ctx.txn.catalog_rows();
     let owner =
         |db: &str| catalog.database_owner(db).and_then(|o| crate::reg::role_oid(catalog, &ctx.env.user, o)).unwrap_or(SUPERUSER_OID);
     Ok(rows_of(PG_DATABASE, |s| {
@@ -1604,7 +1604,7 @@ fn roles(ctx: &EvalCtx) -> Vec<(u32, String, [bool; 7], i32)> {
         let b = |i: usize| f.get(i).is_some_and(|v| *v == "t");
         out.push((f[0].parse().unwrap_or(0), f[1].to_owned(), [b(2), b(3), b(4), b(5), b(6), b(7), b(8)], -1));
     }
-    for r in ctx.txn.catalog().roles() {
+    for r in ctx.txn.catalog_rows().roles() {
         out.push((
             r.oid,
             r.name.clone(),
@@ -1730,7 +1730,7 @@ fn pg_extension(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
 }
 
 fn pg_available_extensions(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
-    let catalog = ctx.txn.catalog();
+    let catalog = ctx.txn.catalog_rows();
     Ok(rows_of(PG_AVAILABLE_EXTENSIONS, |s| {
         PG_EXTENSIONS_DATA
             .lines()
@@ -2096,7 +2096,7 @@ fn pg_stat_activity(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
         }
     }
     waits.extend(advisory_waits.iter().map(|w| (w.pid, "advisory")));
-    let catalog = ctx.txn.catalog();
+    let catalog = ctx.txn.catalog_rows();
     let datid = database.database_names().into_iter().find(|(_, n, _)| *n == ctx.env.database).map_or(5, |(oid, _, _)| oid);
     Ok(rows_of(PG_STAT_ACTIVITY, |s| {
         database

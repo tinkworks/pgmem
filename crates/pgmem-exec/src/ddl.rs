@@ -471,7 +471,7 @@ pub(crate) fn alter_table_action(
                 crate::rules::rename_column(txn.catalog_mut(), table.oid, old, new);
                 crate::triggers::rename_column(txn.catalog_mut(), table.oid, &table.name, old, new);
             }
-            let checks = queue_checks(txn, &table, &def, validate, &snapshot, env, state)?;
+            let checks = queue_checks(txn, &table, &mut def, validate, &snapshot, env, state)?;
             if let Some(old) = &rename_from {
                 rename_table_refs(txn.catalog_mut(), old, &def.name);
                 crate::rls::rename_relation(txn.catalog_mut(), def.oid, &def.name);
@@ -807,7 +807,7 @@ fn rewrites_table(catalog: &Catalog, old: &TableDef, column: &ColumnDef, slot: u
 fn queue_checks(
     txn: &mut Txn,
     old: &TableDef,
-    def: &TableDef,
+    def: &mut TableDef,
     validate: Validation,
     snapshot: &Catalog,
     env: &SessionEnv,
@@ -836,7 +836,7 @@ fn queue_checks(
 fn apply_validation(
     txn: &mut Txn,
     old: &TableDef,
-    def: &TableDef,
+    def: &mut TableDef,
     validate: Validation,
     checks: &mut RowChecks,
     snapshot: &Catalog,
@@ -875,7 +875,7 @@ fn apply_validation(
                 let rules = b2.bind_row_rules(&rules_def)?;
                 (u, rules.defaults[slot].clone(), rules.generated[slot].clone())
             };
-            let rows = padded_rows(txn, old);
+            let rows = if rewrites { padded(txn.scan_to_rewrite(old.oid), old) } else { padded_rows(txn, old) };
             let mut new_values = Vec::with_capacity(rows.len());
             // Converting into a domain checks its constraints on every value.
             let domain_check = if column.ty.is_domain() {
@@ -925,6 +925,13 @@ fn apply_validation(
                     new_values.push(v);
                 }
             }
+            if new_slot && !rewrites {
+                // The rows stay as they are, also for older snapshots: a stable default is the same for each.
+                if let (None, Some(v)) = (&generated_expr, new_values.pop()) {
+                    def.columns[slot].missing = v;
+                }
+                return Ok(());
+            }
             let mut i = 0;
             let convert = |row: &mut pgmem_storage::Row| {
                 while row.len() < old.columns.len() {
@@ -937,8 +944,7 @@ fn apply_validation(
                 }
                 i += 1;
             };
-            // The value of a new column is nowhere else.
-            if rewrites || new_slot {
+            if rewrites {
                 txn.rewrite(old.oid, convert);
             } else {
                 txn.relabel(old.oid, convert);

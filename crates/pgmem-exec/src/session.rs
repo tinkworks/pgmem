@@ -398,6 +398,7 @@ impl Session {
         db.set_definition_check(crate::rebind::still_valid);
         db.set_schema_rename(crate::ddl::rename_schema);
         db.set_function_rename(crate::body_moves::rename_functions);
+        db.set_row_reshape(crate::rowtype_deps::reshape);
         let mut settings = default_settings();
         settings.insert("session_authorization".into(), user.to_owned());
         let now = clock.now_micros();
@@ -993,8 +994,9 @@ impl Session {
         }
     }
 
-    /// Runs a statement in the open transaction. At READ COMMITTED, a statement that meets a
-    /// row (or unique key) a concurrent transaction changed is undone and rerun on a fresh
+    /// Runs a statement in the open transaction. One that waited for a lock starts over by the catalog the
+    /// holder left. At READ COMMITTED, a statement that meets a
+    /// row (or unique key) a concurrent transaction changed is also undone and rerun on a fresh
     /// snapshot, keeping its locks: pgmem's stand-in for Postgres' EvalPlanQual re-check
     /// (DESIGN.md, "Storage and transactions").
     fn run_in_txn(&mut self, stmt: &Statement, param_types: &[Type], params: &[Value]) -> SqlResult<QueryResult> {

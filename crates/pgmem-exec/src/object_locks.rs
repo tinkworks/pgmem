@@ -15,8 +15,8 @@ use crate::catalog_views::{
 use crate::lock_levels::{ACCESS_EXCLUSIVE, ACCESS_SHARE, ROW_EXCLUSIVE, SHARE};
 use pgmem_catalog::{Catalog, Oid, SubtypeDiff, TableDef, TypeDef, TypeDefKind};
 use pgmem_ir::{self as ir, ObjectType, Statement};
+use pgmem_storage::Txn;
 use pgmem_storage::locks::{RelationLock, TableLockMode};
-use pgmem_storage::{Isolation, Txn};
 use pgmem_types::{SqlError, SqlResult, Type, code};
 use std::collections::BTreeSet;
 
@@ -214,9 +214,8 @@ pub(crate) fn after(before: &Catalog, txn: &Txn) -> SqlResult<()> {
     }
     for (oid, mode) in Uses::of(now, &defs).0.difference(&had.0) {
         let Some(what) = kind(base, *oid) else { continue };
-        let waited = txn.lock_relation(*oid, *mode)?;
-        // A stricter level's snapshot may be older than the statement: COMMIT refuses it.
-        if (waited || txn.isolation() == Isolation::ReadCommitted) && kind(&txn.committed_catalog(), *oid).is_none() {
+        txn.lock_relation(*oid, *mode)?;
+        if kind(&txn.committed_catalog(), *oid).is_none() {
             return Err(SqlError::new(code::UNDEFINED_OBJECT, format!("referenced {what} was concurrently dropped")));
         }
     }

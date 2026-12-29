@@ -7,6 +7,7 @@
 
 // Not every helper is used by every module.
 #[allow(dead_code)]
+mod snapshot_catalog;
 mod support;
 
 mod agg_distinct;
