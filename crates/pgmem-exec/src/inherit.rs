@@ -10,7 +10,7 @@ use crate::plan::Row;
 use crate::session::{Notice, QueryResult, SessionEnv};
 use crate::stored_names;
 use crate::triggers::{Event, routed};
-use pgmem_catalog::{Catalog, ColumnDef, Constraint, ConstraintKind, Inherited, Oid, QualName, Relation, TableDef, TriggerTiming, ViewDef};
+use pgmem_catalog::{Catalog, ColumnDef, Constraint, ConstraintKind, Inherited, Oid, QualName, Relation, TableDef, TriggerTiming};
 use pgmem_ir::{self as ir, AlterTableAction as A};
 use pgmem_storage::{RowId, Txn};
 use pgmem_types::{SqlError, SqlResult, Value, code};
@@ -454,26 +454,28 @@ pub(crate) fn scan(txn: &Txn, table: Oid) -> Option<Vec<(Oid, RowId, Row)>> {
 /// automatically updatable view of it.
 pub(crate) struct Target {
     root: Arc<TableDef>,
-    /// A view, and the base column of each of its columns.
-    view: Option<(Arc<ViewDef>, crate::views::Columns)>,
+    /// For a view, the base column of each of its columns.
+    view: Option<crate::views::Columns>,
 }
 
 impl Target {
     /// The parent's column a target column names.
     fn base_column<'a>(&'a self, name: &'a str) -> Option<&'a str> {
         match &self.view {
-            Some((_, columns)) => columns.iter().find(|(n, _)| n == name)?.1.as_deref(),
+            Some(columns) => columns.iter().find(|(n, _)| n == name)?.1.as_deref(),
             None => Some(name),
         }
     }
 
-    /// The columns of the parent that `*` stands for in the statement that names the target `name`, as it calls
-    /// them.
-    fn star(&self, name: &ir::ObjectName) -> Vec<String> {
-        let through = self.view.as_ref().map(|(v, columns)| stored_names::through_view(name, v, columns, &self.root));
-        let names = through.as_ref().unwrap_or(name).stored_columns();
+    /// The columns of the parent that `*` stands for in the statement that names it as `name`, as it calls them.
+    /// None for a view, which shows the same columns of every child.
+    fn star(&self, name: &ir::ObjectName) -> Option<Vec<String>> {
+        if self.view.is_some() {
+            return None;
+        }
+        let names = name.stored_columns();
         let called = |(slot, c): (usize, &ColumnDef)| names.map_or_else(|| c.name.clone(), |n| stored_names::name_in(n, slot));
-        self.root.live_columns().map(called).filter(|n| !stored_names::is_unseen(n)).collect()
+        Some(self.root.live_columns().map(called).filter(|n| !stored_names::is_unseen(n)).collect())
     }
 }
 
@@ -487,7 +489,7 @@ pub(crate) fn target(catalog: &Catalog, name: &ir::ObjectName, only: bool) -> Op
         Relation::View(v) => {
             let u = crate::views::resolve(catalog, &v).ok()?.ok()?;
             match catalog.find_relation(&u.base).ok()?? {
-                Relation::Table(t) if !u.only && has_children(&t) => Some(Target { root: t, view: Some((v, u.columns)) }),
+                Relation::Table(t) if !u.only && has_children(&t) => Some(Target { root: t, view: Some(u.columns) }),
                 _ => None,
             }
         }
@@ -523,7 +525,8 @@ pub(crate) fn root_defaults<'a>(
 }
 
 /// RETURNING items for a child: `*` stands for the parent's columns `star`.
-fn returning_for(items: &[ir::SelectItem], star: &[String], alias: &str) -> Vec<ir::SelectItem> {
+fn returning_for(items: &[ir::SelectItem], star: Option<&[String]>, alias: &str) -> Vec<ir::SelectItem> {
+    let Some(star) = star else { return items.to_vec() };
     let columns = || {
         star.iter()
             .map(|c| ir::SelectItem::Expr { expr: ir::Expr::Column(vec![alias.to_owned(), c.clone()]), alias: None })
@@ -573,7 +576,7 @@ pub(crate) fn exec_update(
         for t in targets(txn, root) {
             let mut tu = u.clone();
             tu.alias = Some(alias.clone());
-            tu.returning = returning_for(&u.returning, &star, &alias);
+            tu.returning = returning_for(&u.returning, star.as_deref(), &alias);
             root_defaults(&mut tu.assignments, root, &t, &|c| target.base_column(c));
             // The rows of every table below the parent take the parent's policies.
             results.push(binder.with_policy_root(root, || {
@@ -615,7 +618,7 @@ pub(crate) fn exec_delete(
         for t in targets(txn, root) {
             let mut td = d.clone();
             td.alias = Some(alias.clone());
-            td.returning = returning_for(&d.returning, &star, &alias);
+            td.returning = returning_for(&d.returning, star.as_deref(), &alias);
             // The rows of every table below the parent take the parent's policies.
             results.push(binder.with_policy_root(root, || {
                 routed(state, t.oid, || {

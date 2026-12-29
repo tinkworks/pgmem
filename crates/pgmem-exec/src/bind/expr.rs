@@ -1002,7 +1002,7 @@ impl Binder<'_> {
                     let aliased = level.scope.cols.iter().find(|c| {
                         c.table_oid != 0
                             && c.qualifier.as_deref() != Some(q)
-                            && self.catalog.table_by_oid(c.table_oid).is_some_and(|t| t.name == q)
+                            && self.catalog.relation_by_oid(c.table_oid).is_some_and(|r| r.name() == q)
                     });
                     if let Some(c) = aliased {
                         return Err(SqlError::new(
@@ -1022,11 +1022,15 @@ impl Binder<'_> {
         }
     }
 
-    /// The expression a reference to column `i` of `scope` evaluates: the column itself, or
+    /// The expression a reference to column `i` of `scope` evaluates: the column itself, what a
+    /// view's column stands for, or
     /// for a virtual generated column its generation expression, bound to the same row
     /// positions so it is evaluated only when the column is actually read.
     pub(crate) fn column_expr(&self, scope: &super::Scope, i: usize, depth: usize) -> SqlResult<Expr> {
         let col = &scope.cols[i];
+        if let Some(e) = col.stood_for(depth) {
+            return e;
+        }
         let Some(g) = &col.generated else {
             return Ok(if depth == 0 { Expr::Col(i) } else { Expr::Outer { depth, idx: i } });
         };
