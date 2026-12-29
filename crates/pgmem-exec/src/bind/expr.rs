@@ -846,7 +846,8 @@ impl Binder<'_> {
             }
             ir::Expr::Subscript { .. } => self.bind_subscripts(e, ctx),
             ir::Expr::Row(items) => {
-                let bound = items.iter().map(|i| self.bind_expr(i, ctx)).collect::<SqlResult<Vec<_>>>()?;
+                let (bound, parts) = self.bind_parts(items, ctx)?;
+                self.row_items.replace(parts);
                 let (fields, types): (Vec<Expr>, Vec<Type>) = bound.into_iter().unzip();
                 Ok((Expr::Row { fields, types, type_oid: RECORD_OID, whole: None }, Type::Record))
             }
@@ -857,7 +858,7 @@ impl Binder<'_> {
                 self.note_attribute(&t, field);
                 let item = whole_row_item(&e);
                 let bound = select_field(e, &t, field)?;
-                self.described.set(self.describe_field(item.as_deref(), &t, field, &bound.0, ctx));
+                self.described.set(self.describe_field(expr, item.as_deref(), &t, field, &bound.0, ctx));
                 Ok(bound)
             }
             ir::Expr::Collate { expr, collation } => self.bind_collate(expr, collation, ctx),
@@ -1481,7 +1482,7 @@ impl Binder<'_> {
         Ok((if typmod < 0 { merged_column(out, &t, ctx) } else { out }, t))
     }
 
-    /// Binds `items`, whose common type is that of the node they are parts of, with what they are described as.
+    /// Binds `items`, the parts of a node, with what they are described as.
     fn bind_parts(&self, items: &[ir::Expr], ctx: &Ctx) -> SqlResult<(Vec<Bound>, Vec<Described>)> {
         let part = |i| Ok((self.bind_expr(i, ctx)?, self.described.get()));
         Ok(items.iter().map(part).collect::<SqlResult<Vec<_>>>()?.into_iter().unzip())
@@ -1636,6 +1637,7 @@ impl Binder<'_> {
         // SQL/JSON query functions also get their RETURNING type's OID (the 4th argument's
         // type) and its modifier, to coerce results at run time under ON ERROR.
         let mut json_defaults = None;
+        let mut json_described = None;
         let sql_json = matches!(name, "__pgmem_json_value" | "__pgmem_json_query" | "__pgmem_json_exists");
         if sql_json && let Some((_, t)) = bound.get(3) {
             let oid = t.oid();
@@ -1647,6 +1649,7 @@ impl Binder<'_> {
             bound[3].0 = Expr::null();
             if name != "__pgmem_json_exists" {
                 json_defaults = funcs::sqljson::take_defaults(&mut bound);
+                json_described = Some(Described::computed(typmod));
             }
             bound.push((Expr::Const(Value::Oid(oid)), Type::Oid));
             bound.push((Expr::Const(Value::Int4(typmod)), Type::Int4));
@@ -1767,6 +1770,9 @@ impl Binder<'_> {
         }
         let immutable = res.func.immutable.or_else(|| crate::catalog_views::builtin_call_immutable(name, &res.args));
         let call = Expr::Call { func: crate::plan::Func { immutable, ..res.func }, args };
+        if let Some(described) = json_described {
+            self.described.set(described);
+        }
         Ok((
             match json_defaults {
                 Some(defaults) => Expr::JsonDefaults { call: Box::new(call), defaults: funcs::sqljson::mark_domains(defaults)? },
