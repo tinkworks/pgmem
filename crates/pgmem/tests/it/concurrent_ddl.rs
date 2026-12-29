@@ -4514,3 +4514,24 @@ fn functions_and_collations_of_the_same_name_in_two_schemas() {
         both("DROP COLLATION sa.co", create);
     }
 }
+
+/// A privilege revoked while a transaction is open counts for its next statement, also if it is granted again before the
+/// transaction commits.
+#[test]
+fn a_revoked_privilege_counts_until_it_is_granted_again() {
+    let (db, mut a) = setup();
+    let role = format!("cta_{}", std::process::id());
+    a.batch_execute(&format!(
+        "CREATE ROLE {role}; CREATE TABLE t (a text); GRANT SELECT ON t TO {role}; GRANT CREATE, USAGE ON SCHEMA public TO {role}"
+    ))
+    .expect("setup");
+    let mut b = db.connect();
+    b.batch_execute(&format!("BEGIN; SET LOCAL ROLE {role}; CREATE TABLE w (i int); SAVEPOINT s")).expect("B");
+    a.batch_execute(&format!("BEGIN; REVOKE SELECT ON t FROM {role}; INSERT INTO t VALUES ('secret'); COMMIT")).expect("revoke");
+    let denied = b.batch_execute("CREATE TABLE n AS SELECT a FROM t").map_err(|e| crate::support::sqlstate(&e));
+    assert_eq!(denied, Err("42501".to_owned()));
+    a.batch_execute(&format!("BEGIN; DELETE FROM t; GRANT SELECT ON t TO {role}; COMMIT")).expect("grant");
+    b.batch_execute("ROLLBACK TO s; CREATE TABLE n AS SELECT a FROM t; COMMIT").expect("B again");
+    assert!(texts(&mut a, "SELECT a FROM n").is_empty());
+    a.batch_execute(&format!("DROP OWNED BY {role}; DROP ROLE {role}")).expect("clean up");
+}
