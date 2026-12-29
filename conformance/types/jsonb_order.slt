@@ -95,3 +95,50 @@ INSERT INTO u VALUES ('1'), ('9007199254740992'), ('9007199254740993'), ('[]'), 
 
 statement error 23505 duplicate key value violates unique constraint "u_x_key"
 INSERT INTO u VALUES ('1.0')
+
+# a number of a large scale is compared as a number, and one numeric can't hold is refused
+query
+SELECT length(x::text), x > '0', x < '2' FROM (VALUES ('10'::jsonb), ('1e-16200'), ('2'), ('1e-16383')) t(x) ORDER BY x
+----
+length:int4 | ?column?:bool | ?column?:bool
+16385 | t | t
+16202 | t | t
+1 | t | f
+2 | t | f
+
+statement error 22003 value overflows numeric format
+SELECT '1e-16384'::jsonb
+
+statement error 22003 value overflows numeric format
+SELECT '[1, {"a": 1e-20000}]'::jsonb
+
+statement error 22003 value overflows numeric format
+SELECT '1e-16384'::numeric
+
+statement error 22003 value overflows numeric format
+SELECT '1e99999999999999999999'::jsonb
+
+# json keeps the text of a number numeric can't hold
+query
+SELECT '1e-20000'::json, '{"a": 1e-20000}'::json -> 'a', '{"a": 1e-20000}'::json ->> 'a'
+----
+json:json | ?column?:json | ?column?:text
+1e-20000 | 1e-20000 | 1e-20000
+
+query
+SELECT * FROM json_to_record('{"a": 1e-20000, "b": 1e-20000}') AS t(a text, b json)
+----
+a:text | b:json
+1e-20000 | 1e-20000
+
+statement error 22003 value overflows numeric format
+SELECT * FROM json_to_record('{"a": 1e-20000}') AS t(a jsonb)
+
+statement error 22003 value overflows numeric format
+SELECT to_jsonb('1e-20000'::json)
+
+query
+SELECT json_typeof('1e-20000'), json_array_length('[1e-20000]'), json_strip_nulls('[1e-20000]')
+----
+json_typeof:text | json_array_length:int4 | json_strip_nulls:json
+number | 1 | [1e-20000]

@@ -13,12 +13,13 @@ pub struct Jsonb(J);
 
 impl Jsonb {
     pub fn parse(text: &str) -> SqlResult<Jsonb> {
-        let v = parse_json(text)?;
-        if has_nul(&v) {
-            return Err(SqlError::new(code::UNTRANSLATABLE_CHARACTER, "unsupported Unicode escape sequence")
-                .with_detail("\\u0000 cannot be converted to text."));
-        }
-        Jsonb::from_value(v)
+        Jsonb::from_value(parse_without_nul(text)?)
+    }
+
+    /// Checks `json` input. Unlike [`Jsonb::parse`] it takes a number that numeric can't hold:
+    /// `json` keeps the text.
+    pub fn check_json(text: &str) -> SqlResult<()> {
+        parse_without_nul(text).map(drop)
     }
 
     /// Wraps a value, normalizing numbers; SQLSTATE 54001 if it nests deeper than
@@ -69,6 +70,15 @@ impl Jsonb {
     }
 }
 
+fn parse_without_nul(text: &str) -> SqlResult<J> {
+    let v = parse_json(text)?;
+    if has_nul(&v) {
+        return Err(SqlError::new(code::UNTRANSLATABLE_CHARACTER, "unsupported Unicode escape sequence")
+            .with_detail("\\u0000 cannot be converted to text."));
+    }
+    Ok(v)
+}
+
 /// Parses JSON text (`json_in`'s validation).
 pub fn parse_json(text: &str) -> SqlResult<J> {
     jsontext::parse(text).map(|n| to_value(&n))
@@ -95,10 +105,11 @@ fn has_nul(v: &J) -> bool {
     }
 }
 
-/// jsonb stores numbers as numeric: `1e3` is 1000, `-0` is 0, `2.50` keeps its scale.
-fn normalize_number(n: &Number) -> Number {
-    let text = n.to_string();
-    crate::Numeric::parse(&text).ok().and_then(|num| num.to_string().parse::<Number>().ok()).unwrap_or_else(|| n.clone())
+/// jsonb stores numbers as numeric: `1e3` is 1000, `-0` is 0, `2.50` keeps its scale, and a number
+/// that numeric can't hold (`1e-20000`) is an error.
+fn normalize_number(n: &Number) -> SqlResult<Number> {
+    let num = crate::Numeric::parse(&n.to_string())?;
+    Ok(num.to_string().parse().unwrap_or_else(|_| n.clone()))
 }
 
 /// `jsonb_pretty`: four-space indentation, one member per line (an empty container still
@@ -178,7 +189,7 @@ fn normalize(v: &mut J, depth: usize) -> SqlResult<()> {
                 normalize(v, depth + 1)?;
             }
         }
-        J::Number(n) => *n = normalize_number(n),
+        J::Number(n) => *n = normalize_number(n)?,
         _ => {}
     }
     Ok(())
@@ -189,11 +200,9 @@ fn cmp_number(a: &Number, b: &Number) -> Ordering {
     if let (Some(x), Some(y)) = (a.as_i64(), b.as_i64()) {
         return x.cmp(&y);
     }
-    match (crate::Numeric::parse(&a.to_string()), crate::Numeric::parse(&b.to_string())) {
-        (Ok(x), Ok(y)) => x.cmp_num(&y),
-        // Not reached: `normalize_number` has parsed every number of a jsonb value.
-        _ => a.to_string().cmp(&b.to_string()),
-    }
+    // `normalize_number` has parsed every number of a jsonb value; NaN would still be a total order.
+    let numeric = |n: &Number| crate::Numeric::parse(&n.to_string()).unwrap_or(crate::Numeric::NaN);
+    numeric(a).cmp_num(&numeric(b))
 }
 
 /// `compareJsonbContainers`, the btree order of whole jsonb values. PostgreSQL stores a top-level
@@ -412,6 +421,25 @@ mod tests {
             for (k, b) in sorted.iter().enumerate() {
                 assert_eq!(a.total_cmp(b), i.cmp(&k), "{a} and {b}");
             }
+        }
+    }
+
+    /// `1e-16200` was kept as text and compared as text: 2 < 10 < 1e-16200 < 2.
+    #[test]
+    fn numbers_of_a_large_scale_are_in_order() {
+        let sorted = ["0", "1e-16383", "1e-16200", "2", "10"].map(|s| Jsonb::parse(s).expect("parse"));
+        for (i, a) in sorted.iter().enumerate() {
+            for (k, b) in sorted.iter().enumerate() {
+                assert_eq!(a.total_cmp(b), i.cmp(&k), "{i} and {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_number_numeric_cannot_hold_is_an_error() {
+        for s in ["1e-16384", "0e-20000", r#"[1, {"a": 1e-20000}]"#, "1e-9223372036854775808", "1e99999999999999999999"] {
+            let err = Jsonb::parse(s).expect_err(s);
+            assert_eq!((err.code, &*err.message), ("22003", "value overflows numeric format"), "{s}");
         }
     }
 
