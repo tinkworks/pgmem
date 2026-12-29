@@ -317,6 +317,19 @@ fn refresh_concurrently_keeps_a_row_with_nan() {
 }
 
 #[test]
+fn refresh_concurrently_replaces_a_zero_with_a_negative_zero() {
+    let (_db, mut a) = setup();
+    a.batch_execute(
+        "CREATE TABLE f (i int, x float8, y float4, z float8[]); INSERT INTO f VALUES (1, 0, 0, '{0}');
+         CREATE MATERIALIZED VIEW m AS SELECT * FROM f; CREATE UNIQUE INDEX ON m (i);
+         UPDATE f SET x = '-0', y = '-0', z = '{-0}'",
+    )
+    .expect("setup");
+    a.batch_execute("REFRESH MATERIALIZED VIEW CONCURRENTLY m").expect("refresh");
+    assert_eq!(shown(&mut a, "SELECT x::text || ' ' || y::text || ' ' || z::text FROM m"), "-0 -0 {-0}");
+}
+
+#[test]
 fn refresh_concurrently_replaces_a_row_that_differs_in_scale() {
     let (_db, mut a) = setup();
     a.batch_execute(
