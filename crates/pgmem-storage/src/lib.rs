@@ -888,6 +888,7 @@ struct Savepoint {
     unchecked: bool,
     /// `seq_undo` length when the savepoint was set.
     seq_undo: usize,
+    superuser_login: Option<String>,
     files: Files,
 }
 
@@ -1817,6 +1818,7 @@ impl Txn {
             changes: self.changes.clone(),
             unchecked: self.unchecked.get(),
             seq_undo: self.seq_undo.entries.len(),
+            superuser_login: self.superuser_login.clone(),
             files: self.files.clone(),
         });
     }
@@ -1839,6 +1841,7 @@ impl Txn {
         self.catalog_base = sp.catalog_base;
         self.changes = sp.changes;
         self.unchecked.set(sp.unchecked);
+        self.superuser_login = sp.superuser_login;
         self.files = sp.files;
         self.end_stats_level(self.outer_savepoints + idx, true);
         self.seq_undo.undo_to(sp.seq_undo);
