@@ -844,7 +844,8 @@ impl UserCall {
         if let Some(from) = self.variadic_from {
             let elements = args.split_off(leading + from);
             let elem = self.targets.get(from).unwrap_or(&Type::Unknown);
-            args.push(Expr::Array(elements.into_iter().map(|e| crate::funcs::array::element_expr(e, elem)).collect()));
+            let items = elements.into_iter().map(|e| crate::funcs::array::element_expr(e, elem)).collect();
+            args.push(Expr::Array { items, stacked: false });
         }
     }
 }

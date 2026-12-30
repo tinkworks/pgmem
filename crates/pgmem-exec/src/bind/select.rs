@@ -2537,7 +2537,7 @@ pub(super) fn map_children(e: Expr, f: &mut dyn FnMut(Expr) -> SqlResult<Expr>) 
             };
             Expr::Subquery { id, names, plan, kind, correlated }
         }
-        Expr::Array(v) => Expr::Array(v.into_iter().map(&mut *f).collect::<SqlResult<Vec<_>>>()?),
+        Expr::Array { items, stacked } => Expr::Array { items: items.into_iter().map(&mut *f).collect::<SqlResult<Vec<_>>>()?, stacked },
         Expr::SrfCall { srf, args, cols } => {
             Expr::SrfCall { srf, args: args.into_iter().map(&mut *f).collect::<SqlResult<Vec<_>>>()?, cols }
         }
