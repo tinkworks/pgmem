@@ -9,12 +9,11 @@ use pgmem_catalog::{
 };
 use pgmem_ir as ir;
 use pgmem_storage::Txn;
-use pgmem_types::{SqlError, SqlResult, Type, code};
+use pgmem_types::{CITEXT_OID, HSTORE_OID, SqlError, SqlResult, Type, code};
 
 /// The builtin types extensions provide: (extension, `pg_type.typname`, OID). Their array types
 /// are `_typname` with the OID after it.
-pub(crate) const EXTENSION_TYPES: &[(&str, &str, u32)] =
-    &[("citext", "citext", pgmem_types::CITEXT_OID), ("hstore", "hstore", pgmem_types::HSTORE_OID)];
+pub(crate) const EXTENSION_TYPES: &[(&str, &str, u32)] = &[("citext", "citext", CITEXT_OID), ("hstore", "hstore", HSTORE_OID)];
 
 /// The extension's type `name` of `schema` (`citext`, `_citext`), when the extension is installed there.
 pub(crate) fn type_in_schema(cat: &Catalog, schema: &str, name: &str) -> Option<Type> {
@@ -38,9 +37,68 @@ pub(crate) fn types_of(cat: &Catalog, ext: Oid) -> Vec<Type> {
     EXTENSION_TYPES.iter().filter(|(name, ..)| of_ext(name)).filter_map(|(_, _, oid)| Type::from_oid(*oid)).collect()
 }
 
-/// Whether pgmem provides type or function `oid` for an extension. These have fixed OIDs.
+/// Whether pgmem provides type, function or cast `oid` for an extension. These have fixed OIDs.
 pub(crate) fn is_provided(oid: Oid) -> bool {
-    EXTENSION_TYPES.iter().any(|(_, _, o)| oid == *o || oid == o + 1) || is_extension_proc(oid)
+    EXTENSION_TYPES.iter().any(|(_, _, o)| oid == *o || oid == o + 1)
+        || is_extension_proc(oid)
+        || extension_casts().iter().any(|c| c.oid == oid)
+}
+
+/// The OID of the first cast in [`EXTENSION_CASTS`]; each has the next one.
+const EXTENSION_CAST_OID_BASE: Oid = 90_110;
+
+/// The casts citext and hstore create, in the order of their scripts: extension, OIDs of the source and
+/// target types, function (none for types stored alike) and `castcontext`. Every function is immutable and
+/// takes the source type only.
+const EXTENSION_CASTS: &[(&str, Oid, Oid, Option<&str>, char)] = &[
+    ("citext", CITEXT_OID, 25, None, 'i'),
+    ("citext", CITEXT_OID, 1043, None, 'i'),
+    ("citext", CITEXT_OID, 1042, None, 'a'),
+    ("citext", 25, CITEXT_OID, None, 'a'),
+    ("citext", 1043, CITEXT_OID, None, 'a'),
+    ("citext", 1042, CITEXT_OID, Some("citext"), 'a'),
+    ("citext", 16, CITEXT_OID, Some("citext"), 'a'),
+    ("citext", 869, CITEXT_OID, Some("citext"), 'a'),
+    ("hstore", 1009, HSTORE_OID, Some("hstore"), 'e'),
+    ("hstore", HSTORE_OID, 114, Some("hstore_to_json"), 'e'),
+    ("hstore", HSTORE_OID, 3802, Some("hstore_to_jsonb"), 'e'),
+];
+
+/// One cast an extension provides, as its `pg_cast` row reports it.
+pub(crate) struct ExtensionCast {
+    pub oid: Oid,
+    pub extension: &'static str,
+    pub source: Oid,
+    pub target: Oid,
+    /// `castfunc`: 0 for types stored alike.
+    pub function: Oid,
+    /// `castcontext`.
+    pub context: char,
+}
+
+impl ExtensionCast {
+    /// `castmethod`: `f` (function) or `b` (binary).
+    pub(crate) fn method(&self) -> char {
+        if self.function == 0 { 'b' } else { 'f' }
+    }
+}
+
+pub(crate) fn extension_casts() -> &'static [ExtensionCast] {
+    static CASTS: std::sync::OnceLock<Vec<ExtensionCast>> = std::sync::OnceLock::new();
+    CASTS.get_or_init(|| {
+        let cast = |(oid, (extension, source, target, function, context)): (Oid, &(&'static str, Oid, Oid, Option<&str>, char))| {
+            let own = |p: &&ExtensionProc| p.extension == *extension && Some(p.name) == *function && p.args == [*source];
+            let function = extension_procs().iter().find(own).map_or(0, |p| p.oid);
+            ExtensionCast { oid, extension, source: *source, target: *target, function, context: *context }
+        };
+        (EXTENSION_CAST_OID_BASE..).zip(EXTENSION_CASTS).map(cast).collect()
+    })
+}
+
+/// The cast an extension provides from type OID `source` to `target`. An extension's type is there only
+/// while it is installed, so its casts are too.
+pub(crate) fn provided_cast(source: Oid, target: Oid) -> Option<&'static ExtensionCast> {
+    extension_casts().iter().find(|c| c.source == source && c.target == target)
 }
 
 /// The extension type with this OID (or array OID): its `typname`, schema and whether `oid`
@@ -284,7 +342,7 @@ pub(crate) fn function_in_schema(cat: &Catalog, schema: &str, name: &str, args: 
     extension_procs().iter().any(|p| {
         p.name == name
             && p.args.len() == args.len()
-            && !p.args.iter().any(|a| [pgmem_types::CITEXT_OID, pgmem_types::HSTORE_OID].contains(a))
+            && !p.args.iter().any(|a| [CITEXT_OID, HSTORE_OID].contains(a))
             && cat.extension(p.extension).is_some_and(|e| e.schema == schema)
     })
 }
@@ -423,6 +481,8 @@ fn drop_with_dependents(
     crate::collation::drop_with_users(&[], &users, txn, env, state)?;
     crate::functions::drop_all(txn, &marked);
     cascaded.extend(users.into_iter().map(|u| u.label));
+    // The casts have the same OIDs when the extension is created again, so their comments go here.
+    extension_casts().iter().filter(|c| c.extension == name).for_each(|c| txn.catalog_mut().drop_comments(c.oid));
     txn.catalog_mut().drop_extension(name);
     Ok(cascaded)
 }
@@ -435,6 +495,13 @@ mod tests {
     fn the_catalog_crate_names_the_same_extension_types() {
         let ours: Vec<(&str, &str)> = EXTENSION_TYPES.iter().map(|(e, n, _)| (*e, *n)).collect();
         assert_eq!(ours, pgmem_catalog::EXTENSION_TYPE_NAMES);
+    }
+
+    #[test]
+    fn casts_with_a_function_have_its_oid() {
+        for (c, (_, _, _, function, _)) in extension_casts().iter().zip(EXTENSION_CASTS) {
+            assert_eq!(c.function != 0, function.is_some(), "{} to {}", c.source, c.target);
+        }
     }
 
     #[test]

@@ -1634,10 +1634,27 @@ fn assignment_cast(value: Value, ty: &Type, typmod: i32, expr: Option<&str>) -> 
         },
         (value, _) => value,
     };
+    let through_text = |value: &Value| crate::cast::cast_value_ctx(Value::Text(display(value)?), ty, typmod, false);
+    // Without a cast it may use, PL/pgSQL converts the text of the value (`get_cast_hashentry`).
+    if explicit_only(&value, &ty.base()) {
+        return through_text(&value);
+    }
     match crate::cast::cast_value_ctx(value.clone(), ty, typmod, false) {
-        // Without a cast between the types, PL/pgSQL converts the text of the value (`get_cast_hashentry`).
-        Err(e) if e.code == code::CANNOT_COERCE => crate::cast::cast_value_ctx(Value::Text(display(&value)?), ty, typmod, false),
+        Err(e) if e.code == code::CANNOT_COERCE => through_text(&value),
         converted => converted,
+    }
+}
+
+/// Whether `value` converts to `to` only by a cast of the hstore extension, which an assignment can't use:
+/// `hstore` to `json` or `jsonb`, an array to `hstore`, or arrays of these.
+fn explicit_only(value: &Value, to: &Type) -> bool {
+    match (value, to) {
+        (Value::Array(items) | Value::BoundedArray(_, items), Type::Array(elem)) => {
+            // Inner dimensions are nested arrays of the same type.
+            items.iter().any(|i| explicit_only(i, if matches!(i, Value::Array(_)) { to } else { elem }))
+        }
+        (Value::HStore(_), Type::Json | Type::Jsonb) | (Value::Array(_) | Value::BoundedArray(..), Type::HStore) => true,
+        _ => false,
     }
 }
 

@@ -119,8 +119,9 @@ fn coerce_inner(b: &Binder, mut e: Expr, from: &Type, to: &Type, typmod: i32, co
         return Ok(e);
     }
     // Out of int2vector / oidvector: text is space-separated, arrays start at subscript 0.
-    if matches!(from, Type::Int2Vector | Type::OidVector) && (to.is_string() || matches!(to, Type::Array(_))) {
-        let (func, mid) = if to.is_string() {
+    let string = to.is_string() || *to == Type::CiText;
+    if matches!(from, Type::Int2Vector | Type::OidVector) && (string || matches!(to, Type::Array(_))) {
+        let (func, mid) = if string {
             (crate::funcs::strict("vector_text", crate::cast::vector_text_fn), Type::Text)
         } else {
             (
@@ -176,7 +177,7 @@ fn coerce_inner(b: &Binder, mut e: Expr, from: &Type, to: &Type, typmod: i32, co
         return Ok(e);
     }
     // bpchar → another string type drops the padding (`rtrim1`), as Postgres' cast does.
-    if *from == Type::Bpchar && to.is_string() && *to != Type::Bpchar {
+    if *from == Type::Bpchar && string && *to != Type::Bpchar {
         let trimmed = match e {
             Expr::Const(v) => Expr::Const(crate::cast::bpchar_trim(v)),
             other => Expr::Call { func: crate::funcs::strict("rtrim", crate::cast::bpchar_trim_fn), args: vec![other] },
