@@ -136,6 +136,9 @@ pub(super) enum Node {
     NullTest {
         arg: Box<Node>,
         negated: bool,
+        /// `IS [NOT] DISTINCT FROM NULL` of a composite value: it is tested itself, not its fields
+        /// (a `NullTest` of a row type without `argisrow`).
+        whole: bool,
     },
     BoolTest {
         arg: Box<Node>,
@@ -536,7 +539,7 @@ impl Analyzer<'_> {
             }
             ir::Expr::And(..) | ir::Expr::Or(..) => self.bool_expr(e),
             ir::Expr::Not(inner) => Node::Not(Box::new(self.boolean(inner))),
-            ir::Expr::IsNull { expr, negated } => Node::NullTest { arg: Box::new(self.expr(expr)), negated: *negated },
+            ir::Expr::IsNull { expr, negated } => Node::NullTest { arg: Box::new(self.expr(expr)), negated: *negated, whole: false },
             ir::Expr::IsBool { expr, value, negated } => {
                 let test = match (value, negated) {
                     (Some(true), false) => "IS TRUE",
@@ -549,6 +552,13 @@ impl Analyzer<'_> {
                 Node::BoolTest { arg: Box::new(self.boolean(expr)), test }
             }
             ir::Expr::IsDistinctFrom { left, right, negated } => {
+                let bare = |written: &ir::Expr| matches!(written, ir::Expr::Literal(ir::Literal::Null));
+                // `make_nulltest_from_distinct`: the other operand of a bare `NULL` keeps its type.
+                if bare(left) || bare(right) {
+                    let arg = self.expr(if bare(right) { left } else { right });
+                    let whole = arg.ty().base().is_composite();
+                    return Node::NullTest { arg: Box::new(arg), negated: !negated, whole };
+                }
                 let d = make_distinct(self.expr(left), self.expr(right));
                 if *negated { Node::Not(Box::new(d)) } else { d }
             }
@@ -901,7 +911,8 @@ impl Analyzer<'_> {
             results.push(self.expr(t));
         }
         let default = else_result.map(|e| self.expr(e));
-        let mut types: Vec<Type> = default.iter().map(Node::ty).collect();
+        // A missing `ELSE` is an untyped `NULL`, so a domain does not survive it.
+        let mut types = vec![default.as_ref().map_or(Type::Unknown, Node::ty)];
         types.extend(results.iter().map(Node::ty));
         let ty = pg::common_type(&types);
         let whens = conds.into_iter().zip(results).map(|(c, r)| (c, implicit(r, &ty))).collect();

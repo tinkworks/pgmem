@@ -984,3 +984,45 @@ fn a_table_made_from_a_constant_case_keeps_the_length_or_precision_of_the_result
         c.batch_execute("ROLLBACK").expect("rollback");
     }
 }
+
+/// #683: a missing `ELSE` is an untyped `NULL`, and a comparison with a bare `NULL` is a null test.
+#[test]
+fn definitions_print_a_missing_else_and_a_distinct_null_without_the_column_type() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TYPE mood AS ENUM ('ok', 'sad');
+         CREATE TYPE pair AS (a int, b mood);
+         CREATE DOMAIN whole AS int;
+         CREATE DOMAIN checked AS pair;
+         CREATE TABLE u (id int, m mood, p pair, i whole, d checked);",
+    )
+    .expect("schema");
+    for (expr, want) in [
+        ("CASE WHEN true THEN i END", "CASE WHEN true THEN (i)::integer ELSE NULL::integer END"),
+        ("CASE WHEN true THEN d END", "CASE WHEN true THEN (d)::pair ELSE NULL::pair END"),
+        ("CASE WHEN true THEN i ELSE NULL END", "CASE WHEN true THEN (i)::integer ELSE NULL::integer END"),
+        ("CASE WHEN true THEN i ELSE i END", "CASE WHEN true THEN i ELSE i END"),
+        ("CASE WHEN true THEN NULL END", "CASE WHEN true THEN NULL::text ELSE NULL::text END"),
+        ("m IS DISTINCT FROM NULL", "(m IS NOT NULL)"),
+        ("m IS NOT DISTINCT FROM NULL", "(m IS NULL)"),
+        ("NULL IS DISTINCT FROM m", "(m IS NOT NULL)"),
+        ("m IS DISTINCT FROM (NULL)", "(m IS NOT NULL)"),
+        ("i IS DISTINCT FROM NULL", "(i IS NOT NULL)"),
+        ("NOT m IS DISTINCT FROM NULL", "(NOT (m IS NOT NULL))"),
+        ("m IS DISTINCT FROM NULL::mood", "(m IS DISTINCT FROM NULL::mood)"),
+        // A null test of a composite value would test its fields.
+        ("p IS DISTINCT FROM NULL", "(p IS DISTINCT FROM NULL)"),
+        ("NULL IS NOT DISTINCT FROM p", "(p IS NOT DISTINCT FROM NULL)"),
+        ("d IS DISTINCT FROM NULL", "(d IS DISTINCT FROM NULL)"),
+        ("u IS DISTINCT FROM NULL", "(u.* IS DISTINCT FROM NULL)"),
+        ("ROW(id, m) IS DISTINCT FROM NULL", "(ROW(id, m) IS DISTINCT FROM NULL)"),
+        ("p IS NOT NULL", "(p IS NOT NULL)"),
+        ("(m, id) IS DISTINCT FROM (NULL, 1)", "((m IS DISTINCT FROM NULL::mood) OR (id IS DISTINCT FROM 1))"),
+    ] {
+        c.batch_execute(&format!("CREATE VIEW v AS SELECT {expr} AS x FROM u")).expect(expr);
+        let sql = "SELECT regexp_replace(pg_get_viewdef('v'::regclass), '\\s+', ' ', 'g')";
+        let printed: String = c.query_one(sql, &[]).expect("pg_get_viewdef").get(0);
+        assert_eq!(printed, format!(" SELECT {want} AS x FROM u;"), "{expr}");
+        c.batch_execute("DROP VIEW v").expect("drop");
+    }
+}
