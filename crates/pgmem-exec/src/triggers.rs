@@ -213,7 +213,7 @@ fn at_when(ct: &ir::CreateTrigger, text: &str, e: SqlError) -> SqlError {
     let e = e.without_position();
     match offset {
         Some(offset) if usize::try_from(offset).is_ok_and(|o| o < text.chars().count()) => {
-            e.about(ErrorRef::trigger_when(&ct.name, ct.table.base(), offset))
+            e.about(ErrorRef::trigger_when(&ct.name, ct.table.base(), text, offset))
         }
         _ => e,
     }

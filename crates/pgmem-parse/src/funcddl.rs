@@ -1003,7 +1003,7 @@ pub(crate) fn lower(d: FuncDdl) -> SqlResult<Statement> {
             let when = t.when.map(|when| {
                 if crate::collecting() {
                     for (offset, at) in when.tokens {
-                        crate::note_ref(ErrorRef::trigger_when(&name, table.base(), offset), at);
+                        crate::note_ref(ErrorRef::trigger_when(&name, table.base(), &when.text, offset), at);
                     }
                 }
                 when.text

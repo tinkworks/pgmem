@@ -66,21 +66,20 @@ fn misfit<'t>(tokens: &mut impl Iterator<Item = &'t TokenWithSpan>) -> Option<&'
 
 /// The token after `CREATE TABLE` at which it turns out to be a `CREATE TABLE AS`, or to have no columns.
 fn table_misfit<'t>(tokens: &mut impl Iterator<Item = &'t TokenWithSpan>) -> Option<&'t TokenWithSpan> {
+    let mut name = tokens.next()?;
     let mut t = tokens.next()?;
-    if is_keyword(&t.token, "IF") {
-        // `NOT EXISTS`.
-        t = tokens.nth(2)?;
+    // `if` can also be the name.
+    if is_keyword(&name.token, "IF") && is_keyword(&t.token, "NOT") {
+        // After `EXISTS`.
+        name = tokens.nth(1)?;
+        t = tokens.next()?;
     }
-    // The name.
-    loop {
-        if !matches!(t.token, Token::Word(_)) {
-            return Some(t);
-        }
+    while matches!(name.token, Token::Word(_)) && t.token == Token::Period {
+        name = tokens.next()?;
         t = tokens.next()?;
-        if t.token != Token::Period {
-            break;
-        }
-        t = tokens.next()?;
+    }
+    if !matches!(name.token, Token::Word(_)) {
+        return Some(name);
     }
     if is_keyword(&t.token, "OF") || is_keyword(&t.token, "PARTITION") {
         return None;
@@ -108,9 +107,17 @@ fn table_misfit<'t>(tokens: &mut impl Iterator<Item = &'t TokenWithSpan>) -> Opt
             nth += 1;
         }
     }
-    // No clause after the columns has an AS.
-    let ends = |t: &TokenWithSpan| {
-        matches!(t.token, Token::EOF | Token::SemiColon) || ["AS", "CREATE", "GRANT"].iter().any(|w| is_keyword(&t.token, w))
-    };
-    tokens.find(|t| ends(t)).filter(|t| is_keyword(&t.token, "AS"))
+    // The clauses after the columns have an AS only in parentheses: `PARTITION BY RANGE (CAST(a AS text))`.
+    loop {
+        t = tokens.next()?;
+        match t.token {
+            Token::EOF | Token::SemiColon => return None,
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            _ if depth > 0 => {}
+            _ if is_keyword(&t.token, "AS") => return Some(t),
+            _ if is_keyword(&t.token, "CREATE") || is_keyword(&t.token, "GRANT") => return None,
+            _ => {}
+        }
+    }
 }

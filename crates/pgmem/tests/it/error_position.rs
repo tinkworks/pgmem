@@ -1011,6 +1011,8 @@ fn what_is_not_a_schema_element_is_a_syntax_error() {
         ("CREATE SCHEMA s CREATE TABLE t (a numeric(3, 1), b^) AS SELECT 1, 2", ")"),
         ("CREATE SCHEMA s CREATE TABLE t (a int) ^AS SELECT 1", "AS"),
         ("CREATE SCHEMA s CREATE TABLE t (a int) WITH (fillfactor = 50) ^AS SELECT 1", "AS"),
+        ("CREATE SCHEMA s CREATE TABLE t (a int) PARTITION BY RANGE (CAST(a AS text)) ^AS SELECT 1", "AS"),
+        ("CREATE SCHEMA s CREATE TABLE if ^AS SELECT 1", "AS"),
         ("CREATE SCHEMA s CREATE TABLE t ^WITH (fillfactor = 50) AS SELECT 1", "WITH"),
         ("CREATE SCHEMA s CREATE TEMP TABLE t ^ON COMMIT DROP AS SELECT 1", "ON"),
         ("CREATE SCHEMA s CREATE TABLE t^; SELECT 1", ";"),
@@ -1021,6 +1023,13 @@ fn what_is_not_a_schema_element_is_a_syntax_error() {
     }
     let e = expect_code(c.simple_query("CREATE SCHEMA s CREATE"), "42601");
     assert_eq!(crate::support::message(&e), "syntax error at end of input");
+    // What only looks like CREATE TABLE AS or IF NOT EXISTS.
+    c.batch_execute(
+        "CREATE SCHEMA k CREATE TABLE a (a int) PARTITION BY RANGE (CAST(a AS text)) \
+         CREATE TABLE b (a int) PARTITION BY RANGE ((CAST(a AS bigint))) CREATE TABLE if (a int) CREATE TABLE k.if2 (if int); \
+         CREATE SCHEMA if CREATE TABLE if.if (a int) CREATE TABLE IF NOT EXISTS if.t (a int)",
+    )
+    .expect("elements");
     // Every form of an element.
     c.batch_execute(
         "CREATE SCHEMA o CREATE TABLE p (a int) PARTITION BY RANGE (a); CREATE TYPE y AS (a int); CREATE TABLE src (a int, b text); \
@@ -1072,6 +1081,9 @@ fn errors_in_a_trigger_condition_have_a_position() {
         "CREATE SCHEMA s CREATE TABLE t (x int) CREATE TABLE u (a int) \
          CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW WHEN (new.x > 0) EXECUTE FUNCTION public.tr() \
          CREATE TRIGGER g BEFORE INSERT ON u FOR EACH ROW WHEN (^new.x > 0) EXECUTE FUNCTION public.tr()",
+        "CREATE SCHEMA s CREATE TABLE t (a int) \
+         CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW WHEN (new.a > 0) EXECUTE FUNCTION public.tr() \
+         CREATE OR REPLACE TRIGGER g BEFORE INSERT ON t FOR EACH ROW WHEN (^new.x > 0) EXECUTE FUNCTION public.tr()",
         "SELECT 'é new.x'; CREATE CONSTRAINT TRIGGER g AFTER INSERT ON public.tb FOR EACH ROW\n WHEN (^new.x > 0) EXECUTE FUNCTION tr()",
     ] {
         assert_eq!(simple(&mut c, &sql.replace('^', ""), "42703"), Some(mark_position(sql)), "{sql}");
