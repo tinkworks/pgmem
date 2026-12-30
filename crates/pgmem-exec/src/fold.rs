@@ -196,6 +196,7 @@ impl Part {
                 let mut exprs: Vec<&Expr> = plan.view_checks.iter().map(|(_, e)| e).chain(&plan.returning).collect();
                 if let Some(update) = plan.on_conflict.as_ref().and_then(|c| c.update.as_ref()) {
                     exprs.extend(set(&update.assignments).chain(&update.filter));
+                    exprs.extend(update.view_filters.iter().map(|(_, e)| e));
                 }
                 match &plan.rows {
                     InsertRows::DefaultValues => (Vec::new(), exprs),
@@ -536,6 +537,8 @@ impl<'a, 'c> Folder<'a, 'c> {
         if let Some(update) = &mut update {
             self.rls_checks(&mut update.policies.existing)?;
             self.rls_checks(&mut update.policies.updated)?;
+            // They include the conditions of `view_checks`, in the same order.
+            self.view_checks(&mut update.view_filters)?;
         }
         self.view_checks(&mut plan.view_checks)?;
         self.fold_all(&mut plan.returning)?;
@@ -561,7 +564,7 @@ impl<'a, 'c> Folder<'a, 'c> {
         self.fold_from_and_filter(plan.from.as_mut(), &mut plan.filter, table, set, returning, &from)
     }
 
-    /// Folds the conditions a new row must meet for the views WITH CHECK OPTION it is written through.
+    /// Folds the conditions a row must meet for the views it is written through.
     fn view_checks(&mut self, checks: &mut [(String, Expr)]) -> SqlResult<()> {
         checks.iter_mut().try_for_each(|(_, e)| self.fold(e))
     }
