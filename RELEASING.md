@@ -119,8 +119,8 @@ names the run keeps the lock. A dispatch that finds another run's lock asks `loc
   hasn't merged: merge it, or raise the version on `main`.
 - **A failure after the tag** (the GitHub release, crates.io or the bump): the version is out, or partly. Re-run
   the failed jobs of that run (`gh run rerun <run id> --failed`), or dispatch again, which does the same. The tag
-  step counts a tag that names its run as done, a published GitHub release keeps its files as they are, and
-  crates.io skips a version it has.
+  step counts a tag that names its run as done, a published GitHub release keeps its files as they are, an
+  unpublished one is made anew (delete a draft left by the stopped run), and crates.io skips a version it has.
 - **The bump pull request conflicts, or `main` moved under it:** re-run that run's `bump` job, or dispatch again,
   which does it while the lock is held. It is written again on the new tip.
 - **A runner died, or a run was cancelled:** the next dispatch finds the finished run's lock. Without its tag, it
