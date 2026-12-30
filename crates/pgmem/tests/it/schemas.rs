@@ -345,7 +345,8 @@ fn the_end_of_a_session_waits_for_the_tables_it_changes() {
         }
         drop(ending);
         crate::row_lock_waits::wait_until_blocked(&db, pid);
-        c.batch_execute("INSERT INTO p (x, y) VALUES (1, 2); COMMIT").expect("the holder of the lock commits");
+        // With an id: PostgreSQL refuses the default, which calls another session's temporary sequence.
+        c.batch_execute("INSERT INTO p (id, x, y) VALUES (0, 1, 2); COMMIT").expect("the holder of the lock commits");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while text_value(&mut c, "SELECT count(*) FROM pg_class WHERE relname = 'q'") != Some("0".into()) {
             assert!(std::time::Instant::now() < deadline, "the temporary sequence is still there");
