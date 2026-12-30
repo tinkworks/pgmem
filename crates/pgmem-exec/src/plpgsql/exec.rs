@@ -1282,7 +1282,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
                 let arr = self.eval(array)?;
                 let items = match arr {
                     Value::Array(items) | Value::BoundedArray(_, items) => {
-                        pgmem_types::binary::array_flatten(&items).into_iter().cloned().collect::<Vec<_>>()
+                        pgmem_types::binary::array_flatten(&items).into_iter().cloned().map(Value::into_item).collect::<Vec<_>>()
                     }
                     Value::Null => return Err(SqlError::new(code::NULL_VALUE_NOT_ALLOWED, "FOREACH expression must not be null")),
                     _ => return Err(SqlError::datatype_mismatch("FOREACH expression must yield an array, not type".to_owned())),

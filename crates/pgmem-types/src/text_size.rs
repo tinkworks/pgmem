@@ -65,6 +65,7 @@ fn holds_record(v: &Value) -> bool {
     match v {
         Value::Record(..) => true,
         Value::Array(items) | Value::BoundedArray(_, items) => items.iter().any(holds_record),
+        Value::ArrayElement(array) => holds_record(array),
         _ => false,
     }
 }
@@ -81,6 +82,7 @@ fn measure(v: &Value, ty: &Type) -> SqlResult<Size> {
             size.len += crate::text::array_bounds(lb, items).len() as u64;
             array_size(size)
         }
+        Value::ArrayElement(array) => measure(array, &ty.base()),
         _ => Ok(Size::of_text(&crate::text::render(v, ty)?)),
     }
 }
@@ -117,7 +119,7 @@ fn measure_items(items: &[Value], elem: &Type) -> SqlResult<Size> {
         out.len += u64::from(i > 0);
         match item {
             Value::Null => out.len += 4,
-            Value::Array(inner) if !matches!(elem, Type::Array(_)) => {
+            Value::Array(inner) => {
                 let inner = measure_items(inner, elem)?;
                 out.push_plain(inner);
                 out.quoted_in_record |= inner.quoted_in_record;

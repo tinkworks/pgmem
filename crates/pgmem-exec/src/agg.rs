@@ -361,25 +361,30 @@ fn range_agg_finish(kind: AggKind, items: &[Value]) -> SqlResult<Value> {
     Ok(Value::Range(Box::new(acc)))
 }
 
+/// Whether the array `v` can become an inner dimension next to `items` (`accumArrayResultArr`).
+pub(crate) fn check_stackable(items: &[Value], v: &Value) -> SqlResult<()> {
+    match v {
+        Value::Null => Err(SqlError::new(code::NULL_VALUE_NOT_ALLOWED, "cannot accumulate null arrays")),
+        Value::Array(a) if a.is_empty() => Err(SqlError::new(code::ARRAY_SUBSCRIPT_ERROR, "cannot accumulate empty arrays")),
+        Value::Array(a) => match items.first() {
+            Some(Value::Array(prev)) if pgmem_types::binary::array_dims(prev) != pgmem_types::binary::array_dims(a) => {
+                Err(SqlError::new(code::ARRAY_SUBSCRIPT_ERROR, "cannot accumulate arrays of different dimensionality"))
+            }
+            _ => Ok(()),
+        },
+        _ => Ok(()),
+    }
+}
+
 /// `array_agg` / `json[b]_agg` input: checks for array inputs, then collects the value.
 fn add_value(call: &AggCall, items: &mut Vec<Value>, first: Value) -> SqlResult<()> {
-    if call.kind == AggKind::ArrayAgg && matches!(call.arg_ty, Type::Array(_)) {
-        match &first {
-            Value::Null => return Err(SqlError::new(code::NULL_VALUE_NOT_ALLOWED, "cannot accumulate null arrays")),
-            Value::Array(a) if a.is_empty() => {
-                return Err(SqlError::new(code::ARRAY_SUBSCRIPT_ERROR, "cannot accumulate empty arrays"));
-            }
-            Value::Array(a) => {
-                if let Some(Value::Array(prev)) = items.first()
-                    && pgmem_types::binary::array_dims(prev) != pgmem_types::binary::array_dims(a)
-                {
-                    return Err(SqlError::new(code::ARRAY_SUBSCRIPT_ERROR, "cannot accumulate arrays of different dimensionality"));
-                }
-            }
-            _ => {}
+    if call.kind == AggKind::ArrayAgg {
+        let stacked = matches!(call.arg_ty, Type::Array(_));
+        if stacked {
+            check_stackable(items, &first)?;
         }
-    }
-    if !(first.is_null() && matches!(call.kind, AggKind::JsonbAggStrict | AggKind::JsonAggStrict)) {
+        items.push(if stacked { first } else { first.into_element() });
+    } else if !(first.is_null() && matches!(call.kind, AggKind::JsonbAggStrict | AggKind::JsonAggStrict)) {
         items.push(first);
     }
     Ok(())

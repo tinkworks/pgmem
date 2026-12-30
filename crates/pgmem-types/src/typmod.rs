@@ -18,11 +18,10 @@ pub fn apply(v: Value, ty: &Type, typmod: i32) -> SqlResult<Value> {
             apply(v, &base, if typmod >= 0 { typmod } else { own })
         }
         Type::Array(elem) if typmod >= 0 || elem.is_domain() => {
-            // Inner dimensions are nested arrays of the same type, unless the elements are arrays themselves.
-            let nested = !matches!(elem.base(), Type::Array(_) | Type::Int2Vector | Type::OidVector);
-            let element = |i| {
-                let inner = nested && matches!(i, Value::Array(_));
-                apply(i, if inner { ty } else { elem }, typmod)
+            let element = |i| match i {
+                // Inner dimensions are nested arrays of the same type.
+                Value::Array(_) => apply(i, ty, typmod),
+                i => apply(i.into_item(), elem, typmod).map(Value::into_element),
             };
             let all = |items: Vec<Value>| items.into_iter().map(element).collect::<SqlResult<_>>();
             Ok(match v {

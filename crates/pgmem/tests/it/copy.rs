@@ -581,24 +581,23 @@ fn modifiers_of_domains_over_arrays() {
          CREATE TABLE t (v va[], v2 va2[], vaa vaa[], n na[], c ca[], d ds[])",
     )
     .expect("setup");
-    // Without the braces and quotes: pgmem prints elements that are arrays as inner dimensions (#547).
-    let bare = |column: &str| format!("translate({column}::text, '{{}}\"\\', '')");
     for (column, value, stored) in [
-        ("n", r#"{"{1.26,2.34}","{123.45,NULL}"}"#, "1.3,2.3,123.5,NULL"),
-        ("n", r#"{"{{1.26,2.34},{3.46,4}}"}"#, "1.3,2.3,3.5,4.0"),
-        ("n", r#"{{"{1.26}","{2.34}"},{"{3.46}","{4}"}}"#, "1.3,2.3,3.5,4.0"),
-        ("n", r#"{"[2:3]={1.26,2.34}"}"#, "[2:3]=1.3,2.3"),
-        ("n", "{NULL}", "NULL"),
-        ("n", "{}", ""),
+        ("n", r#"{"{1.26,2.34}","{123.45,NULL}"}"#, r#"{"{1.3,2.3}","{123.5,NULL}"}"#),
+        ("n", r#"{"{{1.26,2.34},{3.46,4}}"}"#, r#"{"{{1.3,2.3},{3.5,4.0}}"}"#),
+        ("n", r#"{{"{1.26}","{2.34}"},{"{3.46}","{4}"}}"#, r#"{{"{1.3}","{2.3}"},{"{3.5}","{4.0}"}}"#),
+        ("n", r#"{"[2:3]={1.26,2.34}"}"#, r#"{"[2:3]={1.3,2.3}"}"#),
+        ("n", r#"{"{1.26}","{2.34,3}"}"#, r#"{"{1.3}","{2.3,3.0}"}"#),
+        ("n", "{NULL}", "{NULL}"),
+        ("n", "{}", "{}"),
         // Text input reads `\\` as one backslash. The quotes keep the blanks, which the modifier cuts.
-        ("v", r#"{"{\\"abc  \\"}"}"#, "abc"),
-        ("v2", r#"{"{\\"abc  \\"}"}"#, "abc"),
-        ("c", r#"{"{a}"}"#, "a  "),
-        ("d", r#"{"{1 day 2:00}"}"#, "1 day"),
+        ("v", r#"{"{\\"abc  \\"}"}"#, r#"{"{abc}"}"#),
+        ("v2", r#"{"{\\"abc  \\"}"}"#, r#"{"{abc}"}"#),
+        ("c", r#"{"{a}"}"#, r#"{"{\"a  \"}"}"#),
+        ("d", r#"{"{1 day 2:00}"}"#, r#"{"{\"1 day\"}"}"#),
     ] {
         c.batch_execute("TRUNCATE t").expect("truncate");
         assert_eq!(copy_in(&mut c, &format!("COPY t ({column}) FROM STDIN"), &format!("{value}\n")).expect("copy"), 1, "{value}");
-        assert_eq!(texts(&mut c, &format!("SELECT {} FROM t", bare(column))), [[Some(stored.to_owned())]], "{value}");
+        assert_eq!(texts(&mut c, &format!("SELECT {column}::text FROM t")), [[Some(stored.to_owned())]], "{value}");
     }
     for (column, value, code) in [
         ("v", r#"{"{abcd}"}"#, "22001"),
@@ -626,9 +625,15 @@ fn modifiers_of_domains_over_arrays() {
     data.extend([0xff, 0xff]);
     c.batch_execute("TRUNCATE t").expect("truncate");
     assert_eq!(copy_in_bytes(&mut c, "COPY t (n) FROM STDIN (FORMAT binary)", &data).expect("binary"), 1);
-    assert_eq!(texts(&mut c, &format!("SELECT {} FROM t", bare("n"))), [[Some("1.3".to_owned())]]);
+    assert_eq!(texts(&mut c, "SELECT n::text FROM t"), [[Some(r#"{"{1.3}"}"#.to_owned())]]);
+    // Binary output is what binary input reads.
+    let mut copied = Vec::new();
+    std::io::Read::read_to_end(&mut c.copy_out("COPY t (n) TO STDOUT (FORMAT binary)").expect("copy out"), &mut copied).expect("read");
+    let stored: Vec<u8> = [2u16, 0, 0, 1, 1, 3000].iter().flat_map(|n| n.to_be_bytes()).collect();
+    let value = array(na, &array(1700, &stored));
+    assert!(copied.windows(value.len()).any(|w| w == value), "{copied:?}");
     // ON_ERROR ignore skips a refused row, and WHERE sees the rounded value.
     let rows = "{\"{12345.6}\"}\n{\"{1.26}\"}\n";
-    let sql = format!("COPY t (n) FROM STDIN (ON_ERROR ignore) WHERE {} = '1.3'", bare("n"));
-    assert_eq!(copy_in(&mut c, &sql, rows).expect("ignore"), 1);
+    let sql = "COPY t (n) FROM STDIN (ON_ERROR ignore) WHERE n[1] = '{1.3}'";
+    assert_eq!(copy_in(&mut c, sql, rows).expect("ignore"), 1);
 }

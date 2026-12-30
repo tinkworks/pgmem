@@ -45,6 +45,11 @@ pub enum Value {
     /// lower bound of each dimension, then the elements as in `Array`. Functions that ignore
     /// bounds see it as a plain `Array`.
     BoundedArray(Vec<i32>, Vec<Value>),
+    /// An array that is one element of the array it is in, whose element type is a domain over an
+    /// array (or `int2vector`, `oidvector`): `{"{1,2}"}`, where a plain `Array` would be an inner
+    /// dimension, `{{1,2}}`. Only the items of `Array` and `BoundedArray` are of this kind:
+    /// [`Value::into_element`] puts a value in an array, [`Value::into_item`] takes it out.
+    ArrayElement(Box<Value>),
     /// An enum value: the enum type's OID and the label's OID (`pg_enum.oid`), so renaming a
     /// label changes stored values too, as in Postgres.
     Enum(u32, u32),
@@ -84,6 +89,24 @@ impl Value {
     pub fn unbounded(self) -> Value {
         match self {
             Value::BoundedArray(_, items) => Value::Array(items),
+            other => other,
+        }
+    }
+
+    /// This value as an element of an array.
+    #[must_use]
+    pub fn into_element(self) -> Value {
+        match self {
+            Value::Array(_) | Value::BoundedArray(..) => Value::ArrayElement(Box::new(self)),
+            other => other,
+        }
+    }
+
+    /// An element of an array as a value of its own.
+    #[must_use]
+    pub fn into_item(self) -> Value {
+        match self {
+            Value::ArrayElement(v) => *v,
             other => other,
         }
     }
@@ -153,7 +176,7 @@ impl Value {
             Value::Oid(_) => "oid",
             Value::Tid(..) => "tid",
             Value::Reg(k, ..) => k.typname(),
-            Value::Array(_) | Value::BoundedArray(..) => "array",
+            Value::Array(_) | Value::BoundedArray(..) | Value::ArrayElement(_) => "array",
             Value::Enum(..) => "enum",
             Value::Record(..) => "record",
             Value::Range(_) => "range",
@@ -209,6 +232,8 @@ impl Value {
                     .chain(std::iter::once(GroupKey::Array(items.iter().map(Value::group_key).collect())))
                     .collect(),
             ),
+            // Unlike the key of an inner dimension with the same contents.
+            Value::ArrayElement(v) => GroupKey::Array(vec![GroupKey::Bool(true), v.group_key()]),
             Value::Enum(_, label) => GroupKey::Int(i64::from(*label)),
             Value::Range(r) => range_key(r),
             Value::Bit(b) => GroupKey::Text(b.clone()),
@@ -258,6 +283,9 @@ pub enum GroupKey {
 pub fn compare_values(a: &Value, b: &Value) -> SqlResult<Ordering> {
     use Value::*;
     let ord = match (a, b) {
+        (ArrayElement(x), ArrayElement(y)) => compare_values(x, y)?,
+        (ArrayElement(x), y) if !y.is_null() => compare_values(x, y)?,
+        (x, ArrayElement(y)) if !x.is_null() => compare_values(x, y)?,
         (Null, Null) => Ordering::Equal,
         (Null, _) => Ordering::Greater,
         (_, Null) => Ordering::Less,
@@ -388,6 +416,7 @@ impl Value {
                     elem => Type::array_of(elem),
                 }
             }
+            Value::ArrayElement(v) => v.natural_type(),
             Value::Enum(t, _) => Type::Enum(*t),
             Value::Record(crate::usertype::RECORD_OID, _) => Type::Record,
             Value::Record(t, _) if crate::usertype::is_blessed(*t) => Type::Record,
@@ -437,5 +466,18 @@ mod tests {
     fn group_keys_unify_integer_widths() {
         assert_eq!(Value::Int4(7).group_key(), Value::Int8(7).group_key());
         assert_eq!(Value::Float8(0.0).group_key(), Value::Float8(-0.0).group_key());
+    }
+
+    #[test]
+    fn an_element_that_is_an_array_is_no_dimension() {
+        let one = Value::Array(vec![Value::Int4(1)]);
+        let dimension = Value::Array(vec![one.clone()]);
+        let element = Value::Array(vec![one.clone().into_element()]);
+        assert_eq!(crate::text::encode(&dimension, &element.natural_type()).ok().as_deref(), Some("{{1}}"));
+        assert_eq!(crate::text::encode(&element, &element.natural_type()).ok().as_deref(), Some("{\"{1}\"}"));
+        assert_ne!(dimension.group_key(), element.group_key());
+        assert_eq!(compare_values(&one, &one.clone().into_element()).ok(), Some(Ordering::Equal));
+        assert_eq!(one.clone().into_element().into_item(), one);
+        assert_eq!(Value::Null.into_element(), Value::Null);
     }
 }

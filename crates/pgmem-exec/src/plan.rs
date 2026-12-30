@@ -140,7 +140,8 @@ pub enum SubqueryKind {
     /// `probe op ANY/ALL (SELECT ...)` (IN is `= ANY`).
     Quantified { probe: Box<Expr>, cmp: Func, all: bool },
     /// `ARRAY(SELECT ...)`.
-    Array,
+    /// `ARRAY(SELECT ...)`. `stacked`: of arrays, which become the inner dimensions of the result.
+    Array { stacked: bool },
     /// `SET (a, b) = (SELECT x, y ...)`: at most one row, as a record (NULL without rows).
     Row,
 }
