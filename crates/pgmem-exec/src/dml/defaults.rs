@@ -76,7 +76,7 @@ fn is_constant(e: &Expr) -> bool {
             Expr::Call { func, .. } => crate::funcs::is_immutable(func),
             Expr::Cast { to, .. } => is_immutable_cast(to),
             Expr::Const(_) | Expr::And(_) | Expr::Or(_) | Expr::Not(_) | Expr::IsNull { .. } | Expr::IsDistinct { .. } => true,
-            Expr::Case { .. } | Expr::Coalesce(_) | Expr::MinMax { .. } | Expr::NullIf(..) | Expr::Array(_) => true,
+            Expr::Case { .. } | Expr::Coalesce(_) | Expr::MinMax { .. } | Expr::NullIf(..) | Expr::Array { .. } => true,
             _ => false,
         };
     });

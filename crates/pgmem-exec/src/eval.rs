@@ -448,27 +448,9 @@ pub fn eval(expr: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
         Expr::SrfCall { .. } => {
             return Err(SqlError::feature_not_supported("set-returning function called in a context that cannot accept a set"));
         }
-        Expr::Array(items) => {
+        Expr::Array { items, stacked } => {
             let vals = items.iter().map(|e| eval(e, row, ctx)).collect::<SqlResult<Vec<_>>>()?;
-            // Sub-arrays become an inner dimension; they must all have the same shape.
-            if vals.iter().any(|v| matches!(v, Value::Array(_))) {
-                let shape = |v: &Value| match v {
-                    Value::Array(a) => Some(pgmem_types::binary::array_dims(a)),
-                    _ => None,
-                };
-                let first = shape(&vals[0]);
-                if first.is_none() || vals.iter().any(|v| shape(v) != first) {
-                    return Err(SqlError::new(
-                        code::ARRAY_SUBSCRIPT_ERROR,
-                        "multidimensional arrays must have array expressions with matching dimensions",
-                    ));
-                }
-                // ARRAY[ARRAY[]::int[], ...] is empty.
-                if first.as_deref() == Some(&[0][..]) {
-                    return Ok(Value::Array(Vec::new()));
-                }
-            }
-            Value::Array(vals)
+            if *stacked { stack_arrays(vals)? } else { Value::Array(vals) }
         }
         Expr::Subscript { expr, subs, slice } => {
             let arr = eval(expr, row, ctx)?;
@@ -524,6 +506,32 @@ pub fn eval(expr: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
         }
         Expr::AggCall(_) | Expr::WindowCall(_) => return Err(SqlError::internal("unresolved aggregate or window call")),
     })
+}
+
+/// `ARRAY[...]` of arrays, which become its inner dimensions (`ExecEvalArrayExpr`): all of one shape, or all NULL
+/// or empty, which makes the empty array.
+pub(crate) fn stack_arrays(vals: Vec<Value>) -> SqlResult<Value> {
+    let empty = |v: &Value| match v {
+        Value::Null => true,
+        Value::Array(a) | Value::BoundedArray(_, a) => a.is_empty(),
+        _ => false,
+    };
+    let empties = vals.iter().filter(|v| empty(v)).count();
+    if empties == vals.len() {
+        return Ok(Value::Array(Vec::new()));
+    }
+    let shape = |v: &Value| match v {
+        Value::Array(a) => Some(pgmem_types::binary::array_dims(a)),
+        _ => None,
+    };
+    let first = shape(&vals[0]);
+    if empties > 0 || vals.iter().any(|v| shape(v) != first) {
+        return Err(SqlError::new(
+            code::ARRAY_SUBSCRIPT_ERROR,
+            "multidimensional arrays must have array expressions with matching dimensions",
+        ));
+    }
+    Ok(Value::Array(vals))
 }
 
 /// `ARRAY(SELECT ...)`: the first column of each row, or the arrays it holds stacked into one more dimension.

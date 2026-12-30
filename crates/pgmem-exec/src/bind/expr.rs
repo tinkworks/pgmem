@@ -887,8 +887,9 @@ impl Binder<'_> {
                 self.described.set(Described::common(&t, types.iter().zip(parts)));
                 let items = items.into_iter().map(|i| funcs::array::element_expr(i, &t)).collect();
                 // ARRAY[ARRAY[...], ...] builds a multidimensional array of the same type.
-                let ty = if matches!(t, Type::Array(_)) { t } else { Type::array_of(t) };
-                Ok((fold(Expr::Array(items)), ty))
+                let stacked = matches!(t, Type::Array(_));
+                let ty = if stacked { t } else { Type::array_of(t) };
+                Ok((fold(Expr::Array { items, stacked }), ty))
             }
             ir::Expr::Subscript { .. } => self.bind_subscripts(e, ctx),
             ir::Expr::Row(items) => {
@@ -1835,7 +1836,7 @@ impl Binder<'_> {
             };
             out.push(funcs::array::element_expr(cast.map_err(|e| super::at_expr(e, culprit))?, to));
         }
-        Ok((fold(Expr::Array(out)), array))
+        Ok((fold(Expr::Array { items: out, stacked: nested }), array))
     }
 
     /// Whether `name` is an aggregate function of PostgreSQL, or of an installed extension, that
@@ -1950,7 +1951,7 @@ impl Binder<'_> {
                 return Err(SqlError::new(code::DATATYPE_MISMATCH, "VARIADIC argument must be an array"));
             };
             match fold(last) {
-                Expr::Array(items) => bound.extend(items.into_iter().map(|e| (funcs::array::item_expr(e), (**elem).clone()))),
+                Expr::Array { items, .. } => bound.extend(items.into_iter().map(|e| (funcs::array::item_expr(e), (**elem).clone()))),
                 Expr::Const(Value::Array(items)) => {
                     bound.extend(items.into_iter().map(|v| (Expr::Const(v.into_item()), (**elem).clone())));
                 }

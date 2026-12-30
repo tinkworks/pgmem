@@ -1618,10 +1618,10 @@ impl<'a, 'c> Folder<'a, 'c> {
     /// [`Self::simplify`] for the less usual nodes.
     fn simplify_rest(&self, e: Expr) -> SqlResult<Expr> {
         Ok(match e {
-            Expr::Array(items) => {
+            Expr::Array { items, stacked } => {
                 let items = self.simples(items)?;
                 let fixed = items.iter().all(|a| constant(a).is_some());
-                self.generic(Expr::Array(items), fixed)?
+                self.generic(Expr::Array { items, stacked }, fixed)?
             }
             Expr::Subscript { expr, subs, slice } => {
                 let expr = self.simple(*expr)?;

@@ -479,7 +479,7 @@ impl<'a> Multi<'a> {
                 let col = self.keys[i];
                 let operands: Vec<Operand> = match &**array {
                     Expr::Array(items) if Fold::by_element(col) => {
-                        let operands = items.iter().map(|e| self.fold.operand(col, e)).collect::<SqlResult<Vec<_>>>()?;
+                        let operands = self.fold.elements(col, items)?;
                         // One element's collation orders every comparison, and one that is not
                         // folded may have another than the key's (`'d' COLLATE unicode`).
                         let ordered = !matches!(op, Op::Eq | Op::Ne) && crate::bind::ddl::collatable(&col.ty);

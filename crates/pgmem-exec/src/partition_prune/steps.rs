@@ -361,9 +361,7 @@ impl<'a> Level<'a> {
                 // `NOT (k op ANY (a))` is `k negator ALL (a)`.
                 let (op, all) = if neg { (op.negated(), !*all) } else { (op, *all) };
                 let operands = match &**array {
-                    Expr::Array(items) if Fold::by_element(self.col) => {
-                        items.iter().map(|e| self.operand(e)).collect::<SqlResult<Vec<_>>>()?
-                    }
+                    Expr::Array(items) if Fold::by_element(self.col) => self.fold.elements(self.col, items)?,
                     // An unknown-typed literal takes the array type of the key.
                     Expr::Literal(Literal::String(s)) => {
                         let mut flat = Vec::new();
@@ -648,6 +646,19 @@ impl Fold<'_> {
         !matches!(col.ty.base(), Type::Bpchar | Type::Float4)
     }
 
+    /// The values `ARRAY[items]` compares key column `col` with. None, which prunes nothing, when a NULL among
+    /// them is a sub-array: `ARRAY[NULL::int[]]` is `{}`.
+    pub(super) fn elements(&self, col: &ColumnDef, items: &[Expr]) -> SqlResult<Vec<Operand>> {
+        let operands = items.iter().map(|e| self.operand(col, e)).collect::<SqlResult<Vec<_>>>()?;
+        let null = operands.iter().any(|o| matches!(o, Operand::Null));
+        Ok(if null && self.stacks(items) { Vec::new() } else { operands })
+    }
+
+    /// Whether `ARRAY[items]` is of sub-arrays.
+    fn stacks(&self, items: &[Expr]) -> bool {
+        items.iter().any(|e| self.is_array(e, Vec::new(), &|_| None))
+    }
+
     pub(super) fn typed(col: &ColumnDef, v: Value) -> Operand {
         if v.is_null() {
             return Operand::Null;
@@ -686,7 +697,13 @@ impl Fold<'_> {
                         None => return Ok(None),
                     }
                 }
-                Some(Value::Array(values))
+                let nested = values.iter().any(|v| matches!(v, Value::Array(_) | Value::BoundedArray(..)));
+                if nested || values.iter().any(Value::is_null) && self.stacks(items) {
+                    // Shapes that differ fail when the statement runs.
+                    crate::eval::stack_arrays(values).ok()
+                } else {
+                    Some(Value::Array(values))
+                }
             }
             Expr::Cast { expr, ty } => {
                 let Some(v) = self.scalar(expr)? else { return Ok(None) };

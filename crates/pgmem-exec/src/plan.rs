@@ -310,7 +310,12 @@ pub enum Expr {
         kind: SubqueryKind,
         correlated: bool,
     },
-    Array(Vec<Expr>),
+    /// `ARRAY[items]`. `stacked`: the items are arrays, by their type, and become inner dimensions
+    /// (`ArrayExpr.multidims`).
+    Array {
+        items: Vec<Expr>,
+        stacked: bool,
+    },
     /// A set-returning function in the select list (`SELECT unnest(a)`); the binder moves it
     /// into a [`Rel::ProjectSet`] and leaves a column reference in its place. `cols` is its
     /// number of output columns (more than one makes a record value).
@@ -417,7 +422,7 @@ impl Expr {
             | Expr::And(args)
             | Expr::Or(args)
             | Expr::Coalesce(args)
-            | Expr::Array(args)
+            | Expr::Array { items: args, .. }
             | Expr::MinMax { args, .. } => {
                 args.iter().for_each(|a| a.walk(f));
             }
@@ -501,7 +506,7 @@ impl Expr {
             | Expr::And(args)
             | Expr::Or(args)
             | Expr::Coalesce(args)
-            | Expr::Array(args)
+            | Expr::Array { items: args, .. }
             | Expr::MinMax { args, .. } => out.extend(args),
             Expr::Cast { expr, .. } | Expr::Not(expr) | Expr::IsNull { expr, .. } | Expr::Field { expr, .. } => out.push(expr),
             Expr::Row { fields, whole, .. } => out.extend(fields.iter().chain(whole.iter().filter_map(|w| w.present.as_ref()))),
@@ -610,7 +615,7 @@ impl Expr {
                 };
                 Expr::Subquery { id, names, plan, kind, correlated }
             }
-            Expr::Array(v) => Expr::Array(vec(v, f)?),
+            Expr::Array { items, stacked } => Expr::Array { items: vec(items, f)?, stacked },
             Expr::SrfCall { srf, args, cols } => Expr::SrfCall { srf, args: vec(args, f)?, cols },
             Expr::Subscript { expr, subs, slice } => Expr::Subscript {
                 expr: boxed(expr, f)?,
