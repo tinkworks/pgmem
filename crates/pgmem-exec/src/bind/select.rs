@@ -1003,20 +1003,17 @@ impl Binder<'_> {
         let using: Vec<String> = match constraint {
             ir::JoinConstraint::Using(cols) => cols.clone(),
             ir::JoinConstraint::Natural => {
-                let lnames: Vec<&String> = lscope.star.iter().map(|i| &lscope.cols[*i].name).collect();
-                rscope.star.iter().map(|i| rscope.cols[*i].name.clone()).filter(|n| lnames.contains(&n)).collect()
+                // In the order of the left input, as `transformFromClauseItem` takes them.
+                let rnames: Vec<&String> = rscope.star.iter().map(|i| &rscope.cols[*i].name).collect();
+                lscope.star.iter().map(|i| lscope.cols[*i].name.clone()).filter(|n| rnames.contains(&n)).collect()
             }
             _ => Vec::new(),
         };
         // USING columns: (left index, right index, merged type).
         let mut pairs = Vec::new();
         for name in &using {
-            let li = find_col(&lscope, name).ok_or_else(|| {
-                SqlError::new(code::UNDEFINED_COLUMN, format!("column \"{name}\" specified in USING clause does not exist in left table"))
-            })?;
-            let ri = find_col(&rscope, name).ok_or_else(|| {
-                SqlError::new(code::UNDEFINED_COLUMN, format!("column \"{name}\" specified in USING clause does not exist in right table"))
-            })?;
+            let li = common_col(&lscope, name, "left")?;
+            let ri = common_col(&rscope, name, "right")?;
             let (lt, rt) = (lscope.cols[li].ty.clone(), rscope.cols[ri].ty.clone());
             self.note_read(&lscope.cols[li]);
             self.note_read(&rscope.cols[ri]);
@@ -1829,6 +1826,18 @@ fn sibling_reference(e: SqlError, left: &Scope) -> SqlError {
 
 fn find_col(scope: &Scope, name: &str) -> Option<usize> {
     scope.cols.iter().position(|c| !c.dropped && !c.hidden_unqualified && c.name == name)
+}
+
+/// The column `name` of one side of a `USING` or `NATURAL` join.
+fn common_col(scope: &Scope, name: &str, side: &str) -> SqlResult<usize> {
+    let found = find_col(scope, name).ok_or_else(|| {
+        SqlError::new(code::UNDEFINED_COLUMN, format!("column \"{name}\" specified in USING clause does not exist in {side} table"))
+    })?;
+    if scope.star.iter().filter(|i| scope.cols[**i].name == name).count() > 1 {
+        let message = format!("common column name \"{name}\" appears more than once in {side} table");
+        return Err(SqlError::new(code::AMBIGUOUS_COLUMN, message));
+    }
+    Ok(found)
 }
 
 fn check_duplicate_aliases(l: &Scope, r: &Scope) -> SqlResult<()> {
