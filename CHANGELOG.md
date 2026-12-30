@@ -14,6 +14,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- `CREATE SCHEMA` refuses what PostgreSQL's grammar does not take as an element (#739), such as `CREATE TABLE AS`, `CREATE MATERIALIZED VIEW`, `CREATE TYPE` and `CREATE FUNCTION`: a syntax error (`42601`) at the token PostgreSQL names. Some of them ran, others failed with `0A000`.
+- An error in the `WHEN` condition of `CREATE TRIGGER`, such as `column new.x does not exist`, has a position (#739).
 - `FOR UPDATE` and `FOR SHARE` lock the tables inside a join with an alias (#737), `FROM (a JOIN b USING (id)) k FOR UPDATE`, as in PostgreSQL. They locked no row, without an error, and `OF a` failed with `42P01`. The text of a view with such a query can be run again.
 - The end of a session waits for the locks on the permanent tables it changes, such as one whose default calls a temporary sequence (#731), as in PostgreSQL. It changed them at once, so another session with an open `ALTER TABLE` failed with `40001`. It waits 5 seconds at most, as an embedded session can end on the thread that has the other transaction open.
 - `INSERT`, `UPDATE` and `DELETE` through a view of a partitioned table reach its partitions (#732), as in PostgreSQL. An `INSERT` reported success and its row could not be read, and `UPDATE` and `DELETE` found no rows. A row without a partition fails with `23514`, and an `UPDATE` moves rows between partitions.
