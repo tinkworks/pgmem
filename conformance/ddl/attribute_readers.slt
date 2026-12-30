@@ -1,0 +1,260 @@
+# SQL-standard bodies follow an attribute of a composite type that is renamed, and (value).* in one keeps its columns when an
+# attribute is added (#404). So do the parts of a table when a column whose field or element they read is renamed.
+
+statement ok
+CREATE TYPE c AS (k int, m text); CREATE TABLE t (a int, m c, arr c[]); INSERT INTO t VALUES (1, '(5,x)', '{"(6,y)"}')
+
+statement ok
+CREATE FUNCTION f() RETURNS text LANGUAGE sql BEGIN ATOMIC SELECT max((m).m) FROM t; END
+
+statement ok
+CREATE FUNCTION g(p c DEFAULT '(1,2)') RETURNS text LANGUAGE sql BEGIN ATOMIC SELECT (p).m; END
+
+statement ok
+CREATE FUNCTION arg(p c, m text) RETURNS text LANGUAGE sql RETURN (p).m || m
+
+statement ok
+CREATE FUNCTION elem() RETURNS text LANGUAGE sql BEGIN ATOMIC SELECT (arr[1]).m FROM t; END
+
+statement ok
+CREATE FUNCTION sub() RETURNS text LANGUAGE sql BEGIN ATOMIC SELECT (s.q).m FROM (SELECT m AS q FROM t) s WHERE (s.q).k > 0 ORDER BY (s.q).m; END
+
+statement ok
+CREATE FUNCTION star() RETURNS TABLE (a int, b text) LANGUAGE sql BEGIN ATOMIC SELECT (m).* FROM t; END
+
+statement ok
+CREATE FUNCTION star2(p c) RETURNS TABLE (a int, b text, d int) LANGUAGE sql BEGIN ATOMIC SELECT (p).*, 1 AS q; END
+
+statement ok
+CREATE FUNCTION star3() RETURNS TABLE (a int, b text) LANGUAGE sql BEGIN ATOMIC SELECT s.* FROM (SELECT (m).* FROM t) s; END
+
+statement ok
+CREATE FUNCTION def(x text DEFAULT ((1, 'q')::c).m) RETURNS text LANGUAGE sql AS 'SELECT x'
+
+statement ok
+CREATE FUNCTION upd() RETURNS text LANGUAGE sql BEGIN ATOMIC UPDATE t SET m.m = 'z' WHERE (m).m = 'x' RETURNING (m).m; END
+
+query rowsort
+SELECT proname::text AS name, pg_get_function_sqlbody(oid) AS body FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND prosqlbody IS NOT NULL
+----
+name:text | body:text
+f | BEGIN ATOMIC\n SELECT max((t.m).m) AS max\n    FROM t;\nEND
+g | BEGIN ATOMIC\n SELECT (p).m AS m;\nEND
+arg | RETURN ((p).m || m)
+elem | BEGIN ATOMIC\n SELECT t.arr[1].m AS m\n    FROM t;\nEND
+sub | BEGIN ATOMIC\n SELECT (s.q).m AS m\n    FROM ( SELECT t.m AS q\n            FROM t) s\n   WHERE ((s.q).k > 0)\n   ORDER BY (s.q).m;\nEND
+star | BEGIN ATOMIC\n SELECT (t.m).k AS k,\n     (t.m).m AS m\n    FROM t;\nEND
+star2 | BEGIN ATOMIC\n SELECT (p).k AS k,\n     (p).m AS m,\n     1 AS q;\nEND
+star3 | BEGIN ATOMIC\n SELECT s.k,\n     s.m\n    FROM ( SELECT (t.m).k AS k,\n             (t.m).m AS m\n            FROM t) s;\nEND
+upd | BEGIN ATOMIC\n UPDATE t SET m.m = 'z'::text\n   WHERE ((t.m).m = 'x'::text)\n   RETURNING (t.m).m AS m;\nEND
+
+query
+SELECT f() AS f, g() AS g, arg('(1,a)', 'b') AS arg, elem() AS elem, sub() AS sub, def() AS def
+----
+f:text | g:text | arg:text | elem:text | sub:text | def:text
+x | 2 | ab | y | x | q
+
+query
+SELECT * FROM star()
+----
+a:int4 | b:text
+5 | x
+
+query
+SELECT * FROM star2(ROW(1, 'b')::c)
+----
+a:int4 | b:text | d:int4
+1 | b | 1
+
+query
+SELECT * FROM star3()
+----
+a:int4 | b:text
+5 | x
+
+statement ok
+ALTER TYPE c RENAME ATTRIBUTE m TO z
+
+query rowsort
+SELECT proname::text AS name, pg_get_function_sqlbody(oid) AS body FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND prosqlbody IS NOT NULL
+----
+name:text | body:text
+f | BEGIN ATOMIC\n SELECT max((t.m).z) AS max\n    FROM t;\nEND
+g | BEGIN ATOMIC\n SELECT (p).z AS m;\nEND
+arg | RETURN ((p).z || m)
+elem | BEGIN ATOMIC\n SELECT t.arr[1].z AS m\n    FROM t;\nEND
+sub | BEGIN ATOMIC\n SELECT (s.q).z AS m\n    FROM ( SELECT t.m AS q\n            FROM t) s\n   WHERE ((s.q).k > 0)\n   ORDER BY (s.q).z;\nEND
+star | BEGIN ATOMIC\n SELECT (t.m).k AS k,\n     (t.m).z AS m\n    FROM t;\nEND
+star2 | BEGIN ATOMIC\n SELECT (p).k AS k,\n     (p).z AS m,\n     1 AS q;\nEND
+star3 | BEGIN ATOMIC\n SELECT s.k,\n     s.m\n    FROM ( SELECT (t.m).k AS k,\n             (t.m).z AS m\n            FROM t) s;\nEND
+upd | BEGIN ATOMIC\n UPDATE t SET m.z = 'z'::text\n   WHERE ((t.m).z = 'x'::text)\n   RETURNING (t.m).z AS m;\nEND
+
+query
+SELECT f() AS f, g() AS g, arg('(1,a)', 'b') AS arg, elem() AS elem, sub() AS sub, def() AS def
+----
+f:text | g:text | arg:text | elem:text | sub:text | def:text
+x | 2 | ab | y | x | q
+
+query
+SELECT * FROM star()
+----
+a:int4 | b:text
+5 | x
+
+query
+SELECT * FROM star2(ROW(1, 'b')::c)
+----
+a:int4 | b:text | d:int4
+1 | b | 1
+
+query
+SELECT * FROM star3()
+----
+a:int4 | b:text
+5 | x
+
+statement ok
+ALTER TYPE c RENAME ATTRIBUTE k TO m
+
+query rowsort
+SELECT proname::text AS name, pg_get_function_sqlbody(oid) AS body FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND prosqlbody IS NOT NULL
+----
+name:text | body:text
+f | BEGIN ATOMIC\n SELECT max((t.m).z) AS max\n    FROM t;\nEND
+g | BEGIN ATOMIC\n SELECT (p).z AS m;\nEND
+arg | RETURN ((p).z || m)
+elem | BEGIN ATOMIC\n SELECT t.arr[1].z AS m\n    FROM t;\nEND
+sub | BEGIN ATOMIC\n SELECT (s.q).z AS m\n    FROM ( SELECT t.m AS q\n            FROM t) s\n   WHERE ((s.q).m > 0)\n   ORDER BY (s.q).z;\nEND
+star | BEGIN ATOMIC\n SELECT (t.m).m AS k,\n     (t.m).z AS m\n    FROM t;\nEND
+star2 | BEGIN ATOMIC\n SELECT (p).m AS k,\n     (p).z AS m,\n     1 AS q;\nEND
+star3 | BEGIN ATOMIC\n SELECT s.k,\n     s.m\n    FROM ( SELECT (t.m).m AS k,\n             (t.m).z AS m\n            FROM t) s;\nEND
+upd | BEGIN ATOMIC\n UPDATE t SET m.z = 'z'::text\n   WHERE ((t.m).z = 'x'::text)\n   RETURNING (t.m).z AS m;\nEND
+
+query
+SELECT f() AS f, g() AS g, arg('(1,a)', 'b') AS arg, elem() AS elem, sub() AS sub, def() AS def
+----
+f:text | g:text | arg:text | elem:text | sub:text | def:text
+x | 2 | ab | y | x | q
+
+query
+SELECT * FROM star()
+----
+a:int4 | b:text
+5 | x
+
+query
+SELECT * FROM star2(ROW(1, 'b')::c)
+----
+a:int4 | b:text | d:int4
+1 | b | 1
+
+query
+SELECT * FROM star3()
+----
+a:int4 | b:text
+5 | x
+
+query
+SELECT upd() AS upd
+----
+upd:text
+z
+
+statement ok
+ALTER TYPE c ADD ATTRIBUTE n int
+
+query rowsort
+SELECT proname::text AS name, pg_get_function_sqlbody(oid) AS body FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND prosqlbody IS NOT NULL
+----
+name:text | body:text
+f | BEGIN ATOMIC\n SELECT max((t.m).z) AS max\n    FROM t;\nEND
+g | BEGIN ATOMIC\n SELECT (p).z AS m;\nEND
+arg | RETURN ((p).z || m)
+elem | BEGIN ATOMIC\n SELECT t.arr[1].z AS m\n    FROM t;\nEND
+sub | BEGIN ATOMIC\n SELECT (s.q).z AS m\n    FROM ( SELECT t.m AS q\n            FROM t) s\n   WHERE ((s.q).m > 0)\n   ORDER BY (s.q).z;\nEND
+star | BEGIN ATOMIC\n SELECT (t.m).m AS k,\n     (t.m).z AS m\n    FROM t;\nEND
+star2 | BEGIN ATOMIC\n SELECT (p).m AS k,\n     (p).z AS m,\n     1 AS q;\nEND
+star3 | BEGIN ATOMIC\n SELECT s.k,\n     s.m\n    FROM ( SELECT (t.m).m AS k,\n             (t.m).z AS m\n            FROM t) s;\nEND
+upd | BEGIN ATOMIC\n UPDATE t SET m.z = 'z'::text\n   WHERE ((t.m).z = 'x'::text)\n   RETURNING (t.m).z AS m;\nEND
+
+query
+SELECT f() AS f, elem() AS elem
+----
+f:text | elem:text
+z | y
+
+query
+SELECT * FROM star()
+----
+a:int4 | b:text
+5 | z
+
+query
+SELECT * FROM star3()
+----
+a:int4 | b:text
+5 | z
+
+query
+SELECT * FROM star2(ROW(1, 'b', 3)::c)
+----
+a:int4 | b:text | d:int4
+1 | b | 1
+
+statement error 2BP01 cannot drop column z of composite type c because other objects depend on it
+ALTER TYPE c DROP ATTRIBUTE z
+
+statement ok
+ALTER TYPE c DROP ATTRIBUTE z CASCADE
+
+query rowsort
+SELECT proname::text AS name FROM pg_proc WHERE pronamespace = 'public'::regnamespace
+----
+name:text
+
+statement ok
+DROP TABLE t; DROP TYPE c
+
+statement ok
+CREATE TYPE c AS (k int, m text); CREATE TABLE u (a int, m c, arr int[], ts timestamptz, s text, CHECK ((m).m <> 'q'), CHECK (arr[1] > 0), CHECK (ts AT TIME ZONE 'UTC' > '2000-01-01'), CHECK (s LIKE 'a%' ESCAPE s), g text GENERATED ALWAYS AS ((m).m) STORED)
+
+statement ok
+CREATE INDEX ui ON u (((m).m), (arr[2])) WHERE arr[1:2] IS NOT NULL; CREATE STATISTICS us ON a, ((m).m) FROM u; CREATE STATISTICS ut ON a, (arr[1]) FROM u
+
+statement ok
+ALTER TABLE u RENAME m TO m2; ALTER TABLE u RENAME arr TO arr2; ALTER TABLE u RENAME ts TO ts2; ALTER TABLE u RENAME s TO s2
+
+query rowsort
+SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conrelid = 'u'::regclass
+----
+def:text
+CHECK (((m2).m <> 'q'::text))
+CHECK ((arr2[1] > 0))
+CHECK (((ts2 AT TIME ZONE 'UTC'::text) > '2000-01-01 00:00:00'::timestamp without time zone))
+CHECK ((s2 ~~ like_escape('a%'::text, s2)))
+
+query rowsort
+SELECT pg_get_indexdef('ui'::regclass) AS def UNION ALL SELECT pg_get_statisticsobjdef(oid) FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef
+----
+def:text
+CREATE INDEX ui ON public.u USING btree (((m2).m), (arr2[2])) WHERE (arr2[1:2] IS NOT NULL)
+CREATE STATISTICS public.us ON a, ((m2).m) FROM u
+CREATE STATISTICS public.ut ON a, (arr2[1]) FROM u
+(m2).m
+
+query
+INSERT INTO u (a, m2, arr2, ts2) VALUES (1, '(1,y)', '{4,5}', '2020-01-01') RETURNING a, m2, arr2, g
+----
+a:int4 | m2:c | arr2:_int4 | g:text
+1 | (1,y) | {4,5} | y
+
+statement error 2BP01 cannot drop column m2 of table u because other objects depend on it
+ALTER TABLE u DROP m2
+
+statement ok
+ALTER TABLE u DROP m2 CASCADE; ALTER TABLE u DROP arr2
+
+query rowsort
+SELECT stxname::text AS name FROM pg_statistic_ext
+----
+name:text

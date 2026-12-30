@@ -1,0 +1,174 @@
+# RENAME CONSTRAINT of CHECK and NOT NULL constraints that partitions and children inherit (#528).
+
+statement ok
+CREATE TABLE p (id int NOT NULL) PARTITION BY RANGE (id)
+
+statement ok
+CREATE TABLE c PARTITION OF p FOR VALUES FROM (1) TO (10)
+
+statement ok
+CREATE TABLE d PARTITION OF p FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (id)
+
+statement ok
+CREATE TABLE d1 PARTITION OF d FOR VALUES FROM (10) TO (20)
+
+statement ok
+ALTER TABLE p RENAME CONSTRAINT p_id_not_null TO id_required
+
+statement error 42P16 cannot rename inherited constraint "id_required"
+ALTER TABLE d RENAME CONSTRAINT id_required TO nope
+
+statement error 42P16 inherited constraint "id_required" must be renamed in child tables too
+ALTER TABLE ONLY d RENAME CONSTRAINT id_required TO nope
+
+query
+SELECT conrelid::regclass AS rel, conname, conislocal, coninhcount FROM pg_constraint WHERE connamespace = current_schema()::regnamespace ORDER BY conrelid::regclass::text, conname
+----
+rel:regclass | conname:name | conislocal:bool | coninhcount:int2
+c | id_required | f | 1
+d | id_required | f | 1
+d1 | id_required | f | 1
+p | id_required | t | 0
+
+# A partition attached with its own name for the constraint.
+statement ok
+CREATE TABLE e (id int CONSTRAINT own NOT NULL)
+
+statement ok
+ALTER TABLE p ATTACH PARTITION e FOR VALUES FROM (20) TO (30)
+
+statement error 42704 constraint "id_required" for table "e" does not exist
+ALTER TABLE p RENAME CONSTRAINT id_required TO again
+
+query
+SELECT conrelid::regclass AS rel, conname, conislocal, coninhcount FROM pg_constraint WHERE connamespace = current_schema()::regnamespace ORDER BY conrelid::regclass::text, conname
+----
+rel:regclass | conname:name | conislocal:bool | coninhcount:int2
+c | id_required | f | 1
+d | id_required | f | 1
+d1 | id_required | f | 1
+e | own | f | 1
+p | id_required | t | 0
+
+statement ok
+DROP TABLE p
+
+# A child with two unrelated parents.
+statement ok
+CREATE TABLE a (x int CONSTRAINT z NOT NULL CONSTRAINT k CHECK (x > 0))
+
+statement ok
+CREATE TABLE b (x int CONSTRAINT z NOT NULL CONSTRAINT k CHECK (x > 0))
+
+statement ok
+CREATE TABLE ab () INHERITS (a, b)
+
+statement ok
+CREATE TABLE abc () INHERITS (ab)
+
+statement error 42P16 cannot rename inherited constraint "z"
+ALTER TABLE a RENAME CONSTRAINT z TO z2
+
+statement error 42P16 cannot rename inherited constraint "k"
+ALTER TABLE a RENAME CONSTRAINT k TO k2
+
+statement error 42P16 cannot rename inherited constraint "z"
+ALTER TABLE ab RENAME CONSTRAINT z TO z2
+
+statement error 42P16 inherited constraint "z" must be renamed in child tables too
+ALTER TABLE ONLY a RENAME CONSTRAINT z TO z2
+
+query
+SELECT conrelid::regclass AS rel, conname, conislocal, coninhcount FROM pg_constraint WHERE connamespace = current_schema()::regnamespace ORDER BY conrelid::regclass::text, conname
+----
+rel:regclass | conname:name | conislocal:bool | coninhcount:int2
+a | k | t | 0
+a | z | t | 0
+ab | k | f | 2
+ab | z | f | 2
+abc | k | f | 1
+abc | z | f | 1
+b | k | t | 0
+b | z | t | 0
+
+statement ok
+ALTER TABLE ab NO INHERIT b
+
+statement ok
+ALTER TABLE a RENAME CONSTRAINT z TO z2
+
+statement ok
+ALTER TABLE a RENAME CONSTRAINT k TO k2
+
+query
+SELECT conrelid::regclass AS rel, conname, conislocal, coninhcount FROM pg_constraint WHERE connamespace = current_schema()::regnamespace ORDER BY conrelid::regclass::text, conname
+----
+rel:regclass | conname:name | conislocal:bool | coninhcount:int2
+a | k2 | t | 0
+a | z2 | t | 0
+ab | k2 | f | 1
+ab | z2 | f | 1
+abc | k2 | f | 1
+abc | z2 | f | 1
+b | k | t | 0
+b | z | t | 0
+
+statement ok
+DROP TABLE a, b CASCADE
+
+# Two parents below the renamed table: every copy is renamed, once.
+statement ok
+CREATE TABLE t (x int CONSTRAINT z NOT NULL CONSTRAINT k CHECK (x > 0))
+
+statement ok
+CREATE TABLE l () INHERITS (t)
+
+statement ok
+CREATE TABLE r () INHERITS (t)
+
+statement ok
+CREATE TABLE lr () INHERITS (l, r)
+
+statement ok
+ALTER TABLE t RENAME CONSTRAINT z TO z2
+
+statement ok
+ALTER TABLE t RENAME CONSTRAINT k TO k2
+
+statement error 42P16 cannot rename inherited constraint "z2"
+ALTER TABLE l RENAME CONSTRAINT z2 TO z3
+
+query
+SELECT conrelid::regclass AS rel, conname, conislocal, coninhcount FROM pg_constraint WHERE connamespace = current_schema()::regnamespace ORDER BY conrelid::regclass::text, conname
+----
+rel:regclass | conname:name | conislocal:bool | coninhcount:int2
+l | k2 | f | 1
+l | z2 | f | 1
+lr | k2 | f | 2
+lr | z2 | f | 2
+r | k2 | f | 1
+r | z2 | f | 1
+t | k2 | t | 0
+t | z2 | t | 0
+
+# The children are renamed first: a name taken there is reported for the child.
+statement ok
+ALTER TABLE lr ADD CONSTRAINT taken CHECK (x < 100)
+
+statement ok
+ALTER TABLE t ADD CONSTRAINT taken2 CHECK (x < 100) NO INHERIT
+
+statement error 42710 constraint "taken" for relation "lr" already exists
+ALTER TABLE t RENAME CONSTRAINT z2 TO taken
+
+statement error 42710 constraint "taken2" for relation "t" already exists
+ALTER TABLE t RENAME CONSTRAINT k2 TO taken2
+
+statement error 42704 constraint "nosuch" for table "t" does not exist
+ALTER TABLE t RENAME CONSTRAINT nosuch TO other
+
+statement ok
+ALTER TABLE t RENAME CONSTRAINT taken2 TO own
+
+statement ok
+DROP TABLE t CASCADE

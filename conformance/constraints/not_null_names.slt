@@ -52,6 +52,33 @@ nnn_t | nnn_t_pkey | p
 nnn_ui | nnn_ui_a_not_null1 | n
 nnn_ui | nnn_uix | p
 
+# The name is taken by another constraint of the table itself (#531).
+statement ok
+CREATE TABLE nnn_own (id int, a int CONSTRAINT nnn_own_b_not_null NOT NULL, b int)
+
+statement ok
+ALTER TABLE nnn_own ADD PRIMARY KEY (id, b)
+
+statement ok
+CREATE TABLE nnn_only (id int, a int CONSTRAINT nnn_only_b_not_null NOT NULL, b int, CONSTRAINT nnn_only_b_not_null1 CHECK (a > 0))
+
+statement ok
+ALTER TABLE ONLY nnn_only ADD PRIMARY KEY (id, b)
+
+query
+SELECT conrelid::regclass, conname, contype, conkey FROM pg_constraint WHERE conrelid IN ('nnn_own'::regclass, 'nnn_only'::regclass) ORDER BY 1, 2
+----
+conrelid:regclass | conname:name | contype:char | conkey:_int2
+nnn_own | nnn_own_b_not_null | n | {2}
+nnn_own | nnn_own_b_not_null1 | n | {3}
+nnn_own | nnn_own_id_not_null | n | {1}
+nnn_own | nnn_own_pkey | p | {1,3}
+nnn_only | nnn_only_b_not_null | n | {2}
+nnn_only | nnn_only_b_not_null1 | c | {2}
+nnn_only | nnn_only_b_not_null2 | n | {3}
+nnn_only | nnn_only_id_not_null | n | {1}
+nnn_only | nnn_only_pkey | p | {1,3}
+
 # Before the key: the name is taken when the key asks for it.
 statement ok
 CREATE TABLE nnn_e (a int)

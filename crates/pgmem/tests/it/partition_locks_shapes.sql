@@ -147,6 +147,41 @@ SELECT * FROM s LEFT JOIN v USING (k) WHERE k = 'a'
 SELECT * FROM v LEFT JOIN s USING (k) WHERE k = 'a'
 SELECT * FROM v RIGHT JOIN s USING (k) WHERE k = 'a'
 SELECT * FROM v FULL JOIN w ON v.k = w.k WHERE COALESCE(v.k, w.k) = 'a'
+SELECT * FROM v FULL JOIN w ON v.k = w.k WHERE COALESCE(v.k, w.k)::text = 'a'
+SELECT * FROM v FULL JOIN w ON v.k = w.k WHERE COALESCE(v.k::text, w.k::text) = 'a'
+SELECT * FROM v FULL JOIN w ON v.k = w.k WHERE COALESCE(v.k::text, w.k) = 'a'
+SELECT * FROM v FULL JOIN w ON v.k = w.k WHERE COALESCE(v.k, w.k::text) = 'a'
+SELECT * FROM v FULL JOIN w ON v.k::text = w.k::text WHERE COALESCE(v.k, w.k) = 'a'
+SELECT * FROM v FULL JOIN s ON v.k = s.k WHERE COALESCE(v.k, s.k) = 'a'
+SELECT * FROM v FULL JOIN s ON v.k = s.k WHERE COALESCE(v.k::text, s.k) = 'a'
+SELECT * FROM s FULL JOIN v ON v.k = s.k WHERE COALESCE(s.k, v.k) = 'a'
+SELECT * FROM v FULL JOIN s USING (k) WHERE k = $1 | a
+SELECT * FROM (v FULL JOIN w USING (k)) LEFT JOIN s USING (k) WHERE k = 'a'
+SELECT * FROM (v FULL JOIN w USING (k)) JOIN s USING (k) WHERE k = 'a'
+SELECT * FROM s JOIN (v FULL JOIN w USING (k)) USING (k) WHERE k = 'a'
+SELECT * FROM s LEFT JOIN (v FULL JOIN w USING (k)) USING (k) WHERE k = 'a'
+SELECT * FROM (v FULL JOIN w USING (k)) FULL JOIN s USING (k) WHERE k = 'a'
+SELECT * FROM (s FULL JOIN v USING (k)) FULL JOIN w USING (k) WHERE k = 'a'
+SELECT * FROM s FULL JOIN (v FULL JOIN w USING (k)) USING (k) WHERE k = 'a'
+SELECT * FROM s FULL JOIN (v JOIN w USING (k)) USING (k) WHERE k = 'a'
+SELECT * FROM (v JOIN s USING (k)) FULL JOIN w USING (k) WHERE k = 'a'
+SELECT * FROM (v LEFT JOIN s USING (k)) FULL JOIN w USING (k) WHERE k = 'a'
+SELECT * FROM (s LEFT JOIN v USING (k)) FULL JOIN w USING (k) WHERE k = 'a'
+SELECT * FROM (v RIGHT JOIN s USING (k)) FULL JOIN w USING (k) WHERE k = 'a'
+SELECT * FROM v JOIN s USING (k) WHERE k = 'a'
+SELECT * FROM x FULL JOIN v USING (k) WHERE k = 'a'
+SELECT * FROM v FULL JOIN x USING (k) WHERE k = 'a'
+SELECT * FROM v FULL JOIN w USING (k) WHERE k = 'a' AND v.k = 'a'
+SELECT * FROM d FULL JOIN km USING (k) WHERE k = 2
+SELECT * FROM km FULL JOIN d USING (k) WHERE k = $1 | 2
+SELECT * FROM d FULL JOIN km ON d.k = km.k WHERE COALESCE(d.k, km.k) = 2
+SELECT * FROM d FULL JOIN km ON d.k = km.k WHERE COALESCE(d.k::int, km.k) = 2
+SELECT * FROM km FULL JOIN t USING (k) WHERE k = 2
+SELECT * FROM t FULL JOIN km USING (k) WHERE k = 2
+SELECT * FROM (d FULL JOIN km USING (k)) LEFT JOIN t USING (k) WHERE k = 2
+SELECT * FROM (d FULL JOIN km USING (k)) FULL JOIN t USING (k) WHERE k = 2
+SELECT * FROM t FULL JOIN (d FULL JOIN km USING (k)) USING (k) WHERE k = 2
+SELECT * FROM d LEFT JOIN km USING (k) WHERE k = 2
 -- int and numeric
 SELECT * FROM t JOIN n USING (k) WHERE k = 2
 SELECT * FROM t LEFT JOIN n USING (k) WHERE k = 2
@@ -419,3 +454,356 @@ SELECT b FROM xs WHERE a / 4 = 3
 SELECT b FROM xs WHERE a % 4 = 1 AND (a % 4 = 2 OR a / 4 = 0)
 SELECT b FROM xs WHERE a % 4 = 2 OR a / 4 = 0
 DELETE FROM xs WHERE a % 4 = 1 AND a / 4 = 3 RETURNING b
+-- Keys that cast a domain to its base type
+SELECT * FROM de WHERE k::int % 4 = 2
+SELECT * FROM de WHERE k % 4 = 2
+SELECT * FROM de WHERE k::int % 4 = $1 | 2
+UPDATE de SET v = 9 WHERE k::int % 4 = 2
+DELETE FROM de WHERE k::int % 4 = 2
+SELECT * FROM t JOIN de ON t.k = de.k::int % 4 WHERE t.k = 2
+SELECT * FROM dr WHERE abs(k::int) = 2
+SELECT * FROM dr WHERE abs(k) = 2
+SELECT * FROM dr WHERE abs(k::int) < 2
+DELETE FROM dr WHERE abs(k::int) = 2
+SELECT * FROM dk WHERE k::int = 2
+SELECT * FROM dk WHERE k = 2
+SELECT * FROM dk WHERE k::int > 1
+SELECT * FROM dk WHERE k > 1
+SELECT * FROM dk WHERE k::int IN (1, 2)
+DELETE FROM dk WHERE k::int = 2
+SELECT * FROM t JOIN dk ON t.k = dk.k WHERE t.k = 2
+SELECT * FROM t JOIN dk ON t.k = dk.k::int WHERE t.k = 2
+SELECT * FROM km WHERE k::int = 2
+SELECT * FROM km WHERE k::int > 1
+SELECT * FROM km WHERE k::int = $1 | 2
+DELETE FROM km WHERE k::int = 2
+SELECT * FROM t JOIN km ON t.k = km.k::int WHERE t.k = 2
+SELECT * FROM dk WHERE k IS NULL
+SELECT * FROM vk WHERE k = 'a'
+SELECT * FROM vk WHERE k::text = 'a'
+SELECT * FROM vk WHERE k::text = $1 | a
+SELECT * FROM vk WHERE k::text IS NULL
+DELETE FROM vk WHERE k::text = 'a'
+-- Keys that cast a column to its own type, or a domain over text to text
+SELECT * FROM tk WHERE k = 'a'
+SELECT * FROM tk WHERE k::text = 'a'
+SELECT * FROM tk WHERE k::text = $1 | a
+DELETE FROM tk WHERE k = 'a'
+SELECT * FROM tk WHERE k IS NULL
+SELECT * FROM ck WHERE k = 'a'
+SELECT * FROM ck WHERE k::varchar = 'a'
+SELECT * FROM ck WHERE k::text = 'a'
+SELECT * FROM ck WHERE k::varchar = $1 | a
+DELETE FROM ck WHERE k = 'a'
+SELECT * FROM ck WHERE k IS NULL
+SELECT * FROM ik WHERE k = 1
+SELECT * FROM ik WHERE k::int = 1
+SELECT * FROM ik WHERE k::int = $1 | 1
+DELETE FROM ik WHERE k = 1
+SELECT * FROM ik WHERE k IS NULL
+SELECT * FROM tl WHERE lower(k) = 'a'
+SELECT * FROM tl WHERE lower(k::text) = 'a'
+SELECT * FROM tl WHERE lower(k::text) = $1 | a
+DELETE FROM tl WHERE lower(k) = 'a'
+SELECT * FROM tl WHERE lower(k) IS NULL
+SELECT * FROM cl WHERE lower(k) = 'a'
+SELECT * FROM cl WHERE lower(k::varchar) = 'a'
+SELECT * FROM cl WHERE lower(k::text) = 'a'
+SELECT * FROM cl WHERE lower(k::varchar) = $1 | a
+DELETE FROM cl WHERE lower(k) = 'a'
+SELECT * FROM cl WHERE lower(k) IS NULL
+SELECT * FROM ie WHERE k % 4 = 1
+SELECT * FROM ie WHERE k::int % 4 = 1
+SELECT * FROM ie WHERE k::int % 4 = $1 | 1
+DELETE FROM ie WHERE k % 4 = 1
+SELECT * FROM ie WHERE k % 4 IS NULL
+SELECT * FROM xk WHERE k = 'a'
+SELECT * FROM xk WHERE k::text = 'a'
+SELECT * FROM xk WHERE k::text = $1 | a
+DELETE FROM xk WHERE k = 'a'
+SELECT * FROM xk WHERE k IS NULL
+SELECT * FROM xe WHERE lower(k) = 'a'
+SELECT * FROM xe WHERE lower(k::text) = 'a'
+SELECT * FROM xe WHERE lower(k::text) = $1 | a
+DELETE FROM xe WHERE lower(k) = 'a'
+SELECT * FROM xe WHERE lower(k) IS NULL
+-- Keys with a type modifier, and casts that drop it
+SELECT * FROM na WHERE k = 1
+SELECT * FROM na WHERE k::numeric = 1
+SELECT * FROM na WHERE k::numeric(10,2) = 1
+SELECT * FROM na WHERE k::numeric > 1
+SELECT * FROM na WHERE k::numeric IN (1, 2)
+SELECT * FROM na WHERE k::numeric IS NULL
+SELECT * FROM na WHERE k::numeric = $1 | 1
+DELETE FROM na WHERE k::numeric = 1
+SELECT * FROM nk WHERE k = 1
+SELECT * FROM nk WHERE k::numeric = 1
+SELECT * FROM nk WHERE k::numeric(10,2) = 1
+SELECT * FROM nk WHERE k::numeric > 1
+SELECT * FROM nk WHERE k::numeric IN (1, 2)
+SELECT * FROM nk WHERE k::numeric IS NULL
+SELECT * FROM nk WHERE k::numeric = $1 | 1
+DELETE FROM nk WHERE k::numeric = 1
+SELECT * FROM ns WHERE k = 1
+SELECT * FROM ns WHERE k::numeric = 1
+SELECT * FROM ns WHERE k::numeric(10,2) = 1
+SELECT * FROM ns WHERE k::numeric > 1
+SELECT * FROM ns WHERE k::numeric IN (1, 2)
+SELECT * FROM ns WHERE k::numeric IS NULL
+SELECT * FROM ns WHERE k::numeric = $1 | 1
+DELETE FROM ns WHERE k::numeric = 1
+SELECT * FROM nm WHERE k % 4 = 1
+SELECT * FROM nm WHERE k::numeric % 4 = 1
+SELECT * FROM nm WHERE k::numeric(10,2) % 4 = 1
+SELECT * FROM nm WHERE k % 4 IS NULL
+DELETE FROM nm WHERE k::numeric % 4 = 1
+SELECT * FROM no WHERE k % 4 = 1
+SELECT * FROM no WHERE k::numeric % 4 = 1
+SELECT * FROM no WHERE k::numeric(10,2) % 4 = 1
+SELECT * FROM no WHERE k % 4 IS NULL
+DELETE FROM no WHERE k::numeric % 4 = 1
+SELECT * FROM va WHERE k = 'a'
+SELECT * FROM va WHERE k::varchar = 'a'
+SELECT * FROM va WHERE k::text = 'a'
+SELECT * FROM va WHERE k::varchar(10) = 'a'
+SELECT * FROM va WHERE k::varchar IS NULL
+SELECT * FROM vb WHERE k = 'a'
+SELECT * FROM vb WHERE k::varchar = 'a'
+SELECT * FROM vb WHERE k::text = 'a'
+SELECT * FROM vb WHERE k::varchar(10) = 'a'
+SELECT * FROM vb WHERE k::varchar IS NULL
+SELECT * FROM vc WHERE k = 'a'
+SELECT * FROM vc WHERE k::varchar = 'a'
+SELECT * FROM vc WHERE k::text = 'a'
+SELECT * FROM vc WHERE k::varchar(10) = 'a'
+SELECT * FROM vc WHERE k::varchar IS NULL
+SELECT * FROM ve WHERE lower(k) = 'a'
+SELECT * FROM ve WHERE lower(k::varchar) = 'a'
+SELECT * FROM ve WHERE lower(k::text) = 'a'
+SELECT * FROM vf WHERE lower(k) = 'a'
+SELECT * FROM vf WHERE lower(k::varchar) = 'a'
+SELECT * FROM vf WHERE lower(k::text) = 'a'
+SELECT * FROM vg WHERE coalesce(k, 'a') = 'b'
+SELECT * FROM vg WHERE coalesce(k::varchar, 'a') = 'b'
+SELECT * FROM vg WHERE coalesce(k::text, 'a') = 'b'
+SELECT * FROM vh WHERE coalesce(k, 'a') = 'b'
+SELECT * FROM vh WHERE coalesce(k::varchar, 'a') = 'b'
+SELECT * FROM vh WHERE coalesce(k::text, 'a') = 'b'
+SELECT * FROM di WHERE (k IS NULL)::int = 1
+SELECT * FROM di WHERE (k::int IS NULL)::int = 1
+SELECT * FROM na FULL JOIN nb USING (k) WHERE k = 1
+SELECT * FROM na LEFT JOIN nb USING (k) WHERE k = 1
+SELECT * FROM na RIGHT JOIN nb USING (k) WHERE k = 1
+SELECT * FROM na JOIN nb USING (k) WHERE k = 1
+SELECT * FROM na FULL JOIN nb ON na.k = nb.k WHERE COALESCE(na.k, nb.k) = 1
+SELECT * FROM na LEFT JOIN nb ON na.k = nb.k WHERE na.k::numeric = 1
+SELECT * FROM na JOIN nb ON na.k = nb.k WHERE na.k::numeric = 1
+SELECT * FROM nb FULL JOIN na USING (k) WHERE k = 1
+SELECT * FROM nb LEFT JOIN na USING (k) WHERE k = 1
+SELECT * FROM nb RIGHT JOIN na USING (k) WHERE k = 1
+SELECT * FROM nb JOIN na USING (k) WHERE k = 1
+SELECT * FROM nb FULL JOIN na ON nb.k = na.k WHERE COALESCE(nb.k, na.k) = 1
+SELECT * FROM nb LEFT JOIN na ON nb.k = na.k WHERE nb.k::numeric = 1
+SELECT * FROM nb JOIN na ON nb.k = na.k WHERE nb.k::numeric = 1
+SELECT * FROM na FULL JOIN nc USING (k) WHERE k = 1
+SELECT * FROM na LEFT JOIN nc USING (k) WHERE k = 1
+SELECT * FROM na RIGHT JOIN nc USING (k) WHERE k = 1
+SELECT * FROM na JOIN nc USING (k) WHERE k = 1
+SELECT * FROM na FULL JOIN nc ON na.k = nc.k WHERE COALESCE(na.k, nc.k) = 1
+SELECT * FROM na LEFT JOIN nc ON na.k = nc.k WHERE na.k::numeric = 1
+SELECT * FROM na JOIN nc ON na.k = nc.k WHERE na.k::numeric = 1
+SELECT * FROM na FULL JOIN ne USING (k) WHERE k = 1
+SELECT * FROM na LEFT JOIN ne USING (k) WHERE k = 1
+SELECT * FROM na RIGHT JOIN ne USING (k) WHERE k = 1
+SELECT * FROM na JOIN ne USING (k) WHERE k = 1
+SELECT * FROM na FULL JOIN ne ON na.k = ne.k WHERE COALESCE(na.k, ne.k) = 1
+SELECT * FROM na LEFT JOIN ne ON na.k = ne.k WHERE na.k::numeric = 1
+SELECT * FROM na JOIN ne ON na.k = ne.k WHERE na.k::numeric = 1
+SELECT * FROM na FULL JOIN nb ON na.k = nb.k WHERE COALESCE(na.k::numeric, nb.k) = 1
+SELECT * FROM na FULL JOIN nb ON na.k::numeric = nb.k WHERE COALESCE(na.k::numeric, nb.k) = 1
+SELECT * FROM na FULL JOIN nb ON na.k::numeric = nb.k WHERE COALESCE(na.k, nb.k) = 1
+SELECT * FROM (na FULL JOIN ne USING (k)) FULL JOIN nb USING (k) WHERE k = 1
+SELECT * FROM (na FULL JOIN ne USING (k)) LEFT JOIN nb USING (k) WHERE k = 1
+SELECT * FROM nb FULL JOIN (na FULL JOIN ne USING (k)) USING (k) WHERE k = 1
+SELECT * FROM (na JOIN nb USING (k)) FULL JOIN ne USING (k) WHERE k = 1
+SELECT * FROM (na LEFT JOIN nb USING (k)) LEFT JOIN ne USING (k) WHERE k = 1
+SELECT * FROM s FULL JOIN va USING (k) WHERE k = 'a'
+SELECT * FROM va FULL JOIN v USING (k) WHERE k = 'a'
+SELECT * FROM va LEFT JOIN v USING (k) WHERE k = 'a'
+SELECT * FROM va LEFT JOIN v ON va.k = v.k WHERE va.k::varchar = 'a'
+SELECT * FROM v JOIN va USING (k) WHERE k = 'a'
+-- Other casts found by comparing generated keys and conditions
+SELECT * FROM t FULL JOIN b ON t.k = b.k WHERE COALESCE(t.k, b.k) = 2
+SELECT * FROM b FULL JOIN t ON b.k = t.k WHERE COALESCE(b.k, t.k) = 2
+SELECT * FROM km FULL JOIN b ON km.k = b.k WHERE COALESCE(km.k, b.k) = 2
+SELECT * FROM t FULL JOIN km ON t.k = km.k WHERE COALESCE(t.k, km.k) = 2
+SELECT * FROM t JOIN na USING (k) WHERE k = 1
+SELECT * FROM km JOIN na USING (k) WHERE k = 1
+SELECT * FROM na JOIN t USING (k) WHERE k = 1
+SELECT * FROM s WHERE k::varchar = 'a'
+SELECT * FROM s WHERE k::varchar IS NULL
+SELECT * FROM tl WHERE lower(k::varchar) = 'a'
+SELECT * FROM s LEFT JOIN v ON s.k = v.k WHERE s.k::varchar = 'a'
+SELECT * FROM dc WHERE coalesce(k, 'b') = 'a'
+SELECT * FROM dc WHERE coalesce(k::text, 'b') = 'a'
+SELECT * FROM tv WHERE k::varchar = 'a'
+SELECT * FROM tv WHERE k = 'a'
+-- Casts within expressions: the type the column is taken as decides
+SELECT * FROM ya WHERE floor(k) = 2
+SELECT * FROM ya WHERE floor(k::int) = 2
+SELECT * FROM ya WHERE floor(k::int::int4) = 2
+DELETE FROM ya WHERE floor(k) = 2
+SELECT * FROM ya WHERE floor(k::int) = $1 | 2
+SELECT * FROM t JOIN ya ON t.k = floor(ya.k) WHERE t.k = 2
+SELECT * FROM yb WHERE floor(k) = 2
+SELECT * FROM yb WHERE floor(k::int) = 2
+SELECT * FROM yc WHERE k * 1.0 = 2
+SELECT * FROM yc WHERE k::int * 1.0 = 2
+SELECT * FROM yd WHERE k % 4::bigint = 2
+SELECT * FROM yd WHERE k::int % 4::bigint = 2
+SELECT * FROM ye WHERE k::bigint = 2
+SELECT * FROM ye WHERE k::int::bigint = 2
+SELECT * FROM yf WHERE nullif(k, '') = 'a'
+SELECT * FROM yf WHERE nullif(k::text, '') = 'a'
+SELECT * FROM yf WHERE nullif(k::varchar, '') = 'a'
+UPDATE yf SET v = 9 WHERE nullif(k, '') = 'a'
+SELECT * FROM yf WHERE nullif(k, '') IS NULL
+SELECT * FROM yg WHERE coalesce(t, k) = 'a'
+SELECT * FROM yg WHERE coalesce(t, k::text) = 'a'
+SELECT * FROM yg WHERE coalesce(k, t) = 'a'
+SELECT * FROM yh WHERE greatest(t, k) = 'a'
+SELECT * FROM yh WHERE greatest(t, k::text) = 'a'
+SELECT * FROM yi WHERE coalesce(k, u) = 'a'
+SELECT * FROM yi WHERE coalesce(k::text, u) = 'a'
+SELECT * FROM yi WHERE coalesce(k, u::text) = 'a'
+SELECT * FROM yi WHERE coalesce(k::text, u::text) = 'a'
+SELECT * FROM yj WHERE num_nulls(k, u) = 1
+SELECT * FROM yj WHERE num_nulls(k::text, u) = 1
+SELECT * FROM yk WHERE k COLLATE "C" = 'a'
+SELECT * FROM yk WHERE k::text COLLATE "C" = 'a'
+SELECT * FROM yl WHERE k COLLATE "C" = 'a'
+SELECT * FROM yl WHERE k::text COLLATE "C" = 'a'
+SELECT * FROM ym WHERE (CASE WHEN v > 0 THEN k END) = 'a'
+SELECT * FROM ym WHERE (CASE WHEN v > 0 THEN k::text END) = 'a'
+SELECT * FROM yn WHERE nullif(k, c) = 'a'
+SELECT * FROM yn WHERE nullif(k::text, c) = 'a'
+SELECT * FROM yn WHERE nullif(k::varchar, c) = 'a'
+SELECT * FROM yo WHERE k::int = 2
+SELECT * FROM yo WHERE k::text::int = 2
+SELECT * FROM yp WHERE coalesce(k, 9) = 2
+SELECT * FROM yp WHERE coalesce(k::int, 9) = 2
+-- Keys that are an AND or OR: whole as an operand of =ANY, IN with several values, <, <=, >, >= and BETWEEN,
+-- taken apart as a condition, = and <> with a constant and IN with one value included
+SELECT * FROM za WHERE (a > 1 AND b > 1) = ANY ('{t}')
+SELECT * FROM za WHERE (a > 1 AND b > 1) = ANY (ARRAY[true])
+SELECT * FROM za WHERE (a > 1 AND b > 1) = ANY ($1) | {t}
+SELECT * FROM za WHERE (a > 1 AND b > 1) = ANY ('{t,f}')
+SELECT * FROM za WHERE (a > 1 AND b > 1) <> ALL ('{t}')
+SELECT * FROM za WHERE NOT (a > 1 AND b > 1) = ANY ('{t}')
+SELECT * FROM za WHERE (a > 1 AND b > 1) IN (true, true)
+SELECT * FROM za WHERE (a > 1 AND b > 1) IN (true, false)
+SELECT * FROM za WHERE (a > 1 AND b > 1) NOT IN (true, true)
+SELECT * FROM za WHERE (a > 1 AND b > 1) IN (true, NULL)
+SELECT * FROM za WHERE (a > 1 AND b > 1) > false
+SELECT * FROM za WHERE (a > 1 AND b > 1) >= true
+SELECT * FROM za WHERE (a > 1 AND b > 1) < true
+SELECT * FROM za WHERE (a > 1 AND b > 1) <= false
+SELECT * FROM za WHERE false < (a > 1 AND b > 1)
+SELECT * FROM za WHERE true > (a > 1 AND b > 1)
+SELECT * FROM za WHERE NOT (a > 1 AND b > 1) > false
+SELECT * FROM za WHERE (a > 1 AND b > 1) > $1 | f
+SELECT * FROM za WHERE (a > 1 AND b > 1) BETWEEN true AND true
+SELECT * FROM za WHERE (a > 1 AND b > 1) NOT BETWEEN true AND true
+SELECT * FROM za WHERE (a > 1 AND b > 1) BETWEEN SYMMETRIC true AND false
+SELECT * FROM za WHERE (a > 1 AND b > 1) IS NULL AND (a > 1 AND b > 1) > false
+SELECT * FROM za WHERE (a > 1 AND b > 1)
+SELECT * FROM za WHERE NOT (a > 1 AND b > 1)
+SELECT * FROM za WHERE (a > 1 AND b > 1) = true
+SELECT * FROM za WHERE (a > 1 AND b > 1) = false
+SELECT * FROM za WHERE (a > 1 AND b > 1) <> true
+SELECT * FROM za WHERE true = (a > 1 AND b > 1)
+SELECT * FROM za WHERE (a > 1 AND b > 1) = $1 | t
+SELECT * FROM za WHERE (a > 1 AND b > 1) IN (true)
+SELECT * FROM za WHERE (a > 1 AND b > 1) NOT IN (true)
+SELECT * FROM za WHERE (a > 1 AND b > 1) IS TRUE
+SELECT * FROM za WHERE (a > 1 AND b > 1) IS NOT TRUE
+SELECT * FROM za WHERE (a > 1 AND b > 1) IS FALSE
+SELECT * FROM za WHERE (a > 1 AND b > 1) IS NULL
+SELECT * FROM za WHERE (a > 1 AND b > 1) IS NOT NULL
+SELECT * FROM za WHERE (a > 1 AND b > 1) IS UNKNOWN
+SELECT * FROM za WHERE (a > 1 AND b > 1) IS NOT UNKNOWN
+SELECT * FROM za WHERE (a > 1 AND b > 1) = NULL
+SELECT * FROM za WHERE (a > 1 AND b > 1) IS NOT DISTINCT FROM true
+SELECT * FROM za WHERE (a > 1 AND b > 1) IN (true) AND (a > 1 AND b > 1) >= true
+SELECT * FROM za WHERE (a > 1 AND b > 1) = ANY ('{t}') OR (a > 1 AND b > 1) IS NULL
+DELETE FROM za WHERE (a > 1 AND b > 1) = ANY ('{t}')
+UPDATE za SET b = b WHERE (a > 1 AND b > 1) > false
+SELECT * FROM zo WHERE (a > 1 OR b > 1) = ANY ('{t}')
+SELECT * FROM zo WHERE (a > 1 OR b > 1) = ANY (ARRAY[true])
+SELECT * FROM zo WHERE (a > 1 OR b > 1) = ANY ($1) | {t}
+SELECT * FROM zo WHERE (a > 1 OR b > 1) = ANY ('{t,f}')
+SELECT * FROM zo WHERE (a > 1 OR b > 1) <> ALL ('{t}')
+SELECT * FROM zo WHERE NOT (a > 1 OR b > 1) = ANY ('{t}')
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IN (true, true)
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IN (true, false)
+SELECT * FROM zo WHERE (a > 1 OR b > 1) NOT IN (true, true)
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IN (true, NULL)
+SELECT * FROM zo WHERE (a > 1 OR b > 1) > false
+SELECT * FROM zo WHERE (a > 1 OR b > 1) >= true
+SELECT * FROM zo WHERE (a > 1 OR b > 1) < true
+SELECT * FROM zo WHERE (a > 1 OR b > 1) <= false
+SELECT * FROM zo WHERE false < (a > 1 OR b > 1)
+SELECT * FROM zo WHERE true > (a > 1 OR b > 1)
+SELECT * FROM zo WHERE NOT (a > 1 OR b > 1) > false
+SELECT * FROM zo WHERE (a > 1 OR b > 1) > $1 | f
+SELECT * FROM zo WHERE (a > 1 OR b > 1) BETWEEN true AND true
+SELECT * FROM zo WHERE (a > 1 OR b > 1) NOT BETWEEN true AND true
+SELECT * FROM zo WHERE (a > 1 OR b > 1) BETWEEN SYMMETRIC true AND false
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IS NULL AND (a > 1 OR b > 1) > false
+SELECT * FROM zo WHERE (a > 1 OR b > 1)
+SELECT * FROM zo WHERE NOT (a > 1 OR b > 1)
+SELECT * FROM zo WHERE (a > 1 OR b > 1) = true
+SELECT * FROM zo WHERE (a > 1 OR b > 1) = false
+SELECT * FROM zo WHERE (a > 1 OR b > 1) <> true
+SELECT * FROM zo WHERE true = (a > 1 OR b > 1)
+SELECT * FROM zo WHERE (a > 1 OR b > 1) = $1 | t
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IN (true)
+SELECT * FROM zo WHERE (a > 1 OR b > 1) NOT IN (true)
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IS TRUE
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IS NOT TRUE
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IS FALSE
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IS NULL
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IS NOT NULL
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IS UNKNOWN
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IS NOT UNKNOWN
+SELECT * FROM zo WHERE (a > 1 OR b > 1) = NULL
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IS NOT DISTINCT FROM true
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IN (true) AND (a > 1 OR b > 1) >= true
+SELECT * FROM zo WHERE (a > 1 OR b > 1) = ANY ('{t}') OR (a > 1 OR b > 1) IS NULL
+DELETE FROM zo WHERE (a > 1 OR b > 1) = ANY ('{t}')
+UPDATE zo SET b = b WHERE (a > 1 OR b > 1) > false
+SELECT * FROM zr WHERE (a > 1 AND b > 1) = ANY ('{t}')
+SELECT * FROM zr WHERE (a > 1 AND b > 1) IN (true, true)
+SELECT * FROM zr WHERE (a > 1 AND b > 1) > false
+SELECT * FROM zr WHERE (a > 1 AND b > 1) < true
+SELECT * FROM zr WHERE (a > 1 AND b > 1) BETWEEN true AND true
+SELECT * FROM zr WHERE (a > 1 AND b > 1) = true
+SELECT * FROM zr WHERE (a > 1 AND b > 1) IN (true)
+SELECT * FROM zr WHERE (a > 1 AND b > 1) IS TRUE
+SELECT * FROM zr WHERE (a > 1 AND b > 1) IS NULL
+DELETE FROM zr WHERE (a > 1 AND b > 1) = ANY ('{t}')
+UPDATE zr SET b = b WHERE (a > 1 AND b > 1) > false
+SELECT * FROM zm WHERE (a > 1 OR b > 1) = ANY ('{t}')
+SELECT * FROM zm WHERE (a > 1 OR b > 1) IN (true, true)
+SELECT * FROM zm WHERE (a > 1 OR b > 1) > false
+SELECT * FROM zm WHERE (a > 1 OR b > 1) < true
+SELECT * FROM zm WHERE (a > 1 OR b > 1) BETWEEN true AND true
+SELECT * FROM zm WHERE (a > 1 OR b > 1) = true
+SELECT * FROM zm WHERE (a > 1 OR b > 1) IN (true)
+SELECT * FROM zm WHERE (a > 1 OR b > 1) IS TRUE
+SELECT * FROM zm WHERE (a > 1 OR b > 1) IS NULL
+DELETE FROM zm WHERE (a > 1 OR b > 1) = ANY ('{t}')
+UPDATE zm SET b = b WHERE (a > 1 OR b > 1) > false
+SELECT * FROM za x JOIN zo y ON (x.a > 1 AND x.b > 1) = (y.a > 1 OR y.b > 1) WHERE (x.a > 1 AND x.b > 1) = true
+SELECT * FROM za x JOIN zo y ON (x.a > 1 AND x.b > 1) = (y.a > 1 OR y.b > 1) WHERE (x.a > 1 AND x.b > 1) = ANY ('{t}')
+SELECT * FROM za x JOIN zo y ON x.a = y.a WHERE (x.a > 1 AND x.b > 1) >= true AND (y.a > 1 OR y.b > 1) IN (true, true)

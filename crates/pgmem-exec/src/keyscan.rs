@@ -32,19 +32,21 @@ use std::collections::HashMap;
 const MAX_KEYS: usize = 256;
 
 /// Whether every stored value of `col` equal (by `=`) to `v` has `v`'s group key, so an
-/// index lookup finds every row `col = v` accepts.
+/// index lookup finds every row `col = v` accepts. A numeric's group key leaves out trailing zeros
+/// (`1.0 = 1.00`), and `=` on text compares bytes whatever the collation ([`crate::collation`]).
 pub(crate) fn keyed_alike(col: &ColumnDef, v: &Value) -> bool {
-    match (&col.ty, v) {
+    matches!(
+        (&col.ty, v),
         (Type::Int2 | Type::Int4 | Type::Int8, Value::Int2(_) | Value::Int4(_) | Value::Int8(_))
-        | (Type::Uuid, Value::Uuid(_))
-        | (Type::Bool, Value::Bool(_))
-        | (Type::Date, Value::Date(_))
-        | (Type::Timestamp, Value::Timestamp(_))
-        | (Type::Timestamptz, Value::Timestamptz(_))
-        | (Type::Bytea, Value::Bytea(_)) => true,
-        (Type::Text | Type::Varchar, Value::Text(_)) => col.collation.is_none(),
-        _ => false,
-    }
+            | (Type::Uuid, Value::Uuid(_))
+            | (Type::Bool, Value::Bool(_))
+            | (Type::Date, Value::Date(_))
+            | (Type::Timestamp, Value::Timestamp(_))
+            | (Type::Timestamptz, Value::Timestamptz(_))
+            | (Type::Bytea, Value::Bytea(_))
+            | (Type::Numeric, Value::Numeric(_))
+            | (Type::Text | Type::Varchar, Value::Text(_))
+    )
 }
 
 /// A [`Rel::Scan`].
@@ -81,7 +83,11 @@ impl<'a> Scan<'a> {
         // partition's); an inheritance parent's are its own and its children's.
         let stored = crate::partition::scan(ctx.txn, self.table)
             .or_else(|| if self.inherit { crate::inherit::scan(ctx.txn, self.table) } else { None })
-            .unwrap_or_else(|| ctx.txn.scan(self.table).into_iter().map(|(id, r)| (self.table, id, r)).collect());
+            .unwrap_or_else(|| {
+                let rows = ctx.txn.scan(self.table);
+                ctx.txn.count_seq_scan(self.table, rows.len());
+                rows.into_iter().map(|(id, r)| (self.table, id, r)).collect()
+            });
         self.output(stored)
     }
 
@@ -148,11 +154,15 @@ impl<'a> Scan<'a> {
         let catalog = txn.catalog();
         let root = catalog.table_by_oid(self.table)?;
         let slots: Vec<usize> = cols.iter().map(|c| self.slots.get(*c).copied()).collect::<Option<_>>()?;
+        let partitioned = catalog.is_partitioned(self.table);
         let rows_of = |def: &TableDef, slots: &[usize]| {
             let mut rows: Vec<(RowId, Row)> = keys.iter().flat_map(|k| txn.lookup(def, slots, k)).collect();
             if keys.len() > 1 {
                 rows.sort_by_key(|(id, _)| *id);
                 rows.dedup_by_key(|(id, _)| *id);
+            }
+            if def.oid == root.oid || self.inherit && !partitioned || txn.has_lock_on(def.oid) {
+                crate::scan_counts::count_lookups(txn, def, slots, 1, rows.len());
             }
             rows
         };
@@ -167,7 +177,7 @@ impl<'a> Scan<'a> {
             }
             Some(())
         };
-        if catalog.is_partitioned(self.table) {
+        if partitioned {
             below(catalog.partition_leaves(self.table), &mut out)?;
         } else {
             out.extend(rows_of(root, &slots).into_iter().map(|(id, r)| (self.table, id, r)));
@@ -391,4 +401,4 @@ pub(crate) fn joined(scan: &Scan, left: &[Row], keys: &[(usize, &Expr)], ctx: &E
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

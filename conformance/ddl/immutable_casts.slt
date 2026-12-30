@@ -1,0 +1,172 @@
+# Conversions of extension types and those of CREATE CAST, where only immutable functions may be called.
+
+statement ok
+create extension citext
+
+statement ok
+create extension hstore
+
+statement ok
+create table u(email citext, emails citext[], h hstore, s text, a text[], b bpchar(4), f boolean, i inet, n int, d date)
+
+statement ok
+create index c1 on u (lower(email::text))
+
+statement ok
+create index c2 on u ((email::varchar)) where email::text <> 'a'
+
+statement ok
+create index c3 on u ((email::bpchar))
+
+statement ok
+create index c4 on u ((s::citext), (b::citext))
+
+statement ok
+create index c6 on u ((emails::text[]))
+
+statement error 42P17 functions in index expression must be marked IMMUTABLE
+create index c7 on u ((emails::text))
+
+statement ok
+create index c10 on u ((email || 'x'::text))
+
+statement ok
+create index c11 on u ((a::citext[]))
+
+statement ok
+create index c12 on u ((email::name))
+
+statement ok
+create table g1(email citext, l text generated always as (lower(email::text)) stored)
+
+statement ok
+insert into g1 values ('ABC')
+
+query rowsort
+select * from g1
+----
+email:citext | l:text
+ABC | abc
+
+statement ok
+create index h1 on u ((h::text))
+
+statement ok
+create index h2 on u ((s::hstore))
+
+statement ok
+create table g2(h hstore, t text generated always as (h::text) stored)
+
+query rowsort
+select indexrelid::regclass::text, pg_get_indexdef(indexrelid) from pg_index where indrelid = 'u'::regclass and indexrelid <> 'c10'::regclass
+----
+indexrelid:text | pg_get_indexdef:text
+c1 | CREATE INDEX c1 ON public.u USING btree (lower((email)::text))
+c2 | CREATE INDEX c2 ON public.u USING btree (((email)::character varying)) WHERE ((email)::text <> 'a'::text)
+c3 | CREATE INDEX c3 ON public.u USING btree (((email)::bpchar))
+c4 | CREATE INDEX c4 ON public.u USING btree (((s)::citext), ((b)::citext))
+c6 | CREATE INDEX c6 ON public.u USING btree (((emails)::text[]))
+c11 | CREATE INDEX c11 ON public.u USING btree (((a)::citext[]))
+c12 | CREATE INDEX c12 ON public.u USING btree (((email)::name))
+h1 | CREATE INDEX h1 ON public.u USING btree (((h)::text))
+h2 | CREATE INDEX h2 ON public.u USING btree (((s)::hstore))
+
+# User casts.
+statement ok
+create type mood as enum ('sad', 'ok')
+
+statement ok
+create table m(m mood, p uuid, n int, ms mood[])
+
+statement error 42P17 functions in index expression must be marked IMMUTABLE
+create index m1 on m ((m::text))
+
+statement error 42846 cannot cast type mood to integer
+create index m2 on m ((m::int))
+
+statement ok
+create function mood_text(mood) returns text language plpgsql immutable as $$begin return case $1 when 'sad' then 'S' else 'O' end; end$$
+
+statement ok
+create function mood_int(mood) returns int language plpgsql stable as $$begin return case $1 when 'sad' then 1 else 2 end; end$$
+
+statement ok
+create function int_mood(int) returns mood language plpgsql volatile as $$begin return case $1 when 1 then 'sad' else 'ok' end; end$$
+
+statement ok
+create cast (mood as text) with function mood_text(mood)
+
+statement ok
+create cast (mood as int) with function mood_int(mood)
+
+statement ok
+create cast (int as mood) with function int_mood(int)
+
+statement ok
+create index m3 on m ((m::text))
+
+statement error 42P17 functions in index expression must be marked IMMUTABLE
+create index m4 on m ((m::int))
+
+statement error 42P17 functions in index expression must be marked IMMUTABLE
+create index m5 on m ((n::mood))
+
+statement ok
+create index m6 on m (n) where m::text = 'S'
+
+statement error 42P17 functions in index expression must be marked IMMUTABLE
+create index m7 on m (('x'::text || m))
+
+statement ok
+create index m8 on m ((ms::text[]))
+
+statement ok
+create table g3(m mood, t text generated always as (m::text) stored)
+
+statement ok
+insert into g3 values ('sad')
+
+query rowsort
+select * from g3
+----
+m:mood | t:text
+sad | S
+
+statement error 42P17 generation expression is not immutable
+create table g4(m mood, t int generated always as (m::int) stored)
+
+statement ok
+create cast (mood as varchar) with inout
+
+statement error 42P17 functions in index expression must be marked IMMUTABLE
+create index m9 on m ((m::varchar))
+
+statement ok
+create type size as enum ('s', 'l')
+
+statement ok
+create function size_text(size) returns text language plpgsql immutable strict as $$begin return 'size'; end$$
+
+statement ok
+create cast (size as text) with function size_text(size)
+
+statement ok
+create table z(z size)
+
+statement ok
+create index z1 on z (('x'::text || z))
+
+statement ok
+create cast (uuid as int) with inout
+
+statement ok
+create index m10 on m ((p::int))
+
+query rowsort
+select indexrelid::regclass::text, pg_get_indexdef(indexrelid) from pg_index where indrelid = 'm'::regclass
+----
+indexrelid:text | pg_get_indexdef:text
+m3 | CREATE INDEX m3 ON public.m USING btree (((m)::text))
+m6 | CREATE INDEX m6 ON public.m USING btree (n) WHERE ((m)::text = 'S'::text)
+m8 | CREATE INDEX m8 ON public.m USING btree (((ms)::text[]))
+m10 | CREATE INDEX m10 ON public.m USING btree (((p)::integer))

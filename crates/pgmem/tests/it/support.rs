@@ -95,6 +95,15 @@ pub fn expect_code<T: std::fmt::Debug>(r: Result<T, postgres::Error>, code: &str
     }
 }
 
+/// Waits until the server ends the connection of the idle `c`, and says why. A statement sent instead may cross the
+/// FATAL error on its way, and the client then reports only that the connection is closed.
+#[track_caller]
+pub fn wait_for_end(c: &mut Client) -> postgres::Error {
+    use postgres::fallible_iterator::FallibleIterator;
+    let told = c.notifications().timeout_iter(std::time::Duration::from_secs(20)).next();
+    told.expect_err("the server ends the connection")
+}
+
 /// Any column value as its Postgres text form (decoded from the binary wire format), e.g.
 /// numeric `1.50`, interval `1 day 02:00:00`, `timestamptz` `2024-01-01 00:00:00+00`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,10 +193,14 @@ pub struct RawReply {
     pub tags: Vec<String>,
     /// Error SQLSTATEs.
     pub errors: Vec<String>,
+    /// The CONTEXT of each error, `None` for one without.
+    pub error_contexts: Vec<Option<String>>,
     /// NotificationResponse (channel, payload) pairs.
     pub notifications: Vec<(String, String)>,
     /// NoticeResponse messages, each followed by its DETAIL lines (after a newline) if any.
     pub notices: Vec<String>,
+    /// NoticeResponse SQLSTATEs.
+    pub notice_codes: Vec<String>,
     /// DataRow first-column values (text format).
     pub values: Vec<Option<String>>,
     /// RowDescription column names, one list per message.
@@ -274,9 +287,13 @@ impl RawConn {
             match header[0] {
                 b'R' => assert_eq!(&body[..4], &[0, 0, 0, 0], "raw connection needs trust authentication"),
                 b'C' => r.tags.push(String::from_utf8_lossy(body.strip_suffix(&[0]).unwrap_or(&body)).into_owned()),
-                b'E' => r
-                    .errors
-                    .extend(body.split(|b| *b == 0).filter_map(|f| f.strip_prefix(b"C")).map(|c| String::from_utf8_lossy(c).into_owned())),
+                b'E' => {
+                    let field = |k: u8| {
+                        body.split(|b| *b == 0).find_map(|f| f.strip_prefix(&[k][..])).map(|f| String::from_utf8_lossy(f).into_owned())
+                    };
+                    r.errors.extend(field(b'C'));
+                    r.error_contexts.push(field(b'W'));
+                }
                 b'N' => {
                     let field = |k: u8| {
                         body.split(|b| *b == 0).find_map(|f| f.strip_prefix(&[k][..])).map(|f| String::from_utf8_lossy(f).into_owned())
@@ -287,6 +304,7 @@ impl RawConn {
                         n.push_str(&d);
                     }
                     r.notices.push(n);
+                    r.notice_codes.extend(field(b'C'));
                 }
                 b'A' => {
                     let s = cstrs(&body[4..]);
@@ -317,6 +335,53 @@ impl RawConn {
         }
     }
 
+    /// Parse, Bind and Execute of one statement without parameters, with no Sync.
+    pub fn execute_unsynced(&mut self, sql: &str) {
+        self.send(Some(b'P'), format!("\0{sql}\0\0\0").as_bytes());
+        self.send(Some(b'B'), &[0; 8]);
+        self.send(Some(b'E'), &[0; 5]);
+    }
+
+    /// Sends a Flush and reads up to the first message `tag`, which must not come after an error.
+    pub fn flush_to(&mut self, tag: u8) {
+        use std::io::Read;
+        self.send(Some(b'H'), b"");
+        loop {
+            let mut header = [0u8; 5];
+            self.0.read_exact(&mut header).expect("raw read header");
+            let len = i32::from_be_bytes(header[1..5].try_into().expect("length")) as usize;
+            let mut body = vec![0u8; len - 4];
+            self.0.read_exact(&mut body).expect("raw read body");
+            assert_ne!(header[0], b'E', "{}", String::from_utf8_lossy(&body));
+            if header[0] == tag {
+                return;
+            }
+        }
+    }
+
+    /// What the server sends until it closes the connection: errors as `FATAL 57P01 message`, other
+    /// messages as their tag.
+    pub fn until_closed(&mut self) -> Vec<String> {
+        use std::io::Read;
+        self.0.set_read_timeout(Some(std::time::Duration::from_secs(30))).expect("read timeout");
+        let mut data = Vec::new();
+        self.0.read_to_end(&mut data).expect("the server closes the connection");
+        let mut out = Vec::new();
+        let mut rest = &data[..];
+        while !rest.is_empty() {
+            let len = i32::from_be_bytes(rest[1..5].try_into().expect("length")) as usize;
+            let body = &rest[5..=len];
+            out.push(if rest[0] == b'E' {
+                let field = |k: u8| body.split(|b| *b == 0).find_map(|f| f.strip_prefix(&[k][..])).unwrap_or_default();
+                (*b"VCM").map(|k| String::from_utf8_lossy(field(k)).into_owned()).join(" ")
+            } else {
+                char::from(rest[0]).to_string()
+            });
+            rest = &rest[len + 1..];
+        }
+        out
+    }
+
     /// The (tags, error SQLSTATEs) of a simple Query.
     pub fn simple_query(&mut self, sql: &str) -> (Vec<String>, Vec<String>) {
         let r = self.query(sql);
@@ -331,16 +396,31 @@ impl RawConn {
         self.reply()
     }
 
+    /// Parse, Bind with `values` all in one format (0 text, 1 binary), Execute and Sync, unnamed.
+    pub fn bound(&mut self, sql: &str, format: i16, values: &[Option<&[u8]>]) -> RawReply {
+        let mut parse = vec![0u8];
+        parse.extend_from_slice(sql.as_bytes());
+        parse.extend_from_slice(&[0, 0, 0]);
+        self.send(Some(b'P'), &parse);
+        let mut bind = vec![0u8, 0, 0, 1];
+        bind.extend_from_slice(&format.to_be_bytes());
+        bind.extend_from_slice(&u16::try_from(values.len()).expect("parameter count").to_be_bytes());
+        for v in values {
+            bind.extend_from_slice(&v.map_or(-1, |v| i32::try_from(v.len()).expect("value length")).to_be_bytes());
+            bind.extend_from_slice(v.unwrap_or_default());
+        }
+        bind.extend_from_slice(&[0, 0]);
+        self.send(Some(b'B'), &bind);
+        self.send(Some(b'E'), &[0, 0, 0, 0, 0]);
+        self.send(Some(b'S'), &[]);
+        self.reply()
+    }
+
     /// Parse (unnamed), Bind (unnamed, no parameters) and Execute for each statement, then
     /// one Sync: the extended-protocol pipeline.
     pub fn pipeline(&mut self, sqls: &[&str]) -> RawReply {
         for sql in sqls {
-            let mut parse = vec![0u8];
-            parse.extend_from_slice(sql.as_bytes());
-            parse.extend_from_slice(&[0, 0, 0]);
-            self.send(Some(b'P'), &parse);
-            self.send(Some(b'B'), &[0, 0, 0, 0, 0, 0, 0, 0]);
-            self.send(Some(b'E'), &[0, 0, 0, 0, 0]);
+            self.execute_unsynced(sql);
         }
         self.send(Some(b'S'), &[]);
         self.reply()

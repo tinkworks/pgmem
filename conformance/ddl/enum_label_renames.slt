@@ -1,0 +1,265 @@
+# ALTER TYPE ... RENAME VALUE in function bodies, nested arrays, quoted labels, prepared statements and grouped queries.
+
+statement ok
+CREATE TYPE e AS ENUM ('a','b')
+
+statement ok
+CREATE FUNCTION f1() RETURNS e LANGUAGE sql RETURN 'a'::e
+
+statement ok
+CREATE FUNCTION f2(x e) RETURNS text LANGUAGE sql BEGIN ATOMIC SELECT 'a'::text || (x = 'a')::text; END
+
+statement ok
+CREATE FUNCTION f3(x e DEFAULT 'a') RETURNS e LANGUAGE sql RETURN x
+
+statement ok
+CREATE TABLE lg (x e)
+
+statement ok
+CREATE PROCEDURE p1() LANGUAGE sql BEGIN ATOMIC INSERT INTO lg VALUES ('a'); END
+
+statement ok
+ALTER TYPE e RENAME VALUE 'a' TO 'z'
+
+query
+SELECT f1()
+----
+f1:e
+z
+
+query
+SELECT f2('z')
+----
+f2:text
+atrue
+
+query
+SELECT f3()
+----
+f3:e
+z
+
+statement ok
+CALL p1()
+
+query
+SELECT * FROM lg
+----
+x:e
+z
+
+query
+SELECT pg_get_functiondef('f1'::regproc)
+----
+pg_get_functiondef:text
+CREATE OR REPLACE FUNCTION public.f1()\n RETURNS e\n LANGUAGE sql\nRETURN 'z'::e\n
+
+query
+SELECT pg_get_functiondef('f2'::regproc)
+----
+pg_get_functiondef:text
+CREATE OR REPLACE FUNCTION public.f2(x e)\n RETURNS text\n LANGUAGE sql\nBEGIN ATOMIC\n SELECT ('a'::text || ((x = 'z'::e))::text);\nEND\n
+
+query
+SELECT pg_get_functiondef('f3'::regproc)
+----
+pg_get_functiondef:text
+CREATE OR REPLACE FUNCTION public.f3(x e DEFAULT 'z'::e)\n RETURNS e\n LANGUAGE sql\nRETURN x\n
+
+statement ok
+CREATE TABLE n (id int, x e[] DEFAULT ARRAY[['z','b']]::e[])
+
+statement ok
+CREATE VIEW nv AS SELECT ARRAY[['z','b'],['b','z']]::e[] AS x, ARRAY['z']::e[] AS y, ARRAY[ARRAY['z'],ARRAY['b']]::e[] AS w
+
+statement ok
+ALTER TYPE e RENAME VALUE 'z' TO 'y'
+
+statement ok
+INSERT INTO n(id) VALUES (1)
+
+query
+SELECT * FROM n
+----
+id:int4 | x:_e
+1 | {{y,b}}
+
+query
+SELECT * FROM nv
+----
+x:_e | y:_e | w:_e
+{{y,b},{b,y}} | {y} | {{y},{b}}
+
+query
+SELECT pg_get_viewdef('nv'::regclass)
+----
+pg_get_viewdef:text
+ SELECT ARRAY[ARRAY['y'::e, 'b'::e], ARRAY['b'::e, 'y'::e]] AS x,\n    ARRAY['y'::e] AS y,\n    ARRAY[ARRAY['y'::e], ARRAY['b'::e]] AS w;
+
+query
+SELECT pg_get_expr(adbin,adrelid) FROM pg_attrdef WHERE adrelid='n'::regclass
+----
+pg_get_expr:text
+ARRAY[ARRAY['y'::e, 'b'::e]]
+
+statement ok
+CREATE TYPE ct AS (p e, q text)
+
+statement ok
+CREATE TABLE m (id int, x e[] DEFAULT '{y}', c ct DEFAULT '(y,y)', x2 e[] DEFAULT '{b,y}', x3 e[] DEFAULT '{"y"}')
+
+statement ok
+ALTER TYPE e RENAME VALUE 'y' TO 'say "k"'
+
+statement ok
+INSERT INTO m(id) VALUES (1)
+
+statement ok
+ALTER TYPE e RENAME VALUE 'say "k"' TO 'k'
+
+statement ok
+INSERT INTO m(id) VALUES (2)
+
+query
+SELECT * FROM m ORDER BY id
+----
+id:int4 | x:_e | c:ct | x2:_e | x3:_e
+1 | {k} | (k,y) | {b,k} | {k}
+2 | {k} | (k,y) | {b,k} | {k}
+
+statement ok
+ALTER TYPE e RENAME VALUE 'k' TO 'back\slash'
+
+statement ok
+INSERT INTO m(id) VALUES (3)
+
+statement ok
+ALTER TYPE e RENAME VALUE 'back\slash' TO 'a'
+
+statement ok
+INSERT INTO m(id) VALUES (4)
+
+query
+SELECT * FROM m ORDER BY id
+----
+id:int4 | x:_e | c:ct | x2:_e | x3:_e
+1 | {a} | (a,y) | {b,a} | {a}
+2 | {a} | (a,y) | {b,a} | {a}
+3 | {a} | (a,y) | {b,a} | {a}
+4 | {a} | (a,y) | {b,a} | {a}
+
+query
+SELECT pg_get_expr(adbin,adrelid) FROM pg_attrdef WHERE adrelid='m'::regclass ORDER BY adnum
+----
+pg_get_expr:text
+'{a}'::e[]
+'(a,y)'::ct
+'{b,a}'::e[]
+'{a}'::e[]
+
+statement ok
+PREPARE labels_s AS SELECT 'a'::e, x FROM lg WHERE x='a'
+
+statement ok
+PREPARE labels_s2(e) AS SELECT $1, 'a'::e
+
+statement ok
+PREPARE labels_s3 AS INSERT INTO lg VALUES ('a') RETURNING x
+
+query
+EXECUTE labels_s
+----
+e:e | x:e
+a | a
+
+statement ok
+ALTER TYPE e RENAME VALUE 'a' TO 'n'
+
+query
+EXECUTE labels_s
+----
+e:e | x:e
+n | n
+
+statement ok
+EXECUTE labels_s2('n')
+
+statement error 22P02 invalid input value for enum e: "a"
+EXECUTE labels_s2('a')
+
+query
+EXECUTE labels_s3
+----
+x:e
+n
+
+query
+SELECT statement FROM pg_prepared_statements WHERE name LIKE 'labels%' ORDER BY name
+----
+statement:text
+PREPARE labels_s AS SELECT 'a'::e, x FROM lg WHERE x='a'
+PREPARE labels_s2(e) AS SELECT $1, 'a'::e
+PREPARE labels_s3 AS INSERT INTO lg VALUES ('a') RETURNING x
+
+statement ok
+CREATE TABLE rc (x e, t text)
+
+statement ok
+INSERT INTO rc VALUES ('n','n'),('b','n')
+
+statement ok
+CREATE TABLE n2 (a int)
+
+statement ok
+CREATE VIEW gv AS SELECT x = 'n' AS iseq, 'n'::text AS lit, 'rc'::regclass AS r FROM rc GROUP BY x = 'n', 'rc'::regclass
+
+statement ok
+CREATE VIEW dv AS SELECT DISTINCT x = 'n' AS iseq, t = 'n' AS teq, 'rc'::regclass AS r FROM rc ORDER BY x = 'n', t = 'n'
+
+statement ok
+CREATE VIEW gv2 AS SELECT x = 'n' AS iseq, t = 'n' AS teq, 'rc'::regclass AS r FROM rc GROUP BY x = 'n', t = 'n'
+
+statement ok
+ALTER TYPE e RENAME VALUE 'n' TO 'o'
+
+query
+SELECT * FROM gv ORDER BY 1
+----
+iseq:bool | lit:text | r:regclass
+f | n | rc
+t | n | rc
+
+query
+SELECT * FROM dv ORDER BY 1
+----
+iseq:bool | teq:bool | r:regclass
+f | t | rc
+t | t | rc
+
+query
+SELECT * FROM gv2 ORDER BY 1
+----
+iseq:bool | teq:bool | r:regclass
+f | t | rc
+t | t | rc
+
+query
+SELECT pg_get_viewdef('gv'::regclass)
+----
+pg_get_viewdef:text
+ SELECT (x = 'o'::e) AS iseq,\n    'n'::text AS lit,\n    'rc'::regclass AS r\n   FROM rc\n  GROUP BY (x = 'o'::e), 'rc'::regclass;
+
+query
+SELECT pg_get_viewdef('dv'::regclass)
+----
+pg_get_viewdef:text
+ SELECT DISTINCT (x = 'o'::e) AS iseq,\n    (t = 'n'::text) AS teq,\n    'rc'::regclass AS r\n   FROM rc\n  ORDER BY (x = 'o'::e), (t = 'n'::text);
+
+query
+SELECT pg_get_viewdef('gv2'::regclass)
+----
+pg_get_viewdef:text
+ SELECT (x = 'o'::e) AS iseq,\n    (t = 'n'::text) AS teq,\n    'rc'::regclass AS r\n   FROM rc\n  GROUP BY (x = 'o'::e), (t = 'n'::text);
+
+statement ok
+DEALLOCATE ALL

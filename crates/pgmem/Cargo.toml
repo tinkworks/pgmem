@@ -9,20 +9,28 @@ repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme = "../../README.md"
-exclude = ["tests/"]
+exclude = ["benches/", "tests/"]
 
 [lib]
 doctest = false
+bench = false
 
 [[bin]]
 name = "pgmem"
 path = "src/bin/pgmem.rs"
 test = false
+bench = false
 required-features = ["server"]
 
 [[test]]
 name = "it"
 path = "tests/it/main.rs"
+required-features = ["server"]
+
+# `cargo bench -p pgmem`: start-up, key lookups, catalog inspection and bulk inserts.
+[[bench]]
+name = "suite"
+harness = false
 required-features = ["server"]
 
 [features]

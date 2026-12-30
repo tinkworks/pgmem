@@ -13,6 +13,8 @@ pub struct PreparedStatement {
     pub param_types: Vec<Type>,
     /// Result columns; None for statements that return no rows.
     pub columns: Option<Vec<OutCol>>,
+    /// The enums its string constants may be of, with the labels they had when it was prepared.
+    pub enums: Vec<std::sync::Arc<pgmem_catalog::TypeDef>>,
     /// The query string it was prepared from.
     pub text: String,
     pub from_sql: bool,

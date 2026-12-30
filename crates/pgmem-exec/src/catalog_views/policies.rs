@@ -15,7 +15,7 @@ pub(super) const PG_POLICIES: &str = "schemaname:name, tablename:name, policynam
 /// USING / WITH CHECK expressions (`pg_get_expr(polqual, polrelid)`).
 fn policies<'a>(ctx: &'a EvalCtx<'a>) -> Vec<(PolicyDef, &'a pgmem_catalog::TableDef, Option<String>, Option<String>)> {
     let m = snapshot(ctx);
-    let catalog = ctx.txn.catalog();
+    let catalog = ctx.txn.catalog_rows();
     let tables = m.tables();
     catalog
         .policies()
@@ -29,7 +29,7 @@ fn policies<'a>(ctx: &'a EvalCtx<'a>) -> Vec<(PolicyDef, &'a pgmem_catalog::Tabl
 
 pub(super) fn pg_policy(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let all = policies(ctx);
-    let catalog = ctx.txn.catalog();
+    let catalog = ctx.txn.catalog_rows();
     Ok(rows_of(PG_POLICY, |s| {
         all.into_iter()
             .map(|(p, _, qual, check)| {

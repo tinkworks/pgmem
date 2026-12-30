@@ -1,0 +1,388 @@
+# Whether the planner knows the arguments of a function, seen through a guard that is a function call and what it
+# guards: not in a PL/pgSQL expression, nor in a SQL function that becomes part of the query.
+
+statement ok
+CREATE FUNCTION is_num(s text) RETURNS bool LANGUAGE plpgsql AS $$ BEGIN RETURN s ~ '^[0-9]+$'; END $$
+
+statement ok
+CREATE FUNCTION to_num(s text) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN CASE WHEN is_num(s) THEN s::int ELSE 0 END; END $$
+
+query rowsort
+SELECT 'to_num', to_num('abc')
+----
+?column?:text | to_num:int4
+to_num | 0
+
+statement ok
+CREATE FUNCTION has(a int) RETURNS bool LANGUAGE plpgsql AS $$ BEGIN RETURN a > 0; END $$
+
+statement ok
+CREATE FUNCTION f(a int, n int) RETURNS text LANGUAGE plpgsql AS $$ BEGIN IF has(a) AND 100 / n > 5 THEN RETURN 'big'; END IF; RETURN 'small'; END $$
+
+query rowsort
+SELECT 'f',f(0, 0)
+----
+?column?:text | f:text
+f | small
+
+statement ok
+CREATE FUNCTION to_num3(s text) RETURNS int LANGUAGE sql AS $$ SELECT CASE WHEN is_num(s) THEN s::int ELSE 0 END $$
+
+statement ok
+create table w(s text)
+
+statement ok
+insert into w values('abc'),('12')
+
+statement ok
+create table e(s text, n int)
+
+query rowsort
+SELECT 'col',to_num3(s) FROM w
+----
+?column?:text | to_num3:int4
+col | 0
+col | 12
+
+statement error 22P02 invalid input syntax for type integer: "abc"
+select 'const',to_num3('abc')
+
+statement error 22P02 invalid input syntax for type integer: "abc"
+select 'const empty',to_num3('abc') from e
+
+query rowsort
+select 'expensive arg', to_num3(lower(s)) from w
+----
+?column?:text | to_num3:int4
+expensive arg | 0
+expensive arg | 12
+
+statement ok
+create function vf(s text) returns text language plpgsql as 'begin return s; end'
+
+statement ok
+create function imf(s text) returns text language plpgsql immutable as 'begin return s; end'
+
+statement error 22P02 invalid input syntax for type integer: "abc"
+select 'volatile arg', to_num3(vf(s)) from w
+
+statement error 22P02 invalid input syntax for type integer: "abc"
+select 'imf arg', to_num3(imf(s)) from w
+
+statement error 22P02 invalid input syntax for type integer: "abc"
+select 'subq arg', to_num3((select s)) from w
+
+statement ok
+create function st(s text) returns int language sql strict as $$ SELECT CASE WHEN is_num(s) THEN s::int ELSE 0 END $$
+
+statement error 22P02 invalid input syntax for type integer: "abc"
+select 'strict', st(s) from w
+
+statement ok
+create function sd(s text) returns int language sql security definer as $$ SELECT CASE WHEN is_num(s) THEN s::int ELSE 0 END $$
+
+statement error 22P02 invalid input syntax for type integer: "abc"
+select 'secdef', sd(s) from w
+
+statement ok
+create function im(s text) returns int language sql immutable as $$ SELECT CASE WHEN is_num(s) THEN s::int ELSE 0 END $$
+
+statement error 22P02 invalid input syntax for type integer: "abc"
+select 'declared immutable', im(s) from w
+
+statement ok
+create function sf(s text) returns int language sql stable as $$ SELECT CASE WHEN is_num(s) THEN s::int ELSE 0 END $$
+
+statement error 22P02 invalid input syntax for type integer: "abc"
+select 'declared stable', sf(s) from w
+
+statement ok
+create function lim(s text) returns int language sql as $$ SELECT CASE WHEN is_num(s) THEN s::int ELSE 0 END limit 1 $$
+
+statement error 22P02 invalid input syntax for type integer: "abc"
+select 'limit', lim(s) from w
+
+statement ok
+create function sis(a int) returns bool language plpgsql stable as 'begin return a > 0; end'
+
+statement ok
+create function ts(n int) returns setof int language sql stable as $$ SELECT CASE WHEN sis(n) THEN 100/n ELSE 0 END $$
+
+statement error 22012 division by zero
+select 'srf const', * from ts(0)
+
+statement ok
+insert into e values ('x',0)
+
+query rowsort
+select 'srf lateral', * from e, ts(e.n)
+----
+?column?:text | s:text | n:int4 | ts:int4
+srf lateral | x | 0 | 0
+
+statement ok
+delete from e
+
+statement error 22012 division by zero
+select 'srf const empty', * from e, ts(0)
+
+statement ok
+create function tsv(n int) returns setof int language sql as $$ SELECT CASE WHEN sis(n) THEN 100/n ELSE 0 END $$
+
+statement error 22012 division by zero
+select 'srf volatile', * from ts(1), tsv(0)
+
+statement ok
+create function two(a int, n int) returns int language sql as 'select case when has(a) then 100/n else 0 end'
+
+statement error 22012 division by zero
+select 'mixed', two(length(s), 0) from w
+
+statement error 22012 division by zero
+select 'mixed empty', two(n, 0) from e
+
+query rowsort
+select 'both nonconst', two(-length(s), length(s)-3) from w
+----
+?column?:text | two:int4
+both nonconst | 0
+both nonconst | 0
+
+statement ok
+create function one() returns bool language sql as 'select true'
+
+query rowsort
+select 'inlined const', case when one() then 1 else 1/0 end
+----
+?column?:text | case:int4
+inlined const | 1
+
+statement ok
+create function bad() returns int language sql as 'select 1/0'
+
+statement error 22012 division by zero
+select 'bad empty', bad() from e
+
+statement ok
+create function nst(x int) returns int language sql strict as 'select x + 1/0'
+
+query rowsort
+select 'strict null', nst(null) from w
+----
+?column?:text | nst:int4
+strict null | NULL
+strict null | NULL
+
+statement error 22012 division by zero
+do $$ declare n int := 0; x int; begin x := case when has(n) then 1/n else 7 end; raise notice '%', x; perform case when has(n) then 1/n else 7 end; end $$
+
+statement error 22012 division by zero
+do $$ declare n int := 0; begin if exists(select 1 from w where has(n) and 1/n>0) then null; end if; end $$
+
+statement error 22012 division by zero
+do $$ declare n int := 0; begin if (select 1)=1 and has(n) and 1/n>0 then null; end if; end $$
+
+statement ok
+do $$ declare n int := 0; x int; begin x := two(n,n); raise notice 'nested %', x; end $$
+
+statement error 22012 division by zero
+do $$ declare n int := 0; x int; begin x := two(n,0); raise notice 'nested const %', x; end $$
+
+statement ok
+create table ck(s text check (to_num3(s) >= 0))
+
+statement ok
+insert into ck values('abc')
+
+statement ok
+create table ck2(s text, n int default two(0,1))
+
+statement ok
+insert into ck2 values('abc')
+
+statement error 22012 division by zero
+insert into ck2 select s, two(0-length(s),0) from w
+
+statement ok
+create function rec(n int) returns int language sql as 'select case when n <= 0 then 0 else rec(n-1) end'
+
+query rowsort
+select 'rec', rec(5)
+----
+?column?:text | rec:int4
+rec | 0
+
+statement ok
+create procedure pr(x int) language plpgsql as 'begin null; end'
+
+statement ok
+do $$ declare n int := 0; begin call pr(case when has(n) then 1/n else 7 end); raise notice 'called'; end $$
+
+statement error 22012 division by zero
+select 'cast vol',coalesce(two(0,n),1) from (select 0 as n from w) q
+
+statement ok
+create table t(id int, name text)
+
+statement ok
+create table m(g int)
+
+statement ok
+insert into m values(1)
+
+query rowsort
+SELECT 'x1',id FROM (SELECT id, 1/0 AS x FROM t) q WHERE EXISTS (SELECT q.x FROM m)
+----
+?column?:text | id:int4
+
+query rowsort
+SELECT 'x2',id, EXISTS (SELECT q.x FROM m) FROM (SELECT id, 1/0 AS x FROM t) q
+----
+?column?:text | id:int4 | exists:bool
+
+query rowsort
+SELECT 'x3',id, (SELECT count(*) FROM (SELECT q.x AS w FROM m) s) FROM (SELECT id, 1/0 AS x FROM t) q
+----
+?column?:text | id:int4 | count:int8
+
+query rowsort
+SELECT 'x4',q.id FROM (SELECT id, 1/0 AS x FROM t) q join m on EXISTS (SELECT q.x FROM m)
+----
+?column?:text | id:int4
+
+query rowsort
+SELECT 'x4l',q.id FROM (SELECT id, 1/0 AS x FROM t) q left join m on EXISTS (SELECT q.x FROM m)
+----
+?column?:text | id:int4
+
+statement error 22012 division by zero
+SELECT 'x5',q.id FROM (SELECT id, 1/0 AS x FROM t) q WHERE (select q.x from m)=1
+
+query rowsort
+SELECT 'x6',q.id FROM (SELECT id, 1/0 AS x FROM t) q WHERE (select count(*) from m where EXISTS(select q.x, m.g from m m2))=1
+----
+?column?:text | id:int4
+
+statement ok
+update t set name='z' from (SELECT id, 1/0 AS x FROM t) q where EXISTS (SELECT q.x FROM m) and t.id=q.id
+
+statement ok
+delete from t using (SELECT id, 1/0 AS x FROM t) q where EXISTS (SELECT q.x FROM m) and t.id=q.id
+
+query rowsort
+SELECT 'x7',id FROM (SELECT id, 0 AS z, 1/0 AS x FROM t) q WHERE case when z=0 then id>0 else (select 1/0 + q.x + id from m)>0 end
+----
+?column?:text | id:int4
+
+query rowsort
+SELECT 'x8',id FROM (SELECT id, 0 AS z, 1/0 AS x FROM t) q WHERE case when z=0 then EXISTS(select q.x from m) else (select 1/0 + id from m)>0 end
+----
+?column?:text | id:int4
+
+statement error 22012 division by zero
+SELECT 'x9',id FROM (SELECT id, 0 AS z FROM t) q WHERE EXISTS (select 1 from m where 1/0=q.id) and z=0
+
+query rowsort
+with c as (select id, 1/0 as y from t) select 'c1', id from (select id, 0 as z from t) q where case when z=0 then true else exists(select 1 from c where c.id=q.id) end
+----
+?column?:text | id:int4
+
+query rowsort
+with c as (select id, 1/0 as y from t) select 'c2', id from (select id, 0 as z from t) q where exists(select 1 from c where c.id=q.id)
+----
+?column?:text | id:int4
+
+statement error 22012 division by zero
+with c as (select id, 1/0 as y from t) select 'c3', id from (select id, 0 as z from t) q where exists(select 1 from c where c.id=q.id) and exists(select 2 from c where c.id=q.id)
+
+statement ok
+create function tw() returns table(a int, b int) language sql stable as 'select id, 1/0 from t'
+
+query rowsort
+select 'tw', a from tw()
+----
+?column?:text | a:int4
+
+statement error 22012 division by zero
+select 'tw2', b from tw()
+
+statement error 22012 division by zero
+select 'tw3', * from tw()
+
+statement ok
+create function tg(n int) returns table(a int, b int) language sql stable as 'select g, case when sis(n) then 100/n else 0 end from m'
+
+query rowsort
+select 'tg', g.* from (select g-1 as n from m) s, tg(s.n) g
+----
+?column?:text | a:int4 | b:int4
+tg | 1 | 0
+
+statement error 22012 division by zero
+select 'tg0', g.* from tg(0) g
+
+statement error 22012 division by zero
+select 'tgo', g.* from (select g-1 as n from m) s, tg(s.n) with ordinality g
+
+statement error 22012 division by zero
+select 'tgs', g.* from (select g-1 as n from m) s, tg((select s.n)) g
+
+statement ok
+create function ret(n int) returns int language sql return case when has(n) then 100/n else 5 end
+
+query rowsort
+select 'ret', ret(g-1) from m
+----
+?column?:text | ret:int4
+ret | 5
+
+statement error 22012 division by zero
+select 'ret0', ret(0)
+
+statement ok
+create function out1(n int, out r int) language sql as 'select case when has(n) then 100/n else 5 end'
+
+query rowsort
+select 'out1', out1(g-1) from m
+----
+?column?:text | out1:int4
+out1 | 5
+
+statement ok
+create function nm(n int) returns numeric language sql as 'select case when has(n) then 100/n else 5 end'
+
+query rowsort
+select 'nm', nm(g-1), pg_typeof(nm(g-1)) from m
+----
+?column?:text | nm:numeric | pg_typeof:regtype
+nm | 5 | numeric
+
+statement ok
+create function tz() returns text language sql stable as 'select current_setting(''timezone'')'
+
+query rowsort
+select 'tz', tz() = current_setting('timezone')
+----
+?column?:text | ?column?:bool
+tz | t
+
+statement ok
+create function imn() returns timestamptz language sql immutable as 'select now()'
+
+query rowsort
+select 'imn', imn()=now()
+----
+?column?:text | ?column?:bool
+imn | t
+
+statement ok
+create function guard(n int) returns int language plpgsql as $$ declare d int := case when has(n) then 1/n else 3 end; begin for i in 1..(case when has(n) then 1/n else 2 end) loop d := d + i; end loop; while has(n) and 1/n > 0 loop exit; end loop; loop exit when not has(n) or 1/n>0; end loop; raise notice '%', case when has(n) then 1/n else 9 end; execute 'select $1' into d using case when has(n) then 1/n else 11 end; return d; end $$
+
+query rowsort
+select 'guard', guard(0)
+----
+?column?:text | guard:int4
+guard | 11
+
+statement ok
+do $$ declare n int := 0; begin if (case when now() < $q$epoch$q$ then 1/n > 0 else true end) then raise notice 'now ok'; end if; end $$

@@ -206,10 +206,10 @@ impl<'a> Exclusions<'a> {
         self.each.is_empty()
     }
 
-    /// Whether one of the constraints that are not deferrable refuses `row`. Claims nothing,
-    /// also while it waits.
-    pub fn refuse(&mut self, row: &Row, replaced: &HashSet<RowId>, ctx: &EvalCtx) -> SqlResult<bool> {
-        for c in self.each.iter_mut().filter(|c| !c.deferrable) {
+    /// Whether one of the constraints that are not deferrable, or just the one named `only`,
+    /// refuses `row`. Claims nothing, also while it waits.
+    pub fn refuse(&mut self, only: Option<&str>, row: &Row, replaced: &HashSet<RowId>, ctx: &EvalCtx) -> SqlResult<bool> {
+        for c in self.each.iter_mut().filter(|c| !c.deferrable && only.is_none_or(|name| c.current.x.name == name)) {
             let Some(k) = keys(c.current.x, row, ctx)? else { continue };
             let kept = ctx.txn.kept_excluded(&c.current.con, &k);
             let Some((id, _)) = c.conflict(&k, kept, c.added.len(), replaced, ctx)? else { continue };

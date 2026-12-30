@@ -141,13 +141,12 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
             resolved(strict("setval", setval), t, Type::Int8)
         }
         "num_nulls" | "num_nonnulls" => {
-            let targets = args.iter().map(|t| if *t == Type::Unknown { Type::Text } else { t.clone() }).collect();
             let f = if name == "num_nulls" {
                 lenient("num_nulls", |a, _| Ok(Value::Int4(i32::try_from(a.iter().filter(|v| v.is_null()).count()).unwrap_or(0))))
             } else {
                 lenient("num_nonnulls", |a, _| Ok(Value::Int4(i32::try_from(a.iter().filter(|v| !v.is_null()).count()).unwrap_or(0))))
             };
-            resolved(f, targets, Type::Int4)
+            resolved(f, args.to_vec(), Type::Int4)
         }
         // Advisory locks, shared by every session (`pgmem_storage::advisory`).
         "pg_advisory_lock"
@@ -186,6 +185,10 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
             vec![],
             Type::Void,
         ),
+        // The statistics are never late, and read anew each time.
+        "pg_stat_force_next_flush" | "pg_stat_clear_snapshot" if n == 0 => {
+            resolved(lenient("pg_stat_force_next_flush", |_, _| Ok(Value::Text(String::new()))), vec![], Type::Void)
+        }
         "pg_sleep" if n == 1 => resolved(strict("pg_sleep", pg_sleep), vec![Type::Float8], Type::Void),
         "pg_sleep_for" if n == 1 => resolved(strict("pg_sleep_for", pg_sleep_for), vec![Type::Interval], Type::Void),
         "pg_sleep_until" if n == 1 => resolved(strict("pg_sleep_until", pg_sleep_until), vec![Type::Timestamptz], Type::Void),
@@ -210,10 +213,7 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
                 })
             })
         }
-        "pg_column_size" if n == 1 => {
-            let t = if args[0] == Type::Unknown { Type::Text } else { args[0].clone() };
-            resolved(strict("pg_column_size", pg_column_size), vec![t], Type::Int4)
-        }
+        "pg_column_size" if n == 1 => resolved(strict("pg_column_size", pg_column_size), args.to_vec(), Type::Int4),
         _ => Ok(None),
     }
 }
@@ -486,7 +486,13 @@ fn advisory_lock(a: &[Value], ctx: &EvalCtx, shared: bool, xact: bool) -> SqlRes
 }
 
 fn advisory_unlock(a: &[Value], ctx: &EvalCtx, shared: bool) -> SqlResult<Value> {
-    Ok(Value::Bool(ctx.txn.database().advisory_unlock(advisory_key(a), ctx.env.backend_pid, shared)))
+    let released = ctx.txn.database().advisory_unlock(advisory_key(a), ctx.env.backend_pid, shared);
+    if !released {
+        let mode = if shared { "ShareLock" } else { "ExclusiveLock" };
+        let message = format!("you don't own a lock of type {mode}");
+        ctx.state.notices.borrow_mut().push(crate::session::Notice { severity: "WARNING", code: code::WARNING, message });
+    }
+    Ok(Value::Bool(released))
 }
 
 /// `pg_notify(channel, payload)`: queued for the transaction's commit.
@@ -533,6 +539,9 @@ fn set_config(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
         let new = stored == "on";
         crate::session::check_read_only_transition(current, new, ctx.txn)?;
     }
+    if name == "transaction_deferrable" {
+        crate::session::check_deferrable(ctx.txn)?;
+    }
     let shown = crate::settings::show(crate::settings::lookup(&name), &stored);
     ctx.state.settings.borrow_mut().push((name, stored, local));
     Ok(Value::Text(shown))
@@ -555,7 +564,7 @@ fn sequence(ctx: &EvalCtx, v: &Value) -> SqlResult<std::sync::Arc<pgmem_catalog:
     match rel {
         Some(pgmem_catalog::Relation::Sequence(s)) => Ok(s),
         Some(other) => Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is not a sequence", other.name()))),
-        None => Err(SqlError::undefined_table(&parse_qualified(v.as_str().unwrap_or("")))),
+        None => Err(SqlError::undefined_table(&crate::reg::parse_qualified(v.as_str().unwrap_or(""))?.join("."))),
     }
 }
 

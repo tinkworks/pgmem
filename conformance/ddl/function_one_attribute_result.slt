@@ -1,0 +1,89 @@
+# A composite result with one attribute: whether the only column of a SQL function is the value or its attribute is
+# decided by its type, so a NULL value stays NULL. RETURN in PL/pgSQL always gives the value (#404).
+
+statement ok
+CREATE TYPE c AS (a int, b text); CREATE TYPE one AS (a int); CREATE TYPE nest AS (x c); CREATE DOMAIN done AS one; CREATE TABLE ot (a int)
+
+statement ok
+CREATE FUNCTION pnull() RETURNS one LANGUAGE plpgsql AS $$BEGIN RETURN NULL; END$$; CREATE FUNCTION pone() RETURNS one LANGUAGE plpgsql AS $$BEGIN RETURN ROW(3); END$$
+
+query
+SELECT pnull(), coalesce(pnull(), ROW(5)::one), pone()
+----
+pnull:one | coalesce:one | pone:one
+NULL | (5) | (3)
+
+statement ok
+CREATE FUNCTION pot() RETURNS ot LANGUAGE plpgsql AS $$BEGIN RETURN NULL; END$$
+
+query
+SELECT pot(), coalesce(pot(), ROW(5)::ot)
+----
+pot:ot | coalesce:ot
+NULL | (5)
+
+statement ok
+CREATE FUNCTION pnest() RETURNS nest LANGUAGE plpgsql AS $$BEGIN RETURN ROW(ROW(1, 'x')::c); END$$; CREATE FUNCTION pnestn() RETURNS nest LANGUAGE plpgsql AS $$BEGIN RETURN NULL; END$$
+
+query
+SELECT pnest(), pnestn()
+----
+pnest:nest | pnestn:nest
+("(1,x)") | NULL
+
+statement ok
+CREATE FUNCTION snull() RETURNS one LANGUAGE sql AS $$SELECT NULL::one$$; CREATE FUNCTION sattr() RETURNS one LANGUAGE sql AS $$SELECT NULL::int$$
+
+query
+SELECT snull(), sattr(), coalesce(snull(), ROW(5)::one), coalesce(sattr(), ROW(5)::one)
+----
+snull:one | sattr:one | coalesce:one | coalesce:one
+NULL | () | (5) | ()
+
+statement ok
+CREATE FUNCTION sdom() RETURNS one LANGUAGE sql AS $$SELECT NULL::done$$; CREATE FUNCTION sdomr() RETURNS done LANGUAGE sql AS $$SELECT NULL::one$$; CREATE FUNCTION sempty() RETURNS one LANGUAGE sql AS $$SELECT 1 WHERE false$$
+
+query
+SELECT sdom(), sdomr(), sempty()
+----
+sdom:one | sdomr:one | sempty:one
+NULL | NULL | NULL
+
+statement ok
+CREATE FUNCTION snest() RETURNS nest LANGUAGE sql AS $$SELECT ROW(ROW(1, 'x')::c)::nest$$; CREATE FUNCTION snesta() RETURNS nest LANGUAGE sql AS $$SELECT ROW(1, 'x')::c$$; CREATE FUNCTION snestr() RETURNS nest LANGUAGE sql AS $$SELECT ROW(ROW(1, 'x')::c)$$
+
+query
+SELECT snest(), snesta(), snestr()
+----
+snest:nest | snesta:nest | snestr:nest
+("(1,x)") | ("(1,x)") | ("(1,x)")
+
+statement ok
+CREATE FUNCTION snestn() RETURNS nest LANGUAGE sql AS $$SELECT NULL::c$$; CREATE FUNCTION snestnn() RETURNS nest LANGUAGE sql AS $$SELECT NULL::nest$$; CREATE FUNCTION scnull() RETURNS c LANGUAGE sql AS $$SELECT NULL::c$$
+
+query
+SELECT snestn(), snestnn(), scnull()
+----
+snestn:nest | snestnn:nest | scnull:c
+() | NULL | NULL
+
+statement ok
+CREATE FUNCTION pset() RETURNS SETOF nest LANGUAGE plpgsql AS $$BEGIN RETURN NEXT ROW(ROW(1, 'x')::c); RETURN NEXT NULL; RETURN QUERY SELECT ROW(2, 'y')::c; END$$
+
+query
+SELECT * FROM pset()
+----
+x:c
+(1,x)
+NULL
+(2,y)
+
+statement ok
+CREATE FUNCTION sset() RETURNS SETOF nest LANGUAGE sql AS $$SELECT ROW(ROW(1, 'x')::c)::nest UNION ALL SELECT NULL::nest$$
+
+query
+SELECT * FROM sset()
+----
+x:c
+(1,x)
+NULL

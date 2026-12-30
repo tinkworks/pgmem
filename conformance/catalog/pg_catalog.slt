@@ -442,3 +442,14 @@ SELECT DISTINCT connamespace::regnamespace::text FROM pg_constraint WHERE conrel
 ----
 connamespace:text
 public
+
+# conkey of a CHECK that uses no column
+statement ok
+CREATE TABLE ck (a int, CONSTRAINT c1 CHECK (1 = 1), CONSTRAINT c2 CHECK (a > 0))
+
+query
+SELECT conname, conkey FROM pg_constraint WHERE conrelid = 'ck'::regclass ORDER BY conname
+----
+conname:name | conkey:_int2
+c1 | NULL
+c2 | {1}

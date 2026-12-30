@@ -1,17 +1,17 @@
 //! Session statements over per-session objects: prepared statements, cursors, LISTEN /
 //! NOTIFY, DISCARD, EXPLAIN and the maintenance commands.
 
-use super::{QueryResult, Session, SessionEnv, TxStatus};
+use super::{Notice, QueryResult, Session, SessionEnv, TxStatus};
 use crate::bind::{self, Binder, Ctx, Level, Scope};
 use crate::cast::{CoercionContext, cast_context};
 use crate::eval::{EvalCtx, StatementState};
 use crate::explain::{Plan, Show};
 use crate::plan::OutCol;
 use crate::portal::{Cursor, CursorInfo, PreparedStatement};
-use pgmem_catalog::ConstraintKind;
+use crate::triggers::{Deferred, DeferredEvent};
+use pgmem_catalog::{ConstraintKind, Oid};
 use pgmem_ir::{self as ir, Statement};
 use pgmem_storage::Txn;
-use pgmem_storage::locks::RowLockMode;
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -40,11 +40,18 @@ fn no_cursor(name: &str) -> SqlError {
     SqlError::new(code::INVALID_CURSOR_NAME, format!("cursor \"{name}\" does not exist"))
 }
 
+fn exist(catalog: &pgmem_catalog::Catalog, relations: &[ir::ObjectName]) -> SqlResult<()> {
+    match relations.iter().find_map(|t| catalog.find_relation(t).map(|r| r.is_none().then_some(t)).transpose()) {
+        Some(missing) => Err(SqlError::undefined_table(&missing?.to_string())),
+        None => Ok(()),
+    }
+}
+
 /// Without SCROLL or NO SCROLL, Postgres allows backward fetches when the plan supports
 /// them; a query without FROM (a bare Result node) does not.
 fn default_scrollable(q: &ir::Query) -> bool {
     match &q.body {
-        ir::SetExpr::Select(s) => !s.from.is_empty() && s.group_by.is_empty(),
+        ir::SetExpr::Select(s) => !s.from.is_empty() && !s.has_group_by(),
         ir::SetExpr::Values(_) => true,
         _ => false,
     }
@@ -113,7 +120,19 @@ impl Session {
 
     /// A prepared statement by name (the unnamed one is `""`).
     pub fn prepared(&self, name: &str) -> Option<Arc<PreparedStatement>> {
-        self.prepared.get(name).cloned()
+        self.prepared.get(name).map(|p| self.with_labels(p))
+    }
+
+    /// `p` with the enum values its constants had when it was prepared, by the names they have now.
+    fn with_labels(&self, p: &Arc<PreparedStatement>) -> Arc<PreparedStatement> {
+        if p.enums.is_empty() {
+            return Arc::clone(p);
+        }
+        let (catalog, _) = self.next_catalog();
+        match crate::enum_labels::with_labels_of(&catalog, &p.enums, &p.stmt, &p.param_types, self.format_context()) {
+            Some(stmt) => Arc::new(PreparedStatement { stmt, ..PreparedStatement::clone(p) }),
+            None => Arc::clone(p),
+        }
     }
 
     /// The result columns of an open SQL cursor and whether it is BINARY (`Describe` of a portal
@@ -130,6 +149,7 @@ impl Session {
         let (catalog, checked) = self.next_catalog();
         let desc = self.describe_in(&catalog, &stmt, declared)?;
         let p = Arc::new(PreparedStatement {
+            enums: crate::enum_labels::enums_named(&catalog, &stmt),
             stmt,
             param_types: desc.param_types,
             columns: desc.columns,
@@ -220,12 +240,11 @@ impl Session {
             let _ctx = pgmem_types::context::enter(self.format_context());
             p.param_types.iter().map(|t| bind::resolve_type_name(&catalog, t).map(|(ty, _)| ty)).collect::<SqlResult<Vec<_>>>()?
         };
-        // Parameters whose type the statement leaves open are text, as in Postgres.
-        let desc = self.describe_lenient(&catalog, &p.statement, &declared)?;
-        let param_types = desc.param_types.into_iter().map(|t| if t == Type::Unknown { Type::Text } else { t }).collect();
+        let desc = self.describe_in(&catalog, &p.statement, &declared)?;
         let prepared = PreparedStatement {
+            enums: crate::enum_labels::enums_named(&catalog, &p.statement),
             stmt: p.statement.clone(),
-            param_types,
+            param_types: desc.param_types,
             columns: desc.columns,
             text: p.text.clone(),
             from_sql: true,
@@ -282,7 +301,7 @@ impl Session {
     /// The prepared statement an EXECUTE names and the values of its arguments, with the plan
     /// chosen for them.
     fn prepared_with(&mut self, name: &str, args: &[ir::Expr]) -> SqlResult<(Arc<PreparedStatement>, Vec<Value>)> {
-        let p = self.prepared.get(name).cloned().ok_or_else(|| no_prepared(name))?;
+        let p = self.prepared(name).ok_or_else(|| no_prepared(name))?;
         if args.len() != p.param_types.len() {
             return Err(SqlError::syntax(format!("wrong number of parameters for prepared statement \"{name}\"")).with_detail(format!(
                 "Expected {} parameters but got {}.",
@@ -309,6 +328,37 @@ impl Session {
         Ok(r)
     }
 
+    /// `domain_in` / `domain_recv` for the values `Bind` supplies: those of a domain, decoded as its base
+    /// type, get its type modifier and must satisfy its constraints, whether or not a row uses them. An error fails the
+    /// transaction block.
+    pub fn check_domain_params(&mut self, types: &[Type], values: &mut [Value]) -> SqlResult<()> {
+        if self.status == super::TxStatus::Failed || !types.iter().any(Type::is_domain) {
+            return Ok(());
+        }
+        let checked = self.domain_input(types, values);
+        if checked.is_err() {
+            self.abort_explicit_block();
+        }
+        checked
+    }
+
+    fn domain_input(&self, types: &[Type], values: &mut [Value]) -> SqlResult<()> {
+        let (catalog, _) = self.next_catalog();
+        let binder = Binder::new(&catalog, &[]);
+        let env = self.env();
+        let state = StatementState::default();
+        // Outside a transaction block, the statement's own transaction starts when it runs.
+        let own = self.txn.is_none().then(|| self.db.begin(self.default_isolation));
+        let txn = self.txn.as_ref().or(own.as_ref()).ok_or_else(|| SqlError::internal("no transaction"))?;
+        let ectx = EvalCtx::new(txn, &[], &env, &state);
+        for (ty, value) in types.iter().zip(values).filter(|(ty, _)| ty.is_domain()) {
+            let given = crate::plan::Expr::Const(std::mem::replace(value, Value::Null));
+            let checked = bind::coerce_assignment(&binder, given, &ty.base(), ty, -1, "")?;
+            *value = crate::eval::eval(&checked, &[], &ectx)?;
+        }
+        Ok(())
+    }
+
     fn eval_args(&self, args: &[ir::Expr], types: &[Type]) -> SqlResult<Vec<Value>> {
         let env = self.env();
         let state = StatementState::default();
@@ -331,7 +381,8 @@ impl Session {
                 ))
                 .with_hint("You will need to rewrite or cast the expression."));
             }
-            let e = bind::coerce(&binder, e, &from, ty, CoercionContext::Assignment)?;
+            // Not an explicit cast: a value too long for a domain is an error, not cut.
+            let e = bind::coerce_assignment(&binder, e, &from, ty, -1, "")?;
             values.push(crate::eval::eval(&e, &[], &ectx)?);
         }
         Ok(values)
@@ -408,7 +459,7 @@ impl Session {
             let simple_scan = q.order_by.is_empty() && q.limit.is_none() && q.offset.is_none();
             (simple_scan || !q.locking.is_empty())
                 && matches!(&q.body, ir::SetExpr::Select(s)
-                if s.distinct == ir::Distinct::All && s.group_by.is_empty() && s.having.is_none()
+                if s.distinct == ir::Distinct::All && !s.has_group_by() && s.having.is_none()
                     && matches!(s.from.as_slice(), [ir::TableRef::Table { .. }]))
         };
         if plain(q) {
@@ -573,21 +624,14 @@ impl Session {
 
     /// Ends the current transaction: commits or rolls back the data, closes the cursors that
     /// do not survive it, and (on commit) applies LISTEN / UNLISTEN and sends notifications.
+    /// A commit runs what the transaction owes ([`Self::run_owed`]) before this.
     pub(super) fn finish_txn(&mut self, mut txn: Txn, commit: bool) -> SqlResult<()> {
-        let pending = std::mem::take(&mut self.pending_checks);
+        txn.set_now(self.clock.now_micros());
+        self.pending.clear();
         self.constraint_modes = super::ConstraintModes::default();
         let result = if commit {
-            // Deferred constraints are checked at commit; a violation rolls everything back.
-            match self.check_constraints(&mut txn, pending) {
-                Ok(()) => {
-                    self.apply_on_commit(&mut txn);
-                    self.commit_rechecked(txn)
-                }
-                Err(e) => {
-                    txn.rollback();
-                    Err(e)
-                }
-            }
+            self.apply_on_commit(&mut txn);
+            self.commit_rechecked(txn)
         } else {
             txn.rollback();
             Ok(())
@@ -640,9 +684,66 @@ impl Session {
         txn.commit_checked(|txn, table| crate::dml::commit_unique::recheck(txn, table, &env, &state))
     }
 
-    /// Runs deferred constraint checks: (table OID, constraint name) against the table's rows.
+    /// Runs the deferred constraint checks and triggers before a commit, also those the triggers
+    /// queue meanwhile (`AfterTriggerFireDeferred`); a failure rolls everything back. Notices
+    /// go to `pending_notices`. The reported settings the triggers changed.
+    pub(super) fn run_owed(&mut self) -> SqlResult<Vec<(String, String)>> {
+        let mut reported = Vec::new();
+        while !self.pending.is_empty() {
+            let due = std::mem::take(&mut self.pending);
+            reported.extend(self.run_deferred(due)?);
+        }
+        Ok(reported)
+    }
+
+    /// Runs `due` in order. The caller has set how long all of it together may wait
+    /// ([`Txn::set_wait_limits`]).
+    fn run_deferred(&mut self, due: Vec<Deferred>) -> SqlResult<Vec<(String, String)>> {
+        let mut reported = Vec::new();
+        let mut due = due.into_iter().peekable();
+        while let Some(next) = due.next() {
+            let mut checks = Vec::new();
+            let mut events = Vec::new();
+            // Runs of checks, and of triggers, share a statement.
+            match next {
+                check @ (Deferred::Check { .. } | Deferred::Referenced(_)) => {
+                    checks.push(check);
+                    while let Some(check) = due.next_if(|d| !matches!(d, Deferred::Trigger(_))) {
+                        checks.push(check);
+                    }
+                }
+                Deferred::Trigger(e) => {
+                    events.push(e);
+                    while let Some(Deferred::Trigger(e)) = due.next_if(|d| matches!(d, Deferred::Trigger(_))) {
+                        events.push(e);
+                    }
+                }
+            }
+            // These need the open transaction (its types and catalog).
+            let ctx = self.format_context();
+            let mut env = self.env();
+            let mut txn = self.txn.take().ok_or_else(|| SqlError::internal("no transaction"))?;
+            let result = if events.is_empty() {
+                self.check_constraints(&mut txn, checks).map(|()| None)
+            } else {
+                let _ctx = pgmem_types::context::enter(ctx);
+                Arc::make_mut(&mut env.pending_tables).extend(events.iter().map(|e| e.table));
+                let state = StatementState::default();
+                let result = fire_events(&events, &mut txn, &env, &state);
+                self.pending_notices.extend(state.notices.take());
+                result.map(|()| Some(state))
+            };
+            self.txn = Some(txn);
+            if let Some(state) = result? {
+                reported.extend(self.absorb(&state));
+            }
+        }
+        Ok(reported)
+    }
+
+    /// Runs deferred constraint checks.
     /// The caller has set how long all of them together may wait ([`Txn::set_wait_limits`]).
-    fn check_constraints(&self, txn: &mut Txn, checks: Vec<(pgmem_catalog::Oid, String)>) -> SqlResult<()> {
+    fn check_constraints(&self, txn: &mut Txn, checks: Vec<Deferred>) -> SqlResult<()> {
         if checks.is_empty() {
             return Ok(());
         }
@@ -668,14 +769,16 @@ impl Session {
         result
     }
 
-    fn run_checks(
-        &self,
-        txn: &mut Txn,
-        checks: Vec<(pgmem_catalog::Oid, String)>,
-        env: &SessionEnv,
-        state: &StatementState,
-    ) -> SqlResult<()> {
-        for (oid, name) in checks {
+    fn run_checks(&self, txn: &mut Txn, checks: Vec<Deferred>, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
+        for check in checks {
+            let (oid, name) = match check {
+                Deferred::Check { table, constraint } => (table, constraint),
+                Deferred::Referenced(gone) => {
+                    crate::dml::check_referenced(&gone, txn)?;
+                    continue;
+                }
+                Deferred::Trigger(_) => continue,
+            };
             let catalog = txn.catalog().clone();
             let Some(def) = catalog.table_by_oid(oid).cloned() else { continue };
             let Some(con) = def.constraints.iter().find(|c| c.name == name) else { continue };
@@ -690,14 +793,6 @@ impl Session {
             rows.iter_mut().for_each(|r| crate::dml::pad(r, &def));
             let ck = crate::dml::Checks { env, state };
             crate::dml::check_foreign_keys(&def, &rows.iter().map(|r| (None, r)).collect::<Vec<_>>(), txn, Some(&name), ck)?;
-            // Rows whose parent this transaction deleted: another one may be deleting them.
-            let mut met = std::collections::HashSet::new();
-            while let Some((id, violation)) = crate::ddl::fk_orphan(txn, &def, con)? {
-                if txn.lock_found(oid, id, RowLockMode::KeyShare)? || !met.insert(id) {
-                    return Err(violation);
-                }
-                txn.start_over()?;
-            }
         }
         Ok(())
     }
@@ -715,24 +810,16 @@ impl Session {
         } else {
             let _ctx = pgmem_types::context::enter(self.format_context());
             for n in names {
-                let matches: Vec<_> = catalog
-                    .tables()
-                    .filter(|t| {
-                        n.schema().is_none_or(|s| s == t.schema)
-                            && (n.schema().is_some() || crate::reg::relation_visible(&catalog, &t.schema, &t.name))
-                    })
-                    .flat_map(|t| t.constraints.iter().filter(|c| c.name == n.base()).map(move |c| (t.oid, c)))
-                    .collect();
-                if matches.is_empty() {
-                    return Err(SqlError::new(code::UNDEFINED_OBJECT, format!("constraint \"{}\" does not exist", n.base())));
-                }
-                for (table, c) in matches {
-                    if !c.deferrable {
-                        return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("constraint \"{}\" is not deferrable", c.name)));
+                for (table, oid, name, deferrable) in constraints_named(&catalog, n)? {
+                    if !deferrable {
+                        if deferred {
+                            return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("constraint \"{name}\" is not deferrable")));
+                        }
+                        continue;
                     }
-                    chosen.push((table, c.oid, c.name.clone()));
                     // A partition's foreign key, maybe of another name, follows its parent's.
-                    let copies = crate::partition_fk::copies(&catalog, table, c.oid);
+                    let copies = crate::partition_fk::copies(&catalog, table, oid);
+                    chosen.push((table, oid, name));
                     chosen.extend(copies.into_iter().map(|(t, c)| (t.oid, c.oid, c.name)));
                 }
             }
@@ -752,24 +839,26 @@ impl Session {
                 ..Default::default()
             });
         }
-        if !deferred {
-            let due: Vec<_> = if names.is_empty() {
-                std::mem::take(&mut self.pending_checks)
-            } else {
-                let (due, rest) = std::mem::take(&mut self.pending_checks)
-                    .into_iter()
-                    .partition(|(t, n)| chosen.iter().any(|(ct, _, cn)| ct == t && cn == n));
-                self.pending_checks = rest;
-                due
+        let mut result = tag("SET CONSTRAINTS");
+        if !deferred && self.txn.is_some() {
+            let is_due = |d: &Deferred| {
+                names.is_empty()
+                    || match d {
+                        Deferred::Check { table, constraint } => chosen.iter().any(|(t, _, c)| t == table && c == constraint),
+                        Deferred::Referenced(e) => chosen.iter().any(|(t, _, c)| *t == e.child && *c == e.constraint),
+                        Deferred::Trigger(e) => chosen.iter().any(|(_, c, _)| *c == e.constraint),
+                    }
             };
-            if let Some(mut txn) = self.txn.take() {
-                txn.set_wait_limits(self.wait_limits());
-                let result = self.check_constraints(&mut txn, due);
-                self.txn = Some(txn);
-                result?;
+            let (due, rest) = std::mem::take(&mut self.pending).into_iter().partition(is_due);
+            self.pending = rest;
+            let limits = self.wait_limits();
+            if let Some(txn) = self.txn.as_mut() {
+                txn.set_wait_limits(limits);
             }
+            result.changed_settings = self.run_deferred(due)?;
+            result.notices = std::mem::take(&mut self.pending_notices);
         }
-        Ok(tag("SET CONSTRAINTS"))
+        Ok(result)
     }
 
     /// ROLLBACK TO the savepoint at `depth`: forgets what was queued after it.
@@ -784,14 +873,22 @@ impl Session {
     pub(super) fn discard(&mut self, kind: ir::DiscardKind) -> SqlResult<QueryResult> {
         use ir::DiscardKind as K;
         match kind {
-            K::Plans => Ok(tag("DISCARD PLANS")),
+            K::Plans => {
+                // Each statement is analyzed again from its text: an enum label means what it does now.
+                let (catalog, _) = self.next_catalog();
+                for p in self.prepared.values_mut().filter(|p| !p.enums.is_empty()) {
+                    let enums = crate::enum_labels::enums_named(&catalog, &p.stmt);
+                    *p = Arc::new(PreparedStatement { enums, ..PreparedStatement::clone(p) });
+                }
+                Ok(tag("DISCARD PLANS"))
+            }
             K::Sequences => {
                 self.currval.clear();
                 self.lastval = None;
                 Ok(tag("DISCARD SEQUENCES"))
             }
             K::Temp => {
-                self.discard_temp();
+                self.discard_temp()?;
                 Ok(tag("DISCARD TEMP"))
             }
             K::All => {
@@ -806,21 +903,26 @@ impl Session {
                 self.reset(None)?;
                 self.currval.clear();
                 self.lastval = None;
-                self.discard_temp();
+                self.discard_temp()?;
                 Ok(tag("DISCARD ALL"))
             }
         }
     }
 
     /// Drops the session's temporary objects inside the current transaction.
-    fn discard_temp(&mut self) {
-        let Some(temp) = self.temp_schema.clone() else { return };
-        let Some(txn) = self.txn.as_mut() else { return };
+    fn discard_temp(&mut self) -> SqlResult<()> {
+        let Some(temp) = self.temp_schema.clone() else { return Ok(()) };
+        let env = self.env();
+        let Some(txn) = self.txn.as_mut() else { return Ok(()) };
+        txn.begin_statement()?;
+        txn.begin_restartable();
         if txn.catalog().schema(&temp).is_none() {
-            return;
+            return Ok(());
         }
-        crate::ddl::drop_schema_contents(txn, &temp);
-        txn.catalog_mut().drop_schema(&temp);
+        crate::temp_schema::lock_with_users(&temp, txn, &env)?;
+        let before = txn.catalog().clone();
+        crate::temp_schema::drop_with_users(&temp, txn, &env, &StatementState::default())?;
+        crate::ddl_claims::claim_changes(&before, txn)
     }
 
     /// EXPLAIN: the statement is analyzed (and run, with ANALYZE) and its plan shown, where
@@ -839,11 +941,14 @@ impl Session {
                 Statement::Execute { name, args } => {
                     let (p, values) = self.prepared_with(name, args)?;
                     // Only the plan is made: what runs next is not a generic plan because of it.
-                    self.generic_plan = false;
+                    let generic = std::mem::take(&mut self.generic_plan)
+                        || self.env().setting("plan_cache_mode").is_some_and(|m| m.eq_ignore_ascii_case("force_generic_plan"));
+                    self.check_plan(&p.stmt, &p.param_types, if generic { &[] } else { &values })?;
                     self.plan_of(&p.stmt, &p.param_types, &values, true)?
                 }
                 stmt => {
                     let types = self.describe_lenient(&self.next_catalog().0, stmt, param_types)?.param_types;
+                    self.check_plan(stmt, &types, params)?;
                     self.plan_of(stmt, &types, params, false)?
                 }
             };
@@ -860,6 +965,22 @@ impl Session {
             rows: lines.into_iter().map(|l| vec![value(l)]).collect(),
             ..Default::default()
         })
+    }
+
+    /// Fails as PostgreSQL's planner does on `stmt` with these parameters (none for a generic plan).
+    fn check_plan(&mut self, stmt: &Statement, types: &[Type], params: &[Value]) -> SqlResult<()> {
+        let _ctx = pgmem_types::context::enter(self.format_context());
+        let (catalog, _) = self.next_catalog();
+        let env = self.env();
+        let state = StatementState::default();
+        let Some(txn) = self.txn.as_ref() else { return Ok(()) };
+        let binder = Binder::new(&catalog, types);
+        binder.set_rls(crate::rls::RlsUser::from_env(&catalog, &env));
+        let top = Level::new(Scope::default());
+        let planned = crate::statement::plan_statement(stmt, &binder, &Ctx::new(&top), txn, params, &env, &state);
+        // An immutable function of the user's may have raised some.
+        self.pending_notices.extend(state.notices.take());
+        planned.map(drop)
     }
 
     /// The plan of a statement run with `values`; `prepared`: it may be a generic plan.
@@ -882,8 +1003,15 @@ impl Session {
         crate::cluster::refused_in_block(&self.catalog_snapshot(), table, index)
     }
 
-    /// VACUUM / ANALYZE / database-wide CLUSTER: checked, otherwise no effect.
-    pub(super) fn maintenance(&mut self, tag_name: &str, tables: &[ir::ObjectName], in_block_ok: bool) -> SqlResult<QueryResult> {
+    /// VACUUM / ANALYZE / database-wide CLUSTER: checked, and noted in the statistics; `VACUUM (FULL)` gives
+    /// each table new files.
+    pub(super) fn maintenance(
+        &mut self,
+        tag_name: &str,
+        tables: &[ir::ObjectName],
+        in_block_ok: bool,
+        (full, analyze): (bool, bool),
+    ) -> SqlResult<QueryResult> {
         if !in_block_ok && self.in_block() {
             return Err(SqlError::new(code::ACTIVE_SQL_TRANSACTION, format!("{tag_name} cannot run inside a transaction block")));
         }
@@ -895,16 +1023,78 @@ impl Session {
             let catalog = self.catalog_snapshot();
             let Some(txn) = self.txn.as_mut() else { return Ok(tag(tag_name)) };
             txn.set_wait_limits(limits);
+            let mut waited = false;
             for t in tables {
                 if let Ok(Some(pgmem_catalog::Relation::Table(def))) = catalog.find_relation(t) {
-                    txn.lock_relation(def.oid, crate::lock_levels::SHARE_UPDATE_EXCLUSIVE)?;
+                    waited |= txn.lock_relation(def.oid, crate::lock_levels::SHARE_UPDATE_EXCLUSIVE)?;
                     for i in &def.indexes {
                         txn.lock_relation(i.oid, crate::lock_levels::ACCESS_SHARE)?;
                     }
+                    crate::ddl_claims::await_relation_row(txn, def.oid)?;
                 }
             }
+            // One that was dropped or renamed meanwhile is not there any more.
+            if waited {
+                let (catalog, _) = self.next_catalog();
+                let _ctx = pgmem_types::context::enter(self.format_context());
+                exist(&catalog, tables)?;
+            }
+        }
+        if matches!(tag_name, "VACUUM" | "ANALYZE") {
+            let notices = self.note_maintenance(tables, (tag_name == "VACUUM", full, analyze))?;
+            return Ok(QueryResult { notices, ..tag(tag_name) });
         }
         Ok(tag(tag_name))
+    }
+
+    /// What `VACUUM` and `ANALYZE` of `tables`, or of every table, leave in `pg_stat_all_tables`. Returns a
+    /// warning for each table the role may not maintain, which is skipped.
+    fn note_maintenance(&self, tables: &[ir::ObjectName], (vacuum, full, analyze): (bool, bool, bool)) -> SqlResult<Vec<Notice>> {
+        let _ctx = pgmem_types::context::enter(self.format_context());
+        let catalog = self.catalog_snapshot();
+        let mut targets: Vec<std::sync::Arc<pgmem_catalog::TableDef>> = Vec::new();
+        for name in tables {
+            if let Some(pgmem_catalog::Relation::Table(t)) = catalog.find_relation(name)? {
+                let partitions = catalog.partition_descendants(t.oid);
+                targets.push(t);
+                targets.extend(partitions);
+            }
+        }
+        if tables.is_empty() {
+            targets.extend(catalog.tables().cloned());
+        }
+        // `vacuum_is_permitted_for_relation`: each partition is checked for itself.
+        let env = self.env();
+        let role = crate::roles::current_role(&env);
+        let mut notices = Vec::new();
+        let maintains_all = catalog.roles_of(&role).iter().any(|r| r == "pg_maintain");
+        if !maintains_all && !crate::roles::owns_database(&catalog, &env, &env.database) {
+            targets.retain(|t| {
+                let permitted = crate::roles::has_privilege(&catalog, &env, &role, &pgmem_catalog::GrantObject::Relation(t.oid), 'm');
+                if !permitted {
+                    let command = if vacuum { "vacuum" } else { "analyze" };
+                    let message = format!("permission denied to {command} \"{}\", skipping it", t.name);
+                    notices.push(Notice { severity: "WARNING", code: code::WARNING, message });
+                }
+                permitted
+            });
+        }
+        let now = self.clock.now_micros();
+        // A partitioned table has no rows to vacuum.
+        let stored = targets.iter().filter(|t| vacuum && !catalog.is_partitioned(t.oid));
+        if full {
+            let mut txn = self.db.begin(pgmem_storage::Isolation::ReadCommitted);
+            txn.set_now(now);
+            txn.begin_statement()?;
+            stored.for_each(|t| crate::scan_counts::copied(&mut txn, t, true));
+            txn.commit()?;
+        } else {
+            stored.for_each(|t| self.db.stats().vacuumed(t.oid, now));
+        }
+        for t in targets.iter().filter(|_| analyze) {
+            self.db.stats().analyzed(t.oid, now);
+        }
+        Ok(notices)
     }
 
     /// `LOCK [TABLE] [ONLY] name [, ...] [IN mode MODE] [NOWAIT]`: each table with its
@@ -928,13 +1118,7 @@ impl Session {
 
     fn check_relations(&self, tables: &[ir::ObjectName]) -> SqlResult<()> {
         let _ctx = pgmem_types::context::enter(self.format_context());
-        let catalog = self.catalog_snapshot();
-        for t in tables {
-            if catalog.find_relation(t)?.is_none() {
-                return Err(SqlError::undefined_table(&t.to_string()));
-            }
-        }
-        Ok(())
+        exist(&self.catalog_snapshot(), tables)
     }
 
     /// Whether the session is outside any transaction (notifications are delivered then).
@@ -969,4 +1153,53 @@ fn same_type(a: &Type, b: &Type) -> bool {
         _ => false,
     };
     a == b || record(a) && record(b)
+}
+
+/// Fires deferred constraint triggers. Each starts on a fresh snapshot, at READ COMMITTED.
+fn fire_events(events: &[Arc<DeferredEvent>], txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
+    let catalog = Arc::new(txn.catalog().clone());
+    let result = crate::detail_privileges::as_reader(&catalog, env, || {
+        events.iter().try_for_each(|e| {
+            txn.begin_statement()?;
+            crate::triggers::fire_deferred(e, txn, env, state)
+        })
+    });
+    txn.end_restartable();
+    // The statements inside the triggers start over on their own; nothing can rerun the triggers.
+    result.map_err(|e| if e.code == code::STATEMENT_RESTART { super::gave_up(None) } else { e })
+}
+
+/// The constraints `name` stands for in SET CONSTRAINTS (`AfterTriggerSetState`): those of that
+/// name in its schema, or in the first schema of the search path that has one. For each its
+/// table, OID, name and whether it is deferrable.
+fn constraints_named(catalog: &pgmem_catalog::Catalog, name: &ir::ObjectName) -> SqlResult<Vec<(Oid, Oid, String, bool)>> {
+    let base = name.base();
+    let in_schema = |schema: &str| -> Vec<(Oid, Oid, String, bool)> {
+        let tables = catalog.tables().filter(|t| t.schema == schema);
+        let mut found: Vec<_> = tables
+            .flat_map(|t| t.constraints.iter().filter(|c| c.name == base).map(|c| (t.oid, c.oid, c.name.clone(), c.deferrable)))
+            .collect();
+        let triggers = catalog.triggers().filter(|t| t.constraint != 0 && t.constraint_name == base);
+        found.extend(
+            triggers
+                .filter(|t| catalog.table_by_oid(t.table).is_some_and(|r| r.schema == schema))
+                .map(|t| (t.table, t.constraint, t.constraint_name.clone(), t.deferrable)),
+        );
+        found
+    };
+    let found = match name.schema() {
+        Some(s) => {
+            let temp = pgmem_types::context::search_path().temp_schema.filter(|_| s == "pg_temp");
+            let s = temp.as_deref().unwrap_or(s);
+            if !catalog.schema_exists(s) {
+                return Err(SqlError::new(code::INVALID_SCHEMA_NAME, format!("schema \"{s}\" does not exist")));
+            }
+            in_schema(s)
+        }
+        None => catalog.resolved_search_path().iter().map(|s| in_schema(s)).find(|f| !f.is_empty()).unwrap_or_default(),
+    };
+    if found.is_empty() {
+        return Err(SqlError::new(code::UNDEFINED_OBJECT, format!("constraint \"{base}\" does not exist")));
+    }
+    Ok(found)
 }

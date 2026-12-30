@@ -239,8 +239,7 @@ fn copy_from_error_context() {
 }
 
 /// The COPY part of an error's context: PostgreSQL has the lines of a PL/pgSQL function before it.
-fn copy_part(e: &postgres::Error) -> Option<&str> {
-    let context = copy_context(e)?;
+fn copy_part(context: &str) -> Option<&str> {
     if context.starts_with("COPY ") { Some(context) } else { context.find("\nCOPY ").map(|i| &context[i + 1..]) }
 }
 
@@ -248,7 +247,7 @@ fn copy_part(e: &postgres::Error) -> Option<&str> {
 fn check_contexts(c: &mut postgres::Client, cases: &[(&str, &str, &str, Option<&str>)]) {
     for (sql, data, code, context) in cases {
         let e = expect_code(copy_in(c, sql, data), code);
-        assert_eq!(copy_part(&e), *context, "{sql} {data:?}");
+        assert_eq!(copy_context(&e).and_then(copy_part), *context, "{sql} {data:?}");
     }
 }
 
@@ -334,7 +333,7 @@ fn insert_error_context() {
 /// volatile function could look at the rows before.
 #[test]
 fn insert_error_context_row_by_row() {
-    let (_db, mut c) = setup();
+    let (db, mut c) = setup();
     c.batch_execute(
         "CREATE TABLE v (a int UNIQUE, r float DEFAULT random(), s serial);
          CREATE TABLE inner_t (x int CHECK (x < 5));
@@ -364,15 +363,27 @@ fn insert_error_context_row_by_row() {
     c.batch_execute("ALTER TABLE trg DISABLE TRIGGER x").expect("disable");
     check_contexts(&mut c, &[("COPY trg FROM STDIN", "1\tok\n1\tok\n", "23505", Some("COPY trg, line 2: \"1\tok\""))]);
     // AFTER triggers and statement triggers run outside the rows.
-    for trigger in ["AFTER INSERT ON trg FOR EACH ROW", "BEFORE INSERT ON trg FOR EACH STATEMENT"] {
+    let set_trigger = |c: &mut postgres::Client, trigger: &str| {
         c.batch_execute(&format!(
             "DROP TRIGGER x ON trg;
              CREATE OR REPLACE FUNCTION fail() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'no'; END $$;
              CREATE TRIGGER x {trigger} EXECUTE FUNCTION fail()"
         ))
         .expect("trigger");
-        check_contexts(&mut c, &[("COPY trg FROM STDIN", "1\tok\n2\tok\n", "P0001", None)]);
-    }
+    };
+    set_trigger(&mut c, "AFTER INSERT ON trg FOR EACH ROW");
+    check_contexts(&mut c, &[("COPY trg FROM STDIN", "1\tok\n2\tok\n", "P0001", None)]);
+    // This one fails before PostgreSQL reads any data. It then answers both Syncs the postgres crate sends
+    // for a COPY, and the crate reports the second ReadyForQuery as an unexpected message, sometimes instead
+    // of the error. A simple Query has no Sync.
+    set_trigger(&mut c, "BEFORE INSERT ON trg FOR EACH STATEMENT");
+    let mut raw = RawConn::connect(&db, &mut c);
+    raw.send(Some(b'Q'), b"COPY trg FROM STDIN\0");
+    raw.send(Some(b'd'), b"1\tok\n2\tok\n");
+    raw.send(Some(b'c'), &[]);
+    let r = raw.reply();
+    assert_eq!(r.errors, ["P0001"]);
+    assert_eq!(r.error_contexts[0].as_deref().and_then(copy_part), None, "{:?}", r.error_contexts);
 }
 
 #[test]
@@ -455,4 +466,169 @@ fn simple_query_protocol() {
     q.push(0);
     raw.send(Some(b'Q'), &q);
     assert_eq!(raw.reply().tags, ["COPY 1"]);
+}
+
+/// The input function gets the column's modifier: the fields say what a bare number counts.
+#[test]
+fn interval_fields() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE DOMAIN days AS interval day;
+         CREATE TABLE iv (a interval day, b interval minute to second, c interval day[], d days, e days[], f interval(1))",
+    )
+    .expect("setup");
+    copy_in(&mut c, "COPY iv FROM STDIN", "1\t1:2\t{1,\"2\"}\t1\t{1}\t1.26\n1 day 2:00\t\\N\t\\N\t\\N\t\\N\t\\N\n").expect("text");
+    copy_in(&mut c, "COPY iv (b, a, d) FROM STDIN (FORMAT csv)", "3:4,2,5\n").expect("csv");
+    assert_eq!(copy_in(&mut c, "COPY iv (a) FROM STDIN WHERE a = '7 days'", "7\n8\n").expect("where"), 1);
+    assert_eq!(
+        copy_out(&mut c, "COPY iv TO STDOUT"),
+        "1 day\t00:01:02\t{\"1 day\",\"2 days\"}\t1 day\t{\"1 day\"}\t00:00:01.3\n\
+         1 day\t\\N\t\\N\t\\N\t\\N\t\\N\n\
+         2 days\t00:03:04\t\\N\t5 days\t\\N\t\\N\n\
+         7 days\t\\N\t\\N\t\\N\t\\N\t\\N\n"
+    );
+}
+
+/// `1e-20000` was refused before the column's modifier could round it (#700).
+#[test]
+fn a_tiny_number_is_rounded_to_the_column() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE amounts (x numeric(10,2)); CREATE TABLE plain (x numeric)").expect("setup");
+    assert_eq!(copy_in(&mut c, "COPY amounts FROM STDIN", "1e-20000\n-1e-20000\n").expect("copy in"), 2);
+    assert_eq!(copy_out(&mut c, "COPY amounts TO STDOUT"), "0.00\n0.00\n");
+    let e = copy_in(&mut c, "COPY plain FROM STDIN", "1e-20000\n").expect_err("no modifier");
+    assert_eq!(message(&e), "value overflows numeric format");
+}
+
+/// The input function applies the column's modifier: WHERE sees the value as it would be stored, and a
+/// value the modifier refuses is an error also in a row WHERE leaves out.
+#[test]
+fn where_sees_the_modifier() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE DOMAIN days AS interval day;
+         CREATE TABLE n (id int, a numeric(5,1), iv interval day, c char(4), v varchar(3), ts timestamp(0), r numeric(5,1)[], d days,
+             ds days[], b bit(3))",
+    )
+    .expect("setup");
+    for (column, value, condition) in [
+        ("a", "1.24", "a = 1.2"),
+        ("iv", "1 day 2:00", "iv = '1 day'"),
+        ("c", "ab", "octet_length(c) = 4"),
+        ("v", "abc  ", "length(v) = 3"),
+        ("ts", "2024-01-01 00:00:00.7", "ts = '2024-01-01 00:00:01'"),
+        ("r", "{1.24,3.46}", "r = '{1.2,3.5}'"),
+        ("d", "1 day 2:00", "d = '1 day'"),
+        ("ds", "{1 day 2:00}", "ds[1] = '1 day'"),
+    ] {
+        let sql = format!("COPY n ({column}) FROM STDIN WHERE {condition}");
+        assert_eq!(copy_in(&mut c, &sql, &format!("{value}\n")).expect("copy"), 1, "{sql}");
+        let sql = format!("COPY n ({column}) FROM STDIN WHERE NOT ({condition})");
+        assert_eq!(copy_in(&mut c, &sql, &format!("{value}\n")).expect("copy"), 0, "{sql}");
+    }
+    check_contexts(
+        &mut c,
+        &[
+            ("COPY n (id, v) FROM STDIN WHERE id > 5", "1\tabcd\n", "22001", Some("COPY n, line 1, column v: \"abcd\"")),
+            ("COPY n (id, a) FROM STDIN WHERE id > 5", "1\t1\n2\t12345\n", "22003", Some("COPY n, line 2, column a: \"12345\"")),
+            ("COPY n (id, r) FROM STDIN WHERE id > 5", "1\t{12345}\n", "22003", Some("COPY n, line 1, column r: \"{12345}\"")),
+            ("COPY n (id, b) FROM STDIN WHERE id > 5", "1\t10\n", "22026", Some("COPY n, line 1, column b: \"10\"")),
+            // The fields of a line are read in order.
+            ("COPY n (v, id) FROM STDIN", "abcd\tx\n", "22001", Some("COPY n, line 1, column v: \"abcd\"")),
+        ],
+    );
+    // ON_ERROR ignore skips those rows.
+    c.batch_execute("TRUNCATE n").expect("truncate");
+    let rows = "1\tabcd\t1\n2\tabc\t12345\n3\tabc\t1.26\n";
+    assert_eq!(copy_in(&mut c, "COPY n (id, v, a) FROM STDIN (ON_ERROR ignore)", rows).expect("ignore"), 1);
+    assert_eq!(copy_in(&mut c, "COPY n (id, v, a) FROM STDIN (ON_ERROR ignore) WHERE a = 1.3", rows).expect("ignore, where"), 1);
+    assert_eq!(copy_out(&mut c, "COPY n (id, v, a) TO STDOUT"), "3\tabc\t1.3\n3\tabc\t1.3\n");
+    // Binary input is cut the same way.
+    let mut binary = |value: &str| {
+        let mut out = Vec::new();
+        c.copy_out(&format!("COPY (SELECT 1, {value}::numeric) TO STDOUT (FORMAT binary)"))
+            .expect("copy out")
+            .read_to_end(&mut out)
+            .expect("read copy data");
+        copy_in_bytes(&mut c, "COPY n (id, a) FROM STDIN (FORMAT binary) WHERE a = 1.2", &out)
+    };
+    assert_eq!(binary("1.24").expect("binary"), 1);
+    let e = expect_code(binary("12345"), "22003");
+    assert_eq!(copy_context(&e), Some("COPY n, line 1, column a"));
+    // Elements that are arrays themselves are not taken for inner dimensions.
+    c.batch_execute(
+        "CREATE DOMAIN ia AS int[];
+         CREATE TABLE e (x ia[], v int2vector[], o oidvector[])",
+    )
+    .expect("arrays of arrays");
+    let rows = "{\"{1,2}\",\"{3,4}\"}\t{\"1 2\",\"3 4\"}\t{\"4 5\"}\n{{\"{1}\"},{\"{2}\"}}\t\\N\t\\N\n";
+    for options in ["", " (ON_ERROR ignore)"] {
+        assert_eq!(copy_in(&mut c, &format!("COPY e FROM STDIN{options}"), rows).expect("copy"), 2, "{options}");
+    }
+}
+
+/// The modifier of a domain over an array applies to an array of that domain, down to the innermost elements.
+#[test]
+fn modifiers_of_domains_over_arrays() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE DOMAIN va AS varchar(3)[];
+         CREATE DOMAIN va2 AS va;
+         CREATE DOMAIN vaa AS va[];
+         CREATE DOMAIN na AS numeric(5,1)[];
+         CREATE DOMAIN ca AS char(3)[];
+         CREATE DOMAIN ds AS interval day[];
+         CREATE TABLE t (v va[], v2 va2[], vaa vaa[], n na[], c ca[], d ds[])",
+    )
+    .expect("setup");
+    // Without the braces and quotes: pgmem prints elements that are arrays as inner dimensions (#547).
+    let bare = |column: &str| format!("translate({column}::text, '{{}}\"\\', '')");
+    for (column, value, stored) in [
+        ("n", r#"{"{1.26,2.34}","{123.45,NULL}"}"#, "1.3,2.3,123.5,NULL"),
+        ("n", r#"{"{{1.26,2.34},{3.46,4}}"}"#, "1.3,2.3,3.5,4.0"),
+        ("n", r#"{{"{1.26}","{2.34}"},{"{3.46}","{4}"}}"#, "1.3,2.3,3.5,4.0"),
+        ("n", r#"{"[2:3]={1.26,2.34}"}"#, "[2:3]=1.3,2.3"),
+        ("n", "{NULL}", "NULL"),
+        ("n", "{}", ""),
+        // Text input reads `\\` as one backslash. The quotes keep the blanks, which the modifier cuts.
+        ("v", r#"{"{\\"abc  \\"}"}"#, "abc"),
+        ("v2", r#"{"{\\"abc  \\"}"}"#, "abc"),
+        ("c", r#"{"{a}"}"#, "a  "),
+        ("d", r#"{"{1 day 2:00}"}"#, "1 day"),
+    ] {
+        c.batch_execute("TRUNCATE t").expect("truncate");
+        assert_eq!(copy_in(&mut c, &format!("COPY t ({column}) FROM STDIN"), &format!("{value}\n")).expect("copy"), 1, "{value}");
+        assert_eq!(texts(&mut c, &format!("SELECT {} FROM t", bare(column))), [[Some(stored.to_owned())]], "{value}");
+    }
+    for (column, value, code) in [
+        ("v", r#"{"{abcd}"}"#, "22001"),
+        ("v", r#"{{"{ab}"},{"{abcd}"}}"#, "22001"),
+        ("v2", r#"{"{abcd}"}"#, "22001"),
+        ("n", r#"{"{12345.6}"}"#, "22003"),
+    ] {
+        let e = expect_code(copy_in(&mut c, &format!("COPY t ({column}) FROM STDIN"), &format!("{value}\n")), code);
+        assert_eq!(copy_context(&e), Some(&*format!("COPY t, line 1, column {column}: \"{value}\"")));
+    }
+    expect_code(copy_in(&mut c, "COPY t (vaa) FROM STDIN", "{\"{\\\\\"{abcd}\\\\\"}\"}\n"), "22001");
+    // Binary input is cut the same way. The data names the element type by its OID.
+    let na = c.query_one("SELECT 'na'::regtype::oid", &[]).expect("oid").get::<_, u32>(0);
+    let array = |elem: u32, item: &[u8]| {
+        // One dimension, no nulls, the element type, one element from 1, its length.
+        let len = u32::try_from(item.len()).expect("length");
+        [1, 0, elem, 1, 1, len].iter().flat_map(|n| n.to_be_bytes()).chain(item.iter().copied()).collect::<Vec<u8>>()
+    };
+    // `numeric` 1.26: two digits, weight 0, positive, scale 2.
+    let digits: Vec<u8> = [2u16, 0, 0, 2, 1, 2600].iter().flat_map(|n| n.to_be_bytes()).collect();
+    let value = array(na, &array(1700, &digits));
+    let mut data = b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0\0\x01".to_vec();
+    data.extend(u32::try_from(value.len()).expect("length").to_be_bytes());
+    data.extend(value);
+    data.extend([0xff, 0xff]);
+    c.batch_execute("TRUNCATE t").expect("truncate");
+    assert_eq!(copy_in_bytes(&mut c, "COPY t (n) FROM STDIN (FORMAT binary)", &data).expect("binary"), 1);
+    assert_eq!(texts(&mut c, &format!("SELECT {} FROM t", bare("n"))), [[Some("1.3".to_owned())]]);
+    // ON_ERROR ignore skips a refused row, and WHERE sees the rounded value.
+    let rows = "{\"{12345.6}\"}\n{\"{1.26}\"}\n";
+    let sql = format!("COPY t (n) FROM STDIN (ON_ERROR ignore) WHERE {} = '1.3'", bare("n"));
+    assert_eq!(copy_in(&mut c, &sql, rows).expect("ignore"), 1);
 }

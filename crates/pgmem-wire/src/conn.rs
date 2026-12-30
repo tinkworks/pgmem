@@ -30,6 +30,9 @@ struct Conn {
     skipping: bool,
     /// A COPY FROM STDIN receiving CopyData.
     copy: Option<CopyState>,
+    /// The length of the output with the FATAL error in it: the session ended, and nothing after
+    /// that is sent.
+    fatal: Option<usize>,
 }
 
 struct CopyState {
@@ -141,6 +144,10 @@ pub async fn handle(stream: TcpStream, shared: Arc<Shared>) -> io::Result<()> {
     let wake = Arc::new(Notify::new());
     let waker = Arc::clone(&wake);
     db.notifications().set_waker(pid, Arc::new(move || waker.notify_one()));
+    // Ended before anything could wake the connection: `serve` looks at once.
+    if db.ending(pid).is_some() {
+        wake.notify_one();
+    }
     // Messages are read by their own task, so waiting for one can be interrupted safely.
     let (tx, mut rx) = mpsc::channel::<io::Result<Option<crate::codec::Message>>>(16);
     let reader = tokio::spawn(async move {
@@ -152,7 +159,7 @@ pub async fn handle(stream: TcpStream, shared: Arc<Shared>) -> io::Result<()> {
             }
         }
     });
-    let mut conn = Conn { session, out: Writer::default(), portals: HashMap::new(), skipping: false, copy: None };
+    let mut conn = Conn { session, out: Writer::default(), portals: HashMap::new(), skipping: false, copy: None, fatal: None };
     let result = conn.serve(&mut rx, &wake, &mut wr).await;
     reader.abort();
     result
@@ -169,6 +176,11 @@ impl Conn {
             let msg = tokio::select! {
                 msg = rx.recv() => msg,
                 () = wake.notified() => {
+                    if self.say_ending() {
+                        wr.write_all(&self.out.buf).await?;
+                        wr.flush().await?;
+                        return Ok(());
+                    }
                     // Delivered right away only between transactions.
                     if self.session.is_idle() {
                         self.deliver_notifications();
@@ -193,6 +205,7 @@ impl Conn {
         wr: &mut BufWriter<tokio::net::tcp::OwnedWriteHalf>,
     ) -> io::Result<bool> {
         let conn = self;
+        conn.session.client_sent();
         // A statement may wait for a lock (`pg_advisory_lock`): let the runtime move other
         // connections off this worker meanwhile.
         let keep_going = if tokio::runtime::Handle::current().runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
@@ -200,11 +213,12 @@ impl Conn {
         } else {
             conn.dispatch(msg)
         };
+        let ended = conn.say_ending();
         if !conn.out.buf.is_empty() {
             wr.write_all(&conn.out.buf).await?;
             conn.out.buf.clear();
         }
-        match keep_going {
+        match if ended { Flow::Terminate } else { keep_going } {
             Flow::Continue => {}
             Flow::Flush => wr.flush().await?,
             Flow::Terminate => {
@@ -213,6 +227,27 @@ impl Conn {
             }
         }
         Ok(false)
+    }
+
+    /// The error of a statement: FATAL if it says why the session must end. A user's `RAISE` may have
+    /// the same code.
+    fn error(&mut self, e: &SqlError) {
+        if self.session.ending().is_some_and(|why| why.error().code == e.code) {
+            self.out.fatal_error(e);
+            self.fatal.get_or_insert(self.out.buf.len());
+        } else {
+            self.out.error(e);
+        }
+    }
+
+    /// Whether the session must end. If so, the output ends with the FATAL error that says why.
+    fn say_ending(&mut self) -> bool {
+        let Some(why) = self.session.ending() else { return false };
+        if self.fatal.is_none() {
+            self.error(&why.error());
+        }
+        self.out.buf.truncate(self.fatal.unwrap_or(usize::MAX));
+        true
     }
 
     /// Writes the notifications queued for this session.
@@ -228,6 +263,7 @@ impl Conn {
             self.deliver_notifications();
         }
         self.out.ready_for_query(self.session.status().byte());
+        self.session.wait_for_client();
     }
 }
 
@@ -257,8 +293,10 @@ impl Conn {
             b'E' => self.execute(&msg.body),
             b'C' => self.close(&msg.body),
             b'S' => {
-                if let Err(e) = self.session.end_pipeline(self.skipping) {
-                    self.out.error(&e);
+                let ended = self.session.end_pipeline(self.skipping);
+                self.send_pending_notices();
+                if let Err(e) = ended {
+                    self.error(&e);
                 }
                 self.skipping = false;
                 self.portals.remove("");
@@ -278,7 +316,7 @@ impl Conn {
         };
         if let Err(e) = result {
             self.send_pending_notices();
-            self.out.error(&e);
+            self.error(&e);
             if extended {
                 self.skipping = true;
             }
@@ -357,7 +395,7 @@ impl Conn {
         let sql = match Reader::new(body).cstr() {
             Ok(s) => s,
             Err(e) => {
-                self.out.error(&e);
+                self.error(&e);
                 self.ready();
                 return;
             }
@@ -365,7 +403,7 @@ impl Conn {
         let stmts = match pgmem_parse::parse(&sql) {
             Ok(s) => s,
             Err(e) => {
-                self.out.error(&e);
+                self.error(&e);
                 self.ready();
                 return;
             }
@@ -389,21 +427,23 @@ impl Conn {
                         return;
                     }
                     if let Err(e) = self.send_simple_result(&r) {
-                        self.out.error(&e);
+                        self.error(&e);
                         failed = true;
                         break;
                     }
                 }
                 Err(e) => {
                     self.send_pending_notices();
-                    self.out.error(&pgmem_parse::locate_error(&sql, number, e));
+                    self.error(&pgmem_parse::locate_error(&sql, number, e));
                     failed = true;
                     break;
                 }
             }
         }
-        if let Err(e) = self.session.end_implicit_block(failed) {
-            self.out.error(&e);
+        let ended = self.session.end_implicit_block(failed);
+        self.send_pending_notices();
+        if let Err(e) = ended {
+            self.error(&e);
         }
         self.ready();
     }
@@ -455,7 +495,7 @@ impl Conn {
             b'X' => Flow::Terminate,
             other => {
                 let e = SqlError::new(code::PROTOCOL_VIOLATION, format!("unexpected message type 0x{other:02X} during COPY from stdin"));
-                self.out.error(&e);
+                self.error(&e);
                 self.finish_copy(Err(String::new()));
                 Flow::Flush
             }
@@ -472,7 +512,7 @@ impl Conn {
                 true
             }
             Err(e) => {
-                self.out.error(&e);
+                self.error(&e);
                 false
             }
         };
@@ -480,7 +520,7 @@ impl Conn {
             Some((sql, rest)) if ok => self.run_statements(sql, rest),
             Some(_) => {
                 if let Err(e) = self.session.end_implicit_block(true) {
-                    self.out.error(&e);
+                    self.error(&e);
                 }
                 self.ready();
             }
@@ -557,6 +597,7 @@ impl Conn {
             let raw = r.bytes(usize::try_from(len).unwrap_or(0))?;
             params.push(pgmem_types::decode(raw, ty, format_for(&param_formats, i))?);
         }
+        self.session.check_domain_params(&stmt.param_types, &mut params)?;
         let nres = usize::try_from(r.i16()?).unwrap_or(0);
         let mut result_formats = Vec::with_capacity(nres);
         for _ in 0..nres {
@@ -630,7 +671,10 @@ impl Conn {
                 self.session.begin_pipeline();
                 self.session.set_query_text(&portal.stmt.text);
                 self.session.choose_plan(&portal.stmt, &portal.params);
-                let res = self.session.execute(&portal.stmt.stmt, &portal.stmt.param_types, &portal.params)?;
+                let res = self
+                    .session
+                    .execute(&portal.stmt.stmt, &portal.stmt.param_types, &portal.params)
+                    .map_err(|e| pgmem_parse::locate_error(&portal.stmt.text, 0, e))?;
                 self.send_result_preamble(&res);
                 portal.result = Some(res);
             }

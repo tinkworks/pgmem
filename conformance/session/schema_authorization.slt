@@ -1,0 +1,177 @@
+# The role CREATE SCHEMA ... AUTHORIZATION names, and REFERENCES on the tables foreign keys name (#611).
+# Roles are cluster-wide on PostgreSQL, so names are unique and dropped at the end.
+
+statement ok
+DROP ROLE IF EXISTS conf_sa_a; DROP ROLE IF EXISTS conf_sa_b; DROP ROLE IF EXISTS conf_sa_c
+
+statement ok
+CREATE ROLE conf_sa_a; CREATE ROLE conf_sa_b; CREATE ROLE conf_sa_c; GRANT conf_sa_c TO conf_sa_a
+
+statement ok
+DO $$ BEGIN EXECUTE format('GRANT CREATE ON DATABASE %I TO conf_sa_a, conf_sa_b', current_database()); END $$
+
+statement ok
+CREATE TABLE public.sa_base (a int PRIMARY KEY, b int UNIQUE, c int); GRANT CREATE ON SCHEMA public TO conf_sa_a
+
+# A superuser needs the role to exist, before anything else is checked
+statement error 42704 role "conf_sa_nobody" does not exist
+CREATE SCHEMA sa_s AUTHORIZATION conf_sa_nobody
+
+statement error 42704 role "conf_sa_nobody" does not exist
+CREATE SCHEMA AUTHORIZATION conf_sa_nobody
+
+statement error 42704 role "conf_sa_nobody" does not exist
+CREATE SCHEMA pg_sa AUTHORIZATION conf_sa_nobody
+
+statement error 42704 role "conf_sa_nobody" does not exist
+CREATE SCHEMA IF NOT EXISTS public AUTHORIZATION conf_sa_nobody
+
+statement error 42704 role "conf_sa_nobody" does not exist
+DO $$ BEGIN CREATE SCHEMA sa_s AUTHORIZATION conf_sa_nobody; END $$
+
+# Another role has to be a member of it
+statement ok
+SET ROLE conf_sa_a
+
+statement error 42501 must be able to SET ROLE "conf_sa_b"
+CREATE SCHEMA sa_s AUTHORIZATION conf_sa_b
+
+statement error 42501 must be able to SET ROLE "conf_sa_b"
+CREATE SCHEMA AUTHORIZATION conf_sa_b
+
+statement error 42501 must be able to SET ROLE "conf_sa_b"
+CREATE SCHEMA pg_sa AUTHORIZATION conf_sa_b
+
+statement error 42501 must be able to SET ROLE "conf_sa_b"
+CREATE SCHEMA IF NOT EXISTS public AUTHORIZATION conf_sa_b
+
+statement error 42704 role "conf_sa_nobody" does not exist
+CREATE SCHEMA sa_s AUTHORIZATION conf_sa_nobody
+
+statement error 42501 must be able to SET ROLE "conf_sa_b"
+DO $$ BEGIN CREATE SCHEMA sa_s AUTHORIZATION conf_sa_b; END $$
+
+statement ok
+CREATE SCHEMA sa_member AUTHORIZATION conf_sa_c
+
+statement ok
+CREATE SCHEMA sa_current AUTHORIZATION CURRENT_USER
+
+statement ok
+CREATE SCHEMA AUTHORIZATION CURRENT_ROLE
+
+query
+SELECT nspname, pg_get_userbyid(nspowner) AS owner FROM pg_namespace WHERE nspname LIKE 'sa\_%' OR nspname LIKE 'conf\_sa\_%' OR nspname = 'current_role' ORDER BY nspname COLLATE "C"
+----
+nspname:name | owner:name
+conf_sa_a | conf_sa_a
+sa_current | conf_sa_a
+sa_member | conf_sa_c
+
+# Elements: REFERENCES on the table a foreign key names, once its key is found
+statement error 42501 permission denied for table sa_base
+CREATE SCHEMA sa_s CREATE TABLE t (a int REFERENCES public.sa_base)
+
+statement error 42501 permission denied for table sa_base
+DO $$ BEGIN CREATE SCHEMA sa_s CREATE TABLE t (a int REFERENCES public.sa_base); END $$
+
+statement error 42830 there is no unique constraint matching given keys for referenced table "sa_base"
+CREATE SCHEMA sa_s CREATE TABLE t (a int REFERENCES public.sa_base (c))
+
+statement error 42703 column "z" referenced in foreign key constraint does not exist
+CREATE SCHEMA sa_s CREATE TABLE t (a int REFERENCES public.sa_base (z))
+
+statement error 42501 permission denied for table sa_base
+CREATE SCHEMA sa_s CREATE TABLE t (a text REFERENCES public.sa_base)
+
+statement error 42501 permission denied for table sa_base
+CREATE SCHEMA sa_s CREATE TABLE t (z int, a int GENERATED ALWAYS AS (z) VIRTUAL REFERENCES public.sa_base)
+
+statement error 42P10 column "z" referenced in ON DELETE SET action must be part of foreign key
+CREATE SCHEMA sa_s CREATE TABLE t (z int, a int, FOREIGN KEY (a) REFERENCES public.sa_base ON DELETE SET NULL (z))
+
+statement ok
+CREATE SCHEMA sa_own CREATE TABLE t (a int PRIMARY KEY, b int REFERENCES t) CREATE TABLE u (a int REFERENCES t)
+
+# The same for a table created or altered by itself
+statement error 42501 permission denied for table sa_base
+CREATE TABLE sa_own.v (a int REFERENCES public.sa_base)
+
+statement error 42501 permission denied for table sa_base
+ALTER TABLE sa_own.u ADD FOREIGN KEY (a) REFERENCES public.sa_base
+
+statement error 42501 permission denied for table sa_base
+ALTER TABLE sa_own.u ADD COLUMN b int REFERENCES public.sa_base
+
+# A grant on the columns of the key is enough
+statement ok
+RESET ROLE
+
+statement ok
+GRANT REFERENCES (a) ON public.sa_base TO conf_sa_a
+
+statement ok
+SET ROLE conf_sa_a
+
+statement ok
+CREATE SCHEMA sa_col CREATE TABLE t (a int REFERENCES public.sa_base)
+
+statement error 42501 permission denied for table sa_base
+CREATE SCHEMA sa_s CREATE TABLE t (a int REFERENCES public.sa_base (b))
+
+# With AUTHORIZATION it is the schema's owner who needs it, not a superuser who creates it
+statement ok
+RESET ROLE
+
+statement error 42501 permission denied for table sa_base
+CREATE SCHEMA sa_s AUTHORIZATION conf_sa_b CREATE TABLE t (a int REFERENCES public.sa_base)
+
+statement ok
+GRANT REFERENCES ON public.sa_base TO conf_sa_b
+
+statement ok
+CREATE SCHEMA sa_s AUTHORIZATION conf_sa_b CREATE TABLE t (a int REFERENCES public.sa_base (b))
+
+# An owner can lose it
+statement ok
+SET ROLE conf_sa_a
+
+statement ok
+REVOKE REFERENCES ON sa_own.t FROM conf_sa_a
+
+statement error 42501 permission denied for table t
+CREATE TABLE sa_own.w (a int REFERENCES sa_own.t)
+
+statement error 42501 permission denied for table t
+ALTER TABLE sa_own.t ADD FOREIGN KEY (a) REFERENCES sa_own.t
+
+# A new partition takes over the foreign keys of its parent unchecked
+statement ok
+CREATE TABLE sa_own.p (a int REFERENCES public.sa_base) PARTITION BY LIST (a)
+
+statement ok
+RESET ROLE
+
+statement ok
+REVOKE REFERENCES (a) ON public.sa_base FROM conf_sa_a
+
+statement ok
+SET ROLE conf_sa_a
+
+statement ok
+CREATE TABLE sa_own.p1 PARTITION OF sa_own.p FOR VALUES IN (1)
+
+statement ok
+CREATE TABLE sa_own.p2 (a int); ALTER TABLE sa_own.p ATTACH PARTITION sa_own.p2 FOR VALUES IN (2)
+
+statement error 42501 permission denied for table sa_base
+CREATE TABLE sa_own.p3 PARTITION OF sa_own.p (FOREIGN KEY (a) REFERENCES public.sa_base (b)) FOR VALUES IN (3)
+
+statement ok
+RESET ROLE
+
+statement ok
+DROP SCHEMA sa_member, sa_current, conf_sa_a, sa_own, sa_col, sa_s CASCADE; DROP TABLE public.sa_base
+
+statement ok
+DROP OWNED BY conf_sa_a; DROP OWNED BY conf_sa_b; DROP OWNED BY conf_sa_c; DROP ROLE conf_sa_a; DROP ROLE conf_sa_b; DROP ROLE conf_sa_c

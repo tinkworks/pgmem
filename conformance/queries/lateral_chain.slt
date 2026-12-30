@@ -1,0 +1,21 @@
+# A long list of LATERAL items, each over the one before: planning it must not take twice as long for each.
+
+statement ok
+create table t(id int)
+
+statement ok
+insert into t values (1),(2)
+
+query rowsort
+select l28.a from t, lateral (select t.id + 1 as a) l1, lateral (select l1.a + 1 as a) l2, lateral (select l2.a + 1 as a) l3, lateral (select l3.a + 1 as a) l4, lateral (select l4.a + 1 as a) l5, lateral (select l5.a + 1 as a) l6, lateral (select l6.a + 1 as a) l7, lateral (select l7.a + 1 as a) l8, lateral (select l8.a + 1 as a) l9, lateral (select l9.a + 1 as a) l10, lateral (select l10.a + 1 as a) l11, lateral (select l11.a + 1 as a) l12, lateral (select l12.a + 1 as a) l13, lateral (select l13.a + 1 as a) l14, lateral (select l14.a + 1 as a) l15, lateral (select l15.a + 1 as a) l16, lateral (select l16.a + 1 as a) l17, lateral (select l17.a + 1 as a) l18, lateral (select l18.a + 1 as a) l19, lateral (select l19.a + 1 as a) l20, lateral (select l20.a + 1 as a) l21, lateral (select l21.a + 1 as a) l22, lateral (select l22.a + 1 as a) l23, lateral (select l23.a + 1 as a) l24, lateral (select l24.a + 1 as a) l25, lateral (select l25.a + 1 as a) l26, lateral (select l26.a + 1 as a) l27, lateral (select l27.a + 1 as a) l28 where l28.a > 0
+----
+a:int4
+29
+30
+
+query rowsort
+select l28.a, l2.a as b from t, lateral (select t.id + 1 as a) l1, lateral (select l1.a + 1 as a) l2, lateral (select l2.a + 1 as a) l3, lateral (select l3.a + 1 as a) l4, lateral (select l4.a + 1 as a) l5, lateral (select l5.a + 1 as a) l6, lateral (select l6.a + 1 as a) l7, lateral (select l7.a + 1 as a) l8, lateral (select l8.a + 1 as a) l9, lateral (select l9.a + 1 as a) l10, lateral (select l10.a + 1 as a) l11, lateral (select l11.a + 1 as a) l12, lateral (select l12.a + 1 as a) l13, lateral (select l13.a + 1 as a) l14, lateral (select l14.a + 1 as a) l15, lateral (select l15.a + 1 as a) l16, lateral (select l16.a + 1 as a) l17, lateral (select l17.a + 1 as a) l18, lateral (select l18.a + 1 as a) l19, lateral (select l19.a + 1 as a) l20, lateral (select l20.a + 1 as a) l21, lateral (select l21.a + 1 as a) l22, lateral (select l22.a + 1 as a) l23, lateral (select l23.a + 1 as a) l24, lateral (select l24.a + 1 as a) l25, lateral (select l25.a + 1 as a) l26, lateral (select l26.a + 1 as a) l27, lateral (select l27.a + 1 as a) l28 where l28.a > l2.a and l1.a < 9
+----
+a:int4 | b:int4
+29 | 3
+30 | 4

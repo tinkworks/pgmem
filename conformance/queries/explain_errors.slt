@@ -1,0 +1,179 @@
+# EXPLAIN without ANALYZE plans the statement: it fails where planning does. Its output is not compared.
+
+statement ok
+create table t(id int, name text)
+
+statement ok
+create table u(a int)
+
+statement ok
+create table k(a int primary key, b int)
+
+statement ok
+create table pt(a int primary key, b int) partition by range (a)
+
+statement ok
+create table pt1 partition of pt for values from (0) to (10)
+
+statement ok
+create table par(a int)
+
+statement ok
+create table chi() inherits (par)
+
+statement ok
+create view uv as select a from u
+
+statement error 22003 smallint out of range
+explain select 100000::smallint
+
+statement error 22012 division by zero
+explain (costs off) select 1 / 0 from t
+
+statement error 22012 division by zero
+explain select id from t where 1 / 0 > 1
+
+statement ok
+explain select id from t where false and 1 / 0 > 1
+
+statement error 22012 division by zero
+explain (verbose, format json) select 1 / 0 from t
+
+statement ok
+explain select 1 / id from t
+
+statement error 42P10 there is no unique or exclusion constraint matching the ON CONFLICT specification
+explain insert into u values (1) on conflict (a) do nothing
+
+statement ok
+explain insert into u values (1) on conflict do nothing
+
+statement error 22003 integer out of range
+explain insert into u values (3000000000)
+
+statement error 22003 integer out of range
+explain insert into u values (3000000000) on conflict (a) do nothing
+
+statement error 22012 division by zero
+explain insert into k values (1, 1) on conflict (a) do update set b = 1 / 0
+
+statement error 42P10 there is no unique or exclusion constraint matching the ON CONFLICT specification
+explain insert into k values (1, 1) on conflict (b) do update set b = 1
+
+statement ok
+explain insert into k values (1, 1) on conflict (a) do update set b = excluded.b
+
+statement error 42P10 there is no unique or exclusion constraint matching the ON CONFLICT specification
+explain insert into pt values (1, 1) on conflict (b) do nothing
+
+statement ok
+explain insert into pt values (1, 1) on conflict (a) do nothing
+
+statement error 42P10 there is no unique or exclusion constraint matching the ON CONFLICT specification
+explain insert into uv values (1) on conflict (a) do nothing
+
+statement error 22012 division by zero
+explain insert into u select 1 / 0 from t
+
+statement error 22012 division by zero
+explain insert into u values (1) returning 1 / 0
+
+statement error 22012 division by zero
+explain update u set a = 1 / 0
+
+statement error 22012 division by zero
+explain update pt set b = 1 / 0
+
+statement error 22012 division by zero
+explain update par set a = 1 / 0
+
+statement error 22012 division by zero
+explain delete from u where a = 1 / 0
+
+statement error 22012 division by zero
+explain merge into u using t on a = id when matched then update set a = 1 / 0
+
+# Nothing ran.
+query rowsort
+select count(*) from u
+----
+count:int8
+0
+
+query rowsort
+select count(*) from k
+----
+count:int8
+0
+
+# WITH queries of a statement that changes data.
+statement ok
+explain with c as (select 1 / 0 as x) insert into u values (1)
+
+statement error 22012 division by zero
+explain with c as (select 1 / 0 as x) insert into u select x from c
+
+statement ok
+explain with c as (select id, 1 / 0 as x from t) insert into u select id from c
+
+statement error 22012 division by zero
+explain with c as materialized (select id, 1 / 0 as x from t) insert into u select id from c
+
+statement error 22012 division by zero
+explain with c as (select 0 as z from t) insert into u select 1 / z from c
+
+statement error 22012 division by zero
+explain with c as (insert into u values (1 / 0)) select 1
+
+statement error 42P10 there is no unique or exclusion constraint matching the ON CONFLICT specification
+explain with c as (insert into u values (1) on conflict (a) do nothing) select 1
+
+statement ok
+explain with c as (insert into u values (1) returning a) select a from c
+
+statement ok
+explain with c as (delete from u returning a), d as (select a, 1 / 0 as x from c) select a from d
+
+# Prepared statements.
+statement ok
+prepare p(int) as select 1 / $1 from t
+
+statement error 22012 division by zero
+explain execute p(0)
+
+statement ok
+explain execute p(1)
+
+statement ok
+set plan_cache_mode = force_generic_plan
+
+statement ok
+explain execute p(0)
+
+statement ok
+reset plan_cache_mode
+
+statement ok
+prepare arbiter as insert into u values (1) on conflict (a) do nothing
+
+statement error 42P10 there is no unique or exclusion constraint matching the ON CONFLICT specification
+explain execute arbiter
+
+statement ok
+prepare small as select 100000::smallint
+
+statement error 22003 smallint out of range
+explain execute small
+
+# A rule takes the statement's place.
+statement ok
+create table ruled(a int)
+
+statement ok
+create rule r as on insert to ruled do instead nothing
+
+statement ok
+explain insert into ruled values (3000000000)
+
+statement ok
+insert into ruled values (3000000000)

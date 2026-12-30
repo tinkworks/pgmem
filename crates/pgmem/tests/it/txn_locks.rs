@@ -1,7 +1,7 @@
 //! System columns, row and table locks across sessions, REPEATABLE READ conflicts, advisory
 //! locks, READ ONLY and AND CHAIN transactions.
 
-use crate::support::{expect_code, message, setup, text_value, texts};
+use crate::support::{RawConn, expect_code, message, setup, text_value, texts};
 
 fn rows(c: &mut postgres::Client, sql: &str) -> Vec<Vec<String>> {
     texts(c, sql).into_iter().map(|r| r.into_iter().map(|v| v.unwrap_or_else(|| "NULL".into())).collect()).collect()
@@ -411,4 +411,23 @@ fn pg_locks_identifies_waiting_advisory_keys() {
     waiter.join().expect("join");
     let count: i64 = observer.query_one("SELECT count(*) FROM pg_locks WHERE pid = $1 AND NOT granted", &[&pid]).expect("count").get(0);
     assert_eq!(count, 0);
+}
+
+#[test]
+fn unlocking_an_advisory_lock_not_held_warns() {
+    let (db, mut c) = setup();
+    let mut raw = RawConn::connect(&db, &mut c);
+    let mut warns = |sql: &str, mode: Option<&str>| {
+        let r = raw.query(sql);
+        let expected: Vec<String> = mode.iter().map(|m| format!("you don't own a lock of type {m}")).collect();
+        assert_eq!(r.notices, expected, "{sql}");
+        assert_eq!(r.notice_codes, vec!["01000"; expected.len()], "{sql}");
+        assert_eq!(r.values.last(), Some(&Some(if mode.is_some() { "f" } else { "t" }.to_owned())), "{sql}");
+    };
+    warns("SELECT pg_advisory_unlock(469)", Some("ExclusiveLock"));
+    warns("SELECT pg_advisory_unlock_shared(4, 69)", Some("ShareLock"));
+    // Held in the other mode, or for the transaction.
+    warns("SELECT pg_advisory_lock(469); SELECT pg_advisory_unlock_shared(469)", Some("ShareLock"));
+    warns("SELECT pg_advisory_unlock(469)", None);
+    warns("BEGIN; SELECT pg_advisory_xact_lock(469); SELECT pg_advisory_unlock(469)", Some("ExclusiveLock"));
 }

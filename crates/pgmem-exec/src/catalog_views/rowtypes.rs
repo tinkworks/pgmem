@@ -1,12 +1,12 @@
 //! The row types of the system catalogs and views. Postgres gives every relation one, and an
 //! array type over it, whether pgmem models the relation or not.
 
-use super::{Def, Spec, system_relation};
+use super::{Def, column_types, system_relation};
 use pgmem_types::usertype::{Field, UserKind, UserType};
 use std::sync::{Arc, OnceLock};
 
 /// Recorded from Postgres 18, by type OID: schema, relation, its OID, its row type's, the
-/// array type's, and for a relation pgmem does not model its columns (a [`Spec`]).
+/// array type's, and for a relation pgmem does not model its columns (a [`super::Spec`]).
 const SYSTEM_ROWTYPES: &str = include_str!("system_rowtypes.tsv");
 
 /// The row type of every system relation.
@@ -22,7 +22,7 @@ fn row_type(line: &str) -> Option<UserType> {
     let (relid, oid, array_oid) = (oid()?, oid()?, oid()?);
     let spec = system_relation(Some(schema), name).map_or_else(|| it.next().unwrap_or(""), |d| d.spec);
     let fields =
-        Spec::parse(spec).columns().into_iter().map(|(name, ty)| Field { name, ty, typmod: -1, collation: None, ndims: 0 }).collect();
+        column_types(relid, spec).into_iter().map(|(name, ty)| Field { id: 0, name, ty, typmod: -1, collation: None, ndims: 0 }).collect();
     Some(UserType { oid, array_oid, name: name.to_owned(), schema: schema.to_owned(), kind: UserKind::Composite { fields, relid } })
 }
 

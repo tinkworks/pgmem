@@ -517,6 +517,10 @@ fn sort_operator(op: &ir::ObjectName, args: &[Type]) -> SqlResult<Oid> {
 fn store(mut def: FunctionDef, replace: bool, cat: &Catalog, txn: &mut Txn, env: &SessionEnv) -> SqlResult<()> {
     let inputs = def.input_types();
     let old = cat.functions().find(|f| f.schema == def.schema && f.name == def.name && f.input_types() == inputs);
+    if let Some(p) = crate::extensions::provided_function(cat, &def.schema, &def.name, &inputs) {
+        let provided = p.definition(&def.schema);
+        return Err(if replace { crate::functions::wrong_kind(&def.name, p.kind) } else { crate::functions::already_exists(&provided) });
+    }
     let Some(old) = old else {
         def.oid = txn.catalog_mut().alloc_oid();
         let (oid, schema) = (def.oid, def.schema.clone());
@@ -529,7 +533,9 @@ fn store(mut def: FunctionDef, replace: bool, cat: &Catalog, txn: &mut Txn, env:
         return Err(crate::functions::already_exists(old));
     }
     crate::ownership::check_replace_function(cat, env, old)?;
-    let (Some(before), Some(after)) = (&old.aggregate, &def.aggregate) else { return Err(crate::functions::wrong_kind(old)) };
+    let (Some(before), Some(after)) = (&old.aggregate, &def.aggregate) else {
+        return Err(crate::functions::wrong_kind(&old.name, old.kind()));
+    };
     crate::functions::check_replacement(old, &def)?;
     if before.kind != after.kind {
         let kind = match before.kind {
@@ -553,31 +559,4 @@ fn store(mut def: FunctionDef, replace: bool, cat: &Catalog, txn: &mut Txn, env:
 /// The aggregates that call function `function`.
 pub(crate) fn using(cat: &Catalog, function: Oid) -> impl Iterator<Item = &Arc<FunctionDef>> {
     cat.functions().filter(move |f| f.aggregate.as_ref().is_some_and(|a| a.functions().contains(&function)))
-}
-
-/// Whether `oid` is an aggregate or a function that one calls.
-pub(crate) fn involved(cat: &Catalog, oid: Oid) -> bool {
-    cat.function_by_oid(oid).is_some_and(|f| f.aggregate.is_some() || using(cat, oid).next().is_some())
-}
-
-/// Drops `f`, an aggregate or a function that aggregates call, with what depends on it (returned as
-/// the notice names it) if `cascade`.
-pub(crate) fn drop_with_dependents(
-    f: &FunctionDef,
-    cascade: bool,
-    txn: &mut Txn,
-    env: &SessionEnv,
-    state: &crate::eval::StatementState,
-) -> SqlResult<Vec<String>> {
-    use crate::catalog_views::{Dependent, PROC_CLASS_OID, dependents_of};
-    let users = dependents_of(txn.catalog(), env, PROC_CLASS_OID, &[f.oid]);
-    if !users.is_empty() && !cascade {
-        let lines: Vec<String> = users.iter().map(Dependent::line).collect();
-        let shown = crate::functions::qualified_signature(txn.catalog(), f);
-        return Err(crate::ddl::dependents_error("function", &shown, lines.join("\n")));
-    }
-    crate::collation::drop_with_users(&[], &users, txn, env, state)?;
-    txn.catalog_mut().drop_comments(f.oid);
-    txn.catalog_mut().drop_function(f.oid);
-    Ok(users.into_iter().map(|u| u.label).collect())
 }

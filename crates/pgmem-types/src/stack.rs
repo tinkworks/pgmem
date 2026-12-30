@@ -12,7 +12,7 @@
 //! which a 2 MiB thread (Rust's default for spawned threads) can afford, and more on the server's
 //! own threads, which are started with [`SERVER_THREAD_STACK`] and call [`set_budget`]. A
 //! thread's stack size can't be read without platform calls (and this workspace has no
-//! `unsafe`), so the embedded API runs every statement on a thread of its own of known size.
+//! `unsafe`), so the embedded API runs every statement on one of its own threads of known size.
 
 use std::cell::Cell;
 
@@ -21,13 +21,14 @@ use std::cell::Cell;
 pub const DEFAULT_BUDGET: usize = 1 << 20;
 
 /// The stack of the server's threads. Frames of Rust code are much larger than Postgres' C
-/// frames, so Postgres' 2 MB `max_stack_depth` takes many times that here. Only the pages a
-/// statement touches are ever committed.
-pub const SERVER_THREAD_STACK: usize = 64 << 20;
+/// frames, so Postgres' 2 MB `max_stack_depth` takes many times that here, and an unoptimized
+/// build's are several times larger again: 1,000 nested `NOT (...)` take 185 MB in one, 25 MB in
+/// a release build. Only the pages a statement touches are ever committed.
+pub const SERVER_THREAD_STACK: usize = if cfg!(debug_assertions) { 448 << 20 } else { 96 << 20 };
 
 /// The budget for a thread of [`SERVER_THREAD_STACK`]: the rest is headroom for the code above
 /// the first check and for recursion that does not check (dropping a tree).
-pub const SERVER_BUDGET: usize = 48 << 20;
+pub const SERVER_BUDGET: usize = if cfg!(debug_assertions) { 384 << 20 } else { 72 << 20 };
 
 thread_local! {
     /// The highest stack address [`check`] has seen on this thread (stacks grow down).
