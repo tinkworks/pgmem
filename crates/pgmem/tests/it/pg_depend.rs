@@ -328,6 +328,13 @@ fn views_depend_on_the_types_of_untyped_constants() {
         ("SELECT coalesce(p, NULL)::text AS x FROM u", &["pair"]),
         ("SELECT 1 AS x FROM u WHERE m IS DISTINCT FROM 'ok'", &["mood"]),
         ("SELECT 1 AS x FROM u WHERE m IS DISTINCT FROM NULL::mood", &["mood"]),
+        // #682: rows are compared field by field, where a `NULL` is no null test.
+        ("SELECT 1 AS x FROM u WHERE (m, id) IS DISTINCT FROM (NULL, 1)", &["mood"]),
+        ("SELECT 1 AS x FROM u WHERE (NULL, id) IS DISTINCT FROM (m, 1)", &["mood"]),
+        ("SELECT 1 AS x FROM u WHERE (m, id) IS NOT DISTINCT FROM ('ok', 1)", &["mood"]),
+        ("SELECT 1 AS x FROM u WHERE (ms, id) IS DISTINCT FROM (NULL, 1)", &["mood[]"]),
+        ("SELECT 1 AS x FROM u WHERE ROW(m) IS DISTINCT FROM ROW(NULL)", &["mood"]),
+        ("SELECT 1 AS x FROM u WHERE (m, id) IS DISTINCT FROM (m, 1)", &[]),
         // No constant has the type of the column.
         ("SELECT 1 AS x FROM u WHERE m = m", &[]),
         ("SELECT 1 AS x FROM u WHERE m IS NULL", &[]),
