@@ -2217,3 +2217,40 @@ fn padded_character_parameters_reach_the_partition_of_their_rows() {
     let deleted: Vec<i32> = c.query("SELECT * FROM del('a  ')", &[]).expect("function").iter().map(|r| r.get(0)).collect();
     assert_eq!(deleted, [1]);
 }
+
+/// The view renames the key, and the partitions' columns are in another order than the table's: parameters of the
+/// rows, of ON CONFLICT and of conditions stay with their columns, and nothing is stored outside the partitions.
+#[test]
+fn writes_through_a_view_reach_the_partitions() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE vq (k int PRIMARY KEY, n int, s text DEFAULT 'd') PARTITION BY RANGE (k);
+         CREATE TABLE vq1 (s text, n int, k int NOT NULL);
+         ALTER TABLE vq ATTACH PARTITION vq1 FOR VALUES FROM (0) TO (10);
+         CREATE TABLE vq2 PARTITION OF vq FOR VALUES FROM (10) TO (20);
+         CREATE VIEW vv AS SELECT n AS k, k AS id FROM vq WHERE n < 100 WITH CHECK OPTION",
+    )
+    .expect("schema");
+    let stored = |c: &mut postgres::Client| -> Vec<(String, i32, i32, String)> {
+        let rows = c.query("SELECT tableoid::regclass::text, k, n, s FROM vq ORDER BY k", &[]).expect("rows");
+        rows.iter().map(|r| (r.get(0), r.get(1), r.get(2), r.get(3))).collect()
+    };
+    let row = |part: &str, k: i32, n: i32| (part.to_owned(), k, n, "d".to_owned());
+
+    let upsert = "INSERT INTO vv (id, k) VALUES ($1, $2), ($3, $4) ON CONFLICT (id) DO UPDATE SET k = excluded.k + $5 RETURNING id, k + $6";
+    for (added, expected) in [(0, [(1, 6), (11, 7)]), (30, [(1, 36), (11, 37)])] {
+        let r = c.query(upsert, &[&1, &5, &11, &6, &added, &1]).expect("upsert");
+        assert_eq!(r.iter().map(|r| (r.get(0), r.get(1))).collect::<Vec<(i32, i32)>>(), expected);
+    }
+    assert_eq!(stored(&mut c), [row("vq1", 1, 35), row("vq2", 11, 36)]);
+
+    // To the other partition, where the view's CHECK OPTION holds too.
+    let update = "UPDATE vv SET id = $2, k = $3 WHERE id = $1 RETURNING old.id, new.id, k";
+    expect_code(c.query(update, &[&1, &12, &100]), "44000");
+    let r = c.query_one(update, &[&1, &12, &8]).expect("update");
+    assert_eq!((r.get::<_, i32>(0), r.get::<_, i32>(1), r.get::<_, i32>(2)), (1, 12, 8));
+    assert_eq!(stored(&mut c), [row("vq2", 11, 36), row("vq2", 12, 8)]);
+
+    assert_eq!(c.execute("DELETE FROM vv WHERE id = $1 OR k = $2", &[&11, &8]).expect("delete"), 2);
+    assert_eq!(stored(&mut c), []);
+}

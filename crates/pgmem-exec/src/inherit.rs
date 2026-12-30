@@ -10,7 +10,7 @@ use crate::plan::Row;
 use crate::session::{Notice, QueryResult, SessionEnv};
 use crate::stored_names;
 use crate::triggers::{Event, routed};
-use pgmem_catalog::{Catalog, ColumnDef, Constraint, ConstraintKind, Inherited, Oid, QualName, Relation, TableDef, TriggerTiming};
+use pgmem_catalog::{Catalog, ColumnDef, Constraint, ConstraintKind, Inherited, Oid, QualName, Relation, TableDef, TriggerTiming, ViewDef};
 use pgmem_ir::{self as ir, AlterTableAction as A};
 use pgmem_storage::{RowId, Txn};
 use pgmem_types::{SqlError, SqlResult, Value, code};
@@ -453,19 +453,40 @@ pub(crate) fn scan(txn: &Txn, table: Oid) -> Option<Vec<(Oid, RowId, Row)>> {
     Some(out)
 }
 
-/// What an UPDATE or DELETE that reaches inheritance children names: the parent, or an
-/// automatically updatable view of it.
+/// What a statement that reaches inheritance children or partitions names: the table above them, or
+/// an automatically updatable view of it.
 pub(crate) struct Target {
-    root: Arc<TableDef>,
-    /// For a view, the base column of each of its columns.
-    view: Option<crate::views::Columns>,
+    pub root: Arc<TableDef>,
+    pub view: Option<ViewOf>,
+}
+
+/// A view that a statement writes a table through.
+pub(crate) struct ViewOf {
+    pub view: Arc<ViewDef>,
+    /// The base column of each of its columns.
+    columns: crate::views::Columns,
+    /// It reads `ONLY` the table.
+    pub only: bool,
 }
 
 impl Target {
+    /// `name`, when it is a table or an automatically updatable view.
+    pub(crate) fn of(catalog: &Catalog, name: &ir::ObjectName) -> Option<Target> {
+        match catalog.find_relation(name).ok()?? {
+            Relation::Table(root) => Some(Target { root, view: None }),
+            Relation::View(view) => {
+                let u = crate::views::resolve(catalog, &view).ok()?.ok()?;
+                let Relation::Table(root) = catalog.find_relation(&u.base).ok()?? else { return None };
+                Some(Target { root, view: Some(ViewOf { view, columns: u.columns, only: u.only }) })
+            }
+            _ => None,
+        }
+    }
+
     /// The parent's column a target column names.
-    fn base_column<'a>(&'a self, name: &'a str) -> Option<&'a str> {
+    pub(crate) fn base_column<'a>(&'a self, name: &'a str) -> Option<&'a str> {
         match &self.view {
-            Some(columns) => columns.iter().find(|(n, _)| n == name)?.1.as_deref(),
+            Some(v) => v.columns.iter().find(|(n, _)| n == name)?.1.as_deref(),
             None => Some(name),
         }
     }
@@ -486,18 +507,9 @@ impl Target {
 /// statement reaches. As in Postgres, ONLY before a view's name changes nothing: the view's own
 /// FROM says whether it includes them.
 pub(crate) fn target(catalog: &Catalog, name: &ir::ObjectName, only: bool) -> Option<Target> {
-    let has_children = |t: &TableDef| !catalog.inherit_children(t.oid).is_empty();
-    match catalog.find_relation(name).ok()?? {
-        Relation::Table(t) if !only && has_children(&t) => Some(Target { root: t, view: None }),
-        Relation::View(v) => {
-            let u = crate::views::resolve(catalog, &v).ok()?.ok()?;
-            match catalog.find_relation(&u.base).ok()?? {
-                Relation::Table(t) if !u.only && has_children(&t) => Some(Target { root: t, view: Some(u.columns) }),
-                _ => None,
-            }
-        }
-        _ => None,
-    }
+    let target = Target::of(catalog, name)?;
+    let only = target.view.as_ref().map_or(only, |v| v.only);
+    (!only && !catalog.inherit_children(target.root.oid).is_empty()).then_some(target)
 }
 
 /// `SET column = DEFAULT` on a table below `root` means the root's default: `assignments` with
