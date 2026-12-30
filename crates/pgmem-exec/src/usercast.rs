@@ -23,10 +23,25 @@ pub fn context_of(c: char) -> CoercionContext {
 
 /// The user cast from `from` to `to` usable in `context` (a domain converts like its base).
 pub fn find(cat: &Catalog, from: &Type, to: &Type, context: CoercionContext) -> Option<CastDef> {
-    if from == to || *from == Type::Unknown {
+    let (from, to) = (from.base(), to.base());
+    if from == to || from == Type::Unknown {
         return None;
     }
-    cat.find_cast(&from.base(), to).filter(|c| context_of(c.context) <= context).map(|c| (**c).clone())
+    cat.find_cast(&from, &to).filter(|c| context_of(c.context) <= context).map(|c| (**c).clone())
+}
+
+/// Whether a user cast converts `from` to `to` in `context`: one between the types themselves or, where
+/// arrays have none, between their elements (`find_coercion_pathway`).
+pub fn converts(cat: &Catalog, from: &Type, to: &Type, context: CoercionContext) -> bool {
+    find(cat, from, to, context).is_some() || elements(cat, &from.base(), &to.base(), context).is_some()
+}
+
+/// The element types of the arrays `from` and `to` when a user cast converts one array to the other
+/// element by element.
+pub fn elements<'t>(cat: &Catalog, from: &'t Type, to: &'t Type, context: CoercionContext) -> Option<(&'t Type, &'t Type)> {
+    let (Some(a), Type::Array(b)) = (from.element(), to) else { return None };
+    // A cast between the arrays counts also where `context` doesn't allow it.
+    (cat.find_cast(from, to).is_none() && converts(cat, a, b, context)).then_some((a, &**b))
 }
 
 fn pseudo(t: &Type) -> bool {

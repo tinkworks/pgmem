@@ -2474,7 +2474,13 @@ fn not_a_key(at: Option<&Option<pgmem_types::ErrorRef>>) -> SqlError {
 pub(super) fn map_children(e: Expr, f: &mut dyn FnMut(Expr) -> SqlResult<Expr>) -> SqlResult<Expr> {
     let b = |x: Box<Expr>, f: &mut dyn FnMut(Expr) -> SqlResult<Expr>| -> SqlResult<Box<Expr>> { Ok(Box::new(f(*x)?)) };
     Ok(match e {
-        leaf @ (Expr::Const(_) | Expr::Col(_) | Expr::Outer { .. } | Expr::Param(_) | Expr::AggCall(_) | Expr::WindowCall(_)) => leaf,
+        leaf @ (Expr::Const(_)
+        | Expr::Col(_)
+        | Expr::Outer { .. }
+        | Expr::Param(_)
+        | Expr::Element
+        | Expr::AggCall(_)
+        | Expr::WindowCall(_)) => leaf,
         Expr::Call { func, args } => Expr::Call { func, args: args.into_iter().map(&mut *f).collect::<SqlResult<Vec<_>>>()? },
         Expr::Cast { expr, to, typmod, explicit, total } => Expr::Cast { expr: b(expr, f)?, to, typmod, explicit, total },
         Expr::And(v) => Expr::And(v.into_iter().map(&mut *f).collect::<SqlResult<Vec<_>>>()?),
@@ -2539,6 +2545,10 @@ pub(super) fn map_children(e: Expr, f: &mut dyn FnMut(Expr) -> SqlResult<Expr>) 
         Expr::CoerceToDomain(mut d) => {
             d.expr = f(d.expr)?;
             Expr::CoerceToDomain(d)
+        }
+        Expr::ArrayCoerce(mut a) => {
+            a.expr = f(a.expr)?;
+            Expr::ArrayCoerce(a)
         }
         Expr::JsonDefaults { call, defaults } => {
             Expr::JsonDefaults { call: b(call, f)?, defaults: defaults.into_iter().map(&mut *f).collect::<SqlResult<Vec<_>>>()? }

@@ -1815,7 +1815,7 @@ pub fn bind_alter_table(
                 let ctx = Ctx::new(&level);
                 let (e, ut) = b.bind_expr(u, &ctx)?;
                 if crate::cast::cast_context(&ut, &t).is_none_or(|c| c > crate::cast::CoercionContext::Assignment)
-                    && crate::usercast::find(b.catalog, &ut, &t, crate::cast::CoercionContext::Assignment).is_none()
+                    && !crate::usercast::converts(b.catalog, &ut, &t, crate::cast::CoercionContext::Assignment)
                 {
                     return Err(SqlError::datatype_mismatch(format!(
                         "result of USING clause for column \"{column}\" cannot be cast automatically to type {}",
@@ -2162,7 +2162,7 @@ fn convert_column_default(b: &Binder, col: &mut ColumnDef, new: &Type) -> SqlRes
             }
         };
         if crate::cast::cast_context(&from, new).is_none_or(|c| c > crate::cast::CoercionContext::Assignment)
-            && crate::usercast::find(b.catalog, &from, new, crate::cast::CoercionContext::Assignment).is_none()
+            && !crate::usercast::converts(b.catalog, &from, new, crate::cast::CoercionContext::Assignment)
         {
             return Err(SqlError::datatype_mismatch(format!(
                 "default for column \"{}\" cannot be cast automatically to type {}",
