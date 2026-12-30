@@ -108,6 +108,28 @@ SELECT id FROM billing.big
 id:int4
 2
 
+# Its elements are created by kind (sequences, tables, views, indexes, triggers), not in
+# the order written.
+statement ok
+CREATE SCHEMA late CREATE TABLE t (id int DEFAULT nextval('late.s')) CREATE SEQUENCE s
+
+query
+INSERT INTO late.t DEFAULT VALUES RETURNING id
+----
+id:int4
+1
+
+statement ok
+CREATE SCHEMA later CREATE INDEX ON t (id) CREATE VIEW v AS SELECT nextval('later.s') AS n, id FROM t WHERE id > 0 CREATE TABLE t (id int) CREATE SEQUENCE s
+
+query
+SELECT n, id FROM later.v
+----
+n:int8 | id:int4
+
+statement error 42P01 relation "v" does not exist
+CREATE SCHEMA latest CREATE VIEW w AS SELECT * FROM v WHERE x > 0 CREATE VIEW v AS SELECT 1 AS x
+
 # DROP SCHEMA
 statement error 2BP01 cannot drop schema app because other objects depend on it
 DROP SCHEMA app

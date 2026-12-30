@@ -126,6 +126,10 @@ pub fn resolve_owner(catalog: &Catalog, schema: &str, name: &ir::ObjectName) -> 
         return Err(SqlError::syntax("invalid OWNED BY option").with_hint("Specify OWNED BY table.column or OWNED BY NONE."));
     }
     let table = catalog.lookup_table(&ir::ObjectName(table.to_vec()))?;
+    if table.matview.is_some() {
+        return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("sequence cannot be owned by relation \"{}\"", table.name))
+            .with_detail("This operation is not supported for materialized views."));
+    }
     if table.schema != schema {
         return Err(SqlError::new(code::OBJECT_NOT_IN_PREREQUISITE_STATE, "sequence must be in same schema as table it is linked to"));
     }
