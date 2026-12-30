@@ -1454,6 +1454,10 @@ impl Binder<'_> {
         // Postgres considers the ELSE result first (it heads transformCaseExpr's list).
         let mut types: Vec<Type> = else_bound.iter().map(|(_, t)| t.clone()).collect();
         types.extend(results.iter().map(|(_, t)| t.clone()));
+        if else_bound.is_none() {
+            // A missing ELSE is an untyped NULL, so a domain does not survive it.
+            types.push(Type::Unknown);
+        }
         let branches: Vec<&ir::Expr> = else_result.into_iter().chain(whens.iter().map(|(_, t)| t)).collect();
         let t = common_of_exprs(&types, "CASE", super::expr_ref(node), &branches)?;
         let result_types = results.iter().map(|(_, t)| t).chain([else_bound.as_ref().map_or(&t, |(_, t)| t)]);
@@ -1465,8 +1469,8 @@ impl Binder<'_> {
         }
         let else_expr = else_bound.map(|(e, et)| coerce(self, e, &et, &t, CoercionContext::Implicit)).transpose()?;
         if else_expr.is_none() {
-            // `ELSE NULL::type`, as PostgreSQL stores and prints it: a domain's base type.
-            self.note_constant_read(&t.base());
+            // `ELSE NULL::type`, as PostgreSQL stores and prints it.
+            self.note_constant_read(&t);
         }
         self.described.set(described);
         Ok((Expr::Case { operand: None, whens: out_whens, else_result: else_expr.map(Box::new) }, t))

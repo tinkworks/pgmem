@@ -1026,3 +1026,36 @@ fn definitions_print_a_missing_else_and_a_distinct_null_without_the_column_type(
         c.batch_execute("DROP VIEW v").expect("drop");
     }
 }
+
+/// Without an `ELSE`, a `CASE` over a domain has the domain's base type, in the view as in its definition.
+#[test]
+fn a_view_of_a_case_without_else_over_a_domain_is_replaced_by_its_own_definition() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TYPE mood AS ENUM ('ok', 'sad');
+         CREATE DOMAIN whole AS int CHECK (VALUE > 0);
+         CREATE DOMAIN feeling AS mood;
+         CREATE DOMAIN short AS varchar(5);
+         CREATE TABLE u (i whole, f feeling, s short);
+         INSERT INTO u VALUES (1, 'ok', 'abc');",
+    )
+    .expect("schema");
+    for (expr, want) in [
+        ("CASE WHEN true THEN i END", "integer"),
+        ("CASE i WHEN 1 THEN i WHEN 2 THEN i END", "integer"),
+        ("CASE WHEN true THEN f END", "mood"),
+        ("CASE WHEN true THEN s END", "character varying"),
+        ("CASE WHEN true THEN i ELSE NULL END", "integer"),
+        ("CASE WHEN true THEN i ELSE i END", "whole"),
+    ] {
+        c.batch_execute(&format!("CREATE VIEW v AS SELECT {expr} AS x FROM u")).expect(expr);
+        let column = "SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'v'::regclass AND attname = 'x'";
+        let ty: String = c.query_one(column, &[]).expect("type of x").get(0);
+        assert_eq!(ty, want, "{expr}");
+        let printed: String = c.query_one("SELECT pg_get_viewdef('v'::regclass)", &[]).expect("pg_get_viewdef").get(0);
+        c.batch_execute(&format!("CREATE OR REPLACE VIEW v AS {printed}")).expect(&printed);
+        let ty: String = c.query_one(column, &[]).expect("type of x").get(0);
+        assert_eq!(ty, want, "{expr}, printed as {printed}");
+        c.batch_execute("DROP VIEW v").expect("drop");
+    }
+}
