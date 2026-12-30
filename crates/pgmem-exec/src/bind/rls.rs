@@ -318,9 +318,15 @@ impl Binder<'_> {
     }
 
     /// The partitioned table whose statement runs on its partition `table`, if that is so.
-    pub(crate) fn returning_root(&self, table: &TableDef) -> Option<Arc<TableDef>> {
+    pub(crate) fn partition_root(&self, table: &TableDef) -> Option<Arc<TableDef>> {
         let root = self.rls_root.borrow().clone();
         root.filter(|r| r.oid != table.oid && self.catalog.partition_of(table.oid).is_some())
+    }
+
+    /// [`Self::partition_root`] when RETURNING reads the rows in its layout. The columns of a view are
+    /// expressions over the partition's own row.
+    pub(crate) fn returning_root(&self, table: &TableDef) -> Option<Arc<TableDef>> {
+        if self.through_view(table) { None } else { self.partition_root(table) }
     }
 
     /// Runs `f` and reports whether it read columns of DML target `table` (Postgres'
