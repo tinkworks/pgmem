@@ -1180,24 +1180,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
                 self.set_found(found);
                 return Ok(flow);
             }
-            Stmt::ForQuery { label, targets, query, body } => {
-                let (r, _) = self.run_query(query)?;
-                let cols: Vec<(String, Type)> = r.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect();
-                let mut found = false;
-                for row in r.rows {
-                    found = true;
-                    self.loop_targets(targets, &cols, row)?;
-                    if let Some(f) = self.loop_iteration(label.as_ref(), body)? {
-                        self.set_found(true);
-                        return Ok(f);
-                    }
-                }
-                // No row: the target is NULL, as after an INTO.
-                if !found && !matches!(targets.as_slice(), [t] if self.var(t).is_none()) {
-                    self.assign_row(targets, &cols, None)?;
-                }
-                self.set_found(found);
-            }
+            Stmt::ForQuery { label, targets, query, body } => return self.for_query(label.as_ref(), targets, query, body),
             Stmt::ForEach { label, var, array, body } => {
                 let arr = self.eval(array)?;
                 let items = match arr {
@@ -1363,6 +1346,27 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
                 };
             }
         }
+        Ok(Flow::Normal)
+    }
+
+    /// `FOR targets IN query LOOP body END LOOP`.
+    fn for_query(&mut self, label: Option<&String>, targets: &[String], query: &Query, body: &[Stmt]) -> SqlResult<Flow> {
+        let (r, _) = self.run_query(query)?;
+        let cols: Vec<(String, Type)> = r.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect();
+        let mut found = false;
+        for row in r.rows {
+            found = true;
+            self.loop_targets(targets, &cols, row)?;
+            if let Some(f) = self.loop_iteration(label, body)? {
+                self.set_found(true);
+                return Ok(f);
+            }
+        }
+        // No row: the target is NULL, as after an INTO.
+        if !found && !matches!(targets, [t] if self.var(t).is_none()) {
+            self.assign_row(targets, &cols, None)?;
+        }
+        self.set_found(found);
         Ok(Flow::Normal)
     }
 
