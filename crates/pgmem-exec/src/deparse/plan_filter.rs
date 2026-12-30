@@ -114,6 +114,7 @@ impl Quals {
         let not_null = |c: &ColumnDef| Node::NullTest {
             arg: Box::new(Node::Var { refname: String::new(), name: c.name.clone(), ty: c.ty.clone(), typmod: c.typmod }),
             negated: true,
+            whole: false,
         };
         let columns = table.live_columns().filter(|(_, c)| c.not_null && c.not_null_validated).map(|(_, c)| not_null(c)).collect();
         let excluded = refutes(&all, &all, &exprs) || refutes(&Node::And(columns), &all, &exprs);
@@ -214,7 +215,7 @@ fn mentions(n: &Node, column: &str) -> bool {
 /// table's NOT NULL columns decide, also as the arguments of an OR.
 fn null_test(n: &Node, table: &TableDef) -> Option<bool> {
     match n {
-        Node::NullTest { arg, negated } => match &**arg {
+        Node::NullTest { arg, negated, whole: false } => match &**arg {
             Node::Var { name, .. } if table.column(name).is_some_and(|c| c.not_null && c.not_null_validated) => Some(*negated),
             _ => None,
         },
@@ -257,7 +258,7 @@ fn negate(n: Node) -> Node {
             Some(op) => Node::ScalarArrayOp { op: op.into(), any: !any, left, right },
             None => Node::Not(Box::new(Node::ScalarArrayOp { op, any, left, right })),
         },
-        Node::NullTest { arg, negated } => Node::NullTest { arg, negated: !negated },
+        Node::NullTest { arg, negated, whole } => Node::NullTest { arg, negated: !negated, whole },
         Node::BoolTest { arg, test } => {
             let test = match test {
                 "IS TRUE" => "IS NOT TRUE",
@@ -529,13 +530,15 @@ impl Planner<'_> {
                 let (last, first) = args.split_last()?;
                 (!first.is_empty() && !is_null(last) && !first.iter().any(is_constant)).then_some(Node::Coalesce { args, ty })
             }
-            Node::NullTest { arg, negated } => {
+            // Not planned, like the null test of a composite value below.
+            Node::NullTest { whole: true, .. } => None,
+            Node::NullTest { arg, negated, whole: false } => {
                 let arg = boxed(arg)?;
                 match &*arg {
                     Node::Const { value, .. } => Some(boolean(value.is_some() == negated)),
                     Node::Param { .. } => None,
                     n if matches!(n.ty(), Type::Composite(_) | Type::Record) => None,
-                    _ => Some(Node::NullTest { arg, negated }),
+                    _ => Some(Node::NullTest { arg, negated, whole: false }),
                 }
             }
             Node::BoolTest { arg, test } => {
