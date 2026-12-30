@@ -1,0 +1,322 @@
+# GRANT and REVOKE by a role without a grant option on the object (#688). A role with no privilege gets
+# an error; one with some privilege a warning (the corpus records none), and the ACL stays as it was.
+# Roles are cluster-wide on PostgreSQL, so names are unique and dropped at the end.
+
+statement ok
+DROP ROLE IF EXISTS conf_go_own; DROP ROLE IF EXISTS conf_go_r; DROP ROLE IF EXISTS conf_go_g; DROP ROLE IF EXISTS conf_go_g2; DROP ROLE IF EXISTS conf_go_m
+
+statement ok
+CREATE ROLE conf_go_own; CREATE ROLE conf_go_r; CREATE ROLE conf_go_g; CREATE ROLE conf_go_g2; CREATE ROLE conf_go_m; GRANT conf_go_g, conf_go_g2 TO conf_go_m
+
+statement ok
+CREATE SCHEMA go_s AUTHORIZATION conf_go_own; GRANT USAGE ON SCHEMA go_s TO PUBLIC; CREATE SCHEMA go_z; SET search_path = go_s
+
+statement ok
+SET ROLE conf_go_own; CREATE TABLE t (a int, b int); CREATE VIEW v AS SELECT 1 AS a; CREATE SEQUENCE s; CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'select 1'; CREATE DOMAIN d AS int; CREATE TYPE ct AS (a int); RESET ROLE
+
+# No privilege at all
+statement ok
+SET ROLE conf_go_r
+
+statement error 42501 permission denied for table t
+GRANT SELECT ON t TO conf_go_r
+
+statement error 42501 permission denied for table t
+GRANT ALL ON t TO conf_go_r
+
+statement error 42501 permission denied for table v
+GRANT SELECT ON v TO conf_go_r
+
+statement error 42501 permission denied for sequence s
+GRANT USAGE ON SEQUENCE s TO conf_go_r
+
+statement error 42501 permission denied for column "a" of relation "t"
+GRANT SELECT (a) ON t TO conf_go_r
+
+statement error 42501 permission denied for column "b" of relation "t"
+GRANT ALL (b) ON t TO conf_go_r
+
+statement error 42501 permission denied for table t
+REVOKE SELECT ON t FROM conf_go_own
+
+statement error 42501 permission denied for table t
+REVOKE ALL ON t FROM conf_go_r
+
+statement error 42501 permission denied for column "a" of relation "t"
+REVOKE SELECT (a) ON t FROM conf_go_own
+
+statement error 42501 permission denied for sequence s
+REVOKE ALL ON SEQUENCE s FROM conf_go_own
+
+statement error 42501 permission denied for table t
+GRANT SELECT ON ALL TABLES IN SCHEMA go_s TO conf_go_r
+
+statement error 42501 permission denied for schema go_z
+GRANT USAGE ON SCHEMA go_z TO conf_go_r
+
+statement error 42501 permission denied for schema go_z
+REVOKE ALL ON SCHEMA go_z FROM PUBLIC
+
+statement error 42501 permission denied for parameter work_mem
+GRANT SET ON PARAMETER work_mem TO conf_go_r
+
+# The columns are looked up after the check of the table
+statement error 42501 permission denied for table t
+GRANT SELECT (nosuch), INSERT ON t TO conf_go_r
+
+statement error 42703 column "nosuch" of relation "t" does not exist
+GRANT SELECT (nosuch) ON t TO conf_go_r
+
+statement error 42704 role "conf_go_nobody" does not exist
+GRANT SELECT ON t TO conf_go_nobody
+
+statement error 42501 permission denied for table t
+SELECT * FROM t
+
+query
+SELECT relname, relacl FROM pg_class WHERE relnamespace = 'go_s'::regnamespace AND relname IN ('t', 'v', 's') ORDER BY relname
+----
+relname:name | relacl:_aclitem
+s | NULL
+t | NULL
+v | NULL
+
+query
+SELECT attname, attacl FROM pg_attribute WHERE attrelid = 'go_s.t'::regclass AND attacl IS NOT NULL ORDER BY attnum
+----
+attname:name | attacl:_aclitem
+
+# PUBLIC has a privilege on these: a warning, and the default ACL is stored
+statement ok
+GRANT EXECUTE ON FUNCTION f() TO conf_go_r
+
+statement ok
+REVOKE EXECUTE ON FUNCTION f() FROM PUBLIC
+
+statement ok
+GRANT USAGE ON DOMAIN d TO conf_go_r
+
+statement ok
+GRANT USAGE ON TYPE ct TO conf_go_r
+
+statement ok
+REVOKE USAGE ON TYPE ct FROM PUBLIC
+
+statement ok
+GRANT CREATE ON SCHEMA go_s TO conf_go_r
+
+query
+SELECT proacl FROM pg_proc WHERE pronamespace = 'go_s'::regnamespace
+----
+proacl:_aclitem
+{=X/conf_go_own,conf_go_own=X/conf_go_own}
+
+query
+SELECT typname, typacl FROM pg_type WHERE typnamespace = 'go_s'::regnamespace AND typname IN ('ct', 'd') ORDER BY typname
+----
+typname:name | typacl:_aclitem
+ct | {=U/conf_go_own,conf_go_own=U/conf_go_own}
+d | {=U/conf_go_own,conf_go_own=U/conf_go_own}
+
+query
+SELECT nspacl FROM pg_namespace WHERE nspname = 'go_s'
+----
+nspacl:_aclitem
+{conf_go_own=UC/conf_go_own,=U/conf_go_own}
+
+# A privilege without its grant option
+statement ok
+SET ROLE conf_go_own; GRANT SELECT ON t TO conf_go_r; GRANT UPDATE (a) ON t TO conf_go_r; SET ROLE conf_go_r
+
+statement ok
+GRANT SELECT ON t TO conf_go_g
+
+statement ok
+GRANT ALL ON t TO conf_go_g
+
+statement ok
+GRANT UPDATE (a) ON t TO conf_go_g
+
+statement ok
+GRANT DELETE ON t TO conf_go_r
+
+statement ok
+REVOKE SELECT ON t FROM conf_go_own
+
+statement ok
+REVOKE ALL ON t FROM conf_go_own
+
+statement ok
+GRANT SELECT (a, b) ON t TO conf_go_g
+
+query
+SELECT relname, relacl FROM pg_class WHERE relnamespace = 'go_s'::regnamespace AND relname IN ('t', 'v', 's') ORDER BY relname
+----
+relname:name | relacl:_aclitem
+s | NULL
+t | {conf_go_own=arwdDxtm/conf_go_own,conf_go_r=r/conf_go_own}
+v | NULL
+
+query
+SELECT attname, attacl FROM pg_attribute WHERE attrelid = 'go_s.t'::regclass AND attacl IS NOT NULL ORDER BY attnum
+----
+attname:name | attacl:_aclitem
+a | {conf_go_r=w/conf_go_own}
+
+# A privilege on one column gives none on the table or on another column
+statement ok
+SET ROLE conf_go_own; REVOKE SELECT ON t FROM conf_go_r; SET ROLE conf_go_r
+
+statement error 42501 permission denied for table t
+GRANT SELECT ON t TO conf_go_r
+
+statement ok
+GRANT SELECT (a) ON t TO conf_go_r
+
+statement error 42501 permission denied for column "b" of relation "t"
+GRANT SELECT (b) ON t TO conf_go_r
+
+# Some of the privileges, by a grant option of a role it belongs to: that role is the grantor
+statement ok
+SET ROLE conf_go_own; GRANT SELECT ON t TO conf_go_g WITH GRANT OPTION; GRANT SELECT, INSERT ON t TO conf_go_g2 WITH GRANT OPTION; GRANT UPDATE (a) ON t TO conf_go_g WITH GRANT OPTION; GRANT USAGE ON SEQUENCE s TO conf_go_g WITH GRANT OPTION; SET ROLE conf_go_m
+
+statement ok
+GRANT SELECT ON t TO conf_go_r
+
+statement ok
+GRANT SELECT, INSERT, DELETE ON t TO conf_go_r
+
+statement ok
+GRANT UPDATE (a), UPDATE (b), SELECT (b) ON t TO conf_go_r
+
+statement ok
+GRANT ALL ON SEQUENCE s TO conf_go_r
+
+query
+SELECT relname, relacl FROM pg_class WHERE relnamespace = 'go_s'::regnamespace AND relname IN ('t', 'v', 's') ORDER BY relname
+----
+relname:name | relacl:_aclitem
+s | {conf_go_own=rwU/conf_go_own,conf_go_g=U*/conf_go_own,conf_go_r=U/conf_go_g}
+t | {conf_go_own=arwdDxtm/conf_go_own,conf_go_g=r*/conf_go_own,conf_go_g2=a*r*/conf_go_own,conf_go_r=r/conf_go_g,conf_go_r=ar/conf_go_g2}
+v | NULL
+
+query
+SELECT attname, attacl FROM pg_attribute WHERE attrelid = 'go_s.t'::regclass AND attacl IS NOT NULL ORDER BY attnum
+----
+attname:name | attacl:_aclitem
+a | {conf_go_r=w/conf_go_own,conf_go_g=w*/conf_go_own,conf_go_r=w/conf_go_g}
+b | {conf_go_r=r/conf_go_g}
+
+# A sequence's columns are checked too
+statement error 42501 permission denied for column "tableoid" of relation "s"
+REVOKE SELECT ON SEQUENCE s FROM conf_go_own
+
+# REVOKE takes only what the same grantor gave
+statement ok
+REVOKE SELECT ON t FROM conf_go_r
+
+statement ok
+REVOKE GRANT OPTION FOR SELECT ON t FROM conf_go_g2
+
+query
+SELECT relname, relacl FROM pg_class WHERE relnamespace = 'go_s'::regnamespace AND relname IN ('t', 'v', 's') ORDER BY relname
+----
+relname:name | relacl:_aclitem
+s | {conf_go_own=rwU/conf_go_own,conf_go_g=U*/conf_go_own,conf_go_r=U/conf_go_g}
+t | {conf_go_own=arwdDxtm/conf_go_own,conf_go_g=r*/conf_go_own,conf_go_g2=a*r*/conf_go_own,conf_go_r=ar/conf_go_g2}
+v | NULL
+
+query
+SELECT attname, attacl FROM pg_attribute WHERE attrelid = 'go_s.t'::regclass AND attacl IS NOT NULL ORDER BY attnum
+----
+attname:name | attacl:_aclitem
+a | {conf_go_r=w/conf_go_own,conf_go_g=w*/conf_go_own,conf_go_r=w/conf_go_g}
+
+statement ok
+SET ROLE conf_go_g; REVOKE SELECT, DELETE ON t FROM conf_go_r; REVOKE ALL (a) ON t FROM conf_go_r; REVOKE ALL (b) ON t FROM conf_go_r
+
+statement ok
+RESET ROLE; REVOKE SELECT, INSERT ON t FROM conf_go_r
+
+query
+SELECT relname, relacl FROM pg_class WHERE relnamespace = 'go_s'::regnamespace AND relname IN ('t', 'v', 's') ORDER BY relname
+----
+relname:name | relacl:_aclitem
+s | {conf_go_own=rwU/conf_go_own,conf_go_g=U*/conf_go_own,conf_go_r=U/conf_go_g}
+t | {conf_go_own=arwdDxtm/conf_go_own,conf_go_g=r*/conf_go_own,conf_go_g2=a*r*/conf_go_own,conf_go_r=ar/conf_go_g2}
+v | NULL
+
+query
+SELECT attname, attacl FROM pg_attribute WHERE attrelid = 'go_s.t'::regclass AND attacl IS NOT NULL ORDER BY attnum
+----
+attname:name | attacl:_aclitem
+a | {conf_go_r=w/conf_go_own,conf_go_g=w*/conf_go_own}
+
+# The owner may grant what it revoked from itself, and so may its members
+statement ok
+SET ROLE conf_go_own; REVOKE ALL ON v FROM conf_go_own; RESET ROLE; GRANT conf_go_own TO conf_go_r; SET ROLE conf_go_r
+
+statement ok
+GRANT SELECT ON v TO conf_go_g
+
+query
+SELECT relname, relacl FROM pg_class WHERE relnamespace = 'go_s'::regnamespace AND relname IN ('t', 'v', 's') ORDER BY relname
+----
+relname:name | relacl:_aclitem
+s | {conf_go_own=rwU/conf_go_own,conf_go_g=U*/conf_go_own,conf_go_r=U/conf_go_g}
+t | {conf_go_own=arwdDxtm/conf_go_own,conf_go_g=r*/conf_go_own,conf_go_g2=a*r*/conf_go_own,conf_go_r=ar/conf_go_g2}
+v | {conf_go_g=r/conf_go_own}
+
+statement ok
+RESET ROLE; REVOKE conf_go_own FROM conf_go_r
+
+# As an element of CREATE SCHEMA, which runs as the owner of the schema
+statement error 42501 permission denied for table v
+CREATE SCHEMA go_e AUTHORIZATION conf_go_r GRANT DELETE ON go_s.v TO conf_go_r
+
+statement error 42501 permission denied for column "a" of relation "v"
+CREATE SCHEMA go_e AUTHORIZATION conf_go_r CREATE TABLE t (a int) GRANT SELECT ON t TO conf_go_g GRANT SELECT (a) ON go_s.v TO conf_go_r
+
+query
+SELECT count(*) FROM pg_namespace WHERE nspname = 'go_e'
+----
+count:int8
+0
+
+statement ok
+CREATE SCHEMA go_e AUTHORIZATION conf_go_g CREATE TABLE own (a int) GRANT SELECT ON own TO conf_go_r GRANT SELECT, DELETE ON go_s.t TO conf_go_r GRANT USAGE ON SCHEMA go_s TO conf_go_r
+
+query
+SELECT relname, relacl FROM pg_class WHERE relname = 'own' AND relnamespace = 'go_e'::regnamespace
+----
+relname:name | relacl:_aclitem
+own | {conf_go_g=arwdDxtm/conf_go_g,conf_go_r=r/conf_go_g}
+
+query
+SELECT relname, relacl FROM pg_class WHERE relnamespace = 'go_s'::regnamespace AND relname IN ('t', 'v', 's') ORDER BY relname
+----
+relname:name | relacl:_aclitem
+s | {conf_go_own=rwU/conf_go_own,conf_go_g=U*/conf_go_own,conf_go_r=U/conf_go_g}
+t | {conf_go_own=arwdDxtm/conf_go_own,conf_go_g=r*/conf_go_own,conf_go_g2=a*r*/conf_go_own,conf_go_r=ar/conf_go_g2,conf_go_r=r/conf_go_g}
+v | {conf_go_g=r/conf_go_own}
+
+# In a function, as its owner or its caller
+statement ok
+GRANT CREATE ON SCHEMA go_z TO conf_go_own; GRANT USAGE ON SCHEMA go_z TO PUBLIC; SET ROLE conf_go_own; CREATE FUNCTION go_z.definer() RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN GRANT TRUNCATE ON go_s.t TO conf_go_r; END $$; CREATE FUNCTION go_z.invoker() RETURNS void LANGUAGE plpgsql AS $$ BEGIN GRANT TRUNCATE ON go_s.v TO conf_go_r; END $$; SET ROLE conf_go_r
+
+statement error 42501 permission denied for table v
+SELECT go_z.invoker()
+
+statement ok
+SELECT go_z.definer()
+
+query
+SELECT relname, relacl FROM pg_class WHERE relnamespace = 'go_s'::regnamespace AND relname IN ('t', 'v', 's') ORDER BY relname
+----
+relname:name | relacl:_aclitem
+s | {conf_go_own=rwU/conf_go_own,conf_go_g=U*/conf_go_own,conf_go_r=U/conf_go_g}
+t | {conf_go_own=arwdDxtm/conf_go_own,conf_go_g=r*/conf_go_own,conf_go_g2=a*r*/conf_go_own,conf_go_r=ar/conf_go_g2,conf_go_r=r/conf_go_g,conf_go_r=D/conf_go_own}
+v | {conf_go_g=r/conf_go_own}
+
+statement ok
+RESET ROLE; RESET search_path; DROP SCHEMA go_e, go_s, go_z CASCADE; DROP ROLE conf_go_m; DROP ROLE conf_go_g; DROP ROLE conf_go_g2; DROP ROLE conf_go_r; DROP ROLE conf_go_own

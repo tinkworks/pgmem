@@ -389,11 +389,11 @@ impl Catalog {
         }
     }
 
-    /// Removes privileges (or just their grant option). A column's ACL left without entries is
-    /// NULL again; any other object's is empty.
-    pub fn revoke(&mut self, object: &GrantObject, grantee: &str, privileges: &[char], grant_option_only: bool) {
+    /// Removes privileges (or just their grant option) that a grantor `by` accepts gave. A column's ACL
+    /// left without entries is NULL again; any other object's is empty.
+    pub fn revoke(&mut self, object: &GrantObject, grantee: &str, by: impl Fn(&str) -> bool, privileges: &[char], grant_option_only: bool) {
         let Some(grantor) = self.grants.iter().find(|g| g.object == *object).map(|g| g.grantor.clone()) else { return };
-        for g in self.grants.iter_mut().filter(|g| g.object == *object && g.grantee == grantee) {
+        for g in self.grants.iter_mut().filter(|g| g.object == *object && g.grantee == grantee && by(&g.grantor)) {
             g.grantable.retain(|p| !privileges.contains(p));
             if !grant_option_only {
                 g.privileges.retain(|p| !privileges.contains(p));
@@ -410,7 +410,7 @@ impl Catalog {
         let held: Vec<(GrantObject, Vec<char>)> =
             self.grants.iter().filter(|g| g.grantee == role).map(|g| (g.object.clone(), g.privileges.clone())).collect();
         for (object, privileges) in held {
-            self.revoke(&object, role, &privileges, false);
+            self.revoke(&object, role, |_| true, &privileges, false);
         }
     }
 
