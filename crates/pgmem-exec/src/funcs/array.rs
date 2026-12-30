@@ -732,7 +732,11 @@ fn array_remove(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     if is_multi(&a[0]) {
         return Err(SqlError::feature_not_supported("removing elements from multidimensional arrays is not supported"));
     }
-    Ok(Value::Array(items(&a[0]).iter().filter(|v| !same(v, &a[1])).cloned().collect()))
+    let kept = items(&a[0]).iter().filter(|v| !same(v, &a[1])).cloned().collect();
+    Ok(match &a[0] {
+        Value::BoundedArray(lower, _) => Value::array_with_bounds(lower.clone(), kept),
+        _ => Value::Array(kept),
+    })
 }
 
 fn array_replace(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
@@ -768,9 +772,8 @@ fn array_position(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
         return Ok(Value::Null);
     }
     searching_multi(&a[0])?;
-    let start = a.get(2).and_then(Value::as_i64).unwrap_or(1).max(1);
-    let skip = usize::try_from(start - 1).unwrap_or(0);
-    Ok(items(&a[0]).iter().enumerate().skip(skip).find(|(_, v)| same(v, &a[1])).map_or(Value::Null, |(i, _)| len_i32(i + 1)))
+    let start = a.get(2).and_then(Value::as_i64).unwrap_or(i64::MIN);
+    Ok(subscripted(&a[0]).find(|(i, v)| *i >= start && same(v, &a[1])).map_or(Value::Null, |(i, _)| subscript(i)))
 }
 
 fn array_positions(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
@@ -778,7 +781,16 @@ fn array_positions(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
         return Ok(Value::Null);
     }
     searching_multi(&a[0])?;
-    Ok(Value::Array(items(&a[0]).iter().enumerate().filter(|(_, v)| same(v, &a[1])).map(|(i, _)| len_i32(i + 1)).collect()))
+    Ok(Value::Array(subscripted(&a[0]).filter(|(_, v)| same(v, &a[1])).map(|(i, _)| subscript(i)).collect()))
+}
+
+/// The items of the first dimension with their subscripts, which count from its lower bound.
+fn subscripted(v: &Value) -> impl Iterator<Item = (i64, &Value)> {
+    (lower_bound(v, 0)..).zip(items(v))
+}
+
+fn subscript(i: i64) -> Value {
+    Value::Int4(i32::try_from(i).unwrap_or(i32::MAX))
 }
 
 fn array_to_string(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {

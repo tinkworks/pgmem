@@ -259,7 +259,7 @@ impl Accumulator {
                     }
                     AggKind::JsonAgg | AggKind::JsonAggStrict => Value::Json(crate::funcs::json::json_agg_text(items)?),
                     AggKind::RangeAgg | AggKind::RangeIntersectAgg => return range_agg_finish(call.kind, items),
-                    _ => Value::Array(items.clone()),
+                    _ => array_of_items(items.clone()),
                 }
             }
             Accumulator::Pairs(items) => {
@@ -365,15 +365,34 @@ fn range_agg_finish(kind: AggKind, items: &[Value]) -> SqlResult<Value> {
 pub(crate) fn check_stackable(items: &[Value], v: &Value) -> SqlResult<()> {
     match v {
         Value::Null => Err(SqlError::new(code::NULL_VALUE_NOT_ALLOWED, "cannot accumulate null arrays")),
-        Value::Array(a) if a.is_empty() => Err(SqlError::new(code::ARRAY_SUBSCRIPT_ERROR, "cannot accumulate empty arrays")),
-        Value::Array(a) => match items.first() {
-            Some(Value::Array(prev)) if pgmem_types::binary::array_dims(prev) != pgmem_types::binary::array_dims(a) => {
+        Value::Array(a) | Value::BoundedArray(_, a) if a.is_empty() => {
+            Err(SqlError::new(code::ARRAY_SUBSCRIPT_ERROR, "cannot accumulate empty arrays"))
+        }
+        _ => match items.first() {
+            Some(prev) if shape(prev) != shape(v) => {
                 Err(SqlError::new(code::ARRAY_SUBSCRIPT_ERROR, "cannot accumulate arrays of different dimensionality"))
             }
             _ => Ok(()),
         },
-        _ => Ok(()),
     }
+}
+
+/// The length and the lower bound of each dimension of an array.
+fn shape(v: &Value) -> Vec<(usize, i32)> {
+    let (lower, items): (&[i32], _) = match v {
+        Value::Array(items) => (&[], items),
+        Value::BoundedArray(lower, items) => (lower, items),
+        _ => return Vec::new(),
+    };
+    let dims = pgmem_types::binary::array_dims(items);
+    dims.into_iter().enumerate().map(|(k, len)| (len, lower.get(k).copied().unwrap_or(1))).collect()
+}
+
+/// The array of `items`. Those that [`check_stackable`] let in become its inner dimensions, with their lower bounds.
+pub(crate) fn array_of_items(items: Vec<Value>) -> Value {
+    let Some(Value::BoundedArray(inner, _)) = items.first() else { return Value::Array(items) };
+    let lower = std::iter::once(1).chain(inner.iter().copied()).collect();
+    Value::array_with_bounds(lower, items.into_iter().map(Value::unbounded).collect())
 }
 
 /// `array_agg` / `json[b]_agg` input: checks for array inputs, then collects the value.

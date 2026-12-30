@@ -324,3 +324,59 @@ CREATE UNIQUE INDEX ON aat (c)
 
 statement error 23505 duplicate key value violates unique constraint "aat_c_idx"
 INSERT INTO aat VALUES (8, '{}')
+
+# Arrays with other lower bounds: as inner dimensions, as the element looked for, and as the array searched.
+
+query
+SELECT ARRAY(SELECT '[0:1]={1,2}'::int[]), ARRAY(SELECT x FROM (VALUES ('[0:1]={1,2}'::int[]), ('[0:1]={3,4}')) v (x)), (ARRAY(SELECT '[0:1]={1,2}'::int[]))[1][0]
+----
+array:_int4 | array:_int4 | array:int4
+[1:1][0:1]={{1,2}} | [1:2][0:1]={{1,2},{3,4}} | 1
+
+query
+SELECT array_agg(x), array_agg(x::int[]), array_dims(array_agg(x)) FROM (VALUES ('[0:1]={1,2}'::aad), ('[0:1]={3,4}')) v (x)
+----
+array_agg:_int4 | array_agg:_int4 | array_dims:text
+[1:2][0:1]={{1,2},{3,4}} | [1:2][0:1]={{1,2},{3,4}} | [1:2][0:1]
+
+statement error 2202E cannot accumulate arrays of different dimensionality
+SELECT ARRAY(SELECT x FROM (VALUES ('[0:1]={1,2}'::int[]), ('{3,4}')) v (x))
+
+statement error 2202E cannot accumulate arrays of different dimensionality
+SELECT array_agg(x) FROM (VALUES ('{1,2}'::aad), ('[0:1]={3,4}')) v (x)
+
+statement error 2202E cannot accumulate arrays of different dimensionality
+SELECT array_agg(x) FROM (VALUES ('[0:1]={1,2}'::int[]), ('[0:2]={3,4,5}')) v (x)
+
+query
+SELECT array_position('{"[2:3]={1,2}"}'::aad[], '[2:3]={1,2}'::aad), array_position('{"{1,2}"}'::aad[], '[2:3]={1,2}'::aad), array_positions('{"[2:3]={1,2}","{1,2}"}'::aad[], '[2:3]={1,2}'::aad)
+----
+array_position:int4 | array_position:int4 | array_positions:_int4
+1 | NULL | {1}
+
+query
+SELECT array_remove('{"{1,2}"}'::aad[], '[2:3]={1,2}'::aad), array_remove('{"[2:3]={1,2}","{1,2}"}'::aad[], '[2:3]={1,2}'::aad)
+----
+array_remove:_aad | array_remove:_aad
+{"{1,2}"} | {"{1,2}"}
+
+query
+SELECT array_position('[0:2]={5,6,5}'::int[], 5), array_position('[0:2]={5,6,5}'::int[], 5, 1), array_position('[-1:1]={5,6,5}'::int[], 6, -5), array_positions('[0:2]={5,6,5}'::int[], 5), array_position('{5,6,5}'::int[], 5, -3)
+----
+array_position:int4 | array_position:int4 | array_position:int4 | array_positions:_int4 | array_position:int4
+0 | 2 | 0 | {0,2} | 1
+
+query
+SELECT array_remove('[0:2]={5,6,5}'::int[], 6), array_remove('[0:2]={5,6,5}'::int[], 7), array_remove('[0:1]={5,5}'::int[], 5)
+----
+array_remove:_int4 | array_remove:_int4 | array_remove:_int4
+[0:1]={5,5} | [0:2]={5,6,5} | {}
+
+statement ok
+CREATE VIEW aastack AS SELECT COALESCE(ARRAY(SELECT '{1}'::int[]), '{}') AS a, COALESCE(array_agg(c[1]), '{}') AS b, COALESCE(array_agg(c[1]::int[]), '{}') AS c, COALESCE(ARRAY(SELECT '{1}'::aad), '{}') AS d FROM aat WHERE id IN (1, 2)
+
+query
+SELECT pg_get_viewdef('aastack'::regclass), a, b, c, d FROM aastack
+----
+pg_get_viewdef:text | a:_int4 | b:_int4 | c:_int4 | d:_aad
+ SELECT COALESCE(ARRAY( SELECT '{1}'::integer[] AS int4), '{}'::integer[]) AS a,\n    COALESCE(array_agg((c[1])::integer[]), '{}'::integer[]) AS b,\n    COALESCE(array_agg((c[1])::integer[]), '{}'::integer[]) AS c,\n    COALESCE(ARRAY( SELECT ('{1}'::integer[])::aad AS aad), '{}'::aad[]) AS d\n   FROM aat\n  WHERE (id = ANY (ARRAY[1, 2])); | {{1}} | {{1},{1}} | {{1},{1}} | {"{1}"}

@@ -637,3 +637,21 @@ fn modifiers_of_domains_over_arrays() {
     let sql = "COPY t (n) FROM STDIN (ON_ERROR ignore) WHERE n[1] = '{1.3}'";
     assert_eq!(copy_in(&mut c, sql, rows).expect("ignore"), 1);
 }
+
+/// Arrays with other lower bounds, stacked by `ARRAY(SELECT ...)` and `array_agg`, keep them in the binary format.
+#[test]
+fn binary_output_of_stacked_arrays_with_lower_bounds() {
+    let (_srv, mut c) = setup();
+    for sql in ["SELECT ARRAY(SELECT '[0:1]={1,2}'::int[])", "SELECT array_agg(x) FROM (VALUES ('[0:1]={1,2}'::int[])) v (x)"] {
+        let mut data = Vec::new();
+        c.copy_out(&format!("COPY ({sql}) TO STDOUT (FORMAT binary)")).expect("binary out").read_to_end(&mut data).expect("read");
+        // Two dimensions of `int4` (OID 23) without NULLs, each a length and a lower bound; then the elements with their sizes.
+        let array: Vec<u8> = [2i32, 0, 23, 1, 1, 2, 0, 4, 1, 4, 2].iter().flat_map(|n| n.to_be_bytes()).collect();
+        let mut expected = b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0".to_vec();
+        expected.extend_from_slice(&1i16.to_be_bytes());
+        expected.extend_from_slice(&44i32.to_be_bytes());
+        expected.extend_from_slice(&array);
+        expected.extend_from_slice(&(-1i16).to_be_bytes());
+        assert_eq!(data, expected, "{sql}");
+    }
+}

@@ -530,7 +530,7 @@ fn array_subquery(rows: &[Vec<Value>], stacked: bool) -> SqlResult<Value> {
         }
         items.push(if stacked { v } else { v.into_element() });
     }
-    Ok(Value::Array(items))
+    Ok(crate::agg::array_of_items(items))
 }
 
 /// Functions that see arrays' lower bounds (the rest see bounded arrays as plain ones).
@@ -542,7 +542,10 @@ const BOUND_AWARE: &[&str] = &[
     "array_eq",
     "array_fill",
     "array_lower",
+    "array_position",
+    "array_positions",
     "array_prepend",
+    "array_remove",
     "array_replace",
     "array_upper",
     "greatest",
