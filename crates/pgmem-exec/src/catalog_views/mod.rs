@@ -47,8 +47,8 @@ pub use model::{
 };
 pub use model::{rowtype_array_oid as rowtype_array_oid_of, rowtype_relid};
 pub use pg_catalog::{
-    DomainCon, available_extension, builtin_cast_exists, builtin_cast_function, builtin_cast_method, builtin_cast_oid,
-    builtin_implicit_cast, builtin_type, builtin_types, domain_constraints, predefined_role, predefined_role_name, type_storage,
+    DomainCon, available_extension, builtin_cast_exists, builtin_cast_function, builtin_cast_method, builtin_implicit_cast, builtin_type,
+    builtin_types, domain_constraints, predefined_role, predefined_role_name, provided_cast_oid, type_storage,
 };
 pub(crate) use pg_catalog::{index_collations, index_opclasses, toast_oid};
 pub use rowtypes::system_row_types;
@@ -352,6 +352,10 @@ fn conversion_immutable(catalog: Option<&Catalog>, from: &Type, to: &Type) -> bo
     }
     if let (Some(a), Some(b)) = (from.element(), to.element()) {
         return conversion_immutable(catalog, a, b);
+    }
+    // The functions of these are immutable.
+    if crate::extensions::provided_cast(from.oid(), to.oid()).is_some() {
+        return true;
     }
     // citext is stored as text is, has its input and output functions, and casts like it.
     let as_text = |t: Type| if t == Type::CiText { Type::Text } else { t };

@@ -1,0 +1,557 @@
+# Casts of the extension types: citext converts to and from any type through text, as a string type does,
+# and hstore and citext have the casts their extensions create (pg_cast).
+
+statement ok
+CREATE EXTENSION citext
+
+statement ok
+CREATE EXTENSION hstore
+
+query
+SELECT '7'::citext::integer, 7::citext, '2026-01-02'::date::citext, '{7}'::citext[]::integer[], 'a=>1'::hstore::jsonb, ARRAY['a','1']::hstore
+----
+int4:int4 | citext:citext | citext:citext | int4:_int4 | jsonb:jsonb | array:hstore
+7 | 7 | 2026-01-02 | {7} | {"a": "1"} | "a"=>"1"
+
+query rowsort
+SELECT castsource::regtype, casttarget::regtype, castfunc::regprocedure, castcontext, castmethod FROM pg_cast WHERE 'citext'::regtype IN (castsource, casttarget) OR 'hstore'::regtype IN (castsource, casttarget)
+----
+castsource:regtype | casttarget:regtype | castfunc:regprocedure | castcontext:char | castmethod:char
+citext | text | - | i | b
+citext | character varying | - | i | b
+citext | character | - | a | b
+text | citext | - | a | b
+character varying | citext | - | a | b
+character | citext | citext(character) | a | f
+boolean | citext | citext(boolean) | a | f
+inet | citext | citext(inet) | a | f
+text[] | hstore | hstore(text[]) | e | f
+hstore | json | hstore_to_json(hstore) | e | f
+hstore | jsonb | hstore_to_jsonb(hstore) | e | f
+
+query
+SELECT true::citext, 'f'::bool::citext, 'y'::citext::bool, '10.0.0.1'::inet::citext, '10.0.0.0/8'::cidr::citext, '10.0.0.1'::citext::inet
+----
+citext:citext | citext:citext | bool:bool | citext:citext | citext:citext | inet:inet
+true | false | t | 10.0.0.1/32 | 10.0.0.0/8 | 10.0.0.1
+
+query
+SELECT 1.50::numeric::citext, 1.5::float8::citext, '1.25'::citext::numeric(3,1), '1 day'::interval::citext, '1 day 2:03'::citext::interval
+----
+citext:citext | citext:citext | numeric:numeric | citext:citext | interval:interval
+1.50 | 1.5 | 1.3 | 1 day | 1 day 02:03:00
+
+query
+SELECT '[1,3)'::int4range::citext, '[1,3)'::citext::int4range, '{1,2}'::int[]::citext, '{1,2}'::citext::int[], '[0:1]={1,2}'::int[]::citext
+----
+citext:citext | int4range:int4range | citext:citext | int4:_int4 | citext:citext
+[1,3) | [1,3) | {1,2} | {1,2} | [0:1]={1,2}
+
+query
+SELECT 'pg_class'::regclass::citext, 'pg_class'::citext::regclass, '26'::citext::oid, 'a'::"char"::citext, 'abc'::citext::"char", 'n'::name::citext, 'n'::citext::name
+----
+citext:citext | regclass:regclass | oid:oid | citext:citext | char:char | citext:citext | name:name
+pg_class | pg_class | 26 | a | a | n | n
+
+query
+SELECT 'ab  '::char(4)::citext || '|', 'abcdef'::citext::varchar(3), 'abcdef'::citext::char(3), '1 2'::int2vector::citext, '101'::citext::bit(3), B'101'::citext
+----
+?column?:text | varchar:varchar | bpchar:bpchar | citext:citext | bit:bit | citext:citext
+ab| | abc | abc | 1 2 | 101 | 101
+
+query
+SELECT ROW(1,'a')::citext, 'a=>1'::hstore::citext, 'a=>1'::citext::hstore
+----
+row:citext | citext:citext | hstore:hstore
+(1,a) | "a"=>"1" | "a"=>"1"
+
+statement error 22P02 invalid input syntax for type integer: "x"
+SELECT 'x'::citext::integer
+
+statement error 22007 invalid input syntax for type date: "x"
+SELECT 'x'::citext::date
+
+statement error 22P02 invalid input syntax for type boolean: "zz"
+SELECT 'zz'::citext::bool
+
+statement error 22P02 invalid input syntax for type json
+SELECT 'x'::citext::jsonb
+
+statement error 42846 cannot cast type hstore to integer
+SELECT 'a=>1'::hstore::integer
+
+statement error 42846 cannot cast type integer to hstore
+SELECT 1::hstore
+
+statement error 42846 cannot cast type hstore to text[]
+SELECT 'a=>1'::hstore::text[]
+
+statement error 42846 cannot cast type jsonb to hstore
+SELECT '{}'::jsonb::hstore
+
+statement error 42846 cannot cast type character varying[] to hstore
+SELECT '{a,b}'::varchar[]::hstore
+
+statement error 42846 cannot cast type citext[] to hstore
+SELECT '{a,b}'::citext[]::hstore
+
+statement error 42846 cannot cast type integer[] to hstore
+SELECT '{1,2}'::int[]::hstore
+
+query
+SELECT pg_typeof('a=>1'::hstore::json), ('a=>1'::hstore::json)->>'a', ('a=>1'::hstore::jsonb)->>'a', json_typeof('a=>1'::hstore::json)
+----
+pg_typeof:regtype | ?column?:text | ?column?:text | json_typeof:text
+json | 1 | 1 | object
+
+query
+SELECT hstore_to_json('a=>1'::hstore) ->> 'a', hstore_to_jsonb('a=>1') -> 'a'
+----
+?column?:text | ?column?:jsonb
+1 | "1"
+
+query
+SELECT ARRAY[['a','1'],['b','2']]::hstore, '{}'::text[]::hstore, ARRAY['a',NULL]::hstore, '[0:1]={a,b}'::text[]::hstore
+----
+array:hstore | hstore:hstore | array:hstore | hstore:hstore
+"a"=>"1", "b"=>"2" | (empty) | "a"=>NULL | "a"=>"b"
+
+statement error 2202E array must have even number of elements
+SELECT ARRAY['a']::hstore
+
+statement error 22004 null value not allowed for hstore key
+SELECT ARRAY[NULL,'a']::hstore
+
+statement error 2202E array must have two columns
+SELECT ARRAY[['a','b','c']]::hstore
+
+statement error 2202E wrong number of array subscripts
+SELECT ARRAY[[['a','b']]]::hstore
+
+query
+SELECT ARRAY['a','1','a','2']::hstore, hstore(ARRAY['a','1'])
+----
+array:hstore | hstore:hstore
+"a"=>"1" | "a"=>"1"
+
+query
+SELECT ARRAY['a=>1'::hstore]::jsonb[], ARRAY[1,2]::citext[], '{t,f}'::bool[]::citext[], ARRAY[1,2::int]::citext[]
+----
+array:_jsonb | array:_citext | citext:_citext | array:_citext
+{"{\"a\": \"1\"}"} | {1,2} | {true,false} | {1,2}
+
+statement ok
+CREATE TYPE mood AS ENUM ('sad','ok')
+
+statement ok
+CREATE TYPE pt AS (a int, b citext)
+
+statement ok
+CREATE DOMAIN dc AS citext CHECK (VALUE <> 'bad')
+
+statement ok
+CREATE DOMAIN di AS int
+
+query
+SELECT 'ok'::citext::mood, 'ok'::mood::citext, '(1,x)'::citext::pt, ROW(1,2)::pt, 5::dc, 'A'::dc::text, '5'::citext::di, 5::di::citext, '5'::dc::int
+----
+mood:mood | citext:citext | pt:pt | row:pt | dc:citext | text:text | di:int4 | citext:citext | int4:int4
+ok | ok | (1,x) | (1,2) | 5 | A | 5 | 5 | 5
+
+statement error 23514 value for domain dc violates check constraint "dc_check"
+SELECT 'BAD'::text::dc
+
+statement error 42883 operator does not exist: integer = citext
+SELECT 1 = '1'::citext
+
+statement error 42883 operator does not exist: citext + integer
+SELECT '1'::citext + 1
+
+statement error 42804 COALESCE types citext and integer cannot be matched
+SELECT coalesce('a'::citext, 1)
+
+query
+SELECT ROW(1,'a')::pt = ROW(1,'A')::pt
+----
+?column?:bool
+t
+
+statement ok
+CREATE TABLE t (id int, c citext, h hstore, j jsonb, js json, a text[], b bool, i inet, n numeric)
+
+statement ok
+INSERT INTO t(c) VALUES (5)
+
+statement ok
+INSERT INTO t(c) VALUES (true)
+
+statement ok
+INSERT INTO t(c) VALUES ('2026-01-02'::date)
+
+statement ok
+INSERT INTO t(c) SELECT '1.2.3.4'::inet
+
+statement error 42804 column "id" is of type integer but expression is of type citext
+INSERT INTO t(id) VALUES ('5'::citext)
+
+statement error 42804 column "j" is of type jsonb but expression is of type hstore
+INSERT INTO t(j) VALUES ('a=>1'::hstore)
+
+statement error 42804 column "h" is of type hstore but expression is of type text[]
+INSERT INTO t(h) VALUES (ARRAY['a','1'])
+
+statement ok
+UPDATE t SET c = 12 WHERE c = '5'
+
+query rowsort
+SELECT c FROM t
+----
+c:citext
+true
+2026-01-02
+1.2.3.4/32
+12
+
+statement ok
+TRUNCATE t
+
+statement ok
+INSERT INTO t VALUES (1, '7', 'x=>1', '{}', '{}', '{a,b}', true, '1.1.1.1', 2.5)
+
+query
+SELECT c::int, id::citext, h::jsonb, h::json, a::hstore, b::citext, i::citext, n::citext, id::citext::int, c::citext::text::int FROM t
+----
+c:int4 | id:citext | h:jsonb | h:json | a:hstore | b:citext | i:citext | n:citext | id:int4 | c:int4
+7 | 1 | {"x": "1"} | {"x": "1"} | "a"=>"b" | true | 1.1.1.1/32 | 2.5 | 1 | 7
+
+statement ok
+CREATE VIEW v AS SELECT c::int AS ci, id::citext AS ic, h::jsonb AS hj, h::json AS hjs, a::hstore AS ah, b::citext AS bc, i::citext AS inc, (c::int + 1)::citext AS x, (h::jsonb) -> 'x' AS y, c::text ct FROM t
+
+query
+SELECT pg_get_viewdef('v'), pg_get_viewdef('v', true)
+----
+pg_get_viewdef:text | pg_get_viewdef:text
+ SELECT (c)::integer AS ci,\n    (id)::citext AS ic,\n    (h)::jsonb AS hj,\n    (h)::json AS hjs,\n    (a)::hstore AS ah,\n    (b)::citext AS bc,\n    (i)::citext AS inc,\n    (((c)::integer + 1))::citext AS x,\n    ((h)::jsonb -> 'x'::text) AS y,\n    (c)::text AS ct\n   FROM t; |  SELECT c::integer AS ci,\n    id::citext AS ic,\n    h::jsonb AS hj,\n    h::json AS hjs,\n    a::hstore AS ah,\n    b::citext AS bc,\n    i::citext AS inc,\n    (c::integer + 1)::citext AS x,\n    h::jsonb -> 'x'::text AS y,\n    c::text AS ct\n   FROM t;
+
+query
+SELECT * FROM v
+----
+ci:int4 | ic:citext | hj:jsonb | hjs:json | ah:hstore | bc:citext | inc:citext | x:citext | y:jsonb | ct:text
+7 | 1 | {"x": "1"} | {"x": "1"} | "a"=>"b" | true | 1.1.1.1/32 | 8 | "1" | 7
+
+statement ok
+CREATE INDEX i1 ON t ((h::jsonb))
+
+statement ok
+CREATE INDEX i2 ON t ((b::citext))
+
+statement ok
+CREATE INDEX i3 ON t ((i::citext))
+
+statement ok
+CREATE INDEX i4 ON t ((id::citext))
+
+statement ok
+CREATE INDEX i5 ON t ((a::hstore))
+
+statement ok
+CREATE INDEX i6 ON t ((c::int))
+
+statement ok
+CREATE INDEX i7 ON t ((n::citext))
+
+query rowsort
+SELECT indexdef FROM pg_indexes WHERE tablename='t'
+----
+indexdef:text
+CREATE INDEX i1 ON public.t USING btree (((h)::jsonb))
+CREATE INDEX i2 ON public.t USING btree (((b)::citext))
+CREATE INDEX i3 ON public.t USING btree (((i)::citext))
+CREATE INDEX i4 ON public.t USING btree (((id)::citext))
+CREATE INDEX i5 ON public.t USING btree (((a)::hstore))
+CREATE INDEX i6 ON public.t USING btree (((c)::integer))
+CREATE INDEX i7 ON public.t USING btree (((n)::citext))
+
+statement error 42P17 functions in index expression must be marked IMMUTABLE
+CREATE INDEX i8 ON t (((id::text::date)::citext))
+
+statement error 42P17 functions in index expression must be marked IMMUTABLE
+CREATE INDEX i9 ON t ((c::date))
+
+statement error 0A000 cannot alter type of a column used by a view or rule
+ALTER TABLE t ALTER id TYPE citext
+
+statement ok
+CREATE TABLE a (c citext, h hstore, i int, t text[], x text, d date)
+
+statement ok
+INSERT INTO a VALUES ('7','a=>1',3,'{k,v}','9','2026-01-02')
+
+statement ok
+ALTER TABLE a ALTER i TYPE citext, ALTER x TYPE citext, ALTER d TYPE citext
+
+statement error 42804 column "c" cannot be cast automatically to type integer
+ALTER TABLE a ALTER c TYPE int
+
+statement ok
+ALTER TABLE a ALTER c TYPE int USING c::int
+
+statement error 42804 column "h" cannot be cast automatically to type jsonb
+ALTER TABLE a ALTER h TYPE jsonb
+
+statement error 42846 cannot cast type hstore to integer
+ALTER TABLE a ALTER h TYPE int USING h::int
+
+statement ok
+ALTER TABLE a ALTER h TYPE jsonb USING h::jsonb, ALTER t TYPE hstore USING t::hstore
+
+query
+SELECT * FROM a
+----
+c:int4 | h:jsonb | i:citext | t:hstore | x:citext | d:citext
+7 | {"a": "1"} | 3 | "k"=>"v" | 9 | 2026-01-02
+
+statement error 2BP01 cannot drop cast from citext to text because extension citext requires it
+DROP CAST (citext AS text)
+
+statement error 2BP01 cannot drop cast from hstore to json because extension hstore requires it
+DROP CAST (hstore AS json)
+
+statement error 2BP01 cannot drop cast from boolean to citext because extension citext requires it
+DROP CAST IF EXISTS (boolean AS citext)
+
+statement error 42704 cast from type citext to type integer does not exist
+DROP CAST (citext AS int)
+
+statement error 42710 cast from type hstore to type jsonb already exists
+CREATE CAST (hstore AS jsonb) WITH INOUT
+
+statement error 42710 cast from type text to type citext already exists
+CREATE CAST (text AS citext) WITHOUT FUNCTION
+
+statement ok
+CREATE CAST (int AS citext) WITH INOUT AS IMPLICIT
+
+query
+SELECT count(*) FROM pg_cast WHERE 'citext'::regtype IN (castsource, casttarget)
+----
+count:int8
+9
+
+statement ok
+DROP CAST (int AS citext)
+
+statement ok
+COMMENT ON CAST (hstore AS jsonb) IS 'hi'
+
+query rowsort
+SELECT obj_description(oid,'pg_cast'), pg_describe_object('pg_cast'::regclass, oid, 0) FROM pg_cast WHERE castsource='hstore'::regtype
+----
+obj_description:text | pg_describe_object:text
+NULL | cast from hstore to json
+hi | cast from hstore to jsonb
+
+query rowsort
+SELECT (pg_identify_object('pg_cast'::regclass, oid, 0)).* FROM pg_cast WHERE castsource='hstore'::regtype
+----
+type:text | schema:text | name:text | identity:text
+cast | NULL | NULL | (public.hstore AS json)
+cast | NULL | NULL | (public.hstore AS pg_catalog.jsonb)
+
+query rowsort
+SELECT pg_describe_object(classid,objid,objsubid) o, pg_describe_object(refclassid,refobjid,refobjsubid) r, deptype FROM pg_depend WHERE classid='pg_cast'::regclass AND objid>=16384
+----
+o:text | r:text | deptype:char
+cast from citext to text | type citext | n
+cast from citext to text | extension citext | e
+cast from citext to character varying | type citext | n
+cast from citext to character varying | extension citext | e
+cast from citext to character | type citext | n
+cast from citext to character | extension citext | e
+cast from text to citext | type citext | n
+cast from text to citext | extension citext | e
+cast from character varying to citext | type citext | n
+cast from character varying to citext | extension citext | e
+cast from character to citext | function citext(character) | n
+cast from character to citext | type citext | n
+cast from character to citext | extension citext | e
+cast from boolean to citext | function citext(boolean) | n
+cast from boolean to citext | type citext | n
+cast from boolean to citext | extension citext | e
+cast from inet to citext | function citext(inet) | n
+cast from inet to citext | type citext | n
+cast from inet to citext | extension citext | e
+cast from text[] to hstore | function hstore(text[]) | n
+cast from text[] to hstore | type hstore | n
+cast from text[] to hstore | extension hstore | e
+cast from hstore to json | function hstore_to_json(hstore) | n
+cast from hstore to json | type hstore | n
+cast from hstore to json | extension hstore | e
+cast from hstore to jsonb | function hstore_to_jsonb(hstore) | n
+cast from hstore to jsonb | type hstore | n
+cast from hstore to jsonb | extension hstore | e
+
+statement error 2BP01 cannot drop extension hstore because other objects depend on it
+DROP EXTENSION hstore
+
+statement ok
+CREATE TABLE lonely(x citext)
+
+statement ok
+DROP VIEW v
+
+statement ok
+DROP TABLE t
+
+statement ok
+DROP DOMAIN dc
+
+statement ok
+DROP TYPE pt
+
+statement ok
+DROP TABLE a
+
+statement ok
+DROP EXTENSION hstore
+
+statement ok
+DROP TABLE lonely
+
+statement ok
+DROP EXTENSION citext
+
+statement ok
+CREATE SCHEMA ext
+
+statement ok
+CREATE EXTENSION citext SCHEMA ext
+
+query rowsort
+SELECT pg_describe_object('pg_cast'::regclass, oid, 0) FROM pg_cast WHERE oid >= 16384
+----
+pg_describe_object:text
+cast from ext.citext to text
+cast from ext.citext to character varying
+cast from ext.citext to character
+cast from text to ext.citext
+cast from character varying to ext.citext
+cast from character to ext.citext
+cast from boolean to ext.citext
+cast from inet to ext.citext
+
+query
+SELECT 7::ext.citext
+----
+citext:citext
+7
+
+query
+SELECT '7'::ext.citext::int
+----
+int4:int4
+7
+
+statement error 2BP01 cannot drop cast from ext.citext to text because extension citext requires it
+DROP CAST (ext.citext AS text)
+
+statement ok
+DROP SCHEMA ext CASCADE
+
+# An assignment in PL/pgSQL can't use the hstore extension's casts, which are explicit only: it converts
+# the text of the value.
+statement ok
+CREATE EXTENSION hstore
+
+statement error 22P02 invalid input syntax for type json
+DO $$ declare j jsonb; h hstore := 'a=>1'; begin j := h; end $$
+
+statement error 22P02 invalid input syntax for type json
+DO $$ declare j json; h hstore := 'a=>1'; begin j := h; end $$
+
+statement error 42601 syntax error in hstore: unexpected end of string
+DO $$ declare h hstore; begin h := array['a','1']; end $$
+
+statement error 22P02 invalid input syntax for type json
+DO $$ declare j jsonb; begin select 'a=>1'::hstore into j; end $$
+
+statement error 22P02 invalid input syntax for type json
+DO $$ declare j jsonb[]; h hstore[] := array['a=>1'::hstore]; begin j := h; end $$
+
+statement ok
+CREATE DOMAIN dj AS jsonb
+
+statement error 22P02 invalid input syntax for type json
+DO $$ declare j dj; h hstore := 'a=>1'; begin j := h; end $$
+
+statement ok
+CREATE TYPE pj AS (j jsonb)
+
+statement error 22P02 invalid input syntax for type json
+DO $$ declare r pj; begin r.j := 'a=>1'::hstore; end $$
+
+statement ok
+CREATE FUNCTION explicit_casts() RETURNS text LANGUAGE plpgsql AS $$ declare j jsonb; h hstore; begin j := 'a=>1'::hstore::jsonb; h := array['b','2']::hstore; return j::text || h::text; end $$
+
+query
+SELECT explicit_casts()
+----
+explicit_casts:text
+{"a": "1"}"b"=>"2"
+
+# Where the text of an hstore ends too early, and where it goes wrong.
+statement error 42601 syntax error in hstore: unexpected end of string
+SELECT 'a'::hstore
+
+statement error 42601 syntax error in hstore: unexpected end of string
+SELECT 'a,b'::hstore
+
+statement error 42601 syntax error in hstore, near "1" at position 2
+SELECT 'a=1'::hstore
+
+statement error 42601 syntax error in hstore, near "b" at position 2
+SELECT 'a b'::hstore
+
+statement error 42601 syntax error in hstore, near "b" at position 5
+SELECT 'a=>1 b'::hstore
+
+statement error 42601 syntax error in hstore, near "=" at position 0
+SELECT '=>1'::hstore
+
+statement error 42601 syntax error in hstore: unexpected end of string
+SELECT '"a'::hstore
+
+statement error 42601 syntax error in hstore: unexpected end of string
+SELECT 'a=>"1'::hstore
+
+statement error 42601 syntax error in hstore: unexpected end of string
+SELECT 'a=>'::hstore
+
+statement error 42601 syntax error in hstore, near "x" at position 3
+SELECT 'é x'::hstore
+
+query
+SELECT 'a=>1,'::hstore, 'a=>,b'::hstore, 'a=>b=c'::hstore, 'a,b=>1'::hstore, ' '::hstore
+----
+hstore:hstore | hstore:hstore | hstore:hstore | hstore:hstore | hstore:hstore
+"a"=>"1" | "a"=>",b" | "a"=>"b=c" | "a,b"=>"1" | (empty)
+
+# A comment on an extension's cast goes with the extension.
+statement ok
+COMMENT ON CAST (hstore AS jsonb) IS 'hi'
+
+statement ok
+DROP EXTENSION hstore CASCADE
+
+statement ok
+CREATE EXTENSION hstore
+
+query rowsort
+SELECT casttarget::regtype, obj_description(oid, 'pg_cast') FROM pg_cast WHERE castsource = 'hstore'::regtype
+----
+casttarget:regtype | obj_description:text
+json | NULL
+jsonb | NULL
+
+statement ok
+DROP EXTENSION hstore

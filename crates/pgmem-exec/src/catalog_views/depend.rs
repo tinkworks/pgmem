@@ -1457,7 +1457,7 @@ fn routine_deps(m: &Model, d: &mut Deps) {
 }
 
 /// The objects that belong to an extension depend on it with deptype `e`: those `ALTER EXTENSION
-/// ... ADD` attached, and the types and functions pgmem provides for an installed extension.
+/// ... ADD` attached, and the types, functions and casts pgmem provides for an installed extension.
 fn extension_deps(m: &Model, d: &mut Deps) {
     let catalog = m.catalog;
     for member in catalog.extension_members() {
@@ -1485,6 +1485,17 @@ fn extension_deps(m: &Model, d: &mut Deps) {
         }
         let me = Addr(PROC_CLASS_OID, p.oid, 0);
         d.namespace(me, m.namespace(&e.schema));
+        d.add(me, Addr(EXTENSION_CLASS_OID, e.oid, 0), 'e');
+    }
+    for c in crate::extensions::extension_casts() {
+        let Some(e) = catalog.extension(c.extension) else { continue };
+        let me = Addr(CAST_CLASS_OID, c.oid, 0);
+        for ty in [c.source, c.target].into_iter().filter(|t| user_type(*t)) {
+            d.add(me, Addr(TYPE_CLASS_OID, ty, 0), 'n');
+        }
+        if c.function != 0 {
+            d.add(me, Addr(PROC_CLASS_OID, c.function, 0), 'n');
+        }
         d.add(me, Addr(EXTENSION_CLASS_OID, e.oid, 0), 'e');
     }
 }
@@ -2328,10 +2339,13 @@ fn rule_info(m: &Model, o: Oid) -> Option<(String, Oid)> {
         .map(|v| (RETURN_RULE.to_owned(), v))
 }
 
-/// A cast's (source, target) type OIDs, builtin or `CREATE CAST`.
+/// A cast's (source, target) type OIDs: builtin, an installed extension's or `CREATE CAST`.
 fn cast_info(m: &Model, o: Oid) -> Option<(Oid, Oid)> {
     if let Some(c) = m.catalog.casts().find(|c| c.oid == o) {
         return Some((type_oid(m.catalog, &c.source), type_oid(m.catalog, &c.target)));
+    }
+    if let Some(c) = crate::extensions::extension_casts().iter().find(|c| c.oid == o) {
+        return m.catalog.extension(c.extension).map(|_| (c.source, c.target));
     }
     super::pg_catalog::builtin_cast_by_oid(o)
 }

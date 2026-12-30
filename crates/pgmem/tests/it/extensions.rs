@@ -39,6 +39,33 @@ fn extension_ddl_and_catalog() {
 }
 
 #[test]
+fn casts_of_the_extension_types() {
+    let (_db, mut c) = setup();
+    install(&mut c);
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT '7'::citext::integer::text, 7::citext::text, '2026-01-02'::date::citext::text, '{7}'::citext[]::integer[]::text, \
+             'a=>1'::hstore::jsonb::text, ARRAY['a','1']::hstore::text, true::citext::text, 'pg_class'::citext::regclass::text"
+        ),
+        [["7", "7", "2026-01-02", "{7}", "{\"a\": \"1\"}", "\"a\"=>\"1\"", "true", "pg_class"]]
+    );
+    let e = expect_code(c.batch_execute("SELECT 'a=>1'::hstore::integer"), "42846");
+    assert_eq!(message(&e), "cannot cast type hstore to integer");
+    let e = expect_code(c.batch_execute("SELECT 'x'::citext::integer"), "22P02");
+    assert_eq!(message(&e), "invalid input syntax for type integer: \"x\"");
+
+    let casts = "SELECT count(*)::text FROM pg_cast WHERE 'citext'::regtype IN (castsource, casttarget)";
+    assert_eq!(rows(&mut c, casts), [["8"]]);
+    let e = expect_code(c.batch_execute("DROP CAST (citext AS text)"), "2BP01");
+    assert_eq!(message(&e), "cannot drop cast from citext to text because extension citext requires it");
+    let own = "SELECT count(*)::text FROM pg_cast WHERE oid >= 16384";
+    assert_eq!(rows(&mut c, own), [["11"]]);
+    c.batch_execute("DROP EXTENSION citext").expect("drop");
+    assert_eq!(rows(&mut c, own), [["3"]]);
+}
+
+#[test]
 fn pgcrypto_and_uuid_ossp() {
     let (_db, mut c) = setup();
     install(&mut c);
