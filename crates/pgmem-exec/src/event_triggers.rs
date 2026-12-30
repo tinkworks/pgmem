@@ -151,11 +151,7 @@ pub(crate) fn drop_event_triggers(names: &[String], if_exists: bool, txn: &mut T
     Ok(result)
 }
 
-/// The event triggers that run `function`, as dependency messages name them.
-pub(crate) fn running(cat: &Catalog, function: u32) -> impl Iterator<Item = String> {
-    cat.event_triggers().filter(move |t| t.function == function).map(|t| describe(t))
-}
-
+/// An event trigger as dependency messages name it.
 pub(crate) fn describe(t: &EventTriggerDef) -> String {
     format!("event trigger {}", t.name)
 }

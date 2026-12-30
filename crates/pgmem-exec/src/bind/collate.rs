@@ -149,7 +149,7 @@ impl Binder<'_> {
             Collation::None | Collation::Conflict => Value::Null,
         };
         let f = if supported { |a: &[Value], _: &crate::eval::EvalCtx| Ok(a[1].clone()) } else { not_collatable };
-        let func = Func { name: "pg_collation_for", f, strict: false };
+        let func = Func { name: "pg_collation_for", f, strict: false, immutable: None };
         Ok((Expr::Call { func, args: vec![arg, Expr::Const(name)] }, Type::Text))
     }
 }

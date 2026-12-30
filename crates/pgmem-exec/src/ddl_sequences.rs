@@ -2,7 +2,7 @@
 //! RESTART), which change the column's sequence.
 
 use crate::eval::StatementState;
-use crate::session::{Notice, QueryResult};
+use crate::session::{Notice, QueryResult, SessionEnv};
 use pgmem_catalog::{ColumnDef, Identity, Oid, QualName, Relation, SequenceDef, TableDef};
 use pgmem_ir as ir;
 use pgmem_storage::Txn;
@@ -37,36 +37,37 @@ pub(crate) fn alter_sequence(
         }
         None => return Err(SqlError::undefined_table(&name.to_string())),
     };
-    let old = QualName::new(&seq.schema, &seq.name);
-    let mut def = (*seq).clone();
     if let Some(new) = rename_to {
-        if txn.catalog().relation(&seq.schema, new).is_some() {
-            return Err(SqlError::new(code::DUPLICATE_TABLE, format!("relation \"{new}\" already exists")));
-        }
-        new.clone_into(&mut def.name);
-        // Defaults name the sequence: follow the rename (Postgres stores its OID).
-        for (table, slot) in crate::deps::defaults_using_sequence(txn.catalog(), seq.oid) {
-            if let Some(t) = txn.catalog().table_q(&table).cloned() {
-                let mut t = (*t).clone();
-                t.columns[slot].default = Some(crate::bind::ddl::nextval_default(&def.schema, new));
-                txn.catalog_mut().replace_table(&table, t);
-            }
-        }
-        txn.catalog_mut().replace_sequence(&old, def);
+        rename_sequence(txn, &seq, new)?;
         return Ok(tag("ALTER SEQUENCE"));
     }
+    let old = QualName::new(&seq.schema, &seq.name);
+    let mut def = (*seq).clone();
     let restart = crate::sequences::apply_options(txn.catalog(), &mut def, options, false)?;
     if restart.is_none() {
         crate::sequences::check_restart(&def, txn.database().sequence_state(&seq).0)?;
     }
-    match &options.owned_by {
-        Some(Some(owner)) => def.owned_by = Some(crate::sequences::resolve_owner(txn.catalog(), &def.schema, owner)?),
-        Some(None) => def.owned_by = None,
-        None => {}
+    if let Some(owner) = &options.owned_by {
+        let owner = owner.as_ref().map(|o| crate::sequences::resolve_owner(txn.catalog(), &def.schema, o)).transpose()?;
+        if let Some((table, _)) = def.owned_by.as_ref().filter(|_| def.identity) {
+            return Err(SqlError::feature_not_supported("cannot change ownership of identity sequence")
+                .with_detail(format!("Sequence \"{}\" is linked to table \"{table}\".", def.name)));
+        }
+        def.owned_by = owner;
     }
     alter_state(txn, &seq, options, restart);
     txn.catalog_mut().replace_sequence(&old, def);
     Ok(tag("ALTER SEQUENCE"))
+}
+
+/// `ALTER {SEQUENCE | TABLE} seq RENAME TO new`. What draws from it holds its OID.
+pub(crate) fn rename_sequence(txn: &mut Txn, seq: &SequenceDef, new: &str) -> SqlResult<()> {
+    if txn.catalog().relation(&seq.schema, new).is_some() {
+        return Err(SqlError::new(code::DUPLICATE_TABLE, format!("relation \"{new}\" already exists")));
+    }
+    let def = SequenceDef { name: new.to_owned(), ..seq.clone() };
+    txn.catalog_mut().replace_sequence(&QualName::new(&seq.schema, &seq.name), def);
+    Ok(())
 }
 
 /// What ALTER SEQUENCE `options` do to the state of `seq` (its definition before them):
@@ -83,19 +84,17 @@ fn alter_state(txn: &mut Txn, seq: &SequenceDef, options: &ir::SequenceOptions, 
 
 /// The sequence behind identity column `column` of `table`.
 fn identity_sequence_of(txn: &Txn, table: &TableDef, column: &str) -> Option<Arc<SequenceDef>> {
-    let owner = Some((table.name.clone(), column.to_owned()));
-    txn.catalog().sequences().find(|s| s.schema == table.schema && s.owned_by == owner).cloned()
+    txn.catalog().identity_sequence(table, column).cloned()
 }
 
 /// The sequence identity column `column` of `table` draws from: a partition's is the one of the
 /// partitioned table at the top.
-fn shared_identity_sequence(txn: &Txn, table: &TableDef, column: &str) -> Option<Arc<SequenceDef>> {
-    let cat = txn.catalog();
+pub(crate) fn shared_identity_sequence(cat: &pgmem_catalog::Catalog, table: &TableDef, column: &str) -> Option<Arc<SequenceDef>> {
     let mut top = Arc::new(table.clone());
     while let Some(parent) = cat.partition_of(top.oid).and_then(|of| cat.table_by_oid(of.parent)) {
         top = Arc::clone(parent);
     }
-    identity_sequence_of(txn, &top, column)
+    cat.identity_sequence(&top, column).cloned()
 }
 
 fn not_ready(message: String) -> SqlError {
@@ -163,14 +162,15 @@ fn check_identity(table: &TableDef, col: &ColumnDef) -> SqlResult<()> {
     Err(not_ready(format!("column \"{}\" of relation \"{}\" is not an identity column", col.name, table.name)))
 }
 
-/// Takes the identity of `column` from table `oid` and its partitions; the sequence stays.
+/// Takes the identity of `column` from table `oid` and its partitions; the sequence stays, and a
+/// partition's own default is used again.
 /// A partition whose column has none is an error, as in Postgres (a partitioned table attached
 /// to one with an identity column gets the identity, its own partitions do not).
 pub(crate) fn remove_identity(txn: &mut Txn, oid: Oid, column: &str) -> SqlResult<()> {
     change_tree(txn, oid, column, &|table, col| {
         check_identity(table, col)?;
         col.identity = None;
-        col.default = None;
+        col.default = col.own_default.take();
         Ok(())
     })
 }
@@ -195,6 +195,7 @@ pub(crate) fn alter_identity(
     table: &TableDef,
     action: &ir::AlterTableAction,
     recurse: bool,
+    env: &SessionEnv,
     state: &StatementState,
 ) -> SqlResult<bool> {
     let kind = |always: bool| if always { Identity::Always } else { Identity::ByDefault };
@@ -206,15 +207,15 @@ pub(crate) fn alter_identity(
             let mut seq =
                 crate::bind::ddl::identity_sequence(txn.catalog(), &table.schema, &table.name, column, &col.ty, options, &mut taken)?;
             check_whole_tree(txn, table, recurse, "add identity to a column")?;
-            let default = crate::bind::ddl::nextval_default(&table.schema, &seq.name);
-            change_tree(txn, table.oid, column, &|t, c| add_identity(t, c, kind(*always), &default))?;
             seq.oid = txn.catalog_mut().alloc_oid();
+            let default = crate::bind::ddl::nextval_of(seq.oid);
+            change_tree(txn, table.oid, column, &|t, c| add_identity(t, c, kind(*always), &default))?;
             txn.catalog_mut().create_sequence(seq)?;
         }
         ir::AlterTableAction::SetIdentity { column, always, options } => {
             let col = table.column(column).ok_or_else(|| missing_column(table, column))?;
             if col.identity.is_some()
-                && let Some(seq) = shared_identity_sequence(txn, table, column)
+                && let Some(seq) = shared_identity_sequence(txn.catalog(), table, column)
             {
                 let mut new = (*seq).clone();
                 let restart = crate::sequences::apply_options(txn.catalog(), &mut new, options, false)?;
@@ -249,11 +250,10 @@ pub(crate) fn alter_identity(
             let seq = identity_sequence_of(txn, table, column);
             remove_identity(txn, table.oid, column)?;
             if let Some(seq) = seq {
-                let users = readers_of(txn.catalog(), &[&seq]);
+                let users = crate::relation_drop::users(txn.catalog(), env, &[(seq.oid, 0)]);
                 if !users.is_empty() {
                     let name = crate::deparse::relation_name(txn.catalog(), &seq.schema, &seq.name);
-                    let lines = crate::readers::lines(txn.catalog(), &users, &[]);
-                    return Err(crate::ddl::dependents_error("sequence", &name, lines.join("\n")));
+                    return Err(crate::functions::still_used(&format!("sequence {name}"), &users));
                 }
                 txn.catalog_mut().drop_sequence(&QualName::new(&seq.schema, &seq.name));
             }
@@ -300,11 +300,4 @@ pub(crate) fn drop_orphaned(txn: &mut Txn, before: &[Arc<SequenceDef>]) {
     for s in gone {
         txn.catalog_mut().drop_sequence(&QualName::new(&s.schema, &s.name));
     }
-}
-
-/// What depends on `sequences`, given oldest first.
-fn readers_of(catalog: &pgmem_catalog::Catalog, sequences: &[&Arc<SequenceDef>]) -> crate::readers::Readers {
-    let shown = |s: &SequenceDef| format!("sequence {}", crate::deparse::relation_name(catalog, &s.schema, &s.name));
-    let roots: Vec<_> = sequences.iter().map(|s| (s.oid, shown(s))).collect();
-    crate::readers::of_relations(catalog, &roots, &[])
 }

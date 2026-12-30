@@ -3,11 +3,13 @@
 use crate::bind::ddl::{AlterOutcome, CreateTablePlan, Validation};
 use crate::bind::{self, Binder, Ctx, Level, Scope};
 use crate::cast::cast_value_ctx;
+use crate::catalog_views::Dependent;
 use crate::eval::{EvalCtx, StatementState, eval, eval_pred};
 use crate::row_checks::RowChecks;
 use crate::rowtype_deps::FieldChange;
+use crate::scan_counts::{count_lookups, count_table_scan, stored_anew};
 use crate::session::{Notice, QueryResult, SessionEnv};
-use pgmem_catalog::{Catalog, ColumnDef, ConstraintKind, QualName, Relation, TableDef};
+use pgmem_catalog::{Catalog, ColumnDef, ConstraintKind, IndexDef, Oid, QualName, Relation, SchemaDef, TableDef};
 use pgmem_ir::{self as ir, ObjectType, Statement};
 use pgmem_storage::Txn;
 use pgmem_types::{GroupKey, SqlError, SqlResult, Type, Value, code, text};
@@ -20,8 +22,8 @@ fn tag(t: &str) -> QueryResult {
     QueryResult { tag: t.to_owned(), ..Default::default() }
 }
 
-pub(crate) fn notice(t: &str, msg: String) -> QueryResult {
-    QueryResult { tag: t.to_owned(), notices: vec![Notice { severity: "NOTICE", code: "00000", message: msg }], ..Default::default() }
+pub(crate) fn notice(t: &str, code: &'static str, msg: String) -> QueryResult {
+    QueryResult { tag: t.to_owned(), notices: vec![Notice { severity: "NOTICE", code, message: msg }], ..Default::default() }
 }
 
 /// The `pg_description` key a `COMMENT ON` refers to, or None for object kinds pgmem keeps no
@@ -71,13 +73,13 @@ fn comment_target(
             };
             if catalog.lookup_relation(&table)?.is_none()
                 && let Some(t) = catalog.find_composite_relation(&table)?
-                && let pgmem_catalog::TypeDefKind::Composite { fields, relid } = &t.kind
+                && let pgmem_catalog::TypeDefKind::Composite { relid, .. } = &t.kind
             {
-                let i = fields
-                    .iter()
-                    .position(|f| f.name == column)
+                let attnum = t
+                    .kind
+                    .attnum(&column)
                     .ok_or_else(|| SqlError::undefined_column(&format!("\"{column}\" of relation \"{}\"", t.name)))?;
-                return Ok(Some((CLASS_CLASS_OID, *relid, i32::try_from(i + 1).unwrap_or(i32::MAX))));
+                return Ok(Some((CLASS_CLASS_OID, *relid, attnum)));
             }
             let r = relation(&table)?;
             let attnum = match &r {
@@ -113,10 +115,14 @@ fn comment_target(
         T::Constraint(table) => {
             let t = catalog.lookup_table(table)?;
             let base = name.base();
-            let c = t.constraints.iter().find(|c| c.name == base).ok_or_else(|| {
+            let own = t.constraints.iter().find(|c| c.name == base).map(|c| c.oid);
+            // A constraint trigger's constraint keeps its name when the trigger is renamed.
+            let of_trigger =
+                || catalog.triggers().find(|g| g.table == t.oid && g.constraint != 0 && g.constraint_name == base).map(|g| g.constraint);
+            let oid = own.or_else(of_trigger).ok_or_else(|| {
                 SqlError::new(code::UNDEFINED_OBJECT, format!("constraint \"{base}\" for table \"{}\" does not exist", t.name))
             })?;
-            (crate::catalog_views::CONSTRAINT_CLASS_OID, c.oid, 0)
+            (crate::catalog_views::CONSTRAINT_CLASS_OID, oid, 0)
         }
         T::DomainConstraint(domain) => {
             let Some(ty) = catalog.lookup_type(domain)? else {
@@ -177,12 +183,27 @@ fn comment_target(
 }
 
 pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &SessionEnv, state: &StatementState) -> SqlResult<QueryResult> {
+    let shared = crate::usertypes::calls_shared_function(&mut stmt.clone(), binder.catalog);
+    let constants = crate::enum_labels::names_reg_objects(stmt, binder.catalog);
+    let result = run_ddl(stmt, txn, binder, env, state)?;
+    if constants {
+        crate::enum_labels::store_definition_constants(binder.catalog, txn)?;
+    }
+    if shared {
+        crate::usertypes::qualify_shared_functions(txn);
+    }
+    Ok(result)
+}
+
+fn run_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &SessionEnv, state: &StatementState) -> SqlResult<QueryResult> {
     let mut canonical = stmt.clone();
     if let Statement::CreateTable(ct) = &mut canonical {
         bind::own_type::canonicalize(ct, binder.catalog);
     }
     crate::usertypes::canonicalize_type_names(&mut canonical, binder.catalog);
+    crate::usertypes::qualify_stored_functions(&mut canonical, binder.catalog);
     let stmt = &canonical;
+    binder.set_ddl_role(env);
     crate::ext_alter::check_member_drop(stmt, txn.catalog())?;
     match stmt {
         Statement::Comment { target, name, text } => {
@@ -196,20 +217,17 @@ pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &Sessi
         Statement::CreateTable(ct) if ct.as_query.is_some() => crate::ddl_views::create_table_as(ct, txn, binder, env, state),
         Statement::CreateTable(ct) if ct.options.partition_of.is_some() => crate::partition::create_partition(ct, txn, binder, env, state),
         Statement::CreateTable(ct) => {
-            let Some(CreateTablePlan { mut table, sequences, comments, statistics, inherit }) =
+            let Some(CreateTablePlan { mut table, mut sequences, comments, statistics, inherit }) =
                 bind::bind_create_table(binder, ct, state, true)?
             else {
                 let name = ct.name.base();
-                return Ok(notice("CREATE TABLE", format!("relation \"{name}\" already exists, skipping")));
+                return Ok(notice("CREATE TABLE", code::DUPLICATE_TABLE, format!("relation \"{name}\" already exists, skipping")));
             };
             let cat = txn.catalog_mut();
-            let own_sequences = !sequences.is_empty();
-            for mut seq in sequences {
-                seq.oid = cat.alloc_oid();
+            sequences.iter_mut().for_each(|seq| seq.oid = cat.alloc_oid());
+            bind::ddl::own_sequences(cat, &mut table, &sequences);
+            for seq in sequences {
                 cat.create_sequence(seq)?;
-            }
-            if own_sequences {
-                bind::ddl::store_new_sequences(cat, &mut table);
             }
             assign_oids(cat, &mut table);
             let oid = table.oid;
@@ -227,13 +245,13 @@ pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &Sessi
             cat.set_partition_key(oid, key);
             crate::inherit::apply_plan(cat, oid, inherit);
             for (def, comment) in &statistics {
-                binder.binding_stored_rules(|| crate::statistics::clone_onto(def, comment.as_deref(), oid, txn, binder, env))?;
+                crate::statistics::clone_onto(def, comment.as_deref(), oid, txn, binder, env)?;
             }
-            txn.created_table(oid);
+            crate::scan_counts::created(txn, oid);
             Ok(QueryResult { tag: "CREATE TABLE".into(), ..Default::default() })
         }
         Statement::CreateView(cv) if cv.materialized => crate::ddl_views::create_matview(cv, txn, binder, env, state),
-        Statement::CreateView(cv) => crate::ddl_views::create_view(cv, txn, binder, env),
+        Statement::CreateView(cv) => crate::ddl_views::create_view(cv, txn, binder, env, state),
         Statement::RefreshMatview { name, concurrently, with_data } => {
             crate::ddl_views::refresh_matview(name, *concurrently, *with_data, txn, env, state)
         }
@@ -302,7 +320,7 @@ pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &Sessi
         Statement::CreateSequence(cs) => {
             let Some(mut seq) = bind::bind_create_sequence(binder, cs)? else {
                 let name = cs.name.base();
-                return Ok(notice("CREATE SEQUENCE", format!("relation \"{name}\" already exists, skipping")));
+                return Ok(notice("CREATE SEQUENCE", code::DUPLICATE_TABLE, format!("relation \"{name}\" already exists, skipping")));
             };
             let cat = txn.catalog_mut();
             seq.oid = cat.alloc_oid();
@@ -328,6 +346,22 @@ pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &Sessi
     }
 }
 
+/// Applies `action`, the drop of a column or constraint of `table` (and its children) that a
+/// CASCADE reached. An earlier drop of the same CASCADE may have taken it, here or in a partition:
+/// that is skipped without a NOTICE.
+pub(crate) fn drop_dependent(
+    txn: &mut Txn,
+    table: &QualName,
+    action: &ir::AlterTableAction,
+    env: &SessionEnv,
+    state: &StatementState,
+) -> SqlResult<()> {
+    let outer = state.quiet_skips.replace(true);
+    let result = alter_table_action(txn, table, action, true, env, state);
+    state.quiet_skips.set(outer);
+    result.map(drop)
+}
+
 /// Applies one ALTER TABLE action to table `current`; returns the table's name afterwards.
 pub(crate) fn alter_table_action(
     txn: &mut Txn,
@@ -349,7 +383,7 @@ pub(crate) fn alter_table_action(
         }
         _ => {}
     }
-    if crate::ddl_sequences::alter_identity(txn, &table, action, recurse, state)? {
+    if crate::ddl_sequences::alter_identity(txn, &table, action, recurse, env, state)? {
         return Ok(current.clone());
     }
     if let ir::AlterTableAction::RelOptions { reset, options } = action {
@@ -411,33 +445,36 @@ pub(crate) fn alter_table_action(
     }
     let snapshot = txn.catalog().clone();
     let b = Binder::new(&snapshot, &[]);
+    b.set_ddl_role(env);
     match bind::bind_alter_table(&b, &table, action, state)? {
-        AlterOutcome::Nothing => Ok(current.clone()),
-        AlterOutcome::Replace { def, rename_from, sequences, validate } => {
+        AlterOutcome::Nothing => {
+            // Skipped here, but PostgreSQL still visits the partitions.
+            if matches!(action, ir::AlterTableAction::DropExpression { .. }) {
+                alter_partitions(txn, &table, table.oid, action, recurse, env, state)?;
+            }
+            Ok(current.clone())
+        }
+        AlterOutcome::Replace { def, rename_from, mut sequences, validate } => {
             if retype {
                 crate::rowtype_deps::check_alter(txn.catalog(), &table, action)?;
                 column_view_dependencies(txn, &table, action)?;
             }
             let mut def = *def;
             assign_oids(txn.catalog_mut(), &mut def);
-            let mut renamed_seqs = Vec::new();
-            for mut seq in sequences {
-                seq.oid = txn.catalog_mut().alloc_oid();
-                renamed_seqs.push(seq);
-            }
-            if !renamed_seqs.is_empty() {
-                for seq in renamed_seqs {
-                    txn.catalog_mut().create_sequence(seq)?;
-                }
-                bind::ddl::store_new_sequences(txn.catalog(), &mut def);
+            sequences.iter_mut().for_each(|seq| seq.oid = txn.catalog_mut().alloc_oid());
+            bind::ddl::own_sequences(txn.catalog(), &mut def, &sequences);
+            for seq in sequences {
+                txn.catalog_mut().create_sequence(seq)?;
             }
             if let ir::AlterTableAction::RenameColumn { old, new } = action {
+                // `(value).column` of the row type, bound with the catalog as it was.
+                crate::fielddeps::rename(txn, crate::catalog_views::rowtype_oid_of(table.oid), old, new);
                 rename_column_refs(&mut def, txn.catalog_mut(), old, new);
                 crate::rls::rename_column(txn.catalog_mut(), &table, old, new);
                 crate::rules::rename_column(txn.catalog_mut(), table.oid, old, new);
                 crate::triggers::rename_column(txn.catalog_mut(), table.oid, &table.name, old, new);
             }
-            let checks = queue_checks(txn, &table, &def, validate, &snapshot, env, state)?;
+            let checks = queue_checks(txn, &table, &mut def, validate, &snapshot, env, state)?;
             if let Some(old) = &rename_from {
                 rename_table_refs(txn.catalog_mut(), old, &def.name);
                 crate::rls::rename_relation(txn.catalog_mut(), def.oid, &def.name);
@@ -471,6 +508,7 @@ pub(crate) fn alter_table_action(
             }
             let table_rename = rename_from.as_ref().map(|old| (old.clone(), def.name.clone()));
             txn.catalog_mut().replace_table(rename_from.as_ref().unwrap_or(current), def);
+            crate::usertypes::qualify_shared_in_table(txn, oid);
             checks.finish(txn, env, state)?;
             if let Some((old, new_name)) = table_rename {
                 crate::typeddl::rewrite_type_refs(txn, &old.schema, &old.name, &old.schema, &new_name);
@@ -574,7 +612,7 @@ fn rename_index(name: &ir::ObjectName, new_name: &str, if_exists: bool, txn: &mu
     let rel = txn.catalog().find_relation(name)?;
     let Some(Relation::Index { table, .. }) = rel else {
         return match rel {
-            None if if_exists => Ok(notice("ALTER INDEX", format!("relation \"{}\" does not exist, skipping", name.base()))),
+            None if if_exists => Ok(notice("ALTER INDEX", "00000", format!("relation \"{}\" does not exist, skipping", name.base()))),
             None => Err(SqlError::undefined_table(&name.to_string())),
             Some(r) => Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is not an index", r.name()))),
         };
@@ -605,6 +643,16 @@ fn column_view_dependencies(txn: &mut Txn, table: &TableDef, action: &ir::AlterT
             txn.catalog_mut().drop_grants(|g| g.object == column);
             Ok(())
         }
+        // `RememberAllDependentForRebuilding`: also when the type stays the same.
+        ir::AlterTableAction::AlterType { column, .. }
+            if let Some(g) = table
+                .live_columns()
+                .map(|(_, c)| c)
+                .find(|c| c.name != *column && c.generated.as_ref().is_some_and(|g| g.referenced_columns().contains(column))) =>
+        {
+            Err(SqlError::feature_not_supported("cannot alter type of a column used by a generated column")
+                .with_detail(format!("Column \"{column}\" is used by generated column \"{}\".", g.name)))
+        }
         ir::AlterTableAction::AlterType { column, .. }
             if let Some(p) = crate::rls::column_dependents(txn.catalog(), table, column).first() =>
         {
@@ -618,7 +666,11 @@ fn column_view_dependencies(txn: &mut Txn, table: &TableDef, action: &ir::AlterT
                 None => match crate::rules::column_dependents(txn.catalog(), table.oid, slot).first() {
                     Some(r) => Err(SqlError::feature_not_supported("cannot alter type of a column used by a view or rule")
                         .with_detail(format!("{} depends on column \"{column}\"", crate::rules::describe(txn.catalog(), r)))),
-                    None => Ok(()),
+                    None => match crate::triggers::column_dependents(txn.catalog(), table, column).first() {
+                        Some(t) => Err(SqlError::feature_not_supported("cannot alter type of a column used in a trigger definition")
+                            .with_detail(format!("trigger {} on table {} depends on column \"{column}\"", t.name, table.name))),
+                        None => crate::fielddeps::check_retyped(txn.catalog(), crate::catalog_views::rowtype_oid_of(table.oid), column),
+                    },
                 },
             }
         }
@@ -656,16 +708,25 @@ fn display(v: &Value) -> String {
     if v.is_null() { "null".into() } else { text::encode(v, &v.natural_type()).unwrap_or_default() }
 }
 
-pub(crate) fn padded_rows(txn: &Txn, def: &TableDef) -> Vec<(u64, Vec<Value>)> {
-    txn.scan(def.oid)
-        .into_iter()
-        .map(|(id, mut r)| {
-            while r.len() < def.columns.len() {
-                r.push(def.columns[r.len()].missing.clone());
-            }
-            (id, r)
-        })
-        .collect()
+/// The rows of `def` this transaction sees, for converting them.
+fn padded_rows(txn: &Txn, def: &TableDef) -> Vec<(u64, Vec<Value>)> {
+    padded(txn.scan(def.oid), def)
+}
+
+/// [`newest_rows`], read by a scan that counts in the statistics.
+pub(crate) fn rows_to_check(txn: &Txn, def: &TableDef) -> Vec<(u64, Vec<Value>)> {
+    count_table_scan(txn, def.oid);
+    newest_rows(txn, def)
+}
+
+/// The rows of `def` a new constraint, index or partition bound must hold for ([`Txn::scan_to_check`]).
+pub(crate) fn newest_rows(txn: &Txn, def: &TableDef) -> Vec<(u64, Vec<Value>)> {
+    txn.scan_to_check(&[def.oid]).into_iter().flat_map(|rows| padded(rows, def)).collect()
+}
+
+fn padded(mut rows: Vec<(u64, Vec<Value>)>, def: &TableDef) -> Vec<(u64, Vec<Value>)> {
+    rows.iter_mut().for_each(|(_, r)| crate::dml::pad(r, def));
+    rows
 }
 
 /// `CREATE UNIQUE INDEX` / `ADD PRIMARY KEY` over existing rows.
@@ -678,6 +739,7 @@ pub(crate) fn validate_unique(txn: &Txn, def: &TableDef, index: &str, env: &Sess
 pub(crate) fn validate_index_build(txn: &Txn, def: &TableDef, index: &str, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
     let Some(idx) = def.indexes.iter().find(|i| i.name == index) else { return Ok(()) };
     if !idx.unique && idx.exprs.is_empty() && idx.predicate.is_none() {
+        count_table_scan(txn, def.oid);
         return Ok(());
     }
     scan_index_keys(txn, def, index, idx.unique, env, state)
@@ -705,7 +767,9 @@ fn scan_index_keys(
     let Some(u) = rules.uniques.iter().find(|u| u.name == index) else { return Ok(()) };
     let ctx = EvalCtx::new(txn, &[], env, state);
     let mut seen = std::collections::HashSet::new();
-    for (_, row) in padded_rows(txn, def) {
+    // PostgreSQL sorts the keys once it has them all: a key that fails comes before a duplicate.
+    let mut duplicate = None;
+    for (_, row) in rows_to_check(txn, def) {
         if let Some(p) = &u.predicate
             && !eval_pred(p, &row, &ctx)?
         {
@@ -720,34 +784,97 @@ fn scan_index_keys(
             continue;
         }
         let key: Vec<GroupKey> = vals.iter().map(Value::group_key).collect();
-        if enforce_unique && !seen.insert(key) {
+        if enforce_unique && !seen.insert(key) && duplicate.is_none() {
             let cols: Vec<String> =
                 if u.exprs.is_empty() { u.columns.iter().map(|c| def.columns[*c].name.clone()).collect() } else { vec!["expr".into()] };
             let keys: Vec<Option<usize>> = if u.exprs.is_empty() { u.columns.iter().map(|c| Some(*c)).collect() } else { vec![None] };
             let detail = crate::detail_privileges::key_visible(def.oid, keys)
                 .then(|| format!("Key ({})=({}) is duplicated.", cols.join(", "), vals.iter().map(display).collect::<Vec<_>>().join(", ")));
             let e = SqlError::new(code::UNIQUE_VIOLATION, format!("could not create unique index \"{index}\""));
-            return Err(crate::dml::with_detail(e, detail));
+            duplicate = Some(crate::dml::with_detail(e, detail));
         }
     }
-    Ok(())
+    duplicate.map_or(Ok(()), Err)
+}
+
+/// Builds the indexes on a column anew whose stored values another type of the column can use, but whose order it
+/// cannot: the operator class or collation is another one (`CheckIndexCompatible`).
+fn rebuild_changed_indexes(txn: &mut Txn, old: &TableDef, new: &TableDef) {
+    use crate::catalog_views::{index_collations, index_opclasses};
+    if txn.catalog().is_partitioned(new.oid) {
+        return;
+    }
+    for index in &new.indexes {
+        let ty = |t: &TableDef, c: usize| t.columns[c].ty.base();
+        let ordered_alike = |c: &usize| ty(old, *c) == ty(new, *c) || (string(&ty(old, *c)) && string(&ty(new, *c)));
+        let same = |before: &IndexDef| {
+            index.columns.iter().all(ordered_alike)
+                && index_opclasses(old, before) == index_opclasses(new, index)
+                && index_collations(old, before) == index_collations(new, index)
+        };
+        if old.indexes.iter().find(|i| i.oid == index.oid).is_some_and(|before| !same(before)) {
+            count_table_scan(txn, new.oid);
+            txn.new_filenode(index.oid);
+        }
+    }
 }
 
 /// Whether PostgreSQL rewrites the table for a converted or added column (`slot` of `old`, now
-/// `column`): not for a stable default, a virtual column, or a longer or unlimited string type.
-fn rewrites_table(catalog: &Catalog, old: &TableDef, column: &ColumnDef, slot: usize, using: bool) -> bool {
+/// `column`): not for a stable default, a virtual column, or a type that stores the values alike
+/// ([`stored_alike`]). A default of a domain with constraints is checked for each row, so none fails in an
+/// empty table.
+fn rewrites_table(catalog: &Catalog, old: &TableDef, column: &ColumnDef, slot: usize, using: Option<&ir::Expr>, env: &SessionEnv) -> bool {
     if column.generated.is_some() {
         return column.generated_kind == ir::GeneratedKind::Stored;
     }
     let Some(before) = old.columns.get(slot) else {
-        return column.default.as_ref().is_some_and(|d| bind::ddl::expr_is_volatile(catalog, d));
+        return crate::rowtype_deps::domain_has_constraints(catalog, &column.ty)
+            || column.default.as_ref().is_some_and(|d| bind::ddl::expr_is_volatile(catalog, d));
     };
-    let string = |t: &Type| matches!(t, Type::Text | Type::Varchar);
-    let relabels = before.ty == column.ty || (string(&before.ty) && string(&column.ty));
-    let widens = column.typmod == -1
-        || column.typmod == before.typmod
-        || (before.ty == Type::Varchar && column.ty == Type::Varchar && before.typmod != -1 && before.typmod < column.typmod);
-    using || !relabels || !widens
+    // `USING` the column itself, or a cast of it to the new type, converts as without it.
+    let own = |e: &ir::Expr| matches!(e, ir::Expr::Column(c) if c.last() == Some(&before.name));
+    let plain = using.is_none_or(|e| match e {
+        ir::Expr::Cast { expr, ty } => {
+            own(expr) && bind::resolve_type_name(catalog, ty).is_ok_and(|(ty, typmod)| ty == column.ty && typmod == column.typmod)
+        }
+        e => own(e),
+    });
+    // The same type needs no conversion, so a domain's constraints aren't checked again.
+    let same = before.ty == column.ty && before.typmod == column.typmod;
+    !plain || (!same && (crate::rowtype_deps::domain_has_constraints(catalog, &column.ty) || !stored_alike(before, column, env)))
+}
+
+/// The string types whose values are the same.
+fn string(t: &Type) -> bool {
+    matches!(t, Type::Text | Type::Varchar)
+}
+
+/// Whether the values of a column of `from`'s type are those of `to`'s as they are stored
+/// (`ATColumnChangeRequiresRewrite`, and the length coercions the planner drops). A domain converts to its
+/// own length or precision; a value that has a domain's type is of no known one.
+fn stored_alike(from: &ColumnDef, to: &ColumnDef, env: &SessionEnv) -> bool {
+    use pgmem_types::typmod::numeric_typmod_parts;
+    let (a, b) = (from.ty.base(), to.ty.base());
+    let utc = || env.setting("timezone").is_some_and(|z| matches!(z.to_ascii_uppercase().as_str(), "UTC" | "GMT" | "ETC/UTC" | "ETC/GMT"));
+    let alike = a == b
+        || (string(&a) && string(&b))
+        || crate::catalog_views::builtin_cast_function(a.oid(), b.oid()) == Some(0)
+        || (matches!((&a, &b), (Type::Timestamp, Type::Timestamptz) | (Type::Timestamptz, Type::Timestamp)) && utc());
+    let own_typmod = match to.ty {
+        Type::Domain(oid) => pgmem_types::usertype::domain_base(oid).map_or(-1, |(_, typmod)| typmod),
+        _ => -1,
+    };
+    let (old, new) = (from.typmod, if to.typmod == -1 { own_typmod } else { to.typmod });
+    let widens = match b {
+        Type::Varchar | Type::VarBit => a == b && old != -1 && old < new,
+        Type::Numeric if old != -1 && new != -1 => {
+            let ((p, s), (np, ns)) = (numeric_typmod_parts(old), numeric_typmod_parts(new));
+            s == ns && p <= np
+        }
+        Type::Time | Type::TimeTz | Type::Timestamp | Type::Timestamptz => new >= 6 || (old != -1 && old < new),
+        _ => false,
+    };
+    alike && (new == -1 || (a == b && old == new) || widens)
 }
 
 /// Converts the column an action rewrites and queues its checks on existing rows. Outside ALTER
@@ -755,7 +882,7 @@ fn rewrites_table(catalog: &Catalog, old: &TableDef, column: &ColumnDef, slot: u
 fn queue_checks(
     txn: &mut Txn,
     old: &TableDef,
-    def: &TableDef,
+    def: &mut TableDef,
     validate: Validation,
     snapshot: &Catalog,
     env: &SessionEnv,
@@ -768,7 +895,12 @@ fn queue_checks(
     apply_validation(txn, old, def, validate, &mut checks, snapshot, env, state)?;
     if adds_column {
         for con in def.constraints.iter().filter(|c| !old.has_constraint(&c.name)) {
-            checks.constraint(def, &con.name)?;
+            checks.constraint(def, &con.name, None)?;
+        }
+        for (slot, c) in def.columns.iter().enumerate().skip(old.columns.len()) {
+            if c.default.is_none() && c.generated.is_none() && c.identity.is_none() && !c.ty.is_domain() {
+                checks.unfilled(def.oid, slot);
+            }
         }
     }
     if deferred {
@@ -784,7 +916,7 @@ fn queue_checks(
 fn apply_validation(
     txn: &mut Txn,
     old: &TableDef,
-    def: &TableDef,
+    def: &mut TableDef,
     validate: Validation,
     checks: &mut RowChecks,
     snapshot: &Catalog,
@@ -797,7 +929,7 @@ fn apply_validation(
             checks.not_null(def.oid, slot);
             Ok(())
         }
-        Validation::Constraint(name) => checks.constraint(def, &name),
+        Validation::Constraint(name) => checks.constraint(def, &name, Some(old)),
         Validation::ConvertColumn { slot, using } => {
             let column = def.columns[slot].clone();
             // Compute new values with an immutable view, then rewrite.
@@ -805,26 +937,47 @@ fn apply_validation(
             catalog.replace_table(&old.qualified(), old.clone());
             let b = Binder::new(&catalog, &[]);
             let new_slot = slot >= old.columns.len();
-            if column.not_null && column.not_null_validated {
-                checks.not_null(def.oid, slot);
-            }
-            let rewrites = rewrites_table(snapshot, old, &column, slot, using.is_some());
+            let rewrites = rewrites_table(snapshot, old, &column, slot, using.as_ref(), env);
             if rewrites {
                 checks.rewritten(def.oid);
+                stored_anew(txn, old);
             }
+            let not_null = column.not_null && column.not_null_validated;
             let (using_expr, default_expr, generated_expr) = {
                 let level = Level::new(bind::dml::physical_scope(old, &old.name));
                 let ctx = Ctx::new(&level);
                 let u = using.as_ref().map(|u| b.bind_expr(u, &ctx)).transpose()?;
                 let rules_def = Arc::new(def.clone());
-                // With the sequence a new serial column draws from.
-                let mut cat2 = txn.catalog().clone();
+                let mut cat2 = snapshot.clone();
                 cat2.replace_table(&def.qualified(), def.clone());
                 let b2 = Binder::new(&cat2, &[]);
                 let rules = b2.bind_row_rules(&rules_def)?;
                 (u, rules.defaults[slot].clone(), rules.generated[slot].clone())
             };
-            let rows = padded_rows(txn, old);
+            // PostgreSQL reads a stored `integer` as an `oid`; here that is another value, so the rows are replaced.
+            let other_values =
+                !new_slot && matches!((old.columns[slot].ty.base(), column.ty.base()), (a, b) if a != b && !(string(&a) && string(&b)));
+            if !rewrites && column.generated.is_none() && !other_values {
+                // The rows stay as they are, also for older snapshots. A stable default is evaluated once,
+                // whether or not this transaction sees rows; a partitioned table has none of its own.
+                if new_slot
+                    && !snapshot.is_partitioned(def.oid)
+                    && let Some(d) = &default_expr
+                {
+                    def.columns[slot].missing = eval(d, &[], &EvalCtx::new(txn, &[], env, state))?;
+                }
+                if new_slot && not_null && def.columns[slot].missing.is_null() {
+                    checks.not_null(def.oid, slot);
+                }
+                if !new_slot {
+                    rebuild_changed_indexes(txn, old, def);
+                }
+                return Ok(());
+            }
+            if not_null && (new_slot || rewrites) {
+                checks.not_null(def.oid, slot);
+            }
+            let rows = if rewrites || other_values { padded(txn.scan_to_rewrite(old.oid), old) } else { padded_rows(txn, old) };
             let mut new_values = Vec::with_capacity(rows.len());
             // Converting into a domain checks its constraints on every value.
             let domain_check = if column.ty.is_domain() {
@@ -874,6 +1027,12 @@ fn apply_validation(
                     new_values.push(v);
                 }
             }
+            if new_slot && !rewrites {
+                return Ok(());
+            }
+            if !rewrites {
+                rebuild_changed_indexes(txn, old, def);
+            }
             let mut i = 0;
             let convert = |row: &mut pgmem_storage::Row| {
                 while row.len() < old.columns.len() {
@@ -886,8 +1045,7 @@ fn apply_validation(
                 }
                 i += 1;
             };
-            // The value of a new column is nowhere else.
-            if rewrites || new_slot {
+            if rewrites || other_values {
                 txn.rewrite(old.oid, convert);
             } else {
                 txn.relabel(old.oid, convert);
@@ -897,64 +1055,17 @@ fn apply_validation(
     }
 }
 
+/// Renames column `old` of `table` where `e` reads it. (No stored expression over a table has a subquery.)
 pub(crate) fn rename_in_expr(e: &mut ir::Expr, table: &str, old: &str, new: &str) {
-    if let ir::Expr::Column(parts) = e {
-        let n = parts.len();
-        if parts[n - 1] == old && (n == 1 || parts[n - 2] == table) {
-            parts[n - 1] = new.to_owned();
+    e.walk_mut(&mut |x| {
+        if let ir::Expr::Column(parts) = x
+            && let Some((last, qualifier)) = parts.split_last_mut()
+            && last == old
+            && qualifier.last().is_none_or(|q| q == table)
+        {
+            new.clone_into(last);
         }
-        return;
-    }
-    // Walk children via Debug-free structural recursion.
-    match e {
-        ir::Expr::Unary { expr, .. }
-        | ir::Expr::Not(expr)
-        | ir::Expr::IsNull { expr, .. }
-        | ir::Expr::IsBool { expr, .. }
-        | ir::Expr::Cast { expr, .. }
-        | ir::Expr::Collate { expr, .. } => rename_in_expr(expr, table, old, new),
-        ir::Expr::Binary { left, right, .. }
-        | ir::Expr::And(left, right)
-        | ir::Expr::Or(left, right)
-        | ir::Expr::IsDistinctFrom { left, right, .. } => {
-            rename_in_expr(left, table, old, new);
-            rename_in_expr(right, table, old, new);
-        }
-        ir::Expr::Between { expr, low, high, .. } => {
-            rename_in_expr(expr, table, old, new);
-            rename_in_expr(low, table, old, new);
-            rename_in_expr(high, table, old, new);
-        }
-        ir::Expr::InList { expr, list, .. } => {
-            rename_in_expr(expr, table, old, new);
-            list.iter_mut().for_each(|x| rename_in_expr(x, table, old, new));
-        }
-        ir::Expr::Like { expr, pattern, .. } | ir::Expr::SimilarTo { expr, pattern, .. } => {
-            rename_in_expr(expr, table, old, new);
-            rename_in_expr(pattern, table, old, new);
-        }
-        ir::Expr::Case { operand, whens, else_result } => {
-            if let Some(o) = operand {
-                rename_in_expr(o, table, old, new);
-            }
-            for (w, t) in whens {
-                rename_in_expr(w, table, old, new);
-                rename_in_expr(t, table, old, new);
-            }
-            if let Some(x) = else_result {
-                rename_in_expr(x, table, old, new);
-            }
-        }
-        ir::Expr::Function(f) => f.args.iter_mut().for_each(|x| rename_in_expr(x, table, old, new)),
-        ir::Expr::Array(items) | ir::Expr::Row(items) => items.iter_mut().for_each(|x| rename_in_expr(x, table, old, new)),
-        ir::Expr::AnyAll { left, right, .. } => {
-            rename_in_expr(left, table, old, new);
-            if let ir::AnyAllRight::Array(a) = right {
-                rename_in_expr(a, table, old, new);
-            }
-        }
-        _ => {}
-    }
+    });
 }
 
 /// Keeps stored expressions pointing at a renamed column (Postgres stores attnums), and moves
@@ -962,7 +1073,7 @@ pub(crate) fn rename_in_expr(e: &mut ir::Expr, table: &str, old: &str, new: &str
 fn rename_column_refs(def: &mut TableDef, cat: &mut Catalog, old: &str, new: &str) {
     let table = def.name.clone();
     for c in &mut def.columns {
-        if let Some(d) = &mut c.default {
+        for d in c.default.iter_mut().chain(&mut c.own_default) {
             rename_in_expr(d, &table, old, new);
         }
         if let Some(g) = &mut c.generated {
@@ -1027,9 +1138,10 @@ fn rename_table_refs(cat: &mut Catalog, old: &QualName, new: &str) {
     }
 }
 
-pub(crate) fn dependents_error(what: &str, name: &str, detail: String) -> SqlError {
+/// 2BP01 for a `DROP` of `what` called `name`, with a DETAIL line for each object that depends on it.
+pub(crate) fn dependents_error(what: &str, name: &str, lines: Vec<String>) -> SqlError {
     SqlError::new(code::DEPENDENT_OBJECTS_STILL_EXIST, format!("cannot drop {what} {name} because other objects depend on it"))
-        .with_detail(detail)
+        .with_detail(reported(lines.into_iter()))
         .with_hint("Use DROP ... CASCADE to drop the dependent objects too.")
 }
 
@@ -1054,18 +1166,8 @@ pub(crate) fn drop_objects(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state:
         ObjectType::Function => return Err(SqlError::feature_not_supported("DROP FUNCTION is not supported by pgmem")),
     };
     let mut notices = Vec::new();
-    // Tables, views and sequences dropped by this statement: they and their columns are no
-    // dependents of the others.
-    let named: Vec<QualName> = d
-        .names
-        .iter()
-        .filter_map(|n| match txn.catalog().lookup_relation(n) {
-            Ok(Some(Relation::Table(x))) => Some(x.qualified()),
-            Ok(Some(Relation::View(x))) => Some(QualName::new(&x.schema, &x.name)),
-            Ok(Some(Relation::Sequence(x))) => Some(QualName::new(&x.schema, &x.name)),
-            _ => None,
-        })
-        .collect();
+    // The relations go together, once all of them are found.
+    let mut going: Vec<Relation> = Vec::new();
     for name in &d.names {
         let base = name.base().to_owned();
         let rel = match txn.catalog().lookup_relation(name) {
@@ -1075,14 +1177,18 @@ pub(crate) fn drop_objects(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state:
             }
             other => other?,
         };
+        if rel.is_none()
+            && let Some(t) = txn.catalog().find_composite_relation(name)?
+        {
+            let article = if d.object_type == ObjectType::Index { "an" } else { "a" };
+            return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is not {article} {}", t.name, kind.to_lowercase()))
+                .with_hint("Use DROP TYPE to remove a type."));
+        }
         let missing = |what: &str| -> SqlResult<()> {
             if d.if_exists { Ok(()) } else { Err(SqlError::new(code::UNDEFINED_TABLE, format!("{what} \"{base}\" does not exist"))) }
         };
         match (d.object_type, rel) {
-            (ObjectType::MaterializedView, Some(Relation::Table(t))) if t.matview.is_some() => {
-                drop_users(txn, t.oid, "materialized view", &t.qualified(), &named, d.cascade, env, state, &mut notices)?;
-                txn.catalog_mut().drop_table(&t.qualified());
-            }
+            (ObjectType::MaterializedView, Some(rel @ Relation::Table(_))) if is_matview(&rel) => going.push(rel),
             (ObjectType::MaterializedView, Some(_)) => {
                 return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{base}\" is not a materialized view")));
             }
@@ -1093,7 +1199,9 @@ pub(crate) fn drop_objects(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state:
                 )
                 .with_hint("Use DROP MATERIALIZED VIEW to remove a materialized view."));
             }
-            (ObjectType::Table, Some(Relation::Table(t))) => drop_table(txn, &t, &named, d.cascade, env, state, &mut notices)?,
+            (ObjectType::Table, Some(rel @ Relation::Table(_)))
+            | (ObjectType::View, Some(rel @ Relation::View(_)))
+            | (ObjectType::Sequence, Some(rel @ Relation::Sequence(_))) => going.push(rel),
             (ObjectType::Table, Some(other)) => {
                 return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{base}\" is not a table")).with_hint(format!(
                     "Use DROP {} to remove a {}.",
@@ -1101,17 +1209,7 @@ pub(crate) fn drop_objects(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state:
                     other.kind_name()
                 )));
             }
-            (ObjectType::View, Some(Relation::View(v))) => {
-                let name = QualName::new(&v.schema, &v.name);
-                drop_users(txn, v.oid, "view", &name, &named, d.cascade, env, state, &mut notices)?;
-                txn.catalog_mut().drop_view(&name);
-            }
             (ObjectType::View, Some(_)) => return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{base}\" is not a view"))),
-            (ObjectType::Sequence, Some(Relation::Sequence(s))) => {
-                let name = QualName::new(&s.schema, &s.name);
-                drop_users(txn, s.oid, "sequence", &name, &named, d.cascade, env, state, &mut notices)?;
-                txn.catalog_mut().drop_sequence(&name);
-            }
             (ObjectType::Sequence, Some(_)) => return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{base}\" is not a sequence"))),
             (ObjectType::Index, Some(Relation::Index { table, index })) => {
                 let t = txn.catalog().table_q(&table).cloned().ok_or_else(|| SqlError::undefined_table(&table.name))?;
@@ -1153,88 +1251,68 @@ pub(crate) fn drop_objects(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state:
             _ => {}
         }
     }
+    drop_relations(txn, &going, d.cascade, env, state, &mut notices)?;
     Ok(QueryResult { tag: format!("DROP {kind}"), notices, ..Default::default() })
 }
 
-/// DROP TABLE of one table: refused while other objects depend on it (its row type's users,
-/// inheritance children not dropped too, views, foreign keys, and what draws from the sequences
-/// its columns own), else those go with CASCADE.
-fn drop_table(
-    txn: &mut Txn,
-    t: &Arc<TableDef>,
-    named: &[QualName],
-    cascade: bool,
-    env: &SessionEnv,
-    state: &StatementState,
-    notices: &mut Vec<Notice>,
-) -> SqlResult<()> {
-    let base = crate::deparse::relation_name(txn.catalog(), &t.schema, &t.name);
-    let referencing = referencing_fks(txn.catalog(), t);
-    let mut lines = crate::readers::user_lines(txn.catalog(), t.oid, named);
-    if !cascade && (!lines.is_empty() || !referencing.is_empty()) {
-        for (child, con) in &referencing {
-            lines.push(format!("constraint {con} on table {} depends on table {base}", display_name(txn.catalog(), child)));
-        }
-        return Err(still_used("table", &base, &lines, named));
-    }
-    let mut members = Vec::new();
-    crate::readers::drop_users(txn, t.oid, named, &mut members, env, state)?;
-    for (child, con) in &referencing {
-        drop_fk(txn, child, con);
-        members.push(format!("constraint {con} on table {}", display_name(txn.catalog(), child)));
-    }
-    if !members.is_empty() {
-        notices.push(cascade_notice(&members));
-    }
-    drop_with_partitions(txn.catalog_mut(), t);
-    Ok(())
-}
-
-/// Drops `t`, and its partitions, wherever they are and whoever owns them.
-pub(crate) fn drop_with_partitions(cat: &mut Catalog, t: &TableDef) {
-    for p in cat.partition_descendants(t.oid).into_iter().rev() {
-        cat.drop_comments(p.oid);
+/// A partitioned table's partitions go with it.
+pub(crate) fn drop_partitions(cat: &mut Catalog, table: pgmem_catalog::Oid) {
+    for p in cat.partition_descendants(table).into_iter().rev() {
         cat.drop_table(&p.qualified());
     }
-    cat.drop_table(&t.qualified());
 }
 
-/// `DROP` refused because of the objects in `lines`: about the relation, or about all of them
-/// when the statement drops several.
-fn still_used(what: &str, name: &str, lines: &[String], named: &[QualName]) -> SqlError {
-    if named.len() > 1 {
-        return SqlError::new(code::DEPENDENT_OBJECTS_STILL_EXIST, "cannot drop desired object(s) because other objects depend on them")
-            .with_detail(lines.join("\n"))
-            .with_hint("Use DROP ... CASCADE to drop the dependent objects too.");
-    }
-    dependents_error(what, name, lines.join("\n"))
+fn is_matview(rel: &Relation) -> bool {
+    matches!(rel, Relation::Table(t) if t.matview.is_some())
 }
 
-/// What depends on the view, materialized view or sequence `oid` a `DROP` names, through its row
-/// type or by using it: the drop is refused, or they go with CASCADE.
-#[allow(clippy::too_many_arguments)]
-fn drop_users(
+/// Drops tables, views, materialized views or sequences together: refused while other objects depend on them,
+/// else those go with CASCADE.
+fn drop_relations(
     txn: &mut Txn,
-    oid: pgmem_catalog::Oid,
-    what: &str,
-    name: &QualName,
-    named: &[QualName],
+    going: &[Relation],
     cascade: bool,
     env: &SessionEnv,
     state: &StatementState,
     notices: &mut Vec<Notice>,
 ) -> SqlResult<()> {
-    let shown = crate::deparse::relation_name(txn.catalog(), &name.schema, &name.name);
-    let lines = crate::readers::user_lines(txn.catalog(), oid, named);
-    if lines.is_empty() {
-        return Ok(());
+    let mut roots: Vec<(pgmem_catalog::Oid, i32)> = Vec::new();
+    for rel in going {
+        if !roots.contains(&(rel.oid(), 0)) {
+            roots.push((rel.oid(), 0));
+        }
     }
-    if !cascade {
-        return Err(still_used(what, &shown, &lines, named));
+    let users = crate::relation_drop::users(txn.catalog(), env, &roots);
+    if !users.is_empty() && !cascade {
+        let what = going.first().map(|r| crate::readers::describe_relation(txn.catalog(), r)).unwrap_or_default();
+        let mut e = crate::functions::still_used(&what, &users);
+        if going.len() > 1 {
+            "cannot drop desired object(s) because other objects depend on them".clone_into(&mut e.message);
+        }
+        state.notices.borrow_mut().append(notices);
+        return Err(e);
     }
-    let mut members = Vec::new();
-    crate::readers::drop_users(txn, oid, named, &mut members, env, state)?;
-    notices.push(cascade_notice(&members));
+    crate::collation::drop_with_users(&[], &users, txn, env, state)?;
+    if !users.is_empty() {
+        notices.push(cascade_notice(&users.into_iter().map(|u| u.label).collect::<Vec<_>>()));
+    }
+    for rel in going {
+        let name = QualName::new(rel.schema(), rel.name());
+        let cat = txn.catalog_mut();
+        drop_partitions(cat, rel.oid());
+        match rel {
+            Relation::Table(_) => {
+                cat.drop_table(&name);
+            }
+            Relation::View(_) => {
+                cat.drop_view(&name);
+            }
+            Relation::Sequence(_) => {
+                cat.drop_sequence(&name);
+            }
+            Relation::Index { .. } => {}
+        }
+    }
     Ok(())
 }
 
@@ -1257,15 +1335,32 @@ fn truncate_targets(catalog: &Catalog, table: &Arc<TableDef>, recurse: bool, out
     }
 }
 
-/// The tables a truncated `target` needs truncated too: those with a foreign key to it, or to a
-/// partitioned table it is a partition of.
-fn truncate_referencing(catalog: &Catalog, target: &TableDef) -> Vec<Arc<TableDef>> {
-    let ancestors = catalog.partition_ancestors(target.oid);
-    let referenced: Vec<QualName> =
-        std::iter::once(target.qualified()).chain(ancestors.iter().filter_map(|a| Some(catalog.table_by_oid(*a)?.qualified()))).collect();
+/// The tables outside `targets` that must be truncated with them, by OID (`heap_truncate_find_FKs`):
+/// those with a foreign key to one of them, or to a partitioned table one is a partition of.
+fn truncate_referencing(catalog: &Catalog, targets: &[Arc<TableDef>]) -> Vec<Arc<TableDef>> {
+    let mut referenced: Vec<QualName> = Vec::new();
+    for t in targets {
+        referenced.push(t.qualified());
+        referenced.extend(catalog.partition_ancestors(t.oid).iter().filter_map(|a| Some(catalog.table_by_oid(*a)?.qualified())));
+    }
     let refers =
         |c: &pgmem_catalog::Constraint| matches!(&c.kind, ConstraintKind::ForeignKey { ref_table, .. } if referenced.contains(ref_table));
-    catalog.tables().filter(|o| o.constraints.iter().any(refers)).cloned().collect()
+    let mut out: Vec<Arc<TableDef>> =
+        catalog.tables().filter(|o| o.constraints.iter().any(refers) && targets.iter().all(|t| t.oid != o.oid)).cloned().collect();
+    out.sort_by_key(|t| t.oid);
+    out
+}
+
+/// Adds to `tables` what `TRUNCATE ... CASCADE` empties with them, in PostgreSQL's order: every table
+/// that references one of those so far, then those that reference the new ones, and so on.
+fn truncate_add_cascaded(catalog: &Catalog, tables: &mut Vec<Arc<TableDef>>) {
+    loop {
+        let found = truncate_referencing(catalog, tables);
+        if found.is_empty() {
+            return;
+        }
+        tables.extend(found);
+    }
 }
 
 /// The tables `TRUNCATE ... CASCADE` empties that it does not name.
@@ -1277,15 +1372,7 @@ pub(crate) fn truncate_cascade(catalog: &Catalog, t: &ir::Truncate) -> Vec<Arc<T
         }
     }
     let named = tables.len();
-    let mut i = 0;
-    while let Some(target) = tables.get(i).cloned() {
-        for r in truncate_referencing(catalog, &target) {
-            if tables.iter().all(|t| t.oid != r.oid) {
-                tables.push(r);
-            }
-        }
-        i += 1;
-    }
+    truncate_add_cascaded(catalog, &mut tables);
     tables.split_off(named)
 }
 
@@ -1294,6 +1381,9 @@ pub(crate) fn truncate_cascade(catalog: &Catalog, t: &ir::Truncate) -> Vec<Arc<T
 fn truncate(t: &ir::Truncate, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<QueryResult> {
     let mut tables: Vec<Arc<TableDef>> = Vec::new();
     for (i, n) in t.tables.iter().enumerate() {
+        if txn.catalog().lookup_relation(n)?.is_none() && txn.catalog().find_composite_relation(n)?.is_some() {
+            return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is not a table", n.base())));
+        }
         let table = txn.catalog().lookup_table(n)?;
         let only = t.only.get(i).copied().unwrap_or(false);
         if only && txn.catalog().is_partitioned(table.oid) {
@@ -1302,31 +1392,39 @@ fn truncate(t: &ir::Truncate, txn: &mut Txn, env: &SessionEnv, state: &Statement
         }
         truncate_targets(txn.catalog(), &table, !only, &mut tables);
     }
+    for target in &tables {
+        crate::triggers::check_no_pending_events(target, "TRUNCATE", env, state)?;
+    }
     // Tables referencing a truncated table must be truncated too (CASCADE adds them).
-    let mut i = 0;
-    while i < tables.len() {
-        let target = Arc::clone(&tables[i]);
-        for r in truncate_referencing(txn.catalog(), &target) {
-            if tables.iter().any(|t| t.oid == r.oid) {
-                continue;
-            }
-            if !t.cascade {
+    if t.cascade {
+        let named = tables.len();
+        truncate_add_cascaded(txn.catalog(), &mut tables);
+        state.notices.borrow_mut().extend(tables[named..].iter().map(|r| Notice {
+            severity: "NOTICE",
+            code: "00000",
+            message: format!("truncate cascades to table \"{}\"", r.name),
+        }));
+        for target in &tables[named..] {
+            crate::triggers::check_no_pending_events(target, "TRUNCATE", env, state)?;
+        }
+    } else {
+        for target in &tables {
+            let referencing = truncate_referencing(txn.catalog(), std::slice::from_ref(target));
+            if let Some(r) = referencing.iter().find(|r| tables.iter().all(|t| t.oid != r.oid)) {
                 return Err(SqlError::feature_not_supported("cannot truncate a table referenced in a foreign key constraint")
                     .with_detail(format!("Table \"{}\" references \"{}\".", r.name, target.name))
                     .with_hint(format!("Truncate table \"{}\" at the same time, or use TRUNCATE ... CASCADE.", r.name)));
             }
-            state.notices.borrow_mut().push(Notice {
-                severity: "NOTICE",
-                code: "00000",
-                message: format!("truncate cascades to table \"{}\"", r.name),
-            });
-            tables.push(r);
         }
-        i += 1;
     }
     crate::triggers::truncate(&tables, pgmem_catalog::TriggerTiming::Before, txn, env, state)?;
     for def in &tables {
+        if !txn.truncates_in_place(def.oid) {
+            stored_anew(txn, def);
+        }
         txn.truncate(def.oid);
+        // The indexes are built again, empty.
+        def.indexes.iter().for_each(|_| count_table_scan(txn, def.oid));
         if t.restart_identity {
             let seqs: Vec<pgmem_catalog::SequenceDef> = txn.catalog().owned_sequences(def).map(|s| (**s).clone()).collect();
             for s in seqs {
@@ -1340,14 +1438,14 @@ fn truncate(t: &ir::Truncate, txn: &mut Txn, env: &SessionEnv, state: &Statement
 
 /// How an object name prints in messages: unqualified when visible on the search path.
 pub(crate) fn display_name(cat: &Catalog, q: &QualName) -> String {
-    if crate::reg::relation_visible(cat, &q.schema, &q.name) { q.name.clone() } else { q.to_string() }
+    crate::deparse::relation_name(cat, &q.schema, &q.name)
 }
 
 /// Foreign keys in other tables that reference `t`: (table, constraint name). Partitions' copies
 /// are left out: they go with their parent's.
 fn referencing_fks(cat: &Catalog, t: &TableDef) -> Vec<(QualName, String)> {
     let target = t.qualified();
-    cat.tables()
+    cat.tables_referring_to(&target)
         .filter(|o| o.qualified() != target)
         .flat_map(|o| {
             o.constraints.iter().filter(|c| cat.foreign_key_parent(c.oid).is_none()).filter_map(|c| match &c.kind {
@@ -1374,252 +1472,165 @@ pub(crate) fn drop_fk(txn: &mut Txn, child: &QualName, con: &str) {
     }
 }
 
-pub(crate) fn create_schema(cs: &ir::CreateSchema, txn: &mut Txn, user: &str) -> SqlResult<QueryResult> {
-    let name = match (&cs.name, &cs.authorization) {
-        (Some(n), _) => n.clone(),
-        (None, Some(a)) => a.clone(),
-        (None, None) => return Err(SqlError::syntax("syntax error at or near \"SCHEMA\"")),
-    };
+/// Creates the schema `name` of `owner`, without the elements of `CREATE SCHEMA`.
+pub(crate) fn create_schema(name: String, owner: String, if_not_exists: bool, txn: &mut Txn) -> SqlResult<QueryResult> {
     if name.starts_with("pg_") {
         return Err(SqlError::new(code::RESERVED_NAME, format!("unacceptable schema name \"{name}\""))
             .with_detail("The prefix \"pg_\" is reserved for system schemas."));
     }
     if txn.catalog().schema_exists(&name) {
-        if cs.if_not_exists {
-            return Ok(notice("CREATE SCHEMA", format!("schema \"{name}\" already exists, skipping")));
+        if if_not_exists {
+            return Ok(notice("CREATE SCHEMA", code::DUPLICATE_SCHEMA, format!("schema \"{name}\" already exists, skipping")));
         }
         return Err(SqlError::new(code::DUPLICATE_SCHEMA, format!("schema \"{name}\" already exists")));
     }
     let cat = txn.catalog_mut();
     let oid = cat.alloc_oid();
-    let owner = cs.authorization.clone().unwrap_or_else(|| user.to_owned());
     cat.create_schema(pgmem_catalog::SchemaDef { oid, name, owner })?;
     Ok(tag("CREATE SCHEMA"))
 }
 
-/// The objects in a schema, as `DROP SCHEMA ... CASCADE` reports them ("table app.items"), in
-/// creation (OID) order. Postgres names procedures "function" here too.
-fn schema_members(cat: &Catalog, schema: &str) -> Vec<(pgmem_catalog::Oid, String)> {
-    let mut found: Vec<(pgmem_catalog::Oid, String)> = Vec::new();
-    // Partitions are dropped with their parent, so they are not listed.
-    for t in cat.tables().filter(|t| t.schema == schema && cat.partition_of(t.oid).is_none()) {
-        let kind = if t.matview.is_some() { "materialized view" } else { "table" };
-        found.push((t.oid, format!("{kind} {}", display_name(cat, &t.qualified()))));
-    }
-    for v in cat.views().filter(|v| v.schema == schema) {
-        found.push((v.oid, format!("view {}", display_name(cat, &QualName::new(schema, &v.name)))));
-    }
-    for s in cat.sequences().filter(|s| s.schema == schema && s.owned_by.is_none()) {
-        found.push((s.oid, format!("sequence {}", display_name(cat, &QualName::new(schema, &s.name)))));
-    }
-    let on_path = cat.resolved_search_path().iter().any(|p| p == schema);
-    let qual = |name: &str| if on_path { name.to_owned() } else { format!("{schema}.{name}") };
-    // Postgres labels domains (and enums, composites) "type".
-    for t in cat.types().filter(|t| t.schema == schema) {
-        // A multirange type goes with its range type, which is what is listed.
-        if let pgmem_catalog::TypeDefKind::Multirange { range, .. } = &t.kind {
-            if cat.type_by_oid(*range).is_some_and(|r| r.schema != schema) {
-                found.push((*range, format!("type {}", pgmem_types::Type::Range(*range).name())));
-            }
-            continue;
-        }
-        found.push((t.oid, format!("type {}", qual(&t.name))));
-    }
-    for f in cat.functions().filter(|f| f.schema == schema && cat.range_constructor(f.oid).is_none()) {
-        let args = f.input_types().iter().map(pgmem_types::Type::name).collect::<Vec<_>>().join(",");
-        found.push((f.oid, format!("function {}({args})", qual(&f.name))));
-    }
-    // Those of the schema's own tables go with the tables.
-    let elsewhere = |st: &pgmem_catalog::StatisticsDef| cat.table_by_oid(st.table).is_none_or(|t| t.schema != schema);
-    for st in cat.statistics().filter(|st| st.schema == schema && elsewhere(st)) {
-        found.push((st.oid, format!("statistics object {}", qual(&st.name))));
-    }
-    for c in cat.collations().filter(|c| c.schema == schema) {
-        found.push((c.oid, format!("collation {}", crate::collation::display(cat, c.oid).unwrap_or_default())));
-    }
-    // PostgreSQL reports dependents in creation (OID) order.
-    found.sort_by_key(|(oid, _)| *oid);
-    found
-}
-
-/// The relations, types, functions and statistics objects in `schema`, by name.
-pub(crate) fn schema_names(cat: &Catalog, schema: &str) -> Vec<QualName> {
-    let relations = cat.tables().map(|t| (&t.schema, &t.name)).chain(cat.views().map(|v| (&v.schema, &v.name)));
-    let named = relations.chain(cat.types().map(|t| (&t.schema, &t.name)));
-    let named = named.chain(cat.functions().map(|f| (&f.schema, &f.name))).chain(cat.statistics().map(|s| (&s.schema, &s.name)));
-    named.filter(|(s, _)| *s == schema).map(|(s, n)| QualName::new(s, n)).collect()
-}
-
-/// The DETAIL lines for `DROP SCHEMA` without CASCADE: the objects in it, each with what
-/// depends on it outside of `dropping`. What depends on several is with the last of them.
-pub(crate) fn schema_lines(cat: &Catalog, env: &SessionEnv, schema: &str, dropping: &[QualName]) -> Vec<String> {
-    let (groups, silent) = schema_users(cat, env, schema, dropping);
-    let mut out = Vec::new();
-    for (lines, users) in groups {
-        out.extend(lines);
-        out.extend(users.iter().filter(|u| !silent.contains(&(u.oid, u.sub))).map(crate::catalog_views::Dependent::line));
-    }
-    out
-}
-
-/// The lines for one object of a schema, and what else uses it (see [`outside_users`]).
-type MemberUsers = (Vec<String>, Vec<crate::catalog_views::Dependent>);
-
-/// For each object in `schema`, what depends on it outside of `dropping`; and which of these users
-/// `DROP SCHEMA` does not report, as they go with another one.
-fn schema_users(
-    cat: &Catalog,
-    env: &SessionEnv,
-    schema: &str,
-    dropping: &[QualName],
-) -> (Vec<MemberUsers>, Vec<(pgmem_catalog::Oid, i32)>) {
-    let mut seen = Vec::new();
-    let mut groups = Vec::new();
-    let members = schema_members(cat, schema);
-    // What the lines of the schema's types and of the row types of listed readers name, columns
-    // included. (A column has its relation's OID, which stands for the relation in `seen`.)
-    let mut listed = Vec::new();
-    for (oid, _) in members.iter().filter(|(oid, _)| cat.type_by_oid(*oid).is_some()) {
-        crate::typeddl::listed_objects(cat, *oid, dropping, &mut listed);
-    }
-    for (oid, member) in members.into_iter().rev() {
-        let mut lines = vec![format!("{member} depends on schema {schema}")];
-        let before = seen.len();
-        lines.extend(crate::readers::more_user_lines(cat, oid, dropping, &mut seen));
-        for (reader, _) in seen[before..].iter().filter(|(_, column)| *column == 0) {
-            crate::typeddl::listed_objects(cat, crate::catalog_views::rowtype_oid_of(*reader), dropping, &mut listed);
-        }
-        let mut users = outside_users(cat, env, schema, oid, dropping);
-        users.retain(|u| !listed.contains(&(u.oid, u.sub)) && !seen.iter().any(|k| crate::readers::object(*k) == (u.oid, u.sub)));
-        seen.extend(users.iter().filter(|u| u.sub == 0).map(|u| (u.oid, 0)));
-        listed.extend(users.iter().map(|u| (u.oid, u.sub)));
-        groups.push((lines, users));
-    }
-    groups.reverse();
-    // Only now is everything known that a user can go with.
-    listed.extend(seen.into_iter().map(crate::readers::object));
-    let silent = crate::catalog_views::silent_users(cat, env, groups.iter().flat_map(|(_, users)| users), &listed);
-    (groups, silent)
-}
-
-/// Drops the objects in `schema` and what depends on them; returns what the notice lists, in the
-/// order of [`schema_lines`].
-pub(crate) fn drop_schema_cascade(
-    txn: &mut Txn,
-    schema: &str,
-    dropping: &[QualName],
-    env: &SessionEnv,
-    state: &StatementState,
-) -> SqlResult<Vec<String>> {
-    let mut groups = Vec::new();
-    let (_, silent) = schema_users(txn.catalog(), env, schema, dropping);
-    for (oid, member) in schema_members(txn.catalog(), schema).into_iter().rev() {
-        let mut dropped = vec![member];
-        crate::readers::drop_users(txn, oid, dropping, &mut dropped, env, state)?;
-        let users = outside_users(txn.catalog(), env, schema, oid, dropping);
-        dropped.extend(users.iter().filter(|u| !silent.contains(&(u.oid, u.sub))).map(|u| u.label.clone()));
-        if txn.catalog().collation_by_oid(oid).is_some() {
-            crate::collation::drop_with_users(&[oid], &users, txn, env, state)?;
-        } else if crate::aggregates::involved(txn.catalog(), oid) {
-            crate::collation::drop_with_users(&[], &users, txn, env, state)?;
-        }
-        groups.push(dropped);
-    }
-    drop_schema_contents(txn, schema);
-    Ok(groups.into_iter().rev().flatten().collect())
-}
-
-/// What outside `schema` and `dropping` uses its member `oid`, when that is a collation, an
-/// aggregate or the function of an aggregate or event trigger.
-fn outside_users(
-    cat: &Catalog,
-    env: &SessionEnv,
-    schema: &str,
-    oid: pgmem_catalog::Oid,
-    dropping: &[QualName],
-) -> Vec<crate::catalog_views::Dependent> {
-    use crate::catalog_views::{COLLATION_CLASS_OID, EVENT_TRIGGER_CLASS_OID, PROC_CLASS_OID, dependents_of};
-    let class = match cat.collation_by_oid(oid) {
-        Some(_) => Some(COLLATION_CLASS_OID),
-        None => crate::aggregates::involved(cat, oid).then_some(PROC_CLASS_OID),
-    };
-    if let Some(class) = class {
-        let mut users = dependents_of(cat, env, class, &[oid]);
-        users.retain(|u| container(cat, env, u).is_none_or(|c| c.schema != schema && !dropping.contains(&c)));
-        return users;
-    }
-    if cat.event_triggers().all(|t| t.function != oid) {
+/// What dropping `schemas` together takes along, their objects included, in the order Postgres reports it. It follows
+/// `pg_depend` (`catalog_views::Dependencies`).
+pub(crate) fn schema_users(cat: &Catalog, env: &SessionEnv, schemas: &[SchemaDef]) -> Vec<Dependent> {
+    if !are_used(cat, schemas) {
         return Vec::new();
     }
-    let mut users = dependents_of(cat, env, PROC_CLASS_OID, &[oid]);
-    users.retain(|u| u.class == EVENT_TRIGGER_CLASS_OID);
-    users
+    let oids: Vec<Oid> = schemas.iter().map(|s| s.oid).collect();
+    crate::catalog_views::dependents_of(cat, env, crate::catalog_views::NAMESPACE_CLASS_OID, &oids)
 }
 
-/// What an object that can use a collation is dropped with: itself, or the table of a
+/// Whether anything is in or names one of `schemas`: a quick look before the graph of dependencies, which takes
+/// reading the whole catalog.
+pub(crate) fn are_used(cat: &Catalog, schemas: &[SchemaDef]) -> bool {
+    let oids: Vec<Oid> = schemas.iter().map(|s| s.oid).collect();
+    schemas.iter().any(|s| !is_empty(cat, &s.name)) || !crate::constant_users::ConstantUsers::of(cat, &oids).is_empty()
+}
+
+/// Whether nothing is in `schema`.
+fn is_empty(cat: &Catalog, schema: &str) -> bool {
+    let relations = cat.tables().map(|t| &t.schema).chain(cat.views().map(|v| &v.schema)).chain(cat.sequences().map(|s| &s.schema));
+    let routines = cat.functions().map(|f| &f.schema).chain(cat.types().map(|t| &t.schema));
+    let others = cat.statistics().map(|s| &s.schema).chain(cat.collations().map(|c| &c.schema));
+    let extensions = cat.extensions().map(|e| &e.schema);
+    !relations.chain(routines).chain(others).chain(extensions).any(|s| s == schema)
+}
+
+/// Leaves one DETAIL line (`view v depends on type t`) of each object, the last one.
+pub(crate) fn keep_last_lines(lines: &mut Vec<String>) {
+    let object = |line: &str| line.split_once(" depends on ").map_or(line, |(object, _)| object).to_owned();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut kept: Vec<String> = std::mem::take(lines).into_iter().rev().filter(|l| seen.insert(object(l))).collect();
+    kept.reverse();
+    *lines = kept;
+}
+
+/// Drops `schemas` with everything in them, and `users`, what goes along ([`schema_users`]).
+pub(crate) fn drop_schemas_with(
+    schemas: &[&str],
+    users: Vec<Dependent>,
+    txn: &mut Txn,
+    env: &SessionEnv,
+    state: &StatementState,
+) -> SqlResult<()> {
+    let cat = txn.catalog();
+    // What is in the schemas goes with them, all at once.
+    let outside = |u: &Dependent| container(cat, env, u.class, u.oid).is_none_or(|c| !schemas.contains(&c.schema.as_str()));
+    let users: Vec<Dependent> = users.into_iter().filter(outside).collect();
+    crate::collation::drop_with_users(&[], &users, txn, env, state)?;
+    for schema in schemas {
+        drop_schema_contents(txn, schema);
+        txn.catalog_mut().drop_schema(schema);
+    }
+    Ok(())
+}
+
+/// What an object that can use a collation or function is dropped with: itself, or the table of a
 /// constraint, policy, trigger or default, or the domain of a check.
-pub(crate) fn container(cat: &Catalog, env: &SessionEnv, u: &crate::catalog_views::Dependent) -> Option<QualName> {
+pub(crate) fn container(cat: &Catalog, env: &SessionEnv, class: Oid, oid: Oid) -> Option<QualName> {
     use crate::catalog_views as views;
-    let table = |oid| cat.table_by_oid(oid).map(|t| t.qualified());
-    match u.class {
-        views::CLASS_CLASS_OID => match cat.relation_by_oid(u.oid) {
+    let table_of = |oid| cat.table_by_oid(oid).map(|t| t.qualified());
+    match class {
+        views::CLASS_CLASS_OID => match cat.relation_by_oid(oid) {
             Some(Relation::Index { table, .. }) => Some(table),
             Some(r) => Some(QualName::new(r.schema(), r.name())),
-            None => cat.composite_by_relid(u.oid).map(|t| QualName::new(&t.schema, &t.name)),
+            None => cat.composite_by_relid(oid).map(|t| QualName::new(&t.schema, &t.name)),
         },
-        views::TYPE_CLASS_OID => cat.type_by_oid(u.oid).map(|t| QualName::new(&t.schema, &t.name)),
-        views::ATTRDEF_CLASS_OID => views::default_column(cat, env, u.oid).map(|(t, _)| t),
+        views::TYPE_CLASS_OID => cat.type_by_oid(oid).map(|t| QualName::new(&t.schema, &t.name)),
+        views::ATTRDEF_CLASS_OID => views::default_column(cat, env, oid).map(|(t, _)| t),
         views::CONSTRAINT_CLASS_OID => {
-            let on_table = cat.tables().find(|t| t.constraints.iter().any(|c| c.oid == u.oid)).map(|t| t.qualified());
-            let checks = |t: &pgmem_catalog::TypeDef| matches!(&t.kind, pgmem_catalog::TypeDefKind::Domain { checks, .. } if checks.iter().any(|c| c.oid == u.oid));
+            let on_table = cat.tables().find(|t| t.constraints.iter().any(|c| c.oid == oid)).map(|t| t.qualified());
+            let checks = |t: &pgmem_catalog::TypeDef| matches!(&t.kind, pgmem_catalog::TypeDefKind::Domain { checks, .. } if checks.iter().any(|c| c.oid == oid));
             on_table.or_else(|| cat.types().find(|t| checks(t)).map(|t| QualName::new(&t.schema, &t.name)))
         }
         views::TRIGGER_CLASS_OID => {
-            let on = cat.triggers().find(|t| t.oid == u.oid)?.table;
+            let on = cat.triggers().find(|t| t.oid == oid)?.table;
             cat.relation_by_oid(on).map(|r| QualName::new(r.schema(), r.name()))
         }
-        crate::rls::POLICY_CLASS_OID => table(cat.policy_by_oid(u.oid)?.table),
-        crate::statistics::STATISTIC_EXT_CLASS_OID => cat.statistics_by_oid(u.oid).map(|s| QualName::new(&s.schema, &s.name)),
+        crate::rls::POLICY_CLASS_OID => table_of(cat.policy_by_oid(oid)?.table),
+        crate::statistics::STATISTIC_EXT_CLASS_OID => cat.statistics_by_oid(oid).map(|s| QualName::new(&s.schema, &s.name)),
         views::REWRITE_CLASS_OID => {
-            let on = cat.rule_by_oid(u.oid)?.table;
+            let on = cat.rule_by_oid(oid)?.table;
             cat.relation_by_oid(on).map(|r| QualName::new(r.schema(), r.name()))
         }
-        views::PROC_CLASS_OID => cat.function_by_oid(u.oid).map(|f| QualName::new(&f.schema, &f.name)),
+        views::PROC_CLASS_OID => cat.function_by_oid(oid).map(|f| crate::functions::dropped_name(f)),
         _ => None,
     }
 }
 
 pub(crate) fn drop_schemas(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<QueryResult> {
     let mut notices = Vec::new();
-    let dropping: Vec<QualName> = d.names.iter().flat_map(|n| schema_names(txn.catalog(), n.base())).collect();
-    for name in &d.names {
-        let schema = name.base().to_owned();
-        if pgmem_catalog::is_system_schema(&schema) || schema == "pg_toast" {
-            return Err(SqlError::new(
-                code::DEPENDENT_OBJECTS_STILL_EXIST,
-                format!("cannot drop schema {schema} because it is required by the database system"),
-            ));
+    let mut schemas: Vec<SchemaDef> = Vec::new();
+    let mut system = None;
+    let mut count = 0;
+    for name in d.names.iter().map(ir::ObjectName::base) {
+        if pgmem_catalog::is_system_schema(name) || name == "pg_toast" {
+            system = system.or(Some(name));
+            continue;
         }
-        if txn.catalog().schema(&schema).is_none() {
-            if d.if_exists {
-                notices.push(Notice {
-                    severity: "NOTICE",
-                    code: "00000",
-                    message: format!("schema \"{schema}\" does not exist, skipping"),
-                });
-                continue;
+        match txn.catalog().schema(name) {
+            Some(schema) => {
+                // One named twice counts twice.
+                count += 1;
+                if !schemas.contains(schema) {
+                    schemas.push(schema.clone());
+                }
             }
-            return Err(pgmem_catalog::undefined_schema(&schema));
-        }
-        if !schema_members(txn.catalog(), &schema).is_empty() {
-            if !d.cascade {
-                return Err(dependents_error("schema", &schema, schema_lines(txn.catalog(), env, &schema, &dropping).join("\n")));
+            None if d.if_exists => {
+                notices.push(Notice { severity: "NOTICE", code: "00000", message: format!("schema \"{name}\" does not exist, skipping") });
             }
-            notices.push(cascade_notice(&drop_schema_cascade(txn, &schema, &dropping, env, state)?));
+            None => return Err(pgmem_catalog::undefined_schema(name)),
         }
-        txn.catalog_mut().drop_schema(&schema);
     }
+    if let Some(name) = system {
+        return Err(SqlError::new(
+            code::DEPENDENT_OBJECTS_STILL_EXIST,
+            format!("cannot drop schema {name} because it is required by the database system"),
+        ));
+    }
+    let users = schema_users(txn.catalog(), env, &schemas);
+    let names: Vec<&str> = schemas.iter().map(|s| s.name.as_str()).collect();
+    if !users.is_empty() {
+        if !d.cascade {
+            state.notices.borrow_mut().append(&mut notices);
+            let what = format!("schema {}", names.first().copied().unwrap_or_default());
+            return Err(crate::functions::still_used_by(&what, count, &users));
+        }
+        notices.push(cascade_notice(&users.iter().map(|u| u.label.clone()).collect::<Vec<_>>()));
+    }
+    drop_schemas_with(&names, users, txn, env, state)?;
     Ok(QueryResult { tag: "DROP SCHEMA".into(), notices, ..Default::default() })
+}
+
+/// The lines about dependents that a client gets: 100 of them (`MAX_REPORTED_DEPS`), and how many more there are.
+pub(crate) fn reported(lines: impl ExactSizeIterator<Item = String>) -> String {
+    const MAX: usize = 100;
+    let more = lines.len().saturating_sub(MAX);
+    let mut shown: Vec<String> = lines.take(MAX).collect();
+    if more > 0 {
+        shown.push(format!("and {more} other object{} (see server log for list)", if more == 1 { "" } else { "s" }));
+    }
+    shown.join("\n")
 }
 
 /// Postgres' "drop cascades to ..." notice: one line, or a count with the list as detail.
@@ -1627,10 +1638,30 @@ pub(crate) fn cascade_notice(members: &[String]) -> Notice {
     let message = if members.len() == 1 {
         format!("drop cascades to {}", members[0])
     } else {
-        let lines: Vec<String> = members.iter().map(|m| format!("drop cascades to {m}")).collect();
-        format!("drop cascades to {} other objects\n{}", members.len(), lines.join("\n"))
+        let lines = reported(members.iter().map(|m| format!("drop cascades to {m}")));
+        format!("drop cascades to {} other objects\n{lines}", members.len())
     };
     Notice { severity: "NOTICE", code: "00000", message }
+}
+
+/// The objects with comments of their own that go with relation `rel`, itself included.
+pub(crate) fn commented_parts(rel: &Relation) -> Vec<Oid> {
+    let mut out = vec![rel.oid()];
+    if let Relation::Table(t) = rel {
+        out.extend(t.indexes.iter().map(|i| i.oid).chain(t.constraints.iter().map(|c| c.oid)));
+    }
+    out
+}
+
+/// Drops the comments on `schema` and on what is in it.
+fn drop_comments_in(cat: &mut Catalog, schema: &str) {
+    let tables = cat.tables().filter(|t| t.schema == schema).flat_map(|t| commented_parts(&Relation::Table(Arc::clone(t))));
+    let relations = cat.views().filter(|v| v.schema == schema).map(|v| v.oid);
+    let relations = tables.chain(relations).chain(cat.sequences().filter(|s| s.schema == schema).map(|s| s.oid));
+    let types = cat.types().filter(|t| t.schema == schema).flat_map(|t| crate::typeddl::commented_parts(cat, t));
+    let functions = cat.functions().filter(|f| f.schema == schema).map(|f| f.oid);
+    let gone: Vec<Oid> = relations.chain(types).chain(functions).chain(cat.schema(schema).map(|s| s.oid)).collect();
+    gone.into_iter().for_each(|oid| cat.drop_comments(oid));
 }
 
 /// Drops every object in a schema (foreign keys elsewhere that reference its tables go too).
@@ -1644,13 +1675,14 @@ pub(crate) fn drop_schema_contents(txn: &mut Txn, schema: &str) {
         }
     }
     let cat = txn.catalog_mut();
+    drop_comments_in(cat, schema);
     let stats: Vec<u32> = cat.statistics().filter(|s| s.schema == schema).map(|s| s.oid).collect();
     for oid in stats {
         cat.drop_statistics(oid);
     }
     for t in &tables {
-        cat.drop_comments(t.oid);
-        drop_with_partitions(cat, t);
+        drop_partitions(cat, t.oid);
+        cat.drop_table(&t.qualified());
     }
     let collations: Vec<u32> = cat.collations().filter(|c| c.schema == schema).map(|c| c.oid).collect();
     for oid in collations {
@@ -1670,7 +1702,6 @@ pub(crate) fn drop_schema_contents(txn: &mut Txn, schema: &str) {
     }
     let funcs: Vec<pgmem_catalog::Oid> = cat.functions().filter(|f| f.schema == schema).map(|f| f.oid).collect();
     for oid in funcs {
-        cat.drop_comments(oid);
         cat.drop_function(oid);
     }
 }
@@ -1683,26 +1714,16 @@ pub(crate) fn alter_schema(name: &str, rename_to: &str, txn: &mut Txn) -> SqlRes
         return Err(SqlError::new(code::RESERVED_NAME, format!("unacceptable schema name \"{rename_to}\""))
             .with_detail("The prefix \"pg_\" is reserved for system schemas."));
     }
-    txn.catalog_mut().rename_schema(name, rename_to)?;
-    crate::typeddl::rewrite_schema_refs(txn, name, rename_to);
-    // Stored references (serial defaults) name the schema.
-    let tables: Vec<TableDef> = txn.catalog().tables().filter(|t| t.schema == rename_to).map(|t| (**t).clone()).collect();
-    for mut t in tables {
-        for c in &mut t.columns {
-            if let Some(ir::Expr::Function(f)) = &mut c.default
-                && f.name.base() == "nextval"
-                && let Some(ir::Expr::Literal(ir::Literal::String(s))) = f.args.first_mut()
-                && let Ok(parts) = crate::reg::parse_qualified(s)
-                && parts.len() == 2
-                && parts[0] == name
-            {
-                *s = format!("{}.{}", crate::funcs::string::quote_ident(rename_to), crate::funcs::string::quote_ident(&parts[1]));
-            }
-        }
-        let key = t.qualified();
-        txn.catalog_mut().replace_table(&key, t);
-    }
+    rename_schema(txn.catalog_mut(), name, rename_to)?;
     Ok(tag("ALTER SCHEMA"))
+}
+
+/// Renames a schema, with what refers to it. Also run on the catalog of a transaction that goes on
+/// next to the rename (`Database::set_schema_rename`).
+pub(crate) fn rename_schema(cat: &mut Catalog, name: &str, rename_to: &str) -> SqlResult<()> {
+    cat.rename_schema(name, rename_to)?;
+    cat.rewrite_schema_refs(name, rename_to);
+    Ok(())
 }
 
 /// `ALTER ... SET SCHEMA`: moves a relation or type (a table takes its indexes, row type and
@@ -1715,6 +1736,20 @@ pub(crate) fn set_schema(kind: ObjectType, name: &ir::ObjectName, if_exists: boo
         ObjectType::Domain => "ALTER DOMAIN",
         _ => "ALTER TYPE",
     };
+    // `AlterTableNamespace` looks at the relation before the schema.
+    let is_relation = matches!(kind, ObjectType::Sequence | ObjectType::Table);
+    match is_relation.then(|| txn.catalog().lookup_relation(name)).transpose()?.flatten() {
+        Some(Relation::Sequence(s)) => {
+            if let Some((table, _)) = &s.owned_by {
+                return Err(SqlError::feature_not_supported("cannot move an owned sequence into another schema")
+                    .with_detail(format!("Sequence \"{}\" is linked to table \"{table}\".", s.name)));
+            }
+        }
+        Some(rel) if kind == ObjectType::Sequence => {
+            return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is not a sequence", rel.name())));
+        }
+        _ => {}
+    }
     let target = txn.catalog().target_schema(schema, name.base())?;
     if matches!(kind, ObjectType::Type | ObjectType::Domain) {
         let def = txn
@@ -1733,11 +1768,18 @@ pub(crate) fn set_schema(kind: ObjectType, name: &ir::ObjectName, if_exists: boo
     }
     let Some(rel) = txn.catalog().lookup_relation(name)? else {
         if if_exists {
-            return Ok(notice(tag_name, format!("relation \"{}\" does not exist, skipping", name.base())));
+            return Ok(notice(tag_name, "00000", format!("relation \"{}\" does not exist, skipping", name.base())));
+        }
+        if let Some(t) = txn.catalog().find_composite_relation(name)? {
+            return Err(crate::alter_table::is_composite(&t.name));
         }
         return Err(SqlError::undefined_table(&name.to_string()));
     };
     let old = QualName::new(rel.schema(), rel.name());
+    // `CheckSetNamespace`
+    if [&old.schema, &target].iter().any(|s| s.starts_with("pg_temp_")) {
+        return Err(SqlError::feature_not_supported("cannot move objects into or out of temporary schemas"));
+    }
     if old.schema == target {
         return Ok(tag(tag_name));
     }
@@ -1757,8 +1799,6 @@ pub(crate) fn set_schema(kind: ObjectType, name: &ir::ObjectName, if_exists: boo
                 let mut moved = seq.clone();
                 moved.schema = target.clone();
                 txn.catalog_mut().replace_sequence(&key, moved);
-                crate::body_moves::follow_relation(txn, &key, &target);
-                retarget_nextval(&mut def, &key, &target);
             }
             txn.catalog_mut().replace_table(&old, def);
             // Foreign keys elsewhere follow the table.
@@ -1788,9 +1828,6 @@ pub(crate) fn set_schema(kind: ObjectType, name: &ir::ObjectName, if_exists: boo
             crate::typeddl::rewrite_type_refs(txn, &old.schema, &old.name, &target, &old.name);
         }
         Relation::Sequence(s) => {
-            if s.owned_by.is_some() {
-                return Err(SqlError::feature_not_supported("cannot move an owned sequence into another schema"));
-            }
             let mut def = (*s).clone();
             def.schema.clone_from(&target);
             txn.catalog_mut().replace_sequence(&old, def);
@@ -1799,61 +1836,51 @@ pub(crate) fn set_schema(kind: ObjectType, name: &ir::ObjectName, if_exists: boo
             return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is not a table", old.name)));
         }
     }
-    crate::body_moves::follow_relation(txn, &old, &target);
     Ok(tag(tag_name))
-}
-
-/// Points `nextval('schema.seq')` defaults at a sequence's new schema.
-fn retarget_nextval(def: &mut TableDef, seq: &QualName, schema: &str) {
-    for c in &mut def.columns {
-        if let Some(ir::Expr::Function(f)) = &mut c.default
-            && f.name.base() == "nextval"
-            && let Some(ir::Expr::Literal(ir::Literal::String(s))) = f.args.first_mut()
-            && let Ok(parts) = crate::reg::parse_qualified(s)
-            && parts.last() == Some(&seq.name)
-            && (parts.len() == 1 || parts[0] == seq.schema)
-        {
-            *s = format!("{}.{}", crate::funcs::string::quote_ident(schema), crate::funcs::string::quote_ident(&seq.name));
-        }
-    }
 }
 
 #[allow(dead_code)]
 fn unused(_: Scope) {}
 
-/// The first row of `def` that references no parent row by foreign key `con`, with its error.
-/// READ COMMITTED reads the latest committed state (a check deferred to commit may have waited
-/// for another transaction), the stricter levels their snapshot.
-pub(crate) fn fk_orphan(txn: &Txn, def: &TableDef, con: &pgmem_catalog::Constraint) -> SqlResult<Option<(u64, SqlError)>> {
+/// The violation of the first row of `def` that references no parent row by the new foreign key `con`.
+/// It reads the newest rows at every isolation level, as PostgreSQL does.
+pub(crate) fn fk_orphan(txn: &Txn, def: &TableDef, con: &pgmem_catalog::Constraint) -> SqlResult<Option<SqlError>> {
     let ConstraintKind::ForeignKey { columns, ref_table, ref_columns, .. } = &con.kind else { return Ok(None) };
-    let rows = |t: &TableDef| {
-        if txn.isolation() != pgmem_storage::Isolation::ReadCommitted {
-            return padded_rows(txn, t);
-        }
-        let mut rows = txn.scan_current(t.oid);
-        rows.iter_mut().for_each(|(_, r)| crate::dml::pad(r, t));
-        rows
-    };
     let parent = if *ref_table == def.qualified() {
         Arc::new(def.clone())
     } else {
         txn.catalog().table_q(ref_table).cloned().ok_or_else(|| SqlError::undefined_table(&ref_table.name))?
     };
     let ref_table = &ref_table.name;
-    let parents = if txn.catalog().is_partitioned(parent.oid) {
-        let leaves = txn.catalog().partition_leaves(parent.oid);
-        leaves.iter().flat_map(|l| rows(l).into_iter().map(|(id, r)| (id, crate::partition::remap(&r, l, &parent)))).collect()
+    // The child, the parent, and the partitions that hold the parent's rows.
+    let mut tables = vec![Arc::new(def.clone()), Arc::clone(&parent)];
+    if txn.catalog().is_partitioned(parent.oid) {
+        tables.extend(txn.catalog().partition_leaves(parent.oid));
+    }
+    let oids: Vec<u32> = tables.iter().map(|t| t.oid).collect();
+    let scanned = if txn.isolation() == pgmem_storage::Isolation::ReadCommitted {
+        oids.iter().map(|t| txn.scan_current(*t)).collect()
     } else {
-        rows(&parent)
+        txn.scan_to_check(&oids)
     };
-    for (id, row) in rows(def) {
+    let mut scanned = tables.iter().zip(scanned).map(|(t, rows)| (t, padded(rows, t)));
+    let children = scanned.next().map(|(_, rows)| rows).unwrap_or_default();
+    if !txn.catalog().is_partitioned(def.oid) {
+        let keys = children.iter().filter(|(_, r)| columns.iter().all(|c| !r[*c].is_null())).count();
+        txn.count_seq_scan(def.oid, children.len());
+        count_lookups(txn, &parent, ref_columns, keys, keys);
+    }
+    let parents: Vec<Vec<Value>> = scanned
+        .flat_map(|(t, rows)| rows.into_iter().map(|(_, r)| if t.oid == parent.oid { r } else { crate::partition::remap(&r, t, &parent) }))
+        .collect();
+    for (_, row) in children {
         let key: Vec<Value> = columns.iter().map(|c| row[*c].clone()).collect();
         if key.iter().any(Value::is_null) {
             continue;
         }
         let found = parents
             .iter()
-            .any(|(_, p)| ref_columns.iter().zip(&key).all(|(rc, k)| pgmem_types::compare_values(&p[*rc], k).is_ok_and(|o| o.is_eq())));
+            .any(|p| ref_columns.iter().zip(&key).all(|(rc, k)| pgmem_types::compare_values(&p[*rc], k).is_ok_and(|o| o.is_eq())));
         if !found {
             let names: Vec<&str> = columns.iter().map(|c| def.columns[*c].name.as_str()).collect();
             let detail = if crate::detail_privileges::key_visible(def.oid, columns.iter().map(|c| Some(*c))) {
@@ -1869,7 +1896,7 @@ pub(crate) fn fk_orphan(txn: &Txn, def: &TableDef, con: &pgmem_catalog::Constrai
                 code::FOREIGN_KEY_VIOLATION,
                 format!("insert or update on table \"{}\" violates foreign key constraint \"{}\"", def.name, con.name),
             );
-            return Ok(Some((id, e.with_detail(detail))));
+            return Ok(Some(e.with_detail(detail)));
         }
     }
     Ok(None)

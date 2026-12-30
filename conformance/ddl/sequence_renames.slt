@@ -1,0 +1,2572 @@
+# The sequence of a `nextval`, `currval` or `setval` and `regclass` constants in definitions are stored as OIDs: they
+# follow a sequence that is renamed or moved, or whose schema is renamed, and do not take another one that gets
+# the old name (#404). `nextval('s'::text)` is looked up when it runs.
+
+# default
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, k bigint DEFAULT nextval('s'))
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO "S 2"
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING k::text
+----
+k:text
+1
+
+query
+SELECT pg_get_expr(adbin,adrelid) FROM pg_attrdef WHERE adrelid='app.u'::regclass
+----
+pg_get_expr:text
+nextval('"S 2"'::regclass)
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, k bigint DEFAULT nextval('s'))
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO z; CREATE SEQUENCE app.s START 100
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING k::text
+----
+k:text
+1
+
+query
+SELECT pg_get_expr(adbin,adrelid) FROM pg_attrdef WHERE adrelid='app.u'::regclass
+----
+pg_get_expr:text
+nextval('z'::regclass)
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, k bigint DEFAULT nextval('s'))
+
+statement ok
+ALTER TABLE app.s RENAME TO z
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING k::text
+----
+k:text
+1
+
+query
+SELECT pg_get_expr(adbin,adrelid) FROM pg_attrdef WHERE adrelid='app.u'::regclass
+----
+pg_get_expr:text
+nextval('z'::regclass)
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, k bigint DEFAULT nextval('s'))
+
+statement ok
+ALTER SEQUENCE app.s SET SCHEMA other
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING k::text
+----
+k:text
+1
+
+query
+SELECT pg_get_expr(adbin,adrelid) FROM pg_attrdef WHERE adrelid='app.u'::regclass
+----
+pg_get_expr:text
+nextval('other.s'::regclass)
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, k bigint DEFAULT nextval('s'))
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; SET search_path=app2,public
+
+query
+INSERT INTO app2.u(i) VALUES (1) RETURNING k::text
+----
+k:text
+1
+
+query
+SELECT pg_get_expr(adbin,adrelid) FROM pg_attrdef WHERE adrelid='app2.u'::regclass
+----
+pg_get_expr:text
+nextval('s'::regclass)
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# default_expr
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, k bigint DEFAULT nextval('s')+currval('s'::regclass))
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO "S 2"
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING k::text
+----
+k:text
+2
+
+query
+SELECT pg_get_expr(adbin,adrelid) FROM pg_attrdef WHERE adrelid='app.u'::regclass
+----
+pg_get_expr:text
+(nextval('"S 2"'::regclass) + currval('"S 2"'::regclass))
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, k bigint DEFAULT nextval('s')+currval('s'::regclass))
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO z; CREATE SEQUENCE app.s START 100
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING k::text
+----
+k:text
+2
+
+query
+SELECT pg_get_expr(adbin,adrelid) FROM pg_attrdef WHERE adrelid='app.u'::regclass
+----
+pg_get_expr:text
+(nextval('z'::regclass) + currval('z'::regclass))
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, k bigint DEFAULT nextval('s')+currval('s'::regclass))
+
+statement ok
+ALTER TABLE app.s RENAME TO z
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING k::text
+----
+k:text
+2
+
+query
+SELECT pg_get_expr(adbin,adrelid) FROM pg_attrdef WHERE adrelid='app.u'::regclass
+----
+pg_get_expr:text
+(nextval('z'::regclass) + currval('z'::regclass))
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, k bigint DEFAULT nextval('s')+currval('s'::regclass))
+
+statement ok
+ALTER SEQUENCE app.s SET SCHEMA other
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING k::text
+----
+k:text
+2
+
+query
+SELECT pg_get_expr(adbin,adrelid) FROM pg_attrdef WHERE adrelid='app.u'::regclass
+----
+pg_get_expr:text
+(nextval('other.s'::regclass) + currval('other.s'::regclass))
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, k bigint DEFAULT nextval('s')+currval('s'::regclass))
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; SET search_path=app2,public
+
+query
+INSERT INTO app2.u(i) VALUES (1) RETURNING k::text
+----
+k:text
+2
+
+query
+SELECT pg_get_expr(adbin,adrelid) FROM pg_attrdef WHERE adrelid='app2.u'::regclass
+----
+pg_get_expr:text
+(nextval('s'::regclass) + currval('s'::regclass))
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# default_set
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, k bigint); ALTER TABLE app.u ALTER k SET DEFAULT 1+nextval('app.s')
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO "S 2"
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING k::text
+----
+k:text
+2
+
+query
+SELECT pg_get_expr(adbin,adrelid) FROM pg_attrdef WHERE adrelid='app.u'::regclass
+----
+pg_get_expr:text
+(1 + nextval('"S 2"'::regclass))
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, k bigint); ALTER TABLE app.u ALTER k SET DEFAULT 1+nextval('app.s')
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO z; CREATE SEQUENCE app.s START 100
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING k::text
+----
+k:text
+2
+
+query
+SELECT pg_get_expr(adbin,adrelid) FROM pg_attrdef WHERE adrelid='app.u'::regclass
+----
+pg_get_expr:text
+(1 + nextval('z'::regclass))
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, k bigint); ALTER TABLE app.u ALTER k SET DEFAULT 1+nextval('app.s')
+
+statement ok
+ALTER TABLE app.s RENAME TO z
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING k::text
+----
+k:text
+2
+
+query
+SELECT pg_get_expr(adbin,adrelid) FROM pg_attrdef WHERE adrelid='app.u'::regclass
+----
+pg_get_expr:text
+(1 + nextval('z'::regclass))
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, k bigint); ALTER TABLE app.u ALTER k SET DEFAULT 1+nextval('app.s')
+
+statement ok
+ALTER SEQUENCE app.s SET SCHEMA other
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING k::text
+----
+k:text
+2
+
+query
+SELECT pg_get_expr(adbin,adrelid) FROM pg_attrdef WHERE adrelid='app.u'::regclass
+----
+pg_get_expr:text
+(1 + nextval('other.s'::regclass))
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, k bigint); ALTER TABLE app.u ALTER k SET DEFAULT 1+nextval('app.s')
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; SET search_path=app2,public
+
+query
+INSERT INTO app2.u(i) VALUES (1) RETURNING k::text
+----
+k:text
+2
+
+query
+SELECT pg_get_expr(adbin,adrelid) FROM pg_attrdef WHERE adrelid='app2.u'::regclass
+----
+pg_get_expr:text
+(1 + nextval('s'::regclass))
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# default_text
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, k bigint DEFAULT nextval('app.s'::text))
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO "S 2"
+
+statement error 42P01 relation "app.s" does not exist
+INSERT INTO app.u(i) VALUES (1) RETURNING k::text
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, k bigint DEFAULT nextval('app.s'::text))
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO z; CREATE SEQUENCE app.s START 100
+
+statement ok
+INSERT INTO app.u(i) VALUES (1) RETURNING k::text
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, k bigint DEFAULT nextval('app.s'::text))
+
+statement ok
+ALTER TABLE app.s RENAME TO z
+
+statement error 42P01 relation "app.s" does not exist
+INSERT INTO app.u(i) VALUES (1) RETURNING k::text
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, k bigint DEFAULT nextval('app.s'::text))
+
+statement ok
+ALTER SEQUENCE app.s SET SCHEMA other
+
+statement error 42P01 relation "app.s" does not exist
+INSERT INTO app.u(i) VALUES (1) RETURNING k::text
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, k bigint DEFAULT nextval('app.s'::text))
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; SET search_path=app2,public
+
+statement error 3F000 schema "app" does not exist
+INSERT INTO app2.u(i) VALUES (1) RETURNING k::text
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# default_setval
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, k bigint DEFAULT setval('s', 5))
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO "S 2"
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING k::text
+----
+k:text
+5
+
+query
+SELECT pg_get_expr(adbin,adrelid) FROM pg_attrdef WHERE adrelid='app.u'::regclass
+----
+pg_get_expr:text
+setval('"S 2"'::regclass, (5)::bigint)
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, k bigint DEFAULT setval('s', 5))
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO z; CREATE SEQUENCE app.s START 100
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING k::text
+----
+k:text
+5
+
+query
+SELECT pg_get_expr(adbin,adrelid) FROM pg_attrdef WHERE adrelid='app.u'::regclass
+----
+pg_get_expr:text
+setval('z'::regclass, (5)::bigint)
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, k bigint DEFAULT setval('s', 5))
+
+statement ok
+ALTER TABLE app.s RENAME TO z
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING k::text
+----
+k:text
+5
+
+query
+SELECT pg_get_expr(adbin,adrelid) FROM pg_attrdef WHERE adrelid='app.u'::regclass
+----
+pg_get_expr:text
+setval('z'::regclass, (5)::bigint)
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, k bigint DEFAULT setval('s', 5))
+
+statement ok
+ALTER SEQUENCE app.s SET SCHEMA other
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING k::text
+----
+k:text
+5
+
+query
+SELECT pg_get_expr(adbin,adrelid) FROM pg_attrdef WHERE adrelid='app.u'::regclass
+----
+pg_get_expr:text
+setval('other.s'::regclass, (5)::bigint)
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, k bigint DEFAULT setval('s', 5))
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; SET search_path=app2,public
+
+query
+INSERT INTO app2.u(i) VALUES (1) RETURNING k::text
+----
+k:text
+5
+
+query
+SELECT pg_get_expr(adbin,adrelid) FROM pg_attrdef WHERE adrelid='app2.u'::regclass
+----
+pg_get_expr:text
+setval('s'::regclass, (5)::bigint)
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# regclass_default
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, k regclass DEFAULT 's')
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO "S 2"
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING k::text
+----
+k:text
+"S 2"
+
+query
+SELECT pg_get_expr(adbin,adrelid) FROM pg_attrdef WHERE adrelid='app.u'::regclass
+----
+pg_get_expr:text
+'"S 2"'::regclass
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, k regclass DEFAULT 's')
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO z; CREATE SEQUENCE app.s START 100
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING k::text
+----
+k:text
+z
+
+query
+SELECT pg_get_expr(adbin,adrelid) FROM pg_attrdef WHERE adrelid='app.u'::regclass
+----
+pg_get_expr:text
+'z'::regclass
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, k regclass DEFAULT 's')
+
+statement ok
+ALTER TABLE app.s RENAME TO z
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING k::text
+----
+k:text
+z
+
+query
+SELECT pg_get_expr(adbin,adrelid) FROM pg_attrdef WHERE adrelid='app.u'::regclass
+----
+pg_get_expr:text
+'z'::regclass
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, k regclass DEFAULT 's')
+
+statement ok
+ALTER SEQUENCE app.s SET SCHEMA other
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING k::text
+----
+k:text
+other.s
+
+query
+SELECT pg_get_expr(adbin,adrelid) FROM pg_attrdef WHERE adrelid='app.u'::regclass
+----
+pg_get_expr:text
+'other.s'::regclass
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, k regclass DEFAULT 's')
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; SET search_path=app2,public
+
+query
+INSERT INTO app2.u(i) VALUES (1) RETURNING k::text
+----
+k:text
+s
+
+query
+SELECT pg_get_expr(adbin,adrelid) FROM pg_attrdef WHERE adrelid='app2.u'::regclass
+----
+pg_get_expr:text
+'s'::regclass
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# check
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int CHECK (nextval('s')>0))
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO "S 2"
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING i
+----
+i:int4
+1
+
+query
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid='app.u'::regclass
+----
+pg_get_constraintdef:text
+CHECK ((nextval('"S 2"'::regclass) > 0))
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int CHECK (nextval('s')>0))
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO z; CREATE SEQUENCE app.s START 100
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING i
+----
+i:int4
+1
+
+query
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid='app.u'::regclass
+----
+pg_get_constraintdef:text
+CHECK ((nextval('z'::regclass) > 0))
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int CHECK (nextval('s')>0))
+
+statement ok
+ALTER TABLE app.s RENAME TO z
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING i
+----
+i:int4
+1
+
+query
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid='app.u'::regclass
+----
+pg_get_constraintdef:text
+CHECK ((nextval('z'::regclass) > 0))
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int CHECK (nextval('s')>0))
+
+statement ok
+ALTER SEQUENCE app.s SET SCHEMA other
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING i
+----
+i:int4
+1
+
+query
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid='app.u'::regclass
+----
+pg_get_constraintdef:text
+CHECK ((nextval('other.s'::regclass) > 0))
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int CHECK (nextval('s')>0))
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; SET search_path=app2,public
+
+query
+INSERT INTO app2.u(i) VALUES (1) RETURNING i
+----
+i:int4
+1
+
+query
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid='app2.u'::regclass
+----
+pg_get_constraintdef:text
+CHECK ((nextval('s'::regclass) > 0))
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# check_added
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int); ALTER TABLE app.u ADD CHECK (i::oid <> 's'::regclass)
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO "S 2"
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING i
+----
+i:int4
+1
+
+query
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid='app.u'::regclass
+----
+pg_get_constraintdef:text
+CHECK (((i)::oid <> ('"S 2"'::regclass)::oid))
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int); ALTER TABLE app.u ADD CHECK (i::oid <> 's'::regclass)
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO z; CREATE SEQUENCE app.s START 100
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING i
+----
+i:int4
+1
+
+query
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid='app.u'::regclass
+----
+pg_get_constraintdef:text
+CHECK (((i)::oid <> ('z'::regclass)::oid))
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int); ALTER TABLE app.u ADD CHECK (i::oid <> 's'::regclass)
+
+statement ok
+ALTER TABLE app.s RENAME TO z
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING i
+----
+i:int4
+1
+
+query
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid='app.u'::regclass
+----
+pg_get_constraintdef:text
+CHECK (((i)::oid <> ('z'::regclass)::oid))
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int); ALTER TABLE app.u ADD CHECK (i::oid <> 's'::regclass)
+
+statement ok
+ALTER SEQUENCE app.s SET SCHEMA other
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING i
+----
+i:int4
+1
+
+query
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid='app.u'::regclass
+----
+pg_get_constraintdef:text
+CHECK (((i)::oid <> ('other.s'::regclass)::oid))
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int); ALTER TABLE app.u ADD CHECK (i::oid <> 's'::regclass)
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; SET search_path=app2,public
+
+query
+INSERT INTO app2.u(i) VALUES (1) RETURNING i
+----
+i:int4
+1
+
+query
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid='app2.u'::regclass
+----
+pg_get_constraintdef:text
+CHECK (((i)::oid <> ('s'::regclass)::oid))
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# generated
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, g boolean GENERATED ALWAYS AS (i::oid <> 's'::regclass) STORED)
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO "S 2"
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING g
+----
+g:bool
+t
+
+query
+SELECT pg_get_expr(adbin,adrelid) FROM pg_attrdef WHERE adrelid='app.u'::regclass
+----
+pg_get_expr:text
+((i)::oid <> ('"S 2"'::regclass)::oid)
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, g boolean GENERATED ALWAYS AS (i::oid <> 's'::regclass) STORED)
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO z; CREATE SEQUENCE app.s START 100
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING g
+----
+g:bool
+t
+
+query
+SELECT pg_get_expr(adbin,adrelid) FROM pg_attrdef WHERE adrelid='app.u'::regclass
+----
+pg_get_expr:text
+((i)::oid <> ('z'::regclass)::oid)
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, g boolean GENERATED ALWAYS AS (i::oid <> 's'::regclass) STORED)
+
+statement ok
+ALTER TABLE app.s RENAME TO z
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING g
+----
+g:bool
+t
+
+query
+SELECT pg_get_expr(adbin,adrelid) FROM pg_attrdef WHERE adrelid='app.u'::regclass
+----
+pg_get_expr:text
+((i)::oid <> ('z'::regclass)::oid)
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, g boolean GENERATED ALWAYS AS (i::oid <> 's'::regclass) STORED)
+
+statement ok
+ALTER SEQUENCE app.s SET SCHEMA other
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING g
+----
+g:bool
+t
+
+query
+SELECT pg_get_expr(adbin,adrelid) FROM pg_attrdef WHERE adrelid='app.u'::regclass
+----
+pg_get_expr:text
+((i)::oid <> ('other.s'::regclass)::oid)
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, g boolean GENERATED ALWAYS AS (i::oid <> 's'::regclass) STORED)
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; SET search_path=app2,public
+
+query
+INSERT INTO app2.u(i) VALUES (1) RETURNING g
+----
+g:bool
+t
+
+query
+SELECT pg_get_expr(adbin,adrelid) FROM pg_attrdef WHERE adrelid='app2.u'::regclass
+----
+pg_get_expr:text
+((i)::oid <> ('s'::regclass)::oid)
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# index
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int); CREATE INDEX ui ON app.u ((i::oid <> 's'::regclass))
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO "S 2"
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING i
+----
+i:int4
+1
+
+query
+SELECT pg_get_indexdef('app.ui'::regclass)
+----
+pg_get_indexdef:text
+CREATE INDEX ui ON app.u USING btree ((((i)::oid <> ('"S 2"'::regclass)::oid)))
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int); CREATE INDEX ui ON app.u ((i::oid <> 's'::regclass))
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO z; CREATE SEQUENCE app.s START 100
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING i
+----
+i:int4
+1
+
+query
+SELECT pg_get_indexdef('app.ui'::regclass)
+----
+pg_get_indexdef:text
+CREATE INDEX ui ON app.u USING btree ((((i)::oid <> ('z'::regclass)::oid)))
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int); CREATE INDEX ui ON app.u ((i::oid <> 's'::regclass))
+
+statement ok
+ALTER TABLE app.s RENAME TO z
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING i
+----
+i:int4
+1
+
+query
+SELECT pg_get_indexdef('app.ui'::regclass)
+----
+pg_get_indexdef:text
+CREATE INDEX ui ON app.u USING btree ((((i)::oid <> ('z'::regclass)::oid)))
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int); CREATE INDEX ui ON app.u ((i::oid <> 's'::regclass))
+
+statement ok
+ALTER SEQUENCE app.s SET SCHEMA other
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING i
+----
+i:int4
+1
+
+query
+SELECT pg_get_indexdef('app.ui'::regclass)
+----
+pg_get_indexdef:text
+CREATE INDEX ui ON app.u USING btree ((((i)::oid <> ('other.s'::regclass)::oid)))
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int); CREATE INDEX ui ON app.u ((i::oid <> 's'::regclass))
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; SET search_path=app2,public
+
+query
+INSERT INTO app2.u(i) VALUES (1) RETURNING i
+----
+i:int4
+1
+
+query
+SELECT pg_get_indexdef('app2.ui'::regclass)
+----
+pg_get_indexdef:text
+CREATE INDEX ui ON app2.u USING btree ((((i)::oid <> ('s'::regclass)::oid)))
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# index_pred
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int); CREATE INDEX ui ON app.u (i) WHERE i::oid <> 's'::regclass
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO "S 2"
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING i
+----
+i:int4
+1
+
+query
+SELECT pg_get_indexdef('app.ui'::regclass)
+----
+pg_get_indexdef:text
+CREATE INDEX ui ON app.u USING btree (i) WHERE ((i)::oid <> ('"S 2"'::regclass)::oid)
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int); CREATE INDEX ui ON app.u (i) WHERE i::oid <> 's'::regclass
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO z; CREATE SEQUENCE app.s START 100
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING i
+----
+i:int4
+1
+
+query
+SELECT pg_get_indexdef('app.ui'::regclass)
+----
+pg_get_indexdef:text
+CREATE INDEX ui ON app.u USING btree (i) WHERE ((i)::oid <> ('z'::regclass)::oid)
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int); CREATE INDEX ui ON app.u (i) WHERE i::oid <> 's'::regclass
+
+statement ok
+ALTER TABLE app.s RENAME TO z
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING i
+----
+i:int4
+1
+
+query
+SELECT pg_get_indexdef('app.ui'::regclass)
+----
+pg_get_indexdef:text
+CREATE INDEX ui ON app.u USING btree (i) WHERE ((i)::oid <> ('z'::regclass)::oid)
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int); CREATE INDEX ui ON app.u (i) WHERE i::oid <> 's'::regclass
+
+statement ok
+ALTER SEQUENCE app.s SET SCHEMA other
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING i
+----
+i:int4
+1
+
+query
+SELECT pg_get_indexdef('app.ui'::regclass)
+----
+pg_get_indexdef:text
+CREATE INDEX ui ON app.u USING btree (i) WHERE ((i)::oid <> ('other.s'::regclass)::oid)
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int); CREATE INDEX ui ON app.u (i) WHERE i::oid <> 's'::regclass
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; SET search_path=app2,public
+
+query
+INSERT INTO app2.u(i) VALUES (1) RETURNING i
+----
+i:int4
+1
+
+query
+SELECT pg_get_indexdef('app2.ui'::regclass)
+----
+pg_get_indexdef:text
+CREATE INDEX ui ON app2.u USING btree (i) WHERE ((i)::oid <> ('s'::regclass)::oid)
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# domain_default
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE DOMAIN app.d AS bigint DEFAULT nextval('s'); CREATE TABLE app.u (i int, k d)
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO "S 2"
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING k::text
+----
+k:text
+1
+
+query
+SELECT typdefault FROM pg_type WHERE typname='d' AND typnamespace='app'::regnamespace
+----
+typdefault:text
+nextval('s'::regclass)
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE DOMAIN app.d AS bigint DEFAULT nextval('s'); CREATE TABLE app.u (i int, k d)
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO z; CREATE SEQUENCE app.s START 100
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING k::text
+----
+k:text
+1
+
+query
+SELECT typdefault FROM pg_type WHERE typname='d' AND typnamespace='app'::regnamespace
+----
+typdefault:text
+nextval('s'::regclass)
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE DOMAIN app.d AS bigint DEFAULT nextval('s'); CREATE TABLE app.u (i int, k d)
+
+statement ok
+ALTER TABLE app.s RENAME TO z
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING k::text
+----
+k:text
+1
+
+query
+SELECT typdefault FROM pg_type WHERE typname='d' AND typnamespace='app'::regnamespace
+----
+typdefault:text
+nextval('s'::regclass)
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE DOMAIN app.d AS bigint DEFAULT nextval('s'); CREATE TABLE app.u (i int, k d)
+
+statement ok
+ALTER SEQUENCE app.s SET SCHEMA other
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING k::text
+----
+k:text
+1
+
+query
+SELECT typdefault FROM pg_type WHERE typname='d' AND typnamespace='app'::regnamespace
+----
+typdefault:text
+nextval('s'::regclass)
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE DOMAIN app.d AS bigint DEFAULT nextval('s'); CREATE TABLE app.u (i int, k d)
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; SET search_path=app2,public
+
+query
+INSERT INTO app2.u(i) VALUES (1) RETURNING k::text
+----
+k:text
+1
+
+query
+SELECT typdefault FROM pg_type WHERE typname='d' AND typnamespace='app2'::regnamespace
+----
+typdefault:text
+nextval('s'::regclass)
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# domain_check
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE DOMAIN app.d AS bigint CHECK (VALUE < nextval('s')+100)
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO "S 2"
+
+query
+SELECT 1::app.d
+----
+d:int8
+1
+
+query
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contypid='app.d'::regtype
+----
+pg_get_constraintdef:text
+CHECK ((VALUE < (nextval('"S 2"'::regclass) + 100)))
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE DOMAIN app.d AS bigint CHECK (VALUE < nextval('s')+100)
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO z; CREATE SEQUENCE app.s START 100
+
+query
+SELECT 1::app.d
+----
+d:int8
+1
+
+query
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contypid='app.d'::regtype
+----
+pg_get_constraintdef:text
+CHECK ((VALUE < (nextval('z'::regclass) + 100)))
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE DOMAIN app.d AS bigint CHECK (VALUE < nextval('s')+100)
+
+statement ok
+ALTER TABLE app.s RENAME TO z
+
+query
+SELECT 1::app.d
+----
+d:int8
+1
+
+query
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contypid='app.d'::regtype
+----
+pg_get_constraintdef:text
+CHECK ((VALUE < (nextval('z'::regclass) + 100)))
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE DOMAIN app.d AS bigint CHECK (VALUE < nextval('s')+100)
+
+statement ok
+ALTER SEQUENCE app.s SET SCHEMA other
+
+query
+SELECT 1::app.d
+----
+d:int8
+1
+
+query
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contypid='app.d'::regtype
+----
+pg_get_constraintdef:text
+CHECK ((VALUE < (nextval('other.s'::regclass) + 100)))
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE DOMAIN app.d AS bigint CHECK (VALUE < nextval('s')+100)
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; SET search_path=app2,public
+
+query
+SELECT 1::app2.d
+----
+d:int8
+1
+
+query
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contypid='app2.d'::regtype
+----
+pg_get_constraintdef:text
+CHECK ((VALUE < (nextval('s'::regclass) + 100)))
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# arg_default
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE FUNCTION app.f(a bigint DEFAULT nextval('s')) RETURNS bigint LANGUAGE sql AS 'SELECT a'
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO "S 2"
+
+query
+SELECT app.f()
+----
+f:int8
+1
+
+query
+SELECT pg_get_function_arguments('app.f'::regproc)
+----
+pg_get_function_arguments:text
+a bigint DEFAULT nextval('"S 2"'::regclass)
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE FUNCTION app.f(a bigint DEFAULT nextval('s')) RETURNS bigint LANGUAGE sql AS 'SELECT a'
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO z; CREATE SEQUENCE app.s START 100
+
+query
+SELECT app.f()
+----
+f:int8
+1
+
+query
+SELECT pg_get_function_arguments('app.f'::regproc)
+----
+pg_get_function_arguments:text
+a bigint DEFAULT nextval('z'::regclass)
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE FUNCTION app.f(a bigint DEFAULT nextval('s')) RETURNS bigint LANGUAGE sql AS 'SELECT a'
+
+statement ok
+ALTER TABLE app.s RENAME TO z
+
+query
+SELECT app.f()
+----
+f:int8
+1
+
+query
+SELECT pg_get_function_arguments('app.f'::regproc)
+----
+pg_get_function_arguments:text
+a bigint DEFAULT nextval('z'::regclass)
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE FUNCTION app.f(a bigint DEFAULT nextval('s')) RETURNS bigint LANGUAGE sql AS 'SELECT a'
+
+statement ok
+ALTER SEQUENCE app.s SET SCHEMA other
+
+query
+SELECT app.f()
+----
+f:int8
+1
+
+query
+SELECT pg_get_function_arguments('app.f'::regproc)
+----
+pg_get_function_arguments:text
+a bigint DEFAULT nextval('other.s'::regclass)
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE FUNCTION app.f(a bigint DEFAULT nextval('s')) RETURNS bigint LANGUAGE sql AS 'SELECT a'
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; SET search_path=app2,public
+
+query
+SELECT app2.f()
+----
+f:int8
+1
+
+query
+SELECT pg_get_function_arguments('app2.f'::regproc)
+----
+pg_get_function_arguments:text
+a bigint DEFAULT nextval('s'::regclass)
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# body
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE FUNCTION app.f() RETURNS bigint LANGUAGE sql RETURN nextval('s')
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO "S 2"
+
+query
+SELECT app.f()
+----
+f:int8
+1
+
+query
+SELECT pg_get_function_sqlbody('app.f'::regproc)
+----
+pg_get_function_sqlbody:text
+RETURN nextval('"S 2"'::regclass)
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE FUNCTION app.f() RETURNS bigint LANGUAGE sql RETURN nextval('s')
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO z; CREATE SEQUENCE app.s START 100
+
+query
+SELECT app.f()
+----
+f:int8
+1
+
+query
+SELECT pg_get_function_sqlbody('app.f'::regproc)
+----
+pg_get_function_sqlbody:text
+RETURN nextval('z'::regclass)
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE FUNCTION app.f() RETURNS bigint LANGUAGE sql RETURN nextval('s')
+
+statement ok
+ALTER TABLE app.s RENAME TO z
+
+query
+SELECT app.f()
+----
+f:int8
+1
+
+query
+SELECT pg_get_function_sqlbody('app.f'::regproc)
+----
+pg_get_function_sqlbody:text
+RETURN nextval('z'::regclass)
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE FUNCTION app.f() RETURNS bigint LANGUAGE sql RETURN nextval('s')
+
+statement ok
+ALTER SEQUENCE app.s SET SCHEMA other
+
+query
+SELECT app.f()
+----
+f:int8
+1
+
+query
+SELECT pg_get_function_sqlbody('app.f'::regproc)
+----
+pg_get_function_sqlbody:text
+RETURN nextval('other.s'::regclass)
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE FUNCTION app.f() RETURNS bigint LANGUAGE sql RETURN nextval('s')
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; SET search_path=app2,public
+
+query
+SELECT app2.f()
+----
+f:int8
+1
+
+query
+SELECT pg_get_function_sqlbody('app2.f'::regproc)
+----
+pg_get_function_sqlbody:text
+RETURN nextval('s'::regclass)
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# body_atomic
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE FUNCTION app.f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC INSERT INTO app.w VALUES (nextval('s')); SELECT currval('s'); END
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO "S 2"
+
+query
+SELECT app.f()
+----
+f:int8
+1
+
+query
+SELECT pg_get_function_sqlbody('app.f'::regproc)
+----
+pg_get_function_sqlbody:text
+BEGIN ATOMIC\n INSERT INTO w (i)\n   VALUES (nextval('"S 2"'::regclass));\n SELECT currval('"S 2"'::regclass) AS currval;\nEND
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE FUNCTION app.f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC INSERT INTO app.w VALUES (nextval('s')); SELECT currval('s'); END
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO z; CREATE SEQUENCE app.s START 100
+
+query
+SELECT app.f()
+----
+f:int8
+1
+
+query
+SELECT pg_get_function_sqlbody('app.f'::regproc)
+----
+pg_get_function_sqlbody:text
+BEGIN ATOMIC\n INSERT INTO w (i)\n   VALUES (nextval('z'::regclass));\n SELECT currval('z'::regclass) AS currval;\nEND
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE FUNCTION app.f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC INSERT INTO app.w VALUES (nextval('s')); SELECT currval('s'); END
+
+statement ok
+ALTER TABLE app.s RENAME TO z
+
+query
+SELECT app.f()
+----
+f:int8
+1
+
+query
+SELECT pg_get_function_sqlbody('app.f'::regproc)
+----
+pg_get_function_sqlbody:text
+BEGIN ATOMIC\n INSERT INTO w (i)\n   VALUES (nextval('z'::regclass));\n SELECT currval('z'::regclass) AS currval;\nEND
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE FUNCTION app.f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC INSERT INTO app.w VALUES (nextval('s')); SELECT currval('s'); END
+
+statement ok
+ALTER SEQUENCE app.s SET SCHEMA other
+
+query
+SELECT app.f()
+----
+f:int8
+1
+
+query
+SELECT pg_get_function_sqlbody('app.f'::regproc)
+----
+pg_get_function_sqlbody:text
+BEGIN ATOMIC\n INSERT INTO w (i)\n   VALUES (nextval('other.s'::regclass));\n SELECT currval('other.s'::regclass) AS currval;\nEND
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE FUNCTION app.f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC INSERT INTO app.w VALUES (nextval('s')); SELECT currval('s'); END
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; SET search_path=app2,public
+
+query
+SELECT app2.f()
+----
+f:int8
+1
+
+query
+SELECT pg_get_function_sqlbody('app2.f'::regproc)
+----
+pg_get_function_sqlbody:text
+BEGIN ATOMIC\n INSERT INTO w (i)\n   VALUES (nextval('s'::regclass));\n SELECT currval('s'::regclass) AS currval;\nEND
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# view
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE VIEW app.v AS SELECT nextval('s') AS n, 's'::regclass::text AS r
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO "S 2"
+
+query
+SELECT n, r FROM app.v
+----
+n:int8 | r:text
+1 | "S 2"
+
+query
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT nextval('"S 2"'::regclass) AS n,\n    ('"S 2"'::regclass)::text AS r;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE VIEW app.v AS SELECT nextval('s') AS n, 's'::regclass::text AS r
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO z; CREATE SEQUENCE app.s START 100
+
+query
+SELECT n, r FROM app.v
+----
+n:int8 | r:text
+1 | z
+
+query
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT nextval('z'::regclass) AS n,\n    ('z'::regclass)::text AS r;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE VIEW app.v AS SELECT nextval('s') AS n, 's'::regclass::text AS r
+
+statement ok
+ALTER TABLE app.s RENAME TO z
+
+query
+SELECT n, r FROM app.v
+----
+n:int8 | r:text
+1 | z
+
+query
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT nextval('z'::regclass) AS n,\n    ('z'::regclass)::text AS r;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE VIEW app.v AS SELECT nextval('s') AS n, 's'::regclass::text AS r
+
+statement ok
+ALTER SEQUENCE app.s SET SCHEMA other
+
+query
+SELECT n, r FROM app.v
+----
+n:int8 | r:text
+1 | other.s
+
+query
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT nextval('other.s'::regclass) AS n,\n    ('other.s'::regclass)::text AS r;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE VIEW app.v AS SELECT nextval('s') AS n, 's'::regclass::text AS r
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; SET search_path=app2,public
+
+query
+SELECT n, r FROM app2.v
+----
+n:int8 | r:text
+1 | s
+
+query
+SELECT pg_get_viewdef('app2.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT nextval('s'::regclass) AS n,\n    ('s'::regclass)::text AS r;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# matview
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE MATERIALIZED VIEW app.v AS SELECT nextval('s') AS n
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO "S 2"
+
+statement ok
+REFRESH MATERIALIZED VIEW app.v
+
+query
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT nextval('"S 2"'::regclass) AS n;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE MATERIALIZED VIEW app.v AS SELECT nextval('s') AS n
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO z; CREATE SEQUENCE app.s START 100
+
+statement ok
+REFRESH MATERIALIZED VIEW app.v
+
+query
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT nextval('z'::regclass) AS n;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE MATERIALIZED VIEW app.v AS SELECT nextval('s') AS n
+
+statement ok
+ALTER TABLE app.s RENAME TO z
+
+statement ok
+REFRESH MATERIALIZED VIEW app.v
+
+query
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT nextval('z'::regclass) AS n;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE MATERIALIZED VIEW app.v AS SELECT nextval('s') AS n
+
+statement ok
+ALTER SEQUENCE app.s SET SCHEMA other
+
+statement ok
+REFRESH MATERIALIZED VIEW app.v
+
+query
+SELECT pg_get_viewdef('app.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT nextval('other.s'::regclass) AS n;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE MATERIALIZED VIEW app.v AS SELECT nextval('s') AS n
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; SET search_path=app2,public
+
+statement ok
+REFRESH MATERIALIZED VIEW app2.v
+
+query
+SELECT pg_get_viewdef('app2.v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT nextval('s'::regclass) AS n;
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# policy
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int); CREATE POLICY p ON app.u USING (nextval('s') > 0 AND 's'::regclass::oid > 0)
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO "S 2"
+
+query
+SELECT pg_get_expr(polqual, polrelid) FROM pg_policy WHERE polrelid='app.u'::regclass
+----
+pg_get_expr:text
+((nextval('"S 2"'::regclass) > 0) AND (('"S 2"'::regclass)::oid > (0)::oid))
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int); CREATE POLICY p ON app.u USING (nextval('s') > 0 AND 's'::regclass::oid > 0)
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO z; CREATE SEQUENCE app.s START 100
+
+query
+SELECT pg_get_expr(polqual, polrelid) FROM pg_policy WHERE polrelid='app.u'::regclass
+----
+pg_get_expr:text
+((nextval('z'::regclass) > 0) AND (('z'::regclass)::oid > (0)::oid))
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int); CREATE POLICY p ON app.u USING (nextval('s') > 0 AND 's'::regclass::oid > 0)
+
+statement ok
+ALTER TABLE app.s RENAME TO z
+
+query
+SELECT pg_get_expr(polqual, polrelid) FROM pg_policy WHERE polrelid='app.u'::regclass
+----
+pg_get_expr:text
+((nextval('z'::regclass) > 0) AND (('z'::regclass)::oid > (0)::oid))
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int); CREATE POLICY p ON app.u USING (nextval('s') > 0 AND 's'::regclass::oid > 0)
+
+statement ok
+ALTER SEQUENCE app.s SET SCHEMA other
+
+query
+SELECT pg_get_expr(polqual, polrelid) FROM pg_policy WHERE polrelid='app.u'::regclass
+----
+pg_get_expr:text
+((nextval('other.s'::regclass) > 0) AND (('other.s'::regclass)::oid > (0)::oid))
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int); CREATE POLICY p ON app.u USING (nextval('s') > 0 AND 's'::regclass::oid > 0)
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; SET search_path=app2,public
+
+query
+SELECT pg_get_expr(polqual, polrelid) FROM pg_policy WHERE polrelid='app2.u'::regclass
+----
+pg_get_expr:text
+((nextval('s'::regclass) > 0) AND (('s'::regclass)::oid > (0)::oid))
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# trigger
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int); CREATE FUNCTION app.tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; CREATE TRIGGER g BEFORE INSERT ON app.u FOR EACH ROW WHEN (nextval('s') > 0) EXECUTE FUNCTION app.tf()
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO "S 2"
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING i
+----
+i:int4
+1
+
+query
+SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgrelid='app.u'::regclass
+----
+pg_get_triggerdef:text
+CREATE TRIGGER g BEFORE INSERT ON app.u FOR EACH ROW WHEN ((nextval('"S 2"'::regclass) > 0)) EXECUTE FUNCTION tf()
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int); CREATE FUNCTION app.tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; CREATE TRIGGER g BEFORE INSERT ON app.u FOR EACH ROW WHEN (nextval('s') > 0) EXECUTE FUNCTION app.tf()
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO z; CREATE SEQUENCE app.s START 100
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING i
+----
+i:int4
+1
+
+query
+SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgrelid='app.u'::regclass
+----
+pg_get_triggerdef:text
+CREATE TRIGGER g BEFORE INSERT ON app.u FOR EACH ROW WHEN ((nextval('z'::regclass) > 0)) EXECUTE FUNCTION tf()
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int); CREATE FUNCTION app.tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; CREATE TRIGGER g BEFORE INSERT ON app.u FOR EACH ROW WHEN (nextval('s') > 0) EXECUTE FUNCTION app.tf()
+
+statement ok
+ALTER TABLE app.s RENAME TO z
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING i
+----
+i:int4
+1
+
+query
+SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgrelid='app.u'::regclass
+----
+pg_get_triggerdef:text
+CREATE TRIGGER g BEFORE INSERT ON app.u FOR EACH ROW WHEN ((nextval('z'::regclass) > 0)) EXECUTE FUNCTION tf()
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int); CREATE FUNCTION app.tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; CREATE TRIGGER g BEFORE INSERT ON app.u FOR EACH ROW WHEN (nextval('s') > 0) EXECUTE FUNCTION app.tf()
+
+statement ok
+ALTER SEQUENCE app.s SET SCHEMA other
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING i
+----
+i:int4
+1
+
+query
+SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgrelid='app.u'::regclass
+----
+pg_get_triggerdef:text
+CREATE TRIGGER g BEFORE INSERT ON app.u FOR EACH ROW WHEN ((nextval('other.s'::regclass) > 0)) EXECUTE FUNCTION tf()
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int); CREATE FUNCTION app.tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; CREATE TRIGGER g BEFORE INSERT ON app.u FOR EACH ROW WHEN (nextval('s') > 0) EXECUTE FUNCTION app.tf()
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; SET search_path=app2,public
+
+query
+INSERT INTO app2.u(i) VALUES (1) RETURNING i
+----
+i:int4
+1
+
+query
+SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgrelid='app2.u'::regclass
+----
+pg_get_triggerdef:text
+CREATE TRIGGER g BEFORE INSERT ON app2.u FOR EACH ROW WHEN ((nextval('s'::regclass) > 0)) EXECUTE FUNCTION tf()
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# rule
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int); CREATE RULE r AS ON INSERT TO app.u DO ALSO INSERT INTO app.w VALUES (nextval('s'))
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO "S 2"
+
+query
+SELECT pg_get_ruledef(oid) FROM pg_rewrite WHERE ev_class='app.u'::regclass
+----
+pg_get_ruledef:text
+CREATE RULE r AS\n    ON INSERT TO app.u DO  INSERT INTO w (i)\n  VALUES (nextval('"S 2"'::regclass));
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int); CREATE RULE r AS ON INSERT TO app.u DO ALSO INSERT INTO app.w VALUES (nextval('s'))
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO z; CREATE SEQUENCE app.s START 100
+
+query
+SELECT pg_get_ruledef(oid) FROM pg_rewrite WHERE ev_class='app.u'::regclass
+----
+pg_get_ruledef:text
+CREATE RULE r AS\n    ON INSERT TO app.u DO  INSERT INTO w (i)\n  VALUES (nextval('z'::regclass));
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int); CREATE RULE r AS ON INSERT TO app.u DO ALSO INSERT INTO app.w VALUES (nextval('s'))
+
+statement ok
+ALTER TABLE app.s RENAME TO z
+
+query
+SELECT pg_get_ruledef(oid) FROM pg_rewrite WHERE ev_class='app.u'::regclass
+----
+pg_get_ruledef:text
+CREATE RULE r AS\n    ON INSERT TO app.u DO  INSERT INTO w (i)\n  VALUES (nextval('z'::regclass));
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int); CREATE RULE r AS ON INSERT TO app.u DO ALSO INSERT INTO app.w VALUES (nextval('s'))
+
+statement ok
+ALTER SEQUENCE app.s SET SCHEMA other
+
+query
+SELECT pg_get_ruledef(oid) FROM pg_rewrite WHERE ev_class='app.u'::regclass
+----
+pg_get_ruledef:text
+CREATE RULE r AS\n    ON INSERT TO app.u DO  INSERT INTO w (i)\n  VALUES (nextval('other.s'::regclass));
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int); CREATE RULE r AS ON INSERT TO app.u DO ALSO INSERT INTO app.w VALUES (nextval('s'))
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; SET search_path=app2,public
+
+query
+SELECT pg_get_ruledef(oid) FROM pg_rewrite WHERE ev_class='app2.u'::regclass
+----
+pg_get_ruledef:text
+CREATE RULE r AS\n    ON INSERT TO app2.u DO  INSERT INTO w (i)\n  VALUES (nextval('s'::regclass));
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# stats
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, j int); CREATE STATISTICS app.st ON (i::oid <> 's'::regclass), j FROM app.u
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO "S 2"
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING i
+----
+i:int4
+1
+
+query
+SELECT pg_get_statisticsobjdef(oid) FROM pg_statistic_ext WHERE stxname='st'
+----
+pg_get_statisticsobjdef:text
+CREATE STATISTICS app.st ON j, (i::oid <> '"S 2"'::regclass::oid) FROM u
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, j int); CREATE STATISTICS app.st ON (i::oid <> 's'::regclass), j FROM app.u
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO z; CREATE SEQUENCE app.s START 100
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING i
+----
+i:int4
+1
+
+query
+SELECT pg_get_statisticsobjdef(oid) FROM pg_statistic_ext WHERE stxname='st'
+----
+pg_get_statisticsobjdef:text
+CREATE STATISTICS app.st ON j, (i::oid <> 'z'::regclass::oid) FROM u
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, j int); CREATE STATISTICS app.st ON (i::oid <> 's'::regclass), j FROM app.u
+
+statement ok
+ALTER TABLE app.s RENAME TO z
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING i
+----
+i:int4
+1
+
+query
+SELECT pg_get_statisticsobjdef(oid) FROM pg_statistic_ext WHERE stxname='st'
+----
+pg_get_statisticsobjdef:text
+CREATE STATISTICS app.st ON j, (i::oid <> 'z'::regclass::oid) FROM u
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, j int); CREATE STATISTICS app.st ON (i::oid <> 's'::regclass), j FROM app.u
+
+statement ok
+ALTER SEQUENCE app.s SET SCHEMA other
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING i
+----
+i:int4
+1
+
+query
+SELECT pg_get_statisticsobjdef(oid) FROM pg_statistic_ext WHERE stxname='st'
+----
+pg_get_statisticsobjdef:text
+CREATE STATISTICS app.st ON j, (i::oid <> 'other.s'::regclass::oid) FROM u
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, j int); CREATE STATISTICS app.st ON (i::oid <> 's'::regclass), j FROM app.u
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; SET search_path=app2,public
+
+query
+INSERT INTO app2.u(i) VALUES (1) RETURNING i
+----
+i:int4
+1
+
+query
+SELECT pg_get_statisticsobjdef(oid) FROM pg_statistic_ext WHERE stxname='st'
+----
+pg_get_statisticsobjdef:text
+CREATE STATISTICS app2.st ON j, (i::oid <> 's'::regclass::oid) FROM u
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# array
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, k regclass[] DEFAULT '{s,w}')
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO "S 2"
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING k::text
+----
+k:text
+{"\"S 2\"",w}
+
+query
+SELECT pg_get_expr(adbin,adrelid) FROM pg_attrdef WHERE adrelid='app.u'::regclass
+----
+pg_get_expr:text
+'{"\"S 2\"",w}'::regclass[]
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, k regclass[] DEFAULT '{s,w}')
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO z; CREATE SEQUENCE app.s START 100
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING k::text
+----
+k:text
+{z,w}
+
+query
+SELECT pg_get_expr(adbin,adrelid) FROM pg_attrdef WHERE adrelid='app.u'::regclass
+----
+pg_get_expr:text
+'{z,w}'::regclass[]
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, k regclass[] DEFAULT '{s,w}')
+
+statement ok
+ALTER TABLE app.s RENAME TO z
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING k::text
+----
+k:text
+{z,w}
+
+query
+SELECT pg_get_expr(adbin,adrelid) FROM pg_attrdef WHERE adrelid='app.u'::regclass
+----
+pg_get_expr:text
+'{z,w}'::regclass[]
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, k regclass[] DEFAULT '{s,w}')
+
+statement ok
+ALTER SEQUENCE app.s SET SCHEMA other
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING k::text
+----
+k:text
+{other.s,w}
+
+query
+SELECT pg_get_expr(adbin,adrelid) FROM pg_attrdef WHERE adrelid='app.u'::regclass
+----
+pg_get_expr:text
+'{other.s,w}'::regclass[]
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); CREATE TABLE app.u (i int, k regclass[] DEFAULT '{s,w}')
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; SET search_path=app2,public
+
+query
+INSERT INTO app2.u(i) VALUES (1) RETURNING k::text
+----
+k:text
+{s,w}
+
+query
+SELECT pg_get_expr(adbin,adrelid) FROM pg_attrdef WHERE adrelid='app2.u'::regclass
+----
+pg_get_expr:text
+'{s,w}'::regclass[]
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# table_constant
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); ALTER TABLE app.w RENAME TO w1; CREATE DOMAIN app.d AS regclass DEFAULT 'w1'; CREATE TABLE app.u (i int, k app.d); ALTER TABLE app.w1 RENAME TO w
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO "S 2"
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING k::text
+----
+k:text
+w
+
+query
+SELECT typdefault FROM pg_type WHERE typname='d'
+----
+typdefault:text
+'w1'::regclass
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); ALTER TABLE app.w RENAME TO w1; CREATE DOMAIN app.d AS regclass DEFAULT 'w1'; CREATE TABLE app.u (i int, k app.d); ALTER TABLE app.w1 RENAME TO w
+
+statement ok
+ALTER SEQUENCE app.s RENAME TO z; CREATE SEQUENCE app.s START 100
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING k::text
+----
+k:text
+w
+
+query
+SELECT typdefault FROM pg_type WHERE typname='d'
+----
+typdefault:text
+'w1'::regclass
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); ALTER TABLE app.w RENAME TO w1; CREATE DOMAIN app.d AS regclass DEFAULT 'w1'; CREATE TABLE app.u (i int, k app.d); ALTER TABLE app.w1 RENAME TO w
+
+statement ok
+ALTER TABLE app.s RENAME TO z
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING k::text
+----
+k:text
+w
+
+query
+SELECT typdefault FROM pg_type WHERE typname='d'
+----
+typdefault:text
+'w1'::regclass
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); ALTER TABLE app.w RENAME TO w1; CREATE DOMAIN app.d AS regclass DEFAULT 'w1'; CREATE TABLE app.u (i int, k app.d); ALTER TABLE app.w1 RENAME TO w
+
+statement ok
+ALTER SEQUENCE app.s SET SCHEMA other
+
+query
+INSERT INTO app.u(i) VALUES (1) RETURNING k::text
+----
+k:text
+w
+
+query
+SELECT typdefault FROM pg_type WHERE typname='d'
+----
+typdefault:text
+'w1'::regclass
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app, public; CREATE SEQUENCE app.s; CREATE TABLE app.w (i int); ALTER TABLE app.w RENAME TO w1; CREATE DOMAIN app.d AS regclass DEFAULT 'w1'; CREATE TABLE app.u (i int, k app.d); ALTER TABLE app.w1 RENAME TO w
+
+statement ok
+ALTER SCHEMA app RENAME TO app2; SET search_path=app2,public
+
+query
+INSERT INTO app2.u(i) VALUES (1) RETURNING k::text
+----
+k:text
+w
+
+query
+SELECT typdefault FROM pg_type WHERE typname='d'
+----
+typdefault:text
+'w1'::regclass
+
+statement ok
+RESET search_path; SET client_min_messages = warning; DROP SCHEMA IF EXISTS app, app2, other CASCADE
+
+# serial and identity columns, and what may draw from their sequences
+
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA other; SET search_path = app; CREATE TABLE t (a serial, b int GENERATED ALWAYS AS IDENTITY, c int); ALTER TABLE t ADD d bigserial; ALTER TABLE t ALTER c SET NOT NULL, ALTER c ADD GENERATED BY DEFAULT AS IDENTITY; CREATE TABLE u (LIKE t INCLUDING ALL, e int DEFAULT currval('t_a_seq'))
+
+statement ok
+ALTER SEQUENCE t_a_seq RENAME TO a; ALTER SEQUENCE t_b_seq RENAME TO b; ALTER TABLE t_d_seq RENAME TO d; ALTER TABLE t_c_seq RENAME TO c
+
+query
+INSERT INTO t DEFAULT VALUES RETURNING *
+----
+a:int4 | b:int4 | c:int4 | d:int8
+1 | 1 | 1 | 1
+
+query
+INSERT INTO u DEFAULT VALUES RETURNING *
+----
+a:int4 | b:int4 | c:int4 | d:int8 | e:int4
+2 | 1 | 1 | 2 | 2
+
+query
+SELECT attrelid::regclass::text, attname::text, pg_get_expr(adbin, adrelid) FROM pg_attribute JOIN pg_attrdef ON adrelid = attrelid AND adnum = attnum WHERE attrelid IN (SELECT oid FROM pg_class WHERE relname IN ('t', 'u')) ORDER BY 1, attnum
+----
+attrelid:text | attname:text | pg_get_expr:text
+t | a | nextval('a'::regclass)
+t | d | nextval('d'::regclass)
+u | a | nextval('a'::regclass)
+u | d | nextval('d'::regclass)
+u | e | currval('a'::regclass)
+
+query
+SELECT pg_get_serial_sequence('t', 'a'), pg_get_serial_sequence('t', 'b'), pg_get_serial_sequence('t', 'd')
+----
+pg_get_serial_sequence:text | pg_get_serial_sequence:text | pg_get_serial_sequence:text
+app.a | app.b | app.d
+
+statement ok
+ALTER TABLE t SET SCHEMA other
+
+query
+INSERT INTO other.t DEFAULT VALUES RETURNING *
+----
+a:int4 | b:int4 | c:int4 | d:int8
+3 | 2 | 2 | 3
+
+query
+INSERT INTO u DEFAULT VALUES RETURNING *
+----
+a:int4 | b:int4 | c:int4 | d:int8 | e:int4
+4 | 2 | 2 | 4 | 4
+
+query
+SELECT attrelid::regclass::text, attname::text, pg_get_expr(adbin, adrelid) FROM pg_attribute JOIN pg_attrdef ON adrelid = attrelid AND adnum = attnum WHERE attrelid IN (SELECT oid FROM pg_class WHERE relname IN ('t', 'u')) ORDER BY 1, attnum
+----
+attrelid:text | attname:text | pg_get_expr:text
+other.t | a | nextval('other.a'::regclass)
+other.t | d | nextval('other.d'::regclass)
+u | a | nextval('other.a'::regclass)
+u | d | nextval('other.d'::regclass)
+u | e | currval('other.a'::regclass)
+
+statement ok
+ALTER SCHEMA other RENAME TO other2
+
+query
+INSERT INTO other2.t DEFAULT VALUES RETURNING *
+----
+a:int4 | b:int4 | c:int4 | d:int8
+5 | 3 | 3 | 5
+
+query
+INSERT INTO u DEFAULT VALUES RETURNING *
+----
+a:int4 | b:int4 | c:int4 | d:int8 | e:int4
+6 | 3 | 3 | 6 | 6
+
+# errors
+
+statement ok
+CREATE SEQUENCE s; CREATE TABLE other2.s (i int)
+
+statement error 0A000 cannot move an owned sequence into another schema
+ALTER SEQUENCE other2.a SET SCHEMA app
+
+statement error 0A000 cannot move an owned sequence into another schema
+ALTER TABLE other2.a SET SCHEMA nope
+
+statement error 3F000 schema "nope" does not exist
+ALTER SEQUENCE s SET SCHEMA nope
+
+statement error 42P07 relation "s" already exists in schema "other2"
+ALTER SEQUENCE s SET SCHEMA other2
+
+statement error 42809 "u" is not a sequence
+ALTER SEQUENCE u SET SCHEMA other2
+
+statement error 42P01 relation "nope" does not exist
+ALTER SEQUENCE nope SET SCHEMA other2
+
+statement ok
+ALTER SEQUENCE IF EXISTS nope SET SCHEMA other2
+
+statement error 42P07 relation "u" already exists
+ALTER TABLE s RENAME TO u
+
+statement error 42P07 relation "u" already exists
+ALTER SEQUENCE s RENAME TO u
+
+statement ok
+ALTER SEQUENCE s SET SCHEMA app
+
+statement ok
+DROP TABLE u
+
+statement ok
+DROP TABLE other2.t
+
+statement ok
+DROP SCHEMA app, other2 CASCADE
+

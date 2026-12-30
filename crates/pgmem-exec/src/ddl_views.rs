@@ -1,31 +1,55 @@
 //! CREATE [OR REPLACE] VIEW, materialized views (CREATE / REFRESH), ALTER VIEW RENAME.
 
+use crate::bind::describe::Doubt;
 use crate::bind::{self, Binder, Ctx, Level, Scope};
 use crate::eval::{EvalCtx, StatementState};
-use crate::run::run;
-use crate::session::{QueryResult, SessionEnv};
+use crate::run::run_query;
+use crate::session::{Notice, QueryResult, SessionEnv};
 use pgmem_catalog::{ColumnDef, MatView, QualName, Relation, TableDef};
 use pgmem_ir as ir;
 use pgmem_storage::Txn;
-use pgmem_types::{SqlError, SqlResult, code};
+use pgmem_types::{SqlError, SqlResult, Value, code};
+use std::collections::HashMap;
 
 fn tag(t: &str) -> QueryResult {
     QueryResult { tag: t.to_owned(), ..Default::default() }
 }
 
+/// The first of `names`, from the one at `first` on, that an earlier one equals.
+fn repeated_name(names: &[String], first: usize) -> Option<&String> {
+    names.iter().enumerate().skip(first).find(|(i, n)| names[..*i].contains(n)).map(|(_, n)| n)
+}
+
 /// CREATE [OR REPLACE] VIEW. Replacing keeps the view's OID and may only add columns at the
 /// end: the existing ones keep their names and types (42P16).
-pub(crate) fn create_view(cv: &ir::CreateView, txn: &mut Txn, binder: &Binder, env: &SessionEnv) -> SqlResult<QueryResult> {
+pub(crate) fn create_view(
+    cv: &ir::CreateView,
+    txn: &mut Txn,
+    binder: &Binder,
+    env: &SessionEnv,
+    state: &StatementState,
+) -> SqlResult<QueryResult> {
     let mut def = bind::bind_create_view(binder, cv)?;
+    let becomes_temporary = !cv.temporary && crate::temp_schema::reads_temporary(&cv.query, binder.catalog);
+    if becomes_temporary {
+        let message = format!("view \"{}\" will be a temporary view", def.name);
+        state.notices.borrow_mut().push(Notice { severity: "NOTICE", code: "00000", message });
+    }
+    crate::temp_schema::check_schema(cv.temporary || becomes_temporary, &def.schema)?;
+    let existing = txn.catalog().view(&def.schema, &def.name).cloned();
+    if !(cv.or_replace && existing.is_some())
+        && let Some(name) = repeated_name(&def.columns, 0)
+    {
+        return Err(SqlError::new(code::DUPLICATE_COLUMN, format!("column \"{name}\" specified more than once")));
+    }
     let top = Level::new(Scope::default());
     crate::ownership::check_column_types(binder.catalog, env, &binder.bind_query(&cv.query, &Ctx::new(&top))?.columns)?;
-    let existing = txn.catalog().view(&def.schema, &def.name).cloned();
     match existing {
         Some(old) if cv.or_replace => {
             if def.columns.len() < old.columns.len() {
                 return Err(SqlError::new(code::INVALID_TABLE_DEFINITION, "cannot drop columns from view"));
             }
-            for (i, (old_name, (old_ty, _))) in old.columns.iter().zip(&old.column_types).enumerate() {
+            for (i, (old_name, old_type)) in old.columns.iter().zip(&old.column_types).enumerate() {
                 if def.columns[i] != *old_name {
                     return Err(SqlError::new(
                         code::INVALID_TABLE_DEFINITION,
@@ -33,14 +57,20 @@ pub(crate) fn create_view(cv: &ir::CreateView, txn: &mut Txn, binder: &Binder, e
                     )
                     .with_hint("Use ALTER VIEW ... RENAME COLUMN ... to change name of view column instead."));
                 }
-                if let Some((new_ty, _)) = def.column_types.get(i)
-                    && new_ty != old_ty
+                if let Some(new_type) = def.column_types.get(i)
+                    && new_type != old_type
                 {
+                    let name = |(ty, typmod): &(pgmem_types::Type, i32)| crate::deparse::format_type(ty, *typmod);
                     return Err(SqlError::new(
                         code::INVALID_TABLE_DEFINITION,
-                        format!("cannot change data type of view column \"{old_name}\" from {} to {}", old_ty.name(), new_ty.name()),
+                        format!("cannot change data type of view column \"{old_name}\" from {} to {}", name(old_type), name(new_type)),
                     ));
                 }
+            }
+            // The new columns are added one by one, as ALTER TABLE does.
+            if let Some(name) = repeated_name(&def.columns, old.columns.len()) {
+                let message = format!("column \"{name}\" of relation \"{}\" already exists", def.name);
+                return Err(SqlError::new(code::DUPLICATE_COLUMN, message));
             }
             def.oid = old.oid;
             let row_type = crate::catalog_views::rowtype_oid_of(def.oid);
@@ -60,20 +90,30 @@ pub(crate) fn create_view(cv: &ir::CreateView, txn: &mut Txn, binder: &Binder, e
 }
 
 /// The columns a CREATE TABLE AS / materialized view gets from its query: named by `names`
-/// first, then by the query; unknown-typed literals become text.
-fn query_columns(names: &[String], bound: &[crate::plan::OutCol]) -> SqlResult<Vec<ColumnDef>> {
+/// first, then by the query, with the `types` that `stored_column_types` gives them. `planned` when PostgreSQL
+/// takes the type modifiers from the plan.
+fn query_columns(
+    names: &[String],
+    bound: &[crate::plan::OutCol],
+    types: Vec<(pgmem_types::Type, i32)>,
+    planned: bool,
+) -> SqlResult<Vec<ColumnDef>> {
     if names.len() > bound.len() {
         return Err(SqlError::syntax("too many column names were specified"));
     }
     let mut columns: Vec<ColumnDef> = Vec::with_capacity(bound.len());
-    for (i, c) in bound.iter().enumerate() {
-        let ty = if c.ty == pgmem_types::Type::Unknown { pgmem_types::Type::Text } else { c.ty.clone() };
+    for (i, (c, (ty, typmod))) in bound.iter().zip(types).enumerate() {
         let name = names.get(i).cloned().unwrap_or_else(|| c.name.clone());
         if columns.iter().any(|x| x.name == name) {
             return Err(SqlError::new(code::DUPLICATE_COLUMN, format!("column \"{name}\" specified more than once")));
         }
         let mut col = ColumnDef::new(name, ty);
-        col.typmod = c.typmod;
+        (col.typmod, col.typmod_unknown) = match c.doubt {
+            Doubt::Planner(Some(found)) if typmod < 0 && planned => (found, false),
+            Doubt::Planner(None) => (typmod, typmod < 0 && planned),
+            Doubt::Parser => (typmod, typmod < 0),
+            _ => (typmod, false),
+        };
         columns.push(col);
     }
     Ok(columns)
@@ -97,17 +137,27 @@ fn create_from_query(
     let schema = binder.catalog.creation_schema(name)?;
     let base = name.base().to_owned();
     let top = Level::new(Scope::default());
-    let bound = binder.bind_query(query, &Ctx::new(&top))?;
-    let columns = query_columns(names, &bound.columns)?;
+    let bound = binder.bind_query(query, &binder.statement_ctx(&top))?;
+    if matview && let Some(name) = binder.transition_read.borrow().as_ref() {
+        return Err(SqlError::feature_not_supported(format!("transition table \"{name}\" cannot be referenced in a persistent object")));
+    }
+    if matview && crate::temp_schema::reads_temporary(query, binder.catalog) {
+        return Err(SqlError::feature_not_supported("materialized views must not use temporary tables or views"));
+    }
+    let search_path = binder.catalog.resolved_search_path();
+    let mut stored = query.clone();
+    crate::fielddeps::expand_statement_stars(binder.catalog, &mut stored);
+    // A transition table hides a table of its name.
+    crate::usertypes::store_relations_except(&mut stored, binder.catalog, crate::transition::is_visible);
+    let from_plan = with_data && !matview;
+    let types = bind::stored_column_types(binder.catalog, &stored, &search_path, &bound.columns, &binder.transitions);
+    let columns = query_columns(names, &bound.columns, types, from_plan)?;
     crate::ownership::check_column_types(binder.catalog, env, &bound.columns)?;
-    let rows = if with_data { run(&bound.rel, &EvalCtx::new(txn, &[], env, state))? } else { Vec::new() };
+    let rows = if with_data { run_query(bound.rel, &EvalCtx::new(txn, &[], env, state))? } else { Vec::new() };
     let oid = txn.catalog_mut().alloc_oid();
     let matview = if matview {
-        let search_path = binder.catalog.resolved_search_path();
-        let columns_seen = crate::catalog_views::columns_seen(binder.catalog, query, &search_path);
-        let mut query = query.clone();
-        let constants = crate::enum_labels::store_reg_constants(binder.catalog, &mut query)?;
-        Some(Box::new(MatView { query, constants, search_path, columns_seen, populated: with_data }))
+        let constants = crate::enum_labels::store_reg_constants(binder.catalog, &mut stored)?;
+        Some(Box::new(MatView { query: stored, constants, search_path, populated: with_data }))
     } else {
         None
     };
@@ -120,6 +170,7 @@ fn create_from_query(
         constraints: Vec::new(),
         indexes: Vec::new(),
         matview,
+        of_type: None,
         unlogged,
         replident: 'd',
         reloptions,
@@ -170,7 +221,7 @@ pub(crate) fn create_table_as(
         if ct.if_not_exists {
             return Ok(QueryResult {
                 tag: "CREATE TABLE AS".into(),
-                notices: vec![crate::session::Notice { severity: "NOTICE", code: "00000", message: format!("{msg}, skipping") }],
+                notices: vec![Notice { severity: "NOTICE", code: code::DUPLICATE_TABLE, message: format!("{msg}, skipping") }],
                 ..Default::default()
             });
         }
@@ -192,6 +243,34 @@ pub(crate) fn create_table_as(
         state,
     )?;
     Ok(tag(&if with_data { format!("SELECT {n}") } else { "CREATE TABLE AS".to_owned() }))
+}
+
+/// What `REFRESH ... CONCURRENTLY` does (`refresh_by_match_merge`): deletes the rows that are not in `rows`
+/// and inserts those that are new, so older snapshots keep the ones they see.
+fn replace_different_rows(txn: &mut Txn, matview: pgmem_catalog::Oid, rows: Vec<Vec<Value>>) {
+    let key = |row: &[Value]| row.iter().map(Value::group_key).collect::<Vec<_>>();
+    let mut stored: HashMap<_, Vec<(u64, Vec<Value>)>> = HashMap::new();
+    for (id, row) in txn.scan_latest(matview) {
+        stored.entry(key(&row)).or_default().push((id, row));
+    }
+    let mut new = Vec::new();
+    for row in rows {
+        // Rows are equal as images: `1.0` and `1.00` differ, and so do `0` and `-0`, so the new one is stored. A NaN is equal to itself,
+        // as in the image comparison PostgreSQL makes. `Value`'s `==` answers otherwise for floats (also inside an array or a record);
+        // the debug text tells `0.0` from `-0.0` and is the same for every NaN.
+        let image = format!("{row:?}");
+        let same_row = |r: &Vec<Value>| format!("{r:?}") == image;
+        let same = stored.get_mut(&key(&row)).and_then(|of| Some(of.swap_remove(of.iter().position(|(_, r)| same_row(r))?)));
+        if same.is_none() {
+            new.push(row);
+        }
+    }
+    for (id, _) in stored.into_values().flatten() {
+        txn.delete(matview, id);
+    }
+    for row in new {
+        txn.insert(matview, row);
+    }
 }
 
 /// REFRESH MATERIALIZED VIEW [CONCURRENTLY] name [WITH [NO] DATA].
@@ -227,16 +306,19 @@ pub(crate) fn refresh_matview(
         // The query runs as the materialized view's owner, under the owner's policies.
         binder.set_rls(crate::rls::RlsUser::from_env(&catalog, env).as_owner_of(&catalog, def.oid));
         let top = Level::new(Scope::default());
-        let bound = pgmem_types::context::with_search_path(&mv.search_path, || {
-            binder.binding_stored_rules(|| binder.bind_query(&mv.query, &Ctx::new(&top)))
-        })?;
-        run(&bound.rel, &EvalCtx::new(txn, &[], env, state))?
+        let bound = pgmem_types::context::with_search_path(&mv.search_path, || binder.bind_query(&mv.query, &Ctx::new(&top)))?;
+        run_query(bound.rel, &EvalCtx::new(txn, &[], env, state))?
     } else {
         Vec::new()
     };
-    txn.truncate(def.oid);
-    for row in rows {
-        txn.insert(def.oid, row);
+    if concurrently {
+        replace_different_rows(txn, def.oid, rows);
+    } else {
+        txn.truncate(def.oid);
+        for row in rows {
+            txn.insert(def.oid, row);
+        }
+        crate::scan_counts::copied(txn, &def, false);
     }
     let mut new_def = (*def).clone();
     new_def.matview = Some(Box::new(MatView { populated: with_data, ..*mv }));
@@ -257,7 +339,7 @@ pub(crate) fn rename_view(
     match rel {
         None if if_exists => Ok(QueryResult {
             tag: what.into(),
-            notices: vec![crate::session::Notice {
+            notices: vec![Notice {
                 severity: "NOTICE",
                 code: "00000",
                 message: format!("relation \"{}\" does not exist, skipping", name.base()),
@@ -269,6 +351,7 @@ pub(crate) fn rename_view(
             if txn.catalog().relation(&v.schema, new_name).is_some() {
                 return Err(SqlError::new(code::DUPLICATE_TABLE, format!("relation \"{new_name}\" already exists")));
             }
+            txn.catalog().ensure_type_name_free(&v.schema, new_name)?;
             let mut def = (*v).clone();
             def.name = new_name.to_owned();
             crate::rls::rename_relation(txn.catalog_mut(), def.oid, new_name);
@@ -281,6 +364,7 @@ pub(crate) fn rename_view(
             if txn.catalog().relation(&t.schema, new_name).is_some() {
                 return Err(SqlError::new(code::DUPLICATE_TABLE, format!("relation \"{new_name}\" already exists")));
             }
+            txn.catalog().ensure_type_name_free(&t.schema, new_name)?;
             let old = t.qualified();
             let mut def = (*t).clone();
             def.name = new_name.to_owned();

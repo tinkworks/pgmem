@@ -3,6 +3,7 @@
 //! cluster-wide on PostgreSQL: names are unique to this module and dropped at the end.
 
 use crate::support::{expect_code, message, setup, texts};
+use std::sync::{Arc, Mutex};
 
 fn rows(c: &mut postgres::Client, sql: &str) -> Vec<Vec<String>> {
     texts(c, sql).into_iter().map(|r| r.into_iter().map(|v| v.unwrap_or_else(|| "NULL".into())).collect()).collect()
@@ -1844,4 +1845,105 @@ fn cast_ownership_error_precedence() {
     c.batch_execute("DROP CAST IF EXISTS (int AS pg_catalog.nosuch)").expect("missing target type skips");
     c.batch_execute("RESET ROLE; RESET search_path; DROP SCHEMA itcp CASCADE").expect("cleanup");
     drop_test_roles(&mut c, CAST_PRECEDENCE_ROLES);
+}
+
+const GRANT_OPTION_ROLES: &[&str] = &["itgo_m", "itgo_g", "itgo_r", "itgo_own"];
+
+/// The warnings of a GRANT or REVOKE by a role that may not grant every privilege it names (#688).
+/// The corpus (`session/grant_options.slt`) has the errors and the ACLs; it records no warnings.
+#[test]
+fn grant_and_revoke_warn_without_grant_option() {
+    let (db, mut c) = setup();
+    drop_test_roles(&mut c, GRANT_OPTION_ROLES);
+    c.batch_execute(
+        "CREATE ROLE itgo_own; CREATE ROLE itgo_r LOGIN; CREATE ROLE itgo_g; CREATE ROLE itgo_m; GRANT itgo_g TO itgo_m;
+         CREATE TABLE t (a int, b int); CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'select 1';
+         ALTER TABLE t OWNER TO itgo_own; ALTER FUNCTION f() OWNER TO itgo_own;
+         GRANT SELECT ON t TO itgo_r;
+         GRANT SELECT, INSERT ON t TO itgo_g WITH GRANT OPTION",
+    )
+    .expect("setup");
+    let notices = Arc::new(Mutex::new(Vec::new()));
+    let connect = |user: Option<&str>| {
+        let mut cfg: postgres::Config = db.conninfo().parse().expect("conninfo");
+        if let Some(user) = user {
+            cfg.user(user);
+        }
+        let sink = Arc::clone(&notices);
+        cfg.notice_callback(move |n| sink.lock().expect("notices").push((n.code().code().to_owned(), n.message().to_owned())));
+        cfg.connect(postgres::NoTls).expect("connect")
+    };
+    let run = |c: &mut postgres::Client, sql: &str, code: &str, want: &[&str]| {
+        c.batch_execute(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        let got = std::mem::take(&mut *notices.lock().expect("notices"));
+        let want: Vec<(String, String)> = want.iter().map(|m| (code.to_owned(), (*m).to_owned())).collect();
+        assert_eq!(got, want, "{sql}");
+    };
+    // The session user is no superuser either: it does not own what initdb made.
+    let mut direct = connect(Some("itgo_r"));
+    let mut check = |sql: &str, code: &str, want: &[&str]| run(&mut direct, sql, code, want);
+    check("GRANT SELECT ON t TO itgo_m", "01007", &["no privileges were granted for \"t\""]);
+    check("GRANT ALL ON t TO itgo_m", "01007", &["no privileges were granted for \"t\""]);
+    check("GRANT EXECUTE ON FUNCTION f() TO itgo_m", "01007", &["no privileges were granted for \"f\""]);
+    check("GRANT USAGE ON TYPE int4 TO itgo_m", "01007", &["no privileges were granted for \"int4\""]);
+    check("GRANT USAGE ON SCHEMA pg_catalog TO itgo_m", "01007", &["no privileges were granted for \"pg_catalog\""]);
+    check("REVOKE DELETE ON t FROM itgo_m", "01006", &["no privileges could be revoked for \"t\""]);
+    let columns = ["tableoid", "cmax", "xmax", "cmin", "xmin", "ctid", "a", "b"];
+    let revoked: Vec<String> = std::iter::once("no privileges could be revoked for \"t\"".to_owned())
+        .chain(columns.iter().map(|c| format!("no privileges could be revoked for column \"{c}\" of relation \"t\"")))
+        .collect();
+    check("REVOKE SELECT ON t FROM itgo_m", "01006", &revoked.iter().map(String::as_str).collect::<Vec<_>>());
+    check("GRANT SELECT (b) ON t TO itgo_m", "01007", &["no privileges were granted for column \"b\" of relation \"t\""]);
+    // Some of the privileges; ALL means those the role may grant.
+    let mut other = connect(None);
+    let mut check = |sql: &str, code: &str, want: &[&str]| run(&mut other, sql, code, want);
+    check("SET ROLE itgo_m", "", &[]);
+    check("GRANT SELECT, DELETE ON t TO itgo_r", "01007", &["not all privileges were granted for \"t\""]);
+    check("GRANT SELECT (a), UPDATE (a) ON t TO itgo_r", "01007", &["not all privileges were granted for column \"a\" of relation \"t\""]);
+    check("REVOKE INSERT, DELETE ON t FROM itgo_r", "01006", &["not all privileges could be revoked for \"t\""]);
+    check("GRANT ALL ON t TO itgo_r", "01007", &[]);
+    check("GRANT ALL (a) ON t TO itgo_r", "01007", &[]);
+    check("RESET ROLE; GRANT ALL ON t TO itgo_r", "01007", &[]);
+    drop((direct, other));
+    c.batch_execute("DROP TABLE t; DROP FUNCTION f()").expect("drop");
+    drop_test_roles(&mut c, GRANT_OPTION_ROLES);
+}
+
+const DATABASE_OWNER_ROLES: &[&str] = &["itdo_owner", "itdo_r"];
+
+/// The owner of the database may grant on the schema `public`, not on the system schemas, which are
+/// the bootstrap superuser's.
+#[test]
+fn database_owner_does_not_grant_on_system_schemas() {
+    let (db, mut c) = setup();
+    drop_test_roles(&mut c, DATABASE_OWNER_ROLES);
+    let dbname = rows(&mut c, "SELECT current_database()").remove(0).remove(0);
+    c.batch_execute(&format!("CREATE ROLE itdo_owner LOGIN; CREATE ROLE itdo_r; ALTER DATABASE \"{dbname}\" OWNER TO itdo_owner"))
+        .expect("setup");
+    let acls = "SELECT nspname, nspacl::text FROM pg_namespace WHERE nspname IN ('pg_catalog', 'information_schema') ORDER BY 1";
+    let before = rows(&mut c, acls);
+    let notices = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&notices);
+    let mut cfg: postgres::Config = db.conninfo().parse().expect("conninfo");
+    cfg.user("itdo_owner");
+    cfg.notice_callback(move |n| sink.lock().expect("notices").push((n.code().code().to_owned(), n.message().to_owned())));
+    let mut owner = cfg.connect(postgres::NoTls).expect("connect");
+    let mut run = |sql: &str| {
+        owner.batch_execute(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        std::mem::take(&mut *notices.lock().expect("notices"))
+    };
+    for schema in ["pg_catalog", "information_schema"] {
+        let granted = ("01007".to_owned(), format!("no privileges were granted for \"{schema}\""));
+        let revoked = ("01006".to_owned(), format!("no privileges could be revoked for \"{schema}\""));
+        assert_eq!(run(&format!("GRANT CREATE ON SCHEMA {schema} TO itdo_r")), [granted]);
+        assert_eq!(run(&format!("REVOKE USAGE ON SCHEMA {schema} FROM PUBLIC")), [revoked]);
+    }
+    assert_eq!(run("GRANT CREATE ON SCHEMA public TO itdo_r"), []);
+    drop(owner);
+    assert_eq!(rows(&mut c, "SELECT has_schema_privilege('itdo_r', 'public', 'CREATE')"), [["t"]]);
+    assert_eq!(rows(&mut c, "SELECT has_schema_privilege('itdo_r', 'pg_catalog', 'CREATE')"), [["f"]]);
+    assert_eq!(rows(&mut c, "SELECT has_schema_privilege('itdo_r', 'information_schema', 'USAGE')"), [["t"]]);
+    assert_eq!(rows(&mut c, acls), before);
+    c.batch_execute(&format!("ALTER DATABASE \"{dbname}\" OWNER TO CURRENT_USER")).expect("owner back");
+    drop_test_roles(&mut c, DATABASE_OWNER_ROLES);
 }

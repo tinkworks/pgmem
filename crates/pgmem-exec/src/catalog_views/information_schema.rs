@@ -1,14 +1,18 @@
-//! `information_schema` views. Their domain types report as their base types
-//! (`sql_identifier` → name, `cardinal_number` → int4, `character_data` / `yes_or_no` →
-//! varchar, `time_stamp` → timestamptz), as they do in RowDescription.
+//! `information_schema` views. The specs have the base types of their columns (`sql_identifier` → name,
+//! `cardinal_number` → int4, `character_data` / `yes_or_no` → varchar, `time_stamp` → timestamptz), which
+//! RowDescription has too; `column_types` gives a query the domains.
 
+use super::builtin::SystemColumn;
 use super::model::{self, Att, Con, Model, fk_action_rule};
 use super::{Def, Spec, int4, name, snapshot, txt, yes_no};
 use crate::eval::EvalCtx;
 use crate::funcs::string::quote_ident;
 use crate::plan::Row;
 use pgmem_catalog::{ConstraintKind, Identity, TableDef, ViewDef};
+use pgmem_types::datetime::IntervalRange;
+use pgmem_types::usertype::UserKind;
 use pgmem_types::{SqlResult, Type, Value};
+use std::sync::OnceLock;
 
 const ID: &str = "name";
 const CARD: &str = "int4";
@@ -26,7 +30,7 @@ const COLUMNS: &str = "table_catalog:name, table_schema:name, table_name:name, c
     collation_schema:name, collation_name:name, domain_catalog:name, domain_schema:name, domain_name:name, udt_catalog:name, \
     udt_schema:name, udt_name:name, scope_catalog:name, scope_schema:name, scope_name:name, maximum_cardinality:int4, \
     dtd_identifier:name, is_self_referencing:varchar=NO, is_identity:varchar=NO, identity_generation:varchar, identity_start:varchar, \
-    identity_increment:varchar, identity_maximum:varchar, identity_minimum:varchar, identity_cycle:varchar, \
+    identity_increment:varchar, identity_maximum:varchar, identity_minimum:varchar, identity_cycle:varchar=NO, \
     is_generated:varchar=NEVER, generation_expression:varchar, is_updatable:varchar";
 const TABLE_CONSTRAINTS: &str = "constraint_catalog:name, constraint_schema:name, constraint_name:name, table_catalog:name, \
     table_schema:name, table_name:name, constraint_type:varchar, is_deferrable:varchar=NO, initially_deferred:varchar=NO, \
@@ -288,22 +292,39 @@ fn view_updatable(catalog: &pgmem_catalog::Catalog, v: &ViewDef) -> bool {
 fn tables(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let m = snapshot(ctx);
     let s = Spec::parse(TABLES);
-    let row = |schema: &str, n: &str, kind: &str, insertable: bool| {
-        s.row(vec![
+    let row = |schema: &str, n: &str, kind: &str, insertable: bool, of_type: Option<u32>| {
+        let mut vals = vec![
             ("table_catalog", catalog_name(ctx)),
             ("table_schema", name(schema)),
             ("table_name", name(n)),
             ("table_type", txt(kind)),
             ("is_insertable_into", yes_no(insertable)),
-        ])
+        ];
+        if let Some(t) = of_type.and_then(|o| m.catalog.type_by_oid(o)) {
+            vals.extend([
+                ("user_defined_type_catalog", catalog_name(ctx)),
+                ("user_defined_type_schema", name(&t.schema)),
+                ("user_defined_type_name", name(&t.name)),
+                ("is_typed", yes_no(true)),
+            ]);
+        }
+        s.row(vals)
     };
     let mut rows: Vec<Row> = m
         .tables()
         .into_iter()
         .filter(|t| t.matview.is_none())
-        .map(|t| row(&t.schema, &t.name, if t.schema.starts_with("pg_temp_") { "LOCAL TEMPORARY" } else { "BASE TABLE" }, true))
+        .map(|t| row(&t.schema, &t.name, if t.schema.starts_with("pg_temp_") { "LOCAL TEMPORARY" } else { "BASE TABLE" }, true, t.of_type))
         .collect();
-    rows.extend(m.views().into_iter().map(|v| row(&v.schema, &v.name, "VIEW", view_updatable(m.catalog, v))));
+    rows.extend(m.views().into_iter().map(|v| {
+        row(
+            &v.schema,
+            &v.name,
+            if v.schema.starts_with("pg_temp_") { "LOCAL TEMPORARY" } else { "VIEW" },
+            view_updatable(m.catalog, v),
+            None,
+        )
+    }));
     Ok(rows)
 }
 
@@ -387,17 +408,22 @@ fn type_columns(ty: &Type, typmod: i32, catalog: &Value) -> Vec<(&'static str, V
             }
         }
         Type::Date => out.push(("datetime_precision", n(0))),
-        Type::Time | Type::TimeTz | Type::Timestamp | Type::Timestamptz | Type::Interval => {
+        Type::Interval => {
+            let (fields, precision) = IntervalRange::of_typmod(typmod);
+            out.push(("datetime_precision", n(if precision == IntervalRange::FULL_PRECISION { 6 } else { i64::from(precision) })));
+            let name = crate::funcs::catalog::with_typmod(ty, typmod);
+            if fields != IntervalRange::FULL
+                && let Some((_, fields)) = name.split_once(' ')
+            {
+                out.push(("interval_type", txt(fields.to_ascii_uppercase())));
+            }
+        }
+        Type::Time | Type::TimeTz | Type::Timestamp | Type::Timestamptz => {
             out.push(("datetime_precision", n(if typmod >= 0 { i64::from(typmod) } else { 6 })));
         }
         _ => {}
     }
     out
-}
-
-/// The sequence behind an identity column.
-fn identity_sequence<'a>(m: &Model<'a>, t: &TableDef, column: &str) -> Option<&'a pgmem_catalog::SequenceDef> {
-    m.sequences().into_iter().find(|s| s.schema == t.schema && s.owned_by.as_ref().is_some_and(|(tn, cn)| *tn == t.name && cn == column))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -431,7 +457,7 @@ fn column_row(ctx: &EvalCtx, m: &Model, s: &Spec, schema: &str, rel: &str, table
         if let Some(id) = c.identity {
             vals.push(("is_identity", txt("YES")));
             vals.push(("identity_generation", txt(if id == Identity::Always { "ALWAYS" } else { "BY DEFAULT" })));
-            if let Some(seq) = identity_sequence(m, t, &c.name) {
+            if let Some(seq) = m.catalog.identity_sequence(t, &c.name) {
                 vals.extend([
                     ("identity_start", txt(seq.start.to_string())),
                     ("identity_increment", txt(seq.increment.to_string())),
@@ -445,10 +471,79 @@ fn column_row(ctx: &EvalCtx, m: &Model, s: &Spec, schema: &str, rel: &str, table
     s.row(vals)
 }
 
+/// The columns of pg_catalog and information_schema, whose rows differ between databases only in the
+/// database's name: it goes where the `*_catalog` columns are not NULL.
+fn system_column_rows(s: &Spec, database: &Value) -> Vec<Row> {
+    static ROWS: OnceLock<(Vec<Row>, Vec<usize>)> = OnceLock::new();
+    let (rows, named) = ROWS.get_or_init(|| {
+        let mut rows = Vec::new();
+        for t in super::system_row_types() {
+            let UserKind::Composite { relid, .. } = &t.kind else { continue };
+            for (i, c) in super::builtin::system_columns(*relid).iter().enumerate() {
+                rows.push(system_column_row(s, &t.schema, &t.name, i + 1, c));
+            }
+        }
+        let catalogs = ["table_catalog", "collation_catalog", "domain_catalog", "udt_catalog"];
+        (rows, catalogs.iter().filter_map(|c| s.position(c)).collect())
+    });
+    let mut rows = rows.clone();
+    for row in &mut rows {
+        for &i in named {
+            if !row[i].is_null() {
+                row[i] = database.clone();
+            }
+        }
+    }
+    rows
+}
+
+/// A row of [`system_column_rows`]: `columns` of the view as PostgreSQL computes it.
+fn system_column_row(s: &Spec, schema: &str, relation: &str, attnum: usize, c: &SystemColumn) -> Row {
+    let database = name("");
+    // The only views that are automatically updatable, and their columns that are.
+    let updatable = c.stored
+        || matches!((relation, c.name), ("pg_group", "groname" | "grosysid") | ("pg_stat_database_conflicts", "datid" | "datname"));
+    let mut vals = vec![
+        ("table_catalog", database.clone()),
+        ("table_schema", name(schema)),
+        ("table_name", name(relation)),
+        ("column_name", name(c.name)),
+        ("ordinal_position", int4(i64::try_from(attnum).unwrap_or(0))),
+        ("is_nullable", yes_no(!c.not_null)),
+        ("udt_catalog", database.clone()),
+        ("dtd_identifier", name(&attnum.to_string())),
+        ("is_updatable", yes_no(updatable)),
+    ];
+    let declared = super::pg_catalog::builtin_type(c.type_oid);
+    let domain = declared.and_then(super::pg_catalog::BuiltinType::domain_base);
+    let (ty, typmod) = domain.map_or((declared, -1), |(base, typmod)| (Some(base), typmod));
+    let type_oid = ty.map_or(c.type_oid, super::pg_catalog::BuiltinType::oid);
+    // The lengths and precisions of the types that have them, which pgmem models.
+    if let Some(t) = Type::from_oid(type_oid).filter(|t| t.oid() == type_oid) {
+        vals.extend(type_columns(&t, typmod, &database));
+    }
+    let type_name = |o: u32| super::builtin_type_name(|oid, _| oid == o).map_or(("", ""), |(_, typname, formatted)| (typname, formatted));
+    let (typname, formatted) = type_name(type_oid);
+    // The array of a row type is the only type without a `BuiltinType`.
+    let data_type = if ty.is_none_or(super::pg_catalog::BuiltinType::is_array) { "ARRAY" } else { formatted };
+    vals.extend([("data_type", txt(data_type)), ("udt_schema", name("pg_catalog")), ("udt_name", name(typname))]);
+    if domain.is_some() {
+        vals.extend([
+            ("domain_catalog", database.clone()),
+            ("domain_schema", name("information_schema")),
+            ("domain_name", name(type_name(c.type_oid).0)),
+        ]);
+    }
+    if c.collation == crate::bind::ddl::C_COLLATION {
+        vals.extend([("collation_catalog", database), ("collation_schema", name("pg_catalog")), ("collation_name", name("C"))]);
+    }
+    s.row(vals)
+}
+
 fn columns(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let m = snapshot(ctx);
     let s = Spec::parse(COLUMNS);
-    let mut rows = Vec::new();
+    let mut rows = system_column_rows(&s, &catalog_name(ctx));
     for t in m.tables().into_iter().filter(|t| t.matview.is_none()) {
         for a in Model::table_atts(t).iter().filter(|a| !a.dropped) {
             rows.push(column_row(ctx, &m, &s, &t.schema, &t.name, Some(t), a, true));
@@ -661,14 +756,9 @@ fn sequences(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let m = snapshot(ctx);
     let s = Spec::parse(SEQUENCES);
     // Identity columns' sequences are internal and not listed.
-    let identity = |seq: &pgmem_catalog::SequenceDef| {
-        seq.owned_by
-            .as_ref()
-            .is_some_and(|(t, c)| m.catalog.table(&seq.schema, t).and_then(|t| t.column(c)).is_some_and(|c| c.identity.is_some()))
-    };
     Ok(m.sequences()
         .into_iter()
-        .filter(|seq| !identity(seq))
+        .filter(|seq| !seq.identity)
         .map(|seq| {
             let ty = model::sequence_type(seq);
             let bits = match ty {

@@ -6,6 +6,7 @@
 //! local (Postgres sets `attislocal` / `conislocal` false on CREATE ... PARTITION OF and ATTACH
 //! PARTITION alike, and DETACH makes them local again).
 
+use crate::map::unlike;
 use crate::{Catalog, Constraint, ConstraintKind, Oid, TableDef};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -178,6 +179,16 @@ impl Catalog {
     /// `pg_class.relhassubclass` for regular inheritance and for partitioned indexes.
     pub fn had_inherit_children(&self, table: Oid) -> bool {
         self.inheritance.had_children.contains(&table)
+    }
+
+    /// The tables with inheritance children or partitions that had none in `before`.
+    pub(crate) fn new_parents(&self, before: &Catalog) -> Vec<Oid> {
+        let mut out: Vec<Oid> = self.inheritance.had_children.difference(&before.inheritance.had_children).copied().collect();
+        let attached = unlike(&self.partition_bounds, &before.partition_bounds, |a, b| a.parent == b.parent);
+        let parents: BTreeSet<Oid> = attached.map(|(_, p)| p.parent).collect();
+        let had = |t: &Oid| before.partition_bounds.values().any(|p| p.parent == *t);
+        out.extend(parents.into_iter().filter(|t| !had(t)));
+        out
     }
 
     /// A partition and its parent table.

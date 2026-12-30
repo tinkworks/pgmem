@@ -3,13 +3,14 @@
 use crate::bind::{self, Binder, Ctx, Level, Scope};
 use crate::eval::StatementState;
 use crate::plan::{OutCol, Row};
+use crate::triggers::Deferred;
 use pgmem_catalog::{Catalog, ConstraintKind, Oid, Relation, SchemaDef, SequenceDef};
 use pgmem_ir::{self as ir, Statement, TransactionStmt};
 use pgmem_storage::activity::{BackendActivity, BackendState};
 use pgmem_storage::locks::TableLockMode;
-use pgmem_storage::{Database, Isolation, Txn, WaitLimits};
+use pgmem_storage::{Database, Ending, Isolation, Txn, WaitLimits};
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -67,6 +68,8 @@ pub struct SessionEnv {
     pub stmt_start: i64,
     pub clock: Arc<dyn Clock>,
     pub user: String,
+    /// The names the bootstrap superuser logged in with ([`Database::superuser_logins`]).
+    pub superuser_logins: Arc<BTreeSet<String>>,
     pub database: String,
     pub settings: BTreeMap<String, String>,
     /// What RESET restores, where it differs from the built-in default: see
@@ -80,6 +83,8 @@ pub struct SessionEnv {
     pub objects: Arc<SessionObjects>,
     /// SET CONSTRAINTS state of the current transaction.
     pub constraint_modes: Arc<ConstraintModes>,
+    /// The tables the transaction's deferred triggers have yet to fire for.
+    pub pending_tables: Arc<HashSet<Oid>>,
     /// While a SECURITY DEFINER function runs: its owner, the current user for the call
     /// (session_user and the `role` setting are unchanged).
     pub security_definer: Option<String>,
@@ -101,6 +106,11 @@ impl ConstraintModes {
     pub fn deferred(&self, c: &pgmem_catalog::Constraint) -> bool {
         c.deferrable && self.by_oid.get(&c.oid).copied().or(self.all).unwrap_or(c.initially_deferred)
     }
+
+    /// Whether constraint trigger `t` fires at commit rather than at the end of the statement.
+    pub fn defers_trigger(&self, t: &pgmem_catalog::TriggerDef) -> bool {
+        t.deferrable && self.by_oid.get(&t.constraint).copied().or(self.all).unwrap_or(t.initially_deferred)
+    }
 }
 
 impl SessionEnv {
@@ -117,6 +127,7 @@ impl SessionEnv {
             stmt_start: now,
             clock,
             user: "pgmem".into(),
+            superuser_logins: Arc::default(),
             database: "pgmem".into(),
             settings: default_settings(),
             session_defaults: Arc::default(),
@@ -126,6 +137,7 @@ impl SessionEnv {
             lastval: None,
             objects: Arc::default(),
             constraint_modes: Arc::default(),
+            pending_tables: Arc::default(),
             security_definer: None,
             server_addr: None,
             client_addr: None,
@@ -162,6 +174,7 @@ pub fn default_settings() -> BTreeMap<String, String> {
         ("datestyle", "ISO, MDY"),
         // What initdb writes for an English locale, as in the postgres Docker image.
         ("default_text_search_config", "pg_catalog.english"),
+        ("default_transaction_deferrable", "off"),
         ("default_transaction_isolation", "read committed"),
         ("default_transaction_read_only", "off"),
         ("extra_float_digits", "1"),
@@ -181,6 +194,7 @@ pub fn default_settings() -> BTreeMap<String, String> {
         ("lock_timeout", "0"),
         ("idle_in_transaction_session_timeout", "0"),
         ("timezone", "UTC"),
+        ("transaction_deferrable", "off"),
         ("transaction_isolation", "read committed"),
         ("transaction_read_only", "off"),
         ("row_security", "on"),
@@ -278,6 +292,9 @@ pub struct Session {
     txn_start: i64,
     /// Running an implicit multi-statement block from a simple Query message.
     implicit_block: bool,
+    /// Running a simple Query message of several statements: those outside an explicit block
+    /// share an implicit one.
+    batch: bool,
     currval: HashMap<Oid, i64>,
     lastval: Option<i64>,
     pub backend_pid: i32,
@@ -286,6 +303,8 @@ pub struct Session {
     pub can_wait: bool,
     /// The text of the statement the client sent last, for `pg_stat_activity.query`.
     query_text: String,
+    /// `idle_in_transaction_session_timeout` counts.
+    idle_timer: bool,
     /// The connection's local and remote TCP addresses (`None` for in-process sessions).
     pub server_addr: Option<std::net::SocketAddr>,
     pub client_addr: Option<std::net::SocketAddr>,
@@ -316,8 +335,9 @@ pub struct Session {
     txn_read_only: bool,
     /// SET CONSTRAINTS of the current transaction.
     constraint_modes: ConstraintModes,
-    /// Deferred constraint checks owed at commit: (table OID, constraint name).
-    pending_checks: Vec<(Oid, String)>,
+    /// Deferred constraint checks and constraint triggers owed at commit, in the order they
+    /// were queued.
+    pending: Vec<Deferred>,
     /// Temporary tables created `ON COMMIT DELETE ROWS` / `ON COMMIT DROP`.
     on_commit: Vec<(Oid, ir::OnCommit)>,
     /// The data of a COPY FROM STDIN being finished (`copy_from`), or the client's CopyFail
@@ -337,6 +357,9 @@ struct Mark {
     listens: usize,
     notifies: usize,
     read_only: bool,
+    /// What was owed at commit, and the SET CONSTRAINTS in effect.
+    pending: Vec<Deferred>,
+    constraint_modes: ConstraintModes,
 }
 
 /// How many times a READ COMMITTED statement is rerun after concurrent changes before it
@@ -381,7 +404,12 @@ fn record_database_owner(db: &Arc<Database>, name: &str, owner: Option<&str>) ->
 
 impl Session {
     pub fn new(db: Arc<Database>, clock: Arc<dyn Clock>, user: &str, database: &str, backend_pid: i32) -> Session {
-        db.session_started();
+        db.session_started(backend_pid);
+        db.set_definition_check(crate::rebind::still_valid);
+        db.set_schema_rename(crate::ddl::rename_schema);
+        db.set_function_rename(crate::body_moves::rename_functions);
+        db.set_type_names(crate::follow_names::follow_type_names);
+        db.set_row_reshape(crate::rowtype_deps::reshape);
         let mut settings = default_settings();
         settings.insert("session_authorization".into(), user.to_owned());
         let now = clock.now_micros();
@@ -411,6 +439,7 @@ impl Session {
             status: TxStatus::Idle,
             txn_start: 0,
             implicit_block: false,
+            batch: false,
             currval: HashMap::new(),
             lastval: None,
             backend_pid,
@@ -430,13 +459,14 @@ impl Session {
             keep_on_error: false,
             txn_read_only: false,
             constraint_modes: ConstraintModes::default(),
-            pending_checks: Vec::new(),
+            pending: Vec::new(),
             on_commit: Vec::new(),
             copy_data: None,
             copy_rows: None,
             pending_notices: Vec::new(),
             can_wait: true,
             query_text: String::new(),
+            idle_timer: false,
         };
         session.publish_activity(BackendState::Idle, None);
         session
@@ -480,6 +510,7 @@ impl Session {
     /// Publishes that the session waits for the client: idle, in a transaction, or in a
     /// failed one, as the status it reports in ReadyForQuery says.
     pub fn publish_idle(&self) {
+        self.db.statement_ended(self.backend_pid);
         self.publish_activity(
             match self.status {
                 TxStatus::Idle => BackendState::Idle,
@@ -492,6 +523,41 @@ impl Session {
 
     pub fn status(&self) -> TxStatus {
         self.status
+    }
+
+    /// Why this session must end, if it must: the caller tells the client and drops the session.
+    /// No statement runs any more.
+    pub fn ending(&self) -> Option<Ending> {
+        self.db.ending(self.backend_pid).or_else(|| self.db.is_dropped().then_some(Ending::Administrator))
+    }
+
+    /// The session waits for its client's next message: `idle_in_transaction_session_timeout`
+    /// counts from here until [`Session::client_sent`], in a failed transaction too.
+    pub fn wait_for_client(&mut self) {
+        if self.status == TxStatus::Idle {
+            return;
+        }
+        if let Some(timeout) = self.timeout("idle_in_transaction_session_timeout") {
+            self.db.start_idle_timer(self.backend_pid, timeout);
+            self.idle_timer = true;
+        }
+    }
+
+    /// The client sent a message.
+    pub fn client_sent(&mut self) {
+        if std::mem::take(&mut self.idle_timer) {
+            self.db.stop_idle_timer(self.backend_pid);
+        }
+    }
+
+    /// Ends the session as a disconnect does: rolls back, releases its locks and drops its temporary
+    /// objects.
+    pub fn end(&mut self) {
+        self.txn = None;
+        self.status = TxStatus::Idle;
+        self.unregister_listener();
+        self.drop_temp_objects();
+        self.db.activity().remove(self.backend_pid);
     }
 
     /// Notices raised by the statement that just failed, in order. The wire protocol and the
@@ -510,6 +576,7 @@ impl Session {
             stmt_start: self.clock.now_micros(),
             clock: Arc::clone(&self.clock),
             user: self.user.clone(),
+            superuser_logins: self.db.superuser_logins(),
             database: self.database.clone(),
             settings: self.settings.clone(),
             session_defaults: Arc::clone(&self.session_defaults),
@@ -519,6 +586,7 @@ impl Session {
             lastval: self.lastval,
             objects: self.objects(),
             constraint_modes: Arc::new(self.constraint_modes.clone()),
+            pending_tables: Arc::new(self.pending_tables()),
             security_definer: None,
             server_addr: self.server_addr,
             client_addr: self.client_addr,
@@ -527,26 +595,34 @@ impl Session {
 
     /// Starts a simple-query batch: multiple statements share one implicit transaction.
     pub fn begin_implicit_block(&mut self, statements: usize) {
-        self.implicit_block = statements > 1 && self.txn.is_none();
+        self.batch = statements > 1;
+        self.implicit_block = self.batch && self.txn.is_none();
+        if self.implicit_block {
+            self.start_transaction_settings();
+        }
     }
 
     /// Ends a simple-query batch: commits (or discards, after an error) the implicit block.
     pub fn end_implicit_block(&mut self, failed: bool) -> SqlResult<()> {
+        self.batch = false;
         if !self.implicit_block {
             return Ok(());
         }
-        self.implicit_block = false;
         self.limit_commit_waits();
+        let owed = if failed { Ok(()) } else { self.run_owed().map(drop) };
+        self.implicit_block = false;
+        let commit = !failed && owed.is_ok();
         // The batch's SETs are part of its implicit transaction, even when nothing else
         // started one.
-        self.end_transaction_settings(!failed);
+        self.end_transaction_settings(commit);
         let result = match self.txn.take() {
             Some(txn) => {
                 self.status = TxStatus::Idle;
-                self.finish_txn(txn, !failed)
+                self.finish_txn(txn, commit)
             }
             None => Ok(()),
         };
+        let result = owed.and(result);
         self.publish_idle();
         result
     }
@@ -570,8 +646,9 @@ impl Session {
     /// An extended-protocol Execute: without an open transaction, the statements up to the
     /// next Sync share one implicit transaction.
     pub fn begin_pipeline(&mut self) {
-        if self.txn.is_none() {
+        if self.txn.is_none() && !self.pipeline {
             self.pipeline = true;
+            self.start_transaction_settings();
         }
     }
 
@@ -581,15 +658,21 @@ impl Session {
         if !std::mem::take(&mut self.pipeline) {
             return Ok(());
         }
+        // The commit may run deferred triggers, which a cancel request ends.
+        self.db.statement_started(self.backend_pid);
         self.limit_commit_waits();
+        let commit = !failed || keep;
+        let owed = if commit { self.run_owed().map(drop) } else { Ok(()) };
+        let commit = commit && owed.is_ok();
         let result = match self.txn.take() {
             Some(txn) => {
                 self.status = TxStatus::Idle;
-                self.end_transaction_settings(!failed);
-                self.finish_txn(txn, !failed || keep)
+                self.end_transaction_settings(!failed && commit);
+                self.finish_txn(txn, commit)
             }
             None => Ok(()),
         };
+        let result = owed.and(result);
         self.publish_idle();
         result
     }
@@ -646,6 +729,7 @@ impl Session {
         };
         Context {
             pins: None,
+            stand_ins: None,
             zone,
             date_order,
             date_style,
@@ -655,6 +739,7 @@ impl Session {
             types,
             bytea_escape,
             search_path,
+            database: self.database.clone(),
             reg_names: Some(crate::reg::names(catalog, self.user.clone())),
         }
     }
@@ -676,7 +761,7 @@ impl Session {
                 &current.catalog
             }
         };
-        let env = SessionEnv { user: self.user.clone(), ..SessionEnv::detached() };
+        let env = SessionEnv { user: self.user.clone(), superuser_logins: self.db.superuser_logins(), ..SessionEnv::detached() };
         if !crate::roles::is_superuser(catalog, &env, &role) {
             no_usage = crate::roles::schemas_without_usage(catalog, &env, &role);
             entries.retain(|e| {
@@ -724,6 +809,7 @@ impl Session {
             }
             _ => None,
         };
+        binder.check_untyped_args()?;
         let params = binder.params.borrow().clone();
         Ok(Description { param_types: params, columns })
     }
@@ -734,12 +820,24 @@ impl Session {
         }
         self.txn_start = self.clock.now_micros();
         self.txid_counter += 1;
-        let mut txn = self.db.begin(self.default_isolation);
+        // An implicit block or pipeline began with its first statement, which may have been a SET.
+        if !self.implicit_block && !self.pipeline {
+            self.start_transaction_settings();
+        }
+        let mut txn = self.db.begin(isolation_of(self.settings.get("transaction_isolation").map_or("", String::as_str)));
         txn.set_backend_pid(self.backend_pid);
         self.txn = Some(txn);
-        let read_only = self.settings.get("default_transaction_read_only").is_some_and(|v| v == "on");
-        self.set_read_only(read_only);
+        self.txn_read_only = self.settings.get("transaction_read_only").is_some_and(|v| v == "on");
         true
+    }
+
+    /// Gives the transaction that starts now the session's default characteristics (Postgres'
+    /// `StartTransaction`).
+    fn start_transaction_settings(&mut self) {
+        for (name, default) in TRANSACTION_SETTINGS {
+            let value = self.setting_value(default).unwrap_or_default();
+            self.settings.insert(name.into(), value);
+        }
     }
 
     /// Ends the transaction's setting changes: a commit keeps plain SETs and undoes SET LOCAL;
@@ -754,17 +852,14 @@ impl Session {
             }
             self.restore_setting(&u.name, u.old.clone());
         }
-        self.settings
-            .insert("transaction_isolation".into(), self.settings.get("default_transaction_isolation").cloned().unwrap_or_default());
         self.txn_read_only = false;
-        let ro = self.settings.get("default_transaction_read_only").cloned().unwrap_or_else(|| "off".into());
-        self.settings.insert("transaction_read_only".into(), ro);
+        self.start_transaction_settings();
     }
 
     /// Marks an explicit transaction block failed when a statement returned an error before
     /// `run_in_txn`; releases locks as the regular error arm does. Implicit simple-query
     /// batches and pipelines are rolled back by their caller, so they are left alone.
-    fn abort_explicit_block(&mut self) {
+    pub(crate) fn abort_explicit_block(&mut self) {
         if self.implicit_block || self.pipeline || self.txn.is_none() || self.status != TxStatus::InBlock {
             return;
         }
@@ -776,12 +871,19 @@ impl Session {
 
     /// Executes one statement with bound parameter values.
     pub fn execute(&mut self, stmt: &Statement, param_types: &[Type], params: &[Value]) -> SqlResult<QueryResult> {
+        self.db.statement_started(self.backend_pid);
         self.publish_activity(BackendState::Active, Some(self.clock.now_micros()));
         let result = self.execute_statement(stmt, param_types, params);
         self.generic_plan = false;
-        // A batch or pipeline stays active until its implicit transaction ends.
-        if !self.implicit_block && !self.pipeline {
-            self.publish_idle();
+        // A batch or pipeline stays active until its implicit transaction ends, and a COPY FROM
+        // STDIN until its data is there.
+        let copies = result.as_ref().is_ok_and(|r| r.copy_in.is_some());
+        if !self.implicit_block && !copies {
+            if self.pipeline {
+                self.db.pipeline_waits(self.backend_pid);
+            } else {
+                self.publish_idle();
+            }
         }
         result
     }
@@ -789,7 +891,12 @@ impl Session {
     fn execute_statement(&mut self, stmt: &Statement, param_types: &[Type], params: &[Value]) -> SqlResult<QueryResult> {
         let _ctx = pgmem_types::context::enter(self.format_context());
         if self.db.is_dropped() {
-            return Err(SqlError::new("57P01", "terminating connection due to administrator command"));
+            return Err(Ending::Administrator.error());
+        }
+        // A request that came during an earlier statement of the batch, or while a COPY read its data.
+        if let Err(e) = self.db.check_interrupts(self.backend_pid) {
+            self.abort_explicit_block();
+            return Err(e);
         }
         if let Statement::Transaction(t) = stmt {
             let result = self.transaction(t);
@@ -827,7 +934,9 @@ impl Session {
             Statement::Listen { channel } => Some(Ok(self.listen(Some((channel.clone(), true))))),
             Statement::Unlisten { channel } => Some(Ok(self.listen(channel.clone().map(|c| (c, false))))),
             Statement::Notify { channel, payload } => Some(self.notify(channel, payload.as_deref())),
-            Statement::Maintenance { tag, tables, in_block_ok } => Some(self.maintenance(tag, tables, *in_block_ok)),
+            Statement::Maintenance { tag, tables, in_block_ok, full, analyze } => {
+                Some(self.maintenance(tag, tables, *in_block_ok, (*full, *analyze)))
+            }
             _ if self.in_block()
                 && let Some(command) = refused_in_block(stmt) =>
             {
@@ -850,12 +959,21 @@ impl Session {
         let implicit = self.ensure_txn();
         let result = self.run_in_txn(stmt, param_types, params);
         match result {
-            Ok(r) => {
+            Ok(mut r) => {
                 if implicit && !self.implicit_block && !self.pipeline {
                     self.limit_commit_waits();
+                    let owed = self.run_owed();
                     if let Some(txn) = self.txn.take() {
                         self.status = TxStatus::Idle;
-                        self.finish_txn(txn, true)?;
+                        let ended = self.finish_txn(txn, owed.is_ok());
+                        r.notices.append(&mut self.pending_notices);
+                        match owed.and_then(|settings| ended.map(|()| settings)) {
+                            Ok(settings) => r.changed_settings.extend(settings),
+                            Err(e) => {
+                                self.pending_notices = r.notices;
+                                return Err(e);
+                            }
+                        }
                     }
                 } else if self.status == TxStatus::Idle && !self.pipeline {
                     self.status = TxStatus::InBlock;
@@ -863,6 +981,9 @@ impl Session {
                 Ok(r)
             }
             Err(e) => {
+                if let Some(txn) = self.txn.as_ref().filter(|_| e.code == code::QUERY_CANCELED) {
+                    txn.cancel_seen();
+                }
                 let keep = std::mem::take(&mut self.keep_on_error);
                 if (implicit && !self.implicit_block && !self.pipeline) || self.txn.is_none() {
                     if let Some(txn) = self.txn.take() {
@@ -916,7 +1037,7 @@ impl Session {
                 if if_exists {
                     result.notices.push(Notice {
                         severity: "NOTICE",
-                        code: "42P06",
+                        code: "00000",
                         message: format!("database \"{name}\" does not exist, skipping"),
                     });
                     continue;
@@ -938,13 +1059,18 @@ impl Session {
     /// How long the statement starting now may wait for locks: `lock_timeout`,
     /// `deadlock_timeout` and `statement_timeout` (counted from now).
     fn wait_limits(&self) -> WaitLimits {
-        let ms = |name: &str| self.settings.get(name).and_then(|v| v.trim().parse::<u64>().ok()).filter(|ms| *ms > 0);
         WaitLimits {
             can_wait: self.can_wait,
-            lock_timeout: ms("lock_timeout").map(Duration::from_millis),
-            deadlock_timeout: Duration::from_millis(ms("deadlock_timeout").unwrap_or(1000)),
-            statement_deadline: ms("statement_timeout").map(|t| Instant::now() + Duration::from_millis(t)),
+            lock_timeout: self.timeout("lock_timeout"),
+            deadlock_timeout: self.timeout("deadlock_timeout").unwrap_or(Duration::from_secs(1)),
+            statement_deadline: self.timeout("statement_timeout").map(|t| Instant::now() + t),
         }
+    }
+
+    /// The setting `name`, in milliseconds; None when it is 0 (off).
+    fn timeout(&self, name: &str) -> Option<Duration> {
+        let ms = self.settings.get(name)?.trim().parse().ok().filter(|ms| *ms > 0)?;
+        Some(Duration::from_millis(ms))
     }
 
     /// Sets how long the checks at the commit may wait: `lock_timeout` as it is in the ending
@@ -957,14 +1083,17 @@ impl Session {
         }
     }
 
-    /// Runs a statement in the open transaction. At READ COMMITTED, a statement that meets a
-    /// row (or unique key) a concurrent transaction changed is undone and rerun on a fresh
+    /// Runs a statement in the open transaction. One that waited for a lock starts over by the catalog the
+    /// holder left. At READ COMMITTED, a statement that meets a
+    /// row (or unique key) a concurrent transaction changed is also undone and rerun on a fresh
     /// snapshot, keeping its locks: pgmem's stand-in for Postgres' EvalPlanQual re-check
     /// (DESIGN.md, "Storage and transactions").
     fn run_in_txn(&mut self, stmt: &Statement, param_types: &[Type], params: &[Value]) -> SqlResult<QueryResult> {
         let limits = self.wait_limits();
         let max_restarts = max_restarts(self.settings.get("pgmem.max_statement_restarts").map(String::as_str));
         let mut restarts = 0;
+        // The types of the catalog a rerun reads: the statement may have waited for an ALTER TYPE.
+        let mut types: Option<pgmem_types::context::Guard> = None;
         loop {
             if let Some(txn) = self.txn.as_mut() {
                 txn.set_wait_limits(limits);
@@ -984,10 +1113,15 @@ impl Session {
                         txn.end_restartable();
                         return Err(gave_up(undone.then_some(max_restarts)));
                     }
-                    if let Err(e) = txn.start_over() {
+                    if let Err(e) = txn.start_over().and_then(|()| txn.begin_statement()) {
                         txn.end_restartable();
                         return Err(e);
                     }
+                    drop(types.take());
+                    types = Some(pgmem_types::context::enter(pgmem_types::context::Context {
+                        types: crate::usertypes::registry(txn.catalog(), txn.uncommitted_enum_values()),
+                        ..pgmem_types::context::current()
+                    }));
                 }
                 result => {
                     txn.end_restartable();
@@ -1032,56 +1166,34 @@ impl Session {
         state: &StatementState,
     ) -> SqlResult<QueryResult> {
         let env = self.env();
-        let temp_schema = self.temp_schema.clone();
         let user = self.user.clone();
         let txn = self.txn.as_mut().ok_or_else(|| SqlError::internal("no transaction"))?;
+        txn.set_now(self.clock.now_micros());
         txn.begin_statement()?;
         txn.begin_restartable();
         // Temporary objects live in the session's pg_temp_N schema, created on first use.
-        let temp_stmt;
-        let stmt = match (stmt, &temp_schema) {
-            (Statement::CreateTable(ct), Some(temp)) if ct.temporary => {
-                if let [schema, _] = ct.name.0.as_slice()
-                    && schema != "pg_temp"
-                    && schema != temp
-                {
-                    return Err(SqlError::new(code::INVALID_TABLE_DEFINITION, "cannot create temporary relation in non-temporary schema"));
-                }
-                ensure_temp_schema(txn, temp, &user);
-                let mut ct = (**ct).clone();
-                ct.name = ir::ObjectName(vec![temp.clone(), ct.name.base().to_owned()]);
-                temp_stmt = Statement::CreateTable(Box::new(ct));
-                &temp_stmt
-            }
-            (Statement::CreateSchema(cs), _) => {
-                // A new schema is owned by the current role (SET ROLE's), not the session user.
-                let owner = crate::roles::current_role(&env);
+        let stmt = &*crate::temp_schema::place(stmt, txn, &user)?;
+        match stmt {
+            Statement::CreateSchema(cs) => {
                 crate::ownership::check_ddl(stmt, txn.catalog(), &env)?;
                 let before = txn.catalog().clone();
-                // Before the schema exists: from then on a statement that waited cannot start over.
-                let locker = txn.locker();
-                for (oid, mode) in schema_element_locks(cs, &before, &owner, &env) {
-                    locker.lock(oid, mode)?;
-                }
-                let result = create_schema_with_elements(cs, txn, &owner, &env, state)?;
+                let result = create_schema(cs, txn, &env, state)?;
+                crate::object_locks::after(&before, txn)?;
                 crate::ddl_claims::claim_changes(&before, txn)?;
                 return Ok(result);
             }
-            (Statement::AlterSchema { name, rename_to }, _) => {
+            Statement::AlterSchema { name, rename_to } => {
                 crate::ownership::check_ddl(stmt, txn.catalog(), &env)?;
                 let before = txn.catalog().clone();
                 crate::ddl_claims::lock_objects(stmt, &before, txn)?;
                 let Some(new) = rename_to else { return Ok(QueryResult { tag: "ALTER SCHEMA".into(), ..Default::default() }) };
                 let result = crate::ddl::alter_schema(name, new, txn)?;
+                crate::object_locks::after(&before, txn)?;
                 crate::ddl_claims::claim_changes(&before, txn)?;
                 return Ok(result);
             }
-            (_, Some(temp)) if in_temp_schema(stmt, temp) => {
-                ensure_temp_schema(txn, temp, &user);
-                stmt
-            }
-            _ => stmt,
-        };
+            _ => {}
+        }
         let mut catalog = txn.catalog().clone();
         catalog.set_names_in_flight(crate::ddl_claims::relations_in_flight(txn, &catalog));
         let catalog = Arc::new(catalog);
@@ -1090,19 +1202,20 @@ impl Session {
         // generic plan locks every partition it may scan (PostgreSQL 18 `AcquireExecutorLocks`).
         let generic = self.generic_plan || env.setting("plan_cache_mode").is_some_and(|m| m.eq_ignore_ascii_case("force_generic_plan"));
         let bound = if generic { &[][..] } else { params };
-        let binder = match stmt {
+        let mut binder = match stmt {
             Statement::CreateView(cv) if !cv.materialized => Binder::new(&catalog, param_types),
             _ => Binder::new(&catalog, param_types)
                 .with_locker(txn.locker())
                 .with_bound_params(bound)
                 .with_pruning(env.setting("enable_partition_pruning").is_none_or(|v| v != "off")),
         };
+        binder.checks_constants = matches!(stmt, Statement::CreateView(_));
         binder.set_rls(crate::rls::RlsUser::from_env(&catalog, &env));
         let top = Level::new(Scope::default());
         let ctx = Ctx::new(&top);
-        crate::roles::check_statement(stmt, &catalog, &env, param_types, false)?;
+        crate::roles::check_statement(stmt, &catalog, &env, param_types)?;
         // Waiting for a lock a concurrent DDL holds restarts the statement on what it committed.
-        crate::ddl_claims::lock_before(stmt, &catalog, txn)?;
+        crate::ddl_claims::lock_before(stmt, &catalog, txn, &env)?;
         let result = crate::detail_privileges::as_viewer(&catalog, &env, stmt, || {
             crate::statement::exec_statement(stmt, &binder, &ctx, txn, params, &env, state)
         });
@@ -1119,6 +1232,21 @@ impl Session {
         {
             self.on_commit.push((t.oid, ct.options.on_commit));
         }
+        if !env.pending_tables.is_empty()
+            && let Some(txn) = self.txn.as_ref()
+        {
+            crate::triggers::check_pending_kept(&env.pending_tables, &catalog, txn.catalog())?;
+        }
+        let mut result = result;
+        result.notices.extend(state.notices.take());
+        let reported = self.absorb(state);
+        result.changed_settings.extend(reported);
+        Ok(result)
+    }
+
+    /// Takes over what a statement, or a deferred trigger, left for the session: sequence
+    /// values, notifications, deferred work and settings. The reported settings it changed.
+    fn absorb(&mut self, state: &StatementState) -> Vec<(String, String)> {
         // Sequence values produced by this statement become visible to currval/lastval.
         let produced = state.currval.borrow();
         for (oid, v) in produced.iter() {
@@ -1129,20 +1257,29 @@ impl Session {
         for (channel, payload) in state.notifies.take() {
             self.queue_notification(channel, payload);
         }
-        for check in state.deferred.take() {
-            if !self.pending_checks.contains(&check) {
-                self.pending_checks.push(check);
+        for d in state.deferred.take() {
+            // One check covers all the rows of its table; each event is its own.
+            if !matches!(d, Deferred::Check { .. }) || !self.pending.contains(&d) {
+                self.pending.push(d);
             }
         }
-        let mut result = result;
-        result.notices.extend(state.notices.take());
         let pending = state.settings.take();
-        if !pending.is_empty() {
-            let autocommit = self.status == TxStatus::Idle && !self.implicit_block;
-            let reported = self.apply_pending_settings(pending, autocommit);
-            result.changed_settings.extend(reported);
+        if pending.is_empty() {
+            return Vec::new();
         }
-        Ok(result)
+        let autocommit = self.status == TxStatus::Idle && !self.implicit_block;
+        self.apply_pending_settings(pending, autocommit)
+    }
+
+    /// The tables of the queued trigger events.
+    fn pending_tables(&self) -> HashSet<Oid> {
+        self.pending
+            .iter()
+            .filter_map(|d| match d {
+                Deferred::Trigger(e) => Some(e.table),
+                Deferred::Check { .. } | Deferred::Referenced(_) => None,
+            })
+            .collect()
     }
 
     /// The command a READ ONLY transaction may not run (writes to temporary tables are allowed).
@@ -1157,6 +1294,21 @@ impl Session {
             return;
         }
         self.txn = None;
+        let _ctx = pgmem_types::context::enter(self.format_context());
+        let env = self.env();
+        // The commit fails if another session changes a permanent object that goes along at the same time.
+        const ATTEMPTS: usize = 5;
+        for _ in 0..ATTEMPTS {
+            let mut txn = self.db.begin(Isolation::ReadCommitted);
+            let dropped = txn
+                .begin_statement()
+                .and_then(|()| crate::temp_schema::drop_with_users(&temp, &mut txn, &env, &StatementState::default()))
+                .and_then(|()| txn.commit());
+            if dropped.is_ok() {
+                return;
+            }
+        }
+        // At least the temporary objects go.
         let mut txn = self.db.begin(Isolation::ReadCommitted);
         if txn.begin_statement().is_err() {
             return;
@@ -1170,21 +1322,25 @@ impl Session {
         let tag = |s: &str| QueryResult { tag: s.to_owned(), ..Default::default() };
         let warning = |msg: &str, c: &'static str| Notice { severity: "WARNING", code: c, message: msg.to_owned() };
         match t {
-            TransactionStmt::Begin { isolation, read_only } => {
+            TransactionStmt::Begin(modes) => {
                 if self.txn.is_some() && !self.implicit_block && !self.pipeline {
                     let mut r = tag("BEGIN");
                     r.notices.push(warning("there is already a transaction in progress", code::ACTIVE_SQL_TRANSACTION));
                     return Ok(r);
                 }
+                self.ensure_txn();
+                if let Some(ro) = modes.read_only {
+                    self.set_read_only(ro);
+                }
+                if let Some(level) = modes.isolation {
+                    self.set_isolation(level)?;
+                }
+                if let Some(deferrable) = modes.deferrable {
+                    self.set_deferrable(deferrable)?;
+                }
+                // Only now: a refused mode fails the implicit transaction, which its batch or Sync rolls back.
                 self.implicit_block = false;
                 self.pipeline = false;
-                self.ensure_txn();
-                if let Some(ro) = read_only {
-                    self.set_read_only(*ro);
-                }
-                if let Some(level) = isolation {
-                    self.set_isolation(*level)?;
-                }
                 self.status = TxStatus::InBlock;
                 Ok(tag("BEGIN"))
             }
@@ -1208,6 +1364,8 @@ impl Session {
                     listens: self.pending_listen.len(),
                     notifies: self.pending_notify.len(),
                     read_only: self.txn_read_only,
+                    pending: self.pending.clone(),
+                    constraint_modes: self.constraint_modes.clone(),
                 });
                 Ok(tag("SAVEPOINT"))
             }
@@ -1243,6 +1401,9 @@ impl Session {
                         self.setting_marks[i].read_only,
                     );
                     self.rollback_objects_to(i, listens, notifies);
+                    // What SET CONSTRAINTS ran since the savepoint is owed again.
+                    self.pending.clone_from(&self.setting_marks[i].pending);
+                    self.constraint_modes.clone_from(&self.setting_marks[i].constraint_modes);
                     self.setting_marks.truncate(i + 1);
                     while self.setting_undo.len() > mark {
                         if let Some(u) = self.setting_undo.pop() {
@@ -1253,18 +1414,42 @@ impl Session {
                 }
                 Ok(tag("ROLLBACK"))
             }
-            TransactionStmt::SetTransaction { isolation, read_only } => {
-                if self.txn.is_none() {
+            TransactionStmt::SetTransaction(_) | TransactionStmt::SetSessionCharacteristics(_) if self.status == TxStatus::Failed => {
+                Err(SqlError::new(
+                    code::IN_FAILED_SQL_TRANSACTION,
+                    "current transaction is aborted, commands ignored until end of transaction block",
+                ))
+            }
+            TransactionStmt::SetSessionCharacteristics(modes) => {
+                let on_off = |on: bool| if on { "on" } else { "off" };
+                let values = [
+                    ("default_transaction_isolation", modes.isolation.map(ir::IsolationLevel::name)),
+                    ("default_transaction_read_only", modes.read_only.map(on_off)),
+                    ("default_transaction_deferrable", modes.deferrable.map(on_off)),
+                ];
+                let mut r = tag("SET");
+                for (name, value) in values {
+                    if let Some(value) = value {
+                        r.changed_settings.extend(self.set(name, &[value.to_owned()], false)?.changed_settings);
+                    }
+                }
+                Ok(r)
+            }
+            TransactionStmt::SetTransaction(modes) => {
+                if self.txn.is_none() && !self.implicit_block {
                     let mut r = tag("SET");
                     r.notices.push(warning("SET TRANSACTION can only be used in transaction blocks", code::NO_ACTIVE_SQL_TRANSACTION));
                     return Ok(r);
                 }
-                if let Some(level) = isolation {
-                    self.set_isolation(*level)?;
+                if let Some(level) = modes.isolation {
+                    self.set_isolation(level)?;
                 }
-                if let Some(ro) = read_only {
-                    self.check_transaction_read_only(*ro)?;
-                    self.set_read_only(*ro);
+                if let Some(ro) = modes.read_only {
+                    self.check_transaction_read_only(ro)?;
+                    self.set_read_only(ro);
+                }
+                if let Some(deferrable) = modes.deferrable {
+                    self.set_deferrable(deferrable)?;
                 }
                 Ok(tag("SET"))
             }
@@ -1277,6 +1462,10 @@ impl Session {
         let name = if commit { "COMMIT" } else { "ROLLBACK" };
         self.limit_commit_waits();
         let Some(txn) = self.txn.take() else {
+            if self.implicit_block && !chain {
+                // The next statement of the batch starts another implicit block.
+                self.start_transaction_settings();
+            }
             if chain {
                 return Err(SqlError::new(
                     code::NO_ACTIVE_SQL_TRANSACTION,
@@ -1296,10 +1485,20 @@ impl Session {
         let failed = self.status == TxStatus::Failed;
         let isolation = self.settings.get("transaction_isolation").cloned().unwrap_or_default();
         let read_only = self.txn_read_only;
+        let deferrable = self.settings.get("transaction_deferrable").is_some_and(|v| v == "on");
+        // What the transaction set with SET LOCAL still holds for the deferred triggers.
+        self.txn = Some(txn);
+        let owed = if commit && !failed { self.run_owed() } else { Ok(Vec::new()) };
+        let Some(txn) = self.txn.take() else { return Err(SqlError::internal("no transaction")) };
         self.status = TxStatus::Idle;
         self.pipeline = false;
-        self.end_transaction_settings(commit && !failed);
-        self.finish_txn(txn, commit && !failed)?;
+        let committed = commit && !failed && owed.is_ok();
+        self.end_transaction_settings(committed);
+        self.finish_txn(txn, committed)?;
+        let changed_settings = owed?;
+        let notices = std::mem::take(&mut self.pending_notices);
+        // What follows an explicit block in the same simple query is an implicit one.
+        self.implicit_block |= self.batch && !chain;
         if chain {
             self.ensure_txn();
             self.status = TxStatus::InBlock;
@@ -1314,15 +1513,26 @@ impl Session {
                 };
                 self.set_isolation(level)?;
                 self.set_read_only(read_only);
+                self.set_deferrable(deferrable)?;
             }
         }
-        Ok(QueryResult { tag: if commit && failed { "ROLLBACK" } else { name }.into(), ..Default::default() })
+        Ok(QueryResult { tag: if commit && failed { "ROLLBACK" } else { name }.into(), notices, changed_settings, ..Default::default() })
     }
 
     /// READ ONLY / READ WRITE for the current transaction.
     fn set_read_only(&mut self, read_only: bool) {
         self.txn_read_only = read_only;
         self.settings.insert("transaction_read_only".into(), if read_only { "on" } else { "off" }.into());
+    }
+
+    /// \[NOT\] DEFERRABLE for the current transaction. Only shown: a read-only SERIALIZABLE
+    /// transaction never fails here, so there is no safe snapshot to wait for.
+    fn set_deferrable(&mut self, deferrable: bool) -> SqlResult<()> {
+        if let Some(txn) = self.txn.as_ref() {
+            check_deferrable(txn)?;
+        }
+        self.settings.insert("transaction_deferrable".into(), if deferrable { "on" } else { "off" }.into());
+        Ok(())
     }
 
     /// Postgres' `check_transaction_read_only` for the current transaction.
@@ -1342,21 +1552,21 @@ impl Session {
         if let Some(t) = self.txn.as_mut() {
             t.set_isolation(iso)?;
         }
-        let name = match level {
-            ir::IsolationLevel::ReadUncommitted => "read uncommitted",
-            other => match other {
-                ir::IsolationLevel::RepeatableRead => "repeatable read",
-                ir::IsolationLevel::Serializable => "serializable",
-                _ => "read committed",
-            },
-        };
-        self.settings.insert("transaction_isolation".into(), name.into());
+        self.settings.insert("transaction_isolation".into(), level.name().into());
         Ok(())
     }
 
     /// The stored value of a setting: set in the session, else its default.
     pub fn setting_value(&self, name: &str) -> Option<String> {
-        let key = name.to_ascii_lowercase();
+        let mut key = name.to_ascii_lowercase();
+        // Outside a transaction, the characteristics are those the next one starts with.
+        if self.txn.is_none()
+            && !self.implicit_block
+            && !self.pipeline
+            && let Some((_, default)) = TRANSACTION_SETTINGS.iter().find(|(name, _)| *name == key)
+        {
+            key = (*default).to_owned();
+        }
         self.settings.get(&key).cloned().or_else(|| crate::settings::lookup(&key).and_then(|d| d.boot).map(str::to_owned))
     }
 
@@ -1518,9 +1728,6 @@ impl Session {
             if is_default { reset_value(&self.session_defaults, &name).unwrap_or_default() } else { self.validate_setting(&name, &flat)? };
         if name == "default_transaction_isolation" {
             self.default_isolation = isolation_of(&stored);
-            if self.txn.is_none() {
-                self.settings.insert("transaction_isolation".into(), stored.clone());
-            }
         }
         if name == "transaction_read_only" {
             let read_only = stored == "on";
@@ -1528,6 +1735,11 @@ impl Session {
             if self.txn.is_some() {
                 self.txn_read_only = read_only;
             }
+        }
+        if name == "transaction_deferrable"
+            && let Some(txn) = self.txn.as_ref()
+        {
+            check_deferrable(txn)?;
         }
         self.store_setting(&name, stored.clone(), local);
         let reported =
@@ -1704,6 +1916,14 @@ fn show_key(name: &str) -> String {
     }
 }
 
+/// The settings that hold the current transaction's characteristics, each with the one it
+/// starts from.
+const TRANSACTION_SETTINGS: [(&str, &str); 3] = [
+    ("transaction_deferrable", "default_transaction_deferrable"),
+    ("transaction_isolation", "default_transaction_isolation"),
+    ("transaction_read_only", "default_transaction_read_only"),
+];
+
 /// One setting change inside a transaction block, for undo.
 struct SettingUndo {
     name: String,
@@ -1779,6 +1999,19 @@ pub(crate) fn check_read_only_transition(current: bool, new: bool, txn: &Txn) ->
         return Err(SqlError::new(code::ACTIVE_SQL_TRANSACTION, "transaction read-write mode must be set before any query"));
     }
     Ok(())
+}
+
+/// Postgres' `check_transaction_deferrable`: refused inside a subtransaction and after the first
+/// snapshot, also when nothing changes.
+pub(crate) fn check_deferrable(txn: &Txn) -> SqlResult<()> {
+    let when = if txn.in_subtransaction() {
+        "cannot be called within a subtransaction"
+    } else if txn.has_snapshot() {
+        "must be called before any query"
+    } else {
+        return Ok(());
+    };
+    Err(SqlError::new(code::ACTIVE_SQL_TRANSACTION, format!("SET TRANSACTION [NOT] DEFERRABLE {when}")))
 }
 
 /// The command a READ ONLY transaction may not run: writes to the session's temporary
@@ -1926,29 +2159,6 @@ fn write_command_name(stmt: &Statement) -> Option<&'static str> {
     })
 }
 
-/// Whether `stmt` creates an object in the session's temporary schema (named `pg_temp` or
-/// `temp`), which Postgres creates on demand.
-fn in_temp_schema(stmt: &Statement, temp: &str) -> bool {
-    let name = match stmt {
-        Statement::CreateTable(ct) => &ct.name,
-        Statement::CreateView(cv) => &cv.name,
-        Statement::CreateSequence(cs) => &cs.name,
-        Statement::CreateFunction(cf) => &cf.name,
-        Statement::CreateType(ct) => &ct.name,
-        Statement::CreateDomain(cd) => &cd.name,
-        _ => return false,
-    };
-    matches!(name.0.as_slice(), [schema, _] if schema == "pg_temp" || schema == temp)
-}
-
-fn ensure_temp_schema(txn: &mut Txn, temp: &str, user: &str) {
-    if txn.catalog().schema(temp).is_none() {
-        let cat = txn.catalog_mut();
-        let oid = cat.alloc_oid();
-        let _ = cat.create_schema(pgmem_catalog::SchemaDef { oid, name: temp.to_owned(), owner: user.to_owned() });
-    }
-}
-
 /// A new type, domain or extension is owned by the role that creates it; types get its default
 /// privileges.
 pub(crate) fn record_new_owner(stmt: &Statement, before: &pgmem_catalog::Catalog, txn: &mut Txn, env: &SessionEnv) {
@@ -1973,19 +2183,38 @@ pub(crate) fn record_new_owner(stmt: &Statement, before: &pgmem_catalog::Catalog
     }
 }
 
-/// The place of a `CREATE SCHEMA` element's kind (`transformCreateSchemaStmtElements`): a table
-/// can use a sequence written after it. Elements of one kind keep the order written. Kinds
-/// Postgres does not accept here come first: the others may use them.
-fn schema_element_rank(element: &Statement) -> u8 {
-    match element {
-        Statement::CreateSequence(_) => 1,
-        Statement::CreateTable(_) => 2,
-        Statement::CreateView(_) => 3,
-        Statement::CreateIndex(_) => 4,
-        Statement::CreateTrigger(_) => 5,
-        Statement::Grant(_) => 6,
-        _ => 0,
+/// The elements of a `CREATE SCHEMA` in the order they run, whatever order they are written in, each named in
+/// the new `schema` (`transformCreateSchemaStmtElements`). A `GRANT` finds its objects by the search path.
+fn schema_elements(cs: &ir::CreateSchema, schema: &str) -> SqlResult<Vec<Statement>> {
+    let mut elements = cs.elements.clone();
+    for element in &mut elements {
+        let name = match element {
+            Statement::CreateSequence(cs) => &mut cs.name,
+            Statement::CreateTable(ct) => &mut ct.name,
+            Statement::CreateView(cv) => &mut cv.name,
+            Statement::CreateIndex(ci) => &mut ci.table,
+            Statement::CreateTrigger(ct) => &mut ct.table,
+            _ => continue,
+        };
+        if let Some(other) = name.schema().filter(|s| *s != schema) {
+            return Err(SqlError::new(
+                code::INVALID_SCHEMA_DEFINITION,
+                format!("CREATE specifies a schema ({other}) different from the one being created ({schema})"),
+            ));
+        }
+        *name = ir::ObjectName(vec![schema.to_owned(), name.base().to_owned()]);
     }
+    elements.sort_by_key(|element| match element {
+        Statement::CreateSequence(_) => 0,
+        Statement::CreateTable(_) => 1,
+        Statement::CreateView(_) => 2,
+        Statement::CreateIndex(_) => 3,
+        Statement::CreateTrigger(_) => 4,
+        Statement::Grant(_) => 5,
+        // Not an element in PostgreSQL: a table can use it.
+        _ => 0,
+    });
+    Ok(elements)
 }
 
 /// What the elements of a `CREATE SCHEMA` run with: the new `schema`, which `catalog` has, first in the
@@ -2004,17 +2233,23 @@ fn schema_element_env(catalog: &Catalog, schema: &str, env: &SessionEnv) -> (pgm
 
 /// The locks the elements of a `CREATE SCHEMA` take on relations that exist before it runs. A name
 /// an earlier element creates hides one of another schema, so it is looked up with a stand-in for it.
-fn schema_element_locks(cs: &ir::CreateSchema, catalog: &Catalog, user: &str, env: &SessionEnv) -> Vec<(Oid, TableLockMode)> {
-    let Some(schema) = cs.name.as_ref().or(cs.authorization.as_ref()) else { return Vec::new() };
-    let owner = cs.authorization.clone().unwrap_or_else(|| user.to_owned());
+fn schema_element_locks(
+    elements: &[Statement],
+    catalog: &Catalog,
+    (schema, owner): (&str, &str),
+    env: &SessionEnv,
+) -> Vec<(Oid, TableLockMode)> {
     let mut catalog = catalog.clone();
-    if cs.elements.is_empty() || catalog.create_schema(SchemaDef { oid: 0, name: schema.clone(), owner }).is_err() {
+    if elements.is_empty() || catalog.create_schema(SchemaDef { oid: 0, name: schema.to_owned(), owner: owner.to_owned() }).is_err() {
         return Vec::new();
     }
     let (ctx, _) = schema_element_env(&catalog, schema, env);
     let _g = pgmem_types::context::enter(ctx);
     let mut locks = Vec::new();
-    for element in &cs.elements {
+    for element in elements {
+        if matches!(element, Statement::Grant(_)) {
+            locks.extend(crate::object_locks::before(element, &catalog));
+        }
         locks.extend(crate::lock_levels::ddl_locks(element, &catalog));
         if let Some((schema, name, _)) = crate::lock_levels::created_name(element, &catalog) {
             // A name that is taken fails when the element runs.
@@ -2025,18 +2260,36 @@ fn schema_element_locks(cs: &ir::CreateSchema, catalog: &Catalog, user: &str, en
     locks
 }
 
+/// Runs `CREATE SCHEMA`, as a statement of its own or in a function body. Without `AUTHORIZATION`, the
+/// new schema is owned by the current role (`SET ROLE`'s, or the owner of a `SECURITY DEFINER` function),
+/// not the session user.
+pub(crate) fn create_schema(cs: &ir::CreateSchema, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<QueryResult> {
+    let owner = match &cs.authorization {
+        Some(role) => crate::roles::resolve_role(txn.catalog(), env, role)?,
+        None => crate::roles::current_role(env),
+    };
+    // A schema without a name has its owner's.
+    let schema = cs.name.clone().unwrap_or_else(|| owner.clone());
+    let elements = schema_elements(cs, &schema);
+    // Before the schema exists: from then on a statement that waited cannot start over.
+    let locker = txn.locker();
+    for (oid, mode) in schema_element_locks(elements.as_deref().unwrap_or_default(), txn.catalog(), (&schema, &owner), env) {
+        locker.lock(oid, mode)?;
+    }
+    create_schema_with_elements(cs.if_not_exists, elements, txn, (schema, owner), env, state)
+}
+
 /// `CREATE SCHEMA s CREATE TABLE ... CREATE VIEW ...`: the elements are created by the schema's
-/// owner, with the new schema first in the search path and in the order of
-/// [`schema_element_rank`], as Postgres does.
+/// owner, with the new schema first in the search path, as Postgres does.
 fn create_schema_with_elements(
-    cs: &ir::CreateSchema,
+    if_not_exists: bool,
+    elements: SqlResult<Vec<Statement>>,
     txn: &mut Txn,
-    user: &str,
+    (schema, owner): (String, String),
     env: &SessionEnv,
     state: &StatementState,
 ) -> SqlResult<QueryResult> {
-    let result = crate::ddl::create_schema(cs, txn, user)?;
-    let Some(schema) = cs.name.clone().or_else(|| cs.authorization.clone()) else { return Ok(result) };
+    let mut result = crate::ddl::create_schema(schema.clone(), owner, if_not_exists, txn)?;
     if !result.notices.is_empty() {
         return Ok(result);
     }
@@ -2044,24 +2297,24 @@ fn create_schema_with_elements(
     let (ctx, env) = schema_element_env(txn.catalog(), &schema, env);
     let env = &env;
     let _g = pgmem_types::context::enter(ctx);
-    let mut elements: Vec<&Statement> = cs.elements.iter().collect();
-    elements.sort_by_key(|e| schema_element_rank(e));
-    for element in elements {
+    // An element of another schema is reported after what is wrong with the schema itself.
+    for element in &elements? {
+        if matches!(element, Statement::CreateTable(ct) if ct.temporary) {
+            return Err(crate::temp_schema::table_in_permanent_schema());
+        }
         let catalog = Arc::new(txn.catalog().clone());
-        let binder = Binder::new(&catalog, &[]);
-        crate::roles::check_statement(element, &catalog, env, &[], false)?;
-        crate::ddl::execute_ddl(element, txn, &binder, env, state)?;
+        let mut binder = Binder::new(&catalog, &[]);
+        binder.checks_constants = true;
+        crate::roles::check_statement(element, &catalog, env, &[])?;
+        result.notices.extend(crate::ddl::execute_ddl(element, txn, &binder, env, state)?.notices);
         crate::roles::record_new_relation(element, &catalog, txn, env);
     }
     Ok(result)
 }
 
 impl Drop for Session {
-    /// A session's temporary objects disappear when it ends.
     fn drop(&mut self) {
-        self.unregister_listener();
-        self.drop_temp_objects();
-        self.db.activity().remove(self.backend_pid);
-        self.db.session_ended();
+        self.end();
+        self.db.session_ended(self.backend_pid);
     }
 }

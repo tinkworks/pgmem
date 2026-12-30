@@ -10,27 +10,14 @@
 //! cargo nextest run -p pgmem --test it --release --run-ignored only -E 'test(inspect_scaling_benchmark)' --no-capture
 //! ```
 
+use crate::inspect_schema::{queries, sequence_lookup, table, tables};
 use pgmem::Embedded;
-use std::fmt::Write as _;
 use std::time::Instant;
-
-fn tables(n: u32) -> String {
-    let mut s = String::from("BEGIN;");
-    for i in 1..=n {
-        let fk = if i > 1 { format!(", prev_id bigint REFERENCES t{:04} (id)", i - 1) } else { String::new() };
-        let _ = write!(
-            s,
-            "CREATE TABLE t{i:04} (id bigserial PRIMARY KEY, name text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), amount numeric(12,2){fk});
-             CREATE INDEX t{i:04}_name_idx ON t{i:04} (name);"
-        );
-    }
-    s + "COMMIT"
-}
 
 #[test]
 #[ignore = "benchmark: run in a release build (see the module comment)"]
 fn inspect_scaling_benchmark() {
-    let queries: Vec<&str> = include_str!("catalog_inspect.sql").lines().filter(|l| !l.starts_with("-- ")).collect();
+    let queries = queries();
     println!("| Tables | CREATE | {} queries | a sequence lookup (mean) | queries and lookups |", queries.len());
     println!("| --: | --: | --: | --: | --: |");
     for n in [100_u32, 1_000] {
@@ -48,10 +35,7 @@ fn inspect_scaling_benchmark() {
         }
         let queried = start.elapsed();
         for i in 1..=n {
-            let sql = format!(
-                "SELECT n.nspname, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = to_regclass('public.t{i:04}_id_seq')"
-            );
-            assert_eq!(s.query(&sql).expect("lookup").rows.len(), 1);
+            assert_eq!(s.query(&sequence_lookup(i)).expect("lookup").rows.len(), 1);
         }
         let total = start.elapsed();
         let lookups = total - queried;
@@ -62,5 +46,69 @@ fn inspect_scaling_benchmark() {
             lookups.as_secs_f64() * 1e3 / f64::from(n),
             total.as_secs_f64() * 1e3
         );
+    }
+}
+
+/// How the time to make the schema grows with it: in proportion, or a DDL statement does work for
+/// every table there is (#435). In one transaction, and with a transaction for each statement.
+///
+/// ```text
+/// cargo nextest run -p pgmem --test it --release --run-ignored only -E 'test(create_scaling_benchmark)' --no-capture
+/// ```
+#[test]
+#[ignore = "benchmark: run in a release build (see the comment)"]
+fn create_scaling_benchmark() {
+    println!("| Tables | one transaction | a table | a transaction each | a table |");
+    println!("| --: | --: | --: | --: | --: |");
+    for n in [250_u32, 500, 1_000, 2_000, 4_000] {
+        let schema = tables(n);
+        let timed = |statements: &[&str]| {
+            let db = Embedded::new();
+            let mut s = db.session();
+            let start = Instant::now();
+            for r in statements.iter().flat_map(|sql| s.execute_batch(sql)) {
+                r.expect("schema");
+            }
+            start.elapsed().as_secs_f64() * 1e3
+        };
+        let one = timed(&[&schema]);
+        let ddl: Vec<&str> = schema.split(';').filter(|s| !matches!(*s, "BEGIN" | "COMMIT")).collect();
+        let each = timed(&ddl);
+        let table = |ms: f64| ms / f64::from(n);
+        println!("| {n} | {one:.0} ms | {:.2} ms | {each:.0} ms | {:.2} ms |", table(one), table(each));
+    }
+}
+
+/// Making a table costs about the same however many there are (#435): when every DDL statement read
+/// or copied all of them, the late ones here took 6 times as long as the early ones.
+#[test]
+fn creating_a_table_stays_flat() {
+    const BATCH: u32 = 40;
+    const GAP: u32 = 1_000;
+    for one_transaction in [true, false] {
+        let db = Embedded::new();
+        let mut s = db.session();
+        let mut run = |sql: &str| s.execute_batch(sql).into_iter().for_each(|r| drop(r.expect("schema")));
+        if one_transaction {
+            run("BEGIN");
+        }
+        // The fastest of three batches: other tests run at the same time.
+        let mut next = 1;
+        let mut create = |tables: u32| {
+            let start = Instant::now();
+            for i in next..next + tables {
+                table(i).split_inclusive(';').for_each(&mut run);
+            }
+            next += tables;
+            start.elapsed().as_secs_f64()
+        };
+        let mut batches = || (0..3).map(|_| create(BATCH)).fold(f64::INFINITY, f64::min);
+        let early = batches();
+        create(GAP);
+        let mut batches = || (0..3).map(|_| create(BATCH)).fold(f64::INFINITY, f64::min);
+        let late = batches();
+        let ratio = late / early;
+        eprintln!("one transaction: {one_transaction}: {BATCH} tables {early:.3} s early, {late:.3} s late, ratio {ratio:.1}");
+        assert!(ratio < 4.0, "{BATCH} tables took {early:.3} s first and {late:.3} s after {GAP} more ({ratio:.1}x)");
     }
 }

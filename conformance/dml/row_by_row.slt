@@ -1,0 +1,177 @@
+# Each row passes its constraints and unique keys before the next one is evaluated; foreign key actions run in the order of the rows.
+
+statement ok
+create table u(id int primary key, a int, s varchar(3) unique, constraint k check (a < 100))
+
+statement ok
+insert into u values (1,2,'a'),(2,null,'b'),(3,1,'c')
+
+statement error 23505 duplicate key value violates unique constraint "u_pkey"
+update u set id=a
+
+statement error 23505 duplicate key value violates unique constraint "u_pkey"
+update u set id=id+1
+
+query rowsort
+update u set id=id+10 returning *
+----
+id:int4 | a:int4 | s:varchar
+11 | 2 | a
+12 | NULL | b
+13 | 1 | c
+
+statement error 42702 column reference "a" is ambiguous
+update u set id=a, a=default from u x where u.id=x.id
+
+statement error 23505 duplicate key value violates unique constraint "u_pkey"
+insert into u select 11, 1/(g-2), 'z' from generate_series(1,2) g
+
+statement error 22012 division by zero
+insert into u values (null, 1, 'x'), (4, 1/length(''), 'y')
+
+statement error 21000 ON CONFLICT DO UPDATE command cannot affect row a second time
+insert into u select 5, 5/(g-1) from generate_series(3,1,-1) g on conflict (id) do update set a=excluded.a
+
+statement error 22012 division by zero
+insert into u select 7, 5/(g-1) from generate_series(3,1,-1) g on conflict (id) do nothing
+
+statement error 23505 duplicate key value violates unique constraint "u_pkey"
+insert into u values (30,1,'q'),(30,1,'r'),(null,1,'s')
+
+query rowsort
+select * from u order by 1
+----
+id:int4 | a:int4 | s:varchar
+11 | 2 | a
+12 | NULL | b
+13 | 1 | c
+
+statement error 23505 duplicate key value violates unique constraint "u_pkey"
+merge into u using (values (11,1),(12,2),(13,3)) v(i,n) on u.id=v.i when matched and n=1 then update set id=12 when matched then update set id=null returning *
+
+query rowsort
+merge into u using (values (11,1),(12,2),(13,3)) v(i,n) on u.id=v.i when matched and n=1 then delete when matched then update set id=id-1 returning merge_action(), *
+----
+merge_action:text | i:int4 | n:int4 | id:int4 | a:int4 | s:varchar
+DELETE | 11 | 1 | 11 | 2 | a
+UPDATE | 12 | 2 | 11 | NULL | b
+UPDATE | 13 | 3 | 12 | 1 | c
+
+statement error 22012 division by zero
+merge into u using (values (50,1),(50,2),(13,3)) v(i,n) on u.id=v.i when matched and n=1 then delete when not matched then insert values (i, 1/(2-n), 'n') returning merge_action(), *
+
+statement error 23505 duplicate key value violates unique constraint "u_pkey"
+merge into u using (values (50,1),(50,2),(13,3)) v(i,n) on u.id=v.i when not matched then insert values (i, 1) returning merge_action(), *, 1/(n-2)
+
+query rowsort
+select * from u order by 1
+----
+id:int4 | a:int4 | s:varchar
+11 | NULL | b
+12 | 1 | c
+
+statement ok
+create table p(id int primary key, b int)
+
+statement ok
+create table c(id int, p int default 1 references p on delete set default on update restrict)
+
+statement ok
+insert into p values (1,1),(2,2),(3,3)
+
+statement ok
+insert into c values (1,3),(2,1),(3,2)
+
+statement error 23503 update or delete on table "p" violates foreign key constraint "c_p_fkey" on table "c"
+delete from p
+
+statement ok
+delete from p where id > 1
+
+statement error 23503 update or delete on table "p" violates foreign key constraint "c_p_fkey" on table "c"
+delete from p where id = 1
+
+statement error 23503 insert or update on table "c" violates foreign key constraint "c_p_fkey"
+update c set p=3 where p=1
+
+statement error 23503 update or delete on table "p" violates foreign key constraint "c_p_fkey" on table "c"
+delete from p
+
+statement error 23503 update or delete on table "p" violates foreign key constraint "c_p_fkey" on table "c"
+delete from p where id=1
+
+statement error 23505 duplicate key value violates unique constraint "p_pkey"
+insert into p values(1,1)
+
+statement error 23503 update or delete on table "p" violates foreign key constraint "c_p_fkey" on table "c"
+merge into p using (values (1),(2),(3)) v(i) on p.id=v.i when matched and i<2 then delete when matched then update set id=id+10
+
+statement error 23503 update or delete on table "p" violates foreign key constraint "c_p_fkey" on table "c"
+merge into p using (values (3),(2),(1)) v(i) on p.id=v.i when matched and i<2 then delete when matched then update set id=id+10
+
+statement ok
+create table pt(id int primary key, b int) partition by range(id)
+
+statement ok
+create table pt1 partition of pt for values from (0) to (10)
+
+statement ok
+create table pt2 partition of pt for values from (10) to (20)
+
+statement ok
+insert into pt values (1,1),(2,2),(11,11)
+
+statement error 23505 duplicate key value violates unique constraint "pt1_pkey"
+merge into pt using (values (1,2),(2,11),(11,12)) v(i,n) on pt.id=v.i when matched then update set id=n returning *
+
+query rowsort
+merge into pt using (values (1,3),(2,1),(11,2)) v(i,n) on pt.id=v.i when matched then update set id=n returning *
+----
+i:int4 | n:int4 | id:int4 | b:int4
+1 | 3 | 3 | 1
+2 | 1 | 1 | 2
+11 | 2 | 2 | 11
+
+query rowsort
+select tableoid::regclass,* from pt order by 2
+----
+tableoid:regclass | id:int4 | b:int4
+pt1 | 1 | 2
+pt1 | 2 | 11
+pt1 | 3 | 1
+
+statement ok
+create table ip(id int unique, b int)
+
+statement ok
+create table ic(extra int) inherits (ip)
+
+statement ok
+insert into ip values (1,1)
+
+statement ok
+insert into ic values (2,2,2),(3,3,3)
+
+query rowsort
+merge into ip using (values (1,5),(2,6),(3,7)) v(i,n) on ip.id=v.i when matched and i=3 then delete when matched then update set b=n when not matched then insert values (i,n) returning *
+----
+i:int4 | n:int4 | id:int4 | b:int4
+1 | 5 | 1 | 5
+2 | 6 | 2 | 6
+3 | 7 | 3 | 3
+
+query rowsort
+select * from ip order by 1
+----
+id:int4 | b:int4
+1 | 5
+2 | 6
+
+query rowsort
+select * from ic
+----
+id:int4 | b:int4 | extra:int4
+2 | 6 | 2
+
+statement ok
+insert into u select g, 100/(g-90), 'o' from generate_series(88,91) g limit 1

@@ -177,6 +177,34 @@ fn views_over_a_partition_keep_its_parent() {
     assert!(!exists(&mut c, "b.p1") && !exists(&mut c, "b.p2") && !exists(&mut c, "b.v") && !exists(&mut c, "m"));
 }
 
+// A foreign key to a partition, and a column of its row type, are found whichever command drops the
+// parent, also when the partition is in another schema or has another owner.
+#[test]
+fn what_uses_a_partition_goes_with_its_parent() {
+    let (_db, mut c) = setup();
+    let users = "column c of table w depends on type b.p1\nconstraint z_k_fkey on table z depends on table b.p1";
+    for (sql, what, first) in [
+        ("DROP TABLE a.p", "table a.p", ""),
+        ("DROP SCHEMA a", "schema a", "table a.p depends on schema a\n"),
+        ("DROP OWNED BY parent_owner", "table a.p", ""),
+    ] {
+        c.batch_execute(
+            "BEGIN;
+             CREATE ROLE parent_owner; CREATE ROLE partition_owner; CREATE SCHEMA a; CREATE SCHEMA b;
+             CREATE TABLE a.p (k int PRIMARY KEY) PARTITION BY LIST (k); CREATE TABLE b.p1 PARTITION OF a.p DEFAULT;
+             ALTER TABLE a.p OWNER TO parent_owner; ALTER TABLE b.p1 OWNER TO partition_owner;
+             CREATE TABLE z (k int REFERENCES b.p1); CREATE TABLE w (k int, c b.p1);
+             SAVEPOINT s",
+        )
+        .expect("setup");
+        assert_eq!(refused(&mut c, sql, what), format!("{first}{users}"), "{sql}");
+        c.batch_execute(&format!("ROLLBACK TO s; {sql} CASCADE; INSERT INTO z VALUES (1); INSERT INTO w VALUES (1)"))
+            .unwrap_or_else(|e| panic!("{sql} CASCADE: {e:?}"));
+        assert!(!exists(&mut c, "b.p1"), "{sql}");
+        c.batch_execute("ROLLBACK").expect("rollback");
+    }
+}
+
 // PostgreSQL refuses it: the view would depend on a sequence that depends on the view.
 #[test]
 fn a_materialized_view_owns_no_sequence() {

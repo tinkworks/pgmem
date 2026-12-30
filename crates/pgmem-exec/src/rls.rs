@@ -102,10 +102,8 @@ pub(crate) fn check_row(checks: &[RlsCheck], row: &Row, ctx: &EvalCtx) -> SqlRes
 
 /// The role taken for the bootstrap superuser in `env`.
 pub(crate) fn bootstrap(catalog: &Catalog, env: &SessionEnv) -> String {
-    match &env.security_definer {
-        Some(owner) if crate::roles::is_bootstrap(catalog, owner) => owner.clone(),
-        _ => env.user.clone(),
-    }
+    let role = crate::roles::current_role(env);
+    if crate::roles::is_bootstrap(catalog, &role) && crate::roles::is_superuser(catalog, env, &role) { role } else { env.user.clone() }
 }
 
 fn is_superuser(catalog: &Catalog, bootstrap: &str, role: &str) -> bool {
@@ -149,14 +147,17 @@ pub(crate) fn enabled_for(catalog: &Catalog, user: &RlsUser, table: &TableDef, n
 }
 
 /// The (permissive, restrictive) policies of `table` for command `cmd` that apply to
-/// `role`, by name.
+/// `role`: the restrictive ones by name, the permissive ones by name backwards, as
+/// `RelationBuildRowSecurity` lists them.
 pub(crate) fn applicable(catalog: &Catalog, table: Oid, cmd: char, role: &str) -> (Vec<Arc<PolicyDef>>, Vec<Arc<PolicyDef>>) {
     let member_of = catalog.roles_of(role);
-    catalog
+    let (mut permissive, restrictive): (Vec<_>, Vec<_>) = catalog
         .table_policies(table)
         .into_iter()
         .filter(|p| p.applies_to(cmd) && (p.roles.is_empty() || p.roles.iter().any(|r| member_of.contains(r))))
-        .partition(|p| p.permissive)
+        .partition(|p| p.permissive);
+    permissive.reverse();
+    (permissive, restrictive)
 }
 
 /// `polcmd` as `pg_policies.cmd` shows it.
@@ -170,12 +171,13 @@ pub fn command_name(cmd: char) -> &'static str {
     }
 }
 
-/// The OID of a role (the bootstrap superuser is 10).
+/// The OID of a role a policy stores. The bootstrap superuser is 10, also when another role is logged
+/// in: it is the only one without a role row.
 pub fn role_oid(catalog: &Catalog, bootstrap: &str, role: &str) -> Oid {
     if role == bootstrap {
         return crate::catalog_views::SUPERUSER_OID;
     }
-    catalog.role(role).map(|r| r.oid).or_else(|| crate::catalog_views::predefined_role(role)).unwrap_or(0)
+    catalog.role(role).map(|r| r.oid).or_else(|| crate::catalog_views::predefined_role(role)).unwrap_or(crate::catalog_views::SUPERUSER_OID)
 }
 
 fn tag(t: &str) -> QueryResult {
@@ -191,6 +193,9 @@ fn policy_table(catalog: &Catalog, name: &ir::ObjectName) -> SqlResult<Arc<Table
     match catalog.find_relation(name)? {
         Some(pgmem_catalog::Relation::Table(t)) if t.matview.is_none() => Ok(t),
         Some(r) => Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is not a table", r.name()))),
+        None if catalog.find_composite_relation(name)?.is_some() => {
+            Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is not a table", name.base())))
+        }
         None => Err(SqlError::undefined_table(&name.to_string())),
     }
 }
@@ -236,12 +241,16 @@ fn resolve_roles(catalog: &Catalog, env: &SessionEnv, roles: &[ir::PolicyRole], 
 /// `EXPR_KIND_POLICY`): it must bind over the table's columns and be boolean. What its names
 /// stand for is kept with it.
 fn analyze(catalog: &Catalog, table: &TableDef, e: &ir::Expr) -> SqlResult<PolicyExpr> {
-    let b = Binder::new(catalog, &[]);
+    let mut b = Binder::new(catalog, &[]);
+    b.checks_constants = true;
     let level = Level::new(crate::bind::dml::physical_scope(table, &table.name));
     let ctx = Ctx::new(&level).with_clause(Clause::Policy);
     b.bind_predicate(e, "POLICY", &ctx)?;
-    let functions = b.function_names();
+    let functions = b.function_pins();
     let search_path = catalog.resolved_search_path();
+    let mut written = e.clone();
+    crate::fielddeps::expand_policy_stars(catalog, &level.scope, &mut written);
+    let e = &written;
     let mut resolved = e.clone();
     let relations = policy_refs::resolve(catalog, table, &mut resolved);
     let resolved = PolicyExpr { expr: resolved, search_path, pins: Arc::new(Pins { relations, functions }) };

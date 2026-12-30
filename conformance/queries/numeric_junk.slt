@@ -1,0 +1,94 @@
+# Letters directly after a numeric literal or a parameter, and DELETE without FROM (#462)
+statement error 42601 trailing junk after numeric literal at or near "10s"
+SELECT 10s
+
+statement error 42601 trailing junk after numeric literal at or near "0x1g"
+SELECT 0x1g
+
+statement error 42601 trailing junk after numeric literal at or near "1.5e3abc"
+SELECT 1.5e3abc
+
+statement error 42601 trailing junk after numeric literal at or near "1e"
+SELECT 1e
+
+statement error 42601 trailing junk after numeric literal at or near "1e+"
+SELECT 1e+
+
+statement error 42601 trailing junk after numeric literal at or near "1.FROM"
+SELECT 1.FROM t
+
+statement error 42601 trailing junk after numeric literal at or near "100_"
+SELECT 100_
+
+statement error 42601 trailing junk after numeric literal at or near "1_000._5"
+SELECT 1_000._5
+
+statement error 42601 trailing junk after numeric literal at or near "0b2"
+SELECT 0b2
+
+statement error 42601 invalid hexadecimal integer at or near "0x"
+SELECT 0x
+
+statement error 42601 invalid octal integer at or near "0o"
+SELECT 0o
+
+statement error 42601 invalid binary integer at or near "0b"
+SELECT 0b
+
+statement error 42601 trailing junk after numeric literal at or near "10s"
+SELECT interval 10s
+
+statement error 42601 trailing junk after numeric literal at or near "10s"
+SELECT 1 LIMIT 10s
+
+statement error 42601 trailing junk after numeric literal at or near "10MB"
+SET work_mem = 10MB
+
+statement error 42601 trailing junk after numeric literal at or near "10s"
+CREATE TABLE junk (a varchar(10s))
+
+statement error 42601 trailing junk after parameter at or near "$1a"
+PREPARE p AS SELECT $1a
+
+statement error 42601 trailing junk after numeric literal at or near "10s"
+SELECT 1; SELECT 10s
+
+statement error 42601 syntax error at or near "SELEC"
+SELEC 10s
+
+statement error 42601 syntax error at or near "1"
+SELECT 1 1, 10s
+
+statement error 42601 trailing junk after numeric literal at or near "10s"
+SELECT 10s, , 1
+
+statement error 42601 syntax error at or near "t"
+DELETE t
+
+statement error 42601 syntax error at or near "t"
+DELETE t WHERE a = 1
+
+statement error 42601 syntax error at or near "t"
+DELETE t FROM t
+
+statement error 42601 syntax error at or near "s"
+DELETE s.t, u FROM t
+
+statement error 42601 syntax error at or near "ONLY"
+DELETE ONLY t
+
+statement error 42601 syntax error at or near "t"
+WITH x AS (DELETE t RETURNING *) SELECT * FROM x
+
+statement error 42601 syntax error at or near "t"
+WITH x AS (SELECT 1) DELETE t
+
+statement error 42601 syntax error at or near "t"
+PREPARE q AS DELETE t
+
+# Not junk
+query
+SELECT 1.5 AS a, 1e5 AS b, 1_000 AS c, '10s' AS d, 1 AS a10s, 1"q"
+----
+a:numeric | b:numeric | c:int4 | d:text | a10s:int4 | q:int4
+1.5 | 100000 | 1000 | 10s | 1 | 1

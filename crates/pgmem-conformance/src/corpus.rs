@@ -21,7 +21,8 @@
 //! and types (`name:type`), then one line per row in text format (`NULL` for null, `(empty)` for
 //! the empty string). `rowsort` compares rows ignoring order. An error's message is optional; when
 //! present it must match exactly. A `connection NAME` line before a record runs it on another
-//! session of the same database (opened on first use).
+//! session of the same database (opened on first use). Any other line whose first word is
+//! `statement` or `query` is an error.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -175,7 +176,11 @@ pub fn parse(path: &Path, name: &str, src: &str) -> Result<CorpusFile, String> {
             i += 1;
             continue;
         }
-        let Some(mut expect) = (line.starts_with("statement ") || line.starts_with("query")).then(|| parse_header(line)).flatten() else {
+        let Some(mut expect) = parse_header(line) else {
+            // Kept as text, a record with a mistyped header would never run.
+            if matches!(line.split_whitespace().next(), Some("statement" | "query")) {
+                return Err(format!("{name}:{}: unknown record header `{line}`", i + 1));
+            }
             if connection.is_some() {
                 return Err(format!("{name}:{}: `connection` must precede a record", i + 1));
             }
@@ -274,6 +279,19 @@ mod tests {
         assert_eq!(recs[1].expect, Expect::Error { code: "23505".into(), message: Some("duplicate key".into()) });
         assert_eq!(recs[2].line, 10);
         assert_eq!(f.area(), "types");
+    }
+
+    #[test]
+    fn unknown_header_is_an_error() {
+        for header in ["query I", "query T rowsort", "query ", " query", "statement", "statement okay", "statement ok ", "statement\tok"] {
+            let src = format!("# comment\n{header}\nSELECT 1\n----\na:int4\n1\n");
+            let err = parse(Path::new("x.slt"), "types/x.slt", &src).err();
+            assert_eq!(err, Some(format!("types/x.slt:2: unknown record header `{header}`")));
+        }
+        let text = "# query I\nqueryable\nstatements\n";
+        let f = parse(Path::new("x.slt"), "x.slt", text).expect("parse");
+        assert_eq!(f.records().count(), 0);
+        assert_eq!(f.render(), text);
     }
 
     #[test]

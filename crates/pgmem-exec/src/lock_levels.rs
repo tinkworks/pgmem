@@ -204,8 +204,7 @@ fn toggles_row_trigger(catalog: &Catalog, table: &TableDef, name: Option<&str>, 
 fn is_referenced(catalog: &Catalog, table: &TableDef) -> bool {
     let mut names = vec![table.qualified()];
     names.extend(catalog.partition_ancestors(table.oid).into_iter().filter_map(|a| catalog.table_by_oid(a)).map(|t| t.qualified()));
-    let refers = |c: &pgmem_catalog::Constraint| matches!(&c.kind, pgmem_catalog::ConstraintKind::ForeignKey { ref_table, .. } if names.contains(ref_table));
-    catalog.tables().any(|t| t.constraints.iter().any(refers))
+    names.iter().any(|n| catalog.tables_referring_to(n).next().is_some())
 }
 
 /// Whether the constraint `name` of `table` holds for every row already.
@@ -230,7 +229,7 @@ fn table_of(catalog: &Catalog, name: &ir::ObjectName) -> Option<std::sync::Arc<T
 /// Those of [`ddl_locks`] a `CREATE TABLE` has when it waits for its name: the parents' and `LIKE`
 /// tables'. Postgres locks the default partition and the tables of foreign keys later.
 pub fn locks_before_name(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode)> {
-    let mut l = Locks { catalog, out: Vec::new() };
+    let mut l = Locks { catalog, out: Vec::new(), going: Vec::new() };
     if let Statement::CreateTable(ct) = stmt {
         l.parents(ct);
     }
@@ -239,7 +238,7 @@ pub fn locks_before_name(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, Table
 
 /// The locks a DDL statement takes on relations that exist before it runs.
 pub fn ddl_locks(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode)> {
-    let mut l = Locks { catalog, out: Vec::new() };
+    let mut l = Locks { catalog, out: Vec::new(), going: Vec::new() };
     match stmt {
         Statement::AlterTable(at) => l.alter_table(at),
         Statement::CreateTable(ct) => l.create_table(ct),
@@ -251,7 +250,10 @@ pub fn ddl_locks(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode
         Statement::DropPolicy { table, .. } => l.on(table, ACCESS_EXCLUSIVE),
         Statement::CreateIndex(ci) => l.create_index(ci),
         // A row trigger is cloned to the partitions (`CreateTriggerFiringOn`).
-        Statement::CreateTrigger(ct) => l.trigger(&ct.table, SHARE_ROW_EXCLUSIVE, ct.for_each_row),
+        Statement::CreateTrigger(ct) => {
+            l.trigger(&ct.table, SHARE_ROW_EXCLUSIVE, ct.for_each_row);
+            ct.constraint_from.iter().for_each(|from| l.on(from, ACCESS_SHARE));
+        }
         Statement::DropTrigger { name, table, .. } => l.drop_trigger(name, table),
         // `renametrig` locks every partition, also for a statement trigger, which has no clones.
         Statement::RenameTrigger { table, .. } => l.trigger(table, ACCESS_EXCLUSIVE, true),
@@ -259,6 +261,13 @@ pub fn ddl_locks(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode
             l.on(table, ACCESS_EXCLUSIVE);
         }
         Statement::CreateRule(cr) => l.create_rule(cr),
+        Statement::Reindex(r) => l.reindex(r),
+        // `ALL TABLES IN SCHEMA` takes none.
+        Statement::Grant(g) => {
+            if let ir::GrantTarget::Tables(names) | ir::GrantTarget::Sequences(names) = &g.target {
+                names.iter().for_each(|n| l.on(n, ACCESS_SHARE));
+            }
+        }
         Statement::Comment { target, name, .. } => l.comment(target, name),
         Statement::AlterRelOptions { name, options, .. } => l.on(name, relopts_level(options)),
         Statement::RenameIndex { name, .. } => l.on(name, SHARE_UPDATE_EXCLUSIVE),
@@ -290,13 +299,37 @@ pub fn ddl_locks(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode
             }
         }
         Statement::Drop(d) if matches!(d.object_type, ir::ObjectType::Type | ir::ObjectType::Domain) => {
+            let types: Vec<Oid> = d.names.iter().filter_map(|n| catalog.lookup_type(n).ok().flatten()).map(|t| t.oid).collect();
+            types.iter().for_each(|t| l.composite(*t, ACCESS_EXCLUSIVE));
             if d.cascade {
-                let types: Vec<Oid> = d.names.iter().filter_map(|n| catalog.lookup_type(n).ok().flatten()).map(|t| t.oid).collect();
                 l.drop_types(&types);
             }
         }
-        Statement::Drop(d) => l.drop(&d.names, d.concurrently),
+        Statement::Drop(d) => {
+            // A schema's name is no relation's.
+            if d.object_type != ir::ObjectType::Schema {
+                l.drop(&d.names, d.concurrently);
+            }
+            if d.cascade && matches!(d.object_type, ir::ObjectType::Table | ir::ObjectType::View | ir::ObjectType::MaterializedView) {
+                // What uses the row types goes too.
+                let relations = d.names.iter().filter_map(|n| catalog.find_relation(n).ok().flatten());
+                let relations = relations.flat_map(|r| {
+                    let partitions = crate::readers::partitions(catalog, r.oid());
+                    [r.oid()].into_iter().chain(partitions.into_iter().map(|p| p.oid)).collect::<Vec<_>>()
+                });
+                let relations: Vec<Oid> = relations.collect();
+                let rowtypes: Vec<Oid> = relations.iter().copied().map(crate::catalog_views::rowtype_oid_of).collect();
+                l.drop_types(&rowtypes);
+                l.drop_relations(relations);
+            }
+        }
         Statement::DropCollation { names, cascade: true, .. } => l.drop_collations(names),
+        Statement::DropFunction { items, cascade: true, kind, .. } => {
+            let found = |(name, types): &(ir::ObjectName, Option<Vec<ir::TypeName>>)| {
+                crate::functions::find_for_drop(catalog, name, types.as_deref(), *kind).ok().flatten()
+            };
+            l.drop_functions(items.iter().filter_map(found).map(|f| f.oid).collect());
+        }
         Statement::Cluster { table, .. } => {
             if let Some(def) = table_of(catalog, table) {
                 table_with_indexes(catalog, &def, ACCESS_EXCLUSIVE, None, &mut l.out);
@@ -314,6 +347,12 @@ pub fn ddl_locks(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode
                 }
             }
         }
+        // So does that of a SQL-standard body. One that does not parse is refused later.
+        Statement::CreateFunction(cf) => {
+            for mut s in cf.standard_body.iter().flat_map(|b| pgmem_parse::parse(b.text()).unwrap_or_default()) {
+                crate::usertypes::each_relation(&mut s, |name, written| l.on(name, if written { ROW_EXCLUSIVE } else { ACCESS_SHARE }));
+            }
+        }
         _ => {}
     }
     l.out
@@ -322,6 +361,8 @@ pub fn ddl_locks(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode
 struct Locks<'a> {
     catalog: &'a Catalog,
     out: Vec<(Oid, TableLockMode)>,
+    /// The functions of a cascade whose users are locked already.
+    going: Vec<Oid>,
 }
 
 impl Locks<'_> {
@@ -367,6 +408,9 @@ impl Locks<'_> {
         }
         for a in &at.actions {
             match a {
+                AlterTableAction::DropColumn { name, .. } => {
+                    self.owned_sequences(table_of(self.catalog, &at.name), |column| column == name);
+                }
                 AlterTableAction::AddConstraint(c) => {
                     if let Some(ft) = foreign_table(c) {
                         self.on(&at.name, ACCESS_SHARE);
@@ -389,6 +433,7 @@ impl Locks<'_> {
                         self.out.extend(t.indexes.iter().map(|i| (i.oid, SHARE_UPDATE_EXCLUSIVE)));
                     }
                 }
+                AlterTableAction::OfType(Some(ty)) => self.of_type(ty),
                 AlterTableAction::DetachPartition { partition } => self.on(partition, ACCESS_EXCLUSIVE),
                 _ => {}
             }
@@ -443,25 +488,86 @@ impl Locks<'_> {
         self.stored_values(crate::catalog_views::rowtype_oid_of(relation));
     }
 
-    /// The tables whose values of the type gain or lose an attribute.
+    /// The relation of a composite type.
+    fn composite(&mut self, ty: Oid, mode: TableLockMode) {
+        if let Some(pgmem_catalog::TypeDefKind::Composite { relid, .. }) = self.catalog.type_by_oid(ty).map(|t| &t.kind) {
+            self.out.push((*relid, mode));
+        }
+    }
+
+    /// The type of a typed table, which keeps its attributes until the table is committed
+    /// (`check_of_type`).
+    fn of_type(&mut self, ty: &ir::TypeName) {
+        if let Ok((oid, _)) = crate::typed_tables::of_type(self.catalog, ty) {
+            self.composite(oid, ACCESS_SHARE);
+        }
+    }
+
+    /// The tables whose values of the type gain or lose an attribute, and its typed tables, which are
+    /// altered as well.
     fn alter_type(&mut self, at: &ir::AlterType) {
-        use ir::TypeAttributeAction as A;
-        if let ir::AlterTypeAction::Attributes(actions) = &at.action
-            && actions.iter().any(|a| matches!(a, A::Add { .. } | A::Drop { .. }))
-            && let Ok(Some(ty)) = self.catalog.lookup_type(&at.name)
-        {
+        let actions: Vec<AlterTableAction> = match &at.action {
+            ir::AlterTypeAction::Attributes(actions) => actions.iter().map(crate::typeattrs::table_action).collect(),
+            ir::AlterTypeAction::RenameAttribute { from, to, .. } => {
+                vec![AlterTableAction::RenameColumn { old: from.clone(), new: to.clone() }]
+            }
+            // `RenameTypeInternal` renames the relation of a composite type.
+            ir::AlterTypeAction::Rename(_) => {
+                if let Ok(Some(ty)) = self.catalog.lookup_type(&at.name) {
+                    self.composite(ty.oid, ACCESS_EXCLUSIVE);
+                }
+                return;
+            }
+            _ => return,
+        };
+        // `RENAME ATTRIBUTE` of a table is `ALTER TABLE ... RENAME COLUMN`.
+        self.on(&at.name, ACCESS_EXCLUSIVE);
+        if let Some(t) = table_of(self.catalog, &at.name) {
+            self.altered_children(&t, &actions, ACCESS_EXCLUSIVE);
+        }
+        let Ok(Some(ty)) = self.catalog.lookup_type(&at.name) else { return };
+        self.composite(ty.oid, ACCESS_EXCLUSIVE);
+        let reshapes = actions.iter().any(|a| matches!(a, AlterTableAction::AddColumn { .. } | AlterTableAction::DropColumn { .. }));
+        if reshapes {
             self.stored_values(ty.oid);
+        }
+        for t in crate::typed_tables::of(self.catalog, ty.oid) {
+            self.out.push((t.oid, ACCESS_EXCLUSIVE));
+            self.altered_children(&t, &actions, ACCESS_EXCLUSIVE);
+            if reshapes {
+                self.stored_rows(t.oid);
+            }
         }
     }
 
     /// What `DROP TYPE ... CASCADE` takes columns and attributes from: the tables, and those that store
-    /// values of their row types or of the composite types.
+    /// values of their row types or of the composite types. Typed tables go as a whole.
     fn drop_types(&mut self, types: &[Oid]) {
         let mut listed = Vec::new();
         types.iter().for_each(|t| crate::typeddl::listed_objects(self.catalog, *t, &[], &mut listed));
-        for (oid, _) in listed.into_iter().filter(|(_, column)| *column != 0) {
-            self.lose_field(oid);
+        let mut functions = Vec::new();
+        for (oid, column) in listed {
+            if column != 0 {
+                self.lose_field(oid);
+            } else if self.catalog.table_by_oid(oid).is_some() || self.catalog.views().any(|v| v.oid == oid) {
+                self.out.push((oid, ACCESS_EXCLUSIVE));
+            } else if self.catalog.function_by_oid(oid).is_some() {
+                functions.push(oid);
+            }
         }
+        self.drop_functions(functions);
+    }
+
+    /// The relations that go with `relations`, with the tables of the policies and rules that read them, and what
+    /// uses the functions that go.
+    fn drop_relations(&mut self, relations: Vec<Oid>) {
+        let going = crate::relation_drop::Going::with(self.catalog, relations, Vec::new());
+        for oid in going.relations {
+            self.out.push((oid, ACCESS_EXCLUSIVE));
+            self.out.extend(self.catalog.policies_reading(oid).iter().map(|p| (p.table, ACCESS_EXCLUSIVE)));
+            self.out.extend(self.catalog.rules_reading(oid).iter().map(|r| (r.table, ACCESS_EXCLUSIVE)));
+        }
+        self.drop_functions(going.functions);
     }
 
     /// The table or composite type's relation `oid` loses a column or attribute.
@@ -490,12 +596,90 @@ impl Locks<'_> {
         for t in self.catalog.types() {
             match &t.kind {
                 K::Domain { collation, .. } | K::Range { collation, .. } if uses(collation) => types.push(t.oid),
-                K::Composite { fields, relid } if fields.iter().any(|f| f.collation.as_ref().is_some_and(uses)) => composites.push(*relid),
+                K::Composite { fields, relid, .. } if fields.iter().any(|f| f.collation.as_ref().is_some_and(uses)) => {
+                    composites.push(*relid)
+                }
                 _ => {}
             }
         }
         self.drop_types(&types);
         tables.into_iter().chain(composites).for_each(|oid| self.lose_field(oid));
+        self.drop_constant_users(&dropped);
+    }
+
+    /// What a `CASCADE` drops or takes a part from because a definition names one of the schemas or collations
+    /// `dropped`.
+    fn drop_constant_users(&mut self, dropped: &[Oid]) {
+        let users = crate::constant_users::ConstantUsers::of(self.catalog, dropped);
+        for oid in users.relations {
+            match self.catalog.table_by_oid(oid).cloned() {
+                Some(t) => self.lose_part(&t),
+                None => self.out.push((oid, ACCESS_EXCLUSIVE)),
+            }
+        }
+        self.drop_types(&users.domains);
+        self.drop_functions(users.functions);
+    }
+
+    /// A default, generated column, constraint or the like of table `t` goes.
+    fn lose_part(&mut self, t: &pgmem_catalog::TableDef) {
+        // A generated column may go.
+        if t.live_columns().any(|(_, c)| c.generated.is_some()) {
+            self.lose_field(t.oid);
+        } else {
+            self.out.push((t.oid, ACCESS_EXCLUSIVE));
+        }
+        self.partitions(t.oid, ACCESS_EXCLUSIVE);
+        self.out.extend(self.catalog.inherit_descendants(t.oid).iter().map(|c| (c.oid, ACCESS_EXCLUSIVE)));
+    }
+
+    /// What `DROP FUNCTION ... CASCADE` drops or takes a part from: views, and the tables of defaults,
+    /// constraints, indexes, triggers, policies and rules.
+    fn drop_functions(&mut self, mut dropped: Vec<Oid>) {
+        use crate::catalog_views as views;
+        dropped.retain(|f| !self.going.contains(f));
+        if dropped.is_empty() {
+            return;
+        }
+        let catalog = self.catalog;
+        // The functions that go too.
+        let mut others: Vec<(Oid, Vec<Oid>)> = catalog.functions().map(|f| (f.oid, views::functions_of_function(catalog, f))).collect();
+        others.retain(|(oid, uses)| !uses.is_empty() && !dropped.contains(oid));
+        while let Some(i) = others.iter().position(|(_, uses)| uses.iter().any(|o| dropped.contains(o))) {
+            dropped.push(others.swap_remove(i).0);
+        }
+        self.going.extend(&dropped);
+        let goes = |uses: Vec<Oid>| uses.iter().any(|o| dropped.contains(o));
+        for t in catalog.tables() {
+            if goes(views::functions_of_table(catalog, t)) {
+                self.lose_part(t);
+            }
+        }
+        for v in catalog.views() {
+            if goes(views::functions_of_query(catalog, &v.query, &v.search_path, &v.constants)) {
+                self.out.push((v.oid, ACCESS_EXCLUSIVE));
+            }
+        }
+        for t in catalog.triggers() {
+            if dropped.contains(&t.function) || goes(views::trigger_when_users(catalog, t).0) {
+                self.out.push((t.table, ACCESS_EXCLUSIVE));
+            }
+        }
+        for f in &dropped {
+            self.out.extend(catalog.policies_calling(*f).iter().map(|p| (p.table, ACCESS_EXCLUSIVE)));
+            self.out.extend(catalog.rules_calling(*f).iter().map(|r| (r.table, ACCESS_EXCLUSIVE)));
+        }
+        let types: Vec<Oid> = catalog
+            .types()
+            .filter(|t| match &t.kind {
+                // A CHECK constraint goes alone.
+                pgmem_catalog::TypeDefKind::Domain { default, .. } => default.is_some() && goes(views::functions_of_type(catalog, t)),
+                pgmem_catalog::TypeDefKind::Range { subdiff: Some(pgmem_catalog::SubtypeDiff::User(f)), .. } => dropped.contains(f),
+                _ => false,
+            })
+            .map(|t| t.oid)
+            .collect();
+        self.drop_types(&types);
     }
 
     /// The table, and what parse analysis of the rule's condition and actions locks.
@@ -516,6 +700,26 @@ impl Locks<'_> {
         }
     }
 
+    /// The table and the indexes that are built again. Those of a schema or database are done one by one,
+    /// each in a transaction of its own.
+    fn reindex(&mut self, r: &ir::Reindex) {
+        let Some(name) = r.name.as_ref().filter(|_| matches!(r.kind, ir::ReindexKind::Index | ir::ReindexKind::Table)) else { return };
+        let modes = if r.concurrently { (SHARE_UPDATE_EXCLUSIVE, SHARE_UPDATE_EXCLUSIVE) } else { (SHARE, ACCESS_EXCLUSIVE) };
+        match self.catalog.find_relation(name).ok().flatten() {
+            Some(Relation::Index { table, index }) => {
+                self.out.extend(self.catalog.table_q(&table).map(|t| (t.oid, modes.0)));
+                self.out.push((index.oid, modes.1));
+            }
+            Some(Relation::Table(t)) => {
+                for t in std::iter::once(&t).chain(&self.catalog.partition_descendants(t.oid)) {
+                    self.out.push((t.oid, modes.0));
+                    self.out.extend(t.indexes.iter().map(|i| (i.oid, modes.1)));
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// ACCESS EXCLUSIVE on the default partition of `parent` and what is below it: a new partition
     /// takes over part of its rows, and must find none.
     fn default_partition(&mut self, parent: &ir::ObjectName) {
@@ -530,8 +734,7 @@ impl Locks<'_> {
 
     /// SHARE on the tables whose rows a constraint added to a domain is checked against.
     fn alter_domain(&mut self, ad: &ir::AlterDomain) {
-        use ir::AlterDomainAction as A;
-        if !matches!(ad.action, A::SetNotNull { .. } | A::AddCheck { not_valid: false, .. } | A::ValidateConstraint(_)) {
+        if !crate::typeddl::checks_values(&ad.action) {
             return;
         }
         if let Ok(Some(domain)) = self.catalog.lookup_type(&ad.name) {
@@ -539,7 +742,7 @@ impl Locks<'_> {
         }
     }
 
-    /// The tables a new one refers to: foreign keys, parents and `LIKE`.
+    /// The tables a new one refers to: foreign keys, parents, `LIKE` and `OF`.
     fn create_table(&mut self, ct: &ir::CreateTable) {
         for name in ct.columns.iter().flat_map(column_references).chain(ct.constraints.iter().filter_map(foreign_table)) {
             self.on(name, SHARE_ROW_EXCLUSIVE);
@@ -548,6 +751,9 @@ impl Locks<'_> {
             }
         }
         self.parents(ct);
+        if let Some(ty) = &ct.options.of_type {
+            self.of_type(ty);
+        }
         if let Some((parent, _)) = &ct.options.partition_of {
             self.default_partition(parent);
             self.foreign_keys_of(parent);
@@ -590,7 +796,15 @@ impl Locks<'_> {
                 self.out.push((t.oid, if concurrently { SHARE_UPDATE_EXCLUSIVE } else { ACCESS_EXCLUSIVE }));
             }
             self.on(n, ACCESS_EXCLUSIVE);
+            self.owned_sequences(table_of(self.catalog, n), |_| true);
         }
+    }
+
+    /// The sequences owned by columns of `table` that go with them, which others may use.
+    fn owned_sequences(&mut self, table: Option<std::sync::Arc<pgmem_catalog::TableDef>>, goes: impl Fn(&str) -> bool) {
+        let Some(t) = table else { return };
+        let owned = self.catalog.owned_sequences(&t).filter(|s| s.owned_by.as_ref().is_some_and(|(_, column)| goes(column)));
+        self.out.extend(owned.map(|s| (s.oid, ACCESS_EXCLUSIVE)));
     }
 }
 

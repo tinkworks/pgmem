@@ -33,6 +33,7 @@ fn db_with_tables(names: &[&str], seed: &[(i32, &str)]) -> (Arc<Database>, Vec<O
                 constraints: vec![],
                 indexes: vec![],
                 matview: None,
+                of_type: None,
                 unlogged: false,
                 replident: 'd',
                 reloptions: Vec::new(),
@@ -367,6 +368,7 @@ fn sequences_are_not_transactional() {
         data_type: pgmem_types::Type::Int8,
         cache: 1,
         owned_by: None,
+        identity: false,
     };
     assert_eq!(db.nextval(&seq).ok(), Some(1));
     assert_eq!(db.nextval(&seq).ok(), Some(2));
@@ -391,6 +393,7 @@ fn log_cnt_counts_down_from_32() {
         data_type: pgmem_types::Type::Int8,
         cache: 1,
         owned_by: None,
+        identity: false,
     };
     let draw = |seq: &SequenceDef, n: usize| -> Vec<i64> {
         (0..n)
@@ -627,6 +630,36 @@ fn a_statement_side_can_be_undone() {
     a.with_side(change).expect("side");
     a.settle();
     assert!(!a.undo_statement());
+}
+
+/// #404: a statement that changed definitions and rewrote a table is undone when it restarts for a lock, and only then.
+#[test]
+fn a_statement_that_changed_definitions_is_undone_after_a_lock_wait() {
+    let (db, oids) = db_with_tables(&["items"], &[(1, "x")]);
+    let t = oids[0];
+    let mut a = db.begin(Isolation::ReadCommitted);
+    a.begin_statement().expect("begin");
+    let before = a.insert(t, row(2));
+    let change = |a: &mut Txn| {
+        a.begin_restartable();
+        let new = a.catalog_mut().alloc_oid();
+        a.created_table(new);
+        a.insert(new, row(3));
+        a.rewrite(t, |r| r[0] = Value::Int4(9));
+        a.delete(t, before);
+        new
+    };
+    let new = change(&mut a);
+    assert!(a.restart_definitions().is_err_and(|e| e.code == code::STATEMENT_RESTART));
+    assert!(a.undo_statement() && a.take_lock_restart());
+    assert!(a.catalog_base().is_none(), "the statement had made the copy");
+    assert!(a.scan(new).is_empty());
+    assert_eq!(a.scan(t).iter().map(|(_, r)| r[0].clone()).collect::<Vec<_>>(), [Value::Int4(1), Value::Int4(2)]);
+    change(&mut a);
+    assert!(!a.undo_statement(), "it did not wait");
+    change(&mut a);
+    a.truncate(t);
+    assert!(a.restart_definitions().is_ok(), "it cannot start over");
 }
 
 /// A transaction that fails instead of waiting.

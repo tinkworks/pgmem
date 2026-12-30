@@ -2,7 +2,7 @@
 
 use crate::collation::Linguistic;
 use crate::eval::{EvalCtx, eval, eval_pred};
-use crate::plan::{AggCall, AggKind, Expr, Row};
+use crate::plan::{AggCall, AggKind, Expr, Row, SortKey};
 use crate::run::sort_rows;
 use pgmem_types::{GroupKey, Interval, Jsonb, Numeric, SqlError, SqlResult, Type, Value, code, compare_values};
 use std::collections::HashMap;
@@ -209,7 +209,8 @@ impl Accumulator {
         Ok(())
     }
 
-    pub fn finish(&self, call: &AggCall) -> SqlResult<Value> {
+    /// The aggregate's result. It takes a `string_agg`'s text, which can be large, instead of copying it.
+    pub fn finish(&mut self, call: &AggCall) -> SqlResult<Value> {
         Ok(match self {
             Accumulator::Count(n) => Value::Int8(*n),
             Accumulator::IntSum { sum, n } => {
@@ -246,7 +247,7 @@ impl Accumulator {
             }
             Accumulator::MinMax(v) => v.as_ref().map_or(Value::Null, |(v, _)| v.clone()),
             Accumulator::Bool(v) => v.map_or(Value::Null, Value::Bool),
-            Accumulator::StringAgg(v) => v.clone().map_or(Value::Null, Value::Text),
+            Accumulator::StringAgg(v) => v.take().map_or(Value::Null, Value::Text),
             Accumulator::Values(items) => {
                 if items.is_empty() {
                     return Ok(Value::Null);
@@ -322,11 +323,11 @@ fn stats_finish(call: &AggCall, floats: &[f64], nums: &[Numeric]) -> SqlResult<V
     if n == 0 || (samp && n < 2) {
         return Ok(Value::Null);
     }
-    // Postgres: var = (n*sum(x^2) - sum(x)^2) / (n*(n-1)) computed in numeric.
+    // Postgres: var = (n*sum(x^2) - sum(x)^2) / (n*(n-1)) computed in numeric, the products with every digit.
     let count = Numeric::from_i64(i64::try_from(n).unwrap_or(i64::MAX));
     let sum = nums.iter().fold(Numeric::zero(), |a, b| a.add(b));
-    let sumsq = nums.iter().fold(Numeric::zero(), |a, b| a.add(&b.mul(b)));
-    let numer = count.mul(&sumsq).sub(&sum.mul(&sum));
+    let sumsq = nums.iter().fold(Numeric::zero(), |a, b| a.add(&b.mul_exact(b)));
+    let numer = count.mul_exact(&sumsq).sub(&sum.mul_exact(&sum));
     if numer.signum() <= 0 {
         return Ok(Value::Numeric(Numeric::zero()));
     }
@@ -589,12 +590,28 @@ fn ordered_finish(call: &AggCall, values: &[Value], direct: Option<&Value>) -> S
 }
 
 /// Evaluates an aggregate call's inputs over a set of rows and folds them.
-pub fn aggregate_rows(call: &AggCall, rows: &[&Row], ctx: &EvalCtx) -> SqlResult<Value> {
+pub fn aggregate_rows(call: &AggCall, rows: &[&Row], sorted_by: &[SortKey], ctx: &EvalCtx) -> SqlResult<Value> {
     let mut acc = Accumulator::new(call);
+    // As on PostgreSQL, each row is added before the next one's arguments are evaluated. Holding the
+    // inputs of a large `string_agg` next to its result would take twice the memory.
+    if !call.distinct && call.user.is_none() && (call.order_by.is_empty() || call.order_by == sorted_by) {
+        for row in rows {
+            ctx.txn.check_interrupts()?;
+            if let Some(f) = &call.filter
+                && !eval_pred(f, row, ctx)?
+            {
+                continue;
+            }
+            let args = call.args.iter().map(|a| eval(a, row, ctx)).collect::<SqlResult<Vec<_>>>()?;
+            acc.add(call, &args)?;
+        }
+        return acc.finish(call);
+    }
     // Collect argument tuples (with sort keys when ordered).
     let mut inputs: Vec<Vec<Value>> = Vec::new();
     let mut sort_input: Vec<Row> = Vec::new();
     for row in rows {
+        ctx.txn.check_interrupts()?;
         if let Some(f) = &call.filter
             && !eval_pred(f, row, ctx)?
         {
@@ -614,11 +631,11 @@ pub fn aggregate_rows(call: &AggCall, rows: &[&Row], ctx: &EvalCtx) -> SqlResult
     }
     if !call.order_by.is_empty() {
         let width = call.args.len();
-        let keys: Vec<crate::plan::SortKey> = call
+        let keys: Vec<SortKey> = call
             .order_by
             .iter()
             .enumerate()
-            .map(|(i, k)| crate::plan::SortKey { expr: Expr::Col(width + i), desc: k.desc, nulls_first: k.nulls_first })
+            .map(|(i, k)| SortKey { expr: Expr::Col(width + i), desc: k.desc, nulls_first: k.nulls_first })
             .collect();
         sort_rows(&mut sort_input, &keys, ctx)?;
         inputs = sort_input
@@ -642,8 +659,8 @@ pub fn aggregate_rows(call: &AggCall, rows: &[&Row], ctx: &EvalCtx) -> SqlResult
     if let Some(user) = &call.user {
         return user.run(inputs, ctx);
     }
-    for args in &inputs {
-        acc.add(call, args)?;
+    for args in inputs {
+        acc.add(call, &args)?;
     }
     acc.finish(call)
 }
@@ -686,7 +703,7 @@ pub fn run_aggregate(rows: &[Row], group: &[Expr], aggs: &[AggCall], ctx: &EvalC
         };
         let mut r = keys;
         for call in aggs {
-            r.push(aggregate_rows(call, &members, ctx)?);
+            r.push(aggregate_rows(call, &members, presort.as_deref().unwrap_or_default(), ctx)?);
         }
         out.push(r);
     }

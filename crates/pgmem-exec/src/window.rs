@@ -237,7 +237,7 @@ fn compute_partition(
             WinKind::Agg(_) => {
                 let agg = call.agg.as_ref().ok_or_else(|| SqlError::internal("window aggregate without call"))?;
                 let members: Vec<&Row> = frame_for(pos)?.into_iter().map(|k| &rows[part[k]]).collect();
-                aggregate_rows(agg, &members, ctx)?
+                aggregate_rows(agg, &members, &[], ctx)?
             }
         };
         out[row_idx] = value;

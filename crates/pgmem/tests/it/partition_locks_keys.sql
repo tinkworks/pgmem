@@ -222,3 +222,24 @@ SELECT v FROM lv WHERE lower(k::text) = lower('B')
 SELECT v FROM lv WHERE lower(k::char(3)) = 'a'
 SELECT v FROM lx WHERE lower(k) = 'a'
 SELECT v FROM lx l WHERE lower(l.k::text) = 'a'
+-- Two constants that differ, written with a type or computed, hold for no row
+SELECT v FROM f WHERE k = 0::float8 AND k = 1::float8
+SELECT v FROM f WHERE k = 1::float8 AND k = 1
+SELECT v FROM f WHERE k = 0 AND k = 0.5 + 0.5
+SELECT v FROM f WHERE k = 0::int AND k = 1::numeric
+SELECT v FROM f WHERE k = $1::float8 AND k = 1 | 0
+SELECT v FROM f WHERE k = 0::float8 AND k = NULL::float8
+SELECT v FROM f WHERE k = 0::float8 AND k = '1'::text::float8
+SELECT f.v FROM f JOIN i ON i.v = f.v WHERE f.k = 0::float8 AND f.k = 1::float8
+UPDATE f SET v = 3 WHERE k = 0::float8 AND k = 1::float8
+DELETE FROM f WHERE k = 0::float8 AND k = 1::float8
+SELECT v FROM dt WHERE k = date '2024-01-05' AND k = date '2024-02-05'
+SELECT v FROM dt WHERE k = '2024-01-05'::date AND k = '2024-01-05'
+SELECT v FROM c WHERE k = 'y'::char(3) AND k = 'z'::char(3)
+SELECT v FROM c WHERE k = 'a'::char(3) AND k = 'a'
+SELECT v FROM c WHERE k = 'y'::text AND k = 'z'::text
+SELECT v FROM c WHERE k = 'a'::text AND k = 'a '::text
+SELECT v FROM c WHERE k = 'a'::text AND k = 'a'::text
+SELECT v FROM c WHERE k = 'a'::text AND k = 'a'
+SELECT v FROM i WHERE k = 8 + 0 AND k = 9
+SELECT v FROM i WHERE k = 1::smallint AND k = 1

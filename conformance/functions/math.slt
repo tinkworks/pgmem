@@ -341,3 +341,10 @@ SELECT bit_and(x), bit_or(x), bit_xor(x) FROM (VALUES (12), (10)) v(x)
 ----
 bit_and:int4 | bit_or:int4 | bit_xor:int4
 8 | 14 | 6
+
+# sqrt of a numeric zero
+query
+SELECT sqrt(0::numeric), sqrt(0.00), sqrt(0.00000000000000000000)
+----
+sqrt:numeric | sqrt:numeric | sqrt:numeric
+0.000000000000000 | 0.000000000000000 | 0.00000000000000000000

@@ -22,6 +22,7 @@
 //! in the key, and a value of another type than the key's operators take (a text for a `character`
 //! key, a numeric for an integer one).
 
+mod casts;
 mod fold;
 mod joins;
 mod multi;
@@ -98,7 +99,7 @@ impl PruneHint {
     }
 }
 
-/// The columns of a table (name, type and collation), for resolving the column references of
+/// The columns of a table (name, type, modifier and collation), for resolving the column references of
 /// conditions.
 fn columns_of(catalog: &Catalog, name: &ir::ObjectName) -> Option<Vec<joins::Column>> {
     match catalog.find_relation(name) {
@@ -106,7 +107,7 @@ fn columns_of(catalog: &Catalog, name: &ir::ObjectName) -> Option<Vec<joins::Col
             t.columns
                 .iter()
                 .filter(|c| !c.dropped)
-                .map(|c| (c.name.clone(), c.ty.clone(), crate::bind::ddl::column_collation_oid(&c.ty, c.collation)))
+                .map(|c| (c.name.clone(), c.ty.clone(), c.typmod, crate::bind::ddl::column_collation_oid(&c.ty, c.collation)))
                 .collect(),
         ),
         _ => None,
@@ -267,27 +268,48 @@ fn same_on_every_path(catalog: &Catalog, e: &Expr) -> bool {
     same
 }
 
-/// Takes the casts to text of `parent`'s text and varchar columns off, read as `qualifier` or
-/// without one: they do nothing (a `RelabelType`, which pruning looks through).
-fn without_text_casts(catalog: &Catalog, parent: &TableDef, qualifier: &str, e: &mut Expr) {
-    e.walk_mut(&mut |x| {
-        let column = match &*x {
-            Expr::Cast { expr, ty } if matches!(crate::bind::resolve_type_name(catalog, ty), Ok((Type::Text, _))) => match &**expr {
-                Expr::Column(path) => path,
-                _ => return,
-            },
-            _ => return,
+/// A cast that leaves a column's value as it is, by what PostgreSQL's parser makes of it.
+#[derive(Clone, Copy, PartialEq)]
+enum Relabel {
+    /// To the column's own type and modifier: no node, the column itself.
+    Same,
+    /// A `RelabelType` that operators and functions put on the column anyway, or that theirs
+    /// absorbs: between text and varchar without a length, and a domain to its base type.
+    Implied,
+    /// A `RelabelType` that only drops the modifier: `numeric(10,2)` to `numeric`. Within an
+    /// expression it is another expression than the column.
+    Bare,
+}
+
+/// What the cast of a column of type `from` (with its modifier) to `to` is. None: it computes a value.
+fn relabel((from, from_mod): (&Type, i32), (to, to_mod): (&Type, i32)) -> Option<Relabel> {
+    if from == to {
+        return match (from_mod == to_mod, to_mod) {
+            (true, _) => Some(Relabel::Same),
+            (false, -1) if *to == Type::Varchar => Some(Relabel::Implied),
+            (false, -1) => Some(Relabel::Bare),
+            _ => None,
         };
-        let (own, name) = match column.as_slice() {
-            [name] => (true, name),
-            [q, name] => (q == qualifier, name),
-            _ => return,
-        };
-        let text = |c: &ColumnDef| !c.dropped && c.name == *name && matches!(c.ty.base(), Type::Text | Type::Varchar);
-        if own && parent.columns.iter().any(text) {
-            *x = Expr::Column(column.clone());
-        }
-    });
+    }
+    if to_mod != -1 {
+        return None;
+    }
+    let text = |t: &Type| matches!(t, Type::Text | Type::Varchar);
+    let base = from.base();
+    (base == *to || (text(&base) && text(to))).then_some(Relabel::Implied)
+}
+
+/// The operands of a condition that stay whole when they are an `AND` or `OR`. Those of `=` and `<>`
+/// do not: compared with a constant they become conditions themselves (`simplify_boolean_equality`),
+/// and `x IN (y)` is `x = y`.
+fn whole_operands(condition: &mut Expr) -> [Option<&mut Expr>; 2] {
+    match condition {
+        Expr::IsNull { expr, .. } | Expr::IsBool { expr, .. } | Expr::Between { expr, .. } => [Some(&mut **expr), None],
+        Expr::InList { expr, list, .. } if list.len() > 1 => [Some(&mut **expr), None],
+        Expr::AnyAll { left, .. } => [Some(&mut **left), None],
+        Expr::Binary { op, left, right } if matches!(op.as_str(), "<" | "<=" | ">" | ">=") => [Some(&mut **left), Some(&mut **right)],
+        _ => [None, None],
+    }
 }
 
 impl<'a> Keys<'a> {
@@ -304,21 +326,33 @@ impl<'a> Keys<'a> {
         }
         let binder = crate::bind::Binder::new(catalog, &[]);
         let mut keys = Keys { cols: Vec::new(), selection: Cow::Borrowed(selection) };
-        let mut casts = false;
+        let cols = parent.columns.iter().filter(|c| !c.dropped).map(|c| (qualifier, c.name.as_str(), &c.ty, c.typmod)).collect();
+        let settled = casts::Casts { catalog, cols };
+        let mut casts = key.parts.iter().any(|p| matches!(p, PartitionKeyPart::Expr(_)));
         selection.walk(&mut |x| casts |= matches!(x, Expr::Cast { expr, .. } if matches!(**expr, Expr::Column(_))));
         if casts {
-            without_text_casts(catalog, parent, qualifier, keys.selection.to_mut());
+            settled.settle(keys.selection.to_mut());
         }
         let mut types = None;
         for (i, part) in key.parts.iter().enumerate() {
+            let relabeled;
             let e = match part {
                 PartitionKeyPart::Column(slot) => {
                     keys.cols.push(Cow::Borrowed(&parent.columns[*slot]));
                     continue;
                 }
                 PartitionKeyPart::Expr(e) => {
+                    let bare = if let Expr::Collate { expr, .. } = e { &**expr } else { e };
+                    relabeled = settled.relabel(bare).is_some_and(|r| r != Relabel::Same);
                     let mut e = e.clone();
-                    without_text_casts(catalog, parent, qualifier, &mut e);
+                    settled.settle(&mut e);
+                    // `((k::text))` over text is the plain column.
+                    if let Expr::Column(path) = &e
+                        && let Some(c) = parent.columns.iter().find(|c| !c.dropped && path.last() == Some(&c.name))
+                    {
+                        keys.cols.push(Cow::Borrowed(c));
+                        continue;
+                    }
                     e
                 }
             };
@@ -352,7 +386,24 @@ impl<'a> Keys<'a> {
             };
             // Whether `k` is NULL has nothing to do with the collation of the key `k COLLATE "C"`.
             let uncollated = if let Expr::Collate { expr, .. } = &e { Some(&**expr) } else { None };
+            // A key that is only a relabeled column, `((k::int))` over a domain, matches no condition:
+            // `match_clause_to_partition_key` takes the cast off the condition, not off the key.
+            if relabeled {
+                keys.cols.push(Cow::Owned(col));
+                continue;
+            }
+            // `(a AND b) = true` is the two conditions `a` and `b` to the planner, and an OR its arms.
+            // It is the key only where the planner leaves it whole.
+            let taken_apart = matches!(e, Expr::And(..) | Expr::Or(..));
             keys.selection.to_mut().walk_mut(&mut |x| {
+                if taken_apart {
+                    for operand in whole_operands(x).into_iter().flatten() {
+                        if own(operand) == e {
+                            *operand = Expr::Column(vec![qualifier.to_owned(), col.name.clone()]);
+                        }
+                    }
+                    return;
+                }
                 if let Expr::IsNull { expr, .. } = x
                     && uncollated.is_some_and(|e| own(expr) == *e)
                 {
@@ -369,6 +420,16 @@ impl<'a> Keys<'a> {
                 }
             });
             keys.cols.push(Cow::Owned(col));
+        }
+        // What a condition compares with a plain key loses its relabeling, whatever it is.
+        if casts {
+            keys.selection.to_mut().walk_mut(&mut |x| {
+                if settled.relabel(x).is_some()
+                    && let Expr::Cast { expr, .. } = x
+                {
+                    *x = (**expr).clone();
+                }
+            });
         }
         Ok(Some(keys))
     }
@@ -535,7 +596,7 @@ pub(crate) fn dml_hints(
 ) -> (Option<PruneHint>, Vec<PruneHint>) {
     let alias = alias.map(|a| ir::TableAlias { name: a.to_owned(), columns: Vec::new(), column_types: Vec::new() });
     let qualifier = alias.as_ref().map_or_else(|| table.base().to_owned(), |a| a.name.clone());
-    let target = ir::TableRef::Table { name: table.clone(), alias, only: false };
+    let target = ir::TableRef::Table { name: table.clone(), alias, only: false, sample: None };
     let mut hints =
         joins::for_from(from, selection, Some(&target), None, &|n| columns_of(catalog, n), steps::Fold { catalog, params, types });
     let own = hints.iter().position(|h| h.qualifier == qualifier).map(|i| hints.remove(i));

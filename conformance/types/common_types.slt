@@ -1,0 +1,92 @@
+# The type of CASE, COALESCE, GREATEST, NULLIF, ARRAY, UNION, min and max over varchar, text, character and name.
+
+statement ok
+create table a(id int primary key, z bpchar(3))
+
+statement ok
+create table k(id int, a int, s text, v varchar(5), check (('x_%y'::text >= s) AND (13 NOT BETWEEN a AND id)), check (a in (id, a)), check (case when s='a' then a>1 else id>1 end))
+
+query rowsort
+select conkey, pg_get_constraintdef(oid) from pg_constraint where conrelid='k'::regclass order by oid
+----
+conkey:_int2 | pg_get_constraintdef:text
+{3,2,1} | CHECK ((('x_%y'::text >= s) AND ((13 < a) OR (13 > id))))
+{2,1} | CHECK (((a = id) OR (a = a)))
+{3,2,1} | CHECK (\nCASE\n    WHEN (s = 'a'::text) THEN (a > 1)\n    ELSE (id > 1)\nEND)
+
+statement ok
+create view w as select make_interval(days => id) a, make_interval(1, days => 2, months => 3) b, make_interval(1,2) c, max(v) d, coalesce(v,s) e, coalesce(s,v) f, case when a=1 then s else v end g, nullif(v,v) h, greatest(v,v) i, jsonb_set(jsonb_in => '{}', path => '{a}', replacement => '1') l, array[v,s] m, array[s,v] n from k group by id,v,s,a
+
+query rowsort
+select v from k union select s from k
+----
+v:varchar
+
+query rowsort
+select s from k union select v from k
+----
+s:text
+
+query rowsort
+select v from k union select v from k union select s from k
+----
+v:varchar
+
+query rowsort
+select v from k union (select s from k union select v from k)
+----
+v:varchar
+
+query rowsort
+select min(v), max(v), max(z), min(null) from k, a
+----
+min:text | max:text | max:bpchar | min:text
+NULL | NULL | NULL | NULL
+
+statement error 42601 syntax error at or near "\"
+select array_agg(v), string_agg(v,','), nullif(z,z), nullif(z,s), coalesce(z,s), coalesce(z,v), coalesce(v,z), nullif(1,2::numeric), nullif(v,'a') from k,a group by v,z,s\gdesc
+
+query rowsort
+select a.v from (values ('a'::varchar),('b'::text)) a(v)
+----
+v:varchar
+a
+b
+
+query rowsort
+select coalesce(name 'a', 'b'::text), coalesce('b'::text, name 'a'), coalesce(name 'a', 'b'::varchar), coalesce('b'::varchar,name 'a')
+----
+coalesce:name | coalesce:text | coalesce:name | coalesce:name
+a | b | a | b
+
+query rowsort
+select (array[array[1,2],array[3,4]])::text, ('{{1,2},{3,4}}'::int[])::text
+----
+array:text | text:text
+{{1,2},{3,4}} | {{1,2},{3,4}}
+
+query rowsort
+select pg_get_viewdef('w'::regclass)
+----
+pg_get_viewdef:text
+ SELECT make_interval(days => id) AS a,\n    make_interval(1, days => 2, months => 3) AS b,\n    make_interval(1, 2) AS c,\n    max((v)::text) AS d,\n    COALESCE(v, (s)::character varying) AS e,\n    COALESCE(s, (v)::text) AS f,\n        CASE\n            WHEN (a = 1) THEN (s)::character varying\n            ELSE v\n        END AS g,\n    NULLIF((v)::text, (v)::text) AS h,\n    GREATEST(v, v) AS i,\n    jsonb_set(jsonb_in => '{}'::jsonb, path => '{a}'::text[], replacement => '1'::jsonb) AS l,\n    ARRAY[v, (s)::character varying] AS m,\n    ARRAY[s, (v)::text] AS n\n   FROM k\n  GROUP BY id, v, s, a;
+
+query rowsort
+select attname, format_type(atttypid, -1) from pg_attribute where attrelid = 'w'::regclass
+----
+attname:name | format_type:text
+a | interval
+b | interval
+c | interval
+d | text
+e | character varying
+f | text
+g | character varying
+h | text
+i | character varying
+l | jsonb
+m | character varying[]
+n | text[]
+
+statement error 22003 integer out of range
+select (length(null::text) - (2147483647 + id)) from (values (1)) v(id)

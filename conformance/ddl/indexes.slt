@@ -150,3 +150,19 @@ relname:name | indnatts:int2 | indnkeyatts:int2 | array_to_string:text
 cov_expr | 2 | 1 | 0 1
 cov_plain | 2 | 2 | 3 4
 cov_two | 3 | 1 | 3 1 4
+
+# a unique index has all its keys before it looks for duplicates: a key that fails comes first
+statement ok
+CREATE TABLE index_keys (id int PRIMARY KEY, a int)
+
+statement ok
+INSERT INTO index_keys VALUES (1, 5), (2, 5), (3, 0)
+
+statement error 22012 division by zero
+CREATE UNIQUE INDEX index_keys_failing ON index_keys ((10 / a))
+
+statement error 22012 division by zero
+CREATE UNIQUE INDEX index_keys_failing ON index_keys (a) WHERE 10 / a > 0
+
+statement error 23505 could not create unique index "index_keys_duplicate"
+CREATE UNIQUE INDEX index_keys_duplicate ON index_keys ((10 / a)) WHERE a <> 0

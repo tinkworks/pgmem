@@ -78,7 +78,7 @@ impl Plan {
     }
 }
 
-fn has_subquery(e: &Expr) -> bool {
+pub(crate) fn has_subquery(e: &Expr) -> bool {
     let mut found = false;
     e.walk(&mut |x| {
         found |= matches!(
@@ -103,8 +103,8 @@ fn items_have_subquery(items: &[ir::SelectItem]) -> bool {
 fn select(catalog: &Catalog, q: &ir::Query, cx: &Context) -> SqlResult<Option<Plan>> {
     let ir::SetExpr::Select(s) = &q.body else { return Ok(None) };
     let plain = q.with.is_none() && q.order_by.is_empty() && q.limit.is_none() && q.offset.is_none() && q.locking.is_empty();
-    let grouped = s.distinct != ir::Distinct::All || !s.group_by.is_empty() || s.grouping_sets.is_some() || s.having.is_some();
-    let [ir::TableRef::Table { name, alias, only }] = s.from.as_slice() else { return Ok(None) };
+    let grouped = s.distinct != ir::Distinct::All || s.has_group_by() || s.having.is_some();
+    let [ir::TableRef::Table { name, alias, only, sample: None }] = s.from.as_slice() else { return Ok(None) };
     if !plain || grouped || items_have_subquery(&s.projection) || alias.as_ref().is_some_and(|a| !a.columns.is_empty()) {
         return Ok(None);
     }

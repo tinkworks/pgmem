@@ -10,7 +10,7 @@ use pgmem_ir as ir;
 use pgmem_storage::Txn;
 use pgmem_types::{SqlError, SqlResult, code};
 
-const SYSTEM_COLUMNS: [&str; 6] = ["tableoid", "cmax", "xmax", "cmin", "xmin", "ctid"];
+pub(crate) const SYSTEM_COLUMNS: [&str; 6] = ["tableoid", "cmax", "xmax", "cmin", "xmin", "ctid"];
 
 /// Applies `action` if it is one of the attribute actions; Ok(false) for any other.
 pub(crate) fn apply(
@@ -150,6 +150,10 @@ pub(crate) fn apply(
                         }
                     }
                 }
+            }
+            if def.unlogged != *unlogged {
+                crate::scan_counts::stored_anew(txn, &def);
+                state.row_checks.borrow_mut().get_or_insert_default().rewritten(def.oid);
             }
             def.unlogged = *unlogged;
         }

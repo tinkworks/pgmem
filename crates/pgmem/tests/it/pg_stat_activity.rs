@@ -116,3 +116,23 @@ fn a_session_waiting_for_a_lock_shows_the_wait_event() {
     assert_eq!(w.outcome(), Ok(vec![1]));
     w.join();
 }
+
+#[test]
+fn pg_stat_ssl_lists_the_sessions_without_tls() {
+    let (db, mut a) = setup();
+    let mut b = db.connect();
+    let pb = pid_of(&mut b);
+    let sql = "SELECT ssl, version, cipher, bits, client_dn, client_serial::text, issuer_dn FROM pg_stat_ssl WHERE pid = ";
+    let row = a.query_one(&format!("{sql} pg_backend_pid()"), &[]).expect("its own row");
+    assert!(!row.get::<_, bool>(0));
+    assert_eq!((row.get::<_, Option<String>>(1), row.get::<_, Option<String>>(2), row.get::<_, Option<i32>>(3)), (None, None, None));
+    assert_eq!([4, 5, 6].map(|i| row.get::<_, Option<String>>(i)), [None, None, None]);
+    a.query_one(&format!("{sql} {pb}"), &[]).expect("a superuser sees the others");
+    // A role sees the connections of the roles it is a member of.
+    let count = "SELECT count(*) FROM pg_stat_ssl WHERE pid = pg_backend_pid()";
+    a.batch_execute("BEGIN; CREATE ROLE ssl_reader; SET LOCAL ROLE ssl_reader").expect("role");
+    assert_eq!(a.query_one(count, &[]).expect("count").get::<_, i64>(0), 0);
+    a.batch_execute("RESET ROLE; GRANT pg_read_all_stats TO ssl_reader; SET LOCAL ROLE ssl_reader").expect("grant");
+    assert_eq!(a.query_one(count, &[]).expect("count").get::<_, i64>(0), 1);
+    a.batch_execute("ROLLBACK").expect("ROLLBACK");
+}

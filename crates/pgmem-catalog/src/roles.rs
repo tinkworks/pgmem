@@ -3,7 +3,6 @@
 //! object has its owner recorded; the ones without are builtin.
 
 use crate::{Catalog, Oid};
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -231,8 +230,8 @@ impl Catalog {
     }
 
     /// The `pg_db_role_setting` entries: (database name or "", role OID or 0) to `name=value`s.
-    pub fn db_role_settings(&self) -> &BTreeMap<(String, Oid), Vec<String>> {
-        &self.db_role_settings
+    pub fn db_role_settings(&self) -> impl Iterator<Item = (&(String, Oid), &Vec<String>)> {
+        self.db_role_settings.iter()
     }
 
     /// The `name=value` entries of one (database, role) pair.
@@ -256,7 +255,7 @@ impl Catalog {
             new.clone_into(&mut r.name);
             self.roles.insert(new.to_owned(), Arc::new(r));
         }
-        for m in &mut self.members {
+        for m in self.members.iter_mut() {
             if m.0 == old {
                 new.clone_into(&mut m.0);
             }
@@ -264,7 +263,7 @@ impl Catalog {
                 new.clone_into(&mut m.1);
             }
         }
-        for d in &mut self.default_privileges {
+        for d in self.default_privileges.iter_mut() {
             if d.role == old {
                 new.clone_into(&mut d.role);
             }
@@ -274,7 +273,7 @@ impl Catalog {
                 }
             }
         }
-        for g in &mut self.grants {
+        for g in self.grants.iter_mut() {
             if g.grantee == old {
                 new.clone_into(&mut g.grantee);
             }
@@ -314,7 +313,7 @@ impl Catalog {
         let mut i = 0;
         while i < out.len() {
             let cur = out[i].clone();
-            for (r, m, _) in &self.members {
+            for (r, m, _) in self.members.iter() {
                 if *m == cur && !out.contains(r) {
                     out.push(r.clone());
                 }
@@ -390,11 +389,11 @@ impl Catalog {
         }
     }
 
-    /// Removes privileges (or just their grant option). A column's ACL left without entries is
-    /// NULL again; any other object's is empty.
-    pub fn revoke(&mut self, object: &GrantObject, grantee: &str, privileges: &[char], grant_option_only: bool) {
+    /// Removes privileges (or just their grant option) that a grantor `by` accepts gave. A column's ACL
+    /// left without entries is NULL again; any other object's is empty.
+    pub fn revoke(&mut self, object: &GrantObject, grantee: &str, by: impl Fn(&str) -> bool, privileges: &[char], grant_option_only: bool) {
         let Some(grantor) = self.grants.iter().find(|g| g.object == *object).map(|g| g.grantor.clone()) else { return };
-        for g in self.grants.iter_mut().filter(|g| g.object == *object && g.grantee == grantee) {
+        for g in self.grants.iter_mut().filter(|g| g.object == *object && g.grantee == grantee && by(&g.grantor)) {
             g.grantable.retain(|p| !privileges.contains(p));
             if !grant_option_only {
                 g.privileges.retain(|p| !privileges.contains(p));
@@ -411,7 +410,7 @@ impl Catalog {
         let held: Vec<(GrantObject, Vec<char>)> =
             self.grants.iter().filter(|g| g.grantee == role).map(|g| (g.object.clone(), g.privileges.clone())).collect();
         for (object, privileges) in held {
-            self.revoke(&object, role, &privileges, false);
+            self.revoke(&object, role, |_| true, &privileges, false);
         }
     }
 
@@ -420,7 +419,7 @@ impl Catalog {
     /// same grantee's from the same grantor merge.
     pub fn change_acl_owner(&mut self, on: impl Fn(&GrantObject) -> bool, old: &str, new: &str) {
         let mut out: Vec<Grant> = Vec::with_capacity(self.grants.len());
-        for mut g in std::mem::take(&mut self.grants) {
+        for mut g in std::mem::take(&mut *self.grants) {
             if on(&g.object) {
                 for name in [&mut g.grantee, &mut g.grantor] {
                     if name == old {
@@ -440,7 +439,7 @@ impl Catalog {
             }
             out.push(g);
         }
-        self.grants = out;
+        self.grants = out.into();
     }
 
     /// Drops every grant on an object (when the object is dropped).
@@ -467,7 +466,7 @@ impl Catalog {
     /// Removes a role's default-ACL entries and its grantee items (`DROP OWNED`).
     pub fn drop_default_privileges_of(&mut self, role: &str) {
         self.default_privileges.retain(|d| d.role != role);
-        let entries = std::mem::take(&mut self.default_privileges);
+        let entries = std::mem::take(&mut *self.default_privileges);
         for mut d in entries {
             d.items.retain(|x| x.grantee != role);
             self.put_default_privilege(d);

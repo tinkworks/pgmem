@@ -17,6 +17,9 @@ use std::sync::Arc;
 pub struct StatementState {
     /// Materialized CTEs (and recursive working tables) by id.
     pub ctes: RefCell<HashMap<usize, Rc<Vec<Row>>>>,
+    /// The constants among the columns of those that PostgreSQL makes a subquery where they are read,
+    /// for the parts of a statement that are planned apart from them.
+    pub(crate) cte_constants: RefCell<HashMap<usize, crate::fold::Constants>>,
     /// Results of uncorrelated subqueries, computed once per statement.
     pub subqueries: RefCell<HashMap<usize, Rc<Vec<Row>>>>,
     /// `currval` values set by `nextval` during this statement (merged into the session).
@@ -27,17 +30,21 @@ pub struct StatementState {
     pub notifies: RefCell<Vec<(String, String)>>,
     /// `merge_action()` while a MERGE evaluates RETURNING.
     pub merge_action: std::cell::Cell<&'static str>,
-    /// Deferred constraints this statement skipped: (table OID, constraint name), checked at
+    /// What the running statement is, which decides whether it is planned for its parameters.
+    pub(crate) body: std::cell::Cell<crate::fold::Body>,
+    /// The deferred constraint checks and constraint triggers this statement put off to the
     /// commit or SET CONSTRAINTS ... IMMEDIATE.
-    pub deferred: RefCell<Vec<(Oid, String)>>,
+    pub deferred: RefCell<Vec<crate::triggers::Deferred>>,
     /// Notices raised while the statement ran (PL/pgSQL `RAISE NOTICE`, ...).
     pub notices: RefCell<Vec<crate::session::Notice>>,
+    /// While a CASCADE drops a dependent column or constraint (`ddl::drop_dependent`): one that is
+    /// already gone is skipped without the NOTICE of an `IF EXISTS` the user wrote.
+    pub quiet_skips: std::cell::Cell<bool>,
     /// While an UPDATE of a partitioned table runs on its partitions: rows whose new partition
     /// key belongs to another partition.
     pub moved_rows: RefCell<Option<Moves>>,
-    /// While a statement on a partitioned table (or inheritance parent) changes its leaves: the
-    /// AFTER ROW trigger events, fired once every leaf is done (`triggers::defer_after_rows`).
-    pub after_rows: RefCell<Option<Vec<crate::triggers::AfterRow>>>,
+    /// While a statement runs: its AFTER trigger events, fired once all of it is done.
+    pub after: RefCell<Option<crate::after_triggers::AfterQueue>>,
     /// `pg_trigger_depth()`: how many trigger functions are running.
     pub trigger_depth: std::cell::Cell<i32>,
     /// The leaf partition the next INSERT / UPDATE / DELETE runs on for a statement on its
@@ -173,6 +180,16 @@ pub fn check_constant_errors(expr: &Expr, ctx: &EvalCtx) -> SqlResult<()> {
     }
     match expr {
         Expr::Subquery { .. } | Expr::AggCall(_) | Expr::WindowCall(_) => Ok(()),
+        // The domains of a DEFAULT are checked when the call needs it.
+        Expr::JsonDefaults { call, defaults } => {
+            let has_domain = |d: &Expr| {
+                let mut found = false;
+                d.walk(&mut |e| found |= matches!(e, Expr::CoerceToDomain(_)));
+                found
+            };
+            check_constant_errors(call, ctx)?;
+            defaults.iter().filter(|d| !has_domain(d)).try_for_each(|d| check_constant_errors(d, ctx))
+        }
         _ => {
             for child in expr.children() {
                 check_constant_errors(child, ctx)?;
@@ -225,20 +242,24 @@ pub fn eval(expr: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
             .ok_or_else(|| SqlError::new(code::UNDEFINED_PARAMETER, format!("there is no parameter ${}", i + 1)))?,
         Expr::Call { func, args } => {
             let mut vals = Vec::with_capacity(args.len());
+            let mut null = false;
             // Only bound-aware functions see an array's lower bounds.
             let keep_bounds = BOUND_AWARE.contains(&func.name);
             for a in args {
                 let v = eval(a, row, ctx)?;
-                if func.strict && v.is_null() {
-                    return Ok(Value::Null);
-                }
+                null |= v.is_null();
                 vals.push(if keep_bounds { v } else { v.unbounded() });
+            }
+            // The arguments after a NULL are evaluated too, and may fail.
+            if func.strict && null {
+                return Ok(Value::Null);
             }
             (func.f)(&vals, ctx)?
         }
-        Expr::Cast { expr, to, typmod, explicit, .. } => {
+        Expr::Cast { expr, to, typmod, explicit, total } => {
             let v = eval(expr, row, ctx)?;
             match to {
+                _ if *total => crate::cast::cast_operand(v, to, *typmod, *explicit)?,
                 pgmem_types::Type::Reg(kind) => crate::reg::to_reg(v, *kind, ctx.txn.catalog(), &ctx.env.user)?,
                 pgmem_types::Type::Array(e) if let pgmem_types::Type::Reg(kind) = **e => {
                     crate::reg::to_reg_array(v, kind, ctx.txn.catalog(), &ctx.env.user)?
@@ -335,7 +356,13 @@ pub fn eval(expr: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
         Expr::NullIf(a, b) => {
             let l = eval(a, row, ctx)?;
             let r = eval(b, row, ctx)?;
-            if !l.is_null() && !r.is_null() && pgmem_types::compare_values(&l, &r)?.is_eq() { Value::Null } else { l }
+            let equal = match (&l, &r) {
+                (Value::Null, _) | (_, Value::Null) => false,
+                // The binder leaves this pair as it is: the result is the `timestamp`.
+                (Value::Timestamp(x), Value::Timestamptz(y)) => pgmem_types::zone::from_local(*x) == *y,
+                _ => pgmem_types::compare_values(&l, &r)?.is_eq(),
+            };
+            if equal { Value::Null } else { l }
         }
         Expr::InList { probe, list, cmp, negated } => {
             let p = eval(probe, row, ctx)?;
@@ -358,7 +385,7 @@ pub fn eval(expr: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
         Expr::AnyAll { left, array, cmp, all } => {
             let l = eval(left, row, ctx)?;
             let arr = eval(array, row, ctx)?;
-            let items = match arr {
+            let items = match arr.unbounded() {
                 Value::Null => return Ok(Value::Null),
                 // Every element counts, whatever the dimensions.
                 Value::Array(items) => pgmem_types::binary::array_flatten(&items).into_iter().cloned().collect::<Vec<_>>(),
@@ -482,6 +509,11 @@ pub fn eval(expr: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
             check_domain(d, &v, ctx)?;
             v
         }
+        Expr::JsonDefaults { call, defaults } => {
+            let Expr::Call { func, args } = &**call else { return Err(SqlError::internal("DEFAULT without an SQL/JSON call")) };
+            let args = args.iter().map(|a| Ok(eval(a, row, ctx)?.unbounded())).collect::<SqlResult<Vec<_>>>()?;
+            crate::funcs::sqljson::with_defaults(func.name, &args, defaults, row, ctx)?
+        }
         Expr::AggCall(_) | Expr::WindowCall(_) => return Err(SqlError::internal("unresolved aggregate or window call")),
     })
 }
@@ -492,6 +524,7 @@ const BOUND_AWARE: &[&str] = &[
     "array_dims",
     "array_eq",
     "array_lower",
+    "array_replace",
     "array_upper",
     "greatest",
     "least",
@@ -613,17 +646,18 @@ fn array_slice(items: &[Value], subs: &[(Option<i64>, Option<i64>, bool)]) -> Va
 /// Evaluates a predicate: true only for SQL TRUE.
 /// `ExecEvalConstraintNotNull` / `ExecEvalConstraintCheck`: a CHECK that yields NULL passes.
 fn check_domain(d: &crate::plan::DomainCoercion, v: &Value, ctx: &EvalCtx) -> SqlResult<()> {
+    let violated = |e: SqlError| match d.json_default {
+        Some(clause) => crate::funcs::sqljson::unfit(clause, "DEFAULT", e),
+        None => e,
+    };
     if d.not_null && v.is_null() {
-        return Err(SqlError::new(code::NOT_NULL_VIOLATION, format!("domain {} does not allow null values", d.domain)));
+        return Err(violated(SqlError::new(code::NOT_NULL_VIOLATION, format!("domain {} does not allow null values", d.domain))));
     }
     let one = std::slice::from_ref(v);
     for (name, check) in &d.checks {
         if matches!(eval(check, one, ctx)?, Value::Bool(false)) {
-            return Err(SqlError::new(
-                code::CHECK_VIOLATION,
-                format!("value for domain {} violates check constraint \"{name}\"", d.domain),
-            )
-            .with_constraint(name.clone()));
+            let e = SqlError::new(code::CHECK_VIOLATION, format!("value for domain {} violates check constraint \"{name}\"", d.domain));
+            return Err(violated(e.with_constraint(name.clone())));
         }
     }
     Ok(())

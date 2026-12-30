@@ -16,8 +16,9 @@ fmt:
 deny:             ## dependency policy: duplicates, advisories, licenses
 	cargo deny check
 
-parity:           ## every pgmem-go test has a Rust port
+parity:           ## every pgmem-go test has a Rust port; PROGRESS.md's metrics are current
 	python3 scripts/parity.py check
+	python3 scripts/progress.py check
 
 fidelity:         ## the integration suite against real Postgres (set PGMEM_TEST_DSN)
 	@test -n "$$PGMEM_TEST_DSN" || (echo "set PGMEM_TEST_DSN, e.g. host=127.0.0.1 port=5432 user=postgres" && exit 2)

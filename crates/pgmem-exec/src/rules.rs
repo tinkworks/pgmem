@@ -15,6 +15,8 @@ use pgmem_ir::RuleEvent;
 use pgmem_storage::Txn;
 use pgmem_types::context::Pins;
 use pgmem_types::{SqlError, SqlResult, Type, code};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// `ViewSelectRuleName`: the rule that is a view's query.
@@ -60,7 +62,7 @@ fn is_matview(rel: &Relation) -> bool {
 }
 
 /// How messages name a table, view or materialized view.
-fn describe_relation(cat: &Catalog, rel: &Relation) -> String {
+pub(crate) fn describe_relation(cat: &Catalog, rel: &Relation) -> String {
     let kind = if is_matview(rel) { "materialized view" } else { rel.kind_name() };
     format!("{kind} {}", crate::ddl::display_name(cat, &pgmem_catalog::QualName::new(rel.schema(), rel.name())))
 }
@@ -109,10 +111,11 @@ fn check_kind(rel: &Relation) -> SqlResult<()> {
 }
 
 /// The result columns of an action (`old` and `new` already parameters).
-fn action_columns(b: &Binder, action: &ir::Statement) -> SqlResult<Vec<OutCol>> {
+fn action_columns(b: &Binder, action: &mut ir::Statement) -> SqlResult<Vec<OutCol>> {
+    b.rule_action.set(true);
     let top = Level::new(Scope::default());
     let ctx = Ctx::new(&top);
-    if let Some(columns) = crate::statement::describe_with(action, b, &ctx)? {
+    if let Some(columns) = crate::statement::describe_in_place(action, b, &ctx)? {
         return Ok(columns);
     }
     Ok(match action {
@@ -143,14 +146,121 @@ fn bind_condition(b: &Binder, table: &TableDef, event: RuleEvent, e: &ir::Expr) 
 
 /// Binds the condition and actions of a rule on `table`.
 pub(crate) fn bind_body(b: &Binder, table: &TableDef, body: &RuleBody) -> SqlResult<()> {
+    bind_body_noting(b, table, body, &[])
+}
+
+/// [`bind_body`]; what the binder notes by its address in an action, of which it binds a copy, it
+/// notes at the action's own, listed in `keys` ([`action_keys`]).
+pub(crate) fn bind_body_noting(b: &Binder, table: &TableDef, body: &RuleBody, keys: &[usize]) -> SqlResult<()> {
     if let Some(e) = &body.condition {
         bind_condition(b, table, body.event, e)?;
     }
-    for action in &body.actions {
+    let mut copies: Vec<ir::Statement> = body.actions.iter().map(|a| policy_refs::row_params(b.catalog, table, a).0).collect();
+    let bound = copies.iter_mut().try_for_each(|action| {
         *b.params.borrow_mut() = policy_refs::row_param_types(table);
-        action_columns(b, &policy_refs::row_params(b.catalog, table, action).0)?;
+        action_columns(b, action).map(drop)
+    });
+    for (copy, own) in action_keys(&mut copies).iter().zip(keys) {
+        move_note(&b.field_reads, copy, own);
+        move_note(&b.function_items, copy, own);
     }
-    Ok(())
+    bound
+}
+
+fn move_note<T>(notes: &RefCell<Option<HashMap<usize, T>>>, from: &usize, to: &usize) {
+    if let Some(notes) = notes.borrow_mut().as_mut()
+        && let Some(note) = notes.remove(from)
+    {
+        notes.insert(*to, note);
+    }
+}
+
+/// The keys of the field names, `(expr).*` items and functions in FROM of a rule's actions, in an order that putting in
+/// parameters for the rule's rows ([`policy_refs::row_params`]) keeps.
+pub(crate) fn action_keys(actions: &mut [ir::Statement]) -> Vec<usize> {
+    let mut keys = Vec::new();
+    for action in actions {
+        action.walk_leaves_mut(&mut |leaf| match leaf {
+            ir::Leaf::Field(name) | ir::Leaf::String(name) => keys.push(bind::name_key(name)),
+            ir::Leaf::SetTarget(path) => keys.extend(path.iter().map(|name| bind::name_key(name))),
+            ir::Leaf::FromFunction(call, ..) => keys.push(bind::function_item_key(call)),
+            ir::Leaf::Projection(items) => keys.extend(items.iter().filter_map(|i| match i {
+                ir::SelectItem::FieldStar(e) => Some(bind::expr_key(e)),
+                _ => None,
+            })),
+            _ => {}
+        });
+    }
+    keys
+}
+
+/// Calls `f` with each value that an INSERT or UPDATE among `actions` assigns to a whole column, and
+/// the column's type.
+pub(crate) fn assigned_values(cat: &Catalog, actions: &mut [ir::Statement], f: &mut dyn FnMut(&mut ir::Expr, &Type)) {
+    for action in actions {
+        let with = match action {
+            ir::Statement::Query(q) => &mut q.with,
+            ir::Statement::Insert(i) => &mut i.with,
+            ir::Statement::Update(u) => &mut u.with,
+            ir::Statement::Delete(d) => &mut d.with,
+            _ => continue,
+        };
+        for cte in with.iter_mut().flat_map(|w| &mut w.ctes) {
+            if let ir::SetExpr::Dml(inner) = &mut cte.query.body {
+                assigned_values(cat, std::slice::from_mut(&mut **inner), f);
+            }
+        }
+        let table = match action {
+            ir::Statement::Insert(i) => &i.table,
+            ir::Statement::Update(u) => &u.table,
+            _ => continue,
+        };
+        let Some(table) = cat.find_relation(table).ok().flatten().and_then(|r| event_table(cat, r.oid())) else { continue };
+        match action {
+            ir::Statement::Insert(i) => {
+                let columns: Vec<&str> = match i.columns.as_slice() {
+                    [] => table.live_columns().map(|(_, c)| c.name.as_str()).collect(),
+                    listed => listed.iter().map(String::as_str).collect(),
+                };
+                if let ir::InsertSource::Values(rows) = &mut i.source {
+                    for (e, column) in rows.iter_mut().flat_map(|row| row.iter_mut().zip(&columns)) {
+                        assigned_value(&table, e, column, f);
+                    }
+                }
+                if let Some(ir::OnConflict { action: ir::ConflictAction::Update { assignments, .. }, .. }) = &mut i.on_conflict {
+                    set_values(&table, assignments, f);
+                }
+            }
+            ir::Statement::Update(u) => set_values(&table, &mut u.assignments, f),
+            _ => {}
+        }
+    }
+}
+
+fn set_values(table: &TableDef, assignments: &mut [ir::Assignment], f: &mut dyn FnMut(&mut ir::Expr, &Type)) {
+    for a in assignments {
+        match (a.columns.as_slice(), &mut a.value) {
+            ([path], e) => {
+                if let [column] = path.as_slice() {
+                    assigned_value(table, e, column, f);
+                }
+            }
+            (paths, ir::Expr::Row(values)) => {
+                for (path, e) in paths.iter().zip(values) {
+                    if let [column] = path.as_slice() {
+                        assigned_value(table, e, column, f);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn assigned_value(table: &TableDef, e: &mut ir::Expr, column: &str, f: &mut dyn FnMut(&mut ir::Expr, &Type)) {
+    if let Some(slot) = table.column_index(column) {
+        f(e, &table.columns[slot].ty);
+    }
 }
 
 /// `transformRuleStmt` on the condition.
@@ -183,7 +293,7 @@ fn has_set_operation(action: &ir::Statement) -> bool {
 
 /// `transformRuleStmt` on one action; returns its result columns.
 fn check_action(b: &Binder, table: &TableDef, cr: &ir::CreateRule, action: &ir::Statement) -> SqlResult<Vec<OutCol>> {
-    let (bindable, uses) = policy_refs::row_params(b.catalog, table, action);
+    let (mut bindable, uses) = policy_refs::row_params(b.catalog, table, action);
     if let Some(n) = uses.param {
         return Err(SqlError::new(code::UNDEFINED_PARAMETER, format!("there is no parameter ${n}")));
     }
@@ -197,7 +307,7 @@ fn check_action(b: &Binder, table: &TableDef, cr: &ir::CreateRule, action: &ir::
         ));
     }
     *b.params.borrow_mut() = policy_refs::row_param_types(table);
-    let columns = action_columns(b, &bindable)?;
+    let columns = action_columns(b, &mut bindable)?;
     if cr.condition.is_some() {
         if matches!(action, ir::Statement::Notify { .. }) {
             return Err(invalid("rules with WHERE conditions can only have SELECT, INSERT, UPDATE, or DELETE actions"));
@@ -323,7 +433,8 @@ pub(crate) fn create_rule(cr: &ir::CreateRule, txn: &mut Txn) -> SqlResult<Query
     }
     check_kind(&rel)?;
     let table = event_table(&cat, rel.oid()).ok_or_else(|| SqlError::undefined_table(&cr.table.to_string()))?;
-    let b = Binder::new(&cat, &[]);
+    let mut b = Binder::new(&cat, &[]);
+    b.checks_constants = true;
     if let Some(e) = &cr.condition {
         check_condition(&b, &table, cr.event, e)?;
     }
@@ -341,11 +452,12 @@ pub(crate) fn create_rule(cr: &ir::CreateRule, txn: &mut Txn) -> SqlResult<Query
         return Err(taken(&cr.name, rel.name()));
     }
     let mut written = RuleBody { event: cr.event, condition: cr.condition.clone(), actions: cr.actions.clone() };
+    crate::fielddeps::expand_rule_stars(&cat, &table, &mut written);
     let constants = crate::enum_labels::store_rule_constants(&cat, &table, &mut written)?;
     let mut body = written.clone();
     let relations = body.resolve(&cat, &table);
     let search_path = cat.resolved_search_path();
-    let pins = Arc::new(Pins { relations, functions: b.function_names() });
+    let pins = Arc::new(Pins { relations, functions: b.function_pins() });
     let binds = pgmem_types::context::with_pins(&search_path, &pins, || bind_body(&b, &table, &body).is_ok());
     // A form the walk does not follow: the names stay as written.
     let RuleBody { condition, actions, .. } = if binds { body } else { written };
@@ -528,12 +640,17 @@ thread_local! {
 }
 
 /// Runs `f`, which runs a statement that fires no rules itself: the INSERT that stands for
-/// COPY FROM. Those its triggers run do.
+/// COPY FROM. Those its triggers run do, and so do the thread's later ones if `f` panics.
 pub(crate) fn ignoring<T>(f: impl FnOnce() -> T) -> T {
-    IGNORED.with(|i| i.set(true));
-    let out = f();
-    IGNORED.with(|i| i.set(false));
-    out
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            IGNORED.set(false);
+        }
+    }
+    IGNORED.set(true);
+    let _reset = Reset;
+    f()
 }
 
 /// Binds an INSERT, UPDATE or DELETE for its errors.
@@ -617,7 +734,7 @@ pub(crate) fn apply(
         catalog.drop_view(&pgmem_catalog::QualName::new(&v.schema, &v.name));
         let table = bind::merge_view::view_table(v);
         catalog.replace_table(&table.qualified(), table);
-        let b = Binder::new(&catalog, &binder.params.borrow()).with_stored_rules(binder.binds_stored_rules());
+        let b = Binder::new(&catalog, &binder.params.borrow());
         analyze(stmt, &b, ctx)?;
     } else {
         analyze(stmt, binder, ctx)?;
@@ -627,4 +744,16 @@ pub(crate) fn apply(
         RuleEvent::Update => "UPDATE 0",
         _ => "DELETE 0",
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The thread's next statement, maybe another session's, fired no rules.
+    #[test]
+    fn regression_a_panic_in_a_copy_does_not_exempt_the_next_statement() {
+        std::panic::catch_unwind(|| ignoring(|| panic!("boom"))).expect_err("a panic");
+        assert!(!IGNORED.get());
+    }
 }

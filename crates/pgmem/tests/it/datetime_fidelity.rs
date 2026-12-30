@@ -124,3 +124,25 @@ fn to_char_to_number_and_templates() {
     assert_eq!(message(&e), "hour \"13\" is invalid for the 12-hour clock");
     expect_code(c.simple_query("SELECT to_date('2024-02-30', 'YYYY-MM-DD')"), "22008");
 }
+
+#[test]
+fn timestamp_past_the_last_timestamptz() {
+    let (_db, mut c) = setup();
+    c.batch_execute("SET TimeZone = 'America/New_York'").expect("set");
+    for sql in [
+        "SELECT '294276-12-31 23:00'::timestamp::timestamptz",
+        "SELECT timezone('America/New_York', '294276-12-31 23:00'::timestamp)",
+        "SELECT make_timestamptz(294276, 12, 31, 23, 0, 0)",
+    ] {
+        let e = expect_code(c.simple_query(sql), "22008");
+        assert_eq!(message(&e), "timestamp out of range", "{sql}");
+    }
+    // The operators on a timestamp and a timestamptz convert too, and never fail.
+    for (sql, want) in [
+        ("SELECT '294276-12-31 23:00'::timestamp > '2026-01-01 00:00+00'::timestamptz", "t"),
+        ("SELECT '2026-01-01 00:00+00'::timestamptz = ANY (ARRAY['294276-12-31 23:00'::timestamp])", "f"),
+        ("SELECT nullif('294276-12-31 23:00'::timestamp, '2026-01-01 00:00+00'::timestamptz)", "294276-12-31 23:00:00"),
+    ] {
+        assert_eq!(one(&mut c, sql), want, "{sql}");
+    }
+}

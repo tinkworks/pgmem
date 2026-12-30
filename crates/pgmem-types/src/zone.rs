@@ -164,7 +164,8 @@ impl Zone {
 
     /// The UTC instant of a local wall-clock time in this zone. A time skipped by a DST
     /// change takes the offset in effect before it; an ambiguous one the offset after it
-    /// (standard time), as Postgres' `DetermineTimeZoneOffset` does.
+    /// (standard time), as Postgres' `DetermineTimeZoneOffset` does. It saturates, so a time
+    /// near the end of `i64` stays past the last timestamp. The result can be out of range.
     pub fn utc_of_local(&self, local_micros: i64) -> i64 {
         let off = match &self.kind {
             Kind::Fixed(s) => *s,
@@ -178,7 +179,7 @@ impl Zone {
                 }
             }
         };
-        local_micros - i64::from(off) * USECS_PER_SEC
+        local_micros.saturating_sub(i64::from(off) * USECS_PER_SEC)
     }
 
     /// Local wall-clock microseconds of a UTC instant.
@@ -203,6 +204,11 @@ pub fn to_local(utc_micros: i64) -> i64 {
 /// The timestamptz of a local wall-clock time in the session zone.
 pub fn from_local(local_micros: i64) -> i64 {
     if infinite(local_micros) { local_micros } else { crate::context::with_zone(|z| z.utc_of_local(local_micros)) }
+}
+
+/// [`from_local`], failing when the result is past the first or last timestamp (`timestamp2timestamptz`).
+pub fn try_from_local(local_micros: i64) -> crate::SqlResult<i64> {
+    if infinite(local_micros) { Ok(local_micros) } else { crate::datetime::in_range(from_local(local_micros)) }
 }
 
 /// The session zone's offset (seconds east) at a UTC instant.
@@ -240,6 +246,14 @@ mod tests {
         assert!(Zone::from_setting("Nope/Zone").is_none());
         assert_eq!(Zone::from_spec("EST").map(|z| z.offset_at(0)), Some(-5 * 3600));
         assert_eq!(Zone::from_spec("+03:00").map(|z| z.offset_at(0)), Some(-3 * 3600));
+    }
+
+    #[test]
+    fn a_local_time_near_the_end_of_i64_saturates() {
+        let ny = Zone::from_setting("America/New_York").expect("zone");
+        assert_eq!(ny.utc_of_local(i64::MAX - USECS_PER_HOUR), i64::MAX);
+        let tokyo = Zone::from_setting("Asia/Tokyo").expect("zone");
+        assert_eq!(tokyo.utc_of_local(i64::MIN + USECS_PER_HOUR), i64::MIN);
     }
 
     #[test]

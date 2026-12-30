@@ -14,17 +14,21 @@ pub type Row = Vec<Value>;
 pub struct OutCol {
     pub name: String,
     pub ty: Type,
-    /// Source table OID and attribute number when the column is a plain table column.
+    /// OID and attribute number of the table or view column it is, also when read through subqueries and
+    /// WITH queries; zeros when it is none.
     pub table_oid: Oid,
     pub attnum: i16,
     pub typmod: i32,
+    pub(crate) doubt: crate::bind::describe::Doubt,
     /// See `ScopeCol::collation`.
     pub collation: Option<Oid>,
+    /// Its expression, where the planner may find a constant.
+    pub(crate) computed: Option<std::sync::Arc<crate::bind::describe::Computed>>,
 }
 
 impl OutCol {
     pub fn new(name: impl Into<String>, ty: Type) -> OutCol {
-        OutCol { name: name.into(), ty, table_oid: 0, attnum: 0, typmod: -1, collation: None }
+        OutCol { name: name.into(), ty, table_oid: 0, attnum: 0, typmod: -1, doubt: Default::default(), collation: None, computed: None }
     }
 }
 
@@ -90,6 +94,9 @@ pub struct Func {
     pub f: ScalarFn,
     /// STRICT: any NULL argument yields NULL without calling `f`.
     pub strict: bool,
+    /// Whether the overload called is immutable, where the call says which one it is
+    /// ([`crate::funcs::is_immutable`]).
+    pub immutable: Option<bool>,
 }
 
 impl PartialEq for Func {
@@ -252,7 +259,7 @@ pub enum Expr {
         /// An explicit cast (truncates to the typmod); otherwise an assignment coercion,
         /// which rejects a too-long string.
         explicit: bool,
-        /// No value of the type converted from can fail to convert.
+        /// No value of the type converted from can fail to convert (`cast::cast_operand`).
         total: bool,
     },
     And(Vec<Expr>),
@@ -342,6 +349,12 @@ pub enum Expr {
     /// Coercion to a domain (`CoerceToDomain`): the value passes through after the domain's
     /// NOT NULL and CHECK constraints accept it.
     CoerceToDomain(Box<DomainCoercion>),
+    /// A `JSON_VALUE` or `JSON_QUERY` call with its `DEFAULT` expressions, ON EMPTY's and ON ERROR's (NULL
+    /// for a clause without one). They are no arguments: only the one the call needs is evaluated.
+    JsonDefaults {
+        call: Box<Expr>,
+        defaults: Vec<Expr>,
+    },
     /// Placeholder for an aggregate call while binding a grouped select list; replaced by a
     /// column reference into the aggregate's output before execution.
     AggCall(Box<AggCall>),
@@ -357,6 +370,8 @@ pub struct DomainCoercion {
     pub domain: String,
     pub not_null: bool,
     pub checks: Vec<(String, Expr)>,
+    /// The clause (`ON EMPTY`) in whose DEFAULT the coercion is: a violation is that clause's error.
+    pub json_default: Option<&'static str>,
 }
 
 impl Expr {
@@ -404,6 +419,10 @@ impl Expr {
             }
             // The CHECK expressions run against their own one-column row.
             Expr::CoerceToDomain(d) => d.expr.walk(f),
+            Expr::JsonDefaults { call, defaults } => {
+                call.walk(f);
+                defaults.iter().for_each(|d| d.walk(f));
+            }
             Expr::IsDistinct { left, right, .. } | Expr::NullIf(left, right) => {
                 left.walk(f);
                 right.walk(f);
@@ -475,6 +494,10 @@ impl Expr {
                 out.push(value);
             }
             Expr::CoerceToDomain(d) => out.push(&d.expr),
+            Expr::JsonDefaults { call, defaults } => {
+                out.push(call);
+                out.extend(defaults);
+            }
             Expr::IsDistinct { left, right, .. } | Expr::NullIf(left, right) => {
                 out.push(left);
                 out.push(right);
@@ -593,6 +616,7 @@ impl Expr {
                 d.expr = d.expr.transform(f)?;
                 Expr::CoerceToDomain(d)
             }
+            Expr::JsonDefaults { call, defaults } => Expr::JsonDefaults { call: boxed(call, f)?, defaults: vec(defaults, f)? },
         };
         f(node)
     }
@@ -674,6 +698,13 @@ pub struct AggCall {
     pub user: Option<std::sync::Arc<crate::aggregates::call::UserAggregate>>,
 }
 
+impl AggCall {
+    /// Its arguments, FILTER and ORDER BY.
+    pub(crate) fn exprs(&self) -> impl Iterator<Item = &Expr> {
+        self.args.iter().chain(&self.filter).chain(self.order_by.iter().map(|k| &k.expr))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WinKind {
     RowNumber,
@@ -700,6 +731,19 @@ pub struct WinCall {
     pub ty: Type,
     /// For aggregate window functions.
     pub agg: Option<AggCall>,
+}
+
+impl WinCall {
+    /// Its arguments and those of its aggregate, then the parts of its window.
+    pub(crate) fn exprs(&self) -> impl Iterator<Item = &Expr> {
+        self.own_exprs().chain(self.frame.exprs())
+    }
+
+    /// [`Self::exprs`] without its frame.
+    pub(crate) fn own_exprs(&self) -> impl Iterator<Item = &Expr> {
+        let window = self.partition_by.iter().chain(self.order_by.iter().map(|k| &k.expr));
+        self.args.iter().chain(self.agg.iter().flat_map(AggCall::exprs)).chain(window)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -733,6 +777,15 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// Its bounds, its offsets and its key.
+    pub(crate) fn exprs(&self) -> impl Iterator<Item = &Expr> {
+        let bounds = [&self.start, &self.end].into_iter().filter_map(|b| match b {
+            FrameBound::Preceding(e) | FrameBound::Following(e) => Some(e),
+            FrameBound::UnboundedPreceding | FrameBound::CurrentRow | FrameBound::UnboundedFollowing => None,
+        });
+        bounds.chain(&self.range_offsets).chain(&self.range_key)
+    }
+
     /// The SQL default: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW.
     pub fn default_frame() -> Frame {
         Frame {
@@ -795,6 +848,8 @@ pub enum Rel {
     /// NULLs), no rows when every function returns none.
     ProjectSet {
         input: Box<Rel>,
+        /// The number of input columns.
+        width: usize,
         srfs: Vec<(Srf, Vec<Expr>, usize)>,
     },
     FuncScan {
@@ -805,6 +860,11 @@ pub enum Rel {
     Filter {
         input: Box<Rel>,
         pred: Expr,
+    },
+    /// The rows of `input`, a subquery whose constants the query that reads it does not see: a
+    /// `security_barrier` view, or one [`crate::fold`] found not to be pulled up.
+    Barrier {
+        input: Box<Rel>,
     },
     Project {
         input: Box<Rel>,
@@ -832,6 +892,8 @@ pub enum Rel {
     /// Output: input columns, then one column per window call.
     Window {
         input: Box<Rel>,
+        /// The number of input columns.
+        width: usize,
         calls: Vec<WinCall>,
     },
     Sort {
@@ -878,10 +940,44 @@ pub enum Rel {
     },
 }
 
+impl Rel {
+    /// The relations directly below this one and the expressions of this one itself.
+    pub(crate) fn parts(&self) -> (Vec<&Rel>, Vec<&Expr>) {
+        fn keys(keys: &[SortKey]) -> impl Iterator<Item = &Expr> {
+            keys.iter().map(|k| &k.expr)
+        }
+        match self {
+            Rel::Virtual { .. } | Rel::Scan { .. } | Rel::CteScan { .. } => (Vec::new(), Vec::new()),
+            Rel::Values { rows } => (Vec::new(), rows.iter().flatten().collect()),
+            Rel::ProjectSet { input, srfs, .. } => (vec![input], srfs.iter().flat_map(|(_, args, _)| args).collect()),
+            Rel::FuncScan { args, .. } => (Vec::new(), args.iter().collect()),
+            Rel::Filter { input, pred } => (vec![input], vec![pred]),
+            Rel::Barrier { input } => (vec![input], Vec::new()),
+            Rel::Project { input, exprs } => (vec![input], exprs.iter().collect()),
+            Rel::Join { left, right, on, .. } => (vec![left, right], on.iter().collect()),
+            Rel::Aggregate { input, group, aggs, .. } => (vec![input], group.iter().chain(aggs.iter().flat_map(AggCall::exprs)).collect()),
+            Rel::Window { input, calls, .. } => (vec![input], calls.iter().flat_map(WinCall::exprs).collect()),
+            Rel::Sort { input, keys: k } => (vec![input], keys(k).collect()),
+            Rel::Limit { input, limit, offset, ties } => {
+                (vec![input], limit.iter().chain(offset).chain(ties.iter().flat_map(|k| keys(k))).collect())
+            }
+            Rel::Distinct { input, on } => (vec![input], on.iter().flatten().collect()),
+            Rel::SetOp { left, right, .. } => (vec![left, right], Vec::new()),
+            Rel::LockRows { input, limit, offset, .. } => (vec![input], limit.iter().chain(offset).collect()),
+            Rel::With { ctes, body } => {
+                let steps = ctes.iter().flat_map(|c| std::iter::once(&c.plan).chain(c.recursive.iter().map(|(step, _)| step)));
+                (steps.chain([&**body]).collect(), Vec::new())
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct CtePlan {
     pub id: BindId,
     pub plan: Rel,
+    /// `AS MATERIALIZED` (computed as written, however it is used) or `AS NOT MATERIALIZED`.
+    pub materialized: Option<bool>,
     /// For `WITH RECURSIVE`: the recursive term (reading `CteScan { id }` as the working
     /// table) and whether it is UNION ALL.
     pub recursive: Option<(Rel, bool)>,
