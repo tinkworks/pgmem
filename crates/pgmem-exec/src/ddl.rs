@@ -225,7 +225,7 @@ fn run_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &SessionEnv, s
             };
             let cat = txn.catalog_mut();
             sequences.iter_mut().for_each(|seq| seq.oid = cat.alloc_oid());
-            bind::ddl::own_sequences(&mut table, &sequences);
+            bind::ddl::own_sequences(cat, &mut table, &sequences);
             for seq in sequences {
                 cat.create_sequence(seq)?;
             }
@@ -383,7 +383,7 @@ pub(crate) fn alter_table_action(
         }
         _ => {}
     }
-    if crate::ddl_sequences::alter_identity(txn, &table, action, recurse, state)? {
+    if crate::ddl_sequences::alter_identity(txn, &table, action, recurse, env, state)? {
         return Ok(current.clone());
     }
     if let ir::AlterTableAction::RelOptions { reset, options } = action {
@@ -462,7 +462,7 @@ pub(crate) fn alter_table_action(
             let mut def = *def;
             assign_oids(txn.catalog_mut(), &mut def);
             sequences.iter_mut().for_each(|seq| seq.oid = txn.catalog_mut().alloc_oid());
-            bind::ddl::own_sequences(&mut def, &sequences);
+            bind::ddl::own_sequences(txn.catalog(), &mut def, &sequences);
             for seq in sequences {
                 txn.catalog_mut().create_sequence(seq)?;
             }
@@ -1438,7 +1438,7 @@ fn truncate(t: &ir::Truncate, txn: &mut Txn, env: &SessionEnv, state: &Statement
 
 /// How an object name prints in messages: unqualified when visible on the search path.
 pub(crate) fn display_name(cat: &Catalog, q: &QualName) -> String {
-    if crate::reg::relation_visible(cat, &q.schema, &q.name) { q.name.clone() } else { q.to_string() }
+    crate::deparse::relation_name(cat, &q.schema, &q.name)
 }
 
 /// Foreign keys in other tables that reference `t`: (table, constraint name). Partitions' copies
