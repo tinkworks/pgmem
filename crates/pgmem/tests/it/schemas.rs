@@ -96,6 +96,28 @@ fn create_schema_refuses_elements_it_cannot_hold() {
     }
 }
 
+/// #690: a `CREATE TRIGGER` element was `0A000`. It runs after the tables and views, on one of the new schema.
+#[test]
+fn create_schema_runs_triggers() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE outside (a int);
+         CREATE FUNCTION bump() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.a := NEW.a + 1; RETURN NEW; END $$;
+         CREATE SCHEMA s
+           CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION bump()
+           CREATE CONSTRAINT TRIGGER c AFTER INSERT ON s.t FROM outside FOR EACH ROW EXECUTE FUNCTION bump()
+           CREATE TABLE t (a int)",
+    )
+    .expect("triggers");
+    assert_eq!(text_value(&mut c, "INSERT INTO s.t VALUES (1) RETURNING a"), Some("2".into()));
+    assert_eq!(text_value(&mut c, "SELECT count(*) FROM pg_trigger WHERE tgrelid = 's.t'::regclass"), Some("2".into()));
+    let e = expect_code(
+        c.simple_query("CREATE SCHEMA s2 CREATE TRIGGER g BEFORE INSERT ON outside FOR EACH ROW EXECUTE FUNCTION bump()"),
+        "42P01",
+    );
+    assert_eq!(message(&e), "relation \"s2.outside\" does not exist");
+}
+
 /// #612: a `GRANT` element was `0A000`. It runs last, as the schema's owner.
 #[test]
 fn create_schema_runs_grants() {

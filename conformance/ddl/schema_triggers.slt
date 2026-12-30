@@ -1,0 +1,114 @@
+# CREATE TRIGGER as an element of CREATE SCHEMA (#690).
+# Roles are cluster-wide on PostgreSQL, so names are unique and dropped at the end.
+
+statement ok
+DROP ROLE IF EXISTS conf_st_a
+
+statement ok
+CREATE ROLE conf_st_a; CREATE TABLE st_public (a int); CREATE TYPE st_mood AS ENUM ('ok', 'bad'); CREATE SCHEMA st_other CREATE TABLE t (a int)
+
+statement ok
+CREATE FUNCTION st_f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.a := NEW.a + 1; RETURN NEW; END $$
+
+# Written in any order, it runs after the table
+statement ok
+CREATE SCHEMA st_order GRANT SELECT ON t TO conf_st_a CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION st_f() CREATE INDEX i ON t (a) CREATE TABLE t (a int)
+
+query
+INSERT INTO st_order.t VALUES (1) RETURNING a
+----
+a:int4
+2
+
+statement ok
+CREATE SCHEMA st_named CREATE TABLE t (a int) CREATE TRIGGER g BEFORE INSERT ON st_named.t FOR EACH ROW EXECUTE PROCEDURE public.st_f() CREATE CONSTRAINT TRIGGER c AFTER INSERT ON t DEFERRABLE FOR EACH ROW EXECUTE FUNCTION st_f() CREATE TRIGGER s AFTER UPDATE OF a ON t EXECUTE FUNCTION st_f(1, 'x y')
+
+statement ok
+CREATE SCHEMA st_view CREATE TRIGGER g INSTEAD OF INSERT ON v FOR EACH ROW EXECUTE FUNCTION st_f() CREATE VIEW v AS SELECT a FROM t CREATE TABLE t (a int)
+
+statement ok
+CREATE SCHEMA st_replace CREATE TABLE t (a int) CREATE OR REPLACE TRIGGER g BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION st_f() CREATE OR REPLACE TRIGGER g AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION st_f()
+
+statement ok
+CREATE SCHEMA st_when CREATE TABLE t (a int, m st_mood) CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW WHEN (NEW.m = 'ok' AND NEW.a > 0) EXECUTE FUNCTION st_f()
+
+# The other table of a constraint trigger may be in any schema
+statement ok
+CREATE SCHEMA st_from CREATE TABLE t (a int) CREATE CONSTRAINT TRIGGER c AFTER INSERT ON t FROM st_public FOR EACH ROW EXECUTE FUNCTION st_f() CREATE CONSTRAINT TRIGGER d AFTER INSERT ON t FROM st_other.t FOR EACH ROW EXECUTE FUNCTION st_f()
+
+statement ok
+DO $$ BEGIN CREATE SCHEMA st_do CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION st_f() CREATE TABLE t (a int); END $$
+
+statement ok
+CREATE SCHEMA st_auth AUTHORIZATION conf_st_a CREATE TABLE t (a int) CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION st_f()
+
+query
+SELECT c.relnamespace::regnamespace, t.tgname, pg_get_triggerdef(t.oid) FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid WHERE c.relnamespace::regnamespace::text LIKE 'st\_%' ORDER BY c.relnamespace::regnamespace::text COLLATE "C", t.tgname
+----
+relnamespace:regnamespace | tgname:name | pg_get_triggerdef:text
+st_auth | g | CREATE TRIGGER g BEFORE INSERT ON st_auth.t FOR EACH ROW EXECUTE FUNCTION st_f()
+st_do | g | CREATE TRIGGER g BEFORE INSERT ON st_do.t FOR EACH ROW EXECUTE FUNCTION st_f()
+st_from | c | CREATE CONSTRAINT TRIGGER c AFTER INSERT ON st_from.t FROM st_public NOT DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW EXECUTE FUNCTION st_f()
+st_from | d | CREATE CONSTRAINT TRIGGER d AFTER INSERT ON st_from.t FROM st_other.t NOT DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW EXECUTE FUNCTION st_f()
+st_named | c | CREATE CONSTRAINT TRIGGER c AFTER INSERT ON st_named.t DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW EXECUTE FUNCTION st_f()
+st_named | g | CREATE TRIGGER g BEFORE INSERT ON st_named.t FOR EACH ROW EXECUTE FUNCTION st_f()
+st_named | s | CREATE TRIGGER s AFTER UPDATE OF a ON st_named.t FOR EACH STATEMENT EXECUTE FUNCTION st_f('1', 'x y')
+st_order | g | CREATE TRIGGER g BEFORE INSERT ON st_order.t FOR EACH ROW EXECUTE FUNCTION st_f()
+st_replace | g | CREATE TRIGGER g AFTER INSERT ON st_replace.t FOR EACH ROW EXECUTE FUNCTION st_f()
+st_view | g | CREATE TRIGGER g INSTEAD OF INSERT ON st_view.v FOR EACH ROW EXECUTE FUNCTION st_f()
+st_when | g | CREATE TRIGGER g BEFORE INSERT ON st_when.t FOR EACH ROW WHEN (((new.m = 'ok'::st_mood) AND (new.a > 0))) EXECUTE FUNCTION st_f()
+
+# After the indexes, before the grants
+statement error 42703 column "nosuch" does not exist
+CREATE SCHEMA st_e CREATE TABLE t (a int) CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION st_nosuch() CREATE INDEX ON t (nosuch)
+
+statement error 42883 function st_nosuch() does not exist
+CREATE SCHEMA st_e CREATE TABLE t (a int) GRANT SELECT ON t TO conf_st_nobody CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION st_nosuch()
+
+# It names a table of the new schema
+statement error 42P15 CREATE specifies a schema (st_other) different from the one being created (st_e)
+CREATE SCHEMA st_e CREATE TABLE t (a int) CREATE TRIGGER g BEFORE INSERT ON st_other.t FOR EACH ROW EXECUTE FUNCTION st_f()
+
+statement error 42P01 relation "st_e.st_public" does not exist
+CREATE SCHEMA st_e CREATE TRIGGER g BEFORE INSERT ON st_public FOR EACH ROW EXECUTE FUNCTION st_f()
+
+statement error 42710 trigger "g" for relation "t" already exists
+CREATE SCHEMA st_e CREATE TABLE t (a int) CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION st_f() CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION st_f()
+
+statement error 42703 column new.nosuch does not exist
+CREATE SCHEMA st_e CREATE TABLE t (a int) CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW WHEN (NEW.nosuch > 1) EXECUTE FUNCTION st_f()
+
+statement error 0A000 CREATE SCHEMA IF NOT EXISTS cannot include schema elements
+CREATE SCHEMA IF NOT EXISTS st_e CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION st_f()
+
+statement error 42601 syntax error at or near "BEFORE"
+CREATE SCHEMA st_e CREATE TABLE t (a int) CREATE CONSTRAINT TRIGGER g BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION st_f()
+
+statement error 42601 syntax error at or near "EVENT"
+CREATE SCHEMA st_e CREATE EVENT TRIGGER g ON ddl_command_start EXECUTE FUNCTION st_f()
+
+statement error 42601 syntax error at or near "DROP"
+CREATE SCHEMA st_e CREATE TABLE t (a int) CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION st_f() DROP TABLE t
+
+# The schema's owner needs EXECUTE on the function
+statement ok
+REVOKE EXECUTE ON FUNCTION st_f() FROM PUBLIC
+
+statement error 42501 permission denied for function st_f
+CREATE SCHEMA st_e AUTHORIZATION conf_st_a CREATE TABLE t (a int) CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION st_f()
+
+# IF NOT EXISTS with elements is refused before the block or function runs, or exists
+statement error 0A000 CREATE SCHEMA IF NOT EXISTS cannot include schema elements
+DO $$ BEGIN IF false THEN CREATE SCHEMA IF NOT EXISTS st_e CREATE TABLE t (a int); END IF; END $$
+
+statement error 0A000 CREATE SCHEMA IF NOT EXISTS cannot include schema elements
+CREATE FUNCTION st_g() RETURNS void LANGUAGE plpgsql AS $$ BEGIN CREATE SCHEMA IF NOT EXISTS st_e CREATE TABLE t (a int); END $$
+
+query
+SELECT (SELECT count(*) FROM pg_namespace WHERE nspname = 'st_e') AS schemas, (SELECT count(*) FROM pg_proc WHERE proname = 'st_g') AS functions
+----
+schemas:int8 | functions:int8
+0 | 0
+
+statement ok
+DROP SCHEMA st_other, st_order, st_named, st_view, st_replace, st_when, st_from, st_do, st_auth CASCADE; DROP TABLE st_public; DROP FUNCTION st_f(); DROP TYPE st_mood; DROP ROLE conf_st_a

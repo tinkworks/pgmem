@@ -304,7 +304,7 @@ pub(crate) fn create_function(cf: &ir::CreateFunction, txn: &mut Txn, env: &Sess
     } else if def.language == "sql" {
         pgmem_parse::parse(&def.body).map_err(SqlError::without_position)?;
     } else {
-        crate::plpgsql::parse(&def.body).map_err(SqlError::without_position)?;
+        crate::plpgsql::parse(&def.body)?;
     }
     let oid = def.oid;
     txn.catalog_mut().put_function(def);
@@ -1626,6 +1626,6 @@ pub(crate) fn do_block(language: &str, body: &str, txn: &mut Txn, env: &SessionE
     }
     let mut exec = Exec::Write { txn, env, state };
     let _guard = enter_call()?;
-    crate::plpgsql::run_block(body, &mut exec).map_err(SqlError::without_position)?;
+    crate::plpgsql::run_block(body, &mut exec)?;
     Ok(tag("DO"))
 }

@@ -33,7 +33,7 @@ pub(crate) fn place<'a>(stmt: &'a Statement, txn: &mut Txn, user: &str) -> SqlRe
         if let Statement::CreateTable(ct) = &*stmt
             && ct.name.schema().is_some_and(|s| s != "pg_temp" && s != temp)
         {
-            return Err(in_permanent_schema());
+            return Err(table_in_permanent_schema());
         }
     }
     if creates_in(&stmt, &temp) {
@@ -104,6 +104,11 @@ pub(crate) fn check_schema(temporary: bool, schema: &str) -> SqlResult<()> {
     Ok(())
 }
 
-pub(crate) fn in_permanent_schema() -> SqlError {
+/// [`in_permanent_schema`] for a table: PostgreSQL points at its name, unless a query makes it.
+pub(crate) fn table_in_permanent_schema() -> SqlError {
+    in_permanent_schema().about(pgmem_types::ErrorRef::TemporaryTable)
+}
+
+fn in_permanent_schema() -> SqlError {
     SqlError::new(code::INVALID_TABLE_DEFINITION, "cannot create temporary relation in non-temporary schema")
 }
