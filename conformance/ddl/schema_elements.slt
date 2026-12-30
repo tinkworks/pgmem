@@ -23,6 +23,37 @@ CREATE SCHEMA se_s CREATE TABLE t (id se_nosuch) CREATE TEMP TABLE u (id int)
 statement error 42P16 cannot create temporary relation in non-temporary schema
 DO $$ BEGIN CREATE SCHEMA se_s CREATE TEMP TABLE t (id int); END $$
 
+# Nor have a temporary view or sequence (#689), or a view that reads a temporary table
+statement error 42P16 cannot create temporary relation in non-temporary schema
+CREATE SCHEMA se_s CREATE TEMP VIEW v AS SELECT 1
+
+statement error 42P16 cannot create temporary relation in non-temporary schema
+CREATE SCHEMA se_s CREATE TEMP VIEW se_s.v AS SELECT 1
+
+statement error 42P15 CREATE specifies a schema (pg_temp) different from the one being created (se_s)
+CREATE SCHEMA se_s CREATE TEMP VIEW pg_temp.v AS SELECT 1
+
+statement error 42P16 cannot create temporary relation in non-temporary schema
+CREATE SCHEMA se_s CREATE TEMP SEQUENCE q
+
+statement error 42P15 CREATE specifies a schema (pg_temp) different from the one being created (se_s)
+CREATE SCHEMA se_s CREATE TEMP SEQUENCE pg_temp.q
+
+statement error 42703 column "nosuch" does not exist
+CREATE SCHEMA se_s CREATE TEMP VIEW v AS SELECT nosuch
+
+statement ok
+CREATE TEMP TABLE se_temp (a int)
+
+statement error 42P16 cannot create temporary relation in non-temporary schema
+CREATE SCHEMA se_s CREATE VIEW v AS SELECT * FROM se_temp
+
+statement ok
+DROP TABLE se_temp
+
+statement error 42P16 cannot create temporary relation in non-temporary schema
+DO $$ BEGIN CREATE SCHEMA se_s CREATE TEMP VIEW v AS SELECT 1; END $$
+
 # IF NOT EXISTS takes no elements, whether the schema exists or not
 statement error 0A000 CREATE SCHEMA IF NOT EXISTS cannot include schema elements
 CREATE SCHEMA IF NOT EXISTS se_s CREATE TABLE t (a int)

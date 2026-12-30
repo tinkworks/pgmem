@@ -4,7 +4,7 @@ use crate::bind::describe::Doubt;
 use crate::bind::{self, Binder, Ctx, Level, Scope};
 use crate::eval::{EvalCtx, StatementState};
 use crate::run::run_query;
-use crate::session::{QueryResult, SessionEnv};
+use crate::session::{Notice, QueryResult, SessionEnv};
 use pgmem_catalog::{ColumnDef, MatView, QualName, Relation, TableDef};
 use pgmem_ir as ir;
 use pgmem_storage::Txn;
@@ -17,8 +17,20 @@ fn tag(t: &str) -> QueryResult {
 
 /// CREATE [OR REPLACE] VIEW. Replacing keeps the view's OID and may only add columns at the
 /// end: the existing ones keep their names and types (42P16).
-pub(crate) fn create_view(cv: &ir::CreateView, txn: &mut Txn, binder: &Binder, env: &SessionEnv) -> SqlResult<QueryResult> {
+pub(crate) fn create_view(
+    cv: &ir::CreateView,
+    txn: &mut Txn,
+    binder: &Binder,
+    env: &SessionEnv,
+    state: &StatementState,
+) -> SqlResult<QueryResult> {
     let mut def = bind::bind_create_view(binder, cv)?;
+    let becomes_temporary = !cv.temporary && crate::temp_schema::reads_temporary(&cv.query, binder.catalog);
+    if becomes_temporary {
+        let message = format!("view \"{}\" will be a temporary view", def.name);
+        state.notices.borrow_mut().push(Notice { severity: "NOTICE", code: "00000", message });
+    }
+    crate::temp_schema::check_schema(cv.temporary || becomes_temporary, &def.schema)?;
     let top = Level::new(Scope::default());
     crate::ownership::check_column_types(binder.catalog, env, &binder.bind_query(&cv.query, &Ctx::new(&top))?.columns)?;
     let existing = txn.catalog().view(&def.schema, &def.name).cloned();
@@ -114,6 +126,9 @@ fn create_from_query(
     if matview && let Some(name) = binder.transition_read.borrow().as_ref() {
         return Err(SqlError::feature_not_supported(format!("transition table \"{name}\" cannot be referenced in a persistent object")));
     }
+    if matview && crate::temp_schema::reads_temporary(query, binder.catalog) {
+        return Err(SqlError::feature_not_supported("materialized views must not use temporary tables or views"));
+    }
     let search_path = binder.catalog.resolved_search_path();
     let mut stored = query.clone();
     crate::fielddeps::expand_statement_stars(binder.catalog, &mut stored);
@@ -191,11 +206,7 @@ pub(crate) fn create_table_as(
         if ct.if_not_exists {
             return Ok(QueryResult {
                 tag: "CREATE TABLE AS".into(),
-                notices: vec![crate::session::Notice {
-                    severity: "NOTICE",
-                    code: code::DUPLICATE_TABLE,
-                    message: format!("{msg}, skipping"),
-                }],
+                notices: vec![Notice { severity: "NOTICE", code: code::DUPLICATE_TABLE, message: format!("{msg}, skipping") }],
                 ..Default::default()
             });
         }
@@ -313,7 +324,7 @@ pub(crate) fn rename_view(
     match rel {
         None if if_exists => Ok(QueryResult {
             tag: what.into(),
-            notices: vec![crate::session::Notice {
+            notices: vec![Notice {
                 severity: "NOTICE",
                 code: "00000",
                 message: format!("relation \"{}\" does not exist, skipping", name.base()),

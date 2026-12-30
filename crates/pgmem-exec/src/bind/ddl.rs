@@ -1286,6 +1286,7 @@ pub fn bind_create_index(b: &Binder, ci: &ir::CreateIndex) -> SqlResult<Option<(
 
 pub fn bind_create_sequence(b: &Binder, cs: &ir::CreateSequence) -> SqlResult<Option<SequenceDef>> {
     let schema = b.catalog.creation_schema(&cs.name)?;
+    crate::temp_schema::check_schema(cs.temporary, &schema)?;
     let name = cs.name.base().to_owned();
     if b.catalog.relation(&schema, &name).is_some() {
         if cs.if_not_exists {

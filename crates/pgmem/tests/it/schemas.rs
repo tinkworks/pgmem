@@ -1,7 +1,7 @@
 //! Schemas: CREATE/ALTER/DROP SCHEMA, search_path resolution, qualified names, temporary
 //! tables and how catalogs and deparsed definitions name objects in other schemas.
 
-use crate::support::{expect_code, message, setup, text_value, texts};
+use crate::support::{RawConn, expect_code, message, setup, text_value, texts};
 
 #[test]
 fn search_path_resolves_and_chooses_the_creation_schema() {
@@ -230,4 +230,80 @@ fn pg_temp_schema_is_created_on_demand() {
     c3.batch_execute("CREATE TYPE pg_temp.ty AS (a int)").expect("type");
     assert_eq!(text_value(&mut c3, "SELECT typnamespace = pg_my_temp_schema() FROM pg_type WHERE typname = 'ty'"), Some("t".into()));
     assert_eq!(text_value(&mut c, "SELECT relpersistence FROM pg_class WHERE relname = 'v'"), Some("t".into()));
+}
+
+/// #689: `TEMP` on a view or sequence was dropped, so it was permanent and other sessions saw it.
+#[test]
+fn temporary_views_and_sequences_belong_to_their_session() {
+    let (db, mut c) = setup();
+    let mut other = db.connect();
+    c.batch_execute(
+        "CREATE TEMP VIEW v AS SELECT 1 AS x; CREATE TEMP SEQUENCE q;
+         DO $$ BEGIN CREATE TEMP VIEW dv AS SELECT 1 AS x; CREATE TEMP SEQUENCE dq; CREATE TEMP TABLE dt (a int); END $$",
+    )
+    .expect("temporary relations");
+    let count = "SELECT count(*) FROM pg_class WHERE relname IN ('v', 'q', 'dv', 'dq', 'dt') AND relpersistence = 't'
+                 AND relnamespace = pg_my_temp_schema()";
+    assert_eq!(text_value(&mut c, count), Some("5".into()));
+    expect_code(other.simple_query("SELECT * FROM v"), "42P01");
+    expect_code(other.simple_query("SELECT nextval('q')"), "42P01");
+    c.batch_execute("DISCARD TEMP").expect("discard");
+    expect_code(c.simple_query("SELECT * FROM v"), "42P01");
+    for sql in ["CREATE TEMP VIEW public.v AS SELECT 1", "CREATE TEMP SEQUENCE public.q", "CREATE SCHEMA s CREATE TEMP VIEW v AS SELECT 1"]
+    {
+        let e = expect_code(c.simple_query(sql), "42P16");
+        assert_eq!(message(&e), "cannot create temporary relation in non-temporary schema", "{sql}");
+    }
+}
+
+/// #689: a view that reads a temporary relation is temporary, with a notice.
+#[test]
+fn a_view_of_a_temporary_table_is_temporary() {
+    let (db, mut c) = setup();
+    let mut raw = RawConn::connect(&db, &mut c);
+    raw.query("CREATE TEMP TABLE t (a int)");
+    let r = raw.query("CREATE VIEW v AS SELECT * FROM t");
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    assert_eq!(r.notices, ["view \"v\" will be a temporary view"]);
+    let r = raw.query("CREATE VIEW public.w AS SELECT * FROM v");
+    assert_eq!(r.notices, ["view \"w\" will be a temporary view"]);
+    assert_eq!(r.errors.len(), 1);
+    assert!(raw.query("CREATE TEMP VIEW x AS SELECT * FROM t").notices.is_empty());
+    expect_code(c.simple_query("SELECT * FROM v"), "42P01");
+}
+
+/// The first relation of a session can name the database and `pg_temp`: that makes the temporary schema too.
+#[test]
+fn a_name_with_the_database_creates_the_temporary_schema() {
+    let (db, mut c) = setup();
+    let database = text_value(&mut c, "SELECT quote_ident(current_database())").expect("a database");
+    for (kind, rest) in [("TABLE", "(a int)"), ("VIEW", "AS SELECT 1 AS a"), ("SEQUENCE", "")] {
+        let mut first = db.connect();
+        first.batch_execute(&format!("CREATE TEMP {kind} {database}.pg_temp.r {rest}")).expect(kind);
+        let mine = "SELECT relnamespace = pg_my_temp_schema() FROM pg_class WHERE relname = 'r' AND relnamespace = pg_my_temp_schema()";
+        assert_eq!(text_value(&mut first, mine), Some("t".into()), "{kind}");
+    }
+}
+
+/// The end of a session drops its temporary schema with `CASCADE`: a permanent table loses the default that calls a
+/// temporary sequence, and a permanent view that does goes.
+#[test]
+fn the_end_of_a_session_drops_what_uses_its_temporary_objects() {
+    let (db, mut c) = setup();
+    let mut ending = db.connect();
+    ending
+        .batch_execute(
+            "CREATE TEMP SEQUENCE q; CREATE TABLE p (id int DEFAULT nextval('q'), x int);
+             CREATE VIEW v AS SELECT nextval('q')",
+        )
+        .expect("users of a temporary sequence");
+    assert_eq!(text_value(&mut c, "SELECT count(*) FROM pg_attrdef WHERE adrelid = 'p'::regclass"), Some("1".into()));
+    drop(ending);
+    // PostgreSQL's backend goes on after the client has left.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while text_value(&mut c, "SELECT count(*) FROM pg_class WHERE relname IN ('q', 'v')") != Some("0".into()) {
+        assert!(std::time::Instant::now() < deadline, "the temporary objects are still there");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(text_value(&mut c, "INSERT INTO p (x) VALUES (1) RETURNING id IS NULL"), Some("t".into()));
 }
