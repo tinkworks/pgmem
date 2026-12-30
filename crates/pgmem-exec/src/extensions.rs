@@ -481,6 +481,8 @@ fn drop_with_dependents(
     crate::collation::drop_with_users(&[], &users, txn, env, state)?;
     crate::functions::drop_all(txn, &marked);
     cascaded.extend(users.into_iter().map(|u| u.label));
+    // The casts have the same OIDs when the extension is created again, so their comments go here.
+    extension_casts().iter().filter(|c| c.extension == name).for_each(|c| txn.catalog_mut().drop_comments(c.oid));
     txn.catalog_mut().drop_extension(name);
     Ok(cascaded)
 }

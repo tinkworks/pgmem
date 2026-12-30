@@ -457,3 +457,101 @@ DROP CAST (ext.citext AS text)
 
 statement ok
 DROP SCHEMA ext CASCADE
+
+# An assignment in PL/pgSQL can't use the hstore extension's casts, which are explicit only: it converts
+# the text of the value.
+statement ok
+CREATE EXTENSION hstore
+
+statement error 22P02 invalid input syntax for type json
+DO $$ declare j jsonb; h hstore := 'a=>1'; begin j := h; end $$
+
+statement error 22P02 invalid input syntax for type json
+DO $$ declare j json; h hstore := 'a=>1'; begin j := h; end $$
+
+statement error 42601 syntax error in hstore: unexpected end of string
+DO $$ declare h hstore; begin h := array['a','1']; end $$
+
+statement error 22P02 invalid input syntax for type json
+DO $$ declare j jsonb; begin select 'a=>1'::hstore into j; end $$
+
+statement error 22P02 invalid input syntax for type json
+DO $$ declare j jsonb[]; h hstore[] := array['a=>1'::hstore]; begin j := h; end $$
+
+statement ok
+CREATE DOMAIN dj AS jsonb
+
+statement error 22P02 invalid input syntax for type json
+DO $$ declare j dj; h hstore := 'a=>1'; begin j := h; end $$
+
+statement ok
+CREATE TYPE pj AS (j jsonb)
+
+statement error 22P02 invalid input syntax for type json
+DO $$ declare r pj; begin r.j := 'a=>1'::hstore; end $$
+
+statement ok
+CREATE FUNCTION explicit_casts() RETURNS text LANGUAGE plpgsql AS $$ declare j jsonb; h hstore; begin j := 'a=>1'::hstore::jsonb; h := array['b','2']::hstore; return j::text || h::text; end $$
+
+query
+SELECT explicit_casts()
+----
+explicit_casts:text
+{"a": "1"}"b"=>"2"
+
+# Where the text of an hstore ends too early, and where it goes wrong.
+statement error 42601 syntax error in hstore: unexpected end of string
+SELECT 'a'::hstore
+
+statement error 42601 syntax error in hstore: unexpected end of string
+SELECT 'a,b'::hstore
+
+statement error 42601 syntax error in hstore, near "1" at position 2
+SELECT 'a=1'::hstore
+
+statement error 42601 syntax error in hstore, near "b" at position 2
+SELECT 'a b'::hstore
+
+statement error 42601 syntax error in hstore, near "b" at position 5
+SELECT 'a=>1 b'::hstore
+
+statement error 42601 syntax error in hstore, near "=" at position 0
+SELECT '=>1'::hstore
+
+statement error 42601 syntax error in hstore: unexpected end of string
+SELECT '"a'::hstore
+
+statement error 42601 syntax error in hstore: unexpected end of string
+SELECT 'a=>"1'::hstore
+
+statement error 42601 syntax error in hstore: unexpected end of string
+SELECT 'a=>'::hstore
+
+statement error 42601 syntax error in hstore, near "x" at position 3
+SELECT 'é x'::hstore
+
+query
+SELECT 'a=>1,'::hstore, 'a=>,b'::hstore, 'a=>b=c'::hstore, 'a,b=>1'::hstore, ' '::hstore
+----
+hstore:hstore | hstore:hstore | hstore:hstore | hstore:hstore | hstore:hstore
+"a"=>"1" | "a"=>",b" | "a"=>"b=c" | "a,b"=>"1" | (empty)
+
+# A comment on an extension's cast goes with the extension.
+statement ok
+COMMENT ON CAST (hstore AS jsonb) IS 'hi'
+
+statement ok
+DROP EXTENSION hstore CASCADE
+
+statement ok
+CREATE EXTENSION hstore
+
+query rowsort
+SELECT casttarget::regtype, obj_description(oid, 'pg_cast') FROM pg_cast WHERE castsource = 'hstore'::regtype
+----
+casttarget:regtype | obj_description:text
+json | NULL
+jsonb | NULL
+
+statement ok
+DROP EXTENSION hstore
