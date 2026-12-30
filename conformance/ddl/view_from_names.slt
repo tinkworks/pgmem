@@ -1,0 +1,359 @@
+# The names and column aliases of the FROM items in a view's text: an aliased join called as a table inside it, one
+# inside a NATURAL JOIN, and written column aliases of subqueries and WITH queries (#687).
+
+statement ok
+create table j1(id int, a int)
+
+statement ok
+create table j2(id int, b int)
+
+statement ok
+insert into j1 values (1, 10), (2, 20)
+
+statement ok
+insert into j2 values (1, 5), (3, 6)
+
+# An aliased join takes its name after the items inside it.
+
+statement ok
+create view v1 as select 1 as o from (j1 j join j2 using (id)) j2
+
+statement ok
+create view v2 as select j2.id, j2.b, (select j2.id from j1 j2 limit 1) x from (j1 j join j2 using (id)) j2
+
+statement ok
+create view v3 as select 1 as o from ((j1 j join j2 using (id)) j2 join j1 using (id)) j
+
+statement ok
+create view v4 as select 1 as o from (j1 j join j2 using (id)) j3 where exists (select from j1 j3)
+
+statement ok
+create view v5 as select 1 as o from (j1 j join j2 using (id)) j2 for update
+
+statement ok
+create view v6 as select 1 as o from (j1 j join j2 using (id)) j3, j1 l for update of l
+
+query
+select pg_get_viewdef('v1')
+----
+pg_get_viewdef:text
+ SELECT 1 AS o\n   FROM (j1 j\n     JOIN j2 USING (id)) j2_1;
+
+query
+select pg_get_viewdef('v2')
+----
+pg_get_viewdef:text
+ SELECT j2_1.id,\n    j2_1.b,\n    ( SELECT j2_2.id\n           FROM j1 j2_2\n         LIMIT 1) AS x\n   FROM (j1 j\n     JOIN j2 USING (id)) j2_1;
+
+query
+select pg_get_viewdef('v3')
+----
+pg_get_viewdef:text
+ SELECT 1 AS o\n   FROM ((j1 j\n     JOIN j2 USING (id)) j2_1\n     JOIN j1 USING (id)) j_1(id, a, b, a_1);
+
+query
+select pg_get_viewdef('v4')
+----
+pg_get_viewdef:text
+ SELECT 1 AS o\n   FROM (j1 j\n     JOIN j2 USING (id)) j3\n  WHERE (EXISTS ( SELECT\n           FROM j1 j3_1));
+
+query
+select pg_get_viewdef('v5')
+----
+pg_get_viewdef:text
+ SELECT 1 AS o\n   FROM (j1 j\n     JOIN j2 USING (id)) j2_1\n FOR UPDATE OF j\n FOR UPDATE OF j2;
+
+query
+select pg_get_viewdef('v6')
+----
+pg_get_viewdef:text
+ SELECT 1 AS o\n   FROM (j1 j\n     JOIN j2 USING (id)) j3,\n    j1 l\n FOR UPDATE OF l;
+
+statement ok
+create table log(id int, a int)
+
+statement ok
+create rule r1 as on update to log do also delete from j2 using (j1 j join j1 k using (id)) j2_1 where j2_1.id = new.id
+
+statement ok
+create rule r2 as on delete to log do also update j2 set b = 1 from (j1 q join j2 q1 using (id)) q where q.id = old.id
+
+query
+select pg_get_ruledef(oid) from pg_rewrite where ev_class = 'log'::regclass order by rulename
+----
+pg_get_ruledef:text
+CREATE RULE r1 AS\n    ON UPDATE TO public.log DO  DELETE FROM j2\n   USING (j1 j\n     JOIN j1 k USING (id)) j2_1(id, a, a_1)\n  WHERE (j2_1.id = new.id);
+CREATE RULE r2 AS\n    ON DELETE TO public.log DO  UPDATE j2 SET b = 1\n   FROM (j1 q\n     JOIN j2 q1 USING (id)) q_1\n  WHERE (q_1.id = old.id);
+
+# The names that a NATURAL JOIN merges are taken inside an aliased join.
+
+statement ok
+create view v7 as select k3.a from (j2 t1 join j1 t2 using (id)) k3 natural left join j1 t4
+
+statement ok
+create view v8 as select k3.a from j1 t4 natural join (j2 t1 join j1 t2 using (id)) k3
+
+statement ok
+create view v9 as select k3.x from (j2 t1 join j1 t2 using (id)) k3(id, a, x) natural left join j1 t4
+
+statement ok
+create view v10 as select k3.a from (j2 t1 join j1 t2 on t1.id = t2.id) k3(k, b, id, a) natural join j1 t4
+
+statement ok
+create view v11 as select 1 as o from ((j2 t1 natural join j1 t2) k3 natural join j1 t4) k5 natural join j2 t6
+
+statement ok
+create view v12 as select id, a from (j2 t1 join j1 t2 using (id)) k3 natural full join j1 t4
+
+statement ok
+create view v13 as select 1 as o from (j2 t1 cross join (select 1 as id, 2 as a) s) k3(x, b, id, a) natural join j1 t4
+
+statement ok
+create view v14 as select k.id, q.n from ((select id from j1) s join lateral (select s.id, 3 as n) t using (id)) k natural join j1, (select 4 as n) q
+
+query
+select pg_get_viewdef('v7')
+----
+pg_get_viewdef:text
+ SELECT k3.a\n   FROM ((j2 t1\n     JOIN j1 t2(id, a_1) USING (id)) k3(id, b, a)\n     LEFT JOIN j1 t4 USING (id, a));
+
+query
+select pg_get_viewdef('v8')
+----
+pg_get_viewdef:text
+ SELECT k3.a\n   FROM (j1 t4\n     JOIN (j2 t1\n     JOIN j1 t2(id, a_1) USING (id)) k3(id, b, a) USING (id, a));
+
+query
+select pg_get_viewdef('v9')
+----
+pg_get_viewdef:text
+ SELECT k3.x\n   FROM ((j2 t1\n     JOIN j1 t2(id, a_1) USING (id)) k3(id, a, x)\n     LEFT JOIN j1 t4 USING (id, a));
+
+query
+select pg_get_viewdef('v10')
+----
+pg_get_viewdef:text
+ SELECT k3.a\n   FROM ((j2 t1(id_1, b)\n     JOIN j1 t2(id_1, a_1) ON ((t1.id_1 = t2.id_1))) k3(k, b, id, a)\n     JOIN j1 t4 USING (id, a));
+
+query
+select pg_get_viewdef('v11')
+----
+pg_get_viewdef:text
+ SELECT 1 AS o\n   FROM (((j2 t1(id, b_1)\n     JOIN j1 t2(id, a_1) USING (id)) k3(id, b_1, a)\n     JOIN j1 t4 USING (id, a)) k5(id, a, b)\n     JOIN j2 t6 USING (id, b));
+
+query
+select pg_get_viewdef('v12')
+----
+pg_get_viewdef:text
+ SELECT id,\n    a\n   FROM ((j2 t1\n     JOIN j1 t2(id, a_1) USING (id)) k3(id, b, a)\n     FULL JOIN j1 t4 USING (id, a));
+
+query
+select pg_get_viewdef('v13')
+----
+pg_get_viewdef:text
+ SELECT 1 AS o\n   FROM ((j2 t1(id_1, b)\n     CROSS JOIN ( SELECT 1 AS id,\n            2 AS a) s(id_1, a_1)) k3(x, b, id, a)\n     JOIN j1 t4 USING (id, a));
+
+query
+select pg_get_viewdef('v14')
+----
+pg_get_viewdef:text
+ SELECT k.id,\n    q.n\n   FROM ((( SELECT j1_1.id\n           FROM j1 j1_1) s\n     JOIN LATERAL ( SELECT s.id,\n            3 AS n) t USING (id)) k\n     JOIN j1 USING (id)),\n    ( SELECT 4 AS n) q;
+
+# Written column aliases print even if they change no name, all of them if one is written; not those of a table.
+
+statement ok
+create view v15 as select id from (select 1 as id) s(id)
+
+statement ok
+create view v16 as select * from (select 1 as id, 2 as b) s(id)
+
+statement ok
+create view v17 as select * from (select 1 as id, 2 as b) s
+
+statement ok
+create view v18 as select * from (values (1, 2)) s(column1)
+
+statement ok
+create view v19 as with c as (select 1 as id, 2 as b) select * from c x(id)
+
+statement ok
+create view v20 as with c as (select 1 as id, 2 as b) select * from c x
+
+statement ok
+create view v21 as select * from j1 x(id)
+
+statement ok
+create view v22 as select * from v1 x(o)
+
+statement ok
+create view v23 as select * from (select 1 as id, 2 as b) s(id) join j1 using (id)
+
+statement ok
+create view v24 as with recursive c(n) as (select 1 union all select n + 1 from c y(n) where n < 3) select * from c z(n)
+
+query
+select pg_get_viewdef('v15')
+----
+pg_get_viewdef:text
+ SELECT id\n   FROM ( SELECT 1 AS id) s(id);
+
+query
+select pg_get_viewdef('v16')
+----
+pg_get_viewdef:text
+ SELECT id,\n    b\n   FROM ( SELECT 1 AS id,\n            2 AS b) s(id, b);
+
+query
+select pg_get_viewdef('v17')
+----
+pg_get_viewdef:text
+ SELECT id,\n    b\n   FROM ( SELECT 1 AS id,\n            2 AS b) s;
+
+query
+select pg_get_viewdef('v18')
+----
+pg_get_viewdef:text
+ SELECT column1,\n    column2\n   FROM ( VALUES (1,2)) s(column1, column2);
+
+query
+select pg_get_viewdef('v19')
+----
+pg_get_viewdef:text
+ WITH c AS (\n         SELECT 1 AS id,\n            2 AS b\n        )\n SELECT id,\n    b\n   FROM c x(id, b);
+
+query
+select pg_get_viewdef('v20')
+----
+pg_get_viewdef:text
+ WITH c AS (\n         SELECT 1 AS id,\n            2 AS b\n        )\n SELECT id,\n    b\n   FROM c x;
+
+query
+select pg_get_viewdef('v21')
+----
+pg_get_viewdef:text
+ SELECT id,\n    a\n   FROM j1 x;
+
+query
+select pg_get_viewdef('v22')
+----
+pg_get_viewdef:text
+ SELECT o\n   FROM v1 x;
+
+query
+select pg_get_viewdef('v23')
+----
+pg_get_viewdef:text
+ SELECT s.id,\n    s.b,\n    j1.a\n   FROM (( SELECT 1 AS id,\n            2 AS b) s(id, b)\n     JOIN j1 USING (id));
+
+query
+select pg_get_viewdef('v24')
+----
+pg_get_viewdef:text
+ WITH RECURSIVE c(n) AS (\n         SELECT 1 AS "?column?"\n        UNION ALL\n         SELECT (y.n + 1)\n           FROM c y(n)\n          WHERE (y.n < 3)\n        )\n SELECT n\n   FROM c z(n);
+
+# The text can be run. (That of v5 is left out: pgmem does not find a table inside an aliased join for FOR UPDATE OF.)
+
+statement ok
+do $$ begin for i in 1..24 loop continue when i = 5; execute format('create view c%s as %s', i, pg_get_viewdef(('v' || i)::regclass)); end loop; end $$
+
+query rowsort
+select * from v2
+----
+id:int4 | b:int4 | x:int4
+1 | 5 | 1
+
+query rowsort
+select * from c2
+----
+id:int4 | b:int4 | x:int4
+1 | 5 | 1
+
+query rowsort
+select * from v7
+----
+a:int4
+10
+
+query rowsort
+select * from c7
+----
+a:int4
+10
+
+query rowsort
+select * from v11
+----
+o:int4
+1
+
+query rowsort
+select * from c11
+----
+o:int4
+1
+
+query rowsort
+select * from v14
+----
+id:int4 | n:int4
+1 | 4
+2 | 4
+
+query rowsort
+select * from c14
+----
+id:int4 | n:int4
+1 | 4
+2 | 4
+
+query rowsort
+select * from v23
+----
+id:int4 | b:int4 | a:int4
+1 | 2 | 10
+
+query rowsort
+select * from c23
+----
+id:int4 | b:int4 | a:int4
+1 | 2 | 10
+
+# No two columns of a view have one name.
+
+statement error 42701 column "a" specified more than once
+create view d as select j1.a, j1.a from j1
+
+statement error 42701 column "x" specified more than once
+create view d(x, x) as select id, a from j1
+
+statement error 42701 column "a" specified more than once
+create view d(a) as select id, a from j1
+
+statement error 42701 column "?column?" specified more than once
+create view d as select 1, 2
+
+statement error 42701 column "a" specified more than once
+create or replace view d as select a, a from j1
+
+statement error 42701 column "a" specified more than once
+create temp view d as select a, a from j1
+
+statement error 42703 column "nope" does not exist
+create view d as select a, nope, a from j1
+
+statement ok
+create view d as select a from j1
+
+statement error 42701 column "a" specified more than once
+create view d as select a, a from j1
+
+# The columns that replacing a view adds are new to it.
+
+statement error 42701 column "a" of relation "d" already exists
+create or replace view d as select a, id as a from j1
+
+statement error 42701 column "id" of relation "d" already exists
+create or replace view d as select a, id, id from j1
+
+statement ok
+create or replace view d as select a, id from j1

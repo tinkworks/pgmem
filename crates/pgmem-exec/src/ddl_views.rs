@@ -15,6 +15,11 @@ fn tag(t: &str) -> QueryResult {
     QueryResult { tag: t.to_owned(), ..Default::default() }
 }
 
+/// The first of `names`, from the one at `first` on, that an earlier one equals.
+fn repeated_name(names: &[String], first: usize) -> Option<&String> {
+    names.iter().enumerate().skip(first).find(|(i, n)| names[..*i].contains(n)).map(|(_, n)| n)
+}
+
 /// CREATE [OR REPLACE] VIEW. Replacing keeps the view's OID and may only add columns at the
 /// end: the existing ones keep their names and types (42P16).
 pub(crate) fn create_view(
@@ -31,9 +36,14 @@ pub(crate) fn create_view(
         state.notices.borrow_mut().push(Notice { severity: "NOTICE", code: "00000", message });
     }
     crate::temp_schema::check_schema(cv.temporary || becomes_temporary, &def.schema)?;
+    let existing = txn.catalog().view(&def.schema, &def.name).cloned();
+    if !(cv.or_replace && existing.is_some())
+        && let Some(name) = repeated_name(&def.columns, 0)
+    {
+        return Err(SqlError::new(code::DUPLICATE_COLUMN, format!("column \"{name}\" specified more than once")));
+    }
     let top = Level::new(Scope::default());
     crate::ownership::check_column_types(binder.catalog, env, &binder.bind_query(&cv.query, &Ctx::new(&top))?.columns)?;
-    let existing = txn.catalog().view(&def.schema, &def.name).cloned();
     match existing {
         Some(old) if cv.or_replace => {
             if def.columns.len() < old.columns.len() {
@@ -56,6 +66,11 @@ pub(crate) fn create_view(
                         format!("cannot change data type of view column \"{old_name}\" from {} to {}", name(old_type), name(new_type)),
                     ));
                 }
+            }
+            // The new columns are added one by one, as ALTER TABLE does.
+            if let Some(name) = repeated_name(&def.columns, old.columns.len()) {
+                let message = format!("column \"{name}\" of relation \"{}\" already exists", def.name);
+                return Err(SqlError::new(code::DUPLICATE_COLUMN, message));
             }
             def.oid = old.oid;
             let row_type = crate::catalog_views::rowtype_oid_of(def.oid);
