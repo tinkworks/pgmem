@@ -1,0 +1,42 @@
+# A VALUES of several rows is a relation the INSERT reads: its constants are folded after the rest of the statement (#696)
+statement ok
+CREATE TABLE t (a int PRIMARY KEY, b int)
+
+statement ok
+CREATE VIEW v AS SELECT a, b FROM t WHERE a > 1 / 0 WITH CHECK OPTION
+
+statement error 2201F cannot take square root of a negative number
+INSERT INTO v VALUES (sqrt(-1)::int)
+
+statement error 22012 division by zero
+INSERT INTO v VALUES (sqrt(-1)::int), (2)
+
+statement error 2201F cannot take square root of a negative number
+INSERT INTO t VALUES (sqrt(-1)::int) RETURNING 1 / 0
+
+statement error 22012 division by zero
+INSERT INTO t VALUES (sqrt(-1)::int), (2) RETURNING 1 / 0
+
+statement error 22012 division by zero
+INSERT INTO t VALUES (1), ((SELECT sqrt(-1)::int)) RETURNING 1 / 0
+
+statement error 22012 division by zero
+INSERT INTO t VALUES (sqrt(-1)::int), (2) ON CONFLICT (a) DO UPDATE SET b = 1 / 0
+
+statement error 22012 division by zero
+INSERT INTO t VALUES (sqrt(-1)::int), (2) ON CONFLICT (a) DO UPDATE SET b = 1 WHERE t.b > 1 / 0
+
+# The search for the index of ON CONFLICT comes later still.
+statement error 2201F cannot take square root of a negative number
+INSERT INTO t VALUES (sqrt(-1)::int), (2) ON CONFLICT (b) DO NOTHING
+
+# In the order they are written.
+statement error 2201F cannot take square root of a negative number
+INSERT INTO t VALUES (1, 1), (2, sqrt(-1)::int), (1 / 0, 3)
+
+query rowsort
+INSERT INTO t VALUES (1, 1 + 1), (2, DEFAULT) RETURNING a, b
+----
+a:int4 | b:int4
+1 | 2
+2 | NULL

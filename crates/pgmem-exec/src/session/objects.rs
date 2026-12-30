@@ -975,6 +975,7 @@ impl Session {
         let state = StatementState::default();
         let Some(txn) = self.txn.as_ref() else { return Ok(()) };
         let binder = Binder::new(&catalog, types);
+        binder.set_rls(crate::rls::RlsUser::from_env(&catalog, &env));
         let top = Level::new(Scope::default());
         let planned = crate::statement::plan_statement(stmt, &binder, &Ctx::new(&top), txn, params, &env, &state);
         // An immutable function of the user's may have raised some.

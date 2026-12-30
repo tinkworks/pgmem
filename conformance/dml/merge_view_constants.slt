@@ -1,0 +1,182 @@
+# The conditions of the views a MERGE writes through are planned with it: a constant in them that fails does so when there is no row to merge (#696)
+statement ok
+CREATE TABLE t (a int PRIMARY KEY, b int)
+
+statement ok
+CREATE TABLE s (x int)
+
+statement ok
+CREATE VIEW plain AS SELECT a, b FROM t WHERE a > 1 / 0
+
+statement ok
+CREATE VIEW checked AS SELECT a, b FROM t WHERE a > 1 / 0 WITH CHECK OPTION
+
+statement error 22012 division by zero
+MERGE INTO plain USING s ON a = x WHEN MATCHED THEN DELETE
+
+statement error 22012 division by zero
+MERGE INTO plain USING s ON a = x WHEN MATCHED THEN DO NOTHING
+
+statement error 22012 division by zero
+MERGE INTO plain USING s ON a = x WHEN NOT MATCHED THEN INSERT VALUES (1, 1)
+
+statement error 22012 division by zero
+MERGE INTO plain USING s ON a = x WHEN NOT MATCHED BY SOURCE THEN DELETE
+
+statement error 22012 division by zero
+MERGE INTO checked USING s ON a = x WHEN MATCHED THEN UPDATE SET b = 1
+
+statement error 22012 division by zero
+WITH w AS (MERGE INTO plain USING s ON a = x WHEN MATCHED THEN DELETE RETURNING a) SELECT 1
+
+statement error 22012 division by zero
+EXPLAIN MERGE INTO plain USING s ON a = x WHEN MATCHED THEN DELETE
+
+# Before ON, the source and the actions, after RETURNING.
+statement error 22012 division by zero
+MERGE INTO plain USING s ON a = sqrt(-1) WHEN MATCHED THEN DELETE
+
+statement error 22012 division by zero
+MERGE INTO plain USING (SELECT x FROM s WHERE x > sqrt(-1)) s ON a = x WHEN MATCHED THEN DELETE
+
+statement error 22012 division by zero
+MERGE INTO plain USING s ON a = x WHEN MATCHED THEN UPDATE SET b = sqrt(-1)
+
+statement error 22012 division by zero
+MERGE INTO plain USING s ON a = x WHEN MATCHED AND sqrt(-1) > 0 THEN DELETE
+
+statement error 2201F cannot take square root of a negative number
+MERGE INTO plain USING s ON a = x WHEN MATCHED THEN DELETE RETURNING sqrt(-1)
+
+# A CHECK OPTION comes before RETURNING, if an action stores a row.
+statement error 22012 division by zero
+MERGE INTO checked USING s ON a = x WHEN MATCHED THEN UPDATE SET b = 1 RETURNING sqrt(-1)
+
+statement error 22012 division by zero
+MERGE INTO checked USING s ON a = x WHEN NOT MATCHED THEN INSERT VALUES (1, 1) RETURNING sqrt(-1)
+
+statement error 2201F cannot take square root of a negative number
+MERGE INTO checked USING s ON a = x WHEN MATCHED THEN DELETE RETURNING sqrt(-1)
+
+# A view on a view: the outer condition first, but the inner one for a CHECK OPTION.
+statement ok
+CREATE VIEW inner_v AS SELECT a, b FROM t WHERE a > ln(0::float8)
+
+statement ok
+CREATE VIEW outer_v AS SELECT * FROM inner_v WHERE a > 1 / 0 WITH CHECK OPTION
+
+statement ok
+CREATE VIEW outer_local AS SELECT * FROM inner_v WHERE a > 1 / 0 WITH LOCAL CHECK OPTION
+
+statement error 22012 division by zero
+MERGE INTO outer_v USING s ON a = x WHEN MATCHED THEN DELETE
+
+statement error 2201E cannot take logarithm of zero
+MERGE INTO outer_v USING s ON a = x WHEN MATCHED THEN UPDATE SET b = 1
+
+statement error 22012 division by zero
+MERGE INTO outer_local USING s ON a = x WHEN MATCHED THEN UPDATE SET b = 1
+
+# The conditions of security barriers come last, the inner one first.
+statement ok
+CREATE VIEW barrier WITH (security_barrier) AS SELECT a, b FROM t WHERE a > ln(0::float8)
+
+statement ok
+CREATE VIEW outer_barrier WITH (security_barrier) AS SELECT * FROM barrier WHERE a > 1 / 0
+
+statement error 2201E cannot take logarithm of zero
+MERGE INTO barrier USING s ON a = x WHEN MATCHED THEN DELETE
+
+statement error 2201F cannot take square root of a negative number
+MERGE INTO barrier USING s ON a = sqrt(-1) WHEN MATCHED THEN DELETE
+
+statement error 2201F cannot take square root of a negative number
+MERGE INTO barrier USING s ON a = x WHEN MATCHED AND sqrt(-1) > 0 THEN DELETE
+
+statement error 2201E cannot take logarithm of zero
+MERGE INTO outer_barrier USING s ON a = x WHEN MATCHED THEN DELETE
+
+# The columns of the view below that the condition reads, and no others.
+statement ok
+CREATE VIEW computed AS SELECT a, b, 0 AS zero, 1 / 0 AS bad FROM t
+
+statement ok
+CREATE VIEW zeros AS SELECT a, b, 0 AS zero FROM t
+
+statement ok
+CREATE VIEW reads_zero AS SELECT a, b FROM computed WHERE 1 / zero > 0
+
+statement ok
+CREATE VIEW reads_bad AS SELECT a, b FROM computed WHERE bad > 0
+
+statement ok
+CREATE VIEW reads_a AS SELECT a, b FROM zeros WHERE a > CASE WHEN zero = 0 THEN 1 ELSE 1 / zero END WITH CHECK OPTION
+
+statement error 22012 division by zero
+MERGE INTO reads_zero USING s ON a = x WHEN MATCHED THEN DELETE
+
+statement error 22012 division by zero
+MERGE INTO reads_bad USING s ON a = x WHEN MATCHED THEN DELETE
+
+statement ok
+MERGE INTO reads_a USING s ON a = x WHEN MATCHED THEN DELETE
+
+# A subquery in the condition.
+statement ok
+CREATE VIEW sub AS SELECT a, b FROM t WHERE a > (SELECT ln(0::float8) FROM s WHERE x > t.a)
+
+statement error 2201E cannot take logarithm of zero
+MERGE INTO sub USING s ON a = x WHEN MATCHED THEN DELETE
+
+# A view with INSTEAD OF triggers.
+statement ok
+CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'
+
+statement ok
+CREATE VIEW trig AS SELECT a, b FROM t WHERE a > 1 / 0
+
+statement ok
+CREATE TRIGGER tr INSTEAD OF INSERT OR UPDATE OR DELETE ON trig FOR EACH ROW EXECUTE FUNCTION f()
+
+statement ok
+CREATE VIEW limited AS SELECT a, b FROM t WHERE a > 1 / 0 LIMIT 3
+
+statement ok
+CREATE TRIGGER tr INSTEAD OF INSERT OR UPDATE OR DELETE ON limited FOR EACH ROW EXECUTE FUNCTION f()
+
+statement error 22012 division by zero
+MERGE INTO trig USING s ON a = x WHEN MATCHED THEN DELETE
+
+statement error 22012 division by zero
+MERGE INTO trig USING s ON a = sqrt(-1) WHEN MATCHED THEN DELETE
+
+statement error 2201F cannot take square root of a negative number
+MERGE INTO trig USING s ON a = x WHEN MATCHED THEN DELETE RETURNING sqrt(-1)
+
+statement error 22012 division by zero
+MERGE INTO limited USING s ON a = x WHEN MATCHED THEN DELETE
+
+statement error 2201F cannot take square root of a negative number
+MERGE INTO limited USING s ON a = sqrt(-1) WHEN MATCHED THEN DELETE
+
+# What is folded still filters and checks the rows.
+statement ok
+INSERT INTO s VALUES (1), (2), (5), (7)
+
+statement ok
+INSERT INTO t VALUES (1, 0), (2, 0), (7, 0)
+
+statement ok
+MERGE INTO reads_a USING s ON a = x WHEN MATCHED THEN UPDATE SET b = b + 1 WHEN NOT MATCHED AND x > 2 THEN INSERT VALUES (x, 9)
+
+statement error 44000 new row violates check option for view "reads_a"
+MERGE INTO reads_a USING s ON a = x WHEN MATCHED THEN UPDATE SET a = 0
+
+query rowsort
+SELECT * FROM t
+----
+a:int4 | b:int4
+1 | 0
+2 | 1
+5 | 9
+7 | 1
