@@ -217,6 +217,10 @@ fn define(
         }
         return Err(e);
     }
+    if ci.concurrently {
+        // A second scan adds the rows written during the first.
+        crate::scan_counts::count_table_scan(txn, def.oid);
+    }
     let partitioned = txn.catalog().partition_key(def.oid).cloned();
     if let Some(key) = &partitioned {
         crate::partition::check_unique_keys(&def, key)?;

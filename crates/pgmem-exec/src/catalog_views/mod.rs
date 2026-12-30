@@ -19,6 +19,7 @@ mod pg_catalog;
 mod policies;
 pub mod routines;
 mod rowtypes;
+mod table_stats;
 
 use self::pg_catalog::BuiltinType;
 use crate::eval::EvalCtx;
@@ -47,10 +48,10 @@ pub use model::{
 };
 pub use model::{rowtype_array_oid as rowtype_array_oid_of, rowtype_relid};
 pub use pg_catalog::{
-    DomainCon, available_extension, builtin_cast_exists, builtin_cast_method, builtin_cast_oid, builtin_implicit_cast, builtin_type,
-    domain_constraints, predefined_role, predefined_role_name, type_storage,
+    DomainCon, available_extension, builtin_cast_exists, builtin_cast_function, builtin_cast_method, builtin_cast_oid,
+    builtin_implicit_cast, builtin_type, domain_constraints, predefined_role, predefined_role_name, type_storage,
 };
-pub(crate) use pg_catalog::{index_collations, index_opclasses};
+pub(crate) use pg_catalog::{index_collations, index_opclasses, toast_oid};
 pub use rowtypes::system_row_types;
 
 pub struct VirtualTable {
@@ -151,7 +152,7 @@ pub struct Def {
 }
 
 fn all_defs() -> impl Iterator<Item = &'static Def> {
-    pg_catalog::DEFS.iter().chain(information_schema::DEFS.iter())
+    pg_catalog::DEFS.iter().chain(table_stats::DEFS).chain(information_schema::DEFS.iter())
 }
 
 /// Looks up a virtual relation by schema and name.
@@ -425,6 +426,10 @@ pub(crate) fn int2(n: usize) -> Value {
 
 pub(crate) fn int4(n: i64) -> Value {
     Value::Int4(i32::try_from(n).unwrap_or(i32::MAX))
+}
+
+pub(crate) fn int8(n: usize) -> Value {
+    Value::Int8(i64::try_from(n).unwrap_or(i64::MAX))
 }
 
 pub(crate) fn boolean(b: bool) -> Value {

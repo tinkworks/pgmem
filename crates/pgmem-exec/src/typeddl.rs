@@ -3,7 +3,7 @@
 
 use crate::bind::{Binder, Clause, Ctx, Level, Scope, resolve_type_name};
 use crate::column_drop::Node;
-use crate::ddl::rows_to_check;
+use crate::ddl::{newest_rows, rows_to_check};
 use crate::eval::{EvalCtx, StatementState, eval};
 use crate::fielddeps::FieldUser;
 use crate::function_deps::{FunctionDependents, Known};
@@ -524,11 +524,13 @@ fn column_error(code: &'static str, table: &str, column: &str, what: &str) -> Sq
 
 /// Every stored value of a column declared with domain `oid` or a domain over it: (table, slot, value).
 fn domain_values(txn: &Txn, oid: Oid) -> Vec<(QualName, usize, Value)> {
-    let mut out = Vec::new();
+    let mut out: Vec<(QualName, usize, Value)> = Vec::new();
     let cat = txn.catalog();
     for (table, slot) in with_domains_over(cat, oid).into_iter().flat_map(|d| direct_columns(cat, d)) {
         let Some(def) = txn.catalog().table_q(&table).cloned() else { continue };
-        for (_, row) in rows_to_check(txn, &def) {
+        // One scan checks all of a table's columns.
+        let rows = if out.iter().any(|(t, ..)| *t == table) { newest_rows(txn, &def) } else { rows_to_check(txn, &def) };
+        for (_, row) in rows {
             out.push((table.clone(), slot, row[slot].clone()));
         }
     }

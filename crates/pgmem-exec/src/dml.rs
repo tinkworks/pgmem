@@ -31,6 +31,7 @@ use arbiters::{Arbiters, Conflict};
 use unique::Inserter;
 
 use crate::functions::Exec;
+use crate::scan_counts::count_lookups;
 use crate::triggers::{self, Event, TriggerList};
 use pgmem_catalog::TriggerTiming;
 
@@ -369,6 +370,7 @@ impl Parents<'_> {
     /// it waits for a transaction that is deleting the row or changing its key, and keeps
     /// others from doing so until this transaction ends.
     fn lock(&mut self, key: &[Value], txn: &Txn) -> SqlResult<bool> {
+        count_lookups(txn, self.table, self.columns, 1, 1);
         while let Some((oid, id)) = self.find(key, txn) {
             if txn.lock_found(oid, id, RowLockMode::KeyShare)? {
                 return Ok(true);
@@ -531,6 +533,8 @@ pub(crate) fn check_referenced(gone: &triggers::ReferencedKeys, txn: &Txn) -> Sq
         let mut at_present: BTreeMap<usize, bool> = BTreeMap::new();
         found.into_iter().find(|(at, _)| !*at_present.entry(*at).or_insert_with(|| present.iter().any(|p| key_equal(&gone.keys[*at], p))))
     };
+    count_lookups(txn, table, ref_columns, gone.keys.len(), 0);
+    count_lookups(txn, &child, columns, gone.keys.len(), 0);
     // Another transaction may be deleting the row that references the key.
     let mut met = std::collections::HashSet::new();
     while let Some((at, id)) = orphan() {
@@ -882,7 +886,11 @@ fn referential_actions_from(
             });
             rows
         };
+        if action == FkAction::NoAction {
+            count_lookups(txn, table, ref_columns, gone.len(), 0);
+        }
         let found = referencing(txn);
+        count_lookups(txn, &child, columns, gone.len(), found.len());
         if found.is_empty() {
             // The action's statement runs all the same.
             if changes {
@@ -1396,8 +1404,16 @@ fn matching_rows(
     let mut out = Vec::new();
     let Some((rel, _)) = extra else {
         let rows = match filter.and_then(|f| indexed::probe(table, f, ctx)) {
-            Some((slot, v)) => ctx.txn.lookup(table, &[slot], &[v]),
-            None => ctx.txn.scan(table.oid),
+            Some((slot, v)) => {
+                let rows = ctx.txn.lookup(table, &[slot], &[v]);
+                count_lookups(ctx.txn, table, &[slot], 1, rows.len());
+                rows
+            }
+            None => {
+                let rows = ctx.txn.scan(table.oid);
+                ctx.txn.count_seq_scan(table.oid, rows.len());
+                rows
+            }
         };
         #[cfg(test)]
         crate::keyscan::tests::count(rows.len());
@@ -1410,6 +1426,7 @@ fn matching_rows(
     };
     let extra_rows = run(rel, ctx)?;
     let targets: Vec<(RowId, Row, Row)> = ctx.txn.scan(table.oid).into_iter().map(|(id, row)| target_of(id, row)).collect();
+    ctx.txn.count_seq_scan(table.oid, targets.len());
     let mut done: HashSet<RowId> = HashSet::new();
     for er in &extra_rows {
         for (id, row, target) in &targets {

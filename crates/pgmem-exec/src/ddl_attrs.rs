@@ -151,6 +151,10 @@ pub(crate) fn apply(
                     }
                 }
             }
+            if def.unlogged != *unlogged {
+                crate::scan_counts::stored_anew(txn, &def);
+                state.row_checks.borrow_mut().get_or_insert_default().rewritten(def.oid);
+            }
             def.unlogged = *unlogged;
         }
         _ => return Ok(false),

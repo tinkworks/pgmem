@@ -7,13 +7,13 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **22192 / 22192 records (100.0%)**.
+pgmem passes **22776 / 22776 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
-| catalog | 827 | 827 | 100.0% |
+| catalog | 957 | 957 | 100.0% |
 | constraints | 543 | 543 | 100.0% |
-| ddl | 12296 | 12296 | 100.0% |
+| ddl | 12750 | 12750 | 100.0% |
 | dml | 1118 | 1118 | 100.0% |
 | functions | 1602 | 1602 | 100.0% |
 | queries | 1980 | 1980 | 100.0% |
@@ -48,6 +48,7 @@ pgmem passes **22192 / 22192 records (100.0%)**.
 | catalog/regtypes.slt | 33 | 33 | 100.0% |
 | catalog/settings.slt | 15 | 15 | 100.0% |
 | catalog/system_row_types.slt | 6 | 6 | 100.0% |
+| catalog/table_statistics.slt | 130 | 130 | 100.0% |
 | constraints/check_no_inherit.slt | 54 | 54 | 100.0% |
 | constraints/check_notnull.slt | 35 | 35 | 100.0% |
 | constraints/deferrable.slt | 38 | 38 | 100.0% |
@@ -138,6 +139,7 @@ pgmem passes **22192 / 22192 records (100.0%)**.
 | ddl/set_schema_type_names.slt | 26 | 26 | 100.0% |
 | ddl/star_and_case_columns.slt | 58 | 58 | 100.0% |
 | ddl/statistics.slt | 50 | 50 | 100.0% |
+| ddl/table_rewrites.slt | 454 | 454 | 100.0% |
 | ddl/temp_schema.slt | 4 | 4 | 100.0% |
 | ddl/text_search.slt | 53 | 53 | 100.0% |
 | ddl/transition_tables.slt | 71 | 71 | 100.0% |

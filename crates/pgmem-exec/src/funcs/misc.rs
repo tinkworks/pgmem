@@ -185,6 +185,10 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
             vec![],
             Type::Void,
         ),
+        // The statistics are never late, and read anew each time.
+        "pg_stat_force_next_flush" | "pg_stat_clear_snapshot" if n == 0 => {
+            resolved(lenient("pg_stat_force_next_flush", |_, _| Ok(Value::Text(String::new()))), vec![], Type::Void)
+        }
         "pg_sleep" if n == 1 => resolved(strict("pg_sleep", pg_sleep), vec![Type::Float8], Type::Void),
         "pg_sleep_for" if n == 1 => resolved(strict("pg_sleep_for", pg_sleep_for), vec![Type::Interval], Type::Void),
         "pg_sleep_until" if n == 1 => resolved(strict("pg_sleep_until", pg_sleep_until), vec![Type::Timestamptz], Type::Void),

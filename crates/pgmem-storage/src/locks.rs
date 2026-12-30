@@ -924,6 +924,11 @@ impl LockTable {
         guard(&self.tables).by_owner.get(&owner).map_or(0, Vec::len)
     }
 
+    /// Whether `owner` holds a lock on `table`, in any mode.
+    pub fn holds_table(&self, owner: u64, table: Oid) -> bool {
+        guard(&self.tables).by_owner.get(&owner).is_some_and(|held| held.iter().any(|(t, _)| *t == table))
+    }
+
     /// Releases the relation locks `owner` took after it held `keep` of them.
     pub fn release_tables_from(&self, owner: u64, keep: usize, graph: &WaitGraph) {
         let mut t = guard(&self.tables);
