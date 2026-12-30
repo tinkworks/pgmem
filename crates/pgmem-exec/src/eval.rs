@@ -435,17 +435,7 @@ pub fn eval(expr: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
                         ));
                     }
                 },
-                SubqueryKind::Array { stacked } => {
-                    let mut items = Vec::with_capacity(rows.len());
-                    for r in rows.iter() {
-                        let v = r.first().cloned().unwrap_or(Value::Null);
-                        if *stacked {
-                            crate::agg::check_stackable(&items, &v)?;
-                        }
-                        items.push(if *stacked { v } else { v.into_element() });
-                    }
-                    Value::Array(items)
-                }
+                SubqueryKind::Array { stacked } => array_subquery(&rows, *stacked)?,
                 SubqueryKind::Quantified { probe, cmp, all } => {
                     let p = eval(probe, row, ctx)?;
                     quantified(&p, rows.iter().map(|r| r.first().cloned().unwrap_or(Value::Null)), cmp, *all, ctx)?
@@ -528,6 +518,19 @@ pub fn eval(expr: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
         }
         Expr::AggCall(_) | Expr::WindowCall(_) => return Err(SqlError::internal("unresolved aggregate or window call")),
     })
+}
+
+/// `ARRAY(SELECT ...)`: the first column of each row, or the arrays it holds stacked into one more dimension.
+fn array_subquery(rows: &[Vec<Value>], stacked: bool) -> SqlResult<Value> {
+    let mut items = Vec::with_capacity(rows.len());
+    for r in rows {
+        let v = r.first().cloned().unwrap_or(Value::Null);
+        if stacked {
+            crate::agg::check_stackable(&items, &v)?;
+        }
+        items.push(if stacked { v } else { v.into_element() });
+    }
+    Ok(Value::Array(items))
 }
 
 /// Functions that see arrays' lower bounds (the rest see bounded arrays as plain ones).
