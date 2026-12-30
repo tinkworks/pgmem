@@ -1,0 +1,133 @@
+# The domains of information_schema: the types of its views' columns, and types that a statement can name (#708)
+
+statement ok
+CREATE TABLE t (id int PRIMARY KEY, a text)
+
+query
+SELECT pg_typeof(table_name), pg_typeof(ordinal_position), pg_typeof(is_nullable), pg_typeof(data_type), pg_typeof(ordinal_position + 1), pg_typeof(table_name || 'x') FROM information_schema.columns WHERE table_name = 't' AND column_name = 'a'
+----
+pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype
+information_schema.sql_identifier | information_schema.cardinal_number | information_schema.yes_or_no | information_schema.character_data | integer | text
+
+query
+SELECT pg_typeof(coalesce(table_name, column_name)), pg_typeof(coalesce(table_name, 'x')), pg_typeof(nullif(table_name, 'x')), pg_typeof(ARRAY[table_name]), pg_typeof((c).table_name) FROM information_schema.columns c WHERE table_name = 't' AND column_name = 'a'
+----
+pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype
+information_schema.sql_identifier | name | name | information_schema.sql_identifier[] | information_schema.sql_identifier
+
+# They are described as their base types
+
+query
+SELECT table_name, column_name, ordinal_position, is_nullable, data_type FROM information_schema.columns WHERE table_name = 't' ORDER BY ordinal_position
+----
+table_name:name | column_name:name | ordinal_position:int4 | is_nullable:varchar | data_type:varchar
+t | id | 1 | NO | integer
+t | a | 2 | YES | text
+
+query
+SELECT column_name FROM information_schema.columns c JOIN pg_class r ON r.relname = c.table_name WHERE (c.table_schema, c.table_name) IN (SELECT 'public', 't') AND c.ordinal_position BETWEEN 1 AND 2 AND c.column_name = ANY (ARRAY['id', 'a']) ORDER BY c.ordinal_position
+----
+column_name:name
+id
+a
+
+statement error 42804 recursive query "r" column 1 has type information_schema.sql_identifier in non-recursive term but type name overall
+WITH RECURSIVE r AS (SELECT table_name FROM information_schema.tables WHERE table_name = 't' UNION ALL SELECT 'u' FROM r WHERE table_name = 't') SELECT * FROM r
+
+# Casts, with the constraints
+
+query
+SELECT 'x'::information_schema.sql_identifier, 5::information_schema.cardinal_number, 'YES'::information_schema.yes_or_no, ARRAY['x']::information_schema.sql_identifier[], '{NO}'::information_schema._yes_or_no
+----
+sql_identifier:name | cardinal_number:int4 | yes_or_no:varchar | array:_sql_identifier | _yes_or_no:_yes_or_no
+x | 5 | YES | {x} | {NO}
+
+statement error 23514 value for domain information_schema.cardinal_number violates check constraint "cardinal_number_domain_check"
+SELECT (-5)::information_schema.cardinal_number
+
+statement error 23514 value for domain information_schema.yes_or_no violates check constraint "yes_or_no_check"
+SELECT 'no'::information_schema.yes_or_no
+
+statement error 42704 type "sql_identifier" does not exist
+SELECT 'x'::sql_identifier
+
+# A table made of such columns has their types
+
+statement ok
+CREATE TABLE snap AS SELECT table_name, ordinal_position, is_nullable FROM information_schema.columns WHERE table_name = 't'
+
+query
+SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'snap'::regclass AND attnum > 0 ORDER BY attnum
+----
+attname:name | format_type:text
+table_name | information_schema.sql_identifier
+ordinal_position | information_schema.cardinal_number
+is_nullable | information_schema.yes_or_no
+
+query
+SELECT column_name, data_type, domain_schema, domain_name, udt_name FROM information_schema.columns WHERE table_name = 'snap' ORDER BY ordinal_position
+----
+column_name:name | data_type:varchar | domain_schema:name | domain_name:name | udt_name:name
+table_name | name | information_schema | sql_identifier | name
+ordinal_position | integer | information_schema | cardinal_number | int4
+is_nullable | character varying | information_schema | yes_or_no | varchar
+
+statement ok
+INSERT INTO snap VALUES ('a', 5, 'YES')
+
+statement error 23514 value for domain information_schema.cardinal_number violates check constraint "cardinal_number_domain_check"
+INSERT INTO snap VALUES ('a', -5, 'YES')
+
+statement error 22001 value too long for type character varying(3)
+INSERT INTO snap VALUES ('a', 5, 'MAYBE')
+
+query
+SELECT * FROM snap ORDER BY table_name, ordinal_position
+----
+table_name:name | ordinal_position:int4 | is_nullable:varchar
+a | 5 | YES
+t | 1 | NO
+t | 2 | YES
+
+# The default of time_stamp, and a domain over a domain
+
+statement ok
+CREATE TABLE made (at information_schema.time_stamp, n int); INSERT INTO made (n) VALUES (1); CREATE DOMAIN short AS information_schema.sql_identifier CHECK (length(VALUE) < 4)
+
+query
+SELECT at IS NULL, at = date_trunc('milliseconds', at) FROM made
+----
+?column?:bool | ?column?:bool
+f | t
+
+statement error 23514 value for domain short violates check constraint "short_check"
+SELECT 'long'::short
+
+# Views
+
+statement ok
+CREATE VIEW v AS SELECT table_name, coalesce(table_type, 'x') AS k, table_name = 'z' AS w, table_name || 'a' AS z, 'a'::information_schema.sql_identifier AS s FROM information_schema.tables WHERE table_schema <> 'pg_catalog'
+
+query
+SELECT pg_get_viewdef('v'::regclass, true)
+----
+pg_get_viewdef:text
+ SELECT table_name,\n    COALESCE(table_type::character varying, 'x'::character varying) AS k,\n    table_name::name = 'z'::name AS w,\n    table_name::text || 'a'::text AS z,\n    'a'::name::information_schema.sql_identifier AS s\n   FROM information_schema.tables\n  WHERE table_schema::name <> 'pg_catalog'::name;
+
+statement error 2BP01 cannot drop type information_schema.sql_identifier because other objects depend on it
+DROP DOMAIN information_schema.sql_identifier
+
+statement error 2BP01 cannot drop type information_schema.yes_or_no because other objects depend on it
+DROP TYPE information_schema.yes_or_no
+
+# A domain of a schema that is not on the search path prints with it
+
+statement ok
+CREATE SCHEMA other; CREATE DOMAIN other.pos AS int CHECK (VALUE > 0); CREATE DOMAIN other.req AS int NOT NULL
+
+statement error 23514 value for domain other.pos violates check constraint "pos_check"
+SELECT (-1)::other.pos
+
+statement error 23502 domain other.req does not allow null values
+SELECT NULL::other.req
+

@@ -1,0 +1,185 @@
+# DROP TYPE, TABLE, VIEW and SCHEMA find the functions that use the type or row type; CASCADE takes them along (#404).
+
+statement ok
+CREATE TYPE en AS ENUM ('a', 'b'); CREATE FUNCTION arg(en) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1'
+
+statement error 2BP01 cannot drop type en because other objects depend on it
+DROP TYPE en
+
+statement ok
+DROP FUNCTION arg(en); CREATE FUNCTION arr(en[]) RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement error 2BP01 cannot drop type en because other objects depend on it
+DROP TYPE en
+
+statement ok
+DROP FUNCTION arr(en[]); CREATE FUNCTION ret() RETURNS SETOF en LANGUAGE sql AS 'SELECT NULL::en'
+
+statement error 2BP01 cannot drop type en because other objects depend on it
+DROP TYPE en
+
+statement ok
+DROP FUNCTION ret(); CREATE FUNCTION tab() RETURNS TABLE (i int, e en) LANGUAGE sql AS 'SELECT 1, NULL::en'
+
+statement error 2BP01 cannot drop type en because other objects depend on it
+DROP TYPE en
+
+statement ok
+DROP FUNCTION tab(); CREATE FUNCTION def(i text DEFAULT 'a'::en::text) RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement error 2BP01 cannot drop type en because other objects depend on it
+DROP TYPE en
+
+statement ok
+DROP FUNCTION def(text); CREATE FUNCTION body() RETURNS text LANGUAGE sql RETURN 'a'::en::text
+
+statement error 2BP01 cannot drop type en because other objects depend on it
+DROP TYPE en
+
+statement ok
+DROP FUNCTION body(); CREATE PROCEDURE pr(en) LANGUAGE sql AS 'SELECT 1'
+
+statement error 2BP01 cannot drop type en because other objects depend on it
+DROP TYPE en
+
+statement ok
+DROP PROCEDURE pr(en); CREATE AGGREGATE ag(en) (SFUNC = array_append, STYPE = en[])
+
+statement error 2BP01 cannot drop type en because other objects depend on it
+DROP TYPE en
+
+# A body that is a string depends on nothing
+statement ok
+DROP AGGREGATE ag(en); CREATE FUNCTION txt() RETURNS text LANGUAGE sql AS $$SELECT 'a'::en::text$$
+
+statement ok
+DROP TYPE en
+
+# What uses the functions goes too
+statement ok
+CREATE TYPE en AS ENUM ('a', 'b'); CREATE FUNCTION f(en) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1'; CREATE FUNCTION calls() RETURNS int LANGUAGE sql RETURN f('a')
+
+statement ok
+CREATE TABLE t (i int DEFAULT f('a'), j int CHECK (f(NULL) > j)); CREATE VIEW v AS SELECT f('b') AS x; CREATE VIEW v2 AS SELECT calls() AS y; CREATE INDEX ix ON t ((f('a') + i)); CREATE FUNCTION other() RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement error 2BP01 cannot drop type en because other objects depend on it
+DROP TYPE en
+
+statement ok
+DROP TYPE en CASCADE
+
+query rowsort
+SELECT proname FROM pg_proc WHERE pronamespace = 'public'::regnamespace
+----
+proname:name
+txt
+other
+
+query rowsort
+SELECT relname, relkind::text FROM pg_class WHERE relnamespace = 'public'::regnamespace
+----
+relname:name | relkind:text
+t | r
+
+query
+SELECT column_default FROM information_schema.columns WHERE table_name = 't' ORDER BY ordinal_position
+----
+column_default:varchar
+NULL
+NULL
+
+statement ok
+INSERT INTO t VALUES (DEFAULT, 5)
+
+# Several types at once: one may use the other, and a function can use both
+statement ok
+CREATE DOMAIN d AS int; CREATE DOMAIN d2 AS d
+
+statement error 2BP01 cannot drop type d because other objects depend on it
+DROP DOMAIN d
+
+statement ok
+DROP DOMAIN d, d2
+
+statement ok
+CREATE TYPE a AS ENUM ('x'); CREATE TYPE b AS ENUM ('y'); CREATE FUNCTION uses_both(a, b) RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement error 2BP01 cannot drop desired object(s) because other objects depend on them
+DROP TYPE a, b
+
+statement ok
+DROP TYPE a, b CASCADE
+
+statement error 42883 function "uses_both" does not exist
+SELECT 'uses_both'::regproc
+
+# Row types
+statement ok
+CREATE TABLE r (i int); CREATE FUNCTION fr(r) RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE FUNCTION r(r) RETURNS int LANGUAGE sql AS 'SELECT 2'
+
+statement error 2BP01 cannot drop table r because other objects depend on it
+DROP TABLE r
+
+statement ok
+DROP TABLE r CASCADE
+
+statement ok
+CREATE VIEW w AS SELECT 1 AS i; CREATE FUNCTION fw() RETURNS SETOF w LANGUAGE sql AS 'SELECT 1'
+
+statement error 2BP01 cannot drop view w because other objects depend on it
+DROP VIEW w
+
+statement ok
+DROP VIEW w CASCADE
+
+statement ok
+CREATE MATERIALIZED VIEW m AS SELECT 1 AS i; CREATE FUNCTION fm(m[]) RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement error 2BP01 cannot drop materialized view m because other objects depend on it
+DROP MATERIALIZED VIEW m
+
+statement ok
+DROP MATERIALIZED VIEW m CASCADE
+
+# A partition goes with its table, and what uses its row type is found
+statement ok
+CREATE TABLE p (i int) PARTITION BY LIST (i); CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1); CREATE FUNCTION fp(p1) RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE TABLE holds (i int, x p1)
+
+statement error 2BP01 cannot drop table p because other objects depend on it
+DROP TABLE p
+
+statement ok
+DROP TABLE p CASCADE
+
+query
+SELECT count(*) FROM information_schema.columns WHERE table_name = 'holds'
+----
+count:int8
+1
+
+# A range type, and its multirange type
+statement ok
+CREATE TYPE rng AS RANGE (subtype = int); CREATE FUNCTION fg(rng_multirange) RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement error 2BP01 cannot drop type rng because other objects depend on it
+DROP TYPE rng
+
+statement ok
+DROP TYPE rng CASCADE
+
+# Schemas
+statement ok
+CREATE SCHEMA s; CREATE TYPE s.en AS ENUM ('a'); CREATE TABLE s.t (i int); CREATE FUNCTION s.inside(s.en, s.t) RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE FUNCTION outside(s.en, s.t) RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement error 2BP01 cannot drop schema s because other objects depend on it
+DROP SCHEMA s
+
+statement ok
+DROP SCHEMA s CASCADE
+
+query rowsort
+SELECT proname FROM pg_proc WHERE pronamespace = 'public'::regnamespace
+----
+proname:name
+txt
+other

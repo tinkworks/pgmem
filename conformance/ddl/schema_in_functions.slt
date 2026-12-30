@@ -1,0 +1,158 @@
+# CREATE SCHEMA in DO blocks, functions and procedures (#505). Roles are cluster-wide on PostgreSQL,
+# so names are unique and dropped at the end.
+
+statement ok
+DROP ROLE IF EXISTS conf_sf_a; DROP ROLE IF EXISTS conf_sf_b
+
+statement ok
+CREATE ROLE conf_sf_a; CREATE ROLE conf_sf_b
+
+statement ok
+DO $$ BEGIN EXECUTE format('CREATE SCHEMA %I', 'Sf Dynamic'); END $$
+
+statement ok
+DO $$ BEGIN CREATE SCHEMA sf_direct; END $$
+
+query
+SELECT nspname, nspowner = current_user::regrole AS own FROM pg_namespace WHERE nspname IN ('Sf Dynamic', 'sf_direct') ORDER BY nspname COLLATE "C"
+----
+nspname:name | own:bool
+Sf Dynamic | t
+sf_direct | t
+
+statement error 42P06 schema "sf_direct" already exists
+DO $$ BEGIN EXECUTE 'CREATE SCHEMA sf_direct'; END $$
+
+statement error 42P06 schema "sf_direct" already exists
+DO $$ BEGIN CREATE SCHEMA sf_direct; END $$
+
+statement error 42939 unacceptable schema name "pg_sf"
+DO $$ BEGIN CREATE SCHEMA pg_sf; END $$
+
+statement ok
+DO $$ BEGIN CREATE SCHEMA IF NOT EXISTS sf_direct; END $$
+
+# The elements, and later statements of the same block, use the new schema
+statement ok
+DO $$ BEGIN CREATE SCHEMA sf_elements CREATE TABLE t (id int PRIMARY KEY) CREATE VIEW v AS SELECT id FROM t; INSERT INTO sf_elements.t VALUES (1), (2); END $$
+
+query
+SELECT count(*) FROM sf_elements.v
+----
+count:int8
+2
+
+# Without CREATE on the database it is refused (the message names the database, which differs per run).
+# A schema named like the current role is first in the default search path from then on.
+statement ok
+SET ROLE conf_sf_a
+
+statement error 42501 refused
+DO $$ BEGIN CREATE SCHEMA sf_denied; EXCEPTION WHEN insufficient_privilege THEN RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'refused'; END $$
+
+statement ok
+RESET ROLE
+
+statement ok
+DO $$ BEGIN EXECUTE format('GRANT CREATE ON DATABASE %I TO conf_sf_a', current_database()); END $$
+
+statement ok
+SET ROLE conf_sf_a
+
+statement ok
+DO $$ BEGIN EXECUTE format('CREATE SCHEMA %I', current_user); CREATE TABLE sf_unqualified (a int); END $$
+
+query
+SELECT schemaname, tableowner FROM pg_tables WHERE tablename = 'sf_unqualified'
+----
+schemaname:name | tableowner:name
+conf_sf_a | conf_sf_a
+
+statement ok
+RESET ROLE
+
+# AUTHORIZATION: the schema and its elements belong to that role
+statement ok
+DO $$ BEGIN CREATE SCHEMA sf_auth AUTHORIZATION conf_sf_b CREATE TABLE t (a int); CREATE SCHEMA AUTHORIZATION conf_sf_b; END $$
+
+query
+SELECT nspname, pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname IN ('conf_sf_a', 'conf_sf_b', 'sf_auth') ORDER BY nspname
+----
+nspname:name | pg_get_userbyid:name
+conf_sf_a | conf_sf_a
+conf_sf_b | conf_sf_b
+sf_auth | conf_sf_b
+
+query
+SELECT tableowner FROM pg_tables WHERE schemaname = 'sf_auth'
+----
+tableowner:name
+conf_sf_b
+
+# SECURITY DEFINER: the function's owner creates and owns the schema
+statement ok
+CREATE FUNCTION public.sf_make(n text) RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN EXECUTE format('CREATE SCHEMA %I', n); END $$; ALTER FUNCTION public.sf_make(text) OWNER TO conf_sf_a
+
+statement ok
+SET ROLE conf_sf_b
+
+statement ok
+SELECT public.sf_make('sf_definer')
+
+statement ok
+RESET ROLE
+
+query
+SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = 'sf_definer'
+----
+pg_get_userbyid:name
+conf_sf_a
+
+# SQL functions and procedures
+statement ok
+CREATE FUNCTION sf_sql() RETURNS void LANGUAGE sql AS 'CREATE SCHEMA sf_from_sql'; CREATE PROCEDURE sf_proc() LANGUAGE plpgsql AS $$ BEGIN CREATE SCHEMA sf_from_proc; END $$
+
+statement ok
+SELECT sf_sql()
+
+statement ok
+CALL sf_proc()
+
+# An exception handler undoes it, and can catch its error
+statement ok
+DO $$ BEGIN BEGIN CREATE SCHEMA sf_undone; RAISE EXCEPTION 'undo'; EXCEPTION WHEN raise_exception THEN NULL; END; BEGIN CREATE SCHEMA sf_direct; EXCEPTION WHEN duplicate_schema THEN CREATE SCHEMA sf_caught; END; END $$
+
+query
+SELECT nspname FROM pg_namespace WHERE nspname IN ('sf_from_sql', 'sf_from_proc', 'sf_undone', 'sf_caught') ORDER BY nspname
+----
+nspname:name
+sf_caught
+sf_from_proc
+sf_from_sql
+
+statement ok
+CREATE FUNCTION sf_stable() RETURNS void STABLE LANGUAGE plpgsql AS $$ BEGIN CREATE SCHEMA sf_never; END $$
+
+statement error 0A000 CREATE SCHEMA is not allowed in a non-volatile function
+SELECT sf_stable()
+
+statement ok
+BEGIN READ ONLY
+
+statement error 25006 cannot execute CREATE SCHEMA in a read-only transaction
+DO $$ BEGIN CREATE SCHEMA sf_never; END $$
+
+statement ok
+ROLLBACK
+
+statement ok
+DROP FUNCTION public.sf_make(text); DROP FUNCTION sf_sql(); DROP PROCEDURE sf_proc(); DROP FUNCTION sf_stable()
+
+statement ok
+DROP SCHEMA "Sf Dynamic", sf_direct, sf_elements, conf_sf_a, conf_sf_b, sf_auth, sf_definer, sf_from_sql, sf_from_proc, sf_caught CASCADE
+
+statement ok
+DROP OWNED BY conf_sf_a, conf_sf_b
+
+statement ok
+DROP ROLE conf_sf_a, conf_sf_b

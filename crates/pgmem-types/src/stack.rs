@@ -12,7 +12,7 @@
 //! which a 2 MiB thread (Rust's default for spawned threads) can afford, and more on the server's
 //! own threads, which are started with [`SERVER_THREAD_STACK`] and call [`set_budget`]. A
 //! thread's stack size can't be read without platform calls (and this workspace has no
-//! `unsafe`), so the embedded API runs every statement on a thread of its own of known size.
+//! `unsafe`), so the embedded API runs every statement on one of its own threads of known size.
 
 use std::cell::Cell;
 

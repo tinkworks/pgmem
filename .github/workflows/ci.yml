@@ -82,11 +82,11 @@ jobs:
     steps:
       # The code, the pinned toolchain and the dependencies, at the same time. If only a cache fails, it
       # warns and the job goes on. The last steps save what it didn't find.
-      - uses: tinkworks/ci-setup@2a6b7100e5c26a17d59651057971e8134a2df5d0 # v0.3.11
+      - uses: tinkworks/ci-setup@47f33f4cd833715c1a190d3557bb2b83438dd289 # v0.5.0
         id: setup
         with:
           sha: ${{ inputs.ref }}
-      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-nextest@0.9.152
       - if: ${{ !inputs.test }}
@@ -103,6 +103,9 @@ jobs:
       - run: cargo nextest run --locked --workspace --cargo-profile ci --profile ci -E "${TEST:-all()}"
         env:
           TEST: ${{ inputs.test }}
+      # The benchmarks still run: small inputs, no limit on their times.
+      - if: ${{ !inputs.test }}
+        run: cargo bench --locked -p pgmem --profile ci -- --short
       # Main saves for everyone, after the tests passed.
       - if: github.event_name == 'push' && steps.setup.outputs.toolchain != 'hit'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -133,7 +136,7 @@ jobs:
           persist-credentials: false
           ref: ${{ inputs.ref }}
           fetch-depth: 2 # a pull request's merge commit, and the main it was merged into
-      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-deny@0.22.2,cargo-shear@1.14.1,shellcheck@0.11.0,typos@1.53.0,zizmor@1.33.1
       - name: Install actionlint
@@ -162,9 +165,39 @@ jobs:
         run: |
           bin=$(scripts/pinned-binary.sh tinkworks/lock-rules)
           "$bin" --base HEAD^1 --lock Cargo.lock --lock clients/rust/Cargo.lock --warn duplicate --warn source --github
+      # Advisory: clippy's lints without compiling, for what the change adds. The clippy step decides: nagz also reads code
+      # that clippy's build leaves out. This step never fails the job, also when nagz can't be downloaded.
+      - name: nagz (advisory)
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          code=0
+          nagz=$(scripts/pinned-binary.sh tinkworks/nagz) || code=$?
+          if [[ $code != 0 ]]; then
+            echo "::warning title=nagz::nothing was checked: the pinned binary wasn't fetched (exit $code; 3: the download failed)"
+            exit 0
+          fi
+          "$nagz" . -D warnings --base HEAD^1 >"$RUNNER_TEMP/nagz.txt" 2>&1 || code=$?
+          # The output has file names and code of the pull request: none of it is a command to the runner.
+          token=$(uuidgen)
+          echo "::stop-commands::$token"
+          cat "$RUNNER_TEMP/nagz.txt"
+          printf '\n::%s::\n' "$token"
+          case $code in
+            0) ;;
+            1) echo "::warning title=nagz::it found something in this change; this step's log has it, and names any file it couldn't check" ;;
+            *) echo "::warning title=nagz::exit $code: it couldn't check everything; this step's log says what" ;;
+          esac
       - run: cargo shear
       - uses: tinkworks/ci-verdict@fa050c2a9458c2b3538033608dfc3c85d4619684 # v0.4.3
       - run: ci-verdict workflows
+      # ci-verdict.toml, and mek's copy of its paths. A pull request's log says whether it needs `rust`.
+      - if: github.event_name == 'pull_request'
+        run: ci-verdict plan --base HEAD^1 --check rust
+      - run: scripts/check-mek-plan.py
+      - run: python3 scripts/test_consumers.py
+      - run: python3 scripts/test_changelog_cut.py
       - run: actionlint
       - run: zizmor --offline --quiet --min-severity medium .github/workflows
       - run: shellcheck scripts/*.sh
@@ -320,7 +353,7 @@ jobs:
           shared-key: test
           cache-on-failure: true
           save-if: false
-      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-nextest
       - run: cargo nextest run --locked -p pgmem --test it --cargo-profile ci --profile ci
@@ -328,6 +361,9 @@ jobs:
           PGMEM_TEST_DSN: host=127.0.0.1 port=5432 user=postgres
       # The conformance corpus must describe real PostgreSQL exactly: every record passes.
       - run: cargo run --locked --profile ci -p pgmem-conformance -- --dsn "host=127.0.0.1 port=5432 user=postgres"
+      # Generated statements (a fixed seed) on pgmem and PostgreSQL: every difference is in
+      # conformance/known_differences.txt, and every entry there still differs.
+      - run: cargo run --locked --profile ci -p pgmem-conformance -- --generate --dsn "host=127.0.0.1 port=5432 user=postgres"
 
   # The conformance corpus against pgmem. Fails on a regression (a record outside
   # conformance/known_failures.txt fails) and on an unrecorded improvement (a known failure
@@ -349,8 +385,11 @@ jobs:
           cache-on-failure: true
           save-if: false
       - run: cargo run --locked --profile ci -p pgmem-conformance
+      # Mutated input (a fixed seed) to the wire protocol, the parser and execute_batch: none may
+      # abort the process. The Fuzz workflow runs more.
+      - run: cargo run --locked --profile ci -p pgmem-conformance -- --fuzz
 
-  # Every pgmem-go test has a Rust counterpart (parity/go_tests.tsv).
+  # Every pgmem-go test has a Rust counterpart (parity/go_tests.tsv), and PROGRESS.md's metrics are current.
 
   parity:
     needs: scope
@@ -361,7 +400,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2 # a pull request's merge commit, and the main it was merged into
       - run: python3 scripts/parity.py check
+      # PROGRESS.md's metrics. Not on main: two pull requests that each add a test can merge with the same
+      # count, and a number in a document is no reason for a red main. The next pull request that changes
+      # something the metrics count corrects it; one that doesn't (Dependabot's) is not held up.
+      - if: github.event_name != 'push'
+        run: |
+          if git diff --quiet HEAD^1 HEAD -- PROGRESS.md CONFORMANCE.md scripts/progress.py parity \
+              crates/pgmem/tests 'clients/*/tests/*' clients/jdbc/src 'clients/psql/*.sql' 'examples/*_test.go'; then
+            echo "nothing PROGRESS.md counts changed"
+          else
+            python3 scripts/progress.py check
+          fi
 
 
   build:

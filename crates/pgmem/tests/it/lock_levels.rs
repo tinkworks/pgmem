@@ -811,6 +811,37 @@ fn a_prepared_query_with_limit_keeps_locking_every_partition_from_the_sixth_exec
     run(|c, s| c.query(s, &[&2_i32]).map(|_| vec![]));
 }
 
+/// A known difference (DESIGN.md, partitions): once ANALYZE has told PostgreSQL that the partitions
+/// are tiny, scanning them all costs less than planning again, so it keeps the generic plan and
+/// locks every partition after the sixth execution too. pgmem has no statistics and prunes again.
+#[test]
+fn a_prepared_query_on_tiny_analyzed_partitions_prunes_again_only_in_pgmem() {
+    type Run = fn(&mut Client, &postgres::Statement) -> Result<Vec<i32>, postgres::Error>;
+    let run = |execute: Run| {
+        let (db, mut a) = setup();
+        partitioned(&mut a);
+        a.batch_execute("ANALYZE t").expect("ANALYZE");
+        let mut b = db.connect();
+        b.batch_execute("PREPARE p(int) AS SELECT v FROM t WHERE k = $1").expect("PREPARE");
+        let s = b.prepare("SELECT v FROM t WHERE k = $1").expect("prepare");
+        for _ in 0..6 {
+            execute(&mut b, &s).expect("one of the first six executions");
+        }
+        a.batch_execute("BEGIN; TRUNCATE t1").expect("holder");
+        let w = crate::row_lock_waits::spawn_with(b, "", move |c, _| execute(c, &s));
+        if db.is_real_postgres() {
+            w.assert_waiting(&db);
+            a.batch_execute("ROLLBACK").expect("ROLLBACK");
+            w.outcome().expect("seventh execution");
+        } else {
+            w.outcome().expect("seventh execution");
+            a.batch_execute("ROLLBACK").expect("ROLLBACK");
+        }
+    };
+    run(|c, _| c.simple_query("EXECUTE p(2)").map(|_| vec![]));
+    run(|c, s| c.query(s, &[&2_i32]).map(|_| vec![]));
+}
+
 /// `h` hashed on `k` into three partitions, `hm` on `(a, b)` into two.
 fn hashed(c: &mut Client) {
     c.batch_execute(
@@ -1541,6 +1572,80 @@ fn functions_of_one_name_in_a_view_and_around_it_keep_their_values() {
     }
 }
 
+/// The error of a function in a subquery that a `CASE`, `coalesce` or parameter leaves out is not raised:
+/// PostgreSQL drops the subquery before it plans it.
+#[test]
+fn errors_of_functions_in_subqueries_that_are_left_out_are_not_raised() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE FUNCTION pos(a int) RETURNS int IMMUTABLE LANGUAGE plpgsql \
+             AS $$begin if a <= 0 then raise exception 'bad key %', a; end if; return a; end$$; \
+         CREATE TABLE i (k int, v int) PARTITION BY LIST (k); CREATE TABLE i1 PARTITION OF i FOR VALUES IN (1); \
+         CREATE TABLE i2 PARTITION OF i FOR VALUES IN (2); INSERT INTO i VALUES (1, 1), (2, 2); \
+         CREATE TABLE p (k int, v int); INSERT INTO p VALUES (1, 1), (2, 2); \
+         CREATE FUNCTION guarded(a int) RETURNS int LANGUAGE plpgsql \
+             AS $$begin return case when a > 0 then (select v from i where k = pos(a)) else -1 end; end$$; \
+         PREPARE d(int) AS SELECT CASE WHEN $1 > 0 THEN (SELECT v FROM i WHERE k = pos($1)) ELSE -1 END",
+    )
+    .expect("setup");
+    for (query, rows) in [
+        ("EXECUTE d(0)", &[-1][..]),
+        ("EXECUTE d(2)", &[2]),
+        ("SELECT coalesce(5, (SELECT v FROM i WHERE k = pos(0)))", &[5]),
+        ("SELECT guarded(0)", &[-1]),
+        ("SELECT guarded(2)", &[2]),
+    ] {
+        assert_eq!(ints(&mut c, query), rows, "{query}");
+    }
+    for (query, rows) in [
+        ("SELECT CASE WHEN $1 > 0 THEN (SELECT v FROM i WHERE k = pos($1)) ELSE -1 END", &[-1][..]),
+        ("SELECT v FROM p WHERE $1 = 0 OR EXISTS (SELECT v FROM i WHERE k = pos($1)) ORDER BY v", &[1, 2]),
+        ("UPDATE p SET v = CASE WHEN $1 > 0 THEN (SELECT v FROM i WHERE k = pos($1)) ELSE v END RETURNING v", &[1, 2]),
+    ] {
+        let got: Vec<i32> = c.query(query, &[&0i32]).unwrap_or_else(|e| panic!("{query}: {e:?}")).iter().map(|r| r.get(0)).collect();
+        assert_eq!(got, rows, "{query}");
+    }
+    c.batch_execute("CREATE TABLE t AS SELECT v FROM i WHERE k = pos(0) WITH NO DATA").expect("CREATE TABLE AS");
+    c.batch_execute("CREATE MATERIALIZED VIEW m AS SELECT v FROM i WHERE k = pos(0) WITH NO DATA").expect("CREATE MATERIALIZED VIEW");
+    // One that the statement reaches is.
+    let e = c.query("SELECT v FROM i WHERE k = pos($1)", &[&0i32]).expect_err("the function fails");
+    assert_eq!(e.as_db_error().map(postgres::error::DbError::message), Some("bad key 0"));
+}
+
+/// Views keep the columns they were stored with when those are renamed, so a useless join in one is found by
+/// what its columns are, not by what they are called now.
+#[test]
+fn useless_joins_in_views_are_told_by_the_columns_they_were_stored_with() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE p (k int, v int); INSERT INTO p VALUES (1, 1); \
+         CREATE TABLE u (k int PRIMARY KEY, v int) PARTITION BY LIST (k); CREATE TABLE u1 PARTITION OF u FOR VALUES IN (1); \
+         CREATE TABLE u2 PARTITION OF u FOR VALUES IN (2); INSERT INTO u VALUES (1, 1), (2, 1); \
+         CREATE VIEW uv AS SELECT k, v FROM u; \
+         CREATE VIEW by_key AS SELECT p.v FROM p LEFT JOIN u ON u.k = p.k; \
+         CREATE VIEW by_value AS SELECT p.v FROM p LEFT JOIN u ON u.v = p.k; \
+         CREATE VIEW by_view_key AS SELECT p.v FROM p LEFT JOIN uv ON uv.k = p.k; \
+         CREATE VIEW by_view_value AS SELECT p.v FROM p LEFT JOIN uv ON uv.v = p.k",
+    )
+    .expect("setup");
+    let swap =
+        |r: &str| [("k", "x"), ("v", "k"), ("x", "v")].map(|(old, new)| format!("ALTER {r} RENAME COLUMN {old} TO {new}")).join("; ");
+    let locked = "SELECT coalesce(string_agg(DISTINCT c.relname, ' '), '') FROM pg_locks l JOIN pg_class c ON c.oid = l.relation \
+        WHERE l.pid = pg_backend_pid() AND c.relname IN ('u1', 'u2')";
+    for renamed in ["", "TABLE u"] {
+        if !renamed.is_empty() {
+            c.batch_execute(&swap(renamed)).expect("rename");
+        }
+        for (view, rows, locks) in [("by_key", 1, ""), ("by_value", 2, "u1 u2"), ("by_view_key", 1, ""), ("by_view_value", 2, "u1 u2")] {
+            c.batch_execute("BEGIN").expect("BEGIN");
+            assert_eq!(ints(&mut c, &format!("SELECT v FROM {view}")), vec![1; rows], "{view} after renaming {renamed}");
+            let held: String = c.query_one(locked, &[]).expect("pg_locks").get(0);
+            assert_eq!(held, locks, "{view} after renaming {renamed}");
+            c.batch_execute("ROLLBACK").expect("ROLLBACK");
+        }
+    }
+}
+
 /// `-0` equals `0`, but a function can tell them apart: the value of one call is not the other's.
 #[test]
 fn functions_of_negative_zero_and_zero_keep_their_values() {
@@ -1578,7 +1683,7 @@ fn functions_of_negative_zero_and_zero_keep_their_values() {
 /// decides neither where rows go nor which partitions a statement runs on.
 #[test]
 fn partition_keys_follow_renamed_functions() {
-    let (db, mut c) = setup();
+    let (_db, mut c) = setup();
     c.batch_execute(
         "CREATE SCHEMA s2; \
          CREATE FUNCTION up(text) RETURNS text IMMUTABLE LANGUAGE sql AS 'select upper($1)'; \
@@ -1615,22 +1720,16 @@ fn partition_keys_follow_renamed_functions() {
     c.batch_execute("INSERT INTO public.t VALUES ('A'); RESET search_path").expect("on another search_path");
     assert_eq!(texts(&mut c, "SELECT k FROM t1"), ["A", "A", "a", "a", "a"]);
 
-    // PostgreSQL refuses to drop a key's function, pgmem does not: the key is not pruned by the next one
-    // of its name.
-    if !db.is_real_postgres() {
-        c.batch_execute(
-            "DROP FUNCTION s3.lo_old(text); ALTER FUNCTION lo(text) RENAME TO lo_old; ALTER FUNCTION lo_old(text) SET SCHEMA s3",
-        )
-        .expect("replace");
-        assert_eq!(texts(&mut c, "DELETE FROM t WHERE s3.lo_old(k) = 'A' RETURNING k"), ["A", "A", "a", "a", "a"]);
-    }
+    // So no other function gets its name and place.
+    let e = c.batch_execute("DROP FUNCTION s3.lo_old(text)").expect_err("the keys use it");
+    assert_eq!(e.code().map(postgres::error::SqlState::code), Some("2BP01"), "{e}");
 }
 
 /// A SQL function is not replaced by its body inside that body: planning a condition that calls a
 /// recursive one ends.
 #[test]
 fn recursive_functions_are_not_inlined_without_end() {
-    let (db, mut c) = setup();
+    let (_db, mut c) = setup();
     c.batch_execute(
         "CREATE TABLE i (k int, v int) PARTITION BY LIST (k); CREATE TABLE i1 PARTITION OF i FOR VALUES IN (1); \
          CREATE TABLE i2 PARTITION OF i DEFAULT; INSERT INTO i VALUES (1, 1), (0, 2); \
@@ -1643,17 +1742,19 @@ fn recursive_functions_are_not_inlined_without_end() {
              AS 'SELECT CASE WHEN a IS NULL THEN or_zero(0) ELSE a END'",
     )
     .expect("setup");
-    for query in ["SELECT v FROM i WHERE k = inf(1)", "SELECT v FROM i WHERE k = ping(1)", "DELETE FROM i WHERE k = inf(1) RETURNING v"] {
+    for query in [
+        "SELECT v FROM i WHERE k = inf(1)",
+        "SELECT v FROM i WHERE k = ping(1)",
+        "DELETE FROM i WHERE k = inf(1) RETURNING v",
+        // `or_zero(0)` is inlined with its constant.
+        "SELECT v FROM i WHERE or_zero(k) = 0",
+        "SELECT v FROM i WHERE k = or_zero(NULL)",
+    ] {
         let err = c.query(query, &[]).expect_err(query);
         assert_eq!(err.code().map(|c| c.code()), Some("54001"), "{query}: {err}");
     }
     // Its own argument is not its body.
     assert_eq!(ints(&mut c, "SELECT v FROM i WHERE same(same(k)) = same(same(1))"), [1]);
-    // PostgreSQL inlines `or_zero(0)` with its constant and fails; pgmem runs it, which ends.
-    if !db.is_real_postgres() {
-        assert_eq!(ints(&mut c, "SELECT v FROM i WHERE or_zero(k) = 0"), [2]);
-        assert_eq!(ints(&mut c, "SELECT v FROM i WHERE k = or_zero(NULL)"), [2]);
-    }
 }
 
 /// An outer join is also useless when the query has subqueries, when it joins a view or subquery, and

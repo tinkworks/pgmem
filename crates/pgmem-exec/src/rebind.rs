@@ -8,15 +8,16 @@
 use crate::bind::dml::physical_scope;
 use crate::bind::select::check_constants;
 use crate::bind::{Attributes, Binder, Clause, Ctx, Level, Purpose, Scope, coerce_assignment, in_body};
-use crate::enum_labels::{Stored, constants_stay, reused_labels};
+use crate::enum_labels::{constants_stay, reused_labels};
 use crate::functions::{bind_statement, standard_arguments};
 use crate::plan::OutCol;
+use crate::stored_exprs::Stored;
 use pgmem_catalog::{Catalog, ConstraintKind, FuncReturn, FunctionDef, Oid, PartitionKeyPart, PolicyDef, TableDef, TypeDef, TypeDefKind};
 use pgmem_ir::{self as ir, Statement};
 use pgmem_types::context::{self, Context, with_search_path};
 use pgmem_types::usertype::Registry;
 use pgmem_types::{SqlResult, Type};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -28,7 +29,8 @@ type Place = (Oid, usize);
 
 /// Whether every definition of `side` that `base` does not have, and that is valid there, is so in
 /// `merged`, with the same result columns, the same enum values in its constants, and the same attributes
-/// under the names it has for them.
+/// under the names it has for them. What one side renamed has the new names in both
+/// (`follow_names`).
 pub(crate) fn still_valid(base: &Catalog, side: &Catalog, merged: &Catalog) -> bool {
     let new = side.definitions_since(base);
     let reused = reused_labels(side, merged);
@@ -43,6 +45,26 @@ pub(crate) fn still_valid(base: &Catalog, side: &Catalog, merged: &Catalog) -> b
         (Some(had), Some(Some(has))) => keeps_columns(had, has),
         (Some(_), _) => false,
     })
+}
+
+/// Whether every definition of `side` that `base` does not have means the same in `followed`, which is `side` with
+/// attributes and columns renamed: the same result columns, and the same attributes by their numbers.
+pub(crate) fn means_the_same(base: &Catalog, side: &Catalog, followed: &Catalog) -> bool {
+    let new = side.definitions_since(base);
+    let (before, after) = (Definitions::bound(&new, side, None), Definitions::bound(&new, followed, None));
+    before.columns.iter().all(|(place, columns)| {
+        // One that does not bind is no worse off.
+        columns.is_none() || (after.columns.get(place) == Some(columns) && after.reads.get(place) == before.reads.get(place))
+    })
+}
+
+/// The context stored definitions bind in with `catalog`.
+pub(crate) fn enter_types_of(catalog: &Catalog) -> context::Guard {
+    let mut search_path = context::search_path();
+    // Who runs the statement does not matter to what others stored.
+    search_path.no_usage.clear();
+    let types = crate::usertypes::registry(catalog, &HashSet::new());
+    context::enter(Context { types, search_path, ..context::current() })
 }
 
 /// Whether a query whose columns were `had` can stay as it is stored now that they are `has`. It may show
@@ -71,17 +93,16 @@ struct Definitions {
     other_values: bool,
     /// The attributes the definitions name.
     attributes: Attributes,
+    /// Their types and numbers for each definition.
+    reads: BTreeMap<Place, BTreeSet<(Oid, u32)>>,
 }
 
 impl Definitions {
     /// Those `new` has, as they are in `catalog`. Their constants are compared if `labels` are given.
     fn bound(new: &Catalog, catalog: &Catalog, labels: Option<Labels>) -> Definitions {
-        let mut search_path = context::search_path();
-        // Who runs the statement does not matter to what others stored.
-        search_path.no_usage.clear();
-        let types = crate::usertypes::registry(catalog, &HashSet::new());
-        let _guard = context::enter(Context { types, search_path, ..context::current() });
-        let mut out = Definitions { columns: BTreeMap::new(), labels, other_values: false, attributes: Attributes::new() };
+        let _guard = enter_types_of(catalog);
+        let mut out =
+            Definitions { columns: BTreeMap::new(), labels, other_values: false, attributes: Attributes::new(), reads: BTreeMap::new() };
         for t in new.tables().filter_map(|t| catalog.table_by_oid(t.oid)) {
             out.table(catalog, t);
         }
@@ -141,7 +162,9 @@ impl Definitions {
         b.checks_constants = true;
         b.attributes.replace(Some(Attributes::new()));
         let columns = b.quietly(|| bind(&b, stored)).ok();
-        self.attributes.extend(b.attributes.take().into_iter().flatten());
+        let attributes = b.attributes.take().unwrap_or_default();
+        self.reads.insert(place, attributes.iter().map(|((ty, _), id)| (*ty, *id)).collect());
+        self.attributes.extend(attributes);
         if let Some(Labels { reused, types }) = self.labels.as_ref().filter(|_| columns.is_some()) {
             self.other_values |= !constants_stay(catalog, stored, params, reused, types, |b, s| bind(b, s).map(drop));
         }
@@ -172,7 +195,7 @@ impl Definitions {
     fn table(&mut self, catalog: &Catalog, table: &TableDef) {
         for (slot, c) in table.live_columns() {
             let target = Some((&c.ty, c.typmod));
-            if let Some(e) = &c.default {
+            if let Some(e) = c.written_default() {
                 self.expr(catalog, (table.oid, 2 * slot), e, Scope::default(), target);
             }
             if let Some(e) = &c.generated {
@@ -264,4 +287,21 @@ fn returns(b: &Binder, s: &Statement, ret: &FuncReturn) -> SqlResult<()> {
     }
     let types: Vec<Type> = bound.columns.into_iter().map(|c| c.ty).collect();
     check_constants(b, &bound.rel, &types, &targets)
+}
+
+/// Whether a `ROW` that the last statement of a new function returns fits the function's composite type
+/// (`check_sql_fn_retval`).
+pub(crate) fn check_returned_row(b: &Binder, s: &Statement, ret: &FuncReturn) -> SqlResult<()> {
+    let (Statement::Query(q), FuncReturn::Scalar(ty) | FuncReturn::SetOf(ty)) = (s, ret) else { return Ok(()) };
+    if !matches!(ty.base(), Type::Composite(_)) || crate::statement::leading_with(s).is_some() {
+        return Ok(());
+    }
+    let top = Level::new(Scope::default());
+    // Its own errors are those of the body, which were reported.
+    match b.bind_query(q, &Ctx::new(&top)) {
+        Ok(bound) if matches!(bound.columns.as_slice(), [c] if c.ty == Type::Record) => {
+            check_constants(b, &bound.rel, &[Type::Record], std::slice::from_ref(ty))
+        }
+        _ => Ok(()),
+    }
 }

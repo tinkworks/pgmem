@@ -1,0 +1,212 @@
+# ALTER COLUMN TYPE makes the CHECK constraints and index expressions over the column again from what they
+# print as. The conversions of the old type stay, and a constant that names an object still means that object.
+
+statement ok
+create type mood as enum ('a')
+
+statement ok
+create type "Od'd ""ty" as enum ('a')
+
+statement ok
+create type "int4" as enum ('a')
+
+statement ok
+create type "123" as enum ('a')
+
+statement ok
+create collation coll from "C"
+
+statement ok
+create schema "S 1"
+
+statement ok
+create schema "42"
+
+statement ok
+create type "S 1".mood as enum ('b')
+
+statement ok
+create type "S 1".far as enum ('b')
+
+statement ok
+create collation "S 1".coll from "C"
+
+statement ok
+create table t (x numeric, r regtype, n regnamespace, c regcollation, rs regtype[], k regclass,
+  constraint c01 check (x >= 0 and r <> 'mood'::regtype),
+  constraint c02 check (x >= 0 and coalesce(r, 'mood') is not null),
+  constraint c03 check (x >= 0 and r <> '"S 1".mood'::regtype),
+  constraint c04 check (x >= 0 and r <> '"S 1".far'::regtype),
+  constraint c05 check (x >= 0 and r <> '"Od''d ""ty"'::regtype),
+  constraint c06 check (x >= 0 and r <> 'public.int4'::regtype),
+  constraint c07 check (x >= 0 and r <> 'int4'::regtype),
+  constraint c08 check (x >= 0 and r <> '"123"'::regtype),
+  constraint c09 check (x >= 0 and r <> 'mood[]'::regtype),
+  constraint c10 check (x >= 0 and r <> all ('{mood,"\"S 1\".far"}'::regtype[])),
+  constraint c11 check (x >= 0 and r in ('mood'::regtype, 'text'::regtype)),
+  constraint c12 check (x >= 0 and n <> '"S 1"'::regnamespace),
+  constraint c13 check (x >= 0 and n <> '"42"'::regnamespace),
+  constraint c14 check (x >= 0 and n <> 'public'::regnamespace),
+  constraint c15 check (x >= 0 and c <> 'coll'::regcollation),
+  constraint c16 check (x >= 0 and c <> '"S 1".coll'::regcollation),
+  constraint c18 check (x >= 0 and 'mood'::regtype::oid <> 0),
+  constraint c19 check (r <> 'mood'::regtype))
+
+statement ok
+alter table t add constraint c17 check (x >= 0 and k <> 't'::regclass)
+
+statement ok
+create index i on t ((x + 1), (r = 'mood'::regtype)) where x > 3 and r <> '"S 1".mood'::regtype
+
+statement ok
+create index j on t ((case when r = 'mood'::regtype then x + 1 else 2 end))
+
+statement ok
+alter table t alter x type integer
+
+query
+select conname, pg_get_constraintdef(oid) from pg_constraint where conrelid = 't'::regclass order by conname
+----
+conname:name | pg_get_constraintdef:text
+c01 | CHECK ((((x)::numeric >= (0)::numeric) AND ((r)::oid <> ('mood'::regtype)::oid)))
+c02 | CHECK ((((x)::numeric >= (0)::numeric) AND (COALESCE(r, 'mood'::regtype) IS NOT NULL)))
+c03 | CHECK ((((x)::numeric >= (0)::numeric) AND ((r)::oid <> ('"S 1".mood'::regtype)::oid)))
+c04 | CHECK ((((x)::numeric >= (0)::numeric) AND ((r)::oid <> ('"S 1".far'::regtype)::oid)))
+c05 | CHECK ((((x)::numeric >= (0)::numeric) AND ((r)::oid <> ('"Od''d ""ty"'::regtype)::oid)))
+c06 | CHECK ((((x)::numeric >= (0)::numeric) AND ((r)::oid <> ('public.int4'::regtype)::oid)))
+c07 | CHECK ((((x)::numeric >= (0)::numeric) AND ((r)::oid <> ('integer'::regtype)::oid)))
+c08 | CHECK ((((x)::numeric >= (0)::numeric) AND ((r)::oid <> ('"123"'::regtype)::oid)))
+c09 | CHECK ((((x)::numeric >= (0)::numeric) AND ((r)::oid <> ('mood[]'::regtype)::oid)))
+c10 | CHECK ((((x)::numeric >= (0)::numeric) AND ((r)::oid <> ALL (('{mood,"\"S 1\".far"}'::regtype[])::oid[]))))
+c11 | CHECK ((((x)::numeric >= (0)::numeric) AND ((r)::oid = ANY (ARRAY[('mood'::regtype)::oid, ('text'::regtype)::oid]))))
+c12 | CHECK ((((x)::numeric >= (0)::numeric) AND ((n)::oid <> ('"S 1"'::regnamespace)::oid)))
+c13 | CHECK ((((x)::numeric >= (0)::numeric) AND ((n)::oid <> ('"42"'::regnamespace)::oid)))
+c14 | CHECK ((((x)::numeric >= (0)::numeric) AND ((n)::oid <> ('public'::regnamespace)::oid)))
+c15 | CHECK ((((x)::numeric >= (0)::numeric) AND ((c)::oid <> ('coll'::regcollation)::oid)))
+c16 | CHECK ((((x)::numeric >= (0)::numeric) AND ((c)::oid <> ('"S 1".coll'::regcollation)::oid)))
+c17 | CHECK ((((x)::numeric >= (0)::numeric) AND ((k)::oid <> ('t'::regclass)::oid)))
+c18 | CHECK ((((x)::numeric >= (0)::numeric) AND (('mood'::regtype)::oid <> (0)::oid)))
+c19 | CHECK (((r)::oid <> ('mood'::regtype)::oid))
+
+query
+select indexrelid::regclass::text, pg_get_indexdef(indexrelid) from pg_index where indrelid = 't'::regclass order by 1
+----
+indexrelid:text | pg_get_indexdef:text
+i | CREATE INDEX i ON public.t USING btree ((((x)::numeric + (1)::numeric)), (((r)::oid = ('mood'::regtype)::oid))) WHERE (((x)::numeric > (3)::numeric) AND ((r)::oid <> ('"S 1".mood'::regtype)::oid))
+j | CREATE INDEX j ON public.t USING btree ((\nCASE\n    WHEN ((r)::oid = ('mood'::regtype)::oid) THEN ((x)::numeric + (1)::numeric)\n    ELSE (2)::numeric\nEND))
+
+# The constants follow an object that gets another name, and mean the same object when another search path hides it.
+
+statement ok
+alter type mood rename to feeling
+
+statement ok
+create type mood as enum ('c')
+
+statement ok
+alter schema "S 1" rename to s2
+
+statement ok
+set search_path = s2, public
+
+statement ok
+alter table t alter x type bigint
+
+query
+select conname, pg_get_constraintdef(oid) from pg_constraint where conrelid = 't'::regclass order by conname
+----
+conname:name | pg_get_constraintdef:text
+c01 | CHECK ((((x)::numeric >= (0)::numeric) AND ((r)::oid <> ('feeling'::regtype)::oid)))
+c02 | CHECK ((((x)::numeric >= (0)::numeric) AND (COALESCE(r, 'feeling'::regtype) IS NOT NULL)))
+c03 | CHECK ((((x)::numeric >= (0)::numeric) AND ((r)::oid <> ('mood'::regtype)::oid)))
+c04 | CHECK ((((x)::numeric >= (0)::numeric) AND ((r)::oid <> ('far'::regtype)::oid)))
+c05 | CHECK ((((x)::numeric >= (0)::numeric) AND ((r)::oid <> ('"Od''d ""ty"'::regtype)::oid)))
+c06 | CHECK ((((x)::numeric >= (0)::numeric) AND ((r)::oid <> ('public.int4'::regtype)::oid)))
+c07 | CHECK ((((x)::numeric >= (0)::numeric) AND ((r)::oid <> ('integer'::regtype)::oid)))
+c08 | CHECK ((((x)::numeric >= (0)::numeric) AND ((r)::oid <> ('"123"'::regtype)::oid)))
+c09 | CHECK ((((x)::numeric >= (0)::numeric) AND ((r)::oid <> ('feeling[]'::regtype)::oid)))
+c10 | CHECK ((((x)::numeric >= (0)::numeric) AND ((r)::oid <> ALL (('{feeling,far}'::regtype[])::oid[]))))
+c11 | CHECK ((((x)::numeric >= (0)::numeric) AND ((r)::oid = ANY (ARRAY[('feeling'::regtype)::oid, ('text'::regtype)::oid]))))
+c12 | CHECK ((((x)::numeric >= (0)::numeric) AND ((n)::oid <> ('s2'::regnamespace)::oid)))
+c13 | CHECK ((((x)::numeric >= (0)::numeric) AND ((n)::oid <> ('"42"'::regnamespace)::oid)))
+c14 | CHECK ((((x)::numeric >= (0)::numeric) AND ((n)::oid <> ('public'::regnamespace)::oid)))
+c15 | CHECK ((((x)::numeric >= (0)::numeric) AND ((c)::oid <> ('public.coll'::regcollation)::oid)))
+c16 | CHECK ((((x)::numeric >= (0)::numeric) AND ((c)::oid <> ('coll'::regcollation)::oid)))
+c17 | CHECK ((((x)::numeric >= (0)::numeric) AND ((k)::oid <> ('t'::regclass)::oid)))
+c18 | CHECK ((((x)::numeric >= (0)::numeric) AND (('feeling'::regtype)::oid <> (0)::oid)))
+c19 | CHECK (((r)::oid <> ('feeling'::regtype)::oid))
+
+query
+select indexrelid::regclass::text, pg_get_indexdef(indexrelid) from pg_index where indrelid = 't'::regclass order by 1
+----
+indexrelid:text | pg_get_indexdef:text
+i | CREATE INDEX i ON public.t USING btree ((((x)::numeric + (1)::numeric)), (((r)::oid = ('feeling'::regtype)::oid))) WHERE (((x)::numeric > (3)::numeric) AND ((r)::oid <> ('mood'::regtype)::oid))
+j | CREATE INDEX j ON public.t USING btree ((\nCASE\n    WHEN ((r)::oid = ('feeling'::regtype)::oid) THEN ((x)::numeric + (1)::numeric)\n    ELSE (2)::numeric\nEND))
+
+statement ok
+reset search_path
+
+# The objects are still in use, and the constraints still hold.
+
+statement error 2BP01 cannot drop type feeling because other objects depend on it
+drop type feeling
+
+statement error 2BP01 cannot drop collation s2.coll because other objects depend on it
+drop collation s2.coll
+
+statement error 23514 new row for relation "t" violates check constraint "c01"
+insert into t (x) values (-1)
+
+statement error 23514 new row for relation "t" violates check constraint "c01"
+insert into t (x, r) values (1, 'feeling')
+
+statement ok
+insert into t (x, r) values (1, 'text')
+
+# The partitions too.
+
+statement ok
+create table p (x numeric, r regtype, constraint pc check (x >= 0 and r <> 'mood'::regtype)) partition by list (r)
+
+statement ok
+create table p1 partition of p default
+
+statement ok
+create index on p ((x + 1)) where r <> 'mood'::regtype
+
+statement ok
+alter table p alter x type integer
+
+query
+select conrelid::regclass::text, pg_get_constraintdef(oid) from pg_constraint where conname = 'pc' order by 1
+----
+conrelid:text | pg_get_constraintdef:text
+p | CHECK ((((x)::numeric >= (0)::numeric) AND ((r)::oid <> ('mood'::regtype)::oid)))
+p1 | CHECK ((((x)::numeric >= (0)::numeric) AND ((r)::oid <> ('mood'::regtype)::oid)))
+
+query
+select indexrelid::regclass::text, pg_get_indexdef(indexrelid) from pg_index where indrelid in ('p'::regclass, 'p1'::regclass) order by 1
+----
+indexrelid:text | pg_get_indexdef:text
+p1_expr_idx | CREATE INDEX p1_expr_idx ON public.p1 USING btree ((((x)::numeric + (1)::numeric))) WHERE ((r)::oid <> ('mood'::regtype)::oid)
+p_expr_idx | CREATE INDEX p_expr_idx ON ONLY public.p USING btree ((((x)::numeric + (1)::numeric))) WHERE ((r)::oid <> ('mood'::regtype)::oid)
+
+# A constraint that lost no conversion is still the one a child writes the same way.
+
+statement ok
+create table n (r regtype, v varchar, constraint nr check (r <> 'mood'::regtype), constraint nv check (v <> 'a'))
+
+statement ok
+alter table n alter r type oid, alter v type text
+
+statement ok
+create table n1 (constraint nr check (r <> 'mood'::regtype), constraint nv check (v <> 'a')) inherits (n)
+
+query
+select conrelid::regclass::text, conname, coninhcount, pg_get_constraintdef(oid) from pg_constraint where conname in ('nr', 'nv') order by 1, 2
+----
+conrelid:text | conname:name | coninhcount:int2 | pg_get_constraintdef:text
+n | nr | 0 | CHECK ((r <> ('mood'::regtype)::oid))
+n | nv | 0 | CHECK ((v <> 'a'::text))
+n1 | nr | 1 | CHECK ((r <> ('mood'::regtype)::oid))
+n1 | nv | 1 | CHECK ((v <> 'a'::text))

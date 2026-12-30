@@ -59,6 +59,12 @@ pub(crate) fn is_constraint_index(table: &TableDef, idx: &IndexDef) -> bool {
         .any(|c| c.name == idx.name && matches!(c.kind, ConstraintKind::PrimaryKey { .. } | ConstraintKind::Unique { .. }))
 }
 
+/// The index of `part`, a partition at any depth, that is attached below `ancestor`, if any.
+pub(crate) fn below<'a>(catalog: &Catalog, ancestor: Oid, part: &'a TableDef) -> Option<&'a IndexDef> {
+    let above = |i: &IndexDef| std::iter::successors(catalog.index_parent(i.oid), |up| catalog.index_parent(*up)).any(|up| up == ancestor);
+    part.indexes.iter().find(|i| above(i))
+}
+
 /// The index of partition `part` attached to `parent_index`, if any.
 fn attached_on(catalog: &Catalog, parent_index: Oid, part: &TableDef) -> Option<Oid> {
     catalog.index_children(parent_index).into_iter().find(|c| part.indexes.iter().any(|i| i.oid == *c))
@@ -172,6 +178,7 @@ pub(crate) fn create_index(
     let Some((tname, idx)) = bind::bind_create_index(binder, ci)? else {
         return Ok(crate::ddl::notice(
             "CREATE INDEX",
+            code::DUPLICATE_TABLE,
             format!("relation \"{}\" already exists, skipping", ci.name.clone().unwrap_or_default()),
         ));
     };
@@ -190,6 +197,7 @@ fn define(
     state: &StatementState,
 ) -> SqlResult<(Oid, bool)> {
     let table = txn.catalog().table_q(tname).cloned().ok_or_else(|| SqlError::undefined_table(&tname.name))?;
+    crate::triggers::check_no_pending_events(&table, "CREATE INDEX", env, state)?;
     let mut def = (*table).clone();
     idx.oid = txn.catalog_mut().alloc_oid();
     let oid = idx.oid;
@@ -209,6 +217,10 @@ fn define(
         }
         return Err(e);
     }
+    if ci.concurrently {
+        // A second scan adds the rows written during the first.
+        crate::scan_counts::count_table_scan(txn, def.oid);
+    }
     let partitioned = txn.catalog().partition_key(def.oid).cloned();
     if let Some(key) = &partitioned {
         crate::partition::check_unique_keys(&def, key)?;
@@ -218,6 +230,10 @@ fn define(
     if partitioned.is_none() {
         return Ok((oid, true));
     }
+    // The partitions' own indexes are compared with this one as it is stored.
+    crate::usertypes::qualify_shared_in_table(txn, def.oid);
+    let (def, idx) =
+        txn.catalog().index_by_oid(oid).map(|(t, i)| ((*t).clone(), i.clone())).ok_or_else(|| SqlError::internal("index vanished"))?;
     let mut valid = !ci.only || partitions.is_empty();
     if !ci.only {
         for p in partitions {

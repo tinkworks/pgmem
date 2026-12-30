@@ -482,6 +482,7 @@ fn leaf(rel: &Rel) -> Option<(f64, f64, Vec<Col>)> {
             let cols = (0..width).map(|c| Col::Var(if rows.iter().any(|r| bool_expr(&r[c])) { 2.0 } else { m })).collect();
             Some((m, (CPU_OPERATOR_COST + CPU_TUPLE_COST) * m, cols))
         }
+        Rel::Barrier { input } => leaf(input),
         Rel::Project { input, exprs } => {
             let (rows, cost, cols) = leaf(input)?;
             let out = exprs
@@ -557,7 +558,7 @@ fn union_children<'a>(rel: &'a Rel, top_all: bool, out: &mut Vec<&'a Rel>) {
 fn width(rel: &Rel) -> Option<f64> {
     match rel {
         Rel::SetOp { left, .. } => width(left),
-        Rel::Distinct { input, .. } => width(input),
+        Rel::Distinct { input, .. } | Rel::Barrier { input } => width(input),
         other => leaf(other).map(|(_, _, cols)| cols.len() as f64),
     }
 }
@@ -615,6 +616,7 @@ fn est(rel: &Rel) -> Option<Est> {
             let sorted = if keys == Keys::Real { sorted } else { sort_path(cheapest, out) };
             Some(Est { rows: out, groups: out, cheapest, sorted, strategy: Some(strategy_of(sort, g, swap)) })
         }
+        Rel::Barrier { input } => est(input),
         Rel::Distinct { input, on: None } => distinct_est(input),
         other => leaf_est(other),
     }

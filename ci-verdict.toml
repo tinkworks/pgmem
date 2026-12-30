@@ -1,0 +1,45 @@
+# Which checks a change needs, by the files it touches (https://github.com/tinkworks/ci-verdict).
+# mek/pull-request.js has a copy of these paths for mek's `plan()`: scripts/check-mek-plan.py, in ci.yml's
+# job `policy`, fails when the two differ. ci.yml itself skips no job by this file.
+#
+# A pattern adds a check and never takes one away. In a glob, `*` stops at `/` and `**` doesn't. A changed
+# file that no pattern covers runs every check.
+
+# What no Rust build or test reads. A path both here and in a check's `paths` runs that check.
+nothing = [
+    "*.md",
+    ".claude/**",
+    ".github/dependabot.yml",
+    ".shellcheckrc",
+    "LICENSE*",
+    "Makefile",
+    "_typos.toml",
+    "bacon.toml",
+    "parity/**",
+]
+
+# The job `rust`, and what judges Cargo.lock. Tests read files outside the crates too: `conformance/`
+# and the schemas in `examples/`.
+[check.rust]
+paths = [
+    ".cargo/**",
+    ".config/**",
+    ".github/workflows/*.yml",
+    ".gitignore",
+    "Cargo.lock",
+    "Cargo.toml",
+    "ci-verdict.toml",
+    "ci/**",
+    "clients/**",
+    "clippy.toml",
+    "conformance/**",
+    "crates/**",
+    "deny.toml",
+    "examples/**",
+    "fuzz/**",
+    "mek/**",
+    "repo-rules.toml",
+    "rust-toolchain.toml",
+    "rustfmt.toml",
+    "scripts/**",
+]

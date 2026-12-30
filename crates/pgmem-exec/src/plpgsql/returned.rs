@@ -1,0 +1,75 @@
+//! What the query of a `RETURN QUERY` must return: the columns of the function's result.
+
+use crate::deparse::pg::format_type;
+use crate::plan::OutCol;
+use pgmem_catalog::FuncReturn;
+use pgmem_types::{SqlError, SqlResult, Type};
+
+/// A column of a function's result. PostgreSQL has no name for the only one of a scalar type.
+struct Expected {
+    name: String,
+    ty: Type,
+    typmod: i32,
+}
+
+/// The columns of the rows that a function with the result `ret` returns. None if pgmem can't tell: a
+/// `record` has the columns that the call gives it.
+fn expected(ret: &FuncReturn) -> Option<Vec<Expected>> {
+    let column = |name: &str, ty: &Type| Expected { name: name.to_owned(), ty: ty.clone(), typmod: -1 };
+    match ret {
+        FuncReturn::SetOf(t) => match t.base() {
+            Type::Record => None,
+            Type::Composite(oid) => {
+                let fields = crate::usertypes::composite_fields(oid);
+                Some(fields.into_iter().map(|f| Expected { name: f.name, ty: f.ty, typmod: f.typmod }).collect())
+            }
+            _ => Some(vec![column("", t)]),
+        },
+        FuncReturn::Table(columns) => match columns.as_slice() {
+            // PostgreSQL returns the attributes of a composite type here, pgmem the value.
+            [(_, t)] if matches!(t.base(), Type::Composite(_) | Type::Record) => None,
+            [(_, t)] => Some(vec![column("", t)]),
+            _ => Some(columns.iter().map(|(name, t)| column(name, t)).collect()),
+        },
+        FuncReturn::Scalar(_) | FuncReturn::EventTrigger | FuncReturn::None => None,
+    }
+}
+
+/// Checks the columns that a `RETURN QUERY` returns against the result `ret` of its function
+/// (`convert_tuples_by_position`): nothing is converted, not even an `integer` to a `bigint`. `variables` are
+/// the types of the PL/pgSQL variables in the query.
+pub(super) fn check(ret: &FuncReturn, returned: &[OutCol], variables: &[Type]) -> SqlResult<()> {
+    let Some(expected) = expected(ret) else { return Ok(()) };
+    let mismatch = |detail: String| {
+        Err(SqlError::datatype_mismatch("structure of query does not match function result type".to_owned()).with_detail(detail))
+    };
+    for (i, (want, col)) in expected.iter().zip(returned).enumerate() {
+        // An untyped literal in the list of a SELECT is a text.
+        let ty = if col.ty == Type::Unknown { &Type::Text } else { &col.ty };
+        let typmod = known_typmod(col, variables);
+        if *ty != want.ty || (want.typmod >= 0 && typmod.is_some_and(|m| m != want.typmod)) {
+            return mismatch(format!(
+                "Returned type {} does not match expected type {} in column \"{}\" (position {}).",
+                format_type(ty, typmod.unwrap_or(-1)),
+                format_type(&want.ty, want.typmod),
+                want.name,
+                i + 1
+            ));
+        }
+    }
+    if returned.len() != expected.len() {
+        return mismatch(format!(
+            "Number of returned columns ({}) does not match expected column count ({}).",
+            returned.len(),
+            expected.len()
+        ));
+    }
+    Ok(())
+}
+
+/// The type modifier of a returned column (-1: none). None if pgmem doesn't know it: a variable has one in
+/// PostgreSQL (`v varchar(5)`), and is a parameter without one here.
+fn known_typmod(col: &OutCol, variables: &[Type]) -> Option<i32> {
+    let from_variable = || variables.iter().any(|v| *v == col.ty || v.element() == Some(&col.ty));
+    col.described().found().filter(|typmod| *typmod >= 0 || !from_variable())
+}

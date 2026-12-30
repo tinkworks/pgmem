@@ -1,0 +1,506 @@
+# A function in FROM with a composite result has a column for each attribute, also when it returns a set. Views, bodies,
+# policies and rules hold the numbers of the attributes: they keep reading the same one when it is renamed, and DROP finds
+# them (#404, #640).
+
+statement ok
+CREATE TYPE c AS (a int, b text); CREATE TABLE t (a int, gone int, b varchar(3)); ALTER TABLE t DROP COLUMN gone; INSERT INTO t VALUES (1, 'x'), (2, 'y'); CREATE TABLE u (i int)
+
+statement ok
+CREATE TYPE one AS (a int); CREATE TYPE nest AS (x c); CREATE DOMAIN dc AS c CHECK ((value).a > 0)
+
+statement ok
+CREATE FUNCTION fc() RETURNS c LANGUAGE sql AS $$SELECT 1, 'p'$$
+
+statement ok
+CREATE FUNCTION fs() RETURNS SETOF c LANGUAGE sql AS $$SELECT 1, 'p' UNION ALL SELECT 3, 'q'$$
+
+statement ok
+CREATE FUNCTION fv() RETURNS SETOF c LANGUAGE sql AS $$SELECT NULL::c UNION ALL SELECT ROW(3, 'k')::c$$
+
+statement ok
+CREATE FUNCTION fone() RETURNS SETOF one LANGUAGE sql AS $$SELECT 7$$; CREATE FUNCTION fnest() RETURNS SETOF nest LANGUAGE sql AS $$SELECT ROW(1, 'x')::c$$
+
+statement ok
+CREATE FUNCTION fdom() RETURNS SETOF dc LANGUAGE sql AS $$SELECT ROW(1, 'x')::c::dc$$; CREATE FUNCTION fdom1() RETURNS dc LANGUAGE sql AS $$SELECT ROW(1, 'x')::c::dc$$
+
+statement ok
+CREATE FUNCTION ft() RETURNS SETOF t LANGUAGE sql AS $$SELECT * FROM t$$
+
+statement ok
+CREATE FUNCTION fp() RETURNS SETOF t LANGUAGE plpgsql AS $$BEGIN RETURN QUERY SELECT * FROM t; RETURN NEXT NULL; RETURN NEXT ROW(5, 'z')::t; END$$
+
+query
+SELECT * FROM fs()
+----
+a:int4 | b:text
+1 | p
+3 | q
+
+query
+SELECT * FROM fv()
+----
+a:int4 | b:text
+NULL | NULL
+3 | k
+
+query
+SELECT * FROM fone()
+----
+a:int4
+7
+
+query
+SELECT * FROM fnest()
+----
+x:c
+(1,x)
+
+query
+SELECT * FROM fdom()
+----
+a:int4 | b:text
+1 | x
+
+query
+SELECT * FROM fdom1()
+----
+a:int4 | b:text
+1 | x
+
+query
+SELECT * FROM ft()
+----
+a:int4 | b:varchar
+1 | x
+2 | y
+
+query
+SELECT * FROM fp()
+----
+a:int4 | b:varchar
+1 | x
+2 | y
+NULL | NULL
+5 | z
+
+query
+SELECT x, x.b, (x).a FROM fs() x
+----
+x:c | b:text | a:int4
+(1,p) | p | 1
+(3,q) | q | 3
+
+query
+SELECT x IS NULL, x FROM fv() x
+----
+?column?:bool | x:c
+t | (,)
+f | (3,k)
+
+query
+SELECT x FROM fone() x
+----
+x:one
+(7)
+
+query
+SELECT x FROM fdom() x
+----
+x:c
+(1,x)
+
+query
+SELECT * FROM ft() WITH ORDINALITY
+----
+a:int4 | b:varchar | ordinality:int8
+1 | x | 1
+2 | y | 2
+
+query
+SELECT * FROM ft() WITH ORDINALITY x(i, j, k)
+----
+i:int4 | j:varchar | k:int8
+1 | x | 1
+2 | y | 2
+
+query
+SELECT x FROM ft() WITH ORDINALITY x
+----
+x:record
+(1,x,1)
+(2,y,2)
+
+query
+SELECT * FROM ft() x(i)
+----
+i:int4 | b:varchar
+1 | x
+2 | y
+
+statement error 42P10 table "x" has 2 columns available but 3 columns specified
+SELECT * FROM ft() x(i, j, k)
+
+query
+SELECT count(*), count(x), sum(a) FROM fp() x
+----
+count:int8 | count:int8 | sum:int8
+4 | 4 | 8
+
+query
+SELECT row_to_json(x) FROM ft() x
+----
+row_to_json:json
+{"a":1,"b":"x"}
+{"a":2,"b":"y"}
+
+query
+SELECT t.a, y.* FROM t LEFT JOIN LATERAL ft() y ON y.a = t.a AND y.a = 1 ORDER BY 1
+----
+a:int4 | a:int4 | b:varchar
+1 | 1 | x
+2 | NULL | NULL
+
+query
+SELECT y FROM t LEFT JOIN ft() y ON false
+----
+y:t
+NULL
+NULL
+
+query
+SELECT * FROM t JOIN ft() USING (a) ORDER BY a
+----
+a:int4 | b:varchar | b:varchar
+1 | x | x
+2 | y | y
+
+query
+SELECT * FROM t NATURAL JOIN ft() ORDER BY a
+----
+a:int4 | b:varchar
+1 | x
+2 | y
+
+query
+SELECT pg_typeof(x), pg_typeof(x.b) FROM ft() x LIMIT 1
+----
+pg_typeof:regtype | pg_typeof:regtype
+t | character varying
+
+statement ok
+CREATE TABLE made AS SELECT * FROM ft()
+
+query
+SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'made'::regclass AND attnum > 0 ORDER BY attnum
+----
+attname:name | format_type:text
+a | integer
+b | character varying(3)
+
+statement ok
+CREATE VIEW v1 AS SELECT a FROM fc()
+
+statement ok
+CREATE VIEW v2 AS SELECT * FROM fs()
+
+statement ok
+CREATE VIEW v3 AS SELECT a FROM ft()
+
+statement ok
+CREATE VIEW v4 AS SELECT x.a, y.a AS a2 FROM fc() x JOIN fs() y USING (a)
+
+statement ok
+CREATE VIEW v5 AS SELECT q FROM fs() q(q)
+
+statement ok
+CREATE VIEW v6 AS SELECT x FROM fs() x
+
+statement ok
+CREATE VIEW v7 AS SELECT * FROM fs() WITH ORDINALITY x(i, j, k)
+
+statement ok
+CREATE VIEW v8 AS SELECT a FROM unnest(ARRAY[ROW(1, 'p')::c])
+
+statement ok
+CREATE VIEW v9 AS SELECT a FROM t WHERE EXISTS (SELECT FROM fs() f WHERE f.a = t.a)
+
+statement ok
+CREATE VIEW w1 AS SELECT j.a, j.cc FROM (ft() x(a, bb) CROSS JOIN u) j(a, cc)
+
+statement ok
+CREATE VIEW w2 AS SELECT z.a, (SELECT max(b) FROM fs() WHERE a = z.a) FROM (SELECT a FROM ft()) z
+
+statement ok
+CREATE VIEW w3 AS WITH k AS (SELECT b FROM fs()) SELECT * FROM k
+
+statement ok
+CREATE VIEW w4 AS SELECT (x).a FROM fs() x
+
+statement ok
+CREATE FUNCTION body() RETURNS SETOF int BEGIN ATOMIC SELECT a FROM fs(); END
+
+statement ok
+CREATE POLICY p ON u USING (EXISTS (SELECT FROM fs() WHERE a = i))
+
+statement ok
+CREATE RULE r AS ON DELETE TO u DO ALSO SELECT a FROM fs()
+
+query
+SELECT relname, pg_get_viewdef(oid) FROM pg_class WHERE relname ~ '^[vw][0-9]$' ORDER BY 1
+----
+relname:name | pg_get_viewdef:text
+v1 |  SELECT a\n   FROM fc() fc(a, b);
+v2 |  SELECT a,\n    b\n   FROM fs() fs(a, b);
+v3 |  SELECT a\n   FROM ft() ft(a, b);
+v4 |  SELECT x.a,\n    y.a AS a2\n   FROM (fc() x(a, b)\n     JOIN fs() y(a, b) USING (a));
+v5 |  SELECT q\n   FROM fs() q(q, b);
+v6 |  SELECT x.*::c AS x\n   FROM fs() x(a, b);
+v7 |  SELECT i,\n    j,\n    k\n   FROM fs() WITH ORDINALITY x(i, j, k);
+v8 |  SELECT a\n   FROM unnest(ARRAY[ROW(1, 'p'::text)::c]) unnest(a, b);
+v9 |  SELECT a\n   FROM t\n  WHERE (EXISTS ( SELECT\n           FROM fs() f(a, b)\n          WHERE (f.a = t.a)));
+w1 |  SELECT j.a,\n    j.cc\n   FROM (ft() x(a, bb)\n     CROSS JOIN u) j(a, cc, i);
+w2 |  SELECT a,\n    ( SELECT max(fs.b) AS max\n           FROM fs() fs(a, b)\n          WHERE (fs.a = z.a)) AS max\n   FROM ( SELECT ft.a\n           FROM ft() ft(a, b)) z;
+w3 |  WITH k AS (\n         SELECT fs.b\n           FROM fs() fs(a, b)\n        )\n SELECT b\n   FROM k;
+w4 |  SELECT a\n   FROM fs() x(a, b);
+
+# A type does not change under what reads the attribute.
+
+statement error 0A000 cannot alter type "c" because rule _RETURN on view v8 uses it
+ALTER TYPE c ALTER ATTRIBUTE a TYPE bigint
+
+statement error 0A000 cannot alter type of a column used by a view or rule
+ALTER TABLE t ALTER a TYPE bigint
+
+# The names go round.
+
+statement ok
+ALTER TYPE c RENAME ATTRIBUTE a TO z
+
+statement ok
+ALTER TYPE c RENAME ATTRIBUTE b TO a
+
+statement ok
+ALTER TABLE t RENAME a TO z
+
+statement ok
+ALTER TABLE t RENAME b TO a
+
+query
+SELECT relname, pg_get_viewdef(oid) FROM pg_class WHERE relname ~ '^[vw][0-9]$' ORDER BY 1
+----
+relname:name | pg_get_viewdef:text
+v1 |  SELECT a\n   FROM fc() fc(a, b);
+v2 |  SELECT a,\n    b\n   FROM fs() fs(a, b);
+v3 |  SELECT a\n   FROM ft() ft(a, b);
+v4 |  SELECT x.a,\n    y.a AS a2\n   FROM (fc() x(a, b)\n     JOIN fs() y(a, b) USING (a));
+v5 |  SELECT q\n   FROM fs() q(q, b);
+v6 |  SELECT x.*::c AS x\n   FROM fs() x(a, b);
+v7 |  SELECT i,\n    j,\n    k\n   FROM fs() WITH ORDINALITY x(i, j, k);
+v8 |  SELECT a\n   FROM unnest(ARRAY[ROW(1, 'p'::text)::c]) unnest(a, b);
+v9 |  SELECT z AS a\n   FROM t\n  WHERE (EXISTS ( SELECT\n           FROM fs() f(a, b)\n          WHERE (f.a = t.z)));
+w1 |  SELECT j.a,\n    j.cc\n   FROM (ft() x(a, bb)\n     CROSS JOIN u) j(a, cc, i);
+w2 |  SELECT a,\n    ( SELECT max(fs.b) AS max\n           FROM fs() fs(a, b)\n          WHERE (fs.a = z.a)) AS max\n   FROM ( SELECT ft.a\n           FROM ft() ft(a, b)) z;
+w3 |  WITH k AS (\n         SELECT fs.b\n           FROM fs() fs(a, b)\n        )\n SELECT b\n   FROM k;
+w4 |  SELECT a\n   FROM fs() x(a, b);
+
+query
+SELECT pg_get_function_sqlbody('body'::regproc)
+----
+pg_get_function_sqlbody:text
+BEGIN ATOMIC\n SELECT fs.a\n    FROM fs() fs(a, b);\nEND
+
+query
+SELECT pg_get_expr(polqual, polrelid) FROM pg_policy WHERE polname = 'p'
+----
+pg_get_expr:text
+(EXISTS ( SELECT\n   FROM fs() fs(a, b)\n  WHERE (fs.a = u.i)))
+
+query
+SELECT pg_get_ruledef(oid) FROM pg_rewrite WHERE rulename = 'r'
+----
+pg_get_ruledef:text
+CREATE RULE r AS\n    ON DELETE TO public.u DO  SELECT fs.a\n   FROM fs() fs(a, b);
+
+query
+SELECT * FROM v1
+----
+a:int4
+1
+
+query
+SELECT * FROM v2
+----
+a:int4 | b:text
+1 | p
+3 | q
+
+query
+SELECT * FROM v3
+----
+a:int4
+1
+2
+
+query
+SELECT * FROM v4
+----
+a:int4 | a2:int4
+1 | 1
+
+query
+SELECT * FROM v5
+----
+q:int4
+1
+3
+
+query
+SELECT * FROM v6
+----
+x:c
+(1,p)
+(3,q)
+
+query
+SELECT * FROM v7
+----
+i:int4 | j:text | k:int8
+1 | p | 1
+3 | q | 2
+
+query
+SELECT * FROM v8
+----
+a:int4
+1
+
+query
+SELECT * FROM v9
+----
+a:int4
+1
+
+query
+SELECT * FROM w2 ORDER BY 1
+----
+a:int4 | max:text
+1 | p
+2 | NULL
+
+query
+SELECT * FROM w3
+----
+b:text
+p
+q
+
+query
+SELECT * FROM w4
+----
+a:int4
+1
+3
+
+query
+SELECT * FROM body()
+----
+body:int4
+1
+3
+
+# What reads them is known.
+
+query
+SELECT pg_describe_object(classid, objid, objsubid) AS o, pg_describe_object(refclassid, refobjid, refobjsubid) FROM pg_depend WHERE deptype = 'n' AND refobjsubid > 0 AND refobjid IN ('c'::regclass, 't'::regclass) AND classid IN ('pg_rewrite'::regclass, 'pg_proc'::regclass, 'pg_policy'::regclass) ORDER BY 1, 2
+----
+o:text | pg_describe_object:text
+function body() | column z of composite type c
+policy p on table u | column z of composite type c
+rule _RETURN on view v1 | column z of composite type c
+rule _RETURN on view v2 | column a of composite type c
+rule _RETURN on view v2 | column z of composite type c
+rule _RETURN on view v3 | column z of table t
+rule _RETURN on view v4 | column z of composite type c
+rule _RETURN on view v5 | column z of composite type c
+rule _RETURN on view v7 | column a of composite type c
+rule _RETURN on view v7 | column z of composite type c
+rule _RETURN on view v8 | column z of composite type c
+rule _RETURN on view v9 | column z of composite type c
+rule _RETURN on view v9 | column z of table t
+rule _RETURN on view w1 | column a of table t
+rule _RETURN on view w1 | column z of table t
+rule _RETURN on view w2 | column a of composite type c
+rule _RETURN on view w2 | column z of composite type c
+rule _RETURN on view w2 | column z of table t
+rule _RETURN on view w3 | column a of composite type c
+rule _RETURN on view w4 | column z of composite type c
+rule r on table u | column z of composite type c
+
+statement error 2BP01 cannot drop column z of composite type c because other objects depend on it
+ALTER TYPE c DROP ATTRIBUTE z
+
+statement error 2BP01 cannot drop column a of composite type c because other objects depend on it
+ALTER TYPE c DROP ATTRIBUTE a
+
+statement error 2BP01 cannot drop column a of table t because other objects depend on it
+ALTER TABLE t DROP COLUMN a
+
+statement ok
+ALTER TYPE c DROP ATTRIBUTE a CASCADE
+
+# The function still returns a value for it.
+
+statement error 42P13 return type mismatch in function declared to return c
+SELECT * FROM fs()
+
+query
+SELECT relname, pg_get_viewdef(oid) FROM pg_class WHERE relname ~ '^[vw][0-9]$' ORDER BY 1
+----
+relname:name | pg_get_viewdef:text
+v1 |  SELECT a\n   FROM fc() fc(a);
+v3 |  SELECT a\n   FROM ft() ft(a, b);
+v4 |  SELECT x.a,\n    y.a AS a2\n   FROM (fc() x(a)\n     JOIN fs() y(a) USING (a));
+v5 |  SELECT q\n   FROM fs() q(q);
+v6 |  SELECT x.*::c AS x\n   FROM fs() x(a);
+v8 |  SELECT a\n   FROM unnest(ARRAY[ROW(1)::c]) unnest(a);
+v9 |  SELECT z AS a\n   FROM t\n  WHERE (EXISTS ( SELECT\n           FROM fs() f(a)\n          WHERE (f.a = t.z)));
+w1 |  SELECT j.a,\n    j.cc\n   FROM (ft() x(a, bb)\n     CROSS JOIN u) j(a, cc, i);
+w4 |  SELECT a\n   FROM fs() x(a);
+
+statement ok
+ALTER TYPE c ADD ATTRIBUTE a text
+
+query
+SELECT relname, pg_get_viewdef(oid) FROM pg_class WHERE relname ~ '^[vw][0-9]$' ORDER BY 1
+----
+relname:name | pg_get_viewdef:text
+v1 |  SELECT a\n   FROM fc() fc(a);
+v3 |  SELECT a\n   FROM ft() ft(a, b);
+v4 |  SELECT x.a,\n    y.a AS a2\n   FROM (fc() x(a)\n     JOIN fs() y(a) USING (a));
+v5 |  SELECT q\n   FROM fs() q(q);
+v6 |  SELECT x.*::c AS x\n   FROM fs() x(a);
+v8 |  SELECT a\n   FROM unnest(ARRAY[ROW(1, NULL)::c]) unnest(a);
+v9 |  SELECT z AS a\n   FROM t\n  WHERE (EXISTS ( SELECT\n           FROM fs() f(a)\n          WHERE (f.a = t.z)));
+w1 |  SELECT j.a,\n    j.cc\n   FROM (ft() x(a, bb)\n     CROSS JOIN u) j(a, cc, i);
+w4 |  SELECT a\n   FROM fs() x(a);
+
+statement ok
+ALTER TYPE c DROP ATTRIBUTE z CASCADE
+
+query
+SELECT count(*) FROM pg_proc WHERE proname = 'body'
+----
+count:int8
+0
+
+query
+SELECT count(*) FROM pg_policy WHERE polname = 'p'
+----
+count:int8
+0
+
+query
+SELECT count(*) FROM pg_rewrite WHERE rulename = 'r'
+----
+count:int8
+0

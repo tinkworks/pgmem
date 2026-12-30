@@ -5,7 +5,8 @@ use crate::in_clause;
 use crate::query::{lower_query, lower_table_with_joins};
 use crate::{ident, object_name, unsupported};
 use pgmem_ir::{
-    Assignment, ConflictAction, ConflictTarget, Delete, Insert, InsertSource, ObjectName, OnConflict, SelectItem, SetExpr, TableRef, Update,
+    Assignment, ConflictAction, ConflictTarget, Delete, Expr, Insert, InsertSource, ObjectName, OnConflict, SelectItem, SetExpr, TableRef,
+    Update,
 };
 use pgmem_types::{SqlError, SqlResult};
 use sqlparser::ast as sq;
@@ -34,11 +35,22 @@ fn lower_assignments(items: Vec<sq::Assignment>) -> SqlResult<Vec<Assignment>> {
     items
         .into_iter()
         .map(|a| {
-            let columns = match a.target {
-                sq::AssignmentTarget::ColumnName(n) => vec![column_target(&n)?],
-                sq::AssignmentTarget::Tuple(names) => names.iter().map(column_target).collect::<SqlResult<Vec<_>>>()?,
+            let (columns, list) = match a.target {
+                sq::AssignmentTarget::ColumnName(n) => (vec![column_target(&n)?], false),
+                sq::AssignmentTarget::Tuple(names) => (names.iter().map(column_target).collect::<SqlResult<Vec<_>>>()?, true),
             };
-            Ok(Assignment { columns, value: in_clause("UPDATE", || lower_expr(a.value))? })
+            let mut value = in_clause("UPDATE", || lower_expr(a.value))?;
+            let mut parenthesized = list && columns.len() == 1;
+            // `SET (a) = ROW(x)` is `SET a = x`; `SET a = ROW(x)` stores the row.
+            if parenthesized
+                && let Expr::Row(items) = &mut value
+                && items.len() == 1
+                && let Some(item) = items.pop()
+            {
+                value = item;
+                parenthesized = false;
+            }
+            Ok(Assignment { columns, value, parenthesized })
         })
         .collect()
 }
@@ -146,7 +158,8 @@ fn target_table(t: sq::TableWithJoins) -> SqlResult<(ObjectName, Option<String>,
         return Err(unsupported("joins in the UPDATE/DELETE target"));
     }
     match lower_table_with_joins(t)? {
-        TableRef::Table { name, alias, only } => {
+        TableRef::Table { sample: Some(_), .. } => Err(SqlError::syntax("syntax error at or near \"TABLESAMPLE\"")),
+        TableRef::Table { name, alias, only, .. } => {
             if alias.as_ref().is_some_and(|a| !a.columns.is_empty()) {
                 return Err(SqlError::syntax("column aliases are not allowed here"));
             }
@@ -190,8 +203,9 @@ pub(crate) fn lower_delete(d: sq::Delete) -> SqlResult<Delete> {
     if d.limit.is_some() {
         return Err(SqlError::syntax("syntax error at or near \"LIMIT\""));
     }
-    if !d.tables.is_empty() {
-        return Err(unsupported("this DELETE syntax"));
+    // MySQL's `DELETE t FROM ...`.
+    if let Some(table) = d.tables.first() {
+        return Err(crate::name_start(table).map_or_else(|| unsupported("this DELETE syntax"), crate::syntax_error_at));
     }
     let mut from = match d.from {
         sq::FromTable::WithFromKeyword(items) | sq::FromTable::WithoutKeyword(items) => items,
@@ -222,7 +236,7 @@ pub(crate) const MERGE_DEFAULT_VALUES: &str = "__pgmem_default_values";
 pub(crate) fn lower_merge(m: sq::Merge) -> SqlResult<pgmem_ir::Merge> {
     use pgmem_ir::{MergeAction, MergeMatch, MergeWhen};
     let (table, alias, only) = match crate::query::lower_table_factor(m.table)? {
-        TableRef::Table { name, alias, only } => (name, alias.map(|a| a.name), only),
+        TableRef::Table { name, alias, only, sample: None } => (name, alias.map(|a| a.name), only),
         _ => return Err(unsupported("this MERGE target")),
     };
     let source = crate::query::lower_table_factor(m.source)?;

@@ -5,6 +5,7 @@
 use super::{Catalog, ColumnDef, Constraint, ConstraintKind, FunctionDef, IndexDef, PartitionKeyPart, PolicyDef, QualName, RuleDef};
 use super::{StatisticsDef, TableDef, TriggerDef, TypeDef, TypeDefKind, ViewDef};
 use pgmem_ir::{Expr, Leaf, ObjectName, Query};
+use pgmem_types::context::Pins;
 use std::sync::Arc;
 
 /// An old name and the new one.
@@ -52,6 +53,73 @@ impl Catalog {
         });
     }
 
+    /// `ALTER SCHEMA old RENAME TO new`: the schema of every qualified type, collation, relation and
+    /// function name, and the stored search paths.
+    pub fn rewrite_schema_refs(&mut self, old: &str, new: &str) {
+        self.rewrite_names(&mut |leaf| match leaf {
+            Leaf::Type(ty) if ty.schema.as_deref() == Some(old) => ty.schema = Some(new.to_owned()),
+            Leaf::Collation(name) | Leaf::Relation(name) | Leaf::Target(name) | Leaf::Function(name, _) if name.schema() == Some(old) => {
+                new.clone_into(&mut name.0[0]);
+            }
+            _ => {}
+        });
+        let replace = |path: &mut Vec<String>| -> bool {
+            let mut changed = false;
+            for s in path.iter_mut().filter(|s| *s == old) {
+                new.clone_into(s);
+                changed = true;
+            }
+            changed
+        };
+        let snapshot = self.clone();
+        for t in snapshot.tables() {
+            let mut def = (**t).clone();
+            if def.matview.as_mut().is_some_and(|mv| replace(&mut mv.search_path)) {
+                let key = def.qualified();
+                self.replace_table(&key, def);
+            }
+        }
+        for v in snapshot.views() {
+            let mut def = (**v).clone();
+            if replace(&mut def.search_path) {
+                self.replace_view(&QualName::new(&def.schema, &def.name), def);
+            }
+        }
+        for f in snapshot.functions() {
+            let mut def = (**f).clone();
+            if def.sql_body.as_mut().is_some_and(|b| replace(&mut Arc::make_mut(b).search_path)) {
+                self.put_function(def);
+            }
+        }
+        let pinned = |pins: &mut Arc<Pins>| {
+            let names = |pins: &Pins| pins.relations.iter().chain(&pins.functions).any(|(n, _)| n.len() > 1 && n[0] == old);
+            if names(pins) {
+                let pins = Arc::make_mut(pins);
+                for (name, _) in pins.relations.iter_mut().chain(&mut pins.functions).filter(|(n, _)| n.len() > 1 && n[0] == old) {
+                    new.clone_into(&mut name[0]);
+                }
+            }
+        };
+        for p in snapshot.policies() {
+            let mut def = (**p).clone();
+            for e in def.exprs_mut() {
+                replace(&mut e.search_path);
+                pinned(&mut e.pins);
+            }
+            if def != **p {
+                self.put_policy(def);
+            }
+        }
+        for r in snapshot.rules() {
+            let mut def = (**r).clone();
+            replace(&mut def.search_path);
+            pinned(&mut def.pins);
+            if def != **r {
+                self.put_rule(def);
+            }
+        }
+    }
+
     /// Visits the names in every stored expression, and stores the definitions `f` changed.
     pub fn rewrite_names(&mut self, f: &mut dyn FnMut(Leaf)) {
         let snapshot = self.clone();
@@ -91,7 +159,7 @@ fn visit_query_names(q: &mut Query, f: &mut dyn FnMut(Leaf)) {
 }
 
 fn rewrite_column_names(col: &mut ColumnDef, f: &mut dyn FnMut(Leaf)) {
-    if let Some(e) = &mut col.default {
+    for e in col.default.iter_mut().chain(&mut col.own_default) {
         visit_expr_names(e, f);
     }
     if let Some(e) = &mut col.generated {

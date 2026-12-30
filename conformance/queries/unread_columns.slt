@@ -1,0 +1,857 @@
+# What of a subquery is planned when nothing reads it, seen through constants that fail.
+
+statement ok
+CREATE TABLE t (id int, name text)
+
+statement ok
+CREATE TABLE r (id int, name text)
+
+statement ok
+INSERT INTO r VALUES (0,'a')
+
+statement ok
+CREATE VIEW vb WITH (security_barrier) AS SELECT id, 0 AS z FROM r
+
+statement ok
+CREATE VIEW vbv WITH (security_barrier) AS VALUES (0)
+
+statement ok
+CREATE VIEW vp AS SELECT id, 0 AS z FROM r
+
+statement ok
+CREATE VIEW vbf WITH (security_barrier=false) AS SELECT id, 0 AS z FROM r
+
+statement ok
+CREATE FUNCTION sfv() RETURNS int LANGUAGE plpgsql STABLE AS 'begin return 1; end'
+
+statement ok
+CREATE FUNCTION vfv() RETURNS int LANGUAGE plpgsql VOLATILE AS 'begin return 1; end'
+
+statement ok
+CREATE SEQUENCE sq
+
+statement ok
+CREATE TABLE m (g int, v int)
+
+statement ok
+INSERT INTO m VALUES (1,10),(1,20),(2,5),(3,null)
+
+statement ok
+CREATE VIEW mb WITH (security_barrier) AS SELECT g, sum(v) AS s, count(*) AS n, 0 AS z FROM m GROUP BY g
+
+statement ok
+CREATE VIEW ub WITH (security_barrier) AS SELECT DISTINCT g FROM m
+
+# An aggregate, a window function or a subquery in a column nothing reads is not planned.
+query rowsort
+SELECT id FROM (SELECT id, (SELECT 1/0) AS x FROM t) q
+----
+id:int4
+
+query rowsort
+SELECT id FROM (SELECT id, (SELECT 1/0) AS x FROM r) q
+----
+id:int4
+0
+
+statement error 22012 division by zero
+SELECT id FROM (SELECT id, (SELECT random() + 1/0) AS x FROM t) q
+
+query rowsort
+SELECT id FROM (SELECT id, sum(1/0) OVER () AS s FROM t) q
+----
+id:int4
+
+query rowsort
+SELECT id FROM (SELECT id, sum(1/0) OVER () AS s FROM r) q
+----
+id:int4
+0
+
+statement error 22012 division by zero
+SELECT id FROM (SELECT id, sum(id) OVER (ORDER BY 1/0) AS s FROM t) q
+
+statement error 22012 division by zero
+SELECT id FROM (SELECT id, sum(id) OVER (ORDER BY id + 1/0) AS s FROM t) q
+
+statement error 22012 division by zero
+SELECT id FROM (SELECT id, sum(id) OVER (PARTITION BY id + 1/0) AS s FROM t) q
+
+statement error 22012 division by zero
+SELECT id FROM (SELECT id, sum(id) OVER (ROWS 1/0 PRECEDING) AS s FROM t) q
+
+query rowsort
+SELECT id FROM (SELECT id, sum(id) OVER (ROWS -1 PRECEDING) AS s FROM r) q
+----
+id:int4
+0
+
+statement error 22012 division by zero
+SELECT id FROM (SELECT id, sum(random() + 1/0) AS s FROM t GROUP BY id) q
+
+statement error 22012 division by zero
+SELECT id FROM (SELECT id, sum(random()) + sum(1/0) AS s FROM t GROUP BY id) q
+
+statement error 22012 division by zero
+SELECT id FROM (SELECT id, sum(random()) OVER () + sum(1/0) OVER () AS s FROM t) q
+
+query rowsort
+SELECT id FROM (SELECT id, sum(random()) AS a, sum(1/0) AS s FROM t GROUP BY id) q
+----
+id:int4
+
+statement error 22012 division by zero
+SELECT id FROM (SELECT id, sum(1/0) AS s FROM t GROUP BY id HAVING sum(1/0) > 0) q
+
+statement error 22012 division by zero
+SELECT id FROM (SELECT id, sum(1/0) AS s FROM t GROUP BY id ORDER BY sum(1/0)) q
+
+query rowsort
+SELECT id FROM (SELECT id, sum(1/0) AS s FROM t GROUP BY id ORDER BY id) q
+----
+id:int4
+
+query rowsort
+SELECT id FROM (SELECT id, sum(1/0) AS s FROM t GROUP BY id ORDER BY id LIMIT 1) q
+----
+id:int4
+
+statement error 22012 division by zero
+SELECT id FROM (SELECT DISTINCT id, sum(1/0) AS s FROM t GROUP BY id) q
+
+query rowsort
+SELECT id FROM (SELECT DISTINCT ON (id) id, sum(1/0) AS s FROM t GROUP BY id) q
+----
+id:int4
+
+query rowsort
+SELECT id FROM (SELECT DISTINCT ON (id) id, 1/0 AS s FROM t) q
+----
+id:int4
+
+query rowsort
+SELECT id FROM (SELECT id, sum(1/0) AS s, row_number() OVER () AS n FROM t GROUP BY id) q
+----
+id:int4
+
+query rowsort
+SELECT id, n FROM (SELECT id, sum(1/0) AS s, row_number() OVER () AS n FROM t GROUP BY id) q
+----
+id:int4 | n:int8
+
+statement error 22012 division by zero
+SELECT id, n FROM (SELECT id, sum(1/0) AS s, row_number() OVER (ORDER BY sum(1/0)) AS n FROM t GROUP BY id) q
+
+query rowsort
+SELECT id FROM (SELECT id, sum(sum(1/0)) OVER () AS s FROM t GROUP BY id) q
+----
+id:int4
+
+query rowsort
+SELECT id FROM (SELECT id, sum(1/0) AS s, generate_series(1, 2) AS g FROM t GROUP BY id) q
+----
+id:int4
+
+query rowsort
+SELECT id FROM (SELECT id, 1/0 AS s, generate_series(1, 2) AS g FROM t) q
+----
+id:int4
+
+statement error 22012 division by zero
+SELECT id FROM (SELECT id, generate_series(1, 1/0) AS g FROM t) q
+
+query rowsort
+SELECT id FROM (SELECT id, sum(1/0) FILTER (WHERE id > 1/0) AS s FROM t GROUP BY id) q
+----
+id:int4
+
+query rowsort
+SELECT id FROM (SELECT id, sum(1/0) AS s FROM t GROUP BY GROUPING SETS ((id), ())) q
+----
+id:int4
+NULL
+
+statement error 22012 division by zero
+SELECT id FROM (SELECT id, sum(1/0) AS s FROM t GROUP BY id UNION ALL SELECT 1, 2) q
+
+query rowsort
+SELECT n FROM (SELECT count(*) AS n, sum(1/0) AS s FROM r) q
+----
+n:int8
+1
+
+query rowsort
+SELECT count(*) FROM (SELECT count(*) AS n, sum(1/0) AS s FROM r) q
+----
+count:int8
+1
+
+query rowsort
+SELECT g, b FROM (SELECT g, sum(v) AS a, max(v) AS b, min(v) AS c FROM m GROUP BY g) q ORDER BY g
+----
+g:int4 | b:int4
+1 | 20
+2 | 5
+3 | NULL
+
+query rowsort
+SELECT c FROM (SELECT g, sum(v) AS a, max(v) AS b, min(v) AS c FROM m GROUP BY g HAVING count(*) > 1) q
+----
+c:int4
+10
+
+statement error 22012 division by zero
+SELECT b FROM (SELECT count(*) AS a, max(v) AS b FROM m HAVING sum(1/0) > 0) q
+
+query rowsort
+SELECT g, r FROM (SELECT g, v, sum(v) OVER (PARTITION BY g) AS s, row_number() OVER (ORDER BY v, g) AS r, lag(v) OVER (ORDER BY g, v) AS l FROM m) q ORDER BY r
+----
+g:int4 | r:int8
+2 | 1
+1 | 2
+1 | 3
+3 | 4
+
+query rowsort
+SELECT l FROM (SELECT g, v, sum(v) OVER (PARTITION BY g) AS s, lag(v) OVER (ORDER BY g, v) AS l FROM m) q ORDER BY l
+----
+l:int4
+5
+10
+20
+NULL
+
+query rowsort
+SELECT s FROM (SELECT g, sum(v) OVER (ORDER BY g, v ROWS 1 PRECEDING) AS s, sum(v) OVER (ORDER BY g RANGE 1 PRECEDING) AS t FROM m) q ORDER BY s
+----
+s:int8
+5
+10
+25
+30
+
+query rowsort
+SELECT t FROM (SELECT g, sum(v) OVER (ORDER BY g, v ROWS 1 PRECEDING) AS s, sum(v) OVER (ORDER BY g RANGE 1 PRECEDING) AS t FROM m) q ORDER BY t
+----
+t:int8
+5
+30
+30
+35
+
+query rowsort
+SELECT x FROM (SELECT g, max(sum(v)) OVER () AS x, sum(1/0) AS y, avg(v) AS w FROM m GROUP BY g) q ORDER BY x
+----
+x:int8
+30
+30
+30
+
+query rowsort
+SELECT g, s2 FROM (SELECT g, generate_series(1, g) AS s1, sum(v) AS w, generate_series(1, 2) AS s2 FROM m GROUP BY g) q ORDER BY 1, 2
+----
+g:int4 | s2:int4
+1 | 1
+1 | 2
+2 | 1
+2 | 2
+3 | 1
+3 | 2
+3 | NULL
+
+query rowsort
+SELECT g FROM (SELECT g, grouping(g) AS gr, sum(v) AS s FROM m GROUP BY ROLLUP (g)) q ORDER BY g
+----
+g:int4
+1
+2
+3
+NULL
+
+query rowsort
+SELECT gr FROM (SELECT g, grouping(g) AS gr, sum(v) AS s FROM m GROUP BY ROLLUP (g)) q ORDER BY gr
+----
+gr:int4
+0
+0
+0
+1
+
+statement error 22012 division by zero
+SELECT id FROM r WHERE id IN (SELECT 1/0 FROM t)
+
+query rowsort
+SELECT id FROM (SELECT id, ARRAY(SELECT 1/0) AS x FROM t) q
+----
+id:int4
+
+query rowsort
+SELECT id FROM (SELECT id, id IN (SELECT 1/0) AS x FROM t) q
+----
+id:int4
+
+query rowsort
+SELECT id FROM (SELECT id, (SELECT 1/0 FROM m WHERE m.g = r.id LIMIT 1) AS x FROM r) q
+----
+id:int4
+0
+
+statement error 22012 division by zero
+SELECT id FROM (SELECT id, (SELECT vfv() + 1/0) AS x FROM t) q
+
+query rowsort
+SELECT id FROM (SELECT id, (SELECT sfv() + 1/0) AS x FROM t) q
+----
+id:int4
+
+query rowsort
+SELECT q.g FROM (SELECT g, sum(1/0) AS s FROM t, m GROUP BY g) q JOIN r ON r.id = q.g
+----
+g:int4
+
+statement error 22012 division by zero
+SELECT q.g FROM (SELECT g, sum(1/0) AS s FROM t, m GROUP BY g) q JOIN r ON r.id = q.s
+
+statement error 22012 division by zero
+SELECT q FROM (SELECT g, sum(1/0) AS s FROM t, m GROUP BY g) q
+
+query rowsort
+SELECT id FROM (SELECT id, percentile_cont(1/0) WITHIN GROUP (ORDER BY id) AS s FROM t GROUP BY id) q
+----
+id:int4
+
+query rowsort
+SELECT id FROM (SELECT id, count(DISTINCT id + 1/0) AS s FROM t GROUP BY id) q
+----
+id:int4
+
+query rowsort
+SELECT id FROM (SELECT id, sum(id ORDER BY 1/0) AS s FROM t GROUP BY id) q
+----
+id:int4
+
+statement error 22012 division by zero
+SELECT id FROM (SELECT id, sum(id) FILTER (WHERE random() > 1/0) AS s FROM t GROUP BY id) q
+
+query rowsort
+SELECT id FROM (SELECT id, ntile(1/0) OVER w AS s, sum(id) OVER w AS k FROM t WINDOW w AS (ORDER BY id)) q
+----
+id:int4
+
+query rowsort
+SELECT id, k FROM (SELECT id, ntile(1/0) OVER w AS s, sum(id) OVER w AS k FROM t WINDOW w AS (ORDER BY id)) q
+----
+id:int4 | k:int8
+
+statement error 22012 division by zero
+SELECT id FROM (SELECT id, sum(id) OVER (ORDER BY id RANGE BETWEEN 1/0 PRECEDING AND CURRENT ROW) AS s FROM t) q
+
+query rowsort
+SELECT id FROM (SELECT id, sum(id) OVER (ORDER BY id RANGE BETWEEN -1 PRECEDING AND CURRENT ROW) AS s FROM r) q
+----
+id:int4
+0
+
+statement error 22012 division by zero
+SELECT id FROM (SELECT id, rank() OVER (ORDER BY sum(1/0)) AS s FROM t GROUP BY id) q
+
+statement error 22012 division by zero
+SELECT id FROM (SELECT id, generate_series(1, 2) + 1/0 AS s FROM t) q
+
+statement error 22012 division by zero
+SELECT id FROM (SELECT id, generate_series(1, 2) + 1/0 AS s FROM r) q
+
+statement error 22012 division by zero
+SELECT id FROM (SELECT DISTINCT ON (id, 1/0) id FROM t) q
+
+query rowsort
+SELECT id FROM (SELECT DISTINCT ON (id) id, name, 1/0 AS s FROM r ORDER BY id, name) q
+----
+id:int4
+0
+
+statement error 22012 division by zero
+SELECT id FROM (SELECT DISTINCT ON (id) id, 1/0 AS s FROM r ORDER BY id, 1/0) q
+
+statement error 22012 division by zero
+SELECT id FROM (SELECT DISTINCT id, 1/0 AS s FROM t) q
+
+statement error 22012 division by zero
+SELECT id FROM (SELECT DISTINCT id, 1/0 AS s FROM t ORDER BY id) q
+
+query rowsort
+SELECT id FROM (SELECT id, sum(sfv() / 0) AS s FROM t GROUP BY id) q
+----
+id:int4
+
+query rowsort
+SELECT 1 FROM (SELECT sum(1/0) FROM r) q
+----
+?column?:int4
+1
+
+query rowsort
+SELECT 1 FROM (SELECT sum(1/0) FROM r GROUP BY id) q
+----
+?column?:int4
+1
+
+query rowsort
+SELECT x FROM (SELECT count(*) + sum(1/0) AS y, 5 AS x FROM r) q
+----
+x:int4
+5
+
+query rowsort
+SELECT id, (SELECT max(g) FROM m WHERE g = q.id) FROM (SELECT id, 1/0 AS x FROM t) q
+----
+id:int4 | max:int4
+
+query rowsort
+SELECT id, (SELECT max(g) FROM m WHERE g > q.id) AS y FROM (SELECT id, 1 AS x, name FROM r) q
+----
+id:int4 | y:int4
+0 | 3
+
+query rowsort
+SELECT q FROM (SELECT id, id + 2 AS x FROM r) q
+----
+q:record
+(0,2)
+
+query rowsort
+SELECT (SELECT row_to_json(q)) FROM (SELECT id, id + 2 AS x FROM r) q
+----
+row_to_json:json
+{"id":0,"x":2}
+
+# EXISTS drops the select list, DISTINCT and ORDER BY of a simple subquery only.
+query rowsort
+SELECT EXISTS (SELECT DISTINCT 1/0 FROM t)
+----
+exists:bool
+f
+
+query rowsort
+SELECT EXISTS (SELECT DISTINCT 1/0 FROM r)
+----
+exists:bool
+t
+
+query rowsort
+SELECT EXISTS (SELECT DISTINCT id, 1/0 FROM r ORDER BY 1/0, id)
+----
+exists:bool
+t
+
+query rowsort
+SELECT EXISTS (SELECT DISTINCT 1/0 + r.id FROM t) FROM r
+----
+exists:bool
+f
+
+query rowsort
+SELECT EXISTS (SELECT 1/0 + r.id FROM t) FROM r
+----
+exists:bool
+f
+
+statement error 22012 division by zero
+SELECT EXISTS (SELECT DISTINCT sum(1/0) FROM t)
+
+statement error 22012 division by zero
+SELECT EXISTS (SELECT sum(1/0) FROM t)
+
+statement error 22012 division by zero
+SELECT EXISTS (SELECT sum(1/0) FROM r GROUP BY id)
+
+statement error 22012 division by zero
+SELECT EXISTS (SELECT sum(1/0) OVER () FROM t)
+
+statement error 22012 division by zero
+SELECT EXISTS (SELECT 1/0 FROM t OFFSET 0)
+
+statement error 22012 division by zero
+SELECT EXISTS (SELECT DISTINCT 1/0 FROM t OFFSET 0)
+
+query rowsort
+SELECT EXISTS (SELECT DISTINCT 1/0 FROM t LIMIT 1)
+----
+exists:bool
+f
+
+statement error 22012 division by zero
+SELECT EXISTS (SELECT DISTINCT 1/0 FROM t LIMIT 0)
+
+query rowsort
+SELECT EXISTS (SELECT DISTINCT ON (id) 1/0 FROM t)
+----
+exists:bool
+f
+
+statement error 22012 division by zero
+SELECT EXISTS (SELECT DISTINCT 1/0, generate_series(1, 2) FROM t)
+
+statement error 22012 division by zero
+SELECT EXISTS (SELECT 1/0, generate_series(1, 2) FROM t)
+
+statement error 22012 division by zero
+SELECT EXISTS (SELECT 1/0 UNION ALL SELECT 1)
+
+query rowsort
+SELECT EXISTS (SELECT DISTINCT r.id, 1/0 FROM t) FROM r
+----
+exists:bool
+f
+
+query rowsort
+SELECT EXISTS (WITH c AS (SELECT 1 AS n) SELECT DISTINCT 1/0 + r.id FROM c, t) FROM r
+----
+exists:bool
+f
+
+query rowsort
+SELECT EXISTS (WITH c AS (SELECT 1 AS n) SELECT 1/0 FROM c, t)
+----
+exists:bool
+f
+
+query rowsort
+SELECT EXISTS (SELECT DISTINCT r.id FROM m WHERE m.g = r.id + 1) FROM r
+----
+exists:bool
+t
+
+query rowsort
+SELECT EXISTS (SELECT r.id FROM m WHERE m.g = r.id + 1 ORDER BY r.id, 1/0) FROM r
+----
+exists:bool
+t
+
+query rowsort
+SELECT EXISTS (SELECT 1/0 + r.id FROM t GROUP BY r.id) FROM r
+----
+exists:bool
+f
+
+query rowsort
+SELECT EXISTS (SELECT m.g + r.id FROM m GROUP BY m.g HAVING m.g > 5) FROM r
+----
+exists:bool
+f
+
+statement error 22012 division by zero
+SELECT EXISTS (SELECT 1/0 FROM t FOR UPDATE)
+
+query rowsort
+SELECT EXISTS (SELECT count(*) FROM t OFFSET 1)
+----
+exists:bool
+f
+
+query rowsort
+SELECT NOT EXISTS (SELECT DISTINCT v + r.id FROM m LIMIT 1) AS x FROM r
+----
+x:bool
+f
+
+query rowsort
+SELECT id FROM r WHERE EXISTS (SELECT DISTINCT r.id, 1/0 FROM t)
+----
+id:int4
+
+query rowsort
+SELECT id FROM r WHERE NOT EXISTS (SELECT DISTINCT r.id, 1/0 FROM t)
+----
+id:int4
+0
+
+query rowsort
+SELECT id FROM (SELECT id, EXISTS (SELECT 1/0 OFFSET 0) AS x FROM t) q
+----
+id:int4
+
+query rowsort
+SELECT id FROM (SELECT id, id + 7 AS x FROM r) q WHERE EXISTS (SELECT 1 FROM m WHERE EXISTS (SELECT 1 FROM m n WHERE n.g + 6 = q.x + m.g - 1))
+----
+id:int4
+0
+
+# WITH queries: a read in a column that is left out still counts for whether the query is inlined.
+query rowsort
+WITH q AS (SELECT id, sum(1/0) AS s FROM t GROUP BY id) SELECT id FROM q
+----
+id:int4
+
+query rowsort
+WITH q AS (SELECT id, sum(1/0) AS s FROM r GROUP BY id) SELECT id FROM q
+----
+id:int4
+0
+
+query rowsort
+WITH c AS (SELECT 1/0 AS n) SELECT id FROM (SELECT id, (SELECT n FROM c) AS x FROM t) q
+----
+id:int4
+
+query rowsort
+WITH c AS (SELECT 1 AS n) SELECT id FROM (SELECT id, (SELECT n FROM c) AS x FROM r) q
+----
+id:int4
+0
+
+query rowsort
+WITH c AS (SELECT 2 AS n) SELECT id, y FROM (SELECT id, (SELECT n FROM c) AS x, sum(id) OVER () AS y FROM r) q
+----
+id:int4 | y:int8
+0 | 0
+
+query rowsort
+WITH c AS (SELECT 2 AS n) SELECT id FROM (SELECT id, sum((SELECT n FROM c)) AS y FROM r GROUP BY id) q
+----
+id:int4
+0
+
+statement error 22012 division by zero
+WITH c AS MATERIALIZED (SELECT 1/0 AS n) SELECT id FROM (SELECT id, sum((SELECT n FROM c)) AS y FROM r GROUP BY id) q
+
+query rowsort
+WITH c AS (SELECT g, sum(v) AS s, 1/0 AS x FROM m GROUP BY g) SELECT g, s FROM c ORDER BY g
+----
+g:int4 | s:int8
+1 | 30
+2 | 5
+3 | NULL
+
+statement error 22012 division by zero
+WITH c AS (SELECT g, sum(v) AS s, 1/0 AS x FROM m GROUP BY g) SELECT a.g FROM c a, c b
+
+statement error 22012 division by zero
+WITH c AS MATERIALIZED (SELECT 1/0 AS n) SELECT id FROM (SELECT id, (SELECT n FROM c) AS y FROM r) q
+
+statement error 22012 division by zero
+WITH c AS (SELECT 1/0 AS n) SELECT id FROM (SELECT id, (SELECT n FROM c) + (SELECT n FROM c) AS y FROM r) q
+
+statement error 22012 division by zero
+WITH c AS (SELECT 1/0 AS n, random()) SELECT id FROM (SELECT id, (SELECT n FROM c) AS y FROM r) q
+
+statement error 22012 division by zero
+WITH c AS (SELECT 1/0 AS n, id FROM t) SELECT c.id FROM c, (SELECT id, (SELECT n FROM c) AS y FROM r) q
+
+statement error 22012 division by zero
+WITH c AS (SELECT 1/0 AS n, id FROM t) SELECT c.id FROM c, (SELECT id, sum((SELECT n FROM c)) OVER () AS y FROM r) q
+
+statement error 22012 division by zero
+WITH c AS MATERIALIZED (SELECT 1/0 AS n), d AS (SELECT * FROM c) SELECT 1
+
+query rowsort
+WITH c AS (SELECT 1/0 AS n), d AS (SELECT * FROM c) SELECT 1
+----
+?column?:int4
+1
+
+statement error 22012 division by zero
+WITH c AS (SELECT 1/0 AS n), d AS (SELECT * FROM c, c b) SELECT 1
+
+query rowsort
+WITH c AS MATERIALIZED (SELECT 1/0 AS n) SELECT 1
+----
+?column?:int4
+1
+
+query rowsort
+WITH c AS (SELECT 1/0 AS n) SELECT 1
+----
+?column?:int4
+1
+
+query rowsort
+WITH c AS MATERIALIZED (SELECT 1 AS n) SELECT id FROM (SELECT id, (SELECT n FROM c) AS y FROM r) q
+----
+id:int4
+0
+
+query rowsort
+WITH c AS MATERIALIZED (SELECT 1/id AS n FROM r) SELECT id FROM (SELECT id, (SELECT n FROM c) AS y FROM r) q
+----
+id:int4
+0
+
+statement error 22012 division by zero
+WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1/0 FROM c) SELECT id FROM (SELECT id, (SELECT n FROM c) AS y FROM r) q
+
+# UPDATE, DELETE and MERGE read the whole row of a subquery that is not pulled up.
+statement ok
+INSERT INTO t SELECT id FROM (SELECT id, 1/0 AS x FROM t) q WHERE EXISTS (SELECT 1 FROM m WHERE g = q.id)
+
+statement ok
+INSERT INTO t SELECT id FROM (SELECT id, sum(1/0) AS x FROM t GROUP BY id) q
+
+statement error 22012 division by zero
+UPDATE t SET id = 1 FROM (SELECT id, sum(1/0) AS x FROM t GROUP BY id) q WHERE q.id = t.id
+
+statement error 22012 division by zero
+DELETE FROM t USING (SELECT id, sum(1/0) OVER () AS x FROM t) q WHERE q.id = t.id
+
+statement error 22012 division by zero
+WITH c AS MATERIALIZED (SELECT 1/0 AS n) UPDATE t SET id = q.id FROM (SELECT id, (SELECT n FROM c) AS y FROM r) q
+
+statement ok
+UPDATE t SET id = 1 FROM (SELECT id, 1/0 AS x FROM t) q WHERE q.id = t.id
+
+statement error 22012 division by zero
+UPDATE t SET id = 1 FROM (SELECT id, 1/0 AS x, random() AS y FROM t) q WHERE q.id = t.id
+
+statement error 22012 division by zero
+UPDATE t SET id = 1 FROM (SELECT id, 1/0 AS x FROM t LIMIT 1) q WHERE q.id = t.id
+
+statement error 22012 division by zero
+UPDATE t SET id = 1 FROM r JOIN (SELECT id, sum(1/0) AS x FROM t GROUP BY id) q USING (id) WHERE q.id = t.id
+
+statement error 22012 division by zero
+UPDATE t SET id = 1 FROM r, (SELECT id, sum(1/0) AS x FROM t GROUP BY id) q WHERE q.id = t.id
+
+statement ok
+UPDATE t SET id = 1 FROM r, (SELECT id, 1/0 AS x FROM t) q WHERE q.id = t.id
+
+statement ok
+DELETE FROM t USING (SELECT id, 1/0 AS x FROM t) q WHERE q.id = t.id
+
+statement ok
+DELETE FROM t USING (SELECT id, (SELECT 1/0) AS x FROM t) q WHERE q.id = t.id
+
+statement error 22012 division by zero
+MERGE INTO t USING (SELECT id, sum(1/0) AS x FROM t GROUP BY id) q ON q.id = t.id WHEN MATCHED THEN DELETE
+
+statement ok
+MERGE INTO t USING (SELECT id, 1/0 AS x FROM t) q ON q.id = t.id WHEN MATCHED THEN DELETE
+
+statement error 22012 division by zero
+MERGE INTO t USING (SELECT id, 1/0 AS x, random() AS y FROM t) q ON q.id = t.id WHEN MATCHED THEN DELETE
+
+statement ok
+WITH q AS (SELECT id, 1/0 AS x FROM t) UPDATE t SET id = 1 FROM q WHERE q.id = t.id
+
+# What a correlated subquery or a LATERAL item reads of a row.
+query rowsort
+SELECT q.g FROM (SELECT g, sum(1/0) AS s FROM t, m GROUP BY g) q, LATERAL (SELECT q.g) l
+----
+g:int4
+
+query rowsort
+SELECT q.g FROM (SELECT g, sum(1/0) AS s FROM t, m GROUP BY g) q, LATERAL (SELECT q.s) l
+----
+g:int4
+
+statement error 22012 division by zero
+SELECT id, (SELECT max(g) FROM m WHERE g = q.x) FROM (SELECT id, 1/0 AS x FROM t) q
+
+query rowsort
+SELECT id, (SELECT (SELECT q.x + m.g) FROM m LIMIT 1) AS y FROM (SELECT id, id + 7 AS x, id + 9 AS w FROM r) q
+----
+id:int4 | y:int4
+0 | 8
+
+query rowsort
+SELECT q.id, l.y FROM (SELECT id, id + 7 AS x, 1/0 AS w FROM t) q, LATERAL (SELECT q.x AS y) l
+----
+id:int4 | y:int4
+
+query rowsort
+SELECT q.id, l.y FROM (SELECT id, id + 7 AS x, id + 8 AS w FROM r) q, LATERAL (SELECT q.w + g AS y FROM m) l ORDER BY y
+----
+id:int4 | y:int4
+0 | 9
+0 | 9
+0 | 10
+0 | 11
+
+query rowsort
+SELECT q.id, l.y FROM (SELECT id, id + 7 AS x, id + 8 AS w FROM r) q LEFT JOIN LATERAL (SELECT k.z AS y FROM (SELECT q.w AS z) k) l ON l.y > 1 ORDER BY y
+----
+id:int4 | y:int4
+0 | 8
+
+query rowsort
+SELECT q.id, l.y FROM (SELECT id, id + 7 AS x, id + 8 AS w FROM r) q, LATERAL (SELECT (SELECT q.w + m.g) AS y FROM m) l ORDER BY y
+----
+id:int4 | y:int4
+0 | 9
+0 | 9
+0 | 10
+0 | 11
+
+query rowsort
+SELECT q.id, l.y, k.z FROM (SELECT id, id + 7 AS x, id + 8 AS w FROM r) q, LATERAL (SELECT q.w AS y) l, LATERAL (SELECT l.y + q.x AS z) k
+----
+id:int4 | y:int4 | z:int4
+0 | 8 | 15
+
+query rowsort
+SELECT q.id, (SELECT l.z FROM LATERAL (SELECT q.x AS z) l) FROM (SELECT id, id + 7 AS x, id + 8 AS w FROM r) q
+----
+id:int4 | z:int4
+0 | 7
+
+query rowsort
+SELECT q.id, g FROM (SELECT id, id + 2 AS x, 1/0 AS w FROM t) q, generate_series(1, q.x) g
+----
+id:int4 | g:int4
+
+query rowsort
+SELECT q.id, g FROM (SELECT id, id + 2 AS x, id + 3 AS w FROM r) q, generate_series(1, q.x) g
+----
+id:int4 | g:int4
+0 | 1
+0 | 2
+
+query rowsort
+SELECT (SELECT q) FROM (SELECT id, id + 2 AS x FROM r) q
+----
+q:record
+(0,2)
+
+query rowsort
+SELECT (SELECT q.*::text) FROM (SELECT id, id + 2 AS x FROM r) q
+----
+q:text
+(0,2)
+
+query rowsort
+SELECT id, ARRAY(SELECT q.x + g FROM m ORDER BY g + q.x) FROM (SELECT id, id + 2 AS x, id + 5 AS y FROM r) q
+----
+id:int4 | array:_int4
+0 | {3,3,4,5}
+
+statement error 42803 column "q.id" must appear in the GROUP BY clause or be used in an aggregate function
+SELECT id, (SELECT sum(q.x) FROM m) FROM (SELECT id, id + 2 AS x, id + 5 AS y FROM r) q
+
+query rowsort
+SELECT (SELECT sum(q.x)) FROM (SELECT id, id + 2 AS x, id + 5 AS y FROM r) q
+----
+sum:int8
+2
+
+query rowsort
+SELECT id, (SELECT sum(g) OVER (ORDER BY q.x) FROM m LIMIT 1) FROM (SELECT id, id + 2 AS x, id + 5 AS y FROM r) q
+----
+id:int4 | sum:int8
+0 | 7
+
+query rowsort
+SELECT id, (WITH c AS (SELECT q.x AS n) SELECT n FROM c) FROM (SELECT id, id + 2 AS x, id + 5 AS y FROM r) q
+----
+id:int4 | n:int4
+0 | 2
+
+query rowsort
+SELECT id, (WITH RECURSIVE c(n) AS (SELECT q.x UNION ALL SELECT n + q.y FROM c WHERE n < 9) SELECT max(n) FROM c) FROM (SELECT id, id + 2 AS x, id + 5 AS y FROM r) q
+----
+id:int4 | max:int4
+0 | 12
+
+query rowsort
+SELECT id, q.x IN (SELECT q.y - 3 FROM m) FROM (SELECT id, id + 2 AS x, id + 5 AS y FROM r) q
+----
+id:int4 | ?column?:bool
+0 | t

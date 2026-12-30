@@ -2,11 +2,12 @@
 //! followed by the source row. When the target is a view, over the view's row instead
 //! ([`super::merge_view`]).
 
-use super::dml::{RowRules, bind_assignments, lookup_table, target_scope};
+use super::dml::{RowRules, bind_assignments, check_inserted, check_updated, lookup_table, target_scope};
 use super::merge_view::{self, MergeView, ViewTarget};
 use super::{Binder, Clause, Ctx, Level, Scope, coerce_assignment};
 use crate::plan::{Expr, OutCol, Rel};
-use pgmem_catalog::{Identity, Relation, TableDef};
+use crate::stored_names;
+use pgmem_catalog::{Relation, TableDef};
 use pgmem_ir as ir;
 use pgmem_types::{SqlError, SqlResult, code};
 use std::sync::Arc;
@@ -42,6 +43,8 @@ pub struct MergePlan {
     pub view: Option<MergeView>,
     /// `ONLY`: the target's inheritance children are not merged into.
     pub only: bool,
+    /// The columns before the source's in the row the expressions read.
+    pub target_width: usize,
     pub source: Rel,
     pub source_width: usize,
     pub on: Expr,
@@ -53,6 +56,7 @@ pub struct MergePlan {
 }
 
 pub fn bind_merge(b: &Binder, m: &ir::Merge, outer: &Ctx) -> SqlResult<MergePlan> {
+    crate::transition::check_target(&m.table)?;
     let _marks = b.marking_rows(true);
     match b.catalog.find_relation(&m.table)? {
         Some(Relation::View(v)) => {
@@ -89,12 +93,14 @@ fn bind_actions(b: &Binder, m: &ir::Merge, table: &Arc<TableDef>, view: Option<&
             b.lock_inherit_children(target, crate::lock_levels::ROW_EXCLUSIVE)?;
         }
     }
-    let qualifier = m.alias.clone().unwrap_or_else(|| table.name.clone());
+    let qualifier = m.alias.clone().unwrap_or_else(|| m.table.base().to_owned());
     let rules = b.bind_row_rules(target)?;
     let tscope = if view.is_some() { merge_view::shown_scope(table, &qualifier) } else { target_scope(table, &qualifier) };
+    let tscope = stored_names::name_target(tscope, &m.table, table, table);
     let width = tscope.width();
     let empty = Level::new(Scope::default());
     let (source, sscope) = b.bind_from(std::slice::from_ref(&m.source), &outer.from_item(&[&empty]))?;
+    let sscope = sscope.without_merged();
     let source_width = sscope.width();
     let mut cols = tscope.cols.clone();
     cols.extend(sscope.cols.iter().cloned());
@@ -104,6 +110,8 @@ fn bind_actions(b: &Binder, m: &ir::Merge, table: &Arc<TableDef>, view: Option<&
     let level = Level::new(Scope { cols, star });
     let ctx = outer.from_item(&[&level]);
     let on = b.bind_predicate(&m.on, "JOIN/ON", &ctx.with_clause(Clause::JoinOn))?;
+    // Before the actions: a parameter gets its type from its first use.
+    let (returning, returning_cols) = b.bind_returning(&m.returning, &ctx, table)?;
     let mut clauses = Vec::with_capacity(m.clauses.len());
     for c in &m.clauses {
         let condition = c.condition.as_ref().map(|e| b.bind_predicate(e, "WHEN", &ctx.with_clause(Clause::MergeWhen))).transpose()?;
@@ -111,7 +119,7 @@ fn bind_actions(b: &Binder, m: &ir::Merge, table: &Arc<TableDef>, view: Option<&
             ir::MergeAction::Delete => MergeActionPlan::Delete,
             ir::MergeAction::DoNothing => MergeActionPlan::DoNothing,
             ir::MergeAction::Update(assignments) => {
-                let bound = bind_assignments(b, table, assignments, &ctx)?;
+                let bound = bind_assignments(b, (&m.table, table), assignments, &ctx)?;
                 MergeActionPlan::Update(match view {
                     Some(v) => target_assignments(v, bound)?,
                     None => bound,
@@ -125,7 +133,7 @@ fn bind_actions(b: &Binder, m: &ir::Merge, table: &Arc<TableDef>, view: Option<&
                 } else {
                     let mut out = Vec::new();
                     for c in columns {
-                        let idx = table.column_index(c).ok_or_else(|| {
+                        let idx = stored_names::listed_slot(&m.table, table, c).ok_or_else(|| {
                             SqlError::undefined_column(&format!("\"{c}\" of relation \"{}\"", table.name))
                                 .about(pgmem_types::ErrorRef::Target(c.clone()))
                         })?;
@@ -150,14 +158,18 @@ fn bind_actions(b: &Binder, m: &ir::Merge, table: &Arc<TableDef>, view: Option<&
                             return Err(SqlError::syntax("INSERT has more target columns than expressions"));
                         }
                         let vctx = ctx.with_clause(Clause::Values);
+                        // The whole row is bound before a column gives a parameter its type.
+                        let row = vals
+                            .iter()
+                            .map(|e| if matches!(e, ir::Expr::Default) { Ok(None) } else { b.bind_expr(e, &vctx).map(Some) })
+                            .collect::<SqlResult<Vec<_>>>()?;
                         let mut bound = Vec::with_capacity(vals.len());
-                        for (e, &slot) in vals.iter().zip(&slots) {
-                            if matches!(e, ir::Expr::Default) {
+                        for (value, &slot) in row.into_iter().zip(&slots) {
+                            let Some((x, t)) = value else {
                                 bound.push(None);
                                 continue;
-                            }
+                            };
                             let col = &table.columns[slot];
-                            let (x, t) = b.bind_expr(e, &vctx)?;
                             bound.push(Some(coerce_assignment(b, x, &t, &col.ty, col.typmod, &col.name)?));
                         }
                         Some(bound)
@@ -174,12 +186,22 @@ fn bind_actions(b: &Binder, m: &ir::Merge, table: &Arc<TableDef>, view: Option<&
         };
         clauses.push(MergeClausePlan { kind: c.kind, condition, action });
     }
-    let (returning, returning_cols) = b.bind_returning(&m.returning, &ctx, table)?;
+    for clause in &clauses {
+        match &clause.action {
+            MergeActionPlan::Update(assignments) => check_updated(b, target, assignments)?,
+            MergeActionPlan::Insert { columns, values: Some(values), overriding_system_value } => {
+                let given = columns.iter().zip(values).filter(|(_, v)| v.is_some()).map(|(slot, _)| *slot);
+                check_inserted(b, target, given, *overriding_system_value)?;
+            }
+            _ => {}
+        }
+    }
     Ok(MergePlan {
         rules,
         instead_of: None,
         view: None,
         only,
+        target_width: width,
         source,
         source_width,
         on,
@@ -209,18 +231,6 @@ fn target_assignments(view: &ViewTarget, bound: Vec<(usize, Option<Expr>)>) -> S
     let slots = target_slots(view, &bound.iter().map(|(slot, _)| *slot).collect::<Vec<_>>())?;
     let mut out = Vec::with_capacity(bound.len());
     for (to, (_, value)) in slots.into_iter().zip(bound) {
-        let col = &view.table.columns[to];
-        let kind = if col.generated.is_some() {
-            Some("a generated column")
-        } else if col.identity == Some(Identity::Always) {
-            Some("an identity column defined as GENERATED ALWAYS")
-        } else {
-            None
-        };
-        if let Some(kind) = kind {
-            return Err(SqlError::new(code::GENERATED_ALWAYS, format!("column \"{}\" can only be updated to DEFAULT", col.name))
-                .with_detail(format!("Column \"{}\" is {kind}.", col.name)));
-        }
         out.push((to, Some(value.unwrap_or_else(Expr::null))));
     }
     Ok(out)

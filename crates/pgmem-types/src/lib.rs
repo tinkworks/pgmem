@@ -20,10 +20,12 @@ pub mod netbits;
 pub mod numeric;
 pub mod range;
 pub mod stack;
+pub mod template;
 pub mod text;
 mod text_size;
 pub mod tsquery;
 pub mod tsvector;
+pub mod typmod;
 pub mod usertype;
 mod value;
 pub mod zone;
@@ -460,6 +462,8 @@ impl Type {
         match self {
             Type::Array(elem) => format!("{}[]", elem.name()),
             Type::Enum(o) | Type::Domain(o) | Type::Composite(o) => usertype::type_name(*o),
+            Type::CiText => usertype::extension_type_name("citext"),
+            Type::HStore => usertype::extension_type_name("hstore"),
             Type::Range(o) | Type::Multirange(o) => match range::entry(*o) {
                 Some(_) => self.typname(),
                 None => usertype::type_name(*o),

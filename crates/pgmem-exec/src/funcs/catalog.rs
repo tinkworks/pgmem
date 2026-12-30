@@ -6,6 +6,7 @@ use super::{Resolved, lenient, resolved, strict};
 use crate::catalog_views::{CLASS_CLASS_OID, CONSTRAINT_CLASS_OID, Model, NAMESPACE_CLASS_OID, constraint_def, index_def};
 use crate::eval::EvalCtx;
 use crate::funcs::string::{quote_ident, quote_literal};
+use pgmem_types::datetime::IntervalRange;
 use pgmem_types::{RegKind, SqlError, SqlResult, Type, Value, code};
 
 fn oid_arg(v: &Value) -> Option<u32> {
@@ -52,10 +53,20 @@ pub(crate) fn with_typmod(ty: &Type, typmod: i32) -> String {
         Type::Timestamptz => format!("timestamp({typmod}) with time zone"),
         Type::Time => format!("time({typmod}) without time zone"),
         Type::TimeTz => format!("time({typmod}) with time zone"),
-        Type::Interval => format!("interval({typmod})"),
+        Type::Interval => interval_name(typmod),
         Type::Bit | Type::VarBit => format!("{}({typmod})", ty.name()),
         other => other.name(),
     }
+}
+
+/// `interval day to second(2)` (`intervaltypmodout`).
+fn interval_name(typmod: i32) -> String {
+    let (fields, precision) = IntervalRange::of_typmod(typmod);
+    let fields = match fields.name() {
+        name if name.is_empty() => name,
+        name => format!(" {name}"),
+    };
+    if precision == IntervalRange::FULL_PRECISION { format!("interval{fields}") } else { format!("interval{fields}({precision})") }
 }
 
 fn format_type_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
@@ -123,6 +134,20 @@ fn routine_text_function(name: &str, n: usize) -> SqlResult<Option<Resolved>> {
             Text,
         ),
         "pg_get_triggerdef" => Ok(None),
+        "pg_get_function_arg_default" if n == 2 => resolved(
+            strict("pg_get_function_arg_default", |a, c| {
+                let cat = c.txn.catalog();
+                let (Some(o), Value::Int4(nth)) = (oid_arg(&a[0]), &a[1]) else { return Ok(Value::Null) };
+                if let Some(p) = crate::catalog_views::builtin_proc(o) {
+                    return Ok(crate::catalog_views::routines::builtin_arg_default(p, *nth).map_or(Value::Null, Value::Text));
+                }
+                let Some(f) = cat.function_by_oid(o) else { return Ok(Value::Null) };
+                Ok(crate::catalog_views::routines::function_arg_default(cat, f, *nth)?.map_or(Value::Null, Value::Text))
+            }),
+            vec![Oid, Type::Int4],
+            Text,
+        ),
+        "pg_get_function_arg_default" => Ok(None),
         _ if n != 1 => Ok(None),
         _ => {
             let f = match name {
@@ -538,6 +563,17 @@ fn constraintdef(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
     if let Some(c) = m.constraint_by_oid(o) {
         return Ok(Value::Text(crate::deparse::with_pretty(pretty, || constraint_def(&m, &c))));
     }
+    // A constraint trigger: ruleutils prints just `TRIGGER` and its timing.
+    if let Some(t) = m.catalog.triggers().find(|t| t.constraint == o) {
+        let mut def = "TRIGGER".to_owned();
+        if t.deferrable {
+            def.push_str(" DEFERRABLE");
+        }
+        if t.initially_deferred {
+            def.push_str(" INITIALLY DEFERRED");
+        }
+        return Ok(Value::Text(def));
+    }
     // A domain CHECK, deparsed in pretty mode when asked (psql's \\dD).
     let def = crate::deparse::with_pretty(pretty, || {
         m.catalog.types().flat_map(|t| crate::catalog_views::domain_constraints(m.catalog, t)).find(|c| c.oid == o).map(|c| c.def())
@@ -627,12 +663,21 @@ fn view_definition(catalog: &pgmem_catalog::Catalog, rel: &pgmem_catalog::Relati
 fn ruledef_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
     let pretty = a.get(1).and_then(Value::as_bool) == Some(true);
     let Some(o) = oid_arg(&a[0]) else { return Ok(Value::Null) };
-    Ok(crate::catalog_views::ruledef(ctx.txn.catalog(), o, pretty)?.map_or(Value::Null, Value::Text))
+    // It finds the rule with a query, which reads the snapshot.
+    let (catalog, seen) = (ctx.txn.catalog(), ctx.txn.catalog_rows());
+    if !std::ptr::eq(catalog, seen) && crate::catalog_views::ruledef(seen, o, pretty)?.is_none() {
+        return Ok(Value::Null);
+    }
+    Ok(crate::catalog_views::ruledef(catalog, o, pretty)?.map_or(Value::Null, Value::Text))
 }
 
 fn viewdef_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
     let catalog = ctx.txn.catalog();
     let pretty = a.get(1).and_then(Value::as_bool) == Some(true);
+    // It finds the definition with a query, which reads the snapshot.
+    let view_definition = |catalog: &_, rel: &pgmem_catalog::Relation| {
+        ctx.txn.catalog_rows().relation_by_oid(rel.oid()).and_then(|_| view_definition(catalog, rel))
+    };
     let view = match &a[0] {
         Value::Text(s) => match crate::reg::relation_from_text(s, catalog)? {
             Some(rel) => crate::deparse::with_pretty(pretty, || view_definition(catalog, &rel)),
@@ -709,7 +754,7 @@ fn to_reg_fn(kind: RegKind) -> crate::plan::ScalarFn {
         ($($kind:ident),*) => {
             match kind {
                 $(RegKind::$kind => |a, ctx| {
-                    Ok(crate::reg::to_reg(a[0].clone(), RegKind::$kind, ctx.txn.catalog(), &ctx.env.user).unwrap_or(Value::Null))
+                    crate::reg::to_reg_or_null(a[0].clone(), RegKind::$kind, ctx.txn.catalog(), &ctx.env.user)
                 },)*
             }
         };
@@ -927,6 +972,7 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
         "pg_get_function_arguments"
         | "pg_get_function_identity_arguments"
         | "pg_get_function_result"
+        | "pg_get_function_arg_default"
         | "pg_get_function_sqlbody"
         | "pg_get_functiondef"
         | "pg_get_triggerdef" => routine_text_function(name, n),
@@ -983,17 +1029,10 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
         "inet_client_addr" if n == 0 => resolved(lenient("inet_client_addr", |_, c| Ok(socket_ip(c.env.client_addr))), vec![], Type::Inet),
         "inet_server_port" if n == 0 => resolved(lenient("inet_server_port", |_, c| Ok(socket_port(c.env.server_addr))), vec![], Int4),
         "inet_client_port" if n == 0 => resolved(lenient("inet_client_port", |_, c| Ok(socket_port(c.env.client_addr))), vec![], Int4),
-        // Cancelling ends a lock wait with 57014 (pgmem runs every other statement to
-        // completion); terminating a backend is not implemented.
-        "pg_cancel_backend" if n == 1 => resolved(
-            strict("pg_cancel_backend", |a, c| {
-                let pid = a[0].as_i64().and_then(|p| i32::try_from(p).ok());
-                Ok(Value::Bool(pid.is_some_and(|p| c.txn.database().cancel_backend(p))))
-            }),
-            vec![Int4],
-            Bool,
-        ),
-        "pg_terminate_backend" if n == 1 => resolved(strict("pg_terminate_backend", always_false), vec![Int4], Bool),
+        "pg_cancel_backend" if n == 1 => resolved(strict("pg_cancel_backend", super::signals::cancel), vec![Int4], Bool),
+        "pg_terminate_backend" if n == 1 || n == 2 => {
+            resolved(strict("pg_terminate_backend", super::signals::terminate), [Int4, Type::Int8][..n].to_vec(), Bool)
+        }
         _ => {
             let _ = code::UNDEFINED_FUNCTION;
             Ok(None)

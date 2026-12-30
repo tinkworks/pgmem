@@ -1,4 +1,4 @@
-use crate::support::setup;
+use crate::support::{RawConn, setup};
 
 fn cte_setup(c: &mut postgres::Client) {
     c.batch_execute(
@@ -59,4 +59,29 @@ fn cte_referenced_twice() {
     cte_setup(&mut c);
     let got = ids(&mut c, "WITH small AS (SELECT id FROM orders WHERE amount < 50) SELECT id FROM small UNION ALL SELECT id FROM small");
     assert_eq!(got.len(), 6); // 3 small rows x 2 references
+}
+
+/// A statement whose WITH query has a constant is planned ahead of running it, which calls its
+/// immutable functions once more.
+#[test]
+fn a_function_folded_with_a_constant_of_a_with_query_raises_its_notices_once() {
+    let (db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE w (a int);
+         CREATE FUNCTION f(x int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RAISE NOTICE 'f %', x; RETURN 1 / x; END $$",
+    )
+    .expect("setup");
+    let mut raw = RawConn::connect(&db, &mut c);
+    for (sql, notices) in [
+        ("WITH v AS (SELECT 1 AS a) INSERT INTO w SELECT f(5) + a FROM v", &["f 5"][..]),
+        ("WITH v AS (SELECT 1 AS a), u AS (SELECT 2 AS b) INSERT INTO w SELECT f(5) + a + b FROM v, u", &["f 5"]),
+        // The error of a column that is not read is found, then forgotten.
+        ("WITH v AS (SELECT 1 AS a, 1 / 0 AS b, f(3) AS c) INSERT INTO w SELECT f(5) + a FROM v", &["f 5"]),
+        ("WITH v AS MATERIALIZED (SELECT 1 AS a, f(3) AS c) INSERT INTO w SELECT f(5) + c + a FROM v", &["f 3", "f 5"]),
+    ] {
+        let r = raw.query(sql);
+        assert_eq!((r.errors, r.notices), (Vec::new(), notices.iter().map(|n| (*n).to_owned()).collect()), "{sql}");
+    }
+    let r = raw.query("WITH v AS (SELECT 1 AS a) INSERT INTO w SELECT f(5) + a + f(0) FROM v");
+    assert_eq!((r.errors, r.notices), (vec!["22012".to_owned()], vec!["f 5".to_owned(), "f 0".to_owned()]));
 }

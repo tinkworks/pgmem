@@ -11,9 +11,11 @@
 //! of ruleutils (`print`) in its `PRETTYFLAG_INDENT` mode, which every one of those
 //! functions uses: full parenthesization, line breaks and indentation for CASE and queries.
 
+pub use facts::{calls_mutable_builtin, columns_read, reread};
 use std::cell::OnceCell;
 
 mod dml;
+mod facts;
 mod node;
 pub(crate) mod pg;
 pub(crate) mod plan_filter;
@@ -24,7 +26,8 @@ mod rule;
 #[cfg(test)]
 mod tests;
 
-use node::{Analyzer, Level, Node, Rte, ScopeCol, coerce};
+use crate::transition::TransitionTable;
+use node::{Analyzer, CteScope, Level, Node, Rte, ScopeCol, coerce};
 use pgmem_catalog::{
     Catalog, ColumnDef, Constraint, ConstraintKind, FkAction, FuncReturn, FunctionDef, IndexDef, SqlBody, TableDef, ViewDef,
 };
@@ -81,8 +84,7 @@ fn function_path(schema: &str) -> Option<Vec<String>> {
 /// An analyzer whose only scope is `table` (unqualified column references, like
 /// `deparse_context_for(relname, relid)`).
 fn table_analyzer<'a>(catalog: &'a Catalog, table: &TableDef) -> Analyzer<'a> {
-    let cols =
-        table.live_columns().map(|(_, c)| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), typmod: c.typmod, hidden: false }).collect();
+    let cols = table.live_columns().map(|(_, c)| ScopeCol::new(&c.name, c.ty.clone(), c.typmod)).collect();
     let rte = Rte { qualifier: table.name.clone(), refname: table.name.clone(), cols, row_type: table_row_type(table), is_value: false };
     Analyzer {
         catalog,
@@ -163,7 +165,7 @@ const WHOLE_ROW: &str = "\0*";
 /// `(VALUE > 0)`.
 pub fn deparse_domain_check(catalog: &Catalog, schema: &str, base: &pgmem_types::Type, typmod: i32, e: &ir::Expr) -> SqlResult<String> {
     guarded(|| {
-        let cols = vec![ScopeCol { name: "value".into(), ty: base.clone(), typmod, hidden: false }];
+        let cols = vec![ScopeCol::new("value", base.clone(), typmod)];
         let rte = Rte { qualifier: String::new(), refname: DOMAIN_VALUE_REF.into(), cols, row_type: Type::Record, is_value: false };
         let mut a = Analyzer {
             catalog,
@@ -221,10 +223,7 @@ pub fn deparse_column_expr(catalog: &Catalog, table: &TableDef, column: &ColumnD
 /// a NULL default (Postgres drops those), or an identity column (its sequence is not a default).
 pub fn deparse_default(catalog: &Catalog, table: &TableDef, column: &ColumnDef) -> SqlResult<Option<String>> {
     guarded(|| {
-        let Some(e) = &column.default else { return Ok(None) };
-        if column.identity.is_some() {
-            return Ok(None);
-        }
+        let Some(e) = column.written_default() else { return Ok(None) };
         let n = column_expr(catalog, table, column, e);
         if matches!(n, Node::Const { value: None, .. }) {
             return Ok(None);
@@ -314,10 +313,7 @@ pub fn deparse_generated(catalog: &Catalog, table: &TableDef, column: &ColumnDef
 /// with qualified column references as ruleutils does.
 pub fn deparse_trigger_when(catalog: &Catalog, table: &TableDef, e: &ir::Expr) -> SqlResult<String> {
     guarded(|| {
-        let cols: Vec<ScopeCol> = table
-            .live_columns()
-            .map(|(_, c)| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), typmod: c.typmod, hidden: false })
-            .collect();
+        let cols: Vec<ScopeCol> = table.live_columns().map(|(_, c)| ScopeCol::new(&c.name, c.ty.clone(), c.typmod)).collect();
         let rte = |name: &str| Rte {
             qualifier: name.to_owned(),
             refname: name.to_owned(),
@@ -540,24 +536,54 @@ pub fn deparse_matview(catalog: &Catalog, table: &TableDef) -> Option<SqlResult<
 
 fn deparse_view_query<'a>(catalog: &'a Catalog, query: &'a ir::Query, columns: &[String], search_path: &[String]) -> SqlResult<String> {
     guarded(|| {
-        let display_path = Some(pgmem_types::context::search_path().entries);
-        let mut a = Analyzer {
-            catalog,
-            levels: Vec::new(),
-            display_path,
-            function_path: None,
-            root: Some(query),
-            function_items: OnceCell::new(),
-            param_types: Vec::new(),
-            arguments: None,
-            keep_unknown: None,
-        };
-        let q = pgmem_types::context::with_search_path(search_path, || a.query(query, false));
+        let q = analyze_view_query(catalog, query, search_path, &[]);
         let mut p = Printer::new(q.varprefix, catalog, Some(search_path));
         p.query_def(&q, Some(columns), true, 0);
         p.buf.push(';');
         Ok(p.buf)
     })
+}
+
+/// `transitions`, the transition tables that `query` may read, are names around it, as its WITH queries are in it.
+fn analyze_view_query<'a>(
+    catalog: &'a Catalog,
+    query: &'a ir::Query,
+    search_path: &[String],
+    transitions: &[TransitionTable],
+) -> query::Query {
+    let scope = |t: &TransitionTable| CteScope {
+        name: t.name().to_owned(),
+        cols: t.columns().map(|(name, ty, typmod)| ScopeCol::new(name, ty.clone(), typmod)).collect(),
+    };
+    // A view's query has no level around it.
+    let levels = match transitions {
+        [] => Vec::new(),
+        some => vec![Level { ctes: some.iter().map(scope).collect(), ..Level::default() }],
+    };
+    let mut a = Analyzer {
+        catalog,
+        levels,
+        display_path: Some(pgmem_types::context::search_path().entries),
+        function_path: None,
+        root: Some(query),
+        function_items: OnceCell::new(),
+        param_types: Vec::new(),
+        arguments: None,
+        keep_unknown: None,
+    };
+    pgmem_types::context::with_search_path(search_path, || a.query(query, false))
+}
+
+/// The types and type modifiers of the columns of a view's query, by PostgreSQL's `exprTypmod`: the
+/// binder forgets the modifiers of casts, subqueries and set operations. Empty if it nests too deep.
+pub(crate) fn view_column_types(
+    catalog: &Catalog,
+    query: &ir::Query,
+    search_path: &[String],
+    transitions: &[TransitionTable],
+) -> Vec<(Type, i32)> {
+    let q = guarded(|| Ok(analyze_view_query(catalog, query, search_path, transitions)));
+    q.map(|q| q.columns.into_iter().map(|c| (c.ty, c.typmod)).collect()).unwrap_or_default()
 }
 
 /// The SQL-standard body of `function` as `pg_get_function_sqlbody` prints it:

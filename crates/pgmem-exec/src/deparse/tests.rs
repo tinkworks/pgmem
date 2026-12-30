@@ -1107,3 +1107,15 @@ fn cast_chains_print_quickly() {
         .join()
         .expect("no failed assertion");
 }
+
+/// The thread serves other statements after a caught panic: they printed in the mode it left.
+#[test]
+fn regression_a_panic_resets_the_pretty_mode() {
+    let cat = catalog("CREATE TABLE t (a int); CREATE VIEW v AS SELECT a FROM t WHERE a > 1 AND a < 5");
+    let view = cat.view("public", "v").expect("view");
+    let before = deparse_view(&cat, view).expect("deparse");
+    let pretty = with_pretty(true, || deparse_view(&cat, view)).expect("deparse");
+    assert_ne!(before, pretty);
+    std::panic::catch_unwind(|| with_pretty(true, || panic!("boom"))).expect_err("a panic");
+    assert_eq!(deparse_view(&cat, view).expect("deparse"), before);
+}

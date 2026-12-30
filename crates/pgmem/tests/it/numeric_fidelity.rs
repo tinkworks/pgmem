@@ -90,3 +90,25 @@ fn truncate_restart_identity_rolls_back() {
     c.batch_execute("TRUNCATE solo RESTART IDENTITY").expect("truncate");
     assert_eq!(text_value(&mut c, "INSERT INTO solo (v) VALUES ('t') RETURNING id"), Some("1".into()));
 }
+
+/// A value's bytes in binary format.
+struct Raw(Vec<u8>);
+
+impl<'a> postgres::types::FromSql<'a> for Raw {
+    fn from_sql(_: &postgres::types::Type, raw: &'a [u8]) -> Result<Raw, Box<dyn std::error::Error + Sync + Send>> {
+        Ok(Raw(raw.to_vec()))
+    }
+
+    fn accepts(_: &postgres::types::Type) -> bool {
+        true
+    }
+}
+
+#[test]
+fn binary_infinities_have_display_scale_32() {
+    let (_db, mut c) = setup();
+    let row = c.query_one("SELECT 'Infinity'::numeric, '-Infinity'::numeric, 'NaN'::numeric", &[]).expect("query");
+    assert_eq!(row.get::<_, Raw>(0).0, [0, 0, 0, 0, 0xD0, 0, 0, 0x20]);
+    assert_eq!(row.get::<_, Raw>(1).0, [0, 0, 0, 0, 0xF0, 0, 0, 0x20]);
+    assert_eq!(row.get::<_, Raw>(2).0, [0, 0, 0, 0, 0xC0, 0, 0, 0]);
+}

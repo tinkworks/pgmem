@@ -72,7 +72,7 @@ impl Fold<'_> {
             return Ok(None);
         }
         if super::calls::calls_user_function(&bound) {
-            return self.run_calls(&bound, ty);
+            return Ok(self.run_calls(&bound, ty));
         }
         let value = NOWHERE.with(|(txn, env)| eval(&bound, &[], &EvalCtx::new(txn, self.params, env, &StatementState::default())));
         match value {
@@ -168,6 +168,11 @@ impl Fold<'_> {
             matches!(t, Type::Bpchar | Type::Varchar | Type::Unknown)
         };
         Ok(self.typed_value(e)?.filter(|(v, t)| v.is_null() || same(t)).map(|(v, _)| unpadded(v)))
+    }
+
+    /// The value of a parameter or folded expression of type `text`.
+    pub(super) fn text_value(&self, e: &Expr) -> SqlResult<Option<Value>> {
+        Ok(self.typed_value(e)?.filter(|(v, t)| t.base() == Type::Text && !v.is_null()).map(|(v, _)| v))
     }
 
     /// The value of an array compared with a `real` key: typed as a whole, `ARRAY[0.1, 1]` is of

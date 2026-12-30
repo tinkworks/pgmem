@@ -17,7 +17,7 @@ use pgmem_catalog::{Catalog, FuncReturn, FunctionDef, PartitionKey, PartitionKey
 use pgmem_ir::{self as ir, Expr, Statement};
 use pgmem_storage::{Database, Isolation};
 use pgmem_types::context::Context;
-use pgmem_types::{SqlError, SqlResult, Type, Value, code};
+use pgmem_types::{SqlError, SqlResult, Type, Value};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
@@ -80,7 +80,7 @@ pub(crate) fn check_query(stmt: &Statement, catalog: &Catalog) -> SqlResult<()> 
     let mut pure = true;
     stmt.clone().walk_leaves_mut(&mut |leaf| match leaf {
         ir::Leaf::Relation(_) | ir::Leaf::Target(_) => pure = false,
-        ir::Leaf::Function(name) => pure &= fixed_function(catalog, name),
+        ir::Leaf::Function(name, _) => pure &= fixed_function(catalog, name),
         _ => {}
     });
     if pure { Ok(()) } else { Err(impure()) }
@@ -139,10 +139,10 @@ fn same_call(a: &plan::Expr, b: &plan::Expr) -> bool {
 
 impl Fold<'_> {
     /// The value of `bound`, an expression of type `ty` which calls immutable user functions.
-    pub(super) fn run_calls(&self, bound: &plan::Expr, ty: Type) -> SqlResult<Option<(Value, Type)>> {
-        let Some(calls) = self.calls else { return Ok(None) };
+    pub(super) fn run_calls(&self, bound: &plan::Expr, ty: Type) -> Option<(Value, Type)> {
+        let calls = self.calls?;
         if let Some((_, known)) = calls.memo.borrow().iter().find(|(x, _)| same_call(x, bound)) {
-            return Ok(known.clone());
+            return known.clone();
         }
         let _context = pgmem_types::context::enter(calls.context.clone());
         let mut txn = Arc::new(Database::new()).begin(Isolation::ReadCommitted);
@@ -154,11 +154,11 @@ impl Fold<'_> {
         };
         let known = match value {
             Ok(v) if pure => Some((v, ty)),
-            Err(e) if pure && e.code != code::FEATURE_NOT_SUPPORTED => return Err(e),
+            // Not raised here: a `CASE`, `coalesce` or parameter may keep the statement from the call.
             _ => None,
         };
         calls.memo.borrow_mut().push((bound.clone(), known.clone()));
-        Ok(known)
+        known
     }
 
     /// `e` with the calls of SQL functions PostgreSQL inlines replaced by their bodies.
@@ -301,13 +301,15 @@ fn single_expression(def: &FunctionDef) -> Option<Expr> {
 
 /// Turns the names of the function's arguments in `body` into their numbers.
 fn numbered(def: &FunctionDef, body: &mut Expr) -> Option<()> {
+    // A SQL-standard body goes on calling a renamed function what it was called.
+    let function = def.sql_body.as_ref().map_or(&def.name, |b| &b.function);
     let number = |name: &str| def.args.iter().position(|a| a.name.as_deref() == Some(name)).map(|i| i + 1);
     let mut known = true;
     body.walk_mut(&mut |x| {
         if let Expr::Column(path) = x {
             let n = match path.as_slice() {
                 [name] => number(name),
-                [f, name] if *f == def.name => number(name),
+                [f, name] if f == function => number(name),
                 _ => None,
             };
             match n {

@@ -51,6 +51,29 @@ never sees its own changes), then validates them against the table's final state
 CHECK, unique indexes (including partial and expression indexes), foreign keys in both directions
 with referential actions — and applies them.
 
+### Constant folding
+
+`fold.rs` runs between binding and execution and does the part of PostgreSQL's planning a client can
+see. It evaluates constant expressions as `eval_const_expressions` does, so that one that fails does so
+without any row, drops the branches that constants decide, and leaves out the columns of a subquery that
+nothing reads. The constants of a subquery that PostgreSQL would pull up are substituted where they are
+used, but not those of a `security_barrier` view (`Rel::Barrier`) or of a select list with a volatile
+function. Only immutable functions, operators and conversions fold (`Func::immutable`,
+`catalog_views::cast_immutable`, from the recorded `pg_proc` and `pg_cast`). `$n` parameters count as
+constants, as in PostgreSQL's custom plans; pgmem never runs a generic plan, but `EXPLAIN EXECUTE`
+folds no parameters where PostgreSQL would show one.
+
+In a function some statements do not know their parameters (`fold/inline.rs`): a PL/pgSQL expression
+(`IF`, `:=`, `RETURN`: one `SELECT` without a FROM or subquery), which PostgreSQL runs from a generic plan,
+and the body of a SQL function that it inlines. pgmem does not put such a body into the calling query: it
+folds the body with the arguments that are constants there, for the error or the one constant that gives,
+and runs the call as usual. Volatility, `STRICT`, `SECURITY DEFINER`, `SET` and an argument that is costly,
+volatile or a subquery and used twice decide whether a function is inlined, as in `inline_function`.
+
+Describing a statement does not fold it; `EXPLAIN`
+does (`statement::plan_statement`). The binder leaves a constant's conversion that fails in the expression for
+this step to find.
+
 ### Lookups by key
 
 A query reads only the rows a key can match where a condition pins the columns of one of the
@@ -60,9 +83,11 @@ with the outer row's. The storage's hash indexes find the rows (a prefix of a mu
 columns finds every row with that prefix), in the scan's order, and the whole condition then runs
 on them as on a scan, so rows, order, errors and `FOR UPDATE` locks are the scan's. A lookup is
 skipped where it could be seen: a condition before the key one that could fail, or one after it
-when the key column is nullable (the scan would evaluate it on a NULL key); a type or collation
-whose `=` the hash does not follow (`numeric`, `COLLATE` columns). `keyscan/tests.rs` compares
-lookups with scans on generated queries and counts the rows read.
+when the key column is nullable (the scan would evaluate it on a NULL key); a type that
+`keyed_alike` does not list, such as `char(n)`, whose `=` ignores trailing spaces. The hash follows
+`=` for `numeric` (`1.0` and `1.00` share a key) and for text under any collation, as `=` compares
+bytes. `keyscan/tests.rs` compares lookups with scans on generated queries,
+also with conditions that fail on some rows before and after the key, and counts the rows read.
 
 Measured 2026-12-20 on Apple silicon, release build, other builds running (load average 6 to
 10), through `pgmem::Embedded` on `t (id serial PRIMARY KEY, k int, v text)` with an index on
@@ -84,11 +109,11 @@ would make a whole relation for one row: pgmig resolves every column default's s
 `... FROM pg_class c JOIN pg_namespace n ON ... WHERE c.oid = to_regclass('s.t_id_seq')`, so
 its `inspect` grew with the square of the schema (#427). `pg_class` can make only the rows of
 given OIDs (`Def::keyed`), in the whole relation's order; a pure `oid = ...` condition whose
-other side is a constant or an enclosing query's column uses it, once per query and relation
-(a correlated subquery's second lookup makes the whole relation and goes through its index).
-The `to_reg*` functions count as pure (pgmem answers NULL for any name they cannot resolve) and a
-pure call on constants is evaluated once, when the conditions are read, so its value can be the
-key. `catalog_views/keyed.rs` compares the answers with the whole relation's and counts the
+other side is a constant or an enclosing query's column uses it, eight times per query and
+relation (`LOOKUPS_BY_OID`; a correlated subquery's later lookups make the whole relation and go
+through its index). A `to_reg*` call on constants is evaluated once, when the conditions are read, so
+its value can be the key. If it fails (a name of too many parts or in another database), or its
+argument is not constant, it is not pure, and runs where the query has it. `catalog_views/keyed.rs` compares the answers with the whole relation's and counts the
 catalog rows made.
 
 Measured 2026-12-21 on Apple silicon, release build, other builds running (load average 2 to
@@ -103,8 +128,92 @@ columns, a foreign key to the table before it and an index), with
 | 1,000 | before | 1,076 ms | 598 ms | 20.38 ms | 20,983 ms |
 | 1,000 | after | 1,071 ms | 588 ms | 1.21 ms | 1,795 ms |
 
-What a lookup still costs is the statement's: building the session's type registry, which grows
-with the tables, as the `CREATE` statements do.
+What a lookup still cost was the statement's (#435): every statement copied the whole catalog and
+made the type of every row of every table. Now copies of a catalog share its parts until one of them
+changes a part (`pgmem-catalog/src/shared.rs`), and a statement's type registry makes a type when it
+is looked up (`usertypes.rs`). The same benchmark, two runs each, measured 2026-12-28 on a cloud VM (4 cores of a 2.1 GHz Xeon):
+
+| Tables | | `CREATE` | `inspect`'s 26 queries | a sequence lookup (mean) |
+| --: | --- | --: | --: | --: |
+| 100 | before | 43, 49 ms | 256, 242 ms | 0.64, 0.65 ms |
+| 100 | after | 28, 27 ms | 265, 265 ms | 0.30, 0.25 ms |
+| 1,000 | before | 7,497, 7,238 ms | 1,927, 1,919 ms | 5.40, 5.66 ms |
+| 1,000 | after | 1,163, 1,076 ms | 1,765, 1,797 ms | 0.46, 0.48 ms |
+
+### Creating many tables
+
+A DDL statement copies the catalog, changes a few entries, and compares the result with what was
+there for the names and rows it has to claim. It also looks for free index and constraint names. Each
+of these read or copied every table, so a schema took time with the square of its size (#435).
+Now none does:
+
+- The catalog's maps (`pgmem-catalog/src/map.rs`) are lists of sorted chunks of at most 32 entries,
+  each behind an `Arc`. A change copies its chunk and the list; a comparison passes over the chunks
+  both sides have. The list still grows with the map, by a pointer per chunk.
+- Tables, views, sequences and types are also found by OID, by the names of their indexes and
+  constraints, by the table that owns a sequence and by the table a foreign key refers to
+  (`named.rs`, which every change of these objects goes through).
+- The lock table finds a transaction's lock through the relation, and keeps the claimed names of
+  system catalogs by transaction. A commit drops the rows of the tables that are gone and does not
+  look at the others.
+
+Measured 2026-12-28 on a cloud VM (4 cores of a 2.3 GHz Xeon), release build, the issue's schema
+created in one transaction and with a transaction for each statement, with
+`cargo nextest run -p pgmem --test it --release --run-ignored only -E 'test(create_scaling_benchmark)' --no-capture`:
+
+| Tables | one transaction, before | after | a transaction each, before | after |
+| --: | --: | --: | --: | --: |
+| 250 | 68 ms | 59 ms | 128 ms | 119 ms |
+| 500 | 214 ms | 116 ms | 399 ms | 242 ms |
+| 1,000 | 786 ms | 242 ms | 1,641 ms | 495 ms |
+| 2,000 | 3,272 ms | 519 ms | 9,212 ms | 1,046 ms |
+| 4,000 | 15,802 ms | 1,206 ms | not measured | 2,228 ms |
+
+### Benchmarks
+
+`cargo bench -p pgmem` (`crates/pgmem/benches/suite.rs`) measures start-up, open sessions (#426), the primary-key lookup of
+#421, the `inspect` of #427 (its 26 queries and a sequence lookup per table) and single-row `INSERT`s
+in one transaction (#218), on fixed inputs. Each case has a process of its own; the peak memory is that
+process's, set-up included, and is read on Linux only. The `rust` CI job runs it with `--short` (small inputs,
+an unoptimized build), which checks that it works and not how long it takes.
+
+The nightly `Generated SQL` run compares the times with those of the commit that the nightly run before it measured, 8 runs of
+each in turn on one machine, with [perf-report](https://github.com/tinkworks/perf-report) (`scripts/perf.sh`). It has no
+limits and fails nothing: the answer is in the run's summary. `scripts/perf.sh <commit> [case]` does the same here.
+
+Measured 2026-12-27 on a 4-vCPU cloud VM (Intel Xeon 2.10 GHz, Linux), nothing else running:
+
+| Case | One run | Runs | First | Median | Peak memory |
+| --- | --- | --: | --: | --: | --: |
+| `server_start` | `Server::start` | 200 | 435.1 µs | 94.1 µs | 9.7 MiB |
+| `server_first_query` | `Server::start`, connect, `SELECT 1` | 200 | 3.97 ms | 755.7 µs | 22.3 MiB |
+| `embedded_new` | `Embedded::new` | 200 | 72.8 µs | 3.1 µs | 8.3 MiB |
+| `embedded_first_query` | `Embedded::new`, `session`, `SELECT 1` | 200 | 1.65 ms | 119.4 µs | 20.4 MiB |
+| `sessions_2000` | `session`, `SELECT 1`, 2000 sessions left open | 2000 | 1.68 ms | 105.4 µs | 33.0 MiB |
+| `select_by_key_1000` | one `SELECT` by primary key, 1000 rows | 2000 | 450.9 µs | 104.3 µs | 23.8 MiB |
+| `select_by_key_16000` | one `SELECT` by primary key, 16000 rows | 2000 | 574.0 µs | 118.8 µs | 38.5 MiB |
+| `inspect_100` | pgmig's inspect, 100 tables | 5 | 309 ms | 290 ms | 66.8 MiB |
+| `inspect_1000` | pgmig's inspect, 1000 tables | 5 | 6171 ms | 6171 ms | 220.7 MiB |
+| `insert_10000` | 10000 single-row `INSERT`s in one transaction | 5 | 1015 ms | 1081 ms | 59.3 MiB |
+
+### Statement threads
+
+A statement needs far more stack than a caller's thread may have (`pgmem-types/src/stack.rs`), and a
+thread's stack size can't be read without `unsafe`. So embedded sessions run their statements on
+threads of a known size, which the process shares (`crates/pgmem/src/worker.rs`): a call takes an idle
+one or starts one, and one idle for a second ends. The server's runtime has the same threads;
+`pgmem_wire::statement_threads` sets them up for a caller that runs `pgmem_wire::serve` on its own.
+
+Measured on the VM above in a release build (#426):
+
+- 2,000 open sessions that each ran `SELECT 1`: 2 threads, 15 MB more resident memory and 14 MB more
+  commit charge (`Committed_AS`). With a thread for each session it was 2,001 threads, 178 MB and
+  197 GB, as Linux counts a thread's whole stack.
+- 1,000 open connections to the `pgmem` binary: 5 threads in all, 30 MB more commit charge.
+- `SELECT 1` takes 82 µs, 39 µs without the hand-off to another thread (60,000 statements from one
+  thread). Letting the caller spin 5 to 50 µs for the answer gained nothing, and with 8 processes on the
+  4 CPUs it took up to twice as long. Running a statement on the caller's thread first is no way out: one that turns
+  out to be too deep, through a view or a function, has had effects by then.
 
 ### DML row order
 
@@ -140,7 +249,7 @@ Every copy of a catalog shares one OID counter, so open transactions never give 
 objects the same OID (relation locks are keyed by OID); a rollback does not return OIDs, a fork
 gets a counter of its own.
 
-When other transactions commit DDL meanwhile (theirs), a READ COMMITTED transaction's own catalog
+When other transactions commit DDL meanwhile (theirs), a transaction's own catalog
 copy (ours) is replayed onto the new catalog before each of its statements and once more at COMMIT
 (`Txn::refresh_catalog`, `Catalog::rebase` in `pgmem-catalog/src/merge.rs`; its header is the
 rule). So a statement reads the newest catalog, as Postgres' catalog reads do, and what may change
@@ -153,11 +262,21 @@ foreign keys, partition bounds, domains or composite types changed: the writers'
 others from changing most of these. A new catalog field does not compile until someone
 decides how it merges.
 
-REPEATABLE READ and SERIALIZABLE transactions keep the catalog of their snapshot. The catalog does
-not record what a transaction read, so theirs is merged into their DDL only if every commit since
-the snapshot just **added closed tables and sequences** (`Catalog::only_adds_closed_objects`,
-`DbState::changed_version`): built-in column types, expressions over their own columns and
-built-in functions, foreign keys among themselves. Everything else is `40001`.
+REPEATABLE READ and SERIALIZABLE transactions keep the rows of their snapshot, not its catalog, as in
+Postgres: before each statement the newest catalog is put over those rows (`Txn::read_newest_catalog`).
+So they see tables, columns, functions and constraints added since, and their DDL merges by the same rule
+as at READ COMMITTED. What that means for the rows:
+
+- Rows written before an `ADD COLUMN` are shorter and read the column's missing value, as after any
+  `ADD COLUMN`. Composite values get the attributes their type has now (`rowtype_deps::reshape`).
+- A table that was created or rewritten since (`TRUNCATE`, a converted column) is empty: Postgres' new file
+  holds no row the snapshot sees. A materialized view that was refreshed shows its new rows, which Postgres
+  stores frozen.
+- Queries of `pg_class` and the other system catalogs read rows, so they show the snapshot's catalog with the
+  transaction's own changes (`Txn::catalog_rows`), while `to_regclass`, casts and name lookup go by the
+  newest one.
+- A statement that waited for a lock starts over at these levels too, by the catalog the holder left, with the
+  same rows.
 
 DDL also waits where Postgres waits on its system catalogs (`pgmem-exec/src/ddl_claims.rs`). The
 names a statement created (relations with indexes and implicit sequences, types, functions,
@@ -170,14 +289,91 @@ over, as does a `CREATE TABLE`, `VIEW` or `SEQUENCE` whose name another transact
 A `CREATE TABLE` locks its parents and `LIKE` tables before it waits for its name. Generated
 names (`t_i_idx`, `t_id_seq`) avoid names in flight.
 
-Differences from Postgres: a statement that uses a function, type, schema or sequence another
-transaction is dropping (or a schema it is renaming) does not wait, and the later COMMIT fails with
-`40001` (Postgres fails the later statement); a new object that refers to a function or collation
-renamed meanwhile, or to a domain, composite or row type redefined meanwhile, fails with `40001`
-where Postgres commits both.
+A relation's `pg_class` row counts as updated where Postgres updates it (`Catalog::updated_relations`: names, storage
+parameters, a first trigger, foreign key or child). `GRANT` takes ACCESS SHARE on the relation and updates that row: it
+waits for ACCESS EXCLUSIVE and starts over, and fails with `XX000` next to a weaker lock. `ON ALL TABLES IN SCHEMA`
+takes no lock, so it always fails. `CREATE INDEX`, `REINDEX` and `ANALYZE` update the row in place: they wait for
+its writer (`ddl_claims::await_relation_row`) and claim nothing. A type's row does not have its attributes, labels
+and constraints (`CatalogRow::TypeParts`).
+
+A new column locks the relations of the composite and row types in its type in ACCESS SHARE (`Uses::column`), so it and
+`ALTER TYPE ... ATTRIBUTE` or `ALTER TABLE` of them wait for each other. A constraint added to a domain locks
+the types that have its values inside, at any depth, as a `DROP` does (`typeddl::types_with_domain`): row and composite
+types, ranges, multiranges, and domains over those or over arrays, and the array types of the domain and of each domain
+over it. Values inside others are not checked, so a constraint is refused when a column has one of these types.
+
+So does a definition that reads an attribute or writes a composite value (`fielddeps::attribute_uses`). Which ones it
+does is known once it is made, so these locks come after the statement ran (`object_locks::after`). If the attributes
+have changed since, it starts over (`Txn::restart_definitions`): its undo log has the rows and the changed tables, and
+the transaction's catalog goes back to what it was before the statement. A statement that truncated or in which a
+function wrote cannot be undone, and goes on to be refused by the merge if its definitions no longer hold.
+
+A function in FROM with a composite result has a column for each attribute. A stored query holds what it calls them by the
+number of the attribute (`ir::ItemColumns`, written by `fielddeps::expand_stars`), as it does for the columns of a relation:
+a rename rewrites nothing, and `fielddeps::readers` finds such a column like `(x).a`.
+
+A definition also locks the relations that its constants name, such as the sequence of `nextval('s')`, in ACCESS SHARE, and
+the drop of a table or column locks the sequences it owns.
+
+Schemas, types, functions and collations are locked like relations, by OID (`pgmem-exec/src/object_locks.rs`): a
+new definition keeps others from dropping what it uses, and waits for one that is dropping it, then
+fails with `42704`; the `DROP` waits, starts over and is refused, or with CASCADE takes the new object
+along. `CREATE OR REPLACE FUNCTION` locks the function as a `DROP` does. `CREATE TABLE`, `VIEW` and `SEQUENCE` also wait for a rename of their schema. Everything else
+follows a renamed schema: before the merge each side's catalog gets the schema
+names the other gave (`Catalog::follow_schemas`).
+
+`ALTER FUNCTION ... RENAME`, `SET SCHEMA` and `OWNER TO` lock the function as `DROP` does. A rename rewrites
+the calls in every stored definition (`body_moves::rename_functions`): each call is bound to find out which
+overload it is of, and items without an alias get the old name as one, as their columns keep it. Policies and
+rules store OIDs instead. The same code runs before the merge on the catalog of the
+side that did not rename the function (`Catalog::follow_functions`), so new uses follow it.
+
+Stored expressions name a user function with its schema (`usertypes::qualify_stored_functions`), so they mean
+the same one under any `search_path`. What `DROP` finds and what is locked come from one place, the references `pg_depend` lists
+(`catalog_views/depend.rs`), for functions. That includes functions used without a call: by a cast, or by a
+`regproc` or `regprocedure` constant, which is stored as the function's OID (`enum_labels::store_definition_constants`)
+and so follows a rename. Policies, rules and triggers record them when they are created (`Binder::function_pins`).
+
+`DROP TYPE` follows the references of `pg_depend` too, after a quick look for the type's name in signatures, bodies
+and stored expressions (`typeddl.rs`). `DROP SCHEMA` and `DROP OWNED` start the same walk from the schemas, or from
+everything the roles own, together (`Dependencies::of_objects`), so what is in a schema is found like what is outside
+of it. `DROP EXTENSION` still goes by that look for the types it takes. What reads an attribute of a composite type is
+found by binding the expressions and bodies that have its name (`fielddeps::readers`). With `CASCADE`, `DROP TYPE`,
+`DROP COLUMN`, `DROP ATTRIBUTE`, `DROP SCHEMA` (and `DROP OWNED` always) lock everything that goes along before they start (`cascade_locks.rs`). A `regtype` constant is stored as the type's OID with a mark
+(`reg::stored_object`), so it is found there without binding the expression, and follows a rename; views and
+rules list theirs instead. So are `regcollation` and `regnamespace` constants, which `DROP COLLATION` and
+`DROP SCHEMA` find in the references of `pg_depend`. A `regrole` constant is refused with `0A000`. A
+table's or view's row type has a lock of its own, which its `DROP` takes and `ALTER TABLE` does not. What
+a statement drops is passed on as a list of names, where a function goes by its OID
+(`functions::dropped_name`), as it can share its name with a table.
+
+A `regclass` constant is stored as the relation's OID, without a mark, and so is the sequence of a `nextval`,
+`currval` or `setval` (`bind::ddl::store_regclass_literals`, `enum_labels::store_definition_constants`; the
+sequences of serial and identity columns get theirs in `bind::ddl::own_sequences`). A sequence that is renamed or
+moved needs no rewriting, and the merge lets others start to use it meanwhile.
+
+The relations a view, materialized view or SQL-standard body reads and writes are stored as OIDs too, in the schema
+part of their names (`ObjectName::stored_relation`, `usertypes::store_relations`). The rest of the name stays as it
+was written: it is what the columns are qualified with, as in the alias of a Postgres range-table entry. Lookups go
+by the OID (`Catalog::pinned_relation`), so a rename or move rewrites nothing; `deparse/` prints the new name.
+The name also has what each column of the relation was called, by attribute number, and the query is bound with those
+names (`stored_names.rs`): a renamed column is found, and one added later cannot be named. A statement of a body that
+runs gets the current names in its column lists (`stored_names::to_run`), as rules, triggers and errors go by them;
+its expressions keep the stored ones. Writes through a view use the same means for the columns they set: the base
+table is a stored relation. In `WHERE`, `SET`, `RETURNING` and `ON CONFLICT` the names are the view's own columns, each
+standing for its expression over the table's row (`bind/view_row.rs`, `ScopeCol::stands_for`), whatever views are in
+between; so a column can be shown twice or computed.
+Policies and rules keep names with a list of OIDs (`Pins`), which a rename rewrites. In the merge, a changed view or
+function whose query is the base's conflicts only with a drop of a relation it reads. `CREATE FUNCTION` locks the
+relations of such a body, as `CREATE VIEW` locks those of its query.
+
+Differences from Postgres: only uses that `DROP` finds are locked. A sequence in a default is not: when
+another transaction drops it meanwhile, the later COMMIT fails with `40001`. A `regclass`
+constant outside of views and rules does not keep its relation from being dropped, nor does a SQL-standard
+body.
 
 - READ COMMITTED takes a fresh snapshot per statement; REPEATABLE READ and SERIALIZABLE keep the
-  snapshot of their first statement.
+  rows of the snapshot of their first statement.
 - Row locks block. UPDATE, DELETE, `ON CONFLICT DO UPDATE` and `SELECT ... FOR UPDATE / SHARE`
   lock their rows (Postgres' conflict matrix) and wait for a conflicting holder's transaction
   to end; NOWAIT fails with `55P03`, SKIP LOCKED skips. Waits block the session's thread (`block_in_place` on the wire server); on a
@@ -215,9 +411,7 @@ where Postgres commits both.
   - `ON CONFLICT DO UPDATE ... WHERE` does not lock a row its condition leaves out.
   - A BEFORE INSERT trigger that deletes the row with the new key does not see one committed
     after the statement's snapshot: the insert fails with `23505`.
-  - `ON CONFLICT ON CONSTRAINT` does not accept an exclusion constraint (`42704`), and
-    `ON CONFLICT DO NOTHING` without a target accepts deferrable constraints, which Postgres
-    refuses (`55000`).
+  - `ON CONFLICT ON CONSTRAINT` does not accept an exclusion constraint (`42704`).
 - Relation locks block too: `LOCK TABLE` and the locks queries, DML and DDL take implicitly
   (`lock_levels`) wait for a conflicting lock in Postgres' conflict table, and in its queue
   order: a request also waits behind an earlier waiter it conflicts with (a waiting ACCESS
@@ -287,8 +481,7 @@ where Postgres commits both.
   with `enable_partition_pruning` off (every partition locked and written, after the same
   constant folding, as Postgres does) and requires the same rows. It also compares the partitions each of the reviews' and a
   generated set of statements locks with PostgreSQL 18's, recorded by CI's postgres-fidelity
-  job in `partition_locks_*.pg18.txt`: pgmem may lock no partition Postgres does not (an
-  extra wait fails it), and the statements that lock fewer are the listed ones. An `UPDATE` that moves a row locks the partition it routes the
+  job in `partition_locks_*.pg18.txt`: they must be the same partitions. An `UPDATE` that moves a row locks the partition it routes the
   row to, with the partitioned tables on the way (`ExecFindPartition`). A generic plan locks
   every partition a parameter decides (`AcquireExecutorLocks`): under `plan_cache_mode =
   force_generic_plan`, and on a prepared statement's sixth execution with parameters, when
@@ -301,16 +494,25 @@ where Postgres commits both.
   the limit makes both plans cost about one row's fetch, the planning charge decides;
   `keeps_generic_plan`). For partitions analyzed as so small that scanning the ones pruned
   away costs less than that charge, pgmem, which has no statistics, locks less from the
-  seventh: a missing lock, not a wait (a known difference, #425).
-  Missing locks (pgmem locks fewer partitions than Postgres, so it can miss a wait, never a
-  row; a known difference, listed exactly in `crates/pgmem/tests/it/partition_locks.fewer.txt`,
-  which `partition_pruning_oracle` checks against PostgreSQL 18's locks) have one cause left:
-  a `FULL JOIN` whose merged column or written `COALESCE` starts with a `varchar` column,
-  compared with a constant (`v FULL JOIN w USING (k) WHERE k = 'a'`, also with `s` of text
-  second): Postgres carries the constant to neither side (with both varchar its class member
-  is the COALESCE under a `RelabelType`, which `reconsider_full_join_clause` does not
-  match), so it prunes neither table, and pgmem takes varchar as text and prunes both
-  (#425 makes these locks equal).
+  seventh: a missing lock, not a wait (a known difference, which
+  `a_prepared_query_on_tiny_analyzed_partitions_prunes_again_only_in_pgmem` pins).
+  A constant compared with a `FULL JOIN`'s merged column, or with the same `COALESCE` written out,
+  prunes both sides, except when that column is a `varchar` (the type written first, when the
+  other is `text`) or both columns are of one domain: the comparison then has the COALESCE under
+  a `RelabelType`, which `reconsider_full_join_clause` does not match, so Postgres and pgmem
+  prune neither table (`Member::Relabeled`).
+  `USING` two columns of one type with different modifiers (`numeric(10,2)` and `numeric`) also
+  relabels a side, which the join's own clause does not. Written casts of a column that keep its
+  value are told apart the same way (`Relabel`): none at all (to its own type), one that operators
+  add anyway (varchar to text, a domain to its base type), or one that only drops a modifier.
+  A condition's operand loses any of them, a partition key that is nothing else matches no condition.
+  Within an expression, the type the operator, function or common type takes the column as decides
+  (`partition_prune/casts.rs`, with PostgreSQL's overload resolution over the recorded `pg_proc`,
+  `pg_operator` and `pg_cast`): `k % 4` relabels a domain over int as `k::int % 4` does, but
+  `floor(k)` converts the domain itself, so it is not `floor(k::int)`.
+  A key that is an `AND` or `OR` is matched only where the planner leaves it whole: under `IS NULL` and
+  `IS TRUE`, and as an operand of `<`, `<=`, `>`, `>=`, `BETWEEN`, `op ANY / ALL` and `IN` with several
+  values. By itself, or with `=` or `<>` to a constant, it becomes conditions on its arms.
   Postgres removes a useless outer join before it expands partitions: its nullable side is one table
   with a unique index on columns the ON condition fixes, or a subquery or view that is simple over such
   a table or groups by those columns, and nothing else names it.
@@ -333,10 +535,12 @@ where Postgres commits both.
   settings and stay), but none in an expression of more than 64 parts. A user's function runs on an empty
   database with the session's settings (`partition_prune/calls.rs`), and again with the statement, so
   its value counts only when it cannot differ then: a function marked immutable that reads a table, or
-  calls a volatile or a stable built-in function, folds to nothing. SQL functions of one expression are
+  calls a volatile or a stable built-in function, folds to nothing. So does one that fails: pgmem also binds
+  subqueries that Postgres drops before it plans them (`CASE WHEN $1 > 0 THEN (SELECT ... k = f($1)) END`), so
+  the error is raised only where the statement reaches the call, and not when no row is read. SQL functions of one expression are
   inlined (`inline_function`), but not in their own bodies, in conditions and in partition keys. A key
   keeps its functions by their full names, which follow `ALTER FUNCTION` and `ALTER SCHEMA`
-  (`partition::follow_function`), and by OID: it is not pruned when another function has the name. A comparison prunes only if it is in the operator family and the collation of the key:
+  (`body_moves::rename_functions`), and by OID: it is not pruned when another function has the name. A comparison prunes only if it is in the operator family and the collation of the key:
   a `character(n)` key is not pruned by a `text` value, nor a key by a value with another
   `COLLATE`, and equivalence classes keep their collation. Timestamps are not
   pruned. An expression key is pruned like a column where the
@@ -405,12 +609,34 @@ where Postgres commits both.
   of the new order (this is what makes Postgres fail the checker in some shapes where
   reordering cannot help); the queue then stays reordered and its waiters are woken.
   A cancel request (wire `CancelRequest` with the backend's key) or `pg_cancel_backend(pid)`
-  sets a flag on the waiting session's graph edge and wakes the lock waiters; the wait ends
-  with `57014` ("canceling statement due to user request"). A session that waits for nothing
-  is not cancelled: pgmem runs every other statement to completion. The exception is a statement,
-  or a constraint check in it, that has started over because of another transaction's change: a
-  cancel request that comes after that, or `statement_timeout`, ends it when it starts over
-  again (`Txn::start_over`). A client that goes away
+  sets a flag of the session, kept in the graph, if it runs a statement, and wakes the lock waiters.
+  The statement ends with `57014` ("canceling statement due to user request") where it looks
+  (`Txn::check_interrupts`, Postgres' `CHECK_FOR_INTERRUPTS`): in a wait or a sleep, when it starts
+  over because of another transaction's change, before each PL/pgSQL statement, and between the rows of
+  filters, projections, joins and aggregates. A builtin that computes for long, such as
+  `generate_series` over millions, or a sort, runs to its end first. `statement_timeout` ends
+  only a statement that waits, sleeps or starts over. The flag stays until the statement has ended or
+  an `EXCEPTION` block caught the error, so folding, which leaves out some errors of constants, can't lose it.
+  Between two messages of a pipeline the session waits for its client, and a request is ignored as in Postgres,
+  though the implicit transaction is open; a COPY that waits for its data and the commit at Sync are cancelled.
+- Ending a session (`Database::end_session`): `pg_terminate_backend`, `DROP DATABASE ... WITH (FORCE)`
+  and `idle_in_transaction_session_timeout` set a flag that stays, so no statement of the session starts
+  any more, and an `EXCEPTION` block that catches the error meets it again. An idle session's
+  locks are released right there, before its client hears of it; Postgres only sends a signal. A running statement
+  ends where a cancel request would end it, or at its end. The connection then sends the FATAL error
+  (`57P01`, `25P03`) and closes. An embedded session has no connection: each later call fails with that error,
+  and its temporary objects stay until its next call or its drop.
+  A thread per database waits for the idle deadlines (`idle.rs`); there is none while no session sets the timeout.
+  `pg_stat_activity` lists the sessions of one database, but both functions find a pid in any of them.
+- **Table statistics** (`pgmem-storage/src/stats.rs`, `scan_counts.rs`): `pg_stat_xact_all_tables` shows what the running
+  transaction counted, `pg_stat_all_tables` what the ended ones did, rolled back or not. pgmem counts the scans
+  PostgreSQL makes, not its own: `CREATE INDEX` on a plain column reads nothing here and counts one scan. For queries
+  that is the planner's choice, which depends on sizes and statistics; a lookup by key counts as an index scan, any other
+  read as a sequential one, and `LIMIT` and cursors count the whole table. Reads of system catalogs are not counted, and
+  what depends on pages (HOT updates, dead rows) is 0. A partition counts if the statement locked it, so not if it was pruned.
+- **`relfilenode`** is the relation's OID until a statement stores it anew (`Txn::new_filenode`). The numbers are kept
+  apart from the catalog, so `TRUNCATE` does not change definitions, and savepoints and rollbacks restore them.
+- A client that goes away
   while its statement waits keeps its session and locks until the wait ends, as Postgres does
   with `client_connection_check_interval = 0`.
   An error releases the locks taken since the latest savepoint (all without one) at once.
@@ -499,3 +725,8 @@ column names and types, text values, SQLSTATEs and messages — are recorded fro
 and re-verified against it in CI. The corpus deliberately covers what pgmem does not support
 yet; the records pgmem fails are listed in `conformance/known_failures.txt`, and CI fails on any
 change to that set, so the pass rate ([CONFORMANCE.md](CONFORMANCE.md)) only ratchets up.
+
+One aborted process takes every test of a consumer's suite with it, so the same tool also fuzzes
+(`--fuzz`): seeded mutations of the corpus' statements and of protocol messages go to the server,
+the parser and `execute_batch` in worker processes. A stack overflow, an uncaught panic or more than
+1 GB of memory fails the case that caused it.

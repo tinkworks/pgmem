@@ -6,6 +6,7 @@
 use super::super::Fold;
 use super::is_subquery;
 use crate::bind::{Binder, Ctx, Level, Scope};
+use crate::stored_names;
 use pgmem_catalog::{Relation, TableDef, ViewDef};
 use pgmem_ir::{self as ir, Expr, Literal, SelectItem};
 use pgmem_types::Type;
@@ -14,8 +15,8 @@ use std::sync::Arc;
 /// Views and subqueries below others that are looked into.
 const MAX_DEPTH: usize = 16;
 
-/// (name as the query sees it, name in the table, type, collation)
-pub(super) type Col = (String, String, Type, u32);
+/// (name as the query sees it, name in the table, type, modifier, collation)
+pub(super) type Col = (String, String, Type, i32, u32);
 
 pub(super) struct Shape {
     /// The columns that are one of a table, or of a subquery that is planned by itself.
@@ -54,7 +55,7 @@ pub(super) fn of_query(fold: Fold, q: &ir::Query, depth: usize) -> Option<Shape>
     }
     if let Some(unique) = distinct_for(fold, &q.body, &names) {
         let collation = |c: &crate::plan::OutCol| crate::bind::ddl::column_collation_oid(&c.ty, c.collation);
-        let cols = columns.iter().map(|c| (c.name.clone(), c.name.clone(), c.ty.clone(), collation(c))).collect();
+        let cols = columns.iter().map(|c| (c.name.clone(), c.name.clone(), c.ty.clone(), c.typmod, collation(c))).collect();
         return Some(Shape { cols, computed: Vec::new(), unique, names, alone: true, grouped: true });
     }
     let ir::SetExpr::Select(s) = &q.body else { return None };
@@ -77,7 +78,7 @@ pub(super) fn of_view(fold: Fold, view: &ViewDef, depth: usize) -> Option<Shape>
     let own = shape.names;
     let name = |n: String| own.iter().position(|o| *o == n).map_or(n, |i| view.columns[i].clone());
     Some(Shape {
-        cols: shape.cols.into_iter().map(|(seen, _, ty, c)| (name(seen.clone()), name(seen), ty, c)).collect(),
+        cols: shape.cols.into_iter().map(|(seen, _, ty, typmod, c)| (name(seen.clone()), name(seen), ty, typmod, c)).collect(),
         computed: shape.computed.into_iter().map(name).collect(),
         unique: shape.unique.into_iter().map(|set| set.into_iter().map(name).collect()).collect(),
         names: view.columns.clone(),
@@ -89,9 +90,9 @@ pub(super) fn of_view(fold: Fold, view: &ViewDef, depth: usize) -> Option<Shape>
 /// The one item of a simple subquery's FROM list: its name and shape.
 fn of_item(fold: Fold, t: &ir::TableRef, depth: usize) -> Option<(String, Shape)> {
     let (alias, shape) = match t {
-        ir::TableRef::Table { name, alias, only } => {
+        ir::TableRef::Table { name, alias, only, .. } => {
             let shape = match super::removal::indexed(fold.catalog, name, *only) {
-                Some(t) => of_table(&t),
+                Some(t) => of_table(&t, name),
                 None => of_view(fold, &*view(fold, name)?, depth)?,
             };
             let alias =
@@ -108,10 +109,13 @@ fn of_item(fold: Fold, t: &ir::TableRef, depth: usize) -> Option<(String, Shape)
     Some((alias.name, shape))
 }
 
-fn of_table(t: &TableDef) -> Shape {
+/// The table that a query names as `name`. A stored query calls its columns what they were called then.
+fn of_table(t: &TableDef, name: &ir::ObjectName) -> Shape {
     let collation = |c: &pgmem_catalog::ColumnDef| crate::bind::ddl::column_collation_oid(&c.ty, c.collation);
+    let stored = stored_names::of_item(name, &[]);
+    let seen = |slot: usize, own: &str| stored.as_ref().map_or_else(|| own.to_owned(), |names| stored_names::name_in(names, slot));
     let cols: Vec<Col> =
-        t.columns.iter().filter(|c| !c.dropped).map(|c| (c.name.clone(), c.name.clone(), c.ty.clone(), collation(c))).collect();
+        t.live_columns().map(|(slot, c)| (seen(slot, &c.name), c.name.clone(), c.ty.clone(), c.typmod, collation(c))).collect();
     let names = cols.iter().map(|c| c.0.clone()).collect();
     Shape { cols, computed: Vec::new(), unique: unique_sets(t), names, alone: false, grouped: false }
 }
@@ -153,7 +157,7 @@ fn pulled_up(s: &ir::Select, qualifier: &str, inner: Shape, names: Vec<String>) 
     let (mut cols, mut computed) = (Vec::new(), Vec::new());
     for (source, name) in sources.iter().zip(&names) {
         match source {
-            Some((_, _, ty, collation)) => cols.push((name.clone(), name.clone(), ty.clone(), *collation)),
+            Some((_, _, ty, typmod, collation)) => cols.push((name.clone(), name.clone(), ty.clone(), *typmod, *collation)),
             None => computed.push(name.clone()),
         }
     }

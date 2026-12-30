@@ -270,7 +270,7 @@ fn decode_record(b: &[u8], type_oid: u32, ty: &Type) -> SqlResult<Value> {
             continue;
         }
         let chunk = r.bytes(usize::try_from(len).map_err(|_| bad(ty, "bad length"))?)?;
-        out.push(decode(chunk, &f.ty)?);
+        out.push(crate::typmod::apply(decode(chunk, &f.ty)?, &f.ty, f.typmod)?);
     }
     Ok(Value::Record(type_oid, out))
 }
@@ -385,7 +385,7 @@ pub fn decode(b: &[u8], ty: &Type) -> SqlResult<Value> {
         Type::Jsonb => {
             let (version, rest) = b.split_first().ok_or_else(|| bad(ty, "empty"))?;
             if *version != 1 {
-                return Err(SqlError::new(code::INVALID_BINARY_REPRESENTATION, format!("unsupported jsonb version number {version}")));
+                return Err(SqlError::internal(format!("unsupported jsonb version number {version}")));
             }
             let text = std::str::from_utf8(rest).map_err(|_| bad(ty, "invalid UTF-8"))?;
             Value::Jsonb(Jsonb::parse(text)?)
@@ -396,7 +396,7 @@ pub fn decode(b: &[u8], ty: &Type) -> SqlResult<Value> {
         Type::JsonPath => {
             let (version, rest) = b.split_first().ok_or_else(|| bad(ty, "empty"))?;
             if *version != 1 {
-                return Err(SqlError::new(code::INVALID_BINARY_REPRESENTATION, format!("unsupported jsonpath version number: {version}")));
+                return Err(SqlError::internal(format!("unsupported jsonpath version number: {version}")));
             }
             let text = std::str::from_utf8(rest).map_err(|_| bad(ty, "invalid UTF-8"))?;
             crate::text::decode(text, ty)?
@@ -487,8 +487,12 @@ fn decode_array(b: &[u8], elem: &Type, ty: &Type) -> SqlResult<(Vec<i32>, Vec<Va
         dims.push(usize::try_from(r.i32()?).map_err(|_| bad(ty, "negative dimension"))?);
         lower.push(r.i32()?);
     }
-    let total: usize = dims.iter().product();
-    let mut flat = Vec::with_capacity(total);
+    let total = array_items(&dims, &lower)?;
+    if total == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    // The message may claim more elements than it holds: each takes at least its length's 4 bytes.
+    let mut flat = Vec::with_capacity(total.min(b.len() / 4));
     for _ in 0..total {
         let n = r.i32()?;
         if n < 0 {
@@ -499,6 +503,32 @@ fn decode_array(b: &[u8], elem: &Type, ty: &Type) -> SqlResult<(Vec<i32>, Vec<Va
         }
     }
     Ok((lower, nest(&mut flat.into_iter(), &dims)))
+}
+
+/// `ArrayGetNItems` and `ArrayCheckBounds`: how many elements an array of these dimensions has.
+fn array_items(dims: &[usize], lower: &[i32]) -> SqlResult<usize> {
+    /// Postgres' `MaxArraySize`: 1 GB of 8-byte datums.
+    const MAX: usize = 134_217_727;
+    let too_large = |message: String| SqlError::new(code::PROGRAM_LIMIT_EXCEEDED, message);
+    let mut total = 1usize;
+    for d in dims {
+        total = total.saturating_mul(*d);
+        if total == 0 {
+            break;
+        }
+        if total > i32::MAX as usize {
+            return Err(too_large(format!("array size exceeds the maximum allowed ({MAX})")));
+        }
+    }
+    if total > MAX {
+        return Err(too_large(format!("array size exceeds the maximum allowed ({MAX})")));
+    }
+    for (d, lb) in dims.iter().zip(lower) {
+        if i32::try_from(*d).ok().and_then(|d| lb.checked_add(d)).is_none() {
+            return Err(too_large(format!("array lower bound is too large: {lb}")));
+        }
+    }
+    Ok(total)
 }
 
 /// Rebuilds nested arrays from row-major elements.

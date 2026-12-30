@@ -758,11 +758,14 @@ impl<'a> Walk<'a> {
                 let columns = self.query(query, &levels);
                 items.push(from_item(String::new(), None, columns, alias.as_ref()));
             }
-            ir::TableRef::Function { call, alias, with_ordinality, .. } => {
+            ir::TableRef::Function { call, alias, with_ordinality, columns: stored, .. } => {
                 let mut levels = outer.to_vec();
                 levels.push(items.clone());
                 call.args.iter_mut().for_each(|a| self.expr(a, &levels));
-                let columns = self.function_columns(call, alias.as_ref(), *with_ordinality, &levels);
+                let columns = match stored {
+                    Some(c) => Columns::known(c.attributes.iter().map(|(_, name)| name).chain(&c.ordinality).cloned().collect()),
+                    None => self.function_columns(call, alias.as_ref(), *with_ordinality, &levels),
+                };
                 items.push(from_item(call.name.base().to_owned(), None, columns, alias.as_ref()));
             }
             ir::TableRef::Join { left, right, constraint, alias, .. } => {

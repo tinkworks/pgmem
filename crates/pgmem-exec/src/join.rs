@@ -99,13 +99,18 @@ fn pure(e: &Expr, ctx: &EvalCtx) -> Option<Expr> {
                 _ => return None,
             }
         }
-        Expr::Call { func, args } if crate::funcs::cannot_fail(func) => {
-            let call = Expr::Call { func: *func, args: all(args)? };
-            match &call {
-                // One value for the whole query (`c.oid = to_regclass('s.t')`), so a lookup can
-                // use it as a key (#427).
-                Expr::Call { args, .. } if args.iter().all(|a| matches!(a, Expr::Const(_))) => Expr::Const(eval(&call, &[], ctx).ok()?),
-                _ => call,
+        Expr::Call { func, args } if crate::funcs::cannot_fail(func) || crate::funcs::is_fixed(func) => {
+            let args = all(args)?;
+            let constant = args.iter().all(|a| matches!(a, Expr::Const(_)));
+            let call = Expr::Call { func: *func, args };
+            // One value for the whole query (`c.oid = to_regclass('s.t')`), so a lookup can use it
+            // as a key (#427). If it fails, it fails where the query has it.
+            if constant {
+                Expr::Const(eval(&call, &[], ctx).ok()?)
+            } else if crate::funcs::cannot_fail(func) {
+                call
+            } else {
+                return None;
             }
         }
         Expr::And(v) => Expr::And(all(v)?),
@@ -273,7 +278,7 @@ fn matching(relation: &Relation, filters: &[Cond], ctx: &EvalCtx) -> SqlResult<V
 /// equality on its `oid` column pins (`WHERE c.oid = to_regclass(...)`, or a correlated
 /// subquery's `c.oid = x.relid`): those of [`matching`] over the whole relation, without making
 /// the rest of it (#427). None when the relation cannot be made by OID, no condition pins one,
-/// or the query has made the whole relation or rows by OID of it already ([`crate::catalog_views::cache::CatalogCache::by_oid`]).
+/// or the query has made the whole relation or enough rows by OID of it already ([`crate::catalog_views::cache::CatalogCache::by_oid`]).
 fn keyed(source: crate::plan::VirtualRows, filters: &[Cond], ctx: &EvalCtx) -> SqlResult<Option<Vec<Row>>> {
     #[cfg(test)]
     if crate::catalog_views::keyed::disabled() {
@@ -401,6 +406,11 @@ impl<'p> Join<'p> {
             Rel::Virtual { rows } if rows.fixed && matches!(self.kind, JoinKind::Inner | JoinKind::Left) => Some(*rows),
             _ => None,
         };
+        // Unless a condition pins the OID of its row.
+        let by_oid = match in_place {
+            Some(rows) if !left.is_empty() => keyed(rows, &right_where, ctx)?,
+            _ => None,
+        };
         if in_place.is_none()
             && let Some(found) = self.keyed(&left, &right_where, on, ctx)?
         {
@@ -409,6 +419,7 @@ impl<'p> Join<'p> {
         }
         let (right, right_where) = match in_place {
             Some(_) if left.is_empty() => return Ok(Vec::new()),
+            _ if let Some(rows) = by_oid => (RightRows::Own(rows), Vec::new()),
             Some(rows) => (RightRows::Catalog(ctx.catalog_cache.relation(rows, ctx)?), right_where),
             None => (RightRows::Own(run_where(self.right, right_where, ctx)?), Vec::new()),
         };
@@ -553,6 +564,7 @@ impl Output<'_> {
 
     /// Adds the pair if it meets `on`; says whether it does.
     fn pair(&mut self, l: &Row, r: &Row, on: &[Cond]) -> SqlResult<bool> {
+        self.ctx.txn.check_interrupts()?;
         let mut row = Vec::with_capacity(self.join.lw + self.join.rw);
         row.extend_from_slice(l);
         row.extend_from_slice(r);

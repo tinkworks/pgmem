@@ -114,6 +114,7 @@ fn set_schema(name: &str, oid: Oid, current: &str, target: &str, txn: &mut Txn) 
     if target == current {
         return Ok(done());
     }
+    crate::extensions::check_names_free(txn.catalog(), name, target, true)?;
     let members = txn.catalog().members_of_extension(oid);
     for m in &members {
         let Some(schema) = member_schema(txn.catalog(), m) else { continue };
@@ -133,6 +134,10 @@ fn set_schema(name: &str, oid: Oid, current: &str, target: &str, txn: &mut Txn) 
     if let Some(mut def) = txn.catalog().extension(name).cloned() {
         def.schema = target.to_owned();
         txn.catalog_mut().put_extension(def);
+    }
+    // Stored expressions name the types by schema.
+    for ty in crate::extensions::types_of(txn.catalog(), oid) {
+        crate::typeddl::rewrite_type_refs(txn, current, &ty.typname(), target, &ty.typname());
     }
     Ok(done())
 }
@@ -155,11 +160,7 @@ fn move_member(m: &ExtMember, target: &str, txn: &mut Txn) -> SqlResult<()> {
         }
         ExtMemberClass::Function => {
             if let Some(f) = txn.catalog().function_by_oid(m.oid).cloned() {
-                let mut moved = (*f).clone();
-                moved.schema = target.to_owned();
-                crate::partition::follow_function(txn, &f, &moved);
-                txn.catalog_mut().put_function(moved);
-                crate::body_moves::follow_function(txn, &f, target);
+                crate::body_moves::rename_functions(txn.catalog_mut(), &[(f.oid, QualName::new(target, &f.name))]);
             }
             Ok(())
         }

@@ -592,7 +592,7 @@ pub(crate) fn drop_collations(
     if !users.is_empty() && !cascade {
         let shown = found.first().and_then(|oid| display(txn.catalog(), *oid)).unwrap_or_default();
         let lines: Vec<String> = users.iter().map(Dependent::line).collect();
-        let mut e = crate::ddl::dependents_error("collation", &shown, lines.join("\n"));
+        let mut e = crate::ddl::dependents_error("collation", &shown, lines);
         if found.len() > 1 {
             "cannot drop desired object(s) because other objects depend on them".clone_into(&mut e.message);
         }
@@ -615,12 +615,10 @@ pub(crate) fn drop_with_users(
     state: &StatementState,
 ) -> SqlResult<()> {
     let notices = state.notices.borrow().len();
-    // Attribute numbers are looked up first: dropping an attribute moves the later ones down.
-    let attributes: Vec<Option<(QualName, String)>> = users.iter().map(|u| attribute(txn.catalog(), u)).collect();
     // What depends on an object is listed after it.
-    for (user, attribute) in users.iter().zip(&attributes).rev() {
-        match attribute {
-            Some((ty, field)) => crate::typeddl::drop_attribute(txn, ty, field)?,
+    for user in users.iter().rev() {
+        match attribute(txn.catalog(), user) {
+            Some((ty, field)) => crate::typeddl::drop_attribute(txn, &ty, &field)?,
             None => drop_user(user, txn, env, state)?,
         }
     }
@@ -634,12 +632,12 @@ pub(crate) fn drop_with_users(
 /// The composite type and name of the attribute `user` is, if it is one.
 fn attribute(cat: &Catalog, user: &Dependent) -> Option<(QualName, String)> {
     let ty = cat.composite_by_relid(user.oid).filter(|_| user.class == views::CLASS_CLASS_OID)?;
-    let TypeDefKind::Composite { fields, .. } = &ty.kind else { return None };
-    let field = fields.get(usize::try_from(user.sub).ok()?.checked_sub(1)?)?;
+    let attributes = ty.kind.attributes();
+    let (field, _) = attributes.get(usize::try_from(user.sub).ok()?.checked_sub(1)?).filter(|(_, dropped)| !dropped)?;
     Some((QualName::new(&ty.schema, &ty.name), field.name.clone()))
 }
 
-/// Drops one object that uses a collation, other than an [`attribute`]; one that is already gone is left alone.
+/// Drops one object that uses a collation or function, other than an [`attribute`]; one that is already gone is left alone.
 fn drop_user(user: &Dependent, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
     let slot = usize::try_from(user.sub).ok().and_then(|n| n.checked_sub(1));
     match user.class {
@@ -669,17 +667,13 @@ fn drop_user(user: &Dependent, txn: &mut Txn, env: &SessionEnv, state: &Statemen
             }
         }
         views::PROC_CLASS_OID => {
-            if let Some(f) = txn.catalog().function_by_oid(user.oid).cloned() {
-                crate::functions::FunctionDependents::of(txn.catalog(), &f).drop(txn, env, state)?;
-                txn.catalog_mut().drop_comments(f.oid);
-                txn.catalog_mut().drop_function(f.oid);
-            }
+            // What depends on it went before.
+            crate::functions::drop_all(txn, &[user.oid]);
         }
         views::CONSTRAINT_CLASS_OID => drop_constraint(user.oid, txn, env, state)?,
         views::ATTRDEF_CLASS_OID => {
-            let owner = views::default_column(txn.catalog(), env, user.oid);
-            if let Some((t, column)) = owner {
-                crate::ddl::alter_table_action(txn, &t, &ir::AlterTableAction::DropDefault { column }, false, env, state)?;
+            if let Some((table, column)) = views::default_column(txn.catalog(), env, user.oid) {
+                crate::column_drop::drop_default(txn, &table, &column);
             }
         }
         crate::rls::POLICY_CLASS_OID => {
@@ -691,9 +685,22 @@ fn drop_user(user: &Dependent, txn: &mut Txn, env: &SessionEnv, state: &Statemen
         views::TRIGGER_CLASS_OID => {
             txn.catalog_mut().drop_comments(user.oid);
             txn.catalog_mut().drop_trigger(user.oid);
+            crate::triggers::drop_clones_of(txn, user.oid);
         }
         crate::statistics::STATISTIC_EXT_CLASS_OID => {
             txn.catalog_mut().drop_statistics(user.oid);
+        }
+        crate::usercast::CAST_CLASS_OID => {
+            txn.catalog_mut().drop_cast(user.oid);
+        }
+        views::EVENT_TRIGGER_CLASS_OID => {
+            txn.catalog_mut().drop_event_trigger(user.oid);
+        }
+        views::EXTENSION_CLASS_OID => {
+            let name = txn.catalog().extensions().find(|e| e.oid == user.oid).map(|e| e.name.clone());
+            if let Some(name) = name {
+                crate::extensions::drop_one(&name, true, &[], txn, env, state)?;
+            }
         }
         _ => {}
     }

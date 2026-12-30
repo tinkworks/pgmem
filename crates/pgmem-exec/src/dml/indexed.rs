@@ -43,8 +43,13 @@ pub(super) fn first_match(
 }
 
 /// A `column = constant` conjunct of a WHERE over `table`'s rows that an index lookup can
-/// answer: (column slot, value).
+/// answer: (column slot, value). Conditions before it do not run on the rows left out:
+/// PostgreSQL runs the cheapest condition first, so `10 / x > 0 AND id = 3` fails only on row 3.
 pub(super) fn probe(table: &TableDef, filter: &Expr, ctx: &EvalCtx) -> Option<(usize, Value)> {
+    #[cfg(test)]
+    if crate::keyscan::tests::disabled() {
+        return None;
+    }
     match filter {
         Expr::And(parts) => parts.iter().find_map(|p| probe(table, p, ctx)),
         Expr::Call { func, args } if *func == crate::funcs::EQ && args.len() == 2 => {

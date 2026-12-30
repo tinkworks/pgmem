@@ -4,6 +4,7 @@
 
 pub(crate) mod collate;
 pub mod ddl;
+pub(crate) mod describe;
 pub mod dml;
 pub(crate) mod expr;
 pub(crate) mod keys;
@@ -17,16 +18,20 @@ pub mod merge_view;
 pub(crate) mod own_type;
 mod rls;
 pub(crate) mod select;
-mod sublink;
+pub(crate) mod sublink;
+mod view_row;
 
+pub(crate) use ddl::stored_column_types;
 pub use ddl::{bind_alter_table, bind_create_index, bind_create_sequence, bind_create_table, bind_create_view};
+pub(crate) use dml::returning_aliases;
 pub use dml::{DeletePlan, InsertPlan, InsertRows, OnConflictPlan, UpdatePlan, bind_delete, bind_insert, bind_update};
 pub(crate) use dml::{TargetStep, target_steps};
 pub use select::BoundQuery;
 pub(crate) use select::{dml_not_top_level, rename_columns};
 
-use crate::plan::{Expr, WinCall};
+use crate::plan::{Expr, OutCol, WinCall};
 use pgmem_catalog::{Catalog, Oid};
+use pgmem_types::datetime::IntervalRange;
 use pgmem_types::{SqlError, SqlResult, Type, code};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -38,6 +43,10 @@ pub struct ScopeCol {
     pub name: String,
     pub ty: Type,
     pub typmod: i32,
+    pub(crate) doubt: describe::Doubt,
+    /// For a column of a subquery or view that the planner pulls up: what it puts in the column's place, where
+    /// that may be a constant.
+    pub(crate) computed: Option<std::sync::Arc<describe::Computed>>,
     /// Its collation, when known not to be its type's default one (0: none, see
     /// [`collate::Collation::of_output`]).
     pub collation: Option<Oid>,
@@ -55,14 +64,28 @@ pub struct ScopeCol {
     /// privilege checks: set by table and view scans, kept by join aliases, not by
     /// subqueries (whose own references were already noted).
     pub perm: Option<(Oid, i16)>,
+    /// For a column of a subquery or WITH query: the table or view column (relation OID, attnum) it
+    /// outputs, zeros when it is none.
+    pub source: (Oid, i16),
     /// For a virtual generated table column: its unbound generation expression, evaluated
     /// where the column is read.
     pub generated: Option<pgmem_ir::Expr>,
+    /// For a column of the view a statement is written through: its expression over the row. It has no place
+    /// in the row itself.
+    pub stands_for: Option<std::sync::Arc<Expr>>,
     /// On the side of an outer join that may have no row: every column is NULL then.
     pub nullable: bool,
     /// The column holds the value of its whole FROM item, a function: its only column, or for
     /// a composite result an extra `dropped` one next to the fields.
     pub whole_item: bool,
+    /// For a merged USING column that is neither side's own: its expression over the scope's other
+    /// columns. A grouped query may read it when it may read those.
+    pub merged: Option<Box<Expr>>,
+    /// For a column of a function in FROM with a composite result: the type, and the number of the attribute
+    /// ([`Field::id`](pgmem_types::usertype::Field)).
+    pub attribute: Option<(Oid, u32)>,
+    /// Its FROM item has a list of column aliases: `(item).name` goes by the names here, not by those of the row type.
+    pub aliased: bool,
 }
 
 impl ScopeCol {
@@ -77,6 +100,8 @@ impl ScopeCol {
             name: name.into(),
             ty,
             typmod: -1,
+            doubt: describe::Doubt::None,
+            computed: None,
             collation: None,
             table_oid: 0,
             attnum: 0,
@@ -84,9 +109,50 @@ impl ScopeCol {
             dropped: false,
             system: false,
             perm: None,
+            source: (0, 0),
             generated: None,
+            stands_for: None,
             nullable: false,
             whole_item: false,
+            merged: None,
+            attribute: None,
+            aliased: false,
+        }
+    }
+
+    /// What the attribute that the column shows is called now, whatever the query calls it.
+    pub(crate) fn attribute_name(&self) -> Option<String> {
+        let (ty, id) = self.attribute?;
+        crate::usertypes::composite_fields(ty).into_iter().find(|f| f.id == id).map(|f| f.name)
+    }
+
+    /// The column of the function item `qualifier` that shows the attribute `f` of its result, of the composite
+    /// type `ty`.
+    pub(crate) fn of_attribute(qualifier: &str, ty: Oid, f: &pgmem_types::usertype::Field) -> ScopeCol {
+        ScopeCol {
+            typmod: f.typmod,
+            collation: f.collation,
+            attribute: Some((ty, f.id)),
+            ..ScopeCol::new(Some(qualifier.to_owned()), f.name.clone(), f.ty.clone())
+        }
+    }
+}
+
+/// What a definition needs the attributes of composite types for.
+#[derive(Debug, Default)]
+pub(crate) struct AttributeUses {
+    /// The types an attribute of which is read by name.
+    pub read: std::collections::BTreeSet<Oid>,
+    /// The attributes read as a column of a function in FROM: the type and the attribute's number.
+    pub of_items: std::collections::BTreeSet<(Oid, u32)>,
+    /// The types constants and rows are converted to.
+    pub written: Vec<Type>,
+}
+
+impl AttributeUses {
+    fn write(&mut self, ty: &Type) {
+        if !self.written.contains(ty) {
+            self.written.push(ty.clone());
         }
     }
 }
@@ -120,7 +186,8 @@ pub fn system_scope_cols(qualifier: &str) -> Vec<ScopeCol> {
 
 impl Scope {
     pub fn from_cols(cols: Vec<ScopeCol>) -> Scope {
-        let star = cols.iter().enumerate().filter(|(_, c)| !c.dropped && !c.system).map(|(i, _)| i).collect();
+        let shown = |c: &ScopeCol| !c.dropped && !c.system && !crate::stored_names::is_unseen(&c.name);
+        let star = cols.iter().enumerate().filter(|(_, c)| shown(c)).map(|(i, _)| i).collect();
         Scope { cols, star }
     }
 
@@ -128,8 +195,22 @@ impl Scope {
         self.cols.len()
     }
 
+    /// For the row of a statement that puts its target's columns before these: the numbers in
+    /// [`ScopeCol::merged`] would be wrong there, and only a grouped query needs it.
+    fn without_merged(mut self) -> Scope {
+        self.cols.iter_mut().for_each(|c| c.merged = None);
+        self
+    }
+
     /// Positions of `qualifier.*`.
     pub fn qualified_star(&self, qualifier: &str) -> Vec<usize> {
+        let mut star = self.row_of(qualifier);
+        star.retain(|i| !crate::stored_names::is_unseen(&self.cols[*i].name));
+        star
+    }
+
+    /// Positions of the whole row of `qualifier`, also of columns added since the query was stored.
+    pub fn row_of(&self, qualifier: &str) -> Vec<usize> {
         self.cols
             .iter()
             .enumerate()
@@ -151,8 +232,28 @@ pub struct CteBinding {
     pub columns: Vec<(String, Type)>,
     /// The columns' collations (see [`ScopeCol::collation`]).
     pub collations: Vec<Option<Oid>>,
+    /// The columns' type modifiers, and the table columns they are.
+    pub(crate) described: Vec<describe::Described>,
     /// A data-modifying WITH query without RETURNING (it cannot be read).
     pub no_returning: bool,
+    /// Not a WITH query but a transition table of the trigger function the statement is in.
+    pub transition: bool,
+}
+
+impl CteBinding {
+    /// The WITH query `name`, whose `columns` are those its query outputs, `outputs`, as it names them. PostgreSQL
+    /// pulls it up only if it is read once.
+    pub(crate) fn new(name: &str, id: crate::plan::BindId, columns: Vec<(String, Type)>, outputs: &[OutCol]) -> CteBinding {
+        CteBinding {
+            name: name.to_owned(),
+            id,
+            columns,
+            collations: outputs.iter().map(|c| c.collation).collect(),
+            described: outputs.iter().map(|c| c.described().not_pulled_up()).collect(),
+            no_returning: false,
+            transition: false,
+        }
+    }
 }
 
 /// Which clause is being bound; decides whether aggregates and window functions are allowed
@@ -179,6 +280,9 @@ pub enum Clause {
     /// Binding an operand of UNION/INTERSECT/EXCEPT: untyped select-list literals stay unknown
     /// until the set operation resolves the column type.
     SetOperand,
+    /// Binding the query of an INSERT: untyped literals and parameters in its select list stay
+    /// unknown until they take the types of the columns.
+    InsertSource,
     /// An aggregate's FILTER (WHERE ...).
     Filter,
     /// A window function's arguments, PARTITION BY and ORDER BY (aggregates of the query
@@ -231,7 +335,7 @@ impl Clause {
             Clause::Offset => "OFFSET",
             Clause::IndexKey => "index expressions",
             Clause::IndexPredicate => "index predicates",
-            Clause::SetOperand | Clause::WindowArg | Clause::AggArg | Clause::Other => "this context",
+            Clause::SetOperand | Clause::InsertSource | Clause::WindowArg | Clause::AggArg | Clause::Other => "this context",
         }
     }
 }
@@ -249,6 +353,11 @@ pub struct Level {
     /// decides whether an aggregate of this level is allowed there. None for a level that
     /// stands for a FROM item's left side.
     pub sublink_clause: Cell<Option<Clause>>,
+    /// Set while an item of a grouped query's select list is bound that isn't a GROUP BY item itself: PostgreSQL
+    /// reads its columns from the groups, so it doesn't put a subquery's constants in their place.
+    pub(crate) reads_groups: Cell<bool>,
+    /// The GROUP BY items of the query, where [`Binder::describe_group_items`] found them.
+    pub(crate) group_items: RefCell<Vec<describe::GroupItem>>,
     pub windows: RefCell<Vec<WinCall>>,
 }
 
@@ -259,6 +368,8 @@ impl Level {
             correlated: Rc::new(Cell::new(false)),
             sublink_aggs: Cell::new(false),
             sublink_clause: Cell::new(None),
+            reads_groups: Cell::new(false),
+            group_items: RefCell::default(),
             windows: RefCell::new(Vec::new()),
         }
     }
@@ -270,6 +381,8 @@ impl Level {
             correlated: Rc::clone(&other.correlated),
             sublink_aggs: Cell::new(false),
             sublink_clause: Cell::new(None),
+            reads_groups: Cell::new(false),
+            group_items: RefCell::default(),
             windows: RefCell::new(Vec::new()),
         }
     }
@@ -281,7 +394,7 @@ pub struct Ctx<'l> {
     pub ctes: Vec<CteBinding>,
     pub clause: Clause,
     /// Named windows of the current SELECT.
-    pub windows: Vec<pgmem_ir::NamedWindow>,
+    pub windows: &'l [pgmem_ir::NamedWindow],
     /// Query levels dropped from `levels` while binding one of their FROM items, with the
     /// position they held: a reference from inside the item to a level below that position
     /// leaves the query, which makes it correlated too.
@@ -290,7 +403,7 @@ pub struct Ctx<'l> {
 
 impl<'l> Ctx<'l> {
     pub fn new(level: &'l Level) -> Ctx<'l> {
-        Ctx { levels: vec![level], ctes: Vec::new(), clause: Clause::Other, windows: Vec::new(), hidden: Vec::new() }
+        Ctx { levels: vec![level], ctes: Vec::new(), clause: Clause::Other, windows: &[], hidden: Vec::new() }
     }
 
     pub fn current(&self) -> &'l Level {
@@ -298,12 +411,12 @@ impl<'l> Ctx<'l> {
     }
 
     pub fn with_clause(&self, clause: Clause) -> Ctx<'l> {
-        Ctx { levels: self.levels.clone(), ctes: self.ctes.clone(), clause, windows: self.windows.clone(), hidden: self.hidden.clone() }
+        Ctx { levels: self.levels.clone(), ctes: self.ctes.clone(), clause, windows: self.windows, hidden: self.hidden.clone() }
     }
 
     /// The same levels and CTEs for a new query body: no named windows.
     pub fn fresh(&self, clause: Clause) -> Ctx<'l> {
-        Ctx { windows: Vec::new(), ..self.with_clause(clause) }
+        Ctx { windows: &[], ..self.with_clause(clause) }
     }
 
     /// Records a reference `depth` levels out from the current one: every query level it
@@ -334,7 +447,7 @@ impl<'l> Ctx<'l> {
         }
         let mut levels: Vec<&'m Level> = self.levels.clone();
         levels.push(level);
-        Ctx { levels, ctes: self.ctes.clone(), clause: Clause::Other, windows: Vec::new(), hidden: self.hidden.clone() }
+        Ctx { levels, ctes: self.ctes.clone(), clause: Clause::Other, windows: &[], hidden: self.hidden.clone() }
     }
 
     /// A context for an item of this level's FROM clause: the current (not yet populated)
@@ -349,7 +462,7 @@ impl<'l> Ctx<'l> {
             hidden.push((levels.len(), current));
         }
         levels.extend_from_slice(extra);
-        Ctx { levels, ctes: self.ctes.clone(), clause: Clause::Other, windows: Vec::new(), hidden }
+        Ctx { levels, ctes: self.ctes.clone(), clause: Clause::Other, windows: &[], hidden }
     }
 
     /// The same query level with its FROM scope filled in.
@@ -360,7 +473,7 @@ impl<'l> Ctx<'l> {
         let mut levels: Vec<&'m Level> = self.levels.clone();
         levels.pop();
         levels.push(level);
-        Ctx { levels, ctes: self.ctes.clone(), clause: Clause::Other, windows: self.windows.clone(), hidden: self.hidden.clone() }
+        Ctx { levels, ctes: self.ctes.clone(), clause: Clause::Other, windows: self.windows, hidden: self.hidden.clone() }
     }
 }
 
@@ -378,13 +491,20 @@ pub fn expr_key(expr: &pgmem_ir::Expr) -> usize {
     std::ptr::from_ref(expr) as usize
 }
 
+/// Identifies a name of a parsed statement by the address of its text.
+pub(crate) fn name_key(name: &str) -> usize {
+    name.as_ptr() as usize
+}
+
 /// Statement-wide binder state.
 pub struct Binder<'a> {
     /// The scope columns of each function item bound, when they are asked for.
-    function_items: RefCell<Option<FunctionItems>>,
+    pub(crate) function_items: RefCell<Option<FunctionItems>>,
     pub catalog: &'a Catalog,
     /// Parameter types: declared by the client or inferred; `Unknown` until resolved.
     pub params: RefCell<Vec<Type>>,
+    /// The parameters (from 0) bound as `"any"` arguments before they had a type, and where.
+    untyped_args: RefCell<Vec<(usize, Option<pgmem_types::ErrorRef>)>>,
     /// The highest number of a parameter bound so far (0: none).
     highest_param: Cell<usize>,
     next_id: Cell<usize>,
@@ -416,10 +536,12 @@ pub struct Binder<'a> {
     /// Nonzero while binding what runs with other privileges (a view's query) or reads no
     /// user data (defaults, CHECK constraints, generated columns).
     quiet: Cell<u32>,
-    /// While binding DML through an automatically updatable view: (base table, view, the view
-    /// attnum of each base column, 0 when the view does not show it). Uses of the target's
-    /// columns are noted on the view, whose privileges Postgres checks for the target.
-    target_view: RefCell<Option<(Oid, Oid, Vec<i16>)>>,
+    /// While binding DML through an automatically updatable view: what the statement sees of the
+    /// base table. Uses of the target's columns are noted on the view, whose privileges Postgres
+    /// checks for the target.
+    target_view: RefCell<Option<view_row::TargetView>>,
+    /// The session whose current role the DDL bound is checked for (see [`Binder::set_ddl_role`]).
+    pub(crate) ddl_role: RefCell<Option<crate::session::SessionEnv>>,
     /// Row-level security: the role whose policies apply (None: policies are not applied)
     /// and the tables whose policies are being expanded (to detect recursion).
     rls: RefCell<Option<crate::rls::RlsUser>>,
@@ -446,22 +568,46 @@ pub struct Binder<'a> {
     function_use: RefCell<Vec<Oid>>,
     /// The user functions called outside views, with the names they are called by.
     function_names: RefCell<Vec<(Vec<String>, Oid)>>,
+    /// The same calls by the address of the name in the statement.
+    call_sites: RefCell<Vec<(usize, Oid)>>,
+    /// The functions of the `CREATE CAST` casts applied outside views.
+    unnamed_functions: RefCell<Vec<Oid>>,
     /// The policy expressions the bound statements apply, while column uses are recorded.
     policy_uses: RefCell<Vec<crate::rls::PolicyUse>>,
     /// While binding a column's default or generation expression, which may never run: a
     /// constant its conversion rejects stays unconverted, so the error comes with the row
     /// that needs the value (see [`Binder::deferring_conversions`]).
     defer_conversions: Cell<bool>,
+    /// When recording: the composite type of each field that an `(expr).field` or a SET target
+    /// outside views names, by [`name_key`] of its name.
+    pub(crate) field_reads: RefCell<Option<std::collections::HashMap<usize, Oid>>>,
+    /// When recording: the uses of attributes outside views.
+    pub(crate) attribute_uses: RefCell<Option<AttributeUses>>,
     /// While an expression binds: the collation its children bound so far merge to.
     collation: Cell<collate::Collation>,
     /// The collation of the expression bound last.
     last_collation: Cell<collate::Collation>,
+    /// The type modifier and source column of the expression bound last.
+    described: Cell<describe::Described>,
+    /// The same of each item of the `ROW(...)` bound last.
+    row_items: RefCell<Vec<describe::Described>>,
+    /// The FROM item that the name bound last stands for the row of, when the row has a type of its own.
+    item_row: RefCell<Option<expr::ItemRow>>,
     /// The SQL function whose body is bound: its name and its arguments' names (`None`: unnamed).
     /// A name that is no column can be one of them.
     arguments: Option<Rc<BodyArguments>>,
+    /// The transition tables of the trigger function whose statement is bound.
+    pub(crate) transitions: crate::transition::TransitionTables,
+    /// The one of them read last, if any was.
+    pub(crate) transition_read: RefCell<Option<String>>,
     pub(crate) purpose: Cell<Purpose>,
+    /// The statement is a rule's action being created: it is rewritten once the rule fires.
+    pub(crate) rule_action: Cell<bool>,
     /// Set to learn which types an expression's string constants are read as.
     pub(crate) constant_types: Option<crate::enum_labels::ConstantTypes>,
+    /// Set to learn the types that untyped string constants and `NULL`s are read as, outside of the
+    /// views that are read.
+    pub(crate) constants_read: RefCell<Option<Vec<Type>>>,
     /// Set to have the constants among the rows of a set operation converted while it binds, to learn
     /// whether they are valid. Otherwise that happens when it runs.
     pub(crate) checks_constants: bool,
@@ -539,12 +685,14 @@ impl<'a> Binder<'a> {
             function_items: RefCell::new(None),
             catalog,
             params: RefCell::new(declared.to_vec()),
+            untyped_args: RefCell::default(),
             highest_param: Cell::new(0),
             next_id: Cell::new(1),
             names: RefCell::default(),
             column_use: RefCell::new(None),
             quiet: Cell::new(0),
             target_view: RefCell::new(None),
+            ddl_role: RefCell::new(None),
             rls: RefCell::new(None),
             rls_expanding: RefCell::new(Vec::new()),
             rls_root: RefCell::new(None),
@@ -555,15 +703,26 @@ impl<'a> Binder<'a> {
             unplanned: Cell::new(false),
             function_use: RefCell::new(Vec::new()),
             function_names: RefCell::new(Vec::new()),
+            call_sites: RefCell::new(Vec::new()),
+            unnamed_functions: RefCell::new(Vec::new()),
             policy_uses: RefCell::new(Vec::new()),
             defer_conversions: Cell::new(false),
+            field_reads: RefCell::new(None),
+            attribute_uses: RefCell::new(None),
             arguments: BODY_ARGUMENTS.with_borrow(Clone::clone).filter(|a| a.names.len() <= declared.len()),
+            transitions: crate::transition::visible(),
+            transition_read: RefCell::new(None),
             collation: Cell::new(collate::Collation::None),
             last_collation: Cell::new(collate::Collation::None),
+            described: Cell::default(),
+            row_items: RefCell::default(),
+            item_row: RefCell::default(),
             constant_types: None,
+            constants_read: RefCell::new(None),
             checks_constants: false,
             attributes: RefCell::new(None),
             purpose: Cell::new(Purpose::Run),
+            rule_action: Cell::new(false),
             locker: None,
             row_share: RefCell::new(None),
             prune: RefCell::new(Vec::new()),
@@ -584,7 +743,46 @@ impl<'a> Binder<'a> {
         self.function_names.borrow().clone()
     }
 
+    /// The user function that the call with this very `name`, a part of the bound statement, is of.
+    pub(crate) fn function_called_at(&self, name: &pgmem_ir::ObjectName) -> Option<Oid> {
+        let at = std::ptr::from_ref(name).addr();
+        self.call_sites.borrow().iter().find(|(site, _)| *site == at).map(|(_, oid)| *oid)
+    }
+
+    /// The user functions used outside views: called by name, run by a cast or named by a constant.
+    pub(crate) fn functions_called(&self) -> Vec<Oid> {
+        let named = self.function_names.borrow();
+        named.iter().map(|(_, oid)| *oid).chain(self.unnamed_functions.borrow().iter().copied()).collect()
+    }
+
+    /// The pins of a stored expression: the functions it calls by name and, without a name, the others it uses.
+    pub(crate) fn function_pins(&self) -> Vec<(Vec<String>, Oid)> {
+        let mut pins = self.function_names();
+        for f in self.unnamed_functions.borrow().iter() {
+            if !pins.iter().any(|(_, oid)| oid == f) {
+                pins.push((Vec::new(), *f));
+            }
+        }
+        pins
+    }
+
+    pub(crate) fn note_cast(&self, cast: &pgmem_catalog::CastDef) {
+        if let Some(f) = cast.function.filter(|f| *f >= pgmem_catalog::FIRST_USER_OID) {
+            self.note_unnamed_function(f);
+        }
+    }
+
+    /// Notes a user function that a cast runs or a `regproc` or `regprocedure` constant names.
+    pub(crate) fn note_unnamed_function(&self, oid: Oid) {
+        if self.quiet.get() == 0 {
+            self.unnamed_functions.borrow_mut().push(oid);
+        }
+    }
+
     pub(crate) fn note_function(&self, name: &pgmem_ir::ObjectName, oid: Oid) {
+        if self.quiet.get() == 0 {
+            self.call_sites.borrow_mut().push((std::ptr::from_ref(name).addr(), oid));
+        }
         let mut names = self.function_names.borrow_mut();
         if self.quiet.get() == 0 && !names.iter().any(|(n, o)| *n == name.0 && *o == oid) {
             names.push((name.0.clone(), oid));
@@ -593,6 +791,13 @@ impl<'a> Binder<'a> {
         if !used.contains(&oid) {
             used.push(oid);
         }
+    }
+
+    /// Checks what the DDL bound from now on needs of other tables (REFERENCES, for foreign keys) for
+    /// the current role of `env`. A superuser needs nothing.
+    pub(crate) fn set_ddl_role(&self, env: &crate::session::SessionEnv) {
+        let superuser = crate::roles::is_superuser(self.catalog, env, &crate::roles::current_role(env));
+        *self.ddl_role.borrow_mut() = (!superuser).then(|| env.clone());
     }
 
     /// A binder that takes the statement's relation locks for a transaction.
@@ -745,9 +950,10 @@ impl<'a> Binder<'a> {
         out
     }
 
-    /// Runs `f` with the DML target's column uses noted on `view` instead of `base`.
-    pub(crate) fn with_target_view<T>(&self, map: (Oid, Oid, Vec<i16>), f: impl FnOnce() -> T) -> T {
-        let previous = self.target_view.replace(Some(map));
+    /// Runs `f`, which binds a statement on a view's base table, with the view's columns as the
+    /// target's and their uses noted on the view.
+    pub(crate) fn with_target_view<T>(&self, target: view_row::TargetView, f: impl FnOnce() -> T) -> T {
+        let previous = self.target_view.replace(Some(target));
         let r = f();
         *self.target_view.borrow_mut() = previous;
         r
@@ -756,17 +962,21 @@ impl<'a> Binder<'a> {
     /// The relation column a use of DML target column (`rel`, `attnum`) is checked on.
     fn target_perm(&self, rel: Oid, attnum: i16) -> (Oid, i16) {
         match &*self.target_view.borrow() {
-            Some((base, view, map)) if *base == rel => {
-                let mapped = usize::try_from(attnum - 1).ok().and_then(|i| map.get(i).copied());
+            Some(t) if t.base == rel => {
+                let mapped = usize::try_from(attnum - 1).ok().and_then(|i| t.attnums.get(i).copied());
                 // System columns and base columns the view does not show: no column grant.
-                (*view, if attnum < 0 { attnum } else { mapped.unwrap_or(0) })
+                (t.view, if attnum < 0 { attnum } else { mapped.unwrap_or(0) })
             }
             _ => (rel, attnum),
         }
     }
 
-    /// Notes a use of DML target column `attnum` of `rel` for privilege `p`.
+    /// Notes a use of DML target column `attnum` of `rel` for privilege `p`. Through a view, the columns
+    /// written are noted where the statement still names the view's: it can show one column twice.
     pub(crate) fn note_target_use(&self, rel: Oid, attnum: i16, p: char) {
+        if p != 'r' && self.target_view.borrow().as_ref().is_some_and(|t| t.base == rel) {
+            return;
+        }
         let (rel, attnum) = self.target_perm(rel, attnum);
         self.note_use(rel, attnum, p);
     }
@@ -802,8 +1012,39 @@ impl<'a> Binder<'a> {
 
     /// Notes that a scope column is read.
     pub(crate) fn note_read(&self, c: &ScopeCol) {
+        self.note_relation_read(c);
+        if let Some((ty, id)) = c.attribute {
+            self.note_attribute_use(|u| {
+                u.read.insert(ty);
+                u.of_items.insert((ty, id));
+            });
+            if let Some(noted) = self.attributes.borrow_mut().as_mut()
+                && let Some(name) = c.attribute_name()
+            {
+                noted.insert((ty, name), id);
+            }
+        }
+    }
+
+    /// Notes that a scope column is read as part of its row, for which it does not matter which attribute of a
+    /// function's result it is.
+    pub(crate) fn note_relation_read(&self, c: &ScopeCol) {
         if let Some((rel, attnum)) = c.perm {
             self.note_use(rel, attnum, 'r');
+        }
+    }
+
+    /// Notes a use of attributes, for [`Self::attribute_uses`].
+    pub(crate) fn note_attribute_use(&self, note: impl FnOnce(&mut AttributeUses)) {
+        if let (0, Some(uses)) = (self.quiet.get(), self.attribute_uses.borrow_mut().as_mut()) {
+            note(uses);
+        }
+    }
+
+    /// Notes that a constant or a row is converted to `ty`: if that has composite values, they have its attributes.
+    pub(crate) fn note_written(&self, ty: &Type) {
+        if matches!(ty, Type::Composite(_) | Type::Array(_) | Type::Domain(_) | Type::Range(_) | Type::Multirange(_)) {
+            self.note_attribute_use(|u| u.write(ty));
         }
     }
 
@@ -827,7 +1068,18 @@ impl<'a> Binder<'a> {
 
     /// The text of a string constant that is read as `ty`.
     fn constant_text<'t>(&'t self, s: &'t str, ty: &Type) -> &'t str {
+        self.note_written(ty);
+        self.note_constant_read(ty);
         self.constant_types.as_ref().map_or(s, |c| c.read(s, ty))
+    }
+
+    /// Notes that an untyped string constant or `NULL` is read as `ty`.
+    pub(crate) fn note_constant_read(&self, ty: &Type) {
+        if let (0, Some(read)) = (self.quiet.get(), self.constants_read.borrow_mut().as_mut())
+            && !read.contains(ty)
+        {
+            read.push(ty.clone());
+        }
     }
 
     /// Notes that `name`, an attribute of the composite type `ty`, is named.
@@ -881,6 +1133,27 @@ impl<'a> Binder<'a> {
             }
         }
         Ok(params.clone())
+    }
+
+    /// Notes that parameter `i` (from 0) is an `"any"` argument while its type is unknown, which
+    /// gives it none. `at` is its place in the statement.
+    pub(crate) fn note_untyped_arg(&self, i: usize, at: Option<pgmem_types::ErrorRef>) {
+        self.untyped_args.borrow_mut().push((i, at));
+    }
+
+    /// Refuses a parameter used without a type that a later use gave one (Postgres'
+    /// `check_variable_parameters`). One that never got a type is [`Binder::finish_params`]' error.
+    pub(crate) fn check_untyped_args(&self) -> SqlResult<()> {
+        for (i, at) in self.untyped_args.borrow().iter() {
+            if self.param_type(*i) != Type::Unknown {
+                let e = SqlError::new(code::AMBIGUOUS_PARAMETER, format!("could not determine data type of parameter ${}", i + 1));
+                return Err(match at {
+                    Some(at) => e.about(at.clone()),
+                    None => e,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Resolves still-unknown parameter `i` to `ty`.
@@ -1048,7 +1321,14 @@ fn resolve_type_name_inner(catalog: &Catalog, t: &pgmem_ir::TypeName) -> SqlResu
             i32::try_from(*n).unwrap_or(i32::MAX)
         }
         // Fractional-second precision: timestamp(3), time(0), ...
-        ("timestamp" | "timestamptz" | "time" | "timetz" | "interval", [p]) => i32::try_from(*p).unwrap_or(-1),
+        // More digits than there are get a warning in Postgres, and all of them.
+        ("interval", [p]) => IntervalRange::FULL.typmod(i32::try_from(*p).unwrap_or(6).min(6)),
+        ("interval", [fields, p]) => {
+            let precision = i32::try_from(*p).unwrap_or(6);
+            let precision = if precision == IntervalRange::FULL_PRECISION { precision } else { precision.min(6) };
+            IntervalRange(i32::try_from(*fields).unwrap_or(IntervalRange::FULL.0)).typmod(precision)
+        }
+        ("timestamp" | "timestamptz" | "time" | "timetz", [p]) => i32::try_from(*p).unwrap_or(-1),
         ("numeric" | "decimal", [p, s]) => {
             if *p < 1 || *p > 1000 {
                 return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, format!("NUMERIC precision {p} must be between 1 and 1000")));
@@ -1078,6 +1358,17 @@ pub(crate) fn at_expr(e: SqlError, node: &pgmem_ir::Expr) -> SqlError {
         Some(key) => e.about(pgmem_types::ErrorRef::Expr(key)),
         None => at_subquery(e, node),
     }
+}
+
+/// `e` about the `n`th (from 0) use of parameter `i` (from 0) in the statement.
+pub(crate) fn at_param(e: SqlError, i: usize, n: usize) -> SqlError {
+    let Some(key) = pgmem_types::node_key(&pgmem_ir::Expr::Param(i + 1)) else { return e };
+    e.about(pgmem_types::ErrorRef::Nth(Box::new(pgmem_types::ErrorRef::Expr(key)), n))
+}
+
+/// `e` about the row constructor `node` when it does not fit a composite type.
+pub(crate) fn at_uncastable(e: SqlError, node: &pgmem_ir::Expr) -> SqlError {
+    if e.code == code::CANNOT_COERCE && matches!(node, pgmem_ir::Expr::Row(_)) { at_expr(e, node) } else { e }
 }
 
 /// `e` about `node`, too long for a [`pgmem_types::node_key`], when it is a subquery.
@@ -1115,7 +1406,7 @@ pub(crate) fn expr_ref(node: &pgmem_ir::Expr) -> Option<pgmem_types::ErrorRef> {
 /// The reference to a function call, to name as the parent of its arguments.
 pub(crate) fn call_ref(call: &pgmem_ir::FunctionCall) -> Option<pgmem_types::ErrorRef> {
     let key = pgmem_types::node_key(call)?;
-    Some(pgmem_types::ErrorRef::Keyed(Box::new(pgmem_types::ErrorRef::Function(call.name.0.join("."))), key))
+    Some(pgmem_types::ErrorRef::Keyed(Box::new(pgmem_types::ErrorRef::Function(call.written_name().to_string())), key))
 }
 
 /// `e` about the node `node`, one of possibly several in the statement that look alike as
@@ -1145,6 +1436,7 @@ pub(crate) fn window_misuse(clause: Clause) -> SqlError {
     SqlError::new(code::WINDOWING_ERROR, format!("window functions are not allowed in {}", clause.name()))
 }
 
+pub(crate) use expr::uncast;
 pub use expr::{coerce, coerce_assignment, output_name};
 
 #[allow(dead_code)]

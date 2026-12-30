@@ -181,11 +181,11 @@ impl<'a> Walk<'a> {
     /// subqueries in the join conditions of the query itself do.
     fn references(&mut self, t: &ir::TableRef) -> Option<()> {
         match t {
-            ir::TableRef::Table { name, .. } => {
+            ir::TableRef::Table { name, sample, .. } => {
                 if let [name] = name.0.as_slice() {
                     self.read.push(name.clone());
                 }
-                Some(())
+                sample.iter().flat_map(|s| std::iter::once(&s.percent).chain(&s.repeatable)).try_for_each(|e| self.expr(e))
             }
             ir::TableRef::Subquery { lateral: false, .. } if !self.nested => Some(()),
             ir::TableRef::Subquery { query, .. } => self.query(query),
@@ -226,7 +226,8 @@ impl<'a> Walk<'a> {
             ir::TableRef::Table { name, alias, .. } => {
                 let known = if names_cte(&self.ctes, name) { None } else { super::super::columns_of(self.fold.catalog, name) };
                 let renamed = alias.as_ref().is_some_and(|a| !a.columns.is_empty());
-                let cols = known.filter(|_| !renamed).map(|c| c.into_iter().map(|c| c.0).collect());
+                let stored = known.as_ref().and_then(|_| crate::stored_names::of_live_columns(self.fold.catalog, name, &[]));
+                let cols = stored.or_else(|| known.map(|c| c.into_iter().map(|c| c.0).collect())).filter(|_| !renamed);
                 out.push((alias.as_ref().map_or_else(|| name.base().to_owned(), |a| a.name.clone()), cols));
             }
             ir::TableRef::Subquery { alias, .. } | ir::TableRef::Function { alias, .. } => {

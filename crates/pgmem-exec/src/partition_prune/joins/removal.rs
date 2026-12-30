@@ -157,10 +157,7 @@ impl Planner<'_> {
         let column = |m: &Member, other: &Member| {
             let mut others = BTreeSet::new();
             other.leaves(&mut others);
-            match m {
-                Member::Col(l, name) if *l == leaf && !others.contains(l) => Some(name.clone()),
-                _ => None,
-            }
+            m.column().filter(|(l, _)| *l == leaf && !others.contains(l)).map(|(_, name)| name.clone())
         };
         if !self.one_family(a, b) {
             return None;
@@ -180,16 +177,17 @@ impl Planner<'_> {
             (None, Some(m)) => (m, l),
             _ => return None,
         };
-        let Member::Col(l, name) = m else { return None };
+        let (l, name) = m.0.column()?;
         if l != leaf {
             return None;
         }
-        let (_, _, ty, collation) = self.leaves[leaf].cols.iter().find(|c| c.1 == name)?;
+        let (_, _, ty, typmod, collation) = self.leaves[leaf].cols.iter().find(|c| c.1 == *name)?;
         let mut col = ColumnDef::new(name.clone(), ty.clone());
+        col.typmod = *typmod;
         col.collation = Some(*collation).filter(|c| *c != crate::bind::ddl::column_collation_oid(ty, None));
         // `k = true` is `k`, which is no equality.
         let known = col.ty.base() != Type::Bool && matches!(self.fold.operand(&col, constant), Ok(Operand::Value(_)));
-        known.then_some(name)
+        known.then(|| name.clone())
     }
 
     /// Whether at most one row of `leaf` has given values in `columns`: they hold every key of a

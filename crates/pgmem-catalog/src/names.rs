@@ -2,8 +2,10 @@
 //! names the unique indexes there keep apart, and the rows two transactions cannot both update.
 //! Another open transaction that has one of them makes the statement wait.
 
-use crate::{Catalog, Grant, GrantObject, Oid, QualName, TypeDefKind};
-use std::collections::{BTreeMap, BTreeSet};
+use crate::map::{Map, unlike};
+use crate::merge::{extension_functions, extension_type_names};
+use crate::{Catalog, Constraint, ConstraintKind, Grant, GrantObject, Oid, QualName, TableDef, TypeDef, TypeDefKind, ViewDef};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// `pg_authid.oid` of the bootstrap superuser, which the catalog does not list.
@@ -25,8 +27,12 @@ pub struct CatalogName {
 /// A row of a system catalog that DDL updates without a relation lock that keeps others out.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CatalogRow {
-    /// A function, type, schema, role, ..., or a relation as far as its grants go.
+    /// A function, type, schema, role, ..., or a relation as far as its grants go and what
+    /// [`Catalog::updated_relations`] lists.
     Object(Oid),
+    /// What other catalogs hold of a type: the labels of an enum, the attributes of a composite type, the
+    /// constraints of a domain. A change of these leaves the type's own row alone.
+    TypeParts(Oid),
     /// The grants on a column.
     Column(Oid, i16),
     Database,
@@ -36,22 +42,8 @@ pub enum CatalogRow {
 }
 
 /// The entries of `map` that `other` does not have or has otherwise.
-fn differing<'a, K: Ord, V: PartialEq>(map: &'a BTreeMap<K, Arc<V>>, other: &'a BTreeMap<K, Arc<V>>) -> impl Iterator<Item = &'a V> {
+fn differing<'a, K: Ord, V: PartialEq>(map: &'a Map<K, Arc<V>>, other: &'a Map<K, Arc<V>>) -> impl Iterator<Item = &'a V> {
     unlike(map, other, |a, b| Arc::ptr_eq(a, b) || a == b).map(|(_, v)| &**v)
-}
-
-/// The entries of `map` that `other` does not have or has otherwise, in one walk over both: most
-/// catalogs compared differ in a few entries.
-pub(crate) fn unlike<'a, K: Ord, V>(
-    map: &'a BTreeMap<K, V>,
-    other: &'a BTreeMap<K, V>,
-    same: impl Fn(&V, &V) -> bool + 'a,
-) -> impl Iterator<Item = (&'a K, &'a V)> {
-    let mut others = other.iter().peekable();
-    map.iter().filter(move |(k, v)| {
-        while others.next_if(|(o, _)| o < k).is_some() {}
-        !others.next_if(|(o, _)| o == k).is_some_and(|(_, o)| same(v, o))
-    })
 }
 
 /// The items of `list` that are not in `other`. Lists that grew at the end or lost an item, as
@@ -81,13 +73,15 @@ impl Catalog {
         let ns = |schema: &str| self.namespace_oid(schema).unwrap_or(0);
         let one = |index, key: String, columns: &str, values: String| CatalogName { index, key, shown: format!("({columns})=({values})") };
         let mut out = Vec::new();
-        for (k, e) in self.extensions.iter().filter(|(k, e)| other.extensions.get(*k) != Some(e)) {
+        for (k, e) in unlike(&self.extensions, &other.extensions, PartialEq::eq) {
             out.push((one("pg_extension_name_index", k.clone(), "extname", k.clone()), e.oid));
+            out.extend(extension_type_names(k).map(|n| (self.type_name_entry(&e.schema, &n), e.oid)));
+            out.extend(extension_functions(k).map(|(_, n, args)| (self.function_name_entry(&e.schema, n, args), e.oid)));
         }
         for r in differing(&self.roles, &other.roles) {
             out.push((one("pg_authid_rolname_index", r.name.clone(), "rolname", r.name.clone()), r.oid));
         }
-        for (k, s) in self.schemas.iter().filter(|(k, s)| other.schemas.get(*k) != Some(s)) {
+        for (k, s) in unlike(&self.schemas, &other.schemas, PartialEq::eq) {
             out.push((one("pg_namespace_nspname_index", k.clone(), "nspname", k.clone()), s.oid));
         }
         for s in differing(&self.sequences, &other.sequences) {
@@ -117,9 +111,7 @@ impl Catalog {
         }
         for f in differing(&self.functions, &other.functions) {
             let args = f.input_types().iter().map(|t| t.oid().to_string()).collect::<Vec<_>>().join(" ");
-            let key = format!("{}.{}({args})", f.schema, f.name);
-            let values = format!("{}, {args}, {}", f.name, ns(&f.schema));
-            out.push((one("pg_proc_proname_args_nsp_index", key, "proname, proargtypes, pronamespace", values), f.oid));
+            out.push((self.function_name_entry(&f.schema, &f.name, &args), f.oid));
         }
         for c in differing(&self.casts, &other.casts) {
             let (from, to) = (c.source.oid(), c.target.oid());
@@ -147,6 +139,16 @@ impl Catalog {
     /// The `pg_type` entry of a type or row type name.
     pub fn type_name_entry(&self, schema: &str, name: &str) -> CatalogName {
         self.name_entry(TYPE_NAME_INDEX, "typname, typnamespace", schema, name)
+    }
+
+    /// The `pg_proc` entry of a function; `args` are the OIDs of its input types.
+    fn function_name_entry(&self, schema: &str, name: &str, args: &str) -> CatalogName {
+        let ns = self.namespace_oid(schema).unwrap_or(0);
+        CatalogName {
+            index: "pg_proc_proname_args_nsp_index",
+            key: format!("{schema}.{name}({args})"),
+            shown: format!("(proname, proargtypes, pronamespace)=({name}, {args}, {ns})"),
+        }
     }
 
     fn name_entry(&self, index: &'static str, columns: &str, schema: &str, name: &str) -> CatalogName {
@@ -179,34 +181,123 @@ impl Catalog {
         let mut oid = |o: Oid| {
             out.insert(CatalogRow::Object(o));
         };
-        before.schemas.values().filter(|s| self.schemas.get(&s.name) != Some(s)).for_each(|s| oid(s.oid));
-        before.extensions.values().filter(|e| self.extensions.get(&e.name) != Some(e)).for_each(|e| oid(e.oid));
+        unlike(&before.schemas, &self.schemas, PartialEq::eq).for_each(|(_, s)| oid(s.oid));
+        unlike(&before.extensions, &self.extensions, PartialEq::eq).for_each(|(_, e)| oid(e.oid));
         differing(&before.functions, &self.functions).for_each(|f| oid(f.oid));
-        differing(&before.types, &self.types).for_each(|t| oid(t.oid));
+        differing(&before.types, &self.types).filter(|t| !self.has_type_row(t)).for_each(|t| oid(t.oid));
         differing(&before.roles, &self.roles).for_each(|r| oid(r.oid));
         differing(&before.casts, &self.casts).for_each(|c| oid(c.oid));
         differing(&before.collations, &self.collations).for_each(|c| oid(c.oid));
         differing(&before.statistics, &self.statistics).for_each(|s| oid(s.oid));
         differing(&before.event_triggers, &self.event_triggers).for_each(|t| oid(t.oid));
+        out.extend(differing(&before.types, &self.types).map(|t| CatalogRow::TypeParts(t.oid)));
+        let owned = unlike(&before.owners, &self.owners, PartialEq::eq).map(|(oid, _)| *oid);
+        out.extend(owned.filter(|oid| self.owners.contains_key(oid)).map(CatalogRow::Object));
         for (a, b) in [(self, before), (before, self)] {
             out.extend(not_in(&a.grants, &b.grants).into_iter().filter_map(|g| a.row_of_grant(g)));
             for d in not_in(&a.default_privileges, &b.default_privileges) {
                 out.insert(CatalogRow::DefaultPrivileges(d.role.clone(), d.schema.clone(), d.kind));
             }
         }
+        out.extend(self.updated_relations(before).into_iter().map(CatalogRow::Object));
+        for t in self.tables_unlike(before) {
+            let columns = before.table_by_oid(t.oid).into_iter().flat_map(|old| old.columns.iter().zip(&t.columns).zip(1..));
+            let updated = columns.filter(|((old, new), _)| old.stattarget != new.stattarget);
+            out.extend(updated.map(|(_, attnum)| CatalogRow::Column(t.oid, attnum)));
+        }
         out
+    }
+
+    /// Whether the `pg_type` row of `before`, a type of an earlier state, is as it was.
+    fn has_type_row(&self, before: &TypeDef) -> bool {
+        let Some(now) = self.types.by_oid(before.oid).filter(|t| t.oid == before.oid) else { return false };
+        let domain = |t: &TypeDef| match &t.kind {
+            TypeDefKind::Domain { default, typdefault, not_null, .. } => Some((default.clone(), typdefault.clone(), not_null.is_some())),
+            _ => None,
+        };
+        (&now.schema, &now.name, domain(now)) == (&before.schema, &before.name, domain(before))
+    }
+
+    /// The relations of `before` whose `pg_class` row is gone or another. `GRANT` updates it too, under a lock
+    /// that few statements conflict with, and `GRANT ... ON ALL TABLES IN SCHEMA` without one.
+    fn updated_relations(&self, before: &Catalog) -> BTreeSet<Oid> {
+        let mut out = BTreeSet::new();
+        for old in before.tables_unlike(self) {
+            let row = |t: &TableDef| {
+                let checks = t.constraints.iter().filter(|c| c.contype() == 'c').count();
+                let settings = (t.reloptions.clone(), t.of_type, t.unlogged, t.replident);
+                (t.qualified(), t.columns.len(), checks, settings)
+            };
+            if self.table_by_oid(old.oid).is_none_or(|t| row(t) != row(old)) {
+                out.insert(old.oid);
+            }
+        }
+        for old in differing(&before.views, &self.views) {
+            let row = |v: &ViewDef| (v.schema.clone(), v.name.clone(), v.columns.len(), v.reloptions.clone());
+            if self.views.by_oid(old.oid).is_none_or(|v| row(v) != row(old)) {
+                out.insert(old.oid);
+            }
+        }
+        for old in differing(&before.sequences, &self.sequences) {
+            if self.sequences.get(&QualName::new(&old.schema, &old.name)).is_none_or(|s| s.oid != old.oid) {
+                out.insert(old.oid);
+            }
+        }
+        for (a, b) in [(self, before), (before, self)] {
+            out.extend(unlike(&a.row_security, &b.row_security, PartialEq::eq).map(|(oid, _)| *oid));
+            let bounds = unlike(&a.partition_bounds, &b.partition_bounds, PartialEq::eq).map(|(oid, _)| *oid);
+            out.extend(bounds.filter(|oid| before.table_by_oid(*oid).is_some()));
+        }
+        // `relhastriggers` and `relhassubclass`, which only a first trigger or child changes.
+        let mut triggers: BTreeSet<Oid> = differing(&self.triggers, &before.triggers).map(|t| t.table).collect();
+        for t in self.tables_unlike(before) {
+            let old = before.table_by_oid(t.oid);
+            let is_new = |c: &&Constraint| old.is_none_or(|o| o.constraints.iter().all(|b| b.oid != c.oid));
+            for c in t.constraints.iter().filter(is_new) {
+                if let ConstraintKind::ForeignKey { ref_table, .. } = &c.kind {
+                    triggers.insert(t.oid);
+                    if let Some(referenced) = self.table_q(ref_table) {
+                        triggers.insert(referenced.oid);
+                        triggers.extend(self.partition_descendants(referenced.oid).iter().map(|p| p.oid));
+                    }
+                }
+            }
+        }
+        out.extend(triggers.into_iter().filter(|t| before.table_by_oid(*t).is_some() && !before.has_triggers(*t)));
+        out.extend(self.new_parents(before).into_iter().filter(|t| before.table_by_oid(*t).is_some()));
+        out
+    }
+
+    /// Whether the table has triggers, those of foreign keys to or from it included.
+    fn has_triggers(&self, table: Oid) -> bool {
+        let Some(t) = self.table_by_oid(table) else { return false };
+        let refers = |t: &TableDef| t.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::ForeignKey { .. }));
+        let above = self.partition_ancestors(table).into_iter().filter_map(|a| self.table_by_oid(a));
+        refers(t)
+            || self.triggers.values().any(|g| g.table == table)
+            || std::iter::once(t).chain(above).any(|t| self.tables_referring_to(&t.qualified()).next().is_some())
+    }
+
+    /// The tables that `other` does not have or has otherwise. What both share is not looked at.
+    pub fn tables_unlike<'a>(&'a self, other: &'a Catalog) -> impl Iterator<Item = &'a TableDef> {
+        differing(&self.tables, &other.tables)
+    }
+
+    /// As [`Catalog::tables_unlike`], for types.
+    pub fn types_unlike<'a>(&'a self, other: &'a Catalog) -> impl Iterator<Item = &'a TypeDef> {
+        differing(&self.types, &other.types)
     }
 
     /// Whether the object behind `row` is still in the catalog.
     pub fn has_row(&self, row: &CatalogRow) -> bool {
         match row {
-            CatalogRow::Object(o) | CatalogRow::Column(o, _) => {
+            CatalogRow::Object(o) | CatalogRow::Column(o, _) | CatalogRow::TypeParts(o) => {
                 self.functions.contains_key(o)
                     || self.casts.contains_key(o)
                     || self.collations.contains_key(o)
                     || self.statistics.contains_key(o)
                     || self.event_triggers.contains_key(o)
-                    || self.types.values().any(|t| t.oid == *o)
+                    || self.types.by_oid(*o).is_some_and(|t| t.oid == *o)
                     || self.schemas.values().any(|s| s.oid == *o)
                     || self.roles.values().any(|r| r.oid == *o)
                     || self.extensions.values().any(|e| e.oid == *o)

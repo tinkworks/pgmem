@@ -1,0 +1,74 @@
+# COMMENT ON with every kind of string.
+
+statement ok
+CREATE TABLE cm (a int)
+
+statement ok
+COMMENT ON TABLE cm IS $$x$$
+
+query
+SELECT obj_description('cm'::regclass)
+----
+obj_description:text
+x
+
+statement ok
+COMMENT ON COLUMN cm.a IS $q$it's $$ here$q$
+
+query
+SELECT col_description('cm'::regclass,1)
+----
+col_description:text
+it's $$ here
+
+statement ok
+COMMENT ON TABLE cm IS E'a\tb'
+
+query
+SELECT obj_description('cm'::regclass)
+----
+obj_description:text
+a	b
+
+statement ok
+COMMENT ON TABLE cm IS U&'\0061'
+
+query
+SELECT obj_description('cm'::regclass)
+----
+obj_description:text
+a
+
+statement ok
+COMMENT ON TABLE cm IS 'a'
+'b'
+
+query
+SELECT obj_description('cm'::regclass)
+----
+obj_description:text
+ab
+
+statement ok
+COMMENT ON TABLE cm IS $$$$
+
+query
+SELECT obj_description('cm'::regclass) IS NULL
+----
+?column?:bool
+t
+
+statement ok
+CREATE FUNCTION fc() RETURNS int LANGUAGE sql AS 'select 1'
+
+statement ok
+COMMENT ON FUNCTION fc() IS $$fn$$
+
+query
+SELECT obj_description('fc'::regproc)
+----
+obj_description:text
+fn
+
+statement error 42601 syntax error at or near "5"
+COMMENT ON TABLE cm IS 5

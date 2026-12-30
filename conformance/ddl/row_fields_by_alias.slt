@@ -1,0 +1,220 @@
+# `(item).col` and `(item).*` go by the column aliases of the FROM item, not by the names of its row type (#712).
+statement ok
+CREATE TABLE t (k varchar(10), p numeric(8,3), o varchar(5)); INSERT INTO t VALUES ('abcd', 12345.678, 'xy'); CREATE VIEW tv AS SELECT * FROM t; CREATE FUNCTION cols(r regclass) RETURNS text LANGUAGE sql AS $$SELECT string_agg(attname || ' ' || format_type(atttypid, atttypmod), ', ' ORDER BY attnum) FROM pg_attribute WHERE attrelid = r AND attnum > 0$$
+
+query
+SELECT (s).o FROM t s(o, p, k)
+----
+o:varchar
+abcd
+
+query
+SELECT (s).* FROM t s(o, p, k)
+----
+o:varchar | p:numeric | k:varchar
+abcd | 12345.678 | xy
+
+query
+SELECT (s).x FROM t s(x)
+----
+x:varchar
+abcd
+
+query
+SELECT (s).*, (s).p AS again FROM t s(x)
+----
+x:varchar | p:numeric | o:varchar | again:numeric
+abcd | 12345.678 | xy | 12345.678
+
+query
+SELECT (s.*).o, (s::t).k, (s::record).o, (s::t).* FROM t s(o, p, k)
+----
+o:varchar | k:varchar | o:varchar | o:varchar | p:numeric | k:varchar
+abcd | xy | abcd | abcd | 12345.678 | xy
+
+# A cast that converts the row leaves the item: the fields go by the names of the type.
+query
+SELECT (s::text::t).o, (s::text::t).*, (s::record::text::t).o AS again FROM t s(o, p, k)
+----
+o:varchar | k:varchar | p:numeric | o:varchar | again:varchar
+xy | abcd | 12345.678 | xy | xy
+
+query
+SELECT (s::record::t).o, (s::record::t).* FROM t s(o, p, k)
+----
+o:varchar | o:varchar | p:numeric | k:varchar
+abcd | abcd | 12345.678 | xy
+
+query
+SELECT (s::text::t).k FROM t s(x)
+----
+k:varchar
+abcd
+
+statement error 42703 column "nope" not found in data type t
+SELECT (s::text::t).nope FROM t s
+
+query
+SELECT (s).o, (s).* FROM tv s(o, p, k)
+----
+o:varchar | o:varchar | p:numeric | k:varchar
+abcd | abcd | 12345.678 | xy
+
+query
+SELECT row_to_json(s), s, s::t FROM t s(o, p, k)
+----
+row_to_json:json | s:t | s:t
+{"k":"abcd","p":12345.678,"o":"xy"} | (abcd,12345.678,xy) | (abcd,12345.678,xy)
+
+query
+SELECT (SELECT (s).o), x.k FROM t s(o, p, k), LATERAL (SELECT (s).*) x WHERE (s).o = 'abcd' ORDER BY (s).k
+----
+o:varchar | k:varchar
+abcd | xy
+
+query
+SELECT (s).o, count(*) FROM t s(o, p, k) GROUP BY s.o
+----
+o:varchar | count:int8
+abcd | 1
+
+query
+SELECT (s).* FROM t s(a, a)
+----
+a:varchar | a:numeric | o:varchar
+abcd | 12345.678 | xy
+
+statement error 42702 column reference "a" is ambiguous
+SELECT (s).a FROM t s(a, a)
+
+statement error 42703 column s.k does not exist
+SELECT (s).k FROM t s(x)
+
+statement error 42703 column s.nope does not exist
+SELECT (s).nope FROM t s
+
+statement error 42803 column "s.o" must appear in the GROUP BY clause or be used in an aggregate function
+SELECT (s).o, count(*) FROM t s(o, p, k) GROUP BY s.k
+
+statement ok
+CREATE TABLE start AS SELECT (s).* FROM t s(o, p, k); CREATE VIEW starv AS SELECT (s).* FROM t s(o, p, k)
+
+query
+SELECT cols('start'), cols('starv'), pg_get_viewdef('starv'::regclass)
+----
+cols:text | cols:text | pg_get_viewdef:text
+o character varying(10), p numeric(8,3), k character varying(5) | o character varying(10), p numeric(8,3), k character varying(5) |  SELECT o,\n    p,\n    k\n   FROM t s(o, p, k);
+
+statement ok
+CREATE TABLE colt AS SELECT (s).o, (s).k AS z FROM t s(o, p, k); CREATE VIEW colv AS SELECT (s).o, (s).k AS z FROM t s(o, p, k)
+
+query
+SELECT cols('colt'), cols('colv'), pg_get_viewdef('colv'::regclass)
+----
+cols:text | cols:text | pg_get_viewdef:text
+o character varying(10), z character varying(5) | o character varying(10), z character varying(5) |  SELECT o,\n    k AS z\n   FROM t s(o, p, k);
+
+statement ok
+CREATE TABLE dupt(x, y, z) AS SELECT (s).* FROM t s(a, b, a); CREATE VIEW dupv(x, y, z) AS SELECT (s).* FROM t s(a, b, a)
+
+query
+SELECT cols('dupt'), cols('dupv'), pg_get_viewdef('dupv'::regclass)
+----
+cols:text | cols:text | pg_get_viewdef:text
+x character varying(10), y numeric(8,3), z character varying(5) | x character varying(10), y numeric(8,3), z character varying(5) |  SELECT a AS x,\n    b AS y,\n    a_1 AS z\n   FROM t s(a, b, a_1);
+
+statement ok
+CREATE VIEW castv AS SELECT (s::t).o FROM t s(o, p, k); CREATE VIEW viewv AS SELECT (s).o, (s).k FROM tv s(o, p, k)
+
+query
+SELECT castv.*, pg_get_viewdef('castv'::regclass), pg_get_viewdef('viewv'::regclass) FROM castv
+----
+o:varchar | pg_get_viewdef:text | pg_get_viewdef:text
+abcd |  SELECT o\n   FROM t s(o, p, k); |  SELECT o,\n    k\n   FROM tv s(o, p, k);
+
+query
+SELECT v.relname, a.attname FROM pg_depend d JOIN pg_rewrite r ON r.oid = d.objid JOIN pg_class v ON v.oid = r.ev_class JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid WHERE d.refobjid = 't'::regclass AND v.relname IN ('starv', 'colv', 'castv') ORDER BY 1, a.attnum
+----
+relname:name | attname:name
+castv | k
+colv | k
+colv | o
+starv | k
+starv | p
+starv | o
+
+statement ok
+DROP VIEW castv; ALTER TABLE t RENAME k TO kk; ALTER TABLE t RENAME p TO k; ALTER TABLE t ADD COLUMN p int DEFAULT 7
+
+query
+SELECT starv.*, colv.*, dupv.*, viewv.* FROM starv, colv, dupv, viewv
+----
+o:varchar | p:numeric | k:varchar | o:varchar | z:varchar | x:varchar | y:numeric | z:varchar | o:varchar | k:varchar
+abcd | 12345.678 | xy | abcd | xy | abcd | 12345.678 | xy | abcd | xy
+
+query
+SELECT pg_get_viewdef('starv'::regclass), pg_get_viewdef('colv'::regclass), pg_get_viewdef('dupv'::regclass)
+----
+pg_get_viewdef:text | pg_get_viewdef:text | pg_get_viewdef:text
+ SELECT o,\n    p,\n    k\n   FROM t s(o, p, k, p_1); |  SELECT o,\n    k AS z\n   FROM t s(o, p, k, p_1); |  SELECT a AS x,\n    b AS y,\n    a_1 AS z\n   FROM t s(a, b, a_1, p);
+
+statement ok
+CREATE TABLE d (a int, b int, c int); INSERT INTO d VALUES (1, 2, 3); CREATE VIEW dv AS SELECT (s).a FROM d s(b, a); ALTER TABLE d DROP COLUMN a
+
+statement error 2BP01 cannot drop column b of table d because other objects depend on it
+ALTER TABLE d DROP COLUMN b
+
+statement ok
+CREATE TYPE ct AS (a int, b text); CREATE FUNCTION f() RETURNS ct LANGUAGE sql AS $$SELECT 1, 'one'$$
+
+query
+SELECT (f).b, (f).* FROM f() f(b, a)
+----
+b:int4 | b:int4 | a:text
+1 | 1 | one
+
+statement error 42703 column f.z does not exist
+SELECT (f).z FROM f() f(b, a)
+
+statement ok
+CREATE VIEW fv AS SELECT (f).b FROM f() f(b, a); ALTER TYPE ct RENAME ATTRIBUTE a TO q
+
+query
+SELECT fv.*, pg_get_viewdef('fv'::regclass) FROM fv
+----
+b:int4 | pg_get_viewdef:text
+1 |  SELECT b\n   FROM f() f(b, a);
+
+statement ok
+CREATE TABLE w (a int, b int); INSERT INTO w VALUES (1, 2); CREATE POLICY pw ON w USING (EXISTS (SELECT 1 FROM w s(b, a) WHERE (s).b = 1)); CREATE FUNCTION body() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT (s).b FROM w s(b, a); END; ALTER TABLE w RENAME a TO a2
+
+query
+SELECT body(), pg_get_expr(polqual, polrelid) FROM pg_policy
+----
+body:int4 | pg_get_expr:text
+1 | (EXISTS ( SELECT 1\n   FROM w s(b, a)\n  WHERE (s.b = 1)))
+
+query
+MERGE INTO w USING w s(b, a) ON w.a2 = (s).b WHEN MATCHED THEN UPDATE SET b = (s).a + 10 RETURNING (s).b, w.b
+----
+b:int4 | b:int4
+1 | 12
+
+statement ok
+CREATE TABLE conv (a int, b int, c int); INSERT INTO conv VALUES (1, 2, 3); CREATE VIEW convtext AS SELECT (s::text::conv).a FROM conv s(c, b, a); CREATE VIEW convrecord AS SELECT (s::record::conv).a FROM conv s(c, b, a)
+
+query
+SELECT v.relname, a.attname FROM pg_depend d JOIN pg_rewrite r ON r.oid = d.objid JOIN pg_class v ON v.oid = r.ev_class JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid WHERE d.refobjid = 'conv'::regclass ORDER BY 1, a.attnum
+----
+relname:name | attname:name
+convrecord | c
+convtext | a
+
+statement ok
+ALTER TABLE conv RENAME a TO z
+
+query
+SELECT convtext.a, convrecord.a, pg_get_viewdef('convtext'::regclass) FROM convtext, convrecord
+----
+a:int4 | a:int4 | pg_get_viewdef:text
+1 | 3 |  SELECT (((s.*)::text)::conv).z AS a\n   FROM conv s(c, b, a);

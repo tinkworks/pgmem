@@ -1,0 +1,75 @@
+# to_char with EEEE writes the mantissa of a number with any exponent (#700)
+query
+SELECT to_char('1e20000'::numeric, '9.99EEEE'), to_char('1e131071'::numeric, '9.99EEEE'), to_char('-1.2355e131071'::numeric, '9.999EEEE')
+----
+to_char:text | to_char:text | to_char:text
+ 1.00e+20000 |  1.00e+131071 | -1.236e+131071
+
+query
+SELECT to_char('9.99e20000'::numeric, '9.9EEEE'), to_char('1.5e-16382'::numeric, '9EEEE'), to_char('-0.00123'::numeric, '9.99EEEE'), to_char(5::numeric, '9.99EEEE'), to_char(0.00, '9.99EEEE')
+----
+to_char:text | to_char:text | to_char:text | to_char:text | to_char:text
+ 10.0e+20000 |  2e-16382 | -1.23e-03 |  5.00e+00 |  0.00e+00
+
+# an input function that gets the modifier rounds a tiny number before it checks the scale (#700)
+query
+SELECT * FROM json_to_record('{"x": 1e-20000, "y": -1e-1000000000, "z": 0e-20000}') AS t(x numeric(10,2), y numeric(5,-2), z numeric(3,3))
+----
+x:numeric | y:numeric | z:numeric
+0.00 | 0 | 0.000
+
+query
+SELECT * FROM json_to_record(('{"x": 0.00' || repeat('9', 20000) || ', "y": [-1e-20000]}')::json) AS t(x numeric(10,2), y numeric(10,2)[])
+----
+x:numeric | y:_numeric
+0.01 | {0.00}
+
+statement error 22003 value overflows numeric format
+SELECT * FROM json_to_record('{"x": 1e-20000}') AS t(x numeric)
+
+statement error 22003 value overflows numeric format
+SELECT '1e-20000'::numeric(10,2)
+
+# a literal of a domain is read as its base type, without the domain's modifier; an interval's fields count (#700)
+statement ok
+CREATE DOMAIN num_exp AS numeric(10,2)
+
+statement ok
+CREATE DOMAIN num_exp_array AS numeric(10,2)[]
+
+statement ok
+CREATE DOMAIN num_exp_minutes AS interval hour to minute
+
+statement error 22003 value overflows numeric format
+SELECT num_exp '1e-20000'
+
+statement error 22003 value overflows numeric format
+SELECT num_exp '1e200000'
+
+statement error 22003 value overflows numeric format
+SELECT '1e-20000'::num_exp
+
+statement error 22003 value overflows numeric format
+SELECT num_exp_array '{1e-20000}'
+
+query
+SELECT num_exp '1.005', '{1e-20000}'::num_exp[], num_exp_minutes '5'
+----
+num_exp:numeric | num_exp:_num_exp | num_exp_minutes:interval
+1.01 | {0.00} | 00:05:00
+
+# the messages for .decimal(p,s) name the method without its arguments, and quote a string as written (#700)
+statement error 22036 argument "1e200000" of jsonpath item method .decimal() is invalid for type numeric
+SELECT jsonb_path_query('"1e200000"', '$.decimal(10,2)')
+
+statement error 22036 argument "abc" of jsonpath item method .decimal() is invalid for type numeric
+SELECT jsonb_path_query('"abc"', '$.decimal(10)')
+
+statement error 22036 argument "12e3" of jsonpath item method .decimal() is invalid for type numeric
+SELECT jsonb_path_query('"12e3"', '$.decimal(4,1)')
+
+statement error 22036 argument "12345.678" of jsonpath item method .decimal() is invalid for type numeric
+SELECT jsonb_path_query('12345.678', '$.decimal(4,1)')
+
+statement error 22036 jsonpath item method .decimal() can only be applied to a string or numeric value
+SELECT jsonb_path_query('true', '$.decimal(4,1)')

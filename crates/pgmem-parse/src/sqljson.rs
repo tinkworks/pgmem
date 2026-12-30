@@ -17,6 +17,8 @@ pub const ON_EMPTY_OBJECT: i32 = 4;
 pub const ON_TRUE: i32 = 5;
 pub const ON_FALSE: i32 = 6;
 pub const ON_UNKNOWN: i32 = 7;
+/// A `DEFAULT` other than NULL in a JSON_TABLE column: the column's spec doesn't hold its expression.
+pub const ON_COLUMN_DEFAULT: i32 = 8;
 
 /// Rewrites every SQL/JSON query function in `sql`; None when there is none.
 pub fn rewrite(sql: &str) -> Option<String> {
@@ -537,13 +539,16 @@ impl Call {
                         } else {
                             "value"
                         };
-                        let opt = |v: &Option<i32>| v.map_or_else(|| "null".to_owned(), |c| c.to_string());
-                        let _ = (&on_empty.default, &on_error.default);
+                        let code = |b: &Behavior| match (&b.default, b.code) {
+                            (Some(e), _) if !e.eq_ignore_ascii_case("null") => ON_COLUMN_DEFAULT.to_string(),
+                            (_, Some(c)) => c.to_string(),
+                            (_, None) => "null".to_owned(),
+                        };
                         spec.push_str(&format!(
                             "{{\"k\":\"{kind}\",\"p\":{},\"w\":{wrapper},\"q\":{omit_quotes},\"e\":{},\"r\":{}}}",
                             json_string(&p),
-                            opt(&on_empty.code),
-                            opt(&on_error.code)
+                            code(on_empty),
+                            code(on_error)
                         ));
                     }
                     Column::Nested { path, columns } => {
@@ -611,5 +616,22 @@ mod tests {
         assert!(out.contains("__pgmem_json_table"), "{out}");
         let stmts = crate::parse(sql).expect("parse");
         assert_eq!(stmts.len(), 1, "{out}");
+    }
+
+    #[test]
+    fn json_table_column_defaults() {
+        let spec = |clause: &str| {
+            let sql = format!("SELECT * FROM JSON_TABLE('[{{}}]', '$[*]' COLUMNS (a int PATH '$.a' {clause}))");
+            rewrite(&sql).expect("rewritten")
+        };
+        for (clause, codes) in [
+            ("DEFAULT NULL ON EMPTY", r#""e":2,"r":null"#),
+            ("DEFAULT null ON ERROR", r#""e":null,"r":2"#),
+            ("DEFAULT 5 ON EMPTY DEFAULT NULL ON ERROR", r#""e":8,"r":2"#),
+            ("DEFAULT 'null' ON ERROR", r#""e":null,"r":8"#),
+        ] {
+            let out = spec(clause);
+            assert!(out.contains(codes), "{clause}: {out}");
+        }
     }
 }

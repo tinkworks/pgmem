@@ -1,0 +1,134 @@
+# SET / DROP DEFAULT and DROP EXPRESSION on columns whose value comes from elsewhere, and partitions and children whose generated columns do not match.
+
+statement ok
+CREATE TABLE t (c int GENERATED ALWAYS AS IDENTITY, b int)
+
+statement error 42601 column "c" of relation "t" is an identity column
+ALTER TABLE t ALTER c SET DEFAULT 1
+
+statement error 42601 column "c" of relation "t" is an identity column
+ALTER TABLE t ALTER c DROP DEFAULT
+
+statement ok
+CREATE TABLE g (a int, c int GENERATED ALWAYS AS (a+1) STORED, v int GENERATED ALWAYS AS (a+2) VIRTUAL)
+
+statement error 42601 column "c" of relation "g" is a generated column
+ALTER TABLE g ALTER c SET DEFAULT 1
+
+statement error 42601 column "c" of relation "g" is a generated column
+ALTER TABLE g ALTER c DROP DEFAULT
+
+statement error 42601 column "v" of relation "g" is a generated column
+ALTER TABLE g ALTER v DROP DEFAULT
+
+statement ok
+CREATE TABLE ip (c int GENERATED ALWAYS AS IDENTITY, b int) PARTITION BY RANGE (b)
+
+statement ok
+CREATE TABLE ip1 PARTITION OF ip FOR VALUES FROM (0) TO (10)
+
+statement error 42601 column "c" of relation "ip1" is an identity column
+ALTER TABLE ip1 ALTER c SET DEFAULT 1
+
+statement error 42601 column "c" of relation "ip1" is an identity column
+ALTER TABLE ip1 ALTER c DROP DEFAULT
+
+statement ok
+CREATE TABLE p (a int, g int) PARTITION BY RANGE (a)
+
+statement ok
+CREATE TABLE p1 (a int, g int GENERATED ALWAYS AS (a+1) STORED)
+
+statement error 42804 column "g" in child table must not be a generated column
+ALTER TABLE p ATTACH PARTITION p1 FOR VALUES FROM (0) TO (10)
+
+statement ok
+CREATE TABLE p1v (a int, g int GENERATED ALWAYS AS (a+1) VIRTUAL)
+
+statement error 42804 column "g" in child table must not be a generated column
+ALTER TABLE p ATTACH PARTITION p1v FOR VALUES FROM (0) TO (10)
+
+statement ok
+CREATE TABLE q (a int, g int GENERATED ALWAYS AS (a+1) STORED) PARTITION BY RANGE (a)
+
+statement ok
+CREATE TABLE q1 (a int, g int)
+
+statement error 42804 column "g" in child table must be a generated column
+ALTER TABLE q ATTACH PARTITION q1 FOR VALUES FROM (0) TO (10)
+
+statement error 42804 column "g" inherits from generated column of different kind
+ALTER TABLE q ATTACH PARTITION p1v FOR VALUES FROM (0) TO (10)
+
+statement ok
+CREATE TABLE inh (a int, g int)
+
+statement ok
+CREATE TABLE inh1 (a int, g int GENERATED ALWAYS AS (a+1) STORED)
+
+statement error 42804 column "g" in child table must not be a generated column
+ALTER TABLE inh1 INHERIT inh
+
+statement ok
+CREATE TABLE ih2 (a int, g int GENERATED ALWAYS AS (a+1) STORED)
+
+statement ok
+CREATE TABLE ih3 (a int, g int)
+
+statement error 42804 column "g" in child table must be a generated column
+ALTER TABLE ih3 INHERIT ih2
+
+statement ok
+CREATE TABLE d (a int, b int)
+
+statement ok
+CREATE TABLE par (a int, g int GENERATED ALWAYS AS (a*2) STORED)
+
+statement ok
+CREATE TABLE ch () INHERITS (par)
+
+statement error 0A000 ALTER TABLE / DROP EXPRESSION must be applied to child tables too
+ALTER TABLE ONLY par ALTER g DROP EXPRESSION
+
+statement error 42P16 cannot drop generation expression from inherited column
+ALTER TABLE ch ALTER g DROP EXPRESSION
+
+statement error 42P16 cannot drop generation expression from inherited column
+ALTER TABLE ONLY ch ALTER g DROP EXPRESSION
+
+statement ok
+ALTER TABLE par ALTER g DROP EXPRESSION
+
+query
+SELECT attrelid::regclass,attgenerated FROM pg_attribute WHERE attname='g' AND attrelid IN ('par'::regclass,'ch'::regclass) ORDER BY 1
+----
+attrelid:regclass | attgenerated:char
+par | (empty)
+ch | (empty)
+
+statement ok
+CREATE TABLE np (a int, b int) PARTITION BY RANGE (a)
+
+statement ok
+CREATE TABLE np1 PARTITION OF np FOR VALUES FROM (0) TO (10)
+
+statement error 0A000 ALTER TABLE / DROP EXPRESSION must be applied to child tables too
+ALTER TABLE ONLY np ALTER b DROP EXPRESSION
+
+statement error 0A000 ALTER TABLE / DROP EXPRESSION must be applied to child tables too
+ALTER TABLE ONLY np ALTER b DROP EXPRESSION IF EXISTS
+
+statement ok
+ALTER TABLE ONLY q ALTER g DROP EXPRESSION
+
+statement ok
+CREATE TABLE lone (a int, g int GENERATED ALWAYS AS (a) STORED)
+
+statement ok
+ALTER TABLE ONLY lone ALTER g DROP EXPRESSION
+
+statement ok
+CREATE TABLE ONLYV (a int, g int GENERATED ALWAYS AS (a) VIRTUAL)
+
+statement error 0A000 ALTER TABLE / DROP EXPRESSION is not supported for virtual generated columns
+ALTER TABLE ONLY onlyv ALTER g DROP EXPRESSION

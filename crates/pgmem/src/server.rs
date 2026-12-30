@@ -66,13 +66,10 @@ impl Builder {
         let shared = Arc::new(Shared::new(Arc::clone(&db), Arc::clone(&clock)));
         let (tx, rx) = tokio::sync::watch::channel(false);
         let serve_shared = Arc::clone(&shared);
-        // Statements run on these threads (`block_in_place`), so they get the stack and budget
-        // that let `pgmem_types::stack::check` answer 54001 as deep as Postgres does.
-        let runtime = tokio::runtime::Builder::new_multi_thread()
+        // Statements run on these threads (`block_in_place`).
+        let runtime = pgmem_wire::statement_threads(&mut tokio::runtime::Builder::new_multi_thread())
             .worker_threads(2)
             .thread_name("pgmem")
-            .thread_stack_size(pgmem_types::stack::SERVER_THREAD_STACK)
-            .on_thread_start(|| pgmem_types::stack::set_budget(pgmem_types::stack::SERVER_BUDGET))
             .enable_io()
             .enable_time()
             .build()?;

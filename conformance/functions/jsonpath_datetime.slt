@@ -1,0 +1,193 @@
+# jsonpath .datetime(), the _tz path functions, and the template parser they share with to_timestamp and to_date.
+
+query
+SELECT jsonb_path_query('"2026-06-01"', '$.datetime()'), jsonb_path_query('"12:30"', '$.datetime("HH24:MI")')
+----
+jsonb_path_query:jsonb | jsonb_path_query:jsonb
+"2026-06-01" | "12:30:00"
+
+query
+SELECT v, jsonb_path_query(to_jsonb(v), '$.datetime()'), jsonb_path_query(to_jsonb(v), '$.datetime().type()'), jsonb_path_query(to_jsonb(v), '$.datetime().string()') FROM (VALUES ('2026-06-01'), ('12:30:45'), ('12:30:45.5'), ('12:30:45+03'), ('12:30:45.25-05:30'), ('2026-06-01 12:30:45'), ('2026-06-01T12:30:45.5'), ('2026-06-01 12:30:45+03'), ('2026-06-01T12:30:45Z')) t(v)
+----
+v:text | jsonb_path_query:jsonb | jsonb_path_query:jsonb | jsonb_path_query:jsonb
+2026-06-01 | "2026-06-01" | "date" | "2026-06-01"
+12:30:45 | "12:30:45" | "time without time zone" | "12:30:45"
+12:30:45.5 | "12:30:45.5" | "time without time zone" | "12:30:45.5"
+12:30:45+03 | "12:30:45+03:00" | "time with time zone" | "12:30:45+03:00"
+12:30:45.25-05:30 | "12:30:45.25-05:30" | "time with time zone" | "12:30:45.25-05:30"
+2026-06-01 12:30:45 | "2026-06-01T12:30:45" | "timestamp without time zone" | "2026-06-01T12:30:45"
+2026-06-01T12:30:45.5 | "2026-06-01T12:30:45.5" | "timestamp without time zone" | "2026-06-01T12:30:45.5"
+2026-06-01 12:30:45+03 | "2026-06-01T12:30:45+03:00" | "timestamp with time zone" | "2026-06-01T12:30:45+03:00"
+2026-06-01T12:30:45Z | "2026-06-01T12:30:45+00:00" | "timestamp with time zone" | "2026-06-01T12:30:45+00:00"
+
+query
+SELECT jsonb_path_query('"01 Jun 2026 02:03 PM"', '$.datetime("DD Mon YYYY HH:MI AM")'), jsonb_path_query('"2026-23-1"', '$.datetime("IYYY-IW-ID")'), jsonb_path_query('"2026-152"', '$.datetime("YYYY-DDD")'), jsonb_path_query('"12:30 -05:30"', '$.datetime("HH24:MI TZH:TZM")'), jsonb_path_query('"0044-03-15 BC"', '$.datetime("YYYY-MM-DD BC")'), jsonb_path_query('"12:30:45.1239"', '$.datetime("HH24:MI:SS.FF3")')
+----
+jsonb_path_query:jsonb | jsonb_path_query:jsonb | jsonb_path_query:jsonb | jsonb_path_query:jsonb | jsonb_path_query:jsonb | jsonb_path_query:jsonb
+"2026-06-01T14:03:00" | "2026-06-01" | "2026-06-01" | "12:30:00-05:30" | "0044-03-15 BC" | "12:30:45.124"
+
+query
+SELECT '$.a.datetime ( ) . type()'::jsonpath, '$.datetime("HH24:\"h\"MI")'::jsonpath, '$.datetime'::jsonpath
+----
+jsonpath:jsonpath | jsonpath:jsonpath | jsonpath:jsonpath
+$."a".datetime().type() | $.datetime("HH24:\"h\"MI") | $."datetime"
+
+statement error 42601 syntax error at or near "1" of jsonpath input
+SELECT '$.datetime(1)'::jsonpath
+
+# Inputs and templates that don't fit
+statement error 22031 datetime format is not recognized: "12:30"
+SELECT jsonb_path_query('"12:30"', '$.datetime()')
+
+statement error 22031 jsonpath item method .datetime() can only be applied to a string
+SELECT jsonb_path_query('1', '$.datetime()')
+
+statement error 22031 jsonpath item method .datetime() can only be applied to a string
+SELECT jsonb_path_query('[["2026-06-01"]]', '$.datetime()')
+
+statement error 22007 invalid datetime format separator: "_"
+SELECT jsonb_path_query('"2026_06"', '$.datetime("yyyy_mm")')
+
+statement error 22007 unmatched format separator "-"
+SELECT jsonb_path_query('"2026/06"', '$.datetime("yyyy-mm")')
+
+statement error 22007 input string is too short for datetime format
+SELECT jsonb_path_query('"2026-06"', '$.datetime("yyyy-mm-dd")')
+
+statement error 22007 trailing characters remain in input string after datetime format
+SELECT jsonb_path_query('"2026-06-01"', '$.datetime("yyyy-mm")')
+
+statement error 22007 datetime format is zoned but not timed
+SELECT jsonb_path_query('"2026 +03"', '$.datetime("yyyy TZH")')
+
+statement error 22007 datetime format is not dated and not timed
+SELECT jsonb_path_query('""', '$.datetime("")')
+
+statement error 22008 date/time field value out of range: "2026-02-30"
+SELECT jsonb_path_query('"2026-02-30"', '$.datetime("yyyy-mm-dd")')
+
+# silent hides an input that doesn't fit, not a template that can't be used
+query
+SELECT jsonb_path_query_first('"x"', '$.datetime()', '{}', true), jsonb_path_query_first('"x"', '$.datetime("yyyy")', '{}', true), jsonb_path_query_array('["x", "2026-06-01"]', '$[*] ? (@.datetime() < "2027-01-01".datetime())')
+----
+jsonb_path_query_first:jsonb | jsonb_path_query_first:jsonb | jsonb_path_query_array:jsonb
+NULL | NULL | ["2026-06-01"]
+
+statement error 22007 invalid datetime format separator: "_"
+SELECT jsonb_path_query('"x"', '$ ? (@.datetime("yyyy_") == 1)', '{}', true)
+
+statement error 42704 could not find jsonpath variable "x"
+SELECT jsonb_path_query('1', '$ ? (@ == $x)', '{}', true)
+
+query
+SELECT jsonb_path_query_first('1', '$ / 0', '{}', true), jsonb_path_exists('0', '$ ? ((1 / @ > 0) is unknown)')
+----
+jsonb_path_query_first:jsonb | jsonb_path_exists:bool
+NULL | t
+
+# Comparisons
+query
+SELECT jsonb_path_query_array('[{"at": "2026-05-31"}, {"at": "2026-06-01"}, {"at": "2026-06-02"}]', '$[*] ? (@.at.datetime() < $d.datetime()).at', '{"d": "2026-06-02"}')
+----
+jsonb_path_query_array:jsonb
+["2026-05-31", "2026-06-01"]
+
+query
+SELECT jsonb_path_query_array('["2026-06-01", "2026-06-01 00:00:00", "2026-06-01 00:00:01", "12:30:00"]', '$[*].datetime() ? (@ == "2026-06-01".datetime())'), jsonb_path_match('"2026-06-01"', '$.datetime() == "12:30:00".datetime()'), jsonb_path_match('"12:30:00+00"', '$.datetime() == "13:30:00+01".datetime()'), jsonb_path_match('"2026-06-01 12:30:00+00"', '$.datetime() == "2026-06-01 13:30:00+01".datetime()'), jsonb_path_match('"2026-06-01"', '$.datetime() == "2026-06-01"')
+----
+jsonb_path_query_array:jsonb | jsonb_path_match:bool | jsonb_path_match:bool | jsonb_path_match:bool | jsonb_path_match:bool
+["2026-06-01", "2026-06-01T00:00:00"] | NULL | f | t | NULL
+
+statement error 0A000 cannot convert value from date to timestamptz without time zone usage
+SELECT jsonb_path_exists('"2026-06-01"', '$.datetime() ? (@ < "2026-06-01 12:00:00+00".datetime())')
+
+statement error 0A000 cannot convert value from timestamp to timestamptz without time zone usage
+SELECT jsonb_path_exists('"2026-06-01 12:00:00+00"', '$.datetime() ? (@ < "2026-06-01 12:00:00".datetime())', '{}', true)
+
+statement error 0A000 cannot convert value from time to timetz without time zone usage
+SELECT '"12:30:00"'::jsonb @? '$.datetime() ? (@ < "12:00:00+00".datetime())'
+
+statement ok
+SET timezone = 'America/New_York'
+
+query
+SELECT jsonb_path_match_tz('"2026-06-01"', '$.datetime() == "2026-06-01 04:00:00+00".datetime()'), jsonb_path_exists_tz('"2026-01-01 00:00:00"', '$.datetime() ? (@ == "2026-01-01 05:00:00+00".datetime())'), jsonb_path_query_first_tz('"2026-06-01 04:00:00+00"', '$.datetime() ? (@ >= "2026-06-01".datetime())'), jsonb_path_query_array_tz('["2026-06-01", "2026-06-02"]', '$[*].datetime() ? (@ > "2026-06-01 12:00:00+00".datetime())')
+----
+jsonb_path_match_tz:bool | jsonb_path_exists_tz:bool | jsonb_path_query_first_tz:jsonb | jsonb_path_query_array_tz:jsonb
+t | t | "2026-06-01T04:00:00+00:00" | ["2026-06-02"]
+
+query
+SELECT * FROM jsonb_path_query_tz('["2026-06-01", "2026-06-02"]', '$[*].datetime() ? (@ > "2026-06-01 12:00:00+00".datetime())')
+----
+jsonb_path_query_tz:jsonb
+"2026-06-02"
+
+# The SQL/JSON functions use the zone, and JSON_VALUE takes the value of the type
+query
+SELECT JSON_EXISTS('"2026-06-01"', '$.datetime() ? (@ < "2026-06-01 12:00:00+00".datetime())'), JSON_VALUE('"2026-06-01 12:00:00+00"', '$.datetime()'), JSON_QUERY('"2026-06-01 12:00:00+00"', '$.datetime()'), JSON_VALUE('"01/06/2026"', '$.datetime("DD/MM/YYYY")' RETURNING date)
+----
+json_exists:bool | json_value:text | json_query:jsonb | json_value:date
+t | 2026-06-01 08:00:00-04 | "2026-06-01T12:00:00+00:00" | 2026-06-01
+
+query
+SELECT * FROM JSON_TABLE('["2026-06-01", "x"]', '$[*]' COLUMNS (d date PATH '$.datetime()', t text PATH '$.datetime().type()'))
+----
+d:date | t:text
+2026-06-01 | date
+NULL | NULL
+
+statement error 22007 invalid datetime format separator: "_"
+SELECT JSON_VALUE('"2026"', '$.datetime("yyyy_")' NULL ON ERROR)
+
+# The same parser reads to_timestamp and to_date
+query
+SELECT to_timestamp('2026-06-01 12:30 EST', 'YYYY-MM-DD HH24:MI TZ'), to_timestamp('2026-06-01 45296', 'YYYY-MM-DD SSSSS'), to_timestamp('12:30:45.6', 'HH24:MI:SS.MS'), to_date('2026-23-3', 'IYYY-IW-ID'), to_date('21 26', 'CC YY'), to_date('2026-06-3', 'YYYY-MM-W')
+----
+to_timestamp:timestamptz | to_timestamp:timestamptz | to_timestamp:timestamptz | to_date:date | to_date:date | to_date:date
+2026-06-01 13:30:00-04 | 2026-06-01 12:34:56-04 | 0001-01-01 12:30:45.6-04:56:02 BC | 2026-06-03 | 2026-01-01 | 2026-06-15
+
+statement error 22007 invalid combination of date conventions
+SELECT to_date('2026-23', 'YYYY-IW')
+
+statement error 22007 conflicting values for "MM" field in formatting string
+SELECT to_date('06 07', 'MM MM')
+
+statement error 22008 date/time field value out of range: "24:00"
+SELECT to_timestamp('24:00', 'HH24:MI')
+
+# The offset is applied before the range is checked, and a date after the last timestamp is later than all of them
+query
+SELECT jsonb_path_match_tz('"294277-01-09"', '$.datetime() > "2026-01-01 00:00:00+00".datetime()'), jsonb_path_match_tz('"2026-01-01 00:00:00+00"', '$.datetime() < "294277-01-09".datetime()'), JSON_EXISTS('"294277-01-09"', '$.datetime() ? (@ > "2026-01-01 00:00:00+00".datetime())')
+----
+jsonb_path_match_tz:bool | jsonb_path_match_tz:bool | json_exists:bool
+t | t | t
+
+statement error 22008 timestamp out of range
+SELECT to_timestamp('294276-12-31 23:00', 'YYYY-MM-DD HH24:MI')
+
+query
+SELECT to_timestamp('294276-12-31 18:59:59', 'YYYY-MM-DD HH24:MI:SS'), to_timestamp('4714-11-24 BC', 'YYYY-MM-DD BC')
+----
+to_timestamp:timestamptz | to_timestamp:timestamptz
+294276-12-31 18:59:59-05 | 4714-11-24 00:00:00-04:56:02 BC
+
+statement ok
+SET timezone = 'Asia/Tokyo'
+
+query
+SELECT to_timestamp('294277-01-01 08:00', 'YYYY-MM-DD HH24:MI'), jsonb_path_match_tz('"4714-11-24 BC"', '$.datetime("YYYY-MM-DD BC") < "4714-11-24 00:00+00 BC".datetime("YYYY-MM-DD HH24:MITZH BC")')
+----
+to_timestamp:timestamptz | jsonb_path_match_tz:bool
+294277-01-01 08:00:00+09 | t
+
+statement error 22008 timestamp out of range
+SELECT to_timestamp('4714-11-24 BC', 'YYYY-MM-DD BC')
+
+query
+SELECT jsonb_path_match_tz('"294277-01-01"', '$.datetime() > "294276-12-31 16:00:00+00".datetime()'), jsonb_path_match_tz('"294276-12-31 16:00:00+00"', '$.datetime() < "294277-01-01".datetime()'), jsonb_path_match_tz('"294276-12-31"', '$.datetime() < "294276-12-31 16:00:00+00".datetime()')
+----
+jsonb_path_match_tz:bool | jsonb_path_match_tz:bool | jsonb_path_match_tz:bool
+t | t | t
+
+statement ok
+RESET timezone

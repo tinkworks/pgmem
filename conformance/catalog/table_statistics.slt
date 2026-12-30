@@ -1,0 +1,495 @@
+# pg_stat_xact_user_tables and pg_stat_user_tables (#503): the scans and row changes of the running
+# transaction, and of those that ended. An index of an unanalyzed table is used to look a key up.
+
+statement ok
+CREATE TABLE p (id int PRIMARY KEY)
+
+statement ok
+INSERT INTO p VALUES (1), (2)
+
+statement ok
+CREATE TABLE t (a int, g int)
+
+statement ok
+INSERT INTO t SELECT i, 1 FROM generate_series(1, 3) i
+
+# Queries
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+SELECT count(*) FROM t
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+t | 1 | 3 | NULL | NULL | 0 | 0 | 0
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+SELECT count(*) FROM t x, t y
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+t | 2 | 6 | NULL | NULL | 0 | 0 | 0
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+SELECT (SELECT count(*) FROM p) FROM t
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+p | 1 | 2 | 0 | 0 | 0 | 0 | 0
+t | 1 | 3 | NULL | NULL | 0 | 0 | 0
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+SELECT * FROM t WHERE false
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+SELECT * FROM p WHERE id = 1
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+p | 0 | 0 | 1 | 1 | 0 | 0 | 0
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+SELECT * FROM p WHERE id = 99
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+p | 0 | 0 | 1 | 0 | 0 | 0 | 0
+
+statement ok
+ROLLBACK
+
+# Row changes
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+UPDATE t SET a = 5 WHERE a = 1
+
+statement ok
+DELETE FROM t WHERE a = 2
+
+statement ok
+INSERT INTO t SELECT a, g FROM t
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+t | 3 | 8 | NULL | NULL | 2 | 1 | 1
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM p WHERE id = 1
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+p | 0 | 0 | 1 | 1 | 0 | 0 | 1
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO p VALUES (1), (5) ON CONFLICT (id) DO NOTHING
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+p | 0 | 0 | 2 | 1 | 1 | 0 | 0
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE c AS SELECT * FROM t
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+c | 0 | 0 | NULL | NULL | 3 | 0 | 0
+t | 1 | 3 | NULL | NULL | 0 | 0 | 0
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+CREATE MATERIALIZED VIEW m AS SELECT * FROM t
+
+statement ok
+REFRESH MATERIALIZED VIEW m
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+m | 0 | 0 | NULL | NULL | 3 | 0 | 0
+t | 2 | 6 | NULL | NULL | 0 | 0 | 0
+
+statement ok
+ROLLBACK
+
+# Foreign keys: the key is looked up in p, and rows that reference a deleted one in t
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t ADD FOREIGN KEY (g) REFERENCES p NOT VALID
+
+statement ok
+INSERT INTO t VALUES (9, 1)
+
+statement ok
+DELETE FROM p WHERE id = 2
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+p | 0 | 0 | 3 | 2 | 0 | 0 | 1
+t | 1 | 4 | NULL | NULL | 1 | 0 | 0
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t ADD FOREIGN KEY (g) REFERENCES p ON DELETE CASCADE NOT VALID
+
+statement ok
+DELETE FROM p WHERE id = 1
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+p | 0 | 0 | 1 | 1 | 0 | 0 | 1
+t | 1 | 3 | NULL | NULL | 0 | 0 | 3
+
+statement ok
+ROLLBACK
+
+# What was rolled back counts too, but not what TRUNCATE took away
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT s
+
+statement ok
+INSERT INTO t VALUES (7, 7)
+
+statement ok
+SELECT count(*) FROM t
+
+statement ok
+ROLLBACK TO s
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+t | 1 | 4 | NULL | NULL | 1 | 0 | 0
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t VALUES (7, 7)
+
+statement ok
+TRUNCATE t
+
+statement ok
+INSERT INTO t VALUES (8, 8), (9, 9)
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+t | 0 | 0 | NULL | NULL | 2 | 0 | 0
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t VALUES (7, 7)
+
+statement ok
+SAVEPOINT s
+
+statement ok
+TRUNCATE t
+
+statement ok
+INSERT INTO t VALUES (8, 8), (9, 9)
+
+statement ok
+ROLLBACK TO s
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+t | 0 | 0 | NULL | NULL | 1 | 0 | 0
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM t
+
+statement ok
+SAVEPOINT s
+
+statement ok
+TRUNCATE t
+
+statement ok
+INSERT INTO t VALUES (8, 8)
+
+statement ok
+RELEASE s
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+t | 1 | 3 | NULL | NULL | 1 | 0 | 0
+
+statement ok
+ROLLBACK
+
+# Ended transactions
+statement ok
+CREATE TABLE u (a int PRIMARY KEY, b text)
+
+statement ok
+INSERT INTO u VALUES (1), (2), (3)
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM u WHERE a = 1
+
+statement ok
+ROLLBACK
+
+statement ok
+DELETE FROM u WHERE a = 1
+
+statement ok
+UPDATE u SET b = 'x' WHERE a = 2
+
+query
+SELECT count(*), pg_stat_force_next_flush() FROM u
+----
+count:int8 | pg_stat_force_next_flush:void
+2 | (empty)
+
+query
+SELECT relname, seq_scan, last_seq_scan IS NOT NULL AS seen, seq_tup_read, idx_scan, last_idx_scan IS NOT NULL AS idx_seen, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del, n_live_tup, n_mod_since_analyze, n_ins_since_vacuum, last_analyze IS NOT NULL AS analyzed, analyze_count, last_vacuum IS NOT NULL AS vacuumed, vacuum_count, last_autovacuum, autovacuum_count FROM pg_stat_user_tables WHERE relname = 'u'
+----
+relname:name | seq_scan:int8 | seen:bool | seq_tup_read:int8 | idx_scan:int8 | idx_seen:bool | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8 | n_live_tup:int8 | n_mod_since_analyze:int8 | n_ins_since_vacuum:int8 | analyzed:bool | analyze_count:int8 | vacuumed:bool | vacuum_count:int8 | last_autovacuum:timestamptz | autovacuum_count:int8
+u | 2 | t | 2 | 3 | t | 3 | 3 | 1 | 2 | 2 | 5 | 3 | f | 0 | f | 0 | NULL | 0
+
+statement ok
+ANALYZE u
+
+query
+SELECT relname, seq_scan, last_seq_scan IS NOT NULL AS seen, seq_tup_read, idx_scan, last_idx_scan IS NOT NULL AS idx_seen, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del, n_live_tup, n_mod_since_analyze, n_ins_since_vacuum, last_analyze IS NOT NULL AS analyzed, analyze_count, last_vacuum IS NOT NULL AS vacuumed, vacuum_count, last_autovacuum, autovacuum_count FROM pg_stat_user_tables WHERE relname = 'u'
+----
+relname:name | seq_scan:int8 | seen:bool | seq_tup_read:int8 | idx_scan:int8 | idx_seen:bool | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8 | n_live_tup:int8 | n_mod_since_analyze:int8 | n_ins_since_vacuum:int8 | analyzed:bool | analyze_count:int8 | vacuumed:bool | vacuum_count:int8 | last_autovacuum:timestamptz | autovacuum_count:int8
+u | 2 | t | 2 | 3 | t | 3 | 3 | 1 | 2 | 2 | 0 | 3 | t | 1 | f | 0 | NULL | 0
+
+statement ok
+VACUUM u
+
+query
+SELECT relname, seq_scan, last_seq_scan IS NOT NULL AS seen, seq_tup_read, idx_scan, last_idx_scan IS NOT NULL AS idx_seen, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del, n_live_tup, n_mod_since_analyze, n_ins_since_vacuum, last_analyze IS NOT NULL AS analyzed, analyze_count, last_vacuum IS NOT NULL AS vacuumed, vacuum_count, last_autovacuum, autovacuum_count FROM pg_stat_user_tables WHERE relname = 'u'
+----
+relname:name | seq_scan:int8 | seen:bool | seq_tup_read:int8 | idx_scan:int8 | idx_seen:bool | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8 | n_live_tup:int8 | n_mod_since_analyze:int8 | n_ins_since_vacuum:int8 | analyzed:bool | analyze_count:int8 | vacuumed:bool | vacuum_count:int8 | last_autovacuum:timestamptz | autovacuum_count:int8
+u | 2 | t | 2 | 3 | t | 3 | 3 | 1 | 2 | 2 | 0 | 0 | t | 1 | t | 1 | NULL | 0
+
+statement ok
+VACUUM (ANALYZE) u
+
+query
+SELECT relname, seq_scan, last_seq_scan IS NOT NULL AS seen, seq_tup_read, idx_scan, last_idx_scan IS NOT NULL AS idx_seen, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del, n_live_tup, n_mod_since_analyze, n_ins_since_vacuum, last_analyze IS NOT NULL AS analyzed, analyze_count, last_vacuum IS NOT NULL AS vacuumed, vacuum_count, last_autovacuum, autovacuum_count FROM pg_stat_user_tables WHERE relname = 'u'
+----
+relname:name | seq_scan:int8 | seen:bool | seq_tup_read:int8 | idx_scan:int8 | idx_seen:bool | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8 | n_live_tup:int8 | n_mod_since_analyze:int8 | n_ins_since_vacuum:int8 | analyzed:bool | analyze_count:int8 | vacuumed:bool | vacuum_count:int8 | last_autovacuum:timestamptz | autovacuum_count:int8
+u | 2 | t | 2 | 3 | t | 3 | 3 | 1 | 2 | 2 | 0 | 0 | t | 2 | t | 2 | NULL | 0
+
+# The views list the tables of their schemas, also those nothing has read
+statement ok
+CREATE SCHEMA s2
+
+statement ok
+CREATE TABLE s2.e (a int)
+
+query
+SELECT schemaname, relname, seq_scan, idx_scan, idx_tup_fetch, last_seq_scan FROM pg_stat_user_tables WHERE schemaname = 's2'
+----
+schemaname:name | relname:name | seq_scan:int8 | idx_scan:int8 | idx_tup_fetch:int8 | last_seq_scan:timestamptz
+s2 | e | 0 | NULL | NULL | NULL
+
+query
+SELECT 'user' AS view, schemaname, relname FROM pg_stat_xact_user_tables WHERE relname IN ('e', 'pg_class') UNION ALL SELECT 'sys', schemaname, relname FROM pg_stat_xact_sys_tables WHERE relname IN ('e', 'pg_class') UNION ALL SELECT 'all', schemaname, relname FROM pg_stat_all_tables WHERE relname IN ('e', 'pg_class') ORDER BY 1, 2, 3
+----
+view:text | schemaname:name | relname:name
+all | pg_catalog | pg_class
+all | s2 | e
+sys | pg_catalog | pg_class
+user | s2 | e
+
+query
+SELECT a.attname, format_type(a.atttypid, a.atttypmod) FROM pg_attribute a WHERE a.attrelid = 'pg_stat_xact_all_tables'::regclass AND a.attnum > 0 ORDER BY a.attnum
+----
+attname:name | format_type:text
+relid | oid
+schemaname | name
+relname | name
+seq_scan | bigint
+seq_tup_read | bigint
+idx_scan | bigint
+idx_tup_fetch | bigint
+n_tup_ins | bigint
+n_tup_upd | bigint
+n_tup_del | bigint
+n_tup_hot_upd | bigint
+n_tup_newpage_upd | bigint
+
+query
+SELECT pg_get_viewdef('pg_stat_xact_all_tables'::regclass)
+----
+pg_get_viewdef:text
+ SELECT c.oid AS relid,\n    n.nspname AS schemaname,\n    c.relname,\n    pg_stat_get_xact_numscans(c.oid) AS seq_scan,\n    pg_stat_get_xact_tuples_returned(c.oid) AS seq_tup_read,\n    (sum(pg_stat_get_xact_numscans(i.indexrelid)))::bigint AS idx_scan,\n    ((sum(pg_stat_get_xact_tuples_fetched(i.indexrelid)))::bigint + pg_stat_get_xact_tuples_fetched(c.oid)) AS idx_tup_fetch,\n    pg_stat_get_xact_tuples_inserted(c.oid) AS n_tup_ins,\n    pg_stat_get_xact_tuples_updated(c.oid) AS n_tup_upd,\n    pg_stat_get_xact_tuples_deleted(c.oid) AS n_tup_del,\n    pg_stat_get_xact_tuples_hot_updated(c.oid) AS n_tup_hot_upd,\n    pg_stat_get_xact_tuples_newpage_updated(c.oid) AS n_tup_newpage_upd\n   FROM ((pg_class c\n     LEFT JOIN pg_index i ON ((c.oid = i.indrelid)))\n     LEFT JOIN pg_namespace n ON ((n.oid = c.relnamespace)))\n  WHERE (c.relkind = ANY (ARRAY['r'::"char", 't'::"char", 'm'::"char", 'p'::"char"]))\n  GROUP BY c.oid, n.nspname, c.relname;
+
