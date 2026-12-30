@@ -1593,12 +1593,11 @@ impl Binder<'_> {
         }
         // The text columns of the catalog tables are declared COLLATE "C".
         let stored = crate::catalog_views::system_relation(Some(schema), name).is_some_and(|d| d.kind == 'r');
-        let column = |((n, t), typmod): ((String, Type), i32)| ScopeCol {
-            typmod,
+        let column = |(n, t): (String, Type)| ScopeCol {
             collation: (stored && super::ddl::collatable(&t)).then_some(super::ddl::C_COLLATION),
             ..ScopeCol::new(Some(qualifier.to_owned()), n, t)
         };
-        let mut cols: Vec<ScopeCol> = view.columns.into_iter().zip(view.typmods).map(column).collect();
+        let mut cols: Vec<ScopeCol> = view.columns.into_iter().map(column).collect();
         if let Some(a) = alias {
             apply_column_aliases(&mut cols, &a.columns, &a.name)?;
         }

@@ -7,6 +7,7 @@ use crate::cast::{CoercionContext, cast_context, cast_value, cast_value_ctx};
 use crate::collation::{self, Linguistic};
 use crate::funcs::{self, EQ, common_type, comparison, resolve_binary, resolve_function, resolve_unary};
 use crate::plan::{AggCall, AggKind, Expr, Frame, FrameBound, FrameUnits, SortKey, SubqueryKind, WinCall, WinKind};
+use crate::system_domains::domain_def;
 use pgmem_ir as ir;
 use pgmem_types::usertype::RECORD_OID;
 use pgmem_types::{ErrorRef, Numeric, RegKind, SqlError, SqlResult, Type, Value, code};
@@ -287,7 +288,7 @@ impl Binder<'_> {
     /// `CoerceToDomain`: the conversion to the domain's base type (with the domain's typmod),
     /// wrapped in a check of its NOT NULL and CHECK constraints.
     fn coerce_to_domain(&self, e: Expr, from: &Type, oid: u32, typmod: i32, context: CoercionContext, explicit: bool) -> SqlResult<Expr> {
-        let def = self.catalog.type_by_oid(oid).filter(|t| t.oid == oid).cloned();
+        let def = domain_def(self.catalog, oid).filter(|t| t.oid == oid).cloned();
         let Some(def) = def else { return Err(SqlError::internal(format!("cache lookup failed for type {oid}"))) };
         let pgmem_catalog::TypeDefKind::Domain { base, typmod: dmod, not_null, checks, .. } = &def.kind else {
             return Err(SqlError::internal(format!("type {} is not a domain", def.name)));
@@ -305,7 +306,7 @@ impl Binder<'_> {
         checks.sort_by(|(a, _), (b, _)| a.cmp(b));
         Ok(Expr::CoerceToDomain(Box::new(crate::plan::DomainCoercion {
             expr: inner,
-            domain: def.name.clone(),
+            domain: Type::Domain(oid).name(),
             not_null: not_null.is_some(),
             checks,
             json_default: None,

@@ -164,3 +164,64 @@ SELECT relname FROM rels()
 relname:name
 t
 
+# The columns of information_schema are of its domains, also through subqueries, WITH and UNION (#708)
+
+statement ok
+SELECT mk('is_name', 'TABLE (n name)', 'SELECT table_name FROM information_schema.tables'), mk('is_card', 'SETOF int', 'SELECT ordinal_position FROM information_schema.columns'), mk('is_flag', 'SETOF varchar', 'SELECT is_nullable FROM information_schema.columns'), mk('is_data', 'SETOF varchar', 'SELECT data_type FROM information_schema.columns'), mk('is_time', 'SETOF timestamptz', 'SELECT created FROM information_schema.triggers'), mk('is_sub', 'SETOF name', 'WITH c AS (SELECT * FROM (SELECT table_name FROM information_schema.tables) s) SELECT * FROM c UNION SELECT table_name FROM information_schema.views')
+
+statement error 42804 structure of query does not match function result type
+SELECT * FROM is_name()
+
+statement error 42804 structure of query does not match function result type
+SELECT * FROM is_card()
+
+statement error 42804 structure of query does not match function result type
+SELECT * FROM is_flag()
+
+statement error 42804 structure of query does not match function result type
+SELECT * FROM is_data()
+
+statement error 42804 structure of query does not match function result type
+SELECT * FROM is_time()
+
+statement error 42804 structure of query does not match function result type
+SELECT * FROM is_sub()
+
+# A cast, an operator or a UNION with the base type gives the base type; the domain can be the result's type
+
+statement ok
+SELECT mk('is_cast', 'TABLE (n name, o int, f varchar)', 'SELECT column_name::name, ordinal_position::int, is_nullable::varchar FROM information_schema.columns WHERE table_name = ''t'' ORDER BY 2'), mk('is_plus', 'SETOF int', 'SELECT ordinal_position + 1 FROM information_schema.columns WHERE table_name = ''t'' ORDER BY 1'), mk('is_union', 'SETOF name', 'SELECT table_name FROM information_schema.tables WHERE table_name = ''t'' UNION ALL SELECT ''u''::name'), mk('is_domain', 'TABLE (n information_schema.sql_identifier)', 'SELECT table_name FROM information_schema.tables WHERE table_name = ''t'''), mk('is_row', 'SETOF information_schema.schemata', 'SELECT * FROM information_schema.schemata WHERE schema_name = ''public''')
+
+query
+SELECT * FROM is_cast()
+----
+n:name | o:int4 | f:varchar
+a | 1 | YES
+b | 2 | YES
+
+query
+SELECT * FROM is_plus()
+----
+is_plus:int4
+2
+3
+
+query
+SELECT * FROM is_union()
+----
+is_union:name
+t
+u
+
+query
+SELECT * FROM is_domain()
+----
+n:name
+t
+
+query
+SELECT schema_name FROM is_row()
+----
+schema_name:name
+public
+
