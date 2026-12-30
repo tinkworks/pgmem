@@ -1467,8 +1467,9 @@ impl<'a> Evaluator<'a> {
             }
             return Ok(());
         }
+        // Messages name the method without its arguments (`jspOperationName`).
         let name = method_name(m);
-        let name = name.trim_end_matches("()");
+        let name = name.split('(').next().unwrap_or_default();
         let numeric_required = || jerr(NON_NUMERIC_ITEM, format!("jsonpath item method .{name}() can only be applied to a numeric value"));
         match m {
             Method::Type => out.push(J::String(type_name(&v).into()).into()),
@@ -1504,7 +1505,9 @@ impl<'a> Evaluator<'a> {
                 let n = match m {
                     Method::Integer | Method::BigInt => n.round(0),
                     Method::Decimal(Some(p), s) => n.apply_typmod(*p, s.unwrap_or(0)).map_err(|_| {
-                        jerr(NON_NUMERIC_ITEM, format!("argument \"{n}\" of jsonpath item method .{name}() is invalid for type numeric"))
+                        // A string is quoted as it was written, not as the number it stands for.
+                        let arg = if let Item::Json(J::String(s)) = &v { s.clone() } else { n.to_string() };
+                        jerr(NON_NUMERIC_ITEM, format!("argument \"{arg}\" of jsonpath item method .{name}() is invalid for type numeric"))
                     })?,
                     Method::Double => Numeric::from_f64(n.to_f64()).map_err(PathError::Soft)?,
                     _ => n,
