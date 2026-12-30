@@ -316,7 +316,15 @@ fn tables(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
         .filter(|t| t.matview.is_none())
         .map(|t| row(&t.schema, &t.name, if t.schema.starts_with("pg_temp_") { "LOCAL TEMPORARY" } else { "BASE TABLE" }, true, t.of_type))
         .collect();
-    rows.extend(m.views().into_iter().map(|v| row(&v.schema, &v.name, "VIEW", view_updatable(m.catalog, v), None)));
+    rows.extend(m.views().into_iter().map(|v| {
+        row(
+            &v.schema,
+            &v.name,
+            if v.schema.starts_with("pg_temp_") { "LOCAL TEMPORARY" } else { "VIEW" },
+            view_updatable(m.catalog, v),
+            None,
+        )
+    }));
     Ok(rows)
 }
 
