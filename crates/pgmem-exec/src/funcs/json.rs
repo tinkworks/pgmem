@@ -76,6 +76,7 @@ pub fn to_json_value(v: &Value) -> SqlResult<J> {
         Value::Json(s) => pgmem_types::json::parse_json(s)?,
         Value::Jsonb(j) => j.as_value().clone(),
         Value::Array(items) => J::Array(items.iter().map(to_json_value).collect::<SqlResult<Vec<_>>>()?),
+        Value::ArrayElement(array) => to_json_value(&array.as_ref().clone().unbounded())?,
         Value::Record(oid, fields) => {
             let names = field_names(*oid, fields.len());
             J::Object(names.into_iter().zip(fields).map(|(n, f)| Ok((n, to_json_value(f)?))).collect::<SqlResult<Map>>()?)
@@ -113,6 +114,7 @@ pub fn write_datum(out: &mut String, v: &Value, pretty: bool) -> SqlResult<()> {
         Value::Text(s) => write_json_string(out, s),
         Value::Json(s) => out.push_str(s),
         Value::Jsonb(j) => out.push_str(&j.to_string()),
+        Value::ArrayElement(array) => write_datum(out, &array.as_ref().clone().unbounded(), pretty)?,
         Value::Array(items) => {
             out.push('[');
             for (i, item) in items.iter().enumerate() {
@@ -1400,7 +1402,7 @@ fn json_to_field(v: &J, ty: &Type, typmod: i32) -> SqlResult<Value> {
         (_, Type::Json) => Value::Json(field_text(v)),
         (_, Type::Jsonb) => Value::Jsonb(Jsonb::from_value(v.clone())?),
         (J::Array(items), Type::Array(elem)) => {
-            Value::Array(items.iter().map(|i| json_to_field(i, elem, typmod)).collect::<SqlResult<_>>()?)
+            Value::Array(items.iter().map(|i| json_to_field(i, elem, typmod).map(Value::into_element)).collect::<SqlResult<_>>()?)
         }
         (J::Object(m), Type::Composite(oid)) => {
             let fields = usertype::lookup(*oid).map(|t| t.fields().to_vec()).unwrap_or_default();

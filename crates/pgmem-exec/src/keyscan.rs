@@ -240,7 +240,7 @@ fn pin(e: &Expr, ctx: &EvalCtx) -> Option<Pin> {
             let Expr::Col(i) = **left else { return None };
             match constant(array, ctx)? {
                 Value::Null => (i, vec![Value::Null]),
-                Value::Array(items) => (i, pgmem_types::binary::array_flatten(&items).into_iter().cloned().collect()),
+                Value::Array(items) => (i, pgmem_types::binary::array_flatten(&items).into_iter().cloned().map(Value::into_item).collect()),
                 _ => return None,
             }
         }

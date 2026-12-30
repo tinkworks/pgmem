@@ -478,6 +478,28 @@ DO $$ declare j jsonb; begin select 'a=>1'::hstore into j; end $$
 statement error 22P02 invalid input syntax for type json
 DO $$ declare j jsonb[]; h hstore[] := array['a=>1'::hstore]; begin j := h; end $$
 
+# So are the elements of an array of a domain over an array.
+statement ok
+CREATE DOMAIN hpair AS text[]
+
+statement ok
+CREATE DOMAIN hlist AS hstore[]
+
+statement ok
+CREATE DOMAIN jlist AS jsonb[]
+
+statement error 42601 syntax error in hstore: unexpected end of string
+DO $$ declare a hpair[] := array['{a,1}'::hpair]; h hstore[]; begin h := a; end $$
+
+statement error 22P02 invalid input syntax for type json
+DO $$ declare a hlist[] := array[array['a=>1'::hstore]::hlist]; j jlist[]; begin j := a; end $$
+
+query
+SELECT ARRAY['{a,1}'::hpair]::hstore[], ARRAY[ARRAY['a=>1'::hstore]::hlist]::jlist[]
+----
+array:_hstore | array:_jlist
+{"\"a\"=>\"1\""} | {"{\"{\\\"a\\\": \\\"1\\\"}\"}"}
+
 statement ok
 CREATE DOMAIN dj AS jsonb
 

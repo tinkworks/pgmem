@@ -153,9 +153,9 @@ pub fn cast_operand(v: Value, to: &Type, typmod: i32, explicit: bool) -> SqlResu
         },
         (Value::Array(items), Type::Array(elem)) => {
             // Inner dimensions are nested arrays of the same type.
-            let element = |i| {
-                let to = if matches!(i, Value::Array(_)) { to } else { elem };
-                cast_operand(i, to, typmod, explicit)
+            let element = |i| match i {
+                Value::Array(_) => cast_operand(i, to, typmod, explicit),
+                i => cast_operand(i.into_item(), elem, typmod, explicit).map(Value::into_element),
             };
             Ok(Value::Array(items.into_iter().map(element).collect::<SqlResult<_>>()?))
         }
@@ -209,9 +209,9 @@ pub fn cast_value_ctx(v: Value, to: &Type, typmod: i32, explicit: bool) -> SqlRe
     // are nested arrays of the same type.
     let out = match (v.unbounded(), to) {
         (Value::Array(items), Type::Array(elem)) => {
-            let element = |i| {
-                let inner = matches!(i, Value::Array(_)) && !matches!(**elem, Type::Array(_));
-                cast_value_ctx(i, if inner { to } else { elem }, typmod, explicit)
+            let element = |i| match i {
+                Value::Array(_) => cast_value_ctx(i, to, typmod, explicit),
+                i => cast_value_ctx(i.into_item(), elem, typmod, explicit).map(Value::into_element),
             };
             return Ok(Value::Array(items.into_iter().map(element).collect::<SqlResult<_>>()?));
         }

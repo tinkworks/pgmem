@@ -67,6 +67,12 @@ SELECT ARRAY['{low,high}'::das, '{low,high}'::das]::dbs[]::text ~ 'low,mid.*low,
 t
 
 query
+SELECT '{"{low,high}",NULL,"[2:3]={high,low}"}'::das[]::dbs[], ('[0:0]={"{low,high}"}'::das[]::dbs[])[0]
+----
+dbs:_dbs | dbs:_b
+{"{low,mid}",NULL,"[2:3]={mid,low}"} | {low,mid}
+
+query
 SELECT ARRAY['low'::a, 'high'::a]::b[], ARRAY['low'::a, 'high'::a]::db[], ARRAY[ARRAY['low','high']::a[]]::b[], ARRAY[ARRAY['low'::a], ARRAY['high'::a]]::b[]
 ----
 array:_b | array:_db | array:_b | array:_b

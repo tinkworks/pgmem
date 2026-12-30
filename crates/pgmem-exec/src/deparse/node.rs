@@ -599,7 +599,11 @@ impl Analyzer<'_> {
             }
             ir::Expr::ArraySubquery(query) => {
                 let q = self.subquery(query);
-                let ty = Type::array_of(q.columns.first().map_or(Type::Text, |c| c.ty.clone()));
+                // Arrays become the inner dimensions of an array of their own type.
+                let ty = match q.columns.first().map_or(Type::Text, |c| c.ty.clone()) {
+                    ty @ Type::Array(_) => ty,
+                    ty => Type::array_of(ty),
+                };
                 Node::SubLink { kind: SubLinkKind::Array, test: None, op: String::new(), query: Box::new(q), ty }
             }
             ir::Expr::AnyAll { left, op, right, all } => self.any_all(left, op, right, *all),

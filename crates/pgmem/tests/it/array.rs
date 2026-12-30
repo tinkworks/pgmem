@@ -61,3 +61,25 @@ fn array_elements_take_the_columns_typmod() {
     let n: String = c.query_one("SELECT n::text FROM tm WHERE n IS NOT NULL", &[]).expect("query").get(0);
     assert_eq!(n, "{1.24,NULL,5.00}");
 }
+
+/// #547: an array of a domain over an array is read from text, converted to another one and kept apart
+/// from an array of two dimensions.
+#[test]
+fn arrays_of_a_domain_over_an_array() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        r#"CREATE DOMAIN d AS integer[];
+           CREATE DOMAIN d2 AS integer[];
+           CREATE TABLE t (c d[]);
+           INSERT INTO t VALUES (ARRAY['{1}'::d]);
+           INSERT INTO t VALUES ('{"{1}"}');
+           INSERT INTO t VALUES ('{"{1,2}","{3}"}');
+           ALTER TABLE t ALTER COLUMN c TYPE d2[] USING c::d2[]"#,
+    )
+    .expect("setup");
+    let rows: Vec<String> = c.query("SELECT c::text FROM t ORDER BY t.c", &[]).expect("query").iter().map(|r| r.get(0)).collect();
+    assert_eq!(rows, [r#"{"{1}"}"#, r#"{"{1}"}"#, r#"{"{1,2}","{3}"}"#]);
+    // Elements reach the client as arrays, also in the binary format.
+    let first: Vec<Vec<i32>> = c.query("SELECT c[1]::integer[] FROM t ORDER BY c", &[]).expect("query").iter().map(|r| r.get(0)).collect();
+    assert_eq!(first, [vec![1], vec![1], vec![1, 2]]);
+}

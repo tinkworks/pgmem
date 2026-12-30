@@ -7,20 +7,20 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **24227 / 24227 records (100.0%)**.
+pgmem passes **24303 / 24303 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
 | catalog | 957 | 957 | 100.0% |
 | constraints | 543 | 543 | 100.0% |
-| ddl | 13244 | 13244 | 100.0% |
+| ddl | 13245 | 13245 | 100.0% |
 | dml | 1335 | 1335 | 100.0% |
 | functions | 1963 | 1963 | 100.0% |
 | queries | 1992 | 1992 | 100.0% |
 | session | 2187 | 2187 | 100.0% |
 | smoke | 7 | 7 | 100.0% |
 | transactions | 569 | 569 | 100.0% |
-| types | 1430 | 1430 | 100.0% |
+| types | 1505 | 1505 | 100.0% |
 
 ## By file
 
@@ -68,7 +68,7 @@ pgmem passes **24227 / 24227 records (100.0%)**.
 | ddl/alter_table_combined.slt | 142 | 142 | 100.0% |
 | ddl/argument_defaults.slt | 21 | 21 | 100.0% |
 | ddl/attribute_readers.slt | 48 | 48 | 100.0% |
-| ddl/cast_domains_arrays.slt | 116 | 116 | 100.0% |
+| ddl/cast_domains_arrays.slt | 117 | 117 | 100.0% |
 | ddl/casts.slt | 39 | 39 | 100.0% |
 | ddl/cluster.slt | 36 | 36 | 100.0% |
 | ddl/collations.slt | 155 | 155 | 100.0% |
@@ -297,6 +297,7 @@ pgmem passes **24227 / 24227 records (100.0%)**.
 | types/array_dimensions.slt | 30 | 30 | 100.0% |
 | types/array_typmods.slt | 61 | 61 | 100.0% |
 | types/arrays.slt | 37 | 37 | 100.0% |
+| types/arrays_of_arrays.slt | 69 | 69 | 100.0% |
 | types/boolean.slt | 17 | 17 | 100.0% |
 | types/bytea.slt | 18 | 18 | 100.0% |
 | types/casts.slt | 89 | 89 | 100.0% |
@@ -307,7 +308,7 @@ pgmem passes **24227 / 24227 records (100.0%)**.
 | types/domain_defaults.slt | 27 | 27 | 100.0% |
 | types/enum_uncommitted.slt | 63 | 63 | 100.0% |
 | types/enums_domains.slt | 58 | 58 | 100.0% |
-| types/extension_casts.slt | 134 | 134 | 100.0% |
+| types/extension_casts.slt | 140 | 140 | 100.0% |
 | types/float.slt | 42 | 42 | 100.0% |
 | types/information_schema_domain_calls.slt | 13 | 13 | 100.0% |
 | types/information_schema_domains.slt | 27 | 27 | 100.0% |
