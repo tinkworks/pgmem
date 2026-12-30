@@ -1294,6 +1294,21 @@ impl Session {
             return;
         }
         self.txn = None;
+        let _ctx = pgmem_types::context::enter(self.format_context());
+        let env = self.env();
+        // The commit fails if another session changes a permanent object that goes along at the same time.
+        const ATTEMPTS: usize = 5;
+        for _ in 0..ATTEMPTS {
+            let mut txn = self.db.begin(Isolation::ReadCommitted);
+            let dropped = txn
+                .begin_statement()
+                .and_then(|()| crate::temp_schema::drop_with_users(&temp, &mut txn, &env, &StatementState::default()))
+                .and_then(|()| txn.commit());
+            if dropped.is_ok() {
+                return;
+            }
+        }
+        // At least the temporary objects go.
         let mut txn = self.db.begin(Isolation::ReadCommitted);
         if txn.begin_statement().is_err() {
             return;

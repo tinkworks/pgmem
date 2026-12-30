@@ -1,5 +1,7 @@
 //! The session's temporary schema (`pg_temp_N`): which statements create in it, and its creation on first use.
 
+use crate::eval::StatementState;
+use crate::session::SessionEnv;
 use pgmem_catalog::{Catalog, SchemaDef};
 use pgmem_ir::{self as ir, Statement};
 use pgmem_storage::Txn;
@@ -52,7 +54,7 @@ fn creates_in(stmt: &Statement, temp: &str) -> bool {
         Statement::CreateDomain(cd) => &cd.name,
         _ => return false,
     };
-    matches!(name.0.as_slice(), [schema, _] if schema == "pg_temp" || schema == temp)
+    name.schema().is_some_and(|schema| schema == "pg_temp" || schema == temp)
 }
 
 fn ensure(txn: &mut Txn, temp: &str, user: &str) {
@@ -65,9 +67,33 @@ fn ensure(txn: &mut Txn, temp: &str, user: &str) {
 
 /// Whether `query` reads a temporary table or view (`isQueryUsingTempRelation`).
 pub(crate) fn reads_temporary(query: &ir::Query, catalog: &Catalog) -> bool {
-    crate::views::referenced_relations(query)
-        .iter()
-        .any(|name| matches!(catalog.lookup_relation(name), Ok(Some(r)) if r.schema().starts_with("pg_temp_")))
+    let mut found = false;
+    crate::usertypes::each_relation(&mut query.clone(), |name, _| {
+        found |= matches!(catalog.lookup_relation(name), Ok(Some(r)) if r.schema().starts_with("pg_temp_"));
+    });
+    found
+}
+
+/// Drops the temporary schema `temp` with everything in it and, as `CASCADE` does, what depends on that: a
+/// permanent table's default that calls a temporary sequence goes, and a permanent view that does.
+pub(crate) fn drop_with_users(temp: &str, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
+    let Some(schema) = txn.catalog().schema(temp).cloned() else { return Ok(()) };
+    let users = crate::ddl::schema_users(txn.catalog(), env, &[schema]);
+    crate::ddl::drop_schemas_with(&[temp], users, txn, env, state)
+}
+
+/// Locks what [`drop_with_users`] drops, as `DROP SCHEMA ... CASCADE` does. A statement that waited is restarted.
+pub(crate) fn lock_with_users(temp: &str, txn: &Txn, env: &SessionEnv) -> SqlResult<()> {
+    let drop = Statement::Drop(Box::new(ir::Drop {
+        object_type: ir::ObjectType::Schema,
+        names: vec![ir::ObjectName(vec![temp.to_owned()])],
+        if_exists: true,
+        cascade: true,
+        concurrently: false,
+        arrays: Vec::new(),
+    }));
+    let locker = txn.locker();
+    crate::cascade_locks::locks(&drop, txn.catalog(), env).into_iter().try_for_each(|(oid, mode)| locker.lock(oid, mode))
 }
 
 /// Refuses a temporary view or sequence in `schema` unless that is the session's temporary schema.

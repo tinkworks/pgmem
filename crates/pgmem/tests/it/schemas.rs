@@ -271,3 +271,39 @@ fn a_view_of_a_temporary_table_is_temporary() {
     assert!(raw.query("CREATE TEMP VIEW x AS SELECT * FROM t").notices.is_empty());
     expect_code(c.simple_query("SELECT * FROM v"), "42P01");
 }
+
+/// The first relation of a session can name the database and `pg_temp`: that makes the temporary schema too.
+#[test]
+fn a_name_with_the_database_creates_the_temporary_schema() {
+    let (db, mut c) = setup();
+    let database = text_value(&mut c, "SELECT quote_ident(current_database())").expect("a database");
+    for (kind, rest) in [("TABLE", "(a int)"), ("VIEW", "AS SELECT 1 AS a"), ("SEQUENCE", "")] {
+        let mut first = db.connect();
+        first.batch_execute(&format!("CREATE TEMP {kind} {database}.pg_temp.r {rest}")).expect(kind);
+        let mine = "SELECT relnamespace = pg_my_temp_schema() FROM pg_class WHERE relname = 'r' AND relnamespace = pg_my_temp_schema()";
+        assert_eq!(text_value(&mut first, mine), Some("t".into()), "{kind}");
+    }
+}
+
+/// The end of a session drops its temporary schema with `CASCADE`: a permanent table loses the default that calls a
+/// temporary sequence, and a permanent view that does goes.
+#[test]
+fn the_end_of_a_session_drops_what_uses_its_temporary_objects() {
+    let (db, mut c) = setup();
+    let mut ending = db.connect();
+    ending
+        .batch_execute(
+            "CREATE TEMP SEQUENCE q; CREATE TABLE p (id int DEFAULT nextval('q'), x int);
+             CREATE VIEW v AS SELECT nextval('q')",
+        )
+        .expect("users of a temporary sequence");
+    assert_eq!(text_value(&mut c, "SELECT count(*) FROM pg_attrdef WHERE adrelid = 'p'::regclass"), Some("1".into()));
+    drop(ending);
+    // PostgreSQL's backend goes on after the client has left.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while text_value(&mut c, "SELECT count(*) FROM pg_class WHERE relname IN ('q', 'v')") != Some("0".into()) {
+        assert!(std::time::Instant::now() < deadline, "the temporary objects are still there");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(text_value(&mut c, "INSERT INTO p (x) VALUES (1) RETURNING id IS NULL"), Some("t".into()));
+}

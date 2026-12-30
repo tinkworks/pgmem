@@ -145,6 +145,57 @@ SELECT x, nextval('tr_q') FROM tr_v
 x:int4 | nextval:int8
 1 | 2
 
+# Wherever the query reads the temporary relation
+statement ok
+CREATE VIEW tr_r1 AS WITH tr_tab AS (SELECT * FROM tr_tab) SELECT * FROM tr_tab
+
+statement ok
+CREATE VIEW tr_r2 AS WITH w AS (WITH tr_tab AS (SELECT * FROM tr_tab) SELECT * FROM tr_tab) SELECT * FROM w
+
+statement ok
+CREATE VIEW tr_r3 AS SELECT * FROM unnest(ARRAY(SELECT id FROM tr_tab)) x
+
+statement ok
+CREATE VIEW tr_r4 AS SELECT 1 AS x LIMIT (SELECT count(*) FROM tr_tab)
+
+statement ok
+CREATE VIEW tr_r5 AS SELECT 1 AS x OFFSET (SELECT count(*) FROM tr_tab)
+
+statement ok
+CREATE VIEW tr_r6 AS SELECT DISTINCT ON ((SELECT count(*) FROM tr_tab)) 1 AS x
+
+statement ok
+CREATE VIEW tr_r7 AS SELECT sum(1) OVER (ORDER BY (SELECT count(*) FROM tr_tab)) AS x
+
+statement ok
+CREATE VIEW tr_r8 AS SELECT count(*) FILTER (WHERE EXISTS (SELECT FROM tr_tab)) AS x
+
+statement ok
+CREATE VIEW tr_r9 AS WITH RECURSIVE tr_tab AS (SELECT 1 AS a UNION ALL SELECT a + 1 FROM tr_tab WHERE a < 3) SELECT * FROM tr_tab
+
+query
+SELECT relname, relpersistence FROM pg_class WHERE relname LIKE 'tr\_r_' ORDER BY 1
+----
+relname:name | relpersistence:char
+tr_r1 | t
+tr_r2 | t
+tr_r3 | t
+tr_r4 | t
+tr_r5 | t
+tr_r6 | t
+tr_r7 | t
+tr_r8 | t
+tr_r9 | p
+
+statement error 0A000 materialized views must not use temporary tables or views
+CREATE MATERIALIZED VIEW tr_no AS WITH tr_tab AS (SELECT * FROM tr_tab) SELECT * FROM tr_tab
+
+statement error 0A000 materialized views must not use temporary tables or views
+CREATE MATERIALIZED VIEW tr_no AS SELECT * FROM unnest(ARRAY(SELECT id FROM tr_tab)) x
+
+statement ok
+DROP VIEW tr_r9
+
 # In functions and DO blocks
 statement ok
 DO $$ BEGIN CREATE TEMP VIEW tr_dv AS SELECT 1 AS x; CREATE TEMP SEQUENCE tr_dq; CREATE TEMP TABLE tr_dt (a int); CREATE VIEW tr_da AS SELECT * FROM tr_dt; END $$
@@ -195,9 +246,55 @@ CREATE TEMP VIEW tr_ro AS SELECT 1
 statement ok
 ROLLBACK
 
-# DISCARD TEMP drops them
+# DISCARD TEMP drops them, with what depends on them in permanent objects
 statement ok
-DROP VIEW tr_p1; DISCARD TEMP
+CREATE TABLE tr_def (id int DEFAULT nextval('tr_q'), x int CHECK (x < nextval('tr_q')), r tr_tab)
+
+statement ok
+CREATE VIEW tr_p3 AS SELECT * FROM tr_p1
+
+statement ok
+CREATE FUNCTION tr_arg(a bigint DEFAULT nextval('tr_q')) RETURNS bigint LANGUAGE sql AS 'SELECT a'
+
+statement ok
+CREATE DOMAIN tr_dom AS int CHECK (value < nextval('tr_q'))
+
+statement ok
+BEGIN; DISCARD TEMP; ROLLBACK
+
+query
+SELECT count(*) FROM pg_attrdef WHERE adrelid = 'tr_def'::regclass
+----
+count:int8
+1
+
+statement ok
+DISCARD TEMP
+
+query
+INSERT INTO tr_def (x) VALUES (1000) RETURNING *
+----
+id:int4 | x:int4
+NULL | 1000
+
+query
+SELECT relname FROM pg_class WHERE relname LIKE 'tr\_p%' ORDER BY 1
+----
+relname:name
+tr_p2
+tr_perm
+
+query
+SELECT count(*) FROM pg_proc WHERE proname = 'tr_arg'
+----
+count:int8
+0
+
+query
+SELECT 1000::tr_dom
+----
+tr_dom:int4
+1000
 
 query
 SELECT relname FROM pg_class WHERE relname LIKE 'tr\_%' AND relnamespace = pg_my_temp_schema()
@@ -216,4 +313,4 @@ statement ok
 DISCARD TEMP
 
 statement ok
-DROP VIEW tr_p2; DROP TABLE tr_perm; DROP FUNCTION tr_make()
+DROP VIEW tr_p2; DROP TABLE tr_perm, tr_def; DROP DOMAIN tr_dom; DROP FUNCTION tr_make()
