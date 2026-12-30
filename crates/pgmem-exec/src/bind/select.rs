@@ -984,7 +984,10 @@ impl Binder<'_> {
                             })
                             .collect();
                         apply_column_aliases(&mut cols, &a.columns, &a.name)?;
-                        let shown = carry_merged(&scope, &mut cols)?;
+                        let mut shown = carry_merged(&scope, &mut cols)?;
+                        if self.locks_rows() {
+                            carry_lock_targets(&scope, &mut cols, &mut shown);
+                        }
                         let exprs = shown.into_iter().map(Expr::Col).collect();
                         Ok((Rel::Project { input: Box::new(rel), exprs }, Scope::from_cols(cols), false))
                     }
@@ -1963,6 +1966,19 @@ fn carry_merged(scope: &Scope, cols: &mut Vec<ScopeCol>) -> SqlResult<Vec<usize>
     Ok(shown)
 }
 
+/// Adds to `cols`, the columns an aliased join shows of `scope`, those that tell the rows of the tables inside it
+/// apart, for [`lock_targets`]: a locking clause reaches these tables, though nothing else in the query can name
+/// them. `shown` has the position in `scope` of each column.
+fn carry_lock_targets(scope: &Scope, cols: &mut Vec<ScopeCol>, shown: &mut Vec<usize>) {
+    for (i, c) in scope.cols.iter().enumerate() {
+        if c.system && matches!(c.name.as_str(), "ctid" | "tableoid") {
+            let inside_join = c.lock_name().map(str::to_owned);
+            cols.push(ScopeCol { qualifier: None, dropped: true, inside_join, ..c.clone() });
+            shown.push(i);
+        }
+    }
+}
+
 /// `e` with each column it reads replaced by what `f` makes of it. For an expression without subqueries.
 fn map_columns(e: Expr, f: &mut dyn FnMut(usize) -> SqlResult<Expr>) -> SqlResult<Expr> {
     match e {
@@ -2661,35 +2677,27 @@ fn check_no_transition_locked(from: &[ir::TableRef], locking: &[ir::LockClause],
 }
 
 /// The `tableoid` and `ctid` columns of each table a locking clause applies to (all tables
-/// in FROM, or those named in OF), as pairs.
+/// in FROM, or those named in OF), as pairs. A table inside an aliased join can have the name of
+/// another one: OF means the first (`transformLockingClause`).
 fn lock_targets(scope: &Scope, locking: &[ir::LockClause]) -> SqlResult<Vec<Expr>> {
     let Some(first) = locking.first() else { return Ok(Vec::new()) };
-    let named: Vec<&str> = locking.iter().flat_map(|l| l.of.iter().map(|n| n.base())).collect();
-    for n in &named {
-        if !scope.cols.iter().any(|c| c.system && c.qualifier.as_deref() == Some(*n)) {
+    let system = |name: &'static str| scope.cols.iter().enumerate().filter(move |(_, c)| c.system && c.name == name);
+    // Each table has both columns, so the n-th of one kind goes with the n-th of the other.
+    let tables: Vec<(Option<&str>, usize, usize)> =
+        system("tableoid").zip(system("ctid")).map(|((oid, c), (ctid, _))| (c.lock_name(), oid, ctid)).collect();
+    let mut named = Vec::new();
+    for n in locking.iter().flat_map(|l| l.of.iter().map(|n| n.base())) {
+        let Some(i) = tables.iter().position(|(name, ..)| *name == Some(n)) else {
             return Err(SqlError::new(
                 code::UNDEFINED_TABLE,
                 format!("relation \"{n}\" in {} clause not found in FROM clause", lock_strength_name(first)),
             )
-            .about(ErrorRef::LockTarget((*n).to_owned())));
-        }
+            .about(ErrorRef::LockTarget(n.to_owned())));
+        };
+        named.push(i);
     }
-    let mut out = Vec::new();
-    for (i, c) in scope.cols.iter().enumerate() {
-        if !(c.system && c.name == "ctid") {
-            continue;
-        }
-        let q = c.qualifier.as_deref().unwrap_or("");
-        if !named.is_empty() && !named.contains(&q) {
-            continue;
-        }
-        let oid_col = scope.cols.iter().position(|x| x.system && x.name == "tableoid" && x.qualifier == c.qualifier);
-        if let Some(o) = oid_col {
-            out.push(Expr::Col(o));
-            out.push(Expr::Col(i));
-        }
-    }
-    Ok(out)
+    let locked = tables.iter().enumerate().filter(|(i, _)| named.is_empty() || named.contains(i));
+    Ok(locked.flat_map(|(_, (_, oid, ctid))| [Expr::Col(*oid), Expr::Col(*ctid)]).collect())
 }
 
 /// A data-modifying WITH query below the statement's own WITH.

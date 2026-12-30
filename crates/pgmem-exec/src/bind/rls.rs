@@ -187,6 +187,11 @@ impl Binder<'_> {
         self.rls_lock.borrow().as_ref().is_some_and(|of| of.is_empty() || of.iter().any(|n| n == qualifier))
     }
 
+    /// Whether a locking clause applies to the SELECT whose FROM is being bound.
+    pub(crate) fn locks_rows(&self) -> bool {
+        self.rls_lock.borrow().is_some()
+    }
+
     /// Runs `f` (binding the query of FROM subquery or view `qualifier`) with every relation
     /// of that query's FROM locked when the locking clause reaches it.
     pub(crate) fn locking_into<T>(&self, qualifier: &str, f: impl FnOnce() -> T) -> T {
