@@ -1316,13 +1316,16 @@ fn insert(
                     }
                 }
             }
-            check_view_options(&table, &plan.view_checks, &row, &ctx)?;
             // Without a target, DO NOTHING also skips a row an exclusion constraint refuses.
             if let Some(oc) = &plan.on_conflict
                 && !inserter.place(&row, oc.arbiters.as_deref(), &ctx)?
             {
                 return Ok(());
             }
+            at.set(Stage::Index(n));
+            inserter.add(None, &row, &ctx)?;
+            // After the unique indexes and before RETURNING, as in Postgres' ExecInsert.
+            check_view_options(&table, &plan.view_checks, &row, &ctx)?;
             if !plan.returning.is_empty() {
                 let mut current = row.clone();
                 current.extend(system_values(table.oid, None, 0));
@@ -1330,8 +1333,6 @@ fn insert(
                 let r = target_returning_row(&table, plan.returning_root.as_ref(), &current, None, new);
                 returning_rows.push(plan.returning.iter().map(|e| eval(e, &r, &ctx)).collect::<SqlResult<Vec<_>>>()?);
             }
-            at.set(Stage::Index(n));
-            inserter.add(None, &row, &ctx)?;
             pending.push(row.clone());
             effects.push(Effect::Insert(row));
             Ok(())
@@ -1552,7 +1553,6 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
             crate::rls::check_row(&plan.rls_checks, &new_row, &ctx)?;
             check_not_null(&table, &new_row)?;
             check_checks(&plan.rules, &new_row, &ctx)?;
-            check_view_options(&table, &plan.view_checks, &new_row, &ctx)?;
             if at_once {
                 ctx.txn.with_statement_side(|txn| store_update(&plan.rules, (id, &old), &new_row, txn, params, env, state))?;
             } else {
@@ -1566,6 +1566,8 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
                 }
                 inserter.add(Some((id, &old)), &new_row, &ctx)?;
             }
+            // After the unique indexes, as in Postgres' ExecUpdateEpilogue.
+            check_view_options(&table, &plan.view_checks, &new_row, &ctx)?;
             if !plan.returning.is_empty() {
                 let mut out_row = new_row.clone();
                 out_row.extend(combined.iter().skip(width).cloned());
