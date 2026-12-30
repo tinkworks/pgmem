@@ -2310,6 +2310,13 @@ impl Binder<'_> {
                     WinKind::RowNumber | WinKind::Rank | WinKind::DenseRank => Type::Int8,
                     WinKind::PercentRank | WinKind::CumeDist => Type::Float8,
                     WinKind::Ntile => Type::Int4,
+                    // `lag(anycompatible, integer, anycompatible)`: a domain meets another type at its base type,
+                    // but an untyped literal has no say, and becomes a value of the domain.
+                    WinKind::Lag | WinKind::Lead if let [(_, value), _, (_, default)] = bound.as_slice() => {
+                        let known: Vec<Type> = [value, default].into_iter().filter(|t| **t != Type::Unknown).cloned().collect();
+                        common_of(&known, name)
+                            .map_err(|_| funcs::no_function(name, &bound.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>()))?
+                    }
                     _ => bound
                         .first()
                         .map(|(_, t)| if *t == Type::Unknown { Type::Text } else { t.clone() })
@@ -2319,7 +2326,7 @@ impl Binder<'_> {
                 for (i, (e, et)) in bound.into_iter().enumerate() {
                     let target = match (kind, i) {
                         (WinKind::Ntile, 0) | (WinKind::Lag | WinKind::Lead, 1) | (WinKind::NthValue, 1) => Type::Int4,
-                        (WinKind::Lag | WinKind::Lead, 2) => ty.clone(),
+                        (WinKind::Lag | WinKind::Lead, _) => ty.clone(),
                         _ => {
                             if et == Type::Unknown {
                                 Type::Text
@@ -2405,6 +2412,8 @@ impl Binder<'_> {
                 ));
             };
             let (_, kt) = self.bind_expr(&key.expr, ctx)?;
+            // The operator family is that of a domain's base type.
+            let kt = kt.base();
             let supported = kt.is_numeric()
                 || matches!(kt, Type::Date | Type::Time | Type::TimeTz | Type::Timestamp | Type::Timestamptz | Type::Interval);
             if !supported {
