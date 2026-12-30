@@ -15,12 +15,14 @@ use crate::bind::SYSTEM_COLUMNS;
 use crate::bind::dml::{DeletePlan, InsertPlan, InsertRows, UpdatePlan};
 use crate::bind::expr::USER_FUNCTION;
 use crate::bind::merge::{MergeActionPlan, MergePlan};
+use crate::bind::merge_view::MergeView;
 use crate::bind::sublink::simplify_bound_exists;
 use crate::eval::{EvalCtx, StatementState, eval};
 use crate::plan::{
     AggCall, AggKind, CtePlan, Expr, Frame, FrameBound, FrameUnits, Func, JoinKind, Rel, SortKey, Srf, StoreStep, SubqueryKind,
     SubscriptPart, WinCall, WinKind,
 };
+use crate::rls::RlsCheck;
 use crate::session::SessionEnv;
 use pgmem_catalog::{Catalog, TableDef};
 use pgmem_ir::MergeMatch;
@@ -517,31 +519,42 @@ impl<'a, 'c> Folder<'a, 'c> {
         }
     }
 
-    /// Folds the expressions of an INSERT: its rows, the conditions of a view WITH CHECK OPTION,
-    /// RETURNING, then ON CONFLICT.
+    /// Folds the expressions of an INSERT: its rows, the conditions new rows must meet, RETURNING,
+    /// then ON CONFLICT. A VALUES of several rows is a relation the INSERT reads: it comes last.
     fn insert(&mut self, plan: &mut InsertPlan) -> SqlResult<()> {
+        let mut several = None;
         match &mut plan.rows {
             InsertRows::DefaultValues => {}
-            InsertRows::Values(rows) => {
-                for e in rows.iter_mut().flatten().flatten() {
-                    self.fold(e)?;
-                }
-            }
+            InsertRows::Values(rows) => match rows.as_mut_slice() {
+                [row] => self.value_rows(std::slice::from_mut(row))?,
+                rows => several = Some(rows),
+            },
             InsertRows::Query(rel) => take_rel(rel, |r| self.rel(r, None))?,
+        }
+        self.rls_checks(&mut plan.rls_checks)?;
+        let mut update = plan.on_conflict.as_mut().and_then(|c| c.update.as_mut());
+        if let Some(update) = &mut update {
+            self.rls_checks(&mut update.policies.existing)?;
+            self.rls_checks(&mut update.policies.updated)?;
         }
         self.view_checks(&mut plan.view_checks)?;
         self.fold_all(&mut plan.returning)?;
-        if let Some(update) = plan.on_conflict.as_mut().and_then(|c| c.update.as_mut()) {
+        if let Some(update) = update {
             self.assignments(&mut update.assignments, &Vec::new())?;
             update.filter.iter_mut().try_for_each(|e| self.fold(e))?;
         }
-        Ok(())
+        several.map_or(Ok(()), |rows| self.value_rows(rows))
+    }
+
+    fn value_rows(&mut self, rows: &mut [Vec<Option<Expr>>]) -> SqlResult<()> {
+        rows.iter_mut().flatten().flatten().try_for_each(|e| self.fold(e))
     }
 
     fn update(&mut self, plan: &mut UpdatePlan) -> SqlResult<()> {
         let table = &plan.rules.table;
         let from = self.constants_of_from(plan.from.as_ref());
         self.assignments(&mut plan.assignments, &after(from_start(table), &from))?;
+        self.rls_checks(&mut plan.rls_checks)?;
         self.view_checks(&mut plan.view_checks)?;
         let set = columns_of(plan.assignments.iter().filter_map(|(_, e)| e.as_ref()));
         let returning = (&mut *plan.returning, plan.returning_root.as_ref().unwrap_or(table));
@@ -551,6 +564,38 @@ impl<'a, 'c> Folder<'a, 'c> {
     /// Folds the conditions a new row must meet for the views WITH CHECK OPTION it is written through.
     fn view_checks(&mut self, checks: &mut [(String, Expr)]) -> SqlResult<()> {
         checks.iter_mut().try_for_each(|(_, e)| self.fold(e))
+    }
+
+    /// Folds the conditions of row-level security policies that rows must meet. They come before those
+    /// of the views.
+    fn rls_checks(&mut self, checks: &mut [RlsCheck]) -> SqlResult<()> {
+        checks.iter_mut().try_for_each(|c| self.fold(&mut c.pred))
+    }
+
+    /// Folds the WHERE of the view at `level` of those a MERGE names. What the levels below it select
+    /// is folded with it as far as it reads that: it takes the place of the columns.
+    fn view_condition(&mut self, view: &mut MergeView, level: usize) -> SqlResult<()> {
+        let (below, rest) = view.levels.split_at_mut(level);
+        let Some(filter) = rest.first_mut().and_then(|l| l.filter.as_mut()) else { return Ok(()) };
+        let input =
+            below.iter().fold(Rel::Values { rows: Vec::new() }, |input, l| Rel::Project { input: Box::new(input), exprs: l.exprs.clone() });
+        let rel = Rel::Filter { input: Box::new(input), pred: filter.clone() };
+        if let Rel::Filter { pred, .. } = self.rel(rel, Some(BTreeSet::new()))? {
+            *filter = pred;
+        }
+        Ok(())
+    }
+
+    /// Folds the conditions of the views a MERGE names that `which` picks (`checked`, `barrier`), the
+    /// outermost first, or the innermost.
+    fn view_conditions(&mut self, view: &mut Option<MergeView>, outer_first: bool, which: impl Fn(bool, bool) -> bool) -> SqlResult<()> {
+        let Some(view) = view else { return Ok(()) };
+        let picked = view.levels.iter().enumerate().filter(|(_, l)| which(l.checked, l.barrier)).map(|(i, _)| i);
+        let mut picked: Vec<usize> = picked.collect();
+        if outer_first {
+            picked.reverse();
+        }
+        picked.into_iter().try_for_each(|level| self.view_condition(view, level))
     }
 
     fn delete(&mut self, plan: &mut DeletePlan) -> SqlResult<()> {
@@ -607,7 +652,25 @@ impl<'a, 'c> Folder<'a, 'c> {
         let joined = if full { Vec::new() } else { after(plan.target_width, &self.constants(&plan.source, None)) };
         // Above that join the source's columns can be NULL, so none is a constant.
         let constants = if by_source { Vec::new() } else { joined.clone() };
+        // The policies of every command, whatever the actions are.
+        let policies = &mut plan.policies;
+        for checks in [&mut policies.update_target, &mut policies.updated, &mut policies.delete_target, &mut policies.inserted] {
+            self.rls_checks(checks)?;
+        }
+        // A CHECK OPTION counts if an action stores a row. What is folded for it needs no second time.
+        let stores = plan.clauses.iter().any(|c| matches!(c.action, MergeActionPlan::Insert { .. } | MergeActionPlan::Update(_)));
+        self.view_conditions(&mut plan.view, false, |checked, _| stores && checked)?;
         self.fold_over(&mut plan.returning, &constants)?;
+        // The rows of a view with INSTEAD OF triggers: all its columns are read. Unless it is pulled up,
+        // it is planned after the statement.
+        let pulled_up = |f: &Self, rel: &Rel| f.with_row_marks(rel, Some(BTreeSet::new())).is_some();
+        let mut separate = None;
+        match &mut plan.instead_of {
+            Some(rel) if pulled_up(self, rel) => take_rel(rel, |r| self.rel(r, None))?,
+            rel => separate = rel.as_mut(),
+        }
+        // The views' conditions filter the target below the join; those of security barriers come last.
+        self.view_conditions(&mut plan.view, true, |checked, barrier| !(stores && checked || barrier))?;
         if by_source {
             // The join has a copy of ON; the other tells above it whether there was a source row.
             let mut on = plan.on.clone();
@@ -639,7 +702,11 @@ impl<'a, 'c> Folder<'a, 'c> {
         let read = columns_of(clauses.chain(&plan.returning).chain([&plan.on]));
         let live = part(&read, plan.target_width, plan.target_width.saturating_add(plan.source_width));
         let live = self.with_row_marks(&plan.source, live);
-        take_rel(&mut plan.source, |r| self.rel(r, live))
+        if let Some(rel) = separate {
+            take_rel(rel, |r| self.rel(r, None))?;
+        }
+        take_rel(&mut plan.source, |r| self.rel(r, live))?;
+        self.view_conditions(&mut plan.view, false, |checked, barrier| barrier && !(stores && checked))
     }
 
     /// `live`, with what an UPDATE, DELETE or MERGE reads of the relations it joins its table to: the

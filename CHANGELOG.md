@@ -14,6 +14,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- A constant expression that fails, such as `1 / 0`, in the condition of a view a `MERGE` names, or in the `WITH CHECK` of a row-level security policy, fails the statement also when it reads or writes no row (#696), as in PostgreSQL; `EXPLAIN` too. When several fail, the one PostgreSQL reports first is reported: the constants of a `VALUES` of several rows come after those of `RETURNING`, `ON CONFLICT` and the views.
 - `INSERT ... ON CONFLICT DO UPDATE` through a view `WITH CHECK OPTION` checks the updated row (#695): one that the view's condition refuses fails with `44000`; it was stored.
 - A statement that stores a table, index or sequence anew gives it another `pg_class.relfilenode` (#503), as `ALTER COLUMN ... TYPE`, `TRUNCATE`, `CLUSTER`, `VACUUM (FULL)`, `REINDEX`, `REFRESH MATERIALIZED VIEW`, `SET UNLOGGED` and `ALTER SEQUENCE` do in PostgreSQL. It was always the OID.
 - `ALTER COLUMN ... TYPE` no longer rewrites a table whose values stay as they are (#503): a `numeric` or `timestamp` of a higher precision, an `integer` that becomes an `oid`, or `USING` the column itself. `ADD COLUMN` of a domain with constraints does, and checks them for each row.
