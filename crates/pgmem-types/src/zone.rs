@@ -206,6 +206,11 @@ pub fn from_local(local_micros: i64) -> i64 {
     if infinite(local_micros) { local_micros } else { crate::context::with_zone(|z| z.utc_of_local(local_micros)) }
 }
 
+/// [`from_local`], failing when the result is past the first or last timestamp (`timestamp2timestamptz`).
+pub fn try_from_local(local_micros: i64) -> crate::SqlResult<i64> {
+    if infinite(local_micros) { Ok(local_micros) } else { crate::datetime::in_range(from_local(local_micros)) }
+}
+
 /// The session zone's offset (seconds east) at a UTC instant.
 pub fn session_offset(utc_micros: i64) -> i32 {
     crate::context::with_zone(|z| z.offset_at(utc_micros))

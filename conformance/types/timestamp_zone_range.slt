@@ -1,0 +1,139 @@
+# A timestamp in a time zone can be past the first or last timestamptz: the conversions fail, a comparison of the two types doesn't.
+
+statement ok
+SET timezone = 'America/New_York'
+
+statement error 22008 timestamp out of range
+SELECT '294276-12-31 23:00'::timestamp::timestamptz
+
+statement error 22008 timestamp out of range
+SELECT timezone('America/New_York', '294276-12-31 23:00'::timestamp)
+
+statement error 22008 timestamp out of range
+SELECT timezone(interval '-05:00', '294276-12-31 23:00'::timestamp)
+
+statement error 22008 timestamp out of range
+SELECT make_timestamptz(294276, 12, 31, 23, 0, 0)
+
+statement error 22008 timestamp out of range
+SELECT make_timestamptz(294276, 12, 31, 23, 0, 0, 'America/New_York')
+
+statement error 22008 timestamp out of range
+SELECT make_timestamptz(294276, 12, 31, 23, 0, 0, '-05')
+
+statement error 22008 timestamp out of range
+SELECT ARRAY['294276-12-31 23:00'::timestamp]::timestamptz[]
+
+# The last ones that fit, and the infinite ones
+query
+SELECT '294276-12-31 18:59:59.999999'::timestamp::timestamptz, timezone('America/New_York', '294276-12-31 18:59:59'::timestamp), make_timestamptz(294276, 12, 31, 18, 59, 59), make_timestamptz(294276, 12, 31, 23, 0, 0, 'UTC')
+----
+timestamptz:timestamptz | timezone:timestamptz | make_timestamptz:timestamptz | make_timestamptz:timestamptz
+294276-12-31 18:59:59.999999-05 | 294276-12-31 18:59:59-05 | 294276-12-31 18:59:59-05 | 294276-12-31 18:00:00-05
+
+query
+SELECT 'infinity'::timestamp::timestamptz, timezone('America/New_York', '-infinity'::timestamp)
+----
+timestamptz:timestamptz | timezone:timestamptz
+infinity | -infinity
+
+# Comparisons convert without the error
+query
+SELECT '294276-12-31 23:00'::timestamp > '2026-01-01 00:00+00'::timestamptz
+----
+?column?:bool
+t
+
+query
+SELECT '294276-12-31 23:00'::timestamp < 'infinity'::timestamptz, '294276-12-31 23:00'::timestamp = '294276-12-31 23:00+00'::timestamptz, '2026-01-01 00:00+00'::timestamptz < '294276-12-31 23:00'::timestamp, '294276-12-31 23:00'::timestamp BETWEEN '2026-01-01 00:00+00'::timestamptz AND 'infinity'::timestamptz
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+t | f | t | t
+
+statement ok
+CREATE TABLE zr (id int, t timestamp, t2 timestamp, z timestamptz)
+
+statement ok
+INSERT INTO zr VALUES (1, '294276-12-31 23:00', '2025-12-31 19:00', '2026-01-01 00:00+00'), (2, '2024-07-01', '2024-07-02', '2024-07-01 04:00+00')
+
+query
+SELECT id, t > z, t = z, t IS DISTINCT FROM z, (t, id) > (z, id), CASE t WHEN z THEN 'same' ELSE 'other' END FROM zr ORDER BY id
+----
+id:int4 | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | case:text
+1 | t | f | t | t | other
+2 | f | t | f | f | same
+
+query
+SELECT id, t IN (z), z IN (t, t2), t IN (z, t2), t IN ('2024-07-01 04:00+00'::timestamptz, 'infinity'::timestamptz) FROM zr ORDER BY id
+----
+id:int4 | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+1 | f | t | f | f
+2 | t | t | t | t
+
+query
+SELECT id, z = ANY (ARRAY[t, t2]), z < ALL (ARRAY[t]), t = ANY (ARRAY[z]) FROM zr ORDER BY id
+----
+id:int4 | ?column?:bool | ?column?:bool | ?column?:bool
+1 | t | t | f
+2 | t | f | t
+
+query
+SELECT id, z IN (SELECT t FROM zr), t > ALL (SELECT z FROM zr), (z, id) IN (SELECT t, id FROM zr) FROM zr ORDER BY id
+----
+id:int4 | ?column?:bool | ?column?:bool | ?column?:bool
+1 | f | t | f
+2 | t | f | t
+
+query
+SELECT a.id, b.id FROM zr a LEFT JOIN zr b ON a.t = b.z ORDER BY 1, 2
+----
+id:int4 | id:int4
+1 | NULL
+2 | 2
+
+query
+SELECT id FROM zr WHERE z < '294276-12-31 23:00'::timestamp ORDER BY id
+----
+id:int4
+1
+2
+
+# The result of NULLIF is its first argument, as it was
+query
+SELECT id, nullif(t, z), nullif(t2, z), nullif(z, t), nullif(z, t2) FROM zr ORDER BY id
+----
+id:int4 | nullif:timestamp | nullif:timestamp | nullif:timestamptz | nullif:timestamptz
+1 | 294276-12-31 23:00:00 | NULL | 2025-12-31 19:00:00-05 | NULL
+2 | NULL | 2024-07-02 00:00:00 | NULL | 2024-07-01 00:00:00-04
+
+# Several items without a column are an array of timestamptz, so these are converted first
+statement error 22008 timestamp out of range
+SELECT z IN ('2020-01-01'::timestamp, '294276-12-31 23:00'::timestamp) FROM zr
+
+statement error 22008 timestamp out of range
+SELECT greatest(t, z) FROM zr
+
+statement error 22008 timestamp out of range
+SELECT t - z FROM zr
+
+statement error 22008 timestamp out of range
+UPDATE zr SET z = t
+
+# East of UTC it is the first timestamp
+statement ok
+SET timezone = 'Asia/Tokyo'
+
+statement error 22008 timestamp out of range
+SELECT '4714-11-24 00:00 BC'::timestamp::timestamptz
+
+statement error 22008 timestamp out of range
+SELECT timezone('Asia/Tokyo', '4714-11-24 00:00 BC'::timestamp)
+
+statement error 22008 timestamp out of range
+SELECT make_timestamptz(-4714, 11, 24, 0, 0, 0)
+
+query
+SELECT '4714-11-24 00:00 BC'::timestamp < '4714-11-24 00:00+00 BC'::timestamptz, '4714-11-24 00:00 BC'::timestamp > '-infinity'::timestamptz
+----
+?column?:bool | ?column?:bool
+t | t

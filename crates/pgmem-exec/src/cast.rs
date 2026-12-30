@@ -128,6 +128,38 @@ pub fn cast_value(v: Value, to: &Type, typmod: i32) -> SqlResult<Value> {
     cast_value_ctx(v, to, typmod, true)
 }
 
+/// Whether [`cast_operand`] converts `from` to `to`: a `timestamp` compared with a `timestamptz`, or an
+/// array of them.
+pub fn is_operand_cast(from: &Type, to: &Type) -> bool {
+    match (from.base(), to.base()) {
+        (Type::Timestamp, Type::Timestamptz) => true,
+        (Type::Array(from), Type::Array(to)) => is_operand_cast(&from, &to),
+        _ => false,
+    }
+}
+
+/// The value of a `plan::Expr::Cast` that is `total`. A comparison reads a `timestamp` as a `timestamptz`
+/// without an error, also when the result is past the first or last one: it is then before or after all
+/// the finite ones (`timestamp_cmp_timestamptz_internal`).
+pub fn cast_operand(v: Value, to: &Type, typmod: i32, explicit: bool) -> SqlResult<Value> {
+    match (v, to) {
+        (Value::Timestamp(t), Type::Timestamptz) => Ok(Value::Timestamptz(zone::from_local(t))),
+        (Value::BoundedArray(lb, items), Type::Array(_)) => match cast_operand(Value::Array(items), to, typmod, explicit)? {
+            Value::Array(items) => Ok(Value::array_with_bounds(lb, items)),
+            other => Ok(other),
+        },
+        (Value::Array(items), Type::Array(elem)) => {
+            // Inner dimensions are nested arrays of the same type.
+            let element = |i| {
+                let to = if matches!(i, Value::Array(_)) { to } else { elem };
+                cast_operand(i, to, typmod, explicit)
+            };
+            Ok(Value::Array(items.into_iter().map(element).collect::<SqlResult<_>>()?))
+        }
+        (v, _) => cast_value_ctx(v, to, typmod, explicit),
+    }
+}
+
 /// The value of the untyped literal `s` for a type with this modifier. Like `coerce_type`, only `interval`
 /// gets the modifier as it is read, not an array of them. A value of type `text` never does: it is read as
 /// a plain `interval`, and `cast_value_ctx` cuts that. The literal of a domain is read as its base type.
@@ -354,7 +386,7 @@ fn convert(v: Value, to: &Type) -> SqlResult<Value> {
         (V::Date(d), Type::Timestamp) => V::Timestamp(date_to_micros(d)?),
         // timestamptz ↔ local types go through the session time zone.
         (V::Date(d), Type::Timestamptz) => V::Timestamptz(date_to_utc(d)?),
-        (V::Timestamp(t), Type::Timestamptz) => V::Timestamptz(zone::from_local(t)),
+        (V::Timestamp(t), Type::Timestamptz) => V::Timestamptz(zone::try_from_local(t)?),
         (V::Timestamptz(t), Type::Timestamp) => V::Timestamp(zone::to_local(t)),
         (V::Timestamp(t), Type::Date) => V::Date(micros_to_date(t)),
         (V::Timestamptz(t), Type::Date) => V::Date(micros_to_date(zone::to_local(t))),

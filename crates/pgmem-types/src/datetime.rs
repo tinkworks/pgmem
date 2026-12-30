@@ -30,7 +30,11 @@ pub fn to_tm(micros: i64) -> Option<Tm> {
 
 /// Microseconds for a broken-down time, failing outside Postgres' timestamp range.
 pub fn from_tm(tm: &Tm) -> SqlResult<i64> {
-    let t = tm.to_micros();
+    in_range(tm.to_micros())
+}
+
+/// A finite timestamp, failing outside Postgres' timestamp range.
+pub fn in_range(t: i64) -> SqlResult<i64> {
     if !(MIN_TIMESTAMP..END_TIMESTAMP).contains(&t) {
         return Err(SqlError::new(code::DATETIME_FIELD_OVERFLOW, "timestamp out of range"));
     }
