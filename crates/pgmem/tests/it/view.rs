@@ -1075,6 +1075,25 @@ fn the_text_of_nested_natural_joins_takes_no_exponential_time() {
     assert_eq!(text.matches("(id, a, b)").count(), 24, "{text}");
 }
 
+/// The same holds when an unnamed `USING` join merges a column into neither input's and another column of the query
+/// has its name: a FULL JOIN, or a LEFT JOIN to a wider type (#727).
+#[test]
+fn the_text_of_nested_using_joins_takes_no_exponential_time() {
+    let (_db, mut c) = setup();
+    let tables = "CREATE TABLE j1 (id int, a int); CREATE TABLE j2 (id int, b int); CREATE TABLE j3 (id bigint, c int)";
+    c.batch_execute(&format!("{tables}; SET statement_timeout = '60s'")).expect("setup");
+    for join in ["FULL JOIN j1", "LEFT JOIN j3"] {
+        let mut query = "SELECT 1 AS id, 2 AS a".to_owned();
+        for _ in 0..24 {
+            query = format!("SELECT s.id, s.a FROM ({query}) s {join} USING (id) CROSS JOIN j2");
+        }
+        c.batch_execute(&format!("CREATE VIEW nested AS {query}")).expect("CREATE VIEW");
+        let text: String = c.query_one("SELECT pg_get_viewdef('nested'::regclass)", &[]).expect("pg_get_viewdef").get(0);
+        assert_eq!(text.matches("(id_1, b)").count(), 24, "{text}");
+        c.batch_execute("DROP VIEW nested").expect("DROP VIEW");
+    }
+}
+
 /// `(s).col` and `(s).*` go by the column aliases of the FROM item, also in a stored query whose table then changes (#712).
 #[test]
 fn fields_of_a_row_go_by_the_column_aliases_of_its_item() {
