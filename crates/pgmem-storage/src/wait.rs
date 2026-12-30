@@ -58,11 +58,19 @@ pub struct WaitLimits {
     pub deadlock_timeout: Duration,
     /// When `statement_timeout` cancels the statement.
     pub statement_deadline: Option<Instant>,
+    /// False for the work of a session that ends: like Postgres' `proc_exit`, it takes no request to cancel or end.
+    pub interruptible: bool,
 }
 
 impl Default for WaitLimits {
     fn default() -> Self {
-        WaitLimits { can_wait: true, lock_timeout: None, deadlock_timeout: Duration::from_secs(1), statement_deadline: None }
+        WaitLimits {
+            can_wait: true,
+            lock_timeout: None,
+            deadlock_timeout: Duration::from_secs(1),
+            statement_deadline: None,
+            interruptible: true,
+        }
     }
 }
 
@@ -627,7 +635,9 @@ impl Wait {
                 self.lock_deadline = self.limits.lock_timeout.map(|d| now + d);
             }
         }
-        if let Err(e) = graph.interrupted(self.pid) {
+        if self.limits.interruptible
+            && let Err(e) = graph.interrupted(self.pid)
+        {
             graph.clear(self.pid);
             return Err(e);
         }

@@ -2653,7 +2653,7 @@ impl Txn {
     /// Fails when the session was asked to end, or to cancel its statement. For loops that can run
     /// for long; it costs an atomic load while nobody asks anything.
     pub fn check_interrupts(&self) -> SqlResult<()> {
-        self.db.waits.interrupted(self.pid)
+        if self.wait.interruptible { self.db.waits.interrupted(self.pid) } else { Ok(()) }
     }
 
     /// The error of a cancel request was caught, or ended the statement: the session goes on.

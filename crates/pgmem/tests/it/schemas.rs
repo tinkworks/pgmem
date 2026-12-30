@@ -329,3 +329,29 @@ fn the_end_of_a_session_drops_what_uses_its_temporary_objects() {
     }
     assert_eq!(text_value(&mut c, "INSERT INTO p (x) VALUES (1) RETURNING id IS NULL"), Some("t".into()));
 }
+
+/// #731: the end of a session took no locks for that, so it changed a table whose lock another transaction held, and
+/// that transaction failed with `40001`. A session that is terminated waits too.
+#[test]
+fn the_end_of_a_session_waits_for_the_tables_it_changes() {
+    for terminated in [false, true] {
+        let (db, mut c) = setup();
+        let mut ending = db.connect();
+        ending.batch_execute("CREATE TEMP SEQUENCE q; CREATE TABLE p (id int DEFAULT nextval('q'), x int)").expect("p");
+        let pid: i32 = text_value(&mut ending, "SELECT pg_backend_pid()").expect("pid").parse().expect("a number");
+        c.batch_execute("BEGIN; ALTER TABLE p ADD COLUMN y int").expect("the lock on p");
+        if terminated {
+            assert_eq!(text_value(&mut db.connect(), &format!("SELECT pg_terminate_backend({pid})")), Some("t".into()));
+        }
+        drop(ending);
+        crate::row_lock_waits::wait_until_blocked(&db, pid);
+        c.batch_execute("INSERT INTO p (x, y) VALUES (1, 2); COMMIT").expect("the holder of the lock commits");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while text_value(&mut c, "SELECT count(*) FROM pg_class WHERE relname = 'q'") != Some("0".into()) {
+            assert!(std::time::Instant::now() < deadline, "the temporary sequence is still there");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(text_value(&mut c, "INSERT INTO p (x, y) VALUES (3, 4) RETURNING id IS NULL"), Some("t".into()));
+        assert_eq!(text_value(&mut c, "SELECT sum(y) FROM p"), Some("6".into()));
+    }
+}
