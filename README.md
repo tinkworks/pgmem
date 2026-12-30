@@ -60,6 +60,10 @@ assert_eq!(out.rows, vec![vec![Some("1".to_owned()), Some("a".to_owned())]]);
 let trial = base.fork();                         // cheap copy of the committed state, sequences included
 ```
 
+`COPY ... TO '<path>'` and `COPY ... FROM '<path>'` reach the host's files with the rights of your
+process. Before you run SQL you don't trust, call `base.refuse_file_access()`: both then fail with
+`42501` for every role, also in forks, and SQL cannot turn it off.
+
 `pgmem::to_pg_text(&value)` renders a value in Postgres text output form.
 
 ### Features pgmem enables on shared crates

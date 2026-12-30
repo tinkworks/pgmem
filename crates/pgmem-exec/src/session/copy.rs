@@ -238,6 +238,13 @@ impl Session {
     }
 
     fn check_file_access(&self, from: bool) -> SqlResult<()> {
+        // The embedder's choice comes before any role: a superuser is refused too.
+        if self.db.file_access_refused() {
+            let what = if from { "from" } else { "to" };
+            return Err(SqlError::new(code::INSUFFICIENT_PRIVILEGE, format!("permission denied to COPY {what} a file"))
+                .with_detail("This pgmem was started with file access from SQL refused, for every role.")
+                .with_hint("COPY to stdout and from stdin still work."));
+        }
         let env = self.env();
         let catalog = self.catalog_snapshot();
         let role = crate::roles::current_role(&env);
