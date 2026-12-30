@@ -439,18 +439,64 @@ impl Analyzer<'_> {
     ) -> (Vec<FromItem>, Vec<(usize, usize)>, usize) {
         let first = names.clone();
         let built = self.build_once(from, names);
+        let unique = self.level().dangerous_using && self.unique_using_names(from);
         // What a NATURAL JOIN merges is known only when both sides are, but they print with its names.
         let level = self.level();
         let merged = |c: &ScopeCol| level.join_names.iter().flatten().any(|n| n.name == c.name || n.shown == c.shown);
         let settled = level.join_names.iter().flatten().all(|n| n.name == n.shown)
             && level.rtes.iter().flat_map(|r| &r.cols).all(|c| c.name == c.shown || !merged(c));
-        if settled || !from.iter().any(has_natural_join) {
+        if !unique && (settled || !from.iter().any(has_natural_join)) {
             return built;
         }
         level.rtes.clear();
         level.joins = 0;
         *names = first;
         self.build_once(from, names)
+    }
+
+    /// Makes the names of the merged columns unique in the level (`unique_using`): one of them prints without a
+    /// relation. They are settled before those of any other column, so the joins are met once more, for their
+    /// names only. Returns whether a name changes.
+    fn unique_using_names(&mut self, from: &[ir::TableRef]) -> bool {
+        let level = self.level();
+        level.unique_using = Some(Vec::new());
+        let before = level.join_names.clone();
+        let mut join = 0;
+        from.iter().for_each(|t| self.settle_joins(t, &mut join));
+        let level = self.level();
+        let unique = level.unique_using.as_deref().unwrap_or_default();
+        level.own_names.iter().any(|n| unique.contains(n))
+            || before.iter().flatten().zip(level.join_names.iter().flatten()).any(|(a, b)| a.shown != b.shown)
+    }
+
+    /// Settles the names that the joins in `t` merge columns under (`set_using_names`).
+    fn settle_joins(&mut self, t: &ir::TableRef, join: &mut usize) {
+        let ir::TableRef::Join { left, right, alias, .. } = t else { return };
+        let merged: Vec<String> = self.level().join_names[*join].iter().map(|n| n.name.clone()).collect();
+        let names = self.using_names(&merged, alias.as_ref());
+        self.level().join_names[*join].clone_from(&names);
+        *join += 1;
+        let around = self.enter_join(names, alias.is_some());
+        self.settle_joins(left, join);
+        self.settle_joins(right, join);
+        self.leave_join(around);
+    }
+
+    /// Adds the names a join merges columns under to those around its inputs. Returns what `leave_join` restores.
+    fn enter_join(&mut self, merging: Vec<UsingName>, aliased: bool) -> (usize, usize) {
+        let level = self.level();
+        let around = (level.outer_using.len(), level.beyond_alias);
+        if aliased {
+            level.beyond_alias = around.0;
+        }
+        level.outer_using.extend(merging);
+        around
+    }
+
+    fn leave_join(&mut self, (outer, beyond_alias): (usize, usize)) {
+        let level = self.level();
+        level.outer_using.truncate(outer);
+        level.beyond_alias = beyond_alias;
     }
 
     fn build_once(&mut self, from: &[ir::TableRef], names: &mut VecDeque<String>) -> (Vec<FromItem>, Vec<(usize, usize)>, usize) {
@@ -466,13 +512,16 @@ impl Analyzer<'_> {
 
     /// Settles the names that the columns of a range-table entry print with (`set_using_names`,
     /// `set_relation_column_names`): one that a `JOIN ... USING` merges has the name in USING, and no two are the
-    /// same. Returns them all if one is not the column's real name.
-    fn settle_names(&mut self, cols: &mut [ScopeCol]) -> Vec<String> {
+    /// same. The first `settled` columns keep the names they have: those an aliased join merges. Returns them all
+    /// if one is not the column's real name.
+    fn settle_names(&mut self, cols: &mut [ScopeCol], settled: usize) -> Vec<String> {
         let level = self.level();
         let merging = &level.outer_using[level.beyond_alias..];
         let mut taken: Vec<String> = merging.iter().filter(|n| cols.iter().any(|c| c.name == n.name)).map(|n| n.shown.clone()).collect();
+        let (merged, cols_left) = cols.split_at_mut(settled);
+        taken.extend(merged.iter().map(|c| c.shown.clone()));
         // Those of a join that were added since the query was stored come after the ones it knows.
-        let (known, added): (Vec<_>, Vec<_>) = cols.iter_mut().partition(|c| !is_unseen(&c.name));
+        let (known, added): (Vec<_>, Vec<_>) = cols_left.iter_mut().partition(|c| !is_unseen(&c.name));
         for c in known.into_iter().chain(added) {
             if let Some(n) = merging.iter().find(|n| n.name == c.name) {
                 c.shown.clone_from(&n.shown);
@@ -480,11 +529,13 @@ impl Analyzer<'_> {
             }
             let base = c.shown.clone();
             let mut n = 1;
-            while taken.contains(&c.shown) || level.outer_using.iter().any(|u| u.shown == c.shown) {
+            let unique = level.unique_using.as_deref().unwrap_or_default();
+            while taken.contains(&c.shown) || unique.contains(&c.shown) || level.outer_using.iter().any(|u| u.shown == c.shown) {
                 c.shown = format!("{base}_{n}");
                 n += 1;
             }
             taken.push(c.shown.clone());
+            level.own_names.push(c.shown.clone());
         }
         if cols.iter().any(|c| c.shown != c.real) { cols.iter().map(|c| c.shown.clone()).collect() } else { Vec::new() }
     }
@@ -499,9 +550,15 @@ impl Analyzer<'_> {
             let given = level.outer_using[level.beyond_alias..].iter().find(|n| n.name == *output);
             let mut shown = given.map_or_else(|| output.clone(), |n| n.shown.clone());
             let mut n = 1;
-            while given.is_none() && level.outer_using.iter().chain(&names).any(|u| u.shown == shown) {
+            let unique = level.unique_using.as_deref().unwrap_or_default();
+            while given.is_none() && (unique.contains(&shown) || level.outer_using.iter().chain(&names).any(|u| u.shown == shown)) {
                 shown = format!("{output}_{n}");
                 n += 1;
+            }
+            if given.is_none()
+                && let Some(unique) = &mut level.unique_using
+            {
+                unique.push(shown.clone());
             }
             names.push(UsingName { name: name.clone(), shown });
         }
@@ -709,7 +766,7 @@ impl Analyzer<'_> {
                     None => rename(&mut cols, aliases),
                 }
                 // One new name prints them all.
-                let colaliases = self.settle_names(&mut cols);
+                let colaliases = self.settle_names(&mut cols, 0);
                 let sample = sample.as_ref().map(|s| Sample {
                     method: s.method.clone(),
                     percent: coerce(self.expr(&s.percent), &Type::Float4, -1, false),
@@ -727,7 +784,7 @@ impl Analyzer<'_> {
                 let mut cols: Vec<ScopeCol> = q.columns.iter().map(|c| ScopeCol::new(&c.name, c.ty.clone(), c.typmod)).collect();
                 let aliases = alias.as_ref().map(|a| a.columns.clone()).unwrap_or_default();
                 rename(&mut cols, &aliases);
-                let colaliases = self.settle_names(&mut cols);
+                let colaliases = self.settle_names(&mut cols, 0);
                 let qualifier = alias.as_ref().map_or_else(|| refname.clone(), |a| a.name.clone());
                 let (_, star) = self.push_rte(qualifier, refname.clone(), cols);
                 Built { item: FromItem::Sub { query: Box::new(q), refname, colaliases, lateral: *lateral }, star, rtes: 1 }
@@ -736,7 +793,7 @@ impl Analyzer<'_> {
                 let refname = names.pop_front().unwrap_or_default();
                 let node = self.function(call);
                 let (mut cols, row_type, is_value) = self.function_columns(t, call, alias.as_ref(), *with_ordinality);
-                self.settle_names(&mut cols);
+                self.settle_names(&mut cols, 0);
                 let colnames = cols.iter().map(|c| c.shown.clone()).collect();
                 let qualifier = alias.as_ref().map_or_else(|| refname.clone(), |a| a.name.clone());
                 let (rte, star) = self.push_rte(qualifier, refname.clone(), cols);
@@ -773,18 +830,13 @@ impl Analyzer<'_> {
             ir::JoinConstraint::Using(cols) => cols.clone(),
             _ => level.join_names.get(join).into_iter().flatten().map(|n| n.name.clone()).collect(),
         };
-        let merging = self.using_names(&known, alias);
-        let level = self.level();
-        let (outer, outside) = (level.outer_using.len(), level.beyond_alias);
-        if alias.is_some() {
-            level.beyond_alias = outer;
-        }
-        level.outer_using.extend(merging);
+        // Names unique in the level were settled before this.
+        let settled = level.unique_using.is_some().then(|| level.join_names[join].clone());
+        let merging = settled.clone().unwrap_or_else(|| self.using_names(&known, alias));
+        let around = self.enter_join(merging, alias.is_some());
         let l = self.build_from_item(left, names);
         let r = self.build_from_item(right, names);
-        let level = self.level();
-        level.outer_using.truncate(outer);
-        level.beyond_alias = outside;
+        self.leave_join(around);
         let col_name = |a: &Self, (rte, col): (usize, usize)| a.level_ref().rtes[rte].cols[col].name.clone();
         let using: Vec<String> = match c {
             ir::JoinConstraint::Using(cols) => cols.clone(),
@@ -794,7 +846,7 @@ impl Analyzer<'_> {
             }
             _ => Vec::new(),
         };
-        let shown = self.using_names(&using, alias);
+        let shown = settled.unwrap_or_else(|| self.using_names(&using, alias));
         let level = self.level();
         if level.join_names.len() <= join {
             level.join_names.resize(join + 1, Vec::new());
@@ -811,6 +863,7 @@ impl Analyzer<'_> {
             // The columns it merges are only addressable qualified.
             let level = self.level();
             level.rtes[first..].iter_mut().flat_map(|r| &mut r.cols).filter(|c| c.name == *u).for_each(|c| c.hidden = true);
+            level.dangerous_using |= source.is_none() && alias.is_none();
             match (source, using_alias) {
                 (Some((rte, col)), alias) => {
                     level.rtes[rte].cols[col].hidden = false;
@@ -851,14 +904,14 @@ impl Analyzer<'_> {
         }
         rename(cols.iter_mut().filter(|c| !is_unseen(&c.name)), &a.columns);
         // The inputs already show the merged columns with the names the alias gives them.
-        let merged = if let FromItem::Join { using, .. } = &b.item { using.len() } else { 0 };
+        let merged = if let FromItem::Join { using, .. } = &b.item { using.len().min(cols.len()) } else { 0 };
         cols.iter_mut().take(merged).for_each(|c| c.shown.clone_from(&c.real));
         for rte in &mut self.level().rtes[first..] {
             rte.qualifier = HIDDEN_QUALIFIER.to_owned();
             rte.cols.iter_mut().for_each(|c| c.hidden = true);
         }
         // The column aliases print only if one of them is not the input's name.
-        let colnames = self.settle_names(&mut cols);
+        let colnames = self.settle_names(&mut cols, merged);
         let (_, star) = self.push_rte(a.name.clone(), a.name.clone(), cols);
         let item = match b.item {
             FromItem::Join { left, right, kind, on, using, using_alias, .. } => {
