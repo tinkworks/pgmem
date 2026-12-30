@@ -1280,6 +1280,8 @@ fn insert(
                         check_not_null(&table, &new_row)?;
                         check_checks(&plan.rules, &new_row, &ctx)?;
                         inserter.add(Some((id, &existing_row)), &new_row, &ctx)?;
+                        // After the unique indexes, as in Postgres' ExecUpdateEpilogue.
+                        check_view_options(&table, &plan.view_checks, &new_row, &ctx)?;
                         updated.insert(id, new_row.clone());
                         if !plan.returning.is_empty() {
                             // The locked-then-updated row version: xmax is the updating transaction.

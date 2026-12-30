@@ -492,6 +492,8 @@ pub(super) struct Level {
     /// With such a join, the names of all merged columns of the level, which no other column may have
     /// (`unique_using`).
     pub unique_using: Option<Vec<String>>,
+    /// When the FROM clause is built again, its subqueries as they were analyzed the first time, except `LATERAL` ones.
+    pub kept: std::collections::VecDeque<super::query::Query>,
     /// The names of the FROM items' columns that no join around them gave.
     pub own_names: Vec<String>,
     pub windows: Vec<ir::NamedWindow>,

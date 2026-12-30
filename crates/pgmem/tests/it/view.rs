@@ -1059,3 +1059,18 @@ fn a_view_of_a_case_without_else_over_a_domain_is_replaced_by_its_own_definition
         c.batch_execute("DROP VIEW v").expect("drop");
     }
 }
+
+/// A FROM clause with a NATURAL JOIN is analyzed twice for its text, the subqueries in it once: the time does not
+/// double with each level (#687).
+#[test]
+fn the_text_of_nested_natural_joins_takes_no_exponential_time() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE j1 (id int, a int); CREATE TABLE j2 (id int, b int); SET statement_timeout = '60s'").expect("setup");
+    let mut query = "SELECT 1 AS id, 2 AS a".to_owned();
+    for _ in 0..24 {
+        query = format!("SELECT k.id, k.a FROM (({query}) s JOIN j2 USING (id)) k NATURAL JOIN j1");
+    }
+    c.batch_execute(&format!("CREATE VIEW nested AS {query}")).expect("CREATE VIEW");
+    let text: String = c.query_one("SELECT pg_get_viewdef('nested'::regclass)", &[]).expect("pg_get_viewdef").get(0);
+    assert_eq!(text.matches("(id, a, b)").count(), 24, "{text}");
+}
