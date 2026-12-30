@@ -1,0 +1,54 @@
+# Untyped constants in the source of INSERT ... SELECT take the column's type (#308).
+
+statement ok
+CREATE TABLE isu_t (a int, b text, c jsonb, d date)
+
+statement ok
+INSERT INTO isu_t SELECT '7', 'x', '{"k": 1}', '2024-02-03'
+
+statement ok
+INSERT INTO isu_t SELECT NULL, NULL, NULL, NULL
+
+statement ok
+INSERT INTO isu_t (b, a) (SELECT 'y', '8' LIMIT 1)
+
+statement error 22P02 invalid input syntax for type integer: "x"
+INSERT INTO isu_t SELECT 'x'
+
+statement error 22P02 invalid input syntax for type integer: "x"
+INSERT INTO isu_t SELECT 'x' WHERE false
+
+statement error 42804 column "a" is of type integer but expression is of type text
+INSERT INTO isu_t SELECT DISTINCT '7'
+
+statement error 42804 column "a" is of type integer but expression is of type text
+INSERT INTO isu_t SELECT '7' ORDER BY 1
+
+statement error 42804 column "a" is of type integer but expression is of type text
+INSERT INTO isu_t SELECT '1' UNION SELECT '2'
+
+statement error 42804 column "a" is of type integer but expression is of type text
+INSERT INTO isu_t SELECT s.v FROM (SELECT '1' AS v) s
+
+query
+SELECT a, b, c, d FROM isu_t ORDER BY a NULLS LAST
+----
+a:int4 | b:text | c:jsonb | d:date
+7 | x | {"k": 1} | 2024-02-03
+8 | y | NULL | NULL
+NULL | NULL | NULL | NULL
+
+query
+SELECT +'1', @ '-2'
+----
+?column?:float8 | ?column?:float8
+1 | 2
+
+statement error 42725 operator is not unique: - unknown
+SELECT -'1'
+
+statement error 42725 operator is not unique: - unknown
+SELECT -NULL
+
+statement error 42725 operator is not unique: ~ unknown
+SELECT ~'1'

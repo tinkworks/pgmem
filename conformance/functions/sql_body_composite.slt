@@ -1,0 +1,130 @@
+# A SQL function whose last statement returns its whole row as one composite column.
+
+statement ok
+CREATE TABLE sbo_users (id int, name text)
+
+statement ok
+INSERT INTO sbo_users VALUES (1, 'one'), (2, 'two')
+
+statement ok
+CREATE TYPE sbo_pair AS (id int, name text)
+
+statement ok
+CREATE FUNCTION sbo_out(OUT id int, OUT name text) LANGUAGE sql AS 'SELECT u FROM sbo_users u ORDER BY u.id LIMIT 1'
+
+query
+SELECT * FROM sbo_out()
+----
+id:int4 | name:text
+1 | one
+
+query
+SELECT sbo_out()
+----
+sbo_out:record
+(1,one)
+
+statement ok
+CREATE FUNCTION sbo_row() RETURNS TABLE (id int, name text) LANGUAGE sql AS 'SELECT ROW(1, ''x''::text)'
+
+query
+SELECT * FROM sbo_row()
+----
+id:int4 | name:text
+1 | x
+
+statement ok
+CREATE FUNCTION sbo_table() RETURNS TABLE (id int, name text) LANGUAGE sql AS 'SELECT u FROM sbo_users u ORDER BY u.id'
+
+query
+SELECT * FROM sbo_table()
+----
+id:int4 | name:text
+1 | one
+2 | two
+
+statement ok
+CREATE FUNCTION sbo_setof(OUT id int, OUT name text) RETURNS SETOF record LANGUAGE sql AS 'SELECT u FROM sbo_users u ORDER BY u.id'
+
+query
+SELECT name, id FROM sbo_setof()
+----
+name:text | id:int4
+one | 1
+two | 2
+
+statement ok
+CREATE FUNCTION sbo_null() RETURNS TABLE (id int, name text) LANGUAGE sql AS 'SELECT NULL::sbo_users'
+
+query
+SELECT * FROM sbo_null()
+----
+id:int4 | name:text
+NULL | NULL
+
+statement ok
+CREATE FUNCTION sbo_out_null(OUT id int, OUT name text) LANGUAGE sql AS 'SELECT NULL::sbo_users'
+
+query
+SELECT * FROM sbo_out_null()
+----
+id:int4 | name:text
+NULL | NULL
+
+query
+SELECT sbo_out_null() IS NULL
+----
+?column?:bool
+t
+
+statement ok
+CREATE FUNCTION sbo_short() RETURNS TABLE (id int, name text) LANGUAGE sql AS 'SELECT ROW(1)'
+
+statement error 42804 function return row and query-specified return row do not match
+SELECT * FROM sbo_short()
+
+statement ok
+CREATE FUNCTION sbo_users() RETURNS sbo_users LANGUAGE sql AS 'SELECT ROW(3, ''three''::text)'
+
+query
+SELECT * FROM sbo_users()
+----
+id:int4 | name:text
+3 | three
+
+statement error 42P13 return type mismatch in function declared to return sbo_users
+CREATE FUNCTION sbo_other() RETURNS sbo_users LANGUAGE sql AS 'SELECT ROW(1, ''x''::text)::sbo_pair'
+
+statement error 42P13 return type mismatch in function declared to return record
+CREATE FUNCTION sbo_few() RETURNS TABLE (id int, name text) LANGUAGE sql AS 'SELECT 1'
+
+# An argument does not stand in for an ambiguous column.
+
+statement ok
+CREATE TABLE sbo_a (id int)
+
+statement error 42702 column reference "id" is ambiguous
+CREATE FUNCTION sbo_ambiguous(id int) RETURNS int LANGUAGE sql AS 'SELECT id FROM sbo_users, sbo_a'
+
+# Results of overlay and substring on bytea and bit strings.
+
+statement ok
+CREATE FUNCTION sbo_overlay(bytea) RETURNS bytea LANGUAGE sql AS 'SELECT overlay($1 placing ''\x03''::bytea from 1)'
+
+query
+SELECT sbo_overlay('\x0102')
+----
+sbo_overlay:bytea
+\x0302
+
+query
+SELECT overlay('\x010203'::bytea placing '\xff'::bytea from 2 for 2), overlay('\x0102'::bytea placing 'a' from 1)
+----
+overlay:bytea | overlay:bytea
+\x01ff | \x6102
+
+query
+SELECT overlay(b'10110' placing b'01' from 2), substring(b'10110' from 2 for 2), substring(b'10110', 0)
+----
+overlay:bit | substring:bit | substring:bit
+10110 | 01 | 10110

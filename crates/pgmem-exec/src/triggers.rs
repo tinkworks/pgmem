@@ -932,13 +932,14 @@ pub(crate) fn instead_of(
     env: &crate::session::SessionEnv,
     state: &crate::eval::StatementState,
 ) -> SqlResult<Option<QueryResult>> {
-    let (name, event) = match stmt {
-        ir::Statement::Insert(i) => (&i.table, Event::Insert),
-        ir::Statement::Update(u) => (&u.table, Event::Update),
-        ir::Statement::Delete(d) => (&d.table, Event::Delete),
+    let (name, event, selection) = match stmt {
+        ir::Statement::Insert(i) => (&i.table, Event::Insert, None),
+        ir::Statement::Update(u) => (&u.table, Event::Update, u.selection.as_ref()),
+        ir::Statement::Delete(d) => (&d.table, Event::Delete, d.selection.as_ref()),
         _ => return Ok(None),
     };
     let Ok(Some(Relation::View(view))) = txn.catalog().find_relation(name) else { return Ok(None) };
+    crate::bind::dml::check_current_of(txn.catalog(), name, selection)?;
     let trigs = instead_of_triggers(txn, &view, event, env);
     if trigs.is_empty() {
         return Ok(None);
@@ -946,6 +947,7 @@ pub(crate) fn instead_of(
     let table = crate::bind::merge_view::view_table(&view);
     let width = table.columns.len();
     let catalog = txn.catalog().clone();
+    // With the statement's parameters, so that a function body can name them.
     let binder = crate::bind::Binder::new(&catalog, types);
     // The rows the trigger sees, and what INSERT ... SELECT and subqueries read, go through
     // row-level security like the statement would (the view's owner's policies inside it).
@@ -998,7 +1000,7 @@ pub(crate) fn instead_of(
                         let bound = binder.bind_query(q, &ctx.with_clause(crate::bind::Clause::InsertSource))?;
                         // Without a column list, the query fills the leading columns.
                         let given = if i.columns.is_empty() { bound.columns.len().min(width) } else { slots.len() };
-                        let rel = crate::bind::dml::assign_columns(&binder, bound, &table, &slots[..given])?;
+                        let rel = crate::bind::dml::assign_columns(&binder, bound, &table, &slots[..given], Some((&q.body, &i.columns)))?;
                         crate::run::run_query(rel, &ectx)?
                     }
                 };

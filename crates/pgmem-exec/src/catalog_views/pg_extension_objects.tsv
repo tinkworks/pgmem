@@ -1,0 +1,134 @@
+amcheck	function	bt_index_check bt_index_parent_check gin_index_check verify_heapam
+btree_gin	function	gin_enum_cmp gin_numeric_cmp
+btree_gist	function	cash_dist date_dist float4_dist float8_dist gist_translate_cmptype_btree int2_dist int4_dist int8_dist interval_dist oid_dist time_dist ts_dist tstz_dist
+btree_gist	operator	<->	bigint	bigint
+btree_gist	operator	<->	date	date
+btree_gist	operator	<->	double precision	double precision
+btree_gist	operator	<->	integer	integer
+btree_gist	operator	<->	interval	interval
+btree_gist	operator	<->	money	money
+btree_gist	operator	<->	oid	oid
+btree_gist	operator	<->	real	real
+btree_gist	operator	<->	smallint	smallint
+btree_gist	operator	<->	time without time zone	time without time zone
+btree_gist	operator	<->	timestamp with time zone	timestamp with time zone
+btree_gist	operator	<->	timestamp without time zone	timestamp without time zone
+btree_gist	type	gbtreekey16 gbtreekey2 gbtreekey32 gbtreekey4 gbtreekey8 gbtreekey_var
+citext	aggregate	max min
+citext	function	citext citext_cmp citext_eq citext_ge citext_gt citext_hash citext_hash_extended citext_larger citext_le citext_lt citext_ne citext_pattern_cmp citext_pattern_ge citext_pattern_gt citext_pattern_le citext_pattern_lt citext_smaller citextsend max min regexp_match regexp_matches regexp_replace regexp_split_to_array regexp_split_to_table replace split_part strpos texticlike texticnlike texticregexeq texticregexne translate
+citext	operator	!~	citext	citext
+citext	operator	!~	citext	text
+citext	operator	!~*	citext	citext
+citext	operator	!~*	citext	text
+citext	operator	!~~	citext	citext
+citext	operator	!~~	citext	text
+citext	operator	!~~*	citext	citext
+citext	operator	!~~*	citext	text
+citext	operator	<	citext	citext
+citext	operator	<=	citext	citext
+citext	operator	<>	citext	citext
+citext	operator	=	citext	citext
+citext	operator	>	citext	citext
+citext	operator	>=	citext	citext
+citext	operator	~	citext	citext
+citext	operator	~	citext	text
+citext	operator	~*	citext	citext
+citext	operator	~*	citext	text
+citext	operator	~<=~	citext	citext
+citext	operator	~<~	citext	citext
+citext	operator	~>=~	citext	citext
+citext	operator	~>~	citext	citext
+citext	operator	~~	citext	citext
+citext	operator	~~	citext	text
+citext	operator	~~*	citext	citext
+citext	operator	~~*	citext	text
+citext	type	citext
+cube	function	cube cube_cmp cube_contained cube_contains cube_coord cube_coord_llur cube_dim cube_distance cube_enlarge cube_eq cube_ge cube_gt cube_inter cube_is_point cube_le cube_ll_coord cube_lt cube_ne cube_overlap cube_send cube_size cube_subset cube_union cube_ur_coord distance_chebyshev distance_taxicab
+cube	type	cube
+dblink	function	dblink dblink_build_sql_delete dblink_build_sql_insert dblink_build_sql_update dblink_cancel_query dblink_close dblink_connect dblink_connect_u dblink_current_query dblink_disconnect dblink_error_message dblink_exec dblink_fdw_validator dblink_fetch dblink_get_connections dblink_get_notify dblink_get_pkey dblink_get_result dblink_is_busy dblink_open dblink_send_query
+dict_int	dictionary	intdict
+dict_xsyn	dictionary	xsyn
+earthdistance	function	earth earth_box earth_distance gc_to_sec geo_distance latitude ll_to_earth longitude sec_to_gc
+earthdistance	operator	<@>	point	point
+earthdistance	type	earth
+file_fdw	function	file_fdw_validator
+fuzzystrmatch	function	daitch_mokotoff difference dmetaphone dmetaphone_alt levenshtein levenshtein_less_equal metaphone soundex text_soundex
+hstore	function	akeys avals defined delete each exist exists_all exists_any fetchval hs_concat hs_contained hs_contains hstore hstore_cmp hstore_eq hstore_ge hstore_gt hstore_hash hstore_hash_extended hstore_le hstore_lt hstore_ne hstore_send hstore_to_array hstore_to_json hstore_to_json_loose hstore_to_jsonb hstore_to_jsonb_loose hstore_to_matrix hstore_version_diag isdefined isexists populate_record skeys slice slice_array svals tconvert
+hstore	operator	#<#	hstore	hstore
+hstore	operator	#<=#	hstore	hstore
+hstore	operator	#=	anyelement	hstore
+hstore	operator	#>#	hstore	hstore
+hstore	operator	#>=#	hstore	hstore
+hstore	operator	%#		hstore
+hstore	operator	%%		hstore
+hstore	operator	-	hstore	hstore
+hstore	operator	-	hstore	text
+hstore	operator	-	hstore	text[]
+hstore	operator	->	hstore	text
+hstore	operator	->	hstore	text[]
+hstore	operator	<>	hstore	hstore
+hstore	operator	<@	hstore	hstore
+hstore	operator	=	hstore	hstore
+hstore	operator	?	hstore	text
+hstore	operator	?&	hstore	text[]
+hstore	operator	?|	hstore	text[]
+hstore	operator	@>	hstore	hstore
+hstore	operator	||	hstore	hstore
+hstore	type	ghstore hstore
+intagg	aggregate	int_array_aggregate
+intagg	function	int_array_aggregate int_array_enum
+intarray	function	_int_contained _int_contains _int_different _int_inter _int_overlap _int_same _int_union boolop icount idx intarray_del_elem intarray_push_array intarray_push_elem intset intset_subtract intset_union_elem querytree rboolop sort sort_asc sort_desc subarray uniq
+intarray	operator	#	integer[]	integer
+intarray	operator	#		integer[]
+intarray	operator	&	integer[]	integer[]
+intarray	operator	&&	integer[]	integer[]
+intarray	operator	+	integer[]	integer
+intarray	operator	+	integer[]	integer[]
+intarray	operator	-	integer[]	integer
+intarray	operator	-	integer[]	integer[]
+intarray	operator	<@	integer[]	integer[]
+intarray	operator	@>	integer[]	integer[]
+intarray	operator	|	integer[]	integer
+intarray	operator	|	integer[]	integer[]
+intarray	type	intbig_gkey query_int
+isn	function	btean13cmp btisbn13cmp btisbncmp btismn13cmp btismncmp btissn13cmp btissncmp btupccmp hashean13 hashisbn hashisbn13 hashismn hashismn13 hashissn hashissn13 hashupc is_valid isbn isbn13 ismn ismn13 isn_weak isneq isnge isngt isnle isnlt isnne issn issn13 make_valid upc
+isn	type	ean13 isbn isbn13 ismn ismn13 issn issn13 upc
+lo	function	lo_oid
+lo	type	lo
+ltree	function	_lt_q_regex _lt_q_rregex _ltq_extract_regex _ltq_regex _ltq_rregex _ltree_extract_isparent _ltree_extract_risparent _ltree_isparent _ltree_r_isparent _ltree_r_risparent _ltree_risparent _ltxtq_exec _ltxtq_extract_exec _ltxtq_rexec hash_ltree hash_ltree_extended index lca lquery_send lt_q_regex lt_q_rregex ltq_regex ltq_rregex ltree2text ltree_addltree ltree_addtext ltree_cmp ltree_eq ltree_ge ltree_gt ltree_isparent ltree_le ltree_lt ltree_ne ltree_risparent ltree_send ltree_textadd ltxtq_exec ltxtq_rexec ltxtq_send nlevel subltree subpath text2ltree
+ltree	type	lquery ltree ltree_gist ltxtquery
+pageinspect	function	brin_metapage_info brin_page_items brin_page_type brin_revmap_data bt_metap bt_multi_page_stats bt_page_items bt_page_stats fsm_page_contents get_raw_page gin_leafpage_items gin_metapage_info gin_page_opaque_info gist_page_items gist_page_items_bytea gist_page_opaque_info hash_bitmap_info hash_metapage_info hash_page_items hash_page_stats hash_page_type heap_page_item_attrs heap_page_items heap_tuple_infomask_flags page_checksum page_header tuple_data_split
+pg_buffercache	function	pg_buffercache_evict pg_buffercache_evict_all pg_buffercache_evict_relation pg_buffercache_numa_pages pg_buffercache_pages pg_buffercache_summary pg_buffercache_usage_counts
+pg_buffercache	relation	pg_buffercache pg_buffercache_numa
+pg_freespacemap	function	pg_freespace
+pg_logicalinspect	function	pg_get_logical_snapshot_info pg_get_logical_snapshot_meta
+pg_prewarm	function	autoprewarm_dump_now autoprewarm_start_worker pg_prewarm
+pg_stat_statements	function	pg_stat_statements pg_stat_statements_info pg_stat_statements_reset
+pg_stat_statements	relation	pg_stat_statements pg_stat_statements_info
+pg_surgery	function	heap_force_freeze heap_force_kill
+pg_trgm	function	set_limit show_limit show_trgm similarity similarity_dist similarity_op strict_word_similarity strict_word_similarity_commutator_op strict_word_similarity_dist_commutator_op strict_word_similarity_dist_op strict_word_similarity_op word_similarity word_similarity_commutator_op word_similarity_dist_commutator_op word_similarity_dist_op word_similarity_op
+pg_trgm	operator	%	text	text
+pg_trgm	operator	%>	text	text
+pg_trgm	operator	%>>	text	text
+pg_trgm	operator	<%	text	text
+pg_trgm	operator	<->	text	text
+pg_trgm	operator	<->>	text	text
+pg_trgm	operator	<->>>	text	text
+pg_trgm	operator	<<%	text	text
+pg_trgm	operator	<<->	text	text
+pg_trgm	operator	<<<->	text	text
+pg_trgm	type	gtrgm
+pg_visibility	function	pg_check_frozen pg_check_visible pg_truncate_visibility_map pg_visibility pg_visibility_map pg_visibility_map_summary
+pg_walinspect	function	pg_get_wal_block_info pg_get_wal_record_info pg_get_wal_records_info pg_get_wal_stats
+pgcrypto	function	armor crypt dearmor decrypt decrypt_iv digest encrypt encrypt_iv fips_mode gen_random_bytes gen_random_uuid gen_salt hmac pgp_armor_headers pgp_key_id pgp_pub_decrypt pgp_pub_decrypt_bytea pgp_pub_encrypt pgp_pub_encrypt_bytea pgp_sym_decrypt pgp_sym_decrypt_bytea pgp_sym_encrypt pgp_sym_encrypt_bytea
+pgrowlocks	function	pgrowlocks
+pgstattuple	function	pg_relpages pgstatginindex pgstathashindex pgstatindex pgstattuple pgstattuple_approx
+postgres_fdw	function	postgres_fdw_disconnect postgres_fdw_disconnect_all postgres_fdw_get_connections postgres_fdw_validator
+seg	function	seg_center seg_cmp seg_contained seg_contains seg_different seg_ge seg_gt seg_inter seg_le seg_left seg_lower seg_lt seg_over_left seg_over_right seg_overlap seg_right seg_same seg_size seg_union seg_upper
+seg	type	seg
+sslinfo	function	ssl_cipher ssl_client_cert_present ssl_client_dn ssl_client_dn_field ssl_client_serial ssl_extension_info ssl_is_used ssl_issuer_dn ssl_issuer_field ssl_version
+tablefunc	function	connectby crosstab crosstab2 crosstab3 crosstab4 normal_rand
+unaccent	dictionary	unaccent
+unaccent	function	unaccent
+uuid-ossp	function	uuid_generate_v1 uuid_generate_v1mc uuid_generate_v3 uuid_generate_v4 uuid_generate_v5 uuid_nil uuid_ns_dns uuid_ns_oid uuid_ns_url uuid_ns_x500
+xml2	function	xml_encode_special_chars xml_valid xpath_bool xpath_list xpath_nodeset xpath_number xpath_string xpath_table xslt_process

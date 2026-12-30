@@ -572,11 +572,12 @@ fn resolve_base_unary(op: &str, t: &Type) -> SqlResult<Resolved> {
     if op == "!!" {
         return tsearch::resolve_not(&t.base());
     }
-    // `~` takes integers, bit strings, inet and macaddr, none of them preferred.
-    if op == "~" && *t == Type::Unknown {
+    // `-` takes numbers and intervals, `~` integers, bit strings, inet and macaddr: none of them preferred.
+    // Of the numeric types that the others take, PostgreSQL prefers double precision.
+    if *t == Type::Unknown && matches!(op, "-" | "~") {
         return Err(ambiguous_operator(op, None, t));
     }
-    let t = if *t == Type::Unknown { Type::Numeric } else { t.base() };
+    let t = if *t == Type::Unknown { Type::Float8 } else { t.base() };
     let ok = |func: Func| Ok(Resolved { func, args: vec![t.clone()], ret: t.clone() });
     match op {
         "-" if t.is_numeric() || t == Type::Interval => ok(strict("-", op_neg)),

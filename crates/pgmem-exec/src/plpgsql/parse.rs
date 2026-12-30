@@ -4,7 +4,7 @@
 use pgmem_parse::token_sql;
 use pgmem_types::{SqlError, SqlResult, code};
 use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::tokenizer::{Location, Token, Tokenizer, Whitespace};
+use sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer, Whitespace};
 
 #[derive(Clone, Debug)]
 pub struct Block {
@@ -37,6 +37,8 @@ pub struct Handler {
 pub enum Stmt {
     Assign {
         target: String,
+        /// The source up to the expression (`x := `), which Postgres shows in errors.
+        lead: String,
         expr: String,
     },
     If {
@@ -135,10 +137,8 @@ struct P {
     toks: Vec<Token>,
     /// The source text of each token (whitespace included in the gaps).
     texts: Vec<String>,
-    /// Where each token starts in the source.
-    starts: Vec<Location>,
-    /// The character offset at which each line of the source starts.
-    lines: Vec<usize>,
+    /// The 0-based character offset each token starts at.
+    starts: Vec<u32>,
     pos: usize,
 }
 
@@ -150,26 +150,31 @@ impl P {
     fn new(src: &str) -> SqlResult<P> {
         let raw = Tokenizer::new(&PostgreSqlDialect {}, src).tokenize_with_location().map_err(|e| syntax(e.to_string()))?;
         let mut toks = Vec::new();
-        let mut starts = Vec::new();
         let mut texts = Vec::new();
+        let mut starts = Vec::new();
         let mut pending = String::new();
-        for spanned in raw {
-            let t = spanned.token;
+        let mut lines = vec![0u32];
+        lines.extend(src.chars().zip(1u32..).filter(|(c, _)| *c == '\n').map(|(_, n)| n));
+        let offset = |at: Location| {
+            let line = usize::try_from(at.line).ok().and_then(|l| lines.get(l.checked_sub(1)?)).copied().unwrap_or(0);
+            line.saturating_add(u32::try_from(at.column.saturating_sub(1)).unwrap_or(0))
+        };
+        for TokenWithSpan { token: t, span } in raw {
             match &t {
                 Token::Whitespace(Whitespace::SingleLineComment { .. } | Whitespace::MultiLineComment(_)) => pending.push(' '),
                 Token::Whitespace(w) => pending.push_str(&w.to_string()),
                 _ => {
                     texts.push(format!("{pending}{}", token_sql(&t)));
                     pending.clear();
-                    starts.push(spanned.span.start);
+                    starts.push(offset(span.start));
                     toks.push(t);
                 }
             }
         }
         toks.push(Token::EOF);
         texts.push(String::new());
-        let lines = std::iter::once(0).chain(src.chars().enumerate().filter(|(_, c)| *c == '\n').map(|(n, _)| n + 1)).collect();
-        Ok(P { toks, texts, starts, lines, pos: 0 })
+        starts.push(u32::try_from(src.chars().count()).unwrap_or(u32::MAX));
+        Ok(P { toks, texts, starts, pos: 0 })
     }
 
     fn peek(&self, n: usize) -> &Token {
@@ -194,9 +199,13 @@ impl P {
     }
 
     fn error(&self) -> SqlError {
-        match self.peek(0) {
+        let e = match self.peek(0) {
             Token::EOF => syntax("syntax error at end of input"),
             t => syntax(format!("syntax error at or near \"{t}\"")),
+        };
+        match self.starts.get(self.pos.min(self.starts.len() - 1)) {
+            Some(at) => e.with_position(at.saturating_add(1)),
+            None => e,
         }
     }
 
@@ -230,9 +239,7 @@ impl P {
         for (i, text) in self.texts[from..to].iter().enumerate() {
             let space = if i == 0 { 0 } else { text.chars().count() - text.trim_start().chars().count() };
             if at + space == usize::try_from(position).ok()? {
-                let start = self.starts.get(from + i)?;
-                let line = self.lines.get(usize::try_from(start.line).ok()?.checked_sub(1)?)?;
-                return u32::try_from(line + usize::try_from(start.column).ok()?).ok();
+                return self.starts.get(from + i)?.checked_add(1);
             }
             at += if i == 0 { text.trim_start().chars().count() } else { text.chars().count() };
         }
@@ -382,7 +389,7 @@ fn stmts(p: &mut P, ends: &[&str]) -> SqlResult<Vec<Stmt>> {
     let mut out = Vec::new();
     loop {
         if *p.peek(0) == Token::EOF {
-            return Err(syntax("syntax error at end of input"));
+            return Err(p.error());
         }
         if ends.iter().any(|e| p.is(0, e)) {
             return Ok(out);
@@ -640,7 +647,10 @@ fn stmt(p: &mut P) -> SqlResult<Stmt> {
         if matches!(p.peek(i), Token::Assignment | Token::Eq) && !is_sql_start(p) {
             let target = p.text(start, start + i).to_lowercase().replace(' ', "");
             p.pos = start + i + 1;
-            return Ok(Stmt::Assign { target, expr: p.until_semi()? });
+            let expr = p.until_semi()?;
+            let mut lead = p.text(start, p.pos - 1);
+            lead.truncate(lead.len().saturating_sub(expr.len()));
+            return Ok(Stmt::Assign { target, lead, expr });
         }
     }
     sql_statement(p)
@@ -678,7 +688,7 @@ fn sql_statement(p: &mut P) -> SqlResult<Stmt> {
     let into_table = p.is(0, "INSERT") || p.is(0, "MERGE");
     loop {
         match p.peek(0) {
-            Token::EOF => return Err(syntax("syntax error at end of input")),
+            Token::EOF => return Err(p.error()),
             Token::SemiColon if depth == 0 => break,
             Token::LParen => depth += 1,
             Token::RParen => depth -= 1,
@@ -698,7 +708,11 @@ fn sql_statement(p: &mut P) -> SqlResult<Stmt> {
     p.semi()?;
     check_schema_elements(p, start, end)?;
     let text = match cut {
-        Some((a, b)) => format!("{} {}", p.text(start, a), p.text(b, end)),
+        // Blanked out, as Postgres does, so that positions in what follows stay.
+        Some((a, b)) => {
+            let blank: String = p.texts[a..b].concat().chars().map(|c| if c.is_whitespace() { c } else { ' ' }).collect();
+            format!("{}{blank}{}", p.texts[start..a].concat(), p.texts[b..end].concat()).trim().to_owned()
+        }
         None => p.text(start, end),
     };
     Ok(Stmt::Sql { text, into })
