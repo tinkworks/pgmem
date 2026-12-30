@@ -72,9 +72,8 @@ pub fn cast_context(from: &Type, to: &Type) -> Option<CoercionContext> {
         // The string types (pg_cast): text, varchar, bpchar and name convert among themselves
         // implicitly; "char" converts to text implicitly and to the others by assignment.
         (Text | Varchar | Bpchar | Name, Text | Varchar | Bpchar | Name) | (Char, Text) => Implicit,
-        // citext converts to text implicitly, and back by assignment.
+        // citext converts to text implicitly, and back by assignment (below).
         (CiText, Text | Varchar) => Implicit,
-        (CiText, Bpchar) | (Text | Varchar | Bpchar | Name, CiText) => Assignment,
         (Char, Varchar | Bpchar) | (Text | Varchar | Bpchar, Char) => Assignment,
         (Char, Int4) | (Int4, Char) => Explicit,
         (Json, Jsonb) | (Jsonb, Json) => Assignment,
@@ -91,9 +90,13 @@ pub fn cast_context(from: &Type, to: &Type) -> Option<CoercionContext> {
         (Int2 | Int4 | Int8 | Oid | Reg(_), Oid | Reg(_)) => Implicit,
         (Oid | Reg(_), Int4 | Int8) => Assignment,
         // Every type converts to a string type via its output function in assignment context,
-        // and from one via its input function only when asked explicitly.
-        (_, Text | Varchar | Bpchar | Name) => Assignment,
-        (Text | Varchar | Bpchar | Name, _) => Explicit,
+        // and from one via its input function only when asked explicitly. citext is one of them
+        // (`typcategory` S).
+        (_, Text | Varchar | Bpchar | Name | CiText) => Assignment,
+        (Text | Varchar | Bpchar | Name | CiText, _) => Explicit,
+        // The casts of the hstore extension.
+        (HStore, Json | Jsonb) => Explicit,
+        (Array(a), HStore) if **a == Text => Explicit,
         // A child table's row is a row of its parent, but not so arrays of them.
         (Composite(a), Composite(b)) if pgmem_types::usertype::inherits_from(*a, *b) => Implicit,
         (Array(a), Array(b)) if matches!((&**a, &**b), (Composite(_), Composite(_))) => return None,
@@ -191,7 +194,7 @@ pub fn cast_value_ctx(v: Value, to: &Type, typmod: i32, explicit: bool) -> SqlRe
         });
     }
     // A bounded array prints with its bounds (`[0:1]={1,2}`).
-    if matches!(v, Value::BoundedArray(..)) && to.is_string() {
+    if matches!(v, Value::BoundedArray(..)) && (to.is_string() || *to == Type::CiText) {
         return convert(Value::Text(text::encode(&v, &v.natural_type())?), to);
     }
     // An integer becomes its low n bits (`bitfromint4(int, n)`).
@@ -292,7 +295,13 @@ fn convert(v: Value, to: &Type) -> SqlResult<Value> {
         return Ok(v);
     }
     Ok(match (v, to) {
-        (V::Text(s) | V::Json(s), t) => text::decode(&s, t)?,
+        (V::Text(s) | V::Json(s) | V::CiText(s), t) => text::decode(&s, t)?,
+        (v, Type::CiText) => match convert(v, &Type::Text)? {
+            V::Text(s) => V::CiText(s),
+            other => other,
+        },
+        (V::HStore(pairs), t @ (Type::Json | Type::Jsonb)) => crate::funcs::hstore::json_value(&pairs, t)?,
+        (v @ V::Array(_), Type::HStore) => crate::funcs::hstore::from_pairs(&v)?,
         (V::Range(r), Type::Multirange(o)) => V::Multirange(*o, pgmem_types::range::normalize(vec![*r])?),
         (V::Bit(b), Type::Bit | Type::VarBit) => V::Bit(b),
         (V::Bit(b), t @ (Type::Int4 | Type::Int8)) => {
@@ -446,6 +455,10 @@ mod tests {
         assert_eq!(cast_context(&Type::Int4, &Type::Text), Some(CoercionContext::Assignment));
         assert_eq!(cast_context(&Type::Text, &Type::Int4), Some(CoercionContext::Explicit));
         assert_eq!(cast_context(&Type::Uuid, &Type::Int4), None);
+        assert_eq!(cast_context(&Type::Int4, &Type::CiText), Some(CoercionContext::Assignment));
+        assert_eq!(cast_context(&Type::CiText, &Type::Int4), Some(CoercionContext::Explicit));
+        assert_eq!(cast_context(&Type::HStore, &Type::Int4), None);
+        assert_eq!(cast_context(&Type::array_of(Type::Varchar), &Type::HStore), None);
     }
 
     #[test]

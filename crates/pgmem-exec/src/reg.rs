@@ -909,7 +909,7 @@ pub fn to_reg(v: Value, kind: RegKind, catalog: &Catalog, user: &str) -> SqlResu
             let oid = u32::try_from(n).or_else(|_| i32::try_from(n).map(i32::cast_unsigned)).map_err(|_| SqlError::out_of_range("OID"))?;
             Ok(from_oid(oid))
         }
-        Value::Text(s) => {
+        Value::Text(s) | Value::CiText(s) => {
             if let Some(oid) = stored_oid(&s).filter(|_| is_marked(kind)) {
                 return Ok(from_oid(oid));
             }

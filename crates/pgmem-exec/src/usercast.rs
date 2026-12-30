@@ -137,7 +137,7 @@ pub(crate) fn create_cast(cc: &ir::CreateCast, txn: &mut Txn, env: &SessionEnv) 
             return Err(bad("source data type and target data type are the same"));
         }
     }
-    if cat.find_cast(&source, &target).is_some() || crate::catalog_views::builtin_cast_exists(source.oid(), target.oid()) {
+    if cat.find_cast(&source, &target).is_some() || crate::catalog_views::provided_cast_oid(source.oid(), target.oid()).is_some() {
         return Err(already_exists(&cat, &source, &target));
     }
     let oid = txn.catalog_mut().alloc_oid();
@@ -169,6 +169,10 @@ pub(crate) fn drop_cast(source: &ir::TypeName, target: &ir::TypeName, if_exists:
             }
             txn.catalog_mut().drop_cast(c.oid);
             Ok(QueryResult { tag: "DROP CAST".into(), ..Default::default() })
+        }
+        None if let Some(c) = crate::extensions::provided_cast(s.oid(), t.oid()) => {
+            let cast = format!("cast from {} to {}", s.name(), t.name());
+            Err(crate::rangeddl::required(&cast, &format!("extension {}", c.extension)))
         }
         None if crate::catalog_views::builtin_cast_exists(s.oid(), t.oid()) => Err(SqlError::new(
             code::DEPENDENT_OBJECTS_STILL_EXIST,
