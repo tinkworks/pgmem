@@ -30,6 +30,34 @@ SELECT * FROM json_to_record('{"x": 1e-20000}') AS t(x numeric)
 statement error 22003 value overflows numeric format
 SELECT '1e-20000'::numeric(10,2)
 
+# a literal of a domain is read as its base type, without the domain's modifier; an interval's fields count (#700)
+statement ok
+CREATE DOMAIN num_exp AS numeric(10,2)
+
+statement ok
+CREATE DOMAIN num_exp_array AS numeric(10,2)[]
+
+statement ok
+CREATE DOMAIN num_exp_minutes AS interval hour to minute
+
+statement error 22003 value overflows numeric format
+SELECT num_exp '1e-20000'
+
+statement error 22003 value overflows numeric format
+SELECT num_exp '1e200000'
+
+statement error 22003 value overflows numeric format
+SELECT '1e-20000'::num_exp
+
+statement error 22003 value overflows numeric format
+SELECT num_exp_array '{1e-20000}'
+
+query
+SELECT num_exp '1.005', '{1e-20000}'::num_exp[], num_exp_minutes '5'
+----
+num_exp:numeric | num_exp:_num_exp | num_exp_minutes:interval
+1.01 | {0.00} | 00:05:00
+
 # the messages for .decimal(p,s) name the method without its arguments, and quote a string as written (#700)
 statement error 22036 argument "1e200000" of jsonpath item method .decimal() is invalid for type numeric
 SELECT jsonb_path_query('"1e200000"', '$.decimal(10,2)')

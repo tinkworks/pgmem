@@ -425,6 +425,8 @@ pub(super) struct ScopeCol {
     pub real: String,
     /// What the attribute is called now that a column of a function shows.
     pub attribute: Option<String>,
+    /// Its FROM item has a list of column aliases, by which `(item).name` goes.
+    pub aliased: bool,
     pub ty: Type,
     pub typmod: i32,
     /// The right-hand copy of a `JOIN ... USING` column: not addressable unqualified.
@@ -433,7 +435,16 @@ pub(super) struct ScopeCol {
 
 impl ScopeCol {
     pub fn new(name: &str, ty: Type, typmod: i32) -> ScopeCol {
-        ScopeCol { name: name.to_owned(), shown: name.to_owned(), real: name.to_owned(), attribute: None, ty, typmod, hidden: false }
+        ScopeCol {
+            name: name.to_owned(),
+            shown: name.to_owned(),
+            real: name.to_owned(),
+            attribute: None,
+            aliased: false,
+            ty,
+            typmod,
+            hidden: false,
+        }
     }
 
     pub fn var(&self, refname: &str) -> Node {
@@ -763,9 +774,11 @@ impl Analyzer<'_> {
     fn field(&mut self, expr: &ir::Expr, field: &str) -> Node {
         let arg = self.expr(expr);
         if let Some(item) = whole_row_name(&arg, expr) {
-            // By the name it has in the row type. A row without a type of its own has the names of the query.
+            // By the name it has in the row type. A row without a type of its own has the names of the query, and so has
+            // an item with column aliases.
             let called = |r: &Rte, c: &ScopeCol| match r.row_type {
                 Type::Record => c.name == field,
+                _ if c.aliased => c.name == field,
                 _ => c.attribute.as_ref().unwrap_or(&c.real) == field,
             };
             let named = |r: &Rte| r.cols.iter().find(|c| called(r, c)).map(|c| c.var(&r.refname));
@@ -1168,7 +1181,7 @@ impl Analyzer<'_> {
 
 /// The name of the FROM item whose whole row `expr` is, which was analyzed as `node`.
 pub(super) fn whole_row_name<'e>(node: &Node, expr: &'e ir::Expr) -> Option<&'e str> {
-    match (node, expr) {
+    match (node, crate::bind::uncast(expr)) {
         (Node::Var { name, .. }, ir::Expr::Column(parts)) if name == super::WHOLE_ROW => {
             parts.iter().rfind(|p| *p != "*").map(String::as_str)
         }

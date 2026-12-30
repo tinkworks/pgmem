@@ -140,7 +140,7 @@ struct Item {
 #[derive(Clone)]
 struct ItemColumn {
     name: String,
-    /// What a relation's column is called now, which `(t).c` goes by.
+    /// What `(t).c` goes by: what a relation's column is called now, or its name here if `t` has column aliases.
     now: String,
     /// The relation column (relation, attnum) it is, if it isn't derived.
     source: Option<(Oid, i32)>,
@@ -489,8 +489,11 @@ impl<'a> Analyzer<'a> {
                 if let Some(names) = crate::stored_names::of_item(name, aliases) {
                     let now = crate::stored_names::columns_of(&rel);
                     let known = names.iter().zip(&now).enumerate().filter(|(_, (stored, now))| !stored.is_empty() && !now.is_empty());
-                    let cols =
-                        known.map(|(i, (stored, now))| ItemColumn { now: now.clone(), ..ItemColumn::new(stored, column(i)) }).collect();
+                    let column = |(i, (stored, now)): (usize, (&String, &String))| {
+                        let now = if aliases.is_empty() { now } else { stored };
+                        ItemColumn { now: now.clone(), ..ItemColumn::new(stored, column(i)) }
+                    };
+                    let cols = known.map(column).collect();
                     push(&mut self.refs.rels, rel.oid());
                     items.push(Item { alias: alias_name, rel: Some(rel.oid()), cols });
                     return;
@@ -600,7 +603,7 @@ impl<'a> Analyzer<'a> {
         let shown = cols.iter().filter(|c| !c.dropped && !crate::stored_names::is_unseen(&c.name));
         let column = |c: &ScopeCol| {
             let item = ItemColumn::new(&c.name, c.attribute.and_then(|a| attribute_column(self.catalog, a)));
-            ItemColumn { now: c.attribute_name().unwrap_or_else(|| c.name.clone()), ..item }
+            ItemColumn { now: c.attribute_name().filter(|_| !c.aliased).unwrap_or_else(|| c.name.clone()), ..item }
         };
         shown.map(column).collect()
     }
@@ -622,7 +625,8 @@ impl<'a> Analyzer<'a> {
 
     fn expr(&mut self, e: &ir::Expr, levels: &[Vec<Item>]) {
         let mut columns: Vec<Vec<String>> = Vec::new();
-        let mut fields: Vec<(Vec<String>, String)> = Vec::new();
+        // The item, the types it is cast to, from the outermost, and the field.
+        let mut fields: Vec<(Vec<String>, Vec<Type>, String)> = Vec::new();
         let mut calls: Vec<ir::FunctionCall> = Vec::new();
         let mut casts: Vec<(ir::TypeName, Option<String>)> = Vec::new();
         let mut collations: Vec<ir::ObjectName> = Vec::new();
@@ -631,8 +635,8 @@ impl<'a> Analyzer<'a> {
         e.walk(&mut |x| match x {
             ir::Expr::Column(parts) => columns.push(parts.clone()),
             ir::Expr::FieldAccess { expr, field } => {
-                if let ir::Expr::Column(parts) = expr.as_ref() {
-                    fields.push((parts.clone(), field.clone()));
+                if let ir::Expr::Column(parts) = crate::bind::uncast(expr) {
+                    fields.push((parts.clone(), self.cast_types(expr), field.clone()));
                 }
             }
             ir::Expr::Function(call) => calls.push((**call).clone()),
@@ -645,12 +649,20 @@ impl<'a> Analyzer<'a> {
             ir::Expr::Collate { collation, .. } => collations.push(collation.clone()),
             _ => {}
         });
-        // `(t).c` of a FROM item is `t.c`.
-        for (parts, field) in fields {
-            if self.resolve_column(levels, &parts).is_none()
-                && let Some(item) = self.item_named(levels, &parts)
-                && let Some(column) = item.cols.iter().find(|c| c.now == field).and_then(|c| c.source)
-            {
+        // `(t).c` of a FROM item is `t.c`, unless a cast converts the row: then it is the field of the type.
+        for (parts, casts, field) in fields {
+            if self.resolve_column(levels, &parts).is_some() {
+                continue;
+            }
+            let Some(item) = self.item_named(levels, &parts) else { continue };
+            let row = item.cols.iter().find_map(|c| c.source).map(|(rel, _)| rel);
+            let own = |ty: &Type| *ty == Type::Record || row.is_some() && self.row_relation(ty) == row;
+            let column = if casts.iter().all(own) {
+                item.cols.iter().find(|c| c.now == field).and_then(|c| c.source)
+            } else {
+                casts.iter().find(|ty| **ty != Type::Record).and_then(|ty| self.type_column(ty, &field))
+            };
+            if let Some(column) = column {
                 push(&mut self.refs.cols, column);
             }
         }
@@ -707,6 +719,32 @@ impl<'a> Analyzer<'a> {
             self.item_named(levels, qualifier)
         };
         find_column(std::slice::from_ref(item?), column)
+    }
+
+    /// The types of the casts around `e`, from the outermost.
+    fn cast_types(&self, mut e: &ir::Expr) -> Vec<Type> {
+        let mut types = Vec::new();
+        while let ir::Expr::Cast { expr, ty } = e {
+            types.push(crate::bind::resolve_cast_type(self.catalog, ty).map_or(Type::Unknown, |(t, _)| t));
+            e = expr;
+        }
+        types
+    }
+
+    /// The relation that has the fields of the composite type `ty` as its columns.
+    fn row_relation(&self, ty: &Type) -> Option<Oid> {
+        let Type::Composite(oid) = ty else { return None };
+        match self.catalog.type_by_oid(*oid).map(|t| &t.kind) {
+            Some(TypeDefKind::Composite { relid, .. }) => Some(*relid),
+            _ => rowtype_relation(self.catalog, *oid).map(|(relation, _)| relation),
+        }
+    }
+
+    /// The relation column that the field `name` of the type `ty` is.
+    fn type_column(&self, ty: &Type, name: &str) -> Option<(Oid, i32)> {
+        let Type::Composite(oid) = ty.base() else { return None };
+        let field = crate::usertypes::composite_fields(oid).into_iter().find(|f| f.name == name)?;
+        attribute_column(self.catalog, (oid, field.id))
     }
 
     fn cast(&mut self, ty: &ir::TypeName, literal: Option<&str>) {
