@@ -1121,6 +1121,17 @@ fn add_column(txn: &mut Txn, s: &Step, column: &ir::ColumnDef, env: &SessionEnv,
         inh.count += 1;
         txn.catalog_mut().set_column_inheritance(s.child.oid, slot, inh);
         state.notices.borrow_mut().push(notice(format!("merging definition of column \"{}\" for child \"{}\"", column.name, s.child.name)));
+        if added.not_null && !added.not_null_no_inherit {
+            // The NOT NULL written with the column is a constraint of its own, that recurses too.
+            let not_null = ir::TableConstraint {
+                name: None,
+                kind: ir::TableConstraintKind::NotNull(column.name.clone()),
+                timing: ir::ConstraintTiming::default(),
+                reloptions: Vec::new(),
+                include: Vec::new(),
+            };
+            return add_not_null(txn, s, &not_null, &column.name, env, state);
+        }
         return Ok(());
     }
     let action = A::AddColumn { if_not_exists: false, column: child_column(column, added) };
@@ -1188,9 +1199,7 @@ fn add_not_null(txn: &mut Txn, s: &Step, c: &ir::TableConstraint, column: &str, 
     let Some(slot) = s.child.column_index(column) else { return Ok(()) };
     let name = s.after.column(column).map(|col| not_null_name(s.after, col));
     if s.child.columns[slot].not_null {
-        if s.child.columns[slot].not_null_no_inherit {
-            return Err(conflicts_with_non_inherited(&not_null_name(s.child, &s.child.columns[slot]), "child table", &s.child.name));
-        }
+        crate::bind::ddl::check_not_null_merge(s.child, &s.child.columns[slot], c.timing)?;
         let mut inh = txn.catalog().not_null_inheritance(s.child.oid, slot);
         inh.count += 1;
         txn.catalog_mut().set_not_null_inheritance(s.child.oid, slot, inh);

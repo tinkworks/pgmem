@@ -7,13 +7,13 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **23314 / 23314 records (100.0%)**.
+pgmem passes **23355 / 23355 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
 | catalog | 957 | 957 | 100.0% |
 | constraints | 543 | 543 | 100.0% |
-| ddl | 13046 | 13046 | 100.0% |
+| ddl | 13087 | 13087 | 100.0% |
 | dml | 1218 | 1218 | 100.0% |
 | functions | 1602 | 1602 | 100.0% |
 | queries | 1980 | 1980 | 100.0% |
@@ -61,6 +61,7 @@ pgmem passes **23314 / 23314 records (100.0%)**.
 | constraints/keys_unique.slt | 32 | 32 | 100.0% |
 | constraints/not_null_names.slt | 53 | 53 | 100.0% |
 | constraints/retype_reg_constants.slt | 40 | 40 | 100.0% |
+| ddl/add_column_not_null_children.slt | 33 | 33 | 100.0% |
 | ddl/aggregates.slt | 210 | 210 | 100.0% |
 | ddl/alter_table.slt | 65 | 65 | 100.0% |
 | ddl/alter_table_attrs.slt | 39 | 39 | 100.0% |
@@ -128,7 +129,7 @@ pgmem passes **23314 / 23314 records (100.0%)**.
 | ddl/relation_dependents.slt | 1069 | 1069 | 100.0% |
 | ddl/relation_renames.slt | 936 | 936 | 100.0% |
 | ddl/reloptions.slt | 96 | 96 | 100.0% |
-| ddl/row_fields_by_alias.slt | 37 | 37 | 100.0% |
+| ddl/row_fields_by_alias.slt | 45 | 45 | 100.0% |
 | ddl/row_type_cascade.slt | 66 | 66 | 100.0% |
 | ddl/rowtype_dependencies.slt | 35 | 35 | 100.0% |
 | ddl/rules.slt | 356 | 356 | 100.0% |
