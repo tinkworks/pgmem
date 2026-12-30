@@ -1962,3 +1962,31 @@ fn rename_not_null_constraint_of_a_partitioned_table() {
     assert_eq!(message(&e), "constraint \"id_required\" for table \"d\" does not exist");
     assert_eq!(constraint_names(&mut c), ["c id_required", "d own", "p id_required"]);
 }
+
+#[test]
+fn add_column_not_null_reaches_children_that_have_the_column() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE p (id int); CREATE TABLE own (x int NOT NULL) INHERITS (p); CREATE TABLE nullable (x int) INHERITS (p);
+         ALTER TABLE p ADD COLUMN x int NOT NULL",
+    )
+    .expect("merge");
+    let constraints = "SELECT conrelid::regclass::text, conname::text, conislocal::text, coninhcount::text FROM pg_constraint
+        WHERE contype = 'n' AND conrelid IN ('p'::regclass, 'own'::regclass, 'nullable'::regclass) ORDER BY 1";
+    assert_eq!(
+        rows(&mut c, constraints),
+        [["nullable", "p_x_not_null", "false", "1"], ["own", "own_x_not_null", "true", "1"], ["p", "p_x_not_null", "true", "0"]]
+    );
+    let e = expect_code(c.batch_execute("INSERT INTO nullable VALUES (1, NULL)"), "23502");
+    assert_eq!(message(&e), "null value in column \"x\" of relation \"nullable\" violates not-null constraint");
+
+    // The child's rows are checked, and its constraint must be one that can merge.
+    c.batch_execute(
+        "INSERT INTO nullable VALUES (1, 1); ALTER TABLE nullable ADD COLUMN y int; ALTER TABLE own ADD COLUMN z int NOT NULL NO INHERIT",
+    )
+    .expect("children");
+    let e = expect_code(c.batch_execute("ALTER TABLE p ADD COLUMN y int NOT NULL DEFAULT 1"), "23502");
+    assert_eq!(message(&e), "column \"y\" of relation \"nullable\" contains null values");
+    let e = expect_code(c.batch_execute("ALTER TABLE p ADD COLUMN z int NOT NULL DEFAULT 1"), "55000");
+    assert_eq!(message(&e), "cannot change NO INHERIT status of NOT NULL constraint \"own_z_not_null\" on relation \"own\"");
+}
