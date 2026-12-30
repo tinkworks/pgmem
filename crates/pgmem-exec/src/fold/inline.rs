@@ -69,6 +69,7 @@ fn nonstrict(e: &Expr, ctx: &EvalCtx) -> bool {
     e.walk(&mut |x| {
         found |= match x {
             Expr::Const(_) | Expr::Param(_) | Expr::Cast { .. } | Expr::Not(_) | Expr::Field { .. } | Expr::CoerceToDomain(_) => false,
+            Expr::ArrayCoerce(_) | Expr::Element => false,
             Expr::Subscript { .. } => false,
             Expr::Call { func, args } if func.name == USER_FUNCTION => !function(ctx, args).is_some_and(|f| f.strict),
             Expr::Call { func, .. } => !func.strict,

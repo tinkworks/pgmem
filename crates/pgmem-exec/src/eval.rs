@@ -163,6 +163,7 @@ pub fn check_constant_errors(expr: &Expr, ctx: &EvalCtx) -> SqlResult<()> {
         let mut ok = true;
         e.walk(&mut |node| match node {
             Expr::Col(_)
+            | Expr::Element
             | Expr::Outer { .. }
             | Expr::Param(_)
             | Expr::Subquery { .. }
@@ -511,6 +512,9 @@ pub fn eval(expr: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
             check_domain(d, &v, ctx)?;
             v
         }
+        Expr::ArrayCoerce(a) => convert_elements(a, eval(&a.expr, row, ctx)?, ctx)?,
+        // `convert_elements` passes the element as the row.
+        Expr::Element => row.first().cloned().ok_or_else(|| SqlError::internal("array element outside a conversion"))?,
         Expr::JsonDefaults { call, defaults } => {
             let Expr::Call { func, args } = &**call else { return Err(SqlError::internal("DEFAULT without an SQL/JSON call")) };
             let args = args.iter().map(|a| Ok(eval(a, row, ctx)?.unbounded())).collect::<SqlResult<Vec<_>>>()?;
@@ -663,6 +667,24 @@ fn array_slice(items: &[Value], subs: &[(Option<i64>, Option<i64>, bool)]) -> Va
         Some(out)
     }
     Value::Array(go(items, subs).unwrap_or_default())
+}
+
+/// `ExecEvalArrayCoerce`: the array `v`, with its bounds, each element converted.
+fn convert_elements(a: &crate::plan::ArrayCoercion, v: Value, ctx: &EvalCtx) -> SqlResult<Value> {
+    let all = |items: Vec<Value>| {
+        let one = |item: Value| match item {
+            // An inner dimension.
+            Value::Array(_) => convert_elements(a, item, ctx),
+            item => eval(&a.element, &[item.into_item()], ctx).map(Value::into_element),
+        };
+        items.into_iter().map(one).collect::<SqlResult<Vec<_>>>()
+    };
+    Ok(match v {
+        Value::Null => Value::Null,
+        Value::Array(items) => Value::Array(all(items)?),
+        Value::BoundedArray(bounds, items) => Value::array_with_bounds(bounds, all(items)?),
+        other => return Err(SqlError::internal(format!("conversion of the elements of {}", other.kind()))),
+    })
 }
 
 /// Evaluates a predicate: true only for SQL TRUE.

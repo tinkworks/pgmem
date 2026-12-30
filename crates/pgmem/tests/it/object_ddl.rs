@@ -240,6 +240,40 @@ fn create_cast_applies_and_lists_in_pg_cast() {
     );
 }
 
+/// A user's cast converts to a domain over its target type, and arrays element by element (#544).
+#[test]
+fn create_cast_serves_domains_and_arrays() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TYPE a AS ENUM ('low', 'high');
+         CREATE TYPE b AS ENUM ('low', 'mid');
+         CREATE DOMAIN db AS b;
+         CREATE DOMAIN dlow AS b CHECK (VALUE = 'low');
+         CREATE FUNCTION a_to_b(a) RETURNS b LANGUAGE sql IMMUTABLE AS
+           $$ SELECT CASE $1 WHEN 'low'::a THEN 'low'::b ELSE 'mid'::b END $$",
+    )
+    .expect("setup");
+    let e = expect_code(c.batch_execute("SELECT ARRAY['low','high']::a[]::b[]"), "42846");
+    assert_eq!(message(&e), "cannot cast type a[] to b[]");
+    c.batch_execute("CREATE CAST (a AS b) WITH FUNCTION a_to_b(a)").expect("cast");
+    assert_eq!(rows(&mut c, "SELECT 'high'::a::b, 'high'::a::db"), [["mid", "mid"]]);
+    assert_eq!(
+        rows(&mut c, "SELECT ARRAY['low','high']::a[]::b[], '{high}'::a[]::db[], '[0:1]={low,NULL}'::a[]::b[]"),
+        [["{low,mid}", "{mid}", "[0:1]={low,mid}"]]
+    );
+    // An array that only the running statement knows.
+    let text: String = c.query_one("SELECT ($1::text::a[]::b[])::text", &[&"{{low},{high}}"]).expect("parameter").get(0);
+    assert_eq!(text, "{{low},{mid}}");
+    let e = expect_code(c.batch_execute("SELECT '{low,high}'::a[]::dlow[]"), "23514");
+    assert_eq!(message(&e), "value for domain dlow violates check constraint \"dlow_check\"");
+    // It is an explicit cast.
+    c.batch_execute("CREATE TABLE t (y db, ys b[])").expect("table");
+    let e = expect_code(c.batch_execute("INSERT INTO t (ys) VALUES ('{low}'::a[])"), "42804");
+    assert_eq!(message(&e), "column \"ys\" is of type b[] but expression is of type a[]");
+    let e = expect_code(c.batch_execute("INSERT INTO t (y) VALUES ('low'::a)"), "42804");
+    assert_eq!(message(&e), "column \"y\" is of type db but expression is of type a");
+}
+
 #[test]
 fn create_cast_inout_and_binary() {
     let (_db, mut c) = setup();

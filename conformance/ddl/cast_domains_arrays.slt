@@ -1,0 +1,481 @@
+# A cast made with CREATE CAST between domains over its types, and between arrays by element (#544).
+
+statement ok
+CREATE TYPE a AS ENUM ('low', 'high')
+
+statement ok
+CREATE TYPE b AS ENUM ('low', 'mid')
+
+statement ok
+CREATE DOMAIN db AS b
+
+statement ok
+CREATE DOMAIN da AS a
+
+statement ok
+CREATE DOMAIN dlow AS b CHECK (VALUE = 'low')
+
+statement ok
+CREATE DOMAIN dbs AS b[]
+
+statement ok
+CREATE DOMAIN das AS a[]
+
+statement ok
+CREATE DOMAIN ddb AS db
+
+statement ok
+CREATE FUNCTION a_to_b(a) RETURNS b LANGUAGE sql IMMUTABLE AS $$ SELECT CASE $1 WHEN 'low'::a THEN 'low'::b ELSE 'mid'::b END $$
+
+statement error 42846 cannot cast type a to db
+SELECT 'high'::a::db
+
+statement error 42846 cannot cast type a[] to b[]
+SELECT ARRAY['low','high']::a[]::b[]
+
+statement ok
+CREATE CAST (a AS b) WITH FUNCTION a_to_b(a)
+
+query
+SELECT 'high'::a::b, 'high'::a::db, 'high'::a::ddb, 'high'::a::da::db, 'high'::a::da::b, NULL::a::db
+----
+b:b | db:b | ddb:b | db:b | b:b | db:b
+mid | mid | mid | mid | mid | mid
+
+query
+SELECT ARRAY['low','high']::a[]::b[]
+----
+array:_b
+{low,mid}
+
+query
+SELECT ARRAY['low','high']::a[]::db[], ARRAY['low','high']::da[]::b[], ARRAY['low','high']::a[]::dbs, ARRAY['low','high']::a[]::das::dbs, ARRAY['low','high']::a[]::das::b[]
+----
+array:_db | array:_b | array:_b | array:_b | array:_b
+{low,mid} | {low,mid} | {low,mid} | {low,mid} | {low,mid}
+
+query
+SELECT '{}'::a[]::b[], NULL::a[]::b[], '{low,NULL,high}'::a[]::b[], '{{low,high},{high,NULL}}'::a[]::b[], '[0:1]={low,high}'::a[]::b[], '[2:2][0:1]={{low,high}}'::a[]::b[]
+----
+b:_b | b:_b | b:_b | b:_b | b:_b | b:_b
+{} | NULL | {low,mid,mid} | {{low,mid},{mid,mid}} | [0:1]={low,mid} | [2:2][0:1]={{low,mid}}
+
+query
+SELECT ARRAY['{low,high}'::das, '{low,high}'::das]::dbs[]::text ~ 'low,mid.*low,mid'
+----
+?column?:bool
+t
+
+query
+SELECT '{"{low,high}",NULL,"[2:3]={high,low}"}'::das[]::dbs[], ('[0:0]={"{low,high}"}'::das[]::dbs[])[0]
+----
+dbs:_dbs | dbs:_b
+{"{low,mid}",NULL,"[2:3]={mid,low}"} | {low,mid}
+
+query
+SELECT ARRAY['low'::a, 'high'::a]::b[], ARRAY['low'::a, 'high'::a]::db[], ARRAY[ARRAY['low','high']::a[]]::b[], ARRAY[ARRAY['low'::a], ARRAY['high'::a]]::b[]
+----
+array:_b | array:_db | array:_b | array:_b
+{low,mid} | {low,mid} | {{low,mid}} | {{low},{mid}}
+
+query
+SELECT 'low'::a::dlow, '{low}'::a[]::dlow[]
+----
+dlow:b | dlow:_dlow
+low | {low}
+
+statement error 23514 value for domain dlow violates check constraint "dlow_check"
+SELECT 'high'::a::dlow
+
+statement error 23514 value for domain dlow violates check constraint "dlow_check"
+SELECT '{low,high}'::a[]::dlow[]
+
+# Only an explicit cast uses it.
+
+statement ok
+CREATE TABLE t (id int, x a, xs a[], y db, ys b[])
+
+statement ok
+INSERT INTO t (id, x, xs) VALUES (1, 'low', '{low,high}'), (2, 'high', NULL), (3, NULL, '{high,NULL}')
+
+query
+SELECT id, x::db, xs::b[], (xs::b[])[1], xs[1]::db FROM t ORDER BY id
+----
+id:int4 | x:b | xs:_b | xs:b | xs:b
+1 | low | {low,mid} | low | low
+2 | mid | NULL | NULL | mid
+3 | mid | {mid,mid} | mid | mid
+
+query rowsort
+SELECT xs::b[], count(*), min(x::db::text) FROM t GROUP BY xs::b[]
+----
+xs:_b | count:int8 | min:text
+NULL | 1 | mid
+{mid,mid} | 1 | mid
+{low,mid} | 1 | low
+
+query
+SELECT id FROM t WHERE 'mid' = ANY (xs::b[]) ORDER BY id
+----
+id:int4
+1
+3
+
+statement error 42804 column "y" is of type db but expression is of type a
+UPDATE t SET y = x
+
+statement error 42804 column "ys" is of type b[] but expression is of type a[]
+UPDATE t SET ys = xs
+
+statement error 42846 cannot cast type b[] to a[]
+SELECT '{low}'::b[]::a[]
+
+statement ok
+DROP CAST (a AS b)
+
+statement ok
+CREATE CAST (a AS b) WITH FUNCTION a_to_b(a) AS ASSIGNMENT
+
+statement ok
+UPDATE t SET y = x, ys = xs
+
+query
+SELECT id, y, ys FROM t ORDER BY id
+----
+id:int4 | y:b | ys:_b
+1 | low | {low,mid}
+2 | mid | NULL
+3 | mid | {mid,mid}
+
+statement ok
+INSERT INTO t (id, y, ys) SELECT id + 10, x, xs FROM t
+
+query
+SELECT id, y, ys FROM t WHERE id > 10 ORDER BY id
+----
+id:int4 | y:b | ys:_b
+11 | low | {low,mid}
+12 | mid | NULL
+13 | mid | {mid,mid}
+
+# The result of a function is an assignment.
+
+statement ok
+CREATE FUNCTION result_array(a[]) RETURNS b[] LANGUAGE sql AS 'SELECT $1'
+
+statement ok
+CREATE FUNCTION result_columns(a[]) RETURNS TABLE (ys b[], y db) LANGUAGE sql AS 'SELECT $1, $1[1]'
+
+statement error 42P13 return type mismatch in function declared to return a[]
+CREATE FUNCTION result_back(b[]) RETURNS a[] LANGUAGE sql AS 'SELECT $1'
+
+statement ok
+DROP FUNCTION result_array, result_columns
+
+# What is stored prints the cast and needs its function.
+
+statement ok
+CREATE TABLE u (xs a[], x a, g b[] GENERATED ALWAYS AS (xs::b[]) STORED)
+
+statement ok
+INSERT INTO u VALUES ('{high,low}', 'high')
+
+query
+SELECT g FROM u
+----
+g:_b
+{mid,low}
+
+statement ok
+CREATE VIEW v AS SELECT xs::b[] AS ys, x::db AS y FROM u
+
+query
+SELECT pg_get_viewdef('v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT (xs)::b[] AS ys,\n    (x)::db AS y\n   FROM u;
+
+query
+SELECT * FROM v
+----
+ys:_b | y:b
+{mid,low} | mid
+
+statement error 2BP01 cannot drop function a_to_b(a) because other objects depend on it
+DROP FUNCTION a_to_b(a)
+
+# A cast between the arrays themselves comes first, also where the context doesn't allow it.
+
+statement ok
+CREATE FUNCTION as_to_bs(a[]) RETURNS b[] LANGUAGE sql IMMUTABLE AS $$ SELECT '{mid,mid,mid}'::b[] $$
+
+statement ok
+CREATE CAST (a[] AS b[]) WITH FUNCTION as_to_bs(a[])
+
+query
+SELECT '{low}'::a[]::b[], '{low}'::a[]::dbs, '{low}'::a[]::db[]
+----
+b:_b | dbs:_b | db:_db
+{mid,mid,mid} | {mid,mid,mid} | {low}
+
+statement ok
+CREATE TABLE w (ys b[])
+
+statement error 42804 column "ys" is of type b[] but expression is of type a[]
+INSERT INTO w SELECT '{low}'::a[]
+
+# The other methods, a length, and a function that takes NULL.
+
+statement ok
+CREATE CAST (b AS a) WITH INOUT
+
+query
+SELECT '{low,NULL}'::b[]::a[], 'low'::b::da
+----
+a:_a | da:a
+{low,NULL} | low
+
+statement error 22P02 invalid input value for enum a: "mid"
+SELECT '{low,mid}'::b[]::a[]
+
+statement ok
+CREATE FUNCTION a_to_varchar(a, int) RETURNS varchar LANGUAGE sql IMMUTABLE AS $$ SELECT coalesce($1::text, 'none') || $2 $$
+
+statement ok
+CREATE CAST (a AS varchar) WITH FUNCTION a_to_varchar(a, int)
+
+query
+SELECT 'high'::a::varchar(9), '{high,NULL}'::a[]::varchar(9)[], '{high,NULL}'::a[]::varchar[]
+----
+varchar:varchar | varchar:_varchar | varchar:_varchar
+high13 | {high13,none13} | {high-1,none-1}
+
+statement ok
+CREATE FUNCTION a_to_numeric(a) RETURNS numeric LANGUAGE sql IMMUTABLE AS $$ SELECT 1.2345 $$
+
+statement ok
+CREATE CAST (a AS numeric) WITH FUNCTION a_to_numeric(a)
+
+query
+SELECT 'high'::a::numeric(5,2), '{high,NULL}'::a[]::numeric(5,2)[]
+----
+numeric:numeric | numeric:_numeric
+1.23 | {1.23,1.23}
+
+# A user's cast comes before the builtin conversion through text.
+
+statement ok
+CREATE FUNCTION a_to_text(a) RETURNS text LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT upper(concat($1)) $$
+
+statement ok
+CREATE CAST (a AS text) WITH FUNCTION a_to_text(a)
+
+query
+SELECT 'high'::a::text, '{high,NULL}'::a[]::text[]
+----
+text:text | text:_text
+HIGH | {HIGH,NULL}
+
+# Composite types have no conversion of their own.
+
+statement ok
+CREATE TYPE c1 AS (n int)
+
+statement ok
+CREATE TYPE c2 AS (n int, m int)
+
+statement ok
+CREATE FUNCTION c1_to_c2(c1) RETURNS c2 LANGUAGE sql AS $$ SELECT ROW(($1).n, 0)::c2 $$
+
+statement ok
+CREATE CAST (c1 AS c2) WITH FUNCTION c1_to_c2(c1)
+
+query
+SELECT ARRAY[ROW(1)::c1, NULL]::c2[], '{(3)}'::c1[]::c2[]
+----
+array:_c2 | c2:_c2
+{"(1,0)",NULL} | {"(3,0)"}
+
+# ALTER COLUMN TYPE ... USING and the result of a SQL function use the cast, also where the types have a
+# conversion of their own.
+
+statement ok
+CREATE TYPE mood AS ENUM ('low', 'high')
+
+statement ok
+CREATE DOMAIN dmood AS mood
+
+statement ok
+CREATE DOMAIN lowmood AS mood CHECK (VALUE <> 'high')
+
+statement ok
+CREATE FUNCTION to_mood(text) RETURNS mood LANGUAGE sql IMMUTABLE AS $$ SELECT 'high'::mood $$
+
+statement ok
+CREATE CAST (text AS mood) WITH FUNCTION to_mood(text) AS ASSIGNMENT
+
+statement ok
+CREATE TABLE moods (xs text[], x text, y text, z text)
+
+statement ok
+INSERT INTO moods VALUES ('{low}', 'low', 'low', 'low'), (NULL, NULL, NULL, NULL), ('[0:1]={low,NULL}', 'none', 'none', 'none')
+
+statement ok
+ALTER TABLE moods ALTER COLUMN xs TYPE mood[] USING xs
+
+statement ok
+ALTER TABLE moods ALTER COLUMN x TYPE mood USING x
+
+statement ok
+ALTER TABLE moods ALTER COLUMN y TYPE dmood USING y
+
+statement error 23514 value for domain lowmood violates check constraint "lowmood_check"
+ALTER TABLE moods ALTER COLUMN z TYPE lowmood USING z
+
+query
+SELECT * FROM moods
+----
+xs:_mood | x:mood | y:mood | z:text
+{high} | high | high | low
+NULL | high | high | NULL
+[0:1]={high,high} | high | high | none
+
+statement ok
+CREATE FUNCTION f_array(text[]) RETURNS mood[] LANGUAGE sql AS 'SELECT $1'
+
+statement ok
+CREATE FUNCTION f_scalar(text) RETURNS mood LANGUAGE sql IMMUTABLE AS 'SELECT $1'
+
+statement ok
+CREATE FUNCTION f_domain(text) RETURNS dmood LANGUAGE sql STABLE AS 'SELECT $1'
+
+statement ok
+CREATE FUNCTION f_check(text) RETURNS lowmood LANGUAGE sql AS 'SELECT $1'
+
+statement ok
+CREATE FUNCTION f_set(text) RETURNS SETOF mood[] LANGUAGE sql STABLE AS 'SELECT ARRAY[$1] UNION ALL SELECT NULL'
+
+statement ok
+CREATE FUNCTION f_table(text) RETURNS TABLE (n int, m mood, ms mood[]) LANGUAGE sql STABLE AS 'SELECT 1, $1, ARRAY[$1]'
+
+statement ok
+CREATE FUNCTION f_out(text, OUT n int, OUT m dmood) LANGUAGE sql AS 'SELECT 1, $1'
+
+statement ok
+CREATE FUNCTION f_returning(text) RETURNS mood LANGUAGE sql AS 'INSERT INTO moods (z) VALUES ($1) RETURNING z'
+
+query
+SELECT f_array('{low}'), f_array('[0:1]={low,NULL}'), f_array(NULL), f_scalar('low'), f_domain('low'), f_returning('low')
+----
+f_array:_mood | f_array:_mood | f_array:_mood | f_scalar:mood | f_domain:mood | f_returning:mood
+{high} | [0:1]={high,high} | NULL | high | high | high
+
+query
+SELECT f_scalar(z), f_domain(z) FROM moods
+----
+f_scalar:mood | f_domain:mood
+high | high
+high | high
+high | high
+high | high
+
+query
+SELECT * FROM f_set('low')
+----
+f_set:_mood
+{high}
+NULL
+
+query
+SELECT * FROM f_table('low')
+----
+n:int4 | m:mood | ms:_mood
+1 | high | {high}
+
+query
+SELECT * FROM f_out('low')
+----
+n:int4 | m:mood
+1 | high
+
+statement error 23514 value for domain lowmood violates check constraint "lowmood_check"
+SELECT f_check('low')
+
+# Only the row that is the result is converted.
+
+statement ok
+CREATE FUNCTION bool_to_mood(bool) RETURNS mood LANGUAGE sql IMMUTABLE AS $$ SELECT CASE WHEN $1 THEN 'high'::mood ELSE 'low' END $$
+
+statement ok
+CREATE CAST (bool AS mood) WITH FUNCTION bool_to_mood(bool) AS ASSIGNMENT
+
+statement ok
+CREATE FUNCTION f_first() RETURNS lowmood LANGUAGE sql AS 'VALUES (false), (true)'
+
+statement ok
+CREATE FUNCTION f_all() RETURNS SETOF lowmood LANGUAGE sql AS 'VALUES (false), (true)'
+
+query
+SELECT f_first()
+----
+f_first:mood
+low
+
+statement error 23514 value for domain lowmood violates check constraint "lowmood_check"
+SELECT * FROM f_all()
+
+# Composite types: a whole row, and one field of it.
+
+statement ok
+CREATE TYPE r1 AS (n int, s text)
+
+statement ok
+CREATE TYPE r2 AS (n int, s text)
+
+statement ok
+CREATE TYPE r3 AS (n int, m mood)
+
+statement ok
+CREATE FUNCTION r1_to_r2(r1) RETURNS r2 LANGUAGE sql IMMUTABLE AS $$ SELECT ROW(($1).n + 1, 'cast')::r2 $$
+
+statement ok
+CREATE CAST (r1 AS r2) WITH FUNCTION r1_to_r2(r1) AS ASSIGNMENT
+
+statement ok
+CREATE FUNCTION int_to_r2(int) RETURNS r2 LANGUAGE sql IMMUTABLE AS $$ SELECT $1, 'int' $$
+
+statement ok
+CREATE CAST (int AS r2) WITH FUNCTION int_to_r2(int) AS ASSIGNMENT
+
+statement ok
+CREATE FUNCTION f_row(r1) RETURNS r2 LANGUAGE sql AS 'SELECT $1'
+
+statement ok
+CREATE FUNCTION f_rows(r1) RETURNS r2[] LANGUAGE sql AS 'SELECT ARRAY[$1]'
+
+statement ok
+CREATE FUNCTION f_int(int) RETURNS r2 LANGUAGE sql AS 'SELECT $1'
+
+statement ok
+CREATE FUNCTION f_field(text) RETURNS r3 LANGUAGE sql AS 'SELECT 1, $1'
+
+query
+SELECT f_row(ROW(1, 'a')::r1), f_rows(ROW(1, 'a')::r1), f_int(5), f_field('low')
+----
+f_row:r2 | f_rows:_r2 | f_int:r2 | f_field:r3
+(2,cast) | {"(2,cast)"} | (5,int) | (1,high)
+
+statement ok
+CREATE TABLE pairs (r r1, rs r1[])
+
+statement ok
+INSERT INTO pairs VALUES (ROW(1, 'a'), ARRAY[ROW(2, 'b')::r1])
+
+statement ok
+ALTER TABLE pairs ALTER COLUMN r TYPE r2 USING r, ALTER COLUMN rs TYPE r2[] USING rs
+
+query
+SELECT * FROM pairs
+----
+r:r2 | rs:_r2
+(2,cast) | {"(3,cast)"}

@@ -1485,11 +1485,26 @@ impl<'a, 'c> Folder<'a, 'c> {
         exprs.into_iter().map(|e| self.simplify(e)).collect()
     }
 
+    /// Whether the planner converts the elements of a constant array with `element`: it only calls immutable
+    /// functions. An enum's input and output are not, and a domain's checks wait for the row.
+    fn is_fixed_conversion(&self, element: &Expr) -> bool {
+        let mut fixed = true;
+        element.walk(&mut |e| {
+            fixed &= match e {
+                Expr::Const(_) | Expr::Element => true,
+                Expr::ArrayCoerce(_) => true,
+                Expr::Call { func, args } if func.name == USER_FUNCTION => user_volatility(self.ctx.txn.catalog(), args) == 'i',
+                _ => false,
+            };
+        });
+        fixed
+    }
+
     /// `eval_const_expressions`, without the plans of subqueries.
     fn simplify(&self, e: Expr) -> SqlResult<Expr> {
         pgmem_types::stack::check()?;
         Ok(match e {
-            Expr::Const(_) | Expr::Col(_) | Expr::Grouping { .. } => e,
+            Expr::Const(_) | Expr::Col(_) | Expr::Element | Expr::Grouping { .. } => e,
             Expr::Outer { depth, idx } => {
                 let rows = self.rows.borrow();
                 let row = rows.len().checked_sub(depth + 1).and_then(|level| rows.get(level));
@@ -1614,6 +1629,15 @@ impl<'a, 'c> Folder<'a, 'c> {
             Expr::CoerceToDomain(mut d) => {
                 d.expr = self.simplify(d.expr)?;
                 Expr::CoerceToDomain(d)
+            }
+            Expr::ArrayCoerce(mut a) => {
+                a.expr = self.simplify(a.expr)?;
+                if is_null(&a.expr) {
+                    return Ok(Expr::null());
+                }
+                a.element = self.simplify(a.element)?;
+                let fixed = constant(&a.expr).is_some() && self.is_fixed_conversion(&a.element);
+                self.generic(Expr::ArrayCoerce(a), fixed)?
             }
             Expr::JsonDefaults { call, defaults } => Expr::JsonDefaults { call: self.simple(*call)?, defaults: self.simples(defaults)? },
             Expr::SrfCall { srf, args, cols } => Expr::SrfCall { srf, args: self.simples(args)?, cols },
