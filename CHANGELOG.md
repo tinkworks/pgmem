@@ -14,6 +14,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- `pg_get_viewdef` prints the casts PostgreSQL does for `lag` and `lead` with a default (#756): the value and the default have one type, `lag((i)::numeric, 1, 2.5)`. It cast the default to the type of the value, so the printed text made a view with another column type.
 - `ALTER COLUMN ... SET EXPRESSION` checks the column's new values (#742), as PostgreSQL 18 does: `CHECK` constraints (`23514`), foreign keys from and to the column (`23503`), and index expressions. It stored the rows that break them. So does `ALTER COLUMN ... TYPE ... USING`. A unique index that the new values break fails with `could not create unique index`, not `duplicate key value`. For a virtual column it is refused in a table with a `CHECK` constraint (`0A000`), and a `NOT NULL` one can no longer become NULL (`23502`).
 - `ADD FOREIGN KEY` and `VALIDATE CONSTRAINT` compare existing rows of two different types as PostgreSQL does (#742): a `date` with a `timestamp`, a `char(n)` with a `text`. They failed with `23503` on rows that match.
 - Generation expressions and `CHECK` constraints can read `tableoid` (#742), which failed with `42703`. Another system column fails with `42P10`.
