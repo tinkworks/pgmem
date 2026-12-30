@@ -43,6 +43,8 @@ pub enum PartitionKeyPart {
 pub struct PartitionKey {
     pub strategy: PartitionStrategy,
     pub parts: Vec<PartitionKeyPart>,
+    /// The user functions its expressions called when it was created.
+    pub functions: Vec<Oid>,
 }
 
 /// A range bound datum.

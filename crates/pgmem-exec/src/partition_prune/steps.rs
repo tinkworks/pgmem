@@ -121,11 +121,14 @@ pub(super) struct Level<'a> {
 /// Folds constant expressions as the planner does (`eval_const_expressions`), with the values
 /// bound for the execution.
 #[derive(Clone, Copy)]
-pub(super) struct Fold<'a> {
-    pub(super) catalog: &'a Catalog,
-    pub(super) params: &'a [Value],
+pub(crate) struct Fold<'a> {
+    pub(crate) catalog: &'a Catalog,
+    /// Empty: none, or a generic plan.
+    pub(crate) params: &'a [Value],
     /// Their types, declared by the client or inferred (empty: not known).
-    pub(super) types: &'a [Type],
+    pub(crate) types: &'a [Type],
+    /// What runs user functions (None: none is run, and their values are not known).
+    pub(crate) calls: Option<super::Calls<'a>>,
 }
 
 /// Whether `e` names column `col` of the table read as `qualifier`.

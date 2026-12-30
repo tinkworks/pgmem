@@ -1,0 +1,301 @@
+# PostgreSQL 18's answers for the functions statements of partition_pruning_oracle.rs, tab-separated: the
+# statement (` | ` and its parameters), the outcome, the leaf partitions it locked. Recorded by CI's postgres-fidelity job (postgres:18); regenerate with
+# PGMEM_TEST_DSN=... PGMEM_UPDATE_SNAPSHOT=1 cargo nextest run -p pgmem --test it partition_locks_match
+SELECT * FROM i WHERE k = vone()	rows 1	i1
+SELECT * FROM i WHERE k = sone()	rows 1	i1
+SELECT * FROM i WHERE k = vpl()	rows 1	i1,id
+SELECT * FROM i WHERE k = spl()	rows 1	i1,id
+SELECT * FROM i WHERE k = twice(1) - 1	rows 1	i1
+SELECT * FROM i WHERE k = ret_std(0)	rows 1	i1
+SELECT * FROM i WHERE atom(k) = 1	rows 1	i1,id
+SELECT * FROM i WHERE k = atom(1)	rows 1	i1
+SELECT * FROM i WHERE k = strictf(NULL)	rows 0	-
+SELECT * FROM i WHERE k = strictf(1)	rows 1	i1
+SELECT * FROM i WHERE k = stricts(1)	rows 1	i1
+SELECT * FROM i WHERE k = cfg()	rows 1	i1
+SELECT * FROM i WHERE k = sd()	rows 1	i1
+SELECT * FROM i WHERE k = boom(1)	rows 1	i1
+SELECT * FROM i WHERE false AND k = boom(0)	rows 0	-
+SELECT * FROM i WHERE k = safe(0)	rows 1	i1
+SELECT * FROM i WHERE k = nested(1)	rows 1	i1
+SELECT * FROM i WHERE k = loopy(1)	rows 1	i1
+SELECT * FROM i WHERE k IN (loopy(1), one())	rows 1	i1
+SELECT * FROM i WHERE k = ov(1)	rows 1	i1
+SELECT * FROM i WHERE k = ov('x'::text)	rows 1	i1
+SELECT * FROM i WHERE k = ANY (arr())	rows 1	i1
+SELECT * FROM i WHERE k = loopy(1) + 0	rows 1	i1
+SELECT * FROM i WHERE k = 1 AND recf()	rows 0	-
+SELECT * FROM i WHERE k = 1 OR recf()	rows 1	i1
+SELECT * FROM i WHERE recf()	rows 0	-
+SELECT * FROM i WHERE isone(k) OR k = 1	rows 1	i1
+SELECT * FROM i WHERE NOT isone(k)	rows 1	id
+SELECT * FROM i WHERE isone(k) AND v = 1	rows 1	i1
+UPDATE i SET v = 5 WHERE isone(k)	rows 0	i1
+UPDATE i SET v = 5 WHERE k = plone(0)	rows 0	i1
+DELETE FROM i WHERE k = loopy(2)	rows 0	id
+SELECT * FROM ak WHERE app.key(k) = 1	rows 1	ak1
+SELECT * FROM ak WHERE app.key(k) IN (0, 1)	rows 2	ak0,ak1
+SELECT * FROM ak WHERE app.key(k) = app.key(3)	rows 1	ak1
+SELECT * FROM ak WHERE app.key(k) IS NULL	rows 1	akd
+SELECT * FROM ak WHERE app.key(k) = 1 AND k > 3	rows 0	ak1
+SELECT * FROM ak WHERE k = 1	rows 1	ak0,ak1,akd
+UPDATE ak SET v = 9 WHERE app.key(k) = 0	rows 0	ak0
+DELETE FROM ak WHERE app.key(k) = 1	rows 0	ak1
+SELECT * FROM vc WHERE tolow(k) = 'a'	rows 1	vc1
+SELECT * FROM vc WHERE lower(k) = 'a'	rows 1	vc1
+SELECT * FROM vc WHERE norm(k) = 'a'	rows 1	vc1
+SELECT * FROM n WHERE norm(k) = lower('A')	rows 0	n1
+SELECT * FROM n WHERE lower(k) IN ('a', 'c')	rows 0	n1,nd
+SELECT * FROM n WHERE pnorm(k) = 'a'	rows 0	n1,nd
+SELECT * FROM d WHERE k = dt()	rows 1	d1
+SELECT * FROM d WHERE k < dt()	rows 0	d1,dd
+SELECT * FROM d WHERE k BETWEEN dt() - 1 AND dt() + 1	rows 1	d1
+SELECT * FROM mix WHERE a = 0 AND app.key(b) = 1	rows 0	mx1
+SELECT * FROM mix WHERE a = 1 AND app.key(b) = 1	rows 0	mx2
+SELECT * FROM ho WHERE twice(k) = 2	rows 1	ho0
+SELECT * FROM ho WHERE k + k = 2	rows 1	ho0
+SELECT * FROM ho WHERE twice(k) = 6	rows 1	ho1
+SELECT * FROM p JOIN i ON i.k = plone(p.k) WHERE plone(p.k) = 1	rows 0	i1
+SELECT * FROM p JOIN ak ON p.k = app.key(ak.k) WHERE p.k = 1	rows 1	ak1
+SELECT * FROM p LEFT JOIN i ON i.k = p.k WHERE stricts(i.k) = 1	rows 1	i1,id
+SELECT * FROM p LEFT JOIN i ON i.k = p.k WHERE strictf(i.k) = 1	rows 1	i1,id
+SELECT * FROM p LEFT JOIN i ON i.k = p.k WHERE plone(i.k) = 2	rows 1	i1,id
+SELECT * FROM p LEFT JOIN i ON i.k = p.k AND isone(p.k)	rows 2	i1,id
+SELECT * FROM p LEFT JOIN i ON i.k = p.k AND isone(i.k)	rows 2	i1
+SELECT * FROM p JOIN i ON isone(i.k)	rows 2	i1
+SELECT p.v FROM p LEFT JOIN u ON u.k = one()	rows 2	-
+SELECT p.v FROM p LEFT JOIN u ON u.k = plone(1)	rows 2	-
+SELECT p.v FROM p LEFT JOIN u ON u.k = plone(p.k)	rows 2	-
+SELECT p.v FROM p LEFT JOIN u ON plone(u.k) = p.k	rows 2	u1,ud
+SELECT * FROM i WHERE k = one()	rows 1	i1
+SELECT * FROM i WHERE k = plone(0)	rows 1	i1
+SELECT * FROM i WHERE isone(k)	rows 1	i1
+SELECT * FROM n WHERE norm(k) = 'a'	rows 0	n1
+SELECT * FROM n WHERE lower(k) = 'a'	rows 0	n1
+SELECT * FROM m WHERE pnorm(k) = 'a'	rows 0	m1
+SELECT * FROM m WHERE pnorm(k) = pnorm('A')	rows 0	m1
+SELECT p.v, (SELECT max(i.v) FROM i WHERE i.k = p.k) FROM p LEFT JOIN u ON u.k = p.k	rows 2	i1,id
+SELECT p.v, (SELECT max(i.v) FROM i WHERE i.k = u.v) FROM p LEFT JOIN u ON u.k = p.k	rows 2	i1,id,u1,ud
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k WHERE p.k IN (SELECT k FROM p p2)	rows 2	-
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k WHERE EXISTS (SELECT 1 FROM p p2 WHERE p2.k = p.k)	rows 2	-
+SELECT p.v, x.k FROM p LEFT JOIN u ON u.k = p.k, LATERAL (SELECT p.k) x	rows 2	-
+SELECT p.v, x.k FROM p LEFT JOIN u ON u.k = p.k, LATERAL (SELECT u.v AS k) x	rows 2	u1,ud
+SELECT p.v, x FROM p LEFT JOIN u ON u.k = p.k, generate_series(1, p.v) x	rows 3	-
+SELECT j.b FROM (p LEFT JOIN u ON u.k = p.k) AS j (a, b, c, d)	rows 2	-
+SELECT j.d FROM (p LEFT JOIN u ON u.k = p.k) AS j (a, b, c, d)	rows 2	u1,ud
+SELECT p.v FROM p LEFT JOIN (SELECT k, v FROM u) s ON s.k = p.k	rows 2	-
+SELECT p.v FROM p LEFT JOIN (SELECT k, v FROM u WHERE v = 1) s ON s.k = p.k	rows 2	-
+SELECT p.v FROM p LEFT JOIN (SELECT k, count(*) FROM i GROUP BY k) s ON s.k = p.k	rows 2	-
+SELECT p.v FROM p LEFT JOIN (SELECT DISTINCT k FROM i) s ON s.k = p.k	rows 2	-
+SELECT p.v FROM p LEFT JOIN (SELECT DISTINCT k, v FROM i) s ON s.k = p.k	rows 2	i1,id
+SELECT p.v FROM p LEFT JOIN (SELECT k FROM i UNION SELECT k FROM u) s ON s.k = p.k	rows 2	-
+SELECT p.v FROM p LEFT JOIN (SELECT k FROM i UNION ALL SELECT k FROM u) s ON s.k = p.k	rows 4	i1,id,u1,ud
+SELECT p.v FROM p LEFT JOIN (SELECT count(*) c FROM i) s ON true	rows 2	-
+SELECT p.v FROM p LEFT JOIN (SELECT k, 1 AS one FROM u) s ON s.k = p.k AND s.one = 1	rows 2	-
+SELECT p.v FROM p LEFT JOIN (SELECT k FROM u LIMIT 1) s ON s.k = p.k	rows 2	u1,ud
+SELECT p.v FROM p LEFT JOIN uv ON uv.k = p.k	rows 2	-
+SELECT p.v FROM p LEFT JOIN (SELECT k + 0 AS k FROM u) s ON s.k = p.k	rows 2	u1,ud
+SELECT p.v FROM p LEFT JOIN (SELECT k, v FROM u WHERE v > 0 ORDER BY v) s ON s.k = p.k	rows 2	u1,ud
+SELECT p.v FROM p LEFT JOIN (SELECT u.k, i.v FROM u LEFT JOIN i ON i.k = u.k) s ON s.k = p.k	rows 2	i1,id,u1,ud
+UPDATE p SET v = (SELECT i.v FROM i LEFT JOIN u ON u.k = i.k LIMIT 1)	rows 0	i1,id
+SELECT p.v FROM p WHERE p.k = (SELECT min(i.k) FROM i LEFT JOIN u ON u.k = i.k) FOR UPDATE	rows 1	i1,id
+SELECT j.a FROM (p LEFT JOIN u USING (k)) AS j (a, b, c)	rows 2	-
+SELECT j.c FROM (p LEFT JOIN u USING (k)) AS j (a, b, c)	rows 2	u1,ud
+SELECT c FROM (p LEFT JOIN u USING (k)) AS j (a, b, c)	rows 2	u1,ud
+SELECT b FROM (p LEFT JOIN u USING (k)) AS j (a, b, c)	rows 2	-
+SELECT b FROM (u RIGHT JOIN p USING (k)) AS j (a, b, c)	rows 2	u1,ud
+SELECT c FROM (u RIGHT JOIN p USING (k)) AS j (a, b, c)	rows 2	-
+SELECT c FROM (u RIGHT JOIN p ON p.k = u.k) AS j (a, b, c, d)	rows 2	-
+SELECT a FROM (u RIGHT JOIN p ON p.k = u.k) AS j (a, b, c, d)	rows 2	u1,ud
+SELECT a FROM (i JOIN p ON p.k = i.k) AS j (a, b, c, d) WHERE a = 1	rows 1	i1
+SELECT a FROM (i JOIN p ON p.k = i.k) AS j (a, b, c, d) WHERE j.c = 1	rows 1	i1
+SELECT p.v FROM p LEFT JOIN (SELECT k AS z, v FROM u) s ON s.z = p.k	rows 2	-
+SELECT s.v FROM p LEFT JOIN (SELECT k AS z, v FROM u) s ON s.z = p.k	rows 2	u1,ud
+SELECT p.v FROM p LEFT JOIN (SELECT * FROM u) s ON s.k = p.k	rows 2	-
+SELECT p.v FROM p LEFT JOIN (SELECT * FROM u) s USING (k)	rows 2	-
+SELECT p.v FROM p LEFT JOIN (SELECT * FROM (SELECT * FROM u) t WHERE v > 1) s ON s.k = p.k	rows 2	-
+SELECT p.v FROM p LEFT JOIN (SELECT k, random() m FROM u) s ON s.k = p.k	rows 2	u1,ud
+SELECT p.v FROM p LEFT JOIN (SELECT k, generate_series(1,2) m FROM u) s ON s.k = p.k	rows 4	u1,ud
+SELECT p.v FROM p LEFT JOIN (SELECT k FROM u WHERE EXISTS (SELECT 1 FROM i WHERE i.k = u.k)) s ON s.k = p.k	rows 2	i1,id,u1,ud
+SELECT p.v FROM p LEFT JOIN (SELECT k, max(v) m FROM i GROUP BY 1) s ON s.k = p.k	rows 2	-
+SELECT p.v FROM p LEFT JOIN (SELECT k, v, count(*) FROM i GROUP BY k, v) s ON s.k = p.k	rows 2	i1,id
+SELECT p.v FROM p LEFT JOIN (SELECT k, v, count(*) FROM i GROUP BY k, v) s ON s.k = p.k AND s.v = p.v	rows 2	-
+SELECT p.v FROM p LEFT JOIN (SELECT k, v, count(*) FROM i GROUP BY k, v) s ON s.k = p.k AND s.v = 3	rows 2	i1,id
+SELECT p.v FROM p LEFT JOIN (SELECT count(*) FROM i GROUP BY k) s ON s.count = p.k	rows 3	i1,id
+SELECT p.v FROM p LEFT JOIN (SELECT DISTINCT ON (k) k, v FROM i) s ON s.k = p.k	rows 2	-
+SELECT p.v FROM p LEFT JOIN (SELECT DISTINCT ON (k) v FROM i) s ON s.v = p.k	rows 2	i1,id
+SELECT p.v FROM p LEFT JOIN (SELECT k FROM i GROUP BY k HAVING count(*) > 1) s ON s.k = p.k	rows 2	-
+SELECT p.v FROM p LEFT JOIN (SELECT k FROM i GROUP BY k ORDER BY k LIMIT 3) s ON s.k = p.k	rows 2	-
+SELECT p.v FROM p LEFT JOIN (SELECT k FROM i INTERSECT SELECT k FROM u) s ON s.k = p.k	rows 2	-
+SELECT p.v FROM p LEFT JOIN (SELECT k FROM i EXCEPT ALL SELECT k FROM u) s ON s.k = p.k	rows 2	i1,id,u1,ud
+SELECT p.v FROM p LEFT JOIN (SELECT k, row_number() OVER (ORDER BY v) FROM u) s ON s.k = p.k	rows 2	u1,ud
+SELECT p.v FROM p LEFT JOIN (SELECT k FROM i GROUP BY k) s ON s.k < p.k	rows 2	i1,id
+SELECT p.v FROM p LEFT JOIN (SELECT k::bigint AS k FROM i GROUP BY 1) s ON s.k = p.k	rows 2	-
+SELECT p.v FROM p LEFT JOIN (SELECT k FROM i GROUP BY k) s ON s.k = p.k ORDER BY s.k	rows 2	i1,id
+SELECT p.v FROM p LEFT JOIN uv ON uv.k = p.k AND uv.v = 3	rows 2	-
+SELECT p.v FROM p LEFT JOIN gv ON gv.g = p.k	rows 2	-
+SELECT p.v FROM p LEFT JOIN gv ON gv.g = p.k WHERE gv.n > 1	rows 0	i1,id
+SELECT p.v FROM p LEFT JOIN bv ON bv.k = p.k	rows 2	u1,ud
+SELECT p.v FROM p LEFT JOIN jv ON jv.k = p.k	rows 2	i1,id,u1,ud
+SELECT p.v FROM p LEFT JOIN rv r ON r.kk = p.k	rows 2	-
+SELECT p.v FROM p LEFT JOIN rv r ON r.vv = p.k	rows 2	u1,ud
+SELECT p.v FROM p LEFT JOIN rv r (a, b) ON r.a = p.k	rows 2	u1,ud
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k AND EXISTS (SELECT 1 FROM i WHERE i.k = p.k)	rows 2	i1,id
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k AND EXISTS (SELECT 1 FROM i WHERE i.k = u.v)	rows 2	i1,id,u1,ud
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k WHERE EXISTS (SELECT 1 FROM i WHERE i.k = u.v)	rows 2	i1,id,u1,ud
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k WHERE p.v = ANY (SELECT i.v FROM i WHERE i.k = p.k)	rows 2	i1,id
+SELECT p.v, ARRAY(SELECT v FROM i ORDER BY v) FROM p LEFT JOIN u ON u.k = p.k	rows 2	i1,id
+SELECT p.v, (SELECT max(v) FROM i) FROM p LEFT JOIN u ON u.k = p.k	rows 2	i1,id
+SELECT p.v, (SELECT max(u.v) FROM i) FROM p LEFT JOIN u ON u.k = p.k	ERR 42803	-
+SELECT p.v, (SELECT u.v FROM u WHERE u.k = p.k) FROM p LEFT JOIN u ON u.k = p.k	rows 2	u1,ud
+WITH u AS (SELECT 1 AS k, 2 AS v) SELECT p.v FROM p LEFT JOIN u ON u.k = p.k	rows 2	-
+WITH i AS (SELECT 1 AS a) SELECT p.v, (SELECT max(a) FROM i) FROM p LEFT JOIN u ON u.k = p.k	rows 2	-
+SELECT p.v FROM p LEFT JOIN (SELECT k FROM i GROUP BY k) s ON s.k = p.k FOR UPDATE OF p	rows 2	i1,id
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k LEFT JOIN (SELECT k FROM i GROUP BY k) s ON s.k = u.v	rows 2	-
+SELECT u.v FROM p LEFT JOIN u ON u.k = p.k LEFT JOIN (SELECT k FROM i GROUP BY k) s ON s.k = u.v	rows 2	u1,ud
+SELECT p.v FROM p LEFT JOIN (u LEFT JOIN (SELECT k FROM i GROUP BY k) s ON s.k = u.v) ON u.k = p.k	rows 2	-
+SELECT p.v FROM p LEFT JOIN (SELECT v FROM u) s ON s.v = p.k	rows 2	u1,ud
+SELECT p.v FROM p LEFT JOIN (SELECT k, count(*) c FROM (SELECT * FROM i UNION ALL SELECT * FROM u) q GROUP BY k) s ON s.k = p.k	rows 2	-
+SELECT p.v, x.m FROM p LEFT JOIN u ON u.k = p.k LEFT JOIN LATERAL (SELECT max(v) m FROM i WHERE i.k = p.k) x ON true	rows 2	i1,id
+SELECT x.m FROM p LEFT JOIN u ON u.k = p.k LEFT JOIN LATERAL (SELECT max(v) m FROM i WHERE i.k = u.v) x ON true	rows 2	i1,id,u1,ud
+SELECT * FROM i WHERE k = boom(0)	ERR 22012	-
+SELECT * FROM i WHERE k = plone($1) | 0	rows 1	i1
+SELECT * FROM i WHERE k = plone($1) | \N	rows 0	-
+SELECT * FROM i WHERE k = stricts($1) | \N	rows 0	-
+SELECT * FROM i WHERE k = strictf($1) | \N	rows 0	-
+SELECT * FROM i WHERE k = stricts($1) AND isone(k) | 2	rows 0	-
+DELETE FROM i WHERE k = twice($1) RETURNING v | 1	rows 1	id
+UPDATE ak SET v = 9 WHERE app.key(k) = $1 RETURNING k | 1	rows 1	ak1
+UPDATE i SET v = 5 WHERE isone(k) RETURNING v	rows 1	i1
+DELETE FROM vc WHERE lower(k) = 'a' RETURNING v	rows 1	vc1
+DELETE FROM ho WHERE k + k = 2 RETURNING v	rows 1	ho0
+DELETE FROM i WHERE k = safe(0) RETURNING v	rows 1	i1
+SELECT (SELECT count(*) FROM p WHERE k = 1) FROM (SELECT * FROM i WHERE v = 1) t0 LEFT JOIN (SELECT max(k) AS k, min(v) AS v FROM u) t1 ON t1.k = t0.k FULL JOIN gv2 t2 ON t2.k = t0.k	rows 2	i1,id
+SELECT (SELECT count(*) FROM p WHERE k = 1) FROM i t0 INNER JOIN (SELECT q.v, q.k FROM (SELECT k, count(*)::int AS v FROM p GROUP BY k) q WHERE q.v > 0) t1 ON t1.k = t0.v WHERE t0.k > t0.k	rows 0	i1,id
+SELECT (SELECT count(*) FROM p WHERE k = 1) FROM i t0 LEFT JOIN u t1 ON t1.k = t0.v LEFT JOIN i t2 ON t2.k = t0.k AND (t0.k = t2.k OR t2.v = plone(0))	rows 2	i1,id
+SELECT (SELECT count(*) FROM p WHERE k = 1) FROM p t0 LEFT JOIN p t1 ON t1.v = 3 AND t0.k = t0.k LEFT JOIN (SELECT DISTINCT k, v FROM u) t2 ON t2.k = t1.k	rows 2	u1,ud
+SELECT (SELECT count(*) FROM p WHERE k = 1), (SELECT count(*) FROM p WHERE k = 2) FROM (SELECT DISTINCT ON (k) k, v FROM u ORDER BY k, v) t0 LEFT JOIN i t1 ON t1.v = t0.v RIGHT JOIN rv2 t2 ON t2.v = t1.v AND t1.k = t0.k WHERE t0.v = 1	rows 1	i1,id,u1,ud
+SELECT (SELECT count(*) FROM p WHERE k = 1), (SELECT max(x.v) FROM p x WHERE x.k = t0.k) FROM i t0 LEFT JOIN LATERAL (SELECT max(x.v) AS k, 1 AS v FROM i x WHERE x.k = t0.v) t1 ON t1.v = t0.k	rows 2	i1,id
+SELECT (SELECT count(*) FROM p WHERE k = 1), 1 FROM u t0 LEFT JOIN gv2 t1 ON t1.k = t0.k AND 1 > plone(0) LEFT JOIN (SELECT k, v FROM i UNION SELECT k, v FROM p) t2 ON t2.k = t1.k	rows 2	i1,id,u1,ud
+SELECT (SELECT count(*) FROM p WHERE k = 1), t0.k FROM p t0 RIGHT JOIN uv t1 ON t1.k = t0.k AND t0.k IN (2, 1) INNER JOIN (SELECT q.v, q.k FROM (SELECT k, count(*)::int AS v FROM p GROUP BY k) q WHERE q.v > 0) t2 ON t2.k = t0.v	rows 2	u1,ud
+SELECT (SELECT count(*) FROM p WHERE k = 1), t1.v FROM i t0 LEFT JOIN (SELECT k + 0 AS k, v FROM p) t1 ON t1.k = ret_std(t0.k) LEFT JOIN i t2 ON t2.k = t1.k AND loopy(1) > one() WHERE t1.v = twice(t0.k)	rows 1	i1,id
+SELECT (SELECT count(*) FROM p WHERE k = 2) FROM i t0 FULL JOIN i t1 ON t1.k = t0.v WHERE t0.v = plone(t1.k)	rows 0	i1,id
+SELECT (SELECT count(*) FROM p WHERE k = 2) FROM i t0 LEFT JOIN rv2 t1 ON t1.k = t0.k FULL JOIN p t2 ON t2.k = t0.k	rows 2	i1,id,u1,ud
+SELECT (SELECT count(*) FROM p WHERE k = 2) FROM p t0 LEFT JOIN (SELECT k, 1 AS v FROM u) t1 ON t1.v = t0.k WHERE t0.k = plone(0)	rows 2	u1,ud
+SELECT (SELECT count(*) FROM p WHERE k = 2) FROM u t0 INNER JOIN (SELECT k, v FROM u GROUP BY k, v) t1 ON t1.k = t0.k WHERE t1.v IN (2, 3)	rows 1	u1,ud
+SELECT (SELECT count(*) FROM p WHERE k = 2), (SELECT max(x.v) FROM i x WHERE x.k = t2.k) FROM i t0 FULL JOIN (SELECT v AS k, k AS v FROM p) t1 ON t1.k = t0.v LEFT JOIN uv t2 ON t2.v = t0.k	rows 2	i1,id,u1,ud
+SELECT (SELECT count(*) FROM p WHERE k = 2), 1 FROM i t0 RIGHT JOIN u t1 ON t1.k = t0.k AND t1.k IN (2, 1) LEFT JOIN u t2 ON t2.v = t0.v	rows 2	i1,id,u1,ud
+SELECT (SELECT count(*) FROM p WHERE k = 2), t0.k FROM i t0 RIGHT JOIN (SELECT DISTINCT k, v FROM u) t1 ON t1.k = stricts(t0.v)	rows 2	i1,id,u1,ud
+SELECT (SELECT count(*) FROM p WHERE k = 2), t0.v FROM p t0 LEFT JOIN u t1 ON t1.k = twice(t0.v)	rows 2	-
+SELECT (SELECT max(x.v) FROM i x WHERE x.k = t0.k) FROM i t0 LEFT JOIN (SELECT max(k) AS k, min(v) AS v FROM p) t1 ON t1.k = t0.v	rows 2	i1,id
+SELECT (SELECT max(x.v) FROM i x WHERE x.k = t0.k) FROM u t0 LEFT JOIN (SELECT k + 0 AS k, v FROM u) t1 ON t1.k = t0.k LEFT JOIN (SELECT k, max(v) AS v FROM p GROUP BY k) t2 ON t2.v = t1.k AND t1.k IN (2, 1)	rows 2	i1,id,u1,ud
+SELECT (SELECT max(x.v) FROM i x WHERE x.k = t0.k), (SELECT max(x.v) FROM p x WHERE x.k = t0.v) FROM i t0 LEFT JOIN p t1 ON t1.v = t0.k AND t0.v = stricts(2)	rows 2	i1,id
+SELECT (SELECT max(x.v) FROM i x WHERE x.k = t0.k), t0.k FROM p t0 FULL JOIN (SELECT k, v FROM p) t1 ON t1.k = t0.k WHERE t0.k = t0.k	rows 2	i1,id
+SELECT (SELECT max(x.v) FROM i x WHERE x.k = t0.v) FROM i t0 LEFT JOIN u t1 ON t1.k = 2 AND t0.k IS NOT NULL INNER JOIN uv t2 ON t2.k = t1.v	rows 2	i1,id,u1,ud
+SELECT (SELECT max(x.v) FROM i x WHERE x.k = t0.v), t0.v FROM i t0 LEFT JOIN (SELECT k, 1 AS v FROM p) t1 ON t1.v = t0.k INNER JOIN (SELECT DISTINCT k, v FROM p) t2 ON t2.k = t1.k	rows 2	i1,id
+SELECT (SELECT max(x.v) FROM i x WHERE x.k = t1.k), t1.v FROM i t0 FULL JOIN (SELECT k, v FROM i GROUP BY k, v) t1 ON t1.k = t0.v	rows 2	i1,id
+SELECT (SELECT max(x.v) FROM p x WHERE x.k = t0.k) FROM i t0 FULL JOIN i t1 ON t1.k = t0.k WHERE isone(t0.k)	rows 1	i1
+SELECT (SELECT max(x.v) FROM p x WHERE x.k = t0.k) FROM p t0 FULL JOIN (SELECT v AS k, k AS v FROM i) t1 ON t1.k = t0.k FULL JOIN i t2 ON t2.k = t1.k WHERE t0.k = stricts(2)	rows 1	i1,id
+SELECT (SELECT max(x.v) FROM p x WHERE x.k = t0.k), (SELECT count(*) FROM p WHERE k = 1) FROM i t0 RIGHT JOIN i t1 ON t1.k = t0.k	rows 2	i1,id
+SELECT (SELECT max(x.v) FROM p x WHERE x.k = t0.k), (SELECT max(x.v) FROM p x WHERE x.k = t0.k) FROM i t0 LEFT JOIN (SELECT k, v FROM p) t1 ON t1.k = t0.k	rows 2	i1,id
+SELECT (SELECT max(x.v) FROM p x WHERE x.k = t0.k), t0.k FROM i t0 FULL JOIN (SELECT q.k, q.v FROM (SELECT * FROM i) q) t1 ON t1.k = t0.k FULL JOIN (SELECT q.v, q.k FROM (SELECT k, count(*)::int AS v FROM i GROUP BY k) q WHERE q.v > 0) t2 ON t2.k = t1.k	rows 2	i1,id
+SELECT (SELECT max(x.v) FROM p x WHERE x.k = t0.k), t1.k FROM p t0 LEFT JOIN i t1 ON t1.v = t0.k	rows 2	i1,id
+SELECT (SELECT max(x.v) FROM p x WHERE x.k = t0.v) FROM rv2 t0 FULL JOIN gv2 t1 ON t1.k = t0.v	rows 2	i1,id,u1,ud
+SELECT (SELECT max(x.v) FROM p x WHERE x.k = t0.v), 1 FROM p t0 LEFT JOIN uv t1 ON t1.k = one() LEFT JOIN p t2 ON t2.k = t0.k	rows 2	-
+SELECT (SELECT max(x.v) FROM p x WHERE x.k = t1.k), t0.k FROM i t0 LEFT JOIN (SELECT v AS k, k AS v FROM u) t1 ON t1.k = t0.k FULL JOIN i t2 ON t2.k = t0.v	rows 2	i1,id,u1,ud
+SELECT 1 FROM (SELECT k, v FROM u) t0 LEFT JOIN (SELECT DISTINCT ON (k) k, v FROM i ORDER BY k, v) t1 ON t1.k = 1 RIGHT JOIN (SELECT k, v FROM i UNION SELECT k, v FROM p) t2 ON t2.k = t0.k AND t2.k = t1.v	rows 2	i1,id,u1,ud
+SELECT 1 FROM i t0 INNER JOIN p t1 ON t1.k = t0.v LEFT JOIN LATERAL (SELECT max(x.v) AS k, 1 AS v FROM i x WHERE x.k = t1.k) t2 ON t2.k = t0.k WHERE t0.k = t2.k	rows 2	i1,id
+SELECT 1 FROM i t0 LEFT JOIN gv2 t1 ON t1.v = t0.k AND t0.v IS NULL RIGHT JOIN (SELECT k, v FROM i UNION SELECT k, v FROM p) t2 ON t2.v = ret_std(t0.k) WHERE t1.v = plone(0)	rows 0	i1,id
+SELECT 1 FROM i t0 RIGHT JOIN (SELECT k, v FROM i UNION SELECT k, v FROM p) t1 ON t1.k = t0.k AND t1.k = plone(0)	rows 2	i1,id
+SELECT 1 FROM p t0 LEFT JOIN (SELECT k, v FROM u UNION SELECT k, v FROM p) t1 ON t1.k = t0.v AND t0.v = stricts(2) LEFT JOIN (SELECT q.v, q.k FROM (SELECT k, count(*)::int AS v FROM i GROUP BY k) q WHERE q.v > 0) t2 ON t2.k = t0.k AND t1.v = 3	rows 2	u1,ud
+SELECT 1 FROM p t0 LEFT JOIN u t1 ON t1.k = t0.k WHERE (t0.k IN (2, 1) OR t0.k IN (2, 1))	rows 2	-
+SELECT 1 FROM rv2 t0 RIGHT JOIN (SELECT k, max(v) AS v FROM u GROUP BY k) t1 ON t1.v = t0.v	rows 2	u1,ud
+SELECT 1, (SELECT count(*) FROM p WHERE k = 1) FROM i t0 LEFT JOIN rv2 t1 ON t1.v = t0.k INNER JOIN (SELECT k, v FROM u) t2 ON t2.k = t0.k WHERE (t0.v IN (2, 1) OR t0.k = t0.k)	rows 2	i1,id,u1,ud
+SELECT 1, (SELECT count(*) FROM p WHERE k = 2) FROM i t0 LEFT JOIN u t1 ON t1.k = t0.k WHERE t0.k IN (2, 3)	rows 1	id
+SELECT 1, (SELECT max(x.v) FROM i x WHERE x.k = t0.k) FROM p t0 LEFT JOIN uv t1 ON t1.k = t0.k RIGHT JOIN i t2 ON t2.k = t0.k WHERE t0.k = ret_std(t0.k)	rows 0	i1,id
+SELECT 1, (SELECT max(x.v) FROM p x WHERE x.k = t2.k) FROM i t0 LEFT JOIN u t1 ON t1.k = plone(t0.k) INNER JOIN i t2 ON t2.k = t1.v AND t1.k = twice(t2.v)	rows 0	i1,id,u1,ud
+SELECT 1, 1 FROM i t0 RIGHT JOIN uv t1 ON t1.k = t0.k LEFT JOIN p t2 ON t2.k = t0.k	rows 2	i1,id,u1,ud
+SELECT 1, t0.k FROM i t0 LEFT JOIN p t1 ON t1.k = 1 RIGHT JOIN uv t2 ON t2.k = t0.k AND t1.k IN (2, 1) WHERE 2 > 3	rows 0	i1,id,u1,ud
+SELECT 1, t0.k FROM p t0 LEFT JOIN uv t1 ON t1.k = t0.k	rows 2	-
+SELECT 1, t0.v FROM p t0 LEFT JOIN (SELECT k, v FROM p GROUP BY k, v) t1 ON t1.k = t0.k	rows 2	-
+SELECT j.a FROM ((SELECT k, v FROM i GROUP BY k, v) t0 FULL JOIN (SELECT k, 1 AS v FROM u) t1 ON t1.k = t0.k LEFT JOIN (SELECT max(k) AS k, min(v) AS v FROM i) t2 ON t2.k = t1.k) AS j (a, b, c, d)	rows 2	i1,id,u1,ud
+SELECT j.a FROM (i t0 LEFT JOIN gv2 t1 ON t1.k = t0.k LEFT JOIN i t2 ON t2.k = ret_std(t0.k) AND one() > one()) AS j (a, b, c, d)	rows 2	i1,id
+SELECT j.a FROM (p t0 LEFT JOIN (SELECT DISTINCT ON (k) k, v FROM u ORDER BY k, v) t1 ON t1.v = t0.v) AS j (a, b, c, d)	rows 2	u1,ud
+SELECT j.a FROM (p t0 RIGHT JOIN rv2 t1 ON t1.k = t0.v LEFT JOIN uv t2 ON t2.v = t0.v) AS j (a, b, c, d)	rows 2	u1,ud
+SELECT j.b FROM (i t0 LEFT JOIN gv2 t1 ON t1.k = t0.v) AS j (a, b, c, d)	rows 2	i1,id
+SELECT j.b FROM (p t0 INNER JOIN u t1 ON t1.k = t0.v LEFT JOIN rv2 t2 ON t2.k = t0.k) AS j (a, b, c, d)	rows 2	u1,ud
+SELECT j.b FROM (p t0 LEFT JOIN uv t1 ON t1.k = t0.k) AS j (a, b, c, d)	rows 2	-
+SELECT j.c FROM (gv2 t0 LEFT JOIN (SELECT k, 1 AS v FROM i) t1 ON t1.v = t0.k) AS j (a, b, c, d)	rows 3	i1,id
+SELECT j.c FROM (i t0 LEFT JOIN i t1 ON t1.k = t0.v) AS j (a, b, c, d)	rows 2	i1,id
+SELECT j.c FROM (p t0 LEFT JOIN LATERAL (SELECT max(x.v) AS k, 1 AS v FROM i x WHERE x.k = t0.k) t1 ON t1.k = t0.k) AS j (a, b, c, d)	rows 2	i1,id
+SELECT j.c FROM (u t0 INNER JOIN p t1 ON t1.k = t0.k) AS j (a, b, c, d)	rows 2	u1,ud
+SELECT j.d FROM ((SELECT k, v FROM i) t0 LEFT JOIN (SELECT v AS k, k AS v FROM u) t1 ON t1.k = t0.k AND (t0.v = t0.k OR t0.k = t0.k)) AS j (a, b, c, d)	rows 2	i1,id,u1,ud
+SELECT j.d FROM (i t0 LEFT JOIN gv2 t1 ON t1.k = t0.k LEFT JOIN LATERAL (SELECT max(x.v) AS k, 1 AS v FROM i x WHERE x.k = t0.k) t2 ON t2.k = t0.k) AS j (a, b, c, d)	rows 2	i1,id
+SELECT j.d FROM (p t0 FULL JOIN gv2 t1 ON t1.k = t0.k) AS j (a, b, c, d)	rows 2	i1,id
+SELECT j.d FROM (p t0 RIGHT JOIN u t1 ON t1.v = t0.k AND EXISTS (SELECT 1 FROM p x WHERE x.v = 1) LEFT JOIN u t2 ON t2.k = t0.v) AS j (a, b, c, d)	rows 2	u1,ud
+SELECT t0.k FROM (SELECT k, max(v) AS v FROM i GROUP BY k) t0 LEFT JOIN uv t1 ON t1.k = 3 WHERE EXISTS (SELECT 1 FROM i x WHERE x.v = v)	rows 2	i1,id
+SELECT t0.k FROM i t0 FULL JOIN (SELECT k, 1 AS v FROM p) t1 ON t1.k = t0.k WHERE (t0.k = t0.v OR t0.k = one())	rows 2	i1,id
+SELECT t0.k FROM i t0 INNER JOIN i t1 ON t1.k = t0.k	rows 2	i1,id
+SELECT t0.k FROM i t0 LEFT JOIN LATERAL (SELECT max(x.v) AS k, 1 AS v FROM i x WHERE x.k = t0.k) t1 ON t1.k = t0.k LEFT JOIN rv2 t2 ON t2.k = plone(t0.v)	rows 2	i1,id,u1,ud
+SELECT t0.k FROM i t0 LEFT JOIN u t1 ON t1.k = t0.k WHERE t0.v = stricts(t0.v)	rows 2	i1,id
+SELECT t0.k FROM p t0 INNER JOIN (SELECT DISTINCT ON (k) k, v FROM u ORDER BY k, v) t1 ON t1.k = t0.k FULL JOIN gv2 t2 ON t2.k = t0.k	rows 2	i1,id,u1,ud
+SELECT t0.k FROM p t0 LEFT JOIN i t1 ON t1.k = t0.k	rows 2	i1,id
+SELECT t0.k FROM p t0 RIGHT JOIN i t1 ON t1.k = t0.v AND t1.k = 1 RIGHT JOIN (SELECT k, v FROM p GROUP BY k, v) t2 ON t2.k = t0.k WHERE t0.k = t0.k	rows 1	i1
+SELECT t0.k FROM uv t0 LEFT JOIN (SELECT q.k, q.v FROM (SELECT * FROM p) q) t1 ON t1.k = t0.k AND t1.k = plone(t1.k)	rows 2	u1,ud
+SELECT t0.k, (SELECT count(*) FROM p WHERE k = 1) FROM p t0 RIGHT JOIN rv2 t1 ON t1.v = t0.v AND t1.k = t0.k LEFT JOIN (SELECT k, max(v) AS v FROM u GROUP BY k) t2 ON t2.k = t1.k WHERE t0.v IN (1, 1)	rows 1	u1,ud
+SELECT t0.k, (SELECT max(x.v) FROM i x WHERE x.k = t0.k) FROM p t0 LEFT JOIN (SELECT k, v FROM p UNION SELECT k, v FROM p) t1 ON t1.v = t0.k AND 2 > ret_std(t0.v)	rows 2	i1,id
+SELECT t0.k, (SELECT max(x.v) FROM p x WHERE x.k = t0.v) FROM p t0 LEFT JOIN p t1 ON t1.k = t0.v	rows 2	-
+SELECT t0.k, 1 FROM p t0 LEFT JOIN (SELECT q.v, q.k FROM (SELECT k, count(*)::int AS v FROM u GROUP BY k) q WHERE q.v > 0) t1 ON t1.k = t0.v AND t0.v = t1.k WHERE t0.k = 2	rows 1	-
+SELECT t0.k, 1 FROM uv t0 LEFT JOIN (SELECT max(k) AS k, min(v) AS v FROM p) t1 ON t1.v = t0.k WHERE t0.k = t0.k	rows 2	u1,ud
+SELECT t0.k, t0.k FROM i t0 LEFT JOIN u t1 ON t1.k = t0.v AND t0.v = t1.v LEFT JOIN rv2 t2 ON t2.v = t0.k WHERE (t0.k = twice(t0.k) OR t0.k = t0.v)	rows 2	i1,id
+SELECT t0.k, t0.k FROM rv2 t0 INNER JOIN (SELECT k, v FROM i UNION ALL SELECT k, v FROM p) t1 ON t1.k = t0.k	rows 4	i1,id,u1,ud
+SELECT t0.k, t1.k FROM i t0 LEFT JOIN u t1 ON t1.v = t0.k FULL JOIN u t2 ON t2.k = t1.k WHERE t0.k = plone(0)	rows 1	i1,u1,ud
+SELECT t0.v FROM i t0 INNER JOIN gv2 t1 ON t1.v = t0.k AND t0.k = t0.v	rows 2	i1,id
+SELECT t0.v FROM i t0 LEFT JOIN u t1 ON t1.k = t0.k LEFT JOIN (SELECT * FROM i WHERE v = 2) t2 ON t2.v = t0.k AND t0.k = loopy(1)	rows 2	i1,id
+SELECT t0.v FROM p t0 LEFT JOIN (SELECT k, v FROM p UNION ALL SELECT k, v FROM p) t1 ON t1.k = t0.v LEFT JOIN uv t2 ON t2.k = t0.k WHERE (t2.k = 3 OR isone(t2.v))	rows 2	u1,ud
+SELECT t0.v, (SELECT count(*) FROM p WHERE k = 1) FROM (SELECT k, v FROM i UNION SELECT k, v FROM p) t0 LEFT JOIN uv t1 ON t1.k = t0.k INNER JOIN i t2 ON t2.k = t0.k WHERE t0.k IN (2, 3)	rows 1	i1,id
+SELECT t0.v, (SELECT max(x.v) FROM i x WHERE x.k = t0.v) FROM i t0 INNER JOIN (SELECT DISTINCT k, v FROM p) t1 ON t1.k = t0.k RIGHT JOIN i t2 ON t2.v = t0.v AND t0.v = twice(t0.k) WHERE t0.k = stricts(2)	rows 0	i1,id
+SELECT t0.v, 1 FROM (SELECT DISTINCT ON (k) k, v FROM i ORDER BY k, v) t0 FULL JOIN (SELECT * FROM p WHERE v = 1) t1 ON t1.k = t0.k WHERE t0.k = t0.v	rows 2	i1,id
+SELECT t0.v, 1 FROM u t0 LEFT JOIN uv t1 ON t1.k = t0.k LEFT JOIN rv2 t2 ON t2.k = twice(t0.k) WHERE t0.v = plone(t0.v)	rows 0	u1,ud
+SELECT t0.v, t0.k FROM p t0 RIGHT JOIN (SELECT k + 0 AS k, v FROM p) t1 ON t1.k = t0.k	rows 2	-
+SELECT t1.k FROM (SELECT * FROM p WHERE v = 2) t0 RIGHT JOIN u t1 ON t1.k = t0.k WHERE t1.k = t0.k	rows 1	u1,ud
+SELECT t1.k FROM p t0 LEFT JOIN (SELECT k, v FROM p UNION SELECT k, v FROM p) t1 ON t1.k = t0.v LEFT JOIN rv2 t2 ON t2.k = t0.k AND isone(t0.v)	rows 2	u1,ud
+SELECT t1.k, (SELECT count(*) FROM p WHERE k = 2) FROM p t0 LEFT JOIN u t1 ON t1.k = t0.k AND t1.v = loopy(1) LEFT JOIN (SELECT k + 0 AS k, v FROM i) t2 ON t2.k = t1.v	rows 2	i1,id,u1,ud
+SELECT t1.k, t0.k FROM i t0 RIGHT JOIN gv2 t1 ON t1.v = t0.k AND (t1.k = t1.v OR t1.k = 2) LEFT JOIN (SELECT k, v FROM p) t2 ON t2.v = t1.v AND EXISTS (SELECT 1 FROM p x WHERE x.k = k)	rows 2	i1,id
+SELECT t1.v, (SELECT max(x.v) FROM p x WHERE x.k = t0.k) FROM p t0 LEFT JOIN (SELECT DISTINCT ON (k) k, v FROM u ORDER BY k, v) t1 ON t1.k = t0.k WHERE t0.v > stricts(t0.k)	rows 0	u1,ud
+SELECT t2.k, (SELECT max(x.v) FROM i x WHERE x.k = t2.v) FROM p t0 RIGHT JOIN (SELECT max(k) AS k, min(v) AS v FROM u) t1 ON t1.k = t0.k AND EXISTS (SELECT 1 FROM p x WHERE x.k = 1) FULL JOIN p t2 ON t2.k = t0.k WHERE t0.v = t0.k	rows 1	i1,id,u1,ud
+SELECT gv.g, (SELECT count(*) FROM mix x JOIN mix y ON y.a = k, p z) FROM gv LEFT JOIN u ON u.k = gv.g	rows 2	i1,id,mx1,mx2,u1,ud
+SELECT gv.g, (SELECT count(*) FROM mix x JOIN mix y ON y.a = u.k, p u) FROM gv LEFT JOIN u ON u.k = gv.g	rows 2	i1,id,mx1,mx2,u1,ud
+SELECT gv.g, (SELECT count(*) FROM mix x JOIN mix y ON y.a = k JOIN p z ON z.k = x.a) FROM gv LEFT JOIN u ON u.k = gv.g	rows 2	i1,id,mx1,mx2,u1,ud
+SELECT gv.g, (SELECT count(*) FROM p z, mix x JOIN mix y ON y.a = k) FROM gv LEFT JOIN u ON u.k = gv.g	rows 2	i1,id,mx1,mx2,u1,ud
+SELECT gv.g, (SELECT count(*) FROM p x JOIN mix y ON y.a = k, mix z) FROM gv LEFT JOIN u ON u.k = gv.g	rows 2	i1,id,mx1,mx2
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k AND u.v IN (SELECT v FROM i)	rows 2	i1,id,u1,ud
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k AND u.v = ANY (SELECT v FROM i)	rows 2	i1,id,u1,ud
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k AND u.v < ANY (SELECT v FROM i)	rows 2	i1,id,u1,ud
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k AND (u.k, u.v) IN (SELECT k, v FROM i)	rows 2	i1,id,u1,ud
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k AND u.v + 1 IN (SELECT v FROM i)	rows 2	i1,id,u1,ud
+SELECT p.v FROM p LEFT JOIN uv ON uv.k = p.k AND uv.v IN (SELECT v FROM i)	rows 2	i1,id,u1,ud
+SELECT p.v FROM p LEFT JOIN gv ON gv.g = p.k AND gv.n IN (SELECT v FROM p)	rows 2	i1,id
+SELECT p.v FROM p LEFT JOIN (SELECT k + 0 AS z, k FROM u) s ON s.k = p.k AND s.z IN (SELECT v FROM i)	rows 2	i1,id,u1,ud
+SELECT p.v FROM p LEFT JOIN (u LEFT JOIN i ON i.k = u.k) ON u.k = p.k AND u.v IN (SELECT v FROM p)	rows 2	i1,id,u1,ud
+SELECT p.v FROM u RIGHT JOIN p ON u.k = p.k AND u.v IN (SELECT v FROM i)	rows 2	i1,id,u1,ud
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k AND u.v NOT IN (SELECT v FROM i)	rows 2	i1,id
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k AND NOT u.v IN (SELECT v FROM i)	rows 2	i1,id
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k AND u.v = ALL (SELECT v FROM i)	rows 2	i1,id
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k AND (u.v IN (SELECT v FROM i) OR p.v = 1)	rows 2	i1,id
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k AND p.v IN (SELECT v FROM i)	rows 2	i1,id
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k AND u.v + p.v IN (SELECT v FROM i)	rows 2	i1,id
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k AND 1 IN (SELECT v FROM i)	rows 2	i1,id
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k AND EXISTS (SELECT 1 FROM i)	rows 2	i1,id
+WITH gv AS (SELECT v AS g FROM p) SELECT p.v FROM p LEFT JOIN u ON u.k = p.k LEFT JOIN gv ON gv.g = u.v	rows 2	u1,ud
+WITH gv AS (SELECT v AS g FROM p) SELECT p.v FROM p LEFT JOIN u ON u.k = p.k LEFT JOIN public.gv ON gv.g = u.v	rows 2	-
+WITH gv AS (SELECT v AS g FROM p) SELECT p.v FROM p LEFT JOIN u ON u.k = p.k LEFT JOIN gv x ON x.g = u.v	rows 2	u1,ud
+WITH gv AS (SELECT v AS g FROM p) SELECT p.v FROM p LEFT JOIN u ON u.k = p.k	rows 2	-
+WITH gv AS (SELECT v AS g FROM p) SELECT p.v, (SELECT count(*) FROM p q LEFT JOIN u ON u.k = q.k LEFT JOIN gv ON gv.g = u.v) FROM p	rows 2	u1,ud
+WITH u AS (SELECT v AS k FROM p) SELECT p.v FROM p LEFT JOIN uv ON uv.k = p.k LEFT JOIN u ON u.k = uv.v	rows 2	u1,ud
+WITH n AS (SELECT k AS id, v AS x FROM p) SELECT p.v FROM p LEFT JOIN (SELECT DISTINCT n.*, u.k AS uk FROM n, u) s ON s.id = p.k AND s.uk = p.k	rows 2	u1,ud
+WITH ak AS (SELECT k, v, v AS x FROM p) SELECT p.v FROM p LEFT JOIN (SELECT DISTINCT ak.*, u.k AS uk FROM ak, u) s ON s.k = p.k AND s.v = p.v AND s.uk = p.k	rows 2	u1,ud
+WITH ak AS (SELECT k, v, v AS x FROM p) SELECT p.v FROM p LEFT JOIN (SELECT DISTINCT q.*, u.k AS uk FROM (SELECT * FROM ak) q, u) s ON s.k = p.k AND s.v = p.v AND s.uk = p.k	rows 2	u1,ud
+WITH ak AS (SELECT k, v, v AS x FROM p) SELECT p.v FROM p LEFT JOIN (SELECT DISTINCT i.k, u.k AS uk FROM i, u) s ON s.k = p.k AND s.uk = p.k	rows 2	-
+WITH ak AS (SELECT k, v, v AS x FROM p) SELECT p.v FROM p LEFT JOIN (SELECT k FROM u GROUP BY k) s ON s.k = p.k	rows 2	-
+WITH gv AS (SELECT v AS g FROM p) SELECT p.v FROM p LEFT JOIN u ON u.k = p.k LEFT JOIN (SELECT * FROM gv) s ON s.g = u.v	rows 2	u1,ud

@@ -1468,12 +1468,351 @@ fn a_search_path_does_not_change_what_an_expression_key_means() {
     // The key's function is not on the path.
     assert_eq!(ints(&mut c, "SELECT v FROM app.u WHERE v = 1"), [1]);
     assert_eq!(ints(&mut c, "DELETE FROM app.u WHERE v = 3 RETURNING v"), [3]);
+    assert_eq!(ints(&mut c, "DELETE FROM app.u WHERE app.norm(k) = 'xa' RETURNING v"), [2]);
+    c.batch_execute("SET search_path = app; INSERT INTO u VALUES ('xa', 2); SET search_path = public").expect("insert");
     // Another function of the same name is.
     c.batch_execute("CREATE FUNCTION norm(text) RETURNS text IMMUTABLE LANGUAGE sql AS 'SELECT right($1, 1)'").expect("function");
     assert_eq!(ints(&mut c, "SELECT v FROM app.u WHERE norm(k) = 'a' ORDER BY v"), [1, 2]);
     for dml in ["UPDATE app.u SET v = v WHERE norm(k) = 'a' RETURNING v", "DELETE FROM app.u WHERE norm(k) = 'a' RETURNING v"] {
         assert_eq!(ints(&mut c, &format!("WITH d AS ({dml}) SELECT v FROM d ORDER BY v")), [1, 2], "{dml}");
     }
+}
+
+fn by_functions(c: &mut Client) {
+    by_expressions(c);
+    c.batch_execute(
+        "CREATE FUNCTION next(a int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS 'BEGIN RETURN a + 1; END'; \
+         CREATE FUNCTION is_one(int) RETURNS bool IMMUTABLE LANGUAGE sql AS 'SELECT $1 = 1'; \
+         CREATE FUNCTION first_v() RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT min(v) FROM p'; \
+         CREATE FUNCTION one_or_so() RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 1 + floor(random())::int'; \
+         CREATE TABLE f (k int, v int) PARTITION BY LIST (next(k)); CREATE TABLE f1 PARTITION OF f FOR VALUES IN (1); \
+         CREATE TABLE f2 PARTITION OF f DEFAULT; INSERT INTO f VALUES (0, 1), (1, 2); \
+         CREATE VIEW uv AS SELECT * FROM u WHERE v > 0",
+    )
+    .expect("setup");
+}
+
+/// The planner runs a user's immutable function on constants, takes a SQL function for its body, and
+/// finds a partition key that calls one (#414).
+#[test]
+fn pruning_works_for_user_functions() {
+    for (ddl, query) in [
+        ("TRUNCATE u2", "SELECT v FROM u WHERE k = next(0)"),
+        ("TRUNCATE u2", "SELECT v FROM u WHERE is_one(k)"),
+        ("TRUNCATE u2", "UPDATE u SET v = 1 WHERE k = next(0)"),
+        ("TRUNCATE f2", "SELECT v FROM f WHERE next(k) = 1"),
+        ("TRUNCATE f2", "DELETE FROM f WHERE next(k) = next(0)"),
+    ] {
+        run_pair_free(by_functions, ddl, query);
+    }
+    for (ddl, query) in [
+        ("TRUNCATE u1", "SELECT v FROM u WHERE k = next(0)"),
+        ("TRUNCATE f2", "SELECT v FROM f WHERE next(k) = 2"),
+        ("TRUNCATE f2", "SELECT v FROM f WHERE k = 0"),
+    ] {
+        run_pair_waits(by_functions, ddl, query);
+    }
+}
+
+/// A function that is not what it says it is, immutable, is not trusted: the rows it finds are the
+/// ones it asks for when the statement runs.
+#[test]
+fn functions_that_read_more_than_their_arguments_prune_nothing() {
+    let db = TestDb::pgmem();
+    let mut c = db.connect();
+    by_functions(&mut c);
+    for (query, locks) in [
+        ("SELECT v FROM u WHERE k = first_v()", "u1 u2"),
+        ("SELECT v FROM u WHERE k = one_or_so()", "u1 u2"),
+        ("SELECT v FROM u WHERE k = next(0)", "u1"),
+    ] {
+        c.batch_execute("BEGIN").expect("BEGIN");
+        assert_eq!(ints(&mut c, query), [1], "{query}");
+        let held = "SELECT DISTINCT c.relname::text FROM pg_locks l JOIN pg_class c ON c.oid = l.relation \
+            WHERE l.pid = pg_backend_pid() AND c.relname IN ('u1', 'u2') ORDER BY 1";
+        let held: Vec<String> = c.query(held, &[]).expect("pg_locks").iter().map(|r| r.get(0)).collect();
+        assert_eq!(held.join(" "), locks, "{query}");
+        c.batch_execute("ROLLBACK").expect("ROLLBACK");
+    }
+    assert_eq!(ints(&mut c, "DELETE FROM u WHERE k = one_or_so() RETURNING v"), [1]);
+}
+
+/// A view calls the functions its own `search_path` had, and the statement around it those of its
+/// path: the value of one is not the other's.
+#[test]
+fn functions_of_one_name_in_a_view_and_around_it_keep_their_values() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA app; \
+         CREATE FUNCTION app.g() RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 1'; \
+         CREATE FUNCTION public.g() RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 2'; \
+         CREATE FUNCTION app.calls_g() RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT g()'; \
+         CREATE TABLE i (k int, v int) PARTITION BY LIST (k); CREATE TABLE i1 PARTITION OF i FOR VALUES IN (1); \
+         CREATE TABLE i2 PARTITION OF i FOR VALUES IN (2); INSERT INTO i VALUES (1, 1), (2, 2); \
+         SET search_path = app, public; CREATE VIEW public.w AS SELECT * FROM public.i WHERE k = g(); \
+         CREATE VIEW public.x AS SELECT * FROM public.i WHERE k = calls_g(); SET search_path = public",
+    )
+    .expect("setup");
+    let locked = "SELECT string_agg(DISTINCT c.relname, ' ') FROM pg_locks l JOIN pg_class c ON c.oid = l.relation \
+        WHERE l.pid = pg_backend_pid() AND c.relname IN ('i1', 'i2')";
+    // The function a view calls is fixed, not what is called in its body. (PostgreSQL does not plan a WITH
+    // query nothing reads, pgmem does: the locks of that statement are not compared.)
+    for (query, row, locks) in [
+        ("SELECT v FROM w", 1, "i1"),
+        ("SELECT v FROM x", 2, "i2"),
+        ("WITH x AS (SELECT * FROM w) DELETE FROM i WHERE k = g() RETURNING k", 2, ""),
+        ("WITH x AS (SELECT * FROM w) UPDATE i SET v = 9 WHERE k = g() AND v IN (SELECT 2 FROM x) RETURNING k", 2, "i1 i2"),
+        ("SELECT i.k FROM i, w WHERE i.k = g()", 2, "i1 i2"),
+    ] {
+        c.batch_execute("BEGIN").expect("BEGIN");
+        assert_eq!(ints(&mut c, query), [row], "{query}");
+        let held: String = c.query_one(locked, &[]).expect("pg_locks").get(0);
+        assert!(locks.is_empty() || held == locks, "{query}: {held}");
+        c.batch_execute("ROLLBACK").expect("ROLLBACK");
+    }
+}
+
+/// The error of a function in a subquery that a `CASE`, `coalesce` or parameter leaves out is not raised:
+/// PostgreSQL drops the subquery before it plans it.
+#[test]
+fn errors_of_functions_in_subqueries_that_are_left_out_are_not_raised() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE FUNCTION pos(a int) RETURNS int IMMUTABLE LANGUAGE plpgsql \
+             AS $$begin if a <= 0 then raise exception 'bad key %', a; end if; return a; end$$; \
+         CREATE TABLE i (k int, v int) PARTITION BY LIST (k); CREATE TABLE i1 PARTITION OF i FOR VALUES IN (1); \
+         CREATE TABLE i2 PARTITION OF i FOR VALUES IN (2); INSERT INTO i VALUES (1, 1), (2, 2); \
+         CREATE TABLE p (k int, v int); INSERT INTO p VALUES (1, 1), (2, 2); \
+         CREATE FUNCTION guarded(a int) RETURNS int LANGUAGE plpgsql \
+             AS $$begin return case when a > 0 then (select v from i where k = pos(a)) else -1 end; end$$; \
+         PREPARE d(int) AS SELECT CASE WHEN $1 > 0 THEN (SELECT v FROM i WHERE k = pos($1)) ELSE -1 END",
+    )
+    .expect("setup");
+    for (query, rows) in [
+        ("EXECUTE d(0)", &[-1][..]),
+        ("EXECUTE d(2)", &[2]),
+        ("SELECT coalesce(5, (SELECT v FROM i WHERE k = pos(0)))", &[5]),
+        ("SELECT guarded(0)", &[-1]),
+        ("SELECT guarded(2)", &[2]),
+    ] {
+        assert_eq!(ints(&mut c, query), rows, "{query}");
+    }
+    for (query, rows) in [
+        ("SELECT CASE WHEN $1 > 0 THEN (SELECT v FROM i WHERE k = pos($1)) ELSE -1 END", &[-1][..]),
+        ("SELECT v FROM p WHERE $1 = 0 OR EXISTS (SELECT v FROM i WHERE k = pos($1)) ORDER BY v", &[1, 2]),
+        ("UPDATE p SET v = CASE WHEN $1 > 0 THEN (SELECT v FROM i WHERE k = pos($1)) ELSE v END RETURNING v", &[1, 2]),
+    ] {
+        let got: Vec<i32> = c.query(query, &[&0i32]).unwrap_or_else(|e| panic!("{query}: {e:?}")).iter().map(|r| r.get(0)).collect();
+        assert_eq!(got, rows, "{query}");
+    }
+    c.batch_execute("CREATE TABLE t AS SELECT v FROM i WHERE k = pos(0) WITH NO DATA").expect("CREATE TABLE AS");
+    c.batch_execute("CREATE MATERIALIZED VIEW m AS SELECT v FROM i WHERE k = pos(0) WITH NO DATA").expect("CREATE MATERIALIZED VIEW");
+    // One that the statement reaches is.
+    let e = c.query("SELECT v FROM i WHERE k = pos($1)", &[&0i32]).expect_err("the function fails");
+    assert_eq!(e.as_db_error().map(postgres::error::DbError::message), Some("bad key 0"));
+}
+
+/// Views keep the columns they were stored with when those are renamed, so a useless join in one is found by
+/// what its columns are, not by what they are called now.
+#[test]
+fn useless_joins_in_views_are_told_by_the_columns_they_were_stored_with() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE p (k int, v int); INSERT INTO p VALUES (1, 1); \
+         CREATE TABLE u (k int PRIMARY KEY, v int) PARTITION BY LIST (k); CREATE TABLE u1 PARTITION OF u FOR VALUES IN (1); \
+         CREATE TABLE u2 PARTITION OF u FOR VALUES IN (2); INSERT INTO u VALUES (1, 1), (2, 1); \
+         CREATE VIEW uv AS SELECT k, v FROM u; \
+         CREATE VIEW by_key AS SELECT p.v FROM p LEFT JOIN u ON u.k = p.k; \
+         CREATE VIEW by_value AS SELECT p.v FROM p LEFT JOIN u ON u.v = p.k; \
+         CREATE VIEW by_view_key AS SELECT p.v FROM p LEFT JOIN uv ON uv.k = p.k; \
+         CREATE VIEW by_view_value AS SELECT p.v FROM p LEFT JOIN uv ON uv.v = p.k",
+    )
+    .expect("setup");
+    let swap =
+        |r: &str| [("k", "x"), ("v", "k"), ("x", "v")].map(|(old, new)| format!("ALTER {r} RENAME COLUMN {old} TO {new}")).join("; ");
+    let locked = "SELECT coalesce(string_agg(DISTINCT c.relname, ' '), '') FROM pg_locks l JOIN pg_class c ON c.oid = l.relation \
+        WHERE l.pid = pg_backend_pid() AND c.relname IN ('u1', 'u2')";
+    for renamed in ["", "TABLE u"] {
+        if !renamed.is_empty() {
+            c.batch_execute(&swap(renamed)).expect("rename");
+        }
+        for (view, rows, locks) in [("by_key", 1, ""), ("by_value", 2, "u1 u2"), ("by_view_key", 1, ""), ("by_view_value", 2, "u1 u2")] {
+            c.batch_execute("BEGIN").expect("BEGIN");
+            assert_eq!(ints(&mut c, &format!("SELECT v FROM {view}")), vec![1; rows], "{view} after renaming {renamed}");
+            let held: String = c.query_one(locked, &[]).expect("pg_locks").get(0);
+            assert_eq!(held, locks, "{view} after renaming {renamed}");
+            c.batch_execute("ROLLBACK").expect("ROLLBACK");
+        }
+    }
+}
+
+/// `-0` equals `0`, but a function can tell them apart: the value of one call is not the other's.
+#[test]
+fn functions_of_negative_zero_and_zero_keep_their_values() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE FUNCTION sign_of(a float8) RETURNS int IMMUTABLE LANGUAGE plpgsql \
+             AS $$begin return case when a::text = '-0' then 1 else 2 end; end$$; \
+         CREATE FUNCTION sign_of4(a float4) RETURNS int IMMUTABLE LANGUAGE plpgsql \
+             AS $$begin return case when a::text = '-0' then 1 else 2 end; end$$; \
+         CREATE FUNCTION sign_in(a float8[]) RETURNS int IMMUTABLE LANGUAGE plpgsql \
+             AS $$begin return case when a::text = '{-0}' then 1 else 2 end; end$$; \
+         CREATE TABLE i (k int) PARTITION BY LIST (k); CREATE TABLE i1 PARTITION OF i FOR VALUES IN (1); \
+         CREATE TABLE i2 PARTITION OF i FOR VALUES IN (2); INSERT INTO i VALUES (1), (2)",
+    )
+    .expect("setup");
+    for (call, zero, negative) in [
+        ("sign_of", "'0'::float8", "'-0'::float8"),
+        ("sign_of4", "'0'::float4", "'-0'::float4"),
+        ("sign_in", "'{0}'::float8[]", "'{-0}'::float8[]"),
+    ] {
+        for (a, b) in [(zero, negative), (negative, zero)] {
+            for statement in ["DELETE FROM i", "UPDATE i SET k = k"] {
+                let query = format!("{statement} WHERE k = {call}({a}) OR k = {call}({b}) RETURNING k");
+                c.batch_execute("BEGIN").expect("BEGIN");
+                let mut rows = ints(&mut c, &query);
+                rows.sort_unstable();
+                assert_eq!(rows, [1, 2], "{query}");
+                c.batch_execute("ROLLBACK").expect("ROLLBACK");
+            }
+        }
+    }
+}
+
+/// A partition key keeps its functions when they are renamed or moved: another one that takes the name
+/// decides neither where rows go nor which partitions a statement runs on.
+#[test]
+fn partition_keys_follow_renamed_functions() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA s2; \
+         CREATE FUNCTION up(text) RETURNS text IMMUTABLE LANGUAGE sql AS 'select upper($1)'; \
+         CREATE FUNCTION lo(text) RETURNS text IMMUTABLE LANGUAGE sql AS 'select lower($1)'; \
+         CREATE FUNCTION lo(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'select $1'; \
+         CREATE TABLE t (k text) PARTITION BY LIST (lo(k)); CREATE TABLE t1 PARTITION OF t FOR VALUES IN ('a'); \
+         CREATE TABLE td PARTITION OF t DEFAULT; INSERT INTO t VALUES ('a'), ('b'); \
+         CREATE TABLE r (k text, n int) PARTITION BY RANGE (lo(k), (lo(n) + 1)); CREATE TABLE r1 PARTITION OF r DEFAULT; \
+         ALTER FUNCTION lo(text) RENAME TO lo_old",
+    )
+    .expect("setup");
+    let texts = |c: &mut Client, sql: &str| -> Vec<String> {
+        let mut rows: Vec<String> = c.query(sql, &[]).expect(sql).iter().map(|r| r.get(0)).collect();
+        rows.sort_unstable();
+        rows
+    };
+    let keys = "SELECT pg_get_partkeydef(o::regclass) FROM unnest(ARRAY['public.r', 'public.t']) o";
+    assert_eq!(texts(&mut c, keys), ["LIST (lo_old(k))", "RANGE (lo_old(k), ((lo(n) + 1)))"]);
+    c.batch_execute("INSERT INTO t VALUES ('A')").expect("a row after the rename");
+    assert_eq!(texts(&mut c, "SELECT k FROM t1"), ["A", "a"]);
+
+    c.batch_execute("ALTER FUNCTION up(text) RENAME TO lo").expect("the name again");
+    for statement in ["DELETE FROM t", "UPDATE t SET k = k"] {
+        c.batch_execute("BEGIN").expect("BEGIN");
+        assert_eq!(texts(&mut c, &format!("{statement} WHERE lo(k) = 'A' RETURNING k")), ["A", "a"], "{statement}");
+        c.batch_execute("ROLLBACK").expect("ROLLBACK");
+    }
+    assert_eq!(texts(&mut c, "SELECT k FROM t WHERE lo_old(k) = 'a'"), ["A", "a"]);
+
+    c.batch_execute("ALTER FUNCTION lo_old(text) SET SCHEMA s2; INSERT INTO t VALUES ('a')").expect("move");
+    assert_eq!(texts(&mut c, keys), ["LIST (s2.lo_old(k))", "RANGE (s2.lo_old(k), ((lo(n) + 1)))"]);
+    c.batch_execute("ALTER SCHEMA s2 RENAME TO s3; INSERT INTO t VALUES ('a'); SET search_path = s3").expect("rename the schema");
+    assert_eq!(texts(&mut c, keys), ["LIST (lo_old(k))", "RANGE (lo_old(k), ((public.lo(n) + 1)))"]);
+    c.batch_execute("INSERT INTO public.t VALUES ('A'); RESET search_path").expect("on another search_path");
+    assert_eq!(texts(&mut c, "SELECT k FROM t1"), ["A", "A", "a", "a", "a"]);
+
+    // So no other function gets its name and place.
+    let e = c.batch_execute("DROP FUNCTION s3.lo_old(text)").expect_err("the keys use it");
+    assert_eq!(e.code().map(postgres::error::SqlState::code), Some("2BP01"), "{e}");
+}
+
+/// A SQL function is not replaced by its body inside that body: planning a condition that calls a
+/// recursive one ends.
+#[test]
+fn recursive_functions_are_not_inlined_without_end() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE i (k int, v int) PARTITION BY LIST (k); CREATE TABLE i1 PARTITION OF i FOR VALUES IN (1); \
+         CREATE TABLE i2 PARTITION OF i DEFAULT; INSERT INTO i VALUES (1, 1), (0, 2); \
+         CREATE FUNCTION inf(a int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT inf(a) + 1'; \
+         CREATE FUNCTION pong(a int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT a'; \
+         CREATE FUNCTION ping(a int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT pong(a) + 1'; \
+         CREATE OR REPLACE FUNCTION pong(a int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT ping(a) + 1'; \
+         CREATE FUNCTION same(a int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT a'",
+    )
+    .expect("setup");
+    for query in ["SELECT v FROM i WHERE k = inf(1)", "SELECT v FROM i WHERE k = ping(1)", "DELETE FROM i WHERE k = inf(1) RETURNING v"] {
+        let err = c.query(query, &[]).expect_err(query);
+        assert_eq!(err.code().map(|c| c.code()), Some("54001"), "{query}: {err}");
+    }
+    // Its own argument is not its body.
+    assert_eq!(ints(&mut c, "SELECT v FROM i WHERE same(same(k)) = same(same(1))"), [1]);
+}
+
+/// An outer join is also useless when the query has subqueries, when it joins a view or subquery, and
+/// when it is read through an alias with column names (#414).
+#[test]
+fn useless_joins_are_dropped_around_subqueries() {
+    for (ddl, query) in [
+        ("TRUNCATE u1", "SELECT p.v, (SELECT max(r.v) FROM r WHERE r.v = p.k) FROM p LEFT JOIN u ON u.k = p.k"),
+        ("TRUNCATE u1", "SELECT p.v FROM p LEFT JOIN u ON u.k = p.k WHERE EXISTS (SELECT 1 FROM r WHERE r.v = p.k)"),
+        ("TRUNCATE u1", "SELECT x.k FROM p LEFT JOIN u ON u.k = p.k, LATERAL (SELECT p.k) x"),
+        ("TRUNCATE u1", "SELECT j.b FROM (p LEFT JOIN u ON u.k = p.k) AS j (a, b, c, d)"),
+        ("TRUNCATE u1", "SELECT p.v FROM p LEFT JOIN uv ON uv.k = p.k"),
+        ("TRUNCATE x1", "SELECT p.v FROM p LEFT JOIN (SELECT v, count(*) FROM x GROUP BY v) s ON s.v = p.k"),
+        ("TRUNCATE u1", "UPDATE p SET v = (SELECT max(x.v) FROM x LEFT JOIN u ON u.k = x.v)"),
+    ] {
+        run_pair_free(by_functions, ddl, query);
+    }
+    for (ddl, query) in [
+        ("TRUNCATE u1", "SELECT p.v, (SELECT max(r.v) FROM r WHERE r.v = u.v) FROM p LEFT JOIN u ON u.k = p.k"),
+        ("TRUNCATE u1", "SELECT j.d FROM (p LEFT JOIN u ON u.k = p.k) AS j (a, b, c, d)"),
+        ("TRUNCATE x1", "SELECT p.v FROM p LEFT JOIN (SELECT a, v, count(*) FROM x GROUP BY a, v) s ON s.v = p.k"),
+    ] {
+        run_pair_waits(by_functions, ddl, query);
+    }
+}
+
+/// Which joins are useless is asked once for each view or subquery, not once more for each one around it:
+/// the time to plan doubled with every level, also with no partitioned table.
+#[test]
+fn nested_views_with_outer_joins_are_planned_in_time() {
+    const LEVELS: usize = 20;
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE t (id int PRIMARY KEY, x int); INSERT INTO t VALUES (1, 7), (2, 8)").expect("setup");
+    let level = |below: &str| format!("SELECT a.id, b.x FROM {below} a LEFT JOIN t b ON b.id = a.id");
+    let mut subqueries = level("t");
+    c.batch_execute(&format!("CREATE VIEW v1 AS {subqueries}")).expect("v1");
+    for n in 2..=LEVELS {
+        c.batch_execute(&format!("CREATE VIEW v{n} AS {}", level(&format!("v{}", n - 1)))).expect("view");
+        subqueries = level(&format!("({subqueries})"));
+    }
+    let start = std::time::Instant::now();
+    for query in [format!("SELECT x FROM v{LEVELS} ORDER BY id"), format!("{subqueries} ORDER BY id")] {
+        let rows: Vec<i32> = c.query(&query, &[]).expect("query").iter().map(|r| r.get("x")).collect();
+        assert_eq!(rows, [7, 8], "{query}");
+    }
+    // Milliseconds; minutes when it doubles.
+    let took = start.elapsed();
+    assert!(took < std::time::Duration::from_secs(10), "planned in {took:?}");
+}
+
+/// The same for subqueries in the `ON` conditions of each other.
+#[test]
+fn subqueries_nested_in_join_conditions_are_planned_in_time() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE t (id int PRIMARY KEY); INSERT INTO t VALUES (1), (2)").expect("setup");
+    let mut query = "SELECT a.id FROM t a LEFT JOIN t b ON b.id = a.id".to_owned();
+    // Near the deepest a debug build has the stack for.
+    for _ in 0..15 {
+        query = format!("SELECT a.id FROM t a LEFT JOIN t b ON b.id = a.id AND EXISTS ({query})");
+    }
+    let start = std::time::Instant::now();
+    for _ in 0..20 {
+        assert_eq!(ints(&mut c, &format!("{query} ORDER BY 1")), [1, 2]);
+    }
+    // Milliseconds each; half a second and more when it doubles.
+    let took = start.elapsed();
+    assert!(took < std::time::Duration::from_secs(5), "planned in {took:?}");
 }
 
 /// Tables a statement does not name, whose rows it changes or checks.

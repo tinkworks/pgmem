@@ -2492,10 +2492,12 @@ impl Binder<'_> {
                 Ok((if *negated { Expr::Not(Box::new(sub)) } else { sub }, Type::Bool))
             }
             ir::Expr::Subquery(query) => {
+                let _planned_alone = self.marking_no_rows();
                 let Sublink { plan, ty, correlated, names } = self.bind_subquery_column(query, ctx)?;
                 Ok((Expr::Subquery { id: self.fresh_id(), names, plan: Box::new(plan), kind: SubqueryKind::Scalar, correlated }, ty))
             }
             ir::Expr::ArraySubquery(query) => {
+                let _planned_alone = self.marking_no_rows();
                 let Sublink { plan, ty, correlated, names } = self.bind_subquery_column(query, ctx)?;
                 let kind = SubqueryKind::Array;
                 Ok((Expr::Subquery { id: self.fresh_id(), names, plan: Box::new(plan), kind, correlated }, Type::array_of(ty)))

@@ -514,28 +514,46 @@ body.
   `IS TRUE`, and as an operand of `<`, `<=`, `>`, `>=`, `BETWEEN`, `op ANY / ALL` and `IN` with several
   values. By itself, or with `=` or `<>` to a constant, it becomes conditions on its arms.
   Postgres removes a useless outer join before it expands partitions: its nullable side is one table
-  with a unique index on columns the ON condition fixes, and nothing else names that table.
-  `partition_prune/joins/removal.rs` finds these and locks no partition of the table; the join still
-  runs, so an error in its condition is still raised. It keeps the join where it cannot tell: with a
-  subquery outside FROM, a LATERAL item, renamed columns of a join, or a subquery as the nullable
-  side. Like Postgres, it keeps every join in an UPDATE, DELETE, MERGE or a query with FOR UPDATE /
-  SHARE. It does so in all their subqueries, also those Postgres plans by themselves
-  (`SET v = (SELECT ...)`), whose useless joins it removes. (Postgres removes no self-join of a partitioned table.) Both fold immutable built-in functions of
+  with a unique index on columns the ON condition fixes, or a subquery or view that is simple over such
+  a table or groups by those columns, and nothing else names it.
+  A condition `x IN (SELECT ...)` or `x op ANY (SELECT ...)` in that ON, where `x` names only the nullable
+  side, makes that side a join, which stays. pgmem also keeps it for a `VALUES` list, a subquery without
+  FROM and one that names the outer side, where Postgres removes it (an extra wait).
+  `partition_prune/joins/removal.rs` finds these and locks no partition of the table, or of any table in
+  the subquery; the join still runs, so an error in it is still raised. What the query names is
+  collected through its subqueries and LATERAL items (`joins/refs.rs`), and a subquery's columns are
+  those its binding gives (`joins/shape.rs`). A WITH query hides a table or view of its name; what it
+  gives is not looked into, so a join to one, or to a subquery that reads one, stays (an extra wait where
+  Postgres removes it). It also keeps the join where it cannot tell: when a LATERAL
+  item names the table, even if nothing uses that item, and for a computed column of a simple subquery or one of
+  another type family than the column it is compared with. Like Postgres, it keeps every join in an UPDATE,
+  DELETE, MERGE or a query with FOR UPDATE / SHARE, but not in their scalar and `ARRAY` subqueries,
+  which are planned by themselves; it keeps those in a select list's `EXISTS` or `IN` too, and removes
+  those of a WITH query that a query with FOR UPDATE reads, where Postgres keeps them (a missing
+  lock). (Postgres removes no self-join of a partitioned table.) Both fold immutable functions of
   constants (`partition_prune/fold.rs` binds and runs them; `date` to text and the like depend on
-  settings and stay), but pgmem folds no user function, and none in an expression of more than 64
-  parts. A comparison prunes only if it is in the operator family and the collation of the key:
+  settings and stay), but none in an expression of more than 64 parts. A user's function runs on an empty
+  database with the session's settings (`partition_prune/calls.rs`), and again with the statement, so
+  its value counts only when it cannot differ then: a function marked immutable that reads a table, or
+  calls a volatile or a stable built-in function, folds to nothing. So does one that fails: pgmem also binds
+  subqueries that Postgres drops before it plans them (`CASE WHEN $1 > 0 THEN (SELECT ... k = f($1)) END`), so
+  the error is raised only where the statement reaches the call, and not when no row is read. SQL functions of one expression are
+  inlined (`inline_function`), but not in their own bodies, in conditions and in partition keys. A key
+  keeps its functions by their full names, which follow `ALTER FUNCTION` and `ALTER SCHEMA`
+  (`body_moves::rename_functions`), and by OID: it is not pruned when another function has the name. A comparison prunes only if it is in the operator family and the collation of the key:
   a `character(n)` key is not pruned by a `text` value, nor a key by a value with another
   `COLLATE`, and equivalence classes keep their collation. Timestamps are not
   pruned. An expression key is pruned like a column where the
   conditions have the expression as the key does, but for casts of a varchar to text
   (`partition_prune::Keys`), unless a function or
-  type in it shares its name with a user's: the key is stored by names, which `search_path` could
+  type in it shares its name with another one: the key is stored by names, which `search_path` could
   turn into others, so such a level is not pruned (`same_on_every_path`). An immutable
   expression of one table's columns is a member of equivalence classes like a column
   (`a.x + 1 = b.y`), so constants pass through it. Not through the equality of a `FULL JOIN` when the expression is
   not strict: PostgreSQL 18 loses rows there (`a FULL JOIN b ON coalesce(a.x, 1) = b.y WHERE
   coalesce(coalesce(a.x, 1), b.y) = 1` leaves out a `b` row of `y = 1` without a match), and
-  pgmem returns them. So a statement that Postgres prunes by those means waits for DDL on a
+  pgmem returns them. A condition prunes only the tables of its own query: Postgres carries it into
+  subqueries, views and WITH queries (`SELECT * FROM view WHERE k = 1`), and pgmem does not. So a statement that Postgres prunes by those means waits for DDL on a
   partition it cannot read (a known difference, #414); a wait on a partition the statement
   can read is right and pinned.
   Lock levels (`alter_action_level`) follow `AlterTableGetLockLevel` of

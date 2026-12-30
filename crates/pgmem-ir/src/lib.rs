@@ -2672,7 +2672,12 @@ impl Expr {
     /// children are visited).
     pub fn walk_mut(&mut self, f: &mut dyn FnMut(&mut Expr)) {
         f(self);
-        let each = |items: &mut [Expr], f: &mut dyn FnMut(&mut Expr)| items.iter_mut().for_each(|e| e.walk_mut(f));
+        self.children_mut(&mut |e| e.walk_mut(f));
+    }
+
+    /// Calls `f` on each expression directly below this one (not in subqueries).
+    pub fn children_mut(&mut self, f: &mut dyn FnMut(&mut Expr)) {
+        let each = |items: &mut [Expr], f: &mut dyn FnMut(&mut Expr)| items.iter_mut().for_each(f);
         match self {
             Expr::Literal(_) | Expr::Column(_) | Expr::Param(_) | Expr::TypedString { .. } | Expr::Default => {}
             Expr::Exists { .. } | Expr::Subquery(_) | Expr::ArraySubquery(_) => {}
@@ -2682,70 +2687,70 @@ impl Expr {
             | Expr::IsBool { expr, .. }
             | Expr::Cast { expr, .. }
             | Expr::Collate { expr, .. }
-            | Expr::InSubquery { expr, .. } => expr.walk_mut(f),
+            | Expr::InSubquery { expr, .. } => f(expr),
             Expr::Binary { left, right, .. }
             | Expr::And(left, right)
             | Expr::Or(left, right)
             | Expr::IsDistinctFrom { left, right, .. } => {
-                left.walk_mut(f);
-                right.walk_mut(f);
+                f(left);
+                f(right);
             }
             Expr::AtTimeZone { expr, zone } => {
-                expr.walk_mut(f);
-                zone.walk_mut(f);
+                f(expr);
+                f(zone);
             }
-            Expr::FieldAccess { expr, .. } => expr.walk_mut(f),
+            Expr::FieldAccess { expr, .. } => f(expr),
             Expr::Between { expr, low, high, .. } => {
-                expr.walk_mut(f);
-                low.walk_mut(f);
-                high.walk_mut(f);
+                f(expr);
+                f(low);
+                f(high);
             }
             Expr::InList { expr, list, .. } => {
-                expr.walk_mut(f);
+                f(expr);
                 each(list, f);
             }
             Expr::AnyAll { left, right, .. } => {
-                left.walk_mut(f);
+                f(left);
                 if let AnyAllRight::Array(a) = right {
-                    a.walk_mut(f);
+                    f(a);
                 }
             }
             Expr::Like { expr, pattern, escape, .. } | Expr::SimilarTo { expr, pattern, escape, .. } => {
-                expr.walk_mut(f);
-                pattern.walk_mut(f);
+                f(expr);
+                f(pattern);
                 if let Some(e) = escape {
-                    e.walk_mut(f);
+                    f(e);
                 }
             }
             Expr::Case { operand, whens, else_result } => {
                 if let Some(o) = operand {
-                    o.walk_mut(f);
+                    f(o);
                 }
                 for (w, t) in whens {
-                    w.walk_mut(f);
-                    t.walk_mut(f);
+                    f(w);
+                    f(t);
                 }
                 if let Some(e) = else_result {
-                    e.walk_mut(f);
+                    f(e);
                 }
             }
             Expr::Function(call) => {
                 each(&mut call.args, f);
                 if let Some(fl) = &mut call.filter {
-                    fl.walk_mut(f);
+                    f(fl);
                 }
             }
             Expr::Array(items) | Expr::Row(items) => each(items, f),
             Expr::Subscript { expr, index, .. } => {
-                expr.walk_mut(f);
+                f(expr);
                 match index {
-                    Subscript::Index(i) => i.walk_mut(f),
+                    Subscript::Index(i) => f(i),
                     Subscript::Slice { lower, upper } => {
                         if let Some(l) = lower {
-                            l.walk_mut(f);
+                            f(l);
                         }
                         if let Some(u) = upper {
-                            u.walk_mut(f);
+                            f(u);
                         }
                     }
                 }

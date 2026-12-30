@@ -22,14 +22,18 @@
 //! in the key, and a value of another type than the key's operators take (a text for a `character`
 //! key, a numeric for an integer one).
 
+mod calls;
 mod casts;
 mod fold;
 mod joins;
 mod multi;
 mod steps;
 
+pub(crate) use calls::{Calls, Memo, called, check_call, check_query};
+pub(crate) use steps::Fold;
+
 use crate::partition::KeyOrder;
-use pgmem_catalog::{Catalog, ColumnDef, PartitionKey, PartitionKeyPart, TableDef};
+use pgmem_catalog::{Catalog, ColumnDef, PartitionKeyPart, TableDef};
 use pgmem_ir::{self as ir, Expr, Literal};
 use pgmem_types::{SqlResult, Type, Value};
 use std::borrow::Cow;
@@ -67,30 +71,16 @@ impl PruneHint {
 
     /// The hints of the tables a FROM list reads, with its WHERE clause `selection`, as
     /// PostgreSQL's planner gathers each one's `baserestrictinfo` (`joins`).
-    /// `params`: the values bound for this execution (empty: none, or a generic plan), `types` the
-    /// parameters' types.
-    pub(crate) fn for_from(
-        catalog: &Catalog,
-        from: &[ir::TableRef],
-        selection: Option<&Expr>,
-        params: &[Value],
-        types: &[Type],
-    ) -> Vec<PruneHint> {
-        joins::for_from(from, selection, None, None, &|n| columns_of(catalog, n), steps::Fold { catalog, params, types })
+    pub(crate) fn for_from(from: &[ir::TableRef], selection: Option<&Expr>, fold: Fold) -> Vec<PruneHint> {
+        joins::for_from(from, selection, None, None, &[], &|n| columns_of(fold.catalog, n), fold)
     }
 
     /// [`PruneHint::for_from`] of a whole query, ordered by `order_by`: the outer joins that change
-    /// nothing in its result are removed, as the planner removes them.
-    pub(crate) fn for_select(
-        catalog: &Catalog,
-        s: &ir::Select,
-        order_by: &[ir::OrderByExpr],
-        params: &[Value],
-        types: &[Type],
-    ) -> Vec<PruneHint> {
-        let uses = joins::Uses::of(s, order_by);
-        let fold = steps::Fold { catalog, params, types };
-        joins::for_from(&s.from, s.selection.as_ref(), None, uses.as_ref(), &|n| columns_of(catalog, n), fold)
+    /// nothing in its result are removed, as the planner removes them. `ctes`: the WITH queries it can
+    /// name.
+    pub(crate) fn for_select(s: &ir::Select, order_by: &[ir::OrderByExpr], ctes: &[String], fold: Fold) -> Vec<PruneHint> {
+        let uses = joins::Uses::of(s, order_by, ctes, fold);
+        joins::for_from(&s.from, s.selection.as_ref(), None, uses.as_ref(), ctes, &|n| columns_of(fold.catalog, n), fold)
     }
 
     /// Whether the hint is for the relation read as `qualifier`.
@@ -212,27 +202,20 @@ pub(super) fn typed_constant(ty: &Type, e: &Expr, params: &[Value]) -> Option<Va
 
 /// The partitions below `table` that rows satisfying the hint can be in, depth first like
 /// `Catalog::partition_descendants`. A partitioned table the hint does not pin down
-/// contributes all its partitions. `params`: the values bound to the statement's parameters
-/// (empty when they are not known before it runs), `types` their types.
-pub(crate) fn reachable(
-    catalog: &Catalog,
-    table: &TableDef,
-    hint: &PruneHint,
-    params: &[Value],
-    types: &[Type],
-) -> SqlResult<Vec<Arc<TableDef>>> {
+/// contributes all its partitions.
+pub(crate) fn reachable(table: &TableDef, hint: &PruneHint, fold: Fold) -> SqlResult<Vec<Arc<TableDef>>> {
     let mut out = Vec::new();
     if hint.removed {
         return Ok(out);
     }
-    let bound = (hint.qualifier.as_str(), &hint.selection, steps::Fold { catalog, params, types });
-    descend(catalog, table, bound, &[], &mut out)?;
+    let bound = (hint.qualifier.as_str(), &hint.selection, fold);
+    descend(fold.catalog, table, bound, &[], &mut out)?;
     Ok(out)
 }
 
 /// The qualifier the statement reads the table as, its WHERE clause and what folds its constants,
 /// for `steps`.
-type Bound<'a> = (&'a str, &'a Expr, steps::Fold<'a>);
+type Bound<'a> = (&'a str, &'a Expr, Fold<'a>);
 
 /// The key of one level as columns, and the conditions on them. An expression of the key is a column
 /// of its own here, which stands in the conditions wherever they have that expression as written
@@ -242,10 +225,12 @@ struct Keys<'a> {
     selection: Cow<'a, Expr>,
 }
 
-/// Whether an expression means the same whatever the session's `search_path` is. A key keeps the
+/// Whether an expression of a key means the same whatever the session's `search_path` is, `functions`
+/// being the user functions it was created with (and those of inlined bodies). A key keeps the
 /// functions and types it was created with, but is stored here by their names, as written: one that a
-/// user function or type has too may be another in a condition, or not be found.
-fn same_on_every_path(catalog: &Catalog, e: &Expr) -> bool {
+/// user function or type has too may be another in a condition, or not be found. A user function
+/// that alone has its name is that one everywhere.
+fn same_on_every_path(catalog: &Catalog, functions: &[pgmem_catalog::Oid], e: &Expr) -> bool {
     let builtin_schema = |s: Option<&str>| s.is_none_or(|s| s == pgmem_catalog::PG_CATALOG);
     let builtin_type = |t: &ir::TypeName| {
         builtin_schema(t.schema.as_deref()) && Type::from_sql_name(&t.name).is_some() && !catalog.types().any(|u| u.name == t.name)
@@ -256,7 +241,9 @@ fn same_on_every_path(catalog: &Catalog, e: &Expr) -> bool {
             Expr::Column(_) | Expr::Literal(_) | Expr::Unary { .. } | Expr::Binary { .. } => true,
             Expr::And(..) | Expr::Or(..) | Expr::Not(_) | Expr::IsNull { .. } | Expr::Case { .. } => true,
             Expr::Cast { ty, .. } | Expr::TypedString { ty, .. } => builtin_type(ty),
-            Expr::Function(f) => builtin_schema(f.name.schema()) && !catalog.functions().any(|u| u.name == f.name.base()),
+            Expr::Function(f) if builtin_schema(f.name.schema()) && !catalog.functions().any(|u| u.name == f.name.base()) => true,
+            // Another one may have the name of the function the key was created with.
+            Expr::Function(f) => calls::known(catalog, &f.name).is_some_and(|u| functions.contains(&u.oid) && u.volatility == 'i'),
             // Of the key as a whole (`k COLLATE "C"`): it orders the bounds, and a condition with it
             // compares in that order.
             Expr::Collate { collation, .. } => {
@@ -317,15 +304,19 @@ impl<'a> Keys<'a> {
     fn of(
         catalog: &Catalog,
         parent: &'a TableDef,
-        key: &PartitionKey,
+        key: &pgmem_catalog::PartitionKey,
         qualifier: &str,
         selection: &'a Expr,
     ) -> SqlResult<Option<Keys<'a>>> {
-        if key.parts.iter().any(|p| matches!(p, PartitionKeyPart::Expr(e) if !same_on_every_path(catalog, e))) {
+        let expressions = || key.parts.iter().filter_map(|p| if let PartitionKeyPart::Expr(e) = p { Some(e) } else { None });
+        if expressions().any(|e| !same_on_every_path(catalog, &key.functions, e)) {
             return Ok(None);
         }
         let binder = crate::bind::Binder::new(catalog, &[]);
         let mut keys = Keys { cols: Vec::new(), selection: Cow::Borrowed(selection) };
+        if expressions().any(|e| calls::names_user_function(catalog, e)) {
+            calls::qualify_calls(catalog, keys.selection.to_mut());
+        }
         let cols = parent.columns.iter().filter(|c| !c.dropped).map(|c| (qualifier, c.name.as_str(), &c.ty, c.typmod)).collect();
         let settled = casts::Casts { catalog, cols };
         let mut casts = key.parts.iter().any(|p| matches!(p, PartitionKeyPart::Expr(_)));
@@ -441,14 +432,9 @@ impl<'a> Keys<'a> {
 
 /// The partitions of one level `parent` that rows satisfying `selection` can be in (None: it
 /// is not pruned).
-fn level_reached(
-    catalog: &Catalog,
-    parent: &TableDef,
-    qualifier: &str,
-    selection: &Expr,
-    fold: steps::Fold,
-) -> SqlResult<Option<Vec<usize>>> {
-    let Some(key) = catalog.partition_key(parent.oid) else { return Ok(None) };
+fn level_reached(catalog: &Catalog, parent: &TableDef, qualifier: &str, selection: &Expr, fold: Fold) -> SqlResult<Option<Vec<usize>>> {
+    let Some(key) = calls::level_key(fold, parent) else { return Ok(None) };
+    let key = &*key;
     let parts = catalog.partitions(parent.oid);
     let bounds: Vec<&pgmem_catalog::PartitionBound> = parts.iter().map(|(_, of)| &of.bound).collect();
     let Some(keys) = Keys::of(catalog, parent, key, qualifier, selection)? else { return Ok(None) };
@@ -468,14 +454,7 @@ fn level_reached(
 /// row of it satisfies `clause` (negated when `neg`). An ancestor's pruning that leaves the
 /// partition out proves it, as the btree and strictness rules of predtest do for the bounds;
 /// and `op ANY` of an empty array is an OR of no arms, which refutes anything.
-fn refutes(
-    catalog: &Catalog,
-    ancestors: &[(&TableDef, usize)],
-    qualifier: &str,
-    clause: &Expr,
-    neg: bool,
-    fold: steps::Fold,
-) -> SqlResult<bool> {
+fn refutes(catalog: &Catalog, ancestors: &[(&TableDef, usize)], qualifier: &str, clause: &Expr, neg: bool, fold: Fold) -> SqlResult<bool> {
     if empty_or(clause, neg, fold.params) {
         return Ok(true);
     }
@@ -532,8 +511,9 @@ fn descend(
     ancestors: &[(&TableDef, usize)],
     out: &mut Vec<Arc<TableDef>>,
 ) -> SqlResult<()> {
-    let Some(key) = catalog.partition_key(parent.oid) else { return Ok(()) };
     let (qualifier, selection, fold) = bound;
+    let Some(key) = calls::level_key(fold, parent) else { return Ok(()) };
+    let key = &*key;
     let parts = catalog.partitions(parent.oid);
     let bounds: Vec<&pgmem_catalog::PartitionBound> = parts.iter().map(|(_, of)| &of.bound).collect();
     let Some(keys) = Keys::of(catalog, parent, key, qualifier, selection)? else {
@@ -586,19 +566,16 @@ fn descend(
 /// moves a row to another partition locks that partition when it routes the row there, as
 /// `ExecFindPartition` does.
 pub(crate) fn dml_hints(
-    catalog: &Catalog,
     table: &ir::ObjectName,
     alias: Option<&str>,
     from: &[ir::TableRef],
     selection: Option<&Expr>,
-    params: &[Value],
-    types: &[Type],
+    fold: Fold,
 ) -> (Option<PruneHint>, Vec<PruneHint>) {
     let alias = alias.map(|a| ir::TableAlias { name: a.to_owned(), columns: Vec::new(), column_types: Vec::new() });
     let qualifier = alias.as_ref().map_or_else(|| table.base().to_owned(), |a| a.name.clone());
     let target = ir::TableRef::Table { name: table.clone(), alias, only: false, sample: None };
-    let mut hints =
-        joins::for_from(from, selection, Some(&target), None, &|n| columns_of(catalog, n), steps::Fold { catalog, params, types });
+    let mut hints = joins::for_from(from, selection, Some(&target), None, &[], &|n| columns_of(fold.catalog, n), fold);
     let own = hints.iter().position(|h| h.qualifier == qualifier).map(|i| hints.remove(i));
     (own, hints)
 }
@@ -613,7 +590,7 @@ pub(crate) fn dml_leaves(
 ) -> SqlResult<Vec<Arc<TableDef>>> {
     let leaves = catalog.partition_leaves(root.oid);
     let Some(hint) = hint else { return Ok(leaves) };
-    let open = reachable(catalog, root, hint, binder.bound_params(), &binder.params.borrow())?;
+    let open = reachable(root, hint, Fold { catalog, ..binder.fold(&binder.params.borrow()) })?;
     if !binder.prunes() {
         return Ok(leaves);
     }

@@ -1258,13 +1258,13 @@ const SHAPES: Fixture = Fixture {
 /// bound to the parameters, separated by `;`.
 const SHAPE_STATEMENTS: &str = include_str!("partition_locks_shapes.sql");
 
-/// The statements of a list: one per line, ` | ` then the values bound to its parameters.
+/// The statements of a list: one per line, ` | ` then the values bound to its parameters (`\N`: NULL).
 fn listed_statements(list: &str) -> Vec<Stmt> {
     list.lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with("--"))
         .map(|l| match l.rsplit_once(" | ") {
-            Some((sql, ps)) => Stmt { sql: sql.to_owned(), params: ps.split(';').map(|p| Some(p.to_owned())).collect() },
+            Some((sql, ps)) => Stmt { sql: sql.to_owned(), params: ps.split(';').map(|p| (p != "\\N").then(|| p.to_owned())).collect() },
             None => Stmt { sql: l.to_owned(), params: Vec::new() },
         })
         .collect()
@@ -1602,6 +1602,41 @@ const EXPRESSIONS: Fixture = Fixture {
 #[test]
 fn partition_locks_match_postgres_on_expressions_and_removed_joins() {
     differential(&EXPRESSIONS, &listed_statements(include_str!("partition_locks_expressions.sql")));
+}
+
+/// Tables partitioned by user functions (`n`, `m`, `ak`, `vc`, `mix`, `ho`) and by columns, the functions,
+/// and views.
+const FUNCTIONS: Fixture = Fixture {
+    name: "functions",
+    setup: include_str!("partition_locks_functions.setup.sql"),
+    leaves: &[
+        ("i1", "i"),
+        ("id", "i"),
+        ("u1", "u"),
+        ("ud", "u"),
+        ("n1", "n"),
+        ("nd", "n"),
+        ("m1", "m"),
+        ("md", "m"),
+        ("ak0", "ak"),
+        ("ak1", "ak"),
+        ("akd", "ak"),
+        ("vc1", "vc"),
+        ("vcd", "vc"),
+        ("d1", "d"),
+        ("dd", "d"),
+        ("mx1", "mix"),
+        ("mx2", "mix"),
+        ("ho0", "ho"),
+        ("ho1", "ho"),
+    ],
+    snapshot: include_str!("partition_locks_functions.pg18.txt"),
+    path: concat!(env!("CARGO_MANIFEST_DIR"), "/tests/it/partition_locks_functions.pg18.txt"),
+};
+
+#[test]
+fn partition_locks_match_postgres_on_user_functions_and_removed_subqueries() {
+    differential(&FUNCTIONS, &listed_statements(include_str!("partition_locks_functions.sql")));
 }
 
 /// The generated joins' tables: `t` by list with a NULL partition, `u` by range, `s` by list

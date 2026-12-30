@@ -364,6 +364,12 @@ impl Casts<'_> {
                         name => self.place_all(&mut args, |t| Self::arguments(name, t)),
                     }
                 }
+                Expr::Function(f) => {
+                    if let Some(def) = super::calls::known(self.catalog, &f.name) {
+                        let mut args: Vec<&mut Expr> = f.args.iter_mut().collect();
+                        self.place_all(&mut args, |_| def.input_types().into_iter().map(Some).collect());
+                    }
+                }
                 _ => {}
             }
         });

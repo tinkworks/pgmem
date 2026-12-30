@@ -15,7 +15,7 @@ use crate::session::{QueryResult, SessionEnv};
 use crate::stored_names::child_target;
 use crate::triggers::{self, Event, routed};
 use pgmem_catalog::{
-    Catalog, ColumnDef, ConstraintKind, IndexDef, Inherited, PartitionBound, PartitionKey, PartitionKeyPart, PartitionOf,
+    Catalog, ColumnDef, ConstraintKind, FunctionDef, IndexDef, Inherited, PartitionBound, PartitionKey, PartitionKeyPart, PartitionOf,
     PartitionStrategy, RangeDatum, Relation, TableDef, TriggerTiming,
 };
 use pgmem_ir::{self as ir, Statement};
@@ -47,6 +47,24 @@ fn bind_key_expr(b: &Binder, table: &TableDef, e: &ir::Expr) -> SqlResult<(crate
     b.bind_expr(e, &Ctx::new(&level))
 }
 
+/// Gives the user functions that key expression `e` of `table` calls the names `name` has for them.
+fn name_functions(b: &Binder, table: &TableDef, e: &mut ir::Expr, mut name: impl FnMut(&FunctionDef) -> Option<ir::ObjectName>) {
+    e.walk_mut(&mut |x| {
+        if !matches!(x, ir::Expr::Function(_)) {
+            return;
+        }
+        let new = match bind_key_expr(b, table, x) {
+            Ok((crate::plan::Expr::Call { func, args }, _)) => {
+                crate::partition_prune::called(b.catalog, &func, &args).and_then(|f| name(f))
+            }
+            _ => None,
+        };
+        if let (ir::Expr::Function(call), Some(new)) = (x, new) {
+            call.name = new;
+        }
+    });
+}
+
 /// `PARTITION BY strategy (keys)` for `table`.
 pub(crate) fn bind_key(b: &Binder, table: &TableDef, spec: &ir::PartitionSpec) -> SqlResult<PartitionKey> {
     let strategy = match spec.strategy.as_str() {
@@ -57,7 +75,7 @@ pub(crate) fn bind_key(b: &Binder, table: &TableDef, spec: &ir::PartitionSpec) -
     if strategy == PartitionStrategy::List && spec.keys.len() > 1 {
         return Err(bad_definition("cannot use \"list\" partition strategy with more than one column"));
     }
-    let mut parts = Vec::new();
+    let (mut parts, mut functions) = (Vec::new(), Vec::new());
     for e in &spec.keys {
         match e {
             ir::Expr::Column(names) if names.len() == 1 => {
@@ -69,11 +87,16 @@ pub(crate) fn bind_key(b: &Binder, table: &TableDef, spec: &ir::PartitionSpec) -
             }
             other => {
                 bind_key_expr(b, table, other)?;
-                parts.push(PartitionKeyPart::Expr(other.clone()));
+                let mut e = other.clone();
+                name_functions(b, table, &mut e, |f| {
+                    functions.push(f.oid);
+                    Some(ir::ObjectName(vec![f.schema.clone(), f.name.clone()]))
+                });
+                parts.push(PartitionKeyPart::Expr(e));
             }
         }
     }
-    let key = PartitionKey { strategy, parts };
+    let key = PartitionKey { strategy, parts, functions };
     if strategy == PartitionStrategy::Hash {
         for t in key_types(b, table, &key)? {
             if hash_value(&Value::Null, &t).is_none() && !hashable(&t) {
@@ -1570,13 +1593,11 @@ pub(crate) fn exec_update(
     }
     // The partitions the WHERE clause rules out are neither read nor locked (DESIGN.md).
     let (hint, _) = crate::partition_prune::dml_hints(
-        txn.catalog(),
         &u.table,
         u.alias.as_deref(),
         &u.from,
         u.selection.as_ref(),
-        binder.bound_params(),
-        &binder.params.borrow(),
+        crate::partition_prune::Fold { catalog: txn.catalog(), ..binder.fold(&binder.params.borrow()) },
     );
     let leaves = crate::partition_prune::dml_leaves(txn.catalog(), root, hint.as_ref(), binder)?;
     binder.lock(root.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
@@ -1824,13 +1845,11 @@ pub(crate) fn exec_delete(
     let alias = d.alias.clone().unwrap_or_else(|| d.table.base().to_owned());
     crate::triggers::root_statement(txn, root, Event::Delete, TriggerTiming::Before, None, env, state)?;
     let (hint, _) = crate::partition_prune::dml_hints(
-        txn.catalog(),
         &d.table,
         d.alias.as_deref(),
         &d.using,
         d.selection.as_ref(),
-        binder.bound_params(),
-        &binder.params.borrow(),
+        crate::partition_prune::Fold { catalog: txn.catalog(), ..binder.fold(&binder.params.borrow()) },
     );
     binder.lock(root.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
     let results = after_triggers::on_leaves(state, root, || {
