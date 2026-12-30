@@ -985,6 +985,81 @@ fn a_table_made_from_a_constant_case_keeps_the_length_or_precision_of_the_result
     }
 }
 
+/// #683: a missing `ELSE` is an untyped `NULL`, and a comparison with a bare `NULL` is a null test.
+#[test]
+fn definitions_print_a_missing_else_and_a_distinct_null_without_the_column_type() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TYPE mood AS ENUM ('ok', 'sad');
+         CREATE TYPE pair AS (a int, b mood);
+         CREATE DOMAIN whole AS int;
+         CREATE DOMAIN checked AS pair;
+         CREATE TABLE u (id int, m mood, p pair, i whole, d checked);",
+    )
+    .expect("schema");
+    for (expr, want) in [
+        ("CASE WHEN true THEN i END", "CASE WHEN true THEN (i)::integer ELSE NULL::integer END"),
+        ("CASE WHEN true THEN d END", "CASE WHEN true THEN (d)::pair ELSE NULL::pair END"),
+        ("CASE WHEN true THEN i ELSE NULL END", "CASE WHEN true THEN (i)::integer ELSE NULL::integer END"),
+        ("CASE WHEN true THEN i ELSE i END", "CASE WHEN true THEN i ELSE i END"),
+        ("CASE WHEN true THEN NULL END", "CASE WHEN true THEN NULL::text ELSE NULL::text END"),
+        ("m IS DISTINCT FROM NULL", "(m IS NOT NULL)"),
+        ("m IS NOT DISTINCT FROM NULL", "(m IS NULL)"),
+        ("NULL IS DISTINCT FROM m", "(m IS NOT NULL)"),
+        ("m IS DISTINCT FROM (NULL)", "(m IS NOT NULL)"),
+        ("i IS DISTINCT FROM NULL", "(i IS NOT NULL)"),
+        ("NOT m IS DISTINCT FROM NULL", "(NOT (m IS NOT NULL))"),
+        ("m IS DISTINCT FROM NULL::mood", "(m IS DISTINCT FROM NULL::mood)"),
+        // A null test of a composite value would test its fields.
+        ("p IS DISTINCT FROM NULL", "(p IS DISTINCT FROM NULL)"),
+        ("NULL IS NOT DISTINCT FROM p", "(p IS NOT DISTINCT FROM NULL)"),
+        ("d IS DISTINCT FROM NULL", "(d IS DISTINCT FROM NULL)"),
+        ("u IS DISTINCT FROM NULL", "(u.* IS DISTINCT FROM NULL)"),
+        ("ROW(id, m) IS DISTINCT FROM NULL", "(ROW(id, m) IS DISTINCT FROM NULL)"),
+        ("p IS NOT NULL", "(p IS NOT NULL)"),
+        ("(m, id) IS DISTINCT FROM (NULL, 1)", "((m IS DISTINCT FROM NULL::mood) OR (id IS DISTINCT FROM 1))"),
+    ] {
+        c.batch_execute(&format!("CREATE VIEW v AS SELECT {expr} AS x FROM u")).expect(expr);
+        let sql = "SELECT regexp_replace(pg_get_viewdef('v'::regclass), '\\s+', ' ', 'g')";
+        let printed: String = c.query_one(sql, &[]).expect("pg_get_viewdef").get(0);
+        assert_eq!(printed, format!(" SELECT {want} AS x FROM u;"), "{expr}");
+        c.batch_execute("DROP VIEW v").expect("drop");
+    }
+}
+
+/// Without an `ELSE`, a `CASE` over a domain has the domain's base type, in the view as in its definition.
+#[test]
+fn a_view_of_a_case_without_else_over_a_domain_is_replaced_by_its_own_definition() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TYPE mood AS ENUM ('ok', 'sad');
+         CREATE DOMAIN whole AS int CHECK (VALUE > 0);
+         CREATE DOMAIN feeling AS mood;
+         CREATE DOMAIN short AS varchar(5);
+         CREATE TABLE u (i whole, f feeling, s short);
+         INSERT INTO u VALUES (1, 'ok', 'abc');",
+    )
+    .expect("schema");
+    for (expr, want) in [
+        ("CASE WHEN true THEN i END", "integer"),
+        ("CASE i WHEN 1 THEN i WHEN 2 THEN i END", "integer"),
+        ("CASE WHEN true THEN f END", "mood"),
+        ("CASE WHEN true THEN s END", "character varying"),
+        ("CASE WHEN true THEN i ELSE NULL END", "integer"),
+        ("CASE WHEN true THEN i ELSE i END", "whole"),
+    ] {
+        c.batch_execute(&format!("CREATE VIEW v AS SELECT {expr} AS x FROM u")).expect(expr);
+        let column = "SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'v'::regclass AND attname = 'x'";
+        let ty: String = c.query_one(column, &[]).expect("type of x").get(0);
+        assert_eq!(ty, want, "{expr}");
+        let printed: String = c.query_one("SELECT pg_get_viewdef('v'::regclass)", &[]).expect("pg_get_viewdef").get(0);
+        c.batch_execute(&format!("CREATE OR REPLACE VIEW v AS {printed}")).expect(&printed);
+        let ty: String = c.query_one(column, &[]).expect("type of x").get(0);
+        assert_eq!(ty, want, "{expr}, printed as {printed}");
+        c.batch_execute("DROP VIEW v").expect("drop");
+    }
+}
+
 /// A FROM clause with a NATURAL JOIN is analyzed twice for its text, the subqueries in it once: the time does not
 /// double with each level (#687).
 #[test]

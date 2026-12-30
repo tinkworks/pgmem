@@ -533,10 +533,15 @@ impl<'a> Printer<'a> {
 
     fn expr2(&mut self, n: &Node) {
         match n {
-            Node::NullTest { arg, negated } => {
+            Node::NullTest { arg, negated, whole } => {
                 self.open();
                 self.paren(arg, true, n, true);
-                self.push(if *negated { " IS NOT NULL" } else { " IS NULL" });
+                self.push(match (whole, negated) {
+                    (false, true) => " IS NOT NULL",
+                    (false, false) => " IS NULL",
+                    (true, true) => " IS DISTINCT FROM NULL",
+                    (true, false) => " IS NOT DISTINCT FROM NULL",
+                });
                 self.close();
             }
             Node::BoolTest { arg, test } => {

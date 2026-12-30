@@ -339,18 +339,6 @@ fn views_depend_on_the_types_of_untyped_constants() {
         ("SELECT 1 AS x FROM u WHERE m = m", &[]),
         ("SELECT 1 AS x FROM u WHERE m IS NULL", &[]),
         ("SELECT m::text AS x FROM (SELECT m FROM u UNION ALL SELECT m FROM u) s", &[]),
-    ];
-    for (query, want) in cases {
-        c.batch_execute(&format!("CREATE VIEW v AS {query}")).expect(query);
-        assert_eq!(sorted_rows(&mut c, TYPES).concat(), *want, "{query}");
-        // The view made again from its own definition has the same dependencies.
-        let printed = rows(&mut c, "SELECT pg_get_viewdef('v'::regclass)").concat().concat();
-        c.batch_execute(&format!("DROP VIEW v; CREATE VIEW v AS {printed}")).expect(&printed);
-        assert_eq!(sorted_rows(&mut c, TYPES).concat(), *want, "{query}, printed as {printed}");
-        c.batch_execute("DROP VIEW v").expect("drop");
-    }
-    // Not made again from their definitions, which pgmem prints with a cast that PostgreSQL doesn't have.
-    let created: &[(&str, &[&str])] = &[
         // The missing `ELSE` is a `NULL` of the domain's base type.
         ("SELECT (CASE WHEN id = 1 THEN d END)::text AS x FROM u", &["mood"]),
         ("SELECT (CASE WHEN id = 1 THEN i END)::text AS x FROM u", &[]),
@@ -361,9 +349,13 @@ fn views_depend_on_the_types_of_untyped_constants() {
         ("SELECT 1 AS x FROM u WHERE m IS DISTINCT FROM (NULL)", &[]),
         ("SELECT 1 AS x FROM u WHERE ms IS DISTINCT FROM NULL", &[]),
     ];
-    for (query, want) in created {
+    for (query, want) in cases {
         c.batch_execute(&format!("CREATE VIEW v AS {query}")).expect(query);
         assert_eq!(sorted_rows(&mut c, TYPES).concat(), *want, "{query}");
+        // The view made again from its own definition has the same dependencies.
+        let printed = rows(&mut c, "SELECT pg_get_viewdef('v'::regclass)").concat().concat();
+        c.batch_execute(&format!("DROP VIEW v; CREATE VIEW v AS {printed}")).expect(&printed);
+        assert_eq!(sorted_rows(&mut c, TYPES).concat(), *want, "{query}, printed as {printed}");
         c.batch_execute("DROP VIEW v").expect("drop");
     }
     // Composite values are compared as `record`.
