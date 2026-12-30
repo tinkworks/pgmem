@@ -289,6 +289,12 @@ pub(crate) fn lower_create_table(ct: sq::CreateTable) -> SqlResult<CreateTable> 
         return Err(SqlError::syntax("syntax error at or near \"INHERITS\""));
     }
     let name = object_name(&ct.name)?;
+    if ct.temporary
+        && ct.query.is_none()
+        && let Some(at) = crate::name_start(&ct.name)
+    {
+        crate::note_ref(pgmem_types::ErrorRef::TemporaryTable, at);
+    }
     // `OF type` arrives as a partition of a marked parent (see `rewrite_typed_table`).
     let typed = match &ct.partition_of {
         Some(sq::ObjectName(parts)) => match parts.split_first() {

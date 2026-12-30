@@ -553,3 +553,54 @@ fn stored_calls_of_a_function_found_through_the_search_path() {
         assert_eq!(original(&e), expected, "{sql}");
     }
 }
+
+/// #690: a temporary table in a permanent schema is reported at its name, but not one that a query makes, nor
+/// a view or sequence.
+#[test]
+fn temporary_tables_in_a_permanent_schema_point_at_their_name() {
+    let (_db, mut c) = setup();
+    for (sql, position) in [
+        ("CREATE SCHEMA s CREATE TEMP TABLE t (id int)", Some(35)),
+        ("CREATE SCHEMA s CREATE TABLE t (a int) CREATE TEMP TABLE IF NOT EXISTS s.t (id int)", Some(72)),
+        ("CREATE SCHEMA s CREATE VIEW v AS SELECT * FROM t CREATE TEMP TABLE t (id int)", Some(68)),
+        ("SELECT 1; CREATE TEMP TABLE public.t (id int)", Some(29)),
+        ("CREATE TEMP TABLE public.t AS SELECT 1 AS a", None),
+        ("SELECT 1 AS a INTO TEMP public.t", None),
+        ("CREATE TEMP VIEW public.v AS SELECT 1 AS a", None),
+        ("CREATE SCHEMA s CREATE TEMP SEQUENCE q CREATE TEMP TABLE t (id int)", None),
+        // Inside a block it points into the block's statement, not into the query string.
+        ("DO $$ BEGIN CREATE TEMP TABLE public.t (id int); END $$", None),
+    ] {
+        assert_eq!(simple(&mut c, sql, "42P16"), position, "{sql}");
+    }
+    // The statement fails when it runs, not when it is parsed.
+    let sql = "CREATE TEMP TABLE public.t (id int)";
+    assert_eq!(original(&expect_code(c.execute(sql, &[]), "42P16")), Some(19));
+}
+
+/// #690: `IF NOT EXISTS` with elements in a `DO` block or function points at the first element, in the query
+/// string as sent, and fails before anything runs.
+#[test]
+fn schema_elements_after_if_not_exists_in_a_body_have_a_position() {
+    let (_db, mut c) = setup();
+    for sql in [
+        "DO $$ BEGIN CREATE SCHEMA IF NOT EXISTS s ^CREATE TABLE t (a int); END $$",
+        "SELECT 1; DO $x$ DECLARE i int; BEGIN IF false THEN CREATE SCHEMA IF NOT EXISTS s\n ^GRANT SELECT ON t TO PUBLIC; END IF; END $x$",
+        "DO $$ BEGIN -- é\n /* é */ FOR i IN 1..3 LOOP CREATE SCHEMA IF NOT EXISTS s /* é */ ^CREATE TABLE t (a int); END LOOP; END $$",
+        // A doubled quote is two characters of the query string.
+        "DO 'BEGIN PERFORM ''é'', ''''''''; CREATE SCHEMA IF NOT EXISTS s ^CREATE TABLE t (a int); END'",
+        "CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql AS $$ BEGIN CREATE SCHEMA IF NOT EXISTS s AUTHORIZATION x ^CREATE VIEW v AS SELECT 1; END $$",
+    ] {
+        let position = u32::try_from(sql.chars().position(|c| c == '^').expect("a mark") + 1).expect("short");
+        assert_eq!(simple(&mut c, &sql.replace('^', ""), "0A000"), Some(position), "{sql}");
+    }
+    // Not where the body as sent differs from its text, or is there twice, or in SQL that a block runs.
+    let block = "DO $$ BEGIN CREATE SCHEMA IF NOT EXISTS s CREATE TABLE t (a int); END $$";
+    for sql in [
+        r"DO E'BEGIN\n CREATE SCHEMA IF NOT EXISTS s CREATE TABLE t (a int); END'",
+        &format!("{block}; {block}"),
+        "DO $$ BEGIN EXECUTE 'CREATE SCHEMA IF NOT EXISTS s CREATE TABLE t (a int)'; END $$",
+    ] {
+        assert_eq!(simple(&mut c, sql, "0A000"), None, "{sql}");
+    }
+}

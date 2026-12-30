@@ -49,6 +49,11 @@ pub fn parse(sql: &str) -> SqlResult<Vec<Statement>> {
     Ok(parse_impl(sql, false)?.into_iter().map(|(s, _)| s).collect())
 }
 
+/// The position in `original` of the token at `position` of `rewritten`, made from it by replacing tokens.
+pub fn position_before_rewrite(original: &str, rewritten: &str, position: u32) -> Option<u32> {
+    Positions::new(original, rewritten).at_offset(position.checked_sub(1)?)
+}
+
 /// Gives a binder error about something in statement number `statement` of `sql` (as
 /// [`parse`] returned them) the position Postgres reports it at, when it names what it is
 /// about (see [`SqlError::about`]). The statement is lowered again, this time noting where
@@ -57,6 +62,12 @@ pub fn parse(sql: &str) -> SqlResult<Vec<Statement>> {
 pub fn locate_error(sql: &str, statement: usize, e: SqlError) -> SqlError {
     if e.position().is_some() || !e.fields().is_some_and(|f| f.subject.is_some()) {
         return e;
+    }
+    if let Some(ErrorRef::Body(body, position)) = e.fields().and_then(|f| f.subject.as_ref()) {
+        return match positions::of_body(sql, body, *position) {
+            Some(p) => e.without_position().with_position(p),
+            None => e.without_position(),
+        };
     }
     if !depth::may_collect(sql) {
         return e;
@@ -1019,6 +1030,12 @@ fn parse_statements(sql: &str) -> Result<Vec<Parsed>, ParserError> {
                         {
                             if matches!(&p.peek_token().token, Token::Word(w) if w.value.eq_ignore_ascii_case("GRANT")) {
                                 elements.push(Parsed::Role(Box::new(roles::schema_element(&mut p)?)));
+                                continue;
+                            }
+                            if funcddl::at_create_trigger(&p)
+                                && let Some(t) = funcddl::try_parse(&mut p)?
+                            {
+                                elements.push(Parsed::FuncDdl(Box::new(t)));
                                 continue;
                             }
                             match typeddl::try_parse(&mut p)? {

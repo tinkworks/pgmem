@@ -56,6 +56,10 @@ pub enum ErrorRef {
     Type(String),
     /// A relation named in a `FOR UPDATE OF` / `FOR SHARE OF` clause.
     LockTarget(String),
+    /// The name of the first temporary table that a `CREATE TABLE` with columns makes.
+    TemporaryTable,
+    /// The position `.1` in the function or `DO` body `.0`, which the statement holds as a literal.
+    Body(String, u32),
     /// The `.1`th (0-based) expression of the `.0`th row of a `VALUES` list.
     ValuesItem(usize, usize),
     /// An expression, by its [`node_key`]: where it starts in the text (an expression's
@@ -102,6 +106,8 @@ impl ErrorRef {
             | ErrorRef::Relation(_)
             | ErrorRef::Type(_)
             | ErrorRef::LockTarget(_)
+            | ErrorRef::TemporaryTable
+            | ErrorRef::Body(..)
             | ErrorRef::ValuesItem(..)
             | ErrorRef::Expr(_)
             | ErrorRef::Subquery(_) => false,

@@ -9,7 +9,7 @@ use crate::functions::Exec;
 use crate::plan::Row;
 use exec::{Interp, Var};
 use pgmem_catalog::{ArgMode, FuncReturn, FunctionDef};
-use pgmem_types::{SqlError, SqlResult, Type, Value, code};
+use pgmem_types::{ErrorRef, SqlError, SqlResult, Type, Value, code};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::tokenizer::{Token, Tokenizer};
 
@@ -35,10 +35,14 @@ fn spread_ranges(src: &str) -> String {
 }
 
 fn parse_src(body: &str) -> SqlResult<parse::Block> {
-    parse::parse_body(&spread_ranges(body))
+    let spread = spread_ranges(body);
+    parse::parse_body(&spread).map_err(|e| match e.position().and_then(|p| pgmem_parse::position_before_rewrite(body, &spread, p)) {
+        Some(p) => e.without_position().about(ErrorRef::Body(body.to_owned(), p)),
+        None => e.without_position(),
+    })
 }
 
-/// Checks a function body parses (`plpgsql_validator`).
+/// Checks a function body parses (`plpgsql_validator`). An error may be about a place in it.
 pub fn parse(body: &str) -> SqlResult<()> {
     parse_src(body).map(|_| ())
 }
@@ -123,11 +127,11 @@ pub fn run_function(def: &FunctionDef, args: &[Value], exec: &mut Exec) -> SqlRe
     }
 }
 
-/// Runs a DO block.
+/// Runs a DO block. Only an error of parsing it is about a place in the statement.
 pub fn run_block(body: &str, exec: &mut Exec) -> SqlResult<()> {
     let block = parse_src(body)?;
     let mut it = Interp::new(exec, Vec::new());
-    it.run_block(&block)?;
+    it.run_block(&block).map_err(SqlError::without_position)?;
     Ok(())
 }
 
