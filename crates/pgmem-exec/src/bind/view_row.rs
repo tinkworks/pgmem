@@ -138,6 +138,7 @@ fn name_input(cols: &mut [ScopeCol], name: &ir::ObjectName, alias: Option<&ir::T
     }
     let qualifier = alias.map_or(name.base(), |a| a.name.as_str());
     cols.iter_mut().for_each(|c| c.qualifier = Some(qualifier.to_owned()));
+    super::select::mark_aliased(cols, alias);
 }
 
 /// Binds what `steps`, outermost first, show of the row of `table`: the base table `root`, or a child of it. None
@@ -193,8 +194,7 @@ fn bind_step(
             ir::SelectItem::Wildcard => scope.star.clone(),
             ir::SelectItem::QualifiedWildcard(q) => scope.qualified_star(q.base()),
             ir::SelectItem::FieldStar(expr) => {
-                let (e, t) = b.bind_expr(expr, &list)?;
-                row.extend(super::expr::expand_fields(b, e, &t)?.into_iter().map(|(field, _, _)| (field, None)));
+                row.extend(b.bind_field_star(expr, &list)?.into_iter().map(|(field, ..)| (field, None)));
                 continue;
             }
             ir::SelectItem::Expr { expr, .. } => {

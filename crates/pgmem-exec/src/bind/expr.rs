@@ -840,8 +840,12 @@ impl Binder<'_> {
                 Ok((Expr::Row { fields, types, type_oid: RECORD_OID, whole: None }, Type::Record))
             }
             ir::Expr::FieldAccess { expr, field } => {
-                let (e, t) = self.bind_expr(expr, ctx)?;
-                self.note_field(&t, field);
+                let ((e, t), row) = self.bind_row(expr, ctx)?;
+                let own = row.map(|r| self.item_field(&r, &t, field)).transpose()?;
+                if own.is_none() {
+                    self.note_field(&t, field);
+                }
+                let field = own.as_deref().unwrap_or(field);
                 self.note_field_collation(&t, field);
                 self.note_attribute(&t, field);
                 let item = whole_row_item(&e);
@@ -1064,7 +1068,12 @@ impl Binder<'_> {
         let level = ctx.levels[n - 1 - depth];
         ctx.note_outer_reference(depth);
         if let Some(i) = level.scope.cols.iter().position(|c| c.whole_item && c.qualifier.as_deref() == Some(name)) {
-            return Ok((self.column_expr(&level.scope, i, depth)?, level.scope.cols[i].ty.clone()));
+            let bound = (self.column_expr(&level.scope, i, depth)?, level.scope.cols[i].ty.clone());
+            if level.scope.cols[i].dropped {
+                let cols: Vec<_> = level.scope.row_of(name).into_iter().map(|i| &level.scope.cols[i]).collect();
+                self.item_row.replace(Some(ItemRow::new(name, bound.1.clone(), &cols)));
+            }
+            return Ok(bound);
         }
         let positions = level.scope.row_of(name);
         let cols: Vec<&super::ScopeCol> = positions.iter().map(|&i| &level.scope.cols[i]).collect();
@@ -1084,6 +1093,7 @@ impl Binder<'_> {
         Ok(match relation {
             Some(relation) => {
                 let oid = crate::catalog_views::rowtype_oid_of(relation);
+                self.item_row.replace(Some(ItemRow::new(name, Type::Composite(oid), &cols)));
                 (Expr::Row { fields, types, type_oid: oid, whole }, Type::Composite(oid))
             }
             None => {
@@ -1100,6 +1110,67 @@ impl Binder<'_> {
                 (Expr::Row { fields, types, type_oid: oid, whole }, Type::Record)
             }
         })
+    }
+
+    /// Binds `e`, whose fields are read, and says which FROM item it is the row of.
+    fn bind_row(&self, e: &ir::Expr, ctx: &Ctx) -> SqlResult<(Bound, Option<ItemRow>)> {
+        self.item_row.take();
+        let mut bound = self.bind_expr(e, ctx)?;
+        // `t::record` is the same row, whose fields still have the item's names.
+        if let (Expr::Row { type_oid, whole: Some(_), .. }, Type::Record) = &bound
+            && let Some(row) = self.item_row.borrow().as_ref().filter(|r| r.ty == Type::Composite(*type_oid))
+        {
+            bound.1 = row.ty.clone();
+        }
+        // Another expression can have such a row as a part.
+        let row = self.item_row.take().filter(|r| r.ty == bound.1 && matches!(uncast(e), ir::Expr::Column(_)));
+        Ok((bound, row))
+    }
+
+    /// What the row type `ty` of the item `row` calls the field that `(item).name` is (`ParseComplexProjection`).
+    /// An item without column aliases calls it `name` too, and [`Self::field_reads`] has it.
+    fn item_field(&self, row: &ItemRow, ty: &Type, name: &str) -> SqlResult<String> {
+        let Type::Composite(oid) = ty.base() else { return Ok(name.to_owned()) };
+        let fields = crate::usertypes::composite_fields(oid);
+        let missing = || SqlError::undefined_column(&format!("{}.{name}", row.item));
+        let Some(cols) = &row.aliased else {
+            self.note_field(ty, name);
+            return if fields.iter().any(|f| f.name == name) { Ok(name.to_owned()) } else { Err(missing()) };
+        };
+        self.note_attribute_use(|u| {
+            u.read.insert(oid);
+        });
+        let mut named = cols.iter().zip(fields).filter(|(c, _)| c.name == name);
+        let (col, field) = named.next().ok_or_else(missing)?;
+        if named.next().is_some() {
+            return Err(SqlError::new(code::AMBIGUOUS_COLUMN, format!("column reference \"{name}\" is ambiguous")));
+        }
+        self.note_read(col);
+        Ok(field.name)
+    }
+
+    /// Binds `(expr).*`: the value, name and type of each field, and what is known of it.
+    pub(super) fn bind_field_star(&self, expr: &ir::Expr, ctx: &Ctx) -> SqlResult<Vec<(Expr, String, Type, Described)>> {
+        let ((e, t), row) = self.bind_row(expr, ctx)?;
+        let item = whole_row_item(&e);
+        let describe = |(e, name, ty): (Expr, String, Type)| {
+            let described = self.describe_field(expr, item.as_deref(), &t, &name, &e, ctx);
+            (e, name, ty, described)
+        };
+        let mut fields: Vec<_> = expand_fields(self, e, &t)?.into_iter().map(describe).collect();
+        if let Some(cols) = row.and_then(|r| r.aliased) {
+            for (field, c) in fields.iter_mut().zip(&cols) {
+                self.note_read(c);
+                field.1.clone_from(&c.name);
+            }
+            // Those added since the query was stored.
+            fields.retain(|(_, name, ..)| !crate::stored_names::is_unseen(name));
+        }
+        if let Some(items) = self.function_items.borrow_mut().as_mut() {
+            let cols = fields.iter().map(|(_, name, ty, _)| super::ScopeCol::new(None, name.clone(), ty.clone()));
+            items.insert(super::expr_key(expr), cols.collect());
+        }
+        Ok(fields)
     }
 
     /// The view whose columns, in order, `cols` are.
@@ -1498,6 +1569,8 @@ impl Binder<'_> {
             return Err(SqlError::cannot_coerce(&et.name(), &t.name()));
         }
         let out = coerce_inner(self, e, &et, &t, typmod, CoercionContext::Explicit, true)?;
+        // A converted row is not the item's any more, also after a cast back: its fields go by their type.
+        self.item_row.borrow_mut().take_if(|row| et != t && ![&et, &t].iter().all(|ty| row.has_type(ty)));
         self.described.set(described.cast(&et, &t, typmod));
         // A cast always produces the target type even when no conversion was needed.
         Ok((if typmod < 0 { merged_column(out, &t, ctx) } else { out }, t))
@@ -2644,6 +2717,37 @@ struct Sublink {
     names: u64,
 }
 
+/// `e` without the casts around it: one of a row to its own type leaves no trace in PostgreSQL.
+pub(crate) fn uncast(mut e: &ir::Expr) -> &ir::Expr {
+    while let ir::Expr::Cast { expr, .. } = e {
+        e = expr;
+    }
+    e
+}
+
+/// A FROM item with a row type.
+#[derive(Debug)]
+pub(super) struct ItemRow {
+    /// Its name.
+    item: String,
+    /// The type of its row.
+    ty: Type,
+    /// Its columns, in the order of the type's fields, if it has a list of column aliases.
+    aliased: Option<Vec<super::ScopeCol>>,
+}
+
+impl ItemRow {
+    fn new(item: &str, ty: Type, cols: &[&super::ScopeCol]) -> ItemRow {
+        let aliased = cols.iter().any(|c| c.aliased).then(|| cols.iter().map(|c| (*c).clone()).collect());
+        ItemRow { item: item.to_owned(), ty, aliased }
+    }
+
+    /// Whether a value of type `ty` can be this row as it is: a cast to `record` converts nothing.
+    fn has_type(&self, ty: &Type) -> bool {
+        *ty == self.ty || *ty == Type::Record
+    }
+}
+
 /// A field of the record type of a builtin function's result.
 fn record_field(name: &str, ty: Type) -> pgmem_types::usertype::Field {
     pgmem_types::usertype::Field { id: 0, name: name.to_owned(), ty, typmod: -1, collation: None, ndims: 0 }
@@ -2716,7 +2820,7 @@ fn record_item(e: Expr, i: usize) -> Bound {
 }
 
 /// `(expr).*`: one (expression, name, type) per field of a composite expression.
-pub fn expand_fields(b: &Binder, e: Expr, t: &Type) -> SqlResult<Vec<(Expr, String, Type)>> {
+fn expand_fields(b: &Binder, e: Expr, t: &Type) -> SqlResult<Vec<(Expr, String, Type)>> {
     let names: Vec<String> = match t {
         Type::Composite(oid) => crate::usertypes::composite_fields(*oid).into_iter().map(|f| f.name).collect(),
         Type::Record => match &e {

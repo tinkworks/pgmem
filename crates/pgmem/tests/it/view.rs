@@ -1074,3 +1074,29 @@ fn the_text_of_nested_natural_joins_takes_no_exponential_time() {
     let text: String = c.query_one("SELECT pg_get_viewdef('nested'::regclass)", &[]).expect("pg_get_viewdef").get(0);
     assert_eq!(text.matches("(id, a, b)").count(), 24, "{text}");
 }
+
+/// `(s).col` and `(s).*` go by the column aliases of the FROM item, also in a stored query whose table then changes (#712).
+#[test]
+fn fields_of_a_row_go_by_the_column_aliases_of_its_item() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE al (k text, p int, o text); INSERT INTO al VALUES ('was k', 1, 'was o')").expect("setup");
+    let row = c.query_one("SELECT (s).o, (s).k, (s).*, (s::al).o FROM al s(o, p, k)", &[]).expect("aliases");
+    let names: Vec<&str> = row.columns().iter().map(|c| c.name()).collect();
+    assert_eq!(names, ["o", "k", "o", "p", "k", "o"]);
+    for (i, value) in [(0, "was k"), (1, "was o"), (2, "was k"), (4, "was o"), (5, "was k")] {
+        assert_eq!(row.get::<_, &str>(i), value, "column {i}");
+    }
+    let e = c.query_one("SELECT (s).k FROM al s(x)", &[]).expect_err("the item calls it x");
+    let e = e.as_db_error().expect("a server error");
+    assert_eq!((e.code().code(), e.message()), ("42703", "column s.k does not exist"));
+
+    c.batch_execute(
+        "CREATE VIEW alv AS SELECT (s).o, (s).k FROM al s(o, p, k);
+         ALTER TABLE al RENAME k TO q; ALTER TABLE al RENAME o TO k; ALTER TABLE al ADD COLUMN o text DEFAULT 'new'",
+    )
+    .expect("a view, and other names for the columns it reads");
+    let row = c.query_one("SELECT o, k FROM alv", &[]).expect("the view");
+    assert_eq!((row.get::<_, &str>(0), row.get::<_, &str>(1)), ("was k", "was o"));
+    let e = c.batch_execute("ALTER TABLE al DROP COLUMN q").expect_err("the view reads it");
+    assert_eq!(e.code().map(|c| c.code()), Some("2BP01"));
+}

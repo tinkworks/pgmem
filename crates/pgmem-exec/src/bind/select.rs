@@ -1,7 +1,7 @@
 //! Query binding: WITH, SELECT, VALUES, set operations, FROM, ORDER BY, LIMIT.
 
 use super::collate::Collation;
-use super::describe::{Computed, Described, Doubt, whole_row_item};
+use super::describe::{Computed, Described, Doubt};
 use super::expr::{common_of, contains_agg, contains_window, output_name};
 use super::{Binder, Clause, CteBinding, Ctx, Level, Scope, ScopeCol, collate};
 use crate::cast::CoercionContext;
@@ -510,15 +510,7 @@ impl Binder<'_> {
                     }
                 }
                 ir::SelectItem::FieldStar(expr) => {
-                    let (e, t) = self.bind_expr(expr, &list_ctx)?;
-                    let item = whole_row_item(&e);
-                    let fields = super::expr::expand_fields(self, e, &t)?;
-                    if let Some(items) = self.function_items.borrow_mut().as_mut() {
-                        let cols = fields.iter().map(|(_, name, ty)| ScopeCol::new(None, name.clone(), ty.clone()));
-                        items.insert(super::expr_key(expr), cols.collect());
-                    }
-                    for (fe, name, ty) in fields {
-                        let described = self.describe_field(expr, item.as_deref(), &t, &name, &fe, &list_ctx);
+                    for (fe, name, ty, described) in self.bind_field_star(expr, &list_ctx)? {
                         exprs.push(fe);
                         let mut col = OutCol::new(name, ty);
                         col.describe(described);
@@ -930,8 +922,9 @@ impl Binder<'_> {
                 let bound = match columns {
                     Some(names) => {
                         // The names of the alias are among them, for the attributes there were.
-                        let alias = alias.as_ref().map(|a| ir::TableAlias { columns: Vec::new(), ..a.clone() });
-                        let (rel, scope, correlated) = self.bind_function_scan(call, alias.as_ref(), *with_ordinality, ctx, left)?;
+                        let item = alias.as_ref().map(|a| ir::TableAlias { columns: Vec::new(), ..a.clone() });
+                        let (rel, mut scope, correlated) = self.bind_function_scan(call, item.as_ref(), *with_ordinality, ctx, left)?;
+                        mark_aliased(&mut scope.cols, alias.as_ref());
                         (rel, crate::stored_names::name_function(scope, names), correlated)
                     }
                     None => self.bind_function_scan(call, alias.as_ref(), *with_ordinality, ctx, left)?,
@@ -1517,6 +1510,7 @@ impl Binder<'_> {
                     }
                     None => alias.map_or(Ok(()), |a| apply_column_aliases(&mut cols, &a.columns, &a.name))?,
                 }
+                mark_aliased(&mut cols, alias);
                 Ok((scan, Scope::from_cols(cols)))
             }
             Some(Relation::View(view)) => {
@@ -1560,6 +1554,7 @@ impl Binder<'_> {
                     Some(names) => crate::stored_names::name_row(&mut cols, &names),
                     None => alias.map_or(Ok(()), |a| apply_column_aliases(&mut cols, &a.columns, &a.name))?,
                 }
+                mark_aliased(&mut cols, alias);
                 let rel = if barrier { Rel::Barrier { input: Box::new(bound.rel) } } else { bound.rel };
                 Ok((rel, Scope::from_cols(cols)))
             }
@@ -1925,6 +1920,12 @@ fn map_columns(e: Expr, f: &mut dyn FnMut(usize) -> SqlResult<Expr>) -> SqlResul
     }
 }
 
+/// Notes in the columns of a FROM item whether its `alias` lists column names ([`ScopeCol::aliased`]).
+pub(super) fn mark_aliased(cols: &mut [ScopeCol], alias: Option<&ir::TableAlias>) {
+    let aliased = alias.is_some_and(|a| !a.columns.is_empty());
+    cols.iter_mut().for_each(|c| c.aliased = aliased);
+}
+
 pub(super) fn apply_column_aliases(cols: &mut [ScopeCol], aliases: &[String], table: &str) -> SqlResult<()> {
     let live: Vec<usize> = cols.iter().enumerate().filter(|(_, c)| !c.dropped && !c.system).map(|(i, _)| i).collect();
     if aliases.len() > live.len() {
@@ -1938,6 +1939,7 @@ pub(super) fn apply_column_aliases(cols: &mut [ScopeCol], aliases: &[String], ta
     }
     for c in cols.iter_mut() {
         c.qualifier = Some(table.to_owned());
+        c.aliased = !aliases.is_empty();
     }
     Ok(())
 }

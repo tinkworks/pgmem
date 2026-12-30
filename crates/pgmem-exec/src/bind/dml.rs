@@ -567,15 +567,7 @@ impl Binder<'_> {
                     }
                 }
                 ir::SelectItem::FieldStar(expr) => {
-                    let (e, t) = self.bind_expr(expr, &rctx)?;
-                    let item = super::describe::whole_row_item(&e);
-                    let fields = super::expr::expand_fields(self, e, &t)?;
-                    if let Some(items) = self.function_items.borrow_mut().as_mut() {
-                        let cols = fields.iter().map(|(_, name, ty)| ScopeCol::new(None, name.clone(), ty.clone()));
-                        items.insert(super::expr_key(expr), cols.collect());
-                    }
-                    for (fe, name, ty) in fields {
-                        let described = self.describe_field(expr, item.as_deref(), &t, &name, &fe, &rctx);
+                    for (fe, name, ty, described) in self.bind_field_star(expr, &rctx)? {
                         exprs.push(fe);
                         let mut col = OutCol::new(name, ty);
                         col.describe(described);
