@@ -903,6 +903,19 @@ fn a_using_column_from_a_case_on_a_subquery_s_constant_is_still_the_key() {
         ("SELECT CASE WHEN s.b THEN k ELSE other END AS k FROM (SELECT true AS b, k, other FROM q) s GROUP BY 1, s.b", true),
         ("SELECT CASE WHEN true OR s.b THEN k ELSE other END AS k FROM (SELECT true AS b, k, other FROM q) s GROUP BY s.b, k, other", true),
         ("SELECT CASE WHEN s.b THEN k ELSE other END AS k FROM q, LATERAL (SELECT true AS b WHERE q.k <> '') s", true),
+        // A GROUP BY item is folded by itself, however it is written (#715).
+        (
+            "SELECT CASE WHEN b THEN k ELSE other END AS k FROM (SELECT true AS b, k, other FROM q) s GROUP BY CASE WHEN s.b THEN s.k ELSE s.other END",
+            true,
+        ),
+        (
+            "SELECT CASE WHEN true THEN CASE WHEN b THEN k ELSE other END END AS k FROM (SELECT true AS b, k, other FROM q) s GROUP BY b, CASE WHEN s.b THEN k ELSE other END",
+            true,
+        ),
+        ("SELECT CASE WHEN 1 = 1 THEN k ELSE other END AS k FROM q GROUP BY 1, 1 = 1", true),
+        ("SELECT CASE WHEN 1 = 1 OR 2 = 2 THEN k ELSE other END AS k FROM q GROUP BY 1 = 1, k, other", true),
+        ("SELECT CASE 1 WHEN 1 THEN k ELSE other END AS k FROM q GROUP BY 1 = 1, k, other", true),
+        ("SELECT (SELECT CASE WHEN 1 = 1 THEN q.k ELSE q.other END) AS k FROM q GROUP BY 1 = 1, k, other", true),
         // PostgreSQL finds another length.
         ("SELECT CASE WHEN s.b THEN other ELSE k END AS k FROM (SELECT true AS b, k, other FROM q) s", false),
         // It finds none: no constant, the side of an outer join that may have no row, a subquery it doesn't pull up.
@@ -934,6 +947,16 @@ fn a_using_column_from_a_case_on_a_subquery_s_constant_is_still_the_key() {
         ),
         (
             "SELECT CASE WHEN s.b THEN k ELSE other END AS k FROM (SELECT true AS b, k, other FROM q) s GROUP BY GROUPING SETS ((s.b, k, other), (k, other))",
+            false,
+        ),
+        // So it does a condition, or a part of one, that is a GROUP BY item (#715).
+        ("SELECT CASE WHEN 1 = 1 THEN k ELSE other END AS k FROM q GROUP BY 1 = 1, k, other", false),
+        ("SELECT CASE WHEN NOT 1 = 2 THEN k ELSE other END AS k FROM q GROUP BY 1 = 2, k, other", false),
+        ("SELECT CASE WHEN 1 = 1 THEN k ELSE other END AS k, 1 = 1 AS c FROM q GROUP BY 2, k, other", false),
+        ("SELECT CASE WHEN 1 = 1 THEN k ELSE other END AS k, 1 = 1 AS c FROM q GROUP BY c, k, other", false),
+        ("SELECT COALESCE(NULL::varchar, k) AS k FROM q GROUP BY NULL::varchar, k", false),
+        (
+            "SELECT CASE WHEN b THEN k ELSE other END COLLATE \"C\" AS k FROM (SELECT true AS b, k, other FROM q) s GROUP BY CASE WHEN s.b THEN s.k ELSE s.other END",
             false,
         ),
     ] {

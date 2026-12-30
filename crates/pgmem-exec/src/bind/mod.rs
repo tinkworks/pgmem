@@ -356,6 +356,8 @@ pub struct Level {
     /// Set while an item of a grouped query's select list is bound that isn't a GROUP BY item itself: PostgreSQL
     /// reads its columns from the groups, so it doesn't put a subquery's constants in their place.
     pub(crate) reads_groups: Cell<bool>,
+    /// The GROUP BY items of the query, where [`Binder::describe_group_items`] found them.
+    pub(crate) group_items: RefCell<Vec<describe::GroupItem>>,
     pub windows: RefCell<Vec<WinCall>>,
 }
 
@@ -367,6 +369,7 @@ impl Level {
             sublink_aggs: Cell::new(false),
             sublink_clause: Cell::new(None),
             reads_groups: Cell::new(false),
+            group_items: RefCell::default(),
             windows: RefCell::new(Vec::new()),
         }
     }
@@ -379,6 +382,7 @@ impl Level {
             sublink_aggs: Cell::new(false),
             sublink_clause: Cell::new(None),
             reads_groups: Cell::new(false),
+            group_items: RefCell::default(),
             windows: RefCell::new(Vec::new()),
         }
     }

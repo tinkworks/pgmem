@@ -483,6 +483,9 @@ impl Binder<'_> {
         let mut columns: Vec<OutCol> = Vec::new();
         // The collations of `exprs`, which tell a `COLLATE` clause from a column's own.
         let mut list_collations: Vec<Collation> = Vec::new();
+        if s.has_group_by() {
+            *level.group_items.borrow_mut() = self.describe_group_items(s, &level.scope, &sctx);
+        }
         for item in &s.projection {
             match item {
                 ir::SelectItem::Wildcard => {
@@ -1735,14 +1738,14 @@ fn row_or_nulls(t: &Type, width: usize) -> Expr {
     Expr::Coalesce(vec![Expr::Col(0), Expr::Const(Value::Record(oid, vec![Value::Null; width]))])
 }
 
-fn ordinal(e: &ir::Expr) -> Option<usize> {
+pub(super) fn ordinal(e: &ir::Expr) -> Option<usize> {
     match e {
         ir::Expr::Literal(ir::Literal::Integer(s)) => s.parse().ok(),
         _ => None,
     }
 }
 
-fn bare_name(e: &ir::Expr) -> Option<String> {
+pub(super) fn bare_name(e: &ir::Expr) -> Option<String> {
     match e {
         ir::Expr::Column(parts) if parts.len() == 1 => Some(parts[0].clone()),
         _ => None,
@@ -1750,6 +1753,7 @@ fn bare_name(e: &ir::Expr) -> Option<String> {
 }
 
 /// Whether GROUP BY names the select-list item `expr`, output column `at`: as it is written, by position or by `name`.
+/// One written otherwise is found once both are bound ([`Binder::describe_group_items`]).
 fn is_group_item(group_by: &[ir::Expr], expr: &ir::Expr, at: usize, name: impl Fn() -> String, scope: &Scope) -> bool {
     group_by.iter().any(|g| {
         g == expr || ordinal(g) == Some(at + 1) || bare_name(g).is_some_and(|n| n == name() && !scope.cols.iter().any(|c| c.name == n))
