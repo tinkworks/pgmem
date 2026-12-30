@@ -135,7 +135,7 @@ fn check_sequence_names(catalog: &Catalog, e: &ir::Expr, own: &[SequenceDef]) ->
     result
 }
 
-/// [`check_sequence_names`] for the DEFAULTs of the `columns` of a CREATE TABLE.
+/// [`check_sequence_names`] for each DEFAULT among the `columns` of a CREATE TABLE.
 fn check_default_sequences(catalog: &Catalog, columns: &[ir::ColumnDef], own: &[SequenceDef]) -> SqlResult<()> {
     let defaults = columns.iter().flat_map(|c| &c.constraints).filter_map(|c| match &c.kind {
         ir::ColumnConstraintKind::Default(e) => Some(e),
