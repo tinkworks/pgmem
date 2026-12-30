@@ -289,3 +289,187 @@ SELECT ARRAY[ROW(1)::c1, NULL]::c2[], '{(3)}'::c1[]::c2[]
 ----
 array:_c2 | c2:_c2
 {"(1,0)",NULL} | {"(3,0)"}
+
+# ALTER COLUMN TYPE ... USING and the result of a SQL function use the cast, also where the types have a
+# conversion of their own.
+
+statement ok
+CREATE TYPE mood AS ENUM ('low', 'high')
+
+statement ok
+CREATE DOMAIN dmood AS mood
+
+statement ok
+CREATE DOMAIN lowmood AS mood CHECK (VALUE <> 'high')
+
+statement ok
+CREATE FUNCTION to_mood(text) RETURNS mood LANGUAGE sql IMMUTABLE AS $$ SELECT 'high'::mood $$
+
+statement ok
+CREATE CAST (text AS mood) WITH FUNCTION to_mood(text) AS ASSIGNMENT
+
+statement ok
+CREATE TABLE moods (xs text[], x text, y text, z text)
+
+statement ok
+INSERT INTO moods VALUES ('{low}', 'low', 'low', 'low'), (NULL, NULL, NULL, NULL), ('[0:1]={low,NULL}', 'none', 'none', 'none')
+
+statement ok
+ALTER TABLE moods ALTER COLUMN xs TYPE mood[] USING xs
+
+statement ok
+ALTER TABLE moods ALTER COLUMN x TYPE mood USING x
+
+statement ok
+ALTER TABLE moods ALTER COLUMN y TYPE dmood USING y
+
+statement error 23514 value for domain lowmood violates check constraint "lowmood_check"
+ALTER TABLE moods ALTER COLUMN z TYPE lowmood USING z
+
+query
+SELECT * FROM moods
+----
+xs:_mood | x:mood | y:mood | z:text
+{high} | high | high | low
+NULL | high | high | NULL
+[0:1]={high,high} | high | high | none
+
+statement ok
+CREATE FUNCTION f_array(text[]) RETURNS mood[] LANGUAGE sql AS 'SELECT $1'
+
+statement ok
+CREATE FUNCTION f_scalar(text) RETURNS mood LANGUAGE sql IMMUTABLE AS 'SELECT $1'
+
+statement ok
+CREATE FUNCTION f_domain(text) RETURNS dmood LANGUAGE sql STABLE AS 'SELECT $1'
+
+statement ok
+CREATE FUNCTION f_check(text) RETURNS lowmood LANGUAGE sql AS 'SELECT $1'
+
+statement ok
+CREATE FUNCTION f_set(text) RETURNS SETOF mood[] LANGUAGE sql STABLE AS 'SELECT ARRAY[$1] UNION ALL SELECT NULL'
+
+statement ok
+CREATE FUNCTION f_table(text) RETURNS TABLE (n int, m mood, ms mood[]) LANGUAGE sql STABLE AS 'SELECT 1, $1, ARRAY[$1]'
+
+statement ok
+CREATE FUNCTION f_out(text, OUT n int, OUT m dmood) LANGUAGE sql AS 'SELECT 1, $1'
+
+statement ok
+CREATE FUNCTION f_returning(text) RETURNS mood LANGUAGE sql AS 'INSERT INTO moods (z) VALUES ($1) RETURNING z'
+
+query
+SELECT f_array('{low}'), f_array('[0:1]={low,NULL}'), f_array(NULL), f_scalar('low'), f_domain('low'), f_returning('low')
+----
+f_array:_mood | f_array:_mood | f_array:_mood | f_scalar:mood | f_domain:mood | f_returning:mood
+{high} | [0:1]={high,high} | NULL | high | high | high
+
+query
+SELECT f_scalar(z), f_domain(z) FROM moods
+----
+f_scalar:mood | f_domain:mood
+high | high
+high | high
+high | high
+high | high
+
+query
+SELECT * FROM f_set('low')
+----
+f_set:_mood
+{high}
+NULL
+
+query
+SELECT * FROM f_table('low')
+----
+n:int4 | m:mood | ms:_mood
+1 | high | {high}
+
+query
+SELECT * FROM f_out('low')
+----
+n:int4 | m:mood
+1 | high
+
+statement error 23514 value for domain lowmood violates check constraint "lowmood_check"
+SELECT f_check('low')
+
+# Only the row that is the result is converted.
+
+statement ok
+CREATE FUNCTION bool_to_mood(bool) RETURNS mood LANGUAGE sql IMMUTABLE AS $$ SELECT CASE WHEN $1 THEN 'high'::mood ELSE 'low' END $$
+
+statement ok
+CREATE CAST (bool AS mood) WITH FUNCTION bool_to_mood(bool) AS ASSIGNMENT
+
+statement ok
+CREATE FUNCTION f_first() RETURNS lowmood LANGUAGE sql AS 'VALUES (false), (true)'
+
+statement ok
+CREATE FUNCTION f_all() RETURNS SETOF lowmood LANGUAGE sql AS 'VALUES (false), (true)'
+
+query
+SELECT f_first()
+----
+f_first:mood
+low
+
+statement error 23514 value for domain lowmood violates check constraint "lowmood_check"
+SELECT * FROM f_all()
+
+# Composite types: a whole row, and one field of it.
+
+statement ok
+CREATE TYPE r1 AS (n int, s text)
+
+statement ok
+CREATE TYPE r2 AS (n int, s text)
+
+statement ok
+CREATE TYPE r3 AS (n int, m mood)
+
+statement ok
+CREATE FUNCTION r1_to_r2(r1) RETURNS r2 LANGUAGE sql IMMUTABLE AS $$ SELECT ROW(($1).n + 1, 'cast')::r2 $$
+
+statement ok
+CREATE CAST (r1 AS r2) WITH FUNCTION r1_to_r2(r1) AS ASSIGNMENT
+
+statement ok
+CREATE FUNCTION int_to_r2(int) RETURNS r2 LANGUAGE sql IMMUTABLE AS $$ SELECT $1, 'int' $$
+
+statement ok
+CREATE CAST (int AS r2) WITH FUNCTION int_to_r2(int) AS ASSIGNMENT
+
+statement ok
+CREATE FUNCTION f_row(r1) RETURNS r2 LANGUAGE sql AS 'SELECT $1'
+
+statement ok
+CREATE FUNCTION f_rows(r1) RETURNS r2[] LANGUAGE sql AS 'SELECT ARRAY[$1]'
+
+statement ok
+CREATE FUNCTION f_int(int) RETURNS r2 LANGUAGE sql AS 'SELECT $1'
+
+statement ok
+CREATE FUNCTION f_field(text) RETURNS r3 LANGUAGE sql AS 'SELECT 1, $1'
+
+query
+SELECT f_row(ROW(1, 'a')::r1), f_rows(ROW(1, 'a')::r1), f_int(5), f_field('low')
+----
+f_row:r2 | f_rows:_r2 | f_int:r2 | f_field:r3
+(2,cast) | {"(2,cast)"} | (5,int) | (1,high)
+
+statement ok
+CREATE TABLE pairs (r r1, rs r1[])
+
+statement ok
+INSERT INTO pairs VALUES (ROW(1, 'a'), ARRAY[ROW(2, 'b')::r1])
+
+statement ok
+ALTER TABLE pairs ALTER COLUMN r TYPE r2 USING r, ALTER COLUMN rs TYPE r2[] USING rs
+
+query
+SELECT * FROM pairs
+----
+r:r2 | rs:_r2
+(2,cast) | {"(3,cast)"}
