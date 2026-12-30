@@ -83,9 +83,9 @@ pub fn decode(s: &str, ty: &Type) -> SqlResult<Value> {
 }
 
 /// What the input function of `ty` reads when it is given a type modifier. Only that of `interval` reads
-/// the text differently for it, and that of `numeric` refuses a number too large with another error;
-/// `array_in` hands it to the elements, and a domain has its own. The caller still applies the modifier to
-/// the value.
+/// the text differently for it; that of `numeric` refuses a number too large with another error, and rounds
+/// one with too many decimals that it refuses without a modifier. `array_in` hands it to the elements, and
+/// a domain has its own. The caller still applies the modifier to the value.
 pub fn decode_typmod(s: &str, ty: &Type, typmod: i32) -> SqlResult<Value> {
     match ty {
         Type::Unknown | Type::Text | Type::Varchar | Type::Bpchar => Ok(Value::Text(s.to_owned())),
