@@ -576,12 +576,21 @@ impl<'a, 'c> Folder<'a, 'c> {
     }
 
     /// Folds the WHERE of the view at `level` of those a MERGE names. What the levels below it select
-    /// is folded with it as far as it reads that: it takes the place of the columns.
+    /// is folded with it as far as it reads that: it takes the place of the columns. The other columns are
+    /// left out, volatile ones too: they are in no expression that is planned (`rewriteTargetView`).
     fn view_condition(&mut self, view: &mut MergeView, level: usize) -> SqlResult<()> {
         let (below, rest) = view.levels.split_at_mut(level);
         let Some(filter) = rest.first_mut().and_then(|l| l.filter.as_mut()) else { return Ok(()) };
-        let input =
-            below.iter().fold(Rel::Values { rows: Vec::new() }, |input, l| Rel::Project { input: Box::new(input), exprs: l.exprs.clone() });
+        let mut live = columns_of([&*filter]);
+        let mut rows = Vec::with_capacity(below.len());
+        for l in below.iter().rev() {
+            let read = |(i, e): (usize, &Expr)| if is_live(&live, i) { e.clone() } else { Expr::null() };
+            let exprs: Vec<Expr> = l.exprs.iter().enumerate().map(read).collect();
+            live = columns_of(&exprs);
+            rows.push(exprs);
+        }
+        let input = Rel::Values { rows: Vec::new() };
+        let input = rows.into_iter().rev().fold(input, |input, exprs| Rel::Project { input: Box::new(input), exprs });
         let rel = Rel::Filter { input: Box::new(input), pred: filter.clone() };
         if let Rel::Filter { pred, .. } = self.rel(rel, Some(BTreeSet::new()))? {
             *filter = pred;
