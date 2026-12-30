@@ -537,6 +537,11 @@ impl Database {
         self.waits.statement_started(pid);
     }
 
+    /// Session `pid` ends, and drops its temporary objects until [`Database::statement_ended`].
+    pub fn session_ends(&self, pid: i32) {
+        self.waits.session_ends(pid);
+    }
+
     /// Session `pid` waits for the next message of a pipeline: a cancel request is not for it.
     pub fn pipeline_waits(&self, pid: i32) {
         self.waits.pipeline_waits(pid);
@@ -2653,7 +2658,7 @@ impl Txn {
     /// Fails when the session was asked to end, or to cancel its statement. For loops that can run
     /// for long; it costs an atomic load while nobody asks anything.
     pub fn check_interrupts(&self) -> SqlResult<()> {
-        self.db.waits.interrupted(self.pid)
+        if self.wait.interruptible { self.db.waits.interrupted(self.pid) } else { Ok(()) }
     }
 
     /// The error of a cancel request was caught, or ended the statement: the session goes on.

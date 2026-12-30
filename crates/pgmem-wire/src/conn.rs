@@ -35,6 +35,13 @@ struct Conn {
     fatal: Option<usize>,
 }
 
+impl Drop for Conn {
+    /// A connection that is dropped before its session ended, as when the server stops, must not wait for locks.
+    fn drop(&mut self) {
+        self.session.can_wait = false;
+    }
+}
+
 struct CopyState {
     pending: Box<CopyIn>,
     data: Vec<u8>,
@@ -162,6 +169,10 @@ pub async fn handle(stream: TcpStream, shared: Arc<Shared>) -> io::Result<()> {
     let mut conn = Conn { session, out: Writer::default(), portals: HashMap::new(), skipping: false, copy: None, fatal: None };
     let result = conn.serve(&mut rx, &wake, &mut wr).await;
     reader.abort();
+    // The end of the session may wait for a lock too. After it the drop finds nothing to do.
+    if conn.session.can_wait {
+        tokio::task::block_in_place(|| conn.session.end());
+    }
     result
 }
 

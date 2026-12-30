@@ -65,7 +65,7 @@ pub(crate) fn spawn_with(
 }
 
 /// Polls `pg_locks` from a separate connection until backend `pid` waits for a lock.
-fn wait_until_blocked(db: &TestDb, pid: i32) {
+pub(crate) fn wait_until_blocked(db: &TestDb, pid: i32) {
     let mut observer = db.connect();
     let start = std::time::Instant::now();
     loop {
