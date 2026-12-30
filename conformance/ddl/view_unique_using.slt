@@ -1,0 +1,159 @@
+# The names of the columns that JOIN ... USING merges in a view's text, when an unnamed join merges one into
+# something that is neither input's column: it prints without a relation, so no other column may have its name.
+
+statement ok
+create table j1(id int, a int)
+
+statement ok
+create table j2(id int, b int)
+
+statement ok
+create table j3(id int, b bigint, b_1 int)
+
+statement ok
+insert into j1 values (1, 10), (2, 20)
+
+statement ok
+insert into j2 values (1, 5), (3, 6)
+
+statement ok
+create view v1 as select t1.id, b from (j2 t1 full join j2 t2 using (id, b)) join j1 t3 using (id)
+
+statement ok
+create view v2 as select t1.id, b from (j2 t1 join j2 t2 using (id, b)) join j1 t3 using (id)
+
+statement ok
+create view v3 as select b, t3.a from j2 t1 left join j3 t2 using (b), j1 t3
+
+statement ok
+create view v4 as select t1.b, t3.a from (j2 t1 full join j2 t2 using (id)) cross join (j1 t3 join j1 t4 using (id))
+
+statement ok
+create view v5 as select id, q.a from (j1 t1 full join j1 t2 using (id)) q(id, a, a2) join (j2 t3 left join j2 t4 using (id)) using (id)
+
+statement ok
+create view v6 as select id, q.x from (j2 t1 full join j2 t2 using (id)) cross join (j1 t3 join j1 t4 using (id)) q(x)
+
+statement ok
+create view v7 as select id, q.x, q.a from (j1 t3 join j1 t4 using (id)) q(x, a, a2) cross join (j2 t1 full join j2 t2 using (id))
+
+statement ok
+create view v8 as select q.x from (j1 t1 full join j1 t2 using (id)) q(x) cross join j2 t3
+
+statement ok
+create view v9 as select id, s.b from j2 t1 full join j2 t2 using (id), (select id as k, b from j2) s
+
+statement ok
+create view v10 as select b, g.n from j2 t1 full join j2 t2 using (b), generate_series(1, 2) g(n)
+
+statement ok
+create view v11 as select id, b, t3.b_1 from (j2 t1 natural full join j2 t2) cross join j3 t3(k, c, b_1)
+
+statement ok
+create view v12 as select id, (select t4.b from j2 t4 where t4.id = t3.a) from (j2 t1 full join j2 t2 using (id, b)) join j1 t3 using (id)
+
+statement ok
+create view v13 as select id, s.bid from j2 t1 full join j2 t2 using (id), lateral (select t1.b, b.id as bid from j2 b full join j1 using (id)) s
+
+# Columns that come later must not take the name of a merged one.
+
+statement ok
+alter table j1 add column b int
+
+statement ok
+alter table j2 add column a int
+
+query
+select pg_get_viewdef('v1')
+----
+pg_get_viewdef:text
+ SELECT t1.id,\n    b\n   FROM ((j2 t1\n     FULL JOIN j2 t2 USING (id, b))\n     JOIN j1 t3(id, a, b_1) USING (id));
+
+query
+select pg_get_viewdef('v2')
+----
+pg_get_viewdef:text
+ SELECT t1.id,\n    t1.b\n   FROM ((j2 t1\n     JOIN j2 t2 USING (id, b))\n     JOIN j1 t3 USING (id));
+
+query
+select pg_get_viewdef('v3')
+----
+pg_get_viewdef:text
+ SELECT b,\n    t3.a\n   FROM (j2 t1\n     LEFT JOIN j3 t2 USING (b)),\n    j1 t3(id, a, b_1);
+
+query
+select pg_get_viewdef('v4')
+----
+pg_get_viewdef:text
+ SELECT t1.b,\n    t3.a\n   FROM ((j2 t1\n     FULL JOIN j2 t2 USING (id))\n     CROSS JOIN (j1 t3(id_1, a, b)\n     JOIN j1 t4(id_1, a, b) USING (id_1)));
+
+query
+select pg_get_viewdef('v5')
+----
+pg_get_viewdef:text
+ SELECT q.id,\n    q.a\n   FROM ((j1 t1\n     FULL JOIN j1 t2 USING (id)) q(id, a, b, a2, b_1)\n     JOIN (j2 t3\n     LEFT JOIN j2 t4 USING (id)) USING (id));
+
+query
+select pg_get_viewdef('v6')
+----
+pg_get_viewdef:text
+ SELECT id,\n    q.x\n   FROM ((j2 t1\n     FULL JOIN j2 t2 USING (id))\n     CROSS JOIN (j1 t3(x, a, b)\n     JOIN j1 t4(x, a, b) USING (x)) q(x, a, b, a_1, b_1));
+
+query
+select pg_get_viewdef('v7')
+----
+pg_get_viewdef:text
+ SELECT id,\n    q.x,\n    q.a\n   FROM ((j1 t3(x, a, b)\n     JOIN j1 t4(x, a, b) USING (x)) q(x, a, b, a2, b_1)\n     CROSS JOIN (j2 t1\n     FULL JOIN j2 t2 USING (id)));
+
+query
+select pg_get_viewdef('v8')
+----
+pg_get_viewdef:text
+ SELECT q.x\n   FROM ((j1 t1(x, a, b)\n     FULL JOIN j1 t2(x, a, b) USING (x)) q(x, a, b, a_1, b_1)\n     CROSS JOIN j2 t3);
+
+query
+select pg_get_viewdef('v9')
+----
+pg_get_viewdef:text
+ SELECT id,\n    s.b\n   FROM (j2 t1\n     FULL JOIN j2 t2 USING (id)),\n    ( SELECT j2.id AS k,\n            j2.b\n           FROM j2) s;
+
+query
+select pg_get_viewdef('v10')
+----
+pg_get_viewdef:text
+ SELECT b,\n    g.n\n   FROM (j2 t1\n     FULL JOIN j2 t2 USING (b)),\n    generate_series(1, 2) g(n);
+
+query
+select pg_get_viewdef('v11')
+----
+pg_get_viewdef:text
+ SELECT id,\n    b,\n    t3.b_1\n   FROM ((j2 t1\n     FULL JOIN j2 t2 USING (id, b))\n     CROSS JOIN j3 t3(k, c, b_1));
+
+query
+select pg_get_viewdef('v12')
+----
+pg_get_viewdef:text
+ SELECT id,\n    ( SELECT t4.b\n           FROM j2 t4\n          WHERE (t4.id = t3.a)) AS b\n   FROM ((j2 t1\n     FULL JOIN j2 t2 USING (id, b))\n     JOIN j1 t3(id, a, b_1) USING (id));
+
+query
+select pg_get_viewdef('v13')
+----
+pg_get_viewdef:text
+ SELECT id,\n    s.bid\n   FROM (j2 t1\n     FULL JOIN j2 t2 USING (id)),\n    LATERAL ( SELECT t1.b,\n            b.id AS bid\n           FROM (j2 b\n             FULL JOIN j1 USING (id))) s;
+
+# The text can be run.
+
+statement ok
+do $$ begin for i in 1..13 loop execute format('create view c%s as %s', i, pg_get_viewdef(('v' || i)::regclass)); end loop; end $$
+
+query rowsort
+select * from v1
+----
+id:int4 | b:int4
+1 | 5
+
+query rowsort
+select * from c1
+----
+id:int4 | b:int4
+1 | 5

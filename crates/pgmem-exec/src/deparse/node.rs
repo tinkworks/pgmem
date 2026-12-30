@@ -484,6 +484,13 @@ pub(super) struct Level {
     pub outer_using: Vec<UsingName>,
     /// How many of those are of joins around an aliased join that the item is in: they merge columns of that.
     pub beyond_alias: usize,
+    /// An unnamed join merges a column into something that is neither input's (`has_dangerous_join_using`).
+    pub dangerous_using: bool,
+    /// With such a join, the names of all merged columns of the level, which no other column may have
+    /// (`unique_using`).
+    pub unique_using: Option<Vec<String>>,
+    /// The names of the FROM items' columns that no join around them gave.
+    pub own_names: Vec<String>,
     pub windows: Vec<ir::NamedWindow>,
 }
 
