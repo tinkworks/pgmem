@@ -25,13 +25,38 @@ pub struct Var {
     pub not_null: bool,
     /// Row variables: field names and types (empty until a record is assigned).
     pub fields: Option<Vec<(String, Type)>>,
-    /// Row variables: the table row type the fields are of (None: `record`).
+    /// Row variables: the composite type the fields are of (None: `record`).
     pub row_type: Option<u32>,
+    /// Row variables: declared with `row_type`, so that every row is converted to its fields. A
+    /// `record`, as NEW and OLD are, takes the columns of the row assigned to it.
+    pub keeps_type: bool,
 }
 
 impl Var {
     pub fn scalar(name: &str, ty: Type, value: Value) -> Var {
-        Var { name: name.to_owned(), ty, typmod: -1, value, constant: false, not_null: false, fields: None, row_type: None }
+        Var {
+            name: name.to_owned(),
+            ty,
+            typmod: -1,
+            value,
+            constant: false,
+            not_null: false,
+            fields: None,
+            row_type: None,
+            keeps_type: false,
+        }
+    }
+
+    /// A variable declared with the type `ty`, holding NULL.
+    fn of_type(name: &str, ty: Type, typmod: i32) -> Var {
+        match ty {
+            Type::Record => Var::row(name, Vec::new(), None),
+            Type::Composite(oid) => {
+                let fields = crate::usertypes::composite_fields(oid).into_iter().map(|f| (f.name, f.ty)).collect();
+                Var { row_type: Some(oid), keeps_type: true, ..Var::row(name, fields, None) }
+            }
+            ty => Var { typmod, ..Var::scalar(name, ty, Value::Null) },
+        }
     }
 
     pub fn row(name: &str, fields: Vec<(String, Type)>, values: Option<Row>) -> Var {
@@ -45,6 +70,7 @@ impl Var {
             not_null: false,
             fields: Some(fields),
             row_type: None,
+            keeps_type: false,
         }
     }
 
@@ -67,6 +93,21 @@ impl Var {
             }
         };
         (ty, self.row_values().map_or(Value::Null, |v| Value::Record(oid, v.clone())))
+    }
+
+    /// Stores a row in a variable declared with a row type (`exec_move_row_from_fields`): by position,
+    /// each value cast to its field's type, NULL for a missing one, and without the extra ones.
+    fn store_converted(&mut self, oid: u32, row: Row) -> SqlResult<()> {
+        let fields = crate::usertypes::composite_fields(oid);
+        let values = row.into_iter().chain(std::iter::repeat(Value::Null));
+        let row = fields.iter().zip(values).map(|(f, v)| assignment_cast(v, &f.ty, f.typmod, None)).collect::<SqlResult<_>>()?;
+        self.value = Value::Record(usertype::RECORD_OID, row);
+        Ok(())
+    }
+
+    /// The row type of a variable that keeps it.
+    fn declared_row_type(&self) -> Option<u32> {
+        self.row_type.filter(|_| self.keeps_type)
     }
 
     fn row_values(&self) -> Option<&Vec<Value>> {
@@ -804,6 +845,18 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
             }
             None if v.fields.is_some() => {
                 // A whole row: a record value.
+                let value = match (v.declared_row_type(), value) {
+                    (_, Value::Null) if v.not_null => {
+                        return Err(SqlError::new(
+                            code::NULL_VALUE_NOT_ALLOWED,
+                            format!("null value cannot be assigned to variable \"{name}\" declared NOT NULL"),
+                        ));
+                    }
+                    (Some(oid), Value::Record(_, vals)) => return v.store_converted(oid, vals),
+                    // `r := '(1,x)'`.
+                    (Some(oid), value) => assignment_cast(value, &Type::Composite(oid), -1, expr)?,
+                    (None, value) => value,
+                };
                 match value {
                     Value::Record(oid, vals) => {
                         // A record takes the shape of the row; a variable of a row type keeps its own.
@@ -834,29 +887,25 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
 
     /// Assigns a result row to INTO targets: one row variable takes the whole row, scalars
     /// take the columns in order. Without a row, a row variable holds a row of NULLs, not NULL:
-    /// one for each of its fields if it is of a row type, or for each column if it is a `record`.
+    /// one for each of its fields if it is declared with a row type, or for each column if it is
+    /// a `record`.
     fn assign_row(&mut self, targets: &[String], cols: &[(String, Type)], row: Option<Row>) -> SqlResult<()> {
         if let [t] = targets
             && let Some(i) = self.var_index(t)
             && self.vars[i].fields.is_some()
         {
             let v = &mut self.vars[i];
-            let row = match row {
-                Some(row) => row,
-                None => {
-                    if v.row_type.is_none() {
-                        v.fields = Some(cols.to_vec());
-                    }
-                    let width = v.fields.as_ref().map_or(0, Vec::len);
-                    v.value = Value::Record(pgmem_types::usertype::RECORD_OID, vec![Value::Null; width]);
-                    return Ok(());
-                }
-            };
-            if (v.fields.as_ref().is_some_and(Vec::is_empty) || v.ty == Type::Record) && v.fields.as_deref() != Some(cols) {
+            if v.constant {
+                return Err(SqlError::syntax(format!("variable \"{t}\" is declared CONSTANT")));
+            }
+            if let Some(oid) = v.declared_row_type() {
+                return v.store_converted(oid, row.unwrap_or_default());
+            }
+            if v.fields.as_deref() != Some(cols) {
                 v.fields = Some(cols.to_vec());
                 v.row_type = None;
             }
-            v.value = Value::Record(pgmem_types::usertype::RECORD_OID, row);
+            v.value = Value::Record(usertype::RECORD_OID, row.unwrap_or_else(|| vec![Value::Null; cols.len()]));
             return Ok(());
         }
         let row = row.unwrap_or_else(|| vec![Value::Null; targets.len()]);
@@ -883,10 +932,10 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
             let t = self.exec.txn().catalog().lookup_table(&ir_name(table))?;
             let fields = t.live_columns().map(|(_, c)| (c.name.clone(), c.ty.clone())).collect();
             let row_type = Some(crate::catalog_views::rowtype_oid_of(t.oid));
-            Var { row_type, ..Var::row(&d.name, fields, None) }
+            Var { row_type, keeps_type: true, ..Var::row(&d.name, fields, None) }
         } else if let Some(src) = lower.strip_suffix("%type") {
             let (ty, typmod) = self.type_of_reference(src)?;
-            Var { typmod, ..Var::scalar(&d.name, ty, Value::Null) }
+            Var::of_type(&d.name, ty, typmod)
         } else {
             let probe = parse_one(&format!("SELECT NULL::{}", d.ty))?;
             let r = self.exec.statement(&probe, &[], &[])?;
@@ -896,15 +945,23 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
                 Some(ir::Expr::Cast { ty, .. }) => crate::bind::resolve_cast_type(self.exec.txn().catalog(), ty)?.1,
                 _ => -1,
             };
-            Var { typmod, ..Var::scalar(&d.name, c.ty.clone(), Value::Null) }
+            Var::of_type(&d.name, c.ty.clone(), typmod)
         };
         var.constant = d.constant;
         var.not_null = d.not_null;
         let value = match &d.default {
-            Some(e) => {
-                let v = self.eval(e)?;
-                if var.fields.is_some() { v } else { crate::cast::cast_value_ctx(v, &var.ty, var.typmod, false)? }
-            }
+            Some(e) => match (self.eval(e)?, var.declared_row_type()) {
+                (Value::Record(_, row), Some(oid)) => {
+                    var.store_converted(oid, row)?;
+                    var.value.clone()
+                }
+                (Value::Null, Some(_)) => Value::Null,
+                (_, Some(_)) => {
+                    return Err(SqlError::datatype_mismatch("cannot assign non-composite value to a record variable".to_owned()));
+                }
+                (v, None) if var.fields.is_some() => v,
+                (v, None) => assignment_cast(v, &var.ty, var.typmod, None)?,
+            },
             None => Value::Null,
         };
         if var.not_null && value.is_null() {
@@ -921,7 +978,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
     /// `var%TYPE` / `table.column%TYPE`.
     fn type_of_reference(&self, src: &str) -> SqlResult<(Type, i32)> {
         if let Some(v) = self.var(src) {
-            return Ok((v.ty.clone(), v.typmod));
+            return Ok((v.declared_row_type().map_or_else(|| v.ty.clone(), Type::Composite), v.typmod));
         }
         let (table, column) = src.rsplit_once('.').ok_or_else(|| SqlError::syntax(format!("invalid type name \"{src}%TYPE\"")))?;
         let t = self.exec.txn().catalog().lookup_table(&ir_name(table))?;
@@ -1135,6 +1192,10 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
                         return Ok(f);
                     }
                 }
+                // No row: the target is NULL, as after an INTO.
+                if !found && !matches!(targets.as_slice(), [t] if self.var(t).is_none()) {
+                    self.assign_row(targets, &cols, None)?;
+                }
                 self.set_found(found);
             }
             Stmt::ForEach { label, var, array, body } => {
@@ -1167,7 +1228,9 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
                     Some(name) if self.var(&name.to_lowercase()).is_some_and(|v| v.fields.is_some()) => {
                         let v = self.var(&name.to_lowercase()).cloned().unwrap_or_else(|| Var::scalar("", Type::Unknown, Value::Null));
                         self.result_row = Some(v.row_values().cloned());
-                        self.result = Some(v.value);
+                        // A `record` result keeps the names of the fields.
+                        let record = matches!(self.returns, Some(pgmem_catalog::FuncReturn::Scalar(Type::Record)));
+                        self.result = Some(if record { v.whole_row().1 } else { v.value });
                     }
                     Some(e) => {
                         let v = self.eval(e)?;
@@ -1185,7 +1248,10 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
             Stmt::ReturnNext(e) => {
                 let row = match e {
                     Some(name) if self.var(&name.to_lowercase()).is_some_and(|v| v.fields.is_some()) => {
-                        self.var(&name.to_lowercase()).and_then(|v| v.row_values().cloned()).unwrap_or_default()
+                        let v = self.var(&name.to_lowercase());
+                        // A variable of a row type that holds no row has NULL fields.
+                        let nulls = || vec![Value::Null; v.and_then(|v| v.fields.as_ref()).map_or(0, Vec::len)];
+                        v.and_then(|v| v.row_values().cloned()).unwrap_or_else(nulls)
                     }
                     Some(e) => match self.eval(e)? {
                         Value::Record(_, vals) => vals,
@@ -1464,7 +1530,11 @@ fn assignment_cast(value: Value, ty: &Type, typmod: i32, expr: Option<&str>) -> 
         },
         (value, _) => value,
     };
-    crate::cast::cast_value_ctx(value, ty, typmod, false)
+    match crate::cast::cast_value_ctx(value.clone(), ty, typmod, false) {
+        // Without a cast between the types, PL/pgSQL converts the text of the value (`get_cast_hashentry`).
+        Err(e) if e.code == code::CANNOT_COERCE => crate::cast::cast_value_ctx(Value::Text(display(&value)?), ty, typmod, false),
+        converted => converted,
+    }
 }
 
 fn ir_name(s: &str) -> pgmem_ir::ObjectName {
