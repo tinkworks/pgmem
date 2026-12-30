@@ -845,9 +845,10 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
         Ok(context::enter(Context { types, ..context::current() }))
     }
 
-    /// The row type that variable `i` is declared with, as it is now, if it is; the variable gets its
-    /// fields. The caller has entered the types ([`Self::enter_types`]).
-    fn refresh_fields(&mut self, i: usize) -> SqlResult<Option<Arc<usertype::UserType>>> {
+    /// The row type that variable `i` is declared with, as it is now, if it is. The variable stays as it
+    /// is: its fields must keep describing the value it holds until it gets another. The caller has
+    /// entered the types ([`Self::enter_types`]).
+    fn declared_row_type(&mut self, i: usize) -> SqlResult<Option<Arc<usertype::UserType>>> {
         let (Some(declared), Some(oid)) = (self.vars[i].declared.clone(), self.vars[i].row_type) else { return Ok(None) };
         let ty = match usertype::lookup(oid) {
             Some(ty) => ty,
@@ -864,22 +865,39 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
                 ty.ok_or_else(|| SqlError::new(code::UNDEFINED_OBJECT, format!("type with OID {oid} does not exist")))?
             }
         };
+        Ok(Some(ty))
+    }
+
+    /// Gives variable `i` the fields of its row type as it is now ([`Self::declared_row_type`]). Only for
+    /// a variable that holds no row.
+    fn refresh_fields(&mut self, i: usize) -> SqlResult<()> {
+        if let Some(ty) = self.declared_row_type(i)? {
+            self.set_fields(i, &ty);
+        }
+        Ok(())
+    }
+
+    fn set_fields(&mut self, i: usize, ty: &usertype::UserType) {
         let v = &mut self.vars[i];
         v.row_type = Some(ty.oid);
         let same = |fields: &Vec<(String, Type)>| fields.iter().map(|(n, t)| (n, t)).eq(ty.fields().iter().map(|f| (&f.name, &f.ty)));
         if !v.fields.as_ref().is_some_and(same) {
             v.fields = Some(ty.fields().iter().map(|f| (f.name.clone(), f.ty.clone())).collect());
         }
-        Ok(Some(ty))
     }
 
     /// Stores a row in variable `i` if it is declared with a row type (`exec_move_row_from_fields`): by
     /// position, each value cast to its field's type, NULL for a missing one, and without the extra ones.
-    /// The caller has entered the types.
+    /// A failed cast leaves the value as it was. The caller has entered the types.
     fn store_converted(&mut self, i: usize, row: Row) -> SqlResult<()> {
-        let Some(ty) = self.refresh_fields(i)? else { return Ok(()) };
+        let Some(ty) = self.declared_row_type(i)? else { return Ok(()) };
+        // Without a row there is no value to misread, and a field read after a failure is of the type as it is now.
+        if self.vars[i].row_values().is_none() {
+            self.set_fields(i, &ty);
+        }
         let values = row.into_iter().chain(std::iter::repeat(Value::Null));
         let row = ty.fields().iter().zip(values).map(|(f, v)| assignment_cast(v, &f.ty, f.typmod, None)).collect::<SqlResult<_>>()?;
+        self.set_fields(i, &ty);
         self.vars[i].value = Value::Record(usertype::RECORD_OID, row);
         Ok(())
     }
@@ -963,7 +981,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
             Value::Record(_, row) => row,
             // `r := '(1,x)'`.
             value => {
-                let Some(ty) = self.refresh_fields(i)? else { return Ok(()) };
+                let Some(ty) = self.declared_row_type(i)? else { return Ok(()) };
                 match assignment_cast(value, &ty.as_type(), -1, expr)? {
                     Value::Record(_, row) => row,
                     _ => return Err(SqlError::datatype_mismatch("cannot assign non-composite value to a record variable".to_owned())),
@@ -1060,7 +1078,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
             let _types = self.enter_types()?;
             match default {
                 Value::Record(_, row) => self.store_converted(i, row)?,
-                Value::Null => drop(self.refresh_fields(i)?),
+                Value::Null => self.refresh_fields(i)?,
                 _ => return Err(SqlError::datatype_mismatch("cannot assign non-composite value to a record variable".to_owned())),
             }
         }
