@@ -140,7 +140,7 @@ struct Item {
 #[derive(Clone)]
 struct ItemColumn {
     name: String,
-    /// What a relation's column is called now, which `(t).c` goes by.
+    /// What `(t).c` goes by: what a relation's column is called now, or its name here if `t` has column aliases.
     now: String,
     /// The relation column (relation, attnum) it is, if it isn't derived.
     source: Option<(Oid, i32)>,
@@ -489,8 +489,11 @@ impl<'a> Analyzer<'a> {
                 if let Some(names) = crate::stored_names::of_item(name, aliases) {
                     let now = crate::stored_names::columns_of(&rel);
                     let known = names.iter().zip(&now).enumerate().filter(|(_, (stored, now))| !stored.is_empty() && !now.is_empty());
-                    let cols =
-                        known.map(|(i, (stored, now))| ItemColumn { now: now.clone(), ..ItemColumn::new(stored, column(i)) }).collect();
+                    let column = |(i, (stored, now)): (usize, (&String, &String))| {
+                        let now = if aliases.is_empty() { now } else { stored };
+                        ItemColumn { now: now.clone(), ..ItemColumn::new(stored, column(i)) }
+                    };
+                    let cols = known.map(column).collect();
                     push(&mut self.refs.rels, rel.oid());
                     items.push(Item { alias: alias_name, rel: Some(rel.oid()), cols });
                     return;
@@ -600,7 +603,7 @@ impl<'a> Analyzer<'a> {
         let shown = cols.iter().filter(|c| !c.dropped && !crate::stored_names::is_unseen(&c.name));
         let column = |c: &ScopeCol| {
             let item = ItemColumn::new(&c.name, c.attribute.and_then(|a| attribute_column(self.catalog, a)));
-            ItemColumn { now: c.attribute_name().unwrap_or_else(|| c.name.clone()), ..item }
+            ItemColumn { now: c.attribute_name().filter(|_| !c.aliased).unwrap_or_else(|| c.name.clone()), ..item }
         };
         shown.map(column).collect()
     }
@@ -631,7 +634,7 @@ impl<'a> Analyzer<'a> {
         e.walk(&mut |x| match x {
             ir::Expr::Column(parts) => columns.push(parts.clone()),
             ir::Expr::FieldAccess { expr, field } => {
-                if let ir::Expr::Column(parts) = expr.as_ref() {
+                if let ir::Expr::Column(parts) = crate::bind::uncast(expr) {
                     fields.push((parts.clone(), field.clone()));
                 }
             }

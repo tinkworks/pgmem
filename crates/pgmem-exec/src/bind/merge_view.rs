@@ -237,6 +237,7 @@ fn bind_level(b: &Binder, view: &ViewDef, input: impl Fn(&str) -> Scope) -> SqlR
         }
         None => alias.map_or(Ok(()), |a| super::select::apply_column_aliases(&mut scope.cols, &a.columns, &a.name))?,
     }
+    super::select::mark_aliased(&mut scope.cols, alias);
     let level = Level::new(scope);
     let ctx = Ctx::new(&level);
     let scope = &level.scope;
@@ -250,8 +251,7 @@ fn bind_level(b: &Binder, view: &ViewDef, input: impl Fn(&str) -> Scope) -> SqlR
             ir::SelectItem::Wildcard => scope.star.clone(),
             ir::SelectItem::QualifiedWildcard(q) => scope.qualified_star(q.base()),
             ir::SelectItem::FieldStar(expr) => {
-                let (e, t) = b.bind_expr(expr, &list)?;
-                for (field, _, _) in super::expr::expand_fields(b, e, &t)? {
+                for (field, ..) in b.bind_field_star(expr, &list)? {
                     exprs.push(field);
                     sources.push(Err(COMPUTED));
                 }

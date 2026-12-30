@@ -14,6 +14,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- `(s).col` and `(s).*` of a table, view or function with column aliases, `FROM t s(o, p, k)`, go by the aliases (#712), as in PostgreSQL. They went by the names of the row type, so `(s).o` could read another column without an error. Of a column that the item does not have, the error is `column s.x does not exist`.
 - A constant expression that fails, such as `1 / 0`, in the condition of a view a `MERGE` names, or in the `WITH CHECK` of a row-level security policy, fails the statement also when it reads or writes no row (#696), as in PostgreSQL; `EXPLAIN` too. When several fail, the one PostgreSQL reports first is reported: the constants of a `VALUES` of several rows come after those of `RETURNING`, `ON CONFLICT` and the views.
 - `INSERT ... ON CONFLICT DO UPDATE` through a view `WITH CHECK OPTION` checks the updated row (#695): one that the view's condition refuses fails with `44000`; it was stored.
 - A statement that stores a table, index or sequence anew gives it another `pg_class.relfilenode` (#503), as `ALTER COLUMN ... TYPE`, `TRUNCATE`, `CLUSTER`, `VACUUM (FULL)`, `REINDEX`, `REFRESH MATERIALIZED VIEW`, `SET UNLOGGED` and `ALTER SEQUENCE` do in PostgreSQL. It was always the OID.

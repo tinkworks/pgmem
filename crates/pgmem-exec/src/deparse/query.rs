@@ -765,7 +765,7 @@ impl Analyzer<'_> {
         // `(f).a` names the attribute as it is called now.
         let column = |c: crate::bind::ScopeCol| {
             let attribute = c.attribute_name();
-            ScopeCol { attribute, ..ScopeCol::new(&c.name, c.ty, c.typmod) }
+            ScopeCol { attribute, aliased: c.aliased, ..ScopeCol::new(&c.name, c.ty, c.typmod) }
         };
         let cols = shown.map(column).collect();
         (cols, row_type, is_value)
@@ -791,6 +791,7 @@ impl Analyzer<'_> {
                     }
                     None => rename(&mut cols, aliases),
                 }
+                cols.iter_mut().for_each(|c| c.aliased = !aliases.is_empty());
                 // One new name prints them all, and so does an alias list on a WITH query.
                 let mut colaliases = self.settle_names(&mut cols, 0);
                 if !aliases.is_empty() && self.is_cte(name) {

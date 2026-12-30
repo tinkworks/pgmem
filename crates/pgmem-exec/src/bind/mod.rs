@@ -84,6 +84,8 @@ pub struct ScopeCol {
     /// For a column of a function in FROM with a composite result: the type, and the number of the attribute
     /// ([`Field::id`](pgmem_types::usertype::Field)).
     pub attribute: Option<(Oid, u32)>,
+    /// Its FROM item has a list of column aliases: `(item).name` goes by the names here, not by those of the row type.
+    pub aliased: bool,
 }
 
 impl ScopeCol {
@@ -114,6 +116,7 @@ impl ScopeCol {
             whole_item: false,
             merged: None,
             attribute: None,
+            aliased: false,
         }
     }
 
@@ -578,6 +581,8 @@ pub struct Binder<'a> {
     described: Cell<describe::Described>,
     /// The same of each item of the `ROW(...)` bound last.
     row_items: RefCell<Vec<describe::Described>>,
+    /// The FROM item that the name bound last stands for the row of, when the row has a type of its own.
+    item_row: RefCell<Option<expr::ItemRow>>,
     /// The SQL function whose body is bound: its name and its arguments' names (`None`: unnamed).
     /// A name that is no column can be one of them.
     arguments: Option<Rc<BodyArguments>>,
@@ -691,6 +696,7 @@ impl<'a> Binder<'a> {
             last_collation: Cell::new(collate::Collation::None),
             described: Cell::default(),
             row_items: RefCell::default(),
+            item_row: RefCell::default(),
             constant_types: None,
             constants_read: RefCell::new(None),
             checks_constants: false,
@@ -1384,6 +1390,7 @@ pub(crate) fn window_misuse(clause: Clause) -> SqlError {
     SqlError::new(code::WINDOWING_ERROR, format!("window functions are not allowed in {}", clause.name()))
 }
 
+pub(crate) use expr::uncast;
 pub use expr::{coerce, coerce_assignment, output_name};
 
 #[allow(dead_code)]
