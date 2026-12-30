@@ -105,8 +105,8 @@ SELECT xs::b[], count(*), min(x::db::text) FROM t GROUP BY xs::b[]
 ----
 xs:_b | count:int8 | min:text
 NULL | 1 | mid
-{low,mid} | 1 | low
 {mid,mid} | 1 | mid
+{low,mid} | 1 | low
 
 query
 SELECT id FROM t WHERE 'mid' = ANY (xs::b[]) ORDER BY id
@@ -151,6 +151,20 @@ id:int4 | y:b | ys:_b
 11 | low | {low,mid}
 12 | mid | NULL
 13 | mid | {mid,mid}
+
+# The result of a function is an assignment.
+
+statement ok
+CREATE FUNCTION result_array(a[]) RETURNS b[] LANGUAGE sql AS 'SELECT $1'
+
+statement ok
+CREATE FUNCTION result_columns(a[]) RETURNS TABLE (ys b[], y db) LANGUAGE sql AS 'SELECT $1, $1[1]'
+
+statement error 42P13 return type mismatch in function declared to return a[]
+CREATE FUNCTION result_back(b[]) RETURNS a[] LANGUAGE sql AS 'SELECT $1'
+
+statement ok
+DROP FUNCTION result_array, result_columns
 
 # What is stored prints the cast and needs its function.
 

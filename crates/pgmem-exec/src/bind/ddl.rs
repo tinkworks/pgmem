@@ -380,7 +380,10 @@ pub fn bind_create_table(
                 ir::ColumnConstraintKind::Compression(method) => {
                     col.compression = crate::ddl_attrs::compression_code(&col.ty, col.typmod, method)?;
                 }
-                ir::ColumnConstraintKind::Collate(n) => col.collation = crate::collation::resolve_for_column(catalog, &col.ty, n)?,
+                ir::ColumnConstraintKind::Collate(n) => {
+                    col.collation = crate::collation::resolve_for_column(catalog, &col.ty, n)
+                        .map_err(|e| super::at_part(e, "collate", &(&c.name, n)))?;
+                }
                 ir::ColumnConstraintKind::Identity { always, options } => {
                     if col.default.is_some() && serial_type(&c.ty.name).is_some() {
                         return Err(SqlError::syntax(format!(
@@ -1778,7 +1781,12 @@ pub fn bind_alter_table(
                     return Err(no_cast("generation expression for "));
                 }
             }
-            let collation = collation.as_ref().map(|c| crate::collation::resolve_for_column(b.catalog, &t, c)).transpose()?.flatten();
+            let collation = match collation {
+                Some(c) => {
+                    crate::collation::resolve_for_column(b.catalog, &t, c).map_err(|e| super::at_part(e, "collate", &(column, c)))?
+                }
+                None => None,
+            };
             let old = &def.columns[slot].ty;
             if using.is_none() && explicit_only(old) {
                 return Err(SqlError::datatype_mismatch(format!("column \"{column}\" cannot be cast automatically to type {}", t.name()))

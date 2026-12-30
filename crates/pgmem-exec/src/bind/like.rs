@@ -61,7 +61,8 @@ pub fn expand(
 }
 
 fn source(b: &Binder, name: &ir::ObjectName) -> SqlResult<TableDef> {
-    match b.catalog.lookup_relation(name)? {
+    let at_name = |e: SqlError| e.about(pgmem_types::ErrorRef::Relation(name.0.join(".")));
+    match b.catalog.lookup_relation(name).map_err(at_name)? {
         Some(Relation::Table(t)) => Ok((*t).clone()),
         Some(Relation::View(v)) => {
             let columns = v
@@ -87,11 +88,13 @@ fn source(b: &Binder, name: &ir::ObjectName) -> SqlResult<TableDef> {
             };
             Ok(def)
         }
-        Some(other) => Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("relation \"{}\" is invalid in LIKE clause", other.name()))
-            .with_detail(format!("This operation is not supported for {}.", relation_kind(&other)))),
+        Some(other) => Err(at_name(
+            SqlError::new(code::WRONG_OBJECT_TYPE, format!("relation \"{}\" is invalid in LIKE clause", other.name()))
+                .with_detail(format!("This operation is not supported for {}.", relation_kind(&other))),
+        )),
         None => match b.catalog.find_composite_relation(name)? {
             Some(t) => Ok(composite_source(&t)),
-            None => Err(SqlError::undefined_table(&name.to_string())),
+            None => Err(at_name(SqlError::undefined_table(&name.to_string()))),
         },
     }
 }
