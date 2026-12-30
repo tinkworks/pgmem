@@ -174,6 +174,63 @@ SELECT to_jsonb(named())
 to_jsonb:jsonb
 {"a": 1, "b": "x"}
 
+# The function changes the type itself: a table made again, before and after the declaration
+statement ok
+CREATE TABLE u (a int, b text); INSERT INTO u VALUES (1, 'x')
+
+statement ok
+CREATE FUNCTION again() RETURNS text LANGUAGE plpgsql AS $$ BEGIN DROP TABLE u; CREATE TABLE u (a int, b text); INSERT INTO u VALUES (2, 'y'); DECLARE r u%ROWTYPE; q u; s text; BEGIN SELECT * INTO r FROM u; s := concat_ws(' ', r.a, r); r.a := 1; SELECT * INTO q FROM u; q.b := 'z'; RETURN concat_ws(' ', s, r, q); END; END $$
+
+query
+SELECT again()
+----
+again:text
+2 (2,y) (1,y) (2,z)
+
+statement ok
+CREATE FUNCTION after() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r u%ROWTYPE; q u; BEGIN DROP TABLE u; CREATE TABLE u (a int, b text); INSERT INTO u VALUES (3, 'w'); SELECT * INTO r FROM u; SELECT 4, 'v' INTO q; RETURN concat_ws(' ', r, q); END $$
+
+query
+SELECT after()
+----
+after:text
+(3,w) (4,v)
+
+# A column added before the declaration, and after it
+statement ok
+CREATE FUNCTION added() RETURNS text LANGUAGE plpgsql AS $$ DECLARE s text; BEGIN ALTER TABLE u ADD c int DEFAULT 5; DECLARE r u%ROWTYPE; BEGIN SELECT * INTO r FROM u; s := r.c; r.c := 1; RETURN concat_ws(' ', s, r); END; END $$
+
+query
+SELECT added()
+----
+added:text
+5 (3,w,1)
+
+statement ok
+CREATE FUNCTION added_later() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r u%ROWTYPE; q u%ROWTYPE; BEGIN ALTER TABLE u ADD d int DEFAULT 6; SELECT * INTO r FROM u; q.d := 7; RETURN concat_ws(' ', r.d, r, q); END $$
+
+query
+SELECT added_later()
+----
+added_later:text
+6 (3,w,5,6) (,,,7)
+
+# The change is undone with the block that made it
+statement ok
+CREATE FUNCTION undone() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r u%ROWTYPE; s text; BEGIN BEGIN ALTER TABLE u DROP d; SELECT * INTO r FROM u; s := r::text; RAISE EXCEPTION '%', s; EXCEPTION WHEN raise_exception THEN s := SQLERRM; END; SELECT * INTO r FROM u; RETURN concat_ws(' ', s, r); END $$
+
+query
+SELECT undone()
+----
+undone:text
+(3,w,5) (3,w,5,6)
+
+statement ok
+DROP FUNCTION again, after, added, added_later, undone
+
+statement ok
+DROP TABLE u
+
 # NEW is a `record`: it takes the columns of the query
 statement ok
 CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN SELECT a AS q INTO NEW FROM t WHERE a = 2; RAISE EXCEPTION '%', to_jsonb(NEW); END $$; CREATE TRIGGER trg BEFORE INSERT ON m FOR EACH ROW EXECUTE FUNCTION trg()

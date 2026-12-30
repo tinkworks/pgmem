@@ -7,7 +7,7 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **23408 / 23408 records (100.0%)**.
+pgmem passes **23421 / 23421 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
@@ -15,7 +15,7 @@ pgmem passes **23408 / 23408 records (100.0%)**.
 | constraints | 543 | 543 | 100.0% |
 | ddl | 13087 | 13087 | 100.0% |
 | dml | 1218 | 1218 | 100.0% |
-| functions | 1655 | 1655 | 100.0% |
+| functions | 1668 | 1668 | 100.0% |
 | queries | 1980 | 1980 | 100.0% |
 | session | 2187 | 2187 | 100.0% |
 | smoke | 7 | 7 | 100.0% |
@@ -202,7 +202,7 @@ pgmem passes **23408 / 23408 records (100.0%)**.
 | functions/math.slt | 62 | 62 | 100.0% |
 | functions/plpgsql_into_no_row.slt | 27 | 27 | 100.0% |
 | functions/plpgsql_return_query.slt | 39 | 39 | 100.0% |
-| functions/plpgsql_row_variables.slt | 53 | 53 | 100.0% |
+| functions/plpgsql_row_variables.slt | 66 | 66 | 100.0% |
 | functions/plpgsql_rows.slt | 183 | 183 | 100.0% |
 | functions/regex.slt | 34 | 34 | 100.0% |
 | functions/security_definer.slt | 46 | 46 | 100.0% |
