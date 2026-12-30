@@ -3,7 +3,7 @@
 use super::collate::Collation;
 use super::describe::{Described, Left, whole_row_item};
 use super::{Binder, Clause, Ctx, Level, agg_misuse, resolve_cast_type, resolve_type_name, window_misuse};
-use crate::cast::{CoercionContext, cast_context, cast_value, cast_value_ctx};
+use crate::cast::{CoercionContext, cast_context, cast_operand, cast_value, cast_value_ctx, is_operand_cast};
 use crate::collation::{self, Linguistic};
 use crate::funcs::{self, EQ, common_type, comparison, resolve_binary, resolve_function, resolve_unary};
 use crate::plan::{AggCall, AggKind, Expr, Frame, FrameBound, FrameUnits, SortKey, SubqueryKind, WinCall, WinKind};
@@ -33,6 +33,9 @@ fn coerce_operand(b: &Binder, e: Expr, from: &Type, t: &Type) -> SqlResult<Expr>
     }
     if from.base() != *t && funcs::untyped_operand(from) == *t {
         return Ok(e);
+    }
+    if is_operand_cast(from, t) && !matches!(e, Expr::Const(Value::Null)) {
+        return Ok(Expr::Cast { expr: Box::new(e), to: t.base(), typmod: -1, explicit: true, total: true });
     }
     coerce(b, e, from, t, CoercionContext::Implicit)
 }
@@ -253,9 +256,10 @@ fn convert_const(v: Value, to: &Type, typmod: i32, explicit: bool) -> Expr {
 /// `e` with the conversions of constants that wait for the statement to run made now.
 pub(super) fn convert_constants(e: Expr) -> SqlResult<Expr> {
     e.transform(&mut |x| match x {
-        Expr::Cast { expr, to, typmod, explicit, .. } if !resolved_at_run_time(&to) && matches!(*expr, Expr::Const(_)) => {
+        Expr::Cast { expr, to, typmod, explicit, total } if !resolved_at_run_time(&to) && matches!(*expr, Expr::Const(_)) => {
             let Expr::Const(v) = *expr else { return Ok(Expr::null()) };
-            Ok(Expr::Const(cast_value_ctx(v, &to, typmod, explicit)?))
+            let cast = if total { cast_operand } else { cast_value_ctx };
+            Ok(Expr::Const(cast(v, &to, typmod, explicit)?))
         }
         x => Ok(x),
     })
@@ -1317,7 +1321,9 @@ impl Binder<'_> {
         }
         let (probe, pt) = self.bind_expr(expr, ctx)?;
         let items = list.iter().map(|i| self.bind_expr(i, ctx)).collect::<SqlResult<Vec<_>>>()?;
-        let split = |t: &Type| *t == Type::Unknown || t.base() == Type::Float4;
+        // A `timestamp` that is compared by itself doesn't fail to convert, one in the array does.
+        let zoned = std::iter::once(&pt).chain(items.iter().map(|(_, t)| t)).any(|t| t.base() == Type::Timestamptz);
+        let split = |t: &Type| *t == Type::Unknown || t.base() == Type::Float4 || zoned && t.base() == Type::Timestamp;
         if !(split(&pt) || items.iter().any(|(_, t)| split(t)))
             || items.len() == 1
             || !items.iter().any(|(e, _)| super::sublink::reads_own_column(e))
@@ -1378,13 +1384,13 @@ impl Binder<'_> {
             _ => elements.clone(),
         };
         let single = items.len() == 1;
-        let probe = if single || *pt == Type::Unknown {
+        let probe = if single || *pt == Type::Unknown || is_operand_cast(pt, &t) {
             coerce_operand(self, probe, pt, &t)?
         } else {
             coerce(self, probe, pt, &t, CoercionContext::Implicit)?
         };
         let element = |(e, et)| {
-            if single && et == Type::Unknown {
+            if single && (et == Type::Unknown || is_operand_cast(&et, &t)) {
                 return coerce_operand(self, e, &et, &t);
             }
             let e = coerce(self, e, &et, &elements, CoercionContext::Implicit)?;
@@ -1430,7 +1436,13 @@ impl Binder<'_> {
                 let order = Linguistic::of(lc.merge(ac), &t).filter(|_| orders(op));
                 let l = collation::keyed(coerce_operand(self, l, &lt, &t)?, order);
                 let elem = if at == Type::Unknown { funcs::untyped_operand(&t) } else { t };
-                let a = collation::keyed(coerce(self, a, &at, &Type::array_of(elem), CoercionContext::Implicit)?, order);
+                let to = Type::array_of(elem);
+                let a = if is_operand_cast(&at, &to) {
+                    coerce_operand(self, a, &at, &to)?
+                } else {
+                    coerce(self, a, &at, &to, CoercionContext::Implicit)?
+                };
+                let a = collation::keyed(a, order);
                 Ok((Expr::AnyAll { left: Box::new(l), array: Box::new(a), cmp, all }, Type::Bool))
             }
             ir::AnyAllRight::Subquery(q) => {
@@ -1786,6 +1798,11 @@ impl Binder<'_> {
                     // The result keeps the first row's own type.
                     self.described.set(Described::default());
                     return Ok((Expr::NullIf(Box::new(a), Box::new(b)), at));
+                }
+                // The result is the first operand as it is, which may have no value of the other type.
+                if is_operand_cast(&at, &bt) {
+                    self.described.set(parts.first().map_or_else(Described::default, |d| d.without_origin()));
+                    return Ok((Expr::NullIf(Box::new(a), Box::new(b)), at.base()));
                 }
                 // The result has the type of `=`'s left operand, and varchars are compared as text.
                 let t = if matches!(t.base(), Type::Unknown | Type::Varchar) { Type::Text } else { t };
@@ -2680,7 +2697,8 @@ impl Binder<'_> {
             cols.push(if c.ty == common {
                 Expr::Col(i)
             } else {
-                Expr::Cast { expr: Box::new(Expr::Col(i)), to: common.clone(), typmod: -1, explicit: true, total: false }
+                let total = is_operand_cast(&c.ty, &common);
+                Expr::Cast { expr: Box::new(Expr::Col(i)), to: common.clone(), typmod: -1, explicit: true, total }
             });
             types.push(common);
         }
@@ -2880,9 +2898,10 @@ fn cast_plan_column(plan: crate::plan::Rel, from: &Type, to: &Type) -> crate::pl
     if from == to {
         return plan;
     }
+    let total = is_operand_cast(from, to);
     crate::plan::Rel::Project {
         input: Box::new(plan),
-        exprs: vec![Expr::Cast { expr: Box::new(Expr::Col(0)), to: to.clone(), typmod: -1, explicit: true, total: false }],
+        exprs: vec![Expr::Cast { expr: Box::new(Expr::Col(0)), to: to.clone(), typmod: -1, explicit: true, total }],
     }
 }
 

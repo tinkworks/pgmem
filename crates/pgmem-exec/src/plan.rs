@@ -259,7 +259,7 @@ pub enum Expr {
         /// An explicit cast (truncates to the typmod); otherwise an assignment coercion,
         /// which rejects a too-long string.
         explicit: bool,
-        /// No value of the type converted from can fail to convert.
+        /// No value of the type converted from can fail to convert (`cast::cast_operand`).
         total: bool,
     },
     And(Vec<Expr>),

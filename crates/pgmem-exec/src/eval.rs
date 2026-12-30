@@ -256,9 +256,10 @@ pub fn eval(expr: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
             }
             (func.f)(&vals, ctx)?
         }
-        Expr::Cast { expr, to, typmod, explicit, .. } => {
+        Expr::Cast { expr, to, typmod, explicit, total } => {
             let v = eval(expr, row, ctx)?;
             match to {
+                _ if *total => crate::cast::cast_operand(v, to, *typmod, *explicit)?,
                 pgmem_types::Type::Reg(kind) => crate::reg::to_reg(v, *kind, ctx.txn.catalog(), &ctx.env.user)?,
                 pgmem_types::Type::Array(e) if let pgmem_types::Type::Reg(kind) = **e => {
                     crate::reg::to_reg_array(v, kind, ctx.txn.catalog(), &ctx.env.user)?
@@ -355,7 +356,13 @@ pub fn eval(expr: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
         Expr::NullIf(a, b) => {
             let l = eval(a, row, ctx)?;
             let r = eval(b, row, ctx)?;
-            if !l.is_null() && !r.is_null() && pgmem_types::compare_values(&l, &r)?.is_eq() { Value::Null } else { l }
+            let equal = match (&l, &r) {
+                (Value::Null, _) | (_, Value::Null) => false,
+                // The binder leaves this pair as it is: the result is the `timestamp`.
+                (Value::Timestamp(x), Value::Timestamptz(y)) => pgmem_types::zone::from_local(*x) == *y,
+                _ => pgmem_types::compare_values(&l, &r)?.is_eq(),
+            };
+            if equal { Value::Null } else { l }
         }
         Expr::InList { probe, list, cmp, negated } => {
             let p = eval(probe, row, ctx)?;

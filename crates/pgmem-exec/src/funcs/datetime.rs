@@ -268,7 +268,7 @@ fn tz_from_timestamp(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     let z = zone_arg(&a[0])?;
     match &a[1] {
         Value::Timestamp(t) if *t == TS_INFINITY || *t == TS_NEG_INFINITY => Ok(Value::Timestamptz(*t)),
-        Value::Timestamp(t) => Ok(Value::Timestamptz(z.utc_of_local(*t))),
+        Value::Timestamp(t) => Ok(Value::Timestamptz(dt::in_range(z.utc_of_local(*t))?)),
         other => Err(SqlError::internal(format!("timezone() of {}", other.kind()))),
     }
 }
@@ -754,7 +754,7 @@ fn make_timestamp_fn(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
 
 fn make_timestamptz_fn(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     let local = make_ts(a)?;
-    Ok(Value::Timestamptz(match a.get(6) {
+    let utc = match a.get(6) {
         // make_timestamptz reads a numeric zone the ISO way (`+02` is east of UTC).
         Some(Value::Text(z)) if z.trim_start().starts_with(['+', '-']) => {
             let east = pgmem_types::zone::Zone::from_spec(&format!("UTC{}", flip_sign(z.trim()))).ok_or_else(|| bad_zone(z))?;
@@ -762,7 +762,8 @@ fn make_timestamptz_fn(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
         }
         Some(z) => zone_arg(z)?.utc_of_local(local),
         None => zone::from_local(local),
-    }))
+    };
+    Ok(Value::Timestamptz(dt::in_range(utc)?))
 }
 
 /// `+02:00` → `-02:00`: turns an ISO offset into the POSIX spelling of the same zone.
