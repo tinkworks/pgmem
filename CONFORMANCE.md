@@ -7,20 +7,20 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **23525 / 23525 records (100.0%)**.
+pgmem passes **23638 / 23638 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
 | catalog | 957 | 957 | 100.0% |
 | constraints | 543 | 543 | 100.0% |
-| ddl | 13087 | 13087 | 100.0% |
+| ddl | 13094 | 13094 | 100.0% |
 | dml | 1218 | 1218 | 100.0% |
 | functions | 1681 | 1681 | 100.0% |
 | queries | 1980 | 1980 | 100.0% |
 | session | 2187 | 2187 | 100.0% |
 | smoke | 7 | 7 | 100.0% |
 | transactions | 569 | 569 | 100.0% |
-| types | 1296 | 1296 | 100.0% |
+| types | 1402 | 1402 | 100.0% |
 
 ## By file
 
@@ -103,7 +103,7 @@ pgmem passes **23525 / 23525 records (100.0%)**.
 | ddl/generated.slt | 23 | 23 | 100.0% |
 | ddl/identity.slt | 38 | 38 | 100.0% |
 | ddl/identity_alter_type.slt | 72 | 72 | 100.0% |
-| ddl/immutable_casts.slt | 49 | 49 | 100.0% |
+| ddl/immutable_casts.slt | 56 | 56 | 100.0% |
 | ddl/immutable_expressions.slt | 48 | 48 | 100.0% |
 | ddl/imported_collations.slt | 48 | 48 | 100.0% |
 | ddl/index_access_methods.slt | 22 | 22 | 100.0% |
@@ -298,6 +298,7 @@ pgmem passes **23525 / 23525 records (100.0%)**.
 | types/domain_defaults.slt | 27 | 27 | 100.0% |
 | types/enum_uncommitted.slt | 63 | 63 | 100.0% |
 | types/enums_domains.slt | 58 | 58 | 100.0% |
+| types/extension_casts.slt | 106 | 106 | 100.0% |
 | types/float.slt | 42 | 42 | 100.0% |
 | types/information_schema_domain_calls.slt | 13 | 13 | 100.0% |
 | types/information_schema_domains.slt | 27 | 27 | 100.0% |

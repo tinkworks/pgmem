@@ -171,7 +171,7 @@ fn comment_target(
             let (t, _) = crate::bind::resolve_type_name(catalog, target)?;
             let oid = match catalog.find_cast(&s, &t) {
                 Some(c) => c.oid,
-                None => crate::catalog_views::builtin_cast_oid(s.oid(), t.oid())
+                None => crate::catalog_views::provided_cast_oid(s.oid(), t.oid())
                     .ok_or_else(|| crate::usercast::missing_cast(catalog, &s, &t))?,
             };
             (crate::usercast::CAST_CLASS_OID, oid, 0)
@@ -859,6 +859,7 @@ fn stored_alike(from: &ColumnDef, to: &ColumnDef, env: &SessionEnv) -> bool {
     let alike = a == b
         || (string(&a) && string(&b))
         || crate::catalog_views::builtin_cast_function(a.oid(), b.oid()) == Some(0)
+        || crate::extensions::provided_cast(a.oid(), b.oid()).is_some_and(|c| c.function == 0)
         || (matches!((&a, &b), (Type::Timestamp, Type::Timestamptz) | (Type::Timestamptz, Type::Timestamp)) && utc());
     let own_typmod = match to.ty {
         Type::Domain(oid) => pgmem_types::usertype::domain_base(oid).map_or(-1, |(_, typmod)| typmod),

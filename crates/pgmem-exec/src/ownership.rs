@@ -86,7 +86,7 @@ impl Checker<'_> {
     }
 
     fn cast_exists(&self, s: &pgmem_types::Type, t: &pgmem_types::Type) -> bool {
-        self.catalog.find_cast(s, t).is_some() || crate::catalog_views::builtin_cast_exists(s.oid(), t.oid())
+        self.catalog.find_cast(s, t).is_some() || crate::catalog_views::provided_cast_oid(s.oid(), t.oid()).is_some()
     }
 
     /// COMMENT ON / DROP / CREATE CAST: the owner of the source or target type. Builtin types
