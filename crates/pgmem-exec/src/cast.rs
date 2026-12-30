@@ -130,8 +130,13 @@ pub fn cast_value(v: Value, to: &Type, typmod: i32) -> SqlResult<Value> {
 
 /// The value of the untyped literal `s` for a type with this modifier. Like `coerce_type`, only `interval`
 /// gets the modifier as it is read, not an array of them. A value of type `text` never does: it is read as
-/// a plain `interval`, and `cast_value_ctx` cuts that.
+/// a plain `interval`, and `cast_value_ctx` cuts that. The literal of a domain is read as its base type.
 pub fn decode(s: &str, to: &Type, typmod: i32) -> SqlResult<Value> {
+    if let Type::Domain(oid) = to
+        && let Some((base, own)) = pgmem_types::usertype::domain_base(*oid)
+    {
+        return decode(s, &base, if typmod >= 0 { typmod } else { own });
+    }
     text::decode_typmod(s, to, if *to == Type::Interval { typmod } else { -1 })
 }
 
