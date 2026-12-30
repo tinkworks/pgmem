@@ -349,6 +349,10 @@ pub enum Expr {
     /// Coercion to a domain (`CoerceToDomain`): the value passes through after the domain's
     /// NOT NULL and CHECK constraints accept it.
     CoerceToDomain(Box<DomainCoercion>),
+    /// The conversion of an array by a user's cast between the element types (`ArrayCoerceExpr`).
+    ArrayCoerce(Box<ArrayCoercion>),
+    /// The element that [`ArrayCoercion::element`] converts (`CaseTestExpr`).
+    Element,
     /// A `JSON_VALUE` or `JSON_QUERY` call with its `DEFAULT` expressions, ON EMPTY's and ON ERROR's (NULL
     /// for a clause without one). They are no arguments: only the one the call needs is evaluated.
     JsonDefaults {
@@ -372,6 +376,16 @@ pub struct DomainCoercion {
     pub checks: Vec<(String, Expr)>,
     /// The clause (`ON EMPTY`) in whose DEFAULT the coercion is: a violation is that clause's error.
     pub json_default: Option<&'static str>,
+}
+
+/// What [`Expr::ArrayCoerce`] does: `element` converts each element of `expr`, NULLs too.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArrayCoercion {
+    pub expr: Expr,
+    /// Reads nothing of the row, only [`Expr::Element`].
+    pub element: Expr,
+    /// The elements are of a domain over an array type: an array in `expr` is one, not an inner dimension.
+    pub of_arrays: bool,
 }
 
 impl Expr {
@@ -398,7 +412,7 @@ impl Expr {
     pub fn walk(&self, f: &mut dyn FnMut(&Expr)) {
         f(self);
         match self {
-            Expr::Const(_) | Expr::Col(_) | Expr::Outer { .. } | Expr::Param(_) => {}
+            Expr::Const(_) | Expr::Col(_) | Expr::Outer { .. } | Expr::Param(_) | Expr::Element => {}
             Expr::Grouping { args, .. } => args.iter().for_each(|a| a.walk(f)),
             Expr::Call { args, .. }
             | Expr::And(args)
@@ -419,6 +433,10 @@ impl Expr {
             }
             // The CHECK expressions run against their own one-column row.
             Expr::CoerceToDomain(d) => d.expr.walk(f),
+            Expr::ArrayCoerce(a) => {
+                a.expr.walk(f);
+                a.element.walk(f);
+            }
             Expr::JsonDefaults { call, defaults } => {
                 call.walk(f);
                 defaults.iter().for_each(|d| d.walk(f));
@@ -478,7 +496,7 @@ impl Expr {
     pub fn children(&self) -> Vec<&Expr> {
         let mut out = Vec::new();
         match self {
-            Expr::Const(_) | Expr::Col(_) | Expr::Outer { .. } | Expr::Param(_) => {}
+            Expr::Const(_) | Expr::Col(_) | Expr::Outer { .. } | Expr::Param(_) | Expr::Element => {}
             Expr::Grouping { args, .. } => out.extend(args),
             Expr::Call { args, .. }
             | Expr::And(args)
@@ -494,6 +512,7 @@ impl Expr {
                 out.push(value);
             }
             Expr::CoerceToDomain(d) => out.push(&d.expr),
+            Expr::ArrayCoerce(a) => out.extend([&a.expr, &a.element]),
             Expr::JsonDefaults { call, defaults } => {
                 out.push(call);
                 out.extend(defaults);
@@ -557,7 +576,13 @@ impl Expr {
             v.into_iter().map(|e| e.transform(f)).collect()
         };
         let node = match self {
-            e @ (Expr::Const(_) | Expr::Col(_) | Expr::Outer { .. } | Expr::Param(_) | Expr::AggCall(_) | Expr::WindowCall(_)) => e,
+            e @ (Expr::Const(_)
+            | Expr::Col(_)
+            | Expr::Outer { .. }
+            | Expr::Param(_)
+            | Expr::Element
+            | Expr::AggCall(_)
+            | Expr::WindowCall(_)) => e,
             Expr::Call { func, args } => Expr::Call { func, args: vec(args, f)? },
             Expr::Cast { expr, to, typmod, explicit, total } => Expr::Cast { expr: boxed(expr, f)?, to, typmod, explicit, total },
             Expr::And(v) => Expr::And(vec(v, f)?),
@@ -615,6 +640,11 @@ impl Expr {
             Expr::CoerceToDomain(mut d) => {
                 d.expr = d.expr.transform(f)?;
                 Expr::CoerceToDomain(d)
+            }
+            Expr::ArrayCoerce(mut a) => {
+                a.expr = a.expr.transform(f)?;
+                a.element = a.element.transform(f)?;
+                Expr::ArrayCoerce(a)
             }
             Expr::JsonDefaults { call, defaults } => Expr::JsonDefaults { call: boxed(call, f)?, defaults: vec(defaults, f)? },
         };

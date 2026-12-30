@@ -1445,7 +1445,7 @@ fn check_returned(def: &FunctionDef, catalog: &Catalog, columns: Option<&[Type]>
         simplified
             || from == to
             || crate::cast::cast_context(from, to).is_some_and(|c| c <= context)
-            || crate::usercast::find(catalog, from, to, context).is_some()
+            || crate::usercast::converts(catalog, from, to, context)
     };
     let Some(columns) = columns else {
         return mismatch("Function's final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING.".into());
@@ -1525,7 +1525,18 @@ pub(crate) fn bind_body(def: &FunctionDef, ctx: &EvalCtx) -> Option<(Rel, usize)
     // The binder takes the names of the arguments when it is made.
     let bind = || function_binder(catalog, &types, &[], ctx.env).bind_query(q, &Ctx::new(&Level::new(Scope::default())));
     let bound = crate::transition::with_tables(Rc::new([]), || crate::bind::in_body(arguments, bind)).ok()?;
-    Some((bound.rel, bound.columns.len()))
+    let (width, columns) = (bound.columns.len(), column_types(&bound.columns));
+    let rel = match bound.rel {
+        Rel::Project { input, exprs } => {
+            let casts = result_casts(def, catalog, &columns, |i| exprs.get(i).cloned().unwrap_or(Expr::Col(i))).ok()?;
+            Rel::Project { input, exprs: casts.unwrap_or(exprs) }
+        }
+        rel => match result_casts(def, catalog, &columns, Expr::Col).ok()? {
+            Some(exprs) => Rel::Project { input: Box::new(rel), exprs },
+            None => rel,
+        },
+    };
+    Some((rel, width))
 }
 
 /// Runs a SQL function body; the rows of its last statement, and whether their column is the whole result
@@ -1540,11 +1551,64 @@ fn run_sql(def: &FunctionDef, args: &[Value], planned: bool, exec: &mut Exec) ->
             None => pgmem_parse::locate_internal(&def.body, &def.body, n, e),
         })?;
     }
-    let whole = match (single_result(&def.ret), last.columns.as_slice()) {
-        (Some(t), [column]) => is_whole_result(&column.ty, t),
-        _ => false,
-    };
+    let columns = column_types(&last.columns);
+    let whole = is_whole(def, exec.txn().catalog(), &columns);
+    if let Some(casts) = result_casts(def, exec.txn().catalog(), &columns, Expr::Col)? {
+        // A function that returns one value reads one row.
+        if matches!(def.ret, FuncReturn::Scalar(_)) {
+            last.rows.truncate(1);
+        }
+        last.rows = exec.with_txn(|txn| {
+            let ctx = EvalCtx::new(txn, &[], exec.env(), exec.state());
+            last.rows.iter().map(|row| casts.iter().map(|e| crate::eval::eval(e, row, &ctx)).collect()).collect()
+        })?;
+    }
     Ok((last.rows, whole))
+}
+
+fn column_types(columns: &[crate::plan::OutCol]) -> Vec<Type> {
+    columns.iter().map(|c| c.ty.clone()).collect()
+}
+
+/// Whether the final statement's only column, of `columns`, is the whole result of the SQL function `def`: by its
+/// type ([`is_whole_result`]), or as a user's cast makes it one.
+fn is_whole(def: &FunctionDef, catalog: &Catalog, columns: &[Type]) -> bool {
+    match (single_result(&def.ret), columns) {
+        (Some(t), [column]) => {
+            is_whole_result(column, t) || crate::usercast::find(catalog, column, t, CoercionContext::Assignment).is_some()
+        }
+        _ => false,
+    }
+}
+
+/// The conversions of a result row of the SQL function `def`, whose final statement returns `columns`, where a user's
+/// cast makes one of them (`coerce_fn_result_column`); `source` is the expression of a column. `None`: no user's
+/// cast does.
+fn result_casts(def: &FunctionDef, catalog: &Catalog, columns: &[Type], source: impl Fn(usize) -> Expr) -> SqlResult<Option<Vec<Expr>>> {
+    let targets: Vec<Type> = match (&def.ret, single_result(&def.ret)) {
+        (FuncReturn::Scalar(Type::Record), _) => {
+            def.args.iter().filter(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut)).map(|a| a.ty.clone()).collect()
+        }
+        (_, Some(t)) => match t.base() {
+            Type::Composite(oid) if !is_whole(def, catalog, columns) => {
+                crate::usertypes::composite_fields(oid).into_iter().map(|f| f.ty).collect()
+            }
+            _ => vec![t.clone()],
+        },
+        (FuncReturn::Table(cols), None) => cols.iter().map(|(_, t)| t.clone()).collect(),
+        _ => return Ok(None),
+    };
+    let context = CoercionContext::Assignment;
+    let cast = |from: &Type, to: &Type| crate::usercast::converts(catalog, from, to, context);
+    if targets.len() != columns.len() || !columns.iter().zip(&targets).any(|(from, to)| cast(from, to)) {
+        return Ok(None);
+    }
+    let binder = Binder::new(catalog, &[]);
+    let convert = |(i, (from, to)): (usize, (&Type, &Type))| match cast(from, to) {
+        true => crate::bind::coerce_assignment(&binder, source(i), from, to, -1, ""),
+        false => Ok(source(i)),
+    };
+    columns.iter().zip(&targets).enumerate().map(convert).collect::<SqlResult<_>>().map(Some)
 }
 
 /// Runs function `def` on `args`: its result rows (one row for a scalar function).

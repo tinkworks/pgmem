@@ -948,6 +948,13 @@ fn apply_validation(
                 let level = Level::new(bind::dml::physical_scope(old, &old.name));
                 let ctx = Ctx::new(&level);
                 let u = using.as_ref().map(|u| b.bind_expr(u, &ctx)).transpose()?;
+                // A user's cast to the new type is part of the expression.
+                let u = match u {
+                    Some((e, from)) if crate::usercast::converts(&catalog, &from, &column.ty, crate::cast::CoercionContext::Assignment) => {
+                        Some(bind::coerce_assignment(&b, e, &from, &column.ty, column.typmod, &column.name)?)
+                    }
+                    u => u.map(|(e, _)| e),
+                };
                 let rules_def = Arc::new(def.clone());
                 let mut cat2 = snapshot.clone();
                 cat2.replace_table(&def.qualified(), def.clone());
@@ -988,7 +995,7 @@ fn apply_validation(
             };
             {
                 let ctx = EvalCtx::new(txn, &[], env, state);
-                if let Some((e, _)) = &using_expr {
+                if let Some(e) = &using_expr {
                     crate::eval::check_constant_errors(e, &ctx)?;
                 }
                 for (_, row) in &rows {
@@ -1002,7 +1009,7 @@ fn apply_validation(
                         }
                     } else {
                         let src = match &using_expr {
-                            Some((e, _)) => eval(e, row, &ctx)?,
+                            Some(e) => eval(e, row, &ctx)?,
                             None => row[slot].clone(),
                         };
                         cast_value_ctx(src, &column.ty, column.typmod, false).map_err(|e| {
