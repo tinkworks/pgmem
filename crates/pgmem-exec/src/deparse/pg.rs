@@ -425,16 +425,14 @@ pub fn window_function(name: &str, args: &[Type]) -> Option<(Vec<Type>, Type)> {
         "row_number" | "rank" | "dense_rank" => (vec![], Int8),
         "percent_rank" | "cume_dist" => (vec![], Float8),
         "ntile" => (vec![Int4], Int4),
-        "lag" | "lead" => {
-            let mut a = vec![value.clone()];
-            if args.len() > 1 {
-                a.push(Int4);
-            }
-            if args.len() > 2 {
-                a.push(value.clone());
-            }
-            (a, value)
+        // `lag(anycompatible, integer, anycompatible)`: the value and its default meet at their common
+        // type, in which an untyped literal has no say: it becomes a value of a domain.
+        "lag" | "lead" if let [value, _, default] = args => {
+            let known: Vec<Type> = [value, default].into_iter().filter(|t| **t != Unknown).cloned().collect();
+            let ty = common_type(&known);
+            (vec![ty.clone(), Int4, ty.clone()], ty)
         }
+        "lag" | "lead" => (vec![value.clone(), Int4], value),
         "first_value" | "last_value" => (vec![value.clone()], value),
         "nth_value" => (vec![value.clone(), Int4], value),
         _ => return None,
