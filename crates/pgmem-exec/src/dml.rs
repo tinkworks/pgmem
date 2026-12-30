@@ -232,6 +232,24 @@ fn check_view_options(table: &TableDef, checks: &[(String, crate::plan::Expr)], 
     Ok(())
 }
 
+/// ON CONFLICT DO UPDATE through views: each must show the existing row `id`.
+fn check_shown(table: &TableDef, filters: &[(String, crate::plan::Expr)], id: RowId, row: &Row, ctx: &EvalCtx) -> SqlResult<()> {
+    if filters.is_empty() {
+        return Ok(());
+    }
+    let mut whole = row.clone();
+    whole.extend(system_values(table.oid, Some(id), 0));
+    for (view, pred) in filters {
+        if !eval_pred(pred, &whole, ctx)? {
+            return Err(SqlError::new(
+                code::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                format!("conflicting row is not visible through view \"{view}\""),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn apply_generated(rules: &RowRules, row: &mut Row, ctx: &EvalCtx) -> SqlResult<()> {
     for (i, g) in rules.generated.iter().enumerate() {
         if let Some(g) = g {
@@ -1236,6 +1254,7 @@ fn insert(
                         // Before the WHERE, as in Postgres: the statement fails even when
                         // the condition would leave the row alone.
                         crate::rls::check_row(&up.policies.existing, &existing_row, &ctx)?;
+                        check_shown(&table, &up.view_filters, id, &existing_row, &ctx)?;
                         let mut combined = existing_row.clone();
                         combined.extend(row.iter().cloned());
                         // A column of the view named may show one of these.
