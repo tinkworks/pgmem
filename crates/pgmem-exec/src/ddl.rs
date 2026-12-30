@@ -1,7 +1,7 @@
 //! DDL execution against the transaction's catalog.
 
 use crate::bind::ddl::{AlterOutcome, CreateTablePlan, Validation};
-use crate::bind::{self, Binder, Ctx, Level, Scope};
+use crate::bind::{self, Binder, Clause, Ctx, Level, Scope};
 use crate::cast::cast_value_ctx;
 use crate::catalog_views::Dependent;
 use crate::eval::{EvalCtx, StatementState, eval, eval_pred};
@@ -729,11 +729,6 @@ fn padded(mut rows: Vec<(u64, Vec<Value>)>, def: &TableDef) -> Vec<(u64, Vec<Val
     rows
 }
 
-/// `CREATE UNIQUE INDEX` / `ADD PRIMARY KEY` over existing rows.
-pub(crate) fn validate_unique(txn: &Txn, def: &TableDef, index: &str, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
-    scan_index_keys(txn, def, index, true, env, state)
-}
-
 /// What building `CREATE INDEX` does to the existing rows: computes every key, so an error in an
 /// expression or predicate fails the statement, and a unique index fails on duplicates.
 pub(crate) fn validate_index_build(txn: &Txn, def: &TableDef, index: &str, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
@@ -786,7 +781,7 @@ fn scan_index_keys(
         let key: Vec<GroupKey> = vals.iter().map(Value::group_key).collect();
         if enforce_unique && !seen.insert(key) && duplicate.is_none() {
             let cols: Vec<String> =
-                if u.exprs.is_empty() { u.columns.iter().map(|c| def.columns[*c].name.clone()).collect() } else { vec!["expr".into()] };
+                if u.exprs.is_empty() { u.columns.iter().map(|c| def.columns[*c].name.clone()).collect() } else { u.labels.clone() };
             let keys: Vec<Option<usize>> = if u.exprs.is_empty() { u.columns.iter().map(|c| Some(*c)).collect() } else { vec![None] };
             let detail = crate::detail_privileges::key_visible(def.oid, keys)
                 .then(|| format!("Key ({})=({}) is duplicated.", cols.join(", "), vals.iter().map(display).collect::<Vec<_>>().join(", ")));
@@ -946,7 +941,7 @@ fn apply_validation(
             let not_null = column.not_null && column.not_null_validated;
             let (using_expr, default_expr, generated_expr) = {
                 let level = Level::new(bind::dml::physical_scope(old, &old.name));
-                let ctx = Ctx::new(&level);
+                let ctx = Ctx::new(&level).with_clause(if column.generated.is_some() { Clause::Check } else { Clause::Other });
                 let u = using.as_ref().map(|u| b.bind_expr(u, &ctx)).transpose()?;
                 // A user's cast to the new type is part of the expression.
                 let u = match u {
@@ -982,8 +977,21 @@ fn apply_validation(
                 }
                 return Ok(());
             }
+            if !new_slot && column.generated_kind == ir::GeneratedKind::Virtual {
+                // No row holds its values: the scan computes them. A constant that fails does so without rows too.
+                if let Some(e) = &using_expr {
+                    crate::eval::check_constant_errors(e, &EvalCtx::new(txn, &[], env, state))?;
+                }
+                if not_null {
+                    checks.not_null(def.oid, slot);
+                }
+                return Ok(());
+            }
             if not_null && (new_slot || rewrites) {
                 checks.not_null(def.oid, slot);
+            }
+            if !new_slot && rewrites {
+                checks.dependents(snapshot, def, slot);
             }
             let rows = if rewrites || other_values { padded(txn.scan_to_rewrite(old.oid), old) } else { padded_rows(txn, old) };
             let mut new_values = Vec::with_capacity(rows.len());

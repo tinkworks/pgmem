@@ -1,0 +1,100 @@
+# tableoid in generation expressions and CHECK constraints: the table that holds the row (#742).
+
+statement ok
+CREATE TABLE t (a int, b oid GENERATED ALWAYS AS (0::oid) STORED); INSERT INTO t VALUES (1)
+
+statement ok
+ALTER TABLE t ALTER COLUMN b SET EXPRESSION AS (tableoid)
+
+statement ok
+ALTER TABLE t ADD COLUMN c regclass GENERATED ALWAYS AS (t.tableoid::regclass) VIRTUAL
+
+query
+SELECT b::regclass, c FROM t
+----
+b:regclass | c:regclass
+t | t
+
+query
+SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 't'::regclass ORDER BY adnum
+----
+pg_get_expr:text
+tableoid
+(tableoid)::regclass
+
+statement ok
+UPDATE t SET a = 2 WHERE c = 't'::regclass AND b = tableoid
+
+query
+INSERT INTO t VALUES (3) RETURNING a, b::regclass, c
+----
+a:int4 | b:regclass | c:regclass
+3 | t | t
+
+# The other system columns are refused
+statement error 42P10 cannot use system column "xmin" in column generation expression
+ALTER TABLE t ALTER COLUMN b SET EXPRESSION AS (xmin::text::oid)
+
+statement error 42P10 cannot use system column "ctid" in column generation expression
+CREATE TABLE bad (a int, b tid GENERATED ALWAYS AS (ctid) STORED)
+
+statement error 42P10 system column "ctid" reference in check constraint is invalid
+CREATE TABLE bad (a int, CHECK (ctid IS NULL))
+
+statement error 42P17 generation expression is not immutable
+CREATE TABLE bad (a int, b text GENERATED ALWAYS AS (tableoid::regclass::text) STORED)
+
+statement error 23514 check constraint "t_tableoid_check" of relation "t" is violated by some row
+ALTER TABLE t ADD CHECK (tableoid = 0)
+
+statement ok
+ALTER TABLE t ADD CHECK (tableoid <> 0)
+
+query
+SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 't'::regclass
+----
+conname:name | pg_get_constraintdef:text
+t_tableoid_check | CHECK ((tableoid <> (0)::oid))
+
+# Each partition has its own
+statement ok
+CREATE TABLE p (id int, s regclass GENERATED ALWAYS AS (tableoid::regclass) STORED, v regclass GENERATED ALWAYS AS (tableoid::regclass) VIRTUAL) PARTITION BY LIST (id); CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1); CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2)
+
+statement ok
+INSERT INTO p VALUES (1), (2)
+
+query
+SELECT * FROM p ORDER BY id
+----
+id:int4 | s:regclass | v:regclass
+1 | p1 | p1
+2 | p2 | p2
+
+query
+SELECT id, s, v FROM (p CROSS JOIN (SELECT 1 AS one) o) j ORDER BY id
+----
+id:int4 | s:regclass | v:regclass
+1 | p1 | p1
+2 | p2 | p2
+
+query
+SELECT id FROM p WHERE v = 'p2'::regclass
+----
+id:int4
+2
+
+query
+UPDATE p SET id = 1 WHERE v = 'p2'::regclass RETURNING id, s, v
+----
+id:int4 | s:regclass | v:regclass
+1 | p1 | p1
+
+statement ok
+CREATE TABLE i (a int, v regclass GENERATED ALWAYS AS (tableoid::regclass) VIRTUAL); CREATE TABLE i1 () INHERITS (i); INSERT INTO i VALUES (1); INSERT INTO i1 VALUES (2)
+
+query
+SELECT * FROM i ORDER BY a
+----
+a:int4 | v:regclass
+1 | i
+2 | i1

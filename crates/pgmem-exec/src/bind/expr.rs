@@ -238,6 +238,18 @@ pub(super) fn without_typmod(e: Expr, ty: &Type) -> Expr {
     Expr::Cast { expr: Box::new(e), to: ty.clone(), typmod: -1, explicit: true, total: true }
 }
 
+/// System column `name` in a CHECK constraint or generation expression over a table's row, which has none of them.
+/// `tableoid` is that table's own: the expressions of a partition or child are bound to its own row.
+fn stored_system_column(scope: &super::Scope, name: &str) -> Option<SqlResult<Bound>> {
+    let table = scope.cols.iter().find(|c| c.attnum > 0 && !c.dropped)?.table_oid;
+    let (name, ty) = super::SYSTEM_COLUMNS.iter().find(|(n, _)| *n == name)?;
+    Some(if *name == "tableoid" {
+        Ok((Expr::Const(Value::Oid(table)), ty.clone()))
+    } else {
+        Err(SqlError::new(code::INVALID_COLUMN_REFERENCE, format!("system column \"{name}\" reference in check constraint is invalid")))
+    })
+}
+
 /// What a written cast to `ty` bound to, `e`, or the merged USING column that is this cast of one side's
 /// column: a query grouped by the one may read the other. A cast that only takes the length or precision
 /// away has bound to its operand, which is another expression than the cast.
@@ -1084,6 +1096,13 @@ impl Binder<'_> {
                 }
                 found = Some(i);
             }
+            if found.is_none()
+                && ctx.clause == Clause::Check
+                && qualifier.is_none_or(|q| scope.has_qualifier(q))
+                && let Some(bound) = stored_system_column(scope, name)
+            {
+                return bound;
+            }
             if let Some(q) = qualifier
                 && scope.has_qualifier(q)
             {
@@ -1166,6 +1185,9 @@ impl Binder<'_> {
                     copy.name.clone_from(&c.name);
                 }
                 temp_cols.push(copy);
+            } else if sc.system && !sc.dropped && sc.qualifier == col.qualifier {
+                // The row's `tableoid`: a partition's or child's, when the query names the parent.
+                temp_cols.push(super::ScopeCol { perm: None, ..sc.clone() });
             } else {
                 let mut dummy = super::ScopeCol::new(Some("__pgmem_virtual_other".to_owned()), format!("__pgmem_other_{j}"), Type::Text);
                 dummy.dropped = true;

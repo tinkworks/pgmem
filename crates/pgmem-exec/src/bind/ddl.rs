@@ -629,7 +629,13 @@ pub(crate) fn check_generated(b: &Binder, table: &TableDef, slot: usize) -> SqlR
     let Some(g) = &col.generated else { return Ok(()) };
     let level = Level::new(physical_scope(table, &table.name));
     let ctx = Ctx::new(&level).with_clause(Clause::Check);
-    let (bound, _) = b.bind_expr(g, &ctx)?;
+    let (bound, _) = b.bind_expr(g, &ctx).map_err(|mut e| {
+        let column = e.message.strip_prefix("system column ").and_then(|m| m.strip_suffix(" reference in check constraint is invalid"));
+        if let Some(column) = column {
+            e.message = format!("cannot use system column {column} in column generation expression");
+        }
+        e
+    })?;
     if super::expr::contains_agg(&bound) {
         return Err(super::agg_misuse(Clause::Check, "aggregate functions"));
     }
@@ -882,7 +888,8 @@ pub fn add_constraint(
             // Postgres names a CHECK after its column when the expression references exactly one
             // column of the table, wherever the constraint was written.
             let _ = column_level;
-            let cols: Vec<String> = e.referenced_columns().into_iter().filter(|c| table.column_index(c).is_some()).collect();
+            let cols: Vec<String> =
+                e.referenced_columns().into_iter().filter(|c| c == "tableoid" || table.column_index(c).is_some()).collect();
             let only: Vec<&str> = match cols.as_slice() {
                 [only] => vec![only.as_str()],
                 _ => Vec::new(),
@@ -1634,6 +1641,12 @@ pub fn bind_alter_table(
                     code::OBJECT_NOT_IN_PREREQUISITE_STATE,
                     format!("column \"{column}\" of relation \"{tname}\" is not a generated column"),
                 ));
+            }
+            if is_virtual_generated(&def.columns[slot]) && def.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Check { .. })) {
+                return Err(SqlError::feature_not_supported(
+                    "ALTER TABLE / SET EXPRESSION is not supported for virtual generated columns in tables with check constraints",
+                )
+                .with_detail(format!("Column \"{column}\" of relation \"{tname}\" is a virtual generated column.")));
             }
             let mut expr = expr.clone();
             normalize_generated_expr(&tname, &mut expr);

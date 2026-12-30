@@ -14,6 +14,9 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- `ALTER COLUMN ... SET EXPRESSION` checks the column's new values (#742), as PostgreSQL 18 does: `CHECK` constraints (`23514`), foreign keys from and to the column (`23503`), and index expressions. It stored the rows that break them. So does `ALTER COLUMN ... TYPE ... USING`. A unique index that the new values break fails with `could not create unique index`, not `duplicate key value`. For a virtual column it is refused in a table with a `CHECK` constraint (`0A000`), and a `NOT NULL` one can no longer become NULL (`23502`).
+- Generation expressions and `CHECK` constraints can read `tableoid` (#742), which failed with `42703`. Another system column fails with `42P10`.
+- The DETAIL of a unique index that cannot be created on an expression names the expression, `Key (lower(b))=(a) is duplicated.` It said `Key (expr)`.
 - `FOR UPDATE` and `FOR SHARE` lock the tables inside a join with an alias (#737), `FROM (a JOIN b USING (id)) k FOR UPDATE`, as in PostgreSQL. They locked no row, without an error, and `OF a` failed with `42P01`. The text of a view with such a query can be run again.
 - The end of a session waits for the locks on the permanent tables it changes, such as one whose default calls a temporary sequence (#731), as in PostgreSQL. It changed them at once, so another session with an open `ALTER TABLE` failed with `40001`. It waits 5 seconds at most, as an embedded session can end on the thread that has the other transaction open.
 - `INSERT`, `UPDATE` and `DELETE` through a view of a partitioned table reach its partitions (#732), as in PostgreSQL. An `INSERT` reported success and its row could not be read, and `UPDATE` and `DELETE` found no rows. A row without a partition fails with `23514`, and an `UPDATE` moves rows between partitions.
