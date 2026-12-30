@@ -9,6 +9,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 ### Added
 
 - `pg_stat_ssl` (#469): one row per session, `ssl` false, as pgmem has no TLS.
+- `Embedded::refuse_file_access()` (#512): `COPY` to and from a file of the host fails with `42501` for every role, in every database of the server and in forks, and SQL cannot turn it off. `COPY ... TO STDOUT` and `FROM STDIN` keep working. Off by default.
 
 ### Fixed
 
