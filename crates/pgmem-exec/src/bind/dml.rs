@@ -74,6 +74,9 @@ pub struct DoUpdatePlan {
     pub assignments: Vec<(usize, Option<Expr>)>,
     pub filter: Option<Expr>,
     pub policies: super::rls::UpsertPolicies,
+    /// The WHERE clauses of the views written through, innermost first, which the existing row must
+    /// satisfy: (view name, predicate over that row and its system columns).
+    pub view_filters: Vec<(String, Expr)>,
 }
 
 #[derive(Clone, Debug)]
@@ -786,6 +789,9 @@ pub fn bind_insert(b: &Binder, ins: &ir::Insert, outer: &Ctx) -> SqlResult<Inser
         }
         let mut bound = vt.bind_through(b, &ins.table, "insert", || bind_table_insert(b, &base, outer, Some((&vt, ins))))?;
         bound.plan.view_checks.append(&mut bound.checks);
+        if let Some(up) = bound.plan.on_conflict.as_mut().and_then(|oc| oc.update.as_mut()) {
+            up.view_filters = bound.filters;
+        }
         return Ok(bound.plan);
     }
     bind_table_insert(b, ins, outer, None)
@@ -1031,7 +1037,8 @@ fn bind_on_conflict(
                     let uctx = Ctx::new(&combined);
                     let assigns = bind_assignments(b, (&ins.table, table), assignments, &uctx)?;
                     let filter = selection.as_ref().map(|s| b.bind_predicate(s, "WHERE", &uctx.with_clause(Clause::Where))).transpose()?;
-                    Some(DoUpdatePlan { assignments: assigns, filter, policies: super::rls::UpsertPolicies::default() })
+                    let policies = super::rls::UpsertPolicies::default();
+                    Some(DoUpdatePlan { assignments: assigns, filter, policies, view_filters: Vec::new() })
                 }
             };
             let unmatched = arbiters.as_ref().is_some_and(Vec::is_empty);
