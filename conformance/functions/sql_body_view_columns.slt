@@ -287,3 +287,125 @@ SELECT ROW((u).*, 1) FROM (SELECT ROW(1, 'x')::sbc_users AS u) s
 ----
 row:record
 (1,x,1)
+
+# Columns read through a written view keep their collations: *, view.* and new.*, also for a view over a view
+statement ok
+CREATE TABLE sbc_coll (id int, s text COLLATE unicode)
+
+statement ok
+INSERT INTO sbc_coll VALUES (1, 'b'), (2, 'A'), (3, 'a'), (4, 'B')
+
+statement ok
+CREATE VIEW sbc_cv AS SELECT * FROM sbc_coll
+
+statement ok
+CREATE VIEW sbc_cvv AS SELECT id AS k, s AS z FROM sbc_cv
+
+query
+WITH u AS (UPDATE sbc_cv SET id = id RETURNING *) SELECT s FROM u ORDER BY s
+----
+s:text
+a
+A
+b
+B
+
+query
+WITH u AS (UPDATE sbc_cv SET id = id RETURNING sbc_cv.*) SELECT s, s < 'b' AS lt FROM u ORDER BY s
+----
+s:text | lt:bool
+a | t
+A | t
+b | f
+B | f
+
+query
+WITH u AS (UPDATE sbc_cvv SET k = k RETURNING *) SELECT z FROM u ORDER BY z
+----
+z:text
+a
+A
+b
+B
+
+query
+WITH u AS (UPDATE sbc_cvv x SET k = k RETURNING x.*) SELECT z FROM u ORDER BY z
+----
+z:text
+a
+A
+b
+B
+
+query
+WITH u AS (UPDATE sbc_cvv SET k = k RETURNING new.*) SELECT z FROM u ORDER BY z
+----
+z:text
+a
+A
+b
+B
+
+query
+WITH u AS (INSERT INTO sbc_cv VALUES (5, 'c'), (6, 'C') RETURNING *) SELECT s FROM u ORDER BY s
+----
+s:text
+c
+C
+
+query
+WITH u AS (INSERT INTO sbc_cvv VALUES (7, 'd'), (8, 'D') RETURNING sbc_cvv.*) SELECT z FROM u ORDER BY z
+----
+z:text
+d
+D
+
+query
+WITH u AS (DELETE FROM sbc_cvv WHERE k > 4 RETURNING *) SELECT z FROM u ORDER BY z
+----
+z:text
+c
+C
+d
+D
+
+# ON CONFLICT names a column the view computes: an index on that expression matches
+statement ok
+CREATE TABLE sbc_expr (id int, b text)
+
+statement ok
+CREATE UNIQUE INDEX ON sbc_expr (upper(b))
+
+statement ok
+CREATE VIEW sbc_ev AS SELECT id, b, upper(b) AS ub, id + 1 AS n FROM sbc_expr
+
+statement ok
+INSERT INTO sbc_ev (id, b) VALUES (1, 'x')
+
+query
+INSERT INTO sbc_ev (id, b) VALUES (2, 'X') ON CONFLICT (ub) DO UPDATE SET id = 7 RETURNING *
+----
+id:int4 | b:text | ub:text | n:int4
+7 | x | X | 8
+
+statement error 42P10 there is no unique or exclusion constraint matching the ON CONFLICT specification
+INSERT INTO sbc_ev (id, b) VALUES (2, 'X') ON CONFLICT (n) DO NOTHING
+
+# WHERE CURRENT OF on a view
+statement ok
+BEGIN
+
+statement ok
+DECLARE sbc_cur CURSOR FOR SELECT * FROM sbc_coll
+
+statement ok
+FETCH sbc_cur
+
+statement error 0A000 WHERE CURRENT OF on a view is not implemented
+UPDATE sbc_cv SET id = 9 WHERE CURRENT OF sbc_cur
+
+statement ok
+ROLLBACK
+
+statement error 0A000 WHERE CURRENT OF on a view is not implemented
+DELETE FROM sbc_cvv WHERE CURRENT OF sbc_cur

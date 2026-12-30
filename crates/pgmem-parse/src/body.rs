@@ -20,25 +20,12 @@ fn offset(lines: &[u32], at: Location) -> Option<u32> {
 
 /// The position in `sql` of the error in the routine body `body`.
 pub(crate) fn position_in_statement(sql: &str, body: &InternalQuery) -> Option<u32> {
+    if let Some(at) = crate::positions::of_body(sql, &body.query, body.position) {
+        return Some(at);
+    }
     let sent = tokens(sql);
     let lines = line_starts(sql);
     let into = body.position.checked_sub(1)?;
-    for t in &sent {
-        let start = offset(&lines, t.span.start)?;
-        let inside = match &t.token {
-            Token::DollarQuotedString(s) if s.value == body.query => {
-                let tag = s.tag.as_ref().map_or(0, |t| t.chars().count());
-                u32::try_from(tag).ok()?.checked_add(2)?.checked_add(into)?
-            }
-            Token::SingleQuotedString(s) if *s == body.query => {
-                // A quote inside the literal is written twice.
-                let quotes = s.chars().take(usize::try_from(into).ok()?).filter(|c| *c == '\'').count();
-                1u32.checked_add(into)?.checked_add(u32::try_from(quotes).ok()?)?
-            }
-            _ => continue,
-        };
-        return start.checked_add(inside)?.checked_add(1);
-    }
     // `RETURN expr` (kept as `SELECT expr`) and `BEGIN ATOMIC ... END`: the statement's own tokens.
     let own = tokens(&body.query);
     let own_lines = line_starts(&body.query);

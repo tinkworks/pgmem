@@ -1,0 +1,170 @@
+# A composite type has a relation that cannot be used as one, and RENAME ATTRIBUTE works on relations.
+
+statement ok
+CREATE TYPE p AS (x int, y text)
+
+statement ok
+CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS 'begin return new; end'
+
+statement ok
+CREATE TABLE t (a int)
+
+statement error 42809 cannot open relation "p"
+SELECT * FROM p
+
+statement error 42809 cannot open relation "p"
+SELECT * FROM public.p q
+
+statement error 42809 cannot open relation "p"
+SELECT (SELECT x FROM p)
+
+statement error 42809 cannot open relation "p"
+CREATE VIEW v AS SELECT * FROM p
+
+statement error 42809 cannot open relation "p"
+INSERT INTO p VALUES (1)
+
+statement error 42809 cannot open relation "p"
+UPDATE p SET x = 1
+
+statement error 42809 cannot open relation "p"
+DELETE FROM p
+
+statement error 42809 cannot open relation "p"
+MERGE INTO p USING t ON true WHEN MATCHED THEN DO NOTHING
+
+statement error 42809 cannot open relation "p"
+CREATE INDEX ON p (y)
+
+statement error 42809 cannot open relation "p"
+CREATE TABLE i () INHERITS (p)
+
+statement error 42809 cannot open relation "p"
+CREATE TABLE r (a int REFERENCES p)
+
+statement error 42809 cannot open relation "p"
+CREATE TABLE o PARTITION OF p DEFAULT
+
+statement error 42809 cannot open relation "p"
+CREATE TRIGGER tr BEFORE UPDATE ON p FOR EACH ROW EXECUTE FUNCTION tf()
+
+statement error 42809 "p" is not a table
+CREATE POLICY po ON p
+
+statement error 42809 cannot define statistics for relation "p"
+CREATE STATISTICS st ON x, y FROM p
+
+statement error 42809 "p" is not a table
+TRUNCATE p
+
+statement error 42809 "p" is a composite type
+ALTER TABLE p ADD COLUMN q int
+
+statement error 42809 "p" is a composite type
+ALTER TABLE IF EXISTS p RENAME TO q
+
+statement error 42809 "p" is a composite type
+ALTER TABLE p SET SCHEMA public
+
+statement error 42809 "p" is not a table
+DROP TABLE p
+
+statement error 42809 "p" is not a table
+DROP TABLE IF EXISTS p
+
+statement error 42809 "p" is not a view
+DROP VIEW p
+
+statement error 42809 "p" is not an index
+DROP INDEX p
+
+statement error 42809 "p" is not a sequence
+DROP SEQUENCE p
+
+statement error 42809 "p" is a composite type
+GRANT SELECT ON p TO public
+
+statement ok
+CREATE TABLE l (a int, LIKE p)
+
+query
+SELECT attname, attnum FROM pg_attribute WHERE attrelid = 'l'::regclass AND attnum > 0 ORDER BY attnum
+----
+attname:name | attnum:int2
+a | 1
+x | 2
+y | 3
+
+statement ok
+ALTER TABLE p RENAME COLUMN x TO z
+
+query
+SELECT (ROW(1, 'a')::p).z
+----
+z:int4
+1
+
+statement ok
+CREATE TABLE tt (a int, b int)
+
+statement ok
+ALTER TYPE tt RENAME ATTRIBUTE a TO c
+
+statement error 42703 column "nope" does not exist
+ALTER TYPE tt RENAME ATTRIBUTE nope TO d
+
+statement error 42701 column "b" of relation "tt" already exists
+ALTER TYPE tt RENAME ATTRIBUTE c TO b
+
+query
+SELECT attname FROM pg_attribute WHERE attrelid = 'tt'::regclass AND attnum > 0 ORDER BY attnum
+----
+attname:name
+c
+b
+
+statement error 42P01 relation "nope" does not exist
+ALTER TYPE nope RENAME ATTRIBUTE a TO b
+
+statement error 42809 "tt" is not a composite type
+ALTER TYPE tt ADD ATTRIBUTE z int
+
+statement error 42809 "tt" is not a composite type
+ALTER TYPE tt DROP ATTRIBUTE c
+
+# A row that does not fit names the domain it is for.
+statement ok
+CREATE DOMAIN dp AS p
+
+statement ok
+CREATE TABLE d (c dp)
+
+statement error 42846 cannot cast type record to dp
+INSERT INTO d VALUES (ROW(1))
+
+statement error 42846 cannot cast type record to dp
+INSERT INTO d VALUES (ROW(1, 2, 3))
+
+statement error 22P02 invalid input syntax for type integer: "a"
+INSERT INTO d VALUES (ROW('a', 'b'))
+
+statement error 42846 cannot cast type record to dp
+INSERT INTO d SELECT ROW(1, 'b')
+
+statement error 42846 cannot cast type record to dp
+UPDATE d SET c = ROW(1)
+
+statement error 42846 cannot cast type record to dp
+SELECT ROW(1)::dp
+
+statement error 42846 cannot cast type record to p
+SELECT ROW(1)::p
+
+statement ok
+INSERT INTO d VALUES (ROW(1, 'b'))
+
+query
+SELECT c FROM d
+----
+c:p
+(1,b)

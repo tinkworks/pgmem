@@ -1,0 +1,87 @@
+name: Generated SQL
+
+# The statement generator (crates/pgmem-conformance/src/generate.rs) with a seed no run had before,
+# on pgmem and PostgreSQL 18. It fails on a difference conformance/known_differences.txt doesn't
+# list, and prints each with its seed and case, reduced to corpus records. It files nothing. Repeat one:
+#   cargo run -p pgmem-conformance -- --generate --dsn "..." --seed <seed> --case <case>
+on:
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: A number, or random
+        type: string
+        default: random
+      cases:
+        description: How many cases
+        type: string
+        default: "8000"
+      since:
+        description: "Also compare the benchmarks with this full commit id (empty: don't)"
+        type: string
+
+concurrency:
+  group: generated-sql-${{ github.run_id }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read # which commit the last nightly run measured
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  generated-sql:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test
+          cache-on-failure: true
+          save-if: false
+      - timeout-minutes: 25
+        run: >-
+          cargo run --locked --profile ci -p pgmem-conformance -- --generate
+          --dsn "host=127.0.0.1 port=5432 user=postgres" --seed "$SEED" --cases "$CASES"
+        env:
+          SEED: ${{ inputs.seed || 'random' }}
+          CASES: ${{ inputs.cases || '8000' }}
+      # The benchmarks against the commit of the last nightly run, in turn on this machine, also after a difference above.
+      # Report only, in the run's summary: a slower pgmem fails nothing, and neither does a comparison that broke.
+      - name: speed since the last nightly run
+        if: ${{ !cancelled() && (github.event_name == 'schedule' || inputs.since) }}
+        continue-on-error: true
+        timeout-minutes: 30
+        run: |
+          base=$SINCE
+          if [[ -z "$base" ]]; then
+            base=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/generated-sql.yml/runs?event=schedule&status=completed&per_page=1" \
+              --jq '.workflow_runs[0].head_sha // empty')
+          fi
+          if [[ -z "$base" ]]; then echo "no earlier nightly run to compare with"; exit 0; fi
+          git fetch --quiet --depth 1 origin "$base"
+          # Ends the script, which then writes what it has, before the step's own limit would.
+          timeout --kill-after=1m 27m scripts/perf.sh "$base"
+        env:
+          SINCE: ${{ inputs.since }}
+          GH_TOKEN: ${{ github.token }}

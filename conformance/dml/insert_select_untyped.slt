@@ -1,54 +1,431 @@
-# Untyped constants in the source of INSERT ... SELECT take the column's type (#308).
+# Untyped literals and parameters in the select list of INSERT ... SELECT (#459)
 
 statement ok
-CREATE TABLE isu_t (a int, b text, c jsonb, d date)
+CREATE DOMAIN positive AS int CHECK (value > 0)
 
 statement ok
-INSERT INTO isu_t SELECT '7', 'x', '{"k": 1}', '2024-02-03'
+CREATE TYPE mood AS ENUM ('sad', 'ok')
 
 statement ok
-INSERT INTO isu_t SELECT NULL, NULL, NULL, NULL
+CREATE TABLE t (id bigint, ts timestamptz, v varchar(3), d positive, m mood, i int, r regclass, n text)
 
 statement ok
-INSERT INTO isu_t (b, a) (SELECT 'y', '8' LIMIT 1)
+INSERT INTO t (id) SELECT NULL
 
-statement error 22P02 invalid input syntax for type integer: "x"
-INSERT INTO isu_t SELECT 'x'
+statement ok
+INSERT INTO t (id) SELECT '7'
 
-statement error 22P02 invalid input syntax for type integer: "x"
-INSERT INTO isu_t SELECT 'x' WHERE false
+statement ok
+INSERT INTO t (id, v, d, m, i, r, n) SELECT '8', 'abc', '3', 'ok', ' 4 ', 'pg_class', 'x'
 
-statement error 42804 column "a" is of type integer but expression is of type text
-INSERT INTO isu_t SELECT DISTINCT '7'
+# A constant is converted whether or not a row needs it
+statement error 22P02 invalid input syntax for type bigint: "abc"
+INSERT INTO t (id) SELECT 'abc' WHERE false
 
-statement error 42804 column "a" is of type integer but expression is of type text
-INSERT INTO isu_t SELECT '7' ORDER BY 1
+statement error 22001 value too long for type character varying(3)
+INSERT INTO t (v) SELECT 'abcd' WHERE false
 
-statement error 42804 column "a" is of type integer but expression is of type text
-INSERT INTO isu_t SELECT '1' UNION SELECT '2'
+statement ok
+INSERT INTO t (d) SELECT '-1' WHERE false
 
-statement error 42804 column "a" is of type integer but expression is of type text
-INSERT INTO isu_t SELECT s.v FROM (SELECT '1' AS v) s
+statement error 23514 value for domain positive violates check constraint "positive_check"
+INSERT INTO t (d) SELECT '-1'
+
+statement error 22P02 invalid input value for enum mood: "bad"
+INSERT INTO t (m) SELECT 'bad'
+
+statement error 42P01 relation "nope" does not exist
+INSERT INTO t (r) SELECT 'nope'
+
+# The query's other clauses
+statement ok
+INSERT INTO t (id, i) SELECT '9', count(*) FROM t
+
+statement ok
+INSERT INTO t (id) SELECT '10' FROM t GROUP BY m
+
+statement ok
+INSERT INTO t (id) SELECT DISTINCT ON (m) '11' FROM t
+
+statement ok
+INSERT INTO t (id, i) SELECT '12', i FROM t ORDER BY i LIMIT 2
+
+statement ok
+INSERT INTO t (id) (SELECT '13')
+
+statement ok
+INSERT INTO t (id) WITH s AS (SELECT 1) SELECT '14' FROM s
+
+statement ok
+INSERT INTO t (id) SELECT '15' UNION SELECT 16
+
+# Only the key itself is text, not a constant like it
+statement ok
+INSERT INTO t (n, id) SELECT '17' a, '17' b FROM t GROUP BY a
+
+statement ok
+INSERT INTO t (n, id) SELECT '18' a, '18' b ORDER BY a
+
+# Sort, group and DISTINCT keys are text, like everything that is no bare constant
+statement error 42804 column "id" is of type bigint but expression is of type text
+INSERT INTO t (id) SELECT DISTINCT '7'
+
+statement error 42804 column "id" is of type bigint but expression is of type text
+INSERT INTO t (id) SELECT DISTINCT ON (x) '7' x FROM t
+
+statement error 42804 column "id" is of type bigint but expression is of type text
+INSERT INTO t (id) SELECT '7' x ORDER BY x
+
+statement error 42804 column "id" is of type bigint but expression is of type text
+INSERT INTO t (id) SELECT '7' ORDER BY 1
+
+statement error 42804 column "id" is of type bigint but expression is of type text
+INSERT INTO t (id) SELECT '7' x FROM t GROUP BY x
+
+statement error 42804 column "id" is of type bigint but expression is of type text
+INSERT INTO t (id) SELECT '7' UNION SELECT '8'
+
+statement error 42804 column "id" is of type bigint but expression is of type text
+INSERT INTO t (id) VALUES ('7') LIMIT 1
+
+statement error 42804 column "id" is of type bigint but expression is of type text
+INSERT INTO t (id) SELECT x FROM (SELECT '7' x) s
+
+statement error 42804 column "id" is of type bigint but expression is of type text
+INSERT INTO t (id) SELECT CASE WHEN true THEN '7' END
+
+statement error 42804 column "id" is of type bigint but expression is of type text
+INSERT INTO t (id) SELECT (SELECT '7')
+
+query rowsort
+SELECT id, v, d, m, i, r, n FROM t
+----
+id:int8 | v:varchar | d:int4 | m:mood | i:int4 | r:regclass | n:text
+NULL | NULL | NULL | NULL | NULL | NULL | NULL
+7 | NULL | NULL | NULL | NULL | NULL | NULL
+8 | abc | 3 | ok | 4 | pg_class | x
+9 | NULL | NULL | NULL | 3 | NULL | NULL
+10 | NULL | NULL | NULL | NULL | NULL | NULL
+10 | NULL | NULL | NULL | NULL | NULL | NULL
+11 | NULL | NULL | NULL | NULL | NULL | NULL
+11 | NULL | NULL | NULL | NULL | NULL | NULL
+12 | NULL | NULL | NULL | 3 | NULL | NULL
+12 | NULL | NULL | NULL | 4 | NULL | NULL
+13 | NULL | NULL | NULL | NULL | NULL | NULL
+14 | NULL | NULL | NULL | NULL | NULL | NULL
+15 | NULL | NULL | NULL | NULL | NULL | NULL
+16 | NULL | NULL | NULL | NULL | NULL | NULL
+17 | NULL | NULL | NULL | NULL | NULL | 17
+18 | NULL | NULL | NULL | NULL | NULL | 18
+
+# Parameters
+statement ok
+PREPARE a AS INSERT INTO t (id, ts) SELECT $1, $2
+
+statement ok
+PREPARE b AS INSERT INTO t (id, n) SELECT $1, $2 WHERE NOT EXISTS (SELECT 1 FROM t WHERE id = $1)
+
+statement ok
+PREPARE c AS INSERT INTO t (i, id) SELECT $1::int, $1
+
+statement ok
+PREPARE d AS INSERT INTO t (d, m, r, v) SELECT $1, $2, $3, $4
+
+statement ok
+PREPARE e AS INSERT INTO t (id) SELECT $1 FROM generate_series(1, $1) g
+
+statement ok
+PREPARE f AS INSERT INTO t (id, n) SELECT $1, $2 WHERE true ON CONFLICT DO NOTHING
+
+statement ok
+PREPARE g AS INSERT INTO t (d) VALUES ($1)
+
+statement error 42P08 inconsistent types deduced for parameter $1
+PREPARE x AS INSERT INTO t (id, i) SELECT $1, $1
+
+statement error 42P08 inconsistent types deduced for parameter $1
+PREPARE x AS INSERT INTO t (id, i) SELECT $1, $1::int
+
+statement error 42P08 inconsistent types deduced for parameter $1
+PREPARE x AS INSERT INTO t (id) SELECT $1 WHERE $1 = 5
+
+statement error 42P08 inconsistent types deduced for parameter $1
+PREPARE x AS INSERT INTO t (i) SELECT $1 WHERE EXISTS (SELECT 1 FROM t WHERE id = $1)
+
+statement error 42P08 inconsistent types deduced for parameter $1
+PREPARE x AS INSERT INTO t (d) SELECT $1 WHERE $1 = 5
+
+statement error 42804 column "id" is of type bigint but expression is of type text
+PREPARE x AS INSERT INTO t (id) SELECT DISTINCT $1
+
+statement error 42804 column "id" is of type bigint but expression is of type text
+PREPARE x AS INSERT INTO t (id) SELECT $1 ORDER BY $1
+
+statement error 42804 column "id" is of type bigint but expression is of type text
+PREPARE x AS INSERT INTO t (id) SELECT $1 GROUP BY $1
 
 query
-SELECT a, b, c, d FROM isu_t ORDER BY a NULLS LAST
+SELECT name, parameter_types::text FROM pg_prepared_statements WHERE length(name) = 1 ORDER BY name
 ----
-a:int4 | b:text | c:jsonb | d:date
-7 | x | {"k": 1} | 2024-02-03
-8 | y | NULL | NULL
-NULL | NULL | NULL | NULL
+name:text | parameter_types:text
+a | {bigint,"timestamp with time zone"}
+b | {bigint,text}
+c | {integer}
+d | {positive,mood,regclass,"character varying"}
+e | {integer}
+f | {bigint,text}
+g | {positive}
+
+statement ok
+EXECUTE b(100, 'once')
+
+statement ok
+EXECUTE b(100, 'twice')
+
+statement error 23514 value for domain positive violates check constraint "positive_check"
+EXECUTE d(-5, 'ok', 'pg_class', 'abc')
+
+statement ok
+EXECUTE d(5, 'ok', 'pg_class', 'abc')
+
+query rowsort
+SELECT id, v, d, m, r, n FROM t WHERE id = 100 OR d = 5
+----
+id:int8 | v:varchar | d:int4 | m:mood | r:regclass | n:text
+100 | NULL | NULL | NULL | NULL | once
+NULL | abc | 5 | ok | pg_class | NULL
+
+# varchar and cidr are compared as text and inet, and an untyped operand is read as those
+
+statement ok
+CREATE DOMAIN mail AS varchar(50)
+
+statement ok
+CREATE TABLE ev (note text, email varchar(50) PRIMARY KEY, m mail, net cidr, ip inet)
+
+statement ok
+INSERT INTO ev VALUES ('n', 'a@b', 'a@b', '10.0.0.0/8', '10.0.0.1/8')
+
+statement ok
+PREPARE cmp1 AS INSERT INTO ev (note, email) SELECT $1, 'x' WHERE NOT EXISTS (SELECT 1 FROM ev WHERE email = $1)
+
+statement ok
+PREPARE cmp2 AS INSERT INTO ev (note) SELECT $1 WHERE NOT EXISTS (SELECT 1 FROM ev WHERE m = $1)
+
+statement ok
+PREPARE cmp3 AS INSERT INTO ev (note) SELECT $1 FROM ev GROUP BY email HAVING email = $1
+
+statement ok
+PREPARE cmp4 AS INSERT INTO ev (note, email) SELECT $1, email FROM ev WHERE email IN ($1)
+
+statement ok
+PREPARE cmp5 AS INSERT INTO ev (ip) SELECT $1 FROM ev WHERE net = $1
+
+statement ok
+PREPARE cmp6 AS SELECT note FROM ev WHERE email = $1 AND note <> $1
+
+statement ok
+PREPARE cmp7 AS SELECT note FROM ev WHERE email = ANY($1)
+
+statement ok
+PREPARE cmp8 AS SELECT note FROM ev WHERE m = ANY($1)
+
+statement ok
+PREPARE cmp9 AS SELECT note FROM ev WHERE email IN ($1, $2)
+
+statement ok
+PREPARE cmp10 AS SELECT note FROM ev WHERE COALESCE(m, $1) IS DISTINCT FROM $2
+
+statement ok
+PREPARE cmp11 AS SELECT note FROM ev WHERE (email, net) = ($1, $2)
+
+statement ok
+PREPARE cmp12 AS SELECT note FROM ev WHERE net IN (SELECT net FROM ev) AND $1 IN (SELECT net FROM ev)
+
+statement ok
+PREPARE cmp13 AS SELECT note FROM ev WHERE net = $1 AND ip = $1
+
+statement error 42P08 inconsistent types deduced for parameter $1
+PREPARE cmp14 AS INSERT INTO ev (email) SELECT $1 WHERE NOT EXISTS (SELECT 1 FROM ev WHERE email = $1)
+
+statement error 42P08 inconsistent types deduced for parameter $1
+PREPARE cmp15 AS INSERT INTO ev (net) SELECT $1 FROM ev WHERE net = $1
 
 query
-SELECT +'1', @ '-2'
+SELECT name, parameter_types::text FROM pg_prepared_statements WHERE name LIKE 'cmp%' ORDER BY length(name), name
 ----
-?column?:float8 | ?column?:float8
-1 | 2
+name:text | parameter_types:text
+cmp1 | {text}
+cmp2 | {text}
+cmp3 | {text}
+cmp4 | {text}
+cmp5 | {inet}
+cmp6 | {text}
+cmp7 | {text[]}
+cmp8 | {text[]}
+cmp9 | {"character varying","character varying"}
+cmp10 | {"character varying",text}
+cmp11 | {text,inet}
+cmp12 | {inet}
+cmp13 | {inet}
 
-statement error 42725 operator is not unique: - unknown
-SELECT -'1'
+statement ok
+EXECUTE cmp1('a@b')
 
-statement error 42725 operator is not unique: - unknown
-SELECT -NULL
+statement ok
+EXECUTE cmp1('new')
 
-statement error 42725 operator is not unique: ~ unknown
-SELECT ~'1'
+query
+EXECUTE cmp7('{a@b}')
+----
+note:text
+n
+
+query
+EXECUTE cmp11('a@b', '10.0.0.0/8')
+----
+note:text
+n
+
+query
+SELECT net = '10.0.0.1/8' AS other, net = '10.0.0.0/8' AS same, net < ip AS less, net IN ('10.0.0.1/8') AS listed FROM ev WHERE email = 'a@b'
+----
+other:bool | same:bool | less:bool | listed:bool
+f | t | t | f
+
+query rowsort
+SELECT note, email FROM ev
+----
+note:text | email:varchar
+n | a@b
+new | x
+
+# Each item of an IN list with a column is compared by itself; the others, when several, make an array
+statement ok
+CREATE TABLE lg (note text)
+
+statement ok
+CREATE TABLE ct (email varchar(50), backup varchar(50))
+
+statement ok
+CREATE TABLE k (id int, big bigint)
+
+statement ok
+INSERT INTO ct VALUES ('a', 'b')
+
+statement ok
+PREPARE inl1 AS INSERT INTO lg SELECT $1 WHERE NOT EXISTS (SELECT 1 FROM ct WHERE $1 IN (email, backup))
+
+statement ok
+PREPARE inl2 AS INSERT INTO lg SELECT $1 FROM ct WHERE email IN ($1, backup)
+
+statement ok
+PREPARE inl3 AS INSERT INTO k (id) SELECT $1 WHERE NOT EXISTS (SELECT 1 FROM k WHERE id IN ($1, big))
+
+statement ok
+PREPARE inl4 AS INSERT INTO k (id) SELECT $1 WHERE NOT EXISTS (SELECT 1 FROM k WHERE $1 IN (1, 2, big))
+
+statement ok
+PREPARE inl5 AS INSERT INTO lg SELECT $1 FROM ct WHERE $1 IN ('a'::varchar, 'b'::varchar)
+
+statement error 42P08 inconsistent types deduced for parameter $1
+PREPARE inl6 AS SELECT id FROM k WHERE $1 NOT IN (big, 5)
+
+statement error 42P08 inconsistent types deduced for parameter $1
+PREPARE inl7 AS INSERT INTO lg SELECT $1 FROM ct WHERE email IN ($1, 'x')
+
+statement error 42P08 inconsistent types deduced for parameter $1
+PREPARE inl8 AS SELECT id FROM k WHERE $1 IN (id, big)
+
+query
+SELECT name, parameter_types::text FROM pg_prepared_statements WHERE name LIKE 'inl%' ORDER BY name
+----
+name:text | parameter_types:text
+inl1 | {text}
+inl2 | {text}
+inl3 | {integer}
+inl4 | {integer}
+inl5 | {text}
+
+statement ok
+EXECUTE inl1('b')
+
+statement ok
+EXECUTE inl1('c')
+
+statement ok
+EXECUTE inl3(7)
+
+query rowsort
+SELECT note, NULL::int AS id FROM lg UNION ALL SELECT NULL, id FROM k
+----
+note:text | id:int4
+c | NULL
+NULL | 7
+
+# EXECUTE's arguments are values of the domain, not cast to it
+statement ok
+CREATE DOMAIN short AS varchar(3) NOT NULL
+
+statement ok
+CREATE TABLE d (v short)
+
+statement ok
+PREPARE v AS INSERT INTO d VALUES ($1)
+
+statement error 22001 value too long for type character varying(3)
+EXECUTE v('abcd')
+
+statement error 22001 value too long for type character varying(3)
+EXECUTE v('abcd'::text)
+
+statement error 23502 domain short does not allow null values
+EXECUTE v(NULL)
+
+statement ok
+EXECUTE v('abc')
+
+query
+SELECT v FROM d
+----
+v:varchar
+abc
+
+# Through views
+statement ok
+CREATE VIEW w AS SELECT id AS a, ts AS b FROM t
+
+statement ok
+INSERT INTO w SELECT '200', '2020-01-01 00:00:00+00'
+
+statement ok
+CREATE VIEW w2 AS SELECT id, i + 0 AS i FROM t
+
+statement ok
+CREATE FUNCTION w2_insert() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO t (id, i) VALUES (NEW.id + 1, NEW.i); RETURN NEW; END $$
+
+statement ok
+CREATE TRIGGER w2_insert INSTEAD OF INSERT ON w2 FOR EACH ROW EXECUTE FUNCTION w2_insert()
+
+statement ok
+INSERT INTO w2 SELECT '300', '5'
+
+statement ok
+INSERT INTO w2 (id) SELECT 309.6
+
+statement error 22P02 invalid input syntax for type bigint: "x"
+INSERT INTO w2 (id) SELECT 'x'
+
+statement error 42804 column "id" is of type bigint but expression is of type text
+INSERT INTO w2 (id) SELECT 'x'::text
+
+statement error 42601 INSERT has more expressions than target columns
+INSERT INTO w2 (id) SELECT 1, 2
+
+query rowsort
+SELECT id, ts = '2020-01-01 00:00:00+00' AS same, i FROM t WHERE id >= 200
+----
+id:int8 | same:bool | i:int4
+200 | t | NULL
+301 | NULL | 5
+311 | NULL | NULL

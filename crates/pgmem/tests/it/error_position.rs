@@ -324,6 +324,30 @@ fn syntax_errors_in_unterminated_constructs_and_unlocated_parser_errors() {
 }
 
 #[test]
+fn numbers_with_letters_after_them_and_delete_without_from() {
+    let (_db, mut c) = setup();
+    for (sql, message, position) in [
+        ("SELECT 'é', 10s", "trailing junk after numeric literal at or near \"10s\"", 13),
+        ("SELECT 0x1g", "trailing junk after numeric literal at or near \"0x1g\"", 8),
+        ("SELECT 1 LIMIT 10s", "trailing junk after numeric literal at or near \"10s\"", 16),
+        ("SELECT $1a", "trailing junk after parameter at or near \"$1a\"", 8),
+        ("DELETE t", "syntax error at or near \"t\"", 8),
+        ("DELETE t FROM t", "syntax error at or near \"t\"", 8),
+        ("SELECT 1_000$", "trailing junk after numeric literal at or near \"1_000$\"", 8),
+        ("SELECT 1.5_0$a", "trailing junk after numeric literal at or near \"1.5_0$a\"", 8),
+        ("DELETE 't'", "syntax error at or near \"'t'\"", 8),
+        ("DELETE t.*", "syntax error at or near \"t\"", 8),
+        ("DELETE t.* FROM t", "syntax error at or near \"t\"", 8),
+        ("DELETE FROM 5", "syntax error at or near \"5\"", 13),
+        ("DELETE FROM", "syntax error at end of input", 12),
+    ] {
+        assert_eq!(simple(&mut c, sql, "42601"), Some(position), "{sql}");
+        assert_eq!(extended(&mut c, sql, "42601"), Some(position), "{sql}");
+        assert_eq!(crate::support::message(&expect_code(c.batch_execute(sql), "42601")), message, "{sql}");
+    }
+}
+
+#[test]
 fn rewritten_statements_keep_positions_into_the_text_as_sent() {
     let (_db, mut c) = with_tables();
     // Each of these is rewritten before parsing; the error comes after the rewritten part.
@@ -353,6 +377,43 @@ fn alter_table_expressions_and_domain_checks_carry_no_position() {
     at(&mut c, "CREATE TABLE z (a int DEFAULT nofunc(1))", "42883", Some(31));
     at(&mut c, "CREATE DOMAIN d1 AS int DEFAULT 'x'", "22P02", Some(33));
     at(&mut c, "CREATE DOMAIN d2 AS int CHECK (VALUE = 'x')", "22P02", None);
+}
+
+#[test]
+fn wrong_calls_of_user_functions_in_ddl_show_the_name_as_written() {
+    let (_db, mut c) = with_tables();
+    c.batch_execute("CREATE FUNCTION norm(text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT lower($1)'").expect("function");
+    let mut wrong = |sql: &str, name: &str, position: Option<u32>| {
+        let e = expect_code(c.simple_query(sql), "42883");
+        assert_eq!(crate::support::message(&e), format!("function {name}(integer) does not exist"), "{sql}");
+        assert_eq!(original(&e), position, "{sql}");
+    };
+    wrong("CREATE TABLE t (a int, CHECK (norm(a) <> 'x'))", "norm", Some(31));
+    wrong("CREATE TABLE t (a int, CHECK (public.norm(a) <> 'x'))", "public.norm", Some(31));
+    wrong("CREATE TABLE t (a text CHECK (norm(a) <> 'x'), b text DEFAULT norm(1))", "norm", Some(63));
+    wrong("CREATE TABLE t (a int, b text GENERATED ALWAYS AS (norm(a)) STORED)", "norm", Some(52));
+    wrong("CREATE INDEX ON pt (norm(b), norm(a))", "norm", Some(30));
+    wrong("CREATE INDEX ON pt (b) WHERE norm(a) = 'x'", "norm", Some(30));
+    wrong("CREATE DOMAIN d AS text DEFAULT norm(1)", "norm", Some(33));
+    wrong("ALTER TABLE pt ALTER COLUMN a TYPE text USING norm(a)", "norm", Some(47));
+    wrong("ALTER TABLE pt ADD CHECK (norm(a) <> 'x')", "norm", None);
+    wrong("ALTER TABLE pt ALTER COLUMN b SET DEFAULT norm(1)", "norm", None);
+}
+
+#[test]
+fn errors_around_user_functions_and_types_in_ddl_keep_their_position() {
+    let (_db, mut c) = with_tables();
+    c.batch_execute(
+        "CREATE EXTENSION IF NOT EXISTS citext;
+         CREATE FUNCTION norm(text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT lower($1)'",
+    )
+    .expect("function");
+    at(&mut c, "CREATE TABLE t (a text, CHECK (CASE WHEN norm(a) THEN true END))", "42804", Some(42));
+    at(&mut c, "CREATE TABLE t (a text, CHECK (CASE WHEN a::citext THEN true END))", "42804", Some(42));
+    at(&mut c, "CREATE TABLE t (a text, CHECK (COALESCE(norm(a), 1) = 'x'))", "42804", Some(50));
+    // A function that is no aggregate or window function is refused as in a query.
+    expect_code(c.batch_execute("CREATE TABLE t (a text, CHECK (norm(DISTINCT a) <> 'x'))"), "42809");
+    expect_code(c.batch_execute("CREATE TABLE t (a text, CHECK (norm(a) OVER () <> 'x'))"), "42809");
 }
 
 #[test]
@@ -818,4 +879,77 @@ fn errors_of_statements_analyzed_when_they_run_are_located_in_the_extended_proto
     assert_eq!(original(&e), Some(19));
     let e = expect_code(c.execute("CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT nope'", &[]), "42703");
     assert_eq!(original(&e), Some(57));
+}
+
+/// The function is stored with its schema; the errors are about what was written.
+#[test]
+fn stored_calls_of_a_function_found_through_the_search_path() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA e2; CREATE FUNCTION e2.zz(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1'; \
+         CREATE TABLE q (i int); SET search_path = public, e2",
+    )
+    .expect("setup");
+    for (sql, code, message, at) in [
+        ("CREATE TABLE n (i int DEFAULT zz('x'::text, 1))", "42883", "function zz(text, integer) does not exist", "zz("),
+        ("CREATE INDEX ON q (zz(i, 2))", "42883", "function zz(integer, integer) does not exist", "zz("),
+        ("ALTER TABLE q ADD CHECK (zz(i))", "42804", "argument of CHECK must be type boolean, not type integer", "no position"),
+        ("CREATE INDEX ON q ((zz(i) AND true))", "42804", "argument of AND must be type boolean, not type integer", "zz("),
+    ] {
+        let e = expect_code(c.batch_execute(sql), code);
+        assert_eq!(crate::support::message(&e), message, "{sql}");
+        let expected = sql.find(at).and_then(|p| u32::try_from(p + 1).ok());
+        assert_eq!(original(&e), expected, "{sql}");
+    }
+}
+
+/// #690: a temporary table in a permanent schema is reported at its name, but not one that a query makes, nor
+/// a view or sequence.
+#[test]
+fn temporary_tables_in_a_permanent_schema_point_at_their_name() {
+    let (_db, mut c) = setup();
+    for (sql, position) in [
+        ("CREATE SCHEMA s CREATE TEMP TABLE t (id int)", Some(35)),
+        ("CREATE SCHEMA s CREATE TABLE t (a int) CREATE TEMP TABLE IF NOT EXISTS s.t (id int)", Some(72)),
+        ("CREATE SCHEMA s CREATE VIEW v AS SELECT * FROM t CREATE TEMP TABLE t (id int)", Some(68)),
+        ("SELECT 1; CREATE TEMP TABLE public.t (id int)", Some(29)),
+        ("CREATE TEMP TABLE public.t AS SELECT 1 AS a", None),
+        ("SELECT 1 AS a INTO TEMP public.t", None),
+        ("CREATE TEMP VIEW public.v AS SELECT 1 AS a", None),
+        ("CREATE SCHEMA s CREATE TEMP SEQUENCE q CREATE TEMP TABLE t (id int)", None),
+        // Inside a block it points into the block's statement, not into the query string.
+        ("DO $$ BEGIN CREATE TEMP TABLE public.t (id int); END $$", None),
+    ] {
+        assert_eq!(simple(&mut c, sql, "42P16"), position, "{sql}");
+    }
+    // The statement fails when it runs, not when it is parsed.
+    let sql = "CREATE TEMP TABLE public.t (id int)";
+    assert_eq!(original(&expect_code(c.execute(sql, &[]), "42P16")), Some(19));
+}
+
+/// #690: `IF NOT EXISTS` with elements in a `DO` block or function points at the first element, in the query
+/// string as sent, and fails before anything runs.
+#[test]
+fn schema_elements_after_if_not_exists_in_a_body_have_a_position() {
+    let (_db, mut c) = setup();
+    for sql in [
+        "DO $$ BEGIN CREATE SCHEMA IF NOT EXISTS s ^CREATE TABLE t (a int); END $$",
+        "SELECT 1; DO $x$ DECLARE i int; BEGIN IF false THEN CREATE SCHEMA IF NOT EXISTS s\n ^GRANT SELECT ON t TO PUBLIC; END IF; END $x$",
+        "DO $$ BEGIN -- é\n /* é */ FOR i IN 1..3 LOOP CREATE SCHEMA IF NOT EXISTS s /* é */ ^CREATE TABLE t (a int); END LOOP; END $$",
+        // A doubled quote is two characters of the query string.
+        "DO 'BEGIN PERFORM ''é'', ''''''''; CREATE SCHEMA IF NOT EXISTS s ^CREATE TABLE t (a int); END'",
+        "CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql AS $$ BEGIN CREATE SCHEMA IF NOT EXISTS s AUTHORIZATION x ^CREATE VIEW v AS SELECT 1; END $$",
+    ] {
+        let position = u32::try_from(sql.chars().position(|c| c == '^').expect("a mark") + 1).expect("short");
+        assert_eq!(simple(&mut c, &sql.replace('^', ""), "0A000"), Some(position), "{sql}");
+    }
+    // Not where the body as sent differs from its text, or is there twice, or in SQL that a block runs.
+    let block = "DO $$ BEGIN CREATE SCHEMA IF NOT EXISTS s CREATE TABLE t (a int); END $$";
+    for sql in [
+        r"DO E'BEGIN\n CREATE SCHEMA IF NOT EXISTS s CREATE TABLE t (a int); END'",
+        &format!("{block}; {block}"),
+        "DO $$ BEGIN EXECUTE 'CREATE SCHEMA IF NOT EXISTS s CREATE TABLE t (a int)'; END $$",
+    ] {
+        assert_eq!(simple(&mut c, sql, "0A000"), None, "{sql}");
+    }
 }

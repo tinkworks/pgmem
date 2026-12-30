@@ -1,0 +1,547 @@
+# DROP FUNCTION finds everything that calls the function, the right overload of it, and CASCADE takes it along.
+
+statement ok
+CREATE FUNCTION f(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1'; CREATE FUNCTION f(text) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1'; CREATE FUNCTION g(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1'
+
+statement ok
+CREATE TABLE t (i int DEFAULT f(1), j int GENERATED ALWAYS AS (f(i)) STORED, x text, CONSTRAINT c CHECK (f(i) > 0))
+
+statement ok
+CREATE INDEX ix ON t (f(i)); CREATE INDEX ix2 ON t (i) WHERE f(i) > 1; CREATE STATISTICS st ON (f(i)), i FROM t
+
+statement ok
+CREATE VIEW v AS SELECT f(1) a, g(1) b; CREATE VIEW v2 AS SELECT a FROM v; CREATE MATERIALIZED VIEW mv AS SELECT f(1) a
+
+statement ok
+CREATE DOMAIN d AS int DEFAULT f(3); CREATE DOMAIN d2 AS int CONSTRAINT dc CHECK (f(VALUE) > 0)
+
+statement ok
+CREATE TABLE p (i int) PARTITION BY LIST (f(i)); CREATE TABLE ex (i int, CONSTRAINT exc EXCLUDE USING btree (f(i) WITH =))
+
+statement ok
+CREATE FUNCTION h(a int DEFAULT f(1)) RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE FUNCTION atom() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT f(1); END; CREATE VIEW va AS SELECT atom()
+
+# A body that is a string depends on nothing
+statement ok
+CREATE FUNCTION body() RETURNS int LANGUAGE sql AS 'SELECT f(1)'
+
+query rowsort
+SELECT pg_describe_object(classid, objid, objsubid) AS object, deptype::text FROM pg_depend WHERE refclassid = 'pg_proc'::regclass AND refobjid = 'f(int)'::regprocedure
+----
+object:text | deptype:text
+default value for column i of table t | n
+default value for column j of table t | n
+constraint c on table t | n
+index ix | n
+index ix2 | n
+statistics object st | n
+rule _RETURN on view v | n
+rule _RETURN on materialized view mv | n
+type d | n
+constraint dc | n
+table p | n
+index exc | n
+function h(integer) | n
+function atom() | n
+
+statement ok
+DROP FUNCTION f(text)
+
+statement error 2BP01 cannot drop function f(integer) because other objects depend on it
+DROP FUNCTION f(int)
+
+statement error 2BP01 cannot drop desired object(s) because other objects depend on them
+DROP FUNCTION f(int), g(int)
+
+statement error 2BP01 cannot drop function atom() because other objects depend on it
+DROP FUNCTION atom()
+
+statement ok
+DROP FUNCTION f(int), g(int) CASCADE
+
+query
+SELECT relname::text FROM pg_class WHERE relnamespace = 'public'::regnamespace ORDER BY 1
+----
+relname:text
+ex
+t
+
+query
+SELECT proname::text FROM pg_proc WHERE pronamespace = 'public'::regnamespace ORDER BY 1
+----
+proname:text
+body
+
+query
+SELECT column_name::text, column_default FROM information_schema.columns WHERE table_name = 't' ORDER BY 1
+----
+column_name:text | column_default:varchar
+i | NULL
+x | NULL
+
+query
+SELECT conname::text FROM pg_constraint WHERE connamespace = 'public'::regnamespace ORDER BY 1
+----
+conname:text
+
+query
+SELECT typname::text FROM pg_type WHERE typnamespace = 'public'::regnamespace AND typtype = 'd'
+----
+typname:text
+d2
+
+# Functions of one statement that use each other
+statement ok
+CREATE FUNCTION a1() RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE FUNCTION a2(i int DEFAULT a1()) RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE FUNCTION a3() RETURNS int LANGUAGE sql RETURN a2(3)
+
+statement error 2BP01 cannot drop function a1() because other objects depend on it
+DROP FUNCTION a1()
+
+statement error 2BP01 cannot drop desired object(s) because other objects depend on them
+DROP FUNCTION a1(), a2(int)
+
+statement ok
+DROP FUNCTION a1(), a3(), a2(int), a1()
+
+# The function of a cast
+statement ok
+CREATE TYPE cc AS (x int); CREATE FUNCTION tocc(int) RETURNS cc LANGUAGE sql IMMUTABLE AS 'SELECT ROW($1)::cc'; CREATE CAST (int AS cc) WITH FUNCTION tocc(int); CREATE VIEW cv AS SELECT 1::cc AS c
+
+statement error 2BP01 cannot drop function tocc(integer) because other objects depend on it
+DROP FUNCTION tocc(int)
+
+statement ok
+DROP FUNCTION tocc(int) CASCADE
+
+query
+SELECT to_regclass('cv') IS NULL AS gone
+----
+gone:bool
+t
+
+# A partition's trigger goes with the one it was cloned from
+statement ok
+CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; CREATE TABLE pt (i int) PARTITION BY LIST (i); CREATE TABLE pt1 PARTITION OF pt FOR VALUES IN (1); CREATE TRIGGER tr BEFORE INSERT ON pt FOR EACH ROW EXECUTE FUNCTION trg()
+
+statement error 2BP01 cannot drop function trg() because other objects depend on it
+DROP FUNCTION trg()
+
+statement ok
+DROP FUNCTION trg() CASCADE
+
+query
+SELECT count(*) FROM pg_trigger
+----
+count:int8
+0
+
+# DROP SCHEMA and DROP OWNED
+statement ok
+CREATE SCHEMA s; CREATE FUNCTION s.f(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1'; CREATE VIEW sv AS SELECT s.f(1) AS a; CREATE TABLE su (i int DEFAULT s.f(1) CHECK (s.f(i) > 0))
+
+statement error 2BP01 cannot drop schema s because other objects depend on it
+DROP SCHEMA s
+
+statement ok
+DROP SCHEMA s CASCADE
+
+query
+SELECT to_regclass('sv') IS NULL AS view_gone, (SELECT count(*) FROM pg_constraint WHERE conrelid = 'su'::regclass) AS constraints, (SELECT count(*) FROM pg_attrdef WHERE adrelid = 'su'::regclass) AS defaults
+----
+view_gone:bool | constraints:int8 | defaults:int8
+t | 0 | 0
+
+statement ok
+CREATE ROLE fd_owner; CREATE FUNCTION own() RETURNS int LANGUAGE sql AS 'SELECT 1'; ALTER FUNCTION own() OWNER TO fd_owner; CREATE VIEW ov AS SELECT own() AS a
+
+statement error 2BP01 cannot drop function own() because other objects depend on it
+DROP OWNED BY fd_owner
+
+statement ok
+DROP OWNED BY fd_owner CASCADE
+
+query
+SELECT to_regclass('ov') IS NULL AS gone
+----
+gone:bool
+t
+
+statement ok
+DROP ROLE fd_owner
+
+# A function in a schema that is on the search path only when the expression is stored
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA ext; CREATE FUNCTION ext.f() RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1'; CREATE FUNCTION public.f() RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 2'; CREATE FUNCTION ext.g(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1'
+
+statement ok
+SET search_path = app, ext
+
+statement ok
+CREATE TABLE t3 (i int DEFAULT f(), k int GENERATED ALWAYS AS (g(i)) STORED, CONSTRAINT c3 CHECK (g(i) > 0)); CREATE INDEX ix3 ON t3 (g(i)); CREATE STATISTICS st3 ON (g(i)) FROM t3; CREATE DOMAIN d3 AS int DEFAULT f() CONSTRAINT dc3 CHECK (g(VALUE) > 0); CREATE FUNCTION h3(a int DEFAULT f()) RETURNS int LANGUAGE sql AS 'SELECT $1'
+
+statement ok
+CREATE TABLE u3 (i int, j int); ALTER TABLE u3 ALTER i SET DEFAULT f(); ALTER TABLE u3 ADD CHECK (g(i) > 0); ALTER TABLE u3 ADD COLUMN z int DEFAULT f()
+
+statement error 42883 function g(unknown, integer) does not exist
+CREATE TABLE no (i int DEFAULT g('x', 1))
+
+statement ok
+RESET search_path
+
+statement ok
+INSERT INTO app.t3 DEFAULT VALUES; INSERT INTO app.u3 DEFAULT VALUES
+
+query
+SELECT i, k, app.h3() AS h FROM app.t3
+----
+i:int4 | k:int4 | h:int4
+1 | 1 | 1
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS e FROM pg_attrdef WHERE adrelid = 'app.t3'::regclass ORDER BY adnum
+----
+e:text
+ext.f()
+ext.g(i)
+
+query rowsort
+SELECT refobjid::regprocedure::text AS f, pg_describe_object(classid, objid, objsubid) AS object FROM pg_depend WHERE refclassid = 'pg_proc'::regclass AND refobjid IN ('ext.f()'::regprocedure, 'ext.g(int)'::regprocedure, 'public.f()'::regprocedure)
+----
+f:text | object:text
+ext.f() | default value for column i of table app.t3
+ext.f() | type app.d3
+ext.f() | function app.h3(integer)
+ext.f() | default value for column i of table app.u3
+ext.f() | default value for column z of table app.u3
+ext.g(integer) | default value for column k of table app.t3
+ext.g(integer) | constraint c3 on table app.t3
+ext.g(integer) | index app.ix3
+ext.g(integer) | statistics object app.st3
+ext.g(integer) | constraint dc3
+ext.g(integer) | constraint u3_i_check on table app.u3
+
+statement ok
+DROP FUNCTION public.f()
+
+statement error 2BP01 cannot drop function ext.f() because other objects depend on it
+DROP FUNCTION ext.f()
+
+statement error 2BP01 cannot drop function ext.g(integer) because other objects depend on it
+DROP FUNCTION ext.g(int)
+
+# The expressions follow a function that moves, not another one of its name
+statement ok
+CREATE FUNCTION ext.g(text) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1'; CREATE TABLE app.w3 (i int CHECK (ext.g(i) > 0), x text CHECK (ext.g(x) > 0))
+
+statement ok
+ALTER FUNCTION ext.g(int) SET SCHEMA public
+
+query
+SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conrelid = 'app.w3'::regclass ORDER BY conname
+----
+def:text
+CHECK ((g(i) > 0))
+CHECK ((ext.g(x) > 0))
+
+statement ok
+INSERT INTO app.t3 DEFAULT VALUES; INSERT INTO app.w3 VALUES (1, 'x')
+
+statement ok
+DROP FUNCTION ext.f() CASCADE
+
+query
+SELECT column_name::text, column_default FROM information_schema.columns WHERE table_schema = 'app' AND table_name IN ('t3', 'u3') ORDER BY table_name, 1
+----
+column_name:text | column_default:varchar
+i | NULL
+k | NULL
+i | NULL
+j | NULL
+z | NULL
+
+# A default of a range type's constructor function
+statement ok
+SET search_path = app, ext
+
+statement ok
+CREATE TYPE ext.fr AS RANGE (subtype = float8); CREATE TABLE r3 (t text DEFAULT fr(1, 2)::text)
+
+statement error 2BP01 cannot drop type fr because other objects depend on it
+DROP TYPE ext.fr
+
+statement ok
+RESET search_path
+
+statement ok
+DROP SCHEMA app, ext CASCADE; DROP FUNCTION g(int)
+
+# The function of the cast to the column's or argument's type
+statement ok
+CREATE FUNCTION tocc(int) RETURNS cc LANGUAGE sql IMMUTABLE AS 'SELECT ROW($1)::cc'; CREATE CAST (int AS cc) WITH FUNCTION tocc(int) AS ASSIGNMENT; CREATE TABLE ct (i int, c cc DEFAULT 1, e cc GENERATED ALWAYS AS (i) STORED); CREATE FUNCTION ch(c cc DEFAULT 1) RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+query rowsort
+SELECT pg_describe_object(classid, objid, objsubid) AS object FROM pg_depend WHERE refclassid = 'pg_proc'::regclass AND refobjid = 'tocc(int)'::regprocedure
+----
+object:text
+cast from integer to cc
+default value for column c of table ct
+default value for column e of table ct
+function ch(cc)
+
+statement ok
+DROP FUNCTION tocc(int) CASCADE
+
+query
+SELECT attname::text, atthasdef FROM pg_attribute WHERE attrelid = 'ct'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum
+----
+attname:text | atthasdef:bool
+i | f
+c | f
+
+# DROP OWNED: what the role owns itself does not stand in the way
+statement ok
+CREATE ROLE fd_owner2; CREATE FUNCTION own2(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1'; ALTER FUNCTION own2(int) OWNER TO fd_owner2; CREATE TABLE ot (i int); CREATE STATISTICS ost ON (own2(i)) FROM ot; CREATE STATISTICS ost0 ON (own2(i) + 1) FROM ot; ALTER TABLE ot OWNER TO fd_owner2; ALTER STATISTICS ost OWNER TO fd_owner2
+
+statement ok
+CREATE TABLE ot2 (i int); CREATE STATISTICS ost2 ON (own2(i)) FROM ot2; ALTER STATISTICS ost2 OWNER TO fd_owner2
+
+statement ok
+DROP OWNED BY fd_owner2
+
+query
+SELECT count(*) FROM pg_statistic_ext WHERE stxname LIKE 'ost%'
+----
+count:int8
+0
+
+statement ok
+CREATE FUNCTION evf() RETURNS event_trigger LANGUAGE plpgsql AS 'BEGIN END'; CREATE EVENT TRIGGER ev ON ddl_command_start EXECUTE FUNCTION evf(); ALTER FUNCTION evf() OWNER TO fd_owner2
+
+statement error 2BP01 cannot drop function evf() because other objects depend on it
+DROP OWNED BY fd_owner2
+
+statement ok
+ALTER ROLE fd_owner2 SUPERUSER; ALTER EVENT TRIGGER ev OWNER TO fd_owner2
+
+statement ok
+DROP OWNED BY fd_owner2
+
+statement ok
+DROP ROLE fd_owner2
+
+# A function named like one of PostgreSQL's, in a schema that is on the search path only while things are created
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA ext; CREATE FUNCTION ext.reverse(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1'
+
+statement ok
+SET search_path = app, ext
+
+statement ok
+CREATE TABLE t4 (i int DEFAULT reverse(1), x text DEFAULT reverse('ab'::text) || reverse(7) || reverse('56'), CONSTRAINT c4 CHECK (reverse(i) > 0), g int GENERATED ALWAYS AS (reverse(i) + 1) STORED)
+
+statement ok
+CREATE INDEX ix4 ON t4 (reverse(i)); CREATE STATISTICS st4 ON (reverse(i)) FROM t4; CREATE TABLE p4 (i int) PARTITION BY LIST (reverse(i)); CREATE DOMAIN d4 AS int DEFAULT reverse(1) CONSTRAINT dc4 CHECK (reverse(VALUE) > 0); CREATE FUNCTION h4(a int DEFAULT reverse(3)) RETURNS int LANGUAGE sql AS 'SELECT $1'
+
+statement ok
+CREATE TABLE u4 (i int); ALTER TABLE u4 ALTER i SET DEFAULT reverse(2); ALTER TABLE u4 ADD CHECK (reverse(i) > 0); CREATE DOMAIN e4 AS int; ALTER DOMAIN e4 SET DEFAULT reverse(5)
+
+statement ok
+RESET search_path
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS e FROM pg_attrdef WHERE adrelid = 'app.t4'::regclass ORDER BY adnum
+----
+e:text
+ext.reverse(1)
+((reverse('ab'::text) || ext.reverse(7)) || reverse('56'::text))
+(ext.reverse(i) + 1)
+
+statement ok
+INSERT INTO app.t4 DEFAULT VALUES; INSERT INTO app.u4 DEFAULT VALUES
+
+query
+SELECT i, x, g, app.h4() AS h FROM app.t4
+----
+i:int4 | x:text | g:int4 | h:int4
+1 | ba765 | 2 | 3
+
+query rowsort
+SELECT pg_describe_object(classid, objid, objsubid) AS object FROM pg_depend WHERE refclassid = 'pg_proc'::regclass AND refobjid = 'ext.reverse(int)'::regprocedure
+----
+object:text
+default value for column i of table app.t4
+default value for column x of table app.t4
+default value for column g of table app.t4
+constraint c4 on table app.t4
+index app.ix4
+statistics object app.st4
+table app.p4
+type app.d4
+constraint dc4
+function app.h4(integer)
+default value for column i of table app.u4
+constraint u4_i_check on table app.u4
+type app.e4
+
+statement error 2BP01 cannot drop function ext.reverse(integer) because other objects depend on it
+DROP FUNCTION ext.reverse(int)
+
+statement ok
+DROP FUNCTION ext.reverse(int) CASCADE
+
+query
+SELECT column_name::text, column_default FROM information_schema.columns WHERE table_schema = 'app' AND table_name IN ('t4', 'u4') ORDER BY table_name, 1
+----
+column_name:text | column_default:varchar
+i | NULL
+x | NULL
+i | NULL
+
+statement ok
+DROP SCHEMA app, ext CASCADE
+
+# DROP OWNED: a policy for the role alone goes with it, so it does not stand in the way
+statement ok
+CREATE ROLE fd_owner3; CREATE ROLE fd_other3; CREATE FUNCTION own3() RETURNS int LANGUAGE sql AS 'SELECT 1'; ALTER FUNCTION own3() OWNER TO fd_owner3; CREATE TABLE pt3 (i int); CREATE POLICY p3 ON pt3 TO fd_owner3 USING (own3() > 0)
+
+statement ok
+DROP OWNED BY fd_owner3
+
+query
+SELECT (SELECT count(*) FROM pg_policy WHERE polname = 'p3') AS policies, (SELECT count(*) FROM pg_proc WHERE proname = 'own3') AS functions
+----
+policies:int8 | functions:int8
+0 | 0
+
+statement ok
+CREATE FUNCTION own3() RETURNS int LANGUAGE sql AS 'SELECT 1'; ALTER FUNCTION own3() OWNER TO fd_owner3; CREATE POLICY p3 ON pt3 TO fd_owner3, fd_other3 USING (own3() > 0)
+
+statement error 2BP01 cannot drop function own3() because other objects depend on it
+DROP OWNED BY fd_owner3
+
+statement ok
+DROP OWNED BY fd_owner3, fd_other3
+
+statement ok
+CREATE FUNCTION own3() RETURNS int LANGUAGE sql AS 'SELECT 1'; ALTER FUNCTION own3() OWNER TO fd_owner3; CREATE POLICY p3 ON pt3 USING (own3() > 0)
+
+statement error 2BP01 cannot drop function own3() because other objects depend on it
+DROP OWNED BY fd_owner3
+
+statement ok
+DROP POLICY p3 ON pt3; CREATE POLICY p3 ON pt3 TO fd_owner3 USING (i > 0); CREATE VIEW pv3 AS SELECT own3()
+
+# The policy counts as an object to drop
+statement error 2BP01 cannot drop desired object(s) because other objects depend on them
+DROP OWNED BY fd_owner3
+
+statement ok
+DROP OWNED BY fd_owner3 CASCADE
+
+# Also when it reads a table or type of the role
+statement ok
+CREATE TABLE rt3 (i int); ALTER TABLE rt3 OWNER TO fd_owner3; CREATE TYPE k3 AS ENUM ('a'); ALTER TYPE k3 OWNER TO fd_owner3; CREATE POLICY p3 ON pt3 TO fd_owner3 USING (EXISTS (SELECT FROM rt3) AND 'a'::k3 = 'a')
+
+statement ok
+DROP OWNED BY fd_owner3
+
+statement ok
+DROP ROLE fd_owner3, fd_other3
+
+# A function named like one of PostgreSQL's is the same one in a definition that is merged with a stored one
+statement ok
+CREATE FUNCTION reverse(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1'; CREATE TABLE mp (i int, CONSTRAINT c CHECK (reverse(i) > 0))
+
+statement ok
+CREATE TABLE mc1 (i int, CONSTRAINT c CHECK (reverse(i) > 0)) INHERITS (mp)
+
+statement ok
+CREATE TABLE mc2 (i int CONSTRAINT c CHECK (public.reverse(i) > 0)) INHERITS (mp)
+
+statement ok
+CREATE TABLE mc3 () INHERITS (mp)
+
+statement ok
+ALTER TABLE mc3 ADD CONSTRAINT c CHECK (reverse(i) > 0)
+
+statement error 42710 constraint "c" for relation "mc3" already exists
+ALTER TABLE mc3 ADD CONSTRAINT c CHECK (reverse(i) > 0)
+
+statement error 42710 constraint "c" for relation "mc4" already exists
+CREATE TABLE mc4 (CONSTRAINT c CHECK (reverse(i) > 1)) INHERITS (mp)
+
+statement ok
+CREATE TABLE mc5 (i int); ALTER TABLE mc5 ADD CONSTRAINT c CHECK (reverse(i) > 0), INHERIT mp
+
+statement ok
+ALTER TABLE mc1 ADD CONSTRAINT c2 CHECK (reverse(i) < 9)
+
+statement ok
+ALTER TABLE mp ADD CONSTRAINT c2 CHECK (reverse(i) < 9)
+
+query rowsort
+SELECT conrelid::regclass AS t, conname, conislocal, coninhcount, pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conrelid::regclass::text LIKE 'mc%' AND contype = 'c'
+----
+t:regclass | conname:name | conislocal:bool | coninhcount:int2 | def:text
+mc1 | c | t | 1 | CHECK ((reverse(i) > 0))
+mc2 | c | t | 1 | CHECK ((reverse(i) > 0))
+mc3 | c | t | 1 | CHECK ((reverse(i) > 0))
+mc5 | c | t | 1 | CHECK ((reverse(i) > 0))
+mc1 | c2 | t | 1 | CHECK ((reverse(i) < 9))
+mc2 | c2 | f | 1 | CHECK ((reverse(i) < 9))
+mc3 | c2 | f | 1 | CHECK ((reverse(i) < 9))
+mc5 | c2 | f | 1 | CHECK ((reverse(i) < 9))
+
+# In the name's schema the function is another one: not the same constraint
+statement ok
+CREATE SCHEMA other; CREATE FUNCTION other.reverse(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1'; SET search_path = other, public
+
+statement error 42710 constraint "c" for relation "mc6" already exists
+CREATE TABLE mc6 (CONSTRAINT c CHECK (reverse(i) > 0)) INHERITS (public.mp)
+
+statement ok
+RESET search_path
+
+# A partition's index that matches is attached
+statement ok
+CREATE TABLE ip (i int) PARTITION BY RANGE (i); CREATE TABLE ip1 PARTITION OF ip FOR VALUES FROM (0) TO (10); CREATE TABLE ip2 PARTITION OF ip FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (i); CREATE TABLE ip21 PARTITION OF ip2 FOR VALUES FROM (10) TO (20)
+
+statement ok
+CREATE INDEX ip1_own ON ip1 (reverse(i)); CREATE INDEX ip21_own ON ip21 (reverse(i)); CREATE INDEX ip1_part ON ip1 (i) WHERE reverse(i) > 0; CREATE INDEX ip1_other ON ip1 (other.reverse(i))
+
+statement ok
+CREATE INDEX ip_ix ON ip (reverse(i))
+
+statement ok
+CREATE INDEX ip_part ON ip (i) WHERE reverse(i) > 0
+
+query rowsort
+SELECT i.indexrelid::regclass AS ix, h.inhparent::regclass AS parent, i.indisvalid FROM pg_index i LEFT JOIN pg_inherits h ON h.inhrelid = i.indexrelid WHERE i.indrelid::regclass::text LIKE 'ip%'
+----
+ix:regclass | parent:regclass | indisvalid:bool
+ip1_own | ip_ix | t
+ip2_reverse_idx | ip_ix | t
+ip21_own | ip2_reverse_idx | t
+ip1_part | ip_part | t
+ip2_i_idx | ip_part | t
+ip21_i_idx | ip2_i_idx | t
+ip1_other | NULL | t
+ip_ix | NULL | t
+ip_part | NULL | t
+
+# So is the index of a partition's own exclusion constraint
+statement ok
+CREATE TABLE xp (i int) PARTITION BY LIST (i); CREATE TABLE xp1 PARTITION OF xp FOR VALUES IN (1); ALTER TABLE xp1 ADD CONSTRAINT xp1_own EXCLUDE USING btree (i WITH =) WHERE (reverse(i) > 0)
+
+statement ok
+ALTER TABLE xp ADD CONSTRAINT xp_ex EXCLUDE USING btree (i WITH =) WHERE (reverse(i) > 0)
+
+query rowsort
+SELECT i.indexrelid::regclass AS ix, h.inhparent::regclass AS parent FROM pg_index i LEFT JOIN pg_inherits h ON h.inhrelid = i.indexrelid WHERE i.indrelid::regclass::text LIKE 'xp%'
+----
+ix:regclass | parent:regclass
+xp1_own | xp_ex
+xp_ex | NULL
+
+statement ok
+DROP TABLE mp, ip, xp CASCADE; DROP SCHEMA other CASCADE; DROP FUNCTION reverse(int)

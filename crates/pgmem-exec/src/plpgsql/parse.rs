@@ -2,7 +2,7 @@
 //! statements) stay text: they are substituted and parsed by the SQL parser when they run.
 
 use pgmem_parse::token_sql;
-use pgmem_types::{SqlError, SqlResult};
+use pgmem_types::{SqlError, SqlResult, code};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer, Whitespace};
 
@@ -231,6 +231,19 @@ impl P {
     /// The source text of tokens `from..to`.
     fn text(&self, from: usize, to: usize) -> String {
         self.texts[from..to].concat().trim().to_owned()
+    }
+
+    /// The position in the source of the token at `position` of the text of tokens `from..to`.
+    fn position_in(&self, from: usize, to: usize, position: u32) -> Option<u32> {
+        let mut at = 1;
+        for (i, text) in self.texts[from..to].iter().enumerate() {
+            let space = if i == 0 { 0 } else { text.chars().count() - text.trim_start().chars().count() };
+            if at + space == usize::try_from(position).ok()? {
+                return self.starts.get(from + i)?.checked_add(1);
+            }
+            at += if i == 0 { text.trim_start().chars().count() } else { text.chars().count() };
+        }
+        None
     }
 
     /// Text up to (not including) the first top-level token satisfying `stop`.
@@ -648,6 +661,23 @@ fn is_sql_start(p: &P) -> bool {
     ["SELECT", "INSERT", "UPDATE", "DELETE", "WITH", "VALUES", "MERGE"].iter().any(|w| p.is(0, w))
 }
 
+/// Refuses `CREATE SCHEMA IF NOT EXISTS` with elements (tokens `start..end`): PostgreSQL's grammar does,
+/// so before the function or block runs, and with a position.
+fn check_schema_elements(p: &P, start: usize, end: usize) -> SqlResult<()> {
+    let word = |i: usize, w: &str| matches!(p.toks.get(start + i), Some(Token::Word(x)) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case(w));
+    if !["CREATE", "SCHEMA", "IF", "NOT", "EXISTS"].iter().enumerate().all(|(i, w)| word(i, w)) {
+        return Ok(());
+    }
+    match pgmem_parse::parse(&p.text(start, end)) {
+        Err(e) if e.code == code::FEATURE_NOT_SUPPORTED => match e.position().and_then(|at| p.position_in(start, end, at)) {
+            Some(at) => Err(e.with_position(at)),
+            None => Ok(()),
+        },
+        // Any other error is the statement's, when it runs.
+        _ => Ok(()),
+    }
+}
+
 /// A SQL statement up to `;`, with its `INTO targets` (for SELECT, after the select list;
 /// for DML, after RETURNING) taken out.
 fn sql_statement(p: &mut P) -> SqlResult<Stmt> {
@@ -676,6 +706,7 @@ fn sql_statement(p: &mut P) -> SqlResult<Stmt> {
     }
     let end = p.pos;
     p.semi()?;
+    check_schema_elements(p, start, end)?;
     let text = match cut {
         // Blanked out, as Postgres does, so that positions in what follows stay.
         Some((a, b)) => {

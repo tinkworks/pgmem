@@ -1,0 +1,386 @@
+# DEFERRABLE constraint triggers: the row events queued until COMMIT or SET CONSTRAINTS ... IMMEDIATE.
+
+statement ok
+CREATE TABLE t (id int, v int); CREATE TABLE log (n int GENERATED ALWAYS AS IDENTITY, msg text)
+
+statement ok
+CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log (msg) VALUES (concat_ws(' ', TG_NAME, TG_OP, OLD.id, OLD.v, '->', NEW.id, NEW.v, 'depth', pg_trigger_depth(), current_setting('my.x', true))); RETURN NULL; END $$
+
+statement ok
+CREATE CONSTRAINT TRIGGER c_def AFTER INSERT OR UPDATE OR DELETE ON t DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION f()
+
+# Fired at COMMIT, in the order of the events, with the rows each statement left
+statement ok
+BEGIN; INSERT INTO t VALUES (1, 10), (2, 20); UPDATE t SET v = v + 1 WHERE id = 1; DELETE FROM t WHERE id = 2
+
+query
+SELECT msg FROM log ORDER BY n
+----
+msg:text
+
+statement ok
+COMMIT
+
+query
+SELECT msg FROM log ORDER BY n
+----
+msg:text
+c_def INSERT -> 1 10 depth 1
+c_def INSERT -> 2 20 depth 1
+c_def UPDATE 1 10 -> 1 11 depth 1
+c_def DELETE 2 20 -> depth 1
+
+# Outside a block, at the end of the statement's own transaction
+statement ok
+TRUNCATE log; INSERT INTO t VALUES (3, 30)
+
+query
+SELECT msg FROM log ORDER BY n
+----
+msg:text
+c_def INSERT -> 3 30 depth 1
+
+# SET LOCAL still holds at the commit
+statement ok
+TRUNCATE log
+
+statement ok
+BEGIN; SET LOCAL my.x = 'local'; INSERT INTO t VALUES (4, 40); COMMIT
+
+query
+SELECT msg FROM log ORDER BY n
+----
+msg:text
+c_def INSERT -> 4 40 depth 1 local
+
+# ROLLBACK and ROLLBACK TO discard events
+statement ok
+TRUNCATE log
+
+statement ok
+BEGIN; INSERT INTO t VALUES (5, 50); ROLLBACK
+
+statement ok
+BEGIN; INSERT INTO t VALUES (6, 60); SAVEPOINT s; INSERT INTO t VALUES (7, 70); ROLLBACK TO s; INSERT INTO t VALUES (8, 80); SAVEPOINT r; INSERT INTO t VALUES (9, 90); RELEASE r; COMMIT
+
+query
+SELECT msg FROM log ORDER BY n
+----
+msg:text
+c_def INSERT -> 6 60 depth 1 
+c_def INSERT -> 8 80 depth 1 
+c_def INSERT -> 9 90 depth 1 
+
+# Events fired by SET CONSTRAINTS after a savepoint are owed again after ROLLBACK TO, and so is its mode
+statement ok
+TRUNCATE log
+
+statement ok
+BEGIN; INSERT INTO t VALUES (10, 0); SAVEPOINT s; SET CONSTRAINTS c_def IMMEDIATE
+
+query
+SELECT msg FROM log ORDER BY n
+----
+msg:text
+c_def INSERT -> 10 0 depth 1 
+
+statement ok
+ROLLBACK TO s; INSERT INTO t VALUES (11, 0)
+
+query
+SELECT count(*) FROM log
+----
+count:int8
+0
+
+statement ok
+COMMIT
+
+query
+SELECT msg FROM log ORDER BY n
+----
+msg:text
+c_def INSERT -> 10 0 depth 1 
+c_def INSERT -> 11 0 depth 1 
+
+# The same for a deferred foreign key
+statement ok
+CREATE TABLE p (id int PRIMARY KEY); CREATE TABLE ch (p int CONSTRAINT ch_fk REFERENCES p DEFERRABLE INITIALLY DEFERRED)
+
+statement ok
+BEGIN; INSERT INTO ch VALUES (1); SAVEPOINT s; INSERT INTO p VALUES (1); SET CONSTRAINTS ALL IMMEDIATE; ROLLBACK TO s
+
+statement error 23503 insert or update on table "ch" violates foreign key constraint "ch_fk"
+COMMIT
+
+# An exception block that fails discards its events
+statement ok
+TRUNCATE log
+
+statement ok
+DO $$ BEGIN INSERT INTO t VALUES (12, 0); BEGIN INSERT INTO t VALUES (13, 0); RAISE EXCEPTION 'x'; EXCEPTION WHEN raise_exception THEN NULL; END; INSERT INTO t VALUES (14, 0); END $$
+
+query
+SELECT msg FROM log ORDER BY n
+----
+msg:text
+c_def INSERT -> 12 0 depth 1 
+c_def INSERT -> 14 0 depth 1 
+
+# SET CONSTRAINTS by name: found by its schema or the search path; IMMEDIATE holds for later statements
+statement ok
+TRUNCATE log; CREATE CONSTRAINT TRIGGER c_imm AFTER INSERT ON t DEFERRABLE FOR EACH ROW EXECUTE FUNCTION f(); CREATE CONSTRAINT TRIGGER c_not AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()
+
+statement ok
+BEGIN; SET CONSTRAINTS c_imm DEFERRED; INSERT INTO t VALUES (15, 0)
+
+query
+SELECT msg FROM log ORDER BY n
+----
+msg:text
+c_not INSERT -> 15 0 depth 1 
+
+statement ok
+SET CONSTRAINTS public.c_def, c_not IMMEDIATE
+
+query
+SELECT msg FROM log ORDER BY n
+----
+msg:text
+c_not INSERT -> 15 0 depth 1 
+c_def INSERT -> 15 0 depth 1 
+
+statement ok
+INSERT INTO t VALUES (16, 0)
+
+query
+SELECT msg FROM log ORDER BY n
+----
+msg:text
+c_not INSERT -> 15 0 depth 1 
+c_def INSERT -> 15 0 depth 1 
+c_def INSERT -> 16 0 depth 1 
+c_not INSERT -> 16 0 depth 1 
+
+statement ok
+COMMIT
+
+query
+SELECT msg FROM log ORDER BY n
+----
+msg:text
+c_not INSERT -> 15 0 depth 1 
+c_def INSERT -> 15 0 depth 1 
+c_def INSERT -> 16 0 depth 1 
+c_not INSERT -> 16 0 depth 1 
+c_imm INSERT -> 15 0 depth 1 
+c_imm INSERT -> 16 0 depth 1 
+
+statement ok
+TRUNCATE log
+
+statement ok
+BEGIN; SET CONSTRAINTS ALL DEFERRED; INSERT INTO t VALUES (17, 0); SET CONSTRAINTS ALL IMMEDIATE
+
+query
+SELECT msg FROM log ORDER BY n
+----
+msg:text
+c_not INSERT -> 17 0 depth 1 
+c_def INSERT -> 17 0 depth 1 
+c_imm INSERT -> 17 0 depth 1 
+
+statement ok
+COMMIT
+
+statement error 42809 constraint "c_not" is not deferrable
+BEGIN; SET CONSTRAINTS c_not DEFERRED
+
+statement ok
+ROLLBACK
+
+statement error 42704 constraint "nosuch" does not exist
+BEGIN; SET CONSTRAINTS nosuch IMMEDIATE
+
+statement ok
+ROLLBACK
+
+statement error 3F000 schema "nosuch" does not exist
+BEGIN; SET CONSTRAINTS nosuch.c_def IMMEDIATE
+
+statement ok
+ROLLBACK
+
+statement ok
+CREATE SCHEMA app; CREATE TABLE app.t (id int); CREATE CONSTRAINT TRIGGER c_app AFTER INSERT ON app.t DEFERRABLE FOR EACH ROW EXECUTE FUNCTION f()
+
+statement error 42704 constraint "c_app" does not exist
+BEGIN; SET CONSTRAINTS c_app DEFERRED
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN; SET CONSTRAINTS app.c_app DEFERRED; COMMIT
+
+statement ok
+DROP TRIGGER c_imm ON t; DROP TRIGGER c_not ON t
+
+# An error at COMMIT rolls everything back, settings included
+statement ok
+CREATE TABLE acc (id int, bal int); CREATE FUNCTION balanced() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF (SELECT sum(bal) FROM acc) <> 0 THEN RAISE EXCEPTION 'unbalanced by %', (SELECT sum(bal) FROM acc) USING ERRCODE = '23514'; END IF; RETURN NULL; END $$
+
+statement ok
+CREATE CONSTRAINT TRIGGER bal AFTER INSERT OR UPDATE ON acc INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.bal <> 0) EXECUTE FUNCTION balanced()
+
+statement ok
+BEGIN; INSERT INTO acc VALUES (1, 5); INSERT INTO acc VALUES (2, -5); COMMIT
+
+statement ok
+BEGIN; SET my.kept = 'no'; UPDATE acc SET bal = 7 WHERE id = 1
+
+statement error 23514 unbalanced by 2
+COMMIT
+
+query
+SELECT id, bal, current_setting('my.kept', true) FROM acc ORDER BY id
+----
+id:int4 | bal:int4 | current_setting:text
+1 | 5 | (empty)
+2 | -5 | (empty)
+
+statement error 23514 unbalanced by 1
+INSERT INTO acc VALUES (3, 1)
+
+statement error 23514 unbalanced by 1
+BEGIN; INSERT INTO acc VALUES (3, 1); SET CONSTRAINTS bal IMMEDIATE
+
+statement error 25P02 current transaction is aborted, commands ignored until end of transaction block
+SELECT 1
+
+statement ok
+ROLLBACK
+
+# WHEN is evaluated when the event is queued
+statement ok
+CREATE FUNCTION is_on() RETURNS bool LANGUAGE sql AS $$ SELECT current_setting('my.flag', true) = 'yes' $$
+
+statement ok
+TRUNCATE log; CREATE TABLE w (id int, v int); CREATE CONSTRAINT TRIGGER c_when AFTER INSERT ON w INITIALLY DEFERRED FOR EACH ROW WHEN (is_on()) EXECUTE FUNCTION f()
+
+statement ok
+BEGIN; SET LOCAL my.flag = 'yes'; INSERT INTO w VALUES (1, 1); SET LOCAL my.flag = 'no'; INSERT INTO w VALUES (2, 2); COMMIT
+
+query
+SELECT msg FROM log ORDER BY n
+----
+msg:text
+c_when INSERT -> 1 1 depth 1 
+
+# A deferred trigger may queue more events
+statement ok
+TRUNCATE log; CREATE TABLE chain (id int, v int); CREATE FUNCTION chain() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log (msg) VALUES (format('%s of %s', NEW.id, (SELECT count(*) FROM chain))); IF NEW.id < 3 THEN INSERT INTO chain VALUES (NEW.id + 1); END IF; RETURN NULL; END $$; CREATE CONSTRAINT TRIGGER ch AFTER INSERT ON chain INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION chain()
+
+statement ok
+BEGIN; INSERT INTO chain VALUES (1), (2); COMMIT
+
+query
+SELECT msg FROM log ORDER BY n
+----
+msg:text
+1 of 2
+2 of 3
+2 of 4
+3 of 5
+3 of 5
+
+# It runs as the role that was current when the event was queued
+statement ok
+TRUNCATE log; CREATE ROLE deferred_writer; CREATE TABLE who (id int); GRANT INSERT ON who TO deferred_writer; CREATE FUNCTION who() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'as %', current_user; END $$; CREATE CONSTRAINT TRIGGER who AFTER INSERT ON who INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION who()
+
+statement ok
+BEGIN; SET LOCAL ROLE deferred_writer; INSERT INTO who VALUES (1); RESET ROLE
+
+statement error P0001 as deferred_writer
+COMMIT
+
+statement ok
+DROP TABLE who; DROP ROLE deferred_writer
+
+# What may happen to a table with pending events
+statement error 55006 cannot ALTER TABLE "t" because it has pending trigger events
+BEGIN; INSERT INTO t VALUES (20, 0); ALTER TABLE t ADD COLUMN z int
+
+statement ok
+ROLLBACK
+
+statement error 55006 cannot ALTER TABLE "t" because it has pending trigger events
+BEGIN; INSERT INTO t VALUES (20, 0); ALTER TABLE t DISABLE TRIGGER c_def
+
+statement ok
+ROLLBACK
+
+statement error 55006 cannot TRUNCATE "t" because it has pending trigger events
+BEGIN; INSERT INTO t VALUES (20, 0); TRUNCATE t
+
+statement ok
+ROLLBACK
+
+statement error 55006 cannot DROP TABLE "t" because it has pending trigger events
+BEGIN; INSERT INTO t VALUES (20, 0); DROP TABLE t
+
+statement ok
+ROLLBACK
+
+statement error 55006 cannot DROP TABLE "t" because it has pending trigger events
+BEGIN; SET CONSTRAINTS app.c_app DEFERRED; INSERT INTO app.t VALUES (1); DROP SCHEMA app CASCADE
+
+statement ok
+ROLLBACK
+
+statement error 55006 cannot CREATE INDEX "t" because it has pending trigger events
+BEGIN; INSERT INTO t VALUES (20, 0); CREATE INDEX ON t (id)
+
+statement ok
+ROLLBACK
+
+statement ok
+TRUNCATE log
+
+statement ok
+BEGIN; INSERT INTO t VALUES (21, 0); ALTER TABLE t RENAME COLUMN v TO w; ALTER TABLE t RENAME TO t2; ALTER TABLE t2 RENAME COLUMN w TO v; ALTER TRIGGER c_def ON t2 RENAME TO c_new; COMMIT
+
+query
+SELECT msg FROM log ORDER BY n
+----
+msg:text
+c_new INSERT -> 21 0 depth 1 
+
+statement ok
+BEGIN; INSERT INTO t2 VALUES (22, 0); SET CONSTRAINTS ALL IMMEDIATE; ALTER TABLE t2 ADD COLUMN z int; COMMIT
+
+# Partitions: the clones of a trigger have its constraint name; a moved row is a DELETE and an INSERT
+statement ok
+TRUNCATE log; CREATE TABLE pt (id int, v int) PARTITION BY LIST (id); CREATE TABLE pt1 PARTITION OF pt FOR VALUES IN (1); CREATE TABLE pt2 (v int, id int); ALTER TABLE pt ATTACH PARTITION pt2 FOR VALUES IN (2); CREATE CONSTRAINT TRIGGER c_pt AFTER INSERT OR UPDATE OR DELETE ON pt DEFERRABLE FOR EACH ROW EXECUTE FUNCTION f()
+
+statement ok
+BEGIN; SET CONSTRAINTS c_pt DEFERRED; INSERT INTO pt VALUES (1, 1), (2, 2); UPDATE pt SET id = 2 WHERE id = 1; MERGE INTO pt USING (VALUES (2)) s(id) ON pt.id = s.id AND pt.v = 2 WHEN MATCHED THEN UPDATE SET v = 3
+
+query
+SELECT count(*) FROM log
+----
+count:int8
+0
+
+statement ok
+SET CONSTRAINTS c_pt IMMEDIATE; COMMIT
+
+query
+SELECT msg FROM log ORDER BY n
+----
+msg:text
+c_pt INSERT -> 1 1 depth 1 
+c_pt INSERT -> 2 2 depth 1 
+c_pt DELETE 1 1 -> depth 1 
+c_pt INSERT -> 2 1 depth 1 
+c_pt UPDATE 2 2 -> 2 3 depth 1 

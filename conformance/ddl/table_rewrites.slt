@@ -1,0 +1,1723 @@
+# Which statements scan a table or store it anew (#503): pg_stat_xact_user_tables counts the scans of the
+# running transaction, and a rewritten relation has another pg_class.relfilenode.
+
+statement ok
+CREATE TABLE p (id int PRIMARY KEY)
+
+statement ok
+INSERT INTO p VALUES (1), (2)
+
+statement ok
+CREATE TABLE t (a int, b text, c varchar(10), d int NOT NULL DEFAULT 1, g int, n numeric(5,2))
+
+statement ok
+INSERT INTO t SELECT i, 'x' || i, 'y', 1, 1, 1 FROM generate_series(1, 3) i
+
+statement ok
+CREATE INDEX t_n ON t (n)
+
+statement ok
+CREATE TEMP TABLE before AS SELECT oid, relfilenode FROM pg_class WHERE relnamespace = 'public'::regnamespace
+
+# Changes of definition alone
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t ADD COLUMN z int
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t ADD COLUMN z int NOT NULL DEFAULT 5
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t ADD COLUMN z timestamptz DEFAULT now()
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t ADD COLUMN z int REFERENCES p
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t DROP COLUMN b
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t ALTER d SET NOT NULL
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t ADD CHECK (a > 0) NOT VALID
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t ADD FOREIGN KEY (g) REFERENCES p NOT VALID
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+
+statement ok
+ROLLBACK
+
+# Types that store the values alike
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t ALTER c TYPE varchar(20)
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t ALTER c TYPE text
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t ALTER b TYPE varchar
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t ALTER n TYPE numeric(7,2)
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t ALTER n TYPE numeric
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t ALTER a TYPE int USING a
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t ALTER a TYPE oid
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+CREATE DOMAIN dm AS int
+
+statement ok
+ALTER TABLE t ALTER a TYPE dm
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t ADD COLUMN z timestamp(3)
+
+statement ok
+ALTER TABLE t ALTER z TYPE timestamp(6)
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+
+statement ok
+ROLLBACK
+
+# A rewrite reads the table once, and once more for each index
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t ALTER a TYPE bigint
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+t | 2 | 6 | 0 | 0 | 0 | 0 | 0
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+t
+t_n
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t ALTER a TYPE bigint, ALTER g TYPE text, ADD CHECK (g IS NOT NULL)
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+t | 2 | 6 | 0 | 0 | 0 | 0 | 0
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+t
+t_n
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t ALTER c TYPE varchar(5)
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+t | 2 | 6 | 0 | 0 | 0 | 0 | 0
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+t
+t_n
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t ADD COLUMN z numeric(5,2)
+
+statement ok
+ALTER TABLE t ALTER z TYPE numeric(7,3)
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+t | 2 | 6 | 0 | 0 | 0 | 0 | 0
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+t
+t_n
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t ALTER a TYPE int USING a + 1
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+t | 2 | 6 | 0 | 0 | 0 | 0 | 0
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+t
+t_n
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t ADD COLUMN z int DEFAULT random()::int
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+t | 2 | 6 | 0 | 0 | 0 | 0 | 0
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+t
+t_n
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t ADD COLUMN z serial
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+t | 2 | 6 | 0 | 0 | 0 | 0 | 0
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+t
+t_n
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t ADD COLUMN z int GENERATED ALWAYS AS IDENTITY PRIMARY KEY
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+t | 3 | 9 | 0 | 0 | 0 | 0 | 0
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+t
+t_n
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t ADD COLUMN z int GENERATED ALWAYS AS (d + 1) STORED
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+t | 2 | 6 | 0 | 0 | 0 | 0 | 0
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+t
+t_n
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+CREATE DOMAIN dm AS int CHECK (VALUE > 0)
+
+statement ok
+ALTER TABLE t ADD COLUMN z dm
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+t | 2 | 6 | 0 | 0 | 0 | 0 | 0
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+t
+t_n
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t SET UNLOGGED
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+t | 2 | 6 | 0 | 0 | 0 | 0 | 0
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+t
+t_n
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t SET LOGGED
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+CLUSTER t USING t_n
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+t | 2 | 6 | 0 | 0 | 0 | 0 | 0
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+t
+t_n
+
+statement ok
+ROLLBACK
+
+# Checks of the rows
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t ADD CHECK (a > 0)
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+t | 1 | 3 | 0 | 0 | 0 | 0 | 0
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t ADD CHECK (a > 0), ALTER a SET NOT NULL
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+t | 1 | 3 | 0 | 0 | 0 | 0 | 0
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t ALTER a SET NOT NULL
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+t | 1 | 3 | 0 | 0 | 0 | 0 | 0
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t ADD COLUMN z int CHECK (z > 0)
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+t | 1 | 3 | 0 | 0 | 0 | 0 | 0
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t ADD CONSTRAINT k CHECK (a IS NOT NULL) NOT VALID
+
+statement ok
+ALTER TABLE t VALIDATE CONSTRAINT k
+
+statement ok
+ALTER TABLE t ALTER a SET NOT NULL
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+t | 1 | 3 | 0 | 0 | 0 | 0 | 0
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+CREATE DOMAIN dm AS int
+
+statement ok
+ALTER TABLE t ALTER a TYPE dm
+
+statement ok
+ALTER DOMAIN dm ADD CHECK (VALUE > 0)
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+t | 1 | 3 | 0 | 0 | 0 | 0 | 0
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+
+statement ok
+ROLLBACK
+
+# Indexes
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+CREATE INDEX ON t (a)
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+t | 1 | 3 | 0 | 0 | 0 | 0 | 0
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+CREATE UNIQUE INDEX ON t ((a + 1)) WHERE a > 1
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+t | 1 | 3 | 0 | 0 | 0 | 0 | 0
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t ADD UNIQUE (a), ADD UNIQUE (b)
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+t | 2 | 6 | 0 | 0 | 0 | 0 | 0
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t ADD PRIMARY KEY (a)
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+t | 2 | 6 | 0 | 0 | 0 | 0 | 0
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+CREATE UNIQUE INDEX u ON t (a)
+
+statement ok
+ALTER TABLE t ADD PRIMARY KEY USING INDEX u
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+t | 2 | 6 | 0 | 0 | 0 | 0 | 0
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+REINDEX TABLE t
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+t | 1 | 3 | 0 | 0 | 0 | 0 | 0
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+t_n
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+REINDEX INDEX t_n
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+t | 1 | 3 | 0 | 0 | 0 | 0 | 0
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+t_n
+
+statement ok
+ROLLBACK
+
+# A foreign key looks each row's key up
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t ADD FOREIGN KEY (g) REFERENCES p
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+p | 0 | 0 | 3 | 3 | 0 | 0 | 0
+t | 1 | 3 | 0 | 0 | 0 | 0 | 0
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+
+statement ok
+ROLLBACK
+
+# TRUNCATE builds the indexes again. It keeps a file made since the latest savepoint
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+TRUNCATE t
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+t | 1 | 0 | 0 | 0 | 0 | 0 | 0
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+t
+t_n
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+TRUNCATE t
+
+statement ok
+CREATE TEMP TABLE first AS SELECT relfilenode FROM pg_class WHERE relname = 't'
+
+statement ok
+TRUNCATE t
+
+query
+SELECT relfilenode = (SELECT relfilenode FROM first) AS kept FROM pg_class WHERE relname = 't'
+----
+kept:bool
+t
+
+statement ok
+SAVEPOINT s
+
+statement ok
+TRUNCATE t
+
+query
+SELECT relfilenode = (SELECT relfilenode FROM first) AS kept FROM pg_class WHERE relname = 't'
+----
+kept:bool
+f
+
+statement ok
+ROLLBACK TO s
+
+query
+SELECT relfilenode = (SELECT relfilenode FROM first) AS kept FROM pg_class WHERE relname = 't'
+----
+kept:bool
+t
+
+statement ok
+ROLLBACK
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+
+# Sequences: ALTER SEQUENCE stores one anew, setval does not
+statement ok
+CREATE SEQUENCE sq
+
+statement ok
+INSERT INTO before SELECT oid, relfilenode FROM pg_class WHERE relname = 'sq'
+
+query
+SELECT setval('sq', 5)
+----
+setval:int8
+5
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+
+statement ok
+ALTER SEQUENCE sq RESTART
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+sq
+
+# Partitions
+statement ok
+CREATE TABLE pt (a int, b int) PARTITION BY RANGE (a)
+
+statement ok
+CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (0) TO (10)
+
+statement ok
+CREATE TABLE pt3 PARTITION OF pt FOR VALUES FROM (30) TO (40)
+
+statement ok
+INSERT INTO pt VALUES (1, 1), (2, 2), (30, 3)
+
+statement ok
+CREATE TABLE np (a int, b int)
+
+statement ok
+INSERT INTO np VALUES (11, 1), (12, 1)
+
+statement ok
+INSERT INTO before SELECT oid, relfilenode FROM pg_class WHERE relname IN ('pt', 'pt1', 'np')
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE pt ATTACH PARTITION np FOR VALUES FROM (10) TO (20)
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+np | 1 | 2 | NULL | NULL | 0 | 0 | 0
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+sq
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE np ADD CHECK (a IS NOT NULL AND a >= 10 AND a < 20)
+
+statement ok
+ALTER TABLE pt ATTACH PARTITION np FOR VALUES FROM (10) TO (20)
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+np | 1 | 2 | NULL | NULL | 0 | 0 | 0
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+sq
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE np ADD CHECK (a >= 10 AND a < 20)
+
+statement ok
+ALTER TABLE pt ATTACH PARTITION np FOR VALUES FROM (10) TO (20)
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+np | 2 | 4 | NULL | NULL | 0 | 0 | 0
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+sq
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+CREATE INDEX ON pt (a)
+
+statement ok
+ALTER TABLE pt ATTACH PARTITION np FOR VALUES FROM (10) TO (20)
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+np | 2 | 4 | 0 | 0 | 0 | 0 | 0
+pt1 | 1 | 2 | 0 | 0 | 0 | 0 | 0
+pt3 | 1 | 1 | 0 | 0 | 0 | 0 | 0
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+sq
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE pt ALTER b TYPE bigint
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+pt1 | 1 | 2 | NULL | NULL | 0 | 0 | 0
+pt3 | 1 | 1 | NULL | NULL | 0 | 0 | 0
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+pt1
+sq
+
+statement ok
+ROLLBACK
+
+statement ok
+SELECT pg_stat_force_next_flush()
+
+statement ok
+BEGIN
+
+statement ok
+SELECT * FROM pt WHERE a = 1
+
+query
+SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname <> 'before' AND seq_scan + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1
+----
+relname:name | seq_scan:int8 | seq_tup_read:int8 | idx_scan:int8 | idx_tup_fetch:int8 | n_tup_ins:int8 | n_tup_upd:int8 | n_tup_del:int8
+pt1 | 1 | 2 | NULL | NULL | 0 | 0 | 0
+
+query
+SELECT c.relname FROM pg_class c JOIN before USING (oid) WHERE c.relfilenode <> before.relfilenode ORDER BY 1
+----
+relname:name
+sq
+
+statement ok
+ROLLBACK
+
+# A rewrite checks NOT NULL on the new values, whatever a CHECK said of the old ones
+statement ok
+CREATE TABLE w (a int NOT NULL CHECK (a IS NOT NULL), b oid)
+
+statement ok
+INSERT INTO w VALUES (1, 1)
+
+statement error 23502 column "a" of relation "w" contains null values
+ALTER TABLE w ALTER a TYPE bigint USING NULL
+
+statement ok
+ALTER TABLE w ALTER a TYPE oid
+
+query
+SELECT a, b, a = b AS same FROM w
+----
+a:oid | b:oid | same:bool
+1 | 1 | t
+
+# A domain converts to its own length or precision
+
+statement ok
+CREATE DOMAIN dv3 AS varchar(3)
+
+statement ok
+CREATE DOMAIN dv3b AS dv3
+
+statement ok
+CREATE DOMAIN dn AS numeric(6,2)
+
+statement ok
+CREATE DOMAIN dts AS timestamp(0)
+
+statement ok
+CREATE DOMAIN dpos AS int CHECK (VALUE > 0)
+
+statement ok
+CREATE TABLE dv (x text)
+
+statement ok
+INSERT INTO dv VALUES ('abcdef')
+
+statement ok
+CREATE TEMP TABLE dv_file AS SELECT relfilenode FROM pg_class WHERE relname = 'dv'
+
+statement error 22001 value too long for type character varying(3)
+ALTER TABLE dv ALTER x TYPE dv3
+
+query
+SELECT x::text, c.relfilenode <> f.relfilenode AS rewritten FROM dv, pg_class c, dv_file f WHERE c.relname = 'dv'
+----
+x:text | rewritten:bool
+abcdef | f
+
+statement ok
+DROP TABLE dv, dv_file
+
+statement ok
+CREATE TABLE dv (x varchar(6))
+
+statement ok
+INSERT INTO dv VALUES ('abcdef')
+
+statement ok
+CREATE TEMP TABLE dv_file AS SELECT relfilenode FROM pg_class WHERE relname = 'dv'
+
+statement error 22001 value too long for type character varying(3)
+ALTER TABLE dv ALTER x TYPE dv3b
+
+query
+SELECT x::text, c.relfilenode <> f.relfilenode AS rewritten FROM dv, pg_class c, dv_file f WHERE c.relname = 'dv'
+----
+x:text | rewritten:bool
+abcdef | f
+
+statement ok
+DROP TABLE dv, dv_file
+
+statement ok
+CREATE TABLE dv (x text)
+
+statement ok
+INSERT INTO dv VALUES ('abc')
+
+statement ok
+CREATE TEMP TABLE dv_file AS SELECT relfilenode FROM pg_class WHERE relname = 'dv'
+
+statement ok
+ALTER TABLE dv ALTER x TYPE dv3
+
+query
+SELECT x::text, c.relfilenode <> f.relfilenode AS rewritten FROM dv, pg_class c, dv_file f WHERE c.relname = 'dv'
+----
+x:text | rewritten:bool
+abc | t
+
+statement ok
+DROP TABLE dv, dv_file
+
+statement ok
+CREATE TABLE dv (x varchar(2))
+
+statement ok
+INSERT INTO dv VALUES ('ab')
+
+statement ok
+CREATE TEMP TABLE dv_file AS SELECT relfilenode FROM pg_class WHERE relname = 'dv'
+
+statement ok
+ALTER TABLE dv ALTER x TYPE dv3
+
+query
+SELECT x::text, c.relfilenode <> f.relfilenode AS rewritten FROM dv, pg_class c, dv_file f WHERE c.relname = 'dv'
+----
+x:text | rewritten:bool
+ab | f
+
+statement ok
+DROP TABLE dv, dv_file
+
+statement ok
+CREATE TABLE dv (x varchar(3))
+
+statement ok
+INSERT INTO dv VALUES ('abc')
+
+statement ok
+CREATE TEMP TABLE dv_file AS SELECT relfilenode FROM pg_class WHERE relname = 'dv'
+
+statement ok
+ALTER TABLE dv ALTER x TYPE dv3b
+
+query
+SELECT x::text, c.relfilenode <> f.relfilenode AS rewritten FROM dv, pg_class c, dv_file f WHERE c.relname = 'dv'
+----
+x:text | rewritten:bool
+abc | f
+
+statement ok
+DROP TABLE dv, dv_file
+
+statement ok
+CREATE TABLE dv (x dv3)
+
+statement ok
+INSERT INTO dv VALUES ('abc')
+
+statement ok
+CREATE TEMP TABLE dv_file AS SELECT relfilenode FROM pg_class WHERE relname = 'dv'
+
+statement ok
+ALTER TABLE dv ALTER x TYPE dv3
+
+query
+SELECT x::text, c.relfilenode <> f.relfilenode AS rewritten FROM dv, pg_class c, dv_file f WHERE c.relname = 'dv'
+----
+x:text | rewritten:bool
+abc | f
+
+statement ok
+DROP TABLE dv, dv_file
+
+statement ok
+CREATE TABLE dv (x dv3)
+
+statement ok
+INSERT INTO dv VALUES ('abc')
+
+statement ok
+CREATE TEMP TABLE dv_file AS SELECT relfilenode FROM pg_class WHERE relname = 'dv'
+
+statement ok
+ALTER TABLE dv ALTER x TYPE dv3b
+
+query
+SELECT x::text, c.relfilenode <> f.relfilenode AS rewritten FROM dv, pg_class c, dv_file f WHERE c.relname = 'dv'
+----
+x:text | rewritten:bool
+abc | t
+
+statement ok
+DROP TABLE dv, dv_file
+
+statement ok
+CREATE TABLE dv (x dv3)
+
+statement ok
+INSERT INTO dv VALUES ('abc')
+
+statement ok
+CREATE TEMP TABLE dv_file AS SELECT relfilenode FROM pg_class WHERE relname = 'dv'
+
+statement ok
+ALTER TABLE dv ALTER x TYPE varchar(3)
+
+query
+SELECT x::text, c.relfilenode <> f.relfilenode AS rewritten FROM dv, pg_class c, dv_file f WHERE c.relname = 'dv'
+----
+x:text | rewritten:bool
+abc | t
+
+statement ok
+DROP TABLE dv, dv_file
+
+statement ok
+CREATE TABLE dv (x dv3)
+
+statement ok
+INSERT INTO dv VALUES ('abc')
+
+statement ok
+CREATE TEMP TABLE dv_file AS SELECT relfilenode FROM pg_class WHERE relname = 'dv'
+
+statement ok
+ALTER TABLE dv ALTER x TYPE text
+
+query
+SELECT x::text, c.relfilenode <> f.relfilenode AS rewritten FROM dv, pg_class c, dv_file f WHERE c.relname = 'dv'
+----
+x:text | rewritten:bool
+abc | f
+
+statement ok
+DROP TABLE dv, dv_file
+
+statement ok
+CREATE TABLE dv (x numeric(10,4))
+
+statement ok
+INSERT INTO dv VALUES (1.2355)
+
+statement ok
+CREATE TEMP TABLE dv_file AS SELECT relfilenode FROM pg_class WHERE relname = 'dv'
+
+statement ok
+ALTER TABLE dv ALTER x TYPE dn
+
+query
+SELECT x::text, c.relfilenode <> f.relfilenode AS rewritten FROM dv, pg_class c, dv_file f WHERE c.relname = 'dv'
+----
+x:text | rewritten:bool
+1.24 | t
+
+statement ok
+DROP TABLE dv, dv_file
+
+statement ok
+CREATE TABLE dv (x numeric(5,2))
+
+statement ok
+INSERT INTO dv VALUES (1.23)
+
+statement ok
+CREATE TEMP TABLE dv_file AS SELECT relfilenode FROM pg_class WHERE relname = 'dv'
+
+statement ok
+ALTER TABLE dv ALTER x TYPE dn
+
+query
+SELECT x::text, c.relfilenode <> f.relfilenode AS rewritten FROM dv, pg_class c, dv_file f WHERE c.relname = 'dv'
+----
+x:text | rewritten:bool
+1.23 | f
+
+statement ok
+DROP TABLE dv, dv_file
+
+statement ok
+CREATE TABLE dv (x timestamp)
+
+statement ok
+INSERT INTO dv VALUES ('2020-01-01 00:00:00.7')
+
+statement ok
+CREATE TEMP TABLE dv_file AS SELECT relfilenode FROM pg_class WHERE relname = 'dv'
+
+statement ok
+ALTER TABLE dv ALTER x TYPE dts
+
+query
+SELECT x::text, c.relfilenode <> f.relfilenode AS rewritten FROM dv, pg_class c, dv_file f WHERE c.relname = 'dv'
+----
+x:text | rewritten:bool
+2020-01-01 00:00:01 | t
+
+statement ok
+DROP TABLE dv, dv_file
+
+statement ok
+CREATE TABLE dv (x dpos)
+
+statement ok
+INSERT INTO dv VALUES (1)
+
+statement ok
+CREATE TEMP TABLE dv_file AS SELECT relfilenode FROM pg_class WHERE relname = 'dv'
+
+statement ok
+ALTER TABLE dv ALTER x TYPE dpos
+
+query
+SELECT x::text, c.relfilenode <> f.relfilenode AS rewritten FROM dv, pg_class c, dv_file f WHERE c.relname = 'dv'
+----
+x:text | rewritten:bool
+1 | f
+
+statement ok
+DROP TABLE dv, dv_file
+
+statement ok
+CREATE TABLE dv (x int)
+
+statement ok
+INSERT INTO dv VALUES (1)
+
+statement ok
+CREATE TEMP TABLE dv_file AS SELECT relfilenode FROM pg_class WHERE relname = 'dv'
+
+statement ok
+ALTER TABLE dv ALTER x TYPE dpos
+
+query
+SELECT x::text, c.relfilenode <> f.relfilenode AS rewritten FROM dv, pg_class c, dv_file f WHERE c.relname = 'dv'
+----
+x:text | rewritten:bool
+1 | t
+
+statement ok
+DROP TABLE dv, dv_file
+
+statement ok
+CREATE TABLE dv (x numeric(10,4))
+
+statement ok
+INSERT INTO dv VALUES (99999.1)
+
+statement ok
+CREATE TEMP TABLE dv_file AS SELECT relfilenode FROM pg_class WHERE relname = 'dv'
+
+statement error 22003 numeric field overflow
+ALTER TABLE dv ALTER x TYPE dn
+
+query
+SELECT x::text, c.relfilenode <> f.relfilenode AS rewritten FROM dv, pg_class c, dv_file f WHERE c.relname = 'dv'
+----
+x:text | rewritten:bool
+99999.1000 | f
+
+statement ok
+DROP TABLE dv, dv_file
+
+# A PL/pgSQL block that ends hands its new files to the level around it
+statement ok
+CREATE TABLE tb (a int)
+
+statement ok
+CREATE FUNCTION tb_file() RETURNS oid LANGUAGE sql VOLATILE AS 'SELECT relfilenode FROM pg_class WHERE relname = ''tb'''
+
+statement ok
+CREATE FUNCTION truncate_twice() RETURNS text LANGUAGE plpgsql AS $$ DECLARE f oid[]; BEGIN f := ARRAY[tb_file()]; BEGIN TRUNCATE tb; EXCEPTION WHEN division_by_zero THEN NULL; END; f := f || tb_file(); TRUNCATE tb; f := f || tb_file(); BEGIN TRUNCATE tb; EXCEPTION WHEN division_by_zero THEN NULL; END; f := f || tb_file(); BEGIN TRUNCATE tb; EXCEPTION WHEN division_by_zero THEN NULL; END; f := f || tb_file(); RETURN concat_ws(' ', f[2] <> f[1], f[3] <> f[2], f[4] <> f[3], f[5] <> f[4]); END $$
+
+query
+SELECT truncate_twice()
+----
+truncate_twice:text
+t f t t

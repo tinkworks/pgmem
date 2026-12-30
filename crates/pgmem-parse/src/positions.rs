@@ -55,6 +55,53 @@ impl Positions {
     }
 }
 
+/// Where `position` of a function or `DO` body is in `sql`, whose only literal with that body holds it
+/// (`match_prosrc_to_query`). `None` if several do, or if an escape in it stands for another character.
+pub(crate) fn of_body(sql: &str, body: &str, position: u32) -> Option<u32> {
+    let sql: Vec<char> = sql.chars().collect();
+    let body: Vec<char> = body.chars().collect();
+    let offset = usize::try_from(position).ok()?.checked_sub(1)?;
+    let mut found = None;
+    for (i, c) in sql.iter().enumerate() {
+        let rest = &sql[i + 1..];
+        let at = match c {
+            '$' if rest.starts_with(&body) && rest.get(body.len()) == Some(&'$') => Some(offset),
+            '\'' => in_quotes(rest, &body, offset),
+            _ => None,
+        };
+        if let Some(at) = at {
+            if found.is_some() {
+                return None;
+            }
+            found = u32::try_from(i + 1 + at + 1).ok();
+        }
+    }
+    found
+}
+
+/// Where the character `offset` of `body` is in `literal`, the text after an opening quote, if that spells
+/// `body` (`match_prosrc_to_literal`).
+fn in_quotes(literal: &[char], body: &[char], offset: usize) -> Option<usize> {
+    let mut at = 0;
+    let mut found = None;
+    for (n, c) in body.iter().enumerate() {
+        if n == offset {
+            found = Some(at);
+        }
+        match literal.get(at)? {
+            '\\' => at += 1,
+            '\'' if literal.get(at + 1) == Some(&'\'') => at += 1,
+            '\'' => return None,
+            _ => {}
+        }
+        if literal.get(at) != Some(c) {
+            return None;
+        }
+        at += 1;
+    }
+    if literal.get(at) == Some(&'\'') && literal.get(at + 1) != Some(&'\'') { found } else { None }
+}
+
 fn count(s: &str) -> u32 {
     u32::try_from(s.chars().count()).unwrap_or(u32::MAX)
 }

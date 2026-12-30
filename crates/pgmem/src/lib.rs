@@ -32,6 +32,7 @@
 mod embedded;
 #[cfg(feature = "server")]
 mod server;
+mod worker;
 
 pub use embedded::{Column, DbError, Embedded, EmbeddedSession, Notice, QueryOutcome};
 #[cfg(feature = "server")]

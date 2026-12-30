@@ -65,8 +65,10 @@ pub(super) fn refutes(a: &Node, b: &Node, exprs: &Exprs) -> bool {
 fn atoms(a: &Node, b: &Node, exprs: &Exprs) -> bool {
     match (a, b) {
         (Node::Not(x), y) | (y, Node::Not(x)) if (exprs.text)(x) == (exprs.text)(y) => true,
-        (Node::NullTest { arg: x, negated: p }, Node::NullTest { arg: y, negated: q }) => p != q && (exprs.text)(x) == (exprs.text)(y),
-        (Node::NullTest { arg, negated: false }, other) | (other, Node::NullTest { arg, negated: false }) => {
+        (Node::NullTest { arg: x, negated: p, .. }, Node::NullTest { arg: y, negated: q, .. }) => {
+            p != q && (exprs.text)(x) == (exprs.text)(y)
+        }
+        (Node::NullTest { arg, negated: false, .. }, other) | (other, Node::NullTest { arg, negated: false, .. }) => {
             strict_for(other, &(exprs.text)(arg), exprs)
         }
         // An operator and its negator on the same operands.

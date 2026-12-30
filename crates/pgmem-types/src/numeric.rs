@@ -15,6 +15,13 @@ use std::fmt;
 const NUMERIC_MIN_SIG_DIGITS: i64 = 16;
 const NUMERIC_MAX_DISPLAY_SCALE: i64 = 1000;
 const NUMERIC_MAX_PRECISION: u32 = 1000;
+/// The largest display scale the storage format holds (`NUMERIC_DSCALE_MASK`).
+const NUMERIC_DSCALE_MAX: i64 = 0x3FFF;
+/// The most digits before the decimal point the storage format holds: its weight is an `int16`
+/// that counts groups of four digits (`NUMERIC_WEIGHT_MAX`).
+const NUMERIC_MAX_INT_DIGITS: i64 = (i16::MAX as i64 + 1) * 4;
+/// `set_var_from_str` refuses an exponent of this size or more, either way.
+const EXPONENT_LIMIT: i64 = (i32::MAX / 2) as i64;
 /// `numeric.c`'s literal for log10(e): Postgres' scale estimates truncate products with it, so
 /// the slightly shorter constant is kept rather than `f64::consts::LOG10_E`.
 #[allow(clippy::approx_constant)]
@@ -30,6 +37,29 @@ pub enum Numeric {
 
 fn pow10(n: u32) -> BigInt {
     BigInt::from(10u32).pow(n)
+}
+
+fn overflow() -> SqlError {
+    SqlError::new(code::NUMERIC_VALUE_OUT_OF_RANGE, "value overflows numeric format")
+}
+
+/// A value with more digits before the decimal point than `numeric(precision, scale)` holds.
+fn field_overflow(precision: i32, scale: i32) -> SqlError {
+    let max_int = i64::from(precision) - i64::from(scale);
+    SqlError::new(code::NUMERIC_VALUE_OUT_OF_RANGE, "numeric field overflow").with_detail(format!(
+        "A field with precision {precision}, scale {scale} must round to an absolute value less than {}.",
+        if max_int == 0 { "1".to_owned() } else { format!("10^{max_int}") }
+    ))
+}
+
+/// The exponent of a numeric literal: `None` if it is not an integer, an error if it is too large.
+fn parse_exponent(text: &str) -> Option<SqlResult<i64>> {
+    let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let exp = text.parse::<i64>().ok().filter(|e| (1 - EXPONENT_LIMIT..EXPONENT_LIMIT).contains(e));
+    Some(exp.ok_or_else(overflow))
 }
 
 impl Numeric {
@@ -71,6 +101,13 @@ impl Numeric {
 
     /// Parses Postgres numeric input: `123`, `-1.50`, `.5`, `1e3`, `NaN`.
     pub fn parse(input: &str) -> SqlResult<Numeric> {
+        Numeric::parse_typmod(input, -1)
+    }
+
+    /// Parses numeric input that is given a type modifier (-1 for none), which the caller still applies.
+    /// `numeric_in` applies it before it checks the storage format: a number too large for both is refused
+    /// with the field's error, and one with too many decimals for the format is rounded to the field's scale.
+    pub fn parse_typmod(input: &str, typmod: i32) -> SqlResult<Numeric> {
         let err = || SqlError::invalid_text("numeric", input);
         let s = input.trim();
         if s.eq_ignore_ascii_case("nan") {
@@ -88,7 +125,7 @@ impl Numeric {
         };
         let body = body.replace('_', "");
         let (num_part, exp) = match body.find(['e', 'E']) {
-            Some(i) => (&body[..i], body[i + 1..].parse::<i64>().map_err(|_| err())?),
+            Some(i) => (&body[..i], parse_exponent(&body[i + 1..]).ok_or_else(err)??),
             None => (body.as_str(), 0),
         };
         let (int_part, frac_part) = match num_part.split_once('.') {
@@ -102,14 +139,38 @@ impl Numeric {
             return Err(err());
         }
         let digits = format!("{int_part}{frac_part}");
-        let mut mantissa = BigInt::parse_bytes(if digits.is_empty() { b"0" } else { digits.as_bytes() }, 10).ok_or_else(err)?;
+        let digits = digits.trim_start_matches('0');
         let mut scale = i64::try_from(frac_part.len()).map_err(|_| err())? - exp;
+        // The digits before the decimal point; negative for the zeros after it.
+        let int_digits = i64::try_from(digits.len()).map_err(|_| err())? - scale;
+        // Checked before the number is computed: a short literal can stand for a billion digits.
+        if !digits.is_empty() && int_digits > NUMERIC_MAX_INT_DIGITS {
+            if typmod < 0 {
+                return Err(overflow());
+            }
+            let (precision, field_scale) = crate::typmod::numeric_typmod_parts(typmod);
+            return Err(field_overflow(precision, field_scale));
+        }
+        if typmod >= 0 && scale > NUMERIC_DSCALE_MAX {
+            let (_, field_scale) = crate::typmod::numeric_typmod_parts(typmod);
+            // Less than a tenth of the field's last digit: zero, without computing a power of ten that
+            // can have a billion digits.
+            if int_digits < -i64::from(field_scale) {
+                return Ok(Numeric::zero().round(field_scale));
+            }
+            let mantissa = BigInt::parse_bytes(digits.as_bytes(), 10).ok_or_else(err)?;
+            let scale = u32::try_from(scale).map_err(|_| err())?;
+            return Ok(Numeric::Value { mantissa: if neg { -mantissa } else { mantissa }, scale }.round(field_scale));
+        }
+        let mut mantissa = if digits.is_empty() { BigInt::zero() } else { BigInt::parse_bytes(digits.as_bytes(), 10).ok_or_else(err)? };
         if scale < 0 {
-            mantissa *= pow10(u32::try_from(-scale).map_err(|_| err())?);
+            if !mantissa.is_zero() {
+                mantissa *= pow10(u32::try_from(-scale).map_err(|_| err())?);
+            }
             scale = 0;
         }
-        if scale > NUMERIC_MAX_DISPLAY_SCALE * 16 {
-            return Err(SqlError::out_of_range("numeric"));
+        if scale > NUMERIC_DSCALE_MAX {
+            return Err(overflow());
         }
         if neg {
             mantissa = -mantissa;
@@ -165,7 +226,7 @@ impl Numeric {
         }
         // 32177! is the largest factorial below numeric's 131072-digit limit.
         if n > 32177 {
-            return Err(SqlError::new(code::NUMERIC_VALUE_OUT_OF_RANGE, "value overflows numeric format"));
+            return Err(overflow());
         }
         let mut acc = BigInt::one();
         for i in 2..=n {
@@ -232,7 +293,14 @@ impl Numeric {
         self.add(&other.neg())
     }
 
+    /// `numeric_mul`: the product, rounded when its scale is more than a numeric can have.
     pub fn mul(&self, other: &Numeric) -> Numeric {
+        let product = self.mul_exact(other);
+        if i64::from(product.scale()) > NUMERIC_DSCALE_MAX { product.round(NUMERIC_DSCALE_MAX as i32) } else { product }
+    }
+
+    /// The product with every digit (`mul_var`), for a calculation whose result is rounded later.
+    pub fn mul_exact(&self, other: &Numeric) -> Numeric {
         match (self, other) {
             (Numeric::Value { mantissa: a, scale: sa }, Numeric::Value { mantissa: b, scale: sb }) => {
                 Numeric::Value { mantissa: a * b, scale: sa + sb }
@@ -446,10 +514,7 @@ impl Numeric {
             let int_digits = digits - i64::from(*shown);
             let max_int = i64::from(precision) - i64::from(scale);
             if int_digits > max_int {
-                return Err(SqlError::new(code::NUMERIC_VALUE_OUT_OF_RANGE, "numeric field overflow").with_detail(format!(
-                    "A field with precision {precision}, scale {scale} must round to an absolute value less than {}.",
-                    if max_int == 0 { "1".to_owned() } else { format!("10^{max_int}") }
-                )));
+                return Err(field_overflow(precision, scale));
             }
         }
         Ok(rounded)
@@ -484,10 +549,7 @@ impl Numeric {
         if self.signum() < 0 {
             return Err(SqlError::new("2201F", "cannot take square root of a negative number"));
         }
-        if self.is_zero() {
-            return Ok(Numeric::Value { mantissa: BigInt::zero(), scale: self.scale().max(16) });
-        }
-        let (weight, _) = self.weight_and_first_digit();
+        let weight = if self.is_zero() { 0 } else { self.weight_and_first_digit().0 };
         // sweight = (weight + 1) * DEC_DIGITS / 2 - 1; rscale = NUMERIC_MIN_SIG_DIGITS - sweight
         let sweight = (weight + 1) * 4 / 2 - 1;
         let rscale = u32::try_from((NUMERIC_MIN_SIG_DIGITS - sweight).max(i64::from(self.scale())).clamp(0, NUMERIC_MAX_DISPLAY_SCALE))
@@ -517,15 +579,17 @@ impl Numeric {
     pub fn to_binary(&self) -> Vec<u8> {
         let mut out = Vec::new();
         let Numeric::Value { mantissa, scale } = self else {
-            let sign: u16 = match self {
-                Numeric::PosInf => 0xD000,
-                Numeric::NegInf => 0xF000,
-                _ => 0xC000,
+            // The display scale PostgreSQL reads out of the header of a stored infinity
+            // (`NUMERIC_DSCALE` takes it for a short one) is 32.
+            let (sign, dscale): (u16, u16) = match self {
+                Numeric::PosInf => (0xD000, 0x20),
+                Numeric::NegInf => (0xF000, 0x20),
+                _ => (0xC000, 0),
             };
             out.extend_from_slice(&0i16.to_be_bytes());
             out.extend_from_slice(&0i16.to_be_bytes());
             out.extend_from_slice(&sign.to_be_bytes());
-            out.extend_from_slice(&0u16.to_be_bytes());
+            out.extend_from_slice(&dscale.to_be_bytes());
             return out;
         };
         let neg = mantissa.sign() == Sign::Minus;
@@ -744,11 +808,11 @@ impl Numeric {
         // result = exp(exp * ln(base)); estimate its weight at low precision first.
         let ln_dweight = self.estimate_ln_dweight();
         let local = u32::try_from((8 - ln_dweight).max(0)).unwrap_or(0);
-        let approx = ln_to_scale(self, local).mul(exp);
+        let approx = ln_to_scale(self, local).mul_exact(exp);
         let val = approx.to_f64();
         if val.abs() > 2000.0 * 3.01 {
             if val > 0.0 {
-                return Err(SqlError::new(code::NUMERIC_VALUE_OUT_OF_RANGE, "value overflows numeric format"));
+                return Err(overflow());
             }
             return Ok(Numeric::Value { mantissa: BigInt::zero(), scale: 1000 });
         }
@@ -757,7 +821,7 @@ impl Numeric {
         let rscale = clamp_scale((NUMERIC_MIN_SIG_DIGITS - val).max(i64::from(self.scale())).max(i64::from(exp.scale())));
         let sig = (i64::from(rscale) + val).max(0);
         let ln_scale = u32::try_from((sig - ln_dweight + 8).max(0)).unwrap_or(0) + 8;
-        let product = ln_to_scale(self, ln_scale).mul(exp);
+        let product = ln_to_scale(self, ln_scale).mul_exact(exp);
         exp_to_scale(&product, rscale)
     }
 }
@@ -781,7 +845,7 @@ fn exp_to_scale(x: &Numeric, rscale: u32) -> SqlResult<Numeric> {
     let xf = x.to_f64();
     if xf.abs() >= 6000.0 {
         if xf > 0.0 {
-            return Err(SqlError::new(code::NUMERIC_VALUE_OUT_OF_RANGE, "value overflows numeric format"));
+            return Err(overflow());
         }
         return Ok(Numeric::Value { mantissa: BigInt::zero(), scale: rscale });
     }
@@ -887,7 +951,7 @@ fn ln_fixed(x: &BigInt, p: u32) -> BigInt {
 fn power_int(base: &Numeric, n: i32, exp_dscale: u32) -> SqlResult<Numeric> {
     let f = if base.is_zero() { 0.0 } else { f64::from(n) * base.approx_log10_pg() };
     if f > 131_072.0 * 4.0 * 1.01 {
-        return Err(SqlError::new(code::NUMERIC_VALUE_OUT_OF_RANGE, "value overflows numeric format"));
+        return Err(overflow());
     }
     if f + 1.0 < -1000.0 * 1.01 {
         return Ok(Numeric::Value { mantissa: BigInt::zero(), scale: 1000 });
@@ -977,6 +1041,41 @@ mod tests {
         assert_eq!(n(".5").to_string(), "0.5");
     }
 
+    /// `1e1000000000` used to compute the whole number, a billion digits.
+    #[test]
+    fn digits_before_the_point_are_limited() {
+        for s in ["1e131071", "0001e131071", "0.001e131074", "-1e131071", &"9".repeat(131_072)] {
+            assert_eq!(n(s).abs().to_string().len(), 131_072);
+        }
+        for s in ["1e131072", "0.001e131075", "-1e131072", "1e200000", "1e1000000000", &"9".repeat(131_073)] {
+            let e = Numeric::parse(s).expect_err("overflow");
+            assert_eq!((e.code, &*e.message), ("22003", "value overflows numeric format"));
+        }
+        for s in ["0e200000", "-0.00e200000", "0e1000000000"] {
+            assert_eq!(n(s).to_string(), "0", "{s}");
+        }
+        let e = Numeric::parse_typmod("1e1000000000", crate::typmod::numeric_typmod(10, 2)).expect_err("overflow");
+        assert_eq!((e.code, &*e.message), ("22003", "numeric field overflow"));
+    }
+
+    /// A tiny number was refused before the modifier could round it (#700).
+    #[test]
+    fn a_modifier_rounds_before_the_scale_is_checked() {
+        let read = |s: &str, scale| Numeric::parse_typmod(s, crate::typmod::numeric_typmod(10, scale)).expect(s).to_string();
+        for s in ["1e-20000", "-1e-20000", "0e-20000", "1e-1000000000", "9e-16384"] {
+            assert_eq!(read(s, 2), "0.00", "{s}");
+            assert_eq!(read(s, -2), "0", "{s}");
+        }
+        let nines = "9".repeat(20_000);
+        assert_eq!(read(&format!("1.23{nines}"), 2), "1.24");
+        assert_eq!(read(&format!("-0.00{nines}"), 2), "-0.01");
+        assert_eq!(read(&format!("0.004{nines}"), 2), "0.00");
+        assert_eq!(read(&format!("149.{nines}"), -2), "100");
+        assert_eq!(read(&format!("50.{nines}"), -2), "100");
+        let e = Numeric::parse("1e-20000").expect_err("overflow");
+        assert_eq!((e.code, &*e.message), ("22003", "value overflows numeric format"));
+    }
+
     #[test]
     fn division_matches_postgres() {
         assert_eq!(n("1").div(&n("3")).expect("div").to_string(), "0.33333333333333333333");
@@ -996,6 +1095,19 @@ mod tests {
         assert_eq!(n("1234.5678").round(-2).to_string(), "1200");
         assert_eq!(n("1.239").trunc(2).to_string(), "1.23");
         assert_eq!(n("2").sqrt().expect("sqrt").to_string(), "1.414213562373095");
+    }
+
+    /// The scale of a product was the sum of both scales, without a limit (#662).
+    #[test]
+    fn a_product_is_rounded_to_the_largest_scale() {
+        let p = n("1e-10000").mul(&n("1e-10000"));
+        assert!(p.is_zero());
+        assert_eq!(p.scale(), 16383);
+        assert_eq!(n("1e-8000").mul(&n("4e-8383")), n("4e-16383"));
+        assert_eq!(n("1e-8000").mul(&n("5e-8384")), n("1e-16383"));
+        assert_eq!(n("-1e-8000").mul(&n("5e-8384")), n("-1e-16383"));
+        assert!(n("1e-8000").mul(&n("4e-8384")).is_zero());
+        assert_eq!(n("1e-10000").mul_exact(&n("1e-10000")).scale(), 20000);
     }
 
     #[test]

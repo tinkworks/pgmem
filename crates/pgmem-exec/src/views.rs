@@ -5,6 +5,7 @@
 use pgmem_catalog::{Catalog, Relation, ViewDef};
 use pgmem_ir as ir;
 use pgmem_types::{SqlError, SqlResult};
+use std::sync::Arc;
 
 const AGGREGATES: &[&str] = &[
     "count",
@@ -47,6 +48,9 @@ const AGGREGATES: &[&str] = &[
     "mode",
 ];
 
+/// The columns of a view or of what it reads, by name, with the base table's column each is, if any.
+pub type Columns = Vec<(String, Option<String>)>;
+
 /// A simple view resolved to the table it writes.
 #[derive(Clone, Debug)]
 pub struct Updatable {
@@ -54,8 +58,13 @@ pub struct Updatable {
     pub base: ir::ObjectName,
     /// The view reads `ONLY` the base table: writes leave out its inheritance children too.
     pub only: bool,
+    /// A CHECK OPTION makes new rows satisfy the view's WHERE.
+    pub checked: bool,
+    /// The views between this one and the base table, outermost first, and whether a CHECK OPTION
+    /// applies to them.
+    pub below: Vec<(Arc<ViewDef>, bool)>,
     /// Per view column, in order: (view column name, the base column it is, if any).
-    pub columns: Vec<(String, Option<String>)>,
+    pub columns: Columns,
 }
 
 fn contains_call(e: &ir::Expr, window: bool) -> bool {
@@ -86,7 +95,7 @@ pub fn not_updatable_reason(v: &ViewDef) -> Option<&'static str> {
     if sel.distinct != ir::Distinct::All {
         return Some("Views containing DISTINCT are not automatically updatable.");
     }
-    if !sel.group_by.is_empty() {
+    if sel.has_group_by() {
         return Some("Views containing GROUP BY are not automatically updatable.");
     }
     if sel.having.is_some() {
@@ -107,10 +116,11 @@ pub fn not_updatable_reason(v: &ViewDef) -> Option<&'static str> {
     if exprs().any(|e| contains_call(e, true)) {
         return Some("Views that return window functions are not automatically updatable.");
     }
-    if !matches!(sel.from.as_slice(), [ir::TableRef::Table { .. }]) {
-        return Some("Views that do not select from a single table or view are not automatically updatable.");
+    match sel.from.as_slice() {
+        [ir::TableRef::Table { sample: None, .. }] => None,
+        [ir::TableRef::Table { .. }] => Some("Views containing TABLESAMPLE are not automatically updatable."),
+        _ => Some("Views that do not select from a single table or view are not automatically updatable."),
     }
-    None
 }
 
 /// The view's check option: `Some(true)` CASCADED, `Some(false)` LOCAL, None without one.
@@ -125,6 +135,11 @@ pub fn check_mode(v: &ViewDef) -> Option<bool> {
 /// Whether the view runs with its caller's privileges (`security_invoker`) rather than its owner's.
 pub fn security_invoker(v: &ViewDef) -> bool {
     v.reloptions.iter().any(|o| o.strip_prefix("security_invoker=").and_then(crate::reloptions::parse_bool) == Some(true))
+}
+
+/// Whether the view keeps the conditions of the query that reads it from its rows (`security_barrier`).
+pub fn security_barrier(v: &ViewDef) -> bool {
+    crate::reloptions::bool_option(&v.reloptions, "security_barrier")
 }
 
 /// `names` plus, for each view among them that is `security_invoker`, the relations its query
@@ -167,28 +182,55 @@ pub fn check_option_allowed(catalog: &Catalog, v: &ViewDef) -> SqlResult<()> {
 
 /// Resolves `v` to its base table, or the reason it cannot be written.
 pub fn resolve(catalog: &Catalog, v: &ViewDef) -> SqlResult<Result<Updatable, &'static str>> {
+    resolve_below(catalog, v, false)
+}
+
+/// [`resolve`] for a view below one whose CASCADED check option (`cascaded`) applies to it too.
+fn resolve_below(catalog: &Catalog, v: &ViewDef, cascaded: bool) -> SqlResult<Result<Updatable, &'static str>> {
+    // A view's check option reaches the views below it when CASCADED; a view below with one of
+    // its own checks its condition either way.
+    let mode = check_mode(v);
+    let cascaded_here = cascaded || mode == Some(true);
+    let checked = mode.is_some() || cascaded;
     if let Some(reason) = not_updatable_reason(v) {
         return Ok(Err(reason));
     }
     let ir::SetExpr::Select(sel) = &v.query.body else { return Ok(Err("")) };
-    let [ir::TableRef::Table { name, only, .. }] = sel.from.as_slice() else { return Ok(Err("")) };
+    let [ir::TableRef::Table { name, alias, only, .. }] = sel.from.as_slice() else { return Ok(Err("")) };
     let rel = pgmem_types::context::with_search_path(&v.search_path, || catalog.find_relation(name))?;
     // The columns below this view, by name, and how to write them.
-    let (base, only, below_columns): (ir::ObjectName, _, Vec<(String, Option<String>)>) = match rel {
+    let (base, only, mut below_columns, below): (ir::ObjectName, _, Columns, _) = match rel {
         Some(Relation::Table(t)) => {
-            let cols = t.live_columns().map(|(_, c)| (c.name.clone(), Some(c.name.clone()))).collect();
-            (ir::ObjectName(vec![t.schema.clone(), t.name.clone()]), *only, cols)
+            let column =
+                |c: &pgmem_catalog::ColumnDef| if c.dropped { (String::new(), None) } else { (c.name.clone(), Some(c.name.clone())) };
+            let cols = t.columns.iter().map(column).collect();
+            (ir::ObjectName(vec![t.schema.clone(), t.name.clone()]), *only, cols, Vec::new())
         }
-        Some(Relation::View(inner)) => match resolve(catalog, &inner)? {
-            Ok(u) => (u.base, u.only, u.columns),
+        Some(Relation::View(inner)) => match resolve_below(catalog, &inner, cascaded_here)? {
+            Ok(u) => {
+                let mut below = vec![(Arc::clone(&inner), u.checked)];
+                below.extend(u.below);
+                (u.base, u.only, u.columns, below)
+            }
             Err(reason) => return Ok(Err(reason)),
         },
         _ => return Ok(Err("Views that do not select from a single table or view are not automatically updatable.")),
     };
+    // The names this view knows them by.
+    match crate::stored_names::of_item(name, alias.as_ref().map_or(&[], |a| &a.columns)) {
+        Some(names) => below_columns.iter_mut().enumerate().for_each(|(i, c)| c.0 = crate::stored_names::name_in(&names, i)),
+        None => {
+            below_columns.retain(|(n, _)| !n.is_empty());
+            let aliases = alias.iter().flat_map(|a| &a.columns);
+            below_columns.iter_mut().zip(aliases).for_each(|(c, a)| c.0.clone_from(a));
+        }
+    }
     let mut columns = Vec::new();
     for item in &sel.projection {
         match item {
-            ir::SelectItem::Wildcard | ir::SelectItem::QualifiedWildcard(_) => columns.extend(below_columns.iter().cloned()),
+            ir::SelectItem::Wildcard | ir::SelectItem::QualifiedWildcard(_) => {
+                columns.extend(below_columns.iter().filter(|(n, _)| !crate::stored_names::is_unseen(n)).cloned());
+            }
             ir::SelectItem::Expr { expr: ir::Expr::Column(parts), .. } => {
                 let source = parts.last().cloned().unwrap_or_default();
                 let target = below_columns.iter().find(|(n, _)| *n == source).and_then(|(_, b)| b.clone());
@@ -203,7 +245,7 @@ pub fn resolve(catalog: &Catalog, v: &ViewDef) -> SqlResult<Result<Updatable, &'
             c.0.clone_from(out);
         }
     }
-    Ok(Ok(Updatable { base, only, columns }))
+    Ok(Ok(Updatable { base, only, checked, below, columns }))
 }
 
 /// What a view's query reads: relations as written (resolve them with the view's search

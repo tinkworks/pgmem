@@ -4,7 +4,7 @@
 
 use crate::bind::Binder;
 use crate::session::{Notice, QueryResult, SessionEnv};
-use pgmem_catalog::{Catalog, StatisticsDef, TableDef};
+use pgmem_catalog::{Catalog, QualName, StatisticsDef, TableDef};
 use pgmem_ir as ir;
 use pgmem_storage::Txn;
 use pgmem_types::{SqlError, SqlResult, Type, code};
@@ -20,13 +20,19 @@ fn done(tag: &str) -> QueryResult {
     QueryResult { tag: tag.to_owned(), ..Default::default() }
 }
 
-fn message(tag: &str, severity: &'static str, text: String) -> QueryResult {
-    QueryResult { tag: tag.to_owned(), notices: vec![Notice { severity, code: "00000", message: text }], ..Default::default() }
+fn message(tag: &str, severity: &'static str, code: &'static str, text: String) -> QueryResult {
+    QueryResult { tag: tag.to_owned(), notices: vec![Notice { severity, code, message: text }], ..Default::default() }
 }
 
 /// Types without a default btree operator class cannot be used in statistics.
 fn has_btree_opclass(t: &Type) -> bool {
     !matches!(t.base(), Type::Json | Type::JsonPath | Type::AclItem)
+}
+
+/// The statistics object's name, with its schema when the search path does not find it.
+pub(crate) fn display_name(catalog: &Catalog, name: &QualName) -> String {
+    let found = lookup(catalog, &ir::ObjectName(vec![name.name.clone()])).ok().flatten();
+    if found.is_some_and(|f| f.schema == name.schema) { name.name.clone() } else { format!("{}.{}", name.schema, name.name) }
 }
 
 /// Resolves a statistics object name (qualified, or through the search path).
@@ -62,6 +68,10 @@ pub(crate) fn create_statistics(cs: &ir::CreateStatistics, txn: &mut Txn, binder
             return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("cannot define statistics for relation \"{}\"", other.name()))
                 .with_detail(format!("This operation is not supported for {what}.")));
         }
+        None if binder.catalog.find_composite_relation(rel_name)?.is_some() => {
+            return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("cannot define statistics for relation \"{}\"", rel_name.base()))
+                .with_detail("This operation is not supported for composite types."));
+        }
         None => return Err(SqlError::undefined_table(&rel_name.to_string())),
     };
     // Names, in statement order, for a generated object name.
@@ -79,7 +89,7 @@ pub(crate) fn create_statistics(cs: &ir::CreateStatistics, txn: &mut Txn, binder
             if cat.find_statistics(&schema, n.base()).is_some() {
                 let text = format!("statistics object \"{}\" already exists", n.base());
                 if cs.if_not_exists {
-                    return Ok(message(tag, "NOTICE", format!("{text}, skipping")));
+                    return Ok(message(tag, "NOTICE", code::DUPLICATE_OBJECT, format!("{text}, skipping")));
                 }
                 return Err(SqlError::new(code::DUPLICATE_OBJECT, text));
             }
@@ -222,7 +232,7 @@ pub(crate) fn alter_statistics(
     let cat = txn.catalog().clone();
     let Some(st) = lookup(&cat, name)? else {
         if if_exists {
-            return Ok(message(tag, "NOTICE", format!("statistics object \"{name}\" does not exist, skipping")));
+            return Ok(message(tag, "NOTICE", "00000", format!("statistics object \"{name}\" does not exist, skipping")));
         }
         return Err(missing(name));
     };
@@ -366,7 +376,10 @@ pub(crate) fn drop_for_column(txn: &mut Txn, table: &TableDef, slot: usize, colu
     let users: Vec<u32> = txn
         .catalog()
         .statistics()
-        .filter(|s| s.table == table.oid && (s.columns.contains(&slot) || s.exprs.iter().any(|e| mentions_column(e, column))))
+        .filter(|s| {
+            s.table == table.oid
+                && (s.columns.contains(&slot) || s.exprs.iter().any(|e| e.referenced_columns().iter().any(|c| c == column)))
+        })
         .map(|s| s.oid)
         .collect();
     for oid in users {
@@ -383,10 +396,4 @@ pub(crate) fn rename_column(txn: &mut Txn, table: &TableDef, old: &str, new: &st
         }
         txn.catalog_mut().put_statistics(st);
     }
-}
-
-fn mentions_column(e: &ir::Expr, column: &str) -> bool {
-    let mut probe = e.clone();
-    crate::ddl::rename_in_expr(&mut probe, "", column, "\0renamed");
-    probe != *e
 }

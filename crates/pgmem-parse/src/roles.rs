@@ -309,6 +309,18 @@ fn grant_or_revoke(p: &mut Parser, revoke: bool) -> Result<RoleStmt, ParserError
         }
         return Ok(RoleStmt::Lowered(Statement::GrantRole { roles, members, admin, revoke }));
     }
+    object_grant(p, revoke, grant_option)
+}
+
+/// A `GRANT` among the elements of a `CREATE SCHEMA`: one of privileges, not of a role.
+pub(crate) fn schema_element(p: &mut Parser) -> Result<RoleStmt, ParserError> {
+    expect(p, "GRANT")?;
+    object_grant(p, false, false)
+}
+
+/// `privileges ON target {TO | FROM} grantees` and its options (`GrantStmt`, `RevokeStmt`). What follows
+/// is left to the caller: the end of the statement, or the next element of a `CREATE SCHEMA`.
+fn object_grant(p: &mut Parser, revoke: bool, grant_option: bool) -> Result<RoleStmt, ParserError> {
     let (privileges, columns) = privileges(p)?;
     expect(p, "ON")?;
     let (target, functions) = target(p)?;
@@ -338,7 +350,7 @@ fn grant_or_revoke(p: &mut Parser, revoke: bool) -> Result<RoleStmt, ParserError
             expect(p, "BY")?;
             role_name(p)?;
         } else {
-            return p.expected("end of statement", p.peek_token());
+            break;
         }
     }
     Ok(if functions.is_empty() {

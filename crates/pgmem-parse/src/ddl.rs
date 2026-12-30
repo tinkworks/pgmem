@@ -294,6 +294,23 @@ pub(crate) fn lower_create_table(ct: sq::CreateTable) -> SqlResult<CreateTable> 
         return Err(SqlError::syntax("syntax error at or near \"INHERITS\""));
     }
     let name = object_name(&ct.name)?;
+    if ct.temporary
+        && ct.query.is_none()
+        && let Some(at) = crate::name_start(&ct.name)
+    {
+        crate::note_ref(pgmem_types::ErrorRef::TemporaryTable, at);
+    }
+    // `OF type` arrives as a partition of a marked parent (see `rewrite_typed_table`).
+    let typed = match &ct.partition_of {
+        Some(sq::ObjectName(parts)) => match parts.split_first() {
+            Some((sq::ObjectNamePart::Identifier(first), rest)) if first.value == crate::OF_TYPE_MARKER => {
+                Some(of_type(&sq::ObjectName(rest.to_vec()))?)
+            }
+            _ => None,
+        },
+        None => None,
+    };
+    let untyped_columns = ct.partition_of.is_some();
     let mut options = pgmem_ir::CreateTableOptions {
         with_data: ct.with_data.is_none_or(|w| w.data),
         unlogged: ct.unlogged,
@@ -307,10 +324,12 @@ pub(crate) fn lower_create_table(ct: sq::CreateTable) -> SqlResult<CreateTable> 
         partition_by: ct.partition_by.map(|e| partition_spec(*e)).transpose()?,
         reloptions: with_options(&ct.table_options)?,
         partition_of: match (&ct.partition_of, ct.for_values) {
+            _ if typed.is_some() => None,
             (Some(parent), Some(bound)) => Some((object_name(parent)?, partition_bound(bound)?)),
             (Some(_), None) => return Err(SqlError::syntax("syntax error at end of input")),
             _ => None,
         },
+        of_type: typed,
         inherits: ct.inherits.iter().flatten().map(object_name).collect::<SqlResult<Vec<_>>>()?,
     };
     if let Some(sq::CreateTableLikeKind::Parenthesized(l) | sq::CreateTableLikeKind::Plain(l)) = &ct.like {
@@ -323,7 +342,7 @@ pub(crate) fn lower_create_table(ct: sq::CreateTable) -> SqlResult<CreateTable> 
         if let Some(spec) = c.name.value.strip_prefix(crate::LIKE_MARKER) {
             options.likes.push(like_clause(spec, columns.len())?);
         } else {
-            columns.push(lower_column_def(c, options.partition_of.is_some())?);
+            columns.push(lower_column_def(c, untyped_columns)?);
         }
     }
     if ct.on_commit.is_some() && !ct.temporary {
@@ -338,6 +357,13 @@ pub(crate) fn lower_create_table(ct: sq::CreateTable) -> SqlResult<CreateTable> 
         as_query: ct.query.map(|q| lower_query(*q).map(Box::new)).transpose()?,
         options,
     })
+}
+
+/// The type `[NOT] OF` names.
+pub(crate) fn of_type(name: &sq::ObjectName) -> SqlResult<pgmem_ir::TypeName> {
+    let lowered = object_name(name)?;
+    crate::note_name(pgmem_types::ErrorRef::Type, name, &lowered);
+    Ok(pgmem_ir::TypeName { schema: lowered.schema().map(str::to_owned), ..pgmem_ir::TypeName::simple(lowered.base()) })
 }
 
 /// A `LIKE` element: "source [INCLUDING | EXCLUDING option] ..." as the rewrite recorded it.
@@ -378,6 +404,9 @@ fn like_clause(spec: &str, position: usize) -> SqlResult<pgmem_ir::LikeClause> {
 }
 
 pub(crate) fn lower_create_view(cv: sq::CreateView) -> SqlResult<CreateView> {
+    if cv.temporary && cv.materialized {
+        return Err(SqlError::syntax("syntax error at or near \"MATERIALIZED\""));
+    }
     let name = object_name(&cv.name)?;
     let (check_option, check_local, with_data) = crate::take_view_options(name.base());
     Ok(CreateView {
@@ -386,6 +415,7 @@ pub(crate) fn lower_create_view(cv: sq::CreateView) -> SqlResult<CreateView> {
         reloptions: with_options(&cv.options)?,
         with_data,
         name,
+        temporary: cv.temporary,
         or_replace: cv.or_replace,
         columns: cv.columns.iter().map(|c| ident(&c.name)).collect(),
         query: Box::new(lower_query(*cv.query)?),
@@ -428,8 +458,13 @@ fn const_i64(e: &sq::Expr) -> SqlResult<i64> {
     }
 }
 
-pub(crate) fn lower_create_sequence(name: &sq::ObjectName, if_not_exists: bool, opts: &[sq::SequenceOptions]) -> SqlResult<CreateSequence> {
-    Ok(CreateSequence { name: object_name(name)?, if_not_exists, options: lower_sequence_options(opts)? })
+pub(crate) fn lower_create_sequence(
+    name: &sq::ObjectName,
+    temporary: bool,
+    if_not_exists: bool,
+    opts: &[sq::SequenceOptions],
+) -> SqlResult<CreateSequence> {
+    Ok(CreateSequence { name: object_name(name)?, temporary, if_not_exists, options: lower_sequence_options(opts)? })
 }
 
 pub(crate) fn lower_sequence_options(opts: &[sq::SequenceOptions]) -> SqlResult<pgmem_ir::SequenceOptions> {

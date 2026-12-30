@@ -1,0 +1,137 @@
+# The types a foreign key can join, and what a new column type does to foreign keys, CHECK constraints and index expressions.
+
+statement ok
+create table a(id int primary key, x numeric(8,2) check (x >= 0), y varchar(5), check (x > y::numeric or y = 'a'), z bpchar(3), d date, ts timestamptz, f float8, j jsonb, ar int[], va varchar[])
+
+statement ok
+create index i on a ((x+1)) where x > 3
+
+statement ok
+create index j on a ((lower(y)))
+
+statement ok
+alter table a alter x type int
+
+statement ok
+alter table a alter y type text
+
+query rowsort
+select indexrelid::regclass::text, pg_get_indexdef(indexrelid) from pg_index where indrelid = 'a'::regclass
+----
+indexrelid:text | pg_get_indexdef:text
+a_pkey | CREATE UNIQUE INDEX a_pkey ON public.a USING btree (id)
+i | CREATE INDEX i ON public.a USING btree ((((x)::numeric + (1)::numeric))) WHERE ((x)::numeric > (3)::numeric)
+j | CREATE INDEX j ON public.a USING btree (lower(y))
+
+query rowsort
+select conname, conkey, pg_get_constraintdef(oid) from pg_constraint where conrelid = 'a'::regclass
+----
+conname:name | conkey:_int2 | pg_get_constraintdef:text
+a_check | {2,3} | CHECK ((((x)::numeric > (y)::numeric) OR (y = 'a'::text)))
+a_id_not_null | {1} | NOT NULL id
+a_pkey | {1} | PRIMARY KEY (id)
+a_x_check | {2} | CHECK (((x)::numeric >= (0)::numeric))
+
+statement ok
+create table b(id int primary key references b, aid int references a)
+
+statement ok
+alter table b alter id type text
+
+statement error 42804 foreign key constraint "b_aid_fkey" cannot be implemented
+alter table a alter id type text
+
+statement ok
+alter table a alter id type bigint
+
+statement error 42804 foreign key constraint "b_aid_fkey" cannot be implemented
+alter table b alter aid type text
+
+statement error 42804 foreign key constraint "fz" cannot be implemented
+alter table a add constraint fz foreign key (f) references b(id)
+
+statement ok
+create table t2(id text primary key, n numeric unique, d date unique, ar int[] unique, v varchar unique)
+
+statement error 42804 foreign key constraint "fz" cannot be implemented
+alter table a add constraint fz foreign key (id) references t2(id)
+
+statement ok
+alter table a add constraint f1 foreign key (id) references t2(n)
+
+statement ok
+alter table a add constraint f2 foreign key (y) references t2(v)
+
+statement ok
+alter table a add constraint f3 foreign key (z) references t2(v)
+
+statement ok
+alter table a add constraint f4 foreign key (ts) references t2(d)
+
+statement ok
+alter table a add constraint f5 foreign key (ar) references t2(ar)
+
+statement error 42804 foreign key constraint "f6" cannot be implemented
+alter table a add constraint f6 foreign key (va) references t2(ar)
+
+statement ok
+alter table a add constraint f7 foreign key (x) references t2(n)
+
+statement error 42804 foreign key constraint "f8" cannot be implemented
+alter table a add constraint f8 foreign key (id) references t2(d)
+
+query rowsort
+select indexrelid::regclass::text, pg_get_indexdef(indexrelid) from pg_index where indrelid = 'a'::regclass
+----
+indexrelid:text | pg_get_indexdef:text
+i | CREATE INDEX i ON public.a USING btree ((((x)::numeric + (1)::numeric))) WHERE ((x)::numeric > (3)::numeric)
+j | CREATE INDEX j ON public.a USING btree (lower(y))
+a_pkey | CREATE UNIQUE INDEX a_pkey ON public.a USING btree (id)
+
+query rowsort
+select conname, conkey, pg_get_constraintdef(oid) from pg_constraint where conrelid = 'a'::regclass
+----
+conname:name | conkey:_int2 | pg_get_constraintdef:text
+a_check | {2,3} | CHECK ((((x)::numeric > (y)::numeric) OR (y = 'a'::text)))
+a_id_not_null | {1} | NOT NULL id
+a_pkey | {1} | PRIMARY KEY (id)
+a_x_check | {2} | CHECK (((x)::numeric >= (0)::numeric))
+f1 | {1} | FOREIGN KEY (id) REFERENCES t2(n)
+f2 | {3} | FOREIGN KEY (y) REFERENCES t2(v)
+f3 | {4} | FOREIGN KEY (z) REFERENCES t2(v)
+f4 | {6} | FOREIGN KEY (ts) REFERENCES t2(d)
+f5 | {9} | FOREIGN KEY (ar) REFERENCES t2(ar)
+f7 | {2} | FOREIGN KEY (x) REFERENCES t2(n)
+
+# Reading the constraints again keeps what they mean.
+
+statement error 23514 new row for relation "a" violates check constraint "a_x_check"
+insert into a (id, x) values (1, -1)
+
+statement error 23503 insert or update on table "a" violates foreign key constraint "f1"
+insert into a (id, x) values (1, 5)
+
+statement ok
+alter table a alter column x type numeric
+
+query rowsort
+select pg_get_constraintdef(oid) from pg_constraint where conrelid = 'a'::regclass and contype = 'c'
+----
+pg_get_constraintdef:text
+CHECK (((x > (y)::numeric) OR (y = 'a'::text)))
+CHECK ((x >= (0)::numeric))
+
+statement error 23514 new row for relation "a" violates check constraint "a_x_check"
+insert into a (id, x) values (2, -0.1)
+
+statement ok
+create type mood as enum ('sad', 'ok')
+
+statement ok
+create table e (m mood check (m > 'sad'), n int, check (n > 1 and m = 'ok'))
+
+statement ok
+alter table e alter column n type bigint
+
+statement error 23514 new row for relation "e" violates check constraint "e_check"
+insert into e values ('ok', 1)

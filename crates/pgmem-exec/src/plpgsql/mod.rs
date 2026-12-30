@@ -3,6 +3,7 @@
 mod conditions;
 mod exec;
 mod parse;
+mod returned;
 
 use crate::functions::Exec;
 use crate::plan::Row;
@@ -44,7 +45,7 @@ fn parse_src(body: &str) -> SqlResult<parse::Block> {
     })
 }
 
-/// Checks a function body parses (`plpgsql_validator`).
+/// Checks a function body parses (`plpgsql_validator`). An error may be about a place in it.
 pub fn parse(body: &str) -> SqlResult<()> {
     parse_src(body).map(|_| ())
 }
@@ -76,6 +77,7 @@ pub fn run_function(def: &FunctionDef, args: &[Value], exec: &mut Exec) -> SqlRe
     let block = parse_src(&def.body)?;
     let vars = arg_vars(def, args);
     let mut it = Interp::new(exec, vars);
+    it.returns = Some(&def.ret);
     let flow = it.run_block(&block)?;
     let outs: Vec<&pgmem_catalog::FuncArg> = def.args.iter().filter(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut)).collect();
     if def.returns_set() {
@@ -100,7 +102,7 @@ pub fn run_function(def: &FunctionDef, args: &[Value], exec: &mut Exec) -> SqlRe
     }
 }
 
-/// Runs a DO block.
+/// Runs a DO block. Only an error of parsing it is about a place in the statement.
 pub fn run_block(body: &str, exec: &mut Exec) -> SqlResult<()> {
     let block = parse_src(body).map_err(|e| e.in_query(body, true))?;
     let mut it = Interp::new(exec, Vec::new());
@@ -132,6 +134,7 @@ pub struct TriggerCall<'t> {
     pub new: Option<Row>,
     pub old: Option<Row>,
     pub args: &'t [String],
+    pub transitions: crate::transition::TransitionTables,
 }
 
 fn trigger_vars(call: &TriggerCall) -> Vec<Var> {
@@ -165,6 +168,7 @@ pub fn run_trigger(def: &FunctionDef, call: &TriggerCall, exec: &mut Exec) -> Sq
     vars.extend(arg_vars(def, &[]));
     exec.for_function(def, |exec| {
         let mut it = Interp::new(exec, vars);
+        it.transitions = std::rc::Rc::clone(&call.transitions);
         it.run_block(&block)?;
         match it.result_row.take() {
             Some(row) => Ok(row),

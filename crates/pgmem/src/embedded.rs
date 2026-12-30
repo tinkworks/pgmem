@@ -1,10 +1,10 @@
 //! The in-process API: a database and sessions on it, without the wire protocol or tokio.
 
-use crate::to_pg_micros;
+use crate::{to_pg_micros, worker};
 use pgmem_exec::{Clock, OutCol, QueryResult, ServerClock, Session};
 use pgmem_storage::Database;
 use pgmem_types::{ErrorFields, SqlError, Type, Value};
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 /// The user and database name of embedded sessions (as in [`Server`](crate::Server)'s DSN).
@@ -59,6 +59,26 @@ impl Embedded {
         Embedded::from_parts(fork, Arc::new(clock))
     }
 
+    /// Refuses every read and write of the host's files from SQL, for databases that run SQL you
+    /// don't trust: `COPY ... TO '<path>'` and `COPY ... FROM '<path>'` fail with `42501` before
+    /// they touch a file. By default they run with the rights of this process, as the session user
+    /// is a superuser. `COPY ... TO STDOUT` and `FROM STDIN` are not affected.
+    ///
+    /// It holds for every role, for sessions that are already open, for all databases of this
+    /// server (also those `CREATE DATABASE` makes later), for later [forks](Embedded::fork), and
+    /// for a [`Server`](crate::Server) started on this database. It cannot be undone, by SQL or
+    /// by this API.
+    ///
+    /// ```no_run
+    /// let db = pgmem::Embedded::new();
+    /// db.refuse_file_access();
+    /// let err = db.session().query("COPY (SELECT 1) TO '/tmp/out'").expect_err("refused");
+    /// assert_eq!(err.code(), "42501");
+    /// ```
+    pub fn refuse_file_access(&self) {
+        self.db.refuse_file_access();
+    }
+
     /// A new session, like a new connection as user `pgmem` to database `pgmem`. It starts
     /// with the settings of `ALTER ROLE` / `ALTER DATABASE ... SET` (a stored setting that is
     /// no longer valid is skipped).
@@ -105,14 +125,18 @@ impl Embedded {
 /// One session on an [`Embedded`] database. Dropping it ends the session: an open
 /// transaction is rolled back and temporary objects are dropped, as on disconnect.
 ///
-/// Its statements run on a thread of its own, started at the first statement, with the stack
-/// of the server's threads, so they nest as deep as on a server connection whatever stack the
-/// caller has. The thread ends when the session is dropped.
+/// Its statements run on a thread with the stack of the server's threads, so they nest as deep as
+/// on a server connection whatever stack the caller has. The sessions of a process share these
+/// threads: there are as many as calls that run at the same time, and one that is idle for a
+/// second ends. An open session that runs nothing holds none. Each call hands its statements over
+/// and waits, which costs some 10 to 50 µs: many small statements run faster in one
+/// [`EmbeddedSession::execute_batch`].
 pub struct EmbeddedSession {
-    /// `None` only while a statement runs on the worker, or if the worker was lost (see
+    /// `None` only while a statement runs on another thread, or if that thread was lost (see
     /// [`EmbeddedSession::run`]).
     session: Option<Box<Session>>,
-    worker: Option<Worker>,
+    /// Whether a statement ran on another thread than the caller's.
+    moved: bool,
 }
 
 impl std::fmt::Debug for EmbeddedSession {
@@ -124,65 +148,8 @@ impl std::fmt::Debug for EmbeddedSession {
 /// What a batch of statements gives the caller.
 type Batch = Vec<Result<QueryOutcome, DbError>>;
 
-/// Work for the session's thread.
+/// Work on the session.
 type Task = Box<dyn FnOnce(&mut Session) -> Batch + Send>;
-
-enum Job {
-    /// Runs the task on the session and sends both back.
-    Run(Box<Session>, Task, mpsc::SyncSender<(Box<Session>, Batch)>),
-    /// Ends the session: dropping it can walk deep trees (temporary tables' defaults, prepared
-    /// statements) as far as they nest.
-    End(Box<Session>),
-}
-
-/// The thread a session's statements run on. Dropping it ends the thread and waits for it.
-struct Worker {
-    jobs: Option<mpsc::Sender<Job>>,
-    thread: Option<std::thread::JoinHandle<()>>,
-    #[cfg(test)]
-    alive: std::sync::Weak<()>,
-}
-
-impl Worker {
-    fn start() -> std::io::Result<Worker> {
-        let (jobs, inbox) = mpsc::channel::<Job>();
-        let alive = Arc::new(());
-        #[cfg(test)]
-        let weak = Arc::downgrade(&alive);
-        let thread = std::thread::Builder::new().name("pgmem-session".into()).stack_size(pgmem_types::stack::SERVER_THREAD_STACK).spawn(
-            move || {
-                let _alive = alive;
-                pgmem_types::stack::set_budget(pgmem_types::stack::SERVER_BUDGET);
-                for job in inbox {
-                    match job {
-                        Job::Run(mut session, task, reply) => {
-                            let out = run_caught(&mut session, task);
-                            let _ = reply.send((session, out));
-                        }
-                        Job::End(session) => {
-                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(session)));
-                        }
-                    }
-                }
-            },
-        )?;
-        Ok(Worker {
-            jobs: Some(jobs),
-            thread: Some(thread),
-            #[cfg(test)]
-            alive: weak,
-        })
-    }
-}
-
-impl Drop for Worker {
-    fn drop(&mut self) {
-        drop(self.jobs.take());
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
 
 /// Runs `task`; a panic in it is the batch's error (`XX000`), and the session goes on as after
 /// an error.
@@ -201,51 +168,43 @@ fn run_caught(session: &mut Session, task: Task) -> Batch {
 
 impl EmbeddedSession {
     fn new(session: Session) -> EmbeddedSession {
-        EmbeddedSession { session: Some(Box::new(session)), worker: None }
+        EmbeddedSession { session: Some(Box::new(session)), moved: false }
     }
 
-    /// Runs `task` on the session, on its thread ([`EmbeddedSession`]), or here when this
-    /// thread already has the server's stack.
+    /// Runs `task` on the session, on a thread with the server's stack ([`EmbeddedSession`]): this
+    /// one if it has that.
     fn run(&mut self, task: Task) -> Batch {
-        let Some(mut session) = self.session.take() else { return vec![Err(lost())] };
-        if pgmem_types::stack::has_server_budget() {
-            let out = run_caught(&mut session, task);
-            self.session = Some(session);
-            return out;
-        }
-        if self.worker.is_none() {
-            match Worker::start() {
-                Ok(w) => self.worker = Some(w),
-                Err(e) => {
-                    self.session = Some(session);
-                    // Postgres fails a connection it cannot fork a backend for.
-                    let message = format!("could not start a thread for the session: {e}");
-                    return vec![Err(SqlError::new(pgmem_types::code::INSUFFICIENT_RESOURCES, message).into())];
-                }
+        let here = pgmem_types::stack::has_server_budget();
+        let worker = match (!here).then(worker::take).transpose() {
+            Ok(w) => w,
+            // Postgres fails a connection it cannot fork a backend for.
+            Err(e) => {
+                let message = format!("could not start a thread for the session: {e}");
+                return vec![Err(SqlError::new(pgmem_types::code::INSUFFICIENT_RESOURCES, message).into())];
             }
-        }
-        let (reply, answer) = mpsc::sync_channel(1);
-        let sent = match self.worker.as_ref().and_then(|w| w.jobs.as_ref()) {
-            Some(jobs) => jobs.send(Job::Run(session, task, reply)).map_err(|mpsc::SendError(job)| job),
-            None => Err(Job::Run(session, task, reply)),
         };
-        if let Err(Job::Run(session, ..) | Job::End(session)) = sent {
-            // The thread is gone (it never ends while the session lives): start another next time.
-            self.session = Some(session);
-            self.worker = None;
-            return vec![Err(lost())];
-        }
-        match answer.recv() {
-            Ok((session, out)) => {
-                self.session = Some(session);
-                out
+        let Some(mut session) = self.session.take() else { return vec![Err(lost())] };
+        let call = move || {
+            session.client_sent();
+            let out = run_caught(&mut session, task);
+            // Another session, or a timeout, ended this one: its locks don't wait for the drop.
+            if session.ending().is_some() {
+                session.end();
             }
-            // Only if the thread died with the session, which `run_caught` prevents.
-            Err(_) => {
-                self.worker = None;
-                vec![Err(lost())]
+            session.wait_for_client();
+            (session, out)
+        };
+        let done = match worker {
+            Some(w) => {
+                self.moved = true;
+                w.run(call)
             }
-        }
+            None => Some(call()),
+        };
+        // None only if the thread died with the session, which `run_caught` prevents.
+        let Some((session, out)) = done else { return vec![Err(lost())] };
+        self.session = Some(session);
+        out
     }
 
     /// Runs a string of `;`-separated statements with the semantics of the wire protocol's
@@ -263,7 +222,7 @@ impl EmbeddedSession {
     /// as when a client sends CopyFail; `COPY ... TO STDOUT` returns its data in
     /// [`QueryOutcome::copy_data`].
     ///
-    /// The statements, parsing included, run on the session's own thread, which has the
+    /// The statements, parsing included, run on a thread that has the
     /// server's stack: a statement answers, or fails with `54001`, as on a server connection
     /// whatever stack the caller has. A panic inside pgmem is the batch's last result, an
     /// `XX000` error, and the session goes on as after any other error.
@@ -299,12 +258,18 @@ impl EmbeddedSession {
 
 impl Drop for EmbeddedSession {
     fn drop(&mut self) {
-        let session = self.session.take();
-        // The session ends on its thread, and the thread with it (`Worker`'s drop waits).
-        if let (Some(session), Some(jobs)) = (session, self.worker.as_ref().and_then(|w| w.jobs.as_ref())) {
-            let _ = jobs.send(Job::End(session));
+        let Some(session) = self.session.take() else { return };
+        // Dropping a session can walk deep trees (temporary tables' defaults, prepared statements) as
+        // far as they nest, so it needs the stack they were made on. If no thread can be started, it
+        // is dropped here.
+        if self.moved
+            && !pgmem_types::stack::has_server_budget()
+            && let Ok(worker) = worker::take()
+        {
+            // The panic of a drop is not the caller's.
+            let end = move || std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(session))).is_ok();
+            worker.run(end);
         }
-        drop(self.worker.take());
     }
 }
 
@@ -321,14 +286,7 @@ fn run_batch(session: &mut Session, sql: &str, stmts: &[pgmem_ir::Statement]) ->
     for stmt in stmts {
         let outcome = match session.execute(stmt, &[], &[]) {
             Ok(r) => finish(session, r).map_err(DbError::from),
-            Err(e) => {
-                let notices = session
-                    .take_notices()
-                    .into_iter()
-                    .map(|n| Notice { severity: n.severity.to_owned(), code: n.code.to_owned(), message: n.message })
-                    .collect();
-                Err(DbError::from(e).with_notices(notices))
-            }
+            Err(e) => Err(DbError::from(e).with_notices(take_notices(session))),
         };
         failed = outcome.is_err();
         results.push(outcome);
@@ -336,10 +294,23 @@ fn run_batch(session: &mut Session, sql: &str, stmts: &[pgmem_ir::Statement]) ->
             break;
         }
     }
-    if let Err(e) = session.end_implicit_block(failed) {
-        results.push(Err(e.into()));
+    let ended = session.end_implicit_block(failed);
+    // Those of the deferred triggers the commit fired.
+    let notices = take_notices(session);
+    match ended {
+        Ok(()) => {
+            if let Some(Ok(last)) = results.last_mut() {
+                last.notices.extend(notices);
+            }
+        }
+        Err(e) => results.push(Err(DbError::from(e).with_notices(notices))),
     }
     results
+}
+
+fn take_notices(session: &mut Session) -> Vec<Notice> {
+    let notices = session.take_notices().into_iter();
+    notices.map(|n| Notice { severity: n.severity.to_owned(), code: n.code.to_owned(), message: n.message }).collect()
 }
 
 /// Turns an executed statement's result into its client-visible outcome.
@@ -406,8 +377,8 @@ pub struct Column {
     pub type_name: String,
     /// The type modifier (`-1` for none), e.g. `numeric(10,2)`'s.
     pub typmod: i32,
-    /// The source table's OID and the column's attribute number, when the column is a plain
-    /// table column (else 0).
+    /// The source table's or view's OID and the column's attribute number, when the column is a
+    /// plain one of it, also through subqueries and `WITH` queries (else 0).
     pub table_oid: u32,
     pub attnum: i16,
 }
@@ -568,22 +539,6 @@ mod tests {
         }));
         assert_eq!(rows(&mut s, "select count(*) from t"), vec![vec![Some("1".to_owned())]]);
         assert_eq!(s.transaction_status(), 'I');
-    }
-
-    #[test]
-    fn the_session_thread_starts_with_the_first_statement_and_ends_with_the_session() {
-        let e = Embedded::new();
-        let idle = e.session();
-        assert!(idle.worker.is_none(), "no statement, no thread");
-        drop(idle);
-        let mut s = e.session();
-        s.query("select 1").expect("select");
-        let alive = s.worker.as_ref().map(|w| w.alive.clone()).expect("a thread");
-        assert!(alive.upgrade().is_some());
-        s.query("select 2").expect("the same thread serves the next statement");
-        assert!(s.worker.as_ref().is_some_and(|w| w.alive.ptr_eq(&alive)));
-        drop(s);
-        assert!(alive.upgrade().is_none(), "the thread ended before drop returned");
     }
 
     #[test]

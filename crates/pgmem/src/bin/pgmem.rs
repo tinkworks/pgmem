@@ -2,13 +2,15 @@
 //!
 //! ```text
 //! pgmem [--host 127.0.0.1] [--port 5432] [--now '2024-07-15 12:00:00+00']
+//! pgmem --version
 //! ```
 //!
 //! Prints the connection string on stdout and serves until interrupted. `--port 0` picks a free
 //! port; `--now` pins `now()` (Postgres timestamptz syntax), like `Server::set_now`.
+//! `--version` prints `pgmem` and the version, and starts nothing.
 
 fn usage() -> ! {
-    eprintln!("usage: pgmem [--host HOST] [--port PORT] [--now TIMESTAMPTZ]");
+    eprintln!("usage: pgmem [--host HOST] [--port PORT] [--now TIMESTAMPTZ]\n       pgmem --version");
     std::process::exit(2);
 }
 
@@ -30,6 +32,10 @@ fn main() {
                 let unix_micros = t + pgmem_types::datetime::PG_EPOCH_UNIX_SECS * 1_000_000;
                 let Ok(micros) = u64::try_from(unix_micros) else { usage() };
                 builder = builder.now(std::time::UNIX_EPOCH + std::time::Duration::from_micros(micros));
+            }
+            "--version" | "-V" => {
+                println!("pgmem {}", env!("CARGO_PKG_VERSION"));
+                return;
             }
             "--help" => usage(),
             _ => usage(),

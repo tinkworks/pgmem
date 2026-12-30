@@ -106,7 +106,7 @@ jobs:
       deployment: false
     steps:
       - name: Act as the App
-        uses: tinkworks/waaagh/actions/app-broker@9d3aded552993d725c308947fb3a9d3cac1f527e # v0.1.6
+        uses: tinkworks/waaagh/actions/app-broker@614a8702eaf9e27b8c6d0cac84a3c27625a5db91 # v0.1.7
         with:
           app-id: ${{ secrets.GH_APP_ID }}
           private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}

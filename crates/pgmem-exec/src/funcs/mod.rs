@@ -7,6 +7,7 @@ pub mod array;
 pub mod catalog;
 pub mod datetime;
 pub mod hstore;
+mod interval_format;
 pub mod json;
 pub mod math;
 pub mod misc;
@@ -14,6 +15,7 @@ pub mod netbits;
 pub mod numfmt;
 pub mod pgcrypto;
 pub mod range;
+mod signals;
 pub mod sqljson;
 pub mod string;
 pub mod trgm;
@@ -37,6 +39,9 @@ pub struct Resolved {
 /// are immutable; named functions use `pg_proc.provolatile` recorded from Postgres 18. User
 /// functions and names absent from that data are not considered immutable.
 pub fn is_immutable(func: &Func) -> bool {
+    if let Some(immutable) = func.immutable {
+        return immutable;
+    }
     if let Some(immutable) = tsearch::is_immutable(func) {
         return immutable;
     }
@@ -48,40 +53,36 @@ pub fn is_immutable(func: &Func) -> bool {
 }
 
 /// Whether a builtin returns a value for every argument of the types it is resolved for, and
-/// depends on nothing else: the comparisons, a collation's sort keys, a few text functions, and
-/// the `to_reg*` lookups, which answer NULL for a name they cannot resolve and read only the
-/// catalog and the session, which a query cannot change while it runs
-/// ([`crate::catalog_views::cache`]). (Comparing records of different shapes does fail; Postgres'
-/// planner moves that comparison too.)
+/// depends on nothing else: the comparisons, a collation's sort keys and a few text functions.
+/// (Comparing records of different shapes does fail; Postgres' planner moves that comparison too.)
 pub fn cannot_fail(func: &Func) -> bool {
+    matches!(func.name, "=" | "<>" | "<" | "<=" | ">" | ">=" | "__pgmem_collation_key" | "left" | "right" | "lower" | "upper" | "length")
+}
+
+/// Whether a builtin returns one value for the same arguments all through a query, though it may
+/// fail: the `to_reg*` lookups, which read only the catalog and the session, neither of which a
+/// query can change while it runs ([`crate::catalog_views::cache`]).
+pub fn is_fixed(func: &Func) -> bool {
     matches!(
         func.name,
-        "=" | "<>"
-            | "<"
-            | "<="
-            | ">"
-            | ">="
-            | "__pgmem_collation_key"
-            | "left"
-            | "right"
-            | "lower"
-            | "upper"
-            | "length"
-            | "to_regclass"
+        "to_regclass"
             | "to_regtype"
             | "to_regnamespace"
             | "to_regrole"
             | "to_regproc"
             | "to_regprocedure"
+            | "to_regoper"
+            | "to_regoperator"
+            | "to_regcollation"
     )
 }
 
 pub(crate) const fn strict(name: &'static str, f: crate::plan::ScalarFn) -> Func {
-    Func { name, f, strict: true }
+    Func { name, f, strict: true, immutable: None }
 }
 
 pub(crate) const fn lenient(name: &'static str, f: crate::plan::ScalarFn) -> Func {
-    Func { name, f, strict: false }
+    Func { name, f, strict: false, immutable: None }
 }
 
 pub(crate) fn resolved(func: Func, args: Vec<Type>, ret: Type) -> SqlResult<Option<Resolved>> {
@@ -95,6 +96,19 @@ fn type_list(types: &[Type]) -> String {
 pub fn no_function(name: &str, types: &[Type]) -> SqlError {
     SqlError::undefined_function(format!("function {name}({}) does not exist", type_list(types)))
         .with_hint("No function matches the given name and argument types. You might need to add explicit type casts.")
+}
+
+/// No best candidate among the functions `name` that take `types`.
+pub fn ambiguous_function(name: &str, types: &[Type]) -> SqlError {
+    SqlError::new(code::AMBIGUOUS_FUNCTION, format!("function {name}({}) is not unique", type_list(types)))
+        .with_hint("Could not choose a best candidate function. You might need to add explicit type casts.")
+}
+
+/// No best candidate among the operators `op` that take `l` and `r`.
+fn ambiguous_operator(op: &str, l: Option<&Type>, r: &Type) -> SqlError {
+    let left = l.map(|l| format!("{} ", l.name())).unwrap_or_default();
+    SqlError::new(code::AMBIGUOUS_FUNCTION, format!("operator is not unique: {left}{op} {}", r.name()))
+        .with_hint("Could not choose a best candidate operator. You might need to add explicit type casts.")
 }
 
 pub fn no_operator(op: &str, l: Option<&Type>, r: &Type) -> SqlError {
@@ -231,6 +245,7 @@ pub fn common_type(l: &Type, r: &Type) -> Option<Type> {
                 (Type::Reg(_), Type::Reg(_)) => can_coerce(l, r, CoercionContext::Implicit).then(|| l.clone()),
                 (o @ (Type::Oid | Type::Reg(_)), t) | (t, o @ (Type::Oid | Type::Reg(_))) if t.is_integer() => Some(o.clone()),
                 (Type::Time, Type::TimeTz) | (Type::TimeTz, Type::Time) => Some(Type::TimeTz),
+                (Type::Inet, Type::Cidr) | (Type::Cidr, Type::Inet) => Some(Type::Inet),
                 (Type::Array(a), Type::Array(b)) => common_type(a, b).map(Type::array_of),
                 // A row constructor meets a named composite at the composite.
                 (Type::Composite(_), Type::Record) => Some(l.clone()),
@@ -243,12 +258,38 @@ pub fn common_type(l: &Type, r: &Type) -> Option<Type> {
 
 /// The type two expressions of one set have in common (`select_common_type`). `real` takes integers
 /// and numerics, which convert to it implicitly and not back; the operators, which [`common_type`] is
-/// about, compare and compute with both as double precision.
+/// about, compare and compute with both as double precision. Of two string types the first stays,
+/// unless only it converts to the other implicitly: varchar and text convert both ways.
 pub fn selected_type(l: &Type, r: &Type) -> Option<Type> {
+    let one_way = |l: &Type, r: &Type| {
+        let implicit = |from: &Type, to: &Type| match (from, to) {
+            (Type::CiText, _) | (_, Type::CiText) => can_coerce(from, to, CoercionContext::Implicit),
+            _ => crate::catalog_views::builtin_implicit_cast(from.oid(), to.oid()),
+        };
+        implicit(l, r) && !implicit(r, l)
+    };
     match (l.base(), r.base()) {
+        (a, b) if a != b && a.is_string() && b.is_string() => Some(if a != Type::Text && one_way(&a, &b) { b } else { a }),
+        (Type::Array(a), Type::Array(b)) if a != b && a.base().is_string() && b.base().is_string() => {
+            selected_type(&a, &b).map(Type::array_of)
+        }
         (Type::Float4, t) | (t, Type::Float4) if t.is_integer() || t == Type::Numeric => Some(Type::Float4),
         _ => common_type(l, r),
     }
+}
+
+/// Whether a foreign key column of type `fk` can reference a key of type `pk`: the key's index has an
+/// equality operator for the two, or `fk` converts to `pk` implicitly (`ATAddForeignKeyConstraint`).
+pub fn key_comparable(fk: &Type, pk: &Type) -> bool {
+    let (fk, pk) = (fk.base(), pk.base());
+    let one_family = |in_it: fn(&Type) -> bool| in_it(&fk) && in_it(&pk);
+    fk == pk
+        || one_family(Type::is_integer)
+        || one_family(|t| matches!(t, Type::Float4 | Type::Float8))
+        || one_family(|t| matches!(t, Type::Date | Type::Timestamp | Type::Timestamptz))
+        || one_family(|t| matches!(t, Type::Text | Type::Varchar | Type::Name))
+        // One operator serves all arrays, but only for two of the same type.
+        || fk.element().is_none() && pk.element().is_none() && can_coerce(&fk, &pk, CoercionContext::Implicit)
 }
 
 /// The type the operands of a comparison operator are compared as. A `reg*` type has no
@@ -265,6 +306,17 @@ pub fn comparison_type(l: &Type, r: &Type) -> Option<Type> {
         return Some(Type::Record);
     }
     common_type(l, r)
+}
+
+/// The type an untyped literal or parameter is read as when an operator compares it as a `t`: `varchar`
+/// and `cidr` have no operators of their own, so theirs take `text` and `inet`. The values are the same,
+/// so the other operand needs no conversion.
+pub fn untyped_operand(t: &Type) -> Type {
+    match t.base() {
+        Type::Varchar => Type::Text,
+        Type::Cidr => Type::Inet,
+        _ => t.clone(),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -316,8 +368,10 @@ pub fn comparison_for(op: &str, t: &Type) -> Option<Func> {
 }
 
 fn comparable(t: &Type, op: &str) -> bool {
-    // json has no equality or ordering operators (jsonb does); aclitem has `=` alone.
-    !matches!(t, Type::Unknown | Type::Json) && (*t != Type::AclItem || op == "=")
+    // json has no equality or ordering operators (jsonb does); aclitem has `=` alone. A domain has
+    // its base type's.
+    let t = t.base();
+    !matches!(t, Type::Unknown | Type::Json) && (t != Type::AclItem || op == "=")
 }
 
 /// bpchar comparisons ignore trailing spaces (`bpchareq`, `bpcharlt`, ...).
@@ -509,16 +563,19 @@ fn op_concat(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     }
 }
 
-/// Resolves a unary (prefix) operator.
+/// Resolves a unary (prefix) operator. An error names the operand's declared type, such as a domain.
 pub fn resolve_unary(op: &str, t: &Type) -> SqlResult<Resolved> {
+    resolve_base_unary(op, t).map_err(|e| if e.code == code::UNDEFINED_FUNCTION && t.is_domain() { no_operator(op, None, t) } else { e })
+}
+
+fn resolve_base_unary(op: &str, t: &Type) -> SqlResult<Resolved> {
     if op == "!!" {
         return tsearch::resolve_not(&t.base());
     }
-    // Postgres prefers double precision among an operator's numeric types, except that `-` and
-    // `~` also take types of other categories.
+    // `-` takes numbers and intervals, `~` integers, bit strings, inet and macaddr: none of them preferred.
+    // Of the numeric types that the others take, PostgreSQL prefers double precision.
     if *t == Type::Unknown && matches!(op, "-" | "~") {
-        return Err(SqlError::new(code::AMBIGUOUS_FUNCTION, format!("operator is not unique: {op} unknown"))
-            .with_hint("Could not choose a best candidate operator. You might need to add explicit type casts."));
+        return Err(ambiguous_operator(op, None, t));
     }
     let t = if *t == Type::Unknown { Type::Float8 } else { t.base() };
     let ok = |func: Func| Ok(Resolved { func, args: vec![t.clone()], ret: t.clone() });
@@ -534,8 +591,17 @@ pub fn resolve_unary(op: &str, t: &Type) -> SqlResult<Resolved> {
 }
 
 /// Resolves a binary operator for the given operand types. Unknown-typed operands (string
-/// literals, untyped parameters) are assigned the type the chosen operator wants.
+/// literals, untyped parameters) are assigned the type the chosen operator wants. An error names
+/// the operator and the types as declared (a domain, `varchar`), not what they are looked up as.
 pub fn resolve_binary(op: &str, l: &Type, r: &Type) -> SqlResult<Resolved> {
+    resolve_base_binary(op, l, r).map_err(|e| match e.code {
+        code::UNDEFINED_FUNCTION => no_operator(op, Some(l), r),
+        code::AMBIGUOUS_FUNCTION => ambiguous_operator(op, Some(l), r),
+        _ => e,
+    })
+}
+
+fn resolve_base_binary(op: &str, l: &Type, r: &Type) -> SqlResult<Resolved> {
     use Type::*;
     let res = |func: Func, lt: Type, rt: Type, ret: Type| Ok(Resolved { func, args: vec![lt, rt], ret });
     if let Some(func) = comparison(op) {
@@ -547,7 +613,8 @@ pub fn resolve_binary(op: &str, l: &Type, r: &Type) -> SqlResult<Resolved> {
             && comparable(&t, op)
         {
             let func = if t == Bpchar { bpchar_comparison(op).unwrap_or(func) } else { func };
-            return res(func, t.clone(), t, Bool);
+            let operand = |given: &Type| if *given == Unknown { untyped_operand(&t) } else { t.clone() };
+            return res(func, operand(l), operand(r), Bool);
         }
         return Err(no_operator(op, Some(l), r));
     }
@@ -599,8 +666,7 @@ pub fn resolve_binary(op: &str, l: &Type, r: &Type) -> SqlResult<Resolved> {
         "+" | "-" | "*" | "/" | "%" => {
             let t = match (l, r) {
                 (Unknown, Unknown) => {
-                    return Err(SqlError::new(code::AMBIGUOUS_FUNCTION, format!("operator is not unique: unknown {op} unknown"))
-                        .with_hint("Could not choose a best candidate operator. You might need to add explicit type casts."));
+                    return Err(ambiguous_operator(op, Some(l), r));
                 }
                 (Unknown, t) | (t, Unknown) if t.is_numeric() => t.clone(),
                 _ => numeric_common(l, r).ok_or_else(|| no_operator(op, Some(l), r))?,
@@ -646,10 +712,7 @@ pub fn resolve_binary(op: &str, l: &Type, r: &Type) -> SqlResult<Resolved> {
             };
             res(func, t.clone(), t.clone(), t)
         }
-        "||" if concat_is_ambiguous(&declared_l, &declared_r) => {
-            Err(SqlError::new(code::AMBIGUOUS_FUNCTION, format!("operator is not unique: {} || {}", declared_l.name(), declared_r.name()))
-                .with_hint("Could not choose a best candidate operator. You might need to add explicit type casts."))
-        }
+        "||" if concat_is_ambiguous(&declared_l, &declared_r) => Err(ambiguous_operator(op, Some(&declared_l), &declared_r)),
         "||" => match (l, r) {
             (Bytea, Bytea) => res(strict("||", op_concat), Bytea, Bytea, Bytea),
             (Array(_), _) | (_, Array(_)) => Err(no_operator(op, Some(l), r)),
@@ -665,9 +728,10 @@ pub fn resolve_binary(op: &str, l: &Type, r: &Type) -> SqlResult<Resolved> {
 /// `||` with a `"char"` operand and a string, `"char"` or unknown operand. `"char"` casts implicitly
 /// to `text`, so `textcat` and `textanycat` (or `anytextcat`) both fit, and `"char"` belongs to no
 /// category with a preferred type to break the tie (`func_select_candidate`). Another type with an
-/// implicit cast to `text` (`name`, `varchar`) is in the string category, where `text` is preferred.
+/// implicit cast to `text` (`name`, `varchar`, `citext`) is in the string category, where `text` is
+/// preferred.
 fn concat_is_ambiguous(l: &Type, r: &Type) -> bool {
-    let fits = |t: &Type| matches!(t, Type::Char | Type::Unknown | Type::Text | Type::Varchar | Type::Bpchar | Type::Name);
+    let fits = |t: &Type| matches!(t, Type::Char | Type::Unknown | Type::Text | Type::Varchar | Type::Bpchar | Type::Name | Type::CiText);
     (*l == Type::Char && fits(r)) || (*r == Type::Char && fits(l))
 }
 

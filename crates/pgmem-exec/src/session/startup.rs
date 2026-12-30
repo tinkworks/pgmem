@@ -270,11 +270,8 @@ impl Session {
         }
         if let Some((v, _)) = defaults.get("default_transaction_isolation") {
             self.default_isolation = isolation_of(v);
-            self.settings.insert("transaction_isolation".into(), v.clone());
         }
-        if let Some((v, _)) = defaults.get("default_transaction_read_only") {
-            self.settings.insert("transaction_read_only".into(), v.clone());
-        }
+        self.start_transaction_settings();
         self.session_defaults = Arc::new(defaults);
         Ok(())
     }

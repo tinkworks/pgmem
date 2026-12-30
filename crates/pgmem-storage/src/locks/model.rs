@@ -109,11 +109,13 @@ impl Model {
                 rows: Vec::new(),
                 replaced: Vec::new(),
             })
-            .collect();
+            .collect::<Vec<_>>();
+        let graph = WaitGraph::default();
+        sessions.iter().for_each(|s: &Session| graph.session_started(s.pid));
         Model {
             locks: LockTable::default(),
             advisory: AdvisoryLocks::default(),
-            graph: WaitGraph::default(),
+            graph,
             now: Instant::now(),
             sessions,
             next_owner: 1000,
@@ -135,6 +137,9 @@ impl Model {
     fn ask(&mut self, i: usize, ask: Ask) -> Option<SqlResult<()>> {
         self.log.push(format!("{i} asks for {ask:?}"));
         let s = &mut self.sessions[i];
+        // Each request is a statement: a cancel request the last one did not see is forgotten.
+        self.graph.statement_ended(s.pid);
+        self.graph.statement_started(s.pid);
         let kind = match ask.woken_by() {
             Wakes::Rows => WaitKind::Transaction,
             Wakes::Tables => WaitKind::Relation,

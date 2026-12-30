@@ -311,3 +311,64 @@ SELECT id, tags FROM t WHERE tags && ARRAY['z', 'c'] ORDER BY id
 id:int4 | tags:_text
 1 | {a,b,z}
 2 | {b,c,x}
+
+# lower bounds and dimensions in ANY / ALL and in comparisons
+query
+SELECT 5 = ANY ('[0:1]={5,6}'::int[]), 5 = ANY ('{{1},{5}}'::int[]), 5 = ALL ('[2:2]={5}'::int[]), 7 = ANY ('[0:1]={5,NULL}'::int[])
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+t | t | t | NULL
+
+query
+SELECT '{{1,2}}'::int[] = '{1,2}'::int[], '{{1,2}}'::int[] > '{1,2}'::int[], '{{1,2}}'::int[] < '{1,2,3}'::int[], '{{1,2}}'::int[] <> '{{1},{2}}'::int[], '{{1},{2}}'::int[] > '{{1,2}}'::int[], '[0:1]={1,2}'::int[] < '{1,2}'::int[]
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+f | t | t | t | t | t
+
+query
+SELECT x FROM (VALUES ('{{1,2},{0,0}}'::int[]), ('{{1,2,3}}'), ('{1,2,3}'), ('[0:2]={1,2,3}'), ('{}'), ('{{1},{2},{3}}')) t(x) ORDER BY x
+----
+x:_int4
+{}
+{{1,2},{0,0}}
+[0:2]={1,2,3}
+{1,2,3}
+{{1,2,3}}
+{{1},{2},{3}}
+
+query
+SELECT NULLIF('{1,2}'::int[], '{{1,2},{3,4}}'::int[]), array_replace('[0:1]={5,6}'::int[], 5, 9), array_replace('{{1,2},{3,1}}'::int[], 1, 9)
+----
+nullif:_int4 | array_replace:_int4 | array_replace:_int4
+{1,2} | [0:1]={9,6} | {{9,2},{3,9}}
+
+# a parenthesized slice is subscripted anew
+query
+SELECT ((ARRAY[1,2,3])[2:3])[1], ((ARRAY[1,2,3])[1:2])[1:1], (((ARRAY[1,2,3])[1:3])[2:3])[2], (ARRAY[[1,2],[3,4]])[1:2][1]
+----
+array:int4 | array:_int4 | array:int4 | array:_int4
+2 | {1} | 3 | {{1},{3}}
+
+statement ok
+CREATE TABLE sl (a int[])
+
+statement ok
+INSERT INTO sl VALUES ('{{1,2,3},{4,5,6}}')
+
+statement error 42804 cannot subscript type integer because it does not support subscripting
+SELECT (a[1])[2] FROM sl
+
+statement ok
+CREATE VIEW slv AS SELECT a[1][2] AS x, a[1:2][1] AS y, (a[1:2])[1] AS z, (a[1:2])[1:1] AS w, (a[1:2][2])[2][2] AS q FROM sl
+
+query
+SELECT pg_get_viewdef('slv')
+----
+pg_get_viewdef:text
+ SELECT a[1][2] AS x,\n    a[1:2][1:1] AS y,\n    (a[1:2])[1] AS z,\n    (a[1:2])[1:1] AS w,\n    (a[1:2][1:2])[2][2] AS q\n   FROM sl;
+
+query
+SELECT * FROM slv
+----
+x:int4 | y:_int4 | z:int4 | w:_int4 | q:int4
+2 | {{1},{4}} | NULL | {{1,2,3}} | 5

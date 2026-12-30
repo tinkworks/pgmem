@@ -1,5 +1,5 @@
 use super::*;
-use pgmem_ir::{Expr, Literal, SelectItem, SetExpr};
+use pgmem_ir::{Expr, IsolationLevel, Literal, SelectItem, SetExpr, TransactionModes};
 
 fn one(sql: &str) -> Statement {
     parse_one(sql).unwrap_or_else(|e| panic!("{sql}: {e}"))
@@ -53,11 +53,27 @@ fn special_forms_become_functions() {
 
 #[test]
 fn utility_statements() {
-    assert!(matches!(one("BEGIN"), Statement::Transaction(TransactionStmt::Begin { .. })));
+    assert!(matches!(one("BEGIN"), Statement::Transaction(TransactionStmt::Begin(_))));
     assert!(matches!(
         one("START TRANSACTION ISOLATION LEVEL SERIALIZABLE"),
-        Statement::Transaction(TransactionStmt::Begin { isolation: Some(IsolationLevel::Serializable), .. })
+        Statement::Transaction(TransactionStmt::Begin(TransactionModes { isolation: Some(IsolationLevel::Serializable), .. }))
     ));
+    let modes = |isolation, read_only, deferrable| TransactionModes { isolation, read_only, deferrable };
+    assert_eq!(
+        one("BEGIN WORK ISOLATION LEVEL READ UNCOMMITTED, READ WRITE NOT DEFERRABLE"),
+        Statement::Transaction(TransactionStmt::Begin(modes(Some(IsolationLevel::ReadUncommitted), Some(false), Some(false))))
+    );
+    assert_eq!(
+        one("SET LOCAL TRANSACTION READ ONLY NOT DEFERRABLE, DEFERRABLE"),
+        Statement::Transaction(TransactionStmt::SetTransaction(modes(None, Some(true), Some(true))))
+    );
+    assert_eq!(
+        one("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ DEFERRABLE"),
+        Statement::Transaction(TransactionStmt::SetSessionCharacteristics(modes(Some(IsolationLevel::RepeatableRead), None, Some(true))))
+    );
+    for sql in ["SET TRANSACTION SNAPSHOT '1-1'", "SET LOCAL TRANSACTION SNAPSHOT '1-1'", "SET SESSION TRANSACTION SNAPSHOT '1-1'"] {
+        assert!(parse_one(sql).is_ok(), "{sql}");
+    }
     assert!(matches!(one("END"), Statement::Transaction(TransactionStmt::Commit { .. })));
     assert!(matches!(one("ABORT"), Statement::Transaction(TransactionStmt::Rollback { .. })));
     assert_eq!(one("ROLLBACK TO SAVEPOINT sp1"), Statement::Transaction(TransactionStmt::RollbackTo("sp1".into())));
@@ -180,6 +196,37 @@ fn rewrites_postgres_only_lock_syntax() {
 }
 
 #[test]
+fn typed_tables() {
+    use pgmem_ir::AlterTableAction as A;
+    let create = |sql: &str| match one(sql) {
+        Statement::CreateTable(ct) => *ct,
+        other => panic!("{sql}: {other:?}"),
+    };
+    let ct = create("CREATE TABLE t OF p");
+    assert_eq!(ct.options.of_type.as_ref().map(|t| t.name.as_str()), Some("p"));
+    assert!(ct.columns.is_empty() && ct.options.partition_of.is_none());
+    let ct = create(
+        "CREATE TEMP TABLE IF NOT EXISTS s.t OF \"S\".\"P\" (a PRIMARY KEY, b WITH OPTIONS DEFAULT 1 CHECK (b > 0), UNIQUE (a, b)) \
+         PARTITION BY LIST (a)",
+    );
+    let of = ct.options.of_type.as_ref().expect("a type");
+    assert_eq!((of.schema.as_deref(), of.name.as_str()), (Some("S"), "P"));
+    assert_eq!((ct.columns.len(), ct.columns[1].constraints.len(), ct.constraints.len()), (2, 2, 1));
+    assert!(ct.if_not_exists && ct.temporary && ct.options.partition_by.is_some());
+    let actions = |sql: &str| match one(sql) {
+        Statement::AlterTable(at) => at.actions,
+        other => panic!("{sql}: {other:?}"),
+    };
+    assert!(
+        matches!(actions("ALTER TABLE t OF s.p").as_slice(), [A::OfType(Some(ty))] if ty.name == "p" && ty.schema.as_deref() == Some("s"))
+    );
+    assert!(matches!(actions("ALTER TABLE t NOT OF").as_slice(), [A::OfType(None)]));
+    for sql in ["CREATE TABLE t OF", "CREATE TABLE t OF p ()", "CREATE TABLE t OF p (a int)", "ALTER TABLE t OF"] {
+        assert_eq!(parse_one(sql).expect_err(sql).code, "42601", "{sql}");
+    }
+}
+
+#[test]
 fn alter_type_attribute_actions() {
     use pgmem_ir::{AlterTypeAction, TypeAttributeAction as A};
     let actions = |sql: &str| match one(sql) {
@@ -194,13 +241,13 @@ fn alter_type_attribute_actions() {
          ALTER ATTRIBUTE x SET DATA TYPE bigint COLLATE pg_catalog.\"POSIX\", ALTER ATTRIBUTE w TYPE int",
     );
     assert_eq!(a.len(), 5);
-    assert!(matches!(&a[0], A::Add { name, collation: Some(c), .. } if name == "v" && c.base() == "C"));
+    assert!(matches!(&a[0], A::Add { name, collation: Some(c), cascade: true, .. } if name == "v" && c.base() == "C"));
     assert!(matches!(&a[1], A::Drop { name, if_exists: true, cascade: false } if name == "z"));
     assert!(matches!(&a[2], A::Drop { name, if_exists: false, cascade: true } if name == "y"));
     assert!(matches!(&a[3], A::AlterType { name, collation: Some(c), .. } if name == "x" && c.base() == "POSIX"));
-    assert!(matches!(&a[4], A::AlterType { name, collation: None, .. } if name == "w"));
+    assert!(matches!(&a[4], A::AlterType { name, collation: None, cascade: false, .. } if name == "w"));
     assert!(
-        matches!(one("ALTER TYPE p RENAME ATTRIBUTE a TO b CASCADE"), Statement::AlterType(at) if at.action == AlterTypeAction::RenameAttribute { from: "a".into(), to: "b".into() })
+        matches!(one("ALTER TYPE p RENAME ATTRIBUTE a TO b CASCADE"), Statement::AlterType(at) if at.action == AlterTypeAction::RenameAttribute { from: "a".into(), to: "b".into(), cascade: true })
     );
     // gram.y has no USING, DEFAULT or IF NOT EXISTS for attributes, and no list after RENAME.
     for sql in [
@@ -315,5 +362,101 @@ fn a_star_in_a_row_is_refused() {
         "MERGE INTO t USING s ON t.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (s.*)",
     ] {
         assert_eq!(crate::parse(sql).expect_err(sql).code, "0A000", "{sql}");
+    }
+}
+
+/// The thread parses other statements after a caught panic: what it was in the middle of is over.
+#[test]
+fn regression_a_panic_while_lowering_leaves_nothing_to_the_next_statement() {
+    let refs = |sql: &str| format!("{:?}", parse_impl(sql, true).expect(sql));
+    let sql = "SELECT a, f(b) FROM t";
+    let before = refs(sql);
+    std::panic::catch_unwind(|| in_clause("WHERE", || in_aggregate(|| panic!("boom")))).expect_err("a panic");
+    assert_eq!(refs(sql), before);
+}
+
+/// sqlparser reads MySQL's `DELETE t FROM ...`; the messages and positions are PostgreSQL 18's.
+#[test]
+fn delete_without_from_fails_at_the_token_after_it() {
+    for (sql, token, position) in [
+        ("DELETE t", "t", 8),
+        ("DELETE t;", "t", 8),
+        ("DELETE t WHERE a = 1", "t", 8),
+        ("DELETE t FROM t", "t", 8),
+        ("DELETE s.t, u FROM t", "s", 8),
+        ("DELETE s.t, u", "s", 8),
+        ("DELETE \"t\"", "\"t\"", 8),
+        ("DELETE ONLY t", "ONLY", 8),
+        ("DELETE WHERE a", "WHERE", 8),
+        ("DELETE 5", "5", 8),
+        ("SELECT 'é'; DELETE t", "t", 20),
+        ("WITH x AS (DELETE t RETURNING *) SELECT * FROM x", "t", 19),
+        ("WITH x AS (SELECT 1) DELETE t", "t", 29),
+        ("PREPARE q AS DELETE t", "t", 21),
+        ("COPY (DELETE t) TO STDOUT", "t", 14),
+        ("CREATE RULE r AS ON DELETE TO t DO DELETE t", "t", 43),
+        ("DELETE t WHERE a = 10s", "t", 8),
+        ("DELETE 't'", "'t'", 8),
+        ("DELETE 'it''s'", "'it''s'", 8),
+        ("DELETE 't', u", "'t'", 8),
+        ("DELETE t.'x'", "t", 8),
+        ("DELETE t.*", "t", 8),
+        ("DELETE t.* FROM t", "t", 8),
+        ("DELETE 't'.* FROM t", "'t'", 8),
+        ("DELETE t, u.* FROM t", "t", 8),
+        ("DELETE *", "*", 8),
+        ("DELETE t.", "t", 8),
+        ("DELETE t,", "t", 8),
+        ("DELETE t, 5", "t", 8),
+        ("SELECT 'é'; DELETE t.*", "t", 20),
+        ("WITH x AS (DELETE t.* RETURNING *) SELECT * FROM x", "t", 19),
+        ("WITH x AS (SELECT 1) DELETE t.*", "t", 29),
+        ("PREPARE q AS DELETE t.*", "t", 21),
+        ("EXPLAIN ANALYZE VERBOSE DELETE t.*", "t", 32),
+        ("COPY (DELETE t.*) TO STDOUT", "t", 14),
+        ("CREATE RULE r AS ON DELETE TO t DO DELETE t.*", "t", 43),
+        ("CREATE RULE r AS ON DELETE TO t DO ALSO DELETE t.*", "t", 48),
+        ("CREATE RULE r AS ON DELETE TO t DO INSTEAD (SELECT 1; DELETE 't')", "'t'", 62),
+    ] {
+        let e = parse(sql).expect_err(sql);
+        assert_eq!((e.message.as_str(), e.position()), (format!("syntax error at or near \"{token}\"").as_str(), Some(position)), "{sql}");
+    }
+}
+
+#[test]
+fn a_list_after_another_delete_fails_where_it_is_wrong() {
+    for (sql, token, position) in
+        [("SELECT delete a, t.( FROM t", "(", 20), ("CREATE TABLE z (a int REFERENCES u ON DELETE CASCADE, 5)", "5", 55)]
+    {
+        let e = parse(sql).expect_err(sql);
+        assert_eq!((e.message.as_str(), e.position()), (format!("syntax error at or near \"{token}\"").as_str(), Some(position)), "{sql}");
+    }
+}
+
+#[test]
+fn a_missing_name_after_delete_from_fails_where_it_is_missing() {
+    for (sql, message, position) in [
+        ("DELETE FROM 5", "syntax error at or near \"5\"", 13),
+        ("DELETE FROM $1", "syntax error at or near \"$1\"", 13),
+        ("DELETE FROM", "syntax error at end of input", 12),
+        ("CREATE TRIGGER g AFTER DELETE ON 5 FOR EACH ROW EXECUTE FUNCTION f()", "syntax error at or near \"5\"", 34),
+    ] {
+        let e = parse(sql).expect_err(sql);
+        assert_eq!((e.message.as_str(), e.position()), (message, Some(position)), "{sql}");
+    }
+}
+
+#[test]
+fn a_syntax_error_before_a_number_with_junk_comes_first() {
+    for (sql, message, position) in [
+        ("SELEC 10s", "syntax error at or near \"SELEC\"", 1),
+        ("SELECT 1 1, 100_", "syntax error at or near \"1\"", 10),
+        ("SELECT 10s, , 1", "trailing junk after numeric literal at or near \"10s\"", 8),
+        ("SELECT 'x' 10s", "trailing junk after numeric literal at or near \"10s\"", 12),
+        ("SELECT 'é'; SELECT 10s 'open", "trailing junk after numeric literal at or near \"10s\"", 20),
+        ("SET work_mem = 10MB", "trailing junk after numeric literal at or near \"10MB\"", 16),
+    ] {
+        let e = parse(sql).expect_err(sql);
+        assert_eq!((e.message.as_str(), e.position()), (message, Some(position)), "{sql}");
     }
 }

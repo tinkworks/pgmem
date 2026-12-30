@@ -154,9 +154,12 @@ fn rows_by_oid_are_the_relations_rows() {
     }
     // A lookup made for each row of the enclosing query reads the relation, made once.
     let whole = measured(&mut s, "SELECT relname FROM pg_class", false).1;
-    let (out, made) = measured(&mut s, "SELECT (SELECT relname FROM pg_class c WHERE c.oid = i.indexrelid) FROM pg_index i", false);
-    let indexes = out.map(|r| r.len()).unwrap_or_default();
-    assert!(indexes > 5 && made <= whole + indexes + 1, "{made} rows made for {indexes} lookups, {whole} in pg_class");
+    let indexes = measured(&mut s, "SELECT * FROM pg_index", false).1;
+    let sql = "SELECT (SELECT relname FROM pg_class c WHERE c.oid = i.indexrelid) FROM pg_index i, generate_series(1, 5)";
+    let (out, made) = measured(&mut s, sql, false);
+    let lookups = out.map(|r| r.len()).unwrap_or_default();
+    let by_oid = super::cache::LOOKUPS_BY_OID;
+    assert!(lookups > by_oid && made <= whole + indexes + by_oid, "{made} rows made for {lookups} lookups, {whole} in pg_class");
     // An error is the whole relation's: in the row it is raised for.
     assert_eq!(
         same(&mut s, "SELECT relname FROM pg_class WHERE oid = 'app.a'::regclass AND 1 / (relnatts - 3) = 0"),
@@ -167,6 +170,65 @@ fn rows_by_oid_are_the_relations_rows() {
     assert_eq!(same(&mut s, &sequence_lookup("app.later")).map(|r| r.len()), Ok(1));
     assert_eq!(same(&mut s, &sequence_lookup("app.u")).map(|r| r.len()), Ok(0));
     ok(&mut s, "ROLLBACK");
+}
+
+#[test]
+fn each_lookup_of_a_query_makes_its_row() {
+    let db = Arc::new(Database::new());
+    let mut s = session(&db);
+    ok(&mut s, SCHEMA);
+    for (sql, rows, most) in [
+        (
+            "SELECT a.relname, b.relname FROM pg_class a, pg_class b WHERE a.oid = to_regclass('app.a') AND b.oid = to_regclass('app.b')",
+            1,
+            2,
+        ),
+        (
+            "SELECT a.relname, b.relname FROM pg_class a LEFT JOIN pg_class b ON b.oid = to_regclass('app.b') WHERE a.oid = 'app.a'::regclass",
+            1,
+            2,
+        ),
+        (
+            "SELECT a.relname, b.relname FROM pg_class a LEFT JOIN pg_class b ON b.oid = to_regclass('nope') WHERE a.oid = 'app.a'::regclass",
+            1,
+            1,
+        ),
+        (
+            "SELECT relname FROM pg_class WHERE oid = 'app.a'::regclass UNION ALL SELECT relname FROM pg_class WHERE oid = 'app.s'::regclass",
+            2,
+            2,
+        ),
+        (
+            "SELECT (SELECT relkind FROM pg_class WHERE oid = 'app.v'::regclass), (SELECT relkind FROM pg_class WHERE oid = 'app.mv'::regclass)",
+            1,
+            2,
+        ),
+    ] {
+        assert_eq!(same(&mut s, sql).map(|r| r.len()), Ok(rows), "{sql}");
+        let made = measured(&mut s, sql, false).1;
+        assert!(made <= most, "{sql}: {made} rows made");
+    }
+}
+
+/// `to_regclass` fails for a name of too many parts or in another database (#435): in the row it is
+/// called for, not when the conditions are read.
+#[test]
+fn a_lookup_that_fails_fails_where_the_query_has_it() {
+    let db = Arc::new(Database::new());
+    let mut s = session(&db);
+    ok(&mut s, SCHEMA);
+    ok(&mut s, "CREATE TABLE names (n text); INSERT INTO names VALUES ('app.a'), ('a.b.c.d')");
+    let too_many = Err("42601 improper relation name (too many dotted names): a.b.c.d".to_owned());
+    for (sql, expected) in [
+        ("SELECT relname FROM pg_class WHERE oid = to_regclass('a.b.c.d')", &too_many),
+        ("SELECT relname FROM pg_class WHERE relname = 'nope' AND oid = to_regclass('a.b.c.d')", &Ok(Vec::new())),
+        ("SELECT c.relkind FROM names JOIN pg_class c ON c.oid = to_regclass(n)", &too_many),
+        ("SELECT c.relkind FROM names JOIN pg_class c ON n = 'app.nope' AND c.oid = to_regclass(n)", &Ok(Vec::new())),
+    ] {
+        assert_eq!(&same(&mut s, sql), expected, "{sql}");
+    }
+    let found = same(&mut s, "SELECT c.relkind FROM names JOIN pg_class c ON n = 'app.a' AND c.oid = to_regclass(n)");
+    assert_eq!(found.map(|r| r.len()), Ok(1));
 }
 
 /// The issue's schema: `n` tables, each with a bigserial key, text, timestamptz and numeric

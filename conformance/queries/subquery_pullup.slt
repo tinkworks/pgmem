@@ -1,0 +1,403 @@
+# Which subqueries PostgreSQL's planner pulls up, seen through constants that fail.
+
+statement ok
+CREATE TABLE t (id int, name text)
+
+statement ok
+CREATE TABLE r (id int, name text)
+
+statement ok
+INSERT INTO r VALUES (0,'a')
+
+statement ok
+CREATE VIEW vb WITH (security_barrier) AS SELECT id, 0 AS z FROM r
+
+statement ok
+CREATE VIEW vbv WITH (security_barrier) AS VALUES (0)
+
+statement ok
+CREATE VIEW vp AS SELECT id, 0 AS z FROM r
+
+statement ok
+CREATE VIEW vbf WITH (security_barrier=false) AS SELECT id, 0 AS z FROM r
+
+statement ok
+CREATE FUNCTION sfv() RETURNS int LANGUAGE plpgsql STABLE AS 'begin return 1; end'
+
+statement ok
+CREATE FUNCTION vfv() RETURNS int LANGUAGE plpgsql VOLATILE AS 'begin return 1; end'
+
+statement ok
+CREATE SEQUENCE sq
+
+statement ok
+CREATE TABLE m (g int, v int)
+
+statement ok
+INSERT INTO m VALUES (1,10),(1,20),(2,5),(3,null)
+
+statement ok
+CREATE VIEW mb WITH (security_barrier) AS SELECT g, sum(v) AS s, count(*) AS n, 0 AS z FROM m GROUP BY g
+
+statement ok
+CREATE VIEW ub WITH (security_barrier) AS SELECT DISTINCT g FROM m
+
+# A constant in a subquery's select list is part of the expression that reads it only if the
+# subquery is pulled up: not from a security_barrier view, nor past a volatile select list.
+query rowsort
+SELECT CASE WHEN id = 0 THEN 0 ELSE 10 / z END FROM (SELECT id, 0 AS z, gen_random_uuid() AS u FROM r) q
+----
+case:int4
+0
+
+query rowsort
+SELECT CASE WHEN id > 0 THEN 1 / z END FROM vb
+----
+case:int4
+NULL
+
+statement error 22012 division by zero
+SELECT CASE WHEN id > 0 THEN 1 / z END FROM vp
+
+statement error 22012 division by zero
+SELECT CASE WHEN id > 0 THEN 1 / z END FROM vbf
+
+query rowsort
+SELECT CASE WHEN column1 > 0 THEN 1 / column1 END FROM vbv
+----
+case:int4
+NULL
+
+query rowsort
+SELECT CASE WHEN id > 0 THEN 1 / z END FROM (SELECT id, z FROM vb) q
+----
+case:int4
+NULL
+
+query rowsort
+SELECT CASE WHEN id > 0 THEN 1 / z END FROM (SELECT id, z + 0 AS z FROM vb) q
+----
+case:int4
+NULL
+
+statement error 22012 division by zero
+SELECT CASE WHEN id > 0 THEN 1 / z END FROM (SELECT id, 0 AS z FROM vb) q
+
+statement error 22012 division by zero
+SELECT CASE WHEN id > 0 THEN 1 / z END FROM (SELECT id, 0 AS z FROM (SELECT id, random() AS x FROM r) p) q
+
+statement error 22012 division by zero
+SELECT CASE WHEN id > 0 THEN 1 / z END FROM (SELECT id, 0 AS z FROM (SELECT count(*) AS id FROM r) p) q
+
+statement error 22012 division by zero
+SELECT CASE WHEN id < 0 THEN 1 / z END FROM (SELECT id, 0 AS z FROM (VALUES (1), (2)) p(id)) q
+
+statement error 22012 division by zero
+SELECT CASE WHEN id < 0 THEN 1 / z END FROM (SELECT id, 0 AS z FROM (SELECT id FROM r LIMIT 1) p) q
+
+statement error 22012 division by zero
+SELECT CASE WHEN id < 0 THEN 1 / z END FROM (SELECT id, 0 AS z FROM (SELECT id FROM r UNION ALL SELECT 1) p) q
+
+statement error 22012 division by zero
+SELECT CASE WHEN id > 0 THEN 1 / z END FROM (SELECT id, 0 AS z FROM r WHERE random() >= 0) q
+
+query rowsort
+SELECT CASE WHEN id > 0 THEN 1 / z END FROM (SELECT id, 0 AS z, CASE WHEN false THEN random() END AS x FROM r) q
+----
+case:int4
+NULL
+
+query rowsort
+SELECT CASE WHEN id > 0 THEN 1 / z END FROM (SELECT id, 0 AS z, (SELECT random()) AS x FROM r) q
+----
+case:int4
+NULL
+
+statement error 22012 division by zero
+SELECT CASE WHEN id > 0 THEN 1 / z END FROM (SELECT id, 0 AS z, now() AS x FROM r) q
+
+statement error 22012 division by zero
+SELECT CASE WHEN id > 0 THEN 1 / z END FROM (SELECT id, 0 AS z, sfv() AS x FROM r) q
+
+query rowsort
+SELECT CASE WHEN id > 0 THEN 1 / z END FROM (SELECT id, 0 AS z, vfv() AS x FROM r) q
+----
+case:int4
+NULL
+
+query rowsort
+SELECT CASE WHEN a > 0 THEN 1 / z END FROM (VALUES (0, 0, random())) q(a, z, x)
+----
+case:int4
+NULL
+
+query rowsort
+SELECT CASE WHEN a > 0 THEN 1 / z END FROM (VALUES (0, 0)) q(a, z)
+----
+case:int4
+NULL
+
+statement error 22012 division by zero
+SELECT id FROM (SELECT id, 0 AS z, random() AS x FROM r) q WHERE CASE WHEN id > 0 THEN 1 / z > 0 ELSE true END
+
+query rowsort
+SELECT id FROM vb WHERE CASE WHEN id > 0 THEN 1 / z > 0 ELSE true END
+----
+id:int4
+0
+
+query rowsort
+SELECT id FROM (SELECT id, 0 AS z, random() AS x FROM r) q WHERE CASE WHEN x < 0 THEN 1 / z > 0 ELSE true END
+----
+id:int4
+0
+
+statement error 22012 division by zero
+SELECT id FROM (SELECT id, 0 AS z, random() AS x FROM r) q WHERE x >= 0 AND CASE WHEN id > 0 THEN 1 / z > 0 ELSE true END
+
+statement error 22012 division by zero
+SELECT id FROM (SELECT id, 0 AS z, random() AS x FROM r) q WHERE CASE WHEN random() < 0 THEN 1 / z > 0 ELSE true END
+
+statement error 22012 division by zero
+SELECT q.id FROM (SELECT id, 0 AS z, random() AS x FROM r) q, r WHERE CASE WHEN q.id > 0 THEN 1 / q.z > 0 ELSE true END
+
+query rowsort
+SELECT q.id FROM (SELECT id, 0 AS z, random() AS x FROM r) q, r WHERE CASE WHEN r.id > 0 THEN 1 / q.z > 0 ELSE true END
+----
+id:int4
+0
+
+query rowsort
+SELECT id FROM (SELECT id, 0 AS z FROM r LIMIT 1) q WHERE CASE WHEN id > 0 THEN 1 / z > 0 ELSE true END
+----
+id:int4
+0
+
+query rowsort
+SELECT s FROM mb ORDER BY s
+----
+s:int8
+5
+30
+NULL
+
+query rowsort
+SELECT n, g FROM mb WHERE g > 1 ORDER BY g
+----
+n:int8 | g:int4
+1 | 2
+1 | 3
+
+query rowsort
+SELECT mb.g, r.id FROM mb LEFT JOIN r ON r.id = mb.z ORDER BY g
+----
+g:int4 | id:int4
+1 | 0
+2 | 0
+3 | 0
+
+query rowsort
+SELECT CASE WHEN g > 9 THEN 1 / z END FROM mb ORDER BY 1
+----
+case:int4
+NULL
+NULL
+NULL
+
+query rowsort
+SELECT count(*) FROM ub
+----
+count:int8
+3
+
+query rowsort
+SELECT * FROM ub UNION SELECT 9 ORDER BY 1
+----
+g:int4
+1
+2
+3
+9
+
+query rowsort
+SELECT g FROM ub EXCEPT SELECT 1 ORDER BY 1
+----
+g:int4
+2
+3
+
+query rowsort
+SELECT * FROM vb FOR UPDATE
+----
+id:int4 | z:int4
+0 | 0
+
+query rowsort
+SELECT id FROM (SELECT id FROM vb FOR UPDATE) q
+----
+id:int4
+0
+
+query rowsort
+SELECT count(*) FROM vb, vb b
+----
+count:int8
+1
+
+query rowsort
+SELECT (SELECT z FROM vb) FROM r
+----
+z:int4
+0
+
+query rowsort
+SELECT EXISTS (SELECT 1/z FROM vb)
+----
+exists:bool
+t
+
+query rowsort
+SELECT CASE WHEN q.id > 0 THEN 1 / q.z END FROM r LEFT JOIN (SELECT id, 0 AS z, random() AS u FROM r) q ON true
+----
+case:int4
+NULL
+
+query rowsort
+SELECT CASE WHEN r.id > 0 THEN 1 / q.z END FROM (SELECT id, 0 AS z, random() AS u FROM r) q, r
+----
+case:int4
+NULL
+
+query rowsort
+SELECT CASE WHEN r.id > 0 THEN 1 / vb.z END FROM vb JOIN r USING (id)
+----
+case:int4
+NULL
+
+query rowsort
+SELECT id FROM vb JOIN r USING (id) WHERE CASE WHEN id > 0 THEN 1 / z > 0 ELSE true END
+----
+id:int4
+0
+
+statement error 22012 division by zero
+SELECT id FROM (SELECT * FROM (SELECT id, 0 AS z, random() AS u FROM r) a) b WHERE CASE WHEN id > 0 THEN 1 / z > 0 ELSE true END
+
+query rowsort
+SELECT id FROM (SELECT id, z, u + 1 AS u FROM (SELECT id, 0 AS z, random() AS u FROM r) a) b WHERE CASE WHEN u < 0 THEN 1 / z > 0 ELSE true END
+----
+id:int4
+0
+
+statement error 22012 division by zero
+SELECT q.id FROM (SELECT id, 0 AS z, random() AS u FROM r) q LEFT JOIN r ON true WHERE CASE WHEN q.id > 0 THEN 1 / q.z > 0 ELSE true END
+
+query rowsort
+SELECT q.id FROM (SELECT id, 0 AS z, random() AS u FROM r) q LEFT JOIN r ON true WHERE CASE WHEN r.id > 0 THEN 1 / q.z > 0 ELSE true END
+----
+id:int4
+0
+
+query rowsort
+SELECT q.id FROM r LEFT JOIN (SELECT id, 0 AS z, random() AS u FROM r) q ON true WHERE CASE WHEN q.id > 0 THEN 1 / q.z > 0 ELSE true END
+----
+id:int4
+0
+
+statement error 22012 division by zero
+SELECT id FROM (SELECT id, 0 AS z, random() AS u FROM r) q WHERE CASE WHEN id > (SELECT 0) THEN 1 / z > 0 ELSE true END
+
+query rowsort
+SELECT CASE WHEN id > 0 THEN 1 / z END FROM (SELECT id, 0 AS z, nextval('sq') AS u FROM r) q
+----
+case:int4
+NULL
+
+query rowsort
+SELECT CASE WHEN id > 0 THEN 1 / z END FROM (SELECT id, 0 AS z, clock_timestamp() AS u FROM r) q
+----
+case:int4
+NULL
+
+query rowsort
+SELECT CASE WHEN id > 0 THEN 1 / z END FROM (SELECT id, 0 AS z, generate_series(1, 2) AS u FROM r) q
+----
+case:int4
+NULL
+NULL
+
+query rowsort
+SELECT CASE WHEN id > 0 THEN 1 / z END FROM (SELECT id, 0 AS z FROM r OFFSET 0) q
+----
+case:int4
+NULL
+
+query rowsort
+SELECT CASE WHEN id > 0 THEN 1 / z END FROM (SELECT id, 0 AS z FROM r FOR UPDATE) q
+----
+case:int4
+NULL
+
+statement error 22012 division by zero
+SELECT CASE WHEN id > 0 THEN 1 / z END FROM (SELECT id, 0 AS z FROM (SELECT DISTINCT id FROM r) p) q
+
+statement error 22012 division by zero
+SELECT CASE WHEN id > 0 THEN 1 / z END FROM (SELECT id, 0 AS z FROM (SELECT id FROM r ORDER BY id) p) q
+
+query rowsort
+SELECT CASE WHEN id > 0 THEN 1 / z END FROM (SELECT id, 0 AS z FROM r ORDER BY name) q
+----
+case:int4
+NULL
+
+query rowsort
+SELECT CASE WHEN id > 0 THEN 1 / z END FROM (SELECT id, 0 AS z FROM r GROUP BY id) q
+----
+case:int4
+NULL
+
+query rowsort
+SELECT CASE WHEN id > 0 THEN 1 / z END FROM (SELECT id, 0 AS z FROM r GROUP BY id HAVING id = 0) q
+----
+case:int4
+NULL
+
+query rowsort
+SELECT CASE WHEN id > 0 THEN 1 / z END FROM (WITH c AS (SELECT id FROM r) SELECT id, 0 AS z FROM c) q
+----
+case:int4
+NULL
+
+query rowsort
+SELECT sum(CASE WHEN id > 0 THEN 1 / z END) FROM vb
+----
+sum:int8
+NULL
+
+query rowsort
+SELECT id FROM vb WHERE id = 0 AND z = 0
+----
+id:int4
+0
+
+query rowsort
+SELECT * FROM (SELECT * FROM vb UNION ALL SELECT * FROM vb) q
+----
+id:int4 | z:int4
+0 | 0
+0 | 0
+
+query rowsort
+SELECT id FROM (SELECT id, 0 AS z, random() AS u FROM r) q WHERE CASE WHEN id IN (SELECT 5) THEN 1 / z > 0 ELSE true END
+----
+id:int4
+0
+
+query rowsort
+SELECT id FROM (SELECT id, 0 AS z, random() AS u FROM r) q WHERE CASE WHEN (SELECT q.id) > 0 THEN 1 / z > 0 ELSE true END
+----
+id:int4
+0
+
+statement error 22012 division by zero
+SELECT id FROM (SELECT id, 0 AS z, random() AS u FROM r) q WHERE CASE WHEN id > 0 AND EXISTS (SELECT 1 FROM t) THEN 1 / z > 0 ELSE true END

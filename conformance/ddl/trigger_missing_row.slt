@@ -1,0 +1,52 @@
+# NEW is NULL in a DELETE trigger, OLD in an INSERT one and both in a statement-level one: so is each of their fields.
+
+statement ok
+CREATE TABLE tm (k int, v text); CREATE TABLE tl (n serial, note text)
+
+statement ok
+CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO tl (note) VALUES (concat_ws(' ', tg_when, tg_level, tg_op, 'new', coalesce(new.k::text, 'null'), new IS NULL, 'old', coalesce(old.k::text, 'null'), old IS NULL)); IF new.k IS NULL AND tg_op = 'DELETE' THEN RETURN old; END IF; RETURN new; END $$
+
+statement ok
+CREATE TRIGGER a BEFORE INSERT OR UPDATE OR DELETE ON tm FOR EACH ROW EXECUTE FUNCTION tf(); CREATE TRIGGER b AFTER INSERT OR DELETE ON tm FOR EACH ROW EXECUTE FUNCTION tf(); CREATE TRIGGER c AFTER DELETE ON tm FOR EACH STATEMENT EXECUTE FUNCTION tf()
+
+statement ok
+INSERT INTO tm VALUES (1, 'x'); UPDATE tm SET k = 2; DELETE FROM tm
+
+query
+SELECT note FROM tl ORDER BY n
+----
+note:text
+BEFORE ROW INSERT new 1 f old null t
+AFTER ROW INSERT new 1 f old null t
+BEFORE ROW UPDATE new 2 f old 1 f
+BEFORE ROW DELETE new null t old 2 f
+AFTER ROW DELETE new null t old 2 f
+AFTER STATEMENT DELETE new null t old null t
+
+query
+SELECT count(*) FROM tm
+----
+count:int8
+0
+
+# Returning NEW skips the DELETE
+statement ok
+CREATE FUNCTION tn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN new; END $$; CREATE TABLE tk (k int); CREATE TRIGGER a BEFORE DELETE ON tk FOR EACH ROW EXECUTE FUNCTION tn(); INSERT INTO tk VALUES (1)
+
+query
+DELETE FROM tk RETURNING k
+----
+k:int4
+
+query
+SELECT * FROM tk
+----
+k:int4
+1
+
+# A field the table does not have
+statement ok
+CREATE FUNCTION tx() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF new.nosuch IS NULL THEN RETURN old; END IF; RETURN old; END $$; CREATE TRIGGER d BEFORE DELETE ON tm FOR EACH ROW EXECUTE FUNCTION tx(); INSERT INTO tm VALUES (3, 'y')
+
+statement error 42703 record "new" has no field "nosuch"
+DELETE FROM tm

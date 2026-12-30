@@ -339,3 +339,30 @@ fn public_schema_has_the_standard_comment() {
     c.batch_execute("COMMENT ON SCHEMA public IS 'mine'; DROP SCHEMA public; CREATE SCHEMA public").expect("recreate");
     assert_eq!(text_value(&mut c, "SELECT obj_description('public'::regnamespace, 'pg_namespace')"), None);
 }
+
+#[test]
+fn information_schema_columns_lists_the_system_relations() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE t (id int NOT NULL)").expect("CREATE");
+    let sql = "SELECT table_schema, column_name, is_nullable, data_type, character_maximum_length, character_octet_length, collation_name, \
+               domain_name, udt_name, identity_cycle, is_updatable FROM information_schema.columns WHERE table_name = ";
+    let null = "NULL";
+    assert_eq!(rows(&mut c, &format!("{sql} 't'")), [["public", "id", "NO", "integer", null, null, null, null, "int4", "NO", "YES"]]);
+    let one =
+        |c: &mut postgres::Client, table: &str, column: &str| rows(c, &format!("{sql} '{table}' AND column_name = '{column}'")).concat();
+    assert_eq!(one(&mut c, "pg_class", "relname"), ["pg_catalog", "relname", "NO", "name", null, null, "C", null, "name", "NO", "YES"]);
+    assert_eq!(
+        one(&mut c, "pg_class", "relacl"),
+        ["pg_catalog", "relacl", "YES", "ARRAY", null, null, null, null, "_aclitem", "NO", "YES"]
+    );
+    assert_eq!(
+        one(&mut c, "columns", "is_nullable"),
+        ["information_schema", "is_nullable", "YES", "character varying", "3", "12", "C", "yes_or_no", "varchar", "NO", "NO"]
+    );
+    // The domains of information_schema give their type modifier to the result.
+    let modifiers = |c: &mut postgres::Client, sql: &str| {
+        c.prepare(sql).expect("prepare").columns().iter().map(postgres::Column::type_modifier).collect::<Vec<_>>()
+    };
+    assert_eq!(modifiers(&mut c, "SELECT is_nullable, data_type, column_name FROM information_schema.columns"), [7, -1, -1]);
+    assert_eq!(modifiers(&mut c, "SELECT created FROM information_schema.triggers"), [2]);
+}

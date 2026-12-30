@@ -1,0 +1,1379 @@
+# `regtype` constants in definitions: they are the OID of the type, so it can't be dropped without them (nor
+# changed, where that would change stored rows), and they follow it when it is renamed or moved (#404).
+# PostgreSQL counts the default of a domain and the code of a function as a use too.
+
+statement ok
+CREATE TABLE t (i int, r regtype); CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; CREATE SCHEMA s; CREATE SCHEMA s2
+
+statement ok
+CREATE TYPE s.mood AS (x int); CREATE TABLE n (i int, r regtype DEFAULT 's.mood')
+
+query
+SELECT pg_describe_object(classid, objid, objsubid) AS object, pg_describe_object(refclassid, refobjid, refobjsubid) AS uses, deptype FROM pg_depend WHERE refobjid IN ('s.mood'::regtype, 's.mood[]'::regtype) AND classid <> 'pg_type'::regclass ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+composite type s.mood | type s.mood | i
+default value for column r of table n | type s.mood | n
+
+statement error 2BP01 cannot drop type s.mood because other objects depend on it
+DROP TYPE s.mood
+
+statement error 0A000 cannot alter type "mood" because default value for column r of table n uses it
+ALTER TYPE s.mood ALTER ATTRIBUTE x TYPE bigint
+
+statement ok
+ALTER TYPE s.mood RENAME TO temper
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+'s.temper'::regtype
+
+statement ok
+ALTER TYPE s.temper SET SCHEMA s2; CREATE TYPE s.temper AS (y int)
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+'s2.temper'::regtype
+
+statement ok
+ALTER SCHEMA s2 RENAME TO s3
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+'s3.temper'::regtype
+
+statement ok
+ALTER SCHEMA s3 RENAME TO s2; DROP TYPE s.temper; DROP TYPE s2.temper CASCADE
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+
+statement ok
+DROP TABLE IF EXISTS n
+
+statement ok
+CREATE TYPE s.mood AS (x int); CREATE TABLE n (i int, r text DEFAULT 's.mood'::regtype::text)
+
+query
+SELECT pg_describe_object(classid, objid, objsubid) AS object, pg_describe_object(refclassid, refobjid, refobjsubid) AS uses, deptype FROM pg_depend WHERE refobjid IN ('s.mood'::regtype, 's.mood[]'::regtype) AND classid <> 'pg_type'::regclass ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+composite type s.mood | type s.mood | i
+default value for column r of table n | type s.mood | n
+
+statement error 2BP01 cannot drop type s.mood because other objects depend on it
+DROP TYPE s.mood
+
+statement error 0A000 cannot alter type "mood" because default value for column r of table n uses it
+ALTER TYPE s.mood ALTER ATTRIBUTE x TYPE bigint
+
+statement ok
+ALTER TYPE s.mood RENAME TO temper
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+('s.temper'::regtype)::text
+
+statement ok
+ALTER TYPE s.temper SET SCHEMA s2; CREATE TYPE s.temper AS (y int)
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+('s2.temper'::regtype)::text
+
+statement ok
+ALTER SCHEMA s2 RENAME TO s3
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+('s3.temper'::regtype)::text
+
+statement ok
+ALTER SCHEMA s3 RENAME TO s2; DROP TYPE s.temper; DROP TYPE s2.temper CASCADE
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+
+statement ok
+DROP TABLE IF EXISTS n
+
+statement ok
+CREATE TYPE s.mood AS (x int); CREATE TABLE n (i int, r oid DEFAULT regtype 's.mood')
+
+query
+SELECT pg_describe_object(classid, objid, objsubid) AS object, pg_describe_object(refclassid, refobjid, refobjsubid) AS uses, deptype FROM pg_depend WHERE refobjid IN ('s.mood'::regtype, 's.mood[]'::regtype) AND classid <> 'pg_type'::regclass ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+composite type s.mood | type s.mood | i
+default value for column r of table n | type s.mood | n
+
+statement error 2BP01 cannot drop type s.mood because other objects depend on it
+DROP TYPE s.mood
+
+statement error 0A000 cannot alter type "mood" because default value for column r of table n uses it
+ALTER TYPE s.mood ALTER ATTRIBUTE x TYPE bigint
+
+statement ok
+ALTER TYPE s.mood RENAME TO temper
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+'s.temper'::regtype
+
+statement ok
+ALTER TYPE s.temper SET SCHEMA s2; CREATE TYPE s.temper AS (y int)
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+'s2.temper'::regtype
+
+statement ok
+ALTER SCHEMA s2 RENAME TO s3
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+'s3.temper'::regtype
+
+statement ok
+ALTER SCHEMA s3 RENAME TO s2; DROP TYPE s.temper; DROP TYPE s2.temper CASCADE
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+
+statement ok
+DROP TABLE IF EXISTS n
+
+statement ok
+CREATE TYPE s.mood AS (x int); CREATE TABLE n (i int, r regtype DEFAULT 's.mood[]')
+
+query
+SELECT pg_describe_object(classid, objid, objsubid) AS object, pg_describe_object(refclassid, refobjid, refobjsubid) AS uses, deptype FROM pg_depend WHERE refobjid IN ('s.mood'::regtype, 's.mood[]'::regtype) AND classid <> 'pg_type'::regclass ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+composite type s.mood | type s.mood | i
+default value for column r of table n | type s.mood[] | n
+
+statement error 2BP01 cannot drop type s.mood because other objects depend on it
+DROP TYPE s.mood
+
+statement error 0A000 cannot alter type "mood" because default value for column r of table n uses it
+ALTER TYPE s.mood ALTER ATTRIBUTE x TYPE bigint
+
+statement ok
+ALTER TYPE s.mood RENAME TO temper
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+'s.temper[]'::regtype
+
+statement ok
+ALTER TYPE s.temper SET SCHEMA s2; CREATE TYPE s.temper AS (y int)
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+'s2.temper[]'::regtype
+
+statement ok
+ALTER SCHEMA s2 RENAME TO s3
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+'s3.temper[]'::regtype
+
+statement ok
+ALTER SCHEMA s3 RENAME TO s2; DROP TYPE s.temper; DROP TYPE s2.temper CASCADE
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+
+statement ok
+DROP TABLE IF EXISTS n
+
+statement ok
+CREATE TYPE s.mood AS (x int); CREATE TABLE n (i int, r regtype[] DEFAULT ARRAY['s.mood'::regtype])
+
+query
+SELECT pg_describe_object(classid, objid, objsubid) AS object, pg_describe_object(refclassid, refobjid, refobjsubid) AS uses, deptype FROM pg_depend WHERE refobjid IN ('s.mood'::regtype, 's.mood[]'::regtype) AND classid <> 'pg_type'::regclass ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+composite type s.mood | type s.mood | i
+default value for column r of table n | type s.mood | n
+
+statement error 2BP01 cannot drop type s.mood because other objects depend on it
+DROP TYPE s.mood
+
+statement error 0A000 cannot alter type "mood" because default value for column r of table n uses it
+ALTER TYPE s.mood ALTER ATTRIBUTE x TYPE bigint
+
+statement ok
+ALTER TYPE s.mood RENAME TO temper
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+ARRAY['s.temper'::regtype]
+
+statement ok
+ALTER TYPE s.temper SET SCHEMA s2; CREATE TYPE s.temper AS (y int)
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+ARRAY['s2.temper'::regtype]
+
+statement ok
+ALTER SCHEMA s2 RENAME TO s3
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+ARRAY['s3.temper'::regtype]
+
+statement ok
+ALTER SCHEMA s3 RENAME TO s2; DROP TYPE s.temper; DROP TYPE s2.temper CASCADE
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+
+statement ok
+DROP TABLE IF EXISTS n
+
+statement ok
+CREATE TYPE s.mood AS (x int); CREATE TABLE n (r regtype CHECK (r <> 's.mood'::regtype))
+
+query
+SELECT pg_describe_object(classid, objid, objsubid) AS object, pg_describe_object(refclassid, refobjid, refobjsubid) AS uses, deptype FROM pg_depend WHERE refobjid IN ('s.mood'::regtype, 's.mood[]'::regtype) AND classid <> 'pg_type'::regclass ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+composite type s.mood | type s.mood | i
+constraint n_r_check on table n | type s.mood | n
+
+statement error 2BP01 cannot drop type s.mood because other objects depend on it
+DROP TYPE s.mood
+
+statement error 0A000 cannot alter type "mood" because constraint n_r_check on table n uses it
+ALTER TYPE s.mood ALTER ATTRIBUTE x TYPE bigint
+
+statement ok
+ALTER TYPE s.mood RENAME TO temper
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+CHECK (((r)::oid <> ('s.temper'::regtype)::oid))
+
+statement ok
+ALTER TYPE s.temper SET SCHEMA s2; CREATE TYPE s.temper AS (y int)
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+CHECK (((r)::oid <> ('s2.temper'::regtype)::oid))
+
+statement ok
+ALTER SCHEMA s2 RENAME TO s3
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+CHECK (((r)::oid <> ('s3.temper'::regtype)::oid))
+
+statement ok
+ALTER SCHEMA s3 RENAME TO s2; DROP TYPE s.temper; DROP TYPE s2.temper CASCADE
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+
+statement ok
+DROP TABLE IF EXISTS n
+
+statement ok
+CREATE TYPE s.mood AS (x int); CREATE TABLE n (r regtype CHECK (r IN ('s.mood'::regtype, 'int'::regtype)))
+
+query
+SELECT pg_describe_object(classid, objid, objsubid) AS object, pg_describe_object(refclassid, refobjid, refobjsubid) AS uses, deptype FROM pg_depend WHERE refobjid IN ('s.mood'::regtype, 's.mood[]'::regtype) AND classid <> 'pg_type'::regclass ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+composite type s.mood | type s.mood | i
+constraint n_r_check on table n | type s.mood | n
+
+statement error 2BP01 cannot drop type s.mood because other objects depend on it
+DROP TYPE s.mood
+
+statement error 0A000 cannot alter type "mood" because constraint n_r_check on table n uses it
+ALTER TYPE s.mood ALTER ATTRIBUTE x TYPE bigint
+
+statement ok
+ALTER TYPE s.mood RENAME TO temper
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+CHECK (((r)::oid = ANY ((ARRAY['s.temper'::regtype, 'integer'::regtype])::oid[])))
+
+statement ok
+ALTER TYPE s.temper SET SCHEMA s2; CREATE TYPE s.temper AS (y int)
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+CHECK (((r)::oid = ANY ((ARRAY['s2.temper'::regtype, 'integer'::regtype])::oid[])))
+
+statement ok
+ALTER SCHEMA s2 RENAME TO s3
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+CHECK (((r)::oid = ANY ((ARRAY['s3.temper'::regtype, 'integer'::regtype])::oid[])))
+
+statement ok
+ALTER SCHEMA s3 RENAME TO s2; DROP TYPE s.temper; DROP TYPE s2.temper CASCADE
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+
+statement ok
+DROP TABLE IF EXISTS n
+
+statement ok
+CREATE TYPE s.mood AS (x int); CREATE TABLE n (r regtype, g bool GENERATED ALWAYS AS (r = 's.mood'::regtype) STORED)
+
+query
+SELECT pg_describe_object(classid, objid, objsubid) AS object, pg_describe_object(refclassid, refobjid, refobjsubid) AS uses, deptype FROM pg_depend WHERE refobjid IN ('s.mood'::regtype, 's.mood[]'::regtype) AND classid <> 'pg_type'::regclass ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+composite type s.mood | type s.mood | i
+default value for column g of table n | type s.mood | n
+
+statement error 2BP01 cannot drop type s.mood because other objects depend on it
+DROP TYPE s.mood
+
+statement error 0A000 cannot alter type "mood" because default value for column g of table n uses it
+ALTER TYPE s.mood ALTER ATTRIBUTE x TYPE bigint
+
+statement ok
+ALTER TYPE s.mood RENAME TO temper
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+((r)::oid = ('s.temper'::regtype)::oid)
+
+statement ok
+ALTER TYPE s.temper SET SCHEMA s2; CREATE TYPE s.temper AS (y int)
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+((r)::oid = ('s2.temper'::regtype)::oid)
+
+statement ok
+ALTER SCHEMA s2 RENAME TO s3
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+((r)::oid = ('s3.temper'::regtype)::oid)
+
+statement ok
+ALTER SCHEMA s3 RENAME TO s2; DROP TYPE s.temper; DROP TYPE s2.temper CASCADE
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+
+statement ok
+DROP TABLE IF EXISTS n
+
+statement ok
+CREATE TYPE s.mood AS (x int); CREATE TABLE n (r regtype) PARTITION BY LIST ((r = 's.mood'::regtype))
+
+query
+SELECT pg_describe_object(classid, objid, objsubid) AS object, pg_describe_object(refclassid, refobjid, refobjsubid) AS uses, deptype FROM pg_depend WHERE refobjid IN ('s.mood'::regtype, 's.mood[]'::regtype) AND classid <> 'pg_type'::regclass ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+composite type s.mood | type s.mood | i
+table n | type s.mood | n
+
+statement error 2BP01 cannot drop type s.mood because other objects depend on it
+DROP TYPE s.mood
+
+statement error 0A000 cannot alter type "mood" because table n uses it
+ALTER TYPE s.mood ALTER ATTRIBUTE x TYPE bigint
+
+statement ok
+ALTER TYPE s.mood RENAME TO temper
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+LIST ((((r)::oid = ('s.temper'::regtype)::oid)))
+
+statement ok
+ALTER TYPE s.temper SET SCHEMA s2; CREATE TYPE s.temper AS (y int)
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+LIST ((((r)::oid = ('s2.temper'::regtype)::oid)))
+
+statement ok
+ALTER SCHEMA s2 RENAME TO s3
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+LIST ((((r)::oid = ('s3.temper'::regtype)::oid)))
+
+statement ok
+ALTER SCHEMA s3 RENAME TO s2; DROP TYPE s.temper; DROP TYPE s2.temper CASCADE
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+
+statement ok
+DROP TABLE IF EXISTS n
+
+statement ok
+CREATE TYPE s.mood AS (x int); CREATE TABLE n (i int, r regtype, CONSTRAINT nx EXCLUDE USING btree (i WITH =) WHERE (r = 's.mood'::regtype))
+
+query
+SELECT pg_describe_object(classid, objid, objsubid) AS object, pg_describe_object(refclassid, refobjid, refobjsubid) AS uses, deptype FROM pg_depend WHERE refobjid IN ('s.mood'::regtype, 's.mood[]'::regtype) AND classid <> 'pg_type'::regclass ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+composite type s.mood | type s.mood | i
+index nx | type s.mood | n
+
+statement error 2BP01 cannot drop type s.mood because other objects depend on it
+DROP TYPE s.mood
+
+statement error 0A000 cannot alter type "mood" because index nx uses it
+ALTER TYPE s.mood ALTER ATTRIBUTE x TYPE bigint
+
+statement ok
+ALTER TYPE s.mood RENAME TO temper
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+EXCLUDE USING btree (i WITH =) WHERE (((r)::oid = ('s.temper'::regtype)::oid))
+
+statement ok
+ALTER TYPE s.temper SET SCHEMA s2; CREATE TYPE s.temper AS (y int)
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+EXCLUDE USING btree (i WITH =) WHERE (((r)::oid = ('s2.temper'::regtype)::oid))
+
+statement ok
+ALTER SCHEMA s2 RENAME TO s3
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+EXCLUDE USING btree (i WITH =) WHERE (((r)::oid = ('s3.temper'::regtype)::oid))
+
+statement ok
+ALTER SCHEMA s3 RENAME TO s2; DROP TYPE s.temper; DROP TYPE s2.temper CASCADE
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+
+statement ok
+DROP TABLE IF EXISTS n
+
+statement ok
+CREATE TYPE s.mood AS (x int); CREATE INDEX n ON t ((r = 's.mood'::regtype))
+
+query
+SELECT pg_describe_object(classid, objid, objsubid) AS object, pg_describe_object(refclassid, refobjid, refobjsubid) AS uses, deptype FROM pg_depend WHERE refobjid IN ('s.mood'::regtype, 's.mood[]'::regtype) AND classid <> 'pg_type'::regclass ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+composite type s.mood | type s.mood | i
+index n | type s.mood | n
+
+statement error 2BP01 cannot drop type s.mood because other objects depend on it
+DROP TYPE s.mood
+
+statement error 0A000 cannot alter type "mood" because index n uses it
+ALTER TYPE s.mood ALTER ATTRIBUTE x TYPE bigint
+
+statement ok
+ALTER TYPE s.mood RENAME TO temper
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+CREATE INDEX n ON public.t USING btree ((((r)::oid = ('s.temper'::regtype)::oid)))
+
+statement ok
+ALTER TYPE s.temper SET SCHEMA s2; CREATE TYPE s.temper AS (y int)
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+CREATE INDEX n ON public.t USING btree ((((r)::oid = ('s2.temper'::regtype)::oid)))
+
+statement ok
+ALTER SCHEMA s2 RENAME TO s3
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+CREATE INDEX n ON public.t USING btree ((((r)::oid = ('s3.temper'::regtype)::oid)))
+
+statement ok
+ALTER SCHEMA s3 RENAME TO s2; DROP TYPE s.temper; DROP TYPE s2.temper CASCADE
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+
+statement ok
+DROP INDEX IF EXISTS n
+
+statement ok
+CREATE TYPE s.mood AS (x int); CREATE INDEX n ON t (i) WHERE r = 's.mood'::regtype
+
+query
+SELECT pg_describe_object(classid, objid, objsubid) AS object, pg_describe_object(refclassid, refobjid, refobjsubid) AS uses, deptype FROM pg_depend WHERE refobjid IN ('s.mood'::regtype, 's.mood[]'::regtype) AND classid <> 'pg_type'::regclass ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+composite type s.mood | type s.mood | i
+index n | type s.mood | n
+
+statement error 2BP01 cannot drop type s.mood because other objects depend on it
+DROP TYPE s.mood
+
+statement error 0A000 cannot alter type "mood" because index n uses it
+ALTER TYPE s.mood ALTER ATTRIBUTE x TYPE bigint
+
+statement ok
+ALTER TYPE s.mood RENAME TO temper
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+CREATE INDEX n ON public.t USING btree (i) WHERE ((r)::oid = ('s.temper'::regtype)::oid)
+
+statement ok
+ALTER TYPE s.temper SET SCHEMA s2; CREATE TYPE s.temper AS (y int)
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+CREATE INDEX n ON public.t USING btree (i) WHERE ((r)::oid = ('s2.temper'::regtype)::oid)
+
+statement ok
+ALTER SCHEMA s2 RENAME TO s3
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+CREATE INDEX n ON public.t USING btree (i) WHERE ((r)::oid = ('s3.temper'::regtype)::oid)
+
+statement ok
+ALTER SCHEMA s3 RENAME TO s2; DROP TYPE s.temper; DROP TYPE s2.temper CASCADE
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+
+statement ok
+DROP INDEX IF EXISTS n
+
+statement ok
+CREATE TYPE s.mood AS (x int); CREATE STATISTICS n ON (r = 's.mood'::regtype), i FROM t
+
+query
+SELECT pg_describe_object(classid, objid, objsubid) AS object, pg_describe_object(refclassid, refobjid, refobjsubid) AS uses, deptype FROM pg_depend WHERE refobjid IN ('s.mood'::regtype, 's.mood[]'::regtype) AND classid <> 'pg_type'::regclass ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+composite type s.mood | type s.mood | i
+statistics object n | type s.mood | n
+
+statement error 2BP01 cannot drop type s.mood because other objects depend on it
+DROP TYPE s.mood
+
+statement error 0A000 cannot alter type "mood" because statistics object n uses it
+ALTER TYPE s.mood ALTER ATTRIBUTE x TYPE bigint
+
+statement ok
+ALTER TYPE s.mood RENAME TO temper
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+{"((r)::oid = ('s.temper'::regtype)::oid)"}
+
+statement ok
+ALTER TYPE s.temper SET SCHEMA s2; CREATE TYPE s.temper AS (y int)
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+{"((r)::oid = ('s2.temper'::regtype)::oid)"}
+
+statement ok
+ALTER SCHEMA s2 RENAME TO s3
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+{"((r)::oid = ('s3.temper'::regtype)::oid)"}
+
+statement ok
+ALTER SCHEMA s3 RENAME TO s2; DROP TYPE s.temper; DROP TYPE s2.temper CASCADE
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+
+statement ok
+DROP STATISTICS IF EXISTS n
+
+statement ok
+CREATE TYPE s.mood AS (x int); CREATE POLICY n ON t USING (r = 's.mood'::regtype)
+
+query
+SELECT pg_describe_object(classid, objid, objsubid) AS object, pg_describe_object(refclassid, refobjid, refobjsubid) AS uses, deptype FROM pg_depend WHERE refobjid IN ('s.mood'::regtype, 's.mood[]'::regtype) AND classid <> 'pg_type'::regclass ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+composite type s.mood | type s.mood | i
+policy n on table t | type s.mood | n
+
+statement error 2BP01 cannot drop type s.mood because other objects depend on it
+DROP TYPE s.mood
+
+statement error 0A000 cannot alter type "mood" because policy n on table t uses it
+ALTER TYPE s.mood ALTER ATTRIBUTE x TYPE bigint
+
+statement ok
+ALTER TYPE s.mood RENAME TO temper
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+((r)::oid = ('s.temper'::regtype)::oid)
+
+statement ok
+ALTER TYPE s.temper SET SCHEMA s2; CREATE TYPE s.temper AS (y int)
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+((r)::oid = ('s2.temper'::regtype)::oid)
+
+statement ok
+ALTER SCHEMA s2 RENAME TO s3
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+((r)::oid = ('s3.temper'::regtype)::oid)
+
+statement ok
+ALTER SCHEMA s3 RENAME TO s2; DROP TYPE s.temper; DROP TYPE s2.temper CASCADE
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+
+statement ok
+DROP POLICY IF EXISTS n ON t
+
+statement ok
+CREATE TYPE s.mood AS (x int); CREATE TRIGGER n BEFORE INSERT ON t FOR EACH ROW WHEN (NEW.r = 's.mood'::regtype) EXECUTE FUNCTION tf()
+
+query
+SELECT pg_describe_object(classid, objid, objsubid) AS object, pg_describe_object(refclassid, refobjid, refobjsubid) AS uses, deptype FROM pg_depend WHERE refobjid IN ('s.mood'::regtype, 's.mood[]'::regtype) AND classid <> 'pg_type'::regclass ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+composite type s.mood | type s.mood | i
+trigger n on table t | type s.mood | n
+
+statement error 2BP01 cannot drop type s.mood because other objects depend on it
+DROP TYPE s.mood
+
+statement error 0A000 cannot alter type "mood" because trigger n on table t uses it
+ALTER TYPE s.mood ALTER ATTRIBUTE x TYPE bigint
+
+statement ok
+ALTER TYPE s.mood RENAME TO temper
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+CREATE TRIGGER n BEFORE INSERT ON public.t FOR EACH ROW WHEN (((new.r)::oid = ('s.temper'::regtype)::oid)) EXECUTE FUNCTION tf()
+
+statement ok
+ALTER TYPE s.temper SET SCHEMA s2; CREATE TYPE s.temper AS (y int)
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+CREATE TRIGGER n BEFORE INSERT ON public.t FOR EACH ROW WHEN (((new.r)::oid = ('s2.temper'::regtype)::oid)) EXECUTE FUNCTION tf()
+
+statement ok
+ALTER SCHEMA s2 RENAME TO s3
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+CREATE TRIGGER n BEFORE INSERT ON public.t FOR EACH ROW WHEN (((new.r)::oid = ('s3.temper'::regtype)::oid)) EXECUTE FUNCTION tf()
+
+statement ok
+ALTER SCHEMA s3 RENAME TO s2; DROP TYPE s.temper; DROP TYPE s2.temper CASCADE
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+
+statement ok
+DROP TRIGGER IF EXISTS n ON t
+
+statement ok
+CREATE TYPE s.mood AS (x int); CREATE DOMAIN n AS regtype DEFAULT 's.mood'
+
+query
+SELECT pg_describe_object(classid, objid, objsubid) AS object, pg_describe_object(refclassid, refobjid, refobjsubid) AS uses, deptype FROM pg_depend WHERE refobjid IN ('s.mood'::regtype, 's.mood[]'::regtype) AND classid <> 'pg_type'::regclass ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+composite type s.mood | type s.mood | i
+
+statement error 2BP01 cannot drop type s.mood because other objects depend on it
+DROP TYPE s.mood
+
+statement error 0A000 cannot alter type "mood" because type n uses it
+ALTER TYPE s.mood ALTER ATTRIBUTE x TYPE bigint
+
+statement ok
+ALTER TYPE s.mood RENAME TO temper
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+'s.mood'::regtype
+
+statement ok
+ALTER TYPE s.temper SET SCHEMA s2; CREATE TYPE s.temper AS (y int)
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+'s.mood'::regtype
+
+statement ok
+ALTER SCHEMA s2 RENAME TO s3
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+'s.mood'::regtype
+
+statement ok
+ALTER SCHEMA s3 RENAME TO s2; DROP TYPE s.temper; DROP TYPE s2.temper CASCADE
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+
+statement ok
+DROP DOMAIN IF EXISTS n
+
+statement ok
+CREATE TYPE s.mood AS (x int); CREATE DOMAIN n AS regtype CONSTRAINT nc CHECK (VALUE <> 's.mood'::regtype)
+
+query
+SELECT pg_describe_object(classid, objid, objsubid) AS object, pg_describe_object(refclassid, refobjid, refobjsubid) AS uses, deptype FROM pg_depend WHERE refobjid IN ('s.mood'::regtype, 's.mood[]'::regtype) AND classid <> 'pg_type'::regclass ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+composite type s.mood | type s.mood | i
+constraint nc | type s.mood | n
+
+statement error 2BP01 cannot drop type s.mood because other objects depend on it
+DROP TYPE s.mood
+
+statement error 0A000 cannot alter type "mood" because constraint nc uses it
+ALTER TYPE s.mood ALTER ATTRIBUTE x TYPE bigint
+
+statement ok
+ALTER TYPE s.mood RENAME TO temper
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+CHECK (((VALUE)::oid <> ('s.temper'::regtype)::oid))
+
+statement ok
+ALTER TYPE s.temper SET SCHEMA s2; CREATE TYPE s.temper AS (y int)
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+CHECK (((VALUE)::oid <> ('s2.temper'::regtype)::oid))
+
+statement ok
+ALTER SCHEMA s2 RENAME TO s3
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+CHECK (((VALUE)::oid <> ('s3.temper'::regtype)::oid))
+
+statement ok
+ALTER SCHEMA s3 RENAME TO s2; DROP TYPE s.temper; DROP TYPE s2.temper CASCADE
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+
+statement ok
+DROP DOMAIN IF EXISTS n
+
+statement ok
+CREATE TYPE s.mood AS (x int); CREATE FUNCTION n(r regtype DEFAULT 's.mood') RETURNS regtype LANGUAGE sql AS 'SELECT r'
+
+query
+SELECT pg_describe_object(classid, objid, objsubid) AS object, pg_describe_object(refclassid, refobjid, refobjsubid) AS uses, deptype FROM pg_depend WHERE refobjid IN ('s.mood'::regtype, 's.mood[]'::regtype) AND classid <> 'pg_type'::regclass ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+composite type s.mood | type s.mood | i
+function n(regtype) | type s.mood | n
+
+statement error 2BP01 cannot drop type s.mood because other objects depend on it
+DROP TYPE s.mood
+
+statement error 0A000 cannot alter type "mood" because function n(regtype) uses it
+ALTER TYPE s.mood ALTER ATTRIBUTE x TYPE bigint
+
+statement ok
+ALTER TYPE s.mood RENAME TO temper
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+r regtype DEFAULT 's.temper'::regtype
+
+statement ok
+ALTER TYPE s.temper SET SCHEMA s2; CREATE TYPE s.temper AS (y int)
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+r regtype DEFAULT 's2.temper'::regtype
+
+statement ok
+ALTER SCHEMA s2 RENAME TO s3
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+r regtype DEFAULT 's3.temper'::regtype
+
+statement ok
+ALTER SCHEMA s3 RENAME TO s2; DROP TYPE s.temper; DROP TYPE s2.temper CASCADE
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+
+statement ok
+DROP FUNCTION IF EXISTS n
+
+statement ok
+CREATE TYPE s.mood AS (x int); CREATE FUNCTION n() RETURNS regtype LANGUAGE sql RETURN 's.mood'::regtype
+
+query
+SELECT pg_describe_object(classid, objid, objsubid) AS object, pg_describe_object(refclassid, refobjid, refobjsubid) AS uses, deptype FROM pg_depend WHERE refobjid IN ('s.mood'::regtype, 's.mood[]'::regtype) AND classid <> 'pg_type'::regclass ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+composite type s.mood | type s.mood | i
+function n() | type s.mood | n
+
+statement error 2BP01 cannot drop type s.mood because other objects depend on it
+DROP TYPE s.mood
+
+statement error 0A000 cannot alter type "mood" because function n() uses it
+ALTER TYPE s.mood ALTER ATTRIBUTE x TYPE bigint
+
+statement ok
+ALTER TYPE s.mood RENAME TO temper
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+RETURN 's.temper'::regtype
+
+statement ok
+ALTER TYPE s.temper SET SCHEMA s2; CREATE TYPE s.temper AS (y int)
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+RETURN 's2.temper'::regtype
+
+statement ok
+ALTER SCHEMA s2 RENAME TO s3
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+RETURN 's3.temper'::regtype
+
+statement ok
+ALTER SCHEMA s3 RENAME TO s2; DROP TYPE s.temper; DROP TYPE s2.temper CASCADE
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+
+statement ok
+DROP FUNCTION IF EXISTS n
+
+statement ok
+CREATE TYPE s.mood AS (x int); CREATE FUNCTION n() RETURNS regtype LANGUAGE sql BEGIN ATOMIC SELECT 's.mood'::regtype; END
+
+query
+SELECT pg_describe_object(classid, objid, objsubid) AS object, pg_describe_object(refclassid, refobjid, refobjsubid) AS uses, deptype FROM pg_depend WHERE refobjid IN ('s.mood'::regtype, 's.mood[]'::regtype) AND classid <> 'pg_type'::regclass ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+composite type s.mood | type s.mood | i
+function n() | type s.mood | n
+
+statement error 2BP01 cannot drop type s.mood because other objects depend on it
+DROP TYPE s.mood
+
+statement error 0A000 cannot alter type "mood" because function n() uses it
+ALTER TYPE s.mood ALTER ATTRIBUTE x TYPE bigint
+
+statement ok
+ALTER TYPE s.mood RENAME TO temper
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+BEGIN ATOMIC\n SELECT 's.temper'::regtype AS regtype;\nEND
+
+statement ok
+ALTER TYPE s.temper SET SCHEMA s2; CREATE TYPE s.temper AS (y int)
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+BEGIN ATOMIC\n SELECT 's2.temper'::regtype AS regtype;\nEND
+
+statement ok
+ALTER SCHEMA s2 RENAME TO s3
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+BEGIN ATOMIC\n SELECT 's3.temper'::regtype AS regtype;\nEND
+
+statement ok
+ALTER SCHEMA s3 RENAME TO s2; DROP TYPE s.temper; DROP TYPE s2.temper CASCADE
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+
+statement ok
+DROP FUNCTION IF EXISTS n
+
+statement ok
+CREATE TYPE s.mood AS (x int); CREATE VIEW n AS SELECT 's.mood'::regtype AS r
+
+query
+SELECT pg_describe_object(classid, objid, objsubid) AS object, pg_describe_object(refclassid, refobjid, refobjsubid) AS uses, deptype FROM pg_depend WHERE refobjid IN ('s.mood'::regtype, 's.mood[]'::regtype) AND classid <> 'pg_type'::regclass ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+composite type s.mood | type s.mood | i
+rule _RETURN on view n | type s.mood | n
+
+statement error 2BP01 cannot drop type s.mood because other objects depend on it
+DROP TYPE s.mood
+
+statement error 0A000 cannot alter type "mood" because rule _RETURN on view n uses it
+ALTER TYPE s.mood ALTER ATTRIBUTE x TYPE bigint
+
+statement ok
+ALTER TYPE s.mood RENAME TO temper
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+ SELECT 's.temper'::regtype AS r;
+
+statement ok
+ALTER TYPE s.temper SET SCHEMA s2; CREATE TYPE s.temper AS (y int)
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+ SELECT 's2.temper'::regtype AS r;
+
+statement ok
+ALTER SCHEMA s2 RENAME TO s3
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+ SELECT 's3.temper'::regtype AS r;
+
+statement ok
+ALTER SCHEMA s3 RENAME TO s2; DROP TYPE s.temper; DROP TYPE s2.temper CASCADE
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+
+statement ok
+DROP VIEW IF EXISTS n
+
+statement ok
+CREATE TYPE s.mood AS (x int); CREATE VIEW n AS SELECT 's.mood[]'::regtype AS r
+
+query
+SELECT pg_describe_object(classid, objid, objsubid) AS object, pg_describe_object(refclassid, refobjid, refobjsubid) AS uses, deptype FROM pg_depend WHERE refobjid IN ('s.mood'::regtype, 's.mood[]'::regtype) AND classid <> 'pg_type'::regclass ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+composite type s.mood | type s.mood | i
+rule _RETURN on view n | type s.mood[] | n
+
+statement error 2BP01 cannot drop type s.mood because other objects depend on it
+DROP TYPE s.mood
+
+statement error 0A000 cannot alter type "mood" because rule _RETURN on view n uses it
+ALTER TYPE s.mood ALTER ATTRIBUTE x TYPE bigint
+
+statement ok
+ALTER TYPE s.mood RENAME TO temper
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+ SELECT 's.temper[]'::regtype AS r;
+
+statement ok
+ALTER TYPE s.temper SET SCHEMA s2; CREATE TYPE s.temper AS (y int)
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+ SELECT 's2.temper[]'::regtype AS r;
+
+statement ok
+ALTER SCHEMA s2 RENAME TO s3
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+ SELECT 's3.temper[]'::regtype AS r;
+
+statement ok
+ALTER SCHEMA s3 RENAME TO s2; DROP TYPE s.temper; DROP TYPE s2.temper CASCADE
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+
+statement ok
+DROP VIEW IF EXISTS n
+
+# The row type of a table or view, and its array type
+
+statement ok
+CREATE TABLE s.mood (x int); CREATE TABLE n (i int, r regtype DEFAULT 's.mood')
+
+statement error 2BP01 cannot drop table s.mood because other objects depend on it
+DROP TABLE s.mood
+
+statement error 0A000 cannot alter table "mood" because default value for column r of table n uses its row type
+ALTER TABLE s.mood ALTER x TYPE bigint
+
+statement ok
+ALTER TABLE s.mood RENAME TO temper
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+'s.temper'::regtype
+
+statement ok
+DROP TABLE s.temper CASCADE
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+
+statement ok
+DROP TABLE n
+
+statement ok
+CREATE VIEW s.mood AS SELECT 1 AS x; CREATE TABLE n (i int, r regtype DEFAULT 's.mood')
+
+statement error 2BP01 cannot drop view s.mood because other objects depend on it
+DROP VIEW s.mood
+
+statement ok
+ALTER VIEW s.mood RENAME TO temper
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+'s.temper'::regtype
+
+statement ok
+DROP VIEW s.temper CASCADE
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+
+statement ok
+DROP TABLE n
+
+statement ok
+CREATE TABLE s.mood (x int); CREATE TABLE n (i int, r regtype DEFAULT 's.mood[]')
+
+statement error 2BP01 cannot drop table s.mood because other objects depend on it
+DROP TABLE s.mood
+
+statement error 0A000 cannot alter table "mood" because default value for column r of table n uses its row type
+ALTER TABLE s.mood ALTER x TYPE bigint
+
+statement ok
+ALTER TABLE s.mood RENAME TO temper
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+'s.temper[]'::regtype
+
+statement ok
+DROP TABLE s.temper CASCADE
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+
+statement ok
+DROP TABLE n
+
+statement ok
+CREATE VIEW s.mood AS SELECT 1 AS x; CREATE TABLE n (i int, r regtype DEFAULT 's.mood[]')
+
+statement error 2BP01 cannot drop view s.mood because other objects depend on it
+DROP VIEW s.mood
+
+statement ok
+ALTER VIEW s.mood RENAME TO temper
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+'s.temper[]'::regtype
+
+statement ok
+DROP VIEW s.temper CASCADE
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+
+statement ok
+DROP TABLE n
+
+# A type of an array constant is no dependency, but it is followed; a string that is no regtype is only a string
+
+statement ok
+CREATE TYPE s.mood AS (x int); CREATE TABLE n (r regtype[] DEFAULT '{s.mood}', x text DEFAULT 's.mood')
+
+query
+SELECT pg_describe_object(classid, objid, objsubid) AS object, pg_describe_object(refclassid, refobjid, refobjsubid) AS uses, deptype FROM pg_depend WHERE refobjid IN ('s.mood'::regtype, 's.mood[]'::regtype) AND classid <> 'pg_type'::regclass ORDER BY 1, 2
+----
+object:text | uses:text | deptype:char
+composite type s.mood | type s.mood | i
+
+statement ok
+ALTER TYPE s.mood RENAME TO temper
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef UNION ALL SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype IN ('c', 'x') AND conname LIKE 'n%' UNION ALL SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'i' UNION ALL SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'p' UNION ALL SELECT pg_get_statisticsobjdef_expressions(oid)::text FROM pg_statistic_ext UNION ALL SELECT pg_get_expr(polqual, polrelid) FROM pg_policy UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'n' UNION ALL SELECT typdefault FROM pg_type WHERE typname = 'n' AND typdefault IS NOT NULL UNION ALL SELECT concat(pg_get_function_arguments(oid), pg_get_function_sqlbody(oid)) FROM pg_proc WHERE proname = 'n' UNION ALL SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'n' AND relkind = 'v'
+----
+def:text
+'{s.temper}'::regtype[]
+'s.mood'::text
+
+statement ok
+DROP TYPE s.temper; DROP TABLE n
+
+# A constant kept as the column changes type, one merged with an inherited constraint, and an index found by its predicate
+
+statement ok
+CREATE TYPE s.mood AS (x int); CREATE TABLE n (i int, r regtype DEFAULT 's.mood', CONSTRAINT nc CHECK (r <> 's.mood'::regtype OR i > 0)); ALTER TABLE n ALTER r TYPE oid
+
+statement ok
+CREATE TABLE n1 (CONSTRAINT nc CHECK (r <> 's.mood'::regtype OR i > 0)) INHERITS (n); CREATE TABLE n2 (LIKE n INCLUDING ALL); ALTER TYPE s.mood RENAME TO temper
+
+query
+SELECT conrelid::regclass, coninhcount, pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'nc' ORDER BY 1
+----
+conrelid:regclass | coninhcount:int2 | pg_get_constraintdef:text
+n | 0 | CHECK (((r <> ('s.temper'::regtype)::oid) OR (i > 0)))
+n1 | 1 | CHECK (((r <> ('s.temper'::regtype)::oid) OR (i > 0)))
+n2 | 0 | CHECK (((r <> ('s.temper'::regtype)::oid) OR (i > 0)))
+
+query
+SELECT adrelid::regclass, pg_get_expr(adbin, adrelid) FROM pg_attrdef ORDER BY 1
+----
+adrelid:regclass | pg_get_expr:text
+n | 's.temper'::regtype
+n1 | 's.temper'::regtype
+n2 | 's.temper'::regtype
+
+statement error 2BP01 cannot drop type s.temper because other objects depend on it
+DROP TYPE s.temper
+
+statement ok
+DROP TABLE n, n1, n2
+
+statement ok
+CREATE UNIQUE INDEX n ON t (i) WHERE r = 's.temper'::regtype
+
+query
+INSERT INTO t VALUES (1, 's.temper') ON CONFLICT (i) WHERE r = 's.temper'::regtype DO NOTHING RETURNING i, r
+----
+i:int4 | r:regtype
+1 | s.temper
+
+query
+INSERT INTO t VALUES (1, 's.temper') ON CONFLICT (i) WHERE r = 's.temper'::regtype DO NOTHING RETURNING i, r
+----
+i:int4 | r:regtype
+
+statement ok
+DROP TYPE s.temper CASCADE
+
+statement error 42704 type "s.temper" does not exist
+INSERT INTO t VALUES (1, 's.temper') ON CONFLICT (i) WHERE r = 's.temper'::regtype DO NOTHING RETURNING i, r

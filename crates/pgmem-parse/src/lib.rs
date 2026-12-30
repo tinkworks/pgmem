@@ -15,10 +15,12 @@ mod catalogddl;
 mod copy;
 mod ddl;
 mod depth;
+mod dialect;
 mod dml;
 mod expr;
 mod extddl;
 mod funcddl;
+mod lexer;
 mod objddl;
 mod policy;
 mod positions;
@@ -28,17 +30,18 @@ mod roles;
 mod rules;
 mod search_cycle;
 mod sqljson;
+mod strings;
 mod tokens;
 mod typeddl;
 mod utility;
 
 pub use body::position_of_piece;
-use pgmem_ir::{IsolationLevel, ObjectName, ObjectType, Statement, TransactionStmt};
+use pgmem_ir::{ObjectName, ObjectType, Statement, TransactionStmt};
 use pgmem_types::{ErrorRef, SourceRefs, SqlError, SqlResult, code};
 use positions::Positions;
 use sqlparser::ast as sq;
 use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::parser::{Parser, ParserError};
+use sqlparser::parser::ParserError;
 use tokens::split_statements;
 pub use tokens::{token_sql, tokens_sql};
 
@@ -101,6 +104,40 @@ pub fn position_before_rewrite(original: &str, rewritten: &str, position: u32) -
 /// [`parse`], with (when `collect`) each statement's [`SourceRefs`]: where its column,
 /// relation, function, operator, type and literal references start in `sql`.
 fn parse_impl(sql: &str, collect: bool) -> SqlResult<Vec<(Statement, SourceRefs)>> {
+    let number = lexer::first_error(sql).filter(|e| e.number);
+    let number_error = |found: &lexer::LexError| {
+        let e = found.error(sql);
+        let e = match found.offset(sql) {
+            Some(o) => e.with_position(o.saturating_add(1)),
+            None => e,
+        };
+        scanner_error(sql, found.start, "0", e)
+    };
+    match (strings::normalize(sql), number) {
+        (Err(e), Some(n)) if n.start < e.start => Err(number_error(&n)),
+        (Err(e), _) => Err(scanner_error(sql, e.start, "''", e.error)),
+        (Ok(_), Some(n)) => Err(number_error(&n)),
+        (Ok(normalized), None) => parse_text(sql, normalized.as_deref().unwrap_or(sql), collect),
+    }
+}
+
+/// The error for `sql`, in which Postgres' scanner rejects the token at byte `start` with `e` (sqlparser reads
+/// `10s` as `10` and `s`). Postgres' parser takes one token after another, so a syntax error before
+/// that token comes first: the text up to it, with `valid` in its place, has the same one.
+fn scanner_error(sql: &str, start: usize, valid: &str, e: SqlError) -> SqlError {
+    let before = sql.get(..start).unwrap_or_default();
+    if let Err(earlier) = parse_impl(&format!("{before}{valid}"), false)
+        && earlier.message.starts_with("syntax error at or near")
+        && earlier.position().is_some_and(|p| e.position().is_some_and(|q| p < q))
+    {
+        return earlier;
+    }
+    e
+}
+
+/// [`parse_impl`] of a text Postgres' scanner accepts: `sent`, which reads as `sql`
+/// ([`strings::normalize`]).
+fn parse_text(sent: &str, sql: &str, collect: bool) -> SqlResult<Vec<(Statement, SourceRefs)>> {
     let original = sql;
     search_cycle::clear();
     FK_SET_COLUMNS.with(|c| c.borrow_mut().clear());
@@ -168,15 +205,19 @@ fn parse_impl(sql: &str, collect: bool) -> SqlResult<Vec<(Statement, SourceRefs)
             let mut lowered = Vec::with_capacity(stmts.len());
             for p in stmts {
                 REFS.with(|r| *r.borrow_mut() = collect.then(Vec::new));
-                QUIET.with(|q| q.set(0));
+                // A statement whose lowering panicked on this thread may have left these set.
+                QUIET.set(0);
+                AGG_DEPTH.set(0);
+                CLAUSES.with(|c| c.borrow_mut().clear());
+                rules::clear();
                 PLACED_REFS.with(|r| r.borrow_mut().clear());
                 let stmt = lower_parsed(p);
                 let refs = REFS.with(|r| r.borrow_mut().take()).unwrap_or_default();
                 let mut stmt = stmt?;
                 // PREPARE and DECLARE remember the query string they came from, as Postgres does.
                 match &mut stmt {
-                    Statement::Prepare(p) => original.clone_into(&mut p.text),
-                    Statement::DeclareCursor(d) => original.clone_into(&mut d.text),
+                    Statement::Prepare(p) => sent.clone_into(&mut p.text),
+                    Statement::DeclareCursor(d) => sent.clone_into(&mut d.text),
                     _ => {}
                 }
                 let mut refs: Vec<(ErrorRef, u32)> = refs.into_iter().filter_map(|(r, at)| Some((r, position_in_parsed(at)?))).collect();
@@ -361,6 +402,22 @@ pub(crate) fn token_before_failing(at: sqlparser::tokenizer::Location) -> Option
     with_tokens(|tokens| {
         let here = tokens.partition_point(|t| starts_before(t, at));
         tokens.get(here.checked_sub(1)?).map(|t| t.span.start)
+    })
+}
+
+/// Where the last `word` (any case, unquoted) before `at` starts.
+pub(crate) fn word_before(word: &str, at: sqlparser::tokenizer::Location) -> Option<sqlparser::tokenizer::Location> {
+    use sqlparser::tokenizer::Token;
+    if !collecting() || at.line == 0 {
+        return None;
+    }
+    with_tokens(|tokens| {
+        tokens
+            .iter()
+            .take_while(|t| (t.span.start.line, t.span.start.column) < (at.line, at.column))
+            .filter(|t| matches!(&t.token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word)))
+            .last()
+            .map(|t| t.span.start)
     })
 }
 
@@ -693,6 +750,64 @@ fn rewrite_like(sql: &str) -> Option<String> {
     Some(tokens.iter().enumerate().filter(|(i, _)| !drop[*i]).map(|(i, t)| replace.remove(&i).unwrap_or_else(|| token_sql(t))).collect())
 }
 
+/// The first part of the name [`rewrite_typed_table`] gives the type of a typed table.
+pub(crate) const OF_TYPE_MARKER: &str = "__pgmem_of_type";
+
+/// `CREATE TABLE t OF type [(options)]` → `CREATE TABLE t PARTITION OF "__pgmem_of_type".type
+/// [(options)] DEFAULT`: sqlparser has no typed tables, and gram.y has the same options for both.
+fn rewrite_typed_table(
+    tokens: &Tokens,
+    sig: &[usize],
+    k: usize,
+    replace: &mut [Option<&str>],
+    insert_after: &mut std::collections::HashMap<usize, String>,
+) {
+    use sqlparser::tokenizer::Token;
+    let created = (1..=3).any(|o| k >= o && is_word(tokens, sig, k - o, "CREATE"));
+    if !is_word(tokens, sig, k, "TABLE") || !created {
+        return;
+    }
+    // The token after the name starting at token `n`.
+    let after_name = |mut n: usize| {
+        while sig.get(n + 1).is_some_and(|&j| tokens[j] == Token::Period) {
+            n += 2;
+        }
+        n + 1
+    };
+    let mut name = k + 1;
+    if is_word(tokens, sig, name, "IF") && is_word(tokens, sig, name + 1, "NOT") && is_word(tokens, sig, name + 2, "EXISTS") {
+        name += 3;
+    }
+    let of = after_name(name);
+    if !is_word(tokens, sig, of, "OF") || !sig.get(of + 1).is_some_and(|&j| matches!(tokens[j], Token::Word(_))) {
+        return;
+    }
+    let mut end = after_name(of + 1);
+    if sig.get(end).is_some_and(|&j| tokens[j] == Token::LParen) {
+        let Some(close) = matching_paren(tokens, sig, end) else { return };
+        // The list of options is not empty.
+        if close == end + 1 {
+            return;
+        }
+        end = close + 1;
+    }
+    let Some(&last) = sig.get(end - 1) else { return };
+    replace[sig[of]] = Some("PARTITION OF \"__pgmem_of_type\".");
+    insert_after.entry(last).or_default().push_str(" DEFAULT");
+}
+
+/// [`rewrite_typed_table`] at every token.
+fn rewrite_typed_tables(
+    tokens: &Tokens,
+    sig: &[usize],
+    replace: &mut [Option<&str>],
+    insert_after: &mut std::collections::HashMap<usize, String>,
+) {
+    for k in 0..sig.len() {
+        rewrite_typed_table(tokens, sig, k, replace, insert_after);
+    }
+}
+
 /// Whether the key over `columns` was written `WITHOUT OVERLAPS` (the record is consumed).
 pub(crate) fn take_temporal_key(columns: &[String]) -> bool {
     TEMPORAL_KEYS.with(|t| {
@@ -987,10 +1102,17 @@ fn lower_parsed(p: Parsed) -> SqlResult<Statement> {
         Parsed::CatalogDdl(s) => Ok(*s),
         Parsed::ExtDdl(e) => extddl::lower(*e),
         Parsed::Utility(u) => utility::lower(*u),
-        Parsed::Schema(s, elements) => {
+        Parsed::Schema(s, elements, at) => {
             let sq::Statement::CreateSchema { schema_name, if_not_exists, .. } = *s else {
                 return Err(SqlError::internal("schema elements without CREATE SCHEMA"));
             };
+            if if_not_exists && !elements.is_empty() {
+                let e = SqlError::feature_not_supported("CREATE SCHEMA IF NOT EXISTS cannot include schema elements");
+                return Err(match position_in_parsed(at) {
+                    Some(p) => e.with_position(p),
+                    None => e,
+                });
+            }
             let elements = elements.into_iter().map(lower_parsed).collect::<SqlResult<Vec<_>>>()?;
             lower_create_schema(schema_name, if_not_exists, elements)
         }
@@ -1022,7 +1144,7 @@ pub(crate) const NO_KEY_UPDATE_MARKER: &str = "__pgmem_lock_no_key_update";
 pub(crate) const KEY_SHARE_MARKER: &str = "__pgmem_lock_key_share";
 
 /// `WHERE CURRENT OF c` is rewritten to `WHERE __pgmem_current_of('c', ctid, tableoid)`.
-pub(crate) const CURRENT_OF_FN: &str = "__pgmem_current_of";
+pub const CURRENT_OF_FN: &str = "__pgmem_current_of";
 
 /// `SEARCH BREADTH FIRST`'s depth: field 0 of the search record.
 pub(crate) const SEARCH_DEPTH_FN: &str = "__pgmem_search_depth";
@@ -1040,16 +1162,15 @@ enum Parsed {
     CatalogDdl(Box<Statement>),
     ExtDdl(Box<extddl::ExtDdl>),
     Utility(Box<utility::Utility>),
-    /// `CREATE SCHEMA ...` followed by its schema elements.
-    Schema(Box<sq::Statement>, Vec<Parsed>),
+    /// `CREATE SCHEMA ...` followed by its schema elements, and where they start.
+    Schema(Box<sq::Statement>, Vec<Parsed>, sqlparser::tokenizer::Location),
 }
 
 /// `Parser::parse_statements`, with the statements sqlparser models incompletely (domains,
 /// `ALTER TYPE`) parsed by [`typeddl`].
 fn parse_statements(sql: &str) -> Result<Vec<Parsed>, ParserError> {
     use sqlparser::tokenizer::Token;
-    let dialect = PostgreSqlDialect {};
-    let mut p = Parser::new(&dialect).try_with_sql(sql)?;
+    let mut p = depth::parser().try_with_sql(sql)?;
     let parsed = (|| -> Result<Vec<Parsed>, ParserError> {
         let mut out = Vec::new();
         let mut expecting_delimiter = false;
@@ -1105,15 +1226,26 @@ fn parse_statements(sql: &str) -> Result<Vec<Parsed>, ParserError> {
                     if matches!(stmt, sq::Statement::CreateSchema { .. }) {
                         // Schema elements follow without a delimiter (CREATE TABLE/VIEW/INDEX/
                         // SEQUENCE/TRIGGER, GRANT).
+                        let at = p.peek_token().span.start;
                         let mut elements = Vec::new();
                         while matches!(&p.peek_token().token, Token::Word(w) if w.value.eq_ignore_ascii_case("CREATE") || w.value.eq_ignore_ascii_case("GRANT"))
                         {
+                            if matches!(&p.peek_token().token, Token::Word(w) if w.value.eq_ignore_ascii_case("GRANT")) {
+                                elements.push(Parsed::Role(Box::new(roles::schema_element(&mut p)?)));
+                                continue;
+                            }
+                            if funcddl::at_create_trigger(&p)
+                                && let Some(t) = funcddl::try_parse(&mut p)?
+                            {
+                                elements.push(Parsed::FuncDdl(Box::new(t)));
+                                continue;
+                            }
                             match typeddl::try_parse(&mut p)? {
                                 Some(t) => elements.push(Parsed::TypeDdl(Box::new(t))),
                                 None => elements.push(Parsed::Sql(Box::new(p.parse_statement()?))),
                             }
                         }
-                        out.push(Parsed::Schema(Box::new(stmt), elements));
+                        out.push(Parsed::Schema(Box::new(stmt), elements, at));
                     } else {
                         out.push(Parsed::Sql(Box::new(stmt)));
                     }
@@ -1167,6 +1299,34 @@ fn matching_paren(tokens: &[sqlparser::tokenizer::Token], sig: &[usize], k: usiz
         }
     }
     None
+}
+
+/// `ROLLUP ((a)::text, b)` → `ROLLUP (((a)::text), b)`, also for CUBE and GROUPING SETS: sqlparser
+/// takes a parenthesis that starts an element for the parentheses around all of it.
+fn rewrite_grouping_elements(tokens: &Tokens, sig: &[usize], k: usize, insert_after: &mut std::collections::HashMap<usize, String>) {
+    use sqlparser::tokenizer::Token;
+    let word = |k: usize, w: &str| {
+        sig.get(k).is_some_and(|&j| matches!(&tokens[j], Token::Word(x) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case(w)))
+    };
+    let is = |k: usize, t: &Token| sig.get(k).is_some_and(|&j| tokens[j] == *t);
+    let list = word(k, "ROLLUP") || word(k, "CUBE") || (word(k, "SETS") && k > 0 && word(k - 1, "GROUPING"));
+    if !list || !is(k + 1, &Token::LParen) {
+        return;
+    }
+    let Some(close) = matching_paren(tokens, sig, k + 1) else { return };
+    let mut start = k + 2;
+    while start < close {
+        let mut end = start;
+        while end < close && !is(end, &Token::Comma) {
+            end = if is(end, &Token::LParen) { matching_paren(tokens, sig, end).unwrap_or(close) } else { end } + 1;
+        }
+        if is(start, &Token::LParen) && matching_paren(tokens, sig, start).is_some_and(|c| c + 1 < end) {
+            insert_after.entry(sig[start - 1]).or_default().push('(');
+            // Before what an element inside this one, which ends here too, has added.
+            insert_after.entry(sig[end - 1]).or_default().insert(0, ')');
+        }
+        start = end + 1;
+    }
 }
 
 type Tokens = [sqlparser::tokenizer::Token];
@@ -1968,6 +2128,7 @@ fn rewrite_unsupported(sql: &str) -> Option<String> {
         if rewrite_returning_with(&tokens, &sig, k, &mut drop, &mut insert_after) || rewrite_search_cycle(&tokens, &sig, k, &mut drop) {
             continue;
         }
+        rewrite_grouping_elements(&tokens, &sig, k, &mut insert_after);
         rewrite_operator_any(&tokens, &sig, k, &mut drop);
         rewrite_whole_row(&tokens, &sig, k, &mut replace);
         rewrite_frame_exclude(&tokens, &sig, k, &mut drop, &mut insert_after);
@@ -2060,6 +2221,7 @@ fn rewrite_unsupported(sql: &str) -> Option<String> {
         }
     }
     rewrite_not_null_constraints(&tokens, &sig, &mut drop, &mut replace, &mut insert_after);
+    rewrite_typed_tables(&tokens, &sig, &mut replace, &mut insert_after);
     if !drop.contains(&true) && replace.iter().all(Option::is_none) && insert_after.is_empty() {
         return assigned;
     }
@@ -2400,11 +2562,15 @@ fn fallback_statement(sql: &str) -> Option<Statement> {
     let first = *words.first()?;
     let second = words.get(1).copied().unwrap_or("");
     let tag = match (first, second) {
+        // Parsed in full: an error is one.
+        ("SET", "TRANSACTION") => return None,
+        ("SET", "LOCAL" | "SESSION") if words.get(2) == Some(&"TRANSACTION") => return None,
+        ("SET", "SESSION") if words.get(2) == Some(&"CHARACTERISTICS") => return None,
         ("SET", _) => "SET",
         ("RESET", _) => "RESET",
         ("DISCARD", "ALL") => "DISCARD ALL",
         ("DISCARD", _) => "DISCARD",
-        ("COMMENT", "ON") => "COMMENT",
+        ("COMMENT", "ON") if upper.ends_with(['\'', '$']) || words.last() == Some(&"NULL") => "COMMENT",
         ("CREATE", "EXTENSION") => "CREATE EXTENSION",
         ("DROP", "EXTENSION") => "DROP EXTENSION",
         ("ANALYZE" | "ANALYSE", _) => "ANALYZE",
@@ -2422,7 +2588,7 @@ fn fallback_statement(sql: &str) -> Option<Statement> {
 fn map_parser_error(err: &ParserError, sql: &str, positions: &Positions, failed_at: Option<usize>) -> SqlError {
     let text = err.to_string();
     if let ParserError::RecursionLimitExceeded = err {
-        return SqlError::new("54001", "stack depth limit exceeded");
+        return pgmem_types::stack::depth_error();
     }
     if let Some(e) = lexer_error(&text, sql, positions) {
         return e;
@@ -2441,9 +2607,19 @@ fn map_parser_error(err: &ParserError, sql: &str, positions: &Positions, failed_
         return SqlError::syntax(format!("syntax error at or near \"{word}\""));
     }
     // `CHECK (...) DEFERRABLE` as a column constraint.
-    if text.contains("found: DEFERRABLE") || text.contains("found: INITIALLY") {
+    if (text.contains("found: DEFERRABLE") || text.contains("found: INITIALLY")) && !text.contains("Expected: EXECUTE") {
         let what = if text.contains("found: DEFERRABLE") { "DEFERRABLE" } else { "INITIALLY" };
         return SqlError::syntax(format!("misplaced {what} clause"));
+    }
+    let wants_name = text.contains("Expected: identifier, found: ");
+    if (wants_name || text.contains("Expected: FROM, found: "))
+        && let Some((token, at)) = after_delete(sql, error_location(&text), wants_name)
+    {
+        let e = SqlError::syntax(format!("syntax error at or near \"{token}\""));
+        return match positions.at(at) {
+            Some(p) => e.with_position(p),
+            None => e,
+        };
     }
     if let Some(e) = grammar_error(sql, error_location(&text), positions) {
         return e;
@@ -2541,7 +2717,6 @@ fn grammar_error(sql: &str, reported: Option<sqlparser::tokenizer::Location>, po
                         && !before(&["WITHIN", "CREATE", "ALTER", "DROP", "TO", "FROM", "EXCLUDE"])
                         && !tokens.get(next).is_some_and(|t| t.token == Token::LParen)
                 }
-                "DELETE" => (k == 0 || tokens[k - 1].token == Token::SemiColon) && !word(next, "FROM"),
                 _ => false,
             },
             _ => false,
@@ -2552,6 +2727,11 @@ fn grammar_error(sql: &str, reported: Option<sqlparser::tokenizer::Location>, po
             Token::RParen => drop(open.pop()),
             _ if word(k, "END") && open.last().is_some_and(|o| word(*o, "CASE")) => drop(open.pop()),
             _ => {}
+        }
+        // `t.(`: nothing opens after a period.
+        if t.token == Token::LParen && k.checked_sub(1).is_some_and(|p| tokens[p].token == Token::Period) {
+            failed = Some(k);
+            break;
         }
         if bad {
             failed = Some(next);
@@ -2582,6 +2762,64 @@ fn grammar_error(sql: &str, reported: Option<sqlparser::tokenizer::Location>, po
 /// Whether token `k` is a part of a qualified name after its first.
 fn before_dot(tokens: &[sqlparser::tokenizer::TokenWithSpan], k: usize) -> bool {
     k.checked_sub(1).is_some_and(|p| tokens[p].token == sqlparser::tokenizer::Token::Period)
+}
+
+/// The token after `DELETE`, where Postgres expects `FROM`, and where it starts, when sqlparser
+/// read a list of names there (MySQL's `DELETE t, u FROM ...`; a string is a name too) and failed at the
+/// token after it or, as in `DELETE t.*`, after one of its periods and commas, at `failed` (`None`: the
+/// end of the text). `wants_name`: sqlparser wanted a name there. Unless a period or a comma comes before
+/// it, that is the name after `DELETE FROM` or a trigger's `DELETE ON`, and the error is where it says.
+fn after_delete(
+    sql: &str,
+    failed: Option<sqlparser::tokenizer::Location>,
+    wants_name: bool,
+) -> Option<(String, sqlparser::tokenizer::Location)> {
+    use sqlparser::tokenizer::{Token, Tokenizer};
+    let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize_with_location().ok()?;
+    let read: Vec<_> = tokens
+        .iter()
+        .filter(|t| !matches!(t.token, Token::Whitespace(_) | Token::EOF))
+        .take_while(|t| failed.is_none_or(|at| (t.span.start.line, t.span.start.column) < (at.line, at.column)))
+        .collect();
+    // Names and the periods and commas between them alternate, back to the keyword.
+    let mut first = read.len();
+    let in_list = matches!(read.last()?.token, Token::Period | Token::Comma);
+    if wants_name && !in_list {
+        return None;
+    }
+    if in_list {
+        first -= 1;
+    }
+    loop {
+        first = first.checked_sub(1)?;
+        if !matches!(read[first].token, Token::Word(_) | Token::SingleQuotedString(_)) {
+            return None;
+        }
+        let before = first.checked_sub(1)?;
+        match &read[before].token {
+            Token::Period | Token::Comma => first = before,
+            Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("DELETE") => {
+                // A list with commas follows other uses of DELETE too: `REFERENCES u ON DELETE CASCADE, 5`.
+                if in_list && !starts_statement(before.checked_sub(1).map(|k| &read[k].token)) {
+                    return None;
+                }
+                return Some((token_sql(&read[first].token), read[first].span.start));
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Whether a DELETE after the token `before` (`None`: at the start) is a statement, not a column, a
+/// privilege, or the event of a trigger, a rule or a foreign key.
+fn starts_statement(before: Option<&sqlparser::tokenizer::Token>) -> bool {
+    use sqlparser::tokenizer::Token;
+    const KEYWORDS: &[&str] = &["ALSO", "ANALYSE", "ANALYZE", "AS", "ATOMIC", "DO", "EXPLAIN", "INSTEAD", "VERBOSE"];
+    match before {
+        None | Some(Token::SemiColon | Token::LParen | Token::RParen) => true,
+        Some(Token::Word(w)) => w.quote_style.is_none() && KEYWORDS.iter().any(|k| w.value.eq_ignore_ascii_case(k)),
+        Some(_) => false,
+    }
 }
 
 /// Where the token `found` is, for a sqlparser error that does not say: the one at or just
@@ -2624,100 +2862,12 @@ fn lexer_error(text: &str, sql: &str, positions: &Positions) -> Option<SqlError>
     if !tokenizer_failure.iter().any(|f| text.contains(f)) {
         return None;
     }
-    let (what, start) = unterminated(sql)?;
-    let rest: String = sql.chars().skip(start).collect();
-    let e = SqlError::syntax(format!("{what} at or near \"{}\"", rest.trim_end()));
-    Some(match u32::try_from(start).ok().and_then(|o| positions.at_offset(o)) {
+    let found = lexer::first_error(sql)?;
+    let e = found.error(sql);
+    Some(match found.offset(sql).and_then(|o| positions.at_offset(o)) {
         Some(p) => e.with_position(p),
         None => e,
     })
-}
-
-/// The first construct in `sql` left open at the end of the text, as Postgres' scanner names
-/// it, and the character offset it opens at.
-fn unterminated(sql: &str) -> Option<(&'static str, usize)> {
-    let chars: Vec<char> = sql.chars().collect();
-    let ident = |c: char| c.is_alphanumeric() || c == '_' || !c.is_ascii();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        let prev_ident = i > 0 && ident(chars[i - 1]);
-        match c {
-            '-' if chars.get(i + 1) == Some(&'-') => {
-                while i < chars.len() && chars[i] != '\n' {
-                    i += 1;
-                }
-            }
-            '/' if chars.get(i + 1) == Some(&'*') => {
-                let start = i;
-                let mut depth = 0;
-                loop {
-                    match (chars.get(i), chars.get(i + 1)) {
-                        (Some('/'), Some('*')) => {
-                            depth += 1;
-                            i += 2;
-                        }
-                        (Some('*'), Some('/')) => {
-                            depth -= 1;
-                            i += 2;
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                        (Some(_), _) => i += 1,
-                        (None, _) => return Some(("unterminated /* comment", start)),
-                    }
-                }
-            }
-            '\'' | '"' => {
-                // A prefix (`E'..'`, `U&'..'`, `B'..'`, `X'..'`, `N'..'`) is part of the string.
-                let word_before = |n: usize| i >= n && !(i > n && ident(chars[i - n - 1]));
-                let (start, escapes) = if c == '\'' && word_before(1) && matches!(chars[i - 1], 'e' | 'E') {
-                    (i - 1, true)
-                } else if c == '\'' && word_before(1) && matches!(chars[i - 1], 'b' | 'B' | 'x' | 'X' | 'n' | 'N') {
-                    (i - 1, false)
-                } else if word_before(2) && chars[i - 1] == '&' && matches!(chars[i - 2], 'u' | 'U') {
-                    (i - 2, false)
-                } else {
-                    (i, false)
-                };
-                i += 1;
-                loop {
-                    match chars.get(i) {
-                        None => {
-                            return Some((if c == '"' { "unterminated quoted identifier" } else { "unterminated quoted string" }, start));
-                        }
-                        Some('\\') if escapes => i += 2,
-                        Some(q) if *q == c => {
-                            if chars.get(i + 1) == Some(&c) {
-                                i += 2;
-                            } else {
-                                break;
-                            }
-                        }
-                        Some(_) => i += 1,
-                    }
-                }
-            }
-            '$' if !prev_ident => {
-                // `$tag$ ... $tag$` (the tag may be empty); `$1` is a parameter.
-                let first_ok = chars.get(i + 1).is_some_and(|c| ident(*c) && !c.is_ascii_digit());
-                let tag_len = if first_ok { chars[i + 1..].iter().take_while(|c| ident(**c)).count() } else { 0 };
-                if chars.get(i + 1 + tag_len) == Some(&'$') {
-                    let tag: Vec<char> = chars[i..i + tag_len + 2].to_vec();
-                    let body = i + tag.len();
-                    let close = (body..chars.len()).find(|&j| chars[j..].starts_with(&tag[..]));
-                    match close {
-                        Some(j) => i = j + tag.len() - 1,
-                        None => return Some(("unterminated dollar-quoted string", i)),
-                    }
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
 }
 
 /// Postgres identifier folding: unquoted identifiers are lower-cased.
@@ -2832,8 +2982,8 @@ pub(crate) fn lower_statement(stmt: sq::Statement) -> SqlResult<Statement> {
         S::CreatePolicy(p) => policy::lower_create(p)?,
         S::AlterPolicy(p) => policy::lower_alter(p)?,
         S::DropPolicy(p) => policy::lower_drop(&p)?,
-        S::CreateSequence { name, if_not_exists, sequence_options, .. } => {
-            Statement::CreateSequence(Box::new(ddl::lower_create_sequence(&name, if_not_exists, &sequence_options)?))
+        S::CreateSequence { name, temporary, if_not_exists, sequence_options, .. } => {
+            Statement::CreateSequence(Box::new(ddl::lower_create_sequence(&name, temporary, if_not_exists, &sequence_options)?))
         }
         S::Drop { object_type, if_exists, names, cascade, .. } => {
             if object_type == sq::ObjectType::Database {
@@ -2886,10 +3036,6 @@ pub(crate) fn lower_statement(stmt: sq::Statement) -> SqlResult<Statement> {
             restart_identity: matches!(t.identity, Some(sq::TruncateIdentityOption::Restart)),
             cascade: matches!(t.cascade, Some(sq::CascadeOption::Cascade)),
         })),
-        S::StartTransaction { modes, .. } => {
-            let (isolation, read_only) = transaction_modes(&modes);
-            Statement::Transaction(TransactionStmt::Begin { isolation, read_only })
-        }
         S::Commit { chain, .. } => Statement::Transaction(TransactionStmt::Commit { chain }),
         S::Rollback { chain, savepoint } => match savepoint {
             Some(name) => Statement::Transaction(TransactionStmt::RollbackTo(ident(&name))),
@@ -3103,27 +3249,6 @@ fn explain_format(f: &str) -> pgmem_ir::ExplainFormat {
     }
 }
 
-fn transaction_modes(modes: &[sq::TransactionMode]) -> (Option<IsolationLevel>, Option<bool>) {
-    let mut isolation = None;
-    let mut read_only = None;
-    for m in modes {
-        match m {
-            sq::TransactionMode::IsolationLevel(level) => {
-                isolation = Some(match level {
-                    sq::TransactionIsolationLevel::ReadUncommitted => IsolationLevel::ReadUncommitted,
-                    sq::TransactionIsolationLevel::ReadCommitted => IsolationLevel::ReadCommitted,
-                    sq::TransactionIsolationLevel::RepeatableRead | sq::TransactionIsolationLevel::Snapshot => {
-                        IsolationLevel::RepeatableRead
-                    }
-                    sq::TransactionIsolationLevel::Serializable => IsolationLevel::Serializable,
-                });
-            }
-            sq::TransactionMode::AccessMode(mode) => read_only = Some(matches!(mode, sq::TransactionAccessMode::ReadOnly)),
-        }
-    }
-    (isolation, read_only)
-}
-
 /// The text form of a SET value: identifiers and strings by value, everything else as written.
 fn set_value(e: &sq::Expr) -> String {
     match e {
@@ -3181,32 +3306,8 @@ pub(crate) fn lower_set(set: sq::Set) -> SqlResult<Statement> {
         sq::Set::SetNames { charset_name, .. } => {
             Statement::Set { name: "client_encoding".into(), value: vec![ident(&charset_name)], local: false }
         }
-        // SET SESSION CHARACTERISTICS AS TRANSACTION sets the session defaults.
-        sq::Set::SetTransaction { modes, session: true, .. } => match transaction_modes(&modes) {
-            (Some(level), _) => Statement::Set {
-                name: "default_transaction_isolation".into(),
-                value: vec![
-                    match level {
-                        IsolationLevel::ReadUncommitted => "read uncommitted",
-                        IsolationLevel::ReadCommitted => "read committed",
-                        IsolationLevel::RepeatableRead => "repeatable read",
-                        IsolationLevel::Serializable => "serializable",
-                    }
-                    .into(),
-                ],
-                local: false,
-            },
-            (None, Some(ro)) => Statement::Set {
-                name: "default_transaction_read_only".into(),
-                value: vec![if ro { "on" } else { "off" }.into()],
-                local: false,
-            },
-            (None, None) => Statement::NoOp { tag: "SET".into() },
-        },
-        sq::Set::SetTransaction { modes, .. } => {
-            let (isolation, read_only) = transaction_modes(&modes);
-            Statement::Transaction(TransactionStmt::SetTransaction { isolation, read_only })
-        }
+        // Only `SET TRANSACTION SNAPSHOT`: `utility` parses the modes.
+        sq::Set::SetTransaction { .. } => Statement::Transaction(TransactionStmt::SetTransaction(pgmem_ir::TransactionModes::default())),
         sq::Set::SetRole { context_modifier, role_name } => Statement::Set {
             name: "role".into(),
             value: vec![role_name.as_ref().map_or_else(|| "none".to_owned(), ident)],

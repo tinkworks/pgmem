@@ -298,7 +298,10 @@ impl Writer {
     }
 
     pub fn error(&mut self, e: &SqlError) {
-        let severity = if e.code == "57P01" { "FATAL" } else { "ERROR" };
+        self.error_as("ERROR", e);
+    }
+
+    fn error_as(&mut self, severity: &str, e: &SqlError) {
         let mut extra: Vec<(u8, &str)> = Vec::new();
         if let Some(c) = e.context() {
             extra.push((b'W', c));
@@ -326,9 +329,9 @@ impl Writer {
         self.fields(b'E', "FATAL", code, message, None, None);
     }
 
-    /// An error that ends the connection, with its DETAIL and HINT.
+    /// An error that ends the connection.
     pub fn fatal_error(&mut self, e: &SqlError) {
-        self.fields(b'E', "FATAL", e.code, &e.message, e.detail(), e.hint());
+        self.error_as("FATAL", e);
     }
 
     pub fn notice(&mut self, severity: &str, code: &str, message: &str) {

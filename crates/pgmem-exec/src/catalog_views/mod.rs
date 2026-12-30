@@ -19,6 +19,7 @@ mod pg_catalog;
 mod policies;
 pub mod routines;
 mod rowtypes;
+mod table_stats;
 
 use crate::eval::EvalCtx;
 use crate::plan::{KeyedRowsFn, Row, VirtualRows, VirtualRowsFn};
@@ -29,11 +30,14 @@ use std::sync::OnceLock;
 
 pub use builtin::{BuiltinProc, builtin_proc, builtin_procs};
 pub(crate) use depend::{
-    COLLATION_CLASS_OID, Dependent, EVENT_TRIGGER_CLASS_OID, REWRITE_CLASS_OID, TYPE_CLASS_OID, default_column, dependents_of, silent_users,
+    COLLATION_CLASS_OID, Dependencies, Dependent, EVENT_TRIGGER_CLASS_OID, EXTENSION_CLASS_OID, REWRITE_CLASS_OID, TYPE_CLASS_OID,
+    default_column, dependents_of, dependents_of_attribute,
 };
 pub use depend::{PLPGSQL_EXTENSION_OID, describe_object_fn, identify_object_as_address_fn, identify_object_fn, rule_oid, ruledef};
+pub(crate) use depend::{functions_of_function, functions_of_query, functions_of_statistics, functions_of_table, functions_of_type};
 pub(crate) use depend::{
-    columns_seen, matview_reads_column, policy_reads_column, rule_reads_column, rule_types, type_name_text, view_reads_column,
+    matview_reads_column, policy_reads_column, relations_of_body, rowtype_relation, rule_objects, rule_reads_column,
+    trigger_when_relations, trigger_when_users, type_name_text, view_reads_column,
 };
 pub(crate) use model::attrdef_oid;
 pub use model::rowtype_oid as rowtype_oid_of;
@@ -43,10 +47,10 @@ pub use model::{
 };
 pub use model::{rowtype_array_oid as rowtype_array_oid_of, rowtype_relid};
 pub use pg_catalog::{
-    DomainCon, available_extension, builtin_cast_exists, builtin_cast_oid, domain_constraints, predefined_role, predefined_role_name,
-    type_storage,
+    DomainCon, available_extension, builtin_cast_exists, builtin_cast_function, builtin_cast_method, builtin_cast_oid,
+    builtin_implicit_cast, builtin_type, builtin_types, domain_constraints, predefined_role, predefined_role_name, type_storage,
 };
-pub(crate) use pg_catalog::{index_collations, index_opclasses};
+pub(crate) use pg_catalog::{index_collations, index_opclasses, toast_oid};
 pub use rowtypes::system_row_types;
 
 pub struct VirtualTable {
@@ -78,7 +82,7 @@ fn spec_type(name: &str) -> (Type, bool) {
         None => (name, false),
     };
     let (t, simplified) = match base {
-        "pg_node_tree" | "anyarray" | "inet" | "pg_lsn" => (Type::Text, true),
+        "pg_node_tree" | "anyarray" | "pg_lsn" => (Type::Text, true),
         "xid" | "cid" => (Type::Oid, true),
         other => Type::from_sql_name(other).map_or((Type::Text, true), |t| (t, false)),
     };
@@ -154,15 +158,26 @@ pub struct Def {
 }
 
 fn all_defs() -> impl Iterator<Item = &'static Def> {
-    pg_catalog::DEFS.iter().chain(information_schema::DEFS.iter())
+    pg_catalog::DEFS.iter().chain(table_stats::DEFS).chain(information_schema::DEFS.iter())
+}
+
+/// The columns of the system relation `relid`, whose [`Spec`] is `spec`. A spec has the base type of a column
+/// whose type is a domain of `information_schema`.
+fn column_types(relid: u32, spec: &str) -> Vec<(String, Type)> {
+    let mut columns = Spec::parse(spec).columns();
+    for ((_, ty), recorded) in columns.iter_mut().zip(builtin::system_columns(relid)) {
+        if pg_catalog::builtin_type(recorded.type_oid).is_some_and(|t| t.domain_base().is_some()) {
+            *ty = Type::Domain(recorded.type_oid);
+        }
+    }
+    columns
 }
 
 /// Looks up a virtual relation by schema and name.
 pub fn lookup(schema: &str, name: &str) -> Option<VirtualTable> {
-    all_defs().find(|d| d.schema == schema && d.name == name).map(|d| VirtualTable {
-        columns: Spec::parse(d.spec).columns(),
-        rows: VirtualRows { rows: d.rows, fixed: d.fixed, keyed: d.keyed },
-    })
+    all_defs()
+        .find(|d| d.schema == schema && d.name == name)
+        .map(|d| VirtualTable { columns: column_types(d.oid, d.spec), rows: VirtualRows { rows: d.rows, fixed: d.fixed, keyed: d.keyed } })
 }
 
 /// What a relation name in FROM means.
@@ -241,6 +256,33 @@ pub fn builtin_aggregate_named(name: &str) -> bool {
     names.contains(name.strip_prefix("pg_catalog.").unwrap_or(name))
 }
 
+/// Whether argument `i` of a call of the builtin function `name` with `n` arguments can be a
+/// value of any type as it is (`"any"`, `anyelement`, `anynonarray`).
+pub fn builtin_takes_any(name: &str, n: usize, i: usize) -> bool {
+    const ANY: u32 = 2276;
+    const ANYELEMENT: u32 = 2283;
+    const ANYNONARRAY: u32 = 2776;
+    builtin_procs().iter().filter(|p| p.name == name).any(|p| {
+        // Only `VARIADIC "any"` takes more arguments than are declared.
+        let variadic = p.args.last() == Some(&ANY) && n >= p.args.len();
+        let declared = if variadic { p.args.get(i).or(p.args.last()) } else { p.args.get(i).filter(|_| p.args.len() == n) };
+        declared.is_some_and(|t| matches!(*t, ANY | ANYELEMENT | ANYNONARRAY))
+    })
+}
+
+/// The overloads of pg_catalog's `name`.
+fn procs_named(name: &str) -> impl Iterator<Item = &'static BuiltinProc> {
+    static BY_NAME: OnceLock<HashMap<&'static str, Vec<&'static BuiltinProc>>> = OnceLock::new();
+    let by_name = BY_NAME.get_or_init(|| {
+        let mut names: HashMap<_, Vec<_>> = HashMap::new();
+        for p in builtin_procs() {
+            names.entry(p.name).or_default().push(p);
+        }
+        names
+    });
+    by_name.get(name).into_iter().flatten().copied()
+}
+
 /// Whether every pg_catalog overload named `name` is immutable (`provolatile = 'i'`).
 /// Functions missing from the recorded data are not assumed immutable.
 pub fn builtin_function_immutable(name: &str) -> bool {
@@ -260,31 +302,91 @@ pub fn builtin_function_immutable(name: &str) -> bool {
 /// they can be coerced to. None when no overload takes them.
 pub fn builtin_call_immutable(name: &str, args: &[Type]) -> Option<bool> {
     let takes = |p: &&BuiltinProc, fits: &dyn Fn(&Type, u32) -> bool| {
-        p.name == name
-            && p.args.len() == args.len()
-            && args.iter().zip(p.args.iter()).all(|(a, want)| *a == Type::Unknown || fits(a, *want))
+        let declared = p.args_for(args.len());
+        declared.len() == args.len() && args.iter().zip(declared).all(|(a, want)| *a == Type::Unknown || fits(a, want))
     };
     let implicit = crate::cast::CoercionContext::Implicit;
     let coerced = |a: &Type, want: u32| Type::from_oid(want).is_none_or(|t| crate::cast::can_coerce(a, &t, implicit));
-    let mut volatility = builtin_procs().iter().filter(|p| takes(p, &|a, want| a.oid() == want)).map(BuiltinProc::volatility).peekable();
+    let mut volatility = procs_named(name).filter(|p| takes(p, &|a, want| a.oid() == want)).map(BuiltinProc::volatility).peekable();
     if volatility.peek().is_some() {
         return Some(volatility.all(|v| v == 'i'));
     }
-    let mut volatility = builtin_procs().iter().filter(|p| takes(p, &coerced)).map(BuiltinProc::volatility).peekable();
+    let mut volatility = procs_named(name).filter(|p| takes(p, &coerced)).map(BuiltinProc::volatility).peekable();
     volatility.peek()?;
     Some(volatility.all(|v| v == 'i'))
+}
+
+/// Whether the operator `op` of pg_catalog on exactly these operand types is immutable; None when there
+/// is no such operator.
+pub fn operator_immutable(op: &str, left: &Type, right: &Type) -> Option<bool> {
+    let (left, right) = (left.oid(), right.oid());
+    let function = crate::reg::binary_operator_function(op, left, right)?;
+    procs_named(function).find(|p| p.args == [left, right]).map(|p| p.volatility() == 'i')
+}
+
+/// Whether converting a value from one type to another reads no setting: the cast's function is
+/// immutable, or for a conversion through text the output and the input function are. The casts of
+/// users are not looked at ([`cast_immutable_in`] does).
+pub fn cast_immutable(from: &Type, to: &Type) -> bool {
+    conversion_immutable(None, from, to)
+}
+
+/// [`cast_immutable`], where the casts created in `catalog` come before the builtin ones.
+pub fn cast_immutable_in(catalog: &Catalog, from: &Type, to: &Type) -> bool {
+    conversion_immutable(Some(catalog), from, to)
+}
+
+fn conversion_immutable(catalog: Option<&Catalog>, from: &Type, to: &Type) -> bool {
+    let (from, to) = (from.base(), to.base());
+    if from == to || from == Type::Unknown {
+        return true;
+    }
+    if let Some((catalog, cast)) = catalog.and_then(|c| Some((c, c.find_cast(&from, &to)?))) {
+        return match (cast.function, cast.method) {
+            (Some(function), _) => catalog.function_by_oid(function).is_some_and(|f| f.volatility == 'i'),
+            // WITH INOUT.
+            (None, 'i') => io_immutable(&from, &to),
+            // WITHOUT FUNCTION: the types are stored alike.
+            (None, _) => true,
+        };
+    }
+    if let (Some(a), Some(b)) = (from.element(), to.element()) {
+        return conversion_immutable(catalog, a, b);
+    }
+    // citext is stored as text is, has its input and output functions, and casts like it.
+    let as_text = |t: Type| if t == Type::CiText { Type::Text } else { t };
+    let (from, to) = (as_text(from), as_text(to));
+    if from == to {
+        return true;
+    }
+    match pg_catalog::builtin_cast_function(from.oid(), to.oid()) {
+        // The types are stored alike.
+        Some(0) => true,
+        Some(function) => builtin_proc(function).is_none_or(|p| p.volatility() == 'i'),
+        None => io_immutable(&from, &to),
+    }
+}
+
+/// Whether the output function of `from` and the input function of `to` are immutable. Those of an enum,
+/// a composite, a range and an array are not (`enum_out`, `record_out`, `range_out`, `array_out`).
+fn io_immutable(from: &Type, to: &Type) -> bool {
+    let io = |t: &Type, f: for<'t> fn(&'t pg_catalog::BuiltinType) -> &'t str| {
+        // Those of both extension types are (`citextin`, `hstore_in`, ...).
+        matches!(t, Type::CiText | Type::HStore) || pg_catalog::builtin_type(t.oid()).is_some_and(|t| builtin_function_immutable(f(t)))
+    };
+    io(from, |t| t.output_function()) && io(to, |t| t.input_function())
 }
 
 /// Whether pg_catalog has functions `name` of `args` arguments, and all of them are strict
 /// (`proisstrict`).
 pub fn builtin_call_strict(name: &str, args: usize) -> bool {
-    let mut calls = builtin_procs().iter().filter(|p| p.name == name && p.args.len() == args).peekable();
+    let mut calls = procs_named(name).filter(|p| p.args.len() == args).peekable();
     calls.peek().is_some() && calls.all(BuiltinProc::is_strict)
 }
 
 /// Whether some pg_catalog overload named `name` is volatile (`provolatile = 'v'`).
 pub fn builtin_function_volatile(name: &str) -> bool {
-    builtin_procs().iter().any(|p| p.name == name && p.volatility() == 'v')
+    procs_named(name).any(|p| p.volatility() == 'v')
 }
 
 /// Every builtin type's name and `format_type` text, recorded from Postgres 18 (`oid`,
@@ -376,6 +478,10 @@ pub(crate) fn int4(n: i64) -> Value {
     Value::Int4(i32::try_from(n).unwrap_or(i32::MAX))
 }
 
+pub(crate) fn int8(n: usize) -> Value {
+    Value::Int8(i64::try_from(n).unwrap_or(i64::MAX))
+}
+
 pub(crate) fn boolean(b: bool) -> Value {
     Value::Bool(b)
 }
@@ -388,9 +494,9 @@ pub(crate) fn rows_of(spec: &str, f: impl FnOnce(&Spec) -> Vec<Row>) -> Vec<Row>
     f(&Spec::parse(spec))
 }
 
-/// The model of the running transaction's catalog.
+/// The model of the catalog whose rows the running transaction sees.
 pub(crate) fn snapshot<'a>(ctx: &'a EvalCtx) -> Model<'a> {
-    Model::new(ctx.txn.catalog(), ctx.env)
+    Model::new(ctx.txn.catalog_rows(), ctx.env)
 }
 
 #[cfg(test)]

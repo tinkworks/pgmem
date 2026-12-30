@@ -16,14 +16,14 @@ pub enum Target {
 }
 
 /// A fresh database on the target, dropped afterwards.
-struct Database {
+pub struct Database {
     _server: Option<pgmem::Server>,
     real: Option<(String, String)>,
-    conninfo: String,
+    pub conninfo: String,
 }
 
 impl Database {
-    fn create(target: &Target) -> Result<Database, String> {
+    pub fn create(target: &Target) -> Result<Database, String> {
         match target {
             Target::Pgmem => {
                 let server = pgmem::Server::start().map_err(|e| format!("start pgmem: {e}"))?;
@@ -60,7 +60,7 @@ pub struct Outcome {
     pub passed: bool,
 }
 
-fn error_of(e: &postgres::Error) -> Expect {
+pub fn error_of(e: &postgres::Error) -> Expect {
     match e.as_db_error() {
         Some(db) => Expect::Error { code: db.code().code().to_owned(), message: Some(db.message().to_owned()) },
         // Not a server error (the connection broke, a protocol error, ...): never matches.
@@ -68,7 +68,7 @@ fn error_of(e: &postgres::Error) -> Expect {
     }
 }
 
-fn render_value(v: Option<&str>) -> String {
+pub fn render_value(v: Option<&str>) -> String {
     match v {
         None => "NULL".to_owned(),
         Some("") => "(empty)".to_owned(),
