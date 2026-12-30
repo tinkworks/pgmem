@@ -348,14 +348,14 @@ fn exec_part(
             let rows = run_query(bound.rel, &ectx)?;
             QueryResult { tag: format!("SELECT {}", rows.len()), columns: bound.columns, returns_rows: true, rows, ..Default::default() }
         }
-        Statement::Insert(i) if let Some(root) = crate::partition::partitioned_target(txn.catalog(), &i.table) => {
-            crate::partition::exec_insert(i, &root, binder, ctx, txn, params, env, state)?
+        Statement::Insert(i) if let Some(target) = crate::partition::partitioned_target(txn.catalog(), &i.table, true) => {
+            crate::partition::exec_insert(i, &target, binder, ctx, txn, params, env, state)?
         }
-        Statement::Update(u) if let Some(root) = crate::partition::partitioned_target(txn.catalog(), &u.table) => {
-            crate::partition::exec_update(u, &root, binder, ctx, txn, params, env, state)?
+        Statement::Update(u) if let Some(target) = crate::partition::partitioned_target(txn.catalog(), &u.table, false) => {
+            crate::partition::exec_update(u, &target, binder, ctx, txn, params, env, state)?
         }
-        Statement::Delete(d) if let Some(root) = crate::partition::partitioned_target(txn.catalog(), &d.table) => {
-            crate::partition::exec_delete(d, &root, binder, ctx, txn, params, env, state)?
+        Statement::Delete(d) if let Some(target) = crate::partition::partitioned_target(txn.catalog(), &d.table, false) => {
+            crate::partition::exec_delete(d, &target, binder, ctx, txn, params, env, state)?
         }
         Statement::Update(u) if let Some(root) = crate::inherit::target(txn.catalog(), &u.table, u.only) => {
             crate::inherit::exec_update(u, &root, binder, ctx, txn, params, env, state)?
