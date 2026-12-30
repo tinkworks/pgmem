@@ -1485,7 +1485,7 @@ fn add_column_action(
     let generated_needs_rewrite = generated.as_ref().is_some_and(|(_, kind)| *kind == pgmem_ir::GeneratedKind::Stored || col.not_null);
     // A domain's constraints are checked on the value of each row.
     let checked = generated.is_none() && crate::rowtype_deps::domain_has_constraints(b.catalog, &col.ty);
-    let needs_rewrite = col.default.as_ref().is_some_and(|d| !is_constant_expr(d)) || generated_needs_rewrite || checked;
+    let mut needs_rewrite = col.default.as_ref().is_some_and(|d| !is_constant_expr(d)) || generated_needs_rewrite || checked;
     if !needs_rewrite && let Some(d) = &col.default {
         let empty = Level::new(Scope::default());
         let ctx = Ctx::new(&empty);
@@ -1493,10 +1493,11 @@ fn add_column_action(
         let e = super::expr::convert_constants(super::coerce_assignment(b, e, &t, &col.ty, col.typmod, &col.name)?)?;
         // A partitioned table holds no rows of its own: only its partitions get the fast
         // default (the ALTER recurses into them).
-        if let crate::plan::Expr::Const(v) = e
-            && !b.catalog.is_partitioned(def.oid)
-        {
-            col.missing = v;
+        match e {
+            crate::plan::Expr::Const(v) if !b.catalog.is_partitioned(def.oid) => col.missing = v,
+            crate::plan::Expr::Const(_) => {}
+            // Literals that bind to more than a constant (a domain's check): evaluated once, when the action runs.
+            _ => needs_rewrite = true,
         }
     }
     if crate::reloptions::column_needs_toast(&col) && !b.catalog.is_partitioned(def.oid) {
