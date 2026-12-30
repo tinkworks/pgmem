@@ -1373,3 +1373,351 @@ SELECT a, b, a = b AS same FROM w
 ----
 a:oid | b:oid | same:bool
 1 | 1 | t
+
+# A domain converts to its own length or precision
+
+statement ok
+CREATE DOMAIN dv3 AS varchar(3)
+
+statement ok
+CREATE DOMAIN dv3b AS dv3
+
+statement ok
+CREATE DOMAIN dn AS numeric(6,2)
+
+statement ok
+CREATE DOMAIN dts AS timestamp(0)
+
+statement ok
+CREATE DOMAIN dpos AS int CHECK (VALUE > 0)
+
+statement ok
+CREATE TABLE dv (x text)
+
+statement ok
+INSERT INTO dv VALUES ('abcdef')
+
+statement ok
+CREATE TEMP TABLE dv_file AS SELECT relfilenode FROM pg_class WHERE relname = 'dv'
+
+statement error 22001 value too long for type character varying(3)
+ALTER TABLE dv ALTER x TYPE dv3
+
+query
+SELECT x::text, c.relfilenode <> f.relfilenode AS rewritten FROM dv, pg_class c, dv_file f WHERE c.relname = 'dv'
+----
+x:text | rewritten:bool
+abcdef | f
+
+statement ok
+DROP TABLE dv, dv_file
+
+statement ok
+CREATE TABLE dv (x varchar(6))
+
+statement ok
+INSERT INTO dv VALUES ('abcdef')
+
+statement ok
+CREATE TEMP TABLE dv_file AS SELECT relfilenode FROM pg_class WHERE relname = 'dv'
+
+statement error 22001 value too long for type character varying(3)
+ALTER TABLE dv ALTER x TYPE dv3b
+
+query
+SELECT x::text, c.relfilenode <> f.relfilenode AS rewritten FROM dv, pg_class c, dv_file f WHERE c.relname = 'dv'
+----
+x:text | rewritten:bool
+abcdef | f
+
+statement ok
+DROP TABLE dv, dv_file
+
+statement ok
+CREATE TABLE dv (x text)
+
+statement ok
+INSERT INTO dv VALUES ('abc')
+
+statement ok
+CREATE TEMP TABLE dv_file AS SELECT relfilenode FROM pg_class WHERE relname = 'dv'
+
+statement ok
+ALTER TABLE dv ALTER x TYPE dv3
+
+query
+SELECT x::text, c.relfilenode <> f.relfilenode AS rewritten FROM dv, pg_class c, dv_file f WHERE c.relname = 'dv'
+----
+x:text | rewritten:bool
+abc | t
+
+statement ok
+DROP TABLE dv, dv_file
+
+statement ok
+CREATE TABLE dv (x varchar(2))
+
+statement ok
+INSERT INTO dv VALUES ('ab')
+
+statement ok
+CREATE TEMP TABLE dv_file AS SELECT relfilenode FROM pg_class WHERE relname = 'dv'
+
+statement ok
+ALTER TABLE dv ALTER x TYPE dv3
+
+query
+SELECT x::text, c.relfilenode <> f.relfilenode AS rewritten FROM dv, pg_class c, dv_file f WHERE c.relname = 'dv'
+----
+x:text | rewritten:bool
+ab | f
+
+statement ok
+DROP TABLE dv, dv_file
+
+statement ok
+CREATE TABLE dv (x varchar(3))
+
+statement ok
+INSERT INTO dv VALUES ('abc')
+
+statement ok
+CREATE TEMP TABLE dv_file AS SELECT relfilenode FROM pg_class WHERE relname = 'dv'
+
+statement ok
+ALTER TABLE dv ALTER x TYPE dv3b
+
+query
+SELECT x::text, c.relfilenode <> f.relfilenode AS rewritten FROM dv, pg_class c, dv_file f WHERE c.relname = 'dv'
+----
+x:text | rewritten:bool
+abc | f
+
+statement ok
+DROP TABLE dv, dv_file
+
+statement ok
+CREATE TABLE dv (x dv3)
+
+statement ok
+INSERT INTO dv VALUES ('abc')
+
+statement ok
+CREATE TEMP TABLE dv_file AS SELECT relfilenode FROM pg_class WHERE relname = 'dv'
+
+statement ok
+ALTER TABLE dv ALTER x TYPE dv3
+
+query
+SELECT x::text, c.relfilenode <> f.relfilenode AS rewritten FROM dv, pg_class c, dv_file f WHERE c.relname = 'dv'
+----
+x:text | rewritten:bool
+abc | f
+
+statement ok
+DROP TABLE dv, dv_file
+
+statement ok
+CREATE TABLE dv (x dv3)
+
+statement ok
+INSERT INTO dv VALUES ('abc')
+
+statement ok
+CREATE TEMP TABLE dv_file AS SELECT relfilenode FROM pg_class WHERE relname = 'dv'
+
+statement ok
+ALTER TABLE dv ALTER x TYPE dv3b
+
+query
+SELECT x::text, c.relfilenode <> f.relfilenode AS rewritten FROM dv, pg_class c, dv_file f WHERE c.relname = 'dv'
+----
+x:text | rewritten:bool
+abc | t
+
+statement ok
+DROP TABLE dv, dv_file
+
+statement ok
+CREATE TABLE dv (x dv3)
+
+statement ok
+INSERT INTO dv VALUES ('abc')
+
+statement ok
+CREATE TEMP TABLE dv_file AS SELECT relfilenode FROM pg_class WHERE relname = 'dv'
+
+statement ok
+ALTER TABLE dv ALTER x TYPE varchar(3)
+
+query
+SELECT x::text, c.relfilenode <> f.relfilenode AS rewritten FROM dv, pg_class c, dv_file f WHERE c.relname = 'dv'
+----
+x:text | rewritten:bool
+abc | t
+
+statement ok
+DROP TABLE dv, dv_file
+
+statement ok
+CREATE TABLE dv (x dv3)
+
+statement ok
+INSERT INTO dv VALUES ('abc')
+
+statement ok
+CREATE TEMP TABLE dv_file AS SELECT relfilenode FROM pg_class WHERE relname = 'dv'
+
+statement ok
+ALTER TABLE dv ALTER x TYPE text
+
+query
+SELECT x::text, c.relfilenode <> f.relfilenode AS rewritten FROM dv, pg_class c, dv_file f WHERE c.relname = 'dv'
+----
+x:text | rewritten:bool
+abc | f
+
+statement ok
+DROP TABLE dv, dv_file
+
+statement ok
+CREATE TABLE dv (x numeric(10,4))
+
+statement ok
+INSERT INTO dv VALUES (1.2355)
+
+statement ok
+CREATE TEMP TABLE dv_file AS SELECT relfilenode FROM pg_class WHERE relname = 'dv'
+
+statement ok
+ALTER TABLE dv ALTER x TYPE dn
+
+query
+SELECT x::text, c.relfilenode <> f.relfilenode AS rewritten FROM dv, pg_class c, dv_file f WHERE c.relname = 'dv'
+----
+x:text | rewritten:bool
+1.24 | t
+
+statement ok
+DROP TABLE dv, dv_file
+
+statement ok
+CREATE TABLE dv (x numeric(5,2))
+
+statement ok
+INSERT INTO dv VALUES (1.23)
+
+statement ok
+CREATE TEMP TABLE dv_file AS SELECT relfilenode FROM pg_class WHERE relname = 'dv'
+
+statement ok
+ALTER TABLE dv ALTER x TYPE dn
+
+query
+SELECT x::text, c.relfilenode <> f.relfilenode AS rewritten FROM dv, pg_class c, dv_file f WHERE c.relname = 'dv'
+----
+x:text | rewritten:bool
+1.23 | f
+
+statement ok
+DROP TABLE dv, dv_file
+
+statement ok
+CREATE TABLE dv (x timestamp)
+
+statement ok
+INSERT INTO dv VALUES ('2020-01-01 00:00:00.7')
+
+statement ok
+CREATE TEMP TABLE dv_file AS SELECT relfilenode FROM pg_class WHERE relname = 'dv'
+
+statement ok
+ALTER TABLE dv ALTER x TYPE dts
+
+query
+SELECT x::text, c.relfilenode <> f.relfilenode AS rewritten FROM dv, pg_class c, dv_file f WHERE c.relname = 'dv'
+----
+x:text | rewritten:bool
+2020-01-01 00:00:01 | t
+
+statement ok
+DROP TABLE dv, dv_file
+
+statement ok
+CREATE TABLE dv (x dpos)
+
+statement ok
+INSERT INTO dv VALUES (1)
+
+statement ok
+CREATE TEMP TABLE dv_file AS SELECT relfilenode FROM pg_class WHERE relname = 'dv'
+
+statement ok
+ALTER TABLE dv ALTER x TYPE dpos
+
+query
+SELECT x::text, c.relfilenode <> f.relfilenode AS rewritten FROM dv, pg_class c, dv_file f WHERE c.relname = 'dv'
+----
+x:text | rewritten:bool
+1 | f
+
+statement ok
+DROP TABLE dv, dv_file
+
+statement ok
+CREATE TABLE dv (x int)
+
+statement ok
+INSERT INTO dv VALUES (1)
+
+statement ok
+CREATE TEMP TABLE dv_file AS SELECT relfilenode FROM pg_class WHERE relname = 'dv'
+
+statement ok
+ALTER TABLE dv ALTER x TYPE dpos
+
+query
+SELECT x::text, c.relfilenode <> f.relfilenode AS rewritten FROM dv, pg_class c, dv_file f WHERE c.relname = 'dv'
+----
+x:text | rewritten:bool
+1 | t
+
+statement ok
+DROP TABLE dv, dv_file
+
+statement ok
+CREATE TABLE dv (x numeric(10,4))
+
+statement ok
+INSERT INTO dv VALUES (99999.1)
+
+statement ok
+CREATE TEMP TABLE dv_file AS SELECT relfilenode FROM pg_class WHERE relname = 'dv'
+
+statement error 22003 numeric field overflow
+ALTER TABLE dv ALTER x TYPE dn
+
+query
+SELECT x::text, c.relfilenode <> f.relfilenode AS rewritten FROM dv, pg_class c, dv_file f WHERE c.relname = 'dv'
+----
+x:text | rewritten:bool
+99999.1000 | f
+
+statement ok
+DROP TABLE dv, dv_file
+
+# A PL/pgSQL block that ends hands its new files to the level around it
+statement ok
+CREATE TABLE tb (a int)
+
+statement ok
+CREATE FUNCTION tb_file() RETURNS oid LANGUAGE sql VOLATILE AS 'SELECT relfilenode FROM pg_class WHERE relname = ''tb'''
+
+statement ok
+CREATE FUNCTION truncate_twice() RETURNS text LANGUAGE plpgsql AS $$ DECLARE f oid[]; BEGIN f := ARRAY[tb_file()]; BEGIN TRUNCATE tb; EXCEPTION WHEN division_by_zero THEN NULL; END; f := f || tb_file(); TRUNCATE tb; f := f || tb_file(); BEGIN TRUNCATE tb; EXCEPTION WHEN division_by_zero THEN NULL; END; f := f || tb_file(); BEGIN TRUNCATE tb; EXCEPTION WHEN division_by_zero THEN NULL; END; f := f || tb_file(); RETURN concat_ws(' ', f[2] <> f[1], f[3] <> f[2], f[4] <> f[3], f[5] <> f[4]); END $$
+
+query
+SELECT truncate_twice()
+----
+truncate_twice:text
+t f t t

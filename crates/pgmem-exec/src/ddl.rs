@@ -839,7 +839,9 @@ fn rewrites_table(catalog: &Catalog, old: &TableDef, column: &ColumnDef, slot: u
         }
         e => own(e),
     });
-    !plain || crate::rowtype_deps::domain_has_constraints(catalog, &column.ty) || !stored_alike(before, column, env)
+    // The same type needs no conversion, so a domain's constraints aren't checked again.
+    let same = before.ty == column.ty && before.typmod == column.typmod;
+    !plain || (!same && (crate::rowtype_deps::domain_has_constraints(catalog, &column.ty) || !stored_alike(before, column, env)))
 }
 
 /// The string types whose values are the same.
@@ -848,7 +850,8 @@ fn string(t: &Type) -> bool {
 }
 
 /// Whether the values of a column of `from`'s type are those of `to`'s as they are stored
-/// (`ATColumnChangeRequiresRewrite`, and the length coercions the planner drops).
+/// (`ATColumnChangeRequiresRewrite`, and the length coercions the planner drops). A domain converts to its
+/// own length or precision; a value that has a domain's type is of no known one.
 fn stored_alike(from: &ColumnDef, to: &ColumnDef, env: &SessionEnv) -> bool {
     use pgmem_types::typmod::numeric_typmod_parts;
     let (a, b) = (from.ty.base(), to.ty.base());
@@ -857,7 +860,11 @@ fn stored_alike(from: &ColumnDef, to: &ColumnDef, env: &SessionEnv) -> bool {
         || (string(&a) && string(&b))
         || crate::catalog_views::builtin_cast_function(a.oid(), b.oid()) == Some(0)
         || (matches!((&a, &b), (Type::Timestamp, Type::Timestamptz) | (Type::Timestamptz, Type::Timestamp)) && utc());
-    let (old, new) = (from.typmod, to.typmod);
+    let own_typmod = match to.ty {
+        Type::Domain(oid) => pgmem_types::usertype::domain_base(oid).map_or(-1, |(_, typmod)| typmod),
+        _ => -1,
+    };
+    let (old, new) = (from.typmod, if to.typmod == -1 { own_typmod } else { to.typmod });
     let widens = match b {
         Type::Varchar | Type::VarBit => a == b && old != -1 && old < new,
         Type::Numeric if old != -1 && new != -1 => {

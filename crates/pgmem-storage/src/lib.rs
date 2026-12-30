@@ -1156,7 +1156,9 @@ impl Txn {
             return Ok(());
         }
         if let Some(fork) = side.as_mut() {
+            fork.settle();
             fork.outer_savepoints = fork.outer_savepoints.saturating_sub(1);
+            fork.release_files();
         }
         Ok(())
     }
@@ -1855,10 +1857,15 @@ impl Txn {
         self.settle();
         let idx = self.find_savepoint(name)?;
         self.savepoints.truncate(idx);
+        self.release_files();
+        self.end_stats_level(self.subtransaction_depth(), false);
+        Ok(())
+    }
+
+    /// The files made in a savepoint that was released are the enclosing level's.
+    fn release_files(&mut self) {
         let depth = self.subtransaction_depth();
         self.files.made.values_mut().for_each(|made| *made = depth.min(*made));
-        self.end_stats_level(depth, false);
-        Ok(())
     }
 
     /// Applies this transaction's effects to the latest committed state.

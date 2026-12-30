@@ -2,7 +2,7 @@
 //! counts is in `conformance/ddl/table_rewrites.slt` and `conformance/catalog/table_statistics.slt`.
 
 use crate::row_lock_waits::spawn;
-use crate::support::setup;
+use crate::support::{RawConn, setup, texts};
 use postgres::Client;
 
 /// (seq_scan, n_tup_upd) of table `t` in `view`.
@@ -66,4 +66,54 @@ fn a_statement_that_waited_for_a_row_counts_once() {
     assert_eq!(waiter.outcome(), Ok(vec![2]));
     let mut b = waiter.join();
     assert_eq!(counts(&mut b, "pg_stat_xact_user_tables", "plain"), (1, 1));
+}
+
+/// VACUUM and ANALYZE skip the tables the role may not maintain, with a warning. A partition is checked for
+/// itself, whatever the role may do with its parent.
+#[test]
+fn maintenance_skips_tables_without_maintain() {
+    let (db, mut c) = setup();
+    let mut raw = RawConn::connect(&db, &mut c);
+    let r = raw.query(
+        "CREATE ROLE ts_joe;
+         CREATE TABLE a (i int);
+         CREATE TABLE b (i int);
+         CREATE TABLE p (i int) PARTITION BY LIST (i);
+         CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1);
+         CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2);
+         GRANT MAINTAIN ON b, p1 TO ts_joe;
+         CREATE TABLE file AS SELECT oid AS rel, relfilenode AS node FROM pg_class WHERE relname IN ('a', 'b');
+         SET ROLE ts_joe",
+    );
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    let ran = ["VACUUM a, b", "VACUUM (FULL) a, b", "VACUUM (ANALYZE) a, b", "ANALYZE a, b", "VACUUM p", "ANALYZE p"]
+        .map(|sql| (sql, raw.query(sql)));
+    let member = raw.query("RESET ROLE; GRANT pg_maintain TO ts_joe; SET ROLE ts_joe");
+    let all = raw.query("ANALYZE a");
+    // A role is global on a server, so it goes before anything can fail.
+    let cleanup = raw.query("RESET ROLE; DROP OWNED BY ts_joe; DROP ROLE ts_joe");
+    assert!(cleanup.errors.is_empty(), "{:?}", cleanup.errors);
+    let skipped = [
+        vec!["vacuum \"a\""],
+        vec!["vacuum \"a\""],
+        vec!["vacuum \"a\""],
+        vec!["analyze \"a\""],
+        vec!["vacuum \"p\"", "vacuum \"p2\""],
+        vec!["analyze \"p\"", "analyze \"p2\""],
+    ];
+    for ((sql, r), skipped) in ran.iter().zip(skipped) {
+        assert!(r.errors.is_empty(), "{sql}: {:?}", r.errors);
+        let want: Vec<String> = skipped.iter().map(|s| format!("permission denied to {s}, skipping it")).collect();
+        assert_eq!(r.notices, want, "{sql}");
+    }
+    assert!(member.errors.is_empty() && all.errors.is_empty(), "{:?} {:?}", member.errors, all.errors);
+    assert!(all.notices.is_empty(), "{:?}", all.notices);
+    let rows = texts(
+        &mut c,
+        "SELECT concat_ws(' ', s.relname, vacuum_count, analyze_count, relfilenode <> node)
+         FROM pg_stat_user_tables s JOIN pg_class c ON c.oid = relid LEFT JOIN file ON rel = relid
+         WHERE s.relname <> 'file' ORDER BY s.relname",
+    );
+    let rows: Vec<String> = rows.into_iter().flatten().flatten().collect();
+    assert_eq!(rows, ["a 0 1 f", "b 2 2 t", "p 0 0", "p1 1 1", "p2 0 0"]);
 }
