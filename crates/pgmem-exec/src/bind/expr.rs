@@ -775,19 +775,7 @@ impl Binder<'_> {
                     Type::Bool,
                 ))
             }
-            ir::Expr::IsDistinctFrom { left, right, negated } => {
-                let (l, lt) = self.bind_expr(left, ctx)?;
-                let (r, rt) = self.bind_expr(right, ctx)?;
-                let t = funcs::comparison_type(&lt, &rt).ok_or_else(|| funcs::no_operator("=", Some(&lt), &rt))?;
-                // PostgreSQL makes a null test of one written with a bare `NULL`, which then has no type.
-                let operand = |written: &ir::Expr, e, from| match written {
-                    ir::Expr::Literal(ir::Literal::Null) => Ok(e),
-                    _ => coerce_operand(self, e, from, &t),
-                };
-                let l = operand(left, l, &lt)?;
-                let r = operand(right, r, &rt)?;
-                Ok((Expr::IsDistinct { left: Box::new(l), right: Box::new(r), negated: *negated }, Type::Bool))
-            }
+            ir::Expr::IsDistinctFrom { left, right, negated } => self.bind_distinct(left, right, *negated, ctx),
             ir::Expr::Between { expr, low, high, negated, symmetric } => {
                 let b = self.bind_between(expr, low, high, *symmetric, ctx)?;
                 Ok((if *negated { Expr::Not(Box::new(b)) } else { b }, Type::Bool))
@@ -1143,6 +1131,35 @@ impl Binder<'_> {
         };
         let between = within(low, high)?;
         if symmetric { Ok(flatten(Expr::Or(vec![between, within(high, low)?]))) } else { Ok(between) }
+    }
+
+    /// `left IS [NOT] DISTINCT FROM right`. Two row constructors are compared field by field
+    /// (`make_row_distinct_op`), so an untyped field has the type of the one opposite it.
+    fn bind_distinct(&self, left: &ir::Expr, right: &ir::Expr, negated: bool, ctx: &Ctx) -> SqlResult<Bound> {
+        if let (ir::Expr::Row(l), ir::Expr::Row(r)) = (left, right) {
+            let fields = |row: &[ir::Expr]| row.iter().map(|f| self.bind_expr(f, ctx)).collect::<SqlResult<Vec<_>>>();
+            let (l, r) = (fields(l)?, fields(r)?);
+            if l.len() != r.len() {
+                return Err(SqlError::syntax("unequal number of entries in row expressions"));
+            }
+            let distinct = |(l, r)| self.distinct_operands(l, r, (false, false), false);
+            let any = Expr::Or(l.into_iter().zip(r).map(distinct).collect::<SqlResult<_>>()?);
+            return Ok((if negated { Expr::Not(Box::new(any)) } else { any }, Type::Bool));
+        }
+        let l = self.bind_expr(left, ctx)?;
+        let r = self.bind_expr(right, ctx)?;
+        // PostgreSQL makes a null test of one written with a bare `NULL`, which then has no type.
+        let bare = |written: &ir::Expr| matches!(written, ir::Expr::Literal(ir::Literal::Null));
+        Ok((self.distinct_operands(l, r, (bare(left), bare(right)), negated)?, Type::Bool))
+    }
+
+    /// `l IS [NOT] DISTINCT FROM r` of two bound operands, each read as the type they are compared as
+    /// unless `untyped` says that it keeps none.
+    fn distinct_operands(&self, (l, lt): Bound, (r, rt): Bound, untyped: (bool, bool), negated: bool) -> SqlResult<Expr> {
+        let t = funcs::comparison_type(&lt, &rt).ok_or_else(|| funcs::no_operator("=", Some(&lt), &rt))?;
+        let l = if untyped.0 { l } else { coerce_operand(self, l, &lt, &t)? };
+        let r = if untyped.1 { r } else { coerce_operand(self, r, &rt, &t)? };
+        Ok(Expr::IsDistinct { left: Box::new(l), right: Box::new(r), negated })
     }
 
     /// Apart from [`Self::bind_node`], whose frame every level of nesting pays for.
