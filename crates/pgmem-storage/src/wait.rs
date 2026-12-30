@@ -378,6 +378,12 @@ impl WaitGraph {
         self.with_backend(pid, |b| (b.running, b.cancellable) = (true, true));
     }
 
+    /// `pid` drops what it leaves behind, until [`WaitGraph::statement_ended`]. It isn't idle, so a request to end
+    /// it must not release its locks. One that was asked to end already stays ended: `DROP DATABASE` doesn't count it.
+    pub(crate) fn session_ends(&self, pid: i32) {
+        self.with_backend(pid, |b| b.running |= b.ending.is_none());
+    }
+
     /// `pid` waits for the next message of a pipeline, whose transaction stays open. Postgres ignores
     /// a cancel request while it reads a command.
     pub(crate) fn pipeline_waits(&self, pid: i32) {
@@ -861,6 +867,24 @@ mod tests {
         g.session_ended(1);
         g.session_ended(2);
         assert_eq!(g.requests.load(Ordering::Relaxed), 0);
+    }
+
+    /// #731: a session that was told to end counted again while it dropped its temporary objects.
+    #[test]
+    fn a_session_that_was_asked_to_end_is_not_live_while_it_ends() {
+        let g = WaitGraph::default();
+        g.session_started(1);
+        g.request_end(1, Ending::Administrator).expect("a session");
+        g.session_ends(1);
+        assert_eq!(g.live_sessions(), 0);
+        assert!(g.request_end(1, Ending::Administrator).is_none(), "a second request releases no lock");
+        // One that ends by itself is live until it is done, and a request doesn't take it for idle.
+        g.session_started(2);
+        g.session_ends(2);
+        assert!(!g.request_end(2, Ending::Administrator).expect("a session").idle);
+        assert_eq!(g.live_sessions(), 1);
+        g.statement_ended(2);
+        assert_eq!(g.live_sessions(), 0);
     }
 
     #[test]

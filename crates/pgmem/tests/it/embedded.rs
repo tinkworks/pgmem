@@ -352,6 +352,8 @@ fn a_session_ends_on_the_thread_that_has_a_lock_it_needs() {
     b.query("BEGIN; LOCK TABLE p").expect("lock");
     drop(a);
     assert_eq!(b.query("SELECT count(*) FROM pg_class WHERE relname = 'q'").expect("q").rows, vec![vec![Some("0".into())]]);
+    // The default that calls `q` went with it.
+    assert_eq!(one(&mut b, "SELECT count(*) FROM pg_attrdef WHERE adrelid = 'p'::regclass").as_deref(), Some("0"));
     b.query("COMMIT").expect("commit");
 }
 

@@ -1309,7 +1309,7 @@ impl Session {
             ..WaitLimits::default()
         };
         // It isn't idle: a request to end it must not release the locks it takes now.
-        self.db.statement_started(self.backend_pid);
+        self.db.session_ends(self.backend_pid);
         // The commit fails if another session changes a permanent object that goes along at the same time.
         // If the locks don't come, it goes on without them.
         const ATTEMPTS: usize = 5;

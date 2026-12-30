@@ -372,14 +372,19 @@ fn a_copy_from_stdin_ends_with_its_session() {
 fn a_session_of_another_database_can_be_ended() {
     let (db, mut c) = setup();
     let name = format!("end_{}", text_value(&mut c, "SELECT current_database()").expect("name"));
-    c.batch_execute(&format!("CREATE DATABASE {name}")).expect("create");
-    let mut config: postgres::Config = db.conninfo().parse().expect("conninfo");
-    let mut other = config.dbname(&name).connect(postgres::NoTls).expect("connect");
-    let pid = pid_of(&mut other);
-    expect_code(c.batch_execute(&format!("DROP DATABASE {name}")), "55006");
-    assert!(is(&mut c, &format!("SELECT pg_terminate_backend({pid}, 20000)")));
-    c.batch_execute(&format!("DROP DATABASE {name}")).expect("nobody is connected");
-    expect_code(Err::<(), _>(wait_for_end(&mut other)), "57P01");
+    // #731: the session still drops its temporary objects when `DROP DATABASE` comes. Many, to take longer.
+    let temporary: String = (0..100).map(|i| format!("CREATE TEMP TABLE t{i} (id serial PRIMARY KEY);")).collect();
+    for setup in ["", &temporary] {
+        c.batch_execute(&format!("CREATE DATABASE {name}")).expect("create");
+        let mut config: postgres::Config = db.conninfo().parse().expect("conninfo");
+        let mut other = config.dbname(&name).connect(postgres::NoTls).expect("connect");
+        other.batch_execute(setup).expect("temporary objects");
+        let pid = pid_of(&mut other);
+        expect_code(c.batch_execute(&format!("DROP DATABASE {name}")), "55006");
+        assert!(is(&mut c, &format!("SELECT pg_terminate_backend({pid}, 20000)")));
+        c.batch_execute(&format!("DROP DATABASE {name}")).expect("nobody is connected");
+        expect_code(Err::<(), _>(wait_for_end(&mut other)), "57P01");
+    }
 }
 
 /// #663 review: pgmem keeps the roles of each database apart. One that only the other database has is

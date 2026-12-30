@@ -537,6 +537,11 @@ impl Database {
         self.waits.statement_started(pid);
     }
 
+    /// Session `pid` ends, and drops its temporary objects until [`Database::statement_ended`].
+    pub fn session_ends(&self, pid: i32) {
+        self.waits.session_ends(pid);
+    }
+
     /// Session `pid` waits for the next message of a pipeline: a cancel request is not for it.
     pub fn pipeline_waits(&self, pid: i32) {
         self.waits.pipeline_waits(pid);
