@@ -43,7 +43,7 @@ fn coerce_operand(b: &Binder, e: Expr, from: &Type, t: &Type) -> SqlResult<Expr>
 /// Assignment coercion into a column of type `to` with modifier `typmod` (INSERT / UPDATE).
 pub fn coerce_assignment(b: &Binder, e: Expr, from: &Type, to: &Type, typmod: i32, column: &str) -> SqlResult<Expr> {
     if cast_context(from, to).is_none_or(|c| c > CoercionContext::Assignment)
-        && crate::usercast::find(b.catalog, from, to, CoercionContext::Assignment).is_none()
+        && !crate::usercast::converts(b.catalog, from, to, CoercionContext::Assignment)
     {
         return Err(SqlError::datatype_mismatch(format!(
             "column \"{column}\" is of type {} but expression is of type {}",
@@ -155,6 +155,15 @@ fn coerce_inner(b: &Binder, mut e: Expr, from: &Type, to: &Type, typmod: i32, co
             e = Expr::Cast { expr: Box::new(e), to: to.clone(), typmod, explicit, total: false };
         }
         return Ok(e);
+    }
+    // Between arrays, one between the elements does (`ArrayCoerceExpr`). It gets the array's typmod.
+    if let Some((a, z)) = crate::usercast::elements(b.catalog, from, to, context) {
+        let element = coerce_inner(b, Expr::Element, a, z, typmod, context, explicit)?;
+        if matches!(e, Expr::Const(Value::Null)) {
+            return Ok(e);
+        }
+        let of_arrays = matches!(a.base(), Type::Array(_));
+        return Ok(Expr::ArrayCoerce(Box::new(crate::plan::ArrayCoercion { expr: e, element, of_arrays })));
     }
     if let Type::Composite(oid) = to
         && *from == Type::Record
@@ -1585,7 +1594,7 @@ impl Binder<'_> {
         };
         if et != Type::Unknown
             && cast_context(&et, &t).is_none()
-            && crate::usercast::find(self.catalog, &et, &t, CoercionContext::Explicit).is_none()
+            && !crate::usercast::converts(self.catalog, &et, &t, CoercionContext::Explicit)
         {
             return Err(SqlError::cannot_coerce(&et.name(), &t.name()));
         }
@@ -1627,7 +1636,7 @@ impl Binder<'_> {
             let culprit = uncastable_field(item, &e, to).unwrap_or(item);
             let cast = if from != Type::Unknown
                 && cast_context(&from, to).is_none()
-                && crate::usercast::find(self.catalog, &from, to, CoercionContext::Explicit).is_none()
+                && !crate::usercast::converts(self.catalog, &from, to, CoercionContext::Explicit)
             {
                 Err(SqlError::cannot_coerce(&from.name(), &to.name()))
             } else {
