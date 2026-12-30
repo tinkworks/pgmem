@@ -1,11 +1,14 @@
 //! What `RowDescription` says of an expression besides its type: its type modifier (`exprTypmod`) and
 //! the table or view column it is (`markTargetListOrigin`), worked out while it is bound.
 
-use super::{Binder, Ctx, ScopeCol};
+use super::collate::Collation;
+use super::expr::{Bound, output_name};
+use super::select::{bare_name, map_children, ordinal};
+use super::{Binder, Clause, Ctx, Scope, ScopeCol};
 use crate::plan::{Expr, OutCol, Rel};
 use pgmem_catalog::{ColumnDef, FunctionDef, Oid};
 use pgmem_ir as ir;
-use pgmem_types::{Type, Value};
+use pgmem_types::{SqlResult, Type, Value};
 use std::sync::{Arc, OnceLock};
 
 /// Whether PostgreSQL has a type modifier where pgmem has none (-1), and which, if pgmem can tell.
@@ -229,6 +232,21 @@ impl Described {
     }
 }
 
+/// An item of GROUP BY, bound.
+pub(crate) struct GroupItem {
+    expr: Expr,
+    /// Tells one with a `COLLATE` clause from one without.
+    collation: Collation,
+    described: Described,
+}
+
+impl GroupItem {
+    /// Whether folding it found something that its description has only from there.
+    fn is_folded(&self) -> bool {
+        matches!(self.described.doubt, Doubt::Planner(_))
+    }
+}
+
 impl ScopeCol {
     /// The column `c` of a subquery or WITH query, read as one of `qualifier`.
     pub(super) fn of_output(qualifier: Option<String>, c: &OutCol) -> ScopeCol {
@@ -356,9 +374,99 @@ impl Binder<'_> {
         })
     }
 
+    /// The GROUP BY items of `s`, bound ahead of its select list with what the planner finds for each, to describe
+    /// the list. Nothing else is kept of it: an item that doesn't bind is reported in its turn, and a parameter
+    /// gets its type then. One with a subquery is left out, so that nested ones aren't bound over and over.
+    pub(super) fn describe_group_items(&self, s: &ir::Select, scope: &Scope, sctx: &Ctx) -> Vec<GroupItem> {
+        // Nothing else asks what the planner leaves.
+        let folds = |item: &ir::SelectItem| {
+            let ir::SelectItem::Expr { expr, .. } = item else { return false };
+            let mut found = false;
+            expr.walk(&mut |x| {
+                found |= match x {
+                    ir::Expr::Case { .. } => true,
+                    ir::Expr::Function(f) => f.name.base() == "coalesce",
+                    _ => false,
+                }
+            });
+            found
+        };
+        if !s.projection.iter().any(folds) {
+            return Vec::new();
+        }
+        let list = listed_items(s, scope);
+        let params = self.params.borrow().clone();
+        let untyped_args = self.untyped_args.borrow().len();
+        let mut items = Vec::new();
+        for g in &s.group_by {
+            let output = match ordinal(g) {
+                Some(n) => Some(n.checked_sub(1).and_then(|i| list.get(i))),
+                None => bare_name(g)
+                    .filter(|n| !scope.cols.iter().any(|c| c.name == *n))
+                    .and_then(|n| list.iter().find(|(name, _)| *name == n))
+                    .map(Some),
+            };
+            let (e, clause) = match output {
+                Some(Some((_, Some(e)))) => (*e, Clause::SelectList),
+                // A column of a `*`, which is no constant in a grouped query, or no output column.
+                Some(_) => continue,
+                None => (g, Clause::GroupBy),
+            };
+            if crate::explain::has_subquery(e) {
+                continue;
+            }
+            let ctx = sctx.with_clause(clause);
+            if let Ok(((expr, _), collation)) = self.quietly(|| self.apart(|| self.bind_with_collation(e, &ctx))) {
+                items.push(GroupItem { expr, collation, described: self.described.get() });
+            }
+        }
+        *self.params.borrow_mut() = params;
+        self.untyped_args.borrow_mut().truncate(untyped_args);
+        items
+    }
+
+    /// Describes `bound`, a part of the select list of a grouped query that `node` was bound to, as the GROUP BY
+    /// item that it equals: PostgreSQL's planner folds the item by itself, then puts it there.
+    pub(super) fn describe_as_group_item(&self, node: &ir::Expr, bound: &SqlResult<Bound>, ctx: &Ctx) {
+        let Ok((e, _)) = bound else { return };
+        let (d, collation) = (self.described.get(), self.last_collation.get());
+        let items = ctx.current().group_items.borrow();
+        let same =
+            |item: &&GroupItem| item.is_folded() && item.described.typmod == d.typmod && item.collation == collation && item.expr == *e;
+        if let Some(item) = items.iter().find(same) {
+            self.described.set(Described { doubt: item.described.doubt, ..d });
+        } else if matches!(node, ir::Expr::Collate { .. }) && items.iter().any(GroupItem::is_folded) {
+            // `COLLATE` keeps the modifier that its operand has before the item is put there.
+            let mut reads_item = false;
+            e.walk(&mut |x| reads_item |= items.iter().any(|item| item.is_folded() && item.expr == *x));
+            if reads_item {
+                self.described.set(d.as_parsed());
+            }
+        }
+    }
+
+    /// `e` with a column in the place of each part that is a GROUP BY item of the query, if it reads its groups:
+    /// PostgreSQL 18 doesn't fold such a part with the rest. In a subquery only columns stand for items.
+    /// `compared`: `e` is the comparison that a `CASE` with an operand makes of it, which isn't written.
+    fn read_groups(&self, e: &Expr, compared: bool, ctx: &Ctx) -> Expr {
+        fn read(e: Expr, items: &[GroupItem]) -> SqlResult<Expr> {
+            if items.iter().any(|item| item.expr == e) {
+                return Ok(Expr::Col(usize::MAX));
+            }
+            map_children(e, &mut |part| read(part, items))
+        }
+        let level = ctx.current();
+        let items = level.group_items.borrow();
+        if !level.reads_groups.get() || items.is_empty() {
+            return e.clone();
+        }
+        let read = if compared { map_children(e.clone(), &mut |part| read(part, &items)) } else { read(e.clone(), &items) };
+        read.unwrap_or_else(|_| e.clone())
+    }
+
     /// What the planner does with the argument `e` of a `COALESCE`.
     pub(super) fn argument_left(&self, e: &Expr, ctx: &Ctx) -> Left {
-        match crate::fold::check_stored(&self.pull_up(e, ctx)) {
+        match crate::fold::check_stored(&self.pull_up(&self.read_groups(e, false, ctx), ctx)) {
             Ok(Expr::Const(Value::Null)) => Left::Out,
             Ok(Expr::Const(_)) => Left::Last,
             Ok(e) if self.may_be_constant(&e) => Left::Unknown,
@@ -366,9 +474,10 @@ impl Binder<'_> {
         }
     }
 
-    /// What the planner does with the result of a `CASE` for the condition `e`.
-    pub(super) fn result_left(&self, e: &Expr, ctx: &Ctx) -> Left {
-        match crate::fold::check_stored(&self.pull_up(e, ctx)) {
+    /// What the planner does with the result of a `CASE` for the condition `e`, or for `e`, its operand `compared`
+    /// to a value.
+    pub(super) fn result_left(&self, e: &Expr, compared: bool, ctx: &Ctx) -> Left {
+        match crate::fold::check_stored(&self.pull_up(&self.read_groups(e, compared, ctx), ctx)) {
             Ok(Expr::Const(Value::Bool(true))) => Left::Last,
             Ok(Expr::Const(_)) => Left::Out,
             Ok(e) if self.may_be_constant(&e) => Left::Unknown,
@@ -417,6 +526,22 @@ impl Binder<'_> {
         let described = column.map(ScopeCol::described).unwrap_or_default();
         if item.is_some() { described } else { described.without_origin() }
     }
+}
+
+/// The output columns of `s` by name, each with the select-list item it is (None: a column of a `*`), up to a
+/// `(row).*`, whose columns aren't known before it is bound.
+fn listed_items<'s>(s: &'s ir::Select, scope: &Scope) -> Vec<(String, Option<&'s ir::Expr>)> {
+    let mut list = Vec::new();
+    let column = |i: usize| (scope.cols[i].name.clone(), None);
+    for item in &s.projection {
+        match item {
+            ir::SelectItem::Wildcard => list.extend(scope.star.iter().copied().map(column)),
+            ir::SelectItem::QualifiedWildcard(q) => list.extend(scope.qualified_star(q.base()).into_iter().map(column)),
+            ir::SelectItem::FieldStar(_) => break,
+            ir::SelectItem::Expr { expr, alias } => list.push((alias.clone().unwrap_or_else(|| output_name(expr)), Some(expr))),
+        }
+    }
+    list
 }
 
 /// The FROM item that `e` is the whole row of.

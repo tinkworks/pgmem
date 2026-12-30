@@ -78,7 +78,7 @@ impl Plan {
     }
 }
 
-fn has_subquery(e: &Expr) -> bool {
+pub(crate) fn has_subquery(e: &Expr) -> bool {
     let mut found = false;
     e.walk(&mut |x| {
         found |= matches!(

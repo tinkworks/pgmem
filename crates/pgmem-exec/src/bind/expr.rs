@@ -681,6 +681,9 @@ impl Binder<'_> {
         let bound = self.bind_node(e, ctx);
         self.leave_node(e, bound.as_ref().map_or(&Type::Unknown, |(_, t)| t), siblings);
         self.leave_described(e, bound.as_ref().ok().map(|(b, _)| b));
+        if ctx.current().reads_groups.get() {
+            self.describe_as_group_item(e, &bound, ctx);
+        }
         bound
     }
 
@@ -1545,7 +1548,7 @@ impl Binder<'_> {
         let branches: Vec<&ir::Expr> = else_result.into_iter().chain(whens.iter().map(|(_, t)| t)).collect();
         let t = common_of_exprs(&types, "CASE", super::expr_ref(node), &branches)?;
         let result_types = results.iter().map(|(_, t)| t).chain([else_bound.as_ref().map_or(&t, |(_, t)| t)]);
-        let left = |i: usize| conds.get(i).map_or(Left::Last, |cond| self.result_left(cond, ctx));
+        let left = |i: usize| conds.get(i).map_or(Left::Last, |cond| self.result_left(cond, operand.is_some(), ctx));
         let described = Described::simplified(&t, result_types.zip(parts), left);
         let mut out_whens = Vec::new();
         for (c, (r, rt)) in conds.into_iter().zip(results) {
