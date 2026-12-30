@@ -64,6 +64,7 @@ pub(crate) fn render(v: &Value, ty: &Type) -> SqlResult<String> {
         (Value::Array(items), Type::Int2Vector | Type::OidVector) => {
             items.iter().map(|i| encode(i, &i.natural_type())).collect::<SqlResult<Vec<_>>>()?.join(" ")
         }
+        (Value::ArrayElement(array), ty) => render(array, &ty.base())?,
         (Value::BoundedArray(lb, items), ty) => {
             let elem_ty = element_type(v, ty);
             let mut out = array_bounds(lb, items);
@@ -540,7 +541,7 @@ fn write_array(out: &mut String, items: &[Value], elem: &Type) -> SqlResult<()> 
         }
         match item {
             Value::Null => out.push_str("NULL"),
-            Value::Array(inner) if !matches!(elem, Type::Array(_)) => write_array(out, inner, elem)?,
+            Value::Array(inner) => write_array(out, inner, elem)?,
             _ => {
                 let s = render(item, elem)?;
                 if array_elem_needs_quotes(&s) {
@@ -729,7 +730,7 @@ fn parse_array_level(chars: &[char], i: &mut usize, elem: &Type, typmod: i32, er
             if !quoted && buf.eq_ignore_ascii_case("null") {
                 out.push(Value::Null);
             } else {
-                out.push(decode_typmod(&buf, elem, typmod)?);
+                out.push(decode_typmod(&buf, elem, typmod)?.into_element());
             }
         }
         skip_ws(i);

@@ -389,7 +389,9 @@ pub fn eval(expr: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
             let items = match arr.unbounded() {
                 Value::Null => return Ok(Value::Null),
                 // Every element counts, whatever the dimensions.
-                Value::Array(items) => pgmem_types::binary::array_flatten(&items).into_iter().cloned().collect::<Vec<_>>(),
+                Value::Array(items) => {
+                    pgmem_types::binary::array_flatten(&items).into_iter().cloned().map(Value::into_item).collect::<Vec<_>>()
+                }
                 other => return Err(SqlError::internal(format!("ANY/ALL over non-array {}", other.kind()))),
             };
             quantified(&l, items.into_iter(), cmp, *all, ctx)?
@@ -434,7 +436,7 @@ pub fn eval(expr: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
                         ));
                     }
                 },
-                SubqueryKind::Array => Value::Array(rows.iter().map(|r| r.first().cloned().unwrap_or(Value::Null)).collect()),
+                SubqueryKind::Array { stacked } => array_subquery(&rows, *stacked)?,
                 SubqueryKind::Quantified { probe, cmp, all } => {
                     let p = eval(probe, row, ctx)?;
                     quantified(&p, rows.iter().map(|r| r.first().cloned().unwrap_or(Value::Null)), cmp, *all, ctx)?
@@ -522,12 +524,32 @@ pub fn eval(expr: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
     })
 }
 
+/// `ARRAY(SELECT ...)`: the first column of each row, or the arrays it holds stacked into one more dimension.
+fn array_subquery(rows: &[Vec<Value>], stacked: bool) -> SqlResult<Value> {
+    let mut items = Vec::with_capacity(rows.len());
+    for r in rows {
+        let v = r.first().cloned().unwrap_or(Value::Null);
+        if stacked {
+            crate::agg::check_stackable(&items, &v)?;
+        }
+        items.push(if stacked { v } else { v.into_element() });
+    }
+    Ok(crate::agg::array_of_items(items))
+}
+
 /// Functions that see arrays' lower bounds (the rest see bounded arrays as plain ones).
 const BOUND_AWARE: &[&str] = &[
+    crate::funcs::array::ELEMENT,
     "__pgmem_collation_key",
+    "array_append",
     "array_dims",
     "array_eq",
+    "array_fill",
     "array_lower",
+    "array_position",
+    "array_positions",
+    "array_prepend",
+    "array_remove",
     "array_replace",
     "array_upper",
     "greatest",
@@ -610,7 +632,7 @@ fn array_element(items: &[Value], subs: &[(Option<i64>, Option<i64>, bool)]) -> 
         let Some(i) = *i else { return Value::Null };
         let Some(item) = usize::try_from(i - 1).ok().and_then(|i| cur.get(i)) else { return Value::Null };
         if k + 1 == subs.len() {
-            return if matches!(item, Value::Array(_)) { Value::Null } else { item.clone() };
+            return if matches!(item, Value::Array(_)) { Value::Null } else { item.clone().into_item() };
         }
         match item {
             Value::Array(inner) => cur = inner,
@@ -652,8 +674,8 @@ fn convert_elements(a: &crate::plan::ArrayCoercion, v: Value, ctx: &EvalCtx) -> 
     let all = |items: Vec<Value>| {
         let one = |item: Value| match item {
             // An inner dimension.
-            Value::Array(_) if !a.of_arrays => convert_elements(a, item, ctx),
-            item => eval(&a.element, std::slice::from_ref(&item), ctx),
+            Value::Array(_) => convert_elements(a, item, ctx),
+            item => eval(&a.element, &[item.into_item()], ctx).map(Value::into_element),
         };
         items.into_iter().map(one).collect::<SqlResult<Vec<_>>>()
     };

@@ -364,6 +364,8 @@ pub fn aggregate(name: &str, args: &[Type]) -> (Vec<Type>, Type) {
                 (vec![Text, Text], Text)
             }
         }
+        // Arrays, those of a domain over an array too, become the inner dimensions of an array of their own type.
+        "array_agg" if matches!(first.base(), Array(_)) => (vec![first.base()], first.base()),
         "array_agg" => (vec![resolved(&first)], Type::array_of(resolved(&first))),
         "bool_and" | "bool_or" | "every" => (vec![Bool], Bool),
         "jsonb_agg" => (vec![resolved(&first)], Jsonb),
