@@ -70,6 +70,21 @@ id:int4 | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
 1 | f | t | f | f
 2 | t | t | t | t
 
+# Each item with a column is compared by itself, a timestamp with a timestamp
+query
+SELECT id, t IN (z, t) FROM zr ORDER BY id
+----
+id:int4 | ?column?:bool
+1 | t
+2 | t
+
+query
+SELECT id, t2 IN (z, t), t2 NOT IN (z, t) FROM zr ORDER BY id
+----
+id:int4 | ?column?:bool | ?column?:bool
+1 | t | f
+2 | f | t
+
 query
 SELECT id, z = ANY (ARRAY[t, t2]), z < ALL (ARRAY[t]), t = ANY (ARRAY[z]) FROM zr ORDER BY id
 ----

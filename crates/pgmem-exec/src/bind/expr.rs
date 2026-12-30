@@ -1321,7 +1321,7 @@ impl Binder<'_> {
         let (probe, pt) = self.bind_expr(expr, ctx)?;
         let items = list.iter().map(|i| self.bind_expr(i, ctx)).collect::<SqlResult<Vec<_>>>()?;
         // A `timestamp` that is compared by itself doesn't fail to convert, one in the array does.
-        let zoned = pt.base() == Type::Timestamptz;
+        let zoned = std::iter::once(&pt).chain(items.iter().map(|(_, t)| t)).any(|t| t.base() == Type::Timestamptz);
         let split = |t: &Type| *t == Type::Unknown || t.base() == Type::Float4 || zoned && t.base() == Type::Timestamp;
         if !(split(&pt) || items.iter().any(|(_, t)| split(t)))
             || items.len() == 1
