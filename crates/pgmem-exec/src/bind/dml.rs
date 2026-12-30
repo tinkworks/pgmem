@@ -6,6 +6,7 @@ use super::view_row::{self, TargetView, ViewStep};
 use super::{Binder, Clause, Ctx, Level, Purpose, Scope, ScopeCol, coerce_assignment};
 use crate::plan::{Expr, OutCol, Rel, StoreStep, SubscriptPart};
 use crate::stored_names;
+use crate::system_domains::domain_def;
 use pgmem_catalog::{ColumnDef, ConstraintKind, Identity, IndexDef, TableDef};
 use pgmem_ir as ir;
 use pgmem_types::{SqlError, SqlResult, Type, code};
@@ -485,7 +486,7 @@ impl Binder<'_> {
         let mut cur = ty.clone();
         let mut constrained = false;
         while let Type::Domain(oid) = cur {
-            let Some(def) = self.catalog.type_by_oid(oid).filter(|t| t.oid == oid) else { break };
+            let Some(def) = domain_def(self.catalog, oid).filter(|t| t.oid == oid) else { break };
             let pgmem_catalog::TypeDefKind::Domain { base, not_null, default, checks, .. } = &def.kind else { break };
             if let Some(d) = default {
                 let (e, t) = self.bind_expr(d, ctx)?;

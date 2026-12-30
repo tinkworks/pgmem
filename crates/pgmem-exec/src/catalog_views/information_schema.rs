@@ -1,6 +1,6 @@
-//! `information_schema` views. Their domain types report as their base types
-//! (`sql_identifier` → name, `cardinal_number` → int4, `character_data` / `yes_or_no` →
-//! varchar, `time_stamp` → timestamptz), as they do in RowDescription.
+//! `information_schema` views. The specs have the base types of their columns (`sql_identifier` → name,
+//! `cardinal_number` → int4, `character_data` / `yes_or_no` → varchar, `time_stamp` → timestamptz), which
+//! RowDescription has too; `column_types` gives a query the domains.
 
 use super::builtin::SystemColumn;
 use super::model::{self, Att, Con, Model, fk_action_rule};

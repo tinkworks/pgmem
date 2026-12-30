@@ -819,13 +819,20 @@ impl UserCall {
     }
 }
 
+/// How well parameters of types `params` match arguments of types `types`: whether each has the very type
+/// of its argument, then how many have its base type. A domain itself counts only if all match
+/// (func_get_detail looks for such a function first; func_select_candidate goes by the base types).
+fn exact_matches<'a>(types: &[Type], params: impl Iterator<Item = &'a Type>) -> (bool, usize) {
+    types.iter().zip(params).fold((true, 0), |(all, n), (t, param)| (all && t == param, n + usize::from(t.base() == *param)))
+}
+
 /// Picks the overload of `cands` for argument types `types` (Postgres' func_select_candidate,
 /// simplified: exact matches first, then string-category preference for unknown literals, then
 /// a function that is not VARIADIC). `variadic` is set for a call `f(..., VARIADIC array)`,
 /// which passes the array itself.
 pub fn resolve(name: &str, cands: &[Arc<FunctionDef>], types: &[Type], procedure: bool, variadic: bool) -> SqlResult<Option<UserCall>> {
     // Exact matches, unknown literals for text, and whether the call names every parameter.
-    type Rank = (usize, usize, bool);
+    type Rank = ((bool, usize), usize, bool);
     let mut best: Vec<(Rank, &Arc<FunctionDef>)> = Vec::new();
     for f in cands.iter().filter(|f| f.procedure == procedure) {
         let inputs: Vec<&FuncArg> = f.args.iter().filter(|a| a.mode.is_input()).collect();
@@ -838,17 +845,15 @@ pub fn resolve(name: &str, cands: &[Arc<FunctionDef>], types: &[Type], procedure
             continue;
         }
         let params = inputs.iter().map(|a| &a.ty).take(inputs.len() - usize::from(expand.is_some())).chain(expand.into_iter().cycle());
-        let mut exact = 0;
+        let exact = exact_matches(types, params.clone());
         let mut preferred = 0;
         let mut ok = true;
         for (t, param) in types.iter().zip(params) {
-            if t == param {
-                exact += 1;
-            } else if *t == Type::Unknown {
+            if *t == Type::Unknown {
                 if *param == Type::Text {
                     preferred += 1;
                 }
-            } else if !can_coerce(t, param, CoercionContext::Implicit) {
+            } else if t != param && !can_coerce(t, param, CoercionContext::Implicit) {
                 ok = false;
                 break;
             }
@@ -887,8 +892,7 @@ pub fn precedes_text_search(name: &str, cands: &[Arc<FunctionDef>], types: &[Typ
     let scalar = tsearch::resolve(name, types).ok().flatten().map(|b| b.args);
     let Some(builtin) = scalar.or_else(|| tsearch::resolve_srf(name, types).map(|(_, targets, _)| targets)) else { return false };
     let Ok(Some(user)) = resolve(name, cands, types, false, variadic) else { return false };
-    let exact = |targets: &[Type]| types.iter().zip(targets).filter(|(t, target)| t == target).count();
-    match exact(&user.targets).cmp(&exact(&builtin)) {
+    match exact_matches(types, user.targets.iter()).cmp(&exact_matches(types, builtin.iter())) {
         std::cmp::Ordering::Greater => return true,
         std::cmp::Ordering::Less => return false,
         std::cmp::Ordering::Equal => {}
