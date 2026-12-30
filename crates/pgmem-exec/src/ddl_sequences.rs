@@ -2,7 +2,7 @@
 //! RESTART), which change the column's sequence.
 
 use crate::eval::StatementState;
-use crate::session::{Notice, QueryResult};
+use crate::session::{Notice, QueryResult, SessionEnv};
 use pgmem_catalog::{ColumnDef, Identity, Oid, QualName, Relation, SequenceDef, TableDef};
 use pgmem_ir as ir;
 use pgmem_storage::Txn;
@@ -195,6 +195,7 @@ pub(crate) fn alter_identity(
     table: &TableDef,
     action: &ir::AlterTableAction,
     recurse: bool,
+    env: &SessionEnv,
     state: &StatementState,
 ) -> SqlResult<bool> {
     let kind = |always: bool| if always { Identity::Always } else { Identity::ByDefault };
@@ -249,6 +250,11 @@ pub(crate) fn alter_identity(
             let seq = identity_sequence_of(txn, table, column);
             remove_identity(txn, table.oid, column)?;
             if let Some(seq) = seq {
+                let users = crate::relation_drop::users(txn.catalog(), env, &[(seq.oid, 0)]);
+                if !users.is_empty() {
+                    let name = crate::deparse::relation_name(txn.catalog(), &seq.schema, &seq.name);
+                    return Err(crate::functions::still_used(&format!("sequence {name}"), &users));
+                }
                 txn.catalog_mut().drop_sequence(&QualName::new(&seq.schema, &seq.name));
             }
         }

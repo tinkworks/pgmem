@@ -70,7 +70,11 @@ fn check_reg_constant(b: &Binder, s: &str, to: &Type) -> SqlResult<()> {
     if matches!(to, Type::Reg(RegKind::Proc | RegKind::Procedure)) {
         crate::reg::user_functions(to, s, b.catalog).into_iter().for_each(|f| b.note_unnamed_function(f));
     }
-    if b.defer_conversions.get() {
+    // Postgres looks relations up also when the expression is only stored. Stored ones hold OIDs, which
+    // need not name anything any more.
+    let relation = *to == Type::Reg(RegKind::Class);
+    let later = if relation { &b.relations_to_come } else { &b.defer_conversions };
+    if later.get() {
         return Ok(());
     }
     let v = Value::Text(s.to_owned());
@@ -87,6 +91,7 @@ fn check_reg_constant(b: &Binder, s: &str, to: &Type) -> SqlResult<()> {
         _ => return Ok(()),
     }
     .map(|_| ())
+    .or_else(|e| if relation && super::ddl::new_sequence(s, b.catalog, &b.new_sequences.borrow()).is_some() { Ok(()) } else { Err(e) })
     .map_err(|e| e.about(ErrorRef::Literal(s.to_owned())))
 }
 
@@ -1861,11 +1866,12 @@ impl Binder<'_> {
             },
         };
         let mut bound = bound;
-        // The sequence functions take a regclass, which pgmem resolves in the function itself.
+        // The sequence functions take a regclass, which pgmem resolves again in the function itself.
         if matches!(name, "nextval" | "currval" | "setval")
             && let Some((Expr::Const(Value::Text(s)), Type::Unknown)) = bound.first_mut()
         {
             *s = self.constant_text(s, &Type::Reg(RegKind::Class)).to_owned();
+            check_reg_constant(self, s, &Type::Reg(RegKind::Class))?;
         }
         self.note_untyped_args(f, &bound, &res.args);
         let mut args = bound

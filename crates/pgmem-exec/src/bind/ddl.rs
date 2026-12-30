@@ -55,19 +55,14 @@ pub(crate) fn store_regclass_literals(catalog: &Catalog, column: &Type, e: &mut 
 }
 
 /// Makes the expressions of `table` refer to its new `sequences`, which have their OIDs by now, by OID.
-pub(crate) fn own_sequences(table: &mut TableDef, sequences: &[SequenceDef]) {
+pub(crate) fn own_sequences(catalog: &Catalog, table: &mut TableDef, sequences: &[SequenceDef]) {
     if sequences.is_empty() {
         return;
     }
+    let new = sequence_names(sequences);
     let mut store = |s: &mut String| {
-        let Ok(parts) = crate::reg::parse_qualified(s) else { return };
-        let is = |q: &&SequenceDef| match parts.as_slice() {
-            [name] => *name == q.name,
-            [schema, name] => *schema == q.schema && *name == q.name,
-            _ => false,
-        };
-        if let Some(q) = sequences.iter().find(is) {
-            *s = q.oid.to_string();
+        if let Some(i) = new_sequence(s, catalog, &new) {
+            *s = sequences[i].oid.to_string();
         }
     };
     for c in &mut table.columns {
@@ -80,6 +75,16 @@ pub(crate) fn own_sequences(table: &mut TableDef, sequences: &[SequenceDef]) {
             each_regclass_literal(&Type::Bool, expr, &mut store);
         }
     }
+}
+
+fn sequence_names(sequences: &[SequenceDef]) -> Vec<QualName> {
+    sequences.iter().map(|s| QualName::new(&s.schema, &s.name)).collect()
+}
+
+/// Which of the sequences `new`, which the statement creates, `text` names as a `regclass`.
+pub(super) fn new_sequence(text: &str, catalog: &Catalog, new: &[QualName]) -> Option<usize> {
+    let name = ir::ObjectName(crate::reg::parse_qualified(text).ok()?);
+    catalog.resolve(&name, |schema, name| new.iter().position(|s| s.name == name && s.schema == schema)).ok()?
 }
 
 /// Visits the string constants in `e`, a value for a `column` of that type, that are written as a `regclass`.
@@ -429,6 +434,8 @@ pub fn bind_create_table(
             }
         }
     }
+    // The columns' sequences are created before the table: any of its expressions can name them.
+    b.new_sequences.replace(sequence_names(&sequences));
     // Constraints, column-level first (in column order), then table-level.
     let mut pending: Vec<ir::TableConstraint> = Vec::new();
     for c in &ct.columns {
@@ -474,6 +481,7 @@ pub fn bind_create_table(
     let with_own_type = own_type.as_ref().map(|(catalog, _)| Binder::new(catalog, &[]));
     if let Some(own) = &with_own_type {
         own.ddl_role.replace(b.ddl_role.borrow().clone());
+        own.new_sequences.replace(b.new_sequences.borrow().clone());
     }
     let b = with_own_type.as_ref().unwrap_or(b);
     for (slot, col) in table.columns.iter().enumerate() {
@@ -1398,7 +1406,7 @@ fn add_column_action(
         return Err(SqlError::new(code::DUPLICATE_COLUMN, format!("column \"{}\" of relation \"{tname}\" already exists", column.name)));
     }
     // Analyze the column through a one-column CREATE TABLE to reuse all the rules (a
-    // generation expression is checked against the whole table afterwards).
+    // generation expression and CHECKs are checked against the whole table afterwards).
     let mut probe_column = column.clone();
     let generated = probe_column.constraints.iter().find_map(|c| match &c.kind {
         ir::ColumnConstraintKind::Generated { expr, kind } => {
@@ -1408,7 +1416,7 @@ fn add_column_action(
         }
         _ => None,
     });
-    probe_column.constraints.retain(|c| !matches!(c.kind, ir::ColumnConstraintKind::Generated { .. }));
+    probe_column.constraints.retain(|c| !matches!(c.kind, ir::ColumnConstraintKind::Generated { .. } | ir::ColumnConstraintKind::Check(_)));
     let ct = ir::CreateTable {
         name: ir::ObjectName(vec![table.schema.clone(), format!("{tname}__pgmem_add")]),
         if_not_exists: false,
@@ -1466,6 +1474,8 @@ fn add_column_action(
             **f = nextval_call(&s.schema, &s.name);
         }
     }
+    // The column's CHECKs can name its sequence.
+    b.new_sequences.replace(sequence_names(&sequences));
     // Existing rows read the new column as its default when the default is a constant
     // (Postgres' fast default); volatile defaults force a rewrite. A virtual generated
     // column is evaluated when read, unless NOT NULL must be checked on existing rows.
