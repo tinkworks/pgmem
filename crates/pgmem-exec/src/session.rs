@@ -1166,29 +1166,15 @@ impl Session {
         state: &StatementState,
     ) -> SqlResult<QueryResult> {
         let env = self.env();
-        let temp_schema = self.temp_schema.clone();
         let user = self.user.clone();
         let txn = self.txn.as_mut().ok_or_else(|| SqlError::internal("no transaction"))?;
         txn.set_now(self.clock.now_micros());
         txn.begin_statement()?;
         txn.begin_restartable();
         // Temporary objects live in the session's pg_temp_N schema, created on first use.
-        let temp_stmt;
-        let stmt = match (stmt, &temp_schema) {
-            (Statement::CreateTable(ct), Some(temp)) if ct.temporary => {
-                if let [schema, _] = ct.name.0.as_slice()
-                    && schema != "pg_temp"
-                    && schema != temp
-                {
-                    return Err(temporary_in_permanent_schema());
-                }
-                ensure_temp_schema(txn, temp, &user);
-                let mut ct = (**ct).clone();
-                ct.name = ir::ObjectName(vec![temp.clone(), ct.name.base().to_owned()]);
-                temp_stmt = Statement::CreateTable(Box::new(ct));
-                &temp_stmt
-            }
-            (Statement::CreateSchema(cs), _) => {
+        let stmt = &*crate::temp_schema::place(stmt, txn, &user)?;
+        match stmt {
+            Statement::CreateSchema(cs) => {
                 crate::ownership::check_ddl(stmt, txn.catalog(), &env)?;
                 let before = txn.catalog().clone();
                 let result = create_schema(cs, txn, &env, state)?;
@@ -1196,7 +1182,7 @@ impl Session {
                 crate::ddl_claims::claim_changes(&before, txn)?;
                 return Ok(result);
             }
-            (Statement::AlterSchema { name, rename_to }, _) => {
+            Statement::AlterSchema { name, rename_to } => {
                 crate::ownership::check_ddl(stmt, txn.catalog(), &env)?;
                 let before = txn.catalog().clone();
                 crate::ddl_claims::lock_objects(stmt, &before, txn)?;
@@ -1206,12 +1192,8 @@ impl Session {
                 crate::ddl_claims::claim_changes(&before, txn)?;
                 return Ok(result);
             }
-            (_, Some(temp)) if in_temp_schema(stmt, temp) => {
-                ensure_temp_schema(txn, temp, &user);
-                stmt
-            }
-            _ => stmt,
-        };
+            _ => {}
+        }
         let mut catalog = txn.catalog().clone();
         catalog.set_names_in_flight(crate::ddl_claims::relations_in_flight(txn, &catalog));
         let catalog = Arc::new(catalog);
@@ -2162,29 +2144,6 @@ fn write_command_name(stmt: &Statement) -> Option<&'static str> {
     })
 }
 
-/// Whether `stmt` creates an object in the session's temporary schema (named `pg_temp` or
-/// `temp`), which Postgres creates on demand.
-fn in_temp_schema(stmt: &Statement, temp: &str) -> bool {
-    let name = match stmt {
-        Statement::CreateTable(ct) => &ct.name,
-        Statement::CreateView(cv) => &cv.name,
-        Statement::CreateSequence(cs) => &cs.name,
-        Statement::CreateFunction(cf) => &cf.name,
-        Statement::CreateType(ct) => &ct.name,
-        Statement::CreateDomain(cd) => &cd.name,
-        _ => return false,
-    };
-    matches!(name.0.as_slice(), [schema, _] if schema == "pg_temp" || schema == temp)
-}
-
-fn ensure_temp_schema(txn: &mut Txn, temp: &str, user: &str) {
-    if txn.catalog().schema(temp).is_none() {
-        let cat = txn.catalog_mut();
-        let oid = cat.alloc_oid();
-        let _ = cat.create_schema(pgmem_catalog::SchemaDef { oid, name: temp.to_owned(), owner: user.to_owned() });
-    }
-}
-
 /// A new type, domain or extension is owned by the role that creates it; types get its default
 /// privileges.
 pub(crate) fn record_new_owner(stmt: &Statement, before: &pgmem_catalog::Catalog, txn: &mut Txn, env: &SessionEnv) {
@@ -2207,10 +2166,6 @@ pub(crate) fn record_new_owner(stmt: &Statement, before: &pgmem_catalog::Catalog
         crate::roles::own_new(txn, env, t.oid);
         crate::roles::apply_defaults(txn, env, &pgmem_catalog::GrantObject::Type(t.oid), Some(&t.schema), 'T');
     }
-}
-
-fn temporary_in_permanent_schema() -> SqlError {
-    SqlError::new(code::INVALID_TABLE_DEFINITION, "cannot create temporary relation in non-temporary schema")
 }
 
 /// The elements of a `CREATE SCHEMA` in the order they run, whatever order they are written in, each named in
@@ -2328,7 +2283,7 @@ fn create_schema_with_elements(
     // An element of another schema is reported after what is wrong with the schema itself.
     for element in &elements? {
         if matches!(element, Statement::CreateTable(ct) if ct.temporary) {
-            return Err(temporary_in_permanent_schema());
+            return Err(crate::temp_schema::in_permanent_schema());
         }
         let catalog = Arc::new(txn.catalog().clone());
         let mut binder = Binder::new(&catalog, &[]);

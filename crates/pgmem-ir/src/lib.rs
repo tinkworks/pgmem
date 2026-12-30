@@ -1733,6 +1733,7 @@ pub enum TableConstraintKind {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CreateView {
     pub name: ObjectName,
+    pub temporary: bool,
     pub or_replace: bool,
     pub columns: Vec<String>,
     pub query: Box<Query>,
@@ -1772,6 +1773,7 @@ pub struct CreateIndex {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CreateSequence {
     pub name: ObjectName,
+    pub temporary: bool,
     pub if_not_exists: bool,
     pub options: SequenceOptions,
 }

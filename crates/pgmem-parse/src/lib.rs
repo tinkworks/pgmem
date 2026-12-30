@@ -2644,8 +2644,8 @@ pub(crate) fn lower_statement(stmt: sq::Statement) -> SqlResult<Statement> {
         S::CreatePolicy(p) => policy::lower_create(p)?,
         S::AlterPolicy(p) => policy::lower_alter(p)?,
         S::DropPolicy(p) => policy::lower_drop(&p)?,
-        S::CreateSequence { name, if_not_exists, sequence_options, .. } => {
-            Statement::CreateSequence(Box::new(ddl::lower_create_sequence(&name, if_not_exists, &sequence_options)?))
+        S::CreateSequence { name, temporary, if_not_exists, sequence_options, .. } => {
+            Statement::CreateSequence(Box::new(ddl::lower_create_sequence(&name, temporary, if_not_exists, &sequence_options)?))
         }
         S::Drop { object_type, if_exists, names, cascade, .. } => {
             if object_type == sq::ObjectType::Database {

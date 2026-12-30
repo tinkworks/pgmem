@@ -251,7 +251,7 @@ fn run_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &SessionEnv, s
             Ok(QueryResult { tag: "CREATE TABLE".into(), ..Default::default() })
         }
         Statement::CreateView(cv) if cv.materialized => crate::ddl_views::create_matview(cv, txn, binder, env, state),
-        Statement::CreateView(cv) => crate::ddl_views::create_view(cv, txn, binder, env),
+        Statement::CreateView(cv) => crate::ddl_views::create_view(cv, txn, binder, env, state),
         Statement::RefreshMatview { name, concurrently, with_data } => {
             crate::ddl_views::refresh_matview(name, *concurrently, *with_data, txn, env, state)
         }
@@ -1776,6 +1776,10 @@ pub(crate) fn set_schema(kind: ObjectType, name: &ir::ObjectName, if_exists: boo
         return Err(SqlError::undefined_table(&name.to_string()));
     };
     let old = QualName::new(rel.schema(), rel.name());
+    // `CheckSetNamespace`
+    if [&old.schema, &target].iter().any(|s| s.starts_with("pg_temp_")) {
+        return Err(SqlError::feature_not_supported("cannot move objects into or out of temporary schemas"));
+    }
     if old.schema == target {
         return Ok(tag(tag_name));
     }

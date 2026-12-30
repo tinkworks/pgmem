@@ -1177,8 +1177,9 @@ fn write_statement_once(
     env: &SessionEnv,
     state: &StatementState,
 ) -> SqlResult<QueryResult> {
+    let stmt = crate::stored_names::to_run(stmt, txn.catalog());
+    let stmt = &*crate::temp_schema::place(&stmt, txn, &env.user)?;
     let mut catalog = txn.catalog().clone();
-    let stmt = &*crate::stored_names::to_run(stmt, &catalog);
     let ddl = !matches!(
         stmt,
         ir::Statement::Query(_) | ir::Statement::Insert(_) | ir::Statement::Update(_) | ir::Statement::Delete(_) | ir::Statement::Merge(_)

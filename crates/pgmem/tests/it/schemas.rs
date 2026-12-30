@@ -1,7 +1,7 @@
 //! Schemas: CREATE/ALTER/DROP SCHEMA, search_path resolution, qualified names, temporary
 //! tables and how catalogs and deparsed definitions name objects in other schemas.
 
-use crate::support::{expect_code, message, setup, text_value, texts};
+use crate::support::{RawConn, expect_code, message, setup, text_value, texts};
 
 #[test]
 fn search_path_resolves_and_chooses_the_creation_schema() {
@@ -230,4 +230,44 @@ fn pg_temp_schema_is_created_on_demand() {
     c3.batch_execute("CREATE TYPE pg_temp.ty AS (a int)").expect("type");
     assert_eq!(text_value(&mut c3, "SELECT typnamespace = pg_my_temp_schema() FROM pg_type WHERE typname = 'ty'"), Some("t".into()));
     assert_eq!(text_value(&mut c, "SELECT relpersistence FROM pg_class WHERE relname = 'v'"), Some("t".into()));
+}
+
+/// #689: `TEMP` on a view or sequence was dropped, so it was permanent and other sessions saw it.
+#[test]
+fn temporary_views_and_sequences_belong_to_their_session() {
+    let (db, mut c) = setup();
+    let mut other = db.connect();
+    c.batch_execute(
+        "CREATE TEMP VIEW v AS SELECT 1 AS x; CREATE TEMP SEQUENCE q;
+         DO $$ BEGIN CREATE TEMP VIEW dv AS SELECT 1 AS x; CREATE TEMP SEQUENCE dq; CREATE TEMP TABLE dt (a int); END $$",
+    )
+    .expect("temporary relations");
+    let count = "SELECT count(*) FROM pg_class WHERE relname IN ('v', 'q', 'dv', 'dq', 'dt') AND relpersistence = 't'
+                 AND relnamespace = pg_my_temp_schema()";
+    assert_eq!(text_value(&mut c, count), Some("5".into()));
+    expect_code(other.simple_query("SELECT * FROM v"), "42P01");
+    expect_code(other.simple_query("SELECT nextval('q')"), "42P01");
+    c.batch_execute("DISCARD TEMP").expect("discard");
+    expect_code(c.simple_query("SELECT * FROM v"), "42P01");
+    for sql in ["CREATE TEMP VIEW public.v AS SELECT 1", "CREATE TEMP SEQUENCE public.q", "CREATE SCHEMA s CREATE TEMP VIEW v AS SELECT 1"]
+    {
+        let e = expect_code(c.simple_query(sql), "42P16");
+        assert_eq!(message(&e), "cannot create temporary relation in non-temporary schema", "{sql}");
+    }
+}
+
+/// #689: a view that reads a temporary relation is temporary, with a notice.
+#[test]
+fn a_view_of_a_temporary_table_is_temporary() {
+    let (db, mut c) = setup();
+    let mut raw = RawConn::connect(&db, &mut c);
+    raw.query("CREATE TEMP TABLE t (a int)");
+    let r = raw.query("CREATE VIEW v AS SELECT * FROM t");
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    assert_eq!(r.notices, ["view \"v\" will be a temporary view"]);
+    let r = raw.query("CREATE VIEW public.w AS SELECT * FROM v");
+    assert_eq!(r.notices, ["view \"w\" will be a temporary view"]);
+    assert_eq!(r.errors.len(), 1);
+    assert!(raw.query("CREATE TEMP VIEW x AS SELECT * FROM t").notices.is_empty());
+    expect_code(c.simple_query("SELECT * FROM v"), "42P01");
 }
