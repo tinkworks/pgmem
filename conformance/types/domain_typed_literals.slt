@@ -129,3 +129,69 @@ SELECT pg_get_viewdef('v'::regclass)
 ----
 pg_get_viewdef:text
  SELECT ('-5'::integer)::dint AS a;
+
+# As the default of an added column, which the rows already in the table read
+statement ok
+CREATE TABLE w (id int)
+
+statement ok
+INSERT INTO w VALUES (1), (2)
+
+statement ok
+ALTER TABLE w ADD COLUMN a int DEFAULT dint '5'
+
+statement ok
+ALTER TABLE w ADD COLUMN b int DEFAULT '6'::dint
+
+statement ok
+ALTER TABLE w ADD COLUMN c int NOT NULL DEFAULT dint '7'
+
+statement ok
+ALTER TABLE w ADD COLUMN d dint DEFAULT dint '8'
+
+query
+SELECT * FROM w ORDER BY id
+----
+id:int4 | a:int4 | b:int4 | c:int4 | d:int4
+1 | 5 | 6 | 7 | 8
+2 | 5 | 6 | 7 | 8
+
+statement error 23514 value for domain dint violates check constraint "dint_check"
+ALTER TABLE w ADD COLUMN e int DEFAULT dint '-5'
+
+statement error 23514 value for domain dint violates check constraint "dint_check"
+ALTER TABLE w ADD COLUMN e int DEFAULT '-5'::dint
+
+# Evaluated for a table without rows too, but not for a partitioned table without partitions
+statement ok
+CREATE TABLE w0 (id int)
+
+statement error 23514 value for domain dint violates check constraint "dint_check"
+ALTER TABLE w0 ADD COLUMN e int DEFAULT dint '-5'
+
+statement ok
+CREATE TABLE wp (id int) PARTITION BY LIST (id)
+
+statement ok
+ALTER TABLE wp ADD COLUMN e int DEFAULT dint '-5'
+
+statement ok
+ALTER TABLE wp DROP COLUMN e
+
+statement ok
+CREATE TABLE wp1 PARTITION OF wp FOR VALUES IN (1)
+
+statement ok
+INSERT INTO wp VALUES (1)
+
+statement ok
+ALTER TABLE wp ADD COLUMN a int NOT NULL DEFAULT dint '5'
+
+query
+SELECT * FROM wp
+----
+id:int4 | a:int4
+1 | 5
+
+statement error 23514 value for domain dint violates check constraint "dint_check"
+ALTER TABLE wp ADD COLUMN e int DEFAULT dint '-5'
