@@ -894,8 +894,12 @@ fn best_grantor(catalog: &Catalog, env: &SessionEnv, object: &GrantObject, privs
         return (owner, privs.to_vec());
     }
     let mut roles = catalog.roles_of(&me);
-    // The owner of the database is the member of the role that owns the schema public.
-    if matches!(object, GrantObject::Schema(_)) && catalog.database_owner(&env.database).is_some_and(|o| roles.iter().any(|r| r == o)) {
+    // The owner of the database is the member of the role that owns the schema public. For a system
+    // schema that role only stands for the bootstrap superuser ([`object_owner`]).
+    if matches!(object, GrantObject::Schema(_))
+        && !is_builtin(catalog, env, object)
+        && catalog.database_owner(&env.database).is_some_and(|o| roles.iter().any(|r| r == o))
+    {
         roles.push(DATABASE_OWNER.to_owned());
     }
     // A grant option on a table is one on each of its columns.
@@ -1042,6 +1046,10 @@ pub(crate) fn grant(g: &ir::GrantStmt, txn: &mut Txn, env: &SessionEnv) -> SqlRe
             changes.push(restrict_grant(catalog, env, column, &ls, how, &mut notices)?);
         }
         for AclChange { object, grantor, privileges } in changes {
+            // initdb gave the system schemas an ACL: a role that may grant none leaves it as it is.
+            if privileges.is_empty() && matches!(&object, GrantObject::Schema(s) if pgmem_catalog::is_system_schema(s)) {
+                continue;
+            }
             // The object's default privileges become the entries GRANT and REVOKE change, also when the
             // role may grant none.
             if !matches!(object, GrantObject::Column(..)) && !txn.catalog().has_acl(&object) {
