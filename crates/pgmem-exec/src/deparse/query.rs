@@ -249,7 +249,8 @@ pub(super) fn base_refname(t: &ir::TableRef, out: &mut Vec<String>) {
     refnames(t, &|name| name.base().to_owned(), out);
 }
 
-/// The names of the FROM items in `t`; `relname` gives a relation's.
+/// The names of the FROM items in `t`, in the order of the range table: an aliased join comes after its inputs.
+/// `relname` gives a relation's.
 fn refnames(t: &ir::TableRef, relname: &dyn Fn(&ir::ObjectName) -> String, out: &mut Vec<String>) {
     match t {
         ir::TableRef::Table { name, alias, .. } => out.push(alias.as_ref().map_or_else(|| relname(name), |a| a.name.clone())),
@@ -257,9 +258,10 @@ fn refnames(t: &ir::TableRef, relname: &dyn Fn(&ir::ObjectName) -> String, out: 
         ir::TableRef::Function { call, alias, .. } => {
             out.push(alias.as_ref().map_or_else(|| call.name.base().to_owned(), |a| a.name.clone()))
         }
-        ir::TableRef::Join { left, right, .. } => {
+        ir::TableRef::Join { left, right, alias, .. } => {
             refnames(left, relname, out);
             refnames(right, relname, out);
+            out.extend(alias.as_ref().map(|a| a.name.clone()));
         }
     }
 }
@@ -271,6 +273,26 @@ fn has_natural_join(t: &ir::TableRef) -> bool {
         }
         _ => false,
     }
+}
+
+/// The subqueries in `item` that cannot see the names of the items beside them, in order. Analyzing them again with
+/// the FROM clause would take twice as long at each level of nesting.
+fn keep_subqueries(item: FromItem, out: &mut VecDeque<Query>) {
+    match item {
+        FromItem::Sub { query, lateral: false, .. } => out.push_back(*query),
+        FromItem::Join { left, right, .. } => {
+            keep_subqueries(*left, out);
+            keep_subqueries(*right, out);
+        }
+        _ => {}
+    }
+}
+
+/// Whether `t` has an aliased join that is, or is in, an input of a NATURAL JOIN (`natural`: `t` itself is in one).
+fn has_aliased_join_in_natural(t: &ir::TableRef, natural: bool) -> bool {
+    let ir::TableRef::Join { left, right, constraint, alias, .. } = t else { return false };
+    let inputs = natural || matches!(constraint, ir::JoinConstraint::Natural);
+    natural && alias.is_some() || has_aliased_join_in_natural(left, inputs) || has_aliased_join_in_natural(right, inputs)
 }
 
 impl Analyzer<'_> {
@@ -415,9 +437,10 @@ impl Analyzer<'_> {
         match t {
             ir::TableRef::Table { name, .. } if self.is_cte(name) => out.push(None),
             ir::TableRef::Function { .. } => out.push(None),
-            ir::TableRef::Join { left, right, .. } => {
+            ir::TableRef::Join { left, right, alias, .. } => {
                 self.lockable(left, out);
                 self.lockable(right, out);
+                out.extend(alias.as_ref().map(|_| None));
             }
             _ => {
                 let mut name = Vec::new();
@@ -444,12 +467,15 @@ impl Analyzer<'_> {
         let level = self.level();
         let merged = |c: &ScopeCol| level.join_names.iter().flatten().any(|n| n.name == c.name || n.shown == c.shown);
         let settled = level.join_names.iter().flatten().all(|n| n.name == n.shown)
-            && level.rtes.iter().flat_map(|r| &r.cols).all(|c| c.name == c.shown || !merged(c));
+            && level.rtes.iter().flat_map(|r| &r.cols).all(|c| c.name == c.shown || !merged(c))
+            // The names a NATURAL JOIN merges are taken for the columns inside an aliased join.
+            && !from.iter().any(|t| has_aliased_join_in_natural(t, false));
         if !unique && (settled || !from.iter().any(has_natural_join)) {
             return built;
         }
         level.rtes.clear();
         level.joins = 0;
+        built.0.into_iter().for_each(|item| keep_subqueries(item, &mut level.kept));
         *names = first;
         self.build_once(from, names)
     }
@@ -765,8 +791,11 @@ impl Analyzer<'_> {
                     }
                     None => rename(&mut cols, aliases),
                 }
-                // One new name prints them all.
-                let colaliases = self.settle_names(&mut cols, 0);
+                // One new name prints them all, and so does an alias list on a WITH query.
+                let mut colaliases = self.settle_names(&mut cols, 0);
+                if !aliases.is_empty() && self.is_cte(name) {
+                    colaliases = cols.iter().map(|c| c.shown.clone()).collect();
+                }
                 let sample = sample.as_ref().map(|s| Sample {
                     method: s.method.clone(),
                     percent: coerce(self.expr(&s.percent), &Type::Float4, -1, false),
@@ -780,11 +809,16 @@ impl Analyzer<'_> {
             }
             ir::TableRef::Subquery { query, alias, lateral } => {
                 let refname = names.pop_front().unwrap_or_default();
-                let q = self.query(query, true);
+                let kept = if *lateral { None } else { self.level().kept.pop_front() };
+                let q = kept.unwrap_or_else(|| self.query(query, true));
                 let mut cols: Vec<ScopeCol> = q.columns.iter().map(|c| ScopeCol::new(&c.name, c.ty.clone(), c.typmod)).collect();
                 let aliases = alias.as_ref().map(|a| a.columns.clone()).unwrap_or_default();
                 rename(&mut cols, &aliases);
-                let colaliases = self.settle_names(&mut cols, 0);
+                let mut colaliases = self.settle_names(&mut cols, 0);
+                // A written alias list prints even if it changes no name.
+                if !aliases.is_empty() {
+                    colaliases = cols.iter().map(|c| c.shown.clone()).collect();
+                }
                 let qualifier = alias.as_ref().map_or_else(|| refname.clone(), |a| a.name.clone());
                 let (_, star) = self.push_rte(qualifier, refname.clone(), cols);
                 Built { item: FromItem::Sub { query: Box::new(q), refname, colaliases, lateral: *lateral }, star, rtes: 1 }
@@ -806,7 +840,10 @@ impl Analyzer<'_> {
                 let first_rte = self.level().rtes.len();
                 let b = self.join((left, right), *kind, constraint, using_alias.as_deref(), alias.as_ref(), names);
                 match alias {
-                    Some(a) => self.alias_join(b, a, first_rte),
+                    Some(a) => {
+                        let refname = names.pop_front().unwrap_or_default();
+                        self.alias_join(b, a, refname, first_rte)
+                    }
                     None => b,
                 }
             }
@@ -895,8 +932,8 @@ impl Analyzer<'_> {
     }
 
     /// `(a JOIN b) AS j(x, ...)`: the join's columns are addressable only through `j`, and
-    /// print as `j.x`.
-    fn alias_join(&mut self, b: Built, a: &ir::TableAlias, first: usize) -> Built {
+    /// print as `j.x`, with `refname` for `j`.
+    fn alias_join(&mut self, b: Built, a: &ir::TableAlias, refname: String, first: usize) -> Built {
         let mut cols: Vec<ScopeCol> = b.star.iter().map(|&(rte, col)| self.level_ref().rtes[rte].cols[col].clone()).collect();
         for c in &mut cols {
             c.real.clone_from(&c.shown);
@@ -912,10 +949,10 @@ impl Analyzer<'_> {
         }
         // The column aliases print only if one of them is not the input's name.
         let colnames = self.settle_names(&mut cols, merged);
-        let (_, star) = self.push_rte(a.name.clone(), a.name.clone(), cols);
+        let (_, star) = self.push_rte(a.name.clone(), refname.clone(), cols);
         let item = match b.item {
             FromItem::Join { left, right, kind, on, using, using_alias, .. } => {
-                FromItem::Join { left, right, kind, on, using, using_alias, alias: Some((a.name.clone(), colnames)) }
+                FromItem::Join { left, right, kind, on, using, using_alias, alias: Some((refname, colnames)) }
             }
             other => other,
         };
