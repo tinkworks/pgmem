@@ -323,11 +323,11 @@ fn stats_finish(call: &AggCall, floats: &[f64], nums: &[Numeric]) -> SqlResult<V
     if n == 0 || (samp && n < 2) {
         return Ok(Value::Null);
     }
-    // Postgres: var = (n*sum(x^2) - sum(x)^2) / (n*(n-1)) computed in numeric.
+    // Postgres: var = (n*sum(x^2) - sum(x)^2) / (n*(n-1)) computed in numeric, the products with every digit.
     let count = Numeric::from_i64(i64::try_from(n).unwrap_or(i64::MAX));
     let sum = nums.iter().fold(Numeric::zero(), |a, b| a.add(b));
-    let sumsq = nums.iter().fold(Numeric::zero(), |a, b| a.add(&b.mul(b)));
-    let numer = count.mul(&sumsq).sub(&sum.mul(&sum));
+    let sumsq = nums.iter().fold(Numeric::zero(), |a, b| a.add(&b.mul_exact(b)));
+    let numer = count.mul_exact(&sumsq).sub(&sum.mul_exact(&sum));
     if numer.signum() <= 0 {
         return Ok(Value::Numeric(Numeric::zero()));
     }
