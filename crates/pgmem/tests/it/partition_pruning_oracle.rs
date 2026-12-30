@@ -2199,7 +2199,7 @@ fn two_constants_compare_as_the_key_type() {
 
 /// Tables with a date or time key: `tz` and `tr` by range over timestamptz and timestamp, split
 /// at noon, `tl` by list over timestamptz, `th` and `tg` hashed over the same, `dk`, `dl`, `dh` and `dm` by range, by list, hashed
-/// and by range with a second column over date.
+/// and by range with a second column over date, `ny` by range over timestamp, read in New York's time.
 const TIME_KEYS: &str = "SET timezone = 'UTC'; \
     CREATE TABLE tz (k timestamptz, v int) PARTITION BY RANGE (k); \
     CREATE TABLE tz1 PARTITION OF tz FOR VALUES FROM ('2024-01-01') TO ('2024-01-01 12:00'); \
@@ -2245,6 +2245,10 @@ const TIME_KEYS: &str = "SET timezone = 'UTC'; \
     CREATE TABLE ts1 PARTITION OF ts FOR VALUES IN ('2024-01-01'); \
     CREATE TABLE ts2 PARTITION OF ts FOR VALUES IN ('2024-01-01 13:00'); \
     INSERT INTO ts VALUES ('2024-01-01', 1), ('2024-01-01 13:00', 2); \
+    CREATE TABLE ny (k timestamp, v int) PARTITION BY RANGE (k); \
+    CREATE TABLE ny1 PARTITION OF ny FOR VALUES FROM ('2024-03-01') TO ('2024-03-10 03:00'); \
+    CREATE TABLE ny2 PARTITION OF ny FOR VALUES FROM ('2024-03-10 03:00') TO ('2024-04-01'); \
+    INSERT INTO ny VALUES ('2024-03-10 01:00', 1), ('2024-03-10 03:30', 2); \
     CREATE FUNCTION same_i(date) RETURNS date IMMUTABLE LANGUAGE plpgsql AS 'BEGIN RETURN $1; END'; \
     CREATE FUNCTION same_s(date) RETURNS date STABLE LANGUAGE plpgsql AS 'BEGIN RETURN $1; END'";
 
@@ -2333,6 +2337,63 @@ const TYPED_NULLS: &[TypedNull] = &[
     ("ts", "k NOT IN (timestamp '2024-01-01', timestamp '2024-01-01' + interval '13 hours')", None, &[], &[]),
     // An element of a list with a column is compared by itself: the other one still prunes.
     ("ts", "k NOT IN (NULL::timestamp, k + interval '1 day')", None, &[], &[]),
+    // A NULL of an expression has a type too: that of timestamptz arithmetic makes the array one.
+    ("tr", "k = ANY (ARRAY[timestamp '2024-01-01', NULL::timestamptz + interval '1 day'])", None, &[1], &["tr1", "tr2"]),
+    ("tr", "k = ANY (ARRAY[date '2024-01-01', NULL::timestamptz + interval '1 day'])", None, &[1], &["tr1", "tr2"]),
+    ("tr", "k = ANY (ARRAY[timestamp '2024-01-01', $1 + interval '1 day'])", Some(&[PgType::TIMESTAMPTZ]), &[1], &["tr1", "tr2"]),
+    ("tr", "k = ANY (ARRAY[timestamp '2024-01-01', NULL::timestamp + interval '1 day'])", None, &[1], &["tr1"]),
+    ("dk", "k = ANY (ARRAY[timestamp '2024-01-01', NULL::timestamptz + interval '1 day'])", None, &[2], &["dk1", "dk2"]),
+    ("dk", "k = ANY (ARRAY[date '2024-01-01', NULL::timestamptz + interval '1 day'])", None, &[2], &["dk1", "dk2"]),
+    ("dk", "k = ANY (ARRAY[date '2024-01-01', NULL::date + 1])", None, &[2], &["dk2"]),
+    ("tm", "k = ANY (ARRAY[timestamp '2024-01-01', NULL::timestamptz + interval '1 day'])", None, &[1], &["tm1", "tm2"]),
+    ("tz", "k = ANY (ARRAY['2024-01-01 13:00', NULL::timestamptz + interval '1 day'])", None, &[2], &["tz2"]),
+    // 02:30 is in the gap of a daylight saving change, and 03:30 as a timestamptz.
+    ("ny", "k = ANY (ARRAY[timestamp '2024-03-10 02:30', NULL::timestamptz + interval '1 day'])", None, &[2], &["ny1", "ny2"]),
+    ("tz", "k >= ALL (ARRAY['2024-01-01', date_trunc('day', NULL::timestamptz)])", None, &[], &[]),
+    ("tz", "k >= ALL (ARRAY['2024-01-01', date_trunc('day', timestamptz '2024-01-01')])", None, &[1, 2], &["tz1", "tz2"]),
+    ("tl", "k NOT IN (NULL, coalesce(NULL::timestamptz, NULL))", None, &[], &[]),
+    ("tr", "k = ANY (ARRAY[timestamp '2024-01-01', date_trunc('day', NULL::timestamptz)])", None, &[1], &["tr1", "tr2"]),
+    // The type of a whole array decides as well, also when it is NULL or has only NULLs.
+    ("tr", "k = ANY (NULL::timestamptz[])", None, &[], &["tr1", "tr2"]),
+    ("tr", "k < ALL ('{NULL}'::timestamptz[])", None, &[], &["tr1", "tr2"]),
+    ("tr", "k = ANY ($1::timestamptz[])", Some(&[]), &[], &["tr1", "tr2"]),
+    ("tr", "k = ANY ($1)", Some(&[PgType::TIMESTAMPTZ_ARRAY]), &[], &["tr1", "tr2"]),
+    ("tr", "k = ANY (NULL::timestamp[])", None, &[], &[]),
+    ("tr", "k = ANY ($1)", Some(&[PgType::TIMESTAMP_ARRAY]), &[], &[]),
+    ("tr", "k = ANY ($1)", Some(&[PgType::DATE_ARRAY]), &[], &[]),
+    ("tr", "k < ALL ('{NULL}'::date[])", None, &[], &[]),
+    ("tm", "k = ANY (NULL::timestamptz[])", None, &[], &["tm1", "tm2"]),
+    ("tm", "k < ALL ('{NULL}'::timestamptz[])", None, &[], &["tm1", "tm2"]),
+    ("tm", "k = ANY (NULL::timestamp[])", None, &[], &[]),
+    ("ts", "k = ANY (NULL::timestamptz[])", None, &[], &["ts1", "ts2"]),
+    ("tg", "k = ANY (NULL::timestamptz[])", None, &[], &["tg1", "tg2"]),
+    ("tg", "k = ANY (NULL::timestamp[])", None, &[], &[]),
+    ("tg", "k = ANY (NULL::date[])", None, &[], &["tg1", "tg2"]),
+    ("dk", "k = ANY (NULL::timestamptz[])", None, &[], &["dk1", "dk2"]),
+    ("dk", "k = ANY ($1)", Some(&[PgType::TIMESTAMPTZ_ARRAY]), &[], &["dk1", "dk2"]),
+    ("dk", "k = ANY (NULL::timestamp[])", None, &[], &[]),
+    ("dk", "k = ANY (NULL::date[])", None, &[], &[]),
+    ("dh", "k = ANY (NULL::timestamp[])", None, &[], &["dh1", "dh2"]),
+    ("dh", "k = ANY (NULL::date[])", None, &[], &[]),
+    ("tz", "k = ANY (NULL::date[])", None, &[], &["tz1", "tz2"]),
+    ("tz", "k < ALL ('{NULL}'::timestamp[])", None, &[], &["tz1", "tz2"]),
+    ("tz", "k = ANY ($1)", Some(&[PgType::DATE_ARRAY]), &[], &["tz1", "tz2"]),
+    ("tz", "k = ANY (NULL::timestamptz[])", None, &[], &[]),
+    ("th", "k = ANY (NULL::date[])", None, &[], &["th1", "th2"]),
+    ("tl", "k = ANY (NULL::timestamp[])", None, &[], &["tl1", "tl2"]),
+    // An array's cast that depends on settings is no constant, also of a NULL array.
+    ("dk", "k = ANY (NULL::timestamptz[]::date[])", None, &[], &["dk1", "dk2"]),
+    ("dk", "k = ANY (NULL::text[]::date[])", None, &[], &["dk1", "dk2"]),
+    ("dk", "k = ANY (NULL::timestamp[]::date[])", None, &[], &[]),
+    ("dk", "k = ANY (ARRAY[NULL::timestamptz]::date[])", None, &[], &["dk1", "dk2"]),
+    ("tr", "k < ALL ('{NULL}'::timestamptz[]::timestamp[])", None, &[], &["tr1", "tr2"]),
+    ("tm", "k = ANY (NULL::timestamptz[]::timestamp[])", None, &[], &["tm1", "tm2"]),
+    ("tl", "k = ANY (NULL::date[]::timestamptz[])", None, &[], &["tl1", "tl2"]),
+    // `<>` prunes a list level only, by a NULL array too.
+    ("tr", "k <> ALL (NULL::timestamp[])", None, &[], &["tr1", "tr2"]),
+    ("tm", "k <> ALL (NULL::timestamp[])", None, &[], &["tm1", "tm2"]),
+    ("tg", "k < ALL (NULL::timestamp[])", None, &[], &["tg1", "tg2"]),
+    ("ts", "k <> ALL (NULL::timestamp[])", None, &[], &[]),
     // That `=` is in no hash operator family.
     ("dh", "k IN ('2023-12-31', $1)", Some(&[PgType::TIMESTAMP]), &[1], &["dh1", "dh2"]),
     ("dh", "k = ANY (ARRAY['2023-12-31', NULL::timestamp])", None, &[1], &["dh1", "dh2"]),
@@ -2353,6 +2414,9 @@ fn a_typed_null_types_the_list_or_array_a_key_is_compared_with() {
             format!("DELETE FROM {table} WHERE {clause} RETURNING v"),
         ] {
             c.batch_execute("BEGIN").expect("BEGIN");
+            if table == "ny" {
+                c.batch_execute("SET LOCAL timezone = 'America/New_York'").expect("SET");
+            }
             let stmt = c.prepare_typed(&sql, types.unwrap_or_default()).expect(&sql);
             let null = TextParam(None);
             let params: &[&(dyn ToSql + Sync)] = if types.is_some() { &[&null] } else { &[] };

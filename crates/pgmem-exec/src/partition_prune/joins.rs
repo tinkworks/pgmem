@@ -320,14 +320,16 @@ pub(super) fn negator(op: &str) -> Option<&'static str> {
     })
 }
 
-/// `NULL::ty`.
+/// `NULL::ty`, for a builtin type or an array of one.
 fn typed_null(ty: &Type) -> Expr {
-    Expr::Cast { expr: Box::new(Expr::Literal(Literal::Null)), ty: ir::TypeName::simple(ty.typname()) }
+    let (element, array_dims) = ty.element().map_or_else(|| (ty.clone(), 0), |el| (el.base(), 1));
+    let ty = ir::TypeName { array_dims, ..ir::TypeName::simple(element.typname()) };
+    Expr::Cast { expr: Box::new(Expr::Literal(Literal::Null)), ty }
 }
 
 /// `e` with the parameters bound to NULL as NULL constants (a custom plan has every bound
-/// value as a constant), of their type when it is a date or time one: that type decides how the
-/// untyped literals beside it in a list or an array are read. Not inside `||`, whose
+/// value as a constant), of their type when it is a date or time one or an array of it: that type
+/// decides how the untyped literals beside it in a list or an array are read, and the operator. Not inside `||`, whose
 /// function the parameter's type decides.
 fn bound_nulls(e: &Expr, fold: Fold) -> Expr {
     let mut e = e.clone();
@@ -340,7 +342,7 @@ fn bound_nulls(e: &Expr, fold: Fold) -> Expr {
                 && fold.params.get(i).is_some_and(Value::is_null)
             {
                 *x = match fold.types.get(i).map(Type::base) {
-                    Some(ty @ (Type::Date | Type::Timestamp | Type::Timestamptz)) => typed_null(&ty),
+                    Some(ty) if super::steps::time_element(&ty).is_some() => typed_null(&ty),
                     _ => Expr::Literal(Literal::Null),
                 };
             }
@@ -426,7 +428,7 @@ fn is_strict_op(op: &str) -> bool {
 }
 
 /// Whether `f` calls a strict builtin function.
-fn strict_call(catalog: &Catalog, f: &ir::FunctionCall) -> bool {
+pub(super) fn strict_call(catalog: &Catalog, f: &ir::FunctionCall) -> bool {
     let plain = !f.star && !f.distinct && !f.variadic && f.filter.is_none() && f.over.is_none() && f.order_by.is_empty();
     plain
         && f.name.schema().is_none_or(|s| s == pgmem_catalog::PG_CATALOG)

@@ -489,6 +489,8 @@ impl<'a> Multi<'a> {
                 if self.no_hash_operator(i, elements)? || self.date_as_timestamp(i, elements)? {
                     return Ok(Synth::Nothing);
                 }
+                // An operator the strategy does not prune by, before a NULL counts.
+                let no_strategy = op == Op::Ne || op != Op::Eq && matches!(self.info, Info::Hash(_));
                 let operands: Vec<Operand> = match &**array {
                     Expr::Array(items) if Fold::by_element(col) => {
                         let operands = self.fold.elements(col, items)?;
@@ -507,6 +509,7 @@ impl<'a> Multi<'a> {
                     }
                     other => match self.fold.array(col, other)? {
                         None => return Ok(Synth::Nothing),
+                        Some(Value::Null) if no_strategy => return Ok(Synth::Nothing),
                         Some(Value::Null) => return Ok(Synth::Contradiction),
                         Some(Value::Array(items) | Value::BoundedArray(_, items)) => {
                             let mut flat = Vec::new();
@@ -516,8 +519,7 @@ impl<'a> Multi<'a> {
                         Some(_) => return Ok(Synth::Nothing),
                     },
                 };
-                // An operator the strategy does not prune by, before its NULL elements count.
-                if op == Op::Ne || op != Op::Eq && matches!(self.info, Info::Hash(_)) {
+                if no_strategy {
                     return Ok(Synth::Nothing);
                 }
                 any(i, op, operands, all)

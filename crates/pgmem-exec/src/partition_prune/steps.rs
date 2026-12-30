@@ -392,6 +392,8 @@ impl<'a> Level<'a> {
                     }
                     other => match self.fold.array(self.col, other)? {
                         None => return Ok(None),
+                        // `<>` prunes list partitions only, before a NULL counts.
+                        Some(Value::Null) if op == Op::Ne && matches!(self.cells, Cells::Range { .. }) => return Ok(None),
                         Some(Value::Null) => return Ok(Some(self.nothing())),
                         Some(Value::Array(items) | Value::BoundedArray(_, items)) => {
                             let mut flat = Vec::new();
@@ -757,7 +759,7 @@ impl Fold<'_> {
             return items.iter().map(|e| self.operand(col, e)).collect();
         }
         let ty = self.time_type(items)?;
-        if self.not_constant(items.iter(), ty.as_ref())? {
+        if self.not_constant(items.iter(), ty.as_ref())? || ty.is_none() && self.untyped_null(items)? {
             return Ok(items.iter().map(|_| Operand::Unknown).collect());
         }
         // The operators between timestamptz and the other two depend on the time zone, so the
@@ -780,6 +782,17 @@ impl Fold<'_> {
             .collect()
     }
 
+    /// Whether an element folds to a NULL whose type is not known here. It may be a timestamptz,
+    /// which makes the whole array one.
+    fn untyped_null(&self, items: &[Expr]) -> SqlResult<bool> {
+        for e in items.iter().filter(|e| !matches!(e, Expr::Literal(_))) {
+            if matches!(self.scalar(e)?, Some(Value::Null)) && self.time_type_of(e)?.is_none() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The type of `ARRAY[items]` when it is a date or time one (`select_common_type`):
     /// timestamptz when an element is one, else timestamp, else date. Untyped literals do not
     /// count. None when it is another type or an element does not tell (a parameter bound to
@@ -800,18 +813,19 @@ impl Fold<'_> {
         Ok(common)
     }
 
-    /// The type of `e`: that of a cast, or of a value when it is a date or time one.
+    /// The date or time type of `e`, or of its elements when it is an array: that of a cast, of
+    /// a value, or for a NULL the one the expression is bound with (`NULL::timestamptz + interval
+    /// '1 day'`).
     fn time_type_of(&self, e: &Expr) -> SqlResult<Option<Type>> {
-        Ok(match e {
-            Expr::Cast { ty, .. } | Expr::TypedString { ty, .. } => {
-                crate::bind::resolve_type_name(self.catalog, ty).ok().map(|(t, _)| t.base())
-            }
-            e => match self.scalar(e)? {
-                Some(Value::Date(_)) => Some(Type::Date),
-                Some(Value::Timestamp(_)) => Some(Type::Timestamp),
-                Some(Value::Timestamptz(_)) => Some(Type::Timestamptz),
-                _ => None,
-            },
+        if let Expr::Cast { ty, .. } | Expr::TypedString { ty, .. } = e {
+            return Ok(crate::bind::resolve_type_name(self.catalog, ty).ok().and_then(|(t, _)| time_element(&t)));
+        }
+        Ok(match self.scalar(e)? {
+            Some(Value::Date(_)) => Some(Type::Date),
+            Some(Value::Timestamp(_)) => Some(Type::Timestamp),
+            Some(Value::Timestamptz(_)) => Some(Type::Timestamptz),
+            Some(Value::Null | Value::Array(_) | Value::BoundedArray(..)) => self.bound_type(e).and_then(|t| time_element(&t)),
+            _ => None,
         })
     }
 
@@ -822,6 +836,14 @@ impl Fold<'_> {
             Type::Bpchar => self.padded_value(e),
             Type::Float4 => self.real_array(e),
             _ if self.padded_param(e) => Ok(None),
+            // The operators between timestamptz and the other two are stable: the planner prunes by
+            // none of the elements, and not by a NULL array either.
+            key @ (Type::Date | Type::Timestamp | Type::Timestamptz) => {
+                let value = self.scalar(e)?;
+                let ty = if value.is_some() { self.time_type_of(e)? } else { None };
+                let stable = ty.is_some_and(|ty| (ty == Type::Timestamptz) != (key == Type::Timestamptz));
+                Ok(value.filter(|_| !stable))
+            }
             _ => self.scalar(e),
         }
     }
@@ -846,8 +868,29 @@ impl Fold<'_> {
             Some(v) => Ok(Some(v)),
             // The elements of an array have been tried one by one.
             None if matches!(e, Expr::Array(_)) => Ok(None),
-            None => self.immutable_value(e),
+            None => Ok(match self.immutable_value(e)? {
+                None if self.null_timestamptz(e)? => Some(Value::Null),
+                v => v,
+            }),
         }
+    }
+
+    /// Whether `e` is a function of type timestamptz, which `fold` does not take, that is NULL for
+    /// its NULL arguments: a strict one with any, whatever its volatility, or `coalesce` of
+    /// nothing else (`date_trunc('day', NULL::timestamptz)`).
+    fn null_timestamptz(&self, e: &Expr) -> SqlResult<bool> {
+        let Expr::Function(f) = e else { return Ok(false) };
+        let coalesce = matches!(f.name.0.as_slice(), [n] if n == "coalesce");
+        if !coalesce && !super::joins::strict_call(self.catalog, f) {
+            return Ok(false);
+        }
+        let mut nulls = 0;
+        // Every argument is folded, for its errors.
+        for a in &f.args {
+            nulls += usize::from(matches!(self.scalar(a)?, Some(Value::Null)));
+        }
+        let null = if coalesce { nulls == f.args.len() } else { nulls > 0 };
+        Ok(null && self.bound_type(e).is_some_and(|t| t.base() == Type::Timestamptz))
     }
 
     /// [`Fold::scalar`] without the functions and operators of `fold`: literals, casts to
@@ -906,10 +949,26 @@ impl Fold<'_> {
             Type::Date | Type::Timestamp | Type::Timestamptz => v.is_null() || folds_to_time(expr, &v, base),
             _ => false,
         };
-        if !folds {
+        if !folds || matches!(target, Type::Array(_)) && self.stable_array_cast(expr, base)? {
             return Ok(None);
         }
         if v.is_null() { Ok(Some(Value::Null)) } else { crate::cast::cast_value(v, &target, typmod).map(Some) }
+    }
+
+    /// Whether the cast of the array `expr` to one of `to` converts its elements by a cast that
+    /// depends on settings. That is not a strict function, so the planner does not fold it for a
+    /// NULL array either. The elements of `ARRAY[...]` are cast one by one.
+    fn stable_array_cast(&self, expr: &Expr, to: &Type) -> SqlResult<bool> {
+        if matches!(expr, Expr::Literal(_) | Expr::Array(_)) {
+            return Ok(false);
+        }
+        let zoned = |t: &Type| *t == Type::Timestamptz;
+        Ok(match (self.time_type_of(expr)?, time_element(to)) {
+            (Some(from), Some(to)) => zoned(&from) != zoned(&to),
+            (None, None) => false,
+            // From or to text.
+            _ => true,
+        })
     }
 
     /// Whether `expr::ty`, which [`Fold::scalar`] does not take, is a cast of a value it takes that
@@ -923,6 +982,13 @@ impl Fold<'_> {
         matches!(base, Type::Text | Type::Varchar | Type::Date | Type::Timestamp | Type::Timestamptz)
             && matches!(self.scalar(expr), Ok(Some(_)))
     }
+}
+
+/// `ty`, or its element type when it is an array, if that is a date or timestamp type.
+pub(super) fn time_element(ty: &Type) -> Option<Type> {
+    let ty = ty.base();
+    let ty = ty.element().map_or_else(|| ty.clone(), Type::base);
+    matches!(ty, Type::Date | Type::Timestamp | Type::Timestamptz).then_some(ty)
 }
 
 /// Whether the planner folds the cast of `e`, whose value is `v`, to `ty`, a date or timestamp
