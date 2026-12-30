@@ -996,9 +996,11 @@ fn alter_tree_with(
         txn.catalog_mut().set_column_inheritance(before.oid, slot, Inherited::default());
         txn.catalog_mut().set_not_null_inheritance(before.oid, slot, Inherited::default());
     }
-    let children: Vec<Arc<TableDef>> =
-        txn.catalog().inherit_children(before.oid).iter().filter_map(|o| txn.catalog().table_by_oid(*o).cloned()).collect();
-    for child in children {
+    let children = txn.catalog().inherit_children(before.oid);
+    for oid in children {
+        // Read here, not before the loop: an earlier child can be a parent of this one too, and
+        // has then changed it already.
+        let Some(child) = txn.catalog().table_by_oid(oid).cloned() else { continue };
         let step = Step { before: &before, after: &after, child: &child, recurse };
         propagate(txn, &step, action, env, state)?;
     }
