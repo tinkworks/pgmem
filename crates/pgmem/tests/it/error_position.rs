@@ -553,8 +553,14 @@ fn keyword_operators_are_located_at_their_first_word() {
     at(&mut c, "SELECT a = 1, a = ANY (SELECT b FROM pt) FROM pt", "42883", Some(17));
     at(&mut c, "SELECT a <> ALL (ARRAY['x'::text]) FROM pt", "42883", Some(10));
     at(&mut c, "SELECT a = ANY (1) FROM pt", "42809", Some(10));
-    // Operands sqlparser gives no exact span: a cast, parentheses, a row.
+    // Operands sqlparser gives no exact span: a cast, a function call, parentheses, a row.
     at(&mut c, "SELECT a::text = 1 FROM pt", "42883", Some(16));
+    at(&mut c, "SELECT CAST(a AS text) = 1 FROM pt", "42883", Some(24));
+    at(&mut c, "SELECT ('a'::text) = 1", "42883", Some(20));
+    at(&mut c, "SELECT lower('a') = 1", "42883", Some(19));
+    at(&mut c, "SELECT lower(b) + 1 FROM pt", "42883", Some(17));
+    at(&mut c, "SELECT a FROM pt WHERE pg_catalog.lower(b) = a", "42883", Some(44));
+    at(&mut c, "SELECT coalesce(b, 'x') * 2 FROM pt", "42883", Some(25));
     at(&mut c, "SELECT (a) = b FROM pt", "42883", Some(12));
     at(&mut c, "SELECT (a, b) < (1, 2) FROM pt", "42883", Some(15));
     let e = expect_code(c.batch_execute("SELECT b NOT LIKE a FROM pt"), "42883");
