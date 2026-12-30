@@ -1,0 +1,135 @@
+# ADD COLUMN ... NOT NULL on a parent whose child has the column: the constraint merges with the
+# child's, or is added to it.
+
+statement ok
+CREATE TABLE acn_p (id int)
+
+statement ok
+CREATE TABLE acn_own (x int NOT NULL) INHERITS (acn_p)
+
+statement ok
+CREATE TABLE acn_null (x int) INHERITS (acn_p)
+
+statement ok
+CREATE TABLE acn_grand () INHERITS (acn_null)
+
+statement ok
+ALTER TABLE acn_p ADD COLUMN x int NOT NULL
+
+query
+SELECT conrelid::regclass, conname, coninhcount, conislocal FROM pg_constraint WHERE conrelid IN ('acn_p'::regclass, 'acn_own'::regclass, 'acn_null'::regclass, 'acn_grand'::regclass) ORDER BY conrelid::regclass::text
+----
+conrelid:regclass | conname:name | coninhcount:int2 | conislocal:bool
+acn_grand | acn_p_x_not_null | 1 | f
+acn_null | acn_p_x_not_null | 1 | f
+acn_own | acn_own_x_not_null | 1 | t
+acn_p | acn_p_x_not_null | 0 | t
+
+query
+SELECT attrelid::regclass, attnotnull, attislocal, attinhcount FROM pg_attribute WHERE attrelid IN ('acn_p'::regclass, 'acn_own'::regclass, 'acn_null'::regclass, 'acn_grand'::regclass) AND attname = 'x' ORDER BY attrelid::regclass::text
+----
+attrelid:regclass | attnotnull:bool | attislocal:bool | attinhcount:int2
+acn_grand | t | f | 1
+acn_null | t | t | 1
+acn_own | t | t | 1
+acn_p | t | t | 0
+
+statement error 42P16 cannot drop inherited constraint "acn_own_x_not_null" of relation "acn_own"
+ALTER TABLE acn_own ALTER x DROP NOT NULL
+
+statement error 42P16 cannot rename inherited constraint "acn_own_x_not_null"
+ALTER TABLE acn_own RENAME CONSTRAINT acn_own_x_not_null TO other
+
+statement error 23502 null value in column "x" of relation "acn_null" violates not-null constraint
+INSERT INTO acn_null VALUES (1, NULL)
+
+# The child's own constraint stays, the one it only inherited goes.
+statement ok
+ALTER TABLE acn_p ALTER x DROP NOT NULL
+
+query
+SELECT conrelid::regclass, conname, coninhcount, conislocal FROM pg_constraint WHERE conrelid IN ('acn_p'::regclass, 'acn_own'::regclass, 'acn_null'::regclass, 'acn_grand'::regclass) ORDER BY conrelid::regclass::text
+----
+conrelid:regclass | conname:name | coninhcount:int2 | conislocal:bool
+acn_own | acn_own_x_not_null | 0 | t
+
+# The constraints of serial and PRIMARY KEY reach the child too, with the name the parent's has.
+statement ok
+ALTER TABLE acn_own ADD COLUMN s int, ADD COLUMN k int NOT NULL, ADD COLUMN n int, ADD COLUMN l int NOT NULL
+
+statement ok
+ALTER TABLE acn_p ADD COLUMN s serial, ADD COLUMN k int PRIMARY KEY, ADD COLUMN n int CONSTRAINT acn_named NOT NULL, ADD COLUMN l int NOT NULL NO INHERIT
+
+query
+SELECT conname, coninhcount, conislocal FROM pg_constraint WHERE conrelid = 'acn_own'::regclass ORDER BY conname
+----
+conname:name | coninhcount:int2 | conislocal:bool
+acn_named | 1 | f
+acn_own_k_not_null | 1 | t
+acn_own_l_not_null | 0 | t
+acn_own_x_not_null | 0 | t
+acn_p_s_not_null | 1 | f
+
+# Two parents count twice.
+statement ok
+CREATE TABLE acn_q (id int)
+
+statement ok
+ALTER TABLE acn_own INHERIT acn_q
+
+statement ok
+ALTER TABLE acn_q ADD COLUMN k int NOT NULL
+
+query
+SELECT conname, coninhcount, conislocal FROM pg_constraint WHERE conrelid = 'acn_own'::regclass AND conname = 'acn_own_k_not_null'
+----
+conname:name | coninhcount:int2 | conislocal:bool
+acn_own_k_not_null | 2 | t
+
+statement ok
+DROP TABLE acn_p, acn_q CASCADE
+
+# Constraints of the child that the parent's can't merge with, and rows that break it.
+statement ok
+CREATE TABLE acn_p (id int)
+
+statement ok
+CREATE TABLE acn_c (a int NOT NULL NO INHERIT, b int, c int) INHERITS (acn_p)
+
+statement ok
+ALTER TABLE acn_c ADD CONSTRAINT acn_nv NOT NULL b NOT VALID
+
+statement ok
+INSERT INTO acn_c VALUES (1, 1, 1, NULL)
+
+statement error 55000 cannot change NO INHERIT status of NOT NULL constraint "acn_c_a_not_null" on relation "acn_c"
+ALTER TABLE acn_p ADD COLUMN a int NOT NULL
+
+statement error 55000 incompatible NOT VALID constraint "acn_nv" on relation "acn_c"
+ALTER TABLE acn_p ADD COLUMN b int NOT NULL
+
+statement error 23502 column "c" of relation "acn_c" contains null values
+ALTER TABLE acn_p ADD COLUMN c int NOT NULL DEFAULT 1
+
+# ADD NOT NULL refuses them the same way.
+statement ok
+ALTER TABLE acn_p ADD COLUMN a int, ADD COLUMN b int
+
+statement error 55000 cannot change NO INHERIT status of NOT NULL constraint "acn_c_a_not_null" on relation "acn_c"
+ALTER TABLE acn_p ADD NOT NULL a
+
+statement error 55000 incompatible NOT VALID constraint "acn_nv" on relation "acn_c"
+ALTER TABLE acn_p ADD NOT NULL b
+
+statement ok
+ALTER TABLE acn_p ADD NOT NULL b NOT VALID
+
+query
+SELECT conname, coninhcount, conislocal, convalidated FROM pg_constraint WHERE conrelid = 'acn_c'::regclass ORDER BY conname
+----
+conname:name | coninhcount:int2 | conislocal:bool | convalidated:bool
+acn_c_a_not_null | 0 | t | t
+acn_nv | 1 | t | f
+
+statement ok
+DROP TABLE acn_p CASCADE

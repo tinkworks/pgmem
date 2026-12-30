@@ -1018,6 +1018,26 @@ pub fn add_constraint(
     Ok(())
 }
 
+/// Whether a new NOT NULL constraint can merge with the one `column` has
+/// (`AdjustNotNullInheritance`), also when a parent's reaches a child.
+pub(crate) fn check_not_null_merge(table: &TableDef, column: &ColumnDef, new: ir::ConstraintTiming) -> SqlResult<()> {
+    let (name, table) = (crate::inherit::not_null_name(table, column), &table.name);
+    let refused = |message: String, hint: &str| Err(SqlError::new(code::OBJECT_NOT_IN_PREREQUISITE_STATE, message).with_hint(hint));
+    if column.not_null_no_inherit != new.no_inherit {
+        return refused(
+            format!("cannot change NO INHERIT status of NOT NULL constraint \"{name}\" on relation \"{table}\""),
+            "You might need to make the existing constraint inheritable using ALTER TABLE ... ALTER CONSTRAINT ... INHERIT.",
+        );
+    }
+    if !new.not_valid && !column.not_null_validated {
+        return refused(
+            format!("incompatible NOT VALID constraint \"{name}\" on relation \"{table}\""),
+            "You might need to validate it using ALTER TABLE ... VALIDATE CONSTRAINT.",
+        );
+    }
+    Ok(())
+}
+
 /// The error for a foreign key `name` from column `from` to `to`, whose types have no `=`.
 fn incompatible_keys(name: &str, from: &ColumnDef, to: &ColumnDef) -> SqlError {
     SqlError::datatype_mismatch(format!("foreign key constraint \"{name}\" cannot be implemented")).with_detail(format!(
@@ -1825,22 +1845,7 @@ pub fn bind_alter_table(
                 }
                 if def.columns[slot].not_null {
                     let existing_name = crate::inherit::not_null_name(&def, &def.columns[slot]);
-                    if def.columns[slot].not_null_no_inherit != con.timing.no_inherit {
-                        return Err(SqlError::new(
-                            code::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                            format!(
-                                "cannot change NO INHERIT status of NOT NULL constraint \"{existing_name}\" on relation \"{tname}\""
-                            ),
-                        )
-                        .with_hint("You might need to make the existing constraint inheritable using ALTER TABLE ... ALTER CONSTRAINT ... INHERIT."));
-                    }
-                    if !con.timing.not_valid && !def.columns[slot].not_null_validated {
-                        return Err(SqlError::new(
-                            code::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                            format!("incompatible NOT VALID constraint \"{existing_name}\" on relation \"{tname}\""),
-                        )
-                        .with_hint("You might need to validate it using ALTER TABLE ... VALIDATE CONSTRAINT."));
-                    }
+                    check_not_null_merge(&def, &def.columns[slot], con.timing)?;
                     if let Some(new_name) = &con.name
                         && new_name != &existing_name
                     {
