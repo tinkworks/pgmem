@@ -28,6 +28,7 @@ mod query;
 mod relopts;
 mod roles;
 mod rules;
+mod schema_elements;
 mod search_cycle;
 mod sqljson;
 mod strings;
@@ -1234,16 +1235,14 @@ fn parse_statements(sql: &str) -> Result<Vec<Parsed>, ParserError> {
                                 elements.push(Parsed::Role(Box::new(roles::schema_element(&mut p)?)));
                                 continue;
                             }
+                            schema_elements::check_create(&p)?;
                             if funcddl::at_create_trigger(&p)
                                 && let Some(t) = funcddl::try_parse(&mut p)?
                             {
                                 elements.push(Parsed::FuncDdl(Box::new(t)));
                                 continue;
                             }
-                            match typeddl::try_parse(&mut p)? {
-                                Some(t) => elements.push(Parsed::TypeDdl(Box::new(t))),
-                                None => elements.push(Parsed::Sql(Box::new(p.parse_statement()?))),
-                            }
+                            elements.push(Parsed::Sql(Box::new(p.parse_statement()?)));
                         }
                         out.push(Parsed::Schema(Box::new(stmt), elements, at));
                     } else {

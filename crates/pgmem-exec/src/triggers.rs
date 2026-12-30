@@ -13,7 +13,7 @@ use crate::session::{Notice, QueryResult, SessionEnv};
 use pgmem_catalog::{Catalog, FuncReturn, FunctionDef, Oid, Relation, TableDef, TriggerDef, TriggerTiming};
 use pgmem_ir as ir;
 use pgmem_storage::Txn;
-use pgmem_types::{SqlError, SqlResult, Type, Value, code};
+use pgmem_types::{ErrorRef, SqlError, SqlResult, Type, Value, code};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -104,10 +104,10 @@ pub(crate) fn create_trigger(ct: &ir::CreateTrigger, txn: &mut Txn) -> SqlResult
         None => 0,
     };
     let constraint = if ct.constraint { txn.catalog_mut().alloc_oid() } else { 0 };
-    let when = ct.when.as_deref().map(|w| parse_when(&catalog, w)).transpose()?;
-    if let (Some(when), Some(table)) = (&when, catalog.table_by_oid(rel.oid())) {
-        check_when(&catalog, table, when)?;
-    }
+    let when = match &ct.when {
+        Some(text) => Some(new_when(&catalog, catalog.table_by_oid(rel.oid()).map(|t| &**t), text).map_err(|e| at_when(ct, text, e))?),
+        None => None,
+    };
     let when_functions = when.as_ref().and_then(|w| when_functions(&catalog, rel.oid(), w));
     let def = TriggerDef {
         oid: 0,
@@ -191,8 +191,36 @@ fn transition_names(ct: &ir::CreateTrigger, catalog: &Catalog, rel: &Relation) -
     Ok((old, new))
 }
 
+/// What precedes a WHEN condition in the statement it is parsed and checked as.
+const WHEN_QUERY: &str = "SELECT ";
+
+/// The WHEN condition `text` of a new trigger on `table`, checked. The position of an error is in the
+/// condition's query.
+fn new_when(catalog: &Catalog, table: Option<&TableDef>, text: &str) -> SqlResult<ir::Expr> {
+    let mut when = parse_when(catalog, text)?;
+    if let Some(table) = table {
+        // Before the names of functions change: errors are located by what the text says.
+        check_when(catalog, table, &when).map_err(|e| pgmem_parse::locate_error(&format!("{WHEN_QUERY}{text}"), 0, e))?;
+    }
+    crate::usertypes::qualify_expr_functions(&mut when, catalog);
+    Ok(when)
+}
+
+/// `e`, an error of [`new_when`], about the same place in the statement `ct`.
+fn at_when(ct: &ir::CreateTrigger, text: &str, e: SqlError) -> SqlError {
+    let lead = u32::try_from(WHEN_QUERY.len()).unwrap_or(0) + 1;
+    let offset = e.position().and_then(|p| p.checked_sub(lead));
+    let e = e.without_position();
+    match offset {
+        Some(offset) if usize::try_from(offset).is_ok_and(|o| o < text.chars().count()) => {
+            e.about(ErrorRef::trigger_when(&ct.name, ct.table.base(), offset))
+        }
+        _ => e,
+    }
+}
+
 fn parse_when(catalog: &Catalog, when: &str) -> SqlResult<ir::Expr> {
-    let mut stmts = pgmem_parse::parse(&format!("SELECT {when}"))?;
+    let mut stmts = pgmem_parse::parse(&format!("{WHEN_QUERY}{when}"))?;
     if stmts.len() != 1 {
         return Err(SqlError::syntax(format!("syntax error in trigger WHEN condition: {when}")));
     }
@@ -207,12 +235,10 @@ fn parse_when(catalog: &Catalog, when: &str) -> SqlResult<ir::Expr> {
         _ => return Err(SqlError::syntax(format!("syntax error in trigger WHEN condition: {when}"))),
     };
     crate::usertypes::canonicalize_expr_type_names(&mut expr, catalog);
-    crate::usertypes::qualify_expr_functions(&mut expr, catalog);
     Ok(expr)
 }
 
-/// Checks that the WHEN condition of a new trigger on `table` can be bound. Its text is not at its place in the
-/// statement, so errors have no position.
+/// Checks that the WHEN condition of a new trigger on `table` can be bound.
 fn check_when(catalog: &Catalog, table: &TableDef, when: &ir::Expr) -> SqlResult<()> {
     let mut scope = Scope::default();
     for row in ["new", "old"] {
@@ -224,7 +250,7 @@ fn check_when(catalog: &Catalog, table: &TableDef, when: &ir::Expr) -> SqlResult
     let bound = binder.deferring_conversions(|| binder.bind_predicate(when, "WHEN", &Ctx::new(&level)));
     match bound {
         // What only pgmem cannot do fails when the trigger fires.
-        Err(e) if !matches!(e.code, code::FEATURE_NOT_SUPPORTED | code::INTERNAL_ERROR) => Err(e.without_position()),
+        Err(e) if !matches!(e.code, code::FEATURE_NOT_SUPPORTED | code::INTERNAL_ERROR) => Err(e),
         _ => Ok(()),
     }
 }
