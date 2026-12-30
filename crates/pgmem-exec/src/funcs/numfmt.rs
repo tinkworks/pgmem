@@ -434,25 +434,14 @@ fn numeric_sci(n: &Numeric, post: i32) -> String {
         let frac = if post > 0 { format!(".{}", "0".repeat(usize::try_from(post).unwrap_or(0))) } else { String::new() };
         return format!(" 0{frac}e+00");
     }
-    let s = n.abs().to_string();
-    let (int, frac) = s.split_once('.').unwrap_or((&s, ""));
-    let digits: String = format!("{int}{frac}");
-    let lead = digits.find(|c: char| c != '0').unwrap_or(0);
-    let exp = i32::try_from(int.len()).unwrap_or(0) - 1 - i32::try_from(lead).unwrap_or(0);
-    // Shift to one digit before the point, then round to `post` places.
+    let Numeric::Value { mantissa, scale } = n.abs() else { return String::new() };
+    let shift = u32::try_from(mantissa.to_string().len()).unwrap_or(1) - 1;
+    let exp = i64::from(shift) - i64::from(scale);
+    // The same digits with one before the point, then rounded to `post` places.
     // Like Postgres, a mantissa that rounds up to 10 is not renormalized (`10.00e+01`).
-    // The shift keeps every digit: `mul` would round to 16383 decimals first.
-    let rounded = n.abs().mul_exact(&pow10_numeric(-exp)).round(post);
+    let rounded = Numeric::Value { mantissa, scale: shift }.round(post);
     let sign = if n.signum() < 0 { "-" } else { " " };
     format!("{sign}{rounded}e{}{:02}", if exp < 0 { '-' } else { '+' }, exp.unsigned_abs())
-}
-
-fn pow10_numeric(e: i32) -> Numeric {
-    if e >= 0 {
-        Numeric::parse(&format!("1{}", "0".repeat(usize::try_from(e).unwrap_or(0)))).unwrap_or_else(|_| Numeric::from_i64(1))
-    } else {
-        Numeric::parse(&format!("0.{}1", "0".repeat(usize::try_from(-e - 1).unwrap_or(0)))).unwrap_or_else(|_| Numeric::from_i64(1))
-    }
 }
 
 /// With EEEE the number is copied whole, then literal text around it.

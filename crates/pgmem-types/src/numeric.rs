@@ -105,8 +105,8 @@ impl Numeric {
     }
 
     /// Parses numeric input that is given a type modifier (-1 for none), which the caller still applies.
-    /// `numeric_in` applies it before it checks the storage format, so a number too large for both is
-    /// refused with the field's error.
+    /// `numeric_in` applies it before it checks the storage format: a number too large for both is refused
+    /// with the field's error, and one with too many decimals for the format is rounded to the field's scale.
     pub fn parse_typmod(input: &str, typmod: i32) -> SqlResult<Numeric> {
         let err = || SqlError::invalid_text("numeric", input);
         let s = input.trim();
@@ -141,13 +141,26 @@ impl Numeric {
         let digits = format!("{int_part}{frac_part}");
         let digits = digits.trim_start_matches('0');
         let mut scale = i64::try_from(frac_part.len()).map_err(|_| err())? - exp;
+        // The digits before the decimal point; negative for the zeros after it.
+        let int_digits = i64::try_from(digits.len()).map_err(|_| err())? - scale;
         // Checked before the number is computed: a short literal can stand for a billion digits.
-        if !digits.is_empty() && i64::try_from(digits.len()).map_err(|_| err())? - scale > NUMERIC_MAX_INT_DIGITS {
+        if !digits.is_empty() && int_digits > NUMERIC_MAX_INT_DIGITS {
             if typmod < 0 {
                 return Err(overflow());
             }
             let (precision, field_scale) = crate::typmod::numeric_typmod_parts(typmod);
             return Err(field_overflow(precision, field_scale));
+        }
+        if typmod >= 0 && scale > NUMERIC_DSCALE_MAX {
+            let (_, field_scale) = crate::typmod::numeric_typmod_parts(typmod);
+            // Less than a tenth of the field's last digit: zero, without computing a power of ten that
+            // can have a billion digits.
+            if int_digits < -i64::from(field_scale) {
+                return Ok(Numeric::zero().round(field_scale));
+            }
+            let mantissa = BigInt::parse_bytes(digits.as_bytes(), 10).ok_or_else(err)?;
+            let scale = u32::try_from(scale).map_err(|_| err())?;
+            return Ok(Numeric::Value { mantissa: if neg { -mantissa } else { mantissa }, scale }.round(field_scale));
         }
         let mut mantissa = if digits.is_empty() { BigInt::zero() } else { BigInt::parse_bytes(digits.as_bytes(), 10).ok_or_else(err)? };
         if scale < 0 {
@@ -1043,6 +1056,24 @@ mod tests {
         }
         let e = Numeric::parse_typmod("1e1000000000", crate::typmod::numeric_typmod(10, 2)).expect_err("overflow");
         assert_eq!((e.code, &*e.message), ("22003", "numeric field overflow"));
+    }
+
+    /// A tiny number was refused before the modifier could round it (#700).
+    #[test]
+    fn a_modifier_rounds_before_the_scale_is_checked() {
+        let read = |s: &str, scale| Numeric::parse_typmod(s, crate::typmod::numeric_typmod(10, scale)).expect(s).to_string();
+        for s in ["1e-20000", "-1e-20000", "0e-20000", "1e-1000000000", "9e-16384"] {
+            assert_eq!(read(s, 2), "0.00", "{s}");
+            assert_eq!(read(s, -2), "0", "{s}");
+        }
+        let nines = "9".repeat(20_000);
+        assert_eq!(read(&format!("1.23{nines}"), 2), "1.24");
+        assert_eq!(read(&format!("-0.00{nines}"), 2), "-0.01");
+        assert_eq!(read(&format!("0.004{nines}"), 2), "0.00");
+        assert_eq!(read(&format!("149.{nines}"), -2), "100");
+        assert_eq!(read(&format!("50.{nines}"), -2), "100");
+        let e = Numeric::parse("1e-20000").expect_err("overflow");
+        assert_eq!((e.code, &*e.message), ("22003", "value overflows numeric format"));
     }
 
     #[test]

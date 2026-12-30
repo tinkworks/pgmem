@@ -489,6 +489,17 @@ fn interval_fields() {
     );
 }
 
+/// `1e-20000` was refused before the column's modifier could round it (#700).
+#[test]
+fn a_tiny_number_is_rounded_to_the_column() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE amounts (x numeric(10,2)); CREATE TABLE plain (x numeric)").expect("setup");
+    assert_eq!(copy_in(&mut c, "COPY amounts FROM STDIN", "1e-20000\n-1e-20000\n").expect("copy in"), 2);
+    assert_eq!(copy_out(&mut c, "COPY amounts TO STDOUT"), "0.00\n0.00\n");
+    let e = copy_in(&mut c, "COPY plain FROM STDIN", "1e-20000\n").expect_err("no modifier");
+    assert_eq!(message(&e), "value overflows numeric format");
+}
+
 /// The input function applies the column's modifier: WHERE sees the value as it would be stored, and a
 /// value the modifier refuses is an error also in a row WHERE leaves out.
 #[test]
