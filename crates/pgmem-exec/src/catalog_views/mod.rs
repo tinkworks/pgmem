@@ -29,6 +29,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 pub use builtin::{BuiltinProc, builtin_proc, builtin_procs};
+pub(crate) use depend::reads_column;
 pub(crate) use depend::{
     COLLATION_CLASS_OID, Dependencies, Dependent, EVENT_TRIGGER_CLASS_OID, EXTENSION_CLASS_OID, REWRITE_CLASS_OID, TYPE_CLASS_OID,
     default_column, dependents_of, dependents_of_attribute,

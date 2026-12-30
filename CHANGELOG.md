@@ -14,6 +14,10 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- `ALTER COLUMN ... SET EXPRESSION` checks the column's new values (#742), as PostgreSQL 18 does: `CHECK` constraints (`23514`), foreign keys from and to the column (`23503`), and index expressions. It stored the rows that break them. So does `ALTER COLUMN ... TYPE ... USING`. A unique index that the new values break fails with `could not create unique index`, not `duplicate key value`. For a virtual column it is refused in a table with a `CHECK` constraint (`0A000`), and a `NOT NULL` one can no longer become NULL (`23502`).
+- `ADD FOREIGN KEY` and `VALIDATE CONSTRAINT` compare existing rows of two different types as PostgreSQL does (#742): a `date` with a `timestamp`, a `char(n)` with a `text`. They failed with `23503` on rows that match.
+- Generation expressions and `CHECK` constraints can read `tableoid` (#742), which failed with `42703`. Another system column fails with `42P10`.
+- The DETAIL of a unique index that cannot be created on an expression names the expression, `Key (lower(b))=(a) is duplicated.` It said `Key (expr)`.
 - `CREATE SCHEMA` refuses what PostgreSQL's grammar does not take as an element (#739), such as `CREATE TABLE AS`, `CREATE MATERIALIZED VIEW`, `CREATE TYPE` and `CREATE FUNCTION`: a syntax error (`42601`) at the token PostgreSQL names. Some of them ran, others failed with `0A000`.
 - An error in the `WHEN` condition of `CREATE TRIGGER`, such as `column new.x does not exist`, has a position (#739).
 - `FOR UPDATE` and `FOR SHARE` lock the tables inside a join with an alias (#737), `FROM (a JOIN b USING (id)) k FOR UPDATE`, as in PostgreSQL. They locked no row, without an error, and `OF a` failed with `42P01`. The text of a view with such a query can be run again.

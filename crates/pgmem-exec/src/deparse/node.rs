@@ -771,7 +771,8 @@ impl Analyzer<'_> {
                 None => param,
             };
         }
-        Node::Var { refname: qualifier.unwrap_or_default().to_owned(), name: name.to_owned(), ty: Type::Unknown, typmod: -1 }
+        let ty = crate::bind::SYSTEM_COLUMNS.iter().find(|(n, _)| *n == name).map_or(Type::Unknown, |(_, ty)| ty.clone());
+        Node::Var { refname: qualifier.unwrap_or_default().to_owned(), name: name.to_owned(), ty, typmod: -1 }
     }
 
     /// `(expr).field`; of a FROM item (`(t).c`) it is the column `t.c`.
