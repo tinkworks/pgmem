@@ -100,6 +100,12 @@ pub enum ErrorRef {
 }
 
 impl ErrorRef {
+    /// The token at the character `offset` of `condition`, the WHEN of `CREATE TRIGGER name ... ON table`, `table`
+    /// without its schema.
+    pub fn trigger_when(name: &str, table: &str, condition: &str, offset: u32) -> ErrorRef {
+        ErrorRef::Part("trigger when", node_hash(&(name, table, condition, offset)))
+    }
+
     /// Whether `self` is `old` pinned down: the same reference, told apart from look-alikes.
     fn refines(&self, old: &ErrorRef) -> bool {
         match self {

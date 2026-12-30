@@ -9,7 +9,7 @@ use pgmem_ir::{
     AlterFunctionAction, CreateFunction, CreateTrigger, FunctionArg, FunctionArgMode, FunctionConfig, FunctionReturns, RoutineKind,
     StandardBody, Statement, TriggerTiming,
 };
-use pgmem_types::{SqlError, SqlResult, code};
+use pgmem_types::{ErrorRef, SqlError, SqlResult, code};
 use sqlparser::ast as sq;
 use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::Token;
@@ -267,7 +267,7 @@ pub(crate) struct RawTrigger {
     update: Option<Vec<sq::Ident>>,
     table: sq::ObjectName,
     for_each_row: bool,
-    when: Option<String>,
+    when: Option<TriggerWhen>,
     function: sq::ObjectName,
     args: Vec<String>,
     constraint: bool,
@@ -275,6 +275,13 @@ pub(crate) struct RawTrigger {
     /// The `[NOT] DEFERRABLE` / `INITIALLY ...` clauses in order of appearance.
     attrs: Vec<TriggerTimingClause>,
     transitions: Vec<(bool, bool, sq::Ident)>,
+}
+
+/// A trigger's WHEN condition.
+struct TriggerWhen {
+    text: String,
+    /// Its tokens: the character offset in `text` and the place in the statement.
+    tokens: Vec<(u32, sqlparser::tokenizer::Location)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -858,11 +865,22 @@ fn create_trigger(p: &mut Parser, or_replace: bool, constraint: bool) -> Result<
     Ok(t)
 }
 
-fn trigger_when(p: &mut Parser) -> Result<String, ParserError> {
+fn trigger_when(p: &mut Parser) -> Result<TriggerWhen, ParserError> {
     p.expect_token(&Token::LParen)?;
-    let e = expr_text(p)?;
+    let start = p.index();
+    let text = expr_text(p)?;
+    let mut tokens = Vec::new();
+    let mut offset = 0u32;
+    for i in start..p.index() {
+        let t = p.token_at(i);
+        if !matches!(t.token, Token::Whitespace(_)) {
+            tokens.push((offset, t.span.start));
+        }
+        let length = crate::tokens::token_sql(&t.token).chars().count();
+        offset = offset.saturating_add(u32::try_from(length).unwrap_or(u32::MAX));
+    }
     p.expect_token(&Token::RParen)?;
-    Ok(e)
+    Ok(TriggerWhen { text, tokens })
 }
 
 /// The argument types naming an existing function (`DROP FUNCTION f(int)`); Postgres gives
@@ -981,17 +999,26 @@ pub(crate) fn lower(d: FuncDdl) -> SqlResult<Statement> {
                 .iter()
                 .map(|(is_new, is_table, name)| pgmem_ir::TriggerTransition { is_new: *is_new, is_table: *is_table, name: ident(name) })
                 .collect();
+            let (name, table) = (ident(&t.name), object_name(&t.table)?);
+            let when = t.when.map(|when| {
+                if crate::collecting() {
+                    for (offset, at) in when.tokens {
+                        crate::note_ref(ErrorRef::trigger_when(&name, table.base(), &when.text, offset), at);
+                    }
+                }
+                when.text
+            });
             Statement::CreateTrigger(Box::new(CreateTrigger {
-                name: ident(&t.name),
+                name,
                 or_replace: t.or_replace,
                 timing: t.timing,
                 insert: t.insert,
                 delete: t.delete,
                 truncate: t.truncate,
                 update: t.update.map(|cols| cols.iter().map(ident).collect()),
-                table: object_name(&t.table)?,
+                table,
                 for_each_row: t.for_each_row,
-                when: t.when,
+                when,
                 function: object_name(&t.function)?,
                 args: t.args,
                 constraint: t.constraint,

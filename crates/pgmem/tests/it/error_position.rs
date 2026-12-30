@@ -959,3 +959,135 @@ fn schema_elements_after_if_not_exists_in_a_body_have_a_position() {
         assert_eq!(simple(&mut c, sql, "0A000"), None, "{sql}");
     }
 }
+
+/// #739: the same in a `LANGUAGE sql` function, whose body is checked when it is created.
+#[test]
+fn schema_elements_after_if_not_exists_in_a_sql_function_have_a_position() {
+    let (_db, mut c) = setup();
+    for sql in [
+        "CREATE FUNCTION f() RETURNS void LANGUAGE sql AS $$ CREATE SCHEMA IF NOT EXISTS s ^CREATE TABLE t (a int) $$",
+        "CREATE FUNCTION f() RETURNS void LANGUAGE sql AS 'SELECT ''é''; CREATE SCHEMA IF NOT EXISTS s ^CREATE TABLE t (a int)'",
+        "CREATE FUNCTION f() RETURNS void LANGUAGE sql BEGIN ATOMIC CREATE SCHEMA IF NOT EXISTS s ^CREATE TABLE t (a int); END",
+    ] {
+        assert_eq!(simple(&mut c, &sql.replace('^', ""), "0A000"), Some(mark_position(sql)), "{sql}");
+    }
+}
+
+/// The position of the `^` in `sql`.
+fn mark_position(sql: &str) -> u32 {
+    u32::try_from(sql.chars().position(|c| c == '^').expect("a mark") + 1).expect("short")
+}
+
+/// #739: only a table, view, index, sequence, trigger or grant is an element of `CREATE SCHEMA`.
+#[test]
+fn what_is_not_a_schema_element_is_a_syntax_error() {
+    let (_db, mut c) = setup();
+    for (sql, token) in [
+        ("CREATE SCHEMA s CREATE ^FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'", "FUNCTION"),
+        ("CREATE SCHEMA s CREATE OR REPLACE ^FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'", "FUNCTION"),
+        ("CREATE SCHEMA s CREATE ^PROCEDURE p() LANGUAGE sql AS 'SELECT 1'", "PROCEDURE"),
+        ("CREATE SCHEMA s CREATE ^TYPE y AS ENUM ('a')", "TYPE"),
+        ("CREATE SCHEMA s CREATE ^DOMAIN d AS int", "DOMAIN"),
+        ("CREATE SCHEMA s CREATE ^MATERIALIZED VIEW v AS SELECT 1", "MATERIALIZED"),
+        ("CREATE SCHEMA IF NOT EXISTS s CREATE ^MATERIALIZED VIEW v AS SELECT 1", "MATERIALIZED"),
+        ("CREATE SCHEMA s CREATE TABLE u (a int) CREATE UNLOGGED ^MATERIALIZED VIEW v AS SELECT 1", "MATERIALIZED"),
+        ("CREATE SCHEMA s CREATE OR REPLACE ^TABLE t (a int)", "TABLE"),
+        ("CREATE SCHEMA s CREATE OR REPLACE TEMP ^SEQUENCE q", "SEQUENCE"),
+        ("CREATE SCHEMA s CREATE OR ^VIEW v AS SELECT 1", "VIEW"),
+        ("CREATE SCHEMA s CREATE TEMP ^INDEX ON t (a)", "INDEX"),
+        ("CREATE SCHEMA s CREATE UNIQUE ^TABLE t (a int)", "TABLE"),
+        ("CREATE SCHEMA s CREATE LOCAL ^TABLE t (a int)", "TABLE"),
+        ("CREATE SCHEMA s CREATE RECURSIVE ^TABLE t (a int)", "TABLE"),
+        ("CREATE SCHEMA s CREATE CONSTRAINT ^x", "x"),
+        ("CREATE SCHEMA s CREATE ^\"table\" t (a int)", "\"table\""),
+        ("CREATE SCHEMA s CREATE^; SELECT 1", ";"),
+        // CREATE TABLE AS: where it stops being a CREATE TABLE.
+        ("CREATE SCHEMA s CREATE TABLE t ^AS SELECT 1 AS a", "AS"),
+        ("CREATE SCHEMA IF NOT EXISTS s CREATE TABLE t ^AS SELECT 1", "AS"),
+        ("SELECT 'é'; CREATE SCHEMA s CREATE TABLE IF NOT EXISTS s.t ^AS TABLE tab", "AS"),
+        ("CREATE SCHEMA s CREATE TABLE t ^AS EXECUTE q", "AS"),
+        ("CREATE SCHEMA s CREATE TABLE t (a^) AS SELECT 1", ")"),
+        ("CREATE SCHEMA s CREATE TABLE t (a^, b) AS SELECT 1, 2", ","),
+        ("CREATE SCHEMA s CREATE TABLE t (a numeric(3, 1), b^) AS SELECT 1, 2", ")"),
+        ("CREATE SCHEMA s CREATE TABLE t (a int) ^AS SELECT 1", "AS"),
+        ("CREATE SCHEMA s CREATE TABLE t (a int) WITH (fillfactor = 50) ^AS SELECT 1", "AS"),
+        ("CREATE SCHEMA s CREATE TABLE t (a int) PARTITION BY RANGE (CAST(a AS text)) ^AS SELECT 1", "AS"),
+        ("CREATE SCHEMA s CREATE TABLE if ^AS SELECT 1", "AS"),
+        ("CREATE SCHEMA s CREATE TABLE t ^WITH (fillfactor = 50) AS SELECT 1", "WITH"),
+        ("CREATE SCHEMA s CREATE TEMP TABLE t ^ON COMMIT DROP AS SELECT 1", "ON"),
+        ("CREATE SCHEMA s CREATE TABLE t^; SELECT 1", ";"),
+    ] {
+        let e = expect_code(c.simple_query(&sql.replace('^', "")), "42601");
+        assert_eq!(crate::support::message(&e), format!("syntax error at or near \"{token}\""), "{sql}");
+        assert_eq!(original(&e), Some(mark_position(sql)), "{sql}");
+    }
+    let e = expect_code(c.simple_query("CREATE SCHEMA s CREATE"), "42601");
+    assert_eq!(crate::support::message(&e), "syntax error at end of input");
+    // What only looks like CREATE TABLE AS or IF NOT EXISTS.
+    c.batch_execute(
+        "CREATE SCHEMA k CREATE TABLE a (a int) PARTITION BY RANGE (CAST(a AS text)) \
+         CREATE TABLE b (a int) PARTITION BY RANGE ((CAST(a AS bigint))) CREATE TABLE if (a int) CREATE TABLE k.if2 (if int); \
+         CREATE SCHEMA if CREATE TABLE if.if (a int) CREATE TABLE IF NOT EXISTS if.t (a int)",
+    )
+    .expect("elements");
+    // Every form of an element.
+    c.batch_execute(
+        "CREATE SCHEMA o CREATE TABLE p (a int) PARTITION BY RANGE (a); CREATE TYPE y AS (a int); CREATE TABLE src (a int, b text); \
+         CREATE FUNCTION tr() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'",
+    )
+    .expect("setup");
+    c.batch_execute(
+        "CREATE SCHEMA s CREATE TABLE IF NOT EXISTS s.t (\"like\" int, n numeric(3, 1) DEFAULT (1), CHECK (n > 0), PRIMARY KEY (\"like\")) \
+           WITH (fillfactor = 50) \
+         CREATE UNLOGGED TABLE u (LIKE src INCLUDING ALL, c int) CREATE TABLE e () CREATE TABLE i () INHERITS (public.src) \
+         CREATE TABLE p1 PARTITION OF o.p FOR VALUES FROM (1) TO (2) CREATE TABLE y1 OF y CREATE TABLE y2 OF y (a NOT NULL) \
+         CREATE VIEW v AS SELECT 1 AS a CREATE OR REPLACE VIEW w AS SELECT 1 AS a \
+         CREATE INDEX ON t (n) CREATE UNIQUE INDEX ON t (n) CREATE SEQUENCE q \
+         CREATE OR REPLACE TRIGGER g BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION public.tr() \
+         CREATE CONSTRAINT TRIGGER cg AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION public.tr() \
+         GRANT SELECT ON t TO PUBLIC",
+    )
+    .expect("elements");
+}
+
+/// #739: an error in a trigger's WHEN condition points into the statement.
+#[test]
+fn errors_in_a_trigger_condition_have_a_position() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE tb (a int, b text); CREATE FUNCTION tr() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; \
+         CREATE FUNCTION mine(int) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+    )
+    .expect("setup");
+    let on_tb = "CREATE TRIGGER g BEFORE INSERT ON tb FOR EACH ROW WHEN (#) EXECUTE FUNCTION tr('new.x')";
+    for (when, code) in [
+        ("^new.x > 0", "42703"),
+        ("NEW.a > 0 AND /* é new.x */ ^nosuch", "42703"),
+        ("new.a > new.a AND new.a = ^NEW . x", "42703"),
+        ("^a > 0", "42702"),
+        ("^x.a > 0", "42P01"),
+        ("^NEW.a + 1", "42804"),
+        ("^mine(NEW.a)", "42804"),
+        ("mine(NEW.a) > 0 AND ^nofn(NEW.a)", "42883"),
+        ("NEW.b = 'z' AND NEW.a = ^'zz'", "22P02"),
+        ("NEW.a ^|| true", "42883"),
+        ("NEW.a BETWEEN SYMMETRIC 1 AND 2 AND NEW.a::^nosuch IS NULL", "42704"),
+    ] {
+        let sql = on_tb.replace('#', when);
+        assert_eq!(simple(&mut c, &sql.replace('^', ""), code), Some(mark_position(&sql)), "{sql}");
+    }
+    for sql in [
+        // Not the same text in another trigger, or before the condition.
+        "CREATE SCHEMA s CREATE TABLE t (x int) CREATE TABLE u (a int) \
+         CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW WHEN (new.x > 0) EXECUTE FUNCTION public.tr() \
+         CREATE TRIGGER g BEFORE INSERT ON u FOR EACH ROW WHEN (^new.x > 0) EXECUTE FUNCTION public.tr()",
+        "CREATE SCHEMA s CREATE TABLE t (a int) \
+         CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW WHEN (new.a > 0) EXECUTE FUNCTION public.tr() \
+         CREATE OR REPLACE TRIGGER g BEFORE INSERT ON t FOR EACH ROW WHEN (^new.x > 0) EXECUTE FUNCTION public.tr()",
+        "SELECT 'é new.x'; CREATE CONSTRAINT TRIGGER g AFTER INSERT ON public.tb FOR EACH ROW\n WHEN (^new.x > 0) EXECUTE FUNCTION tr()",
+    ] {
+        assert_eq!(simple(&mut c, &sql.replace('^', ""), "42703"), Some(mark_position(sql)), "{sql}");
+    }
+    let sql = on_tb.replace('#', "^new.x > 0");
+    assert_eq!(original(&expect_code(c.execute(&sql.replace('^', ""), &[]), "42703")), Some(mark_position(&sql)));
+}
