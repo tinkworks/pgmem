@@ -8,6 +8,7 @@ use crate::eval::{EvalCtx, StatementState, eval};
 use crate::fielddeps::FieldUser;
 use crate::function_deps::{FunctionDependents, Known};
 use crate::session::{Notice, QueryResult, SessionEnv};
+use crate::system_domains::domain_def;
 use pgmem_catalog::{Catalog, DomainCheck, ExtMemberClass, FuncReturn, Oid, QualName, Relation, TypeDef, TypeDefKind, type_mentions};
 use pgmem_ir as ir;
 use pgmem_storage::Txn;
@@ -124,7 +125,7 @@ pub fn create_domain(cd: &ir::CreateDomain, txn: &mut Txn, binder: &Binder) -> S
         // copies typdefaultbin and typdefault text); later changes to the base's default do not
         // reach it.
         None => match &base {
-            Type::Domain(inner) => match binder.catalog.type_by_oid(*inner).map(|t| &t.kind) {
+            Type::Domain(inner) => match domain_def(binder.catalog, *inner).map(|t| &t.kind) {
                 Some(TypeDefKind::Domain { default, typdefault, .. }) => (default.clone(), typdefault.clone()),
                 _ => (None, None),
             },
@@ -162,7 +163,7 @@ pub(crate) fn domain_collation(cat: &Catalog, base: &Type, collation: Option<&ir
         return Ok(crate::collation::resolve_for_column(cat, base, c)?.unwrap_or(crate::collation::DEFAULT_COLLATION));
     }
     Ok(match base {
-        Type::Domain(inner) => match cat.type_by_oid(*inner).map(|t| &t.kind) {
+        Type::Domain(inner) => match domain_def(cat, *inner).map(|t| &t.kind) {
             Some(TypeDefKind::Domain { collation, .. }) => *collation,
             _ => 0,
         },
@@ -1163,6 +1164,14 @@ pub(crate) const FIRST_UNPINNED_OID: Oid = 12_000;
 fn undroppable(cat: &Catalog, name: &ir::ObjectName, array: bool, domain_only: bool) -> SqlResult<Option<SqlError>> {
     let builtin = || matches!(name.schema(), None | Some("pg_catalog")).then(|| Type::from_sql_name(name.base())).flatten();
     let Some(ty) = crate::usertypes::lookup_type(cat, name)?.or_else(builtin) else { return Ok(None) };
+    if ty.is_domain() && !array {
+        // A domain of information_schema, whose views have columns of it.
+        let message = format!("cannot drop type {} because other objects depend on it", ty.name());
+        return Ok(Some(
+            SqlError::new(code::DEPENDENT_OBJECTS_STILL_EXIST, message)
+                .with_hint("Use DROP ... CASCADE to drop the dependent objects too."),
+        ));
+    }
     if domain_only {
         let brackets = if array { "[]" } else { "" };
         return Ok(Some(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{name}{brackets}\" is not a domain"))));

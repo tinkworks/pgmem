@@ -7,6 +7,7 @@ use crate::cast::{CoercionContext, cast_context, cast_value, cast_value_ctx};
 use crate::collation::{self, Linguistic};
 use crate::funcs::{self, EQ, common_type, comparison, resolve_binary, resolve_function, resolve_unary};
 use crate::plan::{AggCall, AggKind, Expr, Frame, FrameBound, FrameUnits, SortKey, SubqueryKind, WinCall, WinKind};
+use crate::system_domains::domain_def;
 use pgmem_ir as ir;
 use pgmem_types::usertype::RECORD_OID;
 use pgmem_types::{ErrorRef, Numeric, RegKind, SqlError, SqlResult, Type, Value, code};
@@ -287,7 +288,7 @@ impl Binder<'_> {
     /// `CoerceToDomain`: the conversion to the domain's base type (with the domain's typmod),
     /// wrapped in a check of its NOT NULL and CHECK constraints.
     fn coerce_to_domain(&self, e: Expr, from: &Type, oid: u32, typmod: i32, context: CoercionContext, explicit: bool) -> SqlResult<Expr> {
-        let def = self.catalog.type_by_oid(oid).filter(|t| t.oid == oid).cloned();
+        let def = domain_def(self.catalog, oid).filter(|t| t.oid == oid).cloned();
         let Some(def) = def else { return Err(SqlError::internal(format!("cache lookup failed for type {oid}"))) };
         let pgmem_catalog::TypeDefKind::Domain { base, typmod: dmod, not_null, checks, .. } = &def.kind else {
             return Err(SqlError::internal(format!("type {} is not a domain", def.name)));
@@ -305,7 +306,7 @@ impl Binder<'_> {
         checks.sort_by(|(a, _), (b, _)| a.cmp(b));
         Ok(Expr::CoerceToDomain(Box::new(crate::plan::DomainCoercion {
             expr: inner,
-            domain: def.name.clone(),
+            domain: Type::Domain(oid).name(),
             not_null: not_null.is_some(),
             checks,
             json_default: None,
@@ -2312,6 +2313,13 @@ impl Binder<'_> {
                     WinKind::RowNumber | WinKind::Rank | WinKind::DenseRank => Type::Int8,
                     WinKind::PercentRank | WinKind::CumeDist => Type::Float8,
                     WinKind::Ntile => Type::Int4,
+                    // `lag(anycompatible, integer, anycompatible)`: a domain meets another type at its base type,
+                    // but an untyped literal has no say, and becomes a value of the domain.
+                    WinKind::Lag | WinKind::Lead if let [(_, value), _, (_, default)] = bound.as_slice() => {
+                        let known: Vec<Type> = [value, default].into_iter().filter(|t| **t != Type::Unknown).cloned().collect();
+                        common_of(&known, name)
+                            .map_err(|_| funcs::no_function(name, &bound.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>()))?
+                    }
                     _ => bound
                         .first()
                         .map(|(_, t)| if *t == Type::Unknown { Type::Text } else { t.clone() })
@@ -2321,7 +2329,7 @@ impl Binder<'_> {
                 for (i, (e, et)) in bound.into_iter().enumerate() {
                     let target = match (kind, i) {
                         (WinKind::Ntile, 0) | (WinKind::Lag | WinKind::Lead, 1) | (WinKind::NthValue, 1) => Type::Int4,
-                        (WinKind::Lag | WinKind::Lead, 2) => ty.clone(),
+                        (WinKind::Lag | WinKind::Lead, _) => ty.clone(),
                         _ => {
                             if et == Type::Unknown {
                                 Type::Text
@@ -2407,6 +2415,8 @@ impl Binder<'_> {
                 ));
             };
             let (_, kt) = self.bind_expr(&key.expr, ctx)?;
+            // The operator family is that of a domain's base type.
+            let kt = kt.base();
             let supported = kt.is_numeric()
                 || matches!(kt, Type::Date | Type::Time | Type::TimeTz | Type::Timestamp | Type::Timestamptz | Type::Interval);
             if !supported {

@@ -2,17 +2,28 @@
 //! session installs for each statement: user types plus the row types of tables and views.
 
 use crate::catalog_views::{rowtype_array_oid_of, rowtype_oid_of, rowtype_relid};
+use crate::system_domains::{domain_def, system_domains};
 use pgmem_catalog::{Catalog, TableDef, TypeDef, TypeDefKind, ViewDef};
 use pgmem_types::usertype::{Field, Registry, TypeSource, UserKind, UserType};
 use pgmem_types::{SqlError, SqlResult, Type, code};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+/// The types that every database has and that PostgreSQL makes as a user would: the row types of the system
+/// relations and the domains of `information_schema`.
+fn system_types() -> &'static [Arc<UserType>] {
+    static TYPES: OnceLock<Vec<Arc<UserType>>> = OnceLock::new();
+    TYPES.get_or_init(|| {
+        let domains = system_domains().iter().map(|d| Arc::new(d.user_type()));
+        crate::catalog_views::system_row_types().iter().cloned().chain(domains).collect()
+    })
+}
+
 /// The user types visible in `catalog`, including every table's and view's composite row type,
 /// with the enum labels the running transaction may not use yet. They are made when they are
 /// looked up: a statement that uses none costs the same however many tables there are (#435).
 pub fn registry(catalog: &Catalog, uncommitted_enum_values: &HashSet<u32>) -> Arc<Registry> {
-    pgmem_types::usertype::init_system_types(crate::catalog_views::system_row_types());
+    pgmem_types::usertype::init_system_types(system_types());
     let extension_types = crate::extensions::EXTENSION_TYPES
         .iter()
         .filter_map(|(ext, typname, _)| catalog.extension(ext).map(|e| (*typname, e.schema.clone())));
@@ -178,7 +189,7 @@ fn type_in(catalog: &Catalog, schema: &str, name: &str) -> Option<Type> {
         return Some(Type::Composite(rowtype_oid_of(v.oid)));
     }
     if pgmem_catalog::is_system_schema(schema) {
-        let find = |name: &str| crate::catalog_views::system_row_types().iter().find(|t| t.schema == schema && t.name == name);
+        let find = |name: &str| system_types().iter().find(|t| t.schema == schema && t.name == name);
         let element = || find(name.strip_prefix('_')?);
         return find(name).map(|t| t.as_type()).or_else(|| element().map(|t| Type::array_of(t.as_type())));
     }
@@ -425,7 +436,7 @@ fn user_type_schema(catalog: &Catalog, ty: &Type) -> Option<String> {
         Type::CiText | Type::HStore => crate::extensions::type_by_oid(catalog, ty.oid()).map(|(_, schema, _)| schema),
         Type::Array(elem) => user_type_schema(catalog, elem),
         Type::Enum(oid) | Type::Domain(oid) | Type::Range(oid) | Type::Multirange(oid) => {
-            catalog.type_by_oid(*oid).map(|t| t.schema.clone())
+            domain_def(catalog, *oid).map(|t| t.schema.clone())
         }
         Type::Composite(oid) => {
             if let Some(def) = catalog.type_by_oid(*oid) {
@@ -440,7 +451,7 @@ fn user_type_schema(catalog: &Catalog, ty: &Type) -> Option<String> {
 
 /// A domain's immediate base type and typmod (which may itself be a domain).
 pub fn domain_parent(catalog: &Catalog, oid: u32) -> Option<(Type, i32)> {
-    match &catalog.type_by_oid(oid)?.kind {
+    match &domain_def(catalog, oid)?.kind {
         TypeDefKind::Domain { base, typmod, .. } => Some((base.clone(), *typmod)),
         _ => None,
     }

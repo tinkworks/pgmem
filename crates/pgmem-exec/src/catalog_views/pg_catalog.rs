@@ -420,6 +420,16 @@ impl BuiltinType<'_> {
     pub fn is_array(&self) -> bool {
         self.len() == -1 && !matches!(self.field(7), "" | "0")
     }
+    pub fn name(&self) -> &str {
+        self.field(1)
+    }
+    pub fn array_oid(&self) -> u32 {
+        self.field(8).parse().unwrap_or(0)
+    }
+    /// `typdefault`.
+    pub fn default(&self) -> Option<&str> {
+        Some(self.field(24)).filter(|d| !d.is_empty())
+    }
     /// The type a domain is over, and the type modifier it gives it.
     pub fn domain_base(&self) -> Option<(&'static BuiltinType<'static>, i32)> {
         Some((builtin_type(self.field(22).parse().ok()?)?, self.field(23).parse().unwrap_or(-1)))
@@ -839,7 +849,7 @@ fn attribute_rows(ctx: &EvalCtx, want: impl Fn(u32) -> bool) -> Vec<Row> {
 fn pg_type(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let m = snapshot(ctx);
     let s = Spec::parse(PG_TYPE);
-    let default = |b: &BuiltinType| if b.field(24).is_empty() { Value::Null } else { txt(b.field(24)) };
+    let default = |b: &BuiltinType| b.default().map_or(Value::Null, txt);
     let mut rows: Vec<Row> = builtin_types()
         .iter()
         .map(|b| {
