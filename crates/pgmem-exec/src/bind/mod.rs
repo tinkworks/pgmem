@@ -572,6 +572,11 @@ pub struct Binder<'a> {
     /// constant its conversion rejects stays unconverted, so the error comes with the row
     /// that needs the value (see [`Binder::deferring_conversions`]).
     defer_conversions: Cell<bool>,
+    /// The sequences the statement creates for a table's columns, which its expressions can already name.
+    pub(crate) new_sequences: RefCell<Vec<pgmem_catalog::QualName>>,
+    /// Whether another part of the statement may create the relation a `regclass` constant names, so one
+    /// that names nothing is no error yet.
+    pub(crate) relations_to_come: Cell<bool>,
     /// When recording: the composite type of each field that an `(expr).field` or a SET target
     /// outside views names, by [`name_key`] of its name.
     pub(crate) field_reads: RefCell<Option<std::collections::HashMap<usize, Oid>>>,
@@ -691,6 +696,8 @@ impl<'a> Binder<'a> {
             unnamed_functions: RefCell::new(Vec::new()),
             policy_uses: RefCell::new(Vec::new()),
             defer_conversions: Cell::new(false),
+            new_sequences: RefCell::new(Vec::new()),
+            relations_to_come: Cell::new(false),
             field_reads: RefCell::new(None),
             attribute_uses: RefCell::new(None),
             arguments: BODY_ARGUMENTS.with_borrow(Clone::clone).filter(|a| a.names.len() <= declared.len()),

@@ -1,0 +1,104 @@
+# Views and defaults depend on the sequences they name; a regclass constant must name a relation (#257).
+
+statement ok
+CREATE TABLE t (id serial, x int); CREATE VIEW v AS SELECT nextval('t_id_seq') AS n; CREATE VIEW v2 AS SELECT n FROM v
+
+statement error 2BP01 cannot drop column id of table t because other objects depend on it
+ALTER TABLE t DROP COLUMN id
+
+statement error 2BP01 cannot drop sequence t_id_seq because other objects depend on it
+DROP SEQUENCE t_id_seq
+
+statement error 2BP01 cannot drop table t because other objects depend on it
+DROP TABLE t
+
+statement ok
+BEGIN; ALTER TABLE t DROP COLUMN id CASCADE
+
+query
+SELECT to_regclass('v'), to_regclass('v2'), to_regclass('t_id_seq')
+----
+to_regclass:regclass | to_regclass:regclass | to_regclass:regclass
+NULL | NULL | NULL
+
+statement ok
+ROLLBACK
+
+statement ok
+DROP TABLE t CASCADE
+
+query
+SELECT to_regclass('v'), to_regclass('v2'), to_regclass('t_id_seq')
+----
+to_regclass:regclass | to_regclass:regclass | to_regclass:regclass
+NULL | NULL | NULL
+
+# A default in another table.
+statement ok
+CREATE TABLE t (id serial, y int DEFAULT nextval('t_id_seq')); CREATE TABLE u (z int DEFAULT nextval('t_id_seq')); CREATE TABLE o (a int)
+
+statement error 2BP01 cannot drop table t because other objects depend on it
+DROP TABLE t
+
+statement error 2BP01 cannot drop desired object(s) because other objects depend on them
+DROP TABLE t, o
+
+statement ok
+BEGIN; DROP TABLE t, u; ROLLBACK
+
+statement ok
+DROP TABLE t CASCADE
+
+query
+SELECT to_regclass('t_id_seq'), (SELECT count(*) FROM pg_attrdef WHERE adrelid = 'u'::regclass)
+----
+to_regclass:regclass | count:int8
+NULL | 0
+
+# DROP IDENTITY takes the column's sequence.
+statement ok
+CREATE TABLE i (id int GENERATED ALWAYS AS IDENTITY); CREATE VIEW iv AS SELECT nextval('i_id_seq')
+
+statement error 2BP01 cannot drop sequence i_id_seq because other objects depend on it
+ALTER TABLE i ALTER COLUMN id DROP IDENTITY
+
+# Constants resolve when they are stored.
+statement error 42P01 relation "s" does not exist
+CREATE TABLE c (id int DEFAULT nextval('s'))
+
+statement error 42P01 relation "nos.s" does not exist
+CREATE TABLE c (id int DEFAULT nextval('nos.s'::regclass))
+
+statement error 42P01 relation "s" does not exist
+CREATE TABLE c (id regclass DEFAULT 's')
+
+statement error 42P01 relation "s" does not exist
+CREATE TABLE c (id int CHECK (id > currval('s')))
+
+statement error 42P01 relation "s" does not exist
+CREATE VIEW c AS SELECT nextval('s')
+
+statement error 42P01 relation "s" does not exist
+ALTER TABLE o ADD COLUMN b int DEFAULT nextval('s')
+
+statement error 42P01 relation "s" does not exist
+ALTER TABLE o ALTER COLUMN a SET DEFAULT nextval('s')
+
+statement ok
+CREATE TABLE c (id int DEFAULT nextval('s'::text))
+
+statement error 42P01 relation "s" does not exist
+INSERT INTO c DEFAULT VALUES
+
+# The table's own sequences are there already.
+statement ok
+CREATE TABLE own (y int DEFAULT nextval('own_id_seq'), id serial)
+
+statement ok
+ALTER TABLE own ADD COLUMN b serial, ADD COLUMN d int DEFAULT nextval('own_b_seq')
+
+query
+INSERT INTO own DEFAULT VALUES RETURNING *
+----
+y:int4 | id:int4 | b:int4 | d:int4
+1 | 2 | 1 | 2

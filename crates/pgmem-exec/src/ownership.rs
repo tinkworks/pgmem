@@ -700,6 +700,8 @@ fn check_alter_table(ck: &Checker, at: &ir::AlterTable) -> SqlResult<()> {
                     // Postgres binds and checks CHECK expressions and NOT NULL names/conflicts
                     // on the parent before checking ownership of the children it recurses into.
                     let b = crate::bind::Binder::new(ck.catalog, &[]);
+                    // The constraint is checked again when it is added, after the columns.
+                    b.relations_to_come.set(at.actions.iter().any(|a| matches!(a, ir::AlterTableAction::AddColumn { .. })));
                     let state = crate::eval::StatementState::default();
                     crate::bind::bind_alter_table(&b, table, action, &state)?;
                 }
