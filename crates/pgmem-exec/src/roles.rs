@@ -177,17 +177,49 @@ fn letters(privs: Option<&[String]>, object: &GrantObject, sequence: bool) -> Sq
     }
 }
 
-/// The role that owns `object`: a column's is its relation's. The database and parameters are the
-/// bootstrap superuser's; in a session of another role that has no name, so `pg_database_owner`, which
-/// has no members, stands for it.
+/// The role that owns `object`: a column's is its relation's. The database, parameters, system schemas
+/// and builtin types are the bootstrap superuser's; in a session of another role that has no name, so
+/// `pg_database_owner`, which has no members, stands for it.
 fn object_owner(catalog: &Catalog, env: &SessionEnv, object: &GrantObject) -> String {
     match object {
         GrantObject::Relation(o) | GrantObject::Function(o) | GrantObject::Column(o, _) => owner_of(catalog, env, *o),
-        GrantObject::Type(o) => type_owner(catalog, env, *o),
-        GrantObject::Schema(s) => catalog.schema(s).map_or_else(|| env.user.clone(), |sc| sc.owner.clone()),
+        GrantObject::Type(o) if !is_builtin(catalog, env, object) => type_owner(catalog, env, *o),
+        GrantObject::Schema(s) if let Some(schema) = catalog.schema(s) => schema.owner.clone(),
         GrantObject::Database if let Some(owner) = catalog.database_owner(&env.database) => owner.to_owned(),
-        GrantObject::Database | GrantObject::Parameter(_) if is_superuser(catalog, env, &env.user) => env.user.clone(),
-        GrantObject::Database | GrantObject::Parameter(_) => "pg_database_owner".to_owned(),
+        _ if is_superuser(catalog, env, &env.user) => env.user.clone(),
+        _ => DATABASE_OWNER.to_owned(),
+    }
+}
+
+/// The predefined role whose one implicit member is the owner of the database.
+const DATABASE_OWNER: &str = "pg_database_owner";
+
+/// Whether `object` belongs to the bootstrap superuser and has no recorded owner: [`object_owner`]
+/// names the superuser of the session, so its ACL can have entries by several names of one grantor.
+fn is_builtin(catalog: &Catalog, env: &SessionEnv, object: &GrantObject) -> bool {
+    match object {
+        GrantObject::Type(o) => crate::catalog_views::rowtype_relid(*o).is_none() && catalog.type_by_oid(*o).is_none(),
+        GrantObject::Schema(s) => catalog.schema(s).is_none(),
+        GrantObject::Database => catalog.database_owner(&env.database).is_none(),
+        GrantObject::Parameter(_) => true,
+        GrantObject::Relation(_) | GrantObject::Function(_) | GrantObject::Column(..) => false,
+    }
+}
+
+/// The name of `object` in the messages of GRANT and REVOKE, without its schema.
+fn object_name(catalog: &Catalog, env: &SessionEnv, object: &GrantObject) -> String {
+    let relation = |oid: Oid| catalog.relation_by_oid(oid).map(|r| r.name().to_owned()).unwrap_or_default();
+    match object {
+        GrantObject::Relation(o) | GrantObject::Column(o, _) => relation(*o),
+        GrantObject::Function(o) => catalog.function_by_oid(*o).map(|f| f.name.clone()).unwrap_or_default(),
+        GrantObject::Type(o) => match (crate::catalog_views::rowtype_relid(*o), catalog.type_by_oid(*o)) {
+            (Some((rel, _)), _) => relation(rel),
+            (None, Some(t)) => t.name.clone(),
+            (None, None) => pgmem_types::Type::from_oid(*o).map(|t| t.typname()).unwrap_or_default(),
+        },
+        GrantObject::Schema(s) => s.clone(),
+        GrantObject::Database => env.database.clone(),
+        GrantObject::Parameter(p) => p.clone(),
     }
 }
 
@@ -852,12 +884,107 @@ fn grantable_type(catalog: &Catalog, name: &ir::ObjectName) -> SqlResult<pgmem_t
     Ok(ty)
 }
 
-/// The role a GRANT is recorded as made by (`select_best_grantor`): the owner when the current
-/// role may act as it, else the current role.
-fn best_grantor(catalog: &Catalog, env: &SessionEnv, object: &GrantObject) -> String {
+/// The role a GRANT or REVOKE of `privs` is made by, and those of them it has a grant option on
+/// (`select_best_grantor`): the owner for a superuser; else, of the current role and the roles it
+/// belongs to, the first that may grant them all, or the one that may grant the most.
+fn best_grantor(catalog: &Catalog, env: &SessionEnv, object: &GrantObject, privs: &[char]) -> (String, Vec<char>) {
     let me = current_role(env);
     let owner = object_owner(catalog, env, object);
-    if is_superuser(catalog, env, &me) || catalog.roles_of(&me).contains(&owner) { owner } else { me }
+    if me == owner || is_superuser(catalog, env, &me) {
+        return (owner, privs.to_vec());
+    }
+    let mut roles = catalog.roles_of(&me);
+    // The owner of the database is the member of the role that owns the schema public.
+    if matches!(object, GrantObject::Schema(_)) && catalog.database_owner(&env.database).is_some_and(|o| roles.iter().any(|r| r == o)) {
+        roles.push(DATABASE_OWNER.to_owned());
+    }
+    // A grant option on a table is one on each of its columns.
+    let table = match object {
+        GrantObject::Column(rel, _) => Some(GrantObject::Relation(*rel)),
+        _ => None,
+    };
+    let grants: Vec<&Grant> = catalog.grants().iter().filter(|g| g.object == *object || Some(&g.object) == table.as_ref()).collect();
+    let mut best = (me, Vec::new());
+    for role in roles {
+        let may_grant = |p: &char| role == owner || grants.iter().any(|g| g.grantee == role && g.grantable.contains(p));
+        let options: Vec<char> = privs.iter().copied().filter(may_grant).collect();
+        if options.len() == privs.len() {
+            return (role, options);
+        }
+        if options.len() > best.1.len() {
+            best = (role, options);
+        }
+    }
+    best
+}
+
+/// The changes a GRANT or REVOKE makes to the ACL of one object: `privileges` given or taken by `grantor`.
+struct AclChange {
+    object: GrantObject,
+    grantor: String,
+    privileges: Vec<char>,
+}
+
+/// Keeps the privileges on `object` that the current role may grant or revoke
+/// (`restrict_and_check_grant`): a role with a grant option on only some of them gets a warning, as
+/// does one with none but some privilege on the object; one without any privilege gets an error.
+/// `all`: the statement says ALL, which means those the role may grant.
+fn restrict_grant(
+    catalog: &Catalog,
+    env: &SessionEnv,
+    object: GrantObject,
+    privs: &[char],
+    (revoke, all, sequence): (bool, bool, bool),
+    notices: &mut Vec<Notice>,
+) -> SqlResult<AclChange> {
+    let (grantor, privileges) = best_grantor(catalog, env, &object, privs);
+    if privileges.len() == privs.len() {
+        return Ok(AclChange { object, grantor, privileges });
+    }
+    let name = object_name(catalog, env, &object);
+    let column = match &object {
+        GrantObject::Column(rel, attnum) => Some(column_name(catalog, *rel, *attnum)),
+        _ => None,
+    };
+    if privileges.is_empty() && !object_privileges(&object, sequence).chars().any(|p| has_privilege(catalog, env, &grantor, &object, p)) {
+        return Err(match column {
+            Some(c) => SqlError::new(code::INSUFFICIENT_PRIVILEGE, format!("permission denied for column \"{c}\" of relation \"{name}\"")),
+            None => permission_denied(kind_name(&object, sequence), &name),
+        });
+    }
+    if privileges.is_empty() || !all {
+        let how_many = if privileges.is_empty() { "no" } else { "not all" };
+        let (code, done) = if revoke { ("01006", "could be revoked") } else { ("01007", "were granted") };
+        let target = match column {
+            Some(c) => format!("column \"{c}\" of relation \"{name}\""),
+            None => format!("\"{name}\""),
+        };
+        notices.push(Notice { severity: "WARNING", code, message: format!("{how_many} privileges {done} for {target}") });
+    }
+    Ok(AclChange { object, grantor, privileges })
+}
+
+/// The columns GRANT and REVOKE know, by `attnum`: [`relation_columns`], and a sequence's.
+fn acl_columns(catalog: &Catalog, rel: Oid) -> Vec<(i16, String)> {
+    match catalog.relation_by_oid(rel) {
+        Some(Relation::Sequence(_)) => (1..).zip(["last_value", "log_cnt", "is_called"]).map(|(n, c)| (n, c.to_owned())).collect(),
+        _ => relation_columns(catalog, rel),
+    }
+}
+
+/// The system columns a relation has by `attnum`, from -6; a view has none.
+fn system_columns(catalog: &Catalog, rel: Oid) -> Vec<(i16, String)> {
+    match catalog.relation_by_oid(rel) {
+        Some(Relation::Table(_) | Relation::Sequence(_)) => {
+            (-6..).zip(crate::ddl_attrs::SYSTEM_COLUMNS).map(|(n, c)| (n, c.to_owned())).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn column_name(catalog: &Catalog, rel: Oid, attnum: i16) -> String {
+    let columns = if attnum < 0 { system_columns(catalog, rel) } else { acl_columns(catalog, rel) };
+    columns.into_iter().find(|(n, _)| *n == attnum).map(|(_, c)| c).unwrap_or_default()
 }
 
 pub(crate) fn grant(g: &ir::GrantStmt, txn: &mut Txn, env: &SessionEnv) -> SqlResult<QueryResult> {
@@ -899,65 +1026,47 @@ pub(crate) fn grant(g: &ir::GrantStmt, txn: &mut Txn, env: &SessionEnv) -> SqlRe
     };
     let mut notices = Vec::new();
     for (object, sequence) in target_objects(&catalog, &g.target)? {
-        let mut privs = match &table_words {
+        let privs = match &table_words {
             Some(ws) if ws.is_empty() => Vec::new(),
-            ws => letters(ws.as_deref(), &object, sequence)?,
+            ws => distinct(letters(ws.as_deref(), &object, sequence)?),
         };
-        if let GrantObject::Parameter(name) = &object {
-            grantable_on_parameter(&catalog, env, name, &mut privs, g.revoke, &mut notices)?;
+        // Every check sees the ACLs as they were before this object's changes.
+        let catalog = txn.catalog();
+        let mut changes = Vec::new();
+        if !privs.is_empty() {
+            let how = (g.revoke, table_words.is_none(), sequence);
+            changes.push(restrict_grant(catalog, env, object.clone(), &privs, how, &mut notices)?);
         }
-        let rel = object.relation_oid().unwrap_or(0);
-        // Column grants: (column object, letters), the columns resolved by name.
-        let mut column_grants: Vec<(GrantObject, Vec<char>)> = Vec::new();
-        if !column_privs.is_empty() {
-            let columns = relation_columns(&catalog, rel);
-            for (c, names) in &column_privs {
-                for n in *names {
-                    let Some((attnum, _)) = columns.iter().find(|(_, cn)| cn == n) else {
-                        let relname = catalog.relation_by_oid(rel).map(|r| r.name().to_owned()).unwrap_or_default();
-                        return Err(SqlError::new(
-                            code::UNDEFINED_COLUMN,
-                            format!("column \"{n}\" of relation \"{relname}\" does not exist"),
-                        ));
-                    };
-                    let object = GrantObject::Column(rel, *attnum);
-                    match column_grants.iter_mut().find(|(o, _)| *o == object) {
-                        Some((_, ls)) if !ls.contains(c) => ls.push(*c),
-                        Some(_) => {}
-                        None => column_grants.push((object, vec![*c])),
-                    }
-                }
+        for (column, ls) in column_changes(catalog, &object, &privs, &column_privs, g.revoke)? {
+            let how = (g.revoke, ls.len() == object_privileges(&column, false).len(), false);
+            changes.push(restrict_grant(catalog, env, column, &ls, how, &mut notices)?);
+        }
+        for AclChange { object, grantor, privileges } in changes {
+            // The object's default privileges become the entries GRANT and REVOKE change, also when the
+            // role may grant none.
+            if !matches!(object, GrantObject::Column(..)) && !txn.catalog().has_acl(&object) {
+                let items = default_acl(txn.catalog(), env, &object);
+                let owner = object_owner(txn.catalog(), env, &object);
+                txn.catalog_mut().set_acl(&object, &owner, items);
             }
-        }
-        let me = best_grantor(&catalog, env, &object);
-        // The object's default privileges become the entries GRANT and REVOKE change.
-        if !privs.is_empty() && !txn.catalog().has_acl(&object) {
-            let items = default_acl(&catalog, env, &object);
-            txn.catalog_mut().set_acl(&object, &object_owner(&catalog, env, &object), items);
-        }
-        let cat = txn.catalog_mut();
-        for grantee in &grantees {
-            for (column, ls) in &column_grants {
-                if g.revoke {
-                    cat.revoke(column, grantee, ls, g.grant_option);
-                } else {
-                    cat.grant(column.clone(), grantee, &me, ls, g.grant_option);
-                }
-            }
-            if privs.is_empty() {
+            if privileges.is_empty() {
                 continue;
             }
-            if g.revoke {
-                cat.revoke(&object, grantee, &privs, g.grant_option);
-                // Revoking a table privilege revokes it from every column too.
-                let column_letters: Vec<char> = privs.iter().copied().filter(|c| "arwx".contains(*c)).collect();
-                if !column_letters.is_empty() && matches!(object, GrantObject::Relation(_)) {
-                    for (attnum, _) in relation_columns(&catalog, rel) {
-                        cat.revoke(&GrantObject::Column(rel, attnum), grantee, &column_letters, g.grant_option);
-                    }
-                }
+            // A REVOKE takes only what the same grantor gave. The bootstrap superuser is one, whatever its name.
+            let as_owner = is_builtin(txn.catalog(), env, &object) && grantor == object_owner(txn.catalog(), env, &object);
+            let superusers: Vec<String> = if as_owner && g.revoke {
+                let grantors = txn.catalog().acl(&object).map(|x| x.grantor.clone());
+                grantors.filter(|r| txn.catalog().role(r).is_none_or(|r| r.superuser)).collect()
             } else {
-                cat.grant(object.clone(), grantee, &me, &privs, g.grant_option);
+                Vec::new()
+            };
+            let cat = txn.catalog_mut();
+            for grantee in &grantees {
+                if g.revoke {
+                    cat.revoke(&object, grantee, |by| by == grantor || superusers.iter().any(|s| s == by), &privileges, g.grant_option);
+                } else {
+                    cat.grant(object.clone(), grantee, &grantor, &privileges, g.grant_option);
+                }
             }
         }
     }
@@ -965,36 +1074,45 @@ pub(crate) fn grant(g: &ir::GrantStmt, txn: &mut Txn, env: &SessionEnv) -> SqlRe
     Ok(QueryResult { tag: if g.revoke { "REVOKE" } else { "GRANT" }.into(), notices, ..Default::default() })
 }
 
-/// Keeps the privileges on a parameter the current role may grant or revoke: a role without a
-/// grant option on any gets a warning, and one without any privilege at all an error
-/// (`restrict_and_check_grant`).
-fn grantable_on_parameter(
+fn distinct(letters: Vec<char>) -> Vec<char> {
+    let mut out = Vec::with_capacity(letters.len());
+    for c in letters {
+        if !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The columns of `object` a GRANT or REVOKE changes, by `attnum`, with the privileges: those of its
+/// column lists (`column_privs`), and for a REVOKE of table privileges (`privs`) every column.
+fn column_changes(
     catalog: &Catalog,
-    env: &SessionEnv,
-    name: &str,
-    privs: &mut Vec<char>,
+    object: &GrantObject,
+    privs: &[char],
+    column_privs: &[(char, &[String])],
     revoke: bool,
-    notices: &mut Vec<Notice>,
-) -> SqlResult<()> {
-    let (me, object) = (current_role(env), GrantObject::Parameter(name.to_owned()));
-    if is_superuser(catalog, env, &me) || privs.is_empty() {
-        return Ok(());
+) -> SqlResult<Vec<(GrantObject, Vec<char>)>> {
+    let GrantObject::Relation(rel) = object else { return Ok(Vec::new()) };
+    let implied: Vec<char> = privs.iter().copied().filter(|c| revoke && "arwx".contains(*c)).collect();
+    if implied.is_empty() && column_privs.is_empty() {
+        return Ok(Vec::new());
     }
-    let wanted = privs.len();
-    privs.retain(|p| has_grant_option(catalog, env, &me, &object, *p));
-    if privs.is_empty() && !"sA".chars().any(|p| has_privilege(catalog, env, &me, &object, p)) {
-        return Err(SqlError::new(code::INSUFFICIENT_PRIVILEGE, format!("permission denied for parameter {name}")));
+    let system = if implied.is_empty() { Vec::new() } else { system_columns(catalog, *rel) };
+    let mut columns: Vec<(i16, String, Vec<char>)> =
+        system.into_iter().chain(acl_columns(catalog, *rel)).map(|(n, name)| (n, name, implied.clone())).collect();
+    for (c, names) in column_privs {
+        for name in *names {
+            let Some((_, _, ls)) = columns.iter_mut().find(|(n, cn, _)| *n > 0 && cn == name) else {
+                let relation = catalog.relation_by_oid(*rel).map(|r| r.name().to_owned()).unwrap_or_default();
+                return Err(SqlError::new(code::UNDEFINED_COLUMN, format!("column \"{name}\" of relation \"{relation}\" does not exist")));
+            };
+            if !ls.contains(c) {
+                ls.push(*c);
+            }
+        }
     }
-    if privs.len() < wanted {
-        let (code, what) = match (revoke, privs.is_empty()) {
-            (false, true) => ("01007", "no privileges were granted"),
-            (false, false) => ("01007", "not all privileges were granted"),
-            (true, true) => ("01006", "no privileges could be revoked"),
-            (true, false) => ("01006", "not all privileges could be revoked"),
-        };
-        notices.push(Notice { severity: "WARNING", code, message: format!("{what} for \"{name}\"") });
-    }
-    Ok(())
+    Ok(columns.into_iter().filter(|(_, _, ls)| !ls.is_empty()).map(|(n, _, ls)| (GrantObject::Column(*rel, n), ls)).collect())
 }
 
 /// Removes the parameter ACLs that hold only the owner's entry: PostgreSQL deletes the
