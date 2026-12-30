@@ -52,7 +52,7 @@ fn needs_rewrite(cat: &Catalog, column: &ir::ColumnDef) -> bool {
 /// `DomainHasConstraints`: the domain itself or one under it has any.
 pub(crate) fn domain_has_constraints(cat: &Catalog, ty: &Type) -> bool {
     let Type::Domain(oid) = ty else { return false };
-    match cat.type_by_oid(*oid).map(|t| &t.kind) {
+    match crate::system_domains::domain_def(cat, *oid).map(|t| &t.kind) {
         Some(TypeDefKind::Domain { base, not_null, checks, .. }) => {
             not_null.is_some() || !checks.is_empty() || domain_has_constraints(cat, base)
         }

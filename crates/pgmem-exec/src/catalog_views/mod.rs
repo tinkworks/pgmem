@@ -21,7 +21,6 @@ pub mod routines;
 mod rowtypes;
 mod table_stats;
 
-use self::pg_catalog::BuiltinType;
 use crate::eval::EvalCtx;
 use crate::plan::{KeyedRowsFn, Row, VirtualRows, VirtualRowsFn};
 use pgmem_catalog::{Catalog, PG_CATALOG, Relation};
@@ -49,15 +48,13 @@ pub use model::{
 pub use model::{rowtype_array_oid as rowtype_array_oid_of, rowtype_relid};
 pub use pg_catalog::{
     DomainCon, available_extension, builtin_cast_exists, builtin_cast_function, builtin_cast_method, builtin_cast_oid,
-    builtin_implicit_cast, builtin_type, domain_constraints, predefined_role, predefined_role_name, type_storage,
+    builtin_implicit_cast, builtin_type, builtin_types, domain_constraints, predefined_role, predefined_role_name, type_storage,
 };
 pub(crate) use pg_catalog::{index_collations, index_opclasses, toast_oid};
 pub use rowtypes::system_row_types;
 
 pub struct VirtualTable {
     pub columns: Vec<(String, Type)>,
-    /// The type modifier of each column: that of its domain (`yes_or_no` is a `varchar(3)`).
-    pub typmods: Vec<i32>,
     pub rows: VirtualRows,
 }
 
@@ -155,16 +152,23 @@ fn all_defs() -> impl Iterator<Item = &'static Def> {
     pg_catalog::DEFS.iter().chain(table_stats::DEFS).chain(information_schema::DEFS.iter())
 }
 
+/// The columns of the system relation `relid`, whose [`Spec`] is `spec`. A spec has the base type of a column
+/// whose type is a domain of `information_schema`.
+fn column_types(relid: u32, spec: &str) -> Vec<(String, Type)> {
+    let mut columns = Spec::parse(spec).columns();
+    for ((_, ty), recorded) in columns.iter_mut().zip(builtin::system_columns(relid)) {
+        if pg_catalog::builtin_type(recorded.type_oid).is_some_and(|t| t.domain_base().is_some()) {
+            *ty = Type::Domain(recorded.type_oid);
+        }
+    }
+    columns
+}
+
 /// Looks up a virtual relation by schema and name.
 pub fn lookup(schema: &str, name: &str) -> Option<VirtualTable> {
-    all_defs().find(|d| d.schema == schema && d.name == name).map(|d| VirtualTable {
-        columns: Spec::parse(d.spec).columns(),
-        typmods: builtin::system_columns(d.oid)
-            .iter()
-            .map(|c| pg_catalog::builtin_type(c.type_oid).and_then(BuiltinType::domain_base).map_or(-1, |(_, typmod)| typmod))
-            .collect(),
-        rows: VirtualRows { rows: d.rows, fixed: d.fixed, keyed: d.keyed },
-    })
+    all_defs()
+        .find(|d| d.schema == schema && d.name == name)
+        .map(|d| VirtualTable { columns: column_types(d.oid, d.spec), rows: VirtualRows { rows: d.rows, fixed: d.fixed, keyed: d.keyed } })
 }
 
 /// What a relation name in FROM means.

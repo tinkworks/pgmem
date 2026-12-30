@@ -833,7 +833,9 @@ fn return_query_says_which_column_does_not_match() {
          CREATE FUNCTION rq_xid() RETURNS SETOF xid LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT 5; END $$;
          CREATE FUNCTION rq_second() RETURNS TABLE (x int, y text) LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT 5, 6; END $$;
          CREATE FUNCTION rq_modifier() RETURNS SETOF rq LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT 5, 'q'::varchar(3); END $$;
-         CREATE FUNCTION rq_count() RETURNS TABLE (x int, y text) LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT 5; END $$",
+         CREATE FUNCTION rq_count() RETURNS TABLE (x int, y text) LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT 5; END $$;
+         CREATE FUNCTION rq_domain() RETURNS TABLE (n name) LANGUAGE plpgsql
+             AS $$ BEGIN RETURN QUERY SELECT table_name FROM information_schema.tables; END $$",
     )
     .expect("functions");
     for (function, detail) in [
@@ -844,6 +846,8 @@ fn return_query_says_which_column_does_not_match() {
             "Returned type character varying(3) does not match expected type character varying(5) in column \"b\" (position 2).",
         ),
         ("rq_count", "Number of returned columns (1) does not match expected column count (2)."),
+        // The type of a column of information_schema is a domain (#708).
+        ("rq_domain", "Returned type information_schema.sql_identifier does not match expected type name in column \"\" (position 1)."),
     ] {
         let e = expect_code(c.batch_execute(&format!("SELECT * FROM {function}()")), "42804");
         assert_eq!(crate::support::message(&e), "structure of query does not match function result type", "{function}");

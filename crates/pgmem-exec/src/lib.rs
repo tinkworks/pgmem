@@ -79,6 +79,7 @@ mod statement;
 pub mod statistics;
 mod stored_exprs;
 mod stored_names;
+mod system_domains;
 mod temp_schema;
 mod transition;
 mod triggers;
