@@ -7,8 +7,9 @@ use crate::catalog_views::Dependent;
 use crate::eval::{EvalCtx, StatementState, eval, eval_pred};
 use crate::row_checks::RowChecks;
 use crate::rowtype_deps::FieldChange;
+use crate::scan_counts::{count_lookups, count_table_scan, stored_anew};
 use crate::session::{Notice, QueryResult, SessionEnv};
-use pgmem_catalog::{Catalog, ColumnDef, ConstraintKind, Oid, QualName, Relation, SchemaDef, TableDef};
+use pgmem_catalog::{Catalog, ColumnDef, ConstraintKind, IndexDef, Oid, QualName, Relation, SchemaDef, TableDef};
 use pgmem_ir::{self as ir, ObjectType, Statement};
 use pgmem_storage::Txn;
 use pgmem_types::{GroupKey, SqlError, SqlResult, Type, Value, code, text};
@@ -246,7 +247,7 @@ fn run_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &SessionEnv, s
             for (def, comment) in &statistics {
                 crate::statistics::clone_onto(def, comment.as_deref(), oid, txn, binder, env)?;
             }
-            txn.created_table(oid);
+            crate::scan_counts::created(txn, oid);
             Ok(QueryResult { tag: "CREATE TABLE".into(), ..Default::default() })
         }
         Statement::CreateView(cv) if cv.materialized => crate::ddl_views::create_matview(cv, txn, binder, env, state),
@@ -712,8 +713,14 @@ fn padded_rows(txn: &Txn, def: &TableDef) -> Vec<(u64, Vec<Value>)> {
     padded(txn.scan(def.oid), def)
 }
 
-/// The rows of `def` a new constraint, index or partition bound must hold for ([`Txn::scan_to_check`]).
+/// [`newest_rows`], read by a scan that counts in the statistics.
 pub(crate) fn rows_to_check(txn: &Txn, def: &TableDef) -> Vec<(u64, Vec<Value>)> {
+    count_table_scan(txn, def.oid);
+    newest_rows(txn, def)
+}
+
+/// The rows of `def` a new constraint, index or partition bound must hold for ([`Txn::scan_to_check`]).
+pub(crate) fn newest_rows(txn: &Txn, def: &TableDef) -> Vec<(u64, Vec<Value>)> {
     txn.scan_to_check(&[def.oid]).into_iter().flat_map(|rows| padded(rows, def)).collect()
 }
 
@@ -732,6 +739,7 @@ pub(crate) fn validate_unique(txn: &Txn, def: &TableDef, index: &str, env: &Sess
 pub(crate) fn validate_index_build(txn: &Txn, def: &TableDef, index: &str, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
     let Some(idx) = def.indexes.iter().find(|i| i.name == index) else { return Ok(()) };
     if !idx.unique && idx.exprs.is_empty() && idx.predicate.is_none() {
+        count_table_scan(txn, def.oid);
         return Ok(());
     }
     scan_index_keys(txn, def, index, idx.unique, env, state)
@@ -789,10 +797,33 @@ fn scan_index_keys(
     duplicate.map_or(Ok(()), Err)
 }
 
+/// Builds the indexes on a column anew whose stored values another type of the column can use, but whose order it
+/// cannot: the operator class or collation is another one (`CheckIndexCompatible`).
+fn rebuild_changed_indexes(txn: &mut Txn, old: &TableDef, new: &TableDef) {
+    use crate::catalog_views::{index_collations, index_opclasses};
+    if txn.catalog().is_partitioned(new.oid) {
+        return;
+    }
+    for index in &new.indexes {
+        let ty = |t: &TableDef, c: usize| t.columns[c].ty.base();
+        let ordered_alike = |c: &usize| ty(old, *c) == ty(new, *c) || (string(&ty(old, *c)) && string(&ty(new, *c)));
+        let same = |before: &IndexDef| {
+            index.columns.iter().all(ordered_alike)
+                && index_opclasses(old, before) == index_opclasses(new, index)
+                && index_collations(old, before) == index_collations(new, index)
+        };
+        if old.indexes.iter().find(|i| i.oid == index.oid).is_some_and(|before| !same(before)) {
+            count_table_scan(txn, new.oid);
+            txn.new_filenode(index.oid);
+        }
+    }
+}
+
 /// Whether PostgreSQL rewrites the table for a converted or added column (`slot` of `old`, now
-/// `column`): not for a stable default, a virtual column, or a longer or unlimited string type. A default
-/// of a domain with constraints is checked for each row, so none fails in an empty table.
-fn rewrites_table(catalog: &Catalog, old: &TableDef, column: &ColumnDef, slot: usize, using: bool) -> bool {
+/// `column`): not for a stable default, a virtual column, or a type that stores the values alike
+/// ([`stored_alike`]). A default of a domain with constraints is checked for each row, so none fails in an
+/// empty table.
+fn rewrites_table(catalog: &Catalog, old: &TableDef, column: &ColumnDef, slot: usize, using: Option<&ir::Expr>, env: &SessionEnv) -> bool {
     if column.generated.is_some() {
         return column.generated_kind == ir::GeneratedKind::Stored;
     }
@@ -800,12 +831,50 @@ fn rewrites_table(catalog: &Catalog, old: &TableDef, column: &ColumnDef, slot: u
         return crate::rowtype_deps::domain_has_constraints(catalog, &column.ty)
             || column.default.as_ref().is_some_and(|d| bind::ddl::expr_is_volatile(catalog, d));
     };
-    let string = |t: &Type| matches!(t, Type::Text | Type::Varchar);
-    let relabels = before.ty == column.ty || (string(&before.ty) && string(&column.ty));
-    let widens = column.typmod == -1
-        || column.typmod == before.typmod
-        || (before.ty == Type::Varchar && column.ty == Type::Varchar && before.typmod != -1 && before.typmod < column.typmod);
-    using || !relabels || !widens
+    // `USING` the column itself, or a cast of it to the new type, converts as without it.
+    let own = |e: &ir::Expr| matches!(e, ir::Expr::Column(c) if c.last() == Some(&before.name));
+    let plain = using.is_none_or(|e| match e {
+        ir::Expr::Cast { expr, ty } => {
+            own(expr) && bind::resolve_type_name(catalog, ty).is_ok_and(|(ty, typmod)| ty == column.ty && typmod == column.typmod)
+        }
+        e => own(e),
+    });
+    // The same type needs no conversion, so a domain's constraints aren't checked again.
+    let same = before.ty == column.ty && before.typmod == column.typmod;
+    !plain || (!same && (crate::rowtype_deps::domain_has_constraints(catalog, &column.ty) || !stored_alike(before, column, env)))
+}
+
+/// The string types whose values are the same.
+fn string(t: &Type) -> bool {
+    matches!(t, Type::Text | Type::Varchar)
+}
+
+/// Whether the values of a column of `from`'s type are those of `to`'s as they are stored
+/// (`ATColumnChangeRequiresRewrite`, and the length coercions the planner drops). A domain converts to its
+/// own length or precision; a value that has a domain's type is of no known one.
+fn stored_alike(from: &ColumnDef, to: &ColumnDef, env: &SessionEnv) -> bool {
+    use pgmem_types::typmod::numeric_typmod_parts;
+    let (a, b) = (from.ty.base(), to.ty.base());
+    let utc = || env.setting("timezone").is_some_and(|z| matches!(z.to_ascii_uppercase().as_str(), "UTC" | "GMT" | "ETC/UTC" | "ETC/GMT"));
+    let alike = a == b
+        || (string(&a) && string(&b))
+        || crate::catalog_views::builtin_cast_function(a.oid(), b.oid()) == Some(0)
+        || (matches!((&a, &b), (Type::Timestamp, Type::Timestamptz) | (Type::Timestamptz, Type::Timestamp)) && utc());
+    let own_typmod = match to.ty {
+        Type::Domain(oid) => pgmem_types::usertype::domain_base(oid).map_or(-1, |(_, typmod)| typmod),
+        _ => -1,
+    };
+    let (old, new) = (from.typmod, if to.typmod == -1 { own_typmod } else { to.typmod });
+    let widens = match b {
+        Type::Varchar | Type::VarBit => a == b && old != -1 && old < new,
+        Type::Numeric if old != -1 && new != -1 => {
+            let ((p, s), (np, ns)) = (numeric_typmod_parts(old), numeric_typmod_parts(new));
+            s == ns && p <= np
+        }
+        Type::Time | Type::TimeTz | Type::Timestamp | Type::Timestamptz => new >= 6 || (old != -1 && old < new),
+        _ => false,
+    };
+    alike && (new == -1 || (a == b && old == new) || widens)
 }
 
 /// Converts the column an action rewrites and queues its checks on existing rows. Outside ALTER
@@ -826,7 +895,12 @@ fn queue_checks(
     apply_validation(txn, old, def, validate, &mut checks, snapshot, env, state)?;
     if adds_column {
         for con in def.constraints.iter().filter(|c| !old.has_constraint(&c.name)) {
-            checks.constraint(def, &con.name)?;
+            checks.constraint(def, &con.name, None)?;
+        }
+        for (slot, c) in def.columns.iter().enumerate().skip(old.columns.len()) {
+            if c.default.is_none() && c.generated.is_none() && c.identity.is_none() && !c.ty.is_domain() {
+                checks.unfilled(def.oid, slot);
+            }
         }
     }
     if deferred {
@@ -855,7 +929,7 @@ fn apply_validation(
             checks.not_null(def.oid, slot);
             Ok(())
         }
-        Validation::Constraint(name) => checks.constraint(def, &name),
+        Validation::Constraint(name) => checks.constraint(def, &name, Some(old)),
         Validation::ConvertColumn { slot, using } => {
             let column = def.columns[slot].clone();
             // Compute new values with an immutable view, then rewrite.
@@ -863,13 +937,12 @@ fn apply_validation(
             catalog.replace_table(&old.qualified(), old.clone());
             let b = Binder::new(&catalog, &[]);
             let new_slot = slot >= old.columns.len();
-            if column.not_null && column.not_null_validated {
-                checks.not_null(def.oid, slot);
-            }
-            let rewrites = rewrites_table(snapshot, old, &column, slot, using.is_some());
+            let rewrites = rewrites_table(snapshot, old, &column, slot, using.as_ref(), env);
             if rewrites {
                 checks.rewritten(def.oid);
+                stored_anew(txn, old);
             }
+            let not_null = column.not_null && column.not_null_validated;
             let (using_expr, default_expr, generated_expr) = {
                 let level = Level::new(bind::dml::physical_scope(old, &old.name));
                 let ctx = Ctx::new(&level);
@@ -881,7 +954,10 @@ fn apply_validation(
                 let rules = b2.bind_row_rules(&rules_def)?;
                 (u, rules.defaults[slot].clone(), rules.generated[slot].clone())
             };
-            if !rewrites && column.generated.is_none() {
+            // PostgreSQL reads a stored `integer` as an `oid`; here that is another value, so the rows are replaced.
+            let other_values =
+                !new_slot && matches!((old.columns[slot].ty.base(), column.ty.base()), (a, b) if a != b && !(string(&a) && string(&b)));
+            if !rewrites && column.generated.is_none() && !other_values {
                 // The rows stay as they are, also for older snapshots. A stable default is evaluated once,
                 // whether or not this transaction sees rows; a partitioned table has none of its own.
                 if new_slot
@@ -890,9 +966,18 @@ fn apply_validation(
                 {
                     def.columns[slot].missing = eval(d, &[], &EvalCtx::new(txn, &[], env, state))?;
                 }
+                if new_slot && not_null && def.columns[slot].missing.is_null() {
+                    checks.not_null(def.oid, slot);
+                }
+                if !new_slot {
+                    rebuild_changed_indexes(txn, old, def);
+                }
                 return Ok(());
             }
-            let rows = if rewrites { padded(txn.scan_to_rewrite(old.oid), old) } else { padded_rows(txn, old) };
+            if not_null && (new_slot || rewrites) {
+                checks.not_null(def.oid, slot);
+            }
+            let rows = if rewrites || other_values { padded(txn.scan_to_rewrite(old.oid), old) } else { padded_rows(txn, old) };
             let mut new_values = Vec::with_capacity(rows.len());
             // Converting into a domain checks its constraints on every value.
             let domain_check = if column.ty.is_domain() {
@@ -945,6 +1030,9 @@ fn apply_validation(
             if new_slot && !rewrites {
                 return Ok(());
             }
+            if !rewrites {
+                rebuild_changed_indexes(txn, old, def);
+            }
             let mut i = 0;
             let convert = |row: &mut pgmem_storage::Row| {
                 while row.len() < old.columns.len() {
@@ -957,7 +1045,7 @@ fn apply_validation(
                 }
                 i += 1;
             };
-            if rewrites {
+            if rewrites || other_values {
                 txn.rewrite(old.oid, convert);
             } else {
                 txn.relabel(old.oid, convert);
@@ -1331,7 +1419,12 @@ fn truncate(t: &ir::Truncate, txn: &mut Txn, env: &SessionEnv, state: &Statement
     }
     crate::triggers::truncate(&tables, pgmem_catalog::TriggerTiming::Before, txn, env, state)?;
     for def in &tables {
+        if !txn.truncates_in_place(def.oid) {
+            stored_anew(txn, def);
+        }
         txn.truncate(def.oid);
+        // The indexes are built again, empty.
+        def.indexes.iter().for_each(|_| count_table_scan(txn, def.oid));
         if t.restart_identity {
             let seqs: Vec<pgmem_catalog::SequenceDef> = txn.catalog().owned_sequences(def).map(|s| (**s).clone()).collect();
             for s in seqs {
@@ -1768,6 +1861,11 @@ pub(crate) fn fk_orphan(txn: &Txn, def: &TableDef, con: &pgmem_catalog::Constrai
     };
     let mut scanned = tables.iter().zip(scanned).map(|(t, rows)| (t, padded(rows, t)));
     let children = scanned.next().map(|(_, rows)| rows).unwrap_or_default();
+    if !txn.catalog().is_partitioned(def.oid) {
+        let keys = children.iter().filter(|(_, r)| columns.iter().all(|c| !r[*c].is_null())).count();
+        txn.count_seq_scan(def.oid, children.len());
+        count_lookups(txn, &parent, ref_columns, keys, keys);
+    }
     let parents: Vec<Vec<Value>> = scanned
         .flat_map(|(t, rows)| rows.into_iter().map(|(_, r)| if t.oid == parent.oid { r } else { crate::partition::remap(&r, t, &parent) }))
         .collect();

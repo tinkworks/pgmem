@@ -110,4 +110,5 @@ fn mark(txn: &mut Txn, table: &TableDef, index: u32) {
         i.clustered = i.oid == index;
     }
     txn.catalog_mut().replace_table(&table.qualified(), def);
+    crate::scan_counts::copied(txn, table, true);
 }

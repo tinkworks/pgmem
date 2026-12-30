@@ -1449,7 +1449,9 @@ fn add_column_action(
     // (Postgres' fast default); volatile defaults force a rewrite. A virtual generated
     // column is evaluated when read, unless NOT NULL must be checked on existing rows.
     let generated_needs_rewrite = generated.as_ref().is_some_and(|(_, kind)| *kind == pgmem_ir::GeneratedKind::Stored || col.not_null);
-    let needs_rewrite = col.default.as_ref().is_some_and(|d| !is_constant_expr(d)) || generated_needs_rewrite;
+    // A domain's constraints are checked on the value of each row.
+    let checked = generated.is_none() && crate::rowtype_deps::domain_has_constraints(b.catalog, &col.ty);
+    let needs_rewrite = col.default.as_ref().is_some_and(|d| !is_constant_expr(d)) || generated_needs_rewrite || checked;
     if !needs_rewrite && let Some(d) = &col.default {
         let empty = Level::new(Scope::default());
         let ctx = Ctx::new(&empty);
@@ -1490,7 +1492,7 @@ fn add_column_action(
     }
     let validate = if needs_rewrite {
         Validation::ConvertColumn { slot, using: generated.map(|(expr, _)| expr) }
-    } else if def.columns[slot].not_null {
+    } else if def.columns[slot].not_null && def.columns[slot].missing.is_null() {
         Validation::NotNull(slot)
     } else {
         Validation::None
@@ -1678,9 +1680,11 @@ pub fn bind_alter_table(
                 let name = choose_not_null_name(b.catalog, &def.schema, &def.name, &column, &mut occupied);
                 def.columns[slot].not_null_name = Some(name);
             }
+            let known = def.columns[slot].not_null && def.columns[slot].not_null_validated;
             def.columns[slot].not_null = true;
             def.columns[slot].not_null_validated = true;
-            Ok(AlterOutcome::Replace { def: Box::new(def), rename_from: None, sequences: vec![], validate: Validation::NotNull(slot) })
+            let validate = if known { Validation::None } else { Validation::NotNull(slot) };
+            Ok(AlterOutcome::Replace { def: Box::new(def), rename_from: None, sequences: vec![], validate })
         }
         ir::AlterTableAction::DropNotNull { column } => {
             let slot = def.column_index(column).ok_or_else(|| not_found(column))?;

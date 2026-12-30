@@ -707,7 +707,12 @@ pub(crate) fn scan(txn: &Txn, table: pgmem_catalog::Oid) -> Option<Vec<(pgmem_ca
     let mut out = Vec::new();
     for leaf in catalog.partition_leaves(table) {
         txn.note_read(leaf.oid);
-        for (id, mut row) in txn.scan(leaf.oid) {
+        let rows = txn.scan(leaf.oid);
+        // A statement locks the partitions it reads, not those it prunes.
+        if txn.has_lock_on(leaf.oid) {
+            txn.count_seq_scan(leaf.oid, rows.len());
+        }
+        for (id, mut row) in rows {
             crate::dml::pad(&mut row, &leaf);
             out.push((leaf.oid, id, remap(&row, &leaf, root)));
         }
@@ -731,6 +736,7 @@ fn table_rows(txn: &Txn, table: &TableDef) -> Vec<Row> {
     let rows = txn.scan_to_check(&oids).into_iter().skip(1);
     let mut out = Vec::new();
     for (leaf, rows) in leaves.iter().zip(rows) {
+        txn.count_seq_scan(leaf.oid, rows.len());
         for (_, mut row) in rows {
             crate::dml::pad(&mut row, leaf);
             out.push(remap(&row, leaf, table));
@@ -1003,7 +1009,7 @@ pub(crate) fn create_partition(
     }
     cat.set_partition_key(oid, sub_key);
     crate::partition_index::link_by_name(cat, oid, &index_links);
-    txn.created_table(oid);
+    crate::scan_counts::created(txn, oid);
     let created = txn.catalog().table_by_oid(oid).cloned().ok_or_else(|| SqlError::internal("partition vanished"))?;
     crate::partition_fk::link_copies(txn.catalog_mut(), &parent, &created);
     crate::triggers::clone_to_partition(txn, parent.oid, &created)?;
@@ -1175,7 +1181,11 @@ pub(crate) fn attach(
     probe.set_partition_of(part.oid, Some(PartitionOf { parent: parent.oid, bound: bound.clone() }));
     {
         let ectx = EvalCtx::new(txn, &[], env, state);
-        for row in table_rows(txn, &part) {
+        // Above a sub-partitioned parent there are more bounds to meet.
+        let implied =
+            catalog.partition_of(parent.oid).is_none() && crate::partition_implied::implied(&b, (&parent, &key), &bound, &part, &ectx)?;
+        let rows = if implied { Vec::new() } else { table_rows(txn, &part) };
+        for row in rows {
             if !satisfies_constraint(&probe, &part, &row, &ectx)? {
                 return Err(SqlError::new(
                     code::CHECK_VIOLATION,

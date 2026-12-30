@@ -605,7 +605,7 @@ fn current_value(name: &str, env: &SessionEnv) -> SqlResult<String> {
 }
 
 /// Whether the current role is a superuser or the owner of `database` ("": of none).
-fn owns_database(catalog: &Catalog, env: &SessionEnv, database: &str) -> bool {
+pub(crate) fn owns_database(catalog: &Catalog, env: &SessionEnv, database: &str) -> bool {
     let me = current_role(env);
     is_superuser(catalog, env, &me) || catalog.database_owner(database).is_some_and(|o| catalog.roles_of(&me).iter().any(|r| r == o))
 }
