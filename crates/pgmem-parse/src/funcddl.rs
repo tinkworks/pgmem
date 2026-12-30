@@ -315,6 +315,12 @@ fn string(p: &mut Parser) -> Result<String, ParserError> {
     }
 }
 
+/// Whether `CREATE [OR REPLACE] [CONSTRAINT] TRIGGER` comes next.
+pub(crate) fn at_create_trigger(p: &Parser) -> bool {
+    let at = if word_at(p, 1, "OR") && word_at(p, 2, "REPLACE") { 3 } else { 1 };
+    word_at(p, 0, "CREATE") && word_at(p, at + usize::from(word_at(p, at, "CONSTRAINT")), "TRIGGER")
+}
+
 pub(crate) fn try_parse(p: &mut Parser) -> Result<Option<FuncDdl>, ParserError> {
     if word_at(p, 0, "CREATE") {
         let (or_replace, at) = if word_at(p, 1, "OR") && word_at(p, 2, "REPLACE") { (true, 3) } else { (false, 1) };

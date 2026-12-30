@@ -2193,6 +2193,7 @@ fn schema_elements(cs: &ir::CreateSchema, schema: &str) -> SqlResult<Vec<Stateme
             Statement::CreateTable(ct) => &mut ct.name,
             Statement::CreateView(cv) => &mut cv.name,
             Statement::CreateIndex(ci) => &mut ci.table,
+            Statement::CreateTrigger(ct) => &mut ct.table,
             _ => continue,
         };
         if let Some(other) = name.schema().filter(|s| *s != schema) {
@@ -2208,7 +2209,8 @@ fn schema_elements(cs: &ir::CreateSchema, schema: &str) -> SqlResult<Vec<Stateme
         Statement::CreateTable(_) => 1,
         Statement::CreateView(_) => 2,
         Statement::CreateIndex(_) => 3,
-        Statement::Grant(_) => 4,
+        Statement::CreateTrigger(_) => 4,
+        Statement::Grant(_) => 5,
         // Not an element in PostgreSQL: a table can use it.
         _ => 0,
     });
@@ -2298,7 +2300,7 @@ fn create_schema_with_elements(
     // An element of another schema is reported after what is wrong with the schema itself.
     for element in &elements? {
         if matches!(element, Statement::CreateTable(ct) if ct.temporary) {
-            return Err(crate::temp_schema::in_permanent_schema());
+            return Err(crate::temp_schema::table_in_permanent_schema());
         }
         let catalog = Arc::new(txn.catalog().clone());
         let mut binder = Binder::new(&catalog, &[]);
