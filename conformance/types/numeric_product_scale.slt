@@ -32,3 +32,10 @@ SELECT scale(variance(x)), scale(var_pop(x)), scale(stddev(x)), scale(stddev_pop
 ----
 scale:int4 | scale:int4 | scale:int4 | scale:int4
 1000 | 1000 | 1000 | 1000
+
+# to_char with EEEE shifts the number to one digit before the point and rounds it once
+query
+SELECT to_char(('14.' || repeat('9', 16383))::numeric, '9EEEE')
+----
+to_char:text
+ 1e+01
