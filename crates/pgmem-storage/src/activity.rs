@@ -74,6 +74,11 @@ impl Activity {
         self.backends().contains_key(&pid)
     }
 
+    /// The user session `pid` logged in as.
+    pub fn user_of(&self, pid: i32) -> Option<String> {
+        self.backends().get(&pid).map(|a| a.user.clone())
+    }
+
     /// Every session, by pid.
     pub fn snapshot(&self) -> Vec<BackendActivity> {
         self.backends().values().cloned().collect()

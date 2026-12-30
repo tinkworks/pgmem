@@ -198,7 +198,7 @@ impl Value {
             Value::Date(d) => GroupKey::Int(i64::from(*d)),
             Value::TimeTz(t, z) => GroupKey::Int(*t - i64::from(*z) * 1_000_000),
             Value::Interval(iv) => GroupKey::Int128(iv.total_micros_i128()),
-            Value::Jsonb(j) => GroupKey::Text(j.to_string()),
+            Value::Jsonb(j) => GroupKey::Text(j.group_text()),
             Value::Json(s) => GroupKey::Text(s.clone()),
             Value::Oid(o) | Value::Reg(_, o, _) => GroupKey::Int(i64::from(*o)),
             Value::Tid(b, i) => GroupKey::Int((i64::from(*b) << 16) | i64::from(*i)),
@@ -306,8 +306,7 @@ pub fn compare_values(a: &Value, b: &Value) -> SqlResult<Ordering> {
             }
             Ordering::Equal
         }
-        (Array(x), Array(y)) => compare_elements(x, y)?,
-        // Bounds only break ties between equal contents (`array_cmp`).
+        // Dimensions, then bounds, only break ties between equal contents (`array_cmp`).
         (Array(x) | BoundedArray(_, x), Array(y) | BoundedArray(_, y)) => {
             let o = compare_elements(x, y)?;
             if o != Ordering::Equal {
@@ -320,7 +319,11 @@ pub fn compare_values(a: &Value, b: &Value) -> SqlResult<Ordering> {
             let (lx, ly) = (bounds(a), bounds(b));
             let n = lx.len().max(ly.len());
             let pad = |l: Vec<i32>| (0..n).map(|i| l.get(i).copied().unwrap_or(1)).collect::<Vec<_>>();
-            pad(lx).cmp(&pad(ly))
+            let shape = |items: &[Value]| {
+                let dims = crate::binary::array_dims(items);
+                (dims.len(), dims)
+            };
+            shape(x).cmp(&shape(y)).then_with(|| pad(lx).cmp(&pad(ly)))
         }
         _ => {
             return Err(SqlError::new(crate::code::UNDEFINED_FUNCTION, format!("operator does not exist: {} = {}", a.kind(), b.kind())));
@@ -329,8 +332,10 @@ pub fn compare_values(a: &Value, b: &Value) -> SqlResult<Ordering> {
     Ok(ord)
 }
 
+/// The elements in storage order, whatever the dimensions; then their number.
 fn compare_elements(x: &[Value], y: &[Value]) -> SqlResult<Ordering> {
-    for (l, r) in x.iter().zip(y.iter()) {
+    let (x, y) = (crate::binary::array_flatten(x), crate::binary::array_flatten(y));
+    for (l, r) in x.iter().zip(&y) {
         let o = compare_values(l, r)?;
         if o != Ordering::Equal {
             return Ok(o);
@@ -377,8 +382,11 @@ impl Value {
             Value::Tid(..) => Type::Tid,
             Value::Reg(k, ..) => Type::Reg(*k),
             Value::Array(items) | Value::BoundedArray(_, items) => {
-                let elem = items.iter().find(|v| !v.is_null()).map_or(Type::Text, Value::natural_type);
-                Type::array_of(elem)
+                match items.iter().find(|v| !v.is_null()).map_or(Type::Text, Value::natural_type) {
+                    // A dimension more is no other type.
+                    array @ Type::Array(_) => array,
+                    elem => Type::array_of(elem),
+                }
             }
             Value::Enum(t, _) => Type::Enum(*t),
             Value::Record(crate::usertype::RECORD_OID, _) => Type::Record,

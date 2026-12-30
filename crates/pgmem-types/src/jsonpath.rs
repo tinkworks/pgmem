@@ -4,9 +4,11 @@
 //! mode, three-valued predicates whose errors become `unknown`).
 
 use crate::jsonval::{J, Map, Number};
-use crate::{Numeric, SqlError, SqlResult};
+use crate::template::Template;
+use crate::{Numeric, SqlError, SqlResult, Value};
 use std::cmp::Ordering;
 use std::fmt::Write as _;
+use std::sync::LazyLock;
 
 // ---------------------------------------------------------------------------------------------
 // Syntax tree
@@ -74,6 +76,7 @@ pub enum Method {
     Integer,
     Number,
     String,
+    Datetime(Option<String>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -511,6 +514,7 @@ impl Parser {
     }
 
     fn accessor_expr(&mut self) -> SqlResult<Expr> {
+        let at = self.i;
         let primary = match self.next() {
             Tok::Punct("$") => Primary::Root,
             Tok::Punct("@") => Primary::Current,
@@ -527,7 +531,7 @@ impl Parser {
                 Primary::Paren(e)
             }
             _ => {
-                self.i -= 1;
+                self.i = at;
                 return Err(self.unexpected());
             }
         };
@@ -535,6 +539,7 @@ impl Parser {
         loop {
             if self.is_punct(".") {
                 self.next();
+                let at = self.i;
                 match self.next() {
                     Tok::Punct("*") => accessors.push(Accessor::AnyKey),
                     Tok::Punct("**") => accessors.push(self.any_level()?),
@@ -548,7 +553,7 @@ impl Parser {
                         }
                     }
                     _ => {
-                        self.i -= 1;
+                        self.i = at;
                         return Err(self.unexpected());
                     }
                 }
@@ -641,6 +646,13 @@ impl Parser {
                 let s = if self.eat_punct(",") { int(self)? } else { None };
                 Method::Decimal(p, s)
             }
+            "datetime" => Method::Datetime(if let Tok::Str(template) = self.peek() {
+                let template = template.clone();
+                self.next();
+                Some(template)
+            } else {
+                None
+            }),
             other => return Err(syntax_error(format!("syntax error at or near \"{other}\" of jsonpath input"))),
         };
         self.expect_punct(")")?;
@@ -676,13 +688,19 @@ fn primary_text(p: &Primary) -> String {
 }
 
 fn parse_number(n: &str) -> SqlResult<Number> {
-    let num = Numeric::parse(n).map_err(|_| syntax_error(format!("invalid numeric literal \"{n}\"")))?;
+    let num = Numeric::parse(n).map_err(|e| match e.code {
+        crate::code::NUMERIC_VALUE_OUT_OF_RANGE => e,
+        _ => syntax_error(format!("invalid numeric literal \"{n}\"")),
+    })?;
     num.to_string().parse().map_err(|_| syntax_error(format!("invalid numeric literal \"{n}\"")))
 }
 
 /// Parses jsonpath text.
 pub fn parse(src: &str) -> SqlResult<JsonPath> {
     let mut toks = lex(src)?;
+    if toks.first() == Some(&Tok::End) {
+        return Err(SqlError::new(crate::code::INVALID_TEXT_REPRESENTATION, format!("invalid input syntax for type jsonpath: \"{src}\"")));
+    }
     let mut strict = false;
     if let Some(Tok::Ident(w)) = toks.first() {
         if w == "strict" {
@@ -840,6 +858,13 @@ fn method_name(m: &Method) -> String {
             (Some(p), None) => format!("decimal({p})"),
             _ => "decimal()".into(),
         },
+        Method::Datetime(None) => "datetime()".into(),
+        Method::Datetime(Some(template)) => {
+            let mut s = String::from("datetime(");
+            write_string(&mut s, template);
+            s.push(')');
+            s
+        }
     }
 }
 
@@ -1042,10 +1067,29 @@ pub fn normalize(src: &str) -> SqlResult<String> {
 // Evaluation
 // ---------------------------------------------------------------------------------------------
 
-/// An evaluation error: SQLSTATE and message. In predicates these become `unknown`; with
-/// `silent` they become an empty result.
-fn jerr(code: &'static str, msg: impl Into<String>) -> SqlError {
-    SqlError::new(code, msg)
+/// Why a path failed.
+#[derive(Clone, Debug)]
+pub enum PathError {
+    /// The path doesn't fit the document: `unknown` in a predicate, no result with `silent`, and what `ON ERROR` is for.
+    Soft(SqlError),
+    /// Raised wherever it happens.
+    Hard(SqlError),
+}
+
+type PathResult<T> = Result<T, PathError>;
+
+/// A soft evaluation error: SQLSTATE and message.
+fn jerr(code: &'static str, msg: impl Into<String>) -> PathError {
+    PathError::Soft(SqlError::new(code, msg))
+}
+
+/// The result, or `None` for a soft error, which is `unknown` in a predicate.
+fn soft<T>(r: PathResult<T>) -> PathResult<Option<T>> {
+    match r {
+        Ok(v) => Ok(Some(v)),
+        Err(PathError::Soft(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 const NO_KEY: &str = "2203A";
@@ -1055,14 +1099,84 @@ const ARRAY_INDEX: &str = "22033";
 const NOT_NUMERIC: &str = "2203B";
 const NON_NUMERIC_ITEM: &str = "22036";
 const SINGLETON: &str = "22038";
+const BAD_DATETIME: &str = "22031";
 
 pub struct Evaluator<'a> {
     pub strict: bool,
     pub root: &'a J,
     pub vars: &'a Map,
+    /// The `_tz` functions and the SQL/JSON ones convert between types with and without a zone, in the session's.
+    pub use_tz: bool,
 }
 
-type Seq = Vec<J>;
+/// An SQL/JSON item: a JSON value, or what `.datetime()` makes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Item {
+    Json(J),
+    Datetime(Datetime),
+}
+
+/// A date, time or timestamp item.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Datetime {
+    pub value: Value,
+    /// The zone it was written with, in seconds east of UTC.
+    pub zone: i32,
+}
+
+impl Item {
+    /// The item as JSON: a datetime is a string (`JsonbValueToJsonb`).
+    pub fn into_json(self) -> J {
+        match self {
+            Item::Json(v) => v,
+            Item::Datetime(d) => J::String(d.iso_text()),
+        }
+    }
+}
+
+impl From<J> for Item {
+    fn from(v: J) -> Item {
+        Item::Json(v)
+    }
+}
+
+impl Datetime {
+    /// `JsonEncodeDateTime`: ISO 8601 with a `T`, and the zone it was written with.
+    fn iso_text(&self) -> String {
+        use crate::datetime::{USECS_PER_SEC, format_date, format_time, format_timestamp};
+        let offset = || {
+            let (sign, secs) = (if self.zone < 0 { '-' } else { '+' }, self.zone.unsigned_abs());
+            // A template's zone has no seconds.
+            format!("{sign}{:02}:{:02}", secs / 3600, secs / 60 % 60)
+        };
+        match &self.value {
+            Value::Date(d) => format_date(*d),
+            Value::Time(t) => format_time(*t),
+            Value::TimeTz(t, _) => format_time(*t) + &offset(),
+            Value::Timestamp(t) => format_timestamp(*t).replacen(' ', "T", 1),
+            Value::Timestamptz(t) => {
+                let local = format_timestamp(t.saturating_add(i64::from(self.zone) * USECS_PER_SEC)).replacen(' ', "T", 1);
+                match local.strip_suffix(" BC") {
+                    Some(ad) => format!("{ad}{} BC", offset()),
+                    None => local + &offset(),
+                }
+            }
+            other => crate::text::encode(other, &other.natural_type()).unwrap_or_default(),
+        }
+    }
+
+    fn type_name(&self) -> &'static str {
+        match self.value {
+            Value::Date(_) => "date",
+            Value::Time(_) => "time without time zone",
+            Value::TimeTz(..) => "time with time zone",
+            Value::Timestamp(_) => "timestamp without time zone",
+            _ => "timestamp with time zone",
+        }
+    }
+}
+
+type Seq = Vec<Item>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tri {
@@ -1071,18 +1185,22 @@ enum Tri {
     Unknown,
 }
 
-fn num_of(v: &J) -> Option<Numeric> {
+fn num_of(v: &Item) -> Option<Numeric> {
     match v {
-        J::Number(n) => Numeric::parse(&n.to_string()).ok(),
+        Item::Json(J::Number(n)) => Numeric::parse(&n.to_string()).ok(),
         _ => None,
     }
 }
 
-fn to_json_number(n: &Numeric) -> J {
-    n.to_string().parse::<Number>().map_or(J::Null, J::Number)
+fn to_json_number(n: &Numeric) -> Item {
+    n.to_string().parse::<Number>().map_or(J::Null, J::Number).into()
 }
 
-fn type_name(v: &J) -> &'static str {
+fn type_name(v: &Item) -> &'static str {
+    let v = match v {
+        Item::Json(v) => v,
+        Item::Datetime(d) => return d.type_name(),
+    };
     match v {
         J::Null => "null",
         J::Bool(_) => "boolean",
@@ -1095,16 +1213,16 @@ fn type_name(v: &J) -> &'static str {
 
 impl<'a> Evaluator<'a> {
     /// Evaluates a path to its sequence of items.
-    pub fn eval(&self, path: &JsonPath) -> SqlResult<Seq> {
-        self.expr(&path.expr, self.root, None)
+    pub fn eval(&self, path: &JsonPath) -> PathResult<Vec<Item>> {
+        self.expr(&path.expr, &Item::Json(self.root.clone()), None)
     }
 
     fn lax(&self) -> bool {
         !self.strict
     }
 
-    fn expr(&self, e: &Expr, current: &J, last: Option<i64>) -> SqlResult<Seq> {
-        crate::stack::check()?;
+    fn expr(&self, e: &Expr, current: &Item, last: Option<i64>) -> PathResult<Seq> {
+        crate::stack::check().map_err(PathError::Hard)?;
         match e {
             Expr::Path(p, accessors) => {
                 let mut items = self.primary(p, current, last)?;
@@ -1112,7 +1230,7 @@ impl<'a> Evaluator<'a> {
                 let mut lenient = false;
                 for a in accessors {
                     items = if lenient {
-                        let relaxed = Evaluator { strict: false, root: self.root, vars: self.vars };
+                        let relaxed = Evaluator { strict: false, ..*self };
                         relaxed.accessor_no_unwrap(a, items, last)?
                     } else {
                         self.accessor(a, items, last)?
@@ -1139,20 +1257,20 @@ impl<'a> Evaluator<'a> {
                     BinOp::Add => l.add(&r),
                     BinOp::Sub => l.sub(&r),
                     BinOp::Mul => l.mul(&r),
-                    BinOp::Div => l.div(&r)?,
-                    BinOp::Mod => l.rem(&r)?,
+                    BinOp::Div => l.div(&r).map_err(PathError::Soft)?,
+                    BinOp::Mod => l.rem(&r).map_err(PathError::Soft)?,
                 };
                 Ok(vec![to_json_number(&v)])
             }
-            Expr::Pred(p) => Ok(vec![match self.pred(p, current, last) {
-                Tri::True => J::Bool(true),
-                Tri::False => J::Bool(false),
-                Tri::Unknown => J::Null,
+            Expr::Pred(p) => Ok(vec![match self.pred(p, current, last)? {
+                Tri::True => J::Bool(true).into(),
+                Tri::False => J::Bool(false).into(),
+                Tri::Unknown => J::Null.into(),
             }]),
         }
     }
 
-    fn singleton_number(&self, items: Seq, op: &BinOp, left: bool) -> SqlResult<Numeric> {
+    fn singleton_number(&self, items: Seq, op: &BinOp, left: bool) -> PathResult<Numeric> {
         let items = if self.lax() { self.unwrap_all(items) } else { items };
         let sym = match op {
             BinOp::Add => "+",
@@ -1170,19 +1288,24 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    fn primary(&self, p: &Primary, current: &J, last: Option<i64>) -> SqlResult<Seq> {
+    fn primary(&self, p: &Primary, current: &Item, last: Option<i64>) -> PathResult<Seq> {
         Ok(match p {
-            Primary::Root => vec![self.root.clone()],
+            Primary::Root => vec![self.root.clone().into()],
             Primary::Current => vec![current.clone()],
             Primary::Last => match last {
-                Some(l) => vec![J::Number(Number::from(l))],
+                Some(l) => vec![J::Number(Number::from(l)).into()],
                 None => return Err(jerr("22000", "evaluating jsonpath LAST outside of array subscript")),
             },
             Primary::Var(name) => match self.vars.get(name) {
-                Some(v) => vec![v.clone()],
-                None => return Err(jerr("42704", format!("could not find jsonpath variable \"{name}\""))),
+                Some(v) => vec![v.clone().into()],
+                None => {
+                    return Err(PathError::Hard(SqlError::new(
+                        crate::code::UNDEFINED_OBJECT,
+                        format!("could not find jsonpath variable \"{name}\""),
+                    )));
+                }
             },
-            Primary::Literal(v) => vec![v.clone()],
+            Primary::Literal(v) => vec![v.clone().into()],
             Primary::Paren(e) => self.expr(e, current, last)?,
         })
     }
@@ -1192,22 +1315,22 @@ impl<'a> Evaluator<'a> {
         let mut out = Vec::new();
         for v in items {
             match v {
-                J::Array(a) => out.extend(a),
+                Item::Json(J::Array(a)) => out.extend(a.into_iter().map(Item::Json)),
                 other => out.push(other),
             }
         }
         out
     }
 
-    fn accessor(&self, a: &Accessor, items: Seq, last: Option<i64>) -> SqlResult<Seq> {
+    fn accessor(&self, a: &Accessor, items: Seq, last: Option<i64>) -> PathResult<Seq> {
         let mut out = Vec::new();
         match a {
             Accessor::Key(k) => {
                 let items = if self.lax() { self.unwrap_all(items) } else { items };
                 for v in items {
                     match v {
-                        J::Object(m) => match m.get(k) {
-                            Some(x) => out.push(x.clone()),
+                        Item::Json(J::Object(m)) => match m.get(k) {
+                            Some(x) => out.push(x.clone().into()),
                             None if self.strict => return Err(jerr(NO_KEY, format!("JSON object does not contain key \"{k}\""))),
                             None => {}
                         },
@@ -1220,7 +1343,7 @@ impl<'a> Evaluator<'a> {
                 let items = if self.lax() { self.unwrap_all(items) } else { items };
                 for v in items {
                     match v {
-                        J::Object(m) => out.extend(m.into_iter().map(|(_, v)| v)),
+                        Item::Json(J::Object(m)) => out.extend(m.into_iter().map(|(_, v)| Item::Json(v))),
                         _ if self.strict => {
                             return Err(jerr(NOT_OBJECT, "jsonpath wildcard member accessor can only be applied to an object"));
                         }
@@ -1231,7 +1354,7 @@ impl<'a> Evaluator<'a> {
             Accessor::AnyIndex => {
                 for v in items {
                     match v {
-                        J::Array(a) => out.extend(a),
+                        Item::Json(J::Array(a)) => out.extend(a.into_iter().map(Item::Json)),
                         other if self.lax() => out.push(other),
                         _ => return Err(jerr(NOT_ARRAY, "jsonpath wildcard array accessor can only be applied to an array")),
                     }
@@ -1240,7 +1363,7 @@ impl<'a> Evaluator<'a> {
             Accessor::Indexes(list) => {
                 for v in items {
                     let arr = match v {
-                        J::Array(a) => a,
+                        Item::Json(J::Array(a)) => a.into_iter().map(Item::Json).collect(),
                         other if self.lax() => vec![other],
                         _ => return Err(jerr(NOT_ARRAY, "jsonpath array accessor can only be applied to an array")),
                     };
@@ -1275,14 +1398,14 @@ impl<'a> Evaluator<'a> {
             Accessor::Filter(p) => {
                 let items = if self.lax() { self.unwrap_all(items) } else { items };
                 for v in items {
-                    if self.pred(p, &v, last) == Tri::True {
+                    if self.pred(p, &v, last)? == Tri::True {
                         out.push(v);
                     }
                 }
             }
             Accessor::Method(m) => {
                 for v in items {
-                    self.method(m, v, &mut out)?;
+                    self.method(m, v, self.lax(), &mut out)?;
                 }
             }
         }
@@ -1290,22 +1413,27 @@ impl<'a> Evaluator<'a> {
     }
 
     /// An accessor applied without lax unwrapping, skipping items it doesn't apply to.
-    fn accessor_no_unwrap(&self, a: &Accessor, items: Seq, last: Option<i64>) -> SqlResult<Seq> {
+    fn accessor_no_unwrap(&self, a: &Accessor, items: Seq, last: Option<i64>) -> PathResult<Seq> {
         match a {
-            Accessor::Key(k) => Ok(items.into_iter().filter_map(|v| if let J::Object(m) = v { m.get(k).cloned() } else { None }).collect()),
+            Accessor::Key(k) => Ok(items
+                .into_iter()
+                .filter_map(|v| if let Item::Json(J::Object(m)) = v { m.get(k).cloned().map(Item::Json) } else { None })
+                .collect()),
             Accessor::AnyKey => Ok(items
                 .into_iter()
-                .flat_map(|v| if let J::Object(m) = v { m.into_iter().map(|(_, v)| v).collect() } else { Vec::new() })
+                .flat_map(
+                    |v| if let Item::Json(J::Object(m)) = v { m.into_iter().map(|(_, v)| Item::Json(v)).collect() } else { Vec::new() },
+                )
                 .collect()),
             _ => self.accessor(a, items, last),
         }
     }
 
-    fn index(&self, e: &Expr, arr: &[J], last: i64) -> SqlResult<i64> {
-        let cur = J::Array(arr.to_vec());
+    fn index(&self, e: &Expr, arr: &[Item], last: i64) -> PathResult<i64> {
+        let cur = Item::Json(J::Array(arr.iter().cloned().map(Item::into_json).collect()));
         let items = self.expr(e, &cur, Some(last))?;
         match items.as_slice() {
-            [J::Number(n)] => {
+            [Item::Json(J::Number(n))] => {
                 let f = Numeric::parse(&n.to_string())
                     .map_err(|_| jerr(ARRAY_INDEX, "jsonpath array subscript is not a single numeric value"))?;
                 f.trunc(0).to_i64().ok_or_else(|| jerr(ARRAY_INDEX, "jsonpath array subscript is out of integer range"))
@@ -1314,41 +1442,42 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    fn any_level(&self, v: &J, level: u32, from: u32, to: u32, out: &mut Seq) {
+    fn any_level(&self, item: &Item, level: u32, from: u32, to: u32, out: &mut Seq) {
         if level >= from && level <= to {
-            out.push(v.clone());
+            out.push(item.clone());
         }
         if level >= to {
             return;
         }
-        match v {
-            J::Object(m) => m.values().for_each(|c| self.any_level(c, level + 1, from, to, out)),
-            J::Array(a) => a.iter().for_each(|c| self.any_level(c, level + 1, from, to, out)),
+        match item {
+            Item::Json(J::Object(m)) => m.values().for_each(|c| self.any_level(&Item::Json(c.clone()), level + 1, from, to, out)),
+            Item::Json(J::Array(a)) => a.iter().for_each(|c| self.any_level(&Item::Json(c.clone()), level + 1, from, to, out)),
             _ => {}
         }
     }
 
-    fn method(&self, m: &Method, v: J, out: &mut Seq) -> SqlResult<()> {
-        // Lax mode unwraps arrays for every method but type() and size().
-        if self.lax()
+    fn method(&self, m: &Method, v: Item, unwrap: bool, out: &mut Seq) -> PathResult<()> {
+        // Lax mode unwraps an array, not those in it, for every method but type() and size().
+        if unwrap
             && !matches!(m, Method::Type | Method::Size)
-            && let J::Array(items) = v
+            && let Item::Json(J::Array(items)) = v
         {
             for i in items {
-                self.method(m, i, out)?;
+                self.method(m, i.into(), false, out)?;
             }
             return Ok(());
         }
+        // Messages name the method without its arguments (`jspOperationName`).
         let name = method_name(m);
-        let name = name.trim_end_matches("()");
+        let name = name.split('(').next().unwrap_or_default();
         let numeric_required = || jerr(NON_NUMERIC_ITEM, format!("jsonpath item method .{name}() can only be applied to a numeric value"));
         match m {
-            Method::Type => out.push(J::String(type_name(&v).into())),
-            Method::Size => out.push(J::Number(Number::from(match &v {
-                J::Array(a) => a.len() as u64,
+            Method::Type => out.push(J::String(type_name(&v).into()).into()),
+            Method::Size => out.push(Item::Json(J::Number(Number::from(match &v {
+                Item::Json(J::Array(a)) => a.len() as u64,
                 _ if self.lax() => 1,
                 _ => return Err(jerr(NOT_ARRAY, "jsonpath item method .size() can only be applied to an array")),
-            }))),
+            })))),
             Method::Abs | Method::Floor | Method::Ceiling => {
                 let n = num_of(&v).ok_or_else(numeric_required)?;
                 out.push(to_json_number(&match m {
@@ -1359,8 +1488,8 @@ impl<'a> Evaluator<'a> {
             }
             Method::Double | Method::Number | Method::Decimal(..) | Method::Integer | Method::BigInt => {
                 let n = match &v {
-                    J::Number(_) => num_of(&v).ok_or_else(numeric_required)?,
-                    J::String(s) => Numeric::parse(s.trim()).map_err(|_| {
+                    Item::Json(J::Number(_)) => num_of(&v).ok_or_else(numeric_required)?,
+                    Item::Json(J::String(s)) => Numeric::parse(s.trim()).map_err(|_| {
                         jerr(
                             NON_NUMERIC_ITEM,
                             format!("argument \"{s}\" of jsonpath item method .{name}() is invalid for type {}", target_type(m)),
@@ -1376,28 +1505,31 @@ impl<'a> Evaluator<'a> {
                 let n = match m {
                     Method::Integer | Method::BigInt => n.round(0),
                     Method::Decimal(Some(p), s) => n.apply_typmod(*p, s.unwrap_or(0)).map_err(|_| {
-                        jerr(NON_NUMERIC_ITEM, format!("argument \"{n}\" of jsonpath item method .{name}() is invalid for type numeric"))
+                        // A string is quoted as it was written, not as the number it stands for.
+                        let arg = if let Item::Json(J::String(s)) = &v { s.clone() } else { n.to_string() };
+                        jerr(NON_NUMERIC_ITEM, format!("argument \"{arg}\" of jsonpath item method .{name}() is invalid for type numeric"))
                     })?,
-                    Method::Double => Numeric::from_f64(n.to_f64())?,
+                    Method::Double => Numeric::from_f64(n.to_f64()).map_err(PathError::Soft)?,
                     _ => n,
                 };
                 out.push(to_json_number(&n));
             }
-            Method::String => out.push(J::String(match v {
-                J::String(s) => s,
-                J::Number(n) => n.to_string(),
-                J::Bool(b) => b.to_string(),
+            Method::String => out.push(Item::Json(J::String(match v {
+                Item::Json(J::String(s)) => s,
+                Item::Json(J::Number(n)) => n.to_string(),
+                Item::Json(J::Bool(b)) => b.to_string(),
+                Item::Datetime(d) => d.iso_text(),
                 _ => {
                     return Err(jerr(
                         NON_NUMERIC_ITEM,
                         "jsonpath item method .string() can only be applied to a boolean, string, numeric, or datetime value",
                     ));
                 }
-            })),
-            Method::Boolean => out.push(J::Bool(match &v {
-                J::Bool(b) => *b,
-                J::Number(_) => num_of(&v).is_some_and(|n| !n.is_zero()),
-                J::String(s) => match s.to_ascii_lowercase().as_str() {
+            }))),
+            Method::Boolean => out.push(Item::Json(J::Bool(match &v {
+                Item::Json(J::Bool(b)) => *b,
+                Item::Json(J::Number(_)) => num_of(&v).is_some_and(|n| !n.is_zero()),
+                Item::Json(J::String(s)) => match s.to_ascii_lowercase().as_str() {
                     "t" | "true" | "y" | "yes" | "on" | "1" => true,
                     "f" | "false" | "n" | "no" | "off" | "0" => false,
                     _ => {
@@ -1413,15 +1545,21 @@ impl<'a> Evaluator<'a> {
                         "jsonpath item method .boolean() can only be applied to a boolean, string, or numeric value",
                     ));
                 }
-            })),
+            }))),
+            Method::Datetime(template) => {
+                let Item::Json(J::String(s)) = v else {
+                    return Err(jerr(BAD_DATETIME, "jsonpath item method .datetime() can only be applied to a string"));
+                };
+                out.push(Item::Datetime(datetime(&s, template.as_deref())?));
+            }
             Method::KeyValue => match v {
-                J::Object(m) => {
+                Item::Json(J::Object(m)) => {
                     for (k, val) in m {
                         let mut o = Map::new();
                         o.insert("key".into(), J::String(k));
                         o.insert("value".into(), val);
                         o.insert("id".into(), J::Number(Number::from(0i64)));
-                        out.push(J::Object(o));
+                        out.push(J::Object(o).into());
                     }
                 }
                 _ => return Err(jerr(NOT_OBJECT, "jsonpath item method .keyvalue() can only be applied to an object")),
@@ -1430,60 +1568,59 @@ impl<'a> Evaluator<'a> {
         Ok(())
     }
 
-    fn pred(&self, p: &Pred, current: &J, last: Option<i64>) -> Tri {
-        match p {
-            Pred::And(l, r) => match (self.pred(l, current, last), self.pred(r, current, last)) {
-                (Tri::False, _) | (_, Tri::False) => Tri::False,
-                (Tri::True, Tri::True) => Tri::True,
-                _ => Tri::Unknown,
+    fn pred(&self, p: &Pred, current: &Item, last: Option<i64>) -> PathResult<Tri> {
+        Ok(match p {
+            // The right side isn't evaluated when the left one decides.
+            Pred::And(l, r) => match self.pred(l, current, last)? {
+                Tri::False => Tri::False,
+                l => match self.pred(r, current, last)? {
+                    Tri::True => l,
+                    r => r,
+                },
             },
-            Pred::Or(l, r) => match (self.pred(l, current, last), self.pred(r, current, last)) {
-                (Tri::True, _) | (_, Tri::True) => Tri::True,
-                (Tri::False, Tri::False) => Tri::False,
-                _ => Tri::Unknown,
+            Pred::Or(l, r) => match self.pred(l, current, last)? {
+                Tri::True => Tri::True,
+                l => match self.pred(r, current, last)? {
+                    Tri::False => l,
+                    r => r,
+                },
             },
-            Pred::Not(inner) => match self.pred(inner, current, last) {
+            Pred::Not(inner) => match self.pred(inner, current, last)? {
                 Tri::True => Tri::False,
                 Tri::False => Tri::True,
                 Tri::Unknown => Tri::Unknown,
             },
-            Pred::IsUnknown(inner) => {
-                if self.pred(inner, current, last) == Tri::Unknown {
-                    Tri::True
-                } else {
-                    Tri::False
-                }
-            }
-            Pred::Exists(e) => match self.expr(e, current, last) {
-                Ok(items) if items.is_empty() => Tri::False,
-                Ok(_) => Tri::True,
-                Err(_) => Tri::Unknown,
+            Pred::IsUnknown(inner) => Tri::from(self.pred(inner, current, last)? == Tri::Unknown),
+            Pred::Exists(e) => match soft(self.expr(e, current, last))? {
+                Some(items) => Tri::from(!items.is_empty()),
+                None => Tri::Unknown,
             },
-            Pred::Cmp(op, l, r) => self.compare(*op, l, r, current, last),
+            Pred::Cmp(op, l, r) => self.compare(*op, l, r, current, last)?,
             Pred::StartsWith(l, r) => {
-                let (Ok(ls), Ok(rs)) = (self.expr(l, current, last), self.expr(r, current, last)) else { return Tri::Unknown };
+                let Some(ls) = soft(self.expr(l, current, last))? else { return Ok(Tri::Unknown) };
+                let Some(rs) = soft(self.expr(r, current, last))? else { return Ok(Tri::Unknown) };
                 let ls = if self.lax() { self.unwrap_all(ls) } else { ls };
-                let [J::String(prefix)] = rs.as_slice() else { return Tri::Unknown };
+                let [Item::Json(J::String(prefix))] = rs.as_slice() else { return Ok(Tri::Unknown) };
                 self.any_of(&ls, |v| match v {
-                    J::String(s) => Tri::from(s.starts_with(prefix.as_str())),
+                    Item::Json(J::String(s)) => Tri::from(s.starts_with(prefix.as_str())),
                     _ => Tri::Unknown,
                 })
             }
             Pred::LikeRegex(l, pattern, flags) => {
-                let Ok(ls) = self.expr(l, current, last) else { return Tri::Unknown };
+                let Some(ls) = soft(self.expr(l, current, last))? else { return Ok(Tri::Unknown) };
                 let ls = if self.lax() { self.unwrap_all(ls) } else { ls };
-                let Ok(re) = like_regex(pattern, flags) else { return Tri::Unknown };
+                let Ok(re) = like_regex(pattern, flags) else { return Ok(Tri::Unknown) };
                 self.any_of(&ls, |v| match v {
-                    J::String(s) => Tri::from(re.is_match(s)),
+                    Item::Json(J::String(s)) => Tri::from(re.is_match(s)),
                     _ => Tri::Unknown,
                 })
             }
-        }
+        })
     }
 
     /// Existential semantics: true if any item matches; unknown if any errs (strict) and none
     /// matches.
-    fn any_of(&self, items: &[J], f: impl Fn(&J) -> Tri) -> Tri {
+    fn any_of(&self, items: &[Item], f: impl Fn(&Item) -> Tri) -> Tri {
         let mut unknown = false;
         for v in items {
             match f(v) {
@@ -1507,37 +1644,38 @@ impl<'a> Evaluator<'a> {
         if unknown { Tri::Unknown } else { Tri::False }
     }
 
-    fn compare(&self, op: CmpOp, l: &Expr, r: &Expr, current: &J, last: Option<i64>) -> Tri {
-        let (Ok(ls), Ok(rs)) = (self.expr(l, current, last), self.expr(r, current, last)) else { return Tri::Unknown };
+    fn compare(&self, op: CmpOp, l: &Expr, r: &Expr, current: &Item, last: Option<i64>) -> PathResult<Tri> {
+        let Some(ls) = soft(self.expr(l, current, last))? else { return Ok(Tri::Unknown) };
+        let Some(rs) = soft(self.expr(r, current, last))? else { return Ok(Tri::Unknown) };
         let (ls, rs) = if self.lax() { (self.unwrap_all(ls), self.unwrap_all(rs)) } else { (ls, rs) };
         let mut unknown = false;
         let mut found = false;
         for a in &ls {
             for b in &rs {
-                match compare_items(op, a, b) {
+                match compare_items(op, a, b, self.use_tz)? {
                     Tri::True => {
                         found = true;
                         if self.lax() {
-                            return Tri::True;
+                            return Ok(Tri::True);
                         }
                     }
                     Tri::Unknown => {
                         unknown = true;
                         if self.strict {
-                            return Tri::Unknown;
+                            return Ok(Tri::Unknown);
                         }
                     }
                     Tri::False => {}
                 }
             }
         }
-        if found {
+        Ok(if found {
             Tri::True
         } else if unknown {
             Tri::Unknown
         } else {
             Tri::False
-        }
+        })
     }
 }
 
@@ -1556,32 +1694,115 @@ impl From<bool> for Tri {
     }
 }
 
+/// `.datetime()`'s formats without a template: date, timetz, time, timestamptz, timestamp; with a `T` as `to_json` writes them.
+static ISO_TEMPLATES: LazyLock<Vec<Template>> = LazyLock::new(|| {
+    [
+        "yyyy-mm-dd",
+        "HH24:MI:SS.USTZ",
+        "HH24:MI:SSTZ",
+        "HH24:MI:SS.US",
+        "HH24:MI:SS",
+        "yyyy-mm-dd HH24:MI:SS.USTZ",
+        "yyyy-mm-dd HH24:MI:SSTZ",
+        "yyyy-mm-dd\"T\"HH24:MI:SS.USTZ",
+        "yyyy-mm-dd\"T\"HH24:MI:SSTZ",
+        "yyyy-mm-dd HH24:MI:SS.US",
+        "yyyy-mm-dd HH24:MI:SS",
+        "yyyy-mm-dd\"T\"HH24:MI:SS.US",
+        "yyyy-mm-dd\"T\"HH24:MI:SS",
+    ]
+    .iter()
+    .filter_map(|f| Template::parse(f, true).ok())
+    .collect()
+});
+
+/// `executeDateTimeMethod`. A template that can't be used is a hard error, an input that doesn't fit it a soft one.
+fn datetime(s: &str, template: Option<&str>) -> PathResult<Datetime> {
+    let (value, zone) = match template {
+        Some(t) => Template::parse(t, true).map_err(PathError::Hard)?.read_value(s).map_err(PathError::Soft)?,
+        None => ISO_TEMPLATES.iter().find_map(|t| t.read_value(s).ok()).ok_or_else(|| {
+            PathError::Soft(
+                SqlError::new(BAD_DATETIME, format!("datetime format is not recognized: \"{s}\""))
+                    .with_hint("Use a datetime template argument to specify the input data format."),
+            )
+        })?,
+    };
+    Ok(Datetime { value, zone })
+}
+
+/// `compareDatetime`: `None` for types that can't be compared. A comparison that needs the session's zone fails without `use_tz`.
+fn compare_datetimes(a: &Value, b: &Value, use_tz: bool) -> PathResult<Option<Ordering>> {
+    use crate::zone::from_local;
+    use Value::{Date, Time, TimeTz, Timestamp, Timestamptz};
+    let zoned = |from: &str, to: &str| {
+        if use_tz {
+            return Ok(());
+        }
+        Err(PathError::Hard(
+            SqlError::feature_not_supported(format!("cannot convert value from {from} to {to} without time zone usage"))
+                .with_hint("Use *_tz() function for time zone support."),
+        ))
+    };
+    // A date after the last timestamp is later than all of them, whatever the zone (`date2timestamptz_opt_overflow`).
+    let midnight = |d: i32| i64::from(d).saturating_mul(crate::datetime::USECS_PER_DAY);
+    let timetz = |t: i64, east: i32| (t - i64::from(east) * crate::datetime::USECS_PER_SEC, -east);
+    Ok(Some(match (a, b) {
+        (Date(x), Date(y)) => x.cmp(y),
+        (Date(x), Timestamp(y)) => midnight(*x).cmp(y),
+        (Date(x), Timestamptz(y)) => {
+            zoned("date", "timestamptz")?;
+            let local = midnight(*x);
+            if local >= crate::datetime::END_TIMESTAMP { Ordering::Greater } else { from_local(local).cmp(y) }
+        }
+        (Timestamp(x), Timestamp(y)) | (Timestamptz(x), Timestamptz(y)) | (Time(x), Time(y)) => x.cmp(y),
+        (Timestamp(x), Timestamptz(y)) => {
+            zoned("timestamp", "timestamptz")?;
+            from_local(*x).cmp(y)
+        }
+        // The same instant in another zone is not the same time.
+        (TimeTz(x, zx), TimeTz(y, zy)) => timetz(*x, *zx).cmp(&timetz(*y, *zy)),
+        (Time(x), TimeTz(y, zy)) => {
+            zoned("time", "timetz")?;
+            timetz(*x, zone_today(*x)).cmp(&timetz(*y, *zy))
+        }
+        (Timestamp(_) | Timestamptz(_), Date(_)) | (Timestamptz(_), Timestamp(_)) | (TimeTz(..), Time(_)) => {
+            return Ok(compare_datetimes(b, a, use_tz)?.map(Ordering::reverse));
+        }
+        _ => return Ok(None),
+    }))
+}
+
+/// The session zone's offset today at a time of day (`time_timetz`).
+fn zone_today(time: i64) -> i32 {
+    let day = crate::datetime::USECS_PER_DAY;
+    let today = crate::zone::to_local(crate::context::current().now).div_euclid(day);
+    crate::zone::session_offset(crate::zone::from_local(today * day + time))
+}
+
 /// `compareItems`: same-type comparisons; null equals only null; mixed types are unknown,
 /// except comparisons with null, which are false.
-fn compare_items(op: CmpOp, a: &J, b: &J) -> Tri {
+fn compare_items(op: CmpOp, a: &Item, b: &Item, use_tz: bool) -> PathResult<Tri> {
     let ord = match (a, b) {
-        (J::Null, J::Null) => Some(Ordering::Equal),
-        (J::Null, _) | (_, J::Null) => {
-            return Tri::from(op == CmpOp::Ne);
-        }
-        (J::Bool(x), J::Bool(y)) => Some(x.cmp(y)),
-        (J::Number(_), J::Number(_)) => match (num_of(a), num_of(b)) {
+        (Item::Json(J::Null), Item::Json(J::Null)) => Some(Ordering::Equal),
+        (Item::Json(J::Null), _) | (_, Item::Json(J::Null)) => return Ok(Tri::from(op == CmpOp::Ne)),
+        (Item::Json(J::Bool(x)), Item::Json(J::Bool(y))) => Some(x.cmp(y)),
+        (Item::Json(J::Number(_)), Item::Json(J::Number(_))) => match (num_of(a), num_of(b)) {
             (Some(x), Some(y)) => Some(x.cmp_num(&y)),
             _ => None,
         },
-        (J::String(x), J::String(y)) => Some(x.as_bytes().cmp(y.as_bytes())),
-        (J::Array(_) | J::Object(_), _) | (_, J::Array(_) | J::Object(_)) => None,
+        (Item::Json(J::String(x)), Item::Json(J::String(y))) => Some(x.as_bytes().cmp(y.as_bytes())),
+        (Item::Datetime(x), Item::Datetime(y)) => compare_datetimes(&x.value, &y.value, use_tz)?,
         _ => None,
     };
-    let Some(o) = ord else { return Tri::Unknown };
-    Tri::from(match op {
+    let Some(o) = ord else { return Ok(Tri::Unknown) };
+    Ok(Tri::from(match op {
         CmpOp::Eq => o == Ordering::Equal,
         CmpOp::Ne => o != Ordering::Equal,
         CmpOp::Lt => o == Ordering::Less,
         CmpOp::Le => o != Ordering::Greater,
         CmpOp::Gt => o == Ordering::Greater,
         CmpOp::Ge => o != Ordering::Less,
-    })
+    }))
 }
 
 fn like_regex(pattern: &str, flags: &str) -> SqlResult<regex::Regex> {
@@ -1593,11 +1814,6 @@ fn like_regex(pattern: &str, flags: &str) -> SqlResult<regex::Regex> {
     b.build().map_err(|e| SqlError::new(crate::code::INVALID_REGULAR_EXPRESSION, format!("invalid regular expression: {e}")))
 }
 
-/// Errors that `silent` mode (and the `@?` / `@@` operators) turn into empty results.
-pub fn is_suppressible(e: &SqlError) -> bool {
-    matches!(e.code, NO_KEY | NOT_ARRAY | NOT_OBJECT | ARRAY_INDEX | NOT_NUMERIC | NON_NUMERIC_ITEM | SINGLETON | "2203F" | "22035")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1606,8 +1822,11 @@ mod tests {
         let doc: J = crate::json::parse_json(doc).expect("json");
         let p = parse(path)?;
         let vars = Map::new();
-        let ev = Evaluator { strict: p.strict, root: &doc, vars: &vars };
-        Ok(ev.eval(&p)?.iter().map(J::to_string).collect())
+        let ev = Evaluator { strict: p.strict, root: &doc, vars: &vars, use_tz: false };
+        let items = ev.eval(&p).map_err(|e| match e {
+            PathError::Soft(e) | PathError::Hard(e) => e,
+        })?;
+        Ok(items.into_iter().map(|v| v.into_json().to_string()).collect())
     }
 
     /// Runs `f` on a 2 MiB thread, the stack `cargo test` gives a test (an overflow aborts).
@@ -1628,7 +1847,7 @@ mod tests {
             let path = shape(50);
             let (text, items) = small_stack(move || {
                 let p = parse(&path).expect("50 levels");
-                let ev = Evaluator { strict: false, root: &J::Null, vars: &Map::new() };
+                let ev = Evaluator { strict: false, root: &J::Null, vars: &Map::new(), use_tz: false };
                 (p.to_string(), ev.eval(&p).map(|s| s.len()))
             });
             assert!(!text.is_empty() && items.is_ok(), "{text}");
@@ -1652,6 +1871,21 @@ mod tests {
         assert_eq!(normalize("$.a + 2 * (3 - $.b)").expect("ok"), r#"($."a" + 2 * (3 - $."b"))"#);
         assert_eq!(normalize("$.a ? (!(@ == 1) && (@ > 2) is unknown)").expect("ok"), r#"$."a"?(!(@ == 1) && (@ > 2) is unknown)"#);
         assert_eq!(normalize("@.a").expect_err("root").message, "@ is not allowed in root expressions");
+    }
+
+    #[test]
+    fn datetime_items() {
+        assert_eq!(normalize(r#"$.a.datetime ( "HH24:\"x\"" ).type()"#).expect("ok"), r#"$."a".datetime("HH24:\"x\"").type()"#);
+        assert_eq!(normalize("$.datetime(1)").expect_err("number").message, "syntax error at or near \"1\" of jsonpath input");
+        assert_eq!(run(r#""2026-06-01""#, "$.datetime()").expect("date"), vec![r#""2026-06-01""#]);
+        assert_eq!(run(r#""2026-06-01 12:30:00-05:30""#, "$.datetime()").expect("tstz"), vec![r#""2026-06-01T12:30:00-05:30""#]);
+        assert_eq!(run(r#"["2026-06-01", "2026-07-01"]"#, r#"$[*] ? (@.datetime() > "2026-06-15".datetime())"#).expect("ok").len(), 1);
+        // A template that can't be used fails in a predicate too; an input that doesn't fit one is unknown.
+        assert_eq!(run(r#""x""#, r#"$ ? (@.datetime("yyyy") == 1)"#).expect("unknown"), Vec::<String>::new());
+        assert_eq!(run(r#""x""#, r#"$ ? (@.datetime("yyyy_") == 1)"#).expect_err("template").code, "22007");
+        let mixed = r#"$.datetime() < "2026-06-01 00:00:00+00".datetime()"#;
+        assert_eq!(run(r#""2026-06-01""#, mixed).expect_err("zone").code, "0A000");
+        assert_eq!(run(r#"[["2026-06-01"]]"#, "$.datetime()").expect_err("nested").code, "22031");
     }
 
     #[test]

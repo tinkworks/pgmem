@@ -217,3 +217,23 @@ SELECT v FROM lv WHERE lower(k::text) = lower('B')	rows 1	lv2
 SELECT v FROM lv WHERE lower(k::char(3)) = 'a'	rows 1	lv1,lv2,lvd
 SELECT v FROM lx WHERE lower(k) = 'a'	rows 1	lx1
 SELECT v FROM lx l WHERE lower(l.k::text) = 'a'	rows 1	lx1
+SELECT v FROM f WHERE k = 0::float8 AND k = 1::float8	rows 0	-
+SELECT v FROM f WHERE k = 1::float8 AND k = 1	rows 1	f1
+SELECT v FROM f WHERE k = 0 AND k = 0.5 + 0.5	rows 0	-
+SELECT v FROM f WHERE k = 0::int AND k = 1::numeric	rows 0	-
+SELECT v FROM f WHERE k = $1::float8 AND k = 1 | 0	rows 0	-
+SELECT v FROM f WHERE k = 0::float8 AND k = NULL::float8	rows 0	-
+SELECT v FROM f WHERE k = 0::float8 AND k = '1'::text::float8	rows 0	-
+SELECT f.v FROM f JOIN i ON i.v = f.v WHERE f.k = 0::float8 AND f.k = 1::float8	rows 0	f1,i1,i2,id
+UPDATE f SET v = 3 WHERE k = 0::float8 AND k = 1::float8	rows 0	-
+DELETE FROM f WHERE k = 0::float8 AND k = 1::float8	rows 0	-
+SELECT v FROM dt WHERE k = date '2024-01-05' AND k = date '2024-02-05'	rows 0	-
+SELECT v FROM dt WHERE k = '2024-01-05'::date AND k = '2024-01-05'	rows 0	dt1
+SELECT v FROM c WHERE k = 'y'::char(3) AND k = 'z'::char(3)	rows 0	-
+SELECT v FROM c WHERE k = 'a'::char(3) AND k = 'a'	rows 1	c1
+SELECT v FROM c WHERE k = 'y'::text AND k = 'z'::text	rows 0	-
+SELECT v FROM c WHERE k = 'a'::text AND k = 'a '::text	rows 0	-
+SELECT v FROM c WHERE k = 'a'::text AND k = 'a'::text	rows 1	c1,c2,cd
+SELECT v FROM c WHERE k = 'a'::text AND k = 'a'	rows 1	c1
+SELECT v FROM i WHERE k = 8 + 0 AND k = 9	rows 0	-
+SELECT v FROM i WHERE k = 1::smallint AND k = 1	rows 1	i1

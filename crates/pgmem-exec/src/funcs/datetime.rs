@@ -1,13 +1,15 @@
 //! Date/time functions and operators. The session time zone is UTC.
 
-use super::{Resolved, lenient, no_function, no_operator, resolved, strict};
+use super::interval_format::IntervalFields;
+use super::{Resolved, ambiguous_function, lenient, no_function, no_operator, resolved, strict};
 use crate::cast::{date_to_micros, micros_to_date};
 use crate::eval::EvalCtx;
 use pgmem_types::calendar::{self, Tm};
 use pgmem_types::datetime::{
-    self as dt, Interval, TS_INFINITY, TS_NEG_INFINITY, USECS_PER_DAY, USECS_PER_HOUR, USECS_PER_MINUTE, USECS_PER_SEC, add_interval,
-    sub_timestamps,
+    self as dt, DATE_INFINITY, DATE_NEG_INFINITY, Interval, TS_INFINITY, TS_NEG_INFINITY, USECS_PER_DAY, USECS_PER_HOUR, USECS_PER_MINUTE,
+    USECS_PER_SEC, add_interval, sub_timestamps,
 };
+use pgmem_types::template;
 use pgmem_types::zone::{self, Zone};
 use pgmem_types::{Numeric, SqlError, SqlResult, Type, Value, code};
 
@@ -63,10 +65,12 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
             Type::Time,
         ),
         "date_part" | "extract" if n == 2 => {
+            // EXTRACT names the function with its schema.
+            let shown = if name == "extract" { "pg_catalog.extract" } else { name };
             let src = match &args[1] {
-                Type::Unknown => Type::Timestamptz,
+                Type::Unknown => return Err(ambiguous_function(shown, args)),
                 t @ (Type::Timestamptz | Type::Timestamp | Type::Date | Type::Interval | Type::Time | Type::TimeTz) => t.clone(),
-                _ => return Err(err()),
+                _ => return Err(no_function(shown, args)),
             };
             if name == "extract" {
                 resolved(strict("extract", extract_fn), vec![Type::Text, src], Type::Numeric)
@@ -83,8 +87,9 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
         }
         "date_trunc" if n == 2 || n == 3 => {
             let src = match &args[1] {
-                Type::Unknown => Type::Timestamptz,
-                Type::Date => Type::Timestamptz,
+                // Only timestamptz has a form with a time zone.
+                Type::Unknown if n == 2 => return Err(ambiguous_function(name, args)),
+                Type::Unknown | Type::Date => Type::Timestamptz,
                 t @ (Type::Timestamptz | Type::Timestamp | Type::Interval) => t.clone(),
                 _ => return Err(err()),
             };
@@ -95,7 +100,8 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
             resolved(strict("date_trunc", date_trunc_fn), targets, src)
         }
         "age" => match args {
-            [a] if is_ts(a) || *a == Type::Unknown => {
+            [Type::Unknown] => Err(ambiguous_function(name, args)),
+            [a] if is_ts(a) => {
                 let t = if *a == Type::Timestamp { Type::Timestamp } else { Type::Timestamptz };
                 resolved(lenient("age", age1_fn), vec![t], Type::Interval)
             }
@@ -161,9 +167,9 @@ fn resolve_constructors(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>
         }
         "justify_days" | "justify_hours" | "justify_interval" if n == 1 => {
             let f = match name {
-                "justify_days" => strict("justify_days", |a, _| Ok(Value::Interval(justify_days(iv(&a[0]))))),
-                "justify_hours" => strict("justify_hours", |a, _| Ok(Value::Interval(justify_hours(iv(&a[0]))))),
-                _ => strict("justify_interval", |a, _| Ok(Value::Interval(justify_interval(iv(&a[0]))))),
+                "justify_days" => strict("justify_days", |a, _| justify_days(iv(&a[0])).map(Value::Interval)),
+                "justify_hours" => strict("justify_hours", |a, _| justify_hours(iv(&a[0])).map(Value::Interval)),
+                _ => strict("justify_interval", |a, _| justify_interval(iv(&a[0])).map(Value::Interval)),
             };
             resolved(f, vec![Type::Interval], Type::Interval)
         }
@@ -262,7 +268,7 @@ fn tz_from_timestamp(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     let z = zone_arg(&a[0])?;
     match &a[1] {
         Value::Timestamp(t) if *t == TS_INFINITY || *t == TS_NEG_INFINITY => Ok(Value::Timestamptz(*t)),
-        Value::Timestamp(t) => Ok(Value::Timestamptz(z.utc_of_local(*t))),
+        Value::Timestamp(t) => Ok(Value::Timestamptz(dt::in_range(z.utc_of_local(*t))?)),
         other => Err(SqlError::internal(format!("timezone() of {}", other.kind()))),
     }
 }
@@ -300,25 +306,38 @@ fn tm(micros: i64) -> SqlResult<Tm> {
     dt::to_tm(micros).ok_or_else(|| SqlError::new(code::DATETIME_FIELD_OVERFLOW, "timestamp out of range"))
 }
 
-/// Normalizes a timestamp-ish value to (micros, is_date).
-fn ts_micros(v: &Value) -> Option<i64> {
+/// The microseconds of a timestamp, or of a date's midnight.
+fn ts_micros(v: &Value) -> SqlResult<i64> {
     match v {
-        Value::Timestamptz(t) | Value::Timestamp(t) => Some(*t),
-        Value::Date(d) => Some(date_to_micros(*d)),
-        _ => None,
+        Value::Timestamptz(t) | Value::Timestamp(t) => Ok(*t),
+        Value::Date(d) => date_to_micros(*d),
+        other => Err(SqlError::internal(format!("{} is not a timestamp", other.kind()))),
     }
 }
 
+/// A field of an infinite value: infinite if it only grows with time, else unknown (None).
+/// `finite` answers for a finite value, and so says which fields the type has.
+fn extract_infinite(f: &str, up: bool, finite: SqlResult<Option<Numeric>>) -> SqlResult<Option<Numeric>> {
+    finite?;
+    let grows = matches!(f, "year" | "years" | "decade" | "century" | "millennium" | "julian" | "isoyear" | "epoch");
+    Ok(grows.then_some(if up { Numeric::PosInf } else { Numeric::NegInf }))
+}
+
 /// Postgres field value for EXTRACT, as a numeric with the scale Postgres uses.
-fn extract_numeric(field: &str, v: &Value) -> SqlResult<Numeric> {
+fn extract_numeric(field: &str, v: &Value) -> SqlResult<Option<Numeric>> {
     let f = field.to_ascii_lowercase();
     let f = f.trim();
     if let Value::Interval(i) = v {
-        return extract_interval(f, i);
+        if i.is_infinite() {
+            extract_interval(f, &Interval::ZERO)?;
+            let grows = matches!(f, "hour" | "hours" | "day" | "days" | "year" | "years" | "decade" | "century" | "millennium" | "epoch");
+            return Ok(grows.then_some(if *i == Interval::INFINITY { Numeric::PosInf } else { Numeric::NegInf }));
+        }
+        return extract_interval(f, i).map(Some);
     }
     if let Value::Time(t) | Value::TimeTz(t, _) = v {
         let t = *t;
-        return Ok(match f {
+        return Ok(Some(match f {
             "hour" | "hours" => Numeric::from_i64(t / USECS_PER_HOUR),
             "minute" | "minutes" => Numeric::from_i64((t % USECS_PER_HOUR) / USECS_PER_MINUTE),
             "second" | "seconds" => micros_numeric(t % USECS_PER_MINUTE, 6),
@@ -330,21 +349,39 @@ fn extract_numeric(field: &str, v: &Value) -> SqlResult<Numeric> {
                 _ => return Err(unit_not_supported(f, "time without time zone")),
             }),
             _ => return Err(unit_not_supported(f, "time without time zone")),
-        });
+        }));
     }
-    let utc = ts_micros(v).ok_or_else(|| SqlError::internal("extract from non-datetime"))?;
+    match v {
+        Value::Date(DATE_INFINITY | DATE_NEG_INFINITY) => {
+            return extract_infinite(f, *v == Value::Date(DATE_INFINITY), extract_numeric(f, &Value::Date(0)));
+        }
+        Value::Timestamptz(t @ (TS_INFINITY | TS_NEG_INFINITY)) => {
+            return extract_infinite(f, *t == TS_INFINITY, extract_numeric(f, &Value::Timestamptz(0)));
+        }
+        Value::Timestamp(t @ (TS_INFINITY | TS_NEG_INFINITY)) => {
+            // Only a finite timestamp minds that it has no time zone.
+            let zoned = matches!(f, "timezone" | "timezone_hour" | "timezone_minute");
+            return if zoned { Ok(None) } else { extract_infinite(f, *t == TS_INFINITY, extract_numeric(f, &Value::Timestamp(0))) };
+        }
+        _ => {}
+    }
+    // A date's fields come from its days: it can lie past the last timestamp.
+    let utc = if matches!(v, Value::Date(_)) { 0 } else { ts_micros(v)? };
     let is_date = matches!(v, Value::Date(_));
     let is_tz = matches!(v, Value::Timestamptz(_));
     // Fields of a timestamptz are those of its local time in the session zone.
     let micros = if is_tz { zone::to_local(utc) } else { utc };
-    if micros == TS_INFINITY || micros == TS_NEG_INFINITY {
-        return Err(SqlError::feature_not_supported("extract from infinite timestamps is not supported by pgmem"));
-    }
-    let d = tm(micros)?;
+    let d = match v {
+        Value::Date(days) => {
+            let (year, month, day) = calendar::ymd_from_days(i64::from(*days));
+            Tm { year, month, day, hour: 0, minute: 0, second: 0, micros: 0 }
+        }
+        _ => tm(micros)?,
+    };
     let date_unit = |n: i64| Numeric::from_i64(n);
     let sec_micros = i64::from(d.second) * USECS_PER_SEC + i64::from(d.micros);
     let year = i64::from(d.year);
-    Ok(match f {
+    Ok(Some(match f {
         "year" | "years" => date_unit(if year <= 0 { year - 1 } else { year }),
         "month" | "months" => date_unit(i64::from(d.month)),
         "day" | "days" => date_unit(i64::from(d.day)),
@@ -375,8 +412,11 @@ fn extract_numeric(field: &str, v: &Value) -> SqlResult<Numeric> {
             }
         }
         "epoch" => {
-            let unix = utc + dt::PG_EPOCH_UNIX_SECS * USECS_PER_SEC;
-            if is_date { Numeric::from_i64(unix / USECS_PER_SEC) } else { micros_numeric(unix, 6) }
+            if let Value::Date(days) = v {
+                Numeric::from_i64(i64::from(*days) * 86_400 + dt::PG_EPOCH_UNIX_SECS)
+            } else {
+                micros_numeric(utc + dt::PG_EPOCH_UNIX_SECS * USECS_PER_SEC, 6)
+            }
         }
         "timezone" | "timezone_hour" | "timezone_minute" if is_tz => {
             let off = i64::from(zone::session_offset(utc));
@@ -398,7 +438,7 @@ fn extract_numeric(field: &str, v: &Value) -> SqlResult<Numeric> {
                 },
             ));
         }
-    })
+    }))
 }
 
 /// Known units that don't apply to the type get 0A000 "not supported"; unknown words get
@@ -457,6 +497,7 @@ fn extract_interval(f: &str, i: &Interval) -> SqlResult<Numeric> {
         "second" | "seconds" => micros_numeric(time % USECS_PER_MINUTE, 6),
         "milliseconds" => micros_numeric((time % USECS_PER_MINUTE) * 1000, 9).round(3),
         "microseconds" => Numeric::from_i64(time % USECS_PER_MINUTE),
+        "week" => Numeric::from_i64(i64::from(i.days / 7)),
         "quarter" => Numeric::from_i64(i64::from((i.months % 12) / 3 + 1)),
         "decade" => Numeric::from_i64(i64::from(i.months / 120)),
         "century" => Numeric::from_i64(i64::from(i.months / 1200)),
@@ -473,14 +514,18 @@ fn extract_interval(f: &str, i: &Interval) -> SqlResult<Numeric> {
 }
 
 fn extract_fn(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    Ok(Value::Numeric(extract_numeric(a[0].as_str().unwrap_or(""), &a[1])?))
+    Ok(extract_numeric(a[0].as_str().unwrap_or(""), &a[1])?.map_or(Value::Null, Value::Numeric))
 }
 
 fn date_part_fn(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    Ok(Value::Float8(extract_numeric(a[0].as_str().unwrap_or(""), &a[1])?.to_f64()))
+    Ok(extract_numeric(a[0].as_str().unwrap_or(""), &a[1])?.map_or(Value::Null, |n| Value::Float8(n.to_f64())))
 }
 
 fn date_trunc_fn(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
+    truncate(a)
+}
+
+fn truncate(a: &[Value]) -> SqlResult<Value> {
     let field = a[0].as_str().unwrap_or("").to_ascii_lowercase();
     if let Value::Interval(i) = &a[1] {
         let mut out = *i;
@@ -505,10 +550,13 @@ fn date_trunc_fn(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
             "millennium" => out = Interval::new(i.months - i.months % 12000, 0, 0),
             other => return Err(unit_not_supported(other, "interval")),
         }
-        return Ok(Value::Interval(out));
+        return Ok(Value::Interval(if i.is_infinite() { *i } else { out }));
     }
-    let micros = ts_micros(&a[1]).ok_or_else(|| SqlError::internal("date_trunc of non-timestamp"))?;
+    let micros = ts_micros(&a[1])?;
     if micros == TS_INFINITY || micros == TS_NEG_INFINITY {
+        // The field is checked all the same.
+        let finite = if matches!(a[1], Value::Timestamp(_)) { Value::Timestamp(0) } else { Value::Timestamptz(0) };
+        truncate(&[&[a[0].clone(), finite], &a[2..]].concat())?;
         return Ok(a[1].clone());
     }
     // A timestamptz is truncated in its local time (the session zone or the given one).
@@ -540,7 +588,11 @@ fn date_trunc_fn(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
         "millennium" => day_start((d.year - 1).div_euclid(1000) * 1000 + 1, 1, 1),
         other => {
             let ty = if matches!(a[1], Value::Timestamp(_)) { "timestamp without time zone" } else { "timestamp with time zone" };
-            return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, format!("unit \"{other}\" not recognized for type {ty}")));
+            return Err(if matches!(other, "timezone" | "timezone_hour" | "timezone_minute") {
+                unit_not_supported(other, ty)
+            } else {
+                SqlError::new(code::INVALID_PARAMETER_VALUE, format!("unit \"{other}\" not recognized for type {ty}"))
+            });
         }
     };
     let t = dt::from_tm(&truncated)?;
@@ -562,7 +614,7 @@ fn date_bin_fn(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     if stride_us <= 0 {
         return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, "stride must be greater than zero"));
     }
-    let (Some(src), Some(origin)) = (ts_micros(&a[1]), ts_micros(&a[2])) else { return Err(SqlError::internal("date_bin arguments")) };
+    let (src, origin) = (ts_micros(&a[1])?, ts_micros(&a[2])?);
     if [src, origin].iter().any(|t| *t == TS_INFINITY || *t == TS_NEG_INFINITY) {
         return Err(SqlError::feature_not_supported("timestamps cannot be binned into infinite intervals"));
     }
@@ -640,7 +692,7 @@ fn age(t1: i64, t2: i64) -> SqlResult<Interval> {
 fn local_micros(v: &Value) -> Option<i64> {
     match v {
         Value::Timestamptz(t) => Some(zone::to_local(*t)),
-        other => ts_micros(other),
+        other => ts_micros(other).ok(),
     }
 }
 
@@ -654,7 +706,7 @@ fn age1_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
     if a[0].is_null() {
         return Ok(Value::Null);
     }
-    let today = date_to_micros(micros_to_date(zone::to_local(ctx.env.txn_start)));
+    let today = date_to_micros(micros_to_date(zone::to_local(ctx.env.txn_start)))?;
     let x = local_micros(&a[0]).ok_or_else(|| SqlError::internal("age of non-timestamp"))?;
     Ok(Value::Interval(age(today, x)?))
 }
@@ -693,7 +745,7 @@ fn make_time_fn(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
 fn make_ts(a: &[Value]) -> SqlResult<i64> {
     let d = make_date(i32_arg(&a[0]), i32_arg(&a[1]), i32_arg(&a[2]))?;
     let t = make_time(i32_arg(&a[3]), i32_arg(&a[4]), a[5].as_f64().unwrap_or(0.0))?;
-    Ok(date_to_micros(d) + t)
+    Ok(date_to_micros(d)? + t)
 }
 
 fn make_timestamp_fn(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
@@ -702,7 +754,7 @@ fn make_timestamp_fn(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
 
 fn make_timestamptz_fn(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     let local = make_ts(a)?;
-    Ok(Value::Timestamptz(match a.get(6) {
+    let utc = match a.get(6) {
         // make_timestamptz reads a numeric zone the ISO way (`+02` is east of UTC).
         Some(Value::Text(z)) if z.trim_start().starts_with(['+', '-']) => {
             let east = pgmem_types::zone::Zone::from_spec(&format!("UTC{}", flip_sign(z.trim()))).ok_or_else(|| bad_zone(z))?;
@@ -710,7 +762,8 @@ fn make_timestamptz_fn(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
         }
         Some(z) => zone_arg(z)?.utc_of_local(local),
         None => zone::from_local(local),
-    }))
+    };
+    Ok(Value::Timestamptz(dt::in_range(utc)?))
 }
 
 /// `+02:00` → `-02:00`: turns an ISO offset into the POSIX spelling of the same zone.
@@ -751,7 +804,7 @@ fn to_timestamp_fn(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
 const MONTHS: [&str; 12] =
     ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-const ROMAN: [&str; 12] = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII"];
+pub(super) const ROMAN: [&str; 12] = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII"];
 
 /// Template patterns in matching priority (longest first), as in Postgres' formatting.c.
 const PATTERNS: &[&str] = &[
@@ -763,6 +816,7 @@ const PATTERNS: &[&str] = &[
 ];
 
 fn ordinal_suffix(n: i64, upper: bool) -> &'static str {
+    let n = n.unsigned_abs();
     let s = match (n % 100, n % 10) {
         (11..=13, _) => "th",
         (_, 1) => "st",
@@ -793,14 +847,14 @@ fn cased(name: &str, pattern: &str) -> String {
     }
 }
 
-/// `to_char(timestamp, template)` (UTC session).
-fn format_template(t: &Tm, fmt: &str) -> String {
-    format_template_tz(t, fmt, None)
+/// `to_char(timestamp, template)`.
+fn format_template(t: &Tm, fmt: &str) -> SqlResult<String> {
+    render_template(fmt, |pat, fill| Ok(date_field(t, None, pat, fill)))
 }
 
-/// `to_char` of broken-down time `t`; `tz` is the (offset east, abbreviation) for a
-/// timestamptz, whose TZ / TZH / TZM / OF patterns print it.
-fn format_template_tz(t: &Tm, fmt: &str, tz: Option<(i32, String)>) -> String {
+/// Fills in template `fmt`: `field` gives the text of a pattern (`fill` is false after `FM`) and the
+/// number a `TH` suffix counts.
+fn render_template(fmt: &str, field: impl Fn(&str, bool) -> SqlResult<(String, Option<i64>)>) -> SqlResult<String> {
     let mut out = String::new();
     let mut rest = fmt;
     while !rest.is_empty() {
@@ -851,81 +905,7 @@ fn format_template_tz(t: &Tm, fmt: &str, tz: Option<(i32, String)>) -> String {
         } else {
             (false, false)
         };
-        let year = i64::from(if t.year <= 0 { 1 - t.year } else { t.year });
-        let num = |v: i64, width: usize| if fill { format!("{v:0width$}") } else { v.to_string() };
-        let hour12 = i64::from(if t.hour.is_multiple_of(12) { 12 } else { t.hour % 12 });
-        let upper = pat.chars().all(|c| !c.is_ascii_lowercase());
-        let (piece, value): (String, Option<i64>) = match pat.to_ascii_uppercase().as_str() {
-            "HH24" => (num(i64::from(t.hour), 2), Some(i64::from(t.hour))),
-            "HH12" | "HH" => (num(hour12, 2), Some(hour12)),
-            "MI" => (num(i64::from(t.minute), 2), Some(i64::from(t.minute))),
-            "SS" => (num(i64::from(t.second), 2), Some(i64::from(t.second))),
-            "MS" => (num(i64::from(t.micros / 1000), 3), None),
-            "US" => (num(i64::from(t.micros), 6), None),
-            "SSSS" | "SSSSS" => {
-                let v = i64::from(t.hour) * 3600 + i64::from(t.minute) * 60 + i64::from(t.second);
-                (v.to_string(), Some(v))
-            }
-            "AM" | "PM" => ((if t.hour < 12 { "AM" } else { "PM" }).to_owned(), None),
-            "A.M." | "P.M." => ((if t.hour < 12 { "A.M." } else { "P.M." }).to_owned(), None),
-            "AD" | "BC" => ((if t.year <= 0 { "BC" } else { "AD" }).to_owned(), None),
-            "A.D." | "B.C." => ((if t.year <= 0 { "B.C." } else { "A.D." }).to_owned(), None),
-            "Y,YYY" => (format!("{},{:03}", year / 1000, year % 1000), Some(year)),
-            "YYYY" => (num(year, 4), Some(year)),
-            "YYY" => (num(year % 1000, 3), Some(year % 1000)),
-            "YY" => (num(year % 100, 2), Some(year % 100)),
-            "Y" => ((year % 10).to_string(), Some(year % 10)),
-            "IYYY" => (num(i64::from(t.iso_week().0), 4), Some(i64::from(t.iso_week().0))),
-            "IYY" => (num(i64::from(t.iso_week().0) % 1000, 3), None),
-            "IY" => (num(i64::from(t.iso_week().0) % 100, 2), None),
-            "I" => ((i64::from(t.iso_week().0) % 10).to_string(), None),
-            "MONTH" => {
-                let name = MONTHS[(t.month - 1) as usize];
-                (if fill { format!("{:<9}", cased(name, pat)) } else { cased(name, pat) }, None)
-            }
-            "MON" => (cased(&MONTHS[(t.month - 1) as usize][..3], pat), None),
-            "MM" => (num(i64::from(t.month), 2), Some(i64::from(t.month))),
-            "DAY" => {
-                let name = DAYS[t.dow() as usize];
-                (if fill { format!("{:<9}", cased(name, pat)) } else { cased(name, pat) }, None)
-            }
-            "DY" => (cased(&DAYS[t.dow() as usize][..3], pat), None),
-            "DDD" => (num(i64::from(t.doy()), 3), Some(i64::from(t.doy()))),
-            "IDDD" => {
-                let (iy, iw) = t.iso_week();
-                let _ = iy;
-                let v = (i64::from(iw) - 1) * 7 + i64::from(t.isodow());
-                (num(v, 3), Some(v))
-            }
-            "DD" => (num(i64::from(t.day), 2), Some(i64::from(t.day))),
-            "D" => ((t.dow() + 1).to_string(), Some(i64::from(t.dow() + 1))),
-            "ID" => (t.isodow().to_string(), Some(i64::from(t.isodow()))),
-            "W" => (((t.day - 1) / 7 + 1).to_string(), Some(i64::from((t.day - 1) / 7 + 1))),
-            "WW" => (num(i64::from((t.doy() - 1) / 7 + 1), 2), Some(i64::from((t.doy() - 1) / 7 + 1))),
-            "IW" => (num(i64::from(t.iso_week().1), 2), Some(i64::from(t.iso_week().1))),
-            "CC" => {
-                let c = (year + 99) / 100;
-                (num(c, 2), Some(c))
-            }
-            "J" => (t.julian().to_string(), Some(t.julian())),
-            "Q" => (((t.month - 1) / 3 + 1).to_string(), Some(i64::from((t.month - 1) / 3 + 1))),
-            "RM" => {
-                let r = ROMAN[(t.month - 1) as usize];
-                let r = if fill { format!("{r:<4}") } else { r.to_owned() };
-                (if upper { r } else { r.to_lowercase() }, None)
-            }
-            "TZ" => {
-                let abbrev = tz.as_ref().map(|(_, a)| a.clone()).unwrap_or_default();
-                (if upper { abbrev } else { abbrev.to_lowercase() }, None)
-            }
-            "TZH" => {
-                let off = tz.as_ref().map_or(0, |(o, _)| *o);
-                (format!("{}{:02}", if off < 0 { '-' } else { '+' }, off.unsigned_abs() / 3600), None)
-            }
-            "TZM" => (format!("{:02}", tz.as_ref().map_or(0, |(o, _)| o.unsigned_abs() % 3600 / 60)), None),
-            "OF" => (pgmem_types::zone::format_offset(tz.as_ref().map_or(0, |(o, _)| *o)), None),
-            _ => (pat.to_string(), None),
-        };
+        let (piece, value) = field(pat, fill)?;
         let piece = match pat.as_bytes()[0] {
             b'a' | b'p' | b'b' => piece.to_lowercase(),
             _ => piece,
@@ -936,422 +916,134 @@ fn format_template_tz(t: &Tm, fmt: &str, tz: Option<(i32, String)>) -> String {
         }
         rest = after;
     }
-    out
+    Ok(out)
+}
+
+/// A template pattern's text for the date and time `t`; `tz` is the (offset east, abbreviation) for a
+/// timestamptz, whose TZ / TZH / TZM / OF patterns print it.
+fn date_field(t: &Tm, tz: Option<&(i32, String)>, pat: &str, fill: bool) -> (String, Option<i64>) {
+    // Dates count years from 1 on both sides of the era: year 0 is 1 BC.
+    let of_era = |year: i32| i64::from(if year <= 0 { 1 - year } else { year });
+    let year = of_era(t.year);
+    let iso_year = of_era(t.iso_week().0);
+    let num = |v: i64, width: usize| if fill { format!("{v:0width$}") } else { v.to_string() };
+    let hour12 = i64::from(if t.hour.is_multiple_of(12) { 12 } else { t.hour % 12 });
+    let upper = pat.chars().all(|c| !c.is_ascii_lowercase());
+    match pat.to_ascii_uppercase().as_str() {
+        "HH24" => (num(i64::from(t.hour), 2), Some(i64::from(t.hour))),
+        "HH12" | "HH" => (num(hour12, 2), Some(hour12)),
+        "MI" => (num(i64::from(t.minute), 2), Some(i64::from(t.minute))),
+        "SS" => (num(i64::from(t.second), 2), Some(i64::from(t.second))),
+        "MS" => (num(i64::from(t.micros / 1000), 3), None),
+        "US" => (num(i64::from(t.micros), 6), None),
+        "SSSS" | "SSSSS" => {
+            let v = i64::from(t.hour) * 3600 + i64::from(t.minute) * 60 + i64::from(t.second);
+            (v.to_string(), Some(v))
+        }
+        "AM" | "PM" => ((if t.hour < 12 { "AM" } else { "PM" }).to_owned(), None),
+        "A.M." | "P.M." => ((if t.hour < 12 { "A.M." } else { "P.M." }).to_owned(), None),
+        "AD" | "BC" => ((if t.year <= 0 { "BC" } else { "AD" }).to_owned(), None),
+        "A.D." | "B.C." => ((if t.year <= 0 { "B.C." } else { "A.D." }).to_owned(), None),
+        "Y,YYY" => (format!("{},{:03}", year / 1000, year % 1000), Some(year)),
+        "YYYY" => (num(year, 4), Some(year)),
+        "YYY" => (num(year % 1000, 3), Some(year % 1000)),
+        "YY" => (num(year % 100, 2), Some(year % 100)),
+        "Y" => ((year % 10).to_string(), Some(year % 10)),
+        "IYYY" => (num(iso_year, 4), Some(iso_year)),
+        "IYY" => (num(iso_year % 1000, 3), Some(iso_year % 1000)),
+        "IY" => (num(iso_year % 100, 2), Some(iso_year % 100)),
+        "I" => ((iso_year % 10).to_string(), Some(iso_year % 10)),
+        "MONTH" => {
+            let name = MONTHS[(t.month - 1) as usize];
+            (if fill { format!("{:<9}", cased(name, pat)) } else { cased(name, pat) }, None)
+        }
+        "MON" => (cased(&MONTHS[(t.month - 1) as usize][..3], pat), None),
+        "MM" => (num(i64::from(t.month), 2), Some(i64::from(t.month))),
+        "DAY" => {
+            let name = DAYS[t.dow() as usize];
+            (if fill { format!("{:<9}", cased(name, pat)) } else { cased(name, pat) }, None)
+        }
+        "DY" => (cased(&DAYS[t.dow() as usize][..3], pat), None),
+        "DDD" => (num(i64::from(t.doy()), 3), Some(i64::from(t.doy()))),
+        "IDDD" => {
+            let (iy, iw) = t.iso_week();
+            let _ = iy;
+            let v = (i64::from(iw) - 1) * 7 + i64::from(t.isodow());
+            (num(v, 3), Some(v))
+        }
+        "DD" => (num(i64::from(t.day), 2), Some(i64::from(t.day))),
+        "D" => ((t.dow() + 1).to_string(), Some(i64::from(t.dow() + 1))),
+        "ID" => (t.isodow().to_string(), Some(i64::from(t.isodow()))),
+        "W" => (((t.day - 1) / 7 + 1).to_string(), Some(i64::from((t.day - 1) / 7 + 1))),
+        "WW" => (num(i64::from((t.doy() - 1) / 7 + 1), 2), Some(i64::from((t.doy() - 1) / 7 + 1))),
+        "IW" => (num(i64::from(t.iso_week().1), 2), Some(i64::from(t.iso_week().1))),
+        "CC" => {
+            let c = (year + 99) / 100;
+            // Unlike a year, a century BC has a sign.
+            if t.year <= 0 { (format!("-{}", num(c, 2)), Some(c)) } else { (num(c, 2), Some(c)) }
+        }
+        "J" => (t.julian().to_string(), Some(t.julian())),
+        "Q" => (((t.month - 1) / 3 + 1).to_string(), Some(i64::from((t.month - 1) / 3 + 1))),
+        "RM" => {
+            let r = ROMAN[(t.month - 1) as usize];
+            let r = if fill { format!("{r:<4}") } else { r.to_owned() };
+            (if upper { r } else { r.to_lowercase() }, None)
+        }
+        "TZ" => {
+            let abbrev = tz.as_ref().map(|(_, a)| a.clone()).unwrap_or_default();
+            (if upper { abbrev } else { abbrev.to_lowercase() }, None)
+        }
+        "TZH" => {
+            let off = tz.as_ref().map_or(0, |(o, _)| *o);
+            (format!("{}{:02}", if off < 0 { '-' } else { '+' }, off.unsigned_abs() / 3600), None)
+        }
+        "TZM" => (format!("{:02}", tz.as_ref().map_or(0, |(o, _)| o.unsigned_abs() % 3600 / 60)), None),
+        "OF" => (pgmem_types::zone::format_offset(tz.as_ref().map_or(0, |(o, _)| *o)), None),
+        _ => (pat.to_string(), None),
+    }
 }
 
 fn to_char_fn(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     let fmt = a[1].as_str().unwrap_or("");
     match &a[0] {
-        Value::Timestamp(t) => Ok(Value::Text(format_template(&tm(*t)?, fmt))),
+        Value::Timestamp(TS_INFINITY | TS_NEG_INFINITY) | Value::Timestamptz(TS_INFINITY | TS_NEG_INFINITY) => Ok(Value::Null),
+        Value::Interval(i) if i.is_infinite() => Ok(Value::Null),
+        Value::Timestamp(t) => format_template(&tm(*t)?, fmt).map(Value::Text),
         Value::Timestamptz(t) => {
             let info = pgmem_types::context::with_zone(|z| (z.offset_at(*t), z.abbrev_at(*t)));
-            Ok(Value::Text(format_template_tz(&tm(zone::to_local(*t))?, fmt, Some(info))))
+            let t = tm(zone::to_local(*t))?;
+            render_template(fmt, |pat, fill| Ok(date_field(&t, Some(&info), pat, fill))).map(Value::Text)
         }
         Value::Interval(i) => {
-            // Postgres formats intervals field-wise; hours may exceed 24.
-            let base = Tm {
-                year: i.months / 12,
-                month: u32::try_from(i.months % 12).unwrap_or(0).max(1),
-                day: u32::try_from(i.days).unwrap_or(0),
-                ..Tm::from_micros(i.micros.rem_euclid(USECS_PER_DAY))
-            };
-            Ok(Value::Text(format_template(&Tm { hour: u32::try_from(i.micros / USECS_PER_HOUR).unwrap_or(0), ..base }, fmt)))
+            let fields = IntervalFields::from(i);
+            render_template(fmt, |pat, fill| fields.piece(pat, fill)).map(Value::Text)
         }
         v => Ok(Value::Text(super::numfmt::to_char(v, fmt)?)),
     }
 }
 
-/// Template patterns that read input, longest first (`DCH_keywords` order matters for prefixes).
-const INPUT_PATTERNS: &[&str] = &[
-    "A.D.", "A.M.", "B.C.", "P.M.", "Y,YYY", "HH24", "HH12", "IDDD", "IYYY", "MONTH", "SSSSS", "SSSS", "YYYY", "DDD", "IYY", "MON", "TZH",
-    "TZM", "YYY", "DAY", "FF1", "FF2", "FF3", "FF4", "FF5", "FF6", "AD", "AM", "BC", "CC", "DD", "DY", "HH", "ID", "IW", "IY", "MI", "MM",
-    "MS", "OF", "PM", "RM", "SS", "TZ", "US", "WW", "YY", "D", "I", "J", "Q", "W", "Y",
-];
-
-/// Fields collected by `DCH_from_char`.
-#[derive(Default)]
-struct FromChar {
-    year: Option<i64>,
-    year_digits: usize,
-    cc: Option<i64>,
-    month: Option<i64>,
-    day: Option<i64>,
-    doy: Option<i64>,
-    ww: Option<i64>,
-    julian: Option<i64>,
-    hour: i64,
-    clock12: bool,
-    minute: i64,
-    second: i64,
-    micros: i64,
-    ssss: Option<i64>,
-    pm: Option<bool>,
-    bc: bool,
-    tzh: Option<i64>,
-    tzm: Option<i64>,
-    tz: Option<i32>,
-}
-
-/// Parses `src` according to a Postgres template: the broken-down local time and the zone
-/// offset (seconds east) when the template has one.
-fn parse_template(src: &str, fmt: &str) -> SqlResult<(Tm, Option<i32>)> {
-    let mut fc = FromChar::default();
-    let mut s = src;
-    let mut f = fmt;
-    while !f.is_empty() {
-        let mut fill = false;
-        loop {
-            if let Some(r) = f.strip_prefix("FM").or_else(|| f.strip_prefix("fm")) {
-                f = r;
-                fill = true;
-            } else if let Some(r) = f.strip_prefix("FX").or_else(|| f.strip_prefix("fx")) {
-                f = r;
-            } else {
-                break;
-            }
-        }
-        let upper = f.to_ascii_uppercase();
-        let Some(pat) = INPUT_PATTERNS.iter().find(|p| upper.starts_with(**p)) else {
-            let c = f.chars().next().unwrap_or(' ');
-            f = &f[c.len_utf8()..];
-            if c == '"' {
-                // Quoted literal: skip as many input characters.
-                let end = f.find('"').unwrap_or(f.len());
-                let n = f[..end].chars().count();
-                f = f.get(end + 1..).unwrap_or("");
-                s = s.char_indices().nth(n).map_or("", |(i, _)| &s[i..]);
-                continue;
-            }
-            // A template separator matches any run of non-alphanumeric input characters.
-            if c.is_alphanumeric() {
-                s = s.char_indices().nth(1).map_or("", |(i, _)| &s[i..]);
-            } else {
-                s = s.trim_start_matches(|ch: char| !ch.is_alphanumeric() && ch != '-' && ch != '+');
-                if !c.is_whitespace() {
-                    s = s.strip_prefix(['-', '+']).unwrap_or(s);
-                }
-            }
-            continue;
-        };
-        f = &f[pat.len()..];
-        // An ordinal suffix after a number pattern.
-        let th = f.starts_with("TH") || f.starts_with("th");
-        if th {
-            f = &f[2..];
-        }
-        // Variable-width fields: before a separator (or the end), or in fill mode, read every digit.
-        let next_sep = fill || th || f.is_empty() || f.chars().next().is_some_and(|c| !c.is_alphanumeric()) || !next_is_digit_pattern(f);
-        s = s.trim_start_matches(' ');
-        let field = PatField { name: pat, next_sep };
-        read_pattern(&mut fc, pat, &mut s, &field, src, fmt)?;
-        if th {
-            let ord = s.len().min(2);
-            if s[..ord].chars().all(|c| c.is_ascii_alphabetic()) {
-                s = &s[ord..];
-            }
-        }
-    }
-    build_from_char(&fc, src)
-}
-
-/// Reads one template field's input into `fc` (`DCH_from_char`'s per-node actions).
-fn read_pattern(fc: &mut FromChar, pat: &&str, input: &mut &str, field: &PatField, src: &str, fmt: &str) -> SqlResult<()> {
-    let bad = || SqlError::new(code::INVALID_DATETIME_FORMAT, format!("invalid value \"{src}\" for \"{fmt}\""));
-    let mut s = *input;
-    let num = |s: &mut &str, len: usize, signed: bool| field.read(s, len, signed).map(|(v, _)| v);
-    match *pat {
-        "YYYY" | "IYYY" => {
-            let before = s.len();
-            fc.year = Some(num(&mut s, 4, false)?);
-            fc.year_digits = before - s.len();
-        }
-        "Y,YYY" => {
-            let hi = num(&mut s, 1, false)?;
-            s = s.strip_prefix(',').ok_or_else(bad)?;
-            let lo = num(&mut s, 3, false)?;
-            fc.year = Some(hi * 1000 + lo);
-            fc.year_digits = 4;
-        }
-        "YYY" | "IYY" => {
-            let before = s.len();
-            fc.year = Some(num(&mut s, 3, false)?);
-            fc.year_digits = before - s.len();
-        }
-        "YY" | "IY" => {
-            let before = s.len();
-            fc.year = Some(num(&mut s, 2, false)?);
-            fc.year_digits = before - s.len();
-        }
-        "Y" | "I" => {
-            let before = s.len();
-            fc.year = Some(num(&mut s, 1, false)?);
-            fc.year_digits = before - s.len();
-        }
-        "CC" => fc.cc = Some(num(&mut s, 2, false)?),
-        "MM" => fc.month = Some(num(&mut s, 2, false)?),
-        "DD" => fc.day = Some(num(&mut s, 2, false)?),
-        "DDD" | "IDDD" => fc.doy = Some(num(&mut s, 3, false)?),
-        "WW" | "IW" => fc.ww = Some(num(&mut s, 2, false)?),
-        "D" | "ID" | "Q" | "W" => {
-            num(&mut s, 1, false)?;
-        }
-        "J" => fc.julian = Some(num(&mut s, 7, false)?),
-        "HH" | "HH12" => {
-            fc.hour = num(&mut s, 2, false)?;
-            fc.clock12 = true;
-        }
-        "HH24" => fc.hour = num(&mut s, 2, false)?,
-        "MI" => fc.minute = num(&mut s, 2, false)?,
-        "SS" => fc.second = num(&mut s, 2, false)?,
-        "SSSS" | "SSSSS" => fc.ssss = Some(num(&mut s, 5, false)?),
-        "MS" => fc.micros = num(&mut s, 3, false)? * 1000,
-        "US" => fc.micros = num(&mut s, 6, false)?,
-        "FF1" | "FF2" | "FF3" | "FF4" | "FF5" | "FF6" => {
-            // The fraction scales by the digits actually read.
-            let n = usize::from(pat.as_bytes()[2] - b'0');
-            let (v, digits) = field.read(&mut s, n, false)?;
-            fc.micros = v * 10i64.pow(6u32.saturating_sub(u32::try_from(digits).unwrap_or(6)));
-        }
-        "TZH" => fc.tzh = Some(num(&mut s, 2, true)?),
-        "TZM" => fc.tzm = Some(num(&mut s, 2, false)?),
-        "OF" => {
-            let h = num(&mut s, 2, true)?;
-            let m = if let Some(r) = s.strip_prefix(':') {
-                s = r;
-                num(&mut s, 2, false)?
-            } else {
-                0
-            };
-            fc.tzh = Some(h);
-            fc.tzm = Some(m);
-        }
-        "TZ" => {
-            let len = s.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(s.len());
-            let (secs, _) = pgmem_types::zone::abbreviation(&s[..len]).ok_or_else(bad)?;
-            fc.tz = Some(secs);
-            s = &s[len..];
-        }
-        "AM" | "PM" | "A.M." | "P.M." => {
-            let up = s.to_ascii_uppercase();
-            let (is_pm, len) = if up.starts_with("A.M.") {
-                (false, 4)
-            } else if up.starts_with("P.M.") {
-                (true, 4)
-            } else if up.starts_with("AM") {
-                (false, 2)
-            } else if up.starts_with("PM") {
-                (true, 2)
-            } else {
-                return Err(bad());
-            };
-            fc.pm = Some(is_pm);
-            fc.clock12 = true;
-            s = &s[len..];
-        }
-        "AD" | "BC" | "A.D." | "B.C." => {
-            let up = s.to_ascii_uppercase();
-            let (bc, len) = if up.starts_with("B.C.") {
-                (true, 4)
-            } else if up.starts_with("A.D.") {
-                (false, 4)
-            } else if up.starts_with("BC") {
-                (true, 2)
-            } else if up.starts_with("AD") {
-                (false, 2)
-            } else {
-                return Err(bad());
-            };
-            fc.bc = bc;
-            s = &s[len..];
-        }
-        "MONTH" | "MON" => {
-            let idx = MONTHS
-                .iter()
-                .position(|m| s.len() >= 3 && s.is_char_boundary(3) && s[..3].eq_ignore_ascii_case(&m[..3]))
-                .ok_or_else(bad)?;
-            let full = MONTHS[idx];
-            s = if *pat == "MONTH" && s.len() >= full.len() && s.is_char_boundary(full.len()) && s[..full.len()].eq_ignore_ascii_case(full)
-            {
-                &s[full.len()..]
-            } else {
-                &s[3..]
-            };
-            fc.month = Some(i64::try_from(idx + 1).unwrap_or(1));
-        }
-        "RM" => {
-            let up = s.to_ascii_uppercase();
-            let (idx, r) =
-                ROMAN.iter().enumerate().rev().filter(|(_, r)| up.starts_with(**r)).max_by_key(|(_, r)| r.len()).ok_or_else(bad)?;
-            fc.month = Some(i64::try_from(idx + 1).unwrap_or(1));
-            s = &s[r.len()..];
-        }
-        "DAY" | "DY" => {
-            let idx =
-                DAYS.iter().position(|d| s.len() >= 3 && s.is_char_boundary(3) && s[..3].eq_ignore_ascii_case(&d[..3])).ok_or_else(bad)?;
-            let full = DAYS[idx];
-            s = if *pat == "DAY" && s.len() >= full.len() && s.is_char_boundary(full.len()) && s[..full.len()].eq_ignore_ascii_case(full) {
-                &s[full.len()..]
-            } else {
-                &s[3..]
-            };
-        }
-        _ => return Err(SqlError::feature_not_supported(format!("template pattern \"{pat}\" is not supported by pgmem for parsing"))),
-    }
-    *input = s;
-    Ok(())
-}
-
-/// Builds the timestamp from the collected fields (`do_to_timestamp`).
-fn build_from_char(fc: &FromChar, src: &str) -> SqlResult<(Tm, Option<i32>)> {
-    let range = || SqlError::new(code::DATETIME_FIELD_OVERFLOW, format!("date/time field value out of range: \"{src}\""));
-    let mut year = match (fc.year, fc.cc) {
-        (Some(y), cc) => {
-            // Partial years are adjusted toward 2020 (`adjust_partial_year_to_2020`).
-            match (fc.year_digits, cc) {
-                (1, _) => y + 2000,
-                (2, _) if y < 70 => y + 2000,
-                (2, _) => y + 1900,
-                (3, _) if y < 520 => y + 2000,
-                (3, _) => y + 1000,
-                _ => y,
-            }
-        }
-        (None, Some(cc)) => (cc - 1) * 100 + 1,
-        // Without a year field the year is 0 (1 BC), as in Postgres.
-        (None, None) => 0,
-    };
-    if fc.bc && fc.year.is_some() {
-        if year <= 0 {
-            return Err(range());
-        }
-        year = -(year - 1);
-    }
-    let year32 = i32::try_from(year).map_err(|_| range())?;
-    let (mut y, mut m, mut d) = (year32, fc.month.unwrap_or(1), fc.day.unwrap_or(1));
-    if let Some(j) = fc.julian {
-        let (jy, jm, jd) = calendar::ymd_from_days(j - 2_451_545);
-        (y, m, d) = (jy, i64::from(jm), i64::from(jd));
-    } else if fc.month.is_none() && fc.day.is_none() {
-        let day_of_year = fc.doy.or_else(|| fc.ww.map(|w| (w - 1) * 7 + 1));
-        if let Some(doy) = day_of_year {
-            let (jy, jm, jd) = calendar::ymd_from_days(calendar::days_from_ymd(y, 1, 1) + doy - 1);
-            (y, m, d) = (jy, i64::from(jm), i64::from(jd));
-        }
-    }
-    let (m, d) = (u32::try_from(m).map_err(|_| range())?, u32::try_from(d).map_err(|_| range())?);
-    if !calendar::valid_date(y, m, d) {
-        return Err(range());
-    }
-    let mut hour = fc.hour;
-    if fc.clock12 {
-        if !(1..=12).contains(&hour) {
-            return Err(SqlError::new(code::INVALID_DATETIME_FORMAT, format!("hour \"{hour}\" is invalid for the 12-hour clock"))
-                .with_hint("Use the 24-hour clock, or give an hour between 1 and 12."));
-        }
-        match fc.pm {
-            Some(true) if hour < 12 => hour += 12,
-            Some(false) if hour == 12 => hour = 0,
-            _ => {}
-        }
-    }
-    let (mut minute, mut second) = (fc.minute, fc.second);
-    if let Some(ssss) = fc.ssss {
-        hour = ssss / 3600;
-        minute = ssss / 60 % 60;
-        second = ssss % 60;
-    }
-    if hour > 24 || minute > 59 || second > 60 {
-        return Err(range());
-    }
-    let t = Tm {
-        year: y,
-        month: m,
-        day: d,
-        hour: u32::try_from(hour).map_err(|_| range())?,
-        minute: u32::try_from(minute).map_err(|_| range())?,
-        second: u32::try_from(second).map_err(|_| range())?,
-        micros: u32::try_from(fc.micros).map_err(|_| range())?,
-    };
-    let zone = match (fc.tz, fc.tzh) {
-        (Some(z), _) => Some(z),
-        (None, Some(h)) => {
-            let mins = fc.tzm.unwrap_or(0);
-            let secs = i32::try_from(h.abs() * 3600 + mins * 60).map_err(|_| range())?;
-            Some(if h < 0 || (h == 0 && src.contains("-0")) { -secs } else { secs })
-        }
-        (None, None) => None,
-    };
-    Ok((t, zone))
-}
-
-/// A numeric template field being read (`from_char_parse_int_len`).
-struct PatField<'a> {
-    name: &'a str,
-    /// Followed by a separator (or the end, or in fill mode): read every digit.
-    next_sep: bool,
-}
-
-impl PatField<'_> {
-    /// Reads the field's number: (value, digits read).
-    fn read(&self, s: &mut &str, len: usize, signed: bool) -> SqlResult<(i64, usize)> {
-        let b = s.as_bytes();
-        let mut end = usize::from(signed && matches!(b.first(), Some(b'-' | b'+')));
-        let start = end;
-        while end < b.len() && b[end].is_ascii_digit() && (self.next_sep || end - start < len) {
-            end += 1;
-        }
-        let shown: String = s.chars().take(len).collect();
-        if end == start {
-            return Err(SqlError::new(code::INVALID_DATETIME_FORMAT, format!("invalid value \"{shown}\" for \"{}\"", self.name))
-                .with_detail("Value must be an integer."));
-        }
-        if !self.next_sep && end - start < len {
-            let remain = s.chars().count();
-            return Err(SqlError::new(
-                code::INVALID_DATETIME_FORMAT,
-                format!("source string too short for \"{}\" formatting field", self.name),
-            )
-            .with_detail(format!("Field requires {len} characters, but only {remain} remain."))
-            .with_hint("If your source string is not fixed-width, try using the \"FM\" modifier."));
-        }
-        let v = s[..end].parse::<i64>().map_err(|_| SqlError::new(code::DATETIME_FIELD_OVERFLOW, "value for field is out of range"))?;
-        *s = &s[end..];
-        Ok((v, end - start))
-    }
-}
-
-/// Whether the template continues with a digit-reading pattern (no separator between).
-fn next_is_digit_pattern(f: &str) -> bool {
-    let up = f.trim_start_matches("FM").to_ascii_uppercase();
-    INPUT_PATTERNS.iter().find(|p| up.starts_with(**p)).is_some_and(|p| {
-        !matches!(*p, "MONTH" | "MON" | "DAY" | "DY" | "AM" | "PM" | "A.M." | "P.M." | "AD" | "BC" | "A.D." | "B.C." | "TZ" | "RM")
-    })
-}
-
 fn to_timestamp_fmt_fn(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    let (t, z) = parse_template(a[0].as_str().unwrap_or(""), a[1].as_str().unwrap_or(""))?;
-    let local = dt::from_tm(&t)?;
-    // Fields without a zone in the template are local time in the session zone.
-    Ok(Value::Timestamptz(match z {
-        Some(off) => local - i64::from(off) * pgmem_types::datetime::USECS_PER_SEC,
-        None => zone::from_local(local),
-    }))
+    template::to_timestamp(a[0].as_str().unwrap_or(""), a[1].as_str().unwrap_or("")).map(Value::Timestamptz)
 }
 
 fn to_date_fn(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    let (t, _) = parse_template(a[0].as_str().unwrap_or(""), a[1].as_str().unwrap_or(""))?;
-    Ok(Value::Date(dt::date_from_ymd(t.year, t.month, t.day)?))
+    template::to_date(a[0].as_str().unwrap_or(""), a[1].as_str().unwrap_or("")).map(Value::Date)
+}
+
+/// A field of an interval with what a smaller one carries into it.
+fn carried(field: i32, more: i64) -> SqlResult<i32> {
+    i64::from(field).checked_add(more).and_then(|n| i32::try_from(n).ok()).ok_or_else(|| SqlError::out_of_range("interval"))
 }
 
 /// `interval_justify_interval`.
-fn justify_interval(i: Interval) -> Interval {
+fn justify_interval(i: Interval) -> SqlResult<Interval> {
     if i.is_infinite() {
-        return i;
+        return Ok(i);
     }
     let mut out = i;
-    out.days += i32::try_from(out.micros / USECS_PER_DAY).unwrap_or(0);
+    out.days = carried(out.days, out.micros / USECS_PER_DAY)?;
     out.micros %= USECS_PER_DAY;
-    out.months += out.days / 30;
+    out.months = carried(out.months, i64::from(out.days / 30))?;
     out.days %= 30;
     if out.months > 0 && (out.days < 0 || (out.days == 0 && out.micros < 0)) {
         out.days += 30;
@@ -1367,15 +1059,15 @@ fn justify_interval(i: Interval) -> Interval {
         out.micros -= USECS_PER_DAY;
         out.days += 1;
     }
-    out
+    Ok(out)
 }
 
-fn justify_hours(i: Interval) -> Interval {
+fn justify_hours(i: Interval) -> SqlResult<Interval> {
     if i.is_infinite() {
-        return i;
+        return Ok(i);
     }
     let mut out = i;
-    out.days += i32::try_from(i.micros / USECS_PER_DAY).unwrap_or(0);
+    out.days = carried(out.days, i.micros / USECS_PER_DAY)?;
     out.micros %= USECS_PER_DAY;
     if out.days > 0 && out.micros < 0 {
         out.micros += USECS_PER_DAY;
@@ -1384,15 +1076,15 @@ fn justify_hours(i: Interval) -> Interval {
         out.micros -= USECS_PER_DAY;
         out.days += 1;
     }
-    out
+    Ok(out)
 }
 
-fn justify_days(i: Interval) -> Interval {
+fn justify_days(i: Interval) -> SqlResult<Interval> {
     if i.is_infinite() {
-        return i;
+        return Ok(i);
     }
     let mut out = i;
-    out.months += i.days / 30;
+    out.months = carried(out.months, i64::from(i.days / 30))?;
     out.days %= 30;
     if out.months > 0 && out.days < 0 {
         out.days += 30;
@@ -1401,7 +1093,7 @@ fn justify_days(i: Interval) -> Interval {
         out.days -= 30;
         out.months += 1;
     }
-    out
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1417,7 +1109,7 @@ fn ts_plus_interval(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     Ok(match ts {
         Value::Timestamptz(t) => Value::Timestamptz(tstz_add_interval(*t, &i)?),
         Value::Timestamp(t) => Value::Timestamp(add_interval(*t, &i)?),
-        Value::Date(d) => Value::Timestamp(add_interval(date_to_micros(*d), &i)?),
+        Value::Date(d) => Value::Timestamp(add_interval(date_to_micros(*d)?, &i)?),
         Value::Time(t) => Value::Time((t + i.micros).rem_euclid(USECS_PER_DAY)),
         other => return Err(SqlError::internal(format!("{} + interval", other.kind()))),
     })
@@ -1500,10 +1192,7 @@ fn ts_minus_interval(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
 fn ts_minus_ts(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     match (&a[0], &a[1]) {
         (Value::Time(x), Value::Time(y)) => Ok(Value::Interval(Interval::from_micros(x - y))),
-        (x, y) => {
-            let (Some(x), Some(y)) = (ts_micros(x), ts_micros(y)) else { return Err(SqlError::internal("timestamp - timestamp")) };
-            Ok(Value::Interval(sub_timestamps(x, y)?))
-        }
+        (x, y) => Ok(Value::Interval(sub_timestamps(ts_micros(x)?, ts_micros(y)?)?)),
     }
 }
 
@@ -1512,29 +1201,48 @@ fn date_plus_int(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
         (Value::Date(d), n) | (n, Value::Date(d)) => (*d, n.as_i64().unwrap_or(0)),
         _ => return Err(SqlError::internal("date + integer")),
     };
-    Ok(Value::Date(
-        d.checked_add(i32::try_from(n).map_err(|_| SqlError::new(code::DATETIME_FIELD_OVERFLOW, "date out of range"))?)
-            .ok_or_else(|| SqlError::new(code::DATETIME_FIELD_OVERFLOW, "date out of range"))?,
-    ))
+    shift_date(d, n)
+}
+
+/// A date `n` days later (`date_pli`); an infinite one stays.
+fn shift_date(d: i32, n: i64) -> SqlResult<Value> {
+    if matches!(d, DATE_INFINITY | DATE_NEG_INFINITY) {
+        return Ok(Value::Date(d));
+    }
+    // `IS_VALID_DATE`: from Julian day 0 to the end of the year 5874897.
+    let valid = -calendar::POSTGRES_EPOCH_JDATE..2_147_483_494 - calendar::POSTGRES_EPOCH_JDATE;
+    i64::from(d)
+        .checked_add(n)
+        .filter(|days| valid.contains(days))
+        .and_then(|days| i32::try_from(days).ok())
+        .map(Value::Date)
+        .ok_or_else(|| SqlError::new(code::DATETIME_FIELD_OVERFLOW, "date out of range"))
 }
 
 fn date_minus_int(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     match (&a[0], &a[1]) {
-        (Value::Date(d), n) => Ok(Value::Date(d - i32::try_from(n.as_i64().unwrap_or(0)).unwrap_or(0))),
+        (Value::Date(d), n) => shift_date(*d, -n.as_i64().unwrap_or(0)),
         _ => Err(SqlError::internal("date - integer")),
     }
 }
 
 fn date_minus_date(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     match (&a[0], &a[1]) {
-        (Value::Date(x), Value::Date(y)) => Ok(Value::Int4(x - y)),
+        (Value::Date(DATE_INFINITY | DATE_NEG_INFINITY), Value::Date(_))
+        | (Value::Date(_), Value::Date(DATE_INFINITY | DATE_NEG_INFINITY)) => {
+            Err(SqlError::new(code::DATETIME_FIELD_OVERFLOW, "cannot subtract infinite dates"))
+        }
+        // Two valid dates are less than 2^31 days apart, but for the last ones (`date_mi` wraps).
+        (Value::Date(x), Value::Date(y)) => Ok(Value::Int4(x.wrapping_sub(*y))),
         _ => Err(SqlError::internal("date - date")),
     }
 }
 
 fn date_plus_time(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     match (&a[0], &a[1]) {
-        (Value::Date(d), Value::Time(t)) | (Value::Time(t), Value::Date(d)) => Ok(Value::Timestamp(date_to_micros(*d) + t)),
+        (Value::Date(d), Value::Time(t)) | (Value::Time(t), Value::Date(d)) => {
+            add_interval(date_to_micros(*d)?, &Interval::from_micros(*t)).map(Value::Timestamp)
+        }
         _ => Err(SqlError::internal("date + time")),
     }
 }
@@ -1628,17 +1336,11 @@ mod tests {
     #[test]
     fn to_char_matches_postgres() {
         let t = |s: &str| tm(dt::parse_timestamptz(s).expect("ts")).expect("tm");
-        assert_eq!(format_template(&t("2024-07-05 14:03:09.123456+00"), "YYYY-MM-DD HH24:MI:SS.US"), "2024-07-05 14:03:09.123456");
-        assert_eq!(format_template(&t("2024-07-05 14:03:09+00"), "FMDay, FMMonth DDth YYYY HH12:MI AM"), "Friday, July 05th 2024 02:03 PM");
-        assert_eq!(
-            format_template(&t("2024-01-01 00:00:00+00"), "IYYY-IW ID DDD Q WW CC J RM \"lit\""),
-            "2024-01 1 001 1 01 21 2460311 I    lit"
-        );
-        assert_eq!(format_template(&t("2024-02-29 00:00:00+00"), "Dy Mon DD"), "Thu Feb 29");
-        let (d, _) = parse_template("05 Jul 2024", "DD Mon YYYY").expect("parse");
-        assert_eq!((d.year, d.month, d.day), (2024, 7, 5));
-        let (p, _) = parse_template("2024-07-05 2:03:09 PM", "YYYY-MM-DD HH:MI:SS AM").expect("parse");
-        assert_eq!((p.hour, p.minute, p.second), (14, 3, 9));
+        let to_char = |t: &Tm, fmt: &str| format_template(t, fmt).expect("to_char");
+        assert_eq!(to_char(&t("2024-07-05 14:03:09.123456+00"), "YYYY-MM-DD HH24:MI:SS.US"), "2024-07-05 14:03:09.123456");
+        assert_eq!(to_char(&t("2024-07-05 14:03:09+00"), "FMDay, FMMonth DDth YYYY HH12:MI AM"), "Friday, July 05th 2024 02:03 PM");
+        assert_eq!(to_char(&t("2024-01-01 00:00:00+00"), "IYYY-IW ID DDD Q WW CC J RM \"lit\""), "2024-01 1 001 1 01 21 2460311 I    lit");
+        assert_eq!(to_char(&t("2024-02-29 00:00:00+00"), "Dy Mon DD"), "Thu Feb 29");
     }
 
     #[test]

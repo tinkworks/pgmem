@@ -9,6 +9,8 @@
 //! lowerings: `EXTRACT(f FROM x)` is `extract('f', x)`, `POSITION(a IN b)` is `position(a, b)`,
 //! `SUBSTRING(x FROM a FOR b)` is `substring(x, a, b)`, `TRIM(BOTH c FROM x)` is `btrim(x, c)`.
 
+use std::borrow::Cow;
+
 /// The builtin aggregate functions, by name (the binder's `aggregate_kind` is checked against
 /// this list in `pgmem-exec`): what a lowering needs to tell a column inside an aggregate call
 /// from one outside it.
@@ -68,8 +70,33 @@ pub fn is_aggregate_function(name: &str) -> bool {
     AGGREGATE_FUNCTIONS.contains(&name)
 }
 
+/// Whether pgmem added the schema to a name written without one, so that the stored expression keeps
+/// its meaning. Errors show the name as written, and `Debug`, which error positions are found by,
+/// is that of the written node. Two nodes are equal however their names were written.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SchemaAdded(pub bool);
+
+impl PartialEq for SchemaAdded {
+    fn eq(&self, _: &SchemaAdded) -> bool {
+        true
+    }
+}
+
+impl Eq for SchemaAdded {}
+
+/// The OID of the user function a stored call means, once an overload added later could take the call
+/// over. It says nothing new about the call: calls that differ only here are equal.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FunctionPin(pub Option<u32>);
+
+impl PartialEq for FunctionPin {
+    fn eq(&self, _: &FunctionPin) -> bool {
+        true
+    }
+}
+
 /// A possibly schema-qualified name (`public.users` → `["public", "users"]`).
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
+#[derive(Clone, PartialEq, Eq, Hash, Default)]
 pub struct ObjectName(pub Vec<String>);
 
 impl ObjectName {
@@ -86,10 +113,67 @@ impl ObjectName {
     pub fn schema(&self) -> Option<&str> {
         if self.0.len() >= 2 { Some(self.0[self.0.len() - 2].as_str()) } else { None }
     }
+
+    /// The relation `oid` in a stored query, written `name` there. PostgreSQL stores the OID: the name in
+    /// the query stays what it was, and is what columns are qualified with, whatever the relation is called
+    /// or in which schema it is later. So it is with its columns: `columns` has what the query calls each of
+    /// them, by attribute number, and an empty string for one it cannot name (a dropped one).
+    pub fn stored_relation(oid: u32, name: &str, columns: Vec<String>) -> ObjectName {
+        let mut parts = columns;
+        parts.extend([format!("{STORED_RELATION}{oid}"), name.to_owned()]);
+        ObjectName(parts)
+    }
+
+    /// This [`stored_relation`](ObjectName::stored_relation) as the target of a statement whose column lists
+    /// (`INSERT INTO t (a)`, `SET a = 1`) have the names the columns have now. Its expressions still have those
+    /// it was stored with.
+    #[must_use]
+    pub fn with_current_lists(mut self) -> ObjectName {
+        if let Some(oid) = self.relation_oid() {
+            let at = self.0.len() - 2;
+            self.0[at] = format!("{CURRENT_LISTS}{oid}");
+        }
+        self
+    }
+
+    /// The relation this is the [`stored_relation`](ObjectName::stored_relation) name of.
+    pub fn relation_oid(&self) -> Option<u32> {
+        self.schema()?.strip_prefix([STORED_RELATION, CURRENT_LISTS])?.parse().ok()
+    }
+
+    /// What the expressions of the query this [`stored_relation`](ObjectName::stored_relation) is in call its
+    /// columns.
+    pub fn stored_columns(&self) -> Option<&[String]> {
+        self.relation_oid()?;
+        self.0.split_last_chunk::<2>().map(|(columns, _)| columns).filter(|c| !c.is_empty())
+    }
+
+    /// What the column lists of a statement with this target call its columns, if not what they are called now.
+    pub fn listed_columns(&self) -> Option<&[String]> {
+        self.stored_columns().filter(|_| self.schema().is_some_and(|s| s.starts_with(STORED_RELATION)))
+    }
+}
+
+/// What the OID in a [`ObjectName::stored_relation`] follows. Only a quoted name with this control character
+/// could be taken for one, and privileges are checked on the relation either way.
+const STORED_RELATION: char = '\u{1}';
+
+/// The same for [`ObjectName::with_current_lists`].
+const CURRENT_LISTS: char = '\u{2}';
+
+/// Without the columns of a stored relation: they are not names that what holds it uses.
+impl std::fmt::Debug for ObjectName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let columns = self.stored_columns().map_or(0, <[String]>::len);
+        f.debug_tuple("ObjectName").field(&&self.0[columns..]).finish()
+    }
 }
 
 impl std::fmt::Display for ObjectName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.relation_oid().is_some() {
+            return f.write_str(self.base());
+        }
         f.write_str(&self.0.join("."))
     }
 }
@@ -219,6 +303,9 @@ pub enum Statement {
         tag: String,
         tables: Vec<ObjectName>,
         in_block_ok: bool,
+        /// `VACUUM (FULL)`, and `ANALYZE` alone or as an option of `VACUUM`.
+        full: bool,
+        analyze: bool,
     },
     /// `COPY table [(columns)] | (query) {FROM | TO} {STDIN | STDOUT | 'file' | PROGRAM 'cmd'}
     /// [WITH] (options) [WHERE condition]`.
@@ -460,6 +547,17 @@ pub enum Statement {
 /// Expanded GROUPING SETS: each set lists indexes into `Select::group_by`.
 pub type GroupingSets = Vec<Vec<usize>>;
 
+/// An item of a GROUP BY list with grouping sets, as it was written. The keys are indexes into
+/// `Select::group_by`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GroupItem {
+    /// An expression, a parenthesized list of them, or `()`.
+    Keys(Vec<usize>),
+    Rollup(Vec<GroupItem>),
+    Cube(Vec<GroupItem>),
+    Sets(Vec<GroupItem>),
+}
+
 /// `PREPARE`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Prepare {
@@ -571,13 +669,27 @@ pub enum CommentTarget {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TransactionStmt {
-    Begin { isolation: Option<IsolationLevel>, read_only: Option<bool> },
-    Commit { chain: bool },
-    Rollback { chain: bool },
+    Begin(TransactionModes),
+    Commit {
+        chain: bool,
+    },
+    Rollback {
+        chain: bool,
+    },
     Savepoint(String),
     Release(String),
     RollbackTo(String),
-    SetTransaction { isolation: Option<IsolationLevel>, read_only: Option<bool> },
+    SetTransaction(TransactionModes),
+    /// `SET SESSION CHARACTERISTICS AS TRANSACTION`: the defaults of later transactions.
+    SetSessionCharacteristics(TransactionModes),
+}
+
+/// The transaction modes a statement names; the last one of a kind counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TransactionModes {
+    pub isolation: Option<IsolationLevel>,
+    pub read_only: Option<bool>,
+    pub deferrable: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -586,6 +698,18 @@ pub enum IsolationLevel {
     ReadCommitted,
     RepeatableRead,
     Serializable,
+}
+
+impl IsolationLevel {
+    /// As `SHOW transaction_isolation` prints it.
+    pub fn name(self) -> &'static str {
+        match self {
+            IsolationLevel::ReadUncommitted => "read uncommitted",
+            IsolationLevel::ReadCommitted => "read committed",
+            IsolationLevel::RepeatableRead => "repeatable read",
+            IsolationLevel::Serializable => "serializable",
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -675,6 +799,8 @@ pub struct Select {
     /// `GROUPING SETS` / `ROLLUP` / `CUBE`, expanded: each set lists the `group_by`
     /// expressions it groups by (None for a plain GROUP BY).
     pub grouping_sets: Option<GroupingSets>,
+    /// The GROUP BY list `grouping_sets` was expanded from (empty for a plain GROUP BY).
+    pub group_items: Vec<GroupItem>,
     pub having: Option<Expr>,
     pub windows: Vec<NamedWindow>,
 }
@@ -717,6 +843,8 @@ pub enum TableRef {
         alias: Option<TableAlias>,
         /// `ONLY name`: the table without its inheritance children.
         only: bool,
+        /// `TABLESAMPLE` (kept for view definitions: every row is read).
+        sample: Option<Box<TableSample>>,
     },
     Subquery {
         query: Box<Query>,
@@ -729,6 +857,8 @@ pub enum TableRef {
         alias: Option<TableAlias>,
         lateral: bool,
         with_ordinality: bool,
+        /// In a stored query, what it calls the columns of a function with a composite result.
+        columns: Option<ItemColumns>,
     },
     Join {
         left: Box<TableRef>,
@@ -740,6 +870,33 @@ pub enum TableRef {
         /// `(a JOIN b) AS j(x, y)`: hides the inner table names behind one alias.
         alias: Option<TableAlias>,
     },
+}
+
+/// What a stored query calls the columns of a function in FROM with a composite result. PostgreSQL stores the numbers
+/// of the attributes: one that is renamed is still found, and one added later is not taken for another of its name.
+#[derive(Clone, PartialEq)]
+pub struct ItemColumns {
+    /// The OID of the composite or row type.
+    pub ty: u32,
+    /// The attributes, by the number that tells each from every other one its type has or had.
+    pub attributes: Vec<(u32, String)>,
+    /// The column that `WITH ORDINALITY` adds.
+    pub ordinality: Option<String>,
+}
+
+/// Without the names: what holds it does not use them, as in [`ObjectName::stored_relation`].
+impl std::fmt::Debug for ItemColumns {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ItemColumns").field("ty", &self.ty).finish_non_exhaustive()
+    }
+}
+
+/// `TABLESAMPLE method (percent) [REPEATABLE (seed)]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TableSample {
+    pub method: String,
+    pub percent: Expr,
+    pub repeatable: Option<Expr>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -763,6 +920,8 @@ pub enum JoinConstraint {
 pub struct OrderByExpr {
     pub expr: Expr,
     pub desc: bool,
+    /// `USING operator`, when it is not the `<` or `>` that `desc` stands for (`~<~`).
+    pub using: Option<String>,
     /// `None` = default (NULLS LAST for ASC, NULLS FIRST for DESC).
     pub nulls_first: Option<bool>,
 }
@@ -831,7 +990,7 @@ pub enum Literal {
     String(String),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TypeName {
     /// Lower-cased base type name as written (`int4`, `varchar`, `double precision`, ...).
     pub name: String,
@@ -841,11 +1000,24 @@ pub struct TypeName {
     pub array_dims: usize,
     /// The schema of a qualified type name (`app.mood`, `pg_catalog.int4`).
     pub schema: Option<String>,
+    pub schema_added: SchemaAdded,
+}
+
+impl std::fmt::Debug for TypeName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let TypeName { name, modifiers, array_dims, schema, schema_added } = self;
+        f.debug_struct("TypeName")
+            .field("name", name)
+            .field("modifiers", modifiers)
+            .field("array_dims", array_dims)
+            .field("schema", if schema_added.0 { &None::<String> } else { schema })
+            .finish()
+    }
 }
 
 impl TypeName {
     pub fn simple(name: impl Into<String>) -> TypeName {
-        TypeName { name: name.into(), modifiers: Vec::new(), array_dims: 0, schema: None }
+        TypeName { name: name.into(), modifiers: Vec::new(), array_dims: 0, schema: None, schema_added: SchemaAdded(false) }
     }
 
     /// `pg_attribute.attndims` of a column declared with this type.
@@ -859,13 +1031,27 @@ pub enum Leaf<'a> {
     Type(&'a mut TypeName),
     /// A string constant's text (of a [`Literal::String`] or an [`Expr::TypedString`]).
     String(&'a mut String),
+    /// The field name of an [`Expr::FieldAccess`], before the leaves of the expression it is of.
+    Field(&'a mut String),
+    /// The last part of a qualified column reference: `p.a` may be field `a` of a function's parameter `p`.
+    ColumnName(&'a mut String),
+    /// The items of a `ROW(...)` cast to a type, before their leaves.
+    Row(&'a mut TypeName, &'a mut Vec<Expr>),
+    /// A SET target below a column (`c.x` in `SET c.x = 1`), before the leaves of its value. The
+    /// fields after a subscript are strings among those ([`STORE_FUNCTION`]).
+    SetTarget(&'a mut Vec<String>),
+    /// The select list of a [`Select`] or a RETURNING list, before the leaves of its items.
+    Projection(&'a mut Vec<SelectItem>),
     /// The collation of an [`Expr::Collate`].
     Collation(&'a mut ObjectName),
     /// A relation in FROM: a WITH query when it is a bare name one in scope has (see [`Leaf::Cte`]).
     Relation(&'a mut ObjectName),
     /// The table a data-modifying statement writes, never a WITH query.
     Target(&'a mut ObjectName),
-    Function(&'a mut ObjectName),
+    /// The function a call names, and whether its schema was added to the name.
+    Function(&'a mut ObjectName, &'a mut SchemaAdded, &'a mut FunctionPin),
+    /// A function in FROM, its alias and what a stored query calls its columns, before the leaves of the call.
+    FromFunction(&'a FunctionCall, &'a mut Option<TableAlias>, &'a mut Option<ItemColumns>),
     /// The schema and table a column reference (`s.t.c`) or `s.t.*` is qualified with.
     ColumnTable(&'a mut [String]),
     /// From here on this WITH query is in scope.
@@ -972,10 +1158,13 @@ pub enum Expr {
     Array(Vec<Expr>),
     /// `ARRAY(SELECT ...)`.
     ArraySubquery(Box<Query>),
-    /// `expr[index]` (1-based) or `expr[lower:upper]`.
+    /// `expr[index]` (1-based) or `expr[lower:upper]`. `x[1][2]` nests, as one subscripting of `x`.
     Subscript {
         expr: Box<Expr>,
         index: Subscript,
+        /// `expr` is subscripted itself, in parentheses: `(x[1:2])[1]` reads the slice's first
+        /// element, `x[1:2][1]` slices two dimensions.
+        nested: bool,
     },
     /// `ROW(a, b)` / `(a, b)`.
     Row(Vec<Expr>),
@@ -1040,9 +1229,11 @@ impl UnaryOp {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct FunctionCall {
     pub name: ObjectName,
+    pub schema_added: SchemaAdded,
+    pub pin: FunctionPin,
     pub args: Vec<Expr>,
     /// `count(*)`.
     pub star: bool,
@@ -1055,42 +1246,60 @@ pub struct FunctionCall {
     pub within_group: Vec<OrderByExpr>,
     /// `VARIADIC` on the last argument.
     pub variadic: bool,
-    pub called: CalledFunctions,
+    pub form: CallForm,
 }
 
-/// The user functions a call in a stored expression stands for, by OID, as resolved when it was
-/// stored. It says nothing new about the call: calls that differ only here are equal and print the
-/// same.
-#[derive(Clone, Default)]
-pub struct CalledFunctions(Option<std::sync::Arc<[u32]>>);
-
-impl CalledFunctions {
-    /// `None` when they were not recorded; empty for a call of a builtin.
-    pub fn recorded(&self) -> Option<&[u32]> {
-        self.0.as_deref()
-    }
-
-    pub fn record(&mut self, functions: &[u32]) {
-        self.0 = Some(functions.into());
-    }
+/// How a call was written, for printing it back.
+#[derive(Clone, Debug, Default)]
+pub enum CallForm {
+    /// `name(args)`.
+    #[default]
+    Call,
+    /// The syntax SQL has for the function: `TRIM(LEADING 'x' FROM s)`, `SUBSTRING(s FROM 2)`.
+    SqlSyntax,
+    /// `name(1, days => 2)`: the arguments as written, each by its index in
+    /// [`FunctionCall::args`], which has the defaults of the others too.
+    Named(std::sync::Arc<[(usize, Option<String>)]>),
 }
 
-impl PartialEq for CalledFunctions {
-    fn eq(&self, _: &CalledFunctions) -> bool {
+/// Two calls are the same however they are written (PostgreSQL's `equal` skips `CoercionForm`):
+/// `GROUP BY substring(s, 1, 2)` covers `SUBSTRING(s FROM 1 FOR 2)`.
+impl PartialEq for CallForm {
+    fn eq(&self, _: &CallForm) -> bool {
         true
     }
 }
 
-impl std::fmt::Debug for CalledFunctions {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("_")
+impl std::fmt::Debug for FunctionCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let FunctionCall { name: _, schema_added: _, pin: _, args, star, distinct, order_by, filter, over, within_group, variadic, form } =
+            self;
+        f.debug_struct("FunctionCall")
+            .field("name", &self.written_name())
+            .field("args", args)
+            .field("star", star)
+            .field("distinct", distinct)
+            .field("order_by", order_by)
+            .field("filter", filter)
+            .field("over", over)
+            .field("within_group", within_group)
+            .field("variadic", variadic)
+            .field("form", form)
+            .finish()
     }
 }
 
 impl FunctionCall {
+    /// The name as the statement has it, for messages.
+    pub fn written_name(&self) -> Cow<'_, ObjectName> {
+        if self.schema_added.0 { Cow::Owned(ObjectName::simple(self.name.base())) } else { Cow::Borrowed(&self.name) }
+    }
+
     pub fn new(name: &str, args: Vec<Expr>) -> FunctionCall {
         FunctionCall {
             name: ObjectName::simple(name),
+            schema_added: SchemaAdded(false),
+            pin: FunctionPin(None),
             args,
             star: false,
             distinct: false,
@@ -1099,7 +1308,7 @@ impl FunctionCall {
             over: None,
             within_group: Vec::new(),
             variadic: false,
-            called: CalledFunctions::default(),
+            form: CallForm::Call,
         }
     }
 }
@@ -1206,6 +1415,9 @@ pub struct Assignment {
     /// by composite field names (`SET addr.zip = ...` is `["addr", "zip"]`).
     pub columns: Vec<Vec<String>>,
     pub value: Expr,
+    /// `SET (a) = value`: one target in parentheses, whose value must be a sub-SELECT or a row of one
+    /// (the parser makes `SET a = x` of `SET (a) = ROW(x)`). Never set for several targets.
+    pub parenthesized: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1309,6 +1521,8 @@ pub struct CreateTableOptions {
     pub partition_by: Option<PartitionSpec>,
     /// `PARTITION OF parent FOR VALUES ... | DEFAULT`.
     pub partition_of: Option<(ObjectName, PartitionBoundSpec)>,
+    /// `OF composite_type`: a typed table, whose `columns` are only options of the type's.
+    pub of_type: Option<TypeName>,
     /// `WITH (storage_parameter [= value], ...)`.
     pub reloptions: Vec<RelOption>,
     /// `INHERITS (parent, ...)`.
@@ -1357,6 +1571,7 @@ impl Default for CreateTableOptions {
             column_names: Vec::new(),
             partition_by: None,
             partition_of: None,
+            of_type: None,
             reloptions: Vec::new(),
             inherits: Vec::new(),
         }
@@ -1532,6 +1747,7 @@ pub enum TableConstraintKind {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CreateView {
     pub name: ObjectName,
+    pub temporary: bool,
     pub or_replace: bool,
     pub columns: Vec<String>,
     pub query: Box<Query>,
@@ -1571,6 +1787,7 @@ pub struct CreateIndex {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CreateSequence {
     pub name: ObjectName,
+    pub temporary: bool,
     pub if_not_exists: bool,
     pub options: SequenceOptions,
 }
@@ -1728,6 +1945,14 @@ pub enum StandardBody {
     Atomic(String),
 }
 
+impl StandardBody {
+    pub fn text(&self) -> &str {
+        match self {
+            StandardBody::Return(text) | StandardBody::Atomic(text) => text,
+        }
+    }
+}
+
 /// A `SET name {TO | =} value | FROM CURRENT | DEFAULT` / `RESET name | ALL` function option.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FunctionConfig {
@@ -1787,6 +2012,24 @@ pub struct CreateTrigger {
     pub when: Option<String>,
     pub function: ObjectName,
     pub args: Vec<String>,
+    /// `CREATE CONSTRAINT TRIGGER`.
+    pub constraint: bool,
+    /// `FROM table` of a constraint trigger.
+    pub constraint_from: Option<ObjectName>,
+    /// A constraint trigger's `DEFERRABLE` (implied by `INITIALLY DEFERRED`).
+    pub deferrable: bool,
+    pub initially_deferred: bool,
+    /// The `REFERENCING` clause's entries, in order.
+    pub transitions: Vec<TriggerTransition>,
+}
+
+/// One `{OLD | NEW} {TABLE | ROW} [AS] name` entry of a trigger's `REFERENCING` clause.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TriggerTransition {
+    pub is_new: bool,
+    /// False for the unsupported `ROW` form.
+    pub is_table: bool,
+    pub name: String,
 }
 
 /// A role a policy applies to: `PUBLIC`, `CURRENT_USER` / `CURRENT_ROLE`, `SESSION_USER` or a
@@ -2004,6 +2247,8 @@ pub enum AlterTableAction {
     Inherit(ObjectName),
     /// `NO INHERIT parent`.
     NoInherit(ObjectName),
+    /// `OF composite_type`, or `NOT OF`.
+    OfType(Option<TypeName>),
     /// `SET (storage_parameter, ...)` / `RESET (storage_parameter, ...)` among other actions.
     RelOptions {
         reset: bool,
@@ -2219,23 +2464,23 @@ pub enum AlterTypeAction {
     RenameAttribute {
         from: String,
         to: String,
+        cascade: bool,
     },
     /// `OWNER TO`, `SET SCHEMA public`: accepted without effect.
     NoOp,
 }
 
 /// One `ALTER TYPE ... {ADD | DROP | ALTER} ATTRIBUTE` action of a composite type. A trailing
-/// `RESTRICT` / `CASCADE` is parsed for all of them but only matters to `DROP` (CASCADE also
-/// drops the objects using the attribute); pgmem has no typed tables, the other thing it
-/// would extend to.
+/// `CASCADE` changes the typed tables of the type too, and lets `DROP` take the objects using the
+/// attribute along.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TypeAttributeAction {
     /// `ADD ATTRIBUTE name type [COLLATE collation]`.
-    Add { name: String, ty: TypeName, collation: Option<ObjectName> },
+    Add { name: String, ty: TypeName, collation: Option<ObjectName>, cascade: bool },
     /// `DROP ATTRIBUTE [IF EXISTS] name [CASCADE]`.
     Drop { name: String, if_exists: bool, cascade: bool },
     /// `ALTER ATTRIBUTE name [SET DATA] TYPE type [COLLATE collation]`.
-    AlterType { name: String, ty: TypeName, collation: Option<ObjectName> },
+    AlterType { name: String, ty: TypeName, collation: Option<ObjectName>, cascade: bool },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2420,7 +2665,7 @@ impl Expr {
                 }
             }
             Expr::Array(items) | Expr::Row(items) => each(items, f),
-            Expr::Subscript { expr, index } => {
+            Expr::Subscript { expr, index, .. } => {
                 expr.walk(f);
                 match index {
                     Subscript::Index(i) => i.walk(f),
@@ -2505,7 +2750,7 @@ impl Expr {
                 }
             }
             Expr::Array(items) | Expr::Row(items) => each(items, f),
-            Expr::Subscript { expr, index } => {
+            Expr::Subscript { expr, index, .. } => {
                 expr.walk_mut(f);
                 match index {
                     Subscript::Index(i) => i.walk_mut(f),
@@ -2551,10 +2796,13 @@ impl Expr {
         match self {
             Expr::Literal(Literal::String(s)) => f(Leaf::String(s)),
             Expr::Column(parts) => {
-                if let [table @ .., _] = parts.as_mut_slice()
-                    && table.len() == 2
+                if let [table @ .., name] = parts.as_mut_slice()
+                    && !table.is_empty()
                 {
-                    f(Leaf::ColumnTable(table));
+                    if table.len() == 2 {
+                        f(Leaf::ColumnTable(table));
+                    }
+                    f(Leaf::ColumnName(name));
                 }
             }
             Expr::Literal(_) | Expr::Param(_) | Expr::Default => {}
@@ -2564,17 +2812,20 @@ impl Expr {
             }
             Expr::Cast { expr, ty } => {
                 f(Leaf::Type(ty));
+                if let Expr::Row(items) = &mut **expr {
+                    f(Leaf::Row(ty, items));
+                }
                 expr.walk_leaves_mut(f);
             }
             Expr::Collate { expr, collation } => {
                 f(Leaf::Collation(collation));
                 expr.walk_leaves_mut(f);
             }
-            Expr::Unary { expr, .. }
-            | Expr::Not(expr)
-            | Expr::IsNull { expr, .. }
-            | Expr::IsBool { expr, .. }
-            | Expr::FieldAccess { expr, .. } => expr.walk_leaves_mut(f),
+            Expr::Unary { expr, .. } | Expr::Not(expr) | Expr::IsNull { expr, .. } | Expr::IsBool { expr, .. } => expr.walk_leaves_mut(f),
+            Expr::FieldAccess { expr, field } => {
+                f(Leaf::Field(field));
+                expr.walk_leaves_mut(f);
+            }
             Expr::Binary { left, right, .. }
             | Expr::And(left, right)
             | Expr::Or(left, right)
@@ -2628,7 +2879,7 @@ impl Expr {
             }
             Expr::Function(call) => call.walk_leaves_mut(f),
             Expr::Array(items) | Expr::Row(items) => items.iter_mut().for_each(|e| e.walk_leaves_mut(f)),
-            Expr::Subscript { expr, index } => {
+            Expr::Subscript { expr, index, .. } => {
                 expr.walk_leaves_mut(f);
                 match index {
                     Subscript::Index(i) => i.walk_leaves_mut(f),
@@ -2648,7 +2899,7 @@ impl Expr {
 
 impl FunctionCall {
     fn walk_leaves_mut(&mut self, f: &mut dyn FnMut(Leaf)) {
-        f(Leaf::Function(&mut self.name));
+        f(Leaf::Function(&mut self.name, &mut self.schema_added, &mut self.pin));
         self.args.iter_mut().for_each(|e| e.walk_leaves_mut(f));
         self.order_by.iter_mut().for_each(|o| o.expr.walk_leaves_mut(f));
         if let Some(filter) = &mut self.filter {
@@ -2690,10 +2941,14 @@ impl TableAlias {
 impl TableRef {
     fn walk_leaves_mut(&mut self, f: &mut dyn FnMut(Leaf)) {
         match self {
-            TableRef::Table { name, alias, .. } => {
+            TableRef::Table { name, alias, sample, .. } => {
                 f(Leaf::Relation(name));
                 if let Some(a) = alias {
                     a.walk_leaves_mut(f);
+                }
+                if let Some(s) = sample {
+                    s.percent.walk_leaves_mut(f);
+                    s.repeatable.iter_mut().for_each(|e| e.walk_leaves_mut(f));
                 }
             }
             TableRef::Subquery { query, alias, .. } => {
@@ -2702,7 +2957,8 @@ impl TableRef {
                     a.walk_leaves_mut(f);
                 }
             }
-            TableRef::Function { call, alias, .. } => {
+            TableRef::Function { call, alias, columns, .. } => {
+                f(Leaf::FromFunction(call, alias, columns));
                 call.walk_leaves_mut(f);
                 if let Some(a) = alias {
                     a.walk_leaves_mut(f);
@@ -2748,10 +3004,16 @@ impl With {
 }
 
 impl Select {
+    /// Whether there is a GROUP BY clause. `GROUP BY ()` has no keys, only a set.
+    pub fn has_group_by(&self) -> bool {
+        !self.group_by.is_empty() || self.grouping_sets.is_some()
+    }
+
     fn walk_leaves_mut(&mut self, f: &mut dyn FnMut(Leaf)) {
         if let Distinct::On(exprs) = &mut self.distinct {
             exprs.iter_mut().for_each(|e| e.walk_leaves_mut(f));
         }
+        f(Leaf::Projection(&mut self.projection));
         self.projection.iter_mut().for_each(|item| item.walk_leaves_mut(f));
         self.from.iter_mut().for_each(|r| r.walk_leaves_mut(f));
         if let Some(e) = &mut self.selection {
@@ -2814,10 +3076,14 @@ impl SetExpr {
 }
 
 fn assignments_walk_leaves_mut(sets: &mut [Assignment], f: &mut dyn FnMut(Leaf)) {
-    sets.iter_mut().for_each(|a| a.value.walk_leaves_mut(f));
+    for a in sets {
+        a.columns.iter_mut().filter(|path| path.len() > 1).for_each(|path| f(Leaf::SetTarget(path)));
+        a.value.walk_leaves_mut(f);
+    }
 }
 
-fn returning_walk_leaves_mut(items: &mut [SelectItem], f: &mut dyn FnMut(Leaf)) {
+fn returning_walk_leaves_mut(items: &mut Vec<SelectItem>, f: &mut dyn FnMut(Leaf)) {
+    f(Leaf::Projection(items));
     items.iter_mut().for_each(|i| i.walk_leaves_mut(f));
 }
 
@@ -2882,7 +3148,7 @@ fn insert_walk_leaves_mut(ins: &mut Insert, f: &mut dyn FnMut(Leaf)) {
     if let Some(oc) = &mut ins.on_conflict {
         on_conflict_walk_leaves_mut(oc, f);
     }
-    ins.returning.iter_mut().for_each(|i| i.walk_leaves_mut(f));
+    returning_walk_leaves_mut(&mut ins.returning, f);
     end_with(ins.with.as_ref(), f);
 }
 
@@ -2957,6 +3223,9 @@ fn create_table_walk_leaves_mut(ct: &mut CreateTable, f: &mut dyn FnMut(Leaf)) {
     }
     if let Some(part) = &mut ct.options.partition_by {
         part.keys.iter_mut().for_each(|e| e.walk_leaves_mut(f));
+    }
+    if let Some(ty) = &mut ct.options.of_type {
+        f(Leaf::Type(ty));
     }
     if let Some((_, bound)) = &mut ct.options.partition_of {
         partition_bound_walk_leaves_mut(bound, f);

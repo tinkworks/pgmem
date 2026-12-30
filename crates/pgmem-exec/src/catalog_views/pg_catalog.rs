@@ -8,8 +8,9 @@ use super::{Def, Spec, boolean, ch, int2, int4, name, oid, rows_of, snapshot, tx
 use crate::eval::EvalCtx;
 use crate::plan::Row;
 use pgmem_catalog::{GrantObject, Oid, PG_CATALOG_NAMESPACE_OID, PG_TOAST_NAMESPACE_OID, PUBLIC_NAMESPACE_OID};
+use pgmem_storage::locks::RelationLock;
 use pgmem_types::{RegKind, SqlResult, Type, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 const PG_TYPE_DATA: &str = include_str!("pg_type.tsv");
@@ -115,6 +116,8 @@ const PG_STAT_ACTIVITY: &str = "datid:oid, datname:name, pid:int4, leader_pid:in
     client_addr:inet, client_hostname:text, client_port:int4, backend_start:timestamptz, xact_start:timestamptz, \
     query_start:timestamptz, state_change:timestamptz, wait_event_type:text, wait_event:text, state:text, backend_xid:xid, \
     backend_xmin:xid, query_id:int8, query:text, backend_type:text";
+const PG_STAT_SSL: &str =
+    "pid:int4, ssl:bool=f, version:text, cipher:text, bits:int4, client_dn:text, client_serial:numeric, issuer_dn:text";
 
 macro_rules! def {
     ($name:literal, $oid:expr, $kind:literal, $spec:expr, $rows:expr) => {
@@ -184,6 +187,7 @@ pub static DEFS: &[Def] = &[
     live!("pg_cursors", 12_077, 'v', PG_CURSORS, pg_cursors),
     live!("pg_locks", 12_073, 'v', PG_LOCKS, pg_locks),
     live!("pg_stat_activity", 12_226, 'v', PG_STAT_ACTIVITY, pg_stat_activity),
+    live!("pg_stat_ssl", 12_253, 'v', PG_STAT_SSL, pg_stat_ssl),
     def!("pg_rules", 12_023, 'v', super::depend::PG_RULES, super::depend::pg_rules),
     def!("pg_policies", 12_018, 'v', super::policies::PG_POLICIES, super::policies::pg_policies),
 ];
@@ -296,7 +300,6 @@ fn pg_db_role_setting(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     Ok(rows_of(PG_DB_ROLE_SETTING, |s| {
         m.catalog
             .db_role_settings()
-            .iter()
             .filter_map(|((db, role), config)| {
                 Some(s.row(vec![
                     ("setdatabase", oid(database_oid(ctx, db)?)),
@@ -333,7 +336,7 @@ fn pg_parameter_acl(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
 
 /// A role's `ALTER ROLE ... SET` entries (`rolconfig`, `useconfig`): NULL when none.
 fn role_config(ctx: &EvalCtx, role: u32) -> Value {
-    let config = ctx.txn.catalog().db_role_setting("", role);
+    let config = ctx.txn.catalog_rows().db_role_setting("", role);
     if config.is_empty() { Value::Null } else { Value::Array(config.iter().cloned().map(Value::Text).collect()) }
 }
 
@@ -401,8 +404,38 @@ impl BuiltinType<'_> {
     pub fn storage(&self) -> char {
         self.field(16).chars().next().unwrap_or('x')
     }
+    pub fn category(&self) -> char {
+        self.field(5).chars().next().unwrap_or('U')
+    }
+    pub fn is_preferred(&self) -> bool {
+        self.field(6) == "t"
+    }
+    pub fn input_function(&self) -> &str {
+        self.field(9)
+    }
+    pub fn output_function(&self) -> &str {
+        self.field(10)
+    }
     pub fn collation(&self) -> u32 {
         self.field(17).parse().unwrap_or(0)
+    }
+    /// Whether it is an array type (`typelem <> 0 AND typlen = -1`).
+    pub fn is_array(&self) -> bool {
+        self.len() == -1 && !matches!(self.field(7), "" | "0")
+    }
+    pub fn name(&self) -> &str {
+        self.field(1)
+    }
+    pub fn array_oid(&self) -> u32 {
+        self.field(8).parse().unwrap_or(0)
+    }
+    /// `typdefault`.
+    pub fn default(&self) -> Option<&str> {
+        Some(self.field(24)).filter(|d| !d.is_empty())
+    }
+    /// The type a domain is over, and the type modifier it gives it.
+    pub fn domain_base(&self) -> Option<(&'static BuiltinType<'static>, i32)> {
+        Some((builtin_type(self.field(22).parse().ok()?)?, self.field(23).parse().unwrap_or(-1)))
     }
 }
 
@@ -546,8 +579,9 @@ fn class_rows(ctx: &EvalCtx, want: impl Fn(u32) -> bool) -> Vec<Row> {
                 t.columns.len(),
                 vec![
                     ("reltype", oid(rowtype_oid(t.oid))),
+                    ("reloftype", oid(t.of_type.unwrap_or(0))),
                     ("relam", oid(if partitioned { 0 } else { 2 })),
-                    ("relfilenode", oid(if partitioned { 0 } else { t.oid })),
+                    ("relfilenode", oid(if partitioned { 0 } else { ctx.txn.filenode(t.oid) })),
                     ("reltoastrelid", oid(toast)),
                     ("relacl", acl(ctx, &m, t.oid)),
                     ("reloptions", crate::reloptions::as_value(&t.reloptions)),
@@ -576,7 +610,7 @@ fn class_rows(ctx: &EvalCtx, want: impl Fn(u32) -> bool) -> Vec<Row> {
                 3,
                 vec![
                     ("relam", oid(2)),
-                    ("relfilenode", oid(toast)),
+                    ("relfilenode", oid(ctx.txn.filenode(toast))),
                     ("relhasindex", boolean(true)),
                     ("relpersistence", ch(persistence)),
                     ("reloptions", crate::reloptions::as_value(&t.toast_reloptions)),
@@ -609,15 +643,16 @@ fn class_rows(ctx: &EvalCtx, want: impl Fn(u32) -> bool) -> Vec<Row> {
             m.namespace(&seq.schema),
             'S',
             3,
-            vec![("relfilenode", oid(seq.oid)), ("relacl", acl(ctx, &m, seq.oid)), temp_persistence(&seq.schema)],
+            vec![("relfilenode", oid(ctx.txn.filenode(seq.oid))), ("relacl", acl(ctx, &m, seq.oid)), temp_persistence(&seq.schema)],
         ));
     }
     for t in m.catalog.types() {
-        if let pgmem_catalog::TypeDefKind::Composite { fields, relid } = &t.kind
+        if let pgmem_catalog::TypeDefKind::Composite { relid, .. } = &t.kind
             && want(*relid)
         {
+            let natts = t.kind.attributes().len();
             let extra = vec![("reltype", oid(t.oid)), temp_persistence(&t.schema)];
-            rows.push(class_row(&s, *relid, &t.name, m.namespace(&t.schema), 'c', fields.len(), extra));
+            rows.push(class_row(&s, *relid, &t.name, m.namespace(&t.schema), 'c', natts, extra));
         }
     }
     for (t, idx) in m.indexes().into_iter().filter(|(_, idx)| want(idx.oid)) {
@@ -632,7 +667,7 @@ fn class_rows(ctx: &EvalCtx, want: impl Fn(u32) -> bool) -> Vec<Row> {
             natts,
             vec![
                 ("relam", oid(crate::opclass::method_oid(&idx.method).unwrap_or(403))),
-                ("relfilenode", oid(if partitioned { 0 } else { idx.oid })),
+                ("relfilenode", oid(if partitioned { 0 } else { ctx.txn.filenode(idx.oid) })),
                 ("relispartition", boolean(m.catalog.index_parent(idx.oid).is_some())),
                 ("relhassubclass", boolean(m.catalog.had_inherit_children(idx.oid))),
                 temp_persistence(&t.schema),
@@ -707,7 +742,7 @@ fn att_row_collated(s: &Spec, relid: u32, a: &Att, own_collation: Option<u32>) -
     ];
     if let Some(c) = column {
         vals.push(("attstattarget", c.stattarget.map_or(Value::Null, Value::Int2)));
-        vals.push(("atthasdef", boolean(!c.dropped && (c.default.is_some() || c.generated.is_some()))));
+        vals.push(("atthasdef", boolean(!c.dropped && (c.written_default().is_some() || c.generated.is_some()))));
         vals.push(("atthasmissing", boolean(!c.missing.is_null())));
         vals.push(("attidentity", ch(model::identity_char(Some(c)))));
         vals.push(("attgenerated", ch(if c.generated.is_some() { c.generated_kind.attgenerated() } else { '\0' })));
@@ -784,10 +819,10 @@ fn attribute_rows(ctx: &EvalCtx, want: impl Fn(u32) -> bool) -> Vec<Row> {
         rows.extend(Model::sequence_atts(seq).iter().map(|a| att_row(&s, seq.oid, a)));
     }
     for t in m.catalog.types() {
-        if let pgmem_catalog::TypeDefKind::Composite { fields, relid } = &t.kind
+        if let pgmem_catalog::TypeDefKind::Composite { relid, .. } = &t.kind
             && want(*relid)
         {
-            for (i, f) in fields.iter().enumerate() {
+            for (i, (f, dropped)) in t.kind.attributes().into_iter().enumerate() {
                 let a = Att {
                     attnum: i + 1,
                     name: f.name.clone(),
@@ -795,7 +830,7 @@ fn attribute_rows(ctx: &EvalCtx, want: impl Fn(u32) -> bool) -> Vec<Row> {
                     typmod: f.typmod,
                     ndims: f.ndims,
                     not_null: false,
-                    dropped: false,
+                    dropped,
                     column: None,
                 };
                 rows.push(att_row_collated(&s, *relid, &a, f.collation));
@@ -817,7 +852,7 @@ fn attribute_rows(ctx: &EvalCtx, want: impl Fn(u32) -> bool) -> Vec<Row> {
 fn pg_type(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let m = snapshot(ctx);
     let s = Spec::parse(PG_TYPE);
-    let default = |b: &BuiltinType| if b.field(24).is_empty() { Value::Null } else { txt(b.field(24)) };
+    let default = |b: &BuiltinType| b.default().map_or(Value::Null, txt);
     let mut rows: Vec<Row> = builtin_types()
         .iter()
         .map(|b| {
@@ -1134,7 +1169,7 @@ fn user_type_rows(s: &Spec, ctx: &EvalCtx, catalog: &pgmem_catalog::Catalog, t: 
                 ("typndims", Value::Int4(*ndims)),
                 ("typcollation", oid(collation)),
                 // `pg_get_expr(typdefaultbin, 0)` deparses under the reading search_path
-                // (pgmem's node trees are their deparsed text, as `pg_attrdef.adbin` is);
+                // (pgmem's node trees are their deparsed text);
                 // `typdefault` is the text stored when the default was set.
                 ("typdefaultbin", default_text.map_or(Value::Null, Value::Text)),
                 ("typdefault", typdefault.clone().map_or(Value::Null, Value::Text)),
@@ -1226,7 +1261,7 @@ fn pg_index(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
 
 /// `pg_statistic_ext`: the extended statistics objects.
 fn pg_statistic_ext(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
-    let cat = ctx.txn.catalog();
+    let cat = ctx.txn.catalog_rows();
     let s = Spec::parse(PG_STATISTIC_EXT);
     let all = roles(ctx);
     Ok(cat
@@ -1270,7 +1305,7 @@ fn pg_cast(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
             ])
         })
         .collect();
-    for c in ctx.txn.catalog().casts() {
+    for c in ctx.txn.catalog_rows().casts() {
         rows.push(s.row(vec![
             ("oid", oid(c.oid)),
             ("castsource", oid(c.source.oid())),
@@ -1363,7 +1398,8 @@ fn pg_constraint(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                 ("conrelid", oid(c.table.oid)),
                 ("conindid", oid(c.conindid)),
                 ("conparentid", oid(c.parent)),
-                ("conkey", int2_array(&c.conkey)),
+                // A CHECK may use no column.
+                ("conkey", if c.conkey.is_empty() { Value::Null } else { int2_array(&c.conkey) }),
             ];
             let (islocal, inhcount, noinherit) = crate::inherit::constraint_flags(m.catalog, c.table.oid, c.oid, c.contype, &c.conkey);
             vals.extend([("conislocal", boolean(islocal)), ("coninhcount", Value::Int2(inhcount)), ("connoinherit", boolean(noinherit))]);
@@ -1392,6 +1428,24 @@ fn pg_constraint(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
         })
         .collect();
     rows.extend(domain_rows);
+    // A constraint trigger is a constraint of its table, named as the trigger was when created.
+    for t in m.catalog.triggers().filter(|t| t.constraint != 0) {
+        let Some(table) = m.catalog.table_by_oid(t.table) else { continue };
+        rows.push(s.row(vec![
+            ("oid", oid(t.constraint)),
+            ("conname", name(&t.constraint_name)),
+            ("connamespace", oid(m.namespace(&table.schema))),
+            ("contype", ch('t')),
+            ("conrelid", oid(table.oid)),
+            ("conindid", oid(0)),
+            ("conislocal", boolean(true)),
+            ("coninhcount", Value::Int2(0)),
+            ("connoinherit", boolean(true)),
+            ("condeferrable", boolean(t.deferrable)),
+            ("condeferred", boolean(t.initially_deferred)),
+            ("convalidated", boolean(true)),
+        ]));
+    }
     Ok(rows)
 }
 
@@ -1401,18 +1455,13 @@ fn pg_attrdef(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let mut rows = Vec::new();
     for t in m.tables() {
         for (i, c) in t.live_columns() {
-            let text = if c.generated.is_some() {
-                crate::deparse::deparse_generated(m.catalog, t, c)
-            } else {
-                crate::deparse::deparse_default(m.catalog, t, c)
-            };
-            let Some(text) = text.ok().flatten() else { continue };
+            let Some(text) = crate::deparse::deparse_column_expr(m.catalog, t, c).ok().flatten() else { continue };
             rows.push(s.row(vec![
                 ("oid", oid(attrdef_oid(t.oid, i + 1))),
                 ("adrelid", oid(t.oid)),
                 ("adnum", int2(i + 1)),
-                // pgmem keeps the deparsed text here; pg_get_expr returns it.
-                ("adbin", txt(text)),
+                // pgmem keeps the deparsed text here, with the column's number; pg_get_expr returns it.
+                ("adbin", txt(crate::deparse::column_expr_tree(i + 1, &text))),
             ]));
         }
     }
@@ -1424,6 +1473,7 @@ fn object_exists(m: &Model, classoid: u32, objoid: u32) -> bool {
         CLASS_CLASS_OID => m.catalog.relation_by_oid(objoid).is_some() || m.catalog.composite_by_relid(objoid).is_some(),
         CONSTRAINT_CLASS_OID => {
             m.constraint_by_oid(objoid).is_some()
+                || m.catalog.triggers().any(|t| t.constraint == objoid)
                 || m.catalog.types().any(|t| domain_constraints(m.catalog, t).iter().any(|c| c.oid == objoid))
         }
         _ => true,
@@ -1537,7 +1587,7 @@ fn pg_event_trigger(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
 
 fn pg_database(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let dbs = ctx.txn.database().database_names();
-    let catalog = ctx.txn.catalog();
+    let catalog = ctx.txn.catalog_rows();
     let owner =
         |db: &str| catalog.database_owner(db).and_then(|o| crate::reg::role_oid(catalog, &ctx.env.user, o)).unwrap_or(SUPERUSER_OID);
     Ok(rows_of(PG_DATABASE, |s| {
@@ -1584,7 +1634,7 @@ fn roles(ctx: &EvalCtx) -> Vec<(u32, String, [bool; 7], i32)> {
         let b = |i: usize| f.get(i).is_some_and(|v| *v == "t");
         out.push((f[0].parse().unwrap_or(0), f[1].to_owned(), [b(2), b(3), b(4), b(5), b(6), b(7), b(8)], -1));
     }
-    for r in ctx.txn.catalog().roles() {
+    for r in ctx.txn.catalog_rows().roles() {
         out.push((
             r.oid,
             r.name.clone(),
@@ -1714,7 +1764,7 @@ fn pg_extension(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
 }
 
 fn pg_available_extensions(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
-    let catalog = ctx.txn.catalog();
+    let catalog = ctx.txn.catalog_rows();
     Ok(rows_of(PG_AVAILABLE_EXTENSIONS, |s| {
         PG_EXTENSIONS_DATA
             .lines()
@@ -1967,11 +2017,25 @@ fn pg_cursors(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
 
 /// Relation and held advisory locks, plus waiter rows for relation, row, unique-key, and advisory waits.
 fn pg_locks(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
+    let catalog = ctx.txn.committed_catalog();
     let relations = ctx.txn.database().relation_locks();
     let held = ctx.txn.database().advisory().held();
     let (waits, advisory_waits) = ctx.txn.database().lock_waits();
     Ok(rows_of(PG_LOCKS, |s| {
         let relation_rows = relations.iter().map(|l| {
+            if let Some((class, mode)) = crate::object_locks::shown(&catalog, l) {
+                return s.row(vec![
+                    ("locktype", txt("object")),
+                    ("database", oid(5)),
+                    ("classid", oid(class)),
+                    ("objid", oid(l.relation)),
+                    ("objsubid", int2(0)),
+                    ("pid", Value::Int4(l.pid)),
+                    ("mode", txt(pgmem_storage::locks::table_mode_name(mode))),
+                    ("granted", boolean(true)),
+                    ("fastpath", boolean(false)),
+                ]);
+            }
             s.row(vec![
                 ("locktype", txt("relation")),
                 ("database", oid(5)),
@@ -2018,6 +2082,22 @@ fn pg_locks(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                     vec![tuple, xid]
                 }
                 pgmem_storage::locks::LockWant::Key { pid, owner } => vec![waiting_xid(s, *pid, *owner)],
+                pgmem_storage::locks::LockWant::Relation { pid, table, mode }
+                    if let Some((class, mode)) =
+                        crate::object_locks::shown(&catalog, &RelationLock { relation: *table, pid: *pid, mode: *mode }) =>
+                {
+                    vec![s.row(vec![
+                        ("locktype", txt("object")),
+                        ("database", oid(5)),
+                        ("classid", oid(class)),
+                        ("objid", oid(*table)),
+                        ("objsubid", int2(0)),
+                        ("pid", Value::Int4(*pid)),
+                        ("mode", txt(pgmem_storage::locks::table_mode_name(mode))),
+                        ("granted", boolean(false)),
+                        ("fastpath", boolean(false)),
+                    ])]
+                }
                 pgmem_storage::locks::LockWant::Relation { pid, table, mode } => vec![s.row(vec![
                     ("locktype", txt("relation")),
                     ("database", oid(5)),
@@ -2074,7 +2154,7 @@ fn pg_stat_activity(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
         }
     }
     waits.extend(advisory_waits.iter().map(|w| (w.pid, "advisory")));
-    let catalog = ctx.txn.catalog();
+    let catalog = ctx.txn.catalog_rows();
     let datid = database.database_names().into_iter().find(|(_, n, _)| *n == ctx.env.database).map_or(5, |(oid, _, _)| oid);
     Ok(rows_of(PG_STAT_ACTIVITY, |s| {
         database
@@ -2116,6 +2196,18 @@ fn pg_stat_activity(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     }))
 }
 
+/// Every session, none of which uses TLS: pgmem has none. As in `pg_stat_get_activity`, a role sees
+/// the connections of the roles it is a member of, and all with `pg_read_all_stats`.
+fn pg_stat_ssl(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
+    let catalog = ctx.txn.catalog_rows();
+    let me = crate::roles::current_role(ctx.env);
+    let mine = catalog.roles_of(&me);
+    let all = crate::roles::is_superuser(catalog, ctx.env, &me) || mine.iter().any(|r| r == "pg_read_all_stats");
+    let mut sessions = ctx.txn.database().activity().snapshot();
+    sessions.retain(|a| all || mine.contains(&a.user));
+    Ok(rows_of(PG_STAT_SSL, |s| sessions.iter().map(|a| s.row(vec![("pid", Value::Int4(a.pid))])).collect()))
+}
+
 /// The (source, target) type OIDs of the builtin `pg_cast` row with OID `o`.
 pub fn builtin_cast_by_oid(o: u32) -> Option<(u32, u32)> {
     PG_CAST_DATA.lines().find_map(|l| {
@@ -2125,15 +2217,59 @@ pub fn builtin_cast_by_oid(o: u32) -> Option<(u32, u32)> {
     })
 }
 
+/// OID and `castmethod` of the builtin casts by (source, target) type OID. The deparser looks one
+/// up for every cast it prints, so scanning the text each time is too slow.
+fn builtin_casts() -> &'static HashMap<(u32, u32), (u32, char)> {
+    static CASTS: OnceLock<HashMap<(u32, u32), (u32, char)>> = OnceLock::new();
+    CASTS.get_or_init(|| {
+        PG_CAST_DATA
+            .lines()
+            .filter_map(|l| {
+                let f: Vec<&str> = l.split('\t').collect();
+                let [oid, source, target, _, _, method] = f[..] else { return None };
+                Some(((source.parse().ok()?, target.parse().ok()?), (oid.parse().ok()?, method.chars().next()?)))
+            })
+            .collect()
+    })
+}
+
+/// The `castfunc` of the builtin `pg_cast` row from type OID `source` to `target`: 0 for types that
+/// are stored alike. None without a row, or for one that goes through text (`castmethod = 'i'`).
+pub fn builtin_cast_function(source: u32, target: u32) -> Option<u32> {
+    static FUNCTIONS: OnceLock<HashMap<(u32, u32), u32>> = OnceLock::new();
+    let functions = FUNCTIONS.get_or_init(|| {
+        let row = |l: &str| {
+            let f: Vec<&str> = l.split('\t').collect();
+            let [_, source, target, function, _, "f" | "b"] = f[..] else { return None };
+            Some(((source.parse().ok()?, target.parse().ok()?), function.parse().ok()?))
+        };
+        PG_CAST_DATA.lines().filter_map(row).collect()
+    });
+    functions.get(&(source, target)).copied()
+}
+
+/// Whether pg_catalog casts type OID `source` to `target` implicitly (`castcontext = 'i'`).
+pub fn builtin_implicit_cast(source: u32, target: u32) -> bool {
+    static IMPLICIT: OnceLock<HashSet<(u32, u32)>> = OnceLock::new();
+    let implicit = IMPLICIT.get_or_init(|| {
+        let row = |l: &str| {
+            let f: Vec<&str> = l.split('\t').collect();
+            let [_, source, target, _, "i", _] = f[..] else { return None };
+            Some((source.parse().ok()?, target.parse().ok()?))
+        };
+        PG_CAST_DATA.lines().filter_map(row).collect()
+    });
+    implicit.contains(&(source, target))
+}
+
 /// The builtin `pg_cast` row OID from type OID `source` to `target`.
 pub fn builtin_cast_oid(source: u32, target: u32) -> Option<u32> {
-    PG_CAST_DATA.lines().find_map(|l| {
-        let mut f = l.split('\t');
-        let oid = f.next()?.parse::<u32>().ok()?;
-        let s = f.next()?.parse::<u32>().ok()?;
-        let t = f.next()?.parse::<u32>().ok()?;
-        (s == source && t == target).then_some(oid)
-    })
+    builtin_casts().get(&(source, target)).map(|(oid, _)| *oid)
+}
+
+/// `castmethod` of the builtin cast from type OID `source` to `target`.
+pub fn builtin_cast_method(source: u32, target: u32) -> Option<char> {
+    builtin_casts().get(&(source, target)).map(|(_, method)| *method)
 }
 
 /// Whether Postgres has a builtin `pg_cast` row from type OID `source` to `target`.

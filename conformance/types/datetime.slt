@@ -331,3 +331,19 @@ SELECT timestamp '2024-06-15 13:45:30'::date, timestamp '2024-06-15 13:45:30'::t
 ----
 date:date | time:time | date:date | timestamptz:timestamptz
 2024-06-15 | 13:45:30 | 2024-06-16 | 2024-06-15 00:00:00+00
+
+# What a smaller field carries can overflow the next one.
+statement error 22008 interval out of range
+SELECT justify_days('2147483647 mons 60 days'::interval)
+
+statement error 22008 interval out of range
+SELECT justify_hours('2147483647 days 48 hours'::interval)
+
+statement error 22008 interval out of range
+SELECT justify_interval('2147483647 mons 60 days'::interval)
+
+query
+SELECT justify_interval('35 days 50 hours'::interval), justify_days('-35 days'), justify_hours('-50 hours')
+----
+justify_interval:interval | justify_days:interval | justify_hours:interval
+1 mon 7 days 02:00:00 | -1 mons -5 days | -2 days -02:00:00

@@ -1,14 +1,16 @@
 //! Expression binding.
 
 use super::collate::Collation;
+use super::describe::{Described, Left, whole_row_item};
 use super::{Binder, Clause, Ctx, Level, agg_misuse, resolve_cast_type, resolve_type_name, window_misuse};
-use crate::cast::{CoercionContext, cast_context, cast_value, cast_value_ctx};
+use crate::cast::{CoercionContext, cast_context, cast_operand, cast_value, cast_value_ctx, is_operand_cast};
 use crate::collation::{self, Linguistic};
 use crate::funcs::{self, EQ, common_type, comparison, resolve_binary, resolve_function, resolve_unary};
 use crate::plan::{AggCall, AggKind, Expr, Frame, FrameBound, FrameUnits, SortKey, SubqueryKind, WinCall, WinKind};
+use crate::system_domains::domain_def;
 use pgmem_ir as ir;
 use pgmem_types::usertype::RECORD_OID;
-use pgmem_types::{ErrorRef, Numeric, RegKind, SqlError, SqlResult, Type, Value, code, text};
+use pgmem_types::{ErrorRef, Numeric, RegKind, SqlError, SqlResult, Type, Value, code};
 
 pub type Bound = (Expr, Type);
 
@@ -17,6 +19,25 @@ pub type Bound = (Expr, Type);
 /// the target type, and constants are folded.
 pub fn coerce(b: &Binder, e: Expr, from: &Type, to: &Type, context: CoercionContext) -> SqlResult<Expr> {
     coerce_inner(b, e, from, to, -1, context, true)
+}
+
+/// The coercion of an operand of a comparison as `t` (`funcs::comparison_type`). A `varchar` read as
+/// `text` keeps its value: without a cast around it, a column is still found by its index.
+fn coerce_operand(b: &Binder, e: Expr, from: &Type, t: &Type) -> SqlResult<Expr> {
+    if *from == Type::Unknown {
+        // Composite values are compared as `record`: a `NULL` next to one doesn't have its type.
+        if matches!(t.base(), Type::Composite(_)) && matches!(e, Expr::Const(Value::Null)) {
+            return Ok(e);
+        }
+        return coerce(b, e, from, &funcs::untyped_operand(t), CoercionContext::Implicit);
+    }
+    if from.base() != *t && funcs::untyped_operand(from) == *t {
+        return Ok(e);
+    }
+    if is_operand_cast(from, t) && !matches!(e, Expr::Const(Value::Null)) {
+        return Ok(Expr::Cast { expr: Box::new(e), to: t.base(), typmod: -1, explicit: true, total: true });
+    }
+    coerce(b, e, from, t, CoercionContext::Implicit)
 }
 
 /// Assignment coercion into a column of type `to` with modifier `typmod` (INSERT / UPDATE).
@@ -45,6 +66,10 @@ fn resolved_at_run_time(t: &Type) -> bool {
 /// A `reg*` constant that names nothing fails when the statement is analyzed, whether or not a
 /// row needs it, and the error points at it.
 fn check_reg_constant(b: &Binder, s: &str, to: &Type) -> SqlResult<()> {
+    // As in Postgres, nothing depends on the functions in an array.
+    if matches!(to, Type::Reg(RegKind::Proc | RegKind::Procedure)) {
+        crate::reg::user_functions(to, s, b.catalog).into_iter().for_each(|f| b.note_unnamed_function(f));
+    }
     if b.defer_conversions.get() {
         return Ok(());
     }
@@ -63,6 +88,22 @@ fn check_reg_constant(b: &Binder, s: &str, to: &Type) -> SqlResult<()> {
     }
     .map(|_| ())
     .map_err(|e| e.about(ErrorRef::Literal(s.to_owned())))
+}
+
+/// `variable_coerce_param_hook`: parameter `i`, bound while it had no type, is read as `to`. What was
+/// bound since may have read it as another type.
+fn deduce_param(b: &Binder, i: usize, to: &Type) -> SqlResult<()> {
+    b.set_param_type(i, to);
+    let known = b.param_type(i);
+    if known == *to {
+        return Ok(());
+    }
+    let e = SqlError::new(code::AMBIGUOUS_PARAMETER, format!("inconsistent types deduced for parameter ${}", i + 1)).with_detail(format!(
+        "{} versus {}",
+        known.name(),
+        to.name()
+    ));
+    Err(super::at_expr(e, &ir::Expr::Param(i + 1)))
 }
 
 fn coerce_inner(b: &Binder, mut e: Expr, from: &Type, to: &Type, typmod: i32, context: CoercionContext, explicit: bool) -> SqlResult<Expr> {
@@ -87,6 +128,12 @@ fn coerce_inner(b: &Binder, mut e: Expr, from: &Type, to: &Type, typmod: i32, co
     }
     // Into a domain: convert to its base type, then check its constraints.
     if let Type::Domain(oid) = to {
+        // A parameter's value is one of the domain already: `Session::check_domain_params` (Bind) and
+        // EXECUTE's coercion of its arguments check it.
+        if let (Expr::Param(i), Type::Unknown) = (&e, from) {
+            deduce_param(b, *i, to)?;
+            return Ok(e);
+        }
         return b.coerce_to_domain(e, from, *oid, typmod, context, explicit);
     }
     // Out of a domain: the value already is a value of the base type.
@@ -95,12 +142,19 @@ fn coerce_inner(b: &Binder, mut e: Expr, from: &Type, to: &Type, typmod: i32, co
     }
     // A CREATE CAST conversion takes precedence over the builtin rules.
     if let Some(cast) = crate::usercast::find(b.catalog, from, to, context) {
+        b.note_cast(&cast);
         e = apply_user_cast(e, &cast, to, typmod, context);
+        // A function with a second argument gets the length or precision; after any other conversion it
+        // is applied to the result (`coerce_type_typmod`).
+        if typmod >= 0 && (cast.function.is_none() || cast.function_args < 2) {
+            e = Expr::Cast { expr: Box::new(e), to: to.clone(), typmod, explicit, total: false };
+        }
         return Ok(e);
     }
     if let Type::Composite(oid) = to
         && *from == Type::Record
     {
+        b.note_written(to);
         return b.coerce_record(e, *oid, context, explicit);
     }
     // Any composite is a `record`.
@@ -121,7 +175,7 @@ fn coerce_inner(b: &Binder, mut e: Expr, from: &Type, to: &Type, typmod: i32, co
             return Err(SqlError::cannot_coerce(&from.name(), &to.name()));
         }
         if let (Expr::Param(i), Type::Unknown) = (&e, from) {
-            b.set_param_type(*i, to);
+            deduce_param(b, *i, to)?;
             return Ok(e);
         }
         if let (Expr::Const(Value::Text(s)), Type::Unknown) = (&e, from) {
@@ -133,37 +187,81 @@ fn coerce_inner(b: &Binder, mut e: Expr, from: &Type, to: &Type, typmod: i32, co
     }
     match (&e, from) {
         (Expr::Param(i), Type::Unknown) => {
-            b.set_param_type(*i, to);
+            deduce_param(b, *i, to)?;
             return Ok(if typmod >= 0 { Expr::Cast { expr: Box::new(e), to: to.clone(), typmod, explicit, total: false } } else { e });
         }
         (Expr::Const(Value::Text(s)), Type::Unknown) => {
             // Postgres points at the literal when its input function fails.
             let s = b.constant_text(s, to);
-            let v = text::decode(s, to).map_err(|e| e.about(ErrorRef::Literal(s.to_owned())))?;
-            return convert_const(b, v, to, typmod, explicit);
+            let v = crate::cast::decode(s, to, typmod).map_err(|e| e.about(ErrorRef::Literal(s.to_owned())))?;
+            return Ok(convert_const(v, to, typmod, explicit));
         }
-        (Expr::Const(Value::Null), _) => return Ok(Expr::Const(Value::Null)),
+        (Expr::Const(Value::Null), _) => {
+            if *from == Type::Unknown {
+                b.note_constant_read(to);
+            }
+            return Ok(Expr::Const(Value::Null));
+        }
         _ => {}
     }
     if *from != Type::Unknown && cast_context(from, to).is_none_or(|c| c > context) {
         return Err(SqlError::cannot_coerce(&from.name(), &to.name()));
     }
+    // One that reads a setting (a date's text) is made when the statement runs.
     if let Expr::Const(v) = e {
-        return convert_const(b, v, to, typmod, explicit);
+        if from == to || from.oid() == 0 || crate::catalog_views::cast_immutable(from, to) {
+            return Ok(convert_const(v, to, typmod, explicit));
+        }
+        e = Expr::Const(v);
     }
     let total = typmod < 0 && crate::cast::is_total(from, to);
     Ok(Expr::Cast { expr: Box::new(e), to: to.clone(), typmod, explicit, total })
 }
 
-/// The constant `v` converted now, or by the row that needs it when that fails and the binder
-/// defers conversions.
-fn convert_const(b: &Binder, v: Value, to: &Type, typmod: i32, explicit: bool) -> SqlResult<Expr> {
-    if !b.defer_conversions.get() {
-        return Ok(Expr::Const(cast_value_ctx(v, to, typmod, explicit)?));
+/// `e`, of type `ty` with a length or precision, without that (`applyRelabelType`): the same value, but not
+/// the same expression.
+pub(super) fn without_typmod(e: Expr, ty: &Type) -> Expr {
+    Expr::Cast { expr: Box::new(e), to: ty.clone(), typmod: -1, explicit: true, total: true }
+}
+
+/// What a written cast to `ty` bound to, `e`, or the merged USING column that is this cast of one side's
+/// column: a query grouped by the one may read the other. A cast that only takes the length or precision
+/// away has bound to its operand, which is another expression than the cast.
+fn merged_column(e: Expr, ty: &Type, ctx: &Ctx) -> Expr {
+    let is_cast = |merged: &Expr| match merged {
+        Expr::Col(_) | Expr::Const(_) => false,
+        Expr::Cast { expr, to, typmod: -1, .. } if to == ty && **expr == e => true,
+        _ => *merged == e,
+    };
+    let cols = &ctx.current().scope.cols;
+    if let Some(i) = cols.iter().position(|c| c.ty == *ty && c.merged.as_deref().is_some_and(is_cast)) {
+        return Expr::Col(i);
     }
-    Ok(match cast_value_ctx(v.clone(), to, typmod, explicit) {
+    // Grouping by the cast is not grouping by the column, which another merged column may read.
+    match e {
+        Expr::Col(i) if cols[i].typmod >= 0 && cols.iter().any(|c| c.merged.is_some()) => without_typmod(e, ty),
+        e => e,
+    }
+}
+
+/// The constant `v` converted. A conversion that fails stays in the expression, for the planner to
+/// find ([`crate::fold`]): `100000::smallint` is no error where PostgreSQL only analyzes a statement.
+fn convert_const(v: Value, to: &Type, typmod: i32, explicit: bool) -> Expr {
+    match cast_value_ctx(v.clone(), to, typmod, explicit) {
         Ok(v) => Expr::Const(v),
         Err(_) => Expr::Cast { expr: Box::new(Expr::Const(v)), to: to.clone(), typmod, explicit, total: false },
+    }
+}
+
+/// `e` with the conversions of constants that wait for the statement to run made now.
+pub(super) fn convert_constants(e: Expr) -> SqlResult<Expr> {
+    e.transform(&mut |x| match x {
+        Expr::Cast { expr, to, typmod, explicit, total } if !resolved_at_run_time(&to) && matches!(*expr, Expr::Const(_)) => {
+            let Expr::Const(v) = *expr else { return Ok(Expr::null()) };
+            let cast = if total { cast_operand } else { cast_value_ctx };
+            Ok(Expr::Const(cast(v, &to, typmod, explicit)?))
+        }
+        x => Ok(x),
     })
 }
 
@@ -194,18 +292,28 @@ impl Binder<'_> {
     /// `CoerceToDomain`: the conversion to the domain's base type (with the domain's typmod),
     /// wrapped in a check of its NOT NULL and CHECK constraints.
     fn coerce_to_domain(&self, e: Expr, from: &Type, oid: u32, typmod: i32, context: CoercionContext, explicit: bool) -> SqlResult<Expr> {
-        let def = self.catalog.type_by_oid(oid).filter(|t| t.oid == oid).cloned();
+        let def = domain_def(self.catalog, oid).filter(|t| t.oid == oid).cloned();
         let Some(def) = def else { return Err(SqlError::internal(format!("cache lookup failed for type {oid}"))) };
         let pgmem_catalog::TypeDefKind::Domain { base, typmod: dmod, not_null, checks, .. } = &def.kind else {
             return Err(SqlError::internal(format!("type {} is not a domain", def.name)));
         };
-        let inner = coerce_inner(self, e, from, base, if typmod >= 0 { typmod } else { *dmod }, context, explicit)?;
-        let checks = checks.iter().map(|c| Ok((c.name.clone(), self.bind_domain_check(&c.expr, base)?))).collect::<SqlResult<Vec<_>>>()?;
+        let inner = coerce_inner(self, e, from, base, if typmod >= 0 { typmod } else { *dmod }, context, explicit).map_err(|mut e| {
+            // A row that does not fit the composite type under the domain does not fit the domain.
+            if *from == Type::Record && e.message == SqlError::cannot_coerce("record", &base.name()).message {
+                e.message = SqlError::cannot_coerce("record", &Type::Domain(oid).name()).message;
+            }
+            e
+        })?;
+        let mut checks =
+            checks.iter().map(|c| Ok((c.name.clone(), self.bind_domain_check(&c.expr, base)?))).collect::<SqlResult<Vec<_>>>()?;
+        // `load_domaintype_info` sorts each domain's by name; those of a domain under it run first.
+        checks.sort_by(|(a, _), (b, _)| a.cmp(b));
         Ok(Expr::CoerceToDomain(Box::new(crate::plan::DomainCoercion {
             expr: inner,
-            domain: def.name.clone(),
+            domain: Type::Domain(oid).name(),
             not_null: not_null.is_some(),
             checks,
+            json_default: None,
         })))
     }
 
@@ -220,11 +328,15 @@ impl Binder<'_> {
     fn coerce_record(&self, e: Expr, oid: u32, context: CoercionContext, explicit: bool) -> SqlResult<Expr> {
         let fields = crate::usertypes::composite_fields(oid);
         let target = Type::Composite(oid);
+        let cannot = || SqlError::cannot_coerce("record", &target.name());
+        // The columns of a record that a subquery computes are not known.
+        if matches!(e, Expr::Col(_)) {
+            return Err(cannot());
+        }
         let Expr::Row { fields: items, types, .. } = e else {
             // A record computed at run time is converted when the statement runs.
             return Ok(Expr::Cast { expr: Box::new(e), to: target, typmod: -1, explicit: true, total: false });
         };
-        let cannot = || SqlError::cannot_coerce("record", &target.name());
         if items.len() < fields.len() {
             return Err(cannot().with_detail("Input has too few columns."));
         }
@@ -367,7 +479,12 @@ fn common_of_idx(types: &[Type], what: &str) -> Result<Type, (SqlError, usize)> 
                 .ok_or_else(|| (SqlError::datatype_mismatch(format!("{what} types {} and {} cannot be matched", a.name(), t.name())), i))?,
         };
     }
-    Ok(if acc == Type::Unknown { Type::Text } else { acc })
+    Ok(match acc {
+        Type::Unknown => Type::Text,
+        // A domain stays only if every type is that domain.
+        t if types.contains(&Type::Unknown) => t.base(),
+        t => t,
+    })
 }
 
 fn aggregate_kind(name: &str) -> Option<AggKind> {
@@ -444,7 +561,7 @@ fn aggregate_types(kind: AggKind, name: &str, args: &[Type]) -> SqlResult<(Vec<T
     Ok(match kind {
         AggKind::User => return Err(err()),
         AggKind::CountStar => (vec![], Type::Int8),
-        AggKind::Count => (vec![if first == Type::Unknown { Type::Text } else { first }], Type::Int8),
+        AggKind::Count => (vec![first], Type::Int8),
         AggKind::Sum => {
             let t = numeric_arg(&first);
             let ret = match t {
@@ -472,6 +589,8 @@ fn aggregate_types(kind: AggKind, name: &str, args: &[Type]) -> SqlResult<(Vec<T
                 Type::Unknown => Type::Text,
                 // The reg* types are compared as OIDs.
                 Type::Reg(_) => Type::Oid,
+                // `min(text)`: a varchar has none of its own.
+                t if t.base() == Type::Varchar => Type::Text,
                 t => t,
             };
             // No min/max over these (ranges have btree ordering but no aggregate).
@@ -506,8 +625,12 @@ fn aggregate_types(kind: AggKind, name: &str, args: &[Type]) -> SqlResult<(Vec<T
         }
         AggKind::JsonbObjectAgg | AggKind::JsonbObjectAggStrict | AggKind::JsonObjectAgg | AggKind::JsonObjectAggStrict => {
             let ret = if matches!(kind, AggKind::JsonObjectAgg | AggKind::JsonObjectAggStrict) { Type::Json } else { Type::Jsonb };
-            let v = args.get(1).cloned().unwrap_or(Type::Text);
-            (vec![if first == Type::Unknown { Type::Text } else { first }, if v == Type::Unknown { Type::Text } else { v }], ret)
+            let value = match args.get(1) {
+                // The value of JSON_OBJECTAGG is text when nothing says its type; other arguments get none.
+                Some(Type::Unknown) if name.starts_with("__pgmem_") => Type::Text,
+                v => v.cloned().unwrap_or(Type::Text),
+            };
+            (vec![first, value], ret)
         }
         AggKind::StddevSamp | AggKind::StddevPop | AggKind::VarSamp | AggKind::VarPop => {
             let t = numeric_arg(&first);
@@ -557,6 +680,10 @@ impl Binder<'_> {
         let siblings = self.collation.replace(Collation::None);
         let bound = self.bind_node(e, ctx);
         self.leave_node(e, bound.as_ref().map_or(&Type::Unknown, |(_, t)| t), siblings);
+        self.leave_described(e, bound.as_ref().ok().map(|(b, _)| b));
+        if ctx.current().reads_groups.get() {
+            self.describe_as_group_item(e, &bound, ctx);
+        }
         bound
     }
 
@@ -600,6 +727,7 @@ impl Binder<'_> {
             }
             ir::Expr::TypedString { ty, value } => {
                 let (t, typmod) = resolve_type_name(self.catalog, ty)?;
+                self.described.set(Described::computed(typmod));
                 if resolved_at_run_time(&t) {
                     check_reg_constant(self, self.constant_text(value, &t), &t)?;
                     let e = Expr::Cast {
@@ -611,7 +739,7 @@ impl Binder<'_> {
                     };
                     return Ok((e, t));
                 }
-                let v = cast_value(text::decode(self.constant_text(value, &t), &t)?, &t, typmod)?;
+                let v = cast_value(crate::cast::decode(self.constant_text(value, &t), &t, typmod)?, &t, typmod)?;
                 Ok((Expr::Const(v), t))
             }
             ir::Expr::Unary { op, expr } => {
@@ -655,24 +783,9 @@ impl Binder<'_> {
                     Type::Bool,
                 ))
             }
-            ir::Expr::IsDistinctFrom { left, right, negated } => {
-                let (l, lt) = self.bind_expr(left, ctx)?;
-                let (r, rt) = self.bind_expr(right, ctx)?;
-                let t = funcs::comparison_type(&lt, &rt).ok_or_else(|| funcs::no_operator("=", Some(&lt), &rt))?;
-                let l = coerce(self, l, &lt, &t, CoercionContext::Implicit)?;
-                let r = coerce(self, r, &rt, &t, CoercionContext::Implicit)?;
-                Ok((Expr::IsDistinct { left: Box::new(l), right: Box::new(r), negated: *negated }, Type::Bool))
-            }
+            ir::Expr::IsDistinctFrom { left, right, negated } => self.bind_distinct(left, right, *negated, ctx),
             ir::Expr::Between { expr, low, high, negated, symmetric } => {
-                let ge = ir::Expr::Binary { op: ">=".into(), left: expr.clone(), right: low.clone() };
-                let le = ir::Expr::Binary { op: "<=".into(), left: expr.clone(), right: high.clone() };
-                let mut combined = ir::Expr::And(Box::new(ge), Box::new(le));
-                if *symmetric {
-                    let ge2 = ir::Expr::Binary { op: ">=".into(), left: expr.clone(), right: high.clone() };
-                    let le2 = ir::Expr::Binary { op: "<=".into(), left: expr.clone(), right: low.clone() };
-                    combined = ir::Expr::Or(Box::new(combined), Box::new(ir::Expr::And(Box::new(ge2), Box::new(le2))));
-                }
-                let (b, _) = self.bind_expr(&combined, ctx)?;
+                let b = self.bind_between(expr, low, high, *symmetric, ctx)?;
                 Ok((if *negated { Expr::Not(Box::new(b)) } else { b }, Type::Bool))
             }
             ir::Expr::InList { expr, list, negated } => self.bind_in_list(expr, list, *negated, ctx),
@@ -705,7 +818,7 @@ impl Binder<'_> {
             ir::Expr::Cast { expr, ty } => self.bind_cast(expr, ty, ctx),
             ir::Expr::Function(f) => self.bind_function(f, ctx).map_err(|e| {
                 super::about(e, &[code::UNDEFINED_FUNCTION, code::AMBIGUOUS_FUNCTION, code::GROUPING_ERROR, code::WINDOWING_ERROR], || {
-                    let name = ErrorRef::Function(f.name.0.join("."));
+                    let name = ErrorRef::Function(f.written_name().to_string());
                     match pgmem_types::node_key(f.as_ref()) {
                         Some(key) => ErrorRef::Keyed(Box::new(name), key),
                         None => name,
@@ -717,25 +830,36 @@ impl Binder<'_> {
                     return Err(SqlError::new(code::INDETERMINATE_DATATYPE, "cannot determine type of empty array")
                         .with_hint("Explicitly cast to the desired type, for example ARRAY[]::integer[]."));
                 }
-                let bound = items.iter().map(|i| self.bind_expr(i, ctx)).collect::<SqlResult<Vec<_>>>()?;
+                let (bound, parts) = self.bind_parts(items, ctx)?;
                 let types: Vec<Type> = bound.iter().map(|(_, t)| t.clone()).collect();
                 let t = common_of_exprs(&types, "ARRAY", super::expr_ref(e), &items.iter().collect::<Vec<_>>())?;
                 let items =
                     bound.into_iter().map(|(e, et)| coerce(self, e, &et, &t, CoercionContext::Implicit)).collect::<SqlResult<Vec<_>>>()?;
+                self.described.set(Described::common(&t, types.iter().zip(parts)));
                 // ARRAY[ARRAY[...], ...] builds a multidimensional array of the same type.
                 let ty = if matches!(t, Type::Array(_)) { t } else { Type::array_of(t) };
                 Ok((fold(Expr::Array(items)), ty))
             }
             ir::Expr::Subscript { .. } => self.bind_subscripts(e, ctx),
             ir::Expr::Row(items) => {
-                let bound = items.iter().map(|i| self.bind_expr(i, ctx)).collect::<SqlResult<Vec<_>>>()?;
+                let (bound, parts) = self.bind_parts(items, ctx)?;
+                self.row_items.replace(parts);
                 let (fields, types): (Vec<Expr>, Vec<Type>) = bound.into_iter().unzip();
                 Ok((Expr::Row { fields, types, type_oid: RECORD_OID, whole: None }, Type::Record))
             }
             ir::Expr::FieldAccess { expr, field } => {
-                let (e, t) = self.bind_expr(expr, ctx)?;
+                let ((e, t), row) = self.bind_row(expr, ctx)?;
+                let own = row.map(|r| self.item_field(&r, &t, field)).transpose()?;
+                if own.is_none() {
+                    self.note_field(&t, field);
+                }
+                let field = own.as_deref().unwrap_or(field);
                 self.note_field_collation(&t, field);
-                select_field(e, &t, field)
+                self.note_attribute(&t, field);
+                let item = whole_row_item(&e);
+                let bound = select_field(e, &t, field)?;
+                self.described.set(self.describe_field(expr, item.as_deref(), &t, field, &bound.0, ctx));
+                Ok(bound)
             }
             ir::Expr::Collate { expr, collation } => self.bind_collate(expr, collation, ctx),
             ir::Expr::AtTimeZone { expr, zone } => {
@@ -791,7 +915,9 @@ impl Binder<'_> {
         match field {
             // With no such field, the name is reported as the column it is not.
             Some(field) => {
+                self.note_field(&ty, field);
                 self.note_field_collation(&ty, field);
+                self.note_attribute(&ty, field);
                 select_field(Expr::Param(i), &ty, field).ok()
             }
             None => {
@@ -802,6 +928,7 @@ impl Binder<'_> {
     }
 
     fn bind_column(&self, parts: &[String], ctx: &Ctx) -> SqlResult<Bound> {
+        self.described.set(Described::default());
         let (qualifier, name) = match parts {
             [n] => (None, n.as_str()),
             [q, n] => (Some(q.as_str()), n.as_str()),
@@ -854,6 +981,7 @@ impl Binder<'_> {
                 ctx.note_outer_reference(depth);
                 let e = self.column_expr(scope, i, depth)?;
                 self.note_column_collation(&scope.cols[i]);
+                self.described.set(scope.cols[i].described());
                 return Ok((e, t));
             }
         }
@@ -872,7 +1000,7 @@ impl Binder<'_> {
                     let aliased = level.scope.cols.iter().find(|c| {
                         c.table_oid != 0
                             && c.qualifier.as_deref() != Some(q)
-                            && self.catalog.table_by_oid(c.table_oid).is_some_and(|t| t.name == q)
+                            && self.catalog.relation_by_oid(c.table_oid).is_some_and(|r| r.name() == q)
                     });
                     if let Some(c) = aliased {
                         return Err(SqlError::new(
@@ -892,11 +1020,15 @@ impl Binder<'_> {
         }
     }
 
-    /// The expression a reference to column `i` of `scope` evaluates: the column itself, or
+    /// The expression a reference to column `i` of `scope` evaluates: the column itself, what a
+    /// view's column stands for, or
     /// for a virtual generated column its generation expression, bound to the same row
     /// positions so it is evaluated only when the column is actually read.
     pub(crate) fn column_expr(&self, scope: &super::Scope, i: usize, depth: usize) -> SqlResult<Expr> {
         let col = &scope.cols[i];
+        if let Some(e) = col.stood_for(depth) {
+            return e;
+        }
         let Some(g) = &col.generated else {
             return Ok(if depth == 0 { Expr::Col(i) } else { Expr::Outer { depth, idx: i } });
         };
@@ -908,6 +1040,11 @@ impl Binder<'_> {
             if sc.table_oid == col.table_oid && sc.qualifier == col.qualifier && sc.attnum > 0 {
                 let mut copy = sc.clone();
                 copy.generated = None;
+                // The expression has the names the columns have now, whatever the query calls them.
+                let slot = usize::from(sc.attnum.unsigned_abs()) - 1;
+                if let Some(c) = self.catalog.table_by_oid(sc.table_oid).and_then(|t| t.columns.get(slot)) {
+                    copy.name.clone_from(&c.name);
+                }
                 temp_cols.push(copy);
             } else {
                 let mut dummy = super::ScopeCol::new(Some("__pgmem_virtual_other".to_owned()), format!("__pgmem_other_{j}"), Type::Text);
@@ -939,12 +1076,17 @@ impl Binder<'_> {
         let level = ctx.levels[n - 1 - depth];
         ctx.note_outer_reference(depth);
         if let Some(i) = level.scope.cols.iter().position(|c| c.whole_item && c.qualifier.as_deref() == Some(name)) {
-            return Ok((self.column_expr(&level.scope, i, depth)?, level.scope.cols[i].ty.clone()));
+            let bound = (self.column_expr(&level.scope, i, depth)?, level.scope.cols[i].ty.clone());
+            if level.scope.cols[i].dropped {
+                let cols: Vec<_> = level.scope.row_of(name).into_iter().map(|i| &level.scope.cols[i]).collect();
+                self.item_row.replace(Some(ItemRow::new(name, bound.1.clone(), &cols)));
+            }
+            return Ok(bound);
         }
-        let positions = level.scope.qualified_star(name);
+        let positions = level.scope.row_of(name);
         let cols: Vec<&super::ScopeCol> = positions.iter().map(|&i| &level.scope.cols[i]).collect();
         for c in &cols {
-            self.note_read(c);
+            self.note_relation_read(c);
         }
         let fields = positions.iter().map(|&i| self.column_expr(&level.scope, i, depth)).collect::<SqlResult<Vec<_>>>()?;
         let types = cols.iter().map(|c| c.ty.clone()).collect();
@@ -954,14 +1096,18 @@ impl Binder<'_> {
         let whole = Some(Box::new(crate::plan::WholeRow { item: name.to_owned(), present }));
         let table = cols.first().map(|c| c.table_oid).filter(|&t| t != 0 && cols.iter().all(|c| c.table_oid == t));
         let table = table.and_then(|t| self.catalog.table_by_oid(t)).filter(|t| t.live_columns().count() == cols.len());
-        Ok(match table.map(|t| t.oid).or_else(|| self.whole_view(&cols)) {
+        let relation = table.map(|t| t.oid).or_else(|| self.whole_view(&cols));
+        self.described.set(Described { origin: (relation.unwrap_or(0), 0), ..Described::default() });
+        Ok(match relation {
             Some(relation) => {
                 let oid = crate::catalog_views::rowtype_oid_of(relation);
+                self.item_row.replace(Some(ItemRow::new(name, Type::Composite(oid), &cols)));
                 (Expr::Row { fields, types, type_oid: oid, whole }, Type::Composite(oid))
             }
             None => {
                 // A subquery's or function's row keeps its column names (a blessed record).
                 let named = cols.iter().map(|c| pgmem_types::usertype::Field {
+                    id: 0,
                     name: c.name.clone(),
                     ty: c.ty.clone(),
                     typmod: c.typmod,
@@ -974,11 +1120,125 @@ impl Binder<'_> {
         })
     }
 
+    /// Binds `e`, whose fields are read, and says which FROM item it is the row of.
+    fn bind_row(&self, e: &ir::Expr, ctx: &Ctx) -> SqlResult<(Bound, Option<ItemRow>)> {
+        self.item_row.take();
+        let mut bound = self.bind_expr(e, ctx)?;
+        // `t::record` is the same row, whose fields still have the item's names.
+        if let (Expr::Row { type_oid, whole: Some(_), .. }, Type::Record) = &bound
+            && let Some(row) = self.item_row.borrow().as_ref().filter(|r| r.ty == Type::Composite(*type_oid))
+        {
+            bound.1 = row.ty.clone();
+        }
+        // Another expression can have such a row as a part.
+        let row = self.item_row.take().filter(|r| r.ty == bound.1 && matches!(uncast(e), ir::Expr::Column(_)));
+        Ok((bound, row))
+    }
+
+    /// What the row type `ty` of the item `row` calls the field that `(item).name` is (`ParseComplexProjection`).
+    /// An item without column aliases calls it `name` too, and [`Self::field_reads`] has it.
+    fn item_field(&self, row: &ItemRow, ty: &Type, name: &str) -> SqlResult<String> {
+        let Type::Composite(oid) = ty.base() else { return Ok(name.to_owned()) };
+        let fields = crate::usertypes::composite_fields(oid);
+        let missing = || SqlError::undefined_column(&format!("{}.{name}", row.item));
+        let Some(cols) = &row.aliased else {
+            self.note_field(ty, name);
+            return if fields.iter().any(|f| f.name == name) { Ok(name.to_owned()) } else { Err(missing()) };
+        };
+        self.note_attribute_use(|u| {
+            u.read.insert(oid);
+        });
+        let mut named = cols.iter().zip(fields).filter(|(c, _)| c.name == name);
+        let (col, field) = named.next().ok_or_else(missing)?;
+        if named.next().is_some() {
+            return Err(SqlError::new(code::AMBIGUOUS_COLUMN, format!("column reference \"{name}\" is ambiguous")));
+        }
+        self.note_read(col);
+        Ok(field.name)
+    }
+
+    /// Binds `(expr).*`: the value, name and type of each field, and what is known of it.
+    pub(super) fn bind_field_star(&self, expr: &ir::Expr, ctx: &Ctx) -> SqlResult<Vec<(Expr, String, Type, Described)>> {
+        let ((e, t), row) = self.bind_row(expr, ctx)?;
+        let item = whole_row_item(&e);
+        let describe = |(e, name, ty): (Expr, String, Type)| {
+            let described = self.describe_field(expr, item.as_deref(), &t, &name, &e, ctx);
+            (e, name, ty, described)
+        };
+        let mut fields: Vec<_> = expand_fields(self, e, &t)?.into_iter().map(describe).collect();
+        if let Some(cols) = row.and_then(|r| r.aliased) {
+            for (field, c) in fields.iter_mut().zip(&cols) {
+                self.note_read(c);
+                field.1.clone_from(&c.name);
+            }
+            // Those added since the query was stored.
+            fields.retain(|(_, name, ..)| !crate::stored_names::is_unseen(name));
+        }
+        if let Some(items) = self.function_items.borrow_mut().as_mut() {
+            let cols = fields.iter().map(|(_, name, ty, _)| super::ScopeCol::new(None, name.clone(), ty.clone()));
+            items.insert(super::expr_key(expr), cols.collect());
+        }
+        Ok(fields)
+    }
+
     /// The view whose columns, in order, `cols` are.
     fn whole_view(&self, cols: &[&super::ScopeCol]) -> Option<pgmem_catalog::Oid> {
         let (oid, _) = cols.first()?.perm?;
         let ordered = cols.iter().zip(1i16..).all(|(c, n)| c.perm == Some((oid, n)));
         self.catalog.views().find(|v| v.oid == oid && v.columns.len() == cols.len() && ordered).map(|v| v.oid)
+    }
+
+    /// Notes, for [`Self::field_reads`], that `field` is one of the composite type `ty`.
+    pub(super) fn note_field(&self, ty: &Type, field: &str) {
+        if let Type::Composite(oid) = ty.base() {
+            self.note_attribute_use(|u| {
+                u.read.insert(oid);
+            });
+        }
+        if let (0, Some(reads), Type::Composite(oid)) = (self.quiet.get(), self.field_reads.borrow_mut().as_mut(), ty.base()) {
+            reads.insert(super::name_key(field), oid);
+        }
+    }
+
+    /// `expr BETWEEN low AND high` as the comparisons it stands for. The operands are bound where
+    /// they are, not on copies: `field_reads` knows a field by its address.
+    fn bind_between(&self, expr: &ir::Expr, low: &ir::Expr, high: &ir::Expr, symmetric: bool, ctx: &Ctx) -> SqlResult<Expr> {
+        let within = |low: &ir::Expr, high: &ir::Expr| {
+            let (ge, _) = self.apart(|| self.bind_binary(">=", expr, low, ctx))?;
+            let (le, _) = self.apart(|| self.bind_binary("<=", expr, high, ctx))?;
+            Ok::<_, SqlError>(flatten(Expr::And(vec![ge, le])))
+        };
+        let between = within(low, high)?;
+        if symmetric { Ok(flatten(Expr::Or(vec![between, within(high, low)?]))) } else { Ok(between) }
+    }
+
+    /// `left IS [NOT] DISTINCT FROM right`. Two row constructors are compared field by field
+    /// (`make_row_distinct_op`), so an untyped field has the type of the one opposite it.
+    fn bind_distinct(&self, left: &ir::Expr, right: &ir::Expr, negated: bool, ctx: &Ctx) -> SqlResult<Bound> {
+        if let (ir::Expr::Row(l), ir::Expr::Row(r)) = (left, right) {
+            let fields = |row: &[ir::Expr]| row.iter().map(|f| self.bind_expr(f, ctx)).collect::<SqlResult<Vec<_>>>();
+            let (l, r) = (fields(l)?, fields(r)?);
+            if l.len() != r.len() {
+                return Err(SqlError::syntax("unequal number of entries in row expressions"));
+            }
+            let distinct = |(l, r)| self.distinct_operands(l, r, (false, false), false);
+            let any = Expr::Or(l.into_iter().zip(r).map(distinct).collect::<SqlResult<_>>()?);
+            return Ok((if negated { Expr::Not(Box::new(any)) } else { any }, Type::Bool));
+        }
+        let l = self.bind_expr(left, ctx)?;
+        let r = self.bind_expr(right, ctx)?;
+        // PostgreSQL makes a null test of one written with a bare `NULL`, which then has no type.
+        let bare = |written: &ir::Expr| matches!(written, ir::Expr::Literal(ir::Literal::Null));
+        Ok((self.distinct_operands(l, r, (bare(left), bare(right)), negated)?, Type::Bool))
+    }
+
+    /// `l IS [NOT] DISTINCT FROM r` of two bound operands, each read as the type they are compared as
+    /// unless `untyped` says that it keeps none.
+    fn distinct_operands(&self, (l, lt): Bound, (r, rt): Bound, untyped: (bool, bool), negated: bool) -> SqlResult<Expr> {
+        let t = funcs::comparison_type(&lt, &rt).ok_or_else(|| funcs::no_operator("=", Some(&lt), &rt))?;
+        let l = if untyped.0 { l } else { coerce_operand(self, l, &lt, &t)? };
+        let r = if untyped.1 { r } else { coerce_operand(self, r, &rt, &t)? };
+        Ok(Expr::IsDistinct { left: Box::new(l), right: Box::new(r), negated })
     }
 
     /// Apart from [`Self::bind_node`], whose frame every level of nesting pays for.
@@ -1007,8 +1267,12 @@ impl Binder<'_> {
     /// `l op r`, where `collation` is what the operands' collations merge to.
     fn apply_collated(&self, op: &str, (l, lt): Bound, (r, rt): Bound, collation: Collation) -> SqlResult<Bound> {
         let res = resolve_binary(op, &lt, &rt).map_err(|e| e.about(ErrorRef::Operator(op.to_owned())))?;
-        let l = coerce(self, l, &lt, &res.args[0], CoercionContext::Explicit)?;
-        let r = coerce(self, r, &rt, &res.args[1], CoercionContext::Explicit)?;
+        let operand = |e, from: &Type, to: &Type| match comparison(op) {
+            Some(_) => coerce_operand(self, e, from, to),
+            None => coerce(self, e, from, to, CoercionContext::Explicit),
+        };
+        let l = operand(l, &lt, &res.args[0])?;
+        let r = operand(r, &rt, &res.args[1])?;
         let order = Linguistic::of(collation, &res.args[0]).filter(|_| orders(op));
         let args = vec![collation::keyed(l, order), collation::keyed(r, order)];
         Ok((fold(Expr::Call { func: res.func, args }), res.ret))
@@ -1060,20 +1324,32 @@ impl Binder<'_> {
         }
         let (probe, pt) = self.bind_expr(expr, ctx)?;
         let items = list.iter().map(|i| self.bind_expr(i, ctx)).collect::<SqlResult<Vec<_>>>()?;
-        let real = pt.base() == Type::Float4 || items.iter().any(|(_, t)| t.base() == Type::Float4);
-        if !real || items.len() == 1 || !items.iter().any(|(e, _)| super::sublink::reads_own_column(e)) {
+        // A `timestamp` that is compared by itself doesn't fail to convert, one in the array does.
+        let zoned = std::iter::once(&pt).chain(items.iter().map(|(_, t)| t)).any(|t| t.base() == Type::Timestamptz);
+        let split = |t: &Type| *t == Type::Unknown || t.base() == Type::Float4 || zoned && t.base() == Type::Timestamp;
+        if !(split(&pt) || items.iter().any(|(_, t)| split(t)))
+            || items.len() == 1
+            || !items.iter().any(|(e, _)| super::sublink::reads_own_column(e))
+        {
             return Ok((self.bind_in_items(probe, &pt, items, negated)?, Type::Bool));
         }
         // Only the items without a column of this query, also in their subqueries, make an array, of one
         // type, and only several of them. Any other is compared with the probe by itself
-        // (`transformAExprIn`), a `real` with a numeric column as double precision. Lists without a
-        // `real` are bound as one.
-        let (columns, constants): (Vec<_>, Vec<_>) = items.into_iter().partition(|(e, _)| super::sublink::reads_own_column(e));
+        // (`transformAExprIn`), a `real` with a numeric column as double precision, and an untyped value
+        // takes its type from that comparison only. Lists without either are bound as one.
+        let mut pt = pt;
         let mut alts = Vec::new();
-        if !constants.is_empty() {
+        let mut alone = items;
+        if alone.iter().filter(|(e, _)| !super::sublink::reads_own_column(e)).count() > 1 {
+            let (columns, constants): (Vec<_>, Vec<_>) = alone.into_iter().partition(|(e, _)| super::sublink::reads_own_column(e));
             alts.push(self.bind_in_items(probe.clone(), &pt, constants, false)?);
+            // The array gave a parameter its type for the other comparisons too.
+            if let (Expr::Param(i), Type::Unknown) = (&probe, &pt) {
+                pt = self.param_type(*i);
+            }
+            alone = columns;
         }
-        for item in columns {
+        for item in alone {
             alts.push(self.bind_in_items(probe.clone(), &pt, vec![item], false)?);
         }
         let e = Expr::Or(alts);
@@ -1110,8 +1386,16 @@ impl Binder<'_> {
             _ if elements == Type::Float4 => Type::Float8,
             _ => elements.clone(),
         };
-        let probe = coerce(self, probe, pt, &t, CoercionContext::Implicit)?;
+        let single = items.len() == 1;
+        let probe = if single || *pt == Type::Unknown || is_operand_cast(pt, &t) {
+            coerce_operand(self, probe, pt, &t)?
+        } else {
+            coerce(self, probe, pt, &t, CoercionContext::Implicit)?
+        };
         let element = |(e, et)| {
+            if single && (et == Type::Unknown || is_operand_cast(&et, &t)) {
+                return coerce_operand(self, e, &et, &t);
+            }
             let e = coerce(self, e, &et, &elements, CoercionContext::Implicit)?;
             coerce(self, e, &elements, &t, CoercionContext::Implicit)
         };
@@ -1140,7 +1424,7 @@ impl Binder<'_> {
                         if lt == Type::Unknown {
                             Type::Text
                         } else {
-                            lt.clone()
+                            lt.base()
                         }
                     }
                     other => {
@@ -1153,15 +1437,22 @@ impl Binder<'_> {
                 let t = funcs::comparison_type(&lt, &elem).ok_or_else(|| funcs::no_operator(op, Some(&lt), &elem))?;
                 let cmp = funcs::comparison_for(op, &t).unwrap_or(cmp);
                 let order = Linguistic::of(lc.merge(ac), &t).filter(|_| orders(op));
-                let l = collation::keyed(coerce(self, l, &lt, &t, CoercionContext::Implicit)?, order);
-                let a = collation::keyed(coerce(self, a, &at, &Type::array_of(t), CoercionContext::Implicit)?, order);
+                let l = collation::keyed(coerce_operand(self, l, &lt, &t)?, order);
+                let elem = if at == Type::Unknown { funcs::untyped_operand(&t) } else { t };
+                let to = Type::array_of(elem);
+                let a = if is_operand_cast(&at, &to) {
+                    coerce_operand(self, a, &at, &to)?
+                } else {
+                    coerce(self, a, &at, &to, CoercionContext::Implicit)?
+                };
+                let a = collation::keyed(a, order);
                 Ok((Expr::AnyAll { left: Box::new(l), array: Box::new(a), cmp, all }, Type::Bool))
             }
             ir::AnyAllRight::Subquery(q) => {
                 let Sublink { plan, ty: ct, correlated, names } = self.bind_subquery_column(q, ctx)?;
                 let t = funcs::comparison_type(&lt, &ct).ok_or_else(|| funcs::no_operator(op, Some(&lt), &ct))?;
                 let order = Linguistic::of(lc.merge(self.collation.get()), &t).filter(|_| orders(op));
-                let l = collation::keyed(coerce(self, l, &lt, &t, CoercionContext::Implicit)?, order);
+                let l = collation::keyed(coerce_operand(self, l, &lt, &t)?, order);
                 let mut plan = cast_plan_column(plan, &ct, &t);
                 if let Some(order) = order {
                     plan = crate::plan::Rel::Project { input: Box::new(plan), exprs: vec![order.wrap(Expr::Col(0))] };
@@ -1234,6 +1525,7 @@ impl Binder<'_> {
     ) -> SqlResult<Bound> {
         let mut conds = Vec::with_capacity(whens.len());
         let mut results = Vec::with_capacity(whens.len() + 1);
+        let mut parts = Vec::with_capacity(whens.len() + 1);
         for (w, t) in whens {
             let cond = match operand {
                 Some(op) => self.apart(|| self.bind_binary("=", op, w, ctx))?.0,
@@ -1241,18 +1533,33 @@ impl Binder<'_> {
             };
             conds.push(cond);
             results.push(self.bind_expr(t, ctx)?);
+            parts.push(self.described.get());
         }
         let else_bound = else_result.map(|e| self.bind_expr(e, ctx)).transpose()?;
+        // Without an ELSE, the result can be a NULL, which has no modifier.
+        parts.push(if else_bound.is_some() { self.described.get() } else { Described::default() });
         // Postgres considers the ELSE result first (it heads transformCaseExpr's list).
         let mut types: Vec<Type> = else_bound.iter().map(|(_, t)| t.clone()).collect();
         types.extend(results.iter().map(|(_, t)| t.clone()));
+        if else_bound.is_none() {
+            // A missing ELSE is an untyped NULL, so a domain does not survive it.
+            types.push(Type::Unknown);
+        }
         let branches: Vec<&ir::Expr> = else_result.into_iter().chain(whens.iter().map(|(_, t)| t)).collect();
         let t = common_of_exprs(&types, "CASE", super::expr_ref(node), &branches)?;
+        let result_types = results.iter().map(|(_, t)| t).chain([else_bound.as_ref().map_or(&t, |(_, t)| t)]);
+        let left = |i: usize| conds.get(i).map_or(Left::Last, |cond| self.result_left(cond, operand.is_some(), ctx));
+        let described = Described::simplified(&t, result_types.zip(parts), left);
         let mut out_whens = Vec::new();
         for (c, (r, rt)) in conds.into_iter().zip(results) {
             out_whens.push((c, coerce(self, r, &rt, &t, CoercionContext::Implicit)?));
         }
         let else_expr = else_bound.map(|(e, et)| coerce(self, e, &et, &t, CoercionContext::Implicit)).transpose()?;
+        if else_expr.is_none() {
+            // `ELSE NULL::type`, as PostgreSQL stores and prints it.
+            self.note_constant_read(&t);
+        }
+        self.described.set(described);
         Ok((Expr::Case { operand: None, whens: out_whens, else_result: else_expr.map(Box::new) }, t))
     }
 
@@ -1262,11 +1569,14 @@ impl Binder<'_> {
             && items.is_empty()
             && matches!(t, Type::Array(_))
         {
+            self.described.set(Described::computed(typmod));
             return Ok((Expr::Const(Value::Array(Vec::new())), t));
         }
-        let (e, et) = match (expr, t.base()) {
-            (ir::Expr::Array(items), Type::Array(element)) => self.bind_array_of(items, &element, typmod, ctx)?,
-            _ => self.bind_expr(expr, ctx)?,
+        let ((e, et), described) = match (expr, t.base()) {
+            (ir::Expr::Array(items), Type::Array(element)) => {
+                (self.bind_array_of(items, &element, typmod, ctx)?, Described::computed(typmod))
+            }
+            _ => (self.bind_expr(expr, ctx)?, self.described.get()),
         };
         if et != Type::Unknown
             && cast_context(&et, &t).is_none()
@@ -1275,8 +1585,17 @@ impl Binder<'_> {
             return Err(SqlError::cannot_coerce(&et.name(), &t.name()));
         }
         let out = coerce_inner(self, e, &et, &t, typmod, CoercionContext::Explicit, true)?;
+        // A converted row is not the item's any more, also after a cast back: its fields go by their type.
+        self.item_row.borrow_mut().take_if(|row| et != t && ![&et, &t].iter().all(|ty| row.has_type(ty)));
+        self.described.set(described.cast(&et, &t, typmod));
         // A cast always produces the target type even when no conversion was needed.
-        Ok((out, t))
+        Ok((if typmod < 0 { merged_column(out, &t, ctx) } else { out }, t))
+    }
+
+    /// Binds `items`, the parts of a node, with what they are described as.
+    fn bind_parts(&self, items: &[ir::Expr], ctx: &Ctx) -> SqlResult<(Vec<Bound>, Vec<Described>)> {
+        let part = |i| Ok((self.bind_expr(i, ctx)?, self.described.get()));
+        Ok(items.iter().map(part).collect::<SqlResult<Vec<_>>>()?.into_iter().unzip())
     }
 
     /// `ARRAY[items]::element[]`: each item is cast to the element type on its own
@@ -1324,16 +1643,30 @@ impl Binder<'_> {
         }
         let name = match f.name.0.as_slice() {
             [n] => n.as_str(),
+            // Bound as it was written; the user function is then looked up in the schema.
+            [_, n] if f.schema_added.0 => n.as_str(),
             [s, n] if s == "pg_catalog" => n.as_str(),
             [s, n] if s == "information_schema" && n == funcs::array::EXPAND_ARRAY => {
                 let bound = f.args.iter().map(|a| self.bind_expr(a, ctx)).collect::<SqlResult<Vec<_>>>()?;
                 return self.bind_expand_array(f, bound, ctx);
             }
-            // Another schema: only user functions live there.
+            // Another schema: user functions, and an extension's builtin functions in the
+            // schema the extension was installed in.
             _ => {
-                let bound = without_void_params(f.args.iter().map(|a| self.bind_expr(a, ctx)).collect::<SqlResult<Vec<_>>>()?);
+                let (bound, parts) = self.bind_parts(&f.args, ctx)?;
+                let bound = without_void_params(bound);
                 let types: Vec<Type> = bound.iter().map(|(_, t)| t.clone()).collect();
-                return self.bind_user_call(f, bound, ctx)?.ok_or_else(|| funcs::no_function(&f.name.to_string(), &types));
+                if let Some(b) = self.bind_user_call(f, bound, &parts, ctx)? {
+                    return Ok(b);
+                }
+                if let [schema, name] = f.name.0.as_slice()
+                    && crate::extensions::function_in_schema(self.catalog, schema, name, &types)
+                {
+                    let mut unqualified = f.clone();
+                    unqualified.name = ir::ObjectName(vec![name.clone()]);
+                    return self.bind_function(&unqualified, ctx);
+                }
+                return Err(funcs::no_function(&f.written_name().to_string(), &types));
             }
         };
         if name == "grouping" && f.name.0.len() == 1 {
@@ -1381,11 +1714,11 @@ impl Binder<'_> {
         if f.star {
             return Err(SqlError::syntax(format!("{name}(*) specified, but {name} is not an aggregate function")));
         }
-        let mut bound = f.args.iter().map(|a| self.bind_expr(a, ctx)).collect::<SqlResult<Vec<_>>>()?;
+        let (mut bound, parts) = self.bind_parts(&f.args, ctx)?;
         // A user VARIADIC function takes the array as it is.
         if f.variadic
             && matches!(bound.last(), Some((_, Type::Array(_) | Type::Unknown)))
-            && let Some(b) = self.bind_user_call(f, bound.clone(), ctx)?
+            && let Some(b) = self.bind_user_call(f, bound.clone(), &parts, ctx)?
         {
             return Ok(b);
         }
@@ -1412,12 +1745,24 @@ impl Binder<'_> {
             }
         }
         // SQL/JSON query functions also get their RETURNING type's OID (the 4th argument's
-        // type), to coerce results at run time under ON ERROR.
-        if matches!(name, "__pgmem_json_value" | "__pgmem_json_query" | "__pgmem_json_exists")
-            && let Some((_, t)) = bound.get(3)
-        {
+        // type) and its modifier, to coerce results at run time under ON ERROR.
+        let mut json_defaults = None;
+        let mut json_described = None;
+        let sql_json = matches!(name, "__pgmem_json_value" | "__pgmem_json_query" | "__pgmem_json_exists");
+        if sql_json && let Some((_, t)) = bound.get(3) {
             let oid = t.oid();
+            let typmod = match f.args.get(3) {
+                Some(ir::Expr::Cast { ty, .. }) => resolve_cast_type(self.catalog, ty)?.1,
+                _ => -1,
+            };
+            // The call checks a domain, under ON ERROR: the typed NULL is not checked here.
+            bound[3].0 = Expr::null();
+            if name != "__pgmem_json_exists" {
+                json_defaults = funcs::sqljson::take_defaults(&mut bound);
+                json_described = Some(Described::computed(typmod));
+            }
             bound.push((Expr::Const(Value::Oid(oid)), Type::Oid));
+            bound.push((Expr::Const(Value::Int4(typmod)), Type::Int4));
         }
         match name {
             "coalesce" | "greatest" | "least" => {
@@ -1428,6 +1773,11 @@ impl Binder<'_> {
                 let t = common_of_exprs(&types, &name.to_ascii_uppercase(), super::call_ref(f), &f.args.iter().collect::<Vec<_>>())?;
                 let args =
                     bound.into_iter().map(|(e, et)| coerce(self, e, &et, &t, CoercionContext::Implicit)).collect::<SqlResult<Vec<_>>>()?;
+                let parts = types.iter().zip(parts);
+                self.described.set(match name {
+                    "coalesce" => Described::simplified(&t, parts, |i| self.argument_left(&args[i], ctx)),
+                    _ => Described::common(&t, parts),
+                });
                 let e = match name {
                     "coalesce" => Expr::Coalesce(args),
                     _ if let Some(order) = Linguistic::of(self.collation.get(), &t) => {
@@ -1449,11 +1799,21 @@ impl Binder<'_> {
                 let t = funcs::comparison_type(&at, &bt).ok_or_else(|| funcs::no_operator("=", Some(&at), &bt))?;
                 if t == Type::Record {
                     // The result keeps the first row's own type.
+                    self.described.set(Described::default());
                     return Ok((Expr::NullIf(Box::new(a), Box::new(b)), at));
                 }
-                let t = if t == Type::Unknown { Type::Text } else { t };
-                let a = coerce(self, a, &at, &t, CoercionContext::Implicit)?;
-                let b = coerce(self, b, &bt, &t, CoercionContext::Implicit)?;
+                // The result is the first operand as it is, which may have no value of the other type.
+                if is_operand_cast(&at, &bt) {
+                    self.described.set(parts.first().map_or_else(Described::default, |d| d.without_origin()));
+                    return Ok((Expr::NullIf(Box::new(a), Box::new(b)), at.base()));
+                }
+                // The result has the type of `=`'s left operand, and varchars are compared as text.
+                let t = if matches!(t.base(), Type::Unknown | Type::Varchar) { Type::Text } else { t };
+                let a = coerce_operand(self, a, &at, &t)?;
+                let b = coerce_operand(self, b, &bt, &t)?;
+                // The first operand as `=` takes it, which is text for a varchar.
+                let first = parts.first().filter(|_| at == t && t != Type::Varchar);
+                self.described.set(first.map_or_else(Described::default, |d| d.without_origin()));
                 return Ok((Expr::NullIf(Box::new(a), Box::new(b)), t));
             }
             "pg_collation_for" if bound.len() == 1 => {
@@ -1462,6 +1822,7 @@ impl Binder<'_> {
             }
             "pg_typeof" if bound.len() == 1 => {
                 // Keep the argument in the tree (it may hold an aggregate) but return its type.
+                self.note_untyped_args(f, &bound, &[Type::Unknown]);
                 let (arg, t) = bound.into_iter().next().unwrap_or((Expr::null(), Type::Unknown));
                 // The row type of a call is known to pgmem alone: to clients it is `record`.
                 let oid = if t.oid() >= pgmem_types::usertype::BLESSED_BASE { RECORD_OID } else { t.oid() };
@@ -1478,17 +1839,22 @@ impl Binder<'_> {
         }
         let bound = without_void_params(bound);
         let types: Vec<Type> = bound.iter().map(|(_, t)| t.clone()).collect();
-        if crate::functions::precedes_text_search(name, &self.catalog.find_functions(&f.name), &types, f.variadic)
-            && let Some(b) = self.bind_user_call(f, bound.clone(), ctx)?
+        let named = self.catalog.find_functions(&f.name);
+        // An extension's function that `CREATE OR REPLACE` redefined is no longer the built-in one.
+        let redefined = named.iter().any(|f| crate::extensions::is_extension_proc(f.oid));
+        if (redefined || crate::functions::precedes_text_search(name, &named, &types, f.variadic))
+            && let Some(b) = self.bind_user_call(f, bound.clone(), &parts, ctx)?
         {
             return Ok(b);
         }
         if let Some((outs, targets, f)) = select_list_srf(name, &types)? {
             return self.bind_srf_call(name, outs, targets, f, bound, ctx);
         }
-        let res = match resolve_function(name, &types) {
+        // They return the very type named (`char(4)`), not the one a function lookup sees (`text`).
+        let builtin = if sql_json { funcs::sqljson::resolve(name, &types) } else { resolve_function(name, &types) };
+        let res = match builtin {
             Ok(Some(r)) => r,
-            builtin => match self.bind_user_call(f, bound.clone(), ctx)? {
+            builtin => match self.bind_user_call(f, bound.clone(), &parts, ctx)? {
                 Some(b) => return Ok(b),
                 None => builtin?.ok_or_else(|| funcs::no_function(name, &types))?,
             },
@@ -1500,6 +1866,7 @@ impl Binder<'_> {
         {
             *s = self.constant_text(s, &Type::Reg(RegKind::Class)).to_owned();
         }
+        self.note_untyped_args(f, &bound, &res.args);
         let mut args = bound
             .into_iter()
             .zip(&res.args)
@@ -1516,12 +1883,37 @@ impl Binder<'_> {
             args.push(Expr::Const(Value::Oid(oid)));
             return Ok((Expr::Call { func: res.func, args }, Type::Composite(oid)));
         }
-        Ok((Expr::Call { func: res.func, args }, res.ret))
+        let immutable = res.func.immutable.or_else(|| crate::catalog_views::builtin_call_immutable(name, &res.args));
+        let call = Expr::Call { func: crate::plan::Func { immutable, ..res.func }, args };
+        if let Some(described) = json_described {
+            self.described.set(described);
+        }
+        Ok((
+            match json_defaults {
+                Some(defaults) => Expr::JsonDefaults { call: Box::new(call), defaults: funcs::sqljson::mark_domains(defaults)? },
+                None => call,
+            },
+            res.ret,
+        ))
+    }
+
+    /// Notes the parameters among the arguments of `f` that its `targets` leave without a type.
+    fn note_untyped_args(&self, f: &ir::FunctionCall, bound: &[Bound], targets: &[Type]) {
+        for ((e, t), target) in bound.iter().zip(targets) {
+            if let (Expr::Param(i), Type::Unknown, Type::Unknown) = (e, t, target) {
+                let param = super::expr_ref(&ir::Expr::Param(i + 1));
+                let at = super::call_ref(f).zip(param).map(|(call, p)| ErrorRef::Within(Box::new(call), Box::new(p)));
+                self.note_untyped_arg(*i, at);
+            }
+        }
     }
 
     /// A call of a user function: its arguments coerced, omitted ones defaulted, the
-    /// function's OID first. None when no user function has the name.
-    pub(crate) fn bind_user_call(&self, f: &ir::FunctionCall, bound: Vec<Bound>, ctx: &Ctx) -> SqlResult<Option<Bound>> {
+    /// function's OID first. None when no user function has the name. `parts` describes the arguments.
+    fn bind_user_call(&self, f: &ir::FunctionCall, bound: Vec<Bound>, parts: &[Described], ctx: &Ctx) -> SqlResult<Option<Bound>> {
+        // An argument that was left out moves the others.
+        let parts = if parts.len() == bound.len() { parts } else { &[] };
+        let passed: Vec<(Type, Described)> = bound.iter().map(|(_, t)| t.clone()).zip(parts.iter().copied()).collect();
         let Some((def, args)) = self.user_call_args(f, bound, ctx)? else { return Ok(None) };
         if def.returns_set() {
             return Err(SqlError::feature_not_supported(format!(
@@ -1537,7 +1929,13 @@ impl Binder<'_> {
             _ => Type::Record,
         };
         let func = funcs::lenient(USER_FUNCTION, crate::functions::call_scalar);
-        Ok(Some((Expr::Call { func, args }, ret)))
+        let call = Expr::Call { func, args };
+        if self.is_inlinable(&call) {
+            let found = Self::describe_inlined(&def, &ret, &passed);
+            // A call that the planner computes loses the argument's modifier.
+            self.described.set(if self.may_be_constant(&call) { found.not_pulled_up() } else { found });
+        }
+        Ok(Some((call, ret)))
     }
 
     /// Resolves a user function call: the function and its argument expressions (OID first).
@@ -1547,9 +1945,12 @@ impl Binder<'_> {
         bound: Vec<Bound>,
         ctx: &Ctx,
     ) -> SqlResult<Option<(std::sync::Arc<pgmem_catalog::FunctionDef>, Vec<Expr>)>> {
-        let cands = self.catalog.find_functions(&f.name);
+        let mut cands = self.catalog.find_functions(&f.name);
         if cands.is_empty() {
             return Ok(None);
+        }
+        if let Some(pinned) = cands.iter().find(|c| f.pin.0 == Some(c.oid)).cloned() {
+            cands = vec![pinned];
         }
         let types: Vec<Type> = bound.iter().map(|(_, t)| t.clone()).collect();
         let array = f.variadic && matches!(types.last(), Some(Type::Array(_) | Type::Unknown));
@@ -1580,8 +1981,10 @@ impl Binder<'_> {
         let dctx = Ctx::new(&empty);
         for a in call.def.args.iter().filter(|a| a.mode.is_input()).skip(args.len() - 1) {
             let d = a.default.as_ref().ok_or_else(|| SqlError::internal("argument without default"))?;
-            let (e, t) = self.quietly(|| self.bind_expr(d, &dctx))?;
-            args.push(coerce(self, e, &t, &a.ty, CoercionContext::Assignment)?);
+            args.push(self.quietly(|| {
+                let (e, t) = self.bind_expr(d, &dctx)?;
+                coerce(self, e, &t, &a.ty, CoercionContext::Assignment)
+            })?);
         }
         Ok(Some((call.def, args)))
     }
@@ -1688,7 +2091,14 @@ impl Binder<'_> {
         if bound.len() != expected_args {
             return Err(funcs::no_function(name, &types));
         }
-        let (targets, ret) = aggregate_types(kind, name, &types)?;
+        let (mut targets, ret) = aggregate_types(kind, name, &types)?;
+        // An argument that is a sort key, as all are with DISTINCT, is text when its type is unknown.
+        for (target, arg) in targets.iter_mut().zip(&f.args) {
+            if *target == Type::Unknown && (f.distinct || f.order_by.iter().any(|o| o.expr == *arg)) {
+                *target = Type::Text;
+            }
+        }
+        self.note_untyped_args(f, &bound, &targets);
         let mut args = bound
             .into_iter()
             .zip(&targets)
@@ -1744,13 +2154,13 @@ impl Binder<'_> {
             return Ok(true);
         }
         if candidates.iter().all(|c| c.aggregate.is_some()) && !crate::aggregates::call::shares_name(&f.name) {
-            return Err(funcs::no_function(&f.name.to_string(), &types));
+            return Err(funcs::no_function(&f.written_name().to_string(), &types));
         }
         Ok(false)
     }
 
     fn make_user_agg(&self, f: &ir::FunctionCall, ctx: &Ctx) -> SqlResult<AggCall> {
-        let shown = f.name.to_string();
+        let shown = f.written_name().to_string();
         let sorted = f.within_group.iter().map(|o| self.bind_expr(&o.expr, ctx)).collect::<SqlResult<Vec<_>>>()?;
         let (bound, collations): (Vec<Bound>, Vec<Collation>) = self.bind_collated_agg_args(f, ctx)?.into_iter().unzip();
         let types: Vec<Type> = bound.iter().chain(&sorted).map(|(_, t)| t.clone()).collect();
@@ -1909,7 +2319,7 @@ impl Binder<'_> {
         if !ctx.clause.window_allowed() {
             return Err(window_misuse(ctx.clause));
         }
-        let spec = resolve_window_spec(over, &ctx.windows)?;
+        let spec = resolve_window_spec(over, ctx.windows)?;
         let inner = ctx.with_clause(Clause::WindowArg);
         let agg_call = match agg {
             Some(k) => Some(self.make_agg(name, k, f, &inner)?),
@@ -1923,6 +2333,13 @@ impl Binder<'_> {
                     WinKind::RowNumber | WinKind::Rank | WinKind::DenseRank => Type::Int8,
                     WinKind::PercentRank | WinKind::CumeDist => Type::Float8,
                     WinKind::Ntile => Type::Int4,
+                    // `lag(anycompatible, integer, anycompatible)`: a domain meets another type at its base type,
+                    // but an untyped literal has no say, and becomes a value of the domain.
+                    WinKind::Lag | WinKind::Lead if let [(_, value), _, (_, default)] = bound.as_slice() => {
+                        let known: Vec<Type> = [value, default].into_iter().filter(|t| **t != Type::Unknown).cloned().collect();
+                        common_of(&known, name)
+                            .map_err(|_| funcs::no_function(name, &bound.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>()))?
+                    }
                     _ => bound
                         .first()
                         .map(|(_, t)| if *t == Type::Unknown { Type::Text } else { t.clone() })
@@ -1932,7 +2349,7 @@ impl Binder<'_> {
                 for (i, (e, et)) in bound.into_iter().enumerate() {
                     let target = match (kind, i) {
                         (WinKind::Ntile, 0) | (WinKind::Lag | WinKind::Lead, 1) | (WinKind::NthValue, 1) => Type::Int4,
-                        (WinKind::Lag | WinKind::Lead, 2) => ty.clone(),
+                        (WinKind::Lag | WinKind::Lead, _) => ty.clone(),
                         _ => {
                             if et == Type::Unknown {
                                 Type::Text
@@ -1959,13 +2376,32 @@ impl Binder<'_> {
                 })
             })
             .collect::<SqlResult<Vec<_>>>()?;
-        let frame = match &spec.frame {
+        let frame = match spec.frame {
             None => Frame::default_frame(),
-            Some(fr) => self.bind_frame(fr, &spec.order_by, &order_by, &ctx.with_clause(Clause::Other))?,
+            Some(fr) => self.bind_frame(fr, spec.order_by, &order_by, &ctx.with_clause(Clause::Other))?,
         };
         let call = WinCall { kind, args, partition_by, order_by, frame, ty: ty.clone(), agg: agg_call };
         ctx.current().windows.borrow_mut().push(call.clone());
         Ok((Expr::WindowCall(Box::new(call)), ty))
+    }
+
+    /// Notes the fields the named windows `ctx` has read, while [`Self::field_reads`] collects them:
+    /// a window no call uses is not bound otherwise.
+    pub(super) fn note_window_reads(&self, ctx: &Ctx) {
+        if self.field_reads.borrow().is_none() {
+            return;
+        }
+        let ctx = ctx.with_clause(Clause::WindowArg);
+        for ir::NamedWindow { spec, .. } in ctx.windows {
+            let frame = spec.frame.iter().flat_map(|f| [&f.start, &f.end]).filter_map(|b| match b {
+                ir::FrameBound::Preceding(e) | ir::FrameBound::Following(e) => Some(&**e),
+                _ => None,
+            });
+            for e in spec.partition_by.iter().chain(spec.order_by.iter().map(|o| &o.expr)).chain(frame) {
+                // What does not bind is reported where the window is used.
+                let _ = self.apart(|| self.bind_expr(e, &ctx));
+            }
+        }
     }
 
     /// A window frame. ROWS / GROUPS offsets are counts; a RANGE offset becomes the bound
@@ -1999,6 +2435,8 @@ impl Binder<'_> {
                 ));
             };
             let (_, kt) = self.bind_expr(&key.expr, ctx)?;
+            // The operator family is that of a domain's base type.
+            let kt = kt.base();
             let supported = kt.is_numeric()
                 || matches!(kt, Type::Date | Type::Time | Type::TimeTz | Type::Timestamp | Type::Timestamptz | Type::Interval);
             if !supported {
@@ -2038,7 +2476,7 @@ impl Binder<'_> {
                     if e.message == "subquery must return only one column" { SqlError::syntax("subquery has too many columns") } else { e }
                 })?;
                 let t = funcs::comparison_type(&pt, &ct).ok_or_else(|| funcs::no_operator("=", Some(&pt), &ct))?;
-                let probe = coerce(self, probe, &pt, &t, CoercionContext::Implicit)?;
+                let probe = coerce_operand(self, probe, &pt, &t)?;
                 let plan = cast_plan_column(plan, &ct, &t);
                 let sub = Expr::Subquery {
                     id: self.fresh_id(),
@@ -2133,12 +2571,16 @@ impl Binder<'_> {
     fn bind_subscripts(&self, e: &ir::Expr, ctx: &Ctx) -> SqlResult<Bound> {
         let mut chain = Vec::new();
         let mut cur = e;
-        while let ir::Expr::Subscript { expr, index } = cur {
+        while let ir::Expr::Subscript { expr, index, nested } = cur {
             chain.push(index);
             cur = expr;
+            if *nested {
+                break;
+            }
         }
         chain.reverse();
         let (mut base, t) = self.bind_expr(cur, ctx)?;
+        let array = self.described.get();
         if t == Type::Jsonb {
             for index in chain {
                 let ir::Subscript::Index(i) = index else {
@@ -2157,6 +2599,7 @@ impl Binder<'_> {
                 let func = funcs::lenient("jsonb_subscript", |a, _| crate::funcs::json::subscript(&a[0], &a[1]));
                 base = Expr::Call { func, args: vec![base, k] };
             }
+            self.described.set(Described::default());
             return Ok((base, Type::Jsonb));
         }
         let zero_based = matches!(t, Type::Int2Vector | Type::OidVector);
@@ -2196,6 +2639,8 @@ impl Binder<'_> {
                 },
             });
         }
+        // An element has the array's modifier.
+        self.described.set(array.without_origin().as_parsed());
         let ty = if slice { t.clone() } else { elem };
         Ok((Expr::Subscript { expr: Box::new(base), subs, slice }, ty))
     }
@@ -2230,7 +2675,7 @@ impl Binder<'_> {
     fn bind_expand_array(&self, f: &ir::FunctionCall, mut bound: Vec<Bound>, ctx: &Ctx) -> SqlResult<Bound> {
         let types: Vec<Type> = bound.iter().map(|(_, t)| t.clone()).collect();
         let Some((outs, mut targets)) = funcs::array::expand_array_types(&types) else {
-            return Err(funcs::no_function(&f.name.to_string(), &types));
+            return Err(funcs::no_function(&f.written_name().to_string(), &types));
         };
         let fields = funcs::array::EXPAND_ARRAY_COLUMNS.iter().zip(outs).map(|(n, ty)| record_field(n, ty));
         let oid = pgmem_types::usertype::bless(fields.collect());
@@ -2254,11 +2699,12 @@ impl Binder<'_> {
         for (i, (item, c)) in items.iter().zip(&bound.columns).enumerate() {
             let (e, t) = self.bind_expr(item, ctx)?;
             let common = funcs::comparison_type(&t, &c.ty).ok_or_else(|| funcs::no_operator("=", Some(&t), &c.ty))?;
-            probe.push(coerce(self, e, &t, &common, CoercionContext::Implicit)?);
+            probe.push(coerce_operand(self, e, &t, &common)?);
             cols.push(if c.ty == common {
                 Expr::Col(i)
             } else {
-                Expr::Cast { expr: Box::new(Expr::Col(i)), to: common.clone(), typmod: -1, explicit: true, total: false }
+                let total = is_operand_cast(&c.ty, &common);
+                Expr::Cast { expr: Box::new(Expr::Col(i)), to: common.clone(), typmod: -1, explicit: true, total }
             });
             types.push(common);
         }
@@ -2291,6 +2737,7 @@ impl Binder<'_> {
         }
         let column = &bound.columns[0];
         self.collation.set(Collation::of_column(column.collation, &column.ty));
+        self.described.set(column.described().without_origin());
         Ok(Sublink { ty: column.ty.clone(), plan: bound.rel, correlated, names })
     }
 }
@@ -2304,9 +2751,40 @@ struct Sublink {
     names: u64,
 }
 
+/// `e` without the casts around it: one of a row to its own type leaves no trace in PostgreSQL.
+pub(crate) fn uncast(mut e: &ir::Expr) -> &ir::Expr {
+    while let ir::Expr::Cast { expr, .. } = e {
+        e = expr;
+    }
+    e
+}
+
+/// A FROM item with a row type.
+#[derive(Debug)]
+pub(super) struct ItemRow {
+    /// Its name.
+    item: String,
+    /// The type of its row.
+    ty: Type,
+    /// Its columns, in the order of the type's fields, if it has a list of column aliases.
+    aliased: Option<Vec<super::ScopeCol>>,
+}
+
+impl ItemRow {
+    fn new(item: &str, ty: Type, cols: &[&super::ScopeCol]) -> ItemRow {
+        let aliased = cols.iter().any(|c| c.aliased).then(|| cols.iter().map(|c| (*c).clone()).collect());
+        ItemRow { item: item.to_owned(), ty, aliased }
+    }
+
+    /// Whether a value of type `ty` can be this row as it is: a cast to `record` converts nothing.
+    fn has_type(&self, ty: &Type) -> bool {
+        *ty == self.ty || *ty == Type::Record
+    }
+}
+
 /// A field of the record type of a builtin function's result.
 fn record_field(name: &str, ty: Type) -> pgmem_types::usertype::Field {
-    pgmem_types::usertype::Field { name: name.to_owned(), ty, typmod: -1, collation: None, ndims: 0 }
+    pgmem_types::usertype::Field { id: 0, name: name.to_owned(), ty, typmod: -1, collation: None, ndims: 0 }
 }
 
 /// The columns of the record a builtin set-returning function in the select list returns
@@ -2334,21 +2812,29 @@ pub fn select_field(e: Expr, t: &Type, field: &str) -> SqlResult<Bound> {
             let ty = fields[idx].ty.clone();
             Ok((field_of(e, idx), ty))
         }
-        // The fields of ROW(...) are f1, f2, ...
         Type::Record => {
+            if let Expr::Row { types, type_oid, whole: Some(whole), .. } = &e {
+                let columns = crate::usertypes::composite_fields(*type_oid);
+                let mut named = (0..types.len()).filter(|&i| columns.get(i).is_some_and(|c| c.name == field));
+                let i = named.next().ok_or_else(|| SqlError::undefined_column(&format!("{}.{field}", whole.item)))?;
+                if named.next().is_some() {
+                    return Err(SqlError::new(code::AMBIGUOUS_COLUMN, format!("column reference \"{field}\" is ambiguous")));
+                }
+                return Ok(record_item(e, i));
+            }
             let unknown = || SqlError::new(code::UNDEFINED_COLUMN, format!("could not identify column \"{field}\" in record data type"));
             if let Some(columns) = srf_record_columns(&e) {
                 let i = columns.iter().position(|(n, _)| *n == field).ok_or_else(unknown)?;
                 return Ok((field_of(e, i), columns[i].1.clone()));
             }
             let Expr::Row { types, .. } = &e else { return Err(unknown()) };
+            // The fields of ROW(...) are f1, f2, ...
             let n = field
                 .strip_prefix('f')
                 .and_then(|n| n.parse::<usize>().ok())
                 .filter(|n| (1..=types.len()).contains(n))
                 .ok_or_else(unknown)?;
-            let ty = types[n - 1].clone();
-            Ok((field_of(e, n - 1), if ty == Type::Unknown { Type::Text } else { ty }))
+            Ok(record_item(e, n - 1))
         }
         Type::Domain(_) => select_field(e, &t.base(), field),
         other => Err(SqlError::new(
@@ -2358,23 +2844,42 @@ pub fn select_field(e: Expr, t: &Type, field: &str) -> SqlResult<Bound> {
     }
 }
 
+/// Item `i` of the row constructor or whole row `e` of type `record`.
+fn record_item(e: Expr, i: usize) -> Bound {
+    let ty = match &e {
+        Expr::Row { types, .. } if types[i] != Type::Unknown => types[i].clone(),
+        _ => Type::Text,
+    };
+    (field_of(e, i), ty)
+}
+
 /// `(expr).*`: one (expression, name, type) per field of a composite expression.
-pub fn expand_fields(e: Expr, t: &Type) -> SqlResult<Vec<(Expr, String, Type)>> {
+fn expand_fields(b: &Binder, e: Expr, t: &Type) -> SqlResult<Vec<(Expr, String, Type)>> {
     let names: Vec<String> = match t {
         Type::Composite(oid) => crate::usertypes::composite_fields(*oid).into_iter().map(|f| f.name).collect(),
         Type::Record => match &e {
+            // By place: two columns of a FROM item can have one name.
+            Expr::Row { fields, type_oid, whole: Some(_), .. } => {
+                let columns = crate::usertypes::composite_fields(*type_oid);
+                let item = |(i, c): (usize, pgmem_types::usertype::Field)| {
+                    let (fe, ty) = record_item(e.clone(), i);
+                    (fe, c.name, ty)
+                };
+                return Ok(columns.into_iter().take(fields.len()).enumerate().map(item).collect());
+            }
             Expr::Row { fields, .. } => (1..=fields.len()).map(|n| format!("f{n}")).collect(),
             _ => match srf_record_columns(&e) {
                 Some(columns) => columns.into_iter().map(|(n, _)| n.to_owned()).collect(),
                 None => return Err(SqlError::new(code::FEATURE_NOT_SUPPORTED, "record type has not been registered")),
             },
         },
-        Type::Domain(_) => return expand_fields(e, &t.base()),
+        Type::Domain(_) => return expand_fields(b, e, &t.base()),
         other => return Err(SqlError::syntax(format!("type {} is not composite", other.name()))),
     };
     names
         .into_iter()
         .map(|n| {
+            b.note_attribute(t, &n);
             let (fe, ty) = select_field(e.clone(), t, &n)?;
             Ok((fe, n, ty))
         })
@@ -2399,25 +2904,33 @@ fn cast_plan_column(plan: crate::plan::Rel, from: &Type, to: &Type) -> crate::pl
     if from == to {
         return plan;
     }
+    let total = is_operand_cast(from, to);
     crate::plan::Rel::Project {
         input: Box::new(plan),
-        exprs: vec![Expr::Cast { expr: Box::new(Expr::Col(0)), to: to.clone(), typmod: -1, explicit: true, total: false }],
+        exprs: vec![Expr::Cast { expr: Box::new(Expr::Col(0)), to: to.clone(), typmod: -1, explicit: true, total }],
     }
 }
 
+/// The parts of an OVER spec, where the query has them: `field_reads` knows a field by its address.
+struct WindowParts<'s> {
+    partition_by: &'s [ir::Expr],
+    order_by: &'s [ir::OrderByExpr],
+    frame: Option<&'s ir::WindowFrame>,
+}
+
 /// Merges a named window into an OVER spec (`OVER (w ORDER BY x)`).
-fn resolve_window_spec(spec: &ir::WindowSpec, named: &[ir::NamedWindow]) -> SqlResult<ir::WindowSpec> {
-    let Some(base) = &spec.base else { return Ok(spec.clone()) };
+fn resolve_window_spec<'s>(spec: &'s ir::WindowSpec, named: &'s [ir::NamedWindow]) -> SqlResult<WindowParts<'s>> {
+    let own = WindowParts { partition_by: &spec.partition_by, order_by: &spec.order_by, frame: spec.frame.as_ref() };
+    let Some(base) = &spec.base else { return Ok(own) };
     let parent = named
         .iter()
         .find(|w| &w.name == base)
         .ok_or_else(|| SqlError::new(code::UNDEFINED_OBJECT, format!("window \"{base}\" does not exist")))?;
     let parent = resolve_window_spec(&parent.spec, named)?;
-    Ok(ir::WindowSpec {
-        base: None,
-        partition_by: if spec.partition_by.is_empty() { parent.partition_by } else { spec.partition_by.clone() },
-        order_by: if spec.order_by.is_empty() { parent.order_by } else { spec.order_by.clone() },
-        frame: spec.frame.clone().or(parent.frame),
+    Ok(WindowParts {
+        partition_by: if own.partition_by.is_empty() { parent.partition_by } else { own.partition_by },
+        order_by: if own.order_by.is_empty() { parent.order_by } else { own.order_by },
+        frame: own.frame.or(parent.frame),
     })
 }
 
@@ -2447,7 +2960,7 @@ fn agg_home(up: usize, ctx: &Ctx, what: &str, f: &ir::FunctionCall) -> SqlResult
         } else {
             // Postgres points at the call, where the clause it is not allowed in is the
             // one the message names.
-            let call = super::call_ref(f).unwrap_or_else(|| ErrorRef::Function(f.name.0.join(".")));
+            let call = super::call_ref(f).unwrap_or_else(|| ErrorRef::Function(f.written_name().to_string()));
             agg_misuse(clause, what).about(ErrorRef::InClause(clause.name(), Box::new(call)))
         }
     };

@@ -26,6 +26,14 @@ Whoever maintains the tool, a person or an agent, releases without asking once b
 - **It has proven its value.** It ran on a real repository, and whoever releases can show what it caught or how
   much time it saved. For a version that is only faster, that is the measured gain, with everything else unchanged.
 
+Before dispatching, read the summary of the newest `Consumers` run on `main` (Actions, Consumers; every night, or
+Run workflow). It runs pgmig's corpus and mek's `*_on_test_backend` tests, both at their `main`, on this pgmem:
+
+- **Newly failing:** a regression to fix first, or a change to explain in CHANGELOG.md. The release runs the same tests
+  and refuses to tag while one newly fails, unless you give `consumers` with the reason.
+- **Newly passing:** for CHANGELOG.md. For pgmig, these are the lines to delete from its
+  `corpus/pgmem_known_failures.txt` when it takes the release.
+
 The owner decides everything else: a crate's first publish, secrets, repository settings and licenses.
 
 ## The version
@@ -49,12 +57,14 @@ an older release whose bump was not merged): raise the version first, then dispa
    be above every tag. The release notes list the merges after C that are left out.
 2. **It takes the lock.** The lock is the branch `release-in-progress`, on a commit of its own: a child of C,
    with C's files, whose message names the run (`release lock: run <id>`). Creating it fails if it exists, so only
-   one release runs at a time. Every later job first checks that its run still holds the lock, and stops if not.
+   one release runs at a time. Every later job but `consumers`, which only tests, first checks that its run still
+   holds the lock, and stops if not.
    A lock that is there already is first put to `release-plan lock` (see "When a release fails").
 3. **It checks C again, under the lock**, with `pick` on C alone and the tags GitHub has then. If a newer release
    went out in the meantime, the run deletes its lock and stops.
 4. **It builds** the seven binary archives (Linux gnu and musl on x86_64 and aarch64, macOS on x86_64 and
-   aarch64, Windows on x86_64), and packages every publishable crate from its `.crate`.
+   aarch64, Windows on x86_64), and packages every publishable crate from its `.crate`. Meanwhile it runs pgmig's
+   and mek's tests on C (`consumers.yml`).
 5. **It tags C** `v<version>`, with the App's token, then makes the GitHub release. The tag is annotated
    `release: run <id>`: on GitHub a job can push a tag and still fail, so only the tag says which run released a
    version, and a later run asks it.
@@ -64,10 +74,15 @@ an older release whose bump was not merged): raise the version first, then dispa
 7. **It opens the bump pull request** from the branch `release-bump`, written on `main`'s tip as it is then.
    `release-plan bump` moves the workspace version to the higher of `main`'s and the released one's next patch
    (`workspace.package.version`, the `=X.Y.Z` pins in `[workspace.dependencies]`, every own `Cargo.lock` entry, and
-   README pins written `<name>@X.Y.Z` below the version just released) and runs `release-plan changelog cut` so
-   CHANGELOG.md's Unreleased entries move under the released version. Its `ci` checks only that the diff moves
-   versions and the changelog (`release-plan scope`, run from `main`'s pin), so it can merge while `main` is red;
-   anything else in it, or a `main` whose release-plan has no `scope`, gets a full CI run.
+   README pins written `<name>@X.Y.Z` below the version just released) and runs `scripts/changelog_cut.py`, which
+   moves the Unreleased entries that CHANGELOG.md has at C under the released version; entries merged after C stay
+   under Unreleased. An entry that `main` changed after C ends up in both sections, as `main` has it under
+   Unreleased and as released under the version, with only a warning in the `bump` job: before merging the bump,
+   trim the Unreleased copy to what is new. If a pull request with a changelog entry merges while the bump is open,
+   re-run the run's `bump` job: git can merge that entry into the released section without a conflict. The bump's
+   `ci` checks only that the diff moves versions and the changelog (`release-plan scope`, run from `main`'s pin), so
+   it can merge while `main` is red; anything else in it, or a `main` whose release-plan has no `scope`, gets a full
+   CI run.
 
 The lock stays until `main` carries a version above the released one. Merge the bump pull request; the next
 dispatch sees that and deletes the lock. A release whose bump changes nothing deletes it at once.
@@ -96,6 +111,9 @@ names the run keeps the lock. A dispatch that finds another run's lock asks `loc
 - **A failure in `app`:** this run locked nothing. It wasn't from `main` (GitHub refuses the job), or the App's key
   is missing or doesn't work (step 2 of "Setting up a new tool"). Fix that and dispatch again, from `main`. A re-run
   of all jobs whose first attempt left a lock still has that lock: the next dispatch deals with it (the table above).
+- **A failure in `consumers`:** its summary lists the tests of pgmig or mek that newly fail on C, or says why it can't
+  tell (a consumer whose `main` doesn't build on its own pgmem, the network). Nothing is out and the lock is gone. Fix
+  `main`, or dispatch with `consumers` and the reason.
 - **A failure before the tag** (in `pick`, `build`, `package`, or `release` before its tag step): nothing is
   out and the lock is gone. Fix the cause and dispatch again; re-running that run's jobs stops at once, since it
   no longer holds the lock. Without a tag, the version is free.
@@ -106,8 +124,8 @@ names the run keeps the lock. A dispatch that finds another run's lock asks `loc
   hasn't merged: merge it, or raise the version on `main`.
 - **A failure after the tag** (the GitHub release, crates.io or the bump): the version is out, or partly. Re-run
   the failed jobs of that run (`gh run rerun <run id> --failed`), or dispatch again, which does the same. The tag
-  step counts a tag that names its run as done, the GitHub release gets its files again, and crates.io skips a
-  version it has.
+  step counts a tag that names its run as done, a published GitHub release keeps its files as they are, an
+  unpublished one is made anew (delete a draft left by the stopped run), and crates.io skips a version it has.
 - **The bump pull request conflicts, or `main` moved under it:** re-run that run's `bump` job, or dispatch again,
   which does it while the lock is held. It is written again on the new tip.
 - **A runner died, or a run was cancelled:** the next dispatch finds the finished run's lock. Without its tag, it
@@ -122,7 +140,7 @@ names the run keeps the lock. A dispatch that finds another run's lock asks `loc
   from picking it up.
 
 A pull request that changes `release.yml` runs it as a dry run: it builds the seven binary archives and packages
-the crates at the pull request, takes no lock, makes no tag and publishes nothing.
+the crates at the pull request, runs the consumers' tests, takes no lock, makes no tag and publishes nothing.
 
 ## Setting up a new tool
 

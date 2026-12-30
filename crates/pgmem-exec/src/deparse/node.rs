@@ -22,6 +22,7 @@ pub(super) enum Syntax {
     Overlay,
     CollationFor,
     AtTimeZone,
+    Grouping,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +38,8 @@ pub(super) enum SubLinkKind {
 pub(super) struct Sort {
     pub expr: Node,
     pub desc: bool,
+    /// `USING operator`, when it is neither the `<` nor the `>` of the type.
+    pub using: Option<String>,
     pub nulls_first: Option<bool>,
 }
 
@@ -110,6 +113,8 @@ pub(super) enum Node {
     },
     Func {
         name: String,
+        /// Set when the function is not visible on the search path (an extension's function).
+        schema: Option<String>,
         /// The user function called; `None` for a built-in one.
         user: Option<std::sync::Arc<pgmem_catalog::FunctionDef>>,
         args: Vec<Node>,
@@ -131,6 +136,9 @@ pub(super) enum Node {
     NullTest {
         arg: Box<Node>,
         negated: bool,
+        /// `IS [NOT] DISTINCT FROM NULL` of a composite value: it is tested itself, not its fields
+        /// (a `NullTest` of a row type without `argisrow`).
+        whole: bool,
     },
     BoolTest {
         arg: Box<Node>,
@@ -190,18 +198,25 @@ pub(super) enum Node {
         lower: Option<Box<Node>>,
         upper: Option<Box<Node>>,
         slice: bool,
+        /// `arg` is the subscript before this one, of the same array.
+        chained: bool,
         ty: Type,
+    },
+    /// `(composite).field` (`FieldSelect`).
+    Field {
+        arg: Box<Node>,
+        field: String,
+        ty: Type,
+        typmod: i32,
     },
     Collate {
         arg: Box<Node>,
         collation: ir::ObjectName,
     },
-    /// `(arg).name` (`FieldSelect`).
-    Field {
-        arg: Box<Node>,
+    /// `name => arg`, an argument of a function (`NamedArgExpr`).
+    Named {
         name: String,
-        ty: Type,
-        typmod: i32,
+        arg: Box<Node>,
     },
     /// Text printed verbatim (shapes the deparser cannot model).
     Raw {
@@ -230,7 +245,7 @@ impl Node {
             | Node::Field { ty, .. }
             | Node::Raw { ty, .. } => ty.clone(),
             Node::Agg(a) => a.ty.clone(),
-            Node::Collate { arg, .. } => arg.ty(),
+            Node::Collate { arg, .. } | Node::Named { arg, .. } => arg.ty(),
             Node::And(_)
             | Node::Or(_)
             | Node::Not(_)
@@ -238,13 +253,26 @@ impl Node {
             | Node::BoolTest { .. }
             | Node::Distinct { .. }
             | Node::ScalarArrayOp { .. } => Type::Bool,
-            Node::Row(_) => Type::Unknown,
+            Node::Row(_) => Type::Record,
         }
     }
 
+    /// `exprTypmod`.
     pub fn typmod(&self) -> i32 {
         match self {
             Node::Const { typmod, .. } | Node::Var { typmod, .. } | Node::Coerce { typmod, .. } | Node::Field { typmod, .. } => *typmod,
+            Node::Case { whens, default, ty, .. } => common_typmod(ty, whens.iter().map(|(_, then)| then).chain([&**default])),
+            Node::Coalesce { args, ty } | Node::MinMax { args, ty, .. } => common_typmod(ty, args),
+            // An array of arrays has elements of its own type.
+            Node::Array { elems, ty: ty @ Type::Array(element) } => {
+                common_typmod(if elems.iter().any(|e| e.ty() == *ty) { ty } else { element }, elems)
+            }
+            Node::NullIf { left: arg, .. } | Node::Subscript { arg, .. } | Node::Collate { arg, .. } => arg.typmod(),
+            Node::SubLink { kind: SubLinkKind::Expr | SubLinkKind::Array, query, .. } => query.columns.first().map_or(-1, |c| c.typmod),
+            // Their fourth argument is a NULL of the `RETURNING` type.
+            Node::Func { name, user: None, args, .. } if matches!(name.as_str(), "__pgmem_json_value" | "__pgmem_json_query") => {
+                args.get(3).map_or(-1, Node::typmod)
+            }
             _ => -1,
         }
     }
@@ -263,8 +291,9 @@ impl Node {
             | Node::Not(arg)
             | Node::NullTest { arg, .. }
             | Node::BoolTest { arg, .. }
-            | Node::Collate { arg, .. }
-            | Node::Field { arg, .. } => arg.has_vars(),
+            | Node::Field { arg, .. }
+            | Node::Named { arg, .. }
+            | Node::Collate { arg, .. } => arg.has_vars(),
             Node::Func { args, .. }
             | Node::And(args)
             | Node::Or(args)
@@ -285,6 +314,13 @@ impl Node {
     }
 }
 
+/// The type modifier all of `nodes` have, if they are of type `ty`; otherwise -1.
+pub(super) fn common_typmod<'a>(ty: &Type, nodes: impl IntoIterator<Item = &'a Node>) -> i32 {
+    let mut typmods = nodes.into_iter().map(|n| if n.ty() == *ty { n.typmod() } else { -1 });
+    let first = typmods.next().unwrap_or(-1);
+    if typmods.all(|t| t == first) { first } else { -1 }
+}
+
 /// Output text of an untyped literal once typed as `ty` (the value Postgres stores in the
 /// coerced `Const`): `'2020-01-01'::timestamp` becomes `2020-01-01 00:00:00`.
 fn normalize_literal(s: &str, ty: &Type) -> String {
@@ -301,12 +337,49 @@ pub(super) fn coerce(n: Node, to: &Type, typmod: i32, explicit: bool) -> Node {
     if *to == Type::Unknown {
         return n;
     }
+    // The conversion goes under a COLLATE, which a type without collations drops.
+    let n = match n {
+        Node::Collate { arg, collation } if arg.ty() != *to => {
+            let arg = coerce(*arg, to, typmod, explicit);
+            return if crate::bind::ddl::collatable(to) { Node::Collate { arg: Box::new(arg), collation } } else { arg };
+        }
+        n => n,
+    };
     let from = n.ty();
+    // An untyped literal is read as the domain's base type, then checked (`CoerceToDomain`).
+    if let Type::Domain(oid) = to
+        && matches!(n, Node::Const { ty: Type::Unknown, .. } | Node::Param { ty: Type::Unknown, .. })
+        && let Some((base, base_typmod)) = pgmem_types::usertype::domain_base(*oid)
+    {
+        let typmod = if base == Type::Interval { base_typmod } else { -1 };
+        let arg = Box::new(coerce(n, &base, typmod, false));
+        return Node::Coerce { arg, ty: to.clone(), typmod: -1, implicit: !explicit };
+    }
+    // `coerce_record_to_complex`: a row converts field by field, then its domain is checked.
+    let n = match (n, to.base()) {
+        (Node::Row(items), base @ Type::Composite(oid)) => {
+            let fields = crate::usertypes::composite_fields(oid);
+            let field = |(i, n): (usize, Node)| match (fields.get(i), n) {
+                // The NULL of an attribute added later prints without its type.
+                (Some(f), Node::Raw { text, ty: Type::Unknown }) => Node::Raw { text, ty: f.ty.clone() },
+                (Some(f), n) => coerce(n, &f.ty, f.typmod, false),
+                (None, n) => n,
+            };
+            let row = Node::Row(items.into_iter().enumerate().map(field).collect());
+            let is_base = base == *to;
+            let row = Node::Coerce { arg: Box::new(row), ty: base, typmod: -1, implicit: !(explicit && is_base) };
+            if is_base {
+                return row;
+            }
+            row
+        }
+        (n, _) => n,
+    };
     let n = match n {
         Node::Const { ty: Type::Unknown, value, .. } => {
             // Interval input applies the typmod itself; other types get a length coercion.
             if *to == Type::Interval && typmod >= 0 {
-                let read = |s: &str| text::encode(&crate::cast::cast_value(text::decode(s, to)?, to, typmod)?, to);
+                let read = |s: &str| text::encode(&crate::cast::cast_value(crate::cast::decode(s, to, typmod)?, to, typmod)?, to);
                 let value = value.map(|s| read(&s).unwrap_or(s));
                 return Node::Const { ty: to.clone(), typmod, value };
             }
@@ -326,6 +399,17 @@ pub(super) fn coerce(n: Node, to: &Type, typmod: i32, explicit: bool) -> Node {
     Node::Coerce { arg: Box::new(n), ty: to.clone(), typmod, implicit: !explicit }
 }
 
+/// `coerce` for a cast that is written: one to the type without a modifier takes the modifier away
+/// (`applyRelabelType`).
+fn explicit(n: Node, to: &Type, typmod: i32) -> Node {
+    match coerce(n, to, typmod, true) {
+        // Only an interval constant has a modifier.
+        Node::Const { ty, value, .. } if typmod < 0 => Node::Const { ty, typmod, value },
+        n if typmod < 0 && n.typmod() >= 0 => Node::Coerce { arg: Box::new(n), ty: to.clone(), typmod, implicit: false },
+        n => n,
+    }
+}
+
 fn implicit(n: Node, to: &Type) -> Node {
     coerce(n, to, -1, false)
 }
@@ -333,11 +417,48 @@ fn implicit(n: Node, to: &Type) -> Node {
 /// One column visible in a FROM scope.
 #[derive(Clone, Debug)]
 pub(super) struct ScopeCol {
+    /// What the query calls it.
     pub name: String,
+    /// The name it prints with: a relation's column may be called something else now.
+    pub shown: String,
+    /// The name it has in its relation, subquery or function.
+    pub real: String,
+    /// What the attribute is called now that a column of a function shows.
+    pub attribute: Option<String>,
+    /// Its FROM item has a list of column aliases, by which `(item).name` goes.
+    pub aliased: bool,
     pub ty: Type,
     pub typmod: i32,
     /// The right-hand copy of a `JOIN ... USING` column: not addressable unqualified.
     pub hidden: bool,
+}
+
+impl ScopeCol {
+    pub fn new(name: &str, ty: Type, typmod: i32) -> ScopeCol {
+        ScopeCol {
+            name: name.to_owned(),
+            shown: name.to_owned(),
+            real: name.to_owned(),
+            attribute: None,
+            aliased: false,
+            ty,
+            typmod,
+            hidden: false,
+        }
+    }
+
+    pub fn var(&self, refname: &str) -> Node {
+        Node::Var { refname: refname.to_owned(), name: self.shown.clone(), ty: self.ty.clone(), typmod: self.typmod }
+    }
+}
+
+/// A column that a join merges.
+#[derive(Clone, Debug)]
+pub(super) struct UsingName {
+    /// What the join's inputs call it.
+    pub name: String,
+    /// The name it prints with, in USING and in the inputs.
+    pub shown: String,
 }
 
 /// A range-table entry of a query level.
@@ -366,6 +487,26 @@ pub(super) struct Level {
     pub rtes: Vec<Rte>,
     pub names: Vec<String>,
     pub ctes: Vec<CteScope>,
+    /// The names of all its WITH queries, also of those not in scope yet: a relation of such a name prints
+    /// with its schema.
+    pub cte_names: Vec<String>,
+    /// The columns that each join of the FROM clause merges, in the order the joins are met.
+    pub join_names: Vec<Vec<UsingName>>,
+    /// How many joins were met.
+    pub joins: usize,
+    /// The columns that the joins around the item being built merge.
+    pub outer_using: Vec<UsingName>,
+    /// How many of those are of joins around an aliased join that the item is in: they merge columns of that.
+    pub beyond_alias: usize,
+    /// An unnamed join merges a column into something that is neither input's (`has_dangerous_join_using`).
+    pub dangerous_using: bool,
+    /// With such a join, the names of all merged columns of the level, which no other column may have
+    /// (`unique_using`).
+    pub unique_using: Option<Vec<String>>,
+    /// When the FROM clause is built again, its subqueries as they were analyzed the first time, except `LATERAL` ones.
+    pub kept: std::collections::VecDeque<super::query::Query>,
+    /// The names of the FROM items' columns that no join around them gave.
+    pub own_names: Vec<String>,
     pub windows: Vec<ir::NamedWindow>,
 }
 
@@ -411,7 +552,7 @@ impl Analyzer<'_> {
             }
             ir::Expr::And(..) | ir::Expr::Or(..) => self.bool_expr(e),
             ir::Expr::Not(inner) => Node::Not(Box::new(self.boolean(inner))),
-            ir::Expr::IsNull { expr, negated } => Node::NullTest { arg: Box::new(self.expr(expr)), negated: *negated },
+            ir::Expr::IsNull { expr, negated } => Node::NullTest { arg: Box::new(self.expr(expr)), negated: *negated, whole: false },
             ir::Expr::IsBool { expr, value, negated } => {
                 let test = match (value, negated) {
                     (Some(true), false) => "IS TRUE",
@@ -424,9 +565,14 @@ impl Analyzer<'_> {
                 Node::BoolTest { arg: Box::new(self.boolean(expr)), test }
             }
             ir::Expr::IsDistinctFrom { left, right, negated } => {
-                let (l, r) = (self.expr(left), self.expr(right));
-                let (lt, rt, _) = pg::resolve_binary("=", &l.ty(), &r.ty());
-                let d = Node::Distinct { left: Box::new(implicit(l, &lt)), right: Box::new(implicit(r, &rt)) };
+                let bare = |written: &ir::Expr| matches!(written, ir::Expr::Literal(ir::Literal::Null));
+                // `make_nulltest_from_distinct`: the other operand of a bare `NULL` keeps its type.
+                if bare(left) || bare(right) {
+                    let arg = self.expr(if bare(right) { left } else { right });
+                    let whole = arg.ty().base().is_composite();
+                    return Node::NullTest { arg: Box::new(arg), negated: !negated, whole };
+                }
+                let d = make_distinct(self.expr(left), self.expr(right));
                 if *negated { Node::Not(Box::new(d)) } else { d }
             }
             ir::Expr::Between { expr, low, high, negated, symmetric } => self.between(expr, low, high, *negated, *symmetric),
@@ -471,6 +617,7 @@ impl Analyzer<'_> {
                         let esc = self.expr(esc);
                         Node::Func {
                             name: "like_escape".into(),
+                            schema: None,
                             user: None,
                             args: vec![implicit(p, &Type::Text), implicit(esc, &Type::Text)],
                             ty: Type::Text,
@@ -490,6 +637,7 @@ impl Analyzer<'_> {
                 }
                 let p = Node::Func {
                     name: "similar_to_escape".into(),
+                    schema: None,
                     user: None,
                     args,
                     ty: Type::Text,
@@ -511,42 +659,65 @@ impl Analyzer<'_> {
                 let elems: Vec<Node> = items.iter().map(|i| self.expr(i)).collect();
                 let t = pg::common_type(&elems.iter().map(Node::ty).collect::<Vec<_>>());
                 let elems = elems.into_iter().map(|n| implicit(n, &t)).collect();
-                Node::Array { elems, ty: Type::array_of(t) }
+                let ty = if matches!(t, Type::Array(_)) { t } else { Type::array_of(t) };
+                Node::Array { elems, ty }
             }
-            ir::Expr::Subscript { expr, index } => {
-                let arg = self.expr(expr);
-                let at = arg.ty();
-                let int = |a: &mut Self, e: &ir::Expr| Box::new(implicit(a.expr(e), &Type::Int4));
-                match index {
-                    ir::Subscript::Index(i) => {
-                        let ty = at.element().cloned().unwrap_or(Type::Unknown);
-                        Node::Subscript { arg: Box::new(arg), lower: None, upper: Some(int(self, i)), slice: false, ty }
-                    }
-                    ir::Subscript::Slice { lower, upper } => {
-                        let lower = lower.as_ref().map(|l| int(self, l));
-                        let upper = upper.as_ref().map(|u| int(self, u));
-                        Node::Subscript { arg: Box::new(arg), lower, upper, slice: true, ty: at }
+            ir::Expr::Subscript { .. } => {
+                let mut chain = Vec::new();
+                let mut base = e;
+                while let ir::Expr::Subscript { expr, index, nested } = base {
+                    chain.push(index);
+                    base = expr;
+                    if *nested {
+                        break;
                     }
                 }
+                let mut node = self.expr(base);
+                let at = node.ty().base();
+                let sliced = chain.iter().any(|i| matches!(i, ir::Subscript::Slice { .. }));
+                let ty = if sliced { at } else { at.element().cloned().unwrap_or(Type::Unknown) };
+                let int = |a: &mut Self, e: &ir::Expr| Box::new(implicit(a.expr(e), &Type::Int4));
+                for (i, index) in chain.into_iter().rev().enumerate() {
+                    let (lower, upper) = match index {
+                        // Among slices `[n]` is `[1:n]`.
+                        ir::Subscript::Index(n) => {
+                            let one = ir::Expr::Literal(ir::Literal::Integer("1".into()));
+                            (sliced.then(|| int(self, &one)), Some(int(self, n)))
+                        }
+                        ir::Subscript::Slice { lower, upper } => {
+                            (lower.as_ref().map(|l| int(self, l)), upper.as_ref().map(|u| int(self, u)))
+                        }
+                    };
+                    node = Node::Subscript { arg: Box::new(node), lower, upper, slice: sliced, chained: i > 0, ty: ty.clone() };
+                }
+                node
             }
-            ir::Expr::Row(items) => Node::Row(items.iter().map(|i| self.expr(i)).collect()),
-            ir::Expr::Collate { expr, collation } => Node::Collate { arg: Box::new(self.expr(expr)), collation: collation.clone() },
+            ir::Expr::Row(items) => {
+                let field = |i: &ir::Expr| match crate::fielddeps::is_added_field(i) {
+                    true => Node::Raw { text: "NULL".into(), ty: Type::Unknown },
+                    false => self.expr(i),
+                };
+                Node::Row(items.iter().map(field).collect())
+            }
+            ir::Expr::FieldAccess { expr, field } => self.field(expr, field),
+            // The collation applies to a string: an untyped literal is resolved as `text` first.
+            ir::Expr::Collate { expr, collation } => {
+                let arg = self.expr(expr);
+                let arg = if arg.ty() == Type::Unknown { coerce(arg, &Type::Text, -1, false) } else { arg };
+                Node::Collate { arg: Box::new(arg), collation: collation.clone() }
+            }
             ir::Expr::AtTimeZone { expr, zone } => {
                 let ts = self.expr(expr);
                 let z = self.expr(zone);
-                let zt = if z.ty() == Type::Interval { Type::Interval } else { Type::Text };
-                let (src, ret) = match ts.ty() {
+                let zt = if z.ty().base() == Type::Interval { Type::Interval } else { Type::Text };
+                let (src, ret) = match ts.ty().base() {
                     Type::Timestamp => (Type::Timestamp, Type::Timestamptz),
                     Type::Time => (Type::Time, Type::TimeTz),
                     Type::TimeTz => (Type::TimeTz, Type::TimeTz),
                     _ => (Type::Timestamptz, Type::Timestamp),
                 };
                 let args = vec![implicit(z, &zt), implicit(ts, &src)];
-                Node::Func { name: "timezone".into(), user: None, args, ty: ret, syntax: Syntax::AtTimeZone, variadic: false }
-            }
-            ir::Expr::FieldAccess { expr, field } => {
-                let arg = self.expr(expr);
-                field_of(arg, field)
+                Node::Func { name: "timezone".into(), schema: None, user: None, args, ty: ret, syntax: Syntax::AtTimeZone, variadic: false }
             }
             ir::Expr::Default => Node::Raw { text: "DEFAULT".into(), ty: Type::Unknown },
             // Handled by `expr` / `expr2`.
@@ -573,7 +744,7 @@ impl Analyzer<'_> {
                     continue;
                 }
                 if let Some(c) = rte.cols.iter().find(|c| c.name == name && (qualifier.is_some() || !c.hidden)) {
-                    return Node::Var { refname: rte.refname.clone(), name: c.name.clone(), ty: c.ty.clone(), typmod: c.typmod };
+                    return c.var(&rte.refname);
                 }
             }
         }
@@ -585,7 +756,7 @@ impl Analyzer<'_> {
         };
         if let Some(rte) = item.and_then(|n| self.levels.iter().rev().find_map(|l| l.rtes.iter().find(|r| r.qualifier == n))) {
             return match rte.cols.as_slice() {
-                [c] if rte.is_value => Node::Var { refname: rte.refname.clone(), name: c.name.clone(), ty: c.ty.clone(), typmod: c.typmod },
+                [c] if rte.is_value => c.var(&rte.refname),
                 _ => Node::Var { refname: rte.refname.clone(), name: super::WHOLE_ROW.to_owned(), ty: rte.row_type.clone(), typmod: -1 },
             };
         }
@@ -599,6 +770,28 @@ impl Analyzer<'_> {
         Node::Var { refname: qualifier.unwrap_or_default().to_owned(), name: name.to_owned(), ty: Type::Unknown, typmod: -1 }
     }
 
+    /// `(expr).field`; of a FROM item (`(t).c`) it is the column `t.c`.
+    fn field(&mut self, expr: &ir::Expr, field: &str) -> Node {
+        let arg = self.expr(expr);
+        if let Some(item) = whole_row_name(&arg, expr) {
+            // By the name it has in the row type. A row without a type of its own has the names of the query, and so has
+            // an item with column aliases.
+            let called = |r: &Rte, c: &ScopeCol| match r.row_type {
+                Type::Record => c.name == field,
+                _ if c.aliased => c.name == field,
+                _ => c.attribute.as_ref().unwrap_or(&c.real) == field,
+            };
+            let named = |r: &Rte| r.cols.iter().find(|c| called(r, c)).map(|c| c.var(&r.refname));
+            return self.item(item).and_then(named).unwrap_or_else(|| self.column(&[item.to_owned(), field.to_owned()]));
+        }
+        field_of(arg, field)
+    }
+
+    /// The FROM item called `name`, of the innermost query that has one.
+    pub(super) fn item(&self, name: &str) -> Option<&Rte> {
+        self.levels.iter().rev().find_map(|l| l.rtes.iter().find(|r| r.qualifier == name))
+    }
+
     fn unary(&mut self, op: ir::UnaryOp, expr: &ir::Expr) -> Node {
         let name = match op {
             ir::UnaryOp::Minus => "-",
@@ -609,15 +802,6 @@ impl Analyzer<'_> {
             ir::UnaryOp::QueryNot => "!!",
             ir::UnaryOp::Abs => "@",
         };
-        // The grammar folds a minus sign into a numeric literal (`doNegate`).
-        if let (ir::UnaryOp::Minus, ir::Expr::Literal(l @ (ir::Literal::Integer(_) | ir::Literal::Decimal(_)))) = (op, expr) {
-            let negated = match l {
-                ir::Literal::Integer(s) => ir::Literal::Integer(format!("-{s}")),
-                ir::Literal::Decimal(s) => ir::Literal::Decimal(format!("-{s}")),
-                other => other.clone(),
-            };
-            return literal(&negated);
-        }
         let arg = self.expr(expr);
         let (at, ret) = pg::resolve_unary(name, &arg.ty());
         Node::Op { op: name.to_owned(), left: None, right: Box::new(implicit(arg, &at)), ty: ret }
@@ -671,10 +855,9 @@ impl Analyzer<'_> {
         let items: Vec<Node> = list.iter().map(|i| self.expr(i)).collect();
         let nonvars: Vec<&Node> = items.iter().filter(|n| !n.has_vars()).collect();
         let mut result: Option<Node> = None;
-        let rest = if nonvars.len() > 1 {
-            let mut types = vec![lexpr.ty()];
-            types.extend(nonvars.iter().map(|n| n.ty()));
-            let t = pg::common_type(&types);
+        let t = pg::common_type(&std::iter::once(lexpr.ty()).chain(nonvars.iter().map(|n| n.ty())).collect::<Vec<_>>());
+        // Rows are compared one by one, field by field, and arrays, which no array has as elements.
+        let rest = if nonvars.len() > 1 && !matches!(t.base(), Type::Record | Type::Array(_)) {
             let (vars, nonvars): (Vec<Node>, Vec<Node>) = items.into_iter().partition(Node::has_vars);
             let elems = nonvars.into_iter().map(|n| implicit(n, &t)).collect();
             let array = Node::Array { elems, ty: Type::array_of(t) };
@@ -743,7 +926,8 @@ impl Analyzer<'_> {
             results.push(self.expr(t));
         }
         let default = else_result.map(|e| self.expr(e));
-        let mut types: Vec<Type> = default.iter().map(Node::ty).collect();
+        // A missing `ELSE` is an untyped `NULL`, so a domain does not survive it.
+        let mut types = vec![default.as_ref().map_or(Type::Unknown, Node::ty)];
         types.extend(results.iter().map(Node::ty));
         let ty = pg::common_type(&types);
         let whens = conds.into_iter().zip(results).map(|(c, r)| (c, implicit(r, &ty))).collect();
@@ -758,19 +942,29 @@ impl Analyzer<'_> {
             return Node::Raw { text, ty: Type::Unknown };
         };
         // A cast applied to ARRAY[...] is pushed down to the elements (`transformArrayExpr`).
-        if let (ir::Expr::Array(items), Type::Array(elem)) = (expr, &t) {
-            let elems = items.iter().map(|i| coerce(self.expr(i), elem, -1, true)).collect();
-            return Node::Array { elems, ty: t.clone() };
-        }
-        let inner = self.expr(expr);
-        // `ROW(...)::type` converts each field.
-        if let (Node::Row(items), Type::Composite(oid)) = (&inner, &t) {
-            let fields = crate::usertypes::composite_fields(*oid);
-            let field = |(i, n): (usize, &Node)| fields.get(i).map_or_else(|| n.clone(), |f| coerce(n.clone(), &f.ty, f.typmod, true));
-            let row = Node::Row(items.iter().enumerate().map(field).collect());
-            return Node::Coerce { arg: Box::new(row), ty: t, typmod, implicit: false };
-        }
-        coerce(inner, &t, typmod, true)
+        let (base, base_typmod) = match &t {
+            Type::Domain(oid) => pgmem_types::usertype::domain_base(*oid).unwrap_or((t.base(), -1)),
+            _ => (t.clone(), typmod),
+        };
+        let arg = match (expr, base.element()) {
+            (ir::Expr::Array(items), Some(elem)) => self.array_of(items, &base, elem, base_typmod),
+            _ => self.expr(expr),
+        };
+        explicit(arg, &t, typmod)
+    }
+
+    /// `ARRAY[...]` cast to the array type `ty`: its elements, also those of the arrays in it, are
+    /// cast to `elem`.
+    fn array_of(&mut self, items: &[ir::Expr], ty: &Type, elem: &Type, typmod: i32) -> Node {
+        let mut cast = |i: &ir::Expr| match i {
+            ir::Expr::Array(nested) if !super::out_of_stack() => self.array_of(nested, ty, elem, typmod),
+            i => {
+                let n = self.expr(i);
+                let to = if matches!(n.ty().base(), Type::Array(_)) { ty } else { elem };
+                explicit(n, to, typmod)
+            }
+        };
+        Node::Array { elems: items.iter().map(&mut cast).collect(), ty: ty.clone() }
     }
 
     pub fn function(&mut self, f: &ir::FunctionCall) -> Node {
@@ -786,6 +980,10 @@ impl Analyzer<'_> {
             return self.aggregate(&name, f);
         }
         match name.as_str() {
+            "grouping" if f.name.0.len() == 1 => {
+                let args = f.args.iter().map(|a| self.expr(a)).collect();
+                Node::Func { name, schema: None, user: None, args, ty: Type::Int4, syntax: Syntax::Grouping, variadic: false }
+            }
             "coalesce" | "greatest" | "least" => {
                 let args: Vec<Node> = f.args.iter().map(|a| self.expr(a)).collect();
                 let ty = pg::common_type(&args.iter().map(Node::ty).collect::<Vec<_>>());
@@ -835,16 +1033,34 @@ impl Analyzer<'_> {
         let args: Vec<Node> =
             args.into_iter().zip(targets.iter().chain(std::iter::repeat(&Type::Unknown))).map(|(a, t)| implicit(a, t)).collect();
         let syntax = match (name, args.len()) {
+            _ if !matches!(f.form, ir::CallForm::SqlSyntax) && name != "pg_collation_for" => Syntax::Call,
             ("extract", 2) if matches!(&args[0], Node::Const { ty: Type::Text, value: Some(_), .. }) => Syntax::Extract,
             ("position", 2) => Syntax::Position,
             ("substring", 2 | 3) => Syntax::Substring,
             ("btrim", 1 | 2) => Syntax::Trim("BOTH"),
+            ("ltrim", 1 | 2) => Syntax::Trim("LEADING"),
+            ("rtrim", 1 | 2) => Syntax::Trim("TRAILING"),
             ("overlay", 3 | 4) => Syntax::Overlay,
             // The grammar qualifies the name; a plain call prints as one.
             ("pg_collation_for", 1) if f.name.schema() == Some("pg_catalog") => Syntax::CollationFor,
             _ => Syntax::Call,
         };
-        Node::Func { name: name.to_owned(), user: None, args, ty: ret, syntax, variadic: f.variadic }
+        // Only the arguments written print, in their order: the planner adds the defaults.
+        let args = match &f.form {
+            ir::CallForm::Named(written) => written
+                .iter()
+                .filter_map(|(i, name)| {
+                    let arg = args.get(*i)?.clone();
+                    Some(match name {
+                        Some(name) => Node::Named { name: name.clone(), arg: Box::new(arg) },
+                        None => arg,
+                    })
+                })
+                .collect(),
+            _ => args,
+        };
+        let schema = crate::extensions::hidden_function_schema(self.catalog, name, &types);
+        Node::Func { name: name.to_owned(), schema, user: None, args, ty: ret, syntax, variadic: f.variadic }
     }
 
     /// The user function a call resolves to; a builtin of that name and signature comes first,
@@ -938,7 +1154,7 @@ impl Analyzer<'_> {
     }
 
     pub fn sort(&mut self, o: &ir::OrderByExpr) -> Sort {
-        Sort { expr: self.expr(&o.expr), desc: o.desc, nulls_first: o.nulls_first }
+        Sort { expr: self.expr(&o.expr), desc: o.desc, using: o.using.clone(), nulls_first: o.nulls_first }
     }
 
     pub fn window_spec(&mut self, spec: &ir::WindowSpec) -> WinSpec {
@@ -963,14 +1179,29 @@ impl Analyzer<'_> {
     }
 }
 
+/// The name of the FROM item whose whole row `expr` is, which was analyzed as `node`.
+pub(super) fn whole_row_name<'e>(node: &Node, expr: &'e ir::Expr) -> Option<&'e str> {
+    match (node, crate::bind::uncast(expr)) {
+        (Node::Var { name, .. }, ir::Expr::Column(parts)) if name == super::WHOLE_ROW => {
+            parts.iter().rfind(|p| *p != "*").map(String::as_str)
+        }
+        _ => None,
+    }
+}
+
 /// `(arg).field`.
 fn field_of(arg: Node, field: &str) -> Node {
-    let fields = match arg.ty().base() {
-        Type::Composite(oid) => crate::usertypes::composite_fields(oid),
-        _ => Vec::new(),
-    };
-    let (ty, typmod) = fields.into_iter().find(|f| f.name == field).map_or((Type::Unknown, -1), |f| (f.ty, f.typmod));
-    Node::Field { arg: Box::new(arg), name: field.to_owned(), ty, typmod }
+    let of = |f: &pgmem_types::usertype::Field| (f.ty.clone(), f.typmod);
+    let (ty, typmod) = match (&arg, arg.ty().base()) {
+        (Node::Row(items), _) => {
+            let n = field.strip_prefix('f').and_then(|n| n.parse::<usize>().ok()).and_then(|n| n.checked_sub(1));
+            n.and_then(|n| items.get(n)).map(|n| (n.ty(), n.typmod()))
+        }
+        (_, Type::Composite(oid)) => crate::usertypes::composite_fields(oid).iter().find(|f| f.name == field).map(of),
+        _ => None,
+    }
+    .unwrap_or((Type::Unknown, -1));
+    Node::Field { arg: Box::new(arg), field: field.to_owned(), ty, typmod }
 }
 
 /// A call of a user function: its arguments converted to the parameters' types, the ones a
@@ -986,11 +1217,26 @@ fn user_function(name: &str, args: Vec<Node>, call: &crate::functions::UserCall,
         _ => Type::Record,
     };
     let user = Some(std::sync::Arc::clone(&call.def));
-    Node::Func { name: name.to_owned(), user, args, ty, syntax: Syntax::Call, variadic: variadic || call.variadic_from.is_some() }
+    Node::Func {
+        name: name.to_owned(),
+        schema: None,
+        user,
+        args,
+        ty,
+        syntax: Syntax::Call,
+        variadic: variadic || call.variadic_from.is_some(),
+    }
 }
 
 /// Argument coercion targets and result type of a plain function call.
 fn function_signature(name: &str, types: &[Type]) -> (Vec<Type>, Type) {
+    // A domain over an array is no array itself: `anyarray` parameters take its base type,
+    // `"any"` and `anyelement` the domain.
+    let unwrapped = |(i, t): (usize, &Type)| match t.base() {
+        base @ Type::Array(_) if t.is_domain() && !crate::catalog_views::builtin_takes_any(name, types.len(), i) => base,
+        _ => t.clone(),
+    };
+    let types = &types.iter().enumerate().map(unwrapped).collect::<Vec<_>>();
     if let Some(sig) = pg::known_function(name, types) {
         return sig;
     }
@@ -1001,7 +1247,11 @@ fn function_signature(name: &str, types: &[Type]) -> (Vec<Type>, Type) {
         && r.args.len() == types.len()
     {
         // The executor's resolver widens unknown to its own choice; polymorphic arguments
-        // (anyarray, anyelement) keep the argument's type.
+        // (anyarray, anyelement) keep the argument's type. `width_bucket` takes `anycompatible`
+        // and `anycompatiblearray`, which the resolver gives their common type.
+        if name == "width_bucket" {
+            return (r.args, r.ret);
+        }
         let args = r
             .args
             .iter()
@@ -1044,14 +1294,64 @@ fn typed_string(catalog: &Catalog, ty: &ir::TypeName, value: &str) -> Node {
 /// `make_op`: resolves the operator and coerces both operands to its argument types.
 pub(super) fn make_op(op: &str, l: Node, r: Node) -> Node {
     let op = if op == "!=" { "<>" } else { op };
+    match (l, r) {
+        (Node::Row(l), Node::Row(r)) if l.len() == r.len() && matches!(op, "=" | "<>" | "<" | "<=" | ">" | ">=") => {
+            row_comparison(op, l, r)
+        }
+        (l, r) => plain_op(op, l, r),
+    }
+}
+
+/// An operator on two values, rows among them compared as records.
+fn plain_op(op: &str, l: Node, r: Node) -> Node {
     let (lt, rt, ret) = pg::resolve_binary(op, &l.ty(), &r.ty());
     Node::Op { op: op.to_owned(), left: Some(Box::new(implicit(l, &lt))), right: Box::new(implicit(r, &rt)), ty: ret }
+}
+
+/// `make_row_comparison_op`: rows are equal when all their fields are, different when any is;
+/// the ordering operators compare them as wholes (`RowCompareExpr`). A row that is a field is
+/// not expanded.
+fn row_comparison(op: &str, l: Vec<Node>, r: Vec<Node>) -> Node {
+    let single = l.len() == 1;
+    let mut fields: Vec<Node> = l.into_iter().zip(r).map(|(l, r)| plain_op(op, l, r)).collect();
+    match op {
+        _ if single => fields.remove(0),
+        "=" => Node::And(fields),
+        "<>" => Node::Or(fields),
+        _ => {
+            let (l, r) = fields
+                .into_iter()
+                .filter_map(|f| match f {
+                    Node::Op { left: Some(l), right, .. } => Some((*l, *right)),
+                    _ => None,
+                })
+                .unzip();
+            Node::Op { op: op.to_owned(), left: Some(Box::new(Node::Row(l))), right: Box::new(Node::Row(r)), ty: Type::Bool }
+        }
+    }
+}
+
+/// `make_distinct_op`, and `make_row_distinct_op` for two rows: distinct when any field is, a
+/// field that is a row compared as a record.
+fn make_distinct(l: Node, r: Node) -> Node {
+    match (l, r) {
+        (Node::Row(l), Node::Row(r)) if l.len() == r.len() && !l.is_empty() => {
+            let mut fields: Vec<Node> = l.into_iter().zip(r).map(|(l, r)| plain_distinct(l, r)).collect();
+            if fields.len() == 1 { fields.remove(0) } else { Node::Or(fields) }
+        }
+        (l, r) => plain_distinct(l, r),
+    }
+}
+
+fn plain_distinct(l: Node, r: Node) -> Node {
+    let (lt, rt, _) = pg::resolve_binary("=", &l.ty(), &r.ty());
+    Node::Distinct { left: Box::new(implicit(l, &lt)), right: Box::new(implicit(r, &rt)) }
 }
 
 /// `make_scalar_array_op`: `left op ANY|ALL (array)`.
 fn scalar_array_op(op: &str, any: bool, left: Node, array: Node) -> Node {
     let op = if op == "!=" { "<>" } else { op };
-    let at = array.ty();
+    let at = array.ty().base();
     let elem = match &at {
         Type::Array(e) => (**e).clone(),
         _ => left.ty(),

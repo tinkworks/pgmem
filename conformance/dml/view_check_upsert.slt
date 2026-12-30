@@ -1,0 +1,120 @@
+# ON CONFLICT DO UPDATE through a view WITH CHECK OPTION checks the updated row, and the proposed one only when it is stored (#695)
+statement ok
+CREATE TABLE t (a int PRIMARY KEY, b int, c int UNIQUE, CHECK (b < 100))
+
+statement ok
+CREATE VIEW v AS SELECT a, b, c FROM t WHERE b < 10 WITH CHECK OPTION
+
+statement ok
+INSERT INTO v VALUES (1, 1, 1), (2, 2, 2)
+
+statement error 44000 new row violates check option for view "v"
+INSERT INTO v VALUES (1, 2) ON CONFLICT (a) DO UPDATE SET b = 20
+
+statement error 44000 new row violates check option for view "v"
+INSERT INTO v VALUES (1, 2) ON CONFLICT (a) DO UPDATE SET b = 20 RETURNING 1 / (v.b - 20)
+
+statement error 44000 new row violates check option for view "v"
+INSERT INTO v VALUES (3, 3), (1, 2) ON CONFLICT (a) DO UPDATE SET b = v.b + 9
+
+query rowsort
+SELECT * FROM t
+----
+a:int4 | b:int4 | c:int4
+1 | 1 | 1
+2 | 2 | 2
+
+query
+INSERT INTO v VALUES (1, 5) ON CONFLICT (a) DO UPDATE SET b = excluded.b RETURNING *
+----
+a:int4 | b:int4 | c:int4
+1 | 5 | 1
+
+# A NULL condition refuses the row.
+statement error 44000 new row violates check option for view "v"
+INSERT INTO v VALUES (1, 5) ON CONFLICT (a) DO UPDATE SET b = NULL
+
+# The proposed row is not checked when it conflicts.
+statement ok
+INSERT INTO v VALUES (1, 50) ON CONFLICT (a) DO NOTHING
+
+query
+INSERT INTO v VALUES (1, 50) ON CONFLICT (a) DO UPDATE SET b = 6 RETURNING *
+----
+a:int4 | b:int4 | c:int4
+1 | 6 | 1
+
+statement error 44000 new row violates check option for view "v"
+INSERT INTO v VALUES (1, 50) ON CONFLICT (a) DO UPDATE SET b = excluded.b
+
+statement error 44000 new row violates check option for view "v"
+INSERT INTO v VALUES (4, 50) ON CONFLICT (a) DO UPDATE SET b = 6
+
+# A row the WHERE leaves alone is not checked.
+statement ok
+INSERT INTO v VALUES (1, 5) ON CONFLICT (a) DO UPDATE SET b = 20 WHERE v.b > 6
+
+# The table's CHECK and unique constraints come first.
+statement error 23514 new row for relation "t" violates check constraint "t_b_check"
+INSERT INTO v VALUES (1, 5) ON CONFLICT (a) DO UPDATE SET b = 100
+
+statement error 23505 duplicate key value violates unique constraint "t_c_key"
+INSERT INTO v VALUES (1, 5) ON CONFLICT (a) DO UPDATE SET b = 20, c = 2
+
+# Views over views: the conditions that are checked.
+statement ok
+CREATE VIEW plain AS SELECT a, b FROM t WHERE b > 0
+
+statement ok
+CREATE VIEW loc AS SELECT * FROM plain WHERE b < 10 WITH LOCAL CHECK OPTION
+
+statement ok
+CREATE VIEW casc AS SELECT * FROM plain WHERE b < 10 WITH CASCADED CHECK OPTION
+
+statement ok
+INSERT INTO plain VALUES (1, 1) ON CONFLICT (a) DO UPDATE SET b = -1
+
+statement ok
+UPDATE t SET b = 1 WHERE a = 1
+
+statement error 44000 new row violates check option for view "plain"
+INSERT INTO casc VALUES (1, 1) ON CONFLICT (a) DO UPDATE SET b = -3
+
+statement error 44000 new row violates check option for view "casc"
+INSERT INTO casc VALUES (1, 1) ON CONFLICT (a) DO UPDATE SET b = 20
+
+statement error 44000 new row violates check option for view "loc"
+INSERT INTO loc VALUES (1, 1) ON CONFLICT (a) DO UPDATE SET b = 20
+
+statement ok
+INSERT INTO loc VALUES (1, 1) ON CONFLICT (a) DO UPDATE SET b = -2
+
+query rowsort
+SELECT * FROM t
+----
+a:int4 | b:int4 | c:int4
+2 | 2 | 2
+1 | -2 | 1
+
+statement ok
+UPDATE t SET b = 1 WHERE a = 1
+
+# The row is checked as a BEFORE UPDATE trigger leaves it.
+statement ok
+CREATE FUNCTION add_ten() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := NEW.b + 10; RETURN NEW; END $$
+
+statement ok
+CREATE TRIGGER add_ten BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION add_ten()
+
+statement error 44000 new row violates check option for view "v"
+INSERT INTO v VALUES (1, 1) ON CONFLICT (a) DO UPDATE SET b = 5
+
+statement ok
+INSERT INTO v VALUES (1, 1) ON CONFLICT (a) DO UPDATE SET b = -5
+
+query rowsort
+SELECT * FROM t
+----
+a:int4 | b:int4 | c:int4
+2 | 2 | 2
+1 | 5 | 1

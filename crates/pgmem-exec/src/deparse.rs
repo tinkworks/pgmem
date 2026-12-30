@@ -11,9 +11,11 @@
 //! of ruleutils (`print`) in its `PRETTYFLAG_INDENT` mode, which every one of those
 //! functions uses: full parenthesization, line breaks and indentation for CASE and queries.
 
+pub use facts::{calls_mutable_builtin, columns_read, reread};
 use std::cell::OnceCell;
 
 mod dml;
+mod facts;
 mod node;
 pub(crate) mod pg;
 pub(crate) mod plan_filter;
@@ -24,7 +26,8 @@ mod rule;
 #[cfg(test)]
 mod tests;
 
-use node::{Analyzer, Level, Node, Rte, ScopeCol, coerce};
+use crate::transition::TransitionTable;
+use node::{Analyzer, CteScope, Level, Node, Rte, ScopeCol, coerce};
 use pgmem_catalog::{
     Catalog, ColumnDef, Constraint, ConstraintKind, FkAction, FuncReturn, FunctionDef, IndexDef, SqlBody, TableDef, ViewDef,
 };
@@ -81,8 +84,7 @@ fn function_path(schema: &str) -> Option<Vec<String>> {
 /// An analyzer whose only scope is `table` (unqualified column references, like
 /// `deparse_context_for(relname, relid)`).
 fn table_analyzer<'a>(catalog: &'a Catalog, table: &TableDef) -> Analyzer<'a> {
-    let cols =
-        table.live_columns().map(|(_, c)| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), typmod: c.typmod, hidden: false }).collect();
+    let cols = table.live_columns().map(|(_, c)| ScopeCol::new(&c.name, c.ty.clone(), c.typmod)).collect();
     let rte = Rte { qualifier: table.name.clone(), refname: table.name.clone(), cols, row_type: table_row_type(table), is_value: false };
     Analyzer {
         catalog,
@@ -118,6 +120,28 @@ pub fn deparse_predicate(catalog: &Catalog, table: &TableDef, e: &ir::Expr) -> S
     })
 }
 
+/// `pg_get_expr(expr, relid, true)`: `text`, an expression this module printed under the current
+/// search path (or a list of them, `pg_index.indexprs`), printed again with only the parentheses
+/// pretty mode keeps. `None` for a text that is no expression (a partition bound).
+pub fn pretty_expr(catalog: &Catalog, table: &TableDef, text: &str) -> SqlResult<Option<String>> {
+    let Ok(stmts) = pgmem_parse::parse(&format!("SELECT {text}")) else { return Ok(None) };
+    let [ir::Statement::Query(q)] = stmts.as_slice() else { return Ok(None) };
+    let ir::SetExpr::Select(s) = &q.body else { return Ok(None) };
+    guarded(|| {
+        let mut a = table_analyzer(catalog, table);
+        // The text names functions as the current path finds them.
+        a.function_path = None;
+        let mut print = |item: &ir::SelectItem| match item {
+            ir::SelectItem::Expr { expr, alias: None } => {
+                let n = a.expr(expr);
+                Some(with_pretty(true, || expr_text(catalog, &n)))
+            }
+            _ => None,
+        };
+        Ok(s.projection.iter().map(&mut print).collect::<Option<Vec<_>>>().map(|items| items.join(", ")))
+    })
+}
+
 /// A policy's expression on `table`, as `pg_get_expr(polqual, polrelid)` prints it: with the
 /// names its relations and functions have now.
 pub fn deparse_policy_expr(catalog: &Catalog, table: &TableDef, e: &pgmem_catalog::PolicyExpr) -> SqlResult<String> {
@@ -141,7 +165,7 @@ const WHOLE_ROW: &str = "\0*";
 /// `(VALUE > 0)`.
 pub fn deparse_domain_check(catalog: &Catalog, schema: &str, base: &pgmem_types::Type, typmod: i32, e: &ir::Expr) -> SqlResult<String> {
     guarded(|| {
-        let cols = vec![ScopeCol { name: "value".into(), ty: base.clone(), typmod, hidden: false }];
+        let cols = vec![ScopeCol::new("value", base.clone(), typmod)];
         let rte = Rte { qualifier: String::new(), refname: DOMAIN_VALUE_REF.into(), cols, row_type: Type::Record, is_value: false };
         let mut a = Analyzer {
             catalog,
@@ -161,9 +185,36 @@ pub fn deparse_domain_check(catalog: &Catalog, schema: &str, base: &pgmem_types:
 
 /// The expression coerced to the column's type, as `cookDefault` stores it.
 fn column_expr(catalog: &Catalog, table: &TableDef, column: &ColumnDef, e: &ir::Expr) -> Node {
-    let mut a = table_analyzer(catalog, table);
-    let n = a.expr(e);
+    let n = table_analyzer(catalog, table).expr(e);
     coerce(n, &column.ty, column.typmod, false)
+}
+
+/// What the text of a `pg_attrdef.adbin` starts with. No expression starts with a brace.
+const COLUMN_EXPR: &str = "{COLUMNEXPR ";
+
+/// `pg_attrdef.adbin` of column `attnum`, whose expression prints as `text`. It names the column
+/// because the text alone doesn't show the conversion to the column's type, which decides the
+/// parentheses of pretty mode: `1 + 2` for an `int` column, `(1 + 2)` for a `bigint` one.
+pub fn column_expr_tree(attnum: usize, text: &str) -> String {
+    format!("{COLUMN_EXPR}{attnum} {text}}}")
+}
+
+/// The column number and the text of a [`column_expr_tree`].
+pub fn parse_column_expr_tree(tree: &str) -> Option<(usize, &str)> {
+    let (attnum, text) = tree.strip_prefix(COLUMN_EXPR)?.strip_suffix('}')?.split_once(' ')?;
+    Some((attnum.parse().ok()?, text))
+}
+
+/// The default or generation expression of column `attnum` of `table`, as
+/// `pg_get_expr(adbin, adrelid, true)` prints it. `None` if there is none.
+pub fn pretty_column_expr(catalog: &Catalog, table: &TableDef, attnum: usize) -> SqlResult<Option<String>> {
+    let Some((_, column)) = table.live_columns().find(|(i, _)| i + 1 == attnum) else { return Ok(None) };
+    with_pretty(true, || deparse_column_expr(catalog, table, column))
+}
+
+/// The expression `pg_attrdef` lists for a column: its default or its generation expression.
+pub fn deparse_column_expr(catalog: &Catalog, table: &TableDef, column: &ColumnDef) -> SqlResult<Option<String>> {
+    if column.generated.is_some() { deparse_generated(catalog, table, column) } else { deparse_default(catalog, table, column) }
 }
 
 /// A column default as `pg_get_expr(adbin, adrelid)` / `information_schema.columns
@@ -172,15 +223,63 @@ fn column_expr(catalog: &Catalog, table: &TableDef, column: &ColumnDef, e: &ir::
 /// a NULL default (Postgres drops those), or an identity column (its sequence is not a default).
 pub fn deparse_default(catalog: &Catalog, table: &TableDef, column: &ColumnDef) -> SqlResult<Option<String>> {
     guarded(|| {
-        let Some(e) = &column.default else { return Ok(None) };
-        if column.identity.is_some() {
-            return Ok(None);
-        }
+        let Some(e) = column.written_default() else { return Ok(None) };
         let n = column_expr(catalog, table, column, e);
         if matches!(n, Node::Const { value: None, .. }) {
             return Ok(None);
         }
         Ok(Some(expr_text(catalog, &n)))
+    })
+}
+
+/// What the text of a `pg_proc.proargdefaults` of a user function starts with.
+const ARGUMENT_DEFAULTS: &str = "{ARGDEFAULTS ";
+
+/// `pg_proc.proargdefaults` of function `oid`, whose defaults print as `text`. It names the
+/// function so that pretty mode can print the defaults again (see [`column_expr_tree`]).
+pub fn argument_defaults_tree(oid: u32, text: &str) -> String {
+    format!("{ARGUMENT_DEFAULTS}{oid} {text}}}")
+}
+
+/// The function's OID and the text of an [`argument_defaults_tree`].
+pub fn parse_argument_defaults_tree(tree: &str) -> Option<(u32, &str)> {
+    let (oid, text) = tree.strip_prefix(ARGUMENT_DEFAULTS)?.strip_suffix('}')?.split_once(' ')?;
+    Some((oid.parse().ok()?, text))
+}
+
+/// The default of a parameter of `f` coerced to the parameter's type, as `interpret_function_parameter_list`
+/// stores it.
+fn argument_default(catalog: &Catalog, f: &FunctionDef, ty: &Type, default: &ir::Expr) -> Node {
+    column_expr(catalog, &TableDef::empty(&f.schema, ""), &ColumnDef::new("", ty.clone()), default)
+}
+
+/// The default of a parameter of type `ty` of `f`, as `pg_get_function_arguments` prints it: on
+/// one line, and never in pretty mode.
+pub fn deparse_argument_default(catalog: &Catalog, f: &FunctionDef, ty: &Type, default: &ir::Expr) -> SqlResult<String> {
+    guarded(|| {
+        let n = argument_default(catalog, f, ty, default);
+        Ok(with_pretty(false, || {
+            let mut p = Printer::new(false, catalog, None).on_one_line();
+            p.expr(&n, false);
+            p.buf
+        }))
+    })
+}
+
+/// The defaults of `f`'s parameters, as `pg_get_expr(proargdefaults, 0)` prints them. `None` if
+/// it has none.
+pub fn deparse_argument_defaults(catalog: &Catalog, f: &FunctionDef) -> SqlResult<Option<String>> {
+    guarded(|| {
+        let mut p = Printer::new(false, catalog, None);
+        let mut any = false;
+        for (ty, default) in f.args.iter().filter_map(|a| Some((&a.ty, a.default.as_ref()?))) {
+            if any {
+                p.buf.push_str(", ");
+            }
+            p.expr(&argument_default(catalog, f, ty, default), false);
+            any = true;
+        }
+        Ok(any.then_some(p.buf))
     })
 }
 
@@ -214,10 +313,7 @@ pub fn deparse_generated(catalog: &Catalog, table: &TableDef, column: &ColumnDef
 /// with qualified column references as ruleutils does.
 pub fn deparse_trigger_when(catalog: &Catalog, table: &TableDef, e: &ir::Expr) -> SqlResult<String> {
     guarded(|| {
-        let cols: Vec<ScopeCol> = table
-            .live_columns()
-            .map(|(_, c)| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), typmod: c.typmod, hidden: false })
-            .collect();
+        let cols: Vec<ScopeCol> = table.live_columns().map(|(_, c)| ScopeCol::new(&c.name, c.ty.clone(), c.typmod)).collect();
         let rte = |name: &str| Rte {
             qualifier: name.to_owned(),
             refname: name.to_owned(),
@@ -440,24 +536,54 @@ pub fn deparse_matview(catalog: &Catalog, table: &TableDef) -> Option<SqlResult<
 
 fn deparse_view_query<'a>(catalog: &'a Catalog, query: &'a ir::Query, columns: &[String], search_path: &[String]) -> SqlResult<String> {
     guarded(|| {
-        let display_path = Some(pgmem_types::context::search_path().entries);
-        let mut a = Analyzer {
-            catalog,
-            levels: Vec::new(),
-            display_path,
-            function_path: None,
-            root: Some(query),
-            function_items: OnceCell::new(),
-            param_types: Vec::new(),
-            arguments: None,
-            keep_unknown: None,
-        };
-        let q = pgmem_types::context::with_search_path(search_path, || a.query(query, false));
+        let q = analyze_view_query(catalog, query, search_path, &[]);
         let mut p = Printer::new(q.varprefix, catalog, Some(search_path));
         p.query_def(&q, Some(columns), true, 0);
         p.buf.push(';');
         Ok(p.buf)
     })
+}
+
+/// `transitions`, the transition tables that `query` may read, are names around it, as its WITH queries are in it.
+fn analyze_view_query<'a>(
+    catalog: &'a Catalog,
+    query: &'a ir::Query,
+    search_path: &[String],
+    transitions: &[TransitionTable],
+) -> query::Query {
+    let scope = |t: &TransitionTable| CteScope {
+        name: t.name().to_owned(),
+        cols: t.columns().map(|(name, ty, typmod)| ScopeCol::new(name, ty.clone(), typmod)).collect(),
+    };
+    // A view's query has no level around it.
+    let levels = match transitions {
+        [] => Vec::new(),
+        some => vec![Level { ctes: some.iter().map(scope).collect(), ..Level::default() }],
+    };
+    let mut a = Analyzer {
+        catalog,
+        levels,
+        display_path: Some(pgmem_types::context::search_path().entries),
+        function_path: None,
+        root: Some(query),
+        function_items: OnceCell::new(),
+        param_types: Vec::new(),
+        arguments: None,
+        keep_unknown: None,
+    };
+    pgmem_types::context::with_search_path(search_path, || a.query(query, false))
+}
+
+/// The types and type modifiers of the columns of a view's query, by PostgreSQL's `exprTypmod`: the
+/// binder forgets the modifiers of casts, subqueries and set operations. Empty if it nests too deep.
+pub(crate) fn view_column_types(
+    catalog: &Catalog,
+    query: &ir::Query,
+    search_path: &[String],
+    transitions: &[TransitionTable],
+) -> Vec<(Type, i32)> {
+    let q = guarded(|| Ok(analyze_view_query(catalog, query, search_path, transitions)));
+    q.map(|q| q.columns.into_iter().map(|c| (c.ty, c.typmod)).collect()).unwrap_or_default()
 }
 
 /// The SQL-standard body of `function` as `pg_get_function_sqlbody` prints it:

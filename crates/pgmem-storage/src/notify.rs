@@ -14,7 +14,7 @@ pub struct Notification {
     pub payload: String,
 }
 
-/// Called when a session's queue becomes non-empty (the wire layer wakes the connection).
+/// Called when a session's queue becomes non-empty, or it must end (the wire layer wakes the connection).
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
 struct Listener {
@@ -44,6 +44,14 @@ impl NotifyHub {
         let mut l = self.lock();
         let entry = l.entry(pid).or_insert_with(|| Listener { channels: BTreeSet::new(), queue: VecDeque::new(), waker: None });
         entry.waker = Some(waker);
+    }
+
+    /// Wakes the connection of `pid`: its session must end.
+    pub fn wake(&self, pid: i32) {
+        let waker = self.lock().get(&pid).and_then(|l| l.waker.clone());
+        if let Some(w) = waker {
+            w();
+        }
     }
 
     /// Replaces the channels `pid` listens on (at commit of its LISTEN / UNLISTEN).

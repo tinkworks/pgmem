@@ -1,0 +1,226 @@
+# Columns that a correlated subquery names without reading them.
+
+statement ok
+create table t(id int, name text)
+
+statement ok
+create table m(g int)
+
+statement ok
+insert into m values(1)
+
+statement ok
+create table r(id int, n int)
+
+statement ok
+insert into r values (1,0),(2,5)
+
+query rowsort
+select '1', id from (select id, 1/0 as x from t) q where exists (select q.x from m order by q.x)
+----
+?column?:text | id:int4
+
+query rowsort
+select '2', id from (select id, 1/0 as x from t) q where exists (select distinct q.x from m)
+----
+?column?:text | id:int4
+
+statement error 22012 division by zero
+select '3', id from (select id, 1/0 as x from t) q where exists (select q.x from m offset 0)
+
+statement error 22012 division by zero
+select '4', id from (select id, 1/0 as x from t) q where exists (select from m where g = q.x)
+
+query rowsort
+select '5', id from (select id, 1/0 as x from t) q where not exists (select q.x from m)
+----
+?column?:text | id:int4
+
+query rowsort
+select '6', id from (select id, 1/0 as x from t) q where exists (select 1 from (select q.x as w, g from m) s where s.g = 1)
+----
+?column?:text | id:int4
+
+statement error 22012 division by zero
+select '7', id from (select id, 1/0 as x from t) q where exists (select 1 from (select q.x as w, g from m) s where s.w = 1)
+
+query rowsort
+select '8', id from (select id, 1/0 as x from t) q where exists (select 1 from m where exists (select q.x from m))
+----
+?column?:text | id:int4
+
+query rowsort
+select '9', id from (select id, 1/0 as x from t) q where id = (select count(*) from (select q.x as w, g from m offset 0) s)
+----
+?column?:text | id:int4
+
+query rowsort
+select '10', id from (select id, 1/0 as x from t) q where id in (select g from (select q.x as w, g from m offset 0) s)
+----
+?column?:text | id:int4
+
+query rowsort
+select '11', (select max(s.g) from (select q.x as w, g from m offset 0) s) from (select id, 1/0 as x from t) q
+----
+?column?:text | max:int4
+
+query rowsort
+select '12', id from (select id, 1/0 as x from t offset 0) q where exists (select q.x from m)
+----
+?column?:text | id:int4
+
+query rowsort
+select '13', id from (select id, 1/0 as x from t group by id) q where exists (select q.x from m)
+----
+?column?:text | id:int4
+
+query rowsort
+select '14', id from (select id, 1/0 as x from t group by id) q order by exists (select q.x from m)
+----
+?column?:text | id:int4
+
+query rowsort
+select '15', q.id from (select id, 1/0 as x from t group by id) q join m on m.g = q.id and exists (select q.x from m)
+----
+?column?:text | id:int4
+
+query rowsort
+select '16', q.id from r left join (select id, 1/0 as x from t group by id) q on exists (select q.x from m)
+----
+?column?:text | id:int4
+16 | NULL
+16 | NULL
+
+statement error 22012 division by zero
+select '17', q.id from r left join (select id, 1/0 as x from t group by id) q on exists (select from m where q.x = g)
+
+query rowsort
+select '18', case when q.id > 1 then (select count(*) from (select q.x) s) end from (select id, 1/0 as x from t group by id) q
+----
+?column?:text | case:int8
+
+query rowsort
+select '19', sum((select count(*) from (select q.x) s)) from (select id, 1/0 as x from t group by id) q
+----
+?column?:text | sum:numeric
+19 | NULL
+
+query rowsort
+select '20', count(*) over (order by (select count(*) from (select q.x) s)) from (select id, 1/0 as x from t group by id) q
+----
+?column?:text | count:int8
+
+query rowsort
+select '21', id from (select id, 1/0 as x from t group by id) q group by id, (select count(*) from (select q.x) s)
+----
+?column?:text | id:int4
+
+query rowsort
+select '22', id from (select id, 1/0 as x from t group by id) q group by id having exists (select q.id from m)
+----
+?column?:text | id:int4
+
+query rowsort
+with c as (select id, 1/0 as x from t) select '23', id from c where exists (select c.x from m)
+----
+?column?:text | id:int4
+
+statement error 22012 division by zero
+with c as (select id, 1/0 as x from t) select '24', id from c where exists (select c.x from m) and exists (select 1 from c d where d.id = c.id)
+
+query rowsort
+with c as (select id, 1/0 as x from t) select '25', id from t where exists (select c.x from c)
+----
+?column?:text | id:int4
+
+query rowsort
+with c as (select id, 1/0 as x from t) select '26', id from t where exists (select c.x from c where c.id = t.id)
+----
+?column?:text | id:int4
+
+query rowsort
+with c as (select id, 1/0 as x from t) select '27', id from (select id, 1 as k from t) q where case k when 1 then true else exists (select 1 from c where c.id = q.id) end
+----
+?column?:text | id:int4
+
+query rowsort
+with c as (select id, 1/0 as x from t), d as (select g from m) select '28', q.id from (select id, 1 as k from r) q where case k when 1 then true else exists (select 1 from c where c.id = q.id) end and exists (select 1 from d where d.g = q.id)
+----
+?column?:text | id:int4
+28 | 1
+
+query rowsort
+select '29', id from (select id, 1 as k from r) q where case k when 1 then exists (select q.k from m where g = q.id) else exists (select 1/0 from m where 1/0 = q.id) end
+----
+?column?:text | id:int4
+29 | 1
+
+query rowsort
+select '30', id from (select id, 1 as k from r) q where exists (select from m where case when q.k = 2 then 1/0 else q.id end = g)
+----
+?column?:text | id:int4
+30 | 1
+
+statement error 22012 division by zero
+select '31', id from (select id, 0 as k from r) q where exists (select from m where case when q.id = 9 then 1/q.k else q.id end = g)
+
+statement error 22012 division by zero
+select '32', id, (select case when q.id = 9 then 1/q.k else q.id end from m) from (select id, 0 as k from r) q
+
+query rowsort
+select '33', q.id, l.* from (select id, 1/0 as x from t group by id) q, lateral (select (select count(*) from (select q.x) s) as c) l
+----
+?column?:text | id:int4 | c:int8
+
+query rowsort
+select '34', q.id from (select id, 1/0 as x from t group by id) q, lateral (select g, q.x as c from m where exists (select q.x from m)) l
+----
+?column?:text | id:int4
+
+statement ok
+update r set n = (select count(*) from (select q.x) s) from (select id, 1/0 as x from t) q where q.id = r.id
+
+query rowsort
+update r set n = 1 from (select id, 1/0 as x from t) q where q.id = r.id returning (select count(*) from (select q.x) s)
+----
+count:int8
+
+statement ok
+merge into r using (select id, 1/0 as x from t) q on q.id = r.id and exists (select q.x from m) when matched then delete
+
+statement ok
+insert into r select id, (select count(*) from (select q.x) s) from (select id, 1/0 as x from t) q
+
+statement error 22012 division by zero
+select '35', id from (select id, 1/0 as x from t group by id) q where 1/0 = (select q.x from m)
+
+statement error 22012 division by zero
+select '36', id from (select id, 'a'::text::int as x from t group by id) q where exists (select from m where 1/0 = q.id)
+
+statement error 42703 column "g" does not exist
+select '38', id from (select id, 'a'::text::int as x from t group by id) q where (select 1/0 from (select q.x from m) s where g = q.id) = 1
+
+statement error 22012 division by zero
+select '39', id from (select id, 'a'::text::int as x from t) q where case when id > 0 then (select 1/0 from m where g = q.id) = 1 end
+
+query rowsort
+select '41', id from (select id, z.x from t, (select 1 as x) z) q where x = 1 and exists (select q.x from m)
+----
+?column?:text | id:int4
+
+statement error 22012 division by zero
+select '42', id from (select id, n, 0 as z from r) q where case when id < 0 then 1/z > 0 else true end
+
+query rowsort
+select '43', id from (select id, n, 0 as z from r) q where case when z > 0 then 1/z > 0 else true end order by 2
+----
+?column?:text | id:int4
+43 | 1
+43 | 2
+
+query rowsort
+select '44', id from (select id, n, 0 as z from r offset 0) q where case when z > 0 then 1/z > 0 else true end order by 2
+----
+?column?:text | id:int4
+44 | 1
+44 | 2

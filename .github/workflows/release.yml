@@ -7,10 +7,10 @@ name: Release
 #
 # One release at a time: the lock is the branch release-in-progress, on a commit of its own (a child of C,
 # same tree, message `release lock: run <run id>`). Every job after `pick` checks that this run still holds
-# it, and a run deletes only its own lock, compare-and-set. The tag v<version> is annotated
-# `release: run <run id>`: only the tag says which run released a version. A failure before the tag exists
-# deletes the lock; after, it stays, and the next dispatch finishes that release first. The lock goes once
-# main carries a version above the released one: the next dispatch deletes it.
+# it (but `consumers`, which only tests), and a run deletes only its own lock, compare-and-set. The tag
+# v<version> is annotated `release: run <run id>`: only the tag says which run released a version.
+# A failure before the tag exists deletes the lock; after, it stays, and the next dispatch finishes that
+# release first. The lock goes once main carries a version above the released one: the next dispatch deletes it.
 #
 # The workflow reads GitHub and writes to it; release-plan (pinned in main's ci/tools.txt, never C's) makes the
 # decisions: `gather` the lock, tag and CI facts, `lock` what to do about a lock, `pick` which commit is C,
@@ -33,6 +33,9 @@ on:
         type: string
       require:
         description: "Full SHA of a commit the release must contain, such as a security fix"
+        type: string
+      consumers:
+        description: "Why releasing with newly failing tests in pgmig or mek is fine (empty: refuse)"
         type: string
 
 # The lock keeps releases apart, not a queue: a second dispatch starts at once and is refused. A pull request
@@ -421,9 +424,18 @@ jobs:
       # Builds every publishable crate from its .crate, as crates.io users will.
       - run: cargo package --locked --workspace --exclude pgmem-conformance
 
+  # pgmig's corpus and mek's data-layer tests on C (consumers.yml): the tag waits for them.
+  consumers:
+    needs: pick
+    if: ${{ !cancelled() && needs.pick.result == 'success' }}
+    uses: ./.github/workflows/consumers.yml
+    with:
+      ref: ${{ needs.pick.outputs.c }}
+      accept: ${{ inputs.consumers }}
+
   # The tag, then the GitHub release. The tag is made with the App's token, which the tag ruleset allows.
   release:
-    needs: [pick, build, package]
+    needs: [pick, build, package, consumers]
     if: needs.pick.outputs.dry == 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -493,15 +505,28 @@ jobs:
           OVERRIDE: ${{ inputs.override }}
         run: |
           set -euo pipefail
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          # `true` for a draft, `false` once published. Not `gh release view`: gh 2.105 and later can also say
+          # "release not found" when GitHub fails to answer. Here no answer stops the step.
+          is_draft=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.tag_name == env.TAG) | .draft')
+          if [[ "$is_draft" == *false* ]]; then
+            echo "$TAG is published already: its files stay, also if this run built others." | tee -a "$GITHUB_STEP_SUMMARY"
             exit 0
+          fi
+          if [[ -n "$is_draft" ]]; then
+            echo "::warning::there is a draft of $TAG already, from a run that was stopped or by hand: it isn't used, delete it"
           fi
           notes=""
           if [[ -n "$OVERRIDE" ]]; then notes+="Released from a commit further behind main than usual: $OVERRIDE"$'\n\n'; fi
           left=$(gh api "repos/$GITHUB_REPOSITORY/compare/$C...$TIP" --jq '.commits[] | "- " + (.commit.message | split("\n")[0])')
           if [[ -n "$left" ]]; then notes+="Not in this release, merged after it and not yet green on main:"$'\n\n'"$left"$'\n\n'; fi
-          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes "$notes" --generate-notes
+          # A draft of its own, published by its id. Not by `gh release create` without --draft: if GitHub's answer to
+          # the publishing gets lost, that deletes what it published. With the tag: gh's `release edit` says that a call without it
+          # takes the tag off.
+          url=$(gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "$TAG" --notes "$notes" --generate-notes)
+          id=$(URL=$url gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.html_url == env.URL) | .id')
+          [[ "$id" =~ ^[0-9]+$ ]] || { echo "::error::can't find the new draft $url: rerun the job"; exit 1; }
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -F draft=false -f "tag_name=$TAG" --jq '"published: " + .html_url'
 
   crates-io:
     needs: [pick, release]
@@ -589,14 +614,12 @@ jobs:
           fi
           plan bump --released "$VERSION"
           next=$(field version)
-          # Move CHANGELOG.md's Unreleased entries under the released version, as the old release script did.
+          # The Unreleased entries that CHANGELOG.md has at C move under the released version. What main got after C
+          # stays under Unreleased, so a re-run is right too when main moved while this pull request was open.
           if [[ -f CHANGELOG.md ]]; then
-            if ! "$PLAN" changelog cut "$VERSION" "$(date -u +%F)" >"$RUNNER_TEMP/changelog-cut" 2>"$RUNNER_TEMP/changelog-err"; then
-              if ! grep -q "nothing under '## \[Unreleased\]'" "$RUNNER_TEMP/changelog-err"; then
-                sed 's/^/::error::/' "$RUNNER_TEMP/changelog-err"
-                exit 2
-              fi
-            fi
+            gh api -H "Accept: application/vnd.github.raw+json" \
+              "repos/$GITHUB_REPOSITORY/contents/CHANGELOG.md?ref=$C" >"$RUNNER_TEMP/changelog-released"
+            python3 scripts/changelog_cut.py "$VERSION" "$(date -u +%F)" --released "$RUNNER_TEMP/changelog-released"
           fi
           if git diff --quiet; then
             echo "main carries $next and its pins already: nothing to bump." | tee -a "$GITHUB_STEP_SUMMARY"
@@ -614,7 +637,7 @@ jobs:
   # this version, or one that names another run with main past it. A tag that names this run keeps it (the next
   # dispatch finishes the release). A dead runner gets no cleanup: the next dispatch finds the finished run's lock.
   unlock:
-    needs: [pick, build, package, release, crates-io, bump]
+    needs: [pick, build, package, consumers, release, crates-io, bump]
     if: always() && needs.pick.outputs.lock != '' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
     runs-on: ubuntu-latest
     timeout-minutes: 5

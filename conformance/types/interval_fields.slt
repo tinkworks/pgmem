@@ -1,0 +1,94 @@
+# interval with fields: input, casts, columns and how it prints.
+
+query
+SELECT '1 day 2 hours'::interval day
+----
+interval:interval
+1 day
+
+query
+SELECT '1 day 2 hours'::interval day to hour, interval '1 day 2 hours' day, '1 year 3 mons 4 days'::interval year, '1 year 3 mons'::interval month, '26:03:04.567'::interval hour, '26:03:04.567'::interval minute to second(1), '26:03:04.567'::interval(1), '26:03:04.567'::interval second(0), '-1 day -2 hours'::interval day
+----
+interval:interval | interval:interval | interval:interval | interval:interval | interval:interval | interval:interval | interval:interval | interval:interval | interval:interval
+1 day 02:00:00 | 1 day | 1 year | 1 year 3 mons | 26:00:00 | 26:03:04.6 | 26:03:04.6 | 26:03:05 | -1 days
+
+query
+SELECT cast('1 day 2 hours' AS interval day), ('1 day 2 hours'::interval)::interval day, ('1 day 2 hours'::text)::interval day
+----
+interval:interval | interval:interval | interval:interval
+1 day | 1 day | 1 day
+
+statement ok
+CREATE TABLE iv (a interval day, b interval year to month, c interval day to second(2))
+
+statement ok
+INSERT INTO iv VALUES ('1 day 2 hours','1 year 2 mons 3 days','1 day 02:03:04.5678')
+
+query
+SELECT * FROM iv
+----
+a:interval | b:interval | c:interval
+1 day | 1 year 2 mons | 1 day 02:03:04.57
+
+query
+SELECT '1'::interval day, '1'::interval hour, '1:2'::interval minute to second, '1 2'::interval day to hour, interval '5' month
+----
+interval:interval | interval:interval | interval:interval | interval:interval | interval:interval
+1 day | 01:00:00 | 00:01:02 | 1 day 02:00:00 | 5 mons
+
+statement ok
+CREATE VIEW ivv AS SELECT '1 day 2 hours'::interval day AS x, '1 day'::interval AS y, '02:03:04.56'::interval second(1) AS z
+
+# A value of type text is read as a plain interval, which the fields then cut; an untyped literal is
+# read with the fields.
+query
+SELECT '1:2'::text::interval minute to second
+----
+interval:interval
+01:02:00
+
+query
+SELECT '1'::text::interval day
+----
+interval:interval
+00:00:00
+
+query
+SELECT '1'::varchar::interval day, x::interval day, x::interval minute to second FROM (VALUES ('1'::text), ('1:2')) v(x)
+----
+interval:interval | x:interval | x:interval
+00:00:00 | 00:00:00 | 00:00:01
+00:00:00 | 00:00:00 | 01:02:00
+
+statement error 22007 invalid input syntax for type interval: "1 2"
+SELECT '1 2'::text::interval day to hour
+
+query
+SELECT array['1', '2']::interval day[], array['1'::text]::interval day[], '{1}'::text[]::interval day[], '{1}'::interval day[]
+----
+array:_interval | array:_interval | interval:_interval | interval:_interval
+{"1 day","2 days"} | {00:00:00} | {00:00:00} | {00:00:00}
+
+statement ok
+CREATE DOMAIN ivd AS interval day
+
+query
+SELECT '1'::ivd, '1'::text::ivd, '{1}'::ivd[]
+----
+ivd:interval | ivd:interval | ivd:_ivd
+1 day | 00:00:00 | {"1 day"}
+
+statement ok
+CREATE TABLE ivj (a interval day, b interval minute to second, c interval day[], d ivd)
+
+query
+SELECT * FROM jsonb_populate_record(null::ivj, '{"a": 1, "b": "1:2", "c": "{1}", "d": 1}')
+----
+a:interval | b:interval | c:_interval | d:interval
+1 day | 00:01:02 | {"1 day"} | 1 day
+
+query
+SELECT * FROM json_populate_record(null::ivj, '{"a": "1", "b": "1:2", "c": ["1"], "d": "1"}')
+----
+a:interval | b:interval | c:_interval | d:interval
+1 day | 00:01:02 | {"1 day"} | 1 day

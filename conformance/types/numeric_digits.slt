@@ -1,0 +1,55 @@
+# numeric holds 131072 digits before the decimal point; zero has none, whatever its exponent
+query
+SELECT length('1e131071'::numeric::text), length('1e131071'::jsonb::text), length('0.001e131074'::numeric::text)
+----
+length:int4 | length:int4 | length:int4
+131072 | 131072 | 131072
+
+query
+SELECT '0e200000'::numeric, '0e200000'::jsonb, '-0.00e200000'::numeric, '0e1000000000'::jsonb
+----
+numeric:numeric | jsonb:jsonb | numeric:numeric | jsonb:jsonb
+0 | 0 | 0 | 0
+
+statement error 22003 value overflows numeric format
+SELECT '1e131072'::numeric
+
+statement error 22003 value overflows numeric format
+SELECT '1e131072'::jsonb
+
+statement error 22003 value overflows numeric format
+SELECT '0.001e131075'::numeric
+
+statement error 22003 value overflows numeric format
+SELECT '-1e131072'::numeric
+
+statement error 22003 value overflows numeric format
+SELECT '1e200000'::numeric
+
+statement error 22003 value overflows numeric format
+SELECT '[1, {"a": 1e200000}]'::jsonb
+
+statement error 22003 value overflows numeric format
+SELECT 1e200000
+
+statement error 22003 value overflows numeric format
+SELECT '1e1000000000'::numeric
+
+statement error 22003 value overflows numeric format
+SELECT '1e1000000000'::jsonb
+
+statement error 22003 value overflows numeric format
+SELECT '1e200000'::jsonpath
+
+statement error 22003 value overflows numeric format
+SELECT '1e200000'::text::numeric(10,2)
+
+# an input function that gets the modifier applies it before it checks the format
+statement error 22003 numeric field overflow
+SELECT * FROM json_to_record('{"x": 1e200000}') AS t(x numeric(10,2))
+
+query
+SELECT '1e200000'::json
+----
+json:json
+1e200000

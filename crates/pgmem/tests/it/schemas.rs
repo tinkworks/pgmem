@@ -1,7 +1,7 @@
 //! Schemas: CREATE/ALTER/DROP SCHEMA, search_path resolution, qualified names, temporary
 //! tables and how catalogs and deparsed definitions name objects in other schemas.
 
-use crate::support::{expect_code, message, setup, text_value, texts};
+use crate::support::{RawConn, expect_code, message, setup, text_value, texts};
 
 #[test]
 fn search_path_resolves_and_chooses_the_creation_schema() {
@@ -54,6 +54,87 @@ fn create_schema_with_elements_and_views_keep_their_names() {
     assert_eq!(message(&e), "schema \"billing\" already exists");
     let e = expect_code(c.simple_query("CREATE SCHEMA pg_mine"), "42939");
     assert_eq!(message(&e), "unacceptable schema name \"pg_mine\"");
+}
+
+/// #505: it was `0A000`, as `EXECUTE` and as a statement of the block.
+#[test]
+fn create_schema_runs_in_do_blocks() {
+    let (_db, mut c) = setup();
+    c.batch_execute("DO $$ BEGIN EXECUTE format('CREATE SCHEMA %I', current_user); END $$").expect("EXECUTE");
+    assert_eq!(text_value(&mut c, "SELECT current_schema() = current_user"), Some("t".into()));
+    c.batch_execute(
+        "DO $$ BEGIN
+           CREATE SCHEMA direct CREATE TABLE t (id int) CREATE VIEW v AS SELECT id FROM t;
+           INSERT INTO direct.t VALUES (7);
+         END $$",
+    )
+    .expect("direct");
+    assert_eq!(text_value(&mut c, "SELECT id FROM direct.v"), Some("7".into()));
+    let e = expect_code(c.simple_query("DO $$ BEGIN CREATE SCHEMA direct; END $$"), "42P06");
+    assert_eq!(message(&e), "schema \"direct\" already exists");
+}
+
+/// #612: what `CREATE SCHEMA` refuses in its elements, leaving no schema behind.
+#[test]
+fn create_schema_refuses_elements_it_cannot_hold() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE outside (a int)").expect("setup");
+    for (sql, code, text) in [
+        ("CREATE SCHEMA s CREATE TEMP TABLE t (id int)", "42P16", "cannot create temporary relation in non-temporary schema"),
+        ("CREATE SCHEMA IF NOT EXISTS s CREATE TABLE t (a int)", "0A000", "CREATE SCHEMA IF NOT EXISTS cannot include schema elements"),
+        (
+            "CREATE SCHEMA s CREATE TABLE t (a nosuch) CREATE TABLE other.t (a int)",
+            "42P15",
+            "CREATE specifies a schema (other) different from the one being created (s)",
+        ),
+        ("CREATE SCHEMA s CREATE INDEX ON outside (a)", "42P01", "relation \"s.outside\" does not exist"),
+        ("CREATE SCHEMA s GRANT a TO b", "42601", "syntax error at or near \"TO\""),
+    ] {
+        let e = expect_code(c.simple_query(sql), code);
+        assert_eq!(message(&e), text, "{sql}");
+        assert_eq!(text_value(&mut c, "SELECT count(*) FROM pg_namespace WHERE nspname = 's'"), Some("0".into()), "{sql}");
+    }
+}
+
+/// #690: a `CREATE TRIGGER` element was `0A000`. It runs after the tables and views, on one of the new schema.
+#[test]
+fn create_schema_runs_triggers() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE outside (a int);
+         CREATE FUNCTION bump() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.a := NEW.a + 1; RETURN NEW; END $$;
+         CREATE SCHEMA s
+           CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION bump()
+           CREATE CONSTRAINT TRIGGER c AFTER INSERT ON s.t FROM outside FOR EACH ROW EXECUTE FUNCTION bump()
+           CREATE TABLE t (a int)",
+    )
+    .expect("triggers");
+    assert_eq!(text_value(&mut c, "INSERT INTO s.t VALUES (1) RETURNING a"), Some("2".into()));
+    assert_eq!(text_value(&mut c, "SELECT count(*) FROM pg_trigger WHERE tgrelid = 's.t'::regclass"), Some("2".into()));
+    let e = expect_code(
+        c.simple_query("CREATE SCHEMA s2 CREATE TRIGGER g BEFORE INSERT ON outside FOR EACH ROW EXECUTE FUNCTION bump()"),
+        "42P01",
+    );
+    assert_eq!(message(&e), "relation \"s2.outside\" does not exist");
+}
+
+/// #612: a `GRANT` element was `0A000`. It runs last, as the schema's owner.
+#[test]
+fn create_schema_runs_grants() {
+    let (_db, mut c) = setup();
+    c.batch_execute("DROP ROLE IF EXISTS se_owner, se_reader; CREATE ROLE se_owner; CREATE ROLE se_reader").expect("roles");
+    c.batch_execute(
+        "CREATE SCHEMA s AUTHORIZATION se_owner
+           GRANT SELECT ON v TO se_reader WITH GRANT OPTION GRANT INSERT ON t TO PUBLIC
+           CREATE VIEW v AS SELECT id FROM t CREATE TABLE t (id int)",
+    )
+    .expect("grants");
+    let acl = "SELECT string_agg(relname || relacl::text, ' ' ORDER BY relname) FROM pg_class WHERE relnamespace = 's'::regnamespace";
+    assert_eq!(
+        text_value(&mut c, acl),
+        Some("t{se_owner=arwdDxtm/se_owner,=a/se_owner} v{se_owner=arwdDxtm/se_owner,se_reader=r*/se_owner}".into())
+    );
+    c.batch_execute("DROP SCHEMA s CASCADE; DROP ROLE se_owner; DROP ROLE se_reader").expect("cleanup");
 }
 
 #[test]
@@ -171,4 +252,80 @@ fn pg_temp_schema_is_created_on_demand() {
     c3.batch_execute("CREATE TYPE pg_temp.ty AS (a int)").expect("type");
     assert_eq!(text_value(&mut c3, "SELECT typnamespace = pg_my_temp_schema() FROM pg_type WHERE typname = 'ty'"), Some("t".into()));
     assert_eq!(text_value(&mut c, "SELECT relpersistence FROM pg_class WHERE relname = 'v'"), Some("t".into()));
+}
+
+/// #689: `TEMP` on a view or sequence was dropped, so it was permanent and other sessions saw it.
+#[test]
+fn temporary_views_and_sequences_belong_to_their_session() {
+    let (db, mut c) = setup();
+    let mut other = db.connect();
+    c.batch_execute(
+        "CREATE TEMP VIEW v AS SELECT 1 AS x; CREATE TEMP SEQUENCE q;
+         DO $$ BEGIN CREATE TEMP VIEW dv AS SELECT 1 AS x; CREATE TEMP SEQUENCE dq; CREATE TEMP TABLE dt (a int); END $$",
+    )
+    .expect("temporary relations");
+    let count = "SELECT count(*) FROM pg_class WHERE relname IN ('v', 'q', 'dv', 'dq', 'dt') AND relpersistence = 't'
+                 AND relnamespace = pg_my_temp_schema()";
+    assert_eq!(text_value(&mut c, count), Some("5".into()));
+    expect_code(other.simple_query("SELECT * FROM v"), "42P01");
+    expect_code(other.simple_query("SELECT nextval('q')"), "42P01");
+    c.batch_execute("DISCARD TEMP").expect("discard");
+    expect_code(c.simple_query("SELECT * FROM v"), "42P01");
+    for sql in ["CREATE TEMP VIEW public.v AS SELECT 1", "CREATE TEMP SEQUENCE public.q", "CREATE SCHEMA s CREATE TEMP VIEW v AS SELECT 1"]
+    {
+        let e = expect_code(c.simple_query(sql), "42P16");
+        assert_eq!(message(&e), "cannot create temporary relation in non-temporary schema", "{sql}");
+    }
+}
+
+/// #689: a view that reads a temporary relation is temporary, with a notice.
+#[test]
+fn a_view_of_a_temporary_table_is_temporary() {
+    let (db, mut c) = setup();
+    let mut raw = RawConn::connect(&db, &mut c);
+    raw.query("CREATE TEMP TABLE t (a int)");
+    let r = raw.query("CREATE VIEW v AS SELECT * FROM t");
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    assert_eq!(r.notices, ["view \"v\" will be a temporary view"]);
+    let r = raw.query("CREATE VIEW public.w AS SELECT * FROM v");
+    assert_eq!(r.notices, ["view \"w\" will be a temporary view"]);
+    assert_eq!(r.errors.len(), 1);
+    assert!(raw.query("CREATE TEMP VIEW x AS SELECT * FROM t").notices.is_empty());
+    expect_code(c.simple_query("SELECT * FROM v"), "42P01");
+}
+
+/// The first relation of a session can name the database and `pg_temp`: that makes the temporary schema too.
+#[test]
+fn a_name_with_the_database_creates_the_temporary_schema() {
+    let (db, mut c) = setup();
+    let database = text_value(&mut c, "SELECT quote_ident(current_database())").expect("a database");
+    for (kind, rest) in [("TABLE", "(a int)"), ("VIEW", "AS SELECT 1 AS a"), ("SEQUENCE", "")] {
+        let mut first = db.connect();
+        first.batch_execute(&format!("CREATE TEMP {kind} {database}.pg_temp.r {rest}")).expect(kind);
+        let mine = "SELECT relnamespace = pg_my_temp_schema() FROM pg_class WHERE relname = 'r' AND relnamespace = pg_my_temp_schema()";
+        assert_eq!(text_value(&mut first, mine), Some("t".into()), "{kind}");
+    }
+}
+
+/// The end of a session drops its temporary schema with `CASCADE`: a permanent table loses the default that calls a
+/// temporary sequence, and a permanent view that does goes.
+#[test]
+fn the_end_of_a_session_drops_what_uses_its_temporary_objects() {
+    let (db, mut c) = setup();
+    let mut ending = db.connect();
+    ending
+        .batch_execute(
+            "CREATE TEMP SEQUENCE q; CREATE TABLE p (id int DEFAULT nextval('q'), x int);
+             CREATE VIEW v AS SELECT nextval('q')",
+        )
+        .expect("users of a temporary sequence");
+    assert_eq!(text_value(&mut c, "SELECT count(*) FROM pg_attrdef WHERE adrelid = 'p'::regclass"), Some("1".into()));
+    drop(ending);
+    // PostgreSQL's backend goes on after the client has left.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while text_value(&mut c, "SELECT count(*) FROM pg_class WHERE relname IN ('q', 'v')") != Some("0".into()) {
+        assert!(std::time::Instant::now() < deadline, "the temporary objects are still there");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(text_value(&mut c, "INSERT INTO p (x) VALUES (1) RETURNING id IS NULL"), Some("t".into()));
 }

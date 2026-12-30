@@ -138,6 +138,25 @@ fn rename_attribute() {
     assert_eq!(rows(&mut c, "SELECT g, (c).a2, (c).b2 FROM t ORDER BY g"), vec!["2|1|2", "6|5|6"]);
 }
 
+/// An attribute of a function's parameter without parentheses, and `(x).*` in a policy.
+#[test]
+fn rename_attribute_read_by_a_body_or_policy() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TYPE p AS (a int, b int); CREATE TABLE t (x p, e int); INSERT INTO t VALUES ((1, 2), 5); \
+         CREATE FUNCTION f1(c p) RETURNS int LANGUAGE sql RETURN c.a; \
+         CREATE FUNCTION f2(c p) RETURNS int LANGUAGE sql RETURN f2.c.a; \
+         CREATE FUNCTION f3(c p) RETURNS int LANGUAGE sql RETURN (SELECT c.a + e FROM t); \
+         CREATE FUNCTION f4(c p) RETURNS int BEGIN ATOMIC SELECT c.a; END; \
+         CREATE POLICY pol ON t USING ((SELECT s.a FROM (SELECT (x).*) s) = 1); \
+         ALTER TYPE p RENAME ATTRIBUTE a TO z; ALTER TYPE p RENAME ATTRIBUTE b TO a",
+    )
+    .expect("setup");
+    assert_eq!(rows(&mut c, "SELECT f1(x), f2(x), f3(x), f4(x) FROM t"), ["1|1|6|1"]);
+    let qual = "SELECT regexp_replace(pg_get_expr(polqual, polrelid), '\\s+', ' ', 'g') FROM pg_policy";
+    assert_eq!(rows(&mut c, qual), ["(( SELECT s.a FROM ( SELECT (t.x).z AS a, (t.x).a AS b) s) = 1)"]);
+}
+
 #[test]
 fn alter_attribute_type_is_refused_while_a_column_uses_the_type() {
     let (_db, mut c) = setup();
@@ -402,4 +421,196 @@ fn comments_on_domain_constraints() {
     assert_eq!(message(&e), "relation \"d\" does not exist");
     let e = expect_code(c.simple_query("COMMENT ON CONSTRAINT dc ON t IS 'x'"), "42704");
     assert_eq!(message(&e), "constraint \"dc\" for table \"t\" does not exist");
+}
+
+#[test]
+fn dependents_through_other_types_and_casts_are_listed() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TYPE p AS (x int, y text); CREATE TYPE n AS (inner_p p, k int); CREATE DOMAIN dp AS p; \
+         CREATE TABLE t (arr p[], dm dp, nn n, CONSTRAINT a CHECK ((arr[1]).x > 0), CONSTRAINT d CHECK ((dm).x > 1), \
+           CONSTRAINT i CHECK (((nn).inner_p).x > 2)); \
+         CREATE VIEW v AS SELECT (NULL::p).x; CREATE VIEW w AS SELECT x FROM v; CREATE VIEW whole AS SELECT NULL::p[] AS ps",
+    )
+    .expect("setup");
+    let e = expect_code(c.simple_query("ALTER TYPE p DROP ATTRIBUTE x"), "2BP01");
+    let on = "column x of composite type p";
+    assert_eq!(
+        detail(&e),
+        format!(
+            "constraint a on table t depends on {on}\nconstraint d on table t depends on {on}\nconstraint i on table t depends on {on}\n\
+             view v depends on {on}\nview w depends on view v"
+        )
+    );
+    let e = expect_code(c.simple_query("DROP TYPE p"), "2BP01");
+    assert_eq!(
+        detail(&e),
+        "column arr of table t depends on type p[]\nview whole depends on type p[]\ncolumn inner_p of composite type n depends on type p\n\
+         constraint i on table t depends on column inner_p of composite type n\ntype dp depends on type p\n\
+         column dm of table t depends on type dp\nview v depends on type p\nview w depends on view v"
+    );
+    c.batch_execute("DROP TYPE p CASCADE").expect("cascade");
+    assert_eq!(rows(&mut c, "SELECT attname FROM pg_attribute WHERE attrelid = 't'::regclass AND attnum > 0 AND NOT attisdropped"), ["nn"]);
+    assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_class WHERE relname IN ('v', 'w', 'whole')"), ["0"]);
+}
+
+#[test]
+fn a_type_change_names_its_typed_tables() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TYPE p AS (x int); CREATE TABLE a OF p; CREATE TABLE b OF p; CREATE VIEW v AS SELECT x FROM a").expect("setup");
+    let e = expect_code(c.simple_query("ALTER TYPE p ADD ATTRIBUTE y int"), "2BP01");
+    assert_eq!(e.as_db_error().and_then(|d| d.hint()), Some("Use ALTER ... CASCADE to alter the typed tables too."));
+    let e = expect_code(c.simple_query("DROP TYPE p"), "2BP01");
+    assert_eq!(detail(&e), "table a depends on type p\nview v depends on table a\ntable b depends on type p");
+    let e = expect_code(c.simple_query("CREATE TABLE c OF a"), "42809");
+    assert_eq!(detail(&e), "A typed table must use a stand-alone composite type created with CREATE TYPE.");
+    c.batch_execute("DROP TYPE p CASCADE").expect("cascade");
+    assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_class WHERE relname IN ('a', 'b', 'v')"), ["0"]);
+}
+
+#[test]
+fn a_composite_type_cannot_be_opened_as_a_relation() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TYPE p AS (x int)").expect("setup");
+    let e = expect_code(c.simple_query("SELECT * FROM p"), "42809");
+    assert_eq!(message(&e), "cannot open relation \"p\"");
+    assert_eq!(detail(&e), "This operation is not supported for composite types.");
+    assert_eq!(e.as_db_error().and_then(|d| d.position().cloned()), Some(postgres::error::ErrorPosition::Original(15)));
+    let e = expect_code(c.simple_query("ALTER TABLE p ADD COLUMN y int"), "42809");
+    assert_eq!(e.as_db_error().and_then(|d| d.hint()), Some("Use ALTER TYPE instead."));
+}
+
+#[test]
+fn a_table_partitioned_by_an_attribute_is_listed_without_its_parts() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TYPE p AS (x int, y text); \
+         CREATE TABLE part (c p, g int GENERATED ALWAYS AS ((c).x) STORED, CONSTRAINT own CHECK ((c).x > 0)); \
+         CREATE TABLE t (c p, g int GENERATED ALWAYS AS ((c).x) STORED) PARTITION BY RANGE (((c).x)); \
+         CREATE INDEX ti ON t (((c).x)); ALTER TABLE t ATTACH PARTITION part FOR VALUES FROM (0) TO (10); \
+         CREATE TABLE u (c p, CONSTRAINT k CHECK ((c).x BETWEEN 1 AND 10))",
+    )
+    .expect("setup");
+    let e = expect_code(c.simple_query("ALTER TYPE p DROP ATTRIBUTE x"), "2BP01");
+    let on = "column x of composite type p";
+    assert_eq!(detail(&e), format!("table t depends on {on}\nconstraint k on table u depends on {on}"));
+    c.batch_execute("ALTER TYPE p DROP ATTRIBUTE x CASCADE").expect("cascade");
+    assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_class WHERE relname IN ('t', 'part', 'ti')"), ["0"]);
+}
+
+#[test]
+fn a_reader_of_an_attribute_and_of_a_table_partitioned_by_it_is_listed_once() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TYPE p AS (x int, y text); CREATE TABLE pt (c p, k int) PARTITION BY RANGE (((c).x)); \
+         CREATE VIEW pv AS SELECT (c).x FROM pt; CREATE VIEW pk AS SELECT k FROM pt; CREATE VIEW pvv AS SELECT x FROM pv; \
+         CREATE MATERIALIZED VIEW pm AS SELECT (c).x FROM pt; CREATE TABLE o (a int); ALTER TABLE o ENABLE ROW LEVEL SECURITY; \
+         CREATE POLICY pol ON o USING (a IN (SELECT (c).x FROM pt))",
+    )
+    .expect("setup");
+    let on = "column x of composite type p";
+    assert_eq!(
+        dependents_of_drop(&mut c, "p", "x").1,
+        format!(
+            "table pt depends on {on}\nview pk depends on table pt\nview pv depends on {on}\nview pvv depends on view pv\n\
+             materialized view pm depends on {on}\npolicy pol on table o depends on {on}"
+        )
+    );
+    c.batch_execute("ALTER TYPE p DROP ATTRIBUTE x CASCADE").expect("cascade");
+    assert_eq!(rows(&mut c, "SELECT relname FROM pg_class WHERE relname IN ('pt', 'pv', 'pk', 'pvv', 'pm', 'o')"), ["o"]);
+}
+
+#[test]
+fn dropping_a_collation_lists_what_reads_an_attribute_with_it() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE COLLATION c1 (locale = 'C', provider = 'libc'); CREATE TYPE p AS (x text COLLATE c1, y text); \
+         CREATE TABLE t (c p, CONSTRAINT k CHECK ((c).x <> 'a'), CONSTRAINT keep CHECK ((c).y <> 'a')); \
+         CREATE INDEX i ON t (((c).x)); CREATE VIEW v AS SELECT (c).x FROM t; CREATE VIEW w AS SELECT x FROM v; \
+         CREATE TABLE g (c p, n int GENERATED ALWAYS AS (length((c).x)) STORED); CREATE TABLE typed OF p; \
+         CREATE DOMAIN d AS p CONSTRAINT dk CHECK ((VALUE).x <> 'a')",
+    )
+    .expect("setup");
+    let e = expect_code(c.simple_query("DROP COLLATION c1"), "2BP01");
+    assert_eq!(
+        detail(&e),
+        "column x of composite type p depends on collation c1\nconstraint k on table t depends on collation c1\n\
+         index i depends on collation c1\nview v depends on collation c1\nview w depends on view v\n\
+         column n of table g depends on collation c1\ncolumn x of table typed depends on collation c1\n\
+         constraint dk depends on collation c1"
+    );
+    c.batch_execute("DROP COLLATION c1 CASCADE").expect("cascade");
+    assert_eq!(rows(&mut c, "SELECT conname FROM pg_constraint WHERE conname IN ('k', 'keep', 'dk')"), ["keep"]);
+    assert_eq!(rows(&mut c, "SELECT relname FROM pg_class WHERE relname IN ('i', 'v', 'w', 'g', 't') ORDER BY 1"), ["g", "t"]);
+}
+
+#[test]
+fn rules_reading_an_attribute_are_listed_and_dropped_with_it() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TYPE p AS (x int, y int);
+         CREATE TABLE t (id int, c p);
+         CREATE TABLE lg (a int, c p);
+         CREATE VIEW v AS SELECT (c).x AS x FROM t;
+         CREATE RULE r1 AS ON INSERT TO t WHERE (new.c).x > 1 DO INSTEAD NOTHING;
+         CREATE RULE r2 AS ON INSERT TO t DO ALSO UPDATE lg SET c.x = 1;
+         CREATE RULE r3 AS ON DELETE TO t DO ALSO WITH q AS (DELETE FROM lg RETURNING (c).y) SELECT * FROM q WHERE q.y = (old.c).x;
+         CREATE RULE r4 AS ON INSERT TO t DO ALSO SELECT (new.c).y;
+         CREATE RULE r5 AS ON INSERT TO v DO INSTEAD SELECT (NULL::p).x;",
+    )
+    .expect("rules");
+    let e = c.batch_execute("ALTER TYPE p DROP ATTRIBUTE x").expect_err("rules read x");
+    let on = "column x of composite type p";
+    // The rule on the view goes with the view.
+    assert_eq!(
+        detail(&e),
+        format!(
+            "view v depends on {on}\nrule r1 on table t depends on {on}\nrule r2 on table t depends on {on}\nrule r3 on table t depends on {on}"
+        )
+    );
+    c.batch_execute("ALTER TYPE p DROP ATTRIBUTE x CASCADE").expect("cascade");
+    assert_eq!(rows(&mut c, "SELECT rulename FROM pg_rules WHERE tablename IN ('t', 'v') ORDER BY 1"), ["r4"]);
+}
+
+/// `(value).column` of a table's row type follows `ALTER TABLE ... RENAME COLUMN`, also where a view
+/// was written with `(value).*`.
+#[test]
+fn reads_of_a_row_type_follow_a_renamed_column() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE t (i int, j text);
+         CREATE TABLE tr (r t, i int CHECK (i <> (r).i));
+         CREATE INDEX ix ON tr (((r).i));
+         INSERT INTO tr VALUES (ROW(1, 'a'), 2);
+         CREATE VIEW stars AS SELECT (r).* FROM tr;
+         CREATE VIEW fields AS SELECT (r).i, i AS own FROM tr WHERE (r).i < tr.i;
+         ALTER TABLE t RENAME COLUMN i TO w;",
+    )
+    .expect("rename");
+    assert_eq!(rows(&mut c, "SELECT i || j FROM stars"), ["1a"]);
+    assert_eq!(rows(&mut c, "SELECT i || ' ' || own FROM fields"), ["1 2"]);
+    assert_eq!(rows(&mut c, "SELECT pg_get_viewdef('stars')"), [" SELECT (r).w AS i,\n    (r).j AS j\n   FROM tr;"]);
+    assert_eq!(rows(&mut c, "SELECT pg_get_indexdef('ix'::regclass)"), ["CREATE INDEX ix ON public.tr USING btree (((r).w))"]);
+    expect_code(c.batch_execute("INSERT INTO tr VALUES (ROW(3, 'a'), 3)"), "23514");
+}
+
+/// Rows from before `ADD COLUMN` read its default, which follows the type like stored values do.
+#[test]
+fn defaults_of_added_columns_follow_attributes() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TYPE c AS (a int, b int); CREATE TABLE r (a int, b int); CREATE TABLE t (i int); INSERT INTO t VALUES (1);
+         ALTER TABLE t ADD x c DEFAULT ROW(1, 2)::c, ADD y c DEFAULT '(1,2)', ADD z c[] DEFAULT ARRAY[ROW(3, 4)::c],
+           ADD w r DEFAULT ROW(5, 6)::r;
+         ALTER TYPE c DROP ATTRIBUTE a; ALTER TABLE r DROP a;",
+    )
+    .expect("drop");
+    assert_eq!(rows(&mut c, "SELECT (x).b, (y).b, (z[1]).b, (w).b FROM t"), ["2|2|4|6"]);
+    c.batch_execute(
+        "ALTER TABLE t ALTER x DROP DEFAULT, ALTER y DROP DEFAULT, ALTER z DROP DEFAULT, ALTER w DROP DEFAULT;
+         ALTER TYPE c ADD ATTRIBUTE n int; INSERT INTO t (i, x) VALUES (2, (7, 8))",
+    )
+    .expect("add");
+    assert_eq!(rows(&mut c, "SELECT x::text, y::text, z::text FROM t WHERE i = 1"), ["(2,)|(2,)|{\"(4,)\"}"]);
+    assert_eq!(rows(&mut c, "SELECT (x).n FROM t ORDER BY i"), ["NULL", "8"]);
 }

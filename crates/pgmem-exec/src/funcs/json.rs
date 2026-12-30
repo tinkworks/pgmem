@@ -10,6 +10,7 @@ use crate::eval::EvalCtx;
 use crate::plan::Row;
 use pgmem_types::datetime::{format_date, format_time, format_timestamp, format_timestamptz, format_timetz};
 use pgmem_types::json::write_json_string;
+use pgmem_types::jsonpath::{Evaluator, Item, PathError};
 use pgmem_types::jsontext::{self, Node};
 use pgmem_types::jsonval::{J, Map, Number};
 use pgmem_types::usertype::{self, RECORD_OID};
@@ -183,9 +184,10 @@ fn json_of(node: &Node) -> Value {
     Value::Json(node.text().to_owned())
 }
 
-/// Arguments of a variadic "any" function: unknown literals are text.
-fn any_args(args: &[Type]) -> Vec<Type> {
-    args.iter().map(|t| if *t == Type::Unknown { Type::Text } else { t.clone() }).collect()
+/// Arguments of a SQL/JSON constructor whose values are at the positions `value` accepts. Values
+/// of unknown type are text; keys stay unknown, as arguments of a VARIADIC "any" function do.
+fn sql_json_args(args: &[Type], value: impl Fn(usize) -> bool) -> Vec<Type> {
+    args.iter().enumerate().map(|(i, t)| if *t == Type::Unknown && value(i) { Type::Text } else { t.clone() }).collect()
 }
 
 fn is_json(t: &Type) -> bool {
@@ -208,7 +210,7 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
     }
     match name {
         "jsonb_typeof" | "json_typeof" if n == 1 => {
-            if is_json(&args[0]) {
+            if is_json(&args[0]) || (name == "json_typeof" && args[0] == Type::Unknown) {
                 resolved(
                     strict("json_typeof", |a, _| Ok(Value::Text(jsontext::parse(json_text(&a[0])?)?.type_name().into()))),
                     vec![Type::Json],
@@ -335,9 +337,9 @@ fn resolve_constructor(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>>
                 return Err(SqlError::datatype_mismatch("could not determine polymorphic type because input has type unknown"));
             }
             if name == "to_jsonb" {
-                resolved(strict("to_jsonb", |a, _| to_jsonb(&a[0])), any_args(args), Type::Jsonb)
+                resolved(strict("to_jsonb", |a, _| to_jsonb(&a[0])), args.to_vec(), Type::Jsonb)
             } else {
-                resolved(strict("to_json", |a, _| Ok(Value::Json(datum_json(&a[0])?))), any_args(args), Type::Json)
+                resolved(strict("to_json", |a, _| Ok(Value::Json(datum_json(&a[0])?))), args.to_vec(), Type::Json)
             }
         }
         "row_to_json" if (n == 1 || n == 2) && matches!(args[0], Type::Record | Type::Composite(_)) => {
@@ -359,19 +361,19 @@ fn resolve_constructor(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>>
                 return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, "argument list must have even number of elements")
                     .with_hint(format!("The arguments of {name}() must consist of alternating keys and values.")));
             }
-            if name == "jsonb_build_object" {
-                resolved(lenient("jsonb_build_object", build_object_b), any_args(args), Type::Jsonb)
-            } else {
-                resolved(lenient("json_build_object", build_object), any_args(args), Type::Json)
+            match name {
+                "jsonb_build_object" => resolved(lenient("jsonb_build_object", build_object_b), args.to_vec(), Type::Jsonb),
+                "json_build_object" => resolved(lenient("json_build_object", build_object), args.to_vec(), Type::Json),
+                _ => resolved(lenient("json_build_object", build_object), sql_json_args(args, |i| i % 2 == 1), Type::Json),
             }
         }
-        "jsonb_build_array" => resolved(lenient("jsonb_build_array", build_array_b), any_args(args), Type::Jsonb),
+        "jsonb_build_array" => resolved(lenient("jsonb_build_array", build_array_b), args.to_vec(), Type::Jsonb),
         "__pgmem_json_array_absent" => resolved(
             lenient("json_array", |a, c| {
                 let kept: Vec<Value> = a.iter().filter(|v| !v.is_null()).cloned().collect();
                 build_array(&kept, c)
             }),
-            any_args(args),
+            sql_json_args(args, |_| true),
             Type::Json,
         ),
         "__pgmem_json_object_absent" => {
@@ -383,7 +385,7 @@ fn resolve_constructor(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>>
                     let kept: Vec<Value> = a.chunks(2).filter(|p| !p[1].is_null()).flat_map(|p| p.to_vec()).collect();
                     build_object(&kept, c)
                 }),
-                any_args(args),
+                sql_json_args(args, |i| i % 2 == 1),
                 Type::Json,
             )
         }
@@ -397,7 +399,8 @@ fn resolve_constructor(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>>
             };
             resolved(strict("is_json", is_json_fn), vec![input, Type::Text, Type::Bool], Type::Bool)
         }
-        "json_build_array" | "__pgmem_json_array" => resolved(lenient("json_build_array", build_array), any_args(args), Type::Json),
+        "json_build_array" => resolved(lenient("json_build_array", build_array), args.to_vec(), Type::Json),
+        "__pgmem_json_array" => resolved(lenient("json_build_array", build_array), sql_json_args(args, |_| true), Type::Json),
         "json_object" | "jsonb_object" if n == 1 || n == 2 => {
             let t = vec![Type::array_of(Type::Text); n];
             if name == "json_object" {
@@ -769,12 +772,20 @@ fn path_values(v: &Value) -> Vec<Value> {
     }
 }
 
+/// `->` with an integer reads a scalar as the array of one element it is stored as.
+fn element_or_field(doc: &J, key: &Value) -> Option<J> {
+    match (doc, key) {
+        (J::Array(_) | J::Object(_), _) | (_, Value::Text(_)) => step(doc, key),
+        _ => matches!(key.as_i64(), Some(0 | -1)).then(|| doc.clone()),
+    }
+}
+
 fn op_arrow(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    step(jsonb(&a[0])?.as_value(), &a[1]).map_or(Ok(Value::Null), wrap)
+    element_or_field(jsonb(&a[0])?.as_value(), &a[1]).map_or(Ok(Value::Null), wrap)
 }
 
 fn op_arrow_text(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    step(jsonb(&a[0])?.as_value(), &a[1]).map_or(Ok(Value::Null), as_text_value)
+    element_or_field(jsonb(&a[0])?.as_value(), &a[1]).map_or(Ok(Value::Null), as_text_value)
 }
 
 fn op_path(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
@@ -1168,9 +1179,9 @@ pub fn subscript(doc: &Value, key: &Value) -> SqlResult<Value> {
 // SQL/JSON path functions
 // ---------------------------------------------------------------------------------------------
 
-/// Runs a jsonpath over a jsonb document with `vars` (a jsonb object). With `silent`, the
-/// errors Postgres suppresses become an empty result (`None`).
-pub fn run_path(doc: &Value, path: &Value, vars: Option<&Value>, silent: bool) -> SqlResult<Option<Vec<J>>> {
+/// Runs a jsonpath over a jsonb document with `vars` (a jsonb object). The inner error is one the document causes, which
+/// `silent` and `ON ERROR` handle; the outer one is always raised. `use_tz`: see [`Evaluator::use_tz`].
+pub fn path_items(doc: &Value, path: &Value, vars: Option<&Value>, use_tz: bool) -> SqlResult<SqlResult<Vec<Item>>> {
     let doc = jsonb(doc)?.as_value();
     let path = pgmem_types::jsonpath::parse(path.as_str().unwrap_or(""))?;
     let empty = Map::new();
@@ -1184,10 +1195,18 @@ pub fn run_path(doc: &Value, path: &Value, vars: Option<&Value>, silent: bool) -
             }
         },
     };
-    let ev = pgmem_types::jsonpath::Evaluator { strict: path.strict, root: doc, vars };
-    match ev.eval(&path) {
-        Ok(items) => Ok(Some(items)),
-        Err(e) if silent && pgmem_types::jsonpath::is_suppressible(&e) => Ok(None),
+    match (Evaluator { strict: path.strict, root: doc, vars, use_tz }).eval(&path) {
+        Ok(items) => Ok(Ok(items)),
+        Err(PathError::Soft(e)) => Ok(Err(e)),
+        Err(PathError::Hard(e)) => Err(e),
+    }
+}
+
+/// [`path_items`] as JSON values. With `silent`, an error the document causes is an empty result (`None`).
+pub fn run_path(doc: &Value, path: &Value, vars: Option<&Value>, silent: bool, use_tz: bool) -> SqlResult<Option<Vec<J>>> {
+    match path_items(doc, path, vars, use_tz)? {
+        Ok(items) => Ok(Some(items.into_iter().map(Item::into_json).collect())),
+        Err(_) if silent => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -1196,16 +1215,16 @@ fn silent_arg(a: &[Value], i: usize) -> bool {
     a.get(i).and_then(Value::as_bool) == Some(true)
 }
 
-fn path_exists(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    Ok(match run_path(&a[0], &a[1], a.get(2), silent_arg(a, 3))? {
+fn path_exists<const TZ: bool>(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
+    Ok(match run_path(&a[0], &a[1], a.get(2), silent_arg(a, 3), TZ)? {
         Some(items) => Value::Bool(!items.is_empty()),
         None => Value::Null,
     })
 }
 
-fn path_match(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
+fn path_match<const TZ: bool>(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     let silent = silent_arg(a, 3);
-    let Some(items) = run_path(&a[0], &a[1], a.get(2), silent)? else { return Ok(Value::Null) };
+    let Some(items) = run_path(&a[0], &a[1], a.get(2), silent, TZ)? else { return Ok(Value::Null) };
     match items.as_slice() {
         [J::Bool(b)] => Ok(Value::Bool(*b)),
         [J::Null] => Ok(Value::Null),
@@ -1214,19 +1233,19 @@ fn path_match(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     }
 }
 
-fn path_query_array(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    run_path(&a[0], &a[1], a.get(2), silent_arg(a, 3))?.map_or(Ok(Value::Null), |items| wrap(J::Array(items)))
+fn path_query_array<const TZ: bool>(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
+    run_path(&a[0], &a[1], a.get(2), silent_arg(a, 3), TZ)?.map_or(Ok(Value::Null), |items| wrap(J::Array(items)))
 }
 
-fn path_query_first(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    run_path(&a[0], &a[1], a.get(2), silent_arg(a, 3))?.and_then(|items| items.into_iter().next()).map_or(Ok(Value::Null), wrap)
+fn path_query_first<const TZ: bool>(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
+    run_path(&a[0], &a[1], a.get(2), silent_arg(a, 3), TZ)?.and_then(|items| items.into_iter().next()).map_or(Ok(Value::Null), wrap)
 }
 
-fn path_query(a: &[Value], _: &EvalCtx) -> SqlResult<Vec<Row>> {
+fn path_query<const TZ: bool>(a: &[Value], _: &EvalCtx) -> SqlResult<Vec<Row>> {
     if a[0].is_null() || a[1].is_null() {
         return Ok(Vec::new());
     }
-    run_path(&a[0], &a[1], a.get(2), silent_arg(a, 3))?.unwrap_or_default().into_iter().map(|v| Ok(vec![wrap(v)?])).collect()
+    run_path(&a[0], &a[1], a.get(2), silent_arg(a, 3), TZ)?.unwrap_or_default().into_iter().map(|v| Ok(vec![wrap(v)?])).collect()
 }
 
 /// `jsonb_path_*` signatures: (target, path [, vars [, silent]]).
@@ -1241,13 +1260,16 @@ pub fn resolve_path_function(name: &str, args: &[Type]) -> SqlResult<Option<Reso
     if !(2..=4).contains(&n) {
         return Ok(None);
     }
-    let base = name.strip_suffix("_tz").unwrap_or(name);
-    match base {
-        "jsonb_path_exists" => resolved(strict("jsonb_path_exists", path_exists), path_args(n), Type::Bool),
-        "jsonb_path_match" => resolved(strict("jsonb_path_match", path_match), path_args(n), Type::Bool),
-        "jsonb_path_query_array" => resolved(strict("jsonb_path_query_array", path_query_array), path_args(n), Type::Jsonb),
-        "jsonb_path_query_first" => resolved(strict("jsonb_path_query_first", path_query_first), path_args(n), Type::Jsonb),
-        "jsonb_path_query" => Err(SqlError::feature_not_supported(
+    match name {
+        "jsonb_path_exists" => resolved(strict("jsonb_path_exists", path_exists::<false>), path_args(n), Type::Bool),
+        "jsonb_path_exists_tz" => resolved(strict("jsonb_path_exists_tz", path_exists::<true>), path_args(n), Type::Bool),
+        "jsonb_path_match" => resolved(strict("jsonb_path_match", path_match::<false>), path_args(n), Type::Bool),
+        "jsonb_path_match_tz" => resolved(strict("jsonb_path_match_tz", path_match::<true>), path_args(n), Type::Bool),
+        "jsonb_path_query_array" => resolved(strict("jsonb_path_query_array", path_query_array::<false>), path_args(n), Type::Jsonb),
+        "jsonb_path_query_array_tz" => resolved(strict("jsonb_path_query_array_tz", path_query_array::<true>), path_args(n), Type::Jsonb),
+        "jsonb_path_query_first" => resolved(strict("jsonb_path_query_first", path_query_first::<false>), path_args(n), Type::Jsonb),
+        "jsonb_path_query_first_tz" => resolved(strict("jsonb_path_query_first_tz", path_query_first::<true>), path_args(n), Type::Jsonb),
+        "jsonb_path_query" | "jsonb_path_query_tz" => Err(SqlError::feature_not_supported(
             "jsonb_path_query() must be used in FROM (set-returning functions in the select list are not supported by pgmem yet)",
         )),
         _ => Ok(None),
@@ -1259,17 +1281,20 @@ pub fn resolve_path_function(name: &str, args: &[Type]) -> SqlResult<Option<Reso
 pub type SrfSpec = (Vec<(&'static str, Type)>, Vec<Type>, crate::plan::SrfFn);
 
 pub fn resolve_path_srf(name: &str, args: &[Type]) -> Option<SrfSpec> {
-    let base = name.strip_suffix("_tz").unwrap_or(name);
-    (base == "jsonb_path_query" && (2..=4).contains(&args.len()))
-        .then(|| (vec![("jsonb_path_query", Type::Jsonb)], path_args(args.len()), path_query as crate::plan::SrfFn))
+    let (column, run): (_, crate::plan::SrfFn) = match name {
+        "jsonb_path_query" => ("jsonb_path_query", path_query::<false>),
+        "jsonb_path_query_tz" => ("jsonb_path_query_tz", path_query::<true>),
+        _ => return None,
+    };
+    (2..=4).contains(&args.len()).then(|| (vec![(column, Type::Jsonb)], path_args(args.len()), run))
 }
 
 fn op_path_exists(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    Ok(run_path(&a[0], &a[1], None, true)?.map_or(Value::Null, |items| Value::Bool(!items.is_empty())))
+    Ok(run_path(&a[0], &a[1], None, true, false)?.map_or(Value::Null, |items| Value::Bool(!items.is_empty())))
 }
 
 fn op_path_match(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    Ok(match run_path(&a[0], &a[1], None, true)?.as_deref() {
+    Ok(match run_path(&a[0], &a[1], None, true, false)?.as_deref() {
         Some([J::Bool(b)]) => Value::Bool(*b),
         _ => Value::Null,
     })
@@ -1362,11 +1387,17 @@ fn record_rows(a: &[Value], _: &EvalCtx, set: bool, fname: &str) -> SqlResult<Ve
     }
 }
 
+/// The text of a JSON value for a `json` or scalar column. A `json` document can hold a number that
+/// numeric, and so jsonb, can't: it is written as it is.
+fn field_text(v: &J) -> String {
+    Jsonb::from_value(v.clone()).map_or_else(|_| v.to_string(), |j| j.to_string())
+}
+
 /// `populate_record_field`: a JSON value converted to a column's type.
 fn json_to_field(v: &J, ty: &Type, typmod: i32) -> SqlResult<Value> {
     Ok(match (v, ty) {
         (J::Null, _) => Value::Null,
-        (_, Type::Json) => Value::Json(Jsonb::from_value(v.clone())?.to_string()),
+        (_, Type::Json) => Value::Json(field_text(v)),
         (_, Type::Jsonb) => Value::Jsonb(Jsonb::from_value(v.clone())?),
         (J::Array(items), Type::Array(elem)) => {
             Value::Array(items.iter().map(|i| json_to_field(i, elem, typmod)).collect::<SqlResult<_>>()?)
@@ -1387,8 +1418,13 @@ fn json_to_field(v: &J, ty: &Type, typmod: i32) -> SqlResult<Value> {
                 format!("expected JSON array or object for a value of type {}", t.name()),
             ));
         }
-        (J::String(s), t) => crate::cast::cast_value_ctx(Value::Text(s.clone()), t, typmod, false)?,
-        (other, t) => crate::cast::cast_value_ctx(Value::Text(Jsonb::from_value(other.clone())?.to_string()), t, typmod, false)?,
+        (scalar, t) => {
+            let s = match scalar {
+                J::String(s) => s.clone(),
+                other => field_text(other),
+            };
+            pgmem_types::typmod::input(&s, t, typmod)?
+        }
     })
 }
 

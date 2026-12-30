@@ -166,6 +166,11 @@ impl Fold<'_> {
         Ok(self.typed_value(e)?.filter(|(v, t)| v.is_null() || same(t)).map(|(v, _)| unpadded(v)))
     }
 
+    /// The value of a parameter or folded expression of type `text`.
+    pub(super) fn text_value(&self, e: &Expr) -> SqlResult<Option<Value>> {
+        Ok(self.typed_value(e)?.filter(|(v, t)| t.base() == Type::Text && !v.is_null()).map(|(v, _)| v))
+    }
+
     /// The value of an array compared with a `real` key: typed as a whole, `ARRAY[0.1, 1]` is of
     /// numerics, which compare as double precision.
     pub(super) fn real_array(&self, e: &Expr) -> SqlResult<Option<Value>> {

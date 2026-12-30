@@ -13,7 +13,10 @@ path = "src/main.rs"
 
 [dependencies]
 pgmem = { workspace = true }
+pgmem-parse = { workspace = true }
+pgmem-types = { workspace = true }
 postgres = { workspace = true }
+regex = { workspace = true }
 
 [lints]
 workspace = true

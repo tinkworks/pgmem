@@ -1,0 +1,218 @@
+# RETURNING a domain: the call checks the domain's constraints. A value that violates one goes to ON ERROR;
+# what ON EMPTY or ON ERROR gives must satisfy them too.
+
+statement ok
+CREATE DOMAIN jposint AS int CHECK (VALUE > 0)
+
+statement ok
+CREATE DOMAIN jsmall AS jposint CHECK (VALUE < 10)
+
+statement ok
+CREATE DOMAIN jnn AS int NOT NULL
+
+statement ok
+CREATE DOMAIN jplain AS text
+
+statement ok
+CREATE DOMAIN jword AS jplain CHECK (VALUE <> 'bad')
+
+statement ok
+CREATE DOMAIN jdoc AS jsonb CHECK (VALUE <> '1' AND VALUE <> '[]')
+
+statement ok
+CREATE DOMAIN jinv AS int CHECK (1 / VALUE > -5)
+
+query
+SELECT JSON_VALUE('-1', '$' RETURNING jposint), JSON_VALUE('1', '$' RETURNING jposint), JSON_VALUE('-1', '$' RETURNING jposint DEFAULT 5 ON ERROR), pg_typeof(JSON_VALUE('1', '$' RETURNING jposint))
+----
+json_value:int4 | json_value:int4 | json_value:int4 | pg_typeof:regtype
+NULL | 1 | 5 | jposint
+
+query
+SELECT JSON_VALUE('-1', '$' RETURNING jposint)::jposint, JSON_VALUE('11', '$' RETURNING jsmall), JSON_VALUE('-1', '$' RETURNING jsmall), JSON_VALUE('3', '$' RETURNING jsmall), JSON_VALUE('5', '$' RETURNING jposint DEFAULT -5 ON ERROR)
+----
+json_value:int4 | json_value:int4 | json_value:int4 | json_value:int4 | json_value:int4
+NULL | NULL | NULL | 3 | 5
+
+statement error 23514 value for domain jposint violates check constraint "jposint_check"
+SELECT JSON_VALUE('-1', '$' RETURNING jposint ERROR ON ERROR)
+
+statement error 23514 value for domain jsmall violates check constraint "jsmall_check"
+SELECT JSON_VALUE('11', '$' RETURNING jsmall ERROR ON ERROR)
+
+statement error 42804 could not coerce ON ERROR expression (DEFAULT) to the RETURNING type
+SELECT JSON_VALUE('-1', '$' RETURNING jposint DEFAULT -5 ON ERROR)
+
+statement error 42804 could not coerce ON EMPTY expression (DEFAULT) to the RETURNING type
+SELECT JSON_VALUE('{}', '$.a' RETURNING jposint DEFAULT -5 ON EMPTY DEFAULT 6 ON ERROR)
+
+statement ok
+CREATE TABLE jpt (p jposint)
+
+query
+INSERT INTO jpt VALUES (JSON_VALUE('-1', '$' RETURNING jposint)), (JSON_VALUE('2', '$' RETURNING jposint)) RETURNING p
+----
+p:int4
+NULL
+2
+
+statement error 23514 value for domain jposint violates check constraint "jposint_check"
+INSERT INTO jpt VALUES (JSON_VALUE('-1', '$' RETURNING jposint ERROR ON ERROR))
+
+query
+SELECT JSON_VALUE('5', '$' RETURNING jnn), JSON_VALUE('null', '$' RETURNING jnn DEFAULT 3 ON ERROR), JSON_VALUE('{}', '$.a' RETURNING jnn DEFAULT 3 ON EMPTY), JSON_VALUE(NULL::jsonb, '$' RETURNING jnn DEFAULT 4 ON ERROR), JSON_QUERY(NULL::jsonb, '$' RETURNING jnn DEFAULT 4 ON ERROR)
+----
+json_value:int4 | json_value:int4 | json_value:int4 | json_value:int4 | json_query:int4
+5 | 3 | 3 | 4 | 4
+
+statement error 42804 could not coerce ON ERROR expression (NULL) to the RETURNING type
+SELECT JSON_VALUE('null', '$' RETURNING jnn)
+
+statement error 23502 domain jnn does not allow null values
+SELECT JSON_VALUE('null', '$' RETURNING jnn ERROR ON ERROR)
+
+statement error 42804 could not coerce ON EMPTY expression (NULL) to the RETURNING type
+SELECT JSON_VALUE('{}', '$.a' RETURNING jnn)
+
+# ON ERROR does not catch an error of the CHECK expression.
+statement error 22012 division by zero
+SELECT JSON_VALUE('0', '$' RETURNING jinv)
+
+query
+SELECT JSON_QUERY('-1', '$' RETURNING jposint), JSON_QUERY('1', '$' RETURNING jposint), JSON_QUERY('"bad"', '$' RETURNING jword OMIT QUOTES), JSON_QUERY('"bad"', '$' RETURNING jword), JSON_QUERY('1', '$' RETURNING jdoc), JSON_QUERY('2', '$' RETURNING jdoc)
+----
+json_query:int4 | json_query:int4 | json_query:text | json_query:text | json_query:jsonb | json_query:jsonb
+NULL | 1 | NULL | "bad" | NULL | 2
+
+statement error 23514 value for domain jposint violates check constraint "jposint_check"
+SELECT JSON_QUERY('-1', '$' RETURNING jposint ERROR ON ERROR)
+
+statement error 42804 could not coerce ON EMPTY expression (EMPTY ARRAY) to the RETURNING type
+SELECT JSON_QUERY('{}', '$.a' RETURNING jdoc EMPTY ARRAY ON EMPTY)
+
+query
+SELECT * FROM JSON_TABLE('[{"a": -1}, {"a": 2}]', '$[*]' COLUMNS (a jposint, w jword PATH '$.a'))
+----
+a:int4 | w:text
+NULL | -1
+2 | 2
+
+statement error 23514 value for domain jposint violates check constraint "jposint_check"
+SELECT * FROM JSON_TABLE('[{"a": -1}, {"a": 2}]', '$[*]' COLUMNS (a jposint PATH '$.a' ERROR ON ERROR))
+
+statement error 42804 could not coerce ON EMPTY expression (NULL) to the RETURNING type
+SELECT * FROM JSON_TABLE('[{"b": 1}]', '$[*]' COLUMNS (a jnn))
+
+# json and jsonb take the item as JSON; so does a domain with constraints, for a boolean.
+query
+SELECT JSON_VALUE('{"a": true}', '$.a' RETURNING jsonb), JSON_VALUE('false', '$' RETURNING jsonb ERROR ON ERROR), JSON_VALUE('"x"', '$' RETURNING jsonb), JSON_VALUE('"1"', '$' RETURNING jsonb), JSON_VALUE('1.50', '$' RETURNING jsonb), JSON_VALUE('null', '$' RETURNING jsonb), JSON_VALUE('[1]', '$' RETURNING jsonb)
+----
+json_value:jsonb | json_value:jsonb | json_value:jsonb | json_value:jsonb | json_value:jsonb | json_value:jsonb | json_value:jsonb
+true | false | "x" | "1" | 1.50 | NULL | NULL
+
+query
+SELECT JSON_VALUE('{"a": true}', '$.a' RETURNING json), JSON_VALUE('false', '$' RETURNING json ERROR ON ERROR), JSON_VALUE('"x"', '$' RETURNING json), JSON_VALUE('1.50', '$' RETURNING json)
+----
+json_value:json | json_value:json | json_value:json | json_value:json
+true | false | "x" | 1.50
+
+query
+SELECT JSON_VALUE('true', '$' RETURNING jplain), JSON_VALUE('true', '$' RETURNING jword), JSON_VALUE('"x"', '$' RETURNING jword), JSON_VALUE('true', '$' RETURNING jdoc), JSON_VALUE('1', '$' RETURNING jdoc)
+----
+json_value:text | json_value:text | json_value:text | json_value:jsonb | json_value:jsonb
+t | true | x | true | NULL
+
+# A DEFAULT must fit every domain it is cast to, not only the RETURNING type. It is evaluated when it is needed.
+statement error 42804 could not coerce ON EMPTY expression (DEFAULT) to the RETURNING type
+SELECT JSON_VALUE('{}', '$.a' RETURNING int DEFAULT (-5)::jposint ON EMPTY)
+
+statement ok
+CREATE DOMAIN jbelow AS int CHECK (VALUE < 100)
+
+statement error 42804 could not coerce ON EMPTY expression (DEFAULT) to the RETURNING type
+SELECT JSON_VALUE('{}', '$.a' RETURNING jbelow DEFAULT (-5)::jposint ON EMPTY)
+
+statement error 42804 could not coerce ON EMPTY expression (DEFAULT) to the RETURNING type
+SELECT JSON_VALUE('{}', '$.a' RETURNING jbelow DEFAULT 500::jposint ON EMPTY)
+
+statement error 42804 could not coerce ON EMPTY expression (DEFAULT) to the RETURNING type
+SELECT JSON_VALUE('{}', '$.a' RETURNING jposint DEFAULT 11::jsmall ON EMPTY)
+
+statement error 42804 could not coerce ON ERROR expression (DEFAULT) to the RETURNING type
+SELECT JSON_VALUE('"x"', '$' RETURNING int DEFAULT (-5)::jposint ON ERROR)
+
+statement error 42804 could not coerce ON EMPTY expression (DEFAULT) to the RETURNING type
+SELECT JSON_QUERY('{}', '$.a' RETURNING int DEFAULT (-5)::jposint ON EMPTY)
+
+statement error 42804 could not coerce ON ERROR expression (DEFAULT) to the RETURNING type
+SELECT JSON_QUERY('[1, 2]', '$[*]' RETURNING jbelow DEFAULT (-5)::jposint ON ERROR)
+
+statement error 42804 could not coerce ON EMPTY expression (DEFAULT) to the RETURNING type
+SELECT JSON_VALUE('{}', '$.a' RETURNING text DEFAULT abs((-5)::jposint) + 1 ON EMPTY)
+
+statement error 42804 could not coerce ON EMPTY expression (DEFAULT) to the RETURNING type
+SELECT JSON_VALUE('{}', '$.a' RETURNING int DEFAULT NULL::jnn ON EMPTY)
+
+statement error 42804 could not coerce ON EMPTY expression (DEFAULT) to the RETURNING type
+SELECT JSON_VALUE('{}', '$.a' RETURNING int DEFAULT (-5)::jposint ON EMPTY DEFAULT 7 ON ERROR)
+
+statement error 22012 division by zero
+SELECT JSON_VALUE('{}', '$.a' RETURNING int DEFAULT 0::jinv ON EMPTY)
+
+query
+SELECT JSON_VALUE('{"a": 1}', '$.a' RETURNING int DEFAULT (-5)::jposint ON EMPTY), JSON_VALUE('{"a": 1}', '$.a' RETURNING int DEFAULT 0::jinv ON EMPTY), JSON_VALUE('{}', '$.a' RETURNING int DEFAULT 7 ON EMPTY DEFAULT (-5)::jposint ON ERROR)
+----
+json_value:int4 | json_value:int4 | json_value:int4
+1 | 1 | 7
+
+query
+SELECT JSON_VALUE('{}', '$.a' RETURNING jbelow DEFAULT 5::jposint ON EMPTY), JSON_VALUE('{}', '$.a' RETURNING int DEFAULT 6::jsmall ON EMPTY), JSON_QUERY('{}', '$.a' RETURNING jsmall DEFAULT 7::jposint ON EMPTY)
+----
+json_value:int4 | json_value:int4 | json_query:int4
+5 | 6 | 7
+
+# A PL/pgSQL function's own error stays as it is.
+statement ok
+CREATE FUNCTION jcheck(i int) RETURNS int LANGUAGE plpgsql AS 'BEGIN RETURN i::jposint; END'
+
+statement error 23514 value for domain jposint violates check constraint "jposint_check"
+SELECT JSON_VALUE('{}', '$.a' RETURNING jbelow DEFAULT jcheck(-5) ON EMPTY)
+
+query
+SELECT v, JSON_VALUE(v, '$.a' RETURNING int DEFAULT 6::jsmall ON EMPTY DEFAULT 7 ON ERROR), count(*) FROM (VALUES (jsonb '{}'), ('{"a": 1}'), ('{"a": "x"}'), ('{}')) t(v) GROUP BY v, JSON_VALUE(v, '$.a' RETURNING int DEFAULT 6::jsmall ON EMPTY DEFAULT 7 ON ERROR) ORDER BY 2
+----
+v:jsonb | json_value:int4 | count:int8
+{"a": 1} | 1 | 1
+{} | 6 | 2
+{"a": "x"} | 7 | 1
+
+# A view keeps the cast.
+statement ok
+CREATE VIEW jdefv AS SELECT JSON_VALUE(v, '$.a' RETURNING int DEFAULT (-5)::jposint ON EMPTY) AS a FROM (VALUES (jsonb '{"a": 1}'), ('{}')) t(v)
+
+query
+SELECT a FROM jdefv LIMIT 1
+----
+a:int4
+1
+
+statement error 42804 could not coerce ON EMPTY expression (DEFAULT) to the RETURNING type
+SELECT a FROM jdefv
+
+# A DEFAULT of a JSON_TABLE column.
+query
+SELECT * FROM JSON_TABLE('[{}, {"a": 1, "b": [2]}, {"a": "x"}]', '$[*]' COLUMNS (a int PATH '$.a' DEFAULT NULL ON EMPTY DEFAULT NULL ON ERROR, b jsonb PATH '$.b' DEFAULT NULL ON EMPTY, NESTED PATH '$' COLUMNS (c jposint PATH '$.a' DEFAULT NULL ON EMPTY)))
+----
+a:int4 | b:jsonb | c:int4
+NULL | NULL | NULL
+1 | [2] | 1
+NULL | NULL | NULL
+
+query
+SELECT * FROM JSON_TABLE('[{"a": 1}]', '$[*]' COLUMNS (a int PATH '$.a' DEFAULT 5 ON EMPTY DEFAULT 6 ON ERROR))
+----
+a:int4
+1
+
+statement error 42804 could not coerce ON EMPTY expression (DEFAULT) to the RETURNING type
+SELECT * FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a jnn PATH '$.a' DEFAULT NULL ON EMPTY))

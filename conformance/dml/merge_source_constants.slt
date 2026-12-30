@@ -1,0 +1,396 @@
+# Where MERGE sees the constants of its source: nowhere above the join when a target row can come without a source row.
+
+statement ok
+create table t(id int, n int)
+
+statement ok
+create table e(id int, n int)
+
+statement ok
+insert into t values (1,0),(2,0)
+
+# A deleted row without a source row has NULLs for the source
+statement ok
+begin
+
+query rowsort
+merge into t using (select 1 as id, 2 as k, 'src' as tag) s on t.id = s.id when matched then update set n = 1 when not matched by source then delete returning merge_action(), t.id, coalesce(s.tag, 'none') as c, s.tag is null as n, (select s.tag) as q, s.tag
+----
+merge_action:text | id:int4 | c:text | n:bool | q:text | tag:text
+UPDATE | 1 | src | f | src | src
+DELETE | 2 | none | t | NULL | NULL
+
+statement ok
+rollback
+
+statement ok
+begin
+
+query rowsort
+merge into t using (select 1 as id, 2 as k, 'src' as tag) s on t.id = s.id when matched then update set n = 1 when not matched by source then update set n = 5 returning merge_action(), t.id, coalesce(s.tag, 'none') as c, s.tag is null as n, (select s.tag) as q, s.tag
+----
+merge_action:text | id:int4 | c:text | n:bool | q:text | tag:text
+UPDATE | 1 | src | f | src | src
+UPDATE | 2 | none | t | NULL | NULL
+
+statement ok
+rollback
+
+statement ok
+begin
+
+query rowsort
+merge into t using (values (1, 'src')) s(id, tag) on t.id = s.id when matched then update set n = 1 when not matched by source then delete returning merge_action(), t.id, coalesce(s.tag, 'none') as c, s.tag is null as n, (select s.tag) as q, s.tag
+----
+merge_action:text | id:int4 | c:text | n:bool | q:text | tag:text
+UPDATE | 1 | src | f | src | src
+DELETE | 2 | none | t | NULL | NULL
+
+statement ok
+rollback
+
+statement ok
+begin
+
+query rowsort
+with s as (select 1 as id, 'src' as tag) merge into t using s on t.id = s.id when matched then update set n = 1 when not matched by source then delete returning merge_action(), t.id, coalesce(s.tag, 'none') as c, s.tag is null as n, (select s.tag) as q, s.tag
+----
+merge_action:text | id:int4 | c:text | n:bool | q:text | tag:text
+UPDATE | 1 | src | f | src | src
+DELETE | 2 | none | t | NULL | NULL
+
+statement ok
+rollback
+
+statement ok
+begin
+
+query rowsort
+merge into t using (select 9 as id, 2 as k, 'src' as tag) s on t.id = s.id when not matched then insert values (s.id, s.k) when not matched by source then delete returning merge_action(), t.id, coalesce(s.tag, 'none') as c, s.tag is null as n, (select s.tag) as q, s.tag
+----
+merge_action:text | id:int4 | c:text | n:bool | q:text | tag:text
+DELETE | 1 | none | t | NULL | NULL
+DELETE | 2 | none | t | NULL | NULL
+INSERT | 9 | src | f | src | src
+
+statement ok
+rollback
+
+statement ok
+begin
+
+query rowsort
+merge into t using (select 1 as id, 2 as k, 'src' as tag) s on t.id = s.id when matched then update set n = 1 when not matched by source then do nothing returning merge_action(), t.id, coalesce(s.tag, 'none') as c, s.tag is null as n, (select s.tag) as q, s.tag
+----
+merge_action:text | id:int4 | c:text | n:bool | q:text | tag:text
+UPDATE | 1 | src | f | src | src
+
+statement ok
+rollback
+
+statement ok
+begin
+
+query rowsort
+merge into t using (select 1 as id, 2 as k, 'src' as tag) s on t.id = s.id when matched then update set n = 1 returning merge_action(), t.id, coalesce(s.tag, 'none') as c, s.tag is null as n, (select s.tag) as q, s.tag
+----
+merge_action:text | id:int4 | c:text | n:bool | q:text | tag:text
+UPDATE | 1 | src | f | src | src
+
+statement ok
+rollback
+
+# A branch that a source constant rules out: RETURNING
+statement ok
+begin
+
+statement error 22012 division by zero
+merge into t using (select 1 as id, 2 as k, 'src' as tag) s on t.id = s.id when matched then update set n = 1 when not matched by source then delete returning case when s.k = 3 then 1/0 else 1 end as x
+
+statement ok
+rollback
+
+statement ok
+begin
+
+query rowsort
+merge into t using (select 1 as id, 2 as k, 'src' as tag) s on t.id = s.id when matched then update set n = 1 returning case when s.k = 3 then 1/0 else 1 end as x
+----
+x:int4
+1
+
+statement ok
+rollback
+
+statement ok
+begin
+
+query rowsort
+merge into t using (select 1 as id, 2 as k, 'src' as tag) s on t.id = s.id when matched then update set n = 1 when not matched by source then do nothing returning case when s.k = 3 then 1/0 else 1 end as x
+----
+x:int4
+1
+
+statement ok
+rollback
+
+# SET
+statement ok
+begin
+
+statement error 22012 division by zero
+merge into t using (select 1 as id, 2 as k, 'src' as tag) s on t.id = s.id when matched then update set n = case when s.k = 3 then 1/0 else 1 end when not matched by source then delete returning t.id
+
+statement ok
+rollback
+
+statement ok
+begin
+
+query rowsort
+merge into t using (select 1 as id, 2 as k, 'src' as tag) s on t.id = s.id when matched then update set n = case when s.k = 3 then 1/0 else 1 end returning t.id
+----
+id:int4
+1
+
+statement ok
+rollback
+
+statement ok
+begin
+
+query rowsort
+merge into t using (select 1 as id, 2 as k, 'src' as tag) s on t.id = s.id when matched then update set n = case when s.k = 3 then 1/0 else 1 end when not matched by source then do nothing returning t.id
+----
+id:int4
+1
+
+statement ok
+rollback
+
+# The condition of an action
+statement ok
+begin
+
+statement error 22012 division by zero
+merge into t using (select 1 as id, 2 as k, 'src' as tag) s on t.id = s.id when matched and case when s.k = 3 then 1/0 = 1 else true end then update set n = 1 when not matched by source then delete returning t.id
+
+statement ok
+rollback
+
+statement ok
+begin
+
+query rowsort
+merge into t using (select 1 as id, 2 as k, 'src' as tag) s on t.id = s.id when matched and case when s.k = 3 then 1/0 = 1 else true end then update set n = 1 returning t.id
+----
+id:int4
+1
+
+statement ok
+rollback
+
+statement ok
+begin
+
+query rowsort
+merge into t using (select 1 as id, 2 as k, 'src' as tag) s on t.id = s.id when matched and case when s.k = 3 then 1/0 = 1 else true end then update set n = 1 when not matched by source then do nothing returning t.id
+----
+id:int4
+1
+
+statement ok
+rollback
+
+# INSERT
+statement ok
+begin
+
+statement error 22012 division by zero
+merge into t using (select 1 as id, 2 as k, 'src' as tag) s on t.id = s.id when not matched then insert values (case when s.k = 3 then 1/0 else 1 end, 1) when not matched by source then delete returning t.id
+
+statement ok
+rollback
+
+statement ok
+begin
+
+query rowsort
+merge into t using (select 1 as id, 2 as k, 'src' as tag) s on t.id = s.id when not matched then insert values (case when s.k = 3 then 1/0 else 1 end, 1) returning t.id
+----
+id:int4
+
+statement ok
+rollback
+
+statement ok
+begin
+
+query rowsort
+merge into t using (select 1 as id, 2 as k, 'src' as tag) s on t.id = s.id when not matched then insert values (case when s.k = 3 then 1/0 else 1 end, 1) when not matched by source then do nothing returning t.id
+----
+id:int4
+
+statement ok
+rollback
+
+# ON
+statement ok
+begin
+
+statement error 22012 division by zero
+merge into t using (select 1 as id, 2 as k, 'src' as tag) s on t.id = s.id and case when s.k = 3 then 1/0 = 1 else true end when matched then update set n = 1 when not matched by source then delete returning t.id
+
+statement ok
+rollback
+
+statement ok
+begin
+
+query rowsort
+merge into t using (select 1 as id, 2 as k, 'src' as tag) s on t.id = s.id and case when s.k = 3 then 1/0 = 1 else true end when matched then update set n = 1 returning t.id
+----
+id:int4
+1
+
+statement ok
+rollback
+
+statement ok
+begin
+
+query rowsort
+merge into t using (select 1 as id, 2 as k, 'src' as tag) s on t.id = s.id and case when s.k = 3 then 1/0 = 1 else true end when matched then update set n = 1 when not matched by source then do nothing returning t.id
+----
+id:int4
+1
+
+statement ok
+rollback
+
+# A branch that fails when the source constant is put in it, over an empty table
+statement ok
+begin
+
+query rowsort
+merge into e using (select 1 as id, 2 as k, 'src' as tag) s on e.id = s.id when matched then update set n = case when e.id = 9 then 1/(s.k - 2) else 1 end when not matched by source then delete returning e.id
+----
+id:int4
+
+statement ok
+rollback
+
+statement ok
+begin
+
+query rowsort
+merge into e using (select 1 as id, 2 as k, 'src' as tag) s on e.id = s.id when matched then delete when not matched by source then delete returning 1/(s.k - 2) as x
+----
+x:int4
+
+statement ok
+rollback
+
+statement ok
+begin
+
+statement error 22012 division by zero
+merge into e using (select 1 as id, 2 as k, 'src' as tag) s on e.id = s.id when matched then update set n = case when e.id = 9 then 1/(s.k - 2) else 1 end returning e.id
+
+statement ok
+rollback
+
+statement ok
+begin
+
+statement error 22012 division by zero
+merge into e using (select 1 as id, 2 as k, 'src' as tag) s on e.id = s.id when matched then delete returning 1/(s.k - 2) as x
+
+statement ok
+rollback
+
+# ON is a condition of the join too, which sees the constants unless the join is a full one
+statement ok
+begin
+
+statement error 22012 division by zero
+merge into e using (select 1 as id, 2 as k, 'src' as tag) s on e.id = s.id and case when e.id = 9 then 1/(s.k - 2) else 1 end = 1 when matched then delete when not matched by source then delete returning e.id
+
+statement ok
+rollback
+
+statement ok
+begin
+
+statement error 22012 division by zero
+merge into e using (select 1 as id, 2 as k, 'src' as tag) s on e.id = s.id and case when e.id = 9 then 1/(s.k - 2) else 1 end = 1 when not matched then do nothing when not matched by source then delete returning e.id
+
+statement ok
+rollback
+
+statement ok
+begin
+
+query rowsort
+merge into e using (select 1 as id, 2 as k, 'src' as tag) s on e.id = s.id and case when e.id = 9 then 1/(s.k - 2) else 1 end = 1 when not matched then insert values (1, 1) when not matched by source then delete returning e.id
+----
+id:int4
+1
+
+statement ok
+rollback
+
+# Of two that fail: RETURNING, ON, then the actions
+statement ok
+begin
+
+statement error 22012 division by zero
+merge into e using (select 1 as id, 2 as k, 'src' as tag) s on e.id = s.id and 1/0 = 1 when matched then update set n = 'x1'::text::int when not matched by source then delete
+
+statement ok
+rollback
+
+statement ok
+begin
+
+statement error 22012 division by zero
+merge into e using (select 1 as id, 2 as k, 'src' as tag) s on e.id = s.id and 1/0 = 1 when matched and 'x1'::text::int = 1 then delete when not matched by source then delete
+
+statement ok
+rollback
+
+statement ok
+begin
+
+statement error 22P02 invalid input syntax for type integer: "x1"
+merge into e using (select 1 as id, 2 as k, 'src' as tag) s on e.id = s.id and 1/0 = 1 when matched then delete when not matched by source then delete returning 'x1'::text::int as x
+
+statement ok
+rollback
+
+statement ok
+begin
+
+statement error 22012 division by zero
+merge into e using (select 1 as id, 2 as k, 'src' as tag) s on e.id = s.id and 1/0 = 1 when matched then update set n = 'x1'::text::int
+
+statement ok
+rollback
+
+statement ok
+begin
+
+statement error 22012 division by zero
+merge into e using (select 1 as id, 2 as k, 'src' as tag) s on e.id = s.id and 1/0 = 1 when matched and 'x1'::text::int = 1 then delete
+
+statement ok
+rollback
+
+statement ok
+begin
+
+statement error 22P02 invalid input syntax for type integer: "x1"
+merge into e using (select 1 as id, 2 as k, 'src' as tag) s on e.id = s.id and 1/0 = 1 when matched then delete returning 'x1'::text::int as x
+
+statement ok
+rollback

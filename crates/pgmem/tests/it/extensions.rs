@@ -638,11 +638,48 @@ fn an_extension_dropped_by_a_cascade_leaves_what_calls_another_overload() {
     c.batch_execute(
         "CREATE EXTENSION hstore; CREATE TYPE mood AS ENUM ('ok'); CREATE FUNCTION length(mood) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1';
          CREATE TABLE t (name text CHECK (length(name) > 0), n int DEFAULT length('ab'));
+         CREATE TABLE log (k int);
+         CREATE RULE r AS ON UPDATE TO t WHERE length(NEW.name) > 5 DO ALSO DELETE FROM log;
          ALTER EXTENSION hstore ADD FUNCTION length(mood); DROP EXTENSION hstore CASCADE; INSERT INTO t (name) VALUES ('a')",
     )
     .expect("a builtin of the member's name");
     expect_code(c.batch_execute("INSERT INTO t (name) VALUES ('')"), "23514");
     assert_eq!(rows(&mut c, "SELECT * FROM t"), [["a", "2"]]);
+    assert_eq!(rows(&mut c, "SELECT rulename FROM pg_rules WHERE tablename = 't'"), [["r"]]);
+}
+
+/// A function whose SQL-standard body calls a member goes with the extension.
+#[test]
+fn an_extension_dropped_by_a_cascade_takes_bodies_that_call_a_member() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE EXTENSION hstore; CREATE FUNCTION g(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1';
+         CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT g(1); END; CREATE TABLE t (k int, d int DEFAULT f());
+         ALTER EXTENSION hstore ADD FUNCTION g(int)",
+    )
+    .expect("setup");
+    let (message, _) = refused(&mut c, "DROP EXTENSION hstore");
+    assert_eq!(message, "cannot drop extension hstore because other objects depend on it");
+    c.batch_execute("DROP EXTENSION hstore CASCADE; INSERT INTO t (k) VALUES (1)").expect("cascade");
+    assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_proc WHERE proname IN ('f', 'g')"), [["0"]]);
+    assert_eq!(rows(&mut c, "SELECT d IS NULL FROM t"), [["t"]]);
+}
+
+/// Extensions whose members use each other's go together.
+#[test]
+fn extensions_that_depend_on_each_other_go_together() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE EXTENSION hstore; CREATE EXTENSION citext; CREATE TABLE a (k int); CREATE TABLE b (k int);
+         CREATE VIEW va AS SELECT k FROM b; CREATE VIEW vb AS SELECT k FROM a;
+         ALTER EXTENSION hstore ADD TABLE a; ALTER EXTENSION hstore ADD VIEW va;
+         ALTER EXTENSION citext ADD TABLE b; ALTER EXTENSION citext ADD VIEW vb",
+    )
+    .expect("setup");
+    refused(&mut c, "DROP EXTENSION hstore");
+    c.batch_execute("DROP EXTENSION hstore CASCADE").expect("cascade");
+    assert_eq!(rows(&mut c, "SELECT extname FROM pg_extension"), [["plpgsql"]]);
+    assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_class WHERE relname IN ('a', 'b', 'va', 'vb')"), [["0"]]);
 }
 
 /// A call that names its function through the search path is a call of the member too.

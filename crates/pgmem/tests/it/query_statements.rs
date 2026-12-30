@@ -216,3 +216,49 @@ fn recursive_search_and_cycle() {
         ]
     );
 }
+
+/// `SET (a) = ROW(x)` stores `x`, `SET a = ROW(x)` the row; anything but a row of one or a sub-SELECT is an error.
+#[test]
+fn a_list_of_one_column_takes_the_value_in_the_row() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE t (id int PRIMARY KEY, v text DEFAULT 'dflt', w int); INSERT INTO t VALUES (1, 'a', 1)").expect("setup");
+    let stored: &[(&str, [&str; 2])] = &[
+        ("INSERT INTO t VALUES (1, 'x') ON CONFLICT (id) DO UPDATE SET (v) = ROW ('c')", ["c", "1"]),
+        ("INSERT INTO t VALUES (1, 'x', 5) ON CONFLICT (id) DO UPDATE SET (w) = ROW (excluded.w + t.w)", ["c", "6"]),
+        ("UPDATE t SET (v) = ROW ('d'), (w) = (ROW (w + 1))", ["d", "7"]),
+        ("UPDATE t SET (v) = ROW (DEFAULT)", ["dflt", "7"]),
+        ("UPDATE t SET (w) = (SELECT 8)", ["dflt", "8"]),
+        ("UPDATE t SET v = ROW ('e')", ["(e)", "8"]),
+        ("MERGE INTO t USING (VALUES (1)) s(id) ON t.id = s.id WHEN MATCHED THEN UPDATE SET (v) = ROW ('m')", ["m", "8"]),
+    ];
+    for (sql, want) in stored {
+        c.batch_execute(sql).expect(sql);
+        assert_eq!(rows(&mut c, "SELECT v, w FROM t"), [*want], "{sql}");
+    }
+    let count = "number of columns does not match number of values";
+    let source = "source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression";
+    let refused = |c: &mut postgres::Client| {
+        for (set, code, want) in [
+            ("(v) = ROW ('a', 'b')", "42601", count),
+            ("(v) = ('a', 'b')", "42601", count),
+            ("(v) = ROW ()", "42601", count),
+            ("(v) = ('c')", "0A000", source),
+            ("(v, w) = ROW ('a')", "42601", count),
+            ("(v, w) = NULL", "0A000", source),
+        ] {
+            let e = expect_code(c.batch_execute(&format!("UPDATE t SET {set}")), code);
+            assert_eq!(message(&e), want, "{set}");
+        }
+    };
+    refused(&mut c);
+    // Through a view with an INSTEAD OF trigger, which binds the values itself.
+    c.batch_execute(
+        "ALTER TABLE t RENAME TO base; CREATE VIEW t AS SELECT * FROM base;
+         CREATE FUNCTION upd() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE base SET v = NEW.v WHERE id = OLD.id; RETURN NEW; END $$;
+         CREATE TRIGGER tr INSTEAD OF UPDATE ON t FOR EACH ROW EXECUTE FUNCTION upd();
+         UPDATE t SET (v) = ROW ('z')",
+    )
+    .expect("view");
+    assert_eq!(rows(&mut c, "SELECT v FROM base"), [["z"]]);
+    refused(&mut c);
+}

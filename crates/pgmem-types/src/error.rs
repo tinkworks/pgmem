@@ -56,6 +56,10 @@ pub enum ErrorRef {
     Type(String),
     /// A relation named in a `FOR UPDATE OF` / `FOR SHARE OF` clause.
     LockTarget(String),
+    /// The name of the first temporary table that a `CREATE TABLE` with columns makes.
+    TemporaryTable,
+    /// The position `.1` in the function or `DO` body `.0`, which the statement holds as a literal.
+    Body(String, u32),
     /// The `.1`th (0-based) expression of the `.0`th row of a `VALUES` list.
     ValuesItem(usize, usize),
     /// An expression, by its [`node_key`]: where it starts in the text (an expression's
@@ -83,7 +87,7 @@ impl ErrorRef {
     /// Whether `self` is `old` pinned down: the same reference, told apart from look-alikes.
     fn refines(&self, old: &ErrorRef) -> bool {
         match self {
-            ErrorRef::Keyed(inner, _) | ErrorRef::InClause(_, inner) => inner.as_ref() == old,
+            ErrorRef::Keyed(inner, _) | ErrorRef::InClause(_, inner) | ErrorRef::Nth(inner, _) => inner.as_ref() == old,
             ErrorRef::Within(_, child) => child.as_ref() == old,
             ErrorRef::Operand(..) => matches!(old, ErrorRef::Expr(_)),
             _ => false,
@@ -102,6 +106,8 @@ impl ErrorRef {
             | ErrorRef::Relation(_)
             | ErrorRef::Type(_)
             | ErrorRef::LockTarget(_)
+            | ErrorRef::TemporaryTable
+            | ErrorRef::Body(..)
             | ErrorRef::ValuesItem(..)
             | ErrorRef::Expr(_)
             | ErrorRef::Subquery(_) => false,
@@ -318,9 +324,10 @@ impl SqlError {
         SqlError::new(code::INVALID_TEXT_REPRESENTATION, format!("invalid input syntax for type {ty}: \"{input}\""))
     }
 
-    /// `<ty> out of range` (22003).
+    /// `<ty> out of range` (22003, for an interval 22008).
     pub fn out_of_range(ty: &str) -> Self {
-        SqlError::new(code::NUMERIC_VALUE_OUT_OF_RANGE, format!("{ty} out of range"))
+        let code = if ty == "interval" { code::DATETIME_FIELD_OVERFLOW } else { code::NUMERIC_VALUE_OUT_OF_RANGE };
+        Self::new(code, format!("{ty} out of range"))
     }
 
     pub fn division_by_zero() -> Self {
@@ -386,6 +393,7 @@ pub mod code {
     pub const ACTIVE_SQL_TRANSACTION: &str = "25001";
     pub const NO_ACTIVE_SQL_TRANSACTION: &str = "25P01";
     pub const IN_FAILED_SQL_TRANSACTION: &str = "25P02";
+    pub const IDLE_IN_TRANSACTION_SESSION_TIMEOUT: &str = "25P03";
     pub const INVALID_SQL_STATEMENT_NAME: &str = "26000";
     pub const INVALID_CATALOG_NAME: &str = "3D000";
     pub const INVALID_CURSOR_NAME: &str = "34000";
@@ -436,6 +444,7 @@ pub mod code {
     pub const AMBIGUOUS_PARAMETER: &str = "42P08";
     pub const INVALID_COLUMN_REFERENCE: &str = "42P10";
     pub const INVALID_COLUMN_DEFINITION: &str = "42611";
+    pub const INVALID_SCHEMA_DEFINITION: &str = "42P15";
     pub const INVALID_TABLE_DEFINITION: &str = "42P16";
     pub const DEPENDENT_OBJECTS_STILL_EXIST: &str = "2BP01";
     pub const INVALID_OBJECT_DEFINITION: &str = "42P17";
@@ -459,6 +468,7 @@ pub mod code {
     pub const FEATURE_NOT_SUPPORTED: &str = "0A000";
     pub const OBJECT_NOT_IN_PREREQUISITE_STATE: &str = "55000";
     pub const QUERY_CANCELED: &str = "57014";
+    pub const ADMIN_SHUTDOWN: &str = "57P01";
     pub const BAD_COPY_FILE_FORMAT: &str = "22P04";
     pub const CHARACTER_NOT_IN_REPERTOIRE: &str = "22021";
     pub const UNDEFINED_FILE: &str = "58P01";

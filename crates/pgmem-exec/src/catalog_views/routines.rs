@@ -54,7 +54,8 @@ fn type_text(t: &Type) -> String {
 }
 
 /// `pg_get_function_arguments`: `a integer, b text DEFAULT 'x'::text` (the identity form
-/// leaves out the defaults).
+/// leaves out the defaults). Procedures spell out `IN` on plain input parameters, so that the
+/// text cannot be mistaken for the SQL syntax of `DROP PROCEDURE` (`print_function_arguments`).
 pub fn function_arguments(catalog: &Catalog, f: &FunctionDef, with_defaults: bool) -> String {
     let parts: Vec<String> = f
         .args
@@ -65,6 +66,7 @@ pub fn function_arguments(catalog: &Catalog, f: &FunctionDef, with_defaults: boo
                 ArgMode::Out => s.push_str("OUT "),
                 ArgMode::InOut => s.push_str("INOUT "),
                 ArgMode::Variadic => s.push_str("VARIADIC "),
+                ArgMode::In if f.procedure => s.push_str("IN "),
                 ArgMode::In => {}
             }
             if let Some(n) = &a.name {
@@ -73,7 +75,7 @@ pub fn function_arguments(catalog: &Catalog, f: &FunctionDef, with_defaults: boo
             }
             s.push_str(&type_text(&a.ty));
             if with_defaults && let Some(d) = &a.default {
-                let text = crate::deparse::deparse_domain_check(catalog, &f.schema, &a.ty, -1, d).unwrap_or_default();
+                let text = crate::deparse::deparse_argument_default(catalog, f, &a.ty, d).unwrap_or_default();
                 s.push_str(&format!(" DEFAULT {text}"));
             }
             s
@@ -91,6 +93,39 @@ fn order_by_arguments(printed: &[String], direct: usize) -> String {
     let ordered = if printed.len() > direct { &printed[direct..] } else { printed };
     let before = printed[..direct].join(", ");
     format!("{before}{}ORDER BY {}", if before.is_empty() { "" } else { " " }, ordered.join(", "))
+}
+
+/// `pg_proc.proargdefaults`: the parameters' defaults, NULL without any.
+fn argument_defaults(catalog: &Catalog, f: &FunctionDef) -> Value {
+    if f.args.iter().all(|a| a.default.is_none()) {
+        return Value::Null;
+    }
+    let text = crate::deparse::deparse_argument_defaults(catalog, f).unwrap_or_default().unwrap_or_default();
+    txt(crate::deparse::argument_defaults_tree(f.oid, &text))
+}
+
+/// `pg_get_function_arg_default`: the default of the `n`th (1-based, output arguments counted)
+/// argument, `None` for an argument without one, an output argument and an `n` out of range.
+pub fn function_arg_default(catalog: &Catalog, f: &FunctionDef, n: i32) -> SqlResult<Option<String>> {
+    let index = usize::try_from(n).ok().and_then(|n| n.checked_sub(1));
+    let arg = index.and_then(|i| f.args.get(i)).filter(|a| a.mode.is_input());
+    let Some((ty, default)) = arg.and_then(|a| Some((&a.ty, a.default.as_ref()?))) else { return Ok(None) };
+    crate::deparse::deparse_argument_default(catalog, f, ty, default).map(Some)
+}
+
+/// `pg_get_function_arg_default` of a builtin function, with [`function_arg_default`]'s numbering.
+pub fn builtin_arg_default(p: &BuiltinProc, n: i32) -> Option<String> {
+    let index = usize::try_from(n).ok()?.checked_sub(1)?;
+    let input = |mode: char| !matches!(mode, 'o' | 't');
+    let all = p.all_args();
+    if !input(all.get(index)?.0) {
+        return None;
+    }
+    let nth_input = all[..index].iter().filter(|(mode, ..)| input(*mode)).count();
+    // The defaults belong to the last input arguments.
+    let defaults = p.defaults();
+    let first_default = p.args.len().checked_sub(defaults.len())?;
+    defaults.get(nth_input.checked_sub(first_default)?).map(ToString::to_string)
 }
 
 /// `pg_get_function_result`: `integer`, `SETOF text`, `TABLE(a integer)`, `trigger`.
@@ -237,6 +272,7 @@ fn proc_rows(ctx: &EvalCtx, want: impl Fn(u32) -> bool) -> Vec<Row> {
                 "proargnames",
                 if named { Value::Array(all.iter().map(|(_, _, name)| Value::Text((*name).to_owned())).collect()) } else { Value::Null },
             ),
+            ("proargdefaults", argument_defaults(m.catalog, f)),
             ("prosrc", txt(f.body.clone())),
             (
                 "prosqlbody",
@@ -245,6 +281,47 @@ fn proc_rows(ctx: &EvalCtx, want: impl Fn(u32) -> bool) -> Vec<Row> {
         ])
     });
     rows.extend(user);
+    let extension_rows =
+        crate::extensions::extension_procs().iter().filter(|p| want(p.oid) && m.catalog.function_by_oid(p.oid).is_none()).filter_map(|p| {
+            let schema = m.catalog.extension(p.extension)?.schema.clone();
+            let has_out = !p.all_args.is_empty();
+            let chars = |s: &str| Value::Array(s.chars().map(|c| Value::Text(c.to_string())).collect());
+            Some(s.row(vec![
+                ("oid", oid(p.oid)),
+                ("proname", name(p.name)),
+                ("pronamespace", oid(m.namespace(&schema))),
+                ("proowner", oid(super::model::SUPERUSER_OID)),
+                ("prolang", oid(p.language)),
+                ("procost", Value::Float4(p.cost)),
+                ("prorows", Value::Float4(p.rows)),
+                ("provariadic", oid(0)),
+                ("prosupport", Value::Reg(pgmem_types::RegKind::Proc, 0, "-".into())),
+                ("prokind", ch(p.kind)),
+                ("prosecdef", boolean(false)),
+                ("proleakproof", boolean(p.leakproof)),
+                ("proisstrict", boolean(p.strict)),
+                ("proretset", boolean(p.returns_set)),
+                ("provolatile", ch(p.volatility)),
+                ("proparallel", ch(p.parallel)),
+                ("pronargs", int2(p.args.len())),
+                ("pronargdefaults", int2(0)),
+                ("prorettype", oid(p.ret)),
+                ("proargtypes", Value::Array(p.args.iter().map(|a| Value::Oid(*a)).collect())),
+                ("proallargtypes", if has_out { oid_array(p.all_args.iter().copied()) } else { Value::Null }),
+                ("proargmodes", if has_out { chars(p.modes) } else { Value::Null }),
+                (
+                    "proargnames",
+                    if p.names.is_empty() {
+                        Value::Null
+                    } else {
+                        Value::Array(p.names.iter().map(|n| Value::Text((*n).to_owned())).collect())
+                    },
+                ),
+                ("prosrc", txt(p.src.to_owned())),
+                ("probin", if p.bin.is_empty() { Value::Null } else { txt(p.bin.to_owned()) }),
+            ]))
+        });
+    rows.extend(extension_rows);
     rows
 }
 
@@ -300,14 +377,16 @@ pub(super) fn pg_trigger(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                 ("tgtype", Value::Int2(tgtype(t))),
                 ("tgenabled", ch(t.enabled)),
                 ("tgisinternal", boolean(false)),
-                ("tgconstrrelid", oid(0)),
+                ("tgconstrrelid", oid(t.constr_rel)),
                 ("tgconstrindid", oid(0)),
-                ("tgconstraint", oid(0)),
-                ("tgdeferrable", boolean(false)),
-                ("tginitdeferred", boolean(false)),
+                ("tgconstraint", oid(t.constraint)),
+                ("tgdeferrable", boolean(t.deferrable)),
+                ("tginitdeferred", boolean(t.initially_deferred)),
                 ("tgnargs", int2(t.args.len())),
                 ("tgattr", Value::Array(attrs)),
                 ("tgargs", Value::Bytea(args)),
+                ("tgoldtable", t.old_table.as_deref().map_or(Value::Null, name)),
+                ("tgnewtable", t.new_table.as_deref().map_or(Value::Null, name)),
             ])
         })
         .collect())
@@ -366,15 +445,36 @@ pub fn trigger_def(catalog: &Catalog, t: &TriggerDef, pretty: bool) -> String {
         })
         .unwrap_or_default();
     let mut s = format!(
-        "CREATE TRIGGER {} {} {} ON {table} FOR EACH {}",
+        "CREATE {}TRIGGER {} {} {} ON {table}",
+        if t.constraint != 0 { "CONSTRAINT " } else { "" },
         crate::funcs::string::quote_ident(&t.name),
         timing_text(t.timing),
         events.join(" OR "),
-        if t.for_each_row { "ROW" } else { "STATEMENT" }
     );
+    if t.constraint != 0 {
+        // `generate_relation_name`: unqualified when the search path finds it, whatever `pretty` says.
+        if let Some(from) = catalog.relation_by_oid(t.constr_rel) {
+            s.push_str(&format!(" FROM {}", crate::deparse::relation_name(catalog, from.schema(), from.name())));
+        }
+        s.push_str(&format!(
+            "{} DEFERRABLE INITIALLY {}",
+            if t.deferrable { "" } else { " NOT" },
+            if t.initially_deferred { "DEFERRED" } else { "IMMEDIATE" }
+        ));
+    }
+    if t.old_table.is_some() || t.new_table.is_some() {
+        s.push_str(" REFERENCING");
+        if let Some(n) = &t.old_table {
+            s.push_str(&format!(" OLD TABLE AS {}", crate::funcs::string::quote_ident(n)));
+        }
+        if let Some(n) = &t.new_table {
+            s.push_str(&format!(" NEW TABLE AS {}", crate::funcs::string::quote_ident(n)));
+        }
+    }
+    s.push_str(if t.for_each_row { " FOR EACH ROW" } else { " FOR EACH STATEMENT" });
     if let Some(w) = &t.when
         && let Some(table) = catalog.table_by_oid(t.table)
-        && let Ok(w) = crate::deparse::deparse_trigger_when(catalog, table, w)
+        && let Ok(w) = crate::deparse::with_pretty(pretty, || crate::deparse::deparse_trigger_when(catalog, table, w))
     {
         s.push_str(&format!(" WHEN ({w})"));
     }
@@ -468,10 +568,18 @@ pub(super) fn is_routines(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
 pub(super) fn is_parameters(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let m = snapshot(ctx);
     let s = Spec::parse(super::information_schema::PARAMETERS);
+    let me = crate::roles::current_role(ctx.env);
+    let superuser = crate::roles::is_superuser(m.catalog, ctx.env, &me);
     let mut out = Vec::new();
     for f in m.catalog.functions() {
         let specific = format!("{}_{}", f.name, f.oid);
+        // Only the owner's roles see the defaults.
+        let owned = superuser || m.catalog.roles_of(&me).contains(&crate::roles::owner_of(m.catalog, ctx.env, f.oid));
         for (i, (mode, ty, arg_name)) in all_args(f).into_iter().enumerate() {
+            let default = match i32::try_from(i + 1) {
+                Ok(n) if owned => function_arg_default(m.catalog, f, n)?,
+                _ => None,
+            };
             out.push(s.row(vec![
                 ("specific_catalog", super::information_schema::catalog_name(ctx)),
                 ("specific_schema", name(&f.schema)),
@@ -493,6 +601,7 @@ pub(super) fn is_parameters(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                 ("udt_schema", name(&super::information_schema::type_schema(ty))),
                 ("udt_name", name(&ty.typname())),
                 ("dtd_identifier", name(&(i + 1).to_string())),
+                ("parameter_default", default.map_or(Value::Null, txt)),
             ]));
         }
     }

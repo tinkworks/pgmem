@@ -1904,3 +1904,89 @@ fn only_column_attributes_stay_on_the_parent() {
         WHERE attname = 'b' AND attrelid IN ('p'::regclass, 'c'::regclass) ORDER BY 1";
     assert_eq!(rows(&mut c, attrs), [["c", "5", "x"], ["p", "7", "e"]]);
 }
+
+/// The names of the constraints `z`, `k` and what they were renamed to, by table.
+fn constraint_names(c: &mut postgres::Client) -> Vec<String> {
+    let sql = "SELECT conrelid::regclass::text || ' ' || string_agg(conname, ' ' ORDER BY contype) FROM pg_constraint
+        WHERE connamespace = 'public'::regnamespace GROUP BY conrelid ORDER BY conrelid::regclass::text";
+    rows(c, sql).concat()
+}
+
+#[test]
+fn rename_constraint_refuses_a_child_with_another_parent() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE a (x int CONSTRAINT z NOT NULL CONSTRAINT k CHECK (x > 0));
+         CREATE TABLE b (x int CONSTRAINT z NOT NULL CONSTRAINT k CHECK (x > 0));
+         CREATE TABLE ab () INHERITS (a, b)",
+    )
+    .expect("schema");
+    for con in ["z", "k"] {
+        let e = expect_code(c.batch_execute(&format!("ALTER TABLE a RENAME CONSTRAINT {con} TO other")), "42P16");
+        assert_eq!(message(&e), format!("cannot rename inherited constraint \"{con}\""));
+    }
+    assert_eq!(constraint_names(&mut c), ["a k z", "ab k z", "b k z"]);
+}
+
+#[test]
+fn rename_constraint_reaches_a_child_with_two_parents_in_the_tree_once() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE t (x int CONSTRAINT z NOT NULL CONSTRAINT k CHECK (x > 0));
+         CREATE TABLE l () INHERITS (t);
+         CREATE TABLE r () INHERITS (t);
+         CREATE TABLE lr () INHERITS (l, r);
+         ALTER TABLE t RENAME CONSTRAINT z TO z2;
+         ALTER TABLE t RENAME CONSTRAINT k TO k2",
+    )
+    .expect("rename");
+    assert_eq!(constraint_names(&mut c), ["l k2 z2", "lr k2 z2", "r k2 z2", "t k2 z2"]);
+}
+
+#[test]
+fn rename_not_null_constraint_of_a_partitioned_table() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE p (id int NOT NULL) PARTITION BY RANGE (id);
+         CREATE TABLE c PARTITION OF p FOR VALUES FROM (1) TO (10);
+         ALTER TABLE p RENAME CONSTRAINT p_id_not_null TO id_required",
+    )
+    .expect("rename");
+    assert_eq!(constraint_names(&mut c), ["c id_required", "p id_required"]);
+    c.batch_execute(
+        "CREATE TABLE d (id int CONSTRAINT own NOT NULL);
+         ALTER TABLE p ATTACH PARTITION d FOR VALUES FROM (10) TO (20)",
+    )
+    .expect("attach");
+    let e = expect_code(c.batch_execute("ALTER TABLE p RENAME CONSTRAINT id_required TO again"), "42704");
+    assert_eq!(message(&e), "constraint \"id_required\" for table \"d\" does not exist");
+    assert_eq!(constraint_names(&mut c), ["c id_required", "d own", "p id_required"]);
+}
+
+#[test]
+fn add_column_not_null_reaches_children_that_have_the_column() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE p (id int); CREATE TABLE own (x int NOT NULL) INHERITS (p); CREATE TABLE nullable (x int) INHERITS (p);
+         ALTER TABLE p ADD COLUMN x int NOT NULL",
+    )
+    .expect("merge");
+    let constraints = "SELECT conrelid::regclass::text, conname::text, conislocal::text, coninhcount::text FROM pg_constraint
+        WHERE contype = 'n' AND conrelid IN ('p'::regclass, 'own'::regclass, 'nullable'::regclass) ORDER BY 1";
+    assert_eq!(
+        rows(&mut c, constraints),
+        [["nullable", "p_x_not_null", "false", "1"], ["own", "own_x_not_null", "true", "1"], ["p", "p_x_not_null", "true", "0"]]
+    );
+    let e = expect_code(c.batch_execute("INSERT INTO nullable VALUES (1, NULL)"), "23502");
+    assert_eq!(message(&e), "null value in column \"x\" of relation \"nullable\" violates not-null constraint");
+
+    // The child's rows are checked, and its constraint must be one that can merge.
+    c.batch_execute(
+        "INSERT INTO nullable VALUES (1, 1); ALTER TABLE nullable ADD COLUMN y int; ALTER TABLE own ADD COLUMN z int NOT NULL NO INHERIT",
+    )
+    .expect("children");
+    let e = expect_code(c.batch_execute("ALTER TABLE p ADD COLUMN y int NOT NULL DEFAULT 1"), "23502");
+    assert_eq!(message(&e), "column \"y\" of relation \"nullable\" contains null values");
+    let e = expect_code(c.batch_execute("ALTER TABLE p ADD COLUMN z int NOT NULL DEFAULT 1"), "55000");
+    assert_eq!(message(&e), "cannot change NO INHERIT status of NOT NULL constraint \"own_z_not_null\" on relation \"own\"");
+}

@@ -121,6 +121,63 @@ fn collations_and_text_search_objects_by_name() {
     }
 }
 
+/// The `to_reg*` functions answer NULL for a name that finds nothing or is not a name, but fail, as
+/// the types' input does, for one of too many parts or in another database (#435).
+#[test]
+fn names_of_too_many_parts_or_in_another_database_fail() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE SCHEMA app; CREATE TABLE app.a (i int4); CREATE FUNCTION app.f(int4) RETURNS int4 LANGUAGE sql AS 'SELECT $1'")
+        .expect("setup");
+    for (kind, name, args) in [
+        ("regtype", "a", ""),
+        ("regproc", "f", ""),
+        ("regprocedure", "f", "(int4)"),
+        ("regoper", "+", ""),
+        ("regoperator", "+", "(int4,int4)"),
+        ("regcollation", "a", ""),
+    ] {
+        for (path, code, message) in [
+            ("x.y.z", "42601", "improper qualified name (too many dotted names)"),
+            ("otherdb.app", "0A000", "cross-database references are not implemented"),
+        ] {
+            let expected = (code.to_owned(), format!("{message}: {path}.{name}"));
+            for sql in [format!("SELECT to_{kind}('{path}.{name}{args}')"), format!("SELECT '{path}.{name}{args}'::{kind}")] {
+                assert_eq!(error(&mut c, &sql), expected, "{sql}");
+            }
+        }
+    }
+    for (name, code, message) in [
+        ("a.b.c.d", "42601", "improper relation name (too many dotted names): a.b.c.d"),
+        ("otherdb.app.a", "0A000", "cross-database references are not implemented: \"otherdb.app.a\""),
+        ("otherdb.nope.a", "0A000", "cross-database references are not implemented: \"otherdb.nope.a\""),
+    ] {
+        for sql in [format!("SELECT to_regclass('{name}')"), format!("SELECT '{name}'::regclass"), format!("SELECT nextval('{name}')")] {
+            assert_eq!(error(&mut c, &sql), (code.to_owned(), message.to_owned()), "{sql}");
+        }
+    }
+    // An argument's type is a name like any other.
+    assert_eq!(
+        error(&mut c, "SELECT to_regprocedure('lower(a.b.c.d)')"),
+        ("42601".to_owned(), "improper qualified name (too many dotted names): a.b.c.d".to_owned())
+    );
+    let nulls = "SELECT to_regclass(''), to_regclass('.a'), to_regclass('a.'), to_regclass('nope.a'), to_regclass('12345678901234'),
+                        to_regtype('nope.a'), to_regnamespace('a.b'), to_regrole('a.b'), to_regproc('sum'), to_regprocedure('lower')";
+    assert_eq!(row(&mut c, nulls), ["NULL"; 10]);
+}
+
+#[test]
+fn a_name_may_start_with_the_sessions_database() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE SCHEMA app; CREATE TABLE app.a (i int4); CREATE FUNCTION app.f(int4) RETURNS int4 LANGUAGE sql AS 'SELECT $1'")
+        .expect("setup");
+    let db = text_value(&mut c, "SELECT quote_ident(current_database())").expect("a database");
+    let sql = format!(
+        "SELECT to_regclass('{db}.app.a'), '{db}.pg_catalog.pg_class'::regclass, to_regtype('{db}.app.a'), to_regtype('{db}.pg_catalog.int4'),
+                to_regproc('{db}.app.f'), to_regprocedure('{db}.pg_catalog.lower(text)'), to_regoperator('{db}.pg_catalog.+(int4,int4)')"
+    );
+    assert_eq!(row(&mut c, &sql), ["app.a", "pg_class", "app.a", "integer", "app.f", "lower(text)", "+(integer,integer)"]);
+}
+
 #[test]
 fn the_types_store_and_read_like_the_others() {
     let (_db, mut c) = setup();

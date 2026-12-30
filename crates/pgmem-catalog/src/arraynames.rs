@@ -15,15 +15,17 @@ impl Catalog {
 
     /// The object (table, view or user type, by OID) whose array type is `schema.name`.
     pub fn array_type_owner(&self, schema: &str, name: &str) -> Option<Oid> {
-        self.array_owners(schema).find(|(_, n)| n == name).map(|(o, _)| o)
+        self.array_owners(schema, name).next()
     }
 
-    /// (owner OID, array type name) of every object in `schema` that has an array type.
-    fn array_owners<'a>(&'a self, schema: &'a str) -> impl Iterator<Item = (Oid, String)> + 'a {
-        let tables = self.tables.values().filter(move |t| t.schema == schema).map(|t| (t.oid, t.name.as_str()));
-        let views = self.views.values().filter(move |v| v.schema == schema).map(|v| (v.oid, v.name.as_str()));
-        let types = self.types.values().filter(move |t| t.schema == schema).map(|t| (t.oid, t.name.as_str()));
-        tables.chain(views).chain(types).map(|(o, n)| (o, self.array_type_name(o, n)))
+    /// The objects in `schema` whose array type has this name. Every object got a name for its
+    /// array type when it was created, so it is in `array_names`.
+    fn array_owners<'a>(&'a self, schema: &'a str, name: &'a str) -> impl Iterator<Item = Oid> + 'a {
+        self.array_names.owners_of(name).filter(move |o| {
+            let table = self.tables.by_oid(*o).map(|t| &t.schema);
+            let relation = table.or_else(|| self.views.by_oid(*o).map(|v| &v.schema));
+            relation.or_else(|| self.types.by_oid(*o).map(|t| &t.schema)).is_some_and(|s| s == schema)
+        })
     }
 
     /// True if `pg_type` has a type `schema.name` (array types of `except` aside).
@@ -32,7 +34,9 @@ impl Catalog {
         self.types.contains_key(&key)
             || self.tables.contains_key(&key)
             || self.views.contains_key(&key)
-            || self.array_owners(schema).any(|(o, n)| n == name && Some(o) != except)
+            || self.extension_has_type(schema, name)
+            || name.strip_prefix('_').is_some_and(|elem| self.extension_has_type(schema, elem))
+            || self.array_owners(schema, name).any(|o| Some(o) != except)
     }
 
     /// Fails like `AlterTypeNamespaceInternal` when moving the type `name` of `owner` (a
