@@ -60,6 +60,9 @@ pub struct ScopeCol {
     /// A system column (`ctid`, `xmin`, ...): addressable by name, not part of `*` or the
     /// row type.
     pub system: bool,
+    /// For a system column of a table inside an aliased join: what that table is called there. Only
+    /// FOR UPDATE / SHARE OF can use that name, so the column is `dropped` and has no qualifier.
+    pub inside_join: Option<String>,
     /// The table or view column (relation OID, attnum) a reference reads, for column
     /// privilege checks: set by table and view scans, kept by join aliases, not by
     /// subqueries (whose own references were already noted).
@@ -110,6 +113,7 @@ impl ScopeCol {
             hidden_unqualified: false,
             dropped: false,
             system: false,
+            inside_join: None,
             perm: None,
             source: (0, 0),
             generated: None,
@@ -121,6 +125,11 @@ impl ScopeCol {
             attribute: None,
             aliased: false,
         }
+    }
+
+    /// What FOR UPDATE / SHARE OF calls the table of this system column.
+    fn lock_name(&self) -> Option<&str> {
+        self.inside_join.as_deref().or(self.qualifier.as_deref())
     }
 
     /// What the attribute that the column shows is called now, whatever the query calls it.
