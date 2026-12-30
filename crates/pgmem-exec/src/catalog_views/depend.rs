@@ -912,12 +912,18 @@ fn table_expr_refs(catalog: &Catalog, t: &TableDef, exprs: &[&ir::Expr]) -> Refs
     converted_expr_refs(catalog, t, exprs, None)
 }
 
+/// Whether expression `e` over `t`'s columns reads the one in `slot`. A whole-row reference (`t`) reads none.
+pub(crate) fn reads_column(catalog: &Catalog, t: &TableDef, e: &ir::Expr, slot: usize) -> bool {
+    table_expr_refs(catalog, t, &[e]).cols.contains(&(t.oid, attnum(slot)))
+}
+
 /// [`table_expr_refs`] of a default or generated column of type `target`.
 fn converted_expr_refs(catalog: &Catalog, t: &TableDef, exprs: &[&ir::Expr], target: Option<&Type>) -> Refs {
     let path = [t.schema.clone(), "public".to_owned()];
     pgmem_types::context::with_search_path(&path, || {
         let mut a = Analyzer::new(catalog);
-        let cols = t.live_columns().map(|(i, c)| ItemColumn::new(&c.name, Some((t.oid, attnum(i))))).collect();
+        let mut cols: Vec<_> = t.live_columns().map(|(i, c)| ItemColumn::new(&c.name, Some((t.oid, attnum(i))))).collect();
+        cols.push(ItemColumn::new("tableoid", Some((t.oid, -6))));
         let levels = vec![vec![Item { alias: t.name.clone(), rel: Some(t.oid), cols }]];
         for e in exprs {
             a.expr(e, &levels);

@@ -629,7 +629,13 @@ pub(crate) fn check_generated(b: &Binder, table: &TableDef, slot: usize) -> SqlR
     let Some(g) = &col.generated else { return Ok(()) };
     let level = Level::new(physical_scope(table, &table.name));
     let ctx = Ctx::new(&level).with_clause(Clause::Check);
-    let (bound, _) = b.bind_expr(g, &ctx)?;
+    let (bound, _) = b.bind_expr(g, &ctx).map_err(|mut e| {
+        let column = e.message.strip_prefix("system column ").and_then(|m| m.strip_suffix(" reference in check constraint is invalid"));
+        if let Some(column) = column {
+            e.message = format!("cannot use system column {column} in column generation expression");
+        }
+        e
+    })?;
     if super::expr::contains_agg(&bound) {
         return Err(super::agg_misuse(Clause::Check, "aggregate functions"));
     }
@@ -882,7 +888,8 @@ pub fn add_constraint(
             // Postgres names a CHECK after its column when the expression references exactly one
             // column of the table, wherever the constraint was written.
             let _ = column_level;
-            let cols: Vec<String> = e.referenced_columns().into_iter().filter(|c| table.column_index(c).is_some()).collect();
+            let cols: Vec<String> =
+                e.referenced_columns().into_iter().filter(|c| c == "tableoid" || table.column_index(c).is_some()).collect();
             let only: Vec<&str> = match cols.as_slice() {
                 [only] => vec![only.as_str()],
                 _ => Vec::new(),
@@ -1050,7 +1057,7 @@ pub(crate) fn check_not_null_merge(table: &TableDef, column: &ColumnDef, new: ir
 }
 
 /// The error for a foreign key `name` from column `from` to `to`, whose types have no `=`.
-fn incompatible_keys(name: &str, from: &ColumnDef, to: &ColumnDef) -> SqlError {
+pub(crate) fn incompatible_keys(name: &str, from: &ColumnDef, to: &ColumnDef) -> SqlError {
     SqlError::datatype_mismatch(format!("foreign key constraint \"{name}\" cannot be implemented")).with_detail(format!(
         "Key columns \"{}\" of the referencing table and \"{}\" of the referenced table are of incompatible types: {} and {}.",
         from.name,
@@ -1635,6 +1642,12 @@ pub fn bind_alter_table(
                     format!("column \"{column}\" of relation \"{tname}\" is not a generated column"),
                 ));
             }
+            if is_virtual_generated(&def.columns[slot]) && def.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Check { .. })) {
+                return Err(SqlError::feature_not_supported(
+                    "ALTER TABLE / SET EXPRESSION is not supported for virtual generated columns in tables with check constraints",
+                )
+                .with_detail(format!("Column \"{column}\" of relation \"{tname}\" is a virtual generated column.")));
+            }
             let mut expr = expr.clone();
             normalize_generated_expr(&tname, &mut expr);
             def.columns[slot].generated = Some(expr.clone());
@@ -2060,6 +2073,10 @@ fn add_exclusion(
     }
     if !include.is_empty() && !crate::opclass::capabilities(method).2 {
         return Err(SqlError::feature_not_supported(format!("access method \"{method}\" does not support included columns")));
+    }
+    let system = |e: &ir::Expr| e.referenced_columns().iter().any(|c| crate::bind::SYSTEM_COLUMNS.iter().any(|(n, _)| n == c));
+    if elements.iter().map(|(e, _)| e).chain(&predicate).any(system) {
+        return Err(SqlError::feature_not_supported("index creation on system columns is not supported"));
     }
     let level = Level::new(physical_scope(table, &table.name));
     let ctx = Ctx::new(&level).with_clause(Clause::Check);

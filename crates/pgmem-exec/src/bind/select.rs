@@ -988,7 +988,14 @@ impl Binder<'_> {
                         if self.locks_rows() {
                             carry_lock_targets(&scope, &mut cols, &mut shown);
                         }
-                        let exprs = shown.into_iter().map(Expr::Col).collect();
+                        let mut exprs: Vec<Expr> = shown.into_iter().map(Expr::Col).collect();
+                        // The join's output has no `tableoid`: a virtual column that reads it is computed below.
+                        for (n, &i) in scope.star.iter().enumerate() {
+                            if cols[n].generated.as_ref().is_some_and(|g| g.referenced_columns().iter().any(|c| c == "tableoid")) {
+                                exprs[n] = self.column_expr(&scope, i, 0)?;
+                                cols[n].generated = None;
+                            }
+                        }
                         Ok((Rel::Project { input: Box::new(rel), exprs }, Scope::from_cols(cols), false))
                     }
                 }
