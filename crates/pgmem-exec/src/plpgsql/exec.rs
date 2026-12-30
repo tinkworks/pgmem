@@ -888,9 +888,13 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
 
     /// Stores a row in variable `i` if it is declared with a row type (`exec_move_row_from_fields`): by
     /// position, each value cast to its field's type, NULL for a missing one, and without the extra ones.
-    /// A failed cast leaves the variable as it was. The caller has entered the types.
+    /// A failed cast leaves the value as it was. The caller has entered the types.
     fn store_converted(&mut self, i: usize, row: Row) -> SqlResult<()> {
         let Some(ty) = self.declared_row_type(i)? else { return Ok(()) };
+        // Without a row there is no value to misread, and a field read after a failure is of the type as it is now.
+        if self.vars[i].row_values().is_none() {
+            self.set_fields(i, &ty);
+        }
         let values = row.into_iter().chain(std::iter::repeat(Value::Null));
         let row = ty.fields().iter().zip(values).map(|(f, v)| assignment_cast(v, &f.ty, f.typmod, None)).collect::<SqlResult<_>>()?;
         self.set_fields(i, &ty);
