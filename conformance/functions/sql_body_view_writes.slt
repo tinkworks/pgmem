@@ -1,0 +1,314 @@
+# SQL functions that write to a view through an INSTEAD OF trigger or a DO INSTEAD rule.
+
+statement ok
+CREATE TABLE sbv_a (id int PRIMARY KEY, name text)
+
+statement ok
+CREATE TABLE sbv_b (id int, note text)
+
+statement ok
+CREATE TABLE sbv_log (n serial, op text, was text, now text)
+
+statement ok
+INSERT INTO sbv_a VALUES (1, 'one'), (2, 'two')
+
+statement ok
+INSERT INTO sbv_b VALUES (1, 'n1'), (2, 'n2')
+
+statement ok
+CREATE FUNCTION sbv_fire() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN INSERT INTO sbv_log (op, was, now) VALUES (TG_OP, CASE WHEN TG_OP <> ''INSERT'' THEN OLD::text END, CASE WHEN TG_OP <> ''DELETE'' THEN NEW::text END); IF TG_OP = ''DELETE'' THEN RETURN OLD; END IF; RETURN NEW; END'
+
+statement ok
+CREATE VIEW sbv_join AS SELECT a.id, a.name, b.note FROM sbv_a a JOIN sbv_b b USING (id)
+
+# Not writable on its own.
+
+statement error 55000 cannot insert into view "sbv_join"
+CREATE PROCEDURE sbv_join_ins(i int, n text) LANGUAGE sql AS 'INSERT INTO sbv_join VALUES (i, n)'
+
+statement error 55000 cannot update view "sbv_join"
+CREATE PROCEDURE sbv_join_upd(i int, n text) LANGUAGE sql AS 'UPDATE sbv_join SET name = n WHERE id = i'
+
+statement error 55000 cannot delete from view "sbv_join"
+CREATE PROCEDURE sbv_join_del(i int) LANGUAGE sql AS 'DELETE FROM sbv_join WHERE id = i'
+
+statement ok
+CREATE TRIGGER sbv_ins INSTEAD OF INSERT ON sbv_join FOR EACH ROW EXECUTE FUNCTION sbv_fire()
+
+statement ok
+CREATE PROCEDURE sbv_join_ins(i int, n text) LANGUAGE sql AS 'INSERT INTO sbv_join VALUES (i, n)'
+
+statement error 55000 cannot update view "sbv_join"
+CREATE PROCEDURE sbv_join_upd(i int, n text) LANGUAGE sql AS 'UPDATE sbv_join SET name = n WHERE id = i'
+
+statement ok
+CREATE TRIGGER sbv_upd INSTEAD OF UPDATE OR DELETE ON sbv_join FOR EACH ROW EXECUTE FUNCTION sbv_fire()
+
+statement ok
+CREATE PROCEDURE sbv_join_upd(i int, n text) LANGUAGE sql AS 'UPDATE sbv_join SET name = n WHERE id = i'
+
+statement ok
+CREATE PROCEDURE sbv_join_del(i int) LANGUAGE sql AS 'DELETE FROM sbv_join WHERE id = i'
+
+statement ok
+CALL sbv_join_ins(3, 'three')
+
+statement ok
+CALL sbv_join_upd(1, 'uno')
+
+statement ok
+CALL sbv_join_del(2)
+
+query
+SELECT op, was, now FROM sbv_log ORDER BY n
+----
+op:text | was:text | now:text
+INSERT | NULL | (3,three,)
+UPDATE | (1,one,n1) | (1,uno,n1)
+DELETE | (2,two,n2) | NULL
+
+statement ok
+TRUNCATE sbv_log
+
+# The statement is still checked.
+
+statement error 42703 column "nope" of relation "sbv_join" does not exist
+CREATE PROCEDURE sbv_bad(i int) LANGUAGE sql AS 'INSERT INTO sbv_join (nope) VALUES (i)'
+
+statement error 42601 INSERT has more expressions than target columns
+CREATE PROCEDURE sbv_bad(i int) LANGUAGE sql AS 'INSERT INTO sbv_join VALUES (i, i, i, i)'
+
+statement error 42804 column "id" is of type integer but expression is of type date
+CREATE PROCEDURE sbv_bad(d date) LANGUAGE sql AS 'UPDATE sbv_join SET id = d'
+
+statement error 42703 column "nope" does not exist
+CREATE PROCEDURE sbv_bad(i int) LANGUAGE sql AS 'DELETE FROM sbv_join WHERE nope = i'
+
+statement error 42P13 return type mismatch in function declared to return date
+CREATE FUNCTION sbv_bad(i int) RETURNS date LANGUAGE sql AS 'INSERT INTO sbv_join (id) VALUES (i) RETURNING id'
+
+statement ok
+CREATE FUNCTION sbv_returning(i int) RETURNS int LANGUAGE sql AS 'INSERT INTO sbv_join (id) VALUES (i) RETURNING id'
+
+# Arguments by name, for a view that is also automatically updatable.
+
+statement ok
+CREATE VIEW sbv_simple AS SELECT id, name FROM sbv_a
+
+statement ok
+CREATE TRIGGER sbv_all INSTEAD OF INSERT OR UPDATE OR DELETE ON sbv_simple FOR EACH ROW EXECUTE FUNCTION sbv_fire()
+
+statement ok
+CREATE PROCEDURE sbv_add(i int, b text) LANGUAGE sql AS 'INSERT INTO sbv_simple VALUES (i, b)'
+
+statement ok
+CREATE PROCEDURE sbv_add_select(i int, b text) LANGUAGE sql AS 'INSERT INTO sbv_simple (name, id) SELECT sbv_add_select.b || name, i + id FROM sbv_a'
+
+statement ok
+CREATE PROCEDURE sbv_set(i int, b text) LANGUAGE sql AS 'UPDATE sbv_simple s SET name = b, id = sbv_set.i * 10 WHERE s.id = i'
+
+statement ok
+CREATE PROCEDURE sbv_set_row(i int, b text) LANGUAGE sql AS 'UPDATE sbv_simple SET (id, name) = (i, $2) WHERE id < sbv_set_row.i'
+
+statement ok
+CREATE PROCEDURE sbv_drop(i int, b text) LANGUAGE sql AS 'DELETE FROM sbv_simple WHERE id = i AND name = b'
+
+statement ok
+CREATE PROCEDURE sbv_add_twice(i int, b text) LANGUAGE sql AS 'INSERT INTO sbv_simple VALUES (i, b), (i + 1, upper(b)); INSERT INTO sbv_simple (id) VALUES (i)'
+
+statement ok
+CALL sbv_add(5, 'x')
+
+statement ok
+CALL sbv_add_select(5, 'x')
+
+statement ok
+CALL sbv_set(1, 'uno')
+
+statement ok
+CALL sbv_set_row(2, 'dos')
+
+statement ok
+CALL sbv_drop(1, 'one')
+
+statement ok
+CALL sbv_drop(1, 'other')
+
+statement ok
+CALL sbv_add_twice(7, 'seven')
+
+query
+SELECT op, was, now FROM sbv_log ORDER BY n
+----
+op:text | was:text | now:text
+INSERT | NULL | (5,x)
+INSERT | NULL | (6,xone)
+INSERT | NULL | (7,xtwo)
+UPDATE | (1,one) | (10,uno)
+UPDATE | (1,one) | (2,dos)
+DELETE | (1,one) | NULL
+INSERT | NULL | (7,seven)
+INSERT | NULL | (8,SEVEN)
+INSERT | NULL | (7,)
+
+statement ok
+TRUNCATE sbv_log
+
+# A smallint argument for an integer column, and one of an unrelated type.
+
+statement ok
+CREATE PROCEDURE sbv_small(i smallint, b varchar) LANGUAGE sql AS 'INSERT INTO sbv_simple VALUES (i, b)'
+
+statement ok
+CALL sbv_small(9::smallint, 'nine')
+
+statement error 42804 column "id" is of type integer but expression is of type date
+CREATE PROCEDURE sbv_bad(i date) LANGUAGE sql AS 'INSERT INTO sbv_simple VALUES (i)'
+
+query
+SELECT op, was, now FROM sbv_log ORDER BY n
+----
+op:text | was:text | now:text
+INSERT | NULL | (9,nine)
+
+statement ok
+TRUNCATE sbv_log
+
+# A computed column of a view with a trigger can be written.
+
+statement ok
+CREATE VIEW sbv_computed AS SELECT id, upper(name) AS shout FROM sbv_a
+
+statement ok
+CREATE TRIGGER sbv_ins INSTEAD OF INSERT ON sbv_computed FOR EACH ROW EXECUTE FUNCTION sbv_fire()
+
+statement ok
+CREATE PROCEDURE sbv_shout(i int, b text) LANGUAGE sql AS 'INSERT INTO sbv_computed VALUES (i, b)'
+
+statement ok
+CALL sbv_shout(4, 'four')
+
+query
+SELECT op, was, now FROM sbv_log ORDER BY n
+----
+op:text | was:text | now:text
+INSERT | NULL | (4,four)
+
+statement ok
+TRUNCATE sbv_log
+
+# Data-modifying WITH queries.
+
+statement ok
+CREATE PROCEDURE sbv_with(i int, n text) LANGUAGE sql AS 'WITH w AS (INSERT INTO sbv_join VALUES (i, n)) DELETE FROM sbv_simple WHERE id = i'
+
+statement ok
+CREATE FUNCTION sbv_with_select(i int) RETURNS int LANGUAGE sql AS 'WITH w AS (UPDATE sbv_join SET name = ''w'' WHERE id = i) SELECT i'
+
+statement error 42703 column "nope" of relation "sbv_join" does not exist
+CREATE PROCEDURE sbv_bad(i int) LANGUAGE sql AS 'WITH w AS (INSERT INTO sbv_join (nope) VALUES (i)) SELECT 1'
+
+statement ok
+CALL sbv_with(1, 'n')
+
+query
+SELECT op, was, now FROM sbv_log ORDER BY n
+----
+op:text | was:text | now:text
+DELETE | (1,one) | NULL
+INSERT | NULL | (1,n,)
+
+statement ok
+TRUNCATE sbv_log
+
+query
+SELECT sbv_with_select(2)
+----
+sbv_with_select:int4
+2
+
+query
+SELECT op, was, now FROM sbv_log ORDER BY n
+----
+op:text | was:text | now:text
+UPDATE | (2,two,n2) | (2,w,n2)
+
+statement ok
+TRUNCATE sbv_log
+
+# A view over one with a trigger.
+
+statement ok
+CREATE VIEW sbv_over AS SELECT id AS key, name FROM sbv_join WHERE id > 0
+
+statement ok
+CREATE PROCEDURE sbv_over_ins(i int, n text) LANGUAGE sql AS 'INSERT INTO sbv_over (key, name) VALUES (i, n)'
+
+statement error 42703 column "id" of relation "sbv_over" does not exist
+CREATE PROCEDURE sbv_bad(i int) LANGUAGE sql AS 'INSERT INTO sbv_over (id) VALUES (i)'
+
+statement ok
+CREATE VIEW sbv_distinct AS SELECT DISTINCT id FROM sbv_join
+
+statement error 55000 cannot insert into view "sbv_distinct"
+CREATE PROCEDURE sbv_bad(i int) LANGUAGE sql AS 'INSERT INTO sbv_distinct VALUES (i)'
+
+# Rules.
+
+statement ok
+CREATE VIEW sbv_ruled AS SELECT a.id, b.note FROM sbv_a a JOIN sbv_b b USING (id)
+
+statement ok
+CREATE RULE sbv_insert AS ON INSERT TO sbv_ruled DO INSTEAD NOTHING
+
+statement ok
+CREATE RULE sbv_update AS ON UPDATE TO sbv_ruled DO INSTEAD NOTHING
+
+statement ok
+CREATE RULE sbv_delete AS ON DELETE TO sbv_ruled DO INSTEAD NOTHING
+
+statement ok
+CREATE PROCEDURE sbv_ruled_ins(i int, n text) LANGUAGE sql AS 'INSERT INTO sbv_ruled VALUES (i, n)'
+
+statement ok
+CREATE PROCEDURE sbv_ruled_upd(i int, n text) LANGUAGE sql AS 'UPDATE sbv_ruled SET note = n WHERE id = i'
+
+statement ok
+CREATE PROCEDURE sbv_ruled_del(i int) LANGUAGE sql AS 'DELETE FROM sbv_ruled WHERE id = sbv_ruled_del.i'
+
+statement error 42703 column "nope" of relation "sbv_ruled" does not exist
+CREATE PROCEDURE sbv_bad(i int) LANGUAGE sql AS 'UPDATE sbv_ruled SET nope = i'
+
+statement ok
+CALL sbv_ruled_ins(1, 'x')
+
+statement ok
+CALL sbv_ruled_upd(1, 'x')
+
+statement ok
+CALL sbv_ruled_del(1)
+
+statement ok
+CREATE VIEW sbv_acting AS SELECT a.id, b.note FROM sbv_a a JOIN sbv_b b USING (id)
+
+statement ok
+CREATE RULE sbv_acts AS ON INSERT TO sbv_acting DO INSTEAD INSERT INTO sbv_b VALUES (new.id, new.note)
+
+statement ok
+CREATE PROCEDURE sbv_acting_ins(i int, n text) LANGUAGE sql AS 'INSERT INTO sbv_acting VALUES (i, n)'
+
+statement ok
+CREATE VIEW sbv_maybe AS SELECT a.id, b.note FROM sbv_a a JOIN sbv_b b USING (id)
+
+statement ok
+CREATE RULE sbv_cond AS ON INSERT TO sbv_maybe WHERE new.id > 1 DO INSTEAD NOTHING
+
+statement error 55000 cannot insert into view "sbv_maybe"
+CREATE PROCEDURE sbv_bad(i int) LANGUAGE sql AS 'INSERT INTO sbv_maybe VALUES (i)'
+
+query
+SELECT * FROM sbv_a ORDER BY id
+----
+id:int4 | name:text
+1 | one
+2 | two

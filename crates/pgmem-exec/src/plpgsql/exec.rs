@@ -732,7 +732,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
         Ok((out, types, values))
     }
 
-    /// Runs one SQL statement (variables substituted).
+    /// Runs one SQL statement (variables substituted). Its errors point into `text`.
     fn run_sql(&mut self, text: &str) -> SqlResult<crate::session::QueryResult> {
         Ok(self.run_text(text, false)?.0)
     }
@@ -741,14 +741,19 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
     /// expression of the function.
     fn run_text(&mut self, text: &str, expression: bool) -> SqlResult<(crate::session::QueryResult, Vec<Type>)> {
         let (sql, types, values) = self.substitute(text)?;
-        let mut stmts = pgmem_parse::parse(&sql)?;
+        let r = self.run_substituted(&sql, expression, &types, &values).map_err(|e| pgmem_parse::locate_internal(text, &sql, 0, e))?;
+        Ok((r, types))
+    }
+
+    fn run_substituted(&mut self, sql: &str, expression: bool, types: &[Type], values: &[Value]) -> SqlResult<crate::session::QueryResult> {
+        let mut stmts = pgmem_parse::parse(sql)?;
         if stmts.len() != 1 {
             return Err(SqlError::syntax(format!("syntax error at or near \"{sql}\"")));
         }
         let stmt = stmts.remove(0);
-        let r = self.exec.plpgsql_statement(Rc::clone(&self.transitions), expression, &stmt, &types, &values)?;
+        let r = self.exec.plpgsql_statement(Rc::clone(&self.transitions), expression, &stmt, types, values)?;
         self.row_count = row_count(&r);
-        Ok((r, types))
+        Ok(r)
     }
 
     /// CALL: the procedure's output arguments are assigned to the variables passed for them.
@@ -785,7 +790,23 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
 
     /// Evaluates an expression: its value and type.
     fn eval_typed(&mut self, expr: &str) -> SqlResult<(Value, Type)> {
-        let (r, _) = self.run_text(&format!("SELECT {expr}"), true)?;
+        self.eval_after("", expr)
+    }
+
+    /// [`Self::eval_typed`]; `lead` is the source before the expression that Postgres shows with it
+    /// in errors (`x := `).
+    fn eval_after(&mut self, lead: &str, expr: &str) -> SqlResult<(Value, Type)> {
+        const SELECT: &str = "SELECT ";
+        let text = format!("{SELECT}{expr}");
+        let (r, _) = self.run_text(&text, true).map_err(|e| match e.internal_query() {
+            // The position is in the query made up here.
+            Some(q) if q.query == text => {
+                let before = |s: &str| u32::try_from(s.chars().count()).unwrap_or(0);
+                let position = q.position.saturating_sub(before(SELECT)).max(1).saturating_add(before(lead));
+                e.moved_to_statement(position).in_query(&format!("{lead}{expr}"), false)
+            }
+            _ => e,
+        })?;
         let ty = r.columns.first().map_or(Type::Unknown, |c| c.ty.clone());
         if r.columns.len() > 1 {
             return Err(SqlError::syntax(format!("query \"SELECT {expr}\" returned {} columns", r.columns.len())));
@@ -1167,8 +1188,8 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
     fn run_stmt(&mut self, s: &Stmt) -> SqlResult<Flow> {
         match s {
             Stmt::Null => {}
-            Stmt::Assign { target, expr } => {
-                let v = self.eval(expr)?;
+            Stmt::Assign { target, lead, expr } => {
+                let v = self.eval_after(lead, expr)?.0;
                 self.assign_from(target, v, Some(expr))?;
             }
             Stmt::If { branches, otherwise } => {
@@ -1476,11 +1497,14 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
             types.push(t);
             values.push(v);
         }
-        let mut stmts = pgmem_parse::parse(text)?;
+        let mut stmts = pgmem_parse::parse(text).map_err(|e| e.in_query(text, false))?;
         if stmts.len() != 1 {
             return Err(SqlError::syntax("cannot insert multiple commands into a prepared statement"));
         }
-        let r = self.exec.plpgsql_statement(Rc::clone(&self.transitions), false, &stmts.remove(0), &types, &values)?;
+        let r = self
+            .exec
+            .plpgsql_statement(Rc::clone(&self.transitions), false, &stmts.remove(0), &types, &values)
+            .map_err(|e| pgmem_parse::locate_internal(text, text, 0, e))?;
         self.row_count = row_count(&r);
         Ok(r)
     }

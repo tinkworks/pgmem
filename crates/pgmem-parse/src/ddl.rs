@@ -132,7 +132,12 @@ fn lower_column_def(c: sq::ColumnDef, untyped: bool) -> SqlResult<ColumnDef> {
                 },
             },
             sq::ColumnOption::Identity(_) => ColumnConstraintKind::Identity { always: false, options: Default::default() },
-            sq::ColumnOption::Collation(n) => ColumnConstraintKind::Collate(object_name(&n)?),
+            sq::ColumnOption::Collation(n) => {
+                let collation = object_name(&n)?;
+                let at = crate::name_start(&n).and_then(crate::token_before);
+                crate::note_part("collate", &(&ident(&c.name), &collation), at);
+                ColumnConstraintKind::Collate(collation)
+            }
             sq::ColumnOption::Comment(text) => {
                 if text == "__pgmem_not_null_no_inherit" {
                     if let Some(c) = constraints.iter_mut().rev().find(|c| matches!(c.kind, ColumnConstraintKind::NotNull)) {

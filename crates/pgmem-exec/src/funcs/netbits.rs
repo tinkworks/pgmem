@@ -272,6 +272,14 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
             }
             ("get_bit", 2) => return resolved(strict("get_bit", get_bit), vec![first.clone(), Type::Int4], Type::Int4),
             ("set_bit", 3) => strict("set_bit", set_bit),
+            ("substring", n @ (2 | 3)) if args[1..].iter().all(|t| t.is_integer() || *t == Type::Unknown) => {
+                let types = [first.clone(), Type::Int4, Type::Int4];
+                return resolved(strict("substring", super::string::substring), types[..n].to_vec(), Type::Bit);
+            }
+            ("overlay", n @ (3 | 4)) => {
+                let types = [first.clone(), Type::Bit, Type::Int4, Type::Int4];
+                return resolved(strict("overlay", super::string::overlay), types[..n].to_vec(), Type::Bit);
+            }
             _ => return Ok(None),
         };
         return resolved(f, vec![first.clone(), Type::Int4, Type::Int4], first.clone());

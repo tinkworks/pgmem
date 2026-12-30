@@ -78,6 +78,8 @@ pub struct ScopeCol {
     /// The column holds the value of its whole FROM item, a function: its only column, or for
     /// a composite result an extra `dropped` one next to the fields.
     pub whole_item: bool,
+    /// A system relation's column to which pgmem gives a simpler type than Postgres does.
+    pub simplified: bool,
     /// For a merged USING column that is neither side's own: its expression over the scope's other
     /// columns. A grouped query may read it when it may read those.
     pub merged: Option<Box<Expr>>,
@@ -114,6 +116,7 @@ impl ScopeCol {
             stands_for: None,
             nullable: false,
             whole_item: false,
+            simplified: false,
             merged: None,
             attribute: None,
             aliased: false,
@@ -595,6 +598,9 @@ pub struct Binder<'a> {
     /// The SQL function whose body is bound: its name and its arguments' names (`None`: unnamed).
     /// A name that is no column can be one of them.
     arguments: Option<Rc<BodyArguments>>,
+    /// Whether a [`ScopeCol::simplified`] column was read: the types of what was bound may not be
+    /// the ones Postgres gives it.
+    pub(crate) read_simplified: Cell<bool>,
     /// The transition tables of the trigger function whose statement is bound.
     pub(crate) transitions: crate::transition::TransitionTables,
     /// The one of them read last, if any was.
@@ -621,8 +627,8 @@ pub(crate) type Attributes = std::collections::BTreeMap<(Oid, String), u32>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Purpose {
     Run,
-    /// To create a function with it in its body. PostgreSQL analyzes and rewrites it then: the
-    /// checks of its planner and executor wait for a call.
+    /// To create a function with it in its body, or to learn its columns. PostgreSQL analyzes and
+    /// rewrites it then: the checks of its planner and executor wait until it runs.
     Create,
     /// To look into the body of a function that exists: every view is a target like a table, even
     /// when the trigger that made it one is gone.
@@ -638,8 +644,10 @@ pub(crate) struct BodyArguments {
 }
 
 impl BodyArguments {
-    /// The parameter `parts` names (`arg` or `function.arg`), and the field of it, if any.
+    /// The parameter `parts` names (`arg` or `function.arg`, or either with `.*` for the whole of it),
+    /// and the field of it, if any.
     pub fn find<'p>(&self, parts: &'p [String]) -> Option<(usize, Option<&'p str>)> {
+        let parts = parts.strip_suffix(&["*".to_owned()]).unwrap_or(parts);
         let index = |name: &String| self.names.iter().position(|n| n.as_ref() == Some(name));
         match parts {
             [name] => Some((index(name)?, None)),
@@ -705,6 +713,7 @@ impl<'a> Binder<'a> {
             transition_read: RefCell::new(None),
             collation: Cell::new(collate::Collation::None),
             last_collation: Cell::new(collate::Collation::None),
+            read_simplified: Cell::new(false),
             described: Cell::default(),
             row_items: RefCell::default(),
             item_row: RefCell::default(),
@@ -720,6 +729,17 @@ impl<'a> Binder<'a> {
             bound: Vec::new(),
             pruning: true,
         }
+    }
+
+    /// Runs `f`, which binds a statement that is not run from it, only analyzed.
+    pub(crate) fn analyzing<T>(&self, f: impl FnOnce() -> T) -> T {
+        let before = self.purpose.get();
+        if before == Purpose::Run {
+            self.purpose.set(Purpose::Create);
+        }
+        let out = f();
+        self.purpose.set(before);
+        out
     }
 
     /// The user functions bound so far, each once.
@@ -1230,6 +1250,9 @@ pub fn is_reserved_keyword(s: &str) -> bool {
 /// and typmod. `serial` family names are handled by CREATE TABLE before this is called.
 pub fn resolve_type_name(catalog: &Catalog, t: &pgmem_ir::TypeName) -> SqlResult<(Type, i32)> {
     resolve_type_name_inner(catalog, t).map_err(|e| {
+        if !t.modifiers.is_empty() && matches!(e.code, code::INVALID_PARAMETER_VALUE | code::SYNTAX_ERROR) {
+            return e.about(pgmem_types::ErrorRef::TypeModifiers(t.name.clone(), t.modifiers.clone()));
+        }
         about(e, &[code::UNDEFINED_OBJECT, code::INVALID_SCHEMA_NAME], || {
             pgmem_types::ErrorRef::Type(t.schema.iter().chain([&t.name]).cloned().collect::<Vec<_>>().join("."))
         })
@@ -1270,19 +1293,22 @@ fn resolve_type_name_inner(catalog: &Catalog, t: &pgmem_ir::TypeName) -> SqlResu
             user
         }
     };
+    let length = |shown: &str, n: i64, max: i64| {
+        let e = |what: String| Err(SqlError::new(code::INVALID_PARAMETER_VALUE, format!("length for type {shown} {what}")));
+        match n {
+            ..1 => e("must be at least 1".into()),
+            _ if n > max => e(format!("cannot exceed {max}")),
+            _ => Ok(()),
+        }
+    };
     let typmod = match (t.name.as_str(), t.modifiers.as_slice()) {
-        ("varchar" | "character varying" | "bpchar" | "char" | "character", [n]) => {
-            if *n < 1 {
-                return Err(SqlError::syntax(format!("length for type {} must be at least 1", t.name)));
-            }
+        (name @ ("varchar" | "character varying" | "bpchar" | "char" | "character"), [n]) => {
+            length(if matches!(name, "bpchar" | "character") { "char" } else { name }, *n, 10_485_760)?;
             crate::cast::varchar_typmod(*n)
         }
-        ("numeric" | "decimal", [p]) => crate::cast::numeric_typmod(*p, 0),
         ("bit" | "varbit", [-1]) => -1,
-        ("bit" | "varbit", [n]) => {
-            if *n < 1 {
-                return Err(SqlError::syntax(format!("length for type {} must be at least 1", t.name)));
-            }
+        (name @ ("bit" | "varbit"), [n]) => {
+            length(name, *n, 83_886_080)?;
             i32::try_from(*n).unwrap_or(i32::MAX)
         }
         // Fractional-second precision: timestamp(3), time(0), ...
@@ -1294,15 +1320,21 @@ fn resolve_type_name_inner(catalog: &Catalog, t: &pgmem_ir::TypeName) -> SqlResu
             IntervalRange(i32::try_from(*fields).unwrap_or(IntervalRange::FULL.0)).typmod(precision)
         }
         ("timestamp" | "timestamptz" | "time" | "timetz", [p]) => i32::try_from(*p).unwrap_or(-1),
-        ("numeric" | "decimal", [p, s]) => {
+        ("numeric" | "decimal", [p] | [p, _]) => {
+            let s = t.modifiers.get(1).copied().unwrap_or(0);
             if *p < 1 || *p > 1000 {
                 return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, format!("NUMERIC precision {p} must be between 1 and 1000")));
             }
-            if *s < -1000 || *s > 1000 {
+            if !(-1000..=1000).contains(&s) {
                 return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, format!("NUMERIC scale {s} must be between -1000 and 1000")));
             }
-            crate::cast::numeric_typmod(*p, *s)
+            crate::cast::numeric_typmod(*p, s)
         }
+        (
+            "int2" | "int4" | "int8" | "float4" | "float8" | "text" | "bool" | "uuid" | "json" | "jsonb" | "bytea" | "date" | "oid"
+            | "name",
+            [_, ..],
+        ) => return Err(SqlError::syntax(format!("type modifier is not allowed for type \"{}\"", t.name))),
         _ => -1,
     };
     // `int[]`, `int[][]` and `int[3]` are all the one array type (dimensions are per value).
@@ -1361,6 +1393,56 @@ pub(crate) fn at_expr_within(e: SqlError, parent: Option<pgmem_types::ErrorRef>,
         Some(key) => e.about(pgmem_types::ErrorRef::Within(Box::new(parent), Box::new(pgmem_types::ErrorRef::Expr(key)))),
         None => e,
     }
+}
+
+/// `e` about the piece `part` of `node` (see [`pgmem_types::ErrorRef::Part`]).
+pub(crate) fn at_part(e: SqlError, part: &'static str, node: &dyn std::fmt::Debug) -> SqlError {
+    e.about(pgmem_types::ErrorRef::Part(part, pgmem_types::node_hash(node)))
+}
+
+/// The select-list item computing output column `column` of the query `body`, in its leftmost
+/// SELECT: the SELECT and the item's index. `None` when a `*` before it hides which one that
+/// is, and for VALUES.
+fn output_item(body: &pgmem_ir::SetExpr, column: usize) -> Option<(&pgmem_ir::Select, usize)> {
+    use pgmem_ir::{SelectItem, SetExpr};
+    let mut body = body;
+    let select = loop {
+        match body {
+            SetExpr::Select(s) => break s.as_ref(),
+            SetExpr::Query(q) => body = &q.body,
+            SetExpr::SetOp { left, .. } => body = left,
+            SetExpr::Values(_) | SetExpr::Dml(_) => return None,
+        }
+    };
+    let star = select.projection.iter().position(|i| !matches!(i, SelectItem::Expr { .. }));
+    match star {
+        // Every column of the last item, a `*`, sits at it.
+        Some(star) if star <= column => (star == column || star + 1 == select.projection.len()).then_some((select, star)),
+        _ => Some((select, column)),
+    }
+}
+
+/// `e` about output column `column` of the query `body`: Postgres locates it at the
+/// expression that computes it.
+pub(crate) fn at_output(e: SqlError, body: &pgmem_ir::SetExpr, column: usize) -> SqlError {
+    match output_item(body, column) {
+        Some((select, item)) => at_part(e, "output", &(pgmem_types::node_hash(select), item)),
+        None => e,
+    }
+}
+
+/// The expression output column `column` of the query `body` is, when that is a SELECT.
+pub(crate) fn output_expr(body: &pgmem_ir::SetExpr, column: usize) -> Option<&pgmem_ir::Expr> {
+    let (select, item) = output_item(body, column)?;
+    match select.projection.get(item)? {
+        pgmem_ir::SelectItem::Expr { expr, .. } => Some(expr),
+        _ => None,
+    }
+}
+
+/// `e` about expression `column` of row `row` of the VALUES list `rows`.
+pub(crate) fn at_value(e: SqlError, rows: &[Vec<pgmem_ir::Expr>], row: usize, column: usize) -> SqlError {
+    at_part(e, "value", &(pgmem_types::node_hash(&rows), row, column))
 }
 
 /// The reference to a whole expression, to name as the parent of its parts.
