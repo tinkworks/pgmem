@@ -224,6 +224,8 @@ const FIRST_BACKEND_PID: i32 = 10_000;
 pub struct Database {
     databases: DatabaseRegistry,
     next_database_oid: Arc<AtomicU32>,
+    /// See [`Database::refuse_file_access`]. Shared, like the registry, by the databases of one server.
+    files_refused: Arc<AtomicBool>,
     dropped: AtomicBool,
     state: RwLock<Arc<DbState>>,
     commit_lock: Mutex<()>,
@@ -301,10 +303,10 @@ impl Default for Database {
 
 impl Database {
     pub fn new() -> Database {
-        Self::new_with_registry(Arc::new(RwLock::new(HashMap::new())), Arc::new(AtomicU32::new(6)))
+        Self::new_with_registry(Arc::new(RwLock::new(HashMap::new())), Arc::new(AtomicU32::new(6)), Arc::default())
     }
 
-    fn new_with_registry(databases: DatabaseRegistry, next_database_oid: Arc<AtomicU32>) -> Database {
+    fn new_with_registry(databases: DatabaseRegistry, next_database_oid: Arc<AtomicU32>, files_refused: Arc<AtomicBool>) -> Database {
         let locks = Arc::new(locks::LockTable::default());
         let waits = wait::WaitGraph::default();
         // A deadlock check that reorders the relation lock queue wakes its waiters.
@@ -313,6 +315,7 @@ impl Database {
         Database {
             databases,
             next_database_oid,
+            files_refused,
             dropped: AtomicBool::new(false),
             state: RwLock::new(Arc::new(DbState { catalog: Arc::new(Catalog::new()), ..Default::default() })),
             commit_lock: Mutex::new(()),
@@ -372,6 +375,17 @@ impl Database {
         Arc::clone(&lock(&self.superuser_logins))
     }
 
+    /// From now on no SQL reads or writes a file of the host, whatever its role, in any database of this
+    /// server and in later forks. There is no way back: nothing here or in SQL allows it again.
+    pub fn refuse_file_access(&self) {
+        self.files_refused.store(true, Ordering::Release);
+    }
+
+    /// Whether [`Database::refuse_file_access`] was called.
+    pub fn file_access_refused(&self) -> bool {
+        self.files_refused.load(Ordering::Acquire)
+    }
+
     /// Registers a database name, allocating a stable server-local OID.
     pub fn register_database(&self, name: impl Into<String>, db: Arc<Database>) -> Result<u32, DatabaseExists> {
         let name = name.into();
@@ -389,7 +403,11 @@ impl Database {
     }
 
     pub fn new_database(&self) -> Arc<Database> {
-        Arc::new(Database::new_with_registry(Arc::clone(&self.databases), Arc::clone(&self.next_database_oid)))
+        Arc::new(Database::new_with_registry(
+            Arc::clone(&self.databases),
+            Arc::clone(&self.next_database_oid),
+            Arc::clone(&self.files_refused),
+        ))
     }
 
     pub fn database_names(&self) -> Vec<(u32, String, bool)> {
@@ -434,18 +452,24 @@ impl Database {
     /// state, LISTEN registrations, advisory or row locks. The resulting database states and
     /// name registries are independent.
     pub fn fork(&self) -> Database {
-        self.fork_with_registry(Arc::new(RwLock::new(HashMap::new())), Arc::new(AtomicU32::new(6)))
+        let files_refused = Arc::new(AtomicBool::new(self.file_access_refused()));
+        self.fork_with_registry(Arc::new(RwLock::new(HashMap::new())), Arc::new(AtomicU32::new(6)), files_refused)
     }
 
     /// Forks committed state while retaining this server's database registry.
     pub fn fork_registered(&self) -> Arc<Database> {
-        Arc::new(self.fork_with_registry(Arc::clone(&self.databases), Arc::clone(&self.next_database_oid)))
+        Arc::new(self.fork_with_registry(Arc::clone(&self.databases), Arc::clone(&self.next_database_oid), Arc::clone(&self.files_refused)))
     }
 
-    fn fork_with_registry(&self, databases: DatabaseRegistry, next_database_oid: Arc<AtomicU32>) -> Database {
+    fn fork_with_registry(
+        &self,
+        databases: DatabaseRegistry,
+        next_database_oid: Arc<AtomicU32>,
+        files_refused: Arc<AtomicBool>,
+    ) -> Database {
         // Under the commit lock, so the state and the sequences come from the same moment.
         let _guard = lock(&self.commit_lock);
-        let fork = Database::new_with_registry(databases, next_database_oid);
+        let fork = Database::new_with_registry(databases, next_database_oid, files_refused);
         // The fork hands out OIDs of its own: the two catalogs diverge from here on.
         let mut state = (*self.current()).clone();
         state.catalog = Arc::new(state.catalog.with_own_oid_counter());

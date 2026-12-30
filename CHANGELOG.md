@@ -10,6 +10,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 - `pg_stat_ssl` (#469): one row per session, `ssl` false, as pgmem has no TLS.
 - `pg_stat_all_tables`, `pg_stat_user_tables`, `pg_stat_sys_tables` and their `pg_stat_xact_` forms (#503): a test can see whether a statement scanned a table. `seq_scan` counts the scans PostgreSQL makes, also for `ALTER TABLE`, `CREATE INDEX`, `VALIDATE CONSTRAINT` and `ATTACH PARTITION`, and none where a constraint makes them needless. A lookup by an index's key counts as an index scan, whatever the size of the table. `pg_stat_force_next_flush()` and `pg_stat_clear_snapshot()` do nothing: the views are never late.
+- `Embedded::refuse_file_access()` (#512): `COPY` to and from a file of the host fails with `42501` for every role, in every database of the server and in forks, and SQL cannot turn it off. `COPY ... TO STDOUT` and `FROM STDIN` keep working. Off by default.
 
 ### Fixed
 
@@ -39,6 +40,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - `(n).*` and `(n).col` of a subquery, `WITH` query, join or transition table use the names of its columns (#650): `WITH n AS (SELECT k FROM t) SELECT (n).* FROM n` named its column `f1`, and `(n).k` failed with `42703`. In a trigger function, `CREATE TABLE AS SELECT (n).* FROM n` takes the columns of the transition table `n`, not those of a table it hides.
 - `CREATE TABLE AS` stores the length or precision that is left of a `CASE` with a constant condition (#650), such as `CASE WHEN true THEN p END`, and of the call of a SQL function that returns its argument.
 - PL/pgSQL: `RETURN QUERY` fails with `42804` `structure of query does not match function result type` when the number of columns, a type or a type modifier differs from the function's result (#647): `SELECT 5` in a function that returns `SETOF bigint`. pgmem converted the values. `pg_stat_activity.client_addr` is an `inet`, not `text`.
+- The product of two `numeric` values is rounded to 16383 decimals, the most a `numeric` can have (#662), as in PostgreSQL. `to_jsonb('1e-10000'::numeric * '1e-10000'::numeric)` failed with `22003`.
 - `to_timestamp(text, text)` without a zone in the template checks the range after it applies the session's zone (#660): west of UTC, `294276-12-31 23:00` fails with `22008` `timestamp out of range` (it gave a value past the last timestamp), and east of UTC, `294277-01-01 08:00` is accepted. A `date` after the last timestamp is later than every `timestamptz` in the `_tz` jsonpath functions and the SQL/JSON functions in every zone; west of UTC the comparison overflowed.
 - `GROUP BY` over `JOIN ... USING` takes the primary key for a column that `CREATE TABLE AS` made with a `CASE` or `COALESCE` on a constant column of a subquery or view (#656): `CASE WHEN s.b THEN k ELSE other END` over `(SELECT true AS b, k, other FROM q) s`; it failed with `42803`.
 

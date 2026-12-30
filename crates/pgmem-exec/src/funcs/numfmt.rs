@@ -441,7 +441,8 @@ fn numeric_sci(n: &Numeric, post: i32) -> String {
     let exp = i32::try_from(int.len()).unwrap_or(0) - 1 - i32::try_from(lead).unwrap_or(0);
     // Shift to one digit before the point, then round to `post` places.
     // Like Postgres, a mantissa that rounds up to 10 is not renormalized (`10.00e+01`).
-    let rounded = n.abs().mul(&pow10_numeric(-exp)).round(post);
+    // The shift keeps every digit: `mul` would round to 16383 decimals first.
+    let rounded = n.abs().mul_exact(&pow10_numeric(-exp)).round(post);
     let sign = if n.signum() < 0 { "-" } else { " " };
     format!("{sign}{rounded}e{}{:02}", if exp < 0 { '-' } else { '+' }, exp.unsigned_abs())
 }

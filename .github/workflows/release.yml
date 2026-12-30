@@ -505,15 +505,28 @@ jobs:
           OVERRIDE: ${{ inputs.override }}
         run: |
           set -euo pipefail
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          # `true` for a draft, `false` once published. Not `gh release view`: gh 2.105 and later can also say
+          # "release not found" when GitHub fails to answer. Here no answer stops the step.
+          is_draft=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.tag_name == env.TAG) | .draft')
+          if [[ "$is_draft" == *false* ]]; then
+            echo "$TAG is published already: its files stay, also if this run built others." | tee -a "$GITHUB_STEP_SUMMARY"
             exit 0
+          fi
+          if [[ -n "$is_draft" ]]; then
+            echo "::warning::there is a draft of $TAG already, from a run that was stopped or by hand: it isn't used, delete it"
           fi
           notes=""
           if [[ -n "$OVERRIDE" ]]; then notes+="Released from a commit further behind main than usual: $OVERRIDE"$'\n\n'; fi
           left=$(gh api "repos/$GITHUB_REPOSITORY/compare/$C...$TIP" --jq '.commits[] | "- " + (.commit.message | split("\n")[0])')
           if [[ -n "$left" ]]; then notes+="Not in this release, merged after it and not yet green on main:"$'\n\n'"$left"$'\n\n'; fi
-          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes "$notes" --generate-notes
+          # A draft of its own, published by its id. Not by `gh release create` without --draft: if GitHub's answer to
+          # the publishing gets lost, that deletes what it published. With the tag: gh's `release edit` says that a call without it
+          # takes the tag off.
+          url=$(gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "$TAG" --notes "$notes" --generate-notes)
+          id=$(URL=$url gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.html_url == env.URL) | .id')
+          [[ "$id" =~ ^[0-9]+$ ]] || { echo "::error::can't find the new draft $url: rerun the job"; exit 1; }
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -F draft=false -f "tag_name=$TAG" --jq '"published: " + .html_url'
 
   crates-io:
     needs: [pick, release]
@@ -601,14 +614,12 @@ jobs:
           fi
           plan bump --released "$VERSION"
           next=$(field version)
-          # Move CHANGELOG.md's Unreleased entries under the released version, as the old release script did.
+          # The Unreleased entries that CHANGELOG.md has at C move under the released version. What main got after C
+          # stays under Unreleased, so a re-run is right too when main moved while this pull request was open.
           if [[ -f CHANGELOG.md ]]; then
-            if ! "$PLAN" changelog cut "$VERSION" "$(date -u +%F)" >"$RUNNER_TEMP/changelog-cut" 2>"$RUNNER_TEMP/changelog-err"; then
-              if ! grep -q "nothing under '## \[Unreleased\]'" "$RUNNER_TEMP/changelog-err"; then
-                sed 's/^/::error::/' "$RUNNER_TEMP/changelog-err"
-                exit 2
-              fi
-            fi
+            gh api -H "Accept: application/vnd.github.raw+json" \
+              "repos/$GITHUB_REPOSITORY/contents/CHANGELOG.md?ref=$C" >"$RUNNER_TEMP/changelog-released"
+            python3 scripts/changelog_cut.py "$VERSION" "$(date -u +%F)" --released "$RUNNER_TEMP/changelog-released"
           fi
           if git diff --quiet; then
             echo "main carries $next and its pins already: nothing to bump." | tee -a "$GITHUB_STEP_SUMMARY"

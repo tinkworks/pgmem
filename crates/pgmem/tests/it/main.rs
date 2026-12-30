@@ -86,6 +86,7 @@ mod explain;
 mod extension_schema;
 mod extensions;
 mod extract;
+mod file_access;
 mod fk_dependencies;
 mod float;
 mod foreign_key;

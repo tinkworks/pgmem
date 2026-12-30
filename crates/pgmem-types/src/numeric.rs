@@ -280,7 +280,14 @@ impl Numeric {
         self.add(&other.neg())
     }
 
+    /// `numeric_mul`: the product, rounded when its scale is more than a numeric can have.
     pub fn mul(&self, other: &Numeric) -> Numeric {
+        let product = self.mul_exact(other);
+        if i64::from(product.scale()) > NUMERIC_DSCALE_MAX { product.round(NUMERIC_DSCALE_MAX as i32) } else { product }
+    }
+
+    /// The product with every digit (`mul_var`), for a calculation whose result is rounded later.
+    pub fn mul_exact(&self, other: &Numeric) -> Numeric {
         match (self, other) {
             (Numeric::Value { mantissa: a, scale: sa }, Numeric::Value { mantissa: b, scale: sb }) => {
                 Numeric::Value { mantissa: a * b, scale: sa + sb }
@@ -788,7 +795,7 @@ impl Numeric {
         // result = exp(exp * ln(base)); estimate its weight at low precision first.
         let ln_dweight = self.estimate_ln_dweight();
         let local = u32::try_from((8 - ln_dweight).max(0)).unwrap_or(0);
-        let approx = ln_to_scale(self, local).mul(exp);
+        let approx = ln_to_scale(self, local).mul_exact(exp);
         let val = approx.to_f64();
         if val.abs() > 2000.0 * 3.01 {
             if val > 0.0 {
@@ -801,7 +808,7 @@ impl Numeric {
         let rscale = clamp_scale((NUMERIC_MIN_SIG_DIGITS - val).max(i64::from(self.scale())).max(i64::from(exp.scale())));
         let sig = (i64::from(rscale) + val).max(0);
         let ln_scale = u32::try_from((sig - ln_dweight + 8).max(0)).unwrap_or(0) + 8;
-        let product = ln_to_scale(self, ln_scale).mul(exp);
+        let product = ln_to_scale(self, ln_scale).mul_exact(exp);
         exp_to_scale(&product, rscale)
     }
 }
@@ -1057,6 +1064,19 @@ mod tests {
         assert_eq!(n("1234.5678").round(-2).to_string(), "1200");
         assert_eq!(n("1.239").trunc(2).to_string(), "1.23");
         assert_eq!(n("2").sqrt().expect("sqrt").to_string(), "1.414213562373095");
+    }
+
+    /// The scale of a product was the sum of both scales, without a limit (#662).
+    #[test]
+    fn a_product_is_rounded_to_the_largest_scale() {
+        let p = n("1e-10000").mul(&n("1e-10000"));
+        assert!(p.is_zero());
+        assert_eq!(p.scale(), 16383);
+        assert_eq!(n("1e-8000").mul(&n("4e-8383")), n("4e-16383"));
+        assert_eq!(n("1e-8000").mul(&n("5e-8384")), n("1e-16383"));
+        assert_eq!(n("-1e-8000").mul(&n("5e-8384")), n("-1e-16383"));
+        assert!(n("1e-8000").mul(&n("4e-8384")).is_zero());
+        assert_eq!(n("1e-10000").mul_exact(&n("1e-10000")).scale(), 20000);
     }
 
     #[test]

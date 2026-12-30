@@ -59,6 +59,26 @@ impl Embedded {
         Embedded::from_parts(fork, Arc::new(clock))
     }
 
+    /// Refuses every read and write of the host's files from SQL, for databases that run SQL you
+    /// don't trust: `COPY ... TO '<path>'` and `COPY ... FROM '<path>'` fail with `42501` before
+    /// they touch a file. By default they run with the rights of this process, as the session user
+    /// is a superuser. `COPY ... TO STDOUT` and `FROM STDIN` are not affected.
+    ///
+    /// It holds for every role, for sessions that are already open, for all databases of this
+    /// server (also those `CREATE DATABASE` makes later), for later [forks](Embedded::fork), and
+    /// for a [`Server`](crate::Server) started on this database. It cannot be undone, by SQL or
+    /// by this API.
+    ///
+    /// ```no_run
+    /// let db = pgmem::Embedded::new();
+    /// db.refuse_file_access();
+    /// let err = db.session().query("COPY (SELECT 1) TO '/tmp/out'").expect_err("refused");
+    /// assert_eq!(err.code(), "42501");
+    /// ```
+    pub fn refuse_file_access(&self) {
+        self.db.refuse_file_access();
+    }
+
     /// A new session, like a new connection as user `pgmem` to database `pgmem`. It starts
     /// with the settings of `ALTER ROLE` / `ALTER DATABASE ... SET` (a stored setting that is
     /// no longer valid is skipped).
