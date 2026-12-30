@@ -1569,6 +1569,8 @@ impl Binder<'_> {
             return Err(SqlError::cannot_coerce(&et.name(), &t.name()));
         }
         let out = coerce_inner(self, e, &et, &t, typmod, CoercionContext::Explicit, true)?;
+        // A converted row is not the item's any more, also after a cast back: its fields go by their type.
+        self.item_row.borrow_mut().take_if(|row| et != t && ![&et, &t].iter().all(|ty| row.has_type(ty)));
         self.described.set(described.cast(&et, &t, typmod));
         // A cast always produces the target type even when no conversion was needed.
         Ok((if typmod < 0 { merged_column(out, &t, ctx) } else { out }, t))
@@ -2738,6 +2740,11 @@ impl ItemRow {
     fn new(item: &str, ty: Type, cols: &[&super::ScopeCol]) -> ItemRow {
         let aliased = cols.iter().any(|c| c.aliased).then(|| cols.iter().map(|c| (*c).clone()).collect());
         ItemRow { item: item.to_owned(), ty, aliased }
+    }
+
+    /// Whether a value of type `ty` can be this row as it is: a cast to `record` converts nothing.
+    fn has_type(&self, ty: &Type) -> bool {
+        *ty == self.ty || *ty == Type::Record
     }
 }
 
