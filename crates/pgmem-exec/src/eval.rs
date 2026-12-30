@@ -70,6 +70,8 @@ pub struct Moves {
     pub horizon: pgmem_storage::RowId,
     /// The partitioned table the UPDATE names: moved rows are routed from it.
     pub root: Arc<TableDef>,
+    /// The view of that table it names instead, whose CHECK OPTION the moved rows must satisfy.
+    pub view: Option<pgmem_ir::ObjectName>,
     /// Whose policies check the moved rows (None: nobody's).
     pub rls: Option<crate::rls::RlsUser>,
     /// The name RETURNING knows it by.

@@ -350,6 +350,23 @@ impl ViewTarget {
     }
 }
 
+/// The table that a statement writes through the view `name`, called as the conditions of the statement call
+/// its columns: the names of the view's.
+pub(crate) fn written_through(b: &Binder, name: &ir::ObjectName, verb: &str) -> SqlResult<ir::ObjectName> {
+    match view_target(b, name, verb)? {
+        Some(vt) => vt.base_target(b, name),
+        None => Ok(name.clone()),
+    }
+}
+
+/// The conditions that a new row of `leaf` must satisfy when an UPDATE through the view `name` of its partitioned
+/// table moves it there.
+pub(crate) fn moved_row_checks(b: &Binder, name: &ir::ObjectName, leaf: &TableDef) -> SqlResult<Vec<(String, Expr)>> {
+    let Some(mut vt) = view_target(b, name, "update")? else { return Ok(Vec::new()) };
+    vt.write_to(Some(leaf));
+    Ok(vt.bind_through(b, name, "update", || Ok(()))?.checks)
+}
+
 /// The error for column `name` of an INSERT's list, which comes after `earlier` others of that name.
 fn specified_twice(name: &str, earlier: usize) -> SqlError {
     // Postgres points at the repeat.
@@ -702,7 +719,7 @@ fn arbiters_for(
             let matches = |u: &&UniqueCheck| (u.predicate.is_none() || u.predicate == selection) && same_keys(u);
             // An insert through a partitioned table infers there: a partition's own indexes, below none
             // of that table's, are no arbiters (`ExecInitPartitionInfo`).
-            let root = b.returning_root(table);
+            let root = b.partition_root(table);
             let inherited: Option<Vec<&str>> = root.as_ref().map(|r| {
                 let own = |i: &IndexDef| crate::partition_index::below(b.catalog, i.oid, table).map(|x| x.name.as_str());
                 r.indexes.iter().filter_map(own).collect()
@@ -749,16 +766,24 @@ pub(crate) fn returning_aliases(items: &[ir::SelectItem]) -> ((String, String), 
 }
 
 pub fn bind_insert(b: &Binder, ins: &ir::Insert, outer: &Ctx) -> SqlResult<InsertPlan> {
+    bind_insert_on(b, ins, outer, None)
+}
+
+/// [`bind_insert`] into the partition `leaf` alone, for an INSERT into a view of its partitioned table that
+/// has the rows ready: they, and the list of their columns, are the partition's.
+pub(crate) fn bind_insert_on(b: &Binder, ins: &ir::Insert, outer: &Ctx, leaf: Option<&TableDef>) -> SqlResult<InsertPlan> {
     if let Some(ins) = expand_insert(b, ins, outer)? {
-        return bind_insert(b, &ins, outer);
+        return bind_insert_on(b, &ins, outer, leaf);
     }
     crate::transition::check_target(&ins.table)?;
-    if let Some(vt) = view_target(b, &ins.table, "insert")? {
+    if let Some(mut vt) = view_target(b, &ins.table, "insert")? {
+        vt.write_to(leaf);
         // INSERT through a view: the base table, the view's columns mapped onto it.
         let mut base = ins.clone();
         base.table = vt.base_target(b, &ins.table)?;
         base.alias = Some(ins.alias.clone().unwrap_or_else(|| ins.table.base().to_owned()));
         base.columns = match &ins.source {
+            _ if leaf.is_some() => ins.columns.clone(),
             _ if !ins.columns.is_empty() => vt.insert_columns(b, &ins.columns)?,
             ir::InsertSource::Values(rows) => {
                 let width = rows.first().map_or(0, Vec::len);
