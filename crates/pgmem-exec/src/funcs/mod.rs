@@ -282,18 +282,29 @@ pub fn selected_type(l: &Type, r: &Type) -> Option<Type> {
     }
 }
 
-/// Whether a foreign key column of type `fk` can reference a key of type `pk`: the key's index has an
-/// equality operator for the two, or `fk` converts to `pk` implicitly (`ATAddForeignKeyConstraint`).
+/// Whether a foreign key column of type `fk` can reference a key of type `pk`.
 pub fn key_comparable(fk: &Type, pk: &Type) -> bool {
+    foreign_key_type(fk, pk).is_some()
+}
+
+/// The type a foreign key column of type `fk` and the key of type `pk` it references are compared as: what the
+/// two meet at when the key's index has an equality operator for them, or else that of the key, if `fk` converts
+/// to it implicitly (`ATAddForeignKeyConstraint`).
+pub fn foreign_key_type(fk: &Type, pk: &Type) -> Option<Type> {
     let (fk, pk) = (fk.base(), pk.base());
     let one_family = |in_it: fn(&Type) -> bool| in_it(&fk) && in_it(&pk);
-    fk == pk
-        || one_family(Type::is_integer)
+    if fk == pk {
+        return Some(pk);
+    }
+    if one_family(Type::is_integer)
         || one_family(|t| matches!(t, Type::Float4 | Type::Float8))
         || one_family(|t| matches!(t, Type::Date | Type::Timestamp | Type::Timestamptz))
         || one_family(|t| matches!(t, Type::Text | Type::Varchar | Type::Name))
-        // One operator serves all arrays, but only for two of the same type.
-        || fk.element().is_none() && pk.element().is_none() && can_coerce(&fk, &pk, CoercionContext::Implicit)
+    {
+        return common_type(&fk, &pk);
+    }
+    // One operator serves all arrays, but only for two of the same type.
+    (fk.element().is_none() && pk.element().is_none() && can_coerce(&fk, &pk, CoercionContext::Implicit)).then_some(pk)
 }
 
 /// The type the operands of a comparison operator are compared as. A `reg*` type has no

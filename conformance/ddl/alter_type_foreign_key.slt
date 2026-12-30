@@ -1,0 +1,162 @@
+# ALTER COLUMN TYPE checks a foreign key whose two sides then have different types (#742).
+
+# date and timestamp, the referencing side first
+statement ok
+CREATE TABLE pd (d date PRIMARY KEY); INSERT INTO pd VALUES ('2020-01-01'), ('2020-01-02')
+
+statement ok
+CREATE TABLE cd (d date REFERENCES pd); INSERT INTO cd VALUES ('2020-01-01'), (NULL)
+
+statement ok
+ALTER TABLE cd ALTER d TYPE timestamp
+
+statement ok
+ALTER TABLE pd ALTER d TYPE timestamp
+
+query
+SELECT * FROM cd JOIN pd USING (d)
+----
+d:timestamp
+2020-01-01 00:00:00
+
+# The referenced side first
+statement ok
+CREATE TABLE pe (d date PRIMARY KEY); INSERT INTO pe VALUES ('2020-01-01'), ('2020-01-02')
+
+statement ok
+CREATE TABLE ce (d date REFERENCES pe); INSERT INTO ce VALUES ('2020-01-01')
+
+statement ok
+ALTER TABLE pe ALTER d TYPE timestamp
+
+statement ok
+ALTER TABLE ce ALTER d TYPE timestamp
+
+# A time of day that no date has
+statement ok
+CREATE TABLE pf (d date PRIMARY KEY); INSERT INTO pf VALUES ('2020-01-01')
+
+statement ok
+CREATE TABLE cf (d date REFERENCES pf); INSERT INTO cf VALUES ('2020-01-01')
+
+statement error 23503 insert or update on table "cf" violates foreign key constraint "cf_d_fkey"
+ALTER TABLE cf ALTER d TYPE timestamp USING d + interval '1 hour'
+
+statement error 23503 insert or update on table "cf" violates foreign key constraint "cf_d_fkey"
+ALTER TABLE pf ALTER d TYPE timestamp USING d + interval '1 hour'
+
+# timestamptz: midnight in the session's time zone
+statement ok
+SET timezone = 'America/New_York'
+
+statement ok
+ALTER TABLE cf ALTER d TYPE timestamptz
+
+statement ok
+ALTER TABLE pf ALTER d TYPE timestamp
+
+statement ok
+ALTER TABLE pf ALTER d TYPE timestamptz
+
+statement ok
+RESET timezone
+
+# A date past the last timestamp equals none, without an error
+statement ok
+CREATE TABLE pl (d date PRIMARY KEY); INSERT INTO pl VALUES ('5874897-12-31'), ('infinity')
+
+statement ok
+CREATE TABLE cl (d timestamp); INSERT INTO cl VALUES ('infinity')
+
+statement ok
+ALTER TABLE cl ADD FOREIGN KEY (d) REFERENCES pl
+
+# char(n) and text, the referencing side first
+statement ok
+CREATE TABLE pt (t text PRIMARY KEY); INSERT INTO pt VALUES ('ab'), ('abc')
+
+statement ok
+CREATE TABLE ct (t varchar(5) REFERENCES pt); INSERT INTO ct VALUES ('ab'), ('abc')
+
+statement ok
+ALTER TABLE ct ALTER t TYPE char(3)
+
+statement ok
+ALTER TABLE ct ALTER t TYPE char(5)
+
+statement ok
+ALTER TABLE pt ALTER t TYPE char(4)
+
+statement ok
+ALTER TABLE ct ALTER t TYPE text
+
+# The referenced side first
+statement ok
+CREATE TABLE pu (t text PRIMARY KEY); INSERT INTO pu VALUES ('ab'), ('abc')
+
+statement ok
+CREATE TABLE cu (t text REFERENCES pu); INSERT INTO cu VALUES ('ab'), ('abc')
+
+statement ok
+ALTER TABLE pu ALTER t TYPE char(5)
+
+statement ok
+ALTER TABLE cu ALTER t TYPE char(3)
+
+# A text with spaces at its end is no char(n) read as text, but equals it read as char(n)
+statement ok
+CREATE TABLE pv (t text PRIMARY KEY); INSERT INTO pv VALUES ('ab ')
+
+statement ok
+CREATE TABLE cv (t text REFERENCES pv); INSERT INTO cv VALUES ('ab ')
+
+statement error 23503 insert or update on table "cv" violates foreign key constraint "cv_t_fkey"
+ALTER TABLE cv ALTER t TYPE char(3)
+
+statement ok
+ALTER TABLE pv ALTER t TYPE char(3)
+
+# Numbers
+statement ok
+CREATE TABLE pn (a int, b int, PRIMARY KEY (a, b)); INSERT INTO pn VALUES (1, 2), (3, 4)
+
+statement ok
+CREATE TABLE cn (a int, b int, FOREIGN KEY (a, b) REFERENCES pn); INSERT INTO cn VALUES (1, 2), (3, NULL)
+
+statement ok
+ALTER TABLE cn ALTER a TYPE bigint
+
+statement ok
+ALTER TABLE pn ALTER a TYPE numeric, ALTER b TYPE float8
+
+statement error 23503 insert or update on table "cn" violates foreign key constraint "cn_a_b_fkey"
+ALTER TABLE cn ALTER b TYPE bigint USING b + 1
+
+# A table that references itself: both columns get the new type, or the key cannot be made again
+statement ok
+CREATE TABLE s (id int PRIMARY KEY, up int REFERENCES s); INSERT INTO s VALUES (1, NULL), (2, 1)
+
+statement error 42804 foreign key constraint "s_up_fkey" cannot be implemented
+ALTER TABLE s ALTER up TYPE text
+
+statement ok
+ALTER TABLE s ALTER up TYPE text, ALTER id TYPE text
+
+statement ok
+ALTER TABLE s ALTER id TYPE char(3)
+
+# Exclusion constraints cannot read a system column
+statement error 0A000 index creation on system columns is not supported
+CREATE TABLE ex (a int, EXCLUDE USING btree (tableoid WITH =))
+
+statement error 0A000 index creation on system columns is not supported
+CREATE TABLE ex (a int, EXCLUDE USING btree ((tableoid::int) WITH =))
+
+statement error 0A000 index creation on system columns is not supported
+CREATE TABLE ex (a int, EXCLUDE USING btree (a WITH =) WHERE (tableoid > 0))
+
+statement ok
+CREATE TABLE ex (a int)
+
+statement error 0A000 index creation on system columns is not supported
+ALTER TABLE ex ADD EXCLUDE USING btree (ctid WITH =)

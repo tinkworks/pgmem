@@ -1057,7 +1057,7 @@ pub(crate) fn check_not_null_merge(table: &TableDef, column: &ColumnDef, new: ir
 }
 
 /// The error for a foreign key `name` from column `from` to `to`, whose types have no `=`.
-fn incompatible_keys(name: &str, from: &ColumnDef, to: &ColumnDef) -> SqlError {
+pub(crate) fn incompatible_keys(name: &str, from: &ColumnDef, to: &ColumnDef) -> SqlError {
     SqlError::datatype_mismatch(format!("foreign key constraint \"{name}\" cannot be implemented")).with_detail(format!(
         "Key columns \"{}\" of the referencing table and \"{}\" of the referenced table are of incompatible types: {} and {}.",
         from.name,
@@ -2073,6 +2073,10 @@ fn add_exclusion(
     }
     if !include.is_empty() && !crate::opclass::capabilities(method).2 {
         return Err(SqlError::feature_not_supported(format!("access method \"{method}\" does not support included columns")));
+    }
+    let system = |e: &ir::Expr| e.referenced_columns().iter().any(|c| crate::bind::SYSTEM_COLUMNS.iter().any(|(n, _)| n == c));
+    if elements.iter().map(|(e, _)| e).chain(&predicate).any(system) {
+        return Err(SqlError::feature_not_supported("index creation on system columns is not supported"));
     }
     let level = Level::new(physical_scope(table, &table.name));
     let ctx = Ctx::new(&level).with_clause(Clause::Check);

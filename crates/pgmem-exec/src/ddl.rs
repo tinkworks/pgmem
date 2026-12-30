@@ -1858,6 +1858,26 @@ pub(crate) fn set_schema(kind: ObjectType, name: &ir::ObjectName, if_exists: boo
 #[allow(dead_code)]
 fn unused(_: Scope) {}
 
+/// `v` of a foreign key's column of type `from`, on either side, as the key compares it (`funcs::foreign_key_type`).
+/// None equals no key: NULL, and a date past the last timestamp, which compares without an error.
+fn foreign_key_part(v: &Value, from: &Type, to: &Type) -> SqlResult<Option<GroupKey>> {
+    let v = match v {
+        Value::Null => return Ok(None),
+        // The padding of a `char(n)` does not count, nor do spaces at the end of a text that is compared as one.
+        v if from.base() == Type::Bpchar || *to == Type::Bpchar => crate::cast::bpchar_trim(v.clone()),
+        v => v.clone(),
+    };
+    if from.base() == *to {
+        return Ok(Some(v.group_key()));
+    }
+    let date = matches!(v, Value::Date(_));
+    match crate::cast::cast_operand(v, to, -1, true) {
+        Ok(v) => Ok(Some(v.group_key())),
+        Err(_) if date => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// The violation of the first row of `def` that references no parent row by the new foreign key `con`.
 /// It reads the newest rows at every isolation level, as PostgreSQL does.
 pub(crate) fn fk_orphan(txn: &Txn, def: &TableDef, con: &pgmem_catalog::Constraint) -> SqlResult<Option<SqlError>> {
@@ -1886,18 +1906,28 @@ pub(crate) fn fk_orphan(txn: &Txn, def: &TableDef, con: &pgmem_catalog::Constrai
         txn.count_seq_scan(def.oid, children.len());
         count_lookups(txn, &parent, ref_columns, keys, keys);
     }
-    let parents: Vec<Vec<Value>> = scanned
-        .flat_map(|(t, rows)| rows.into_iter().map(|(_, r)| if t.oid == parent.oid { r } else { crate::partition::remap(&r, t, &parent) }))
-        .collect();
+    let types = columns.iter().zip(ref_columns).map(|(c, rc)| {
+        let (fk, pk) = (&def.columns[*c], &parent.columns[*rc]);
+        // Between two columns of one table, only one of which got a new type.
+        crate::funcs::foreign_key_type(&fk.ty, &pk.ty).ok_or_else(|| bind::ddl::incompatible_keys(&con.name, fk, pk))
+    });
+    let types: Vec<Type> = types.collect::<SqlResult<_>>()?;
+    let key_of = |row: &[Value], table: &TableDef, slots: &[usize]| -> SqlResult<Option<Vec<GroupKey>>> {
+        slots.iter().zip(&types).map(|(c, ty)| foreign_key_part(&row[*c], &table.columns[*c].ty, ty)).collect()
+    };
+    let mut parents = std::collections::HashSet::new();
+    for (t, rows) in scanned {
+        for (_, row) in rows {
+            let row = if t.oid == parent.oid { row } else { crate::partition::remap(&row, t, &parent) };
+            parents.extend(key_of(&row, &parent, ref_columns)?);
+        }
+    }
     for (_, row) in children {
         let key: Vec<Value> = columns.iter().map(|c| row[*c].clone()).collect();
         if key.iter().any(Value::is_null) {
             continue;
         }
-        let found = parents
-            .iter()
-            .any(|p| ref_columns.iter().zip(&key).all(|(rc, k)| pgmem_types::compare_values(&p[*rc], k).is_ok_and(|o| o.is_eq())));
-        if !found {
+        if key_of(&row, def, columns)?.is_none_or(|k| !parents.contains(&k)) {
             let names: Vec<&str> = columns.iter().map(|c| def.columns[*c].name.as_str()).collect();
             let detail = if crate::detail_privileges::key_visible(def.oid, columns.iter().map(|c| Some(*c))) {
                 format!(
