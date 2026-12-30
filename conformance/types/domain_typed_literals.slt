@@ -1,0 +1,197 @@
+# A typed literal of a domain, `d 'x'`, is checked against the domain's constraints, as 'x'::d is.
+
+statement ok
+CREATE DOMAIN dint AS int CHECK (VALUE > 0)
+
+statement ok
+CREATE TABLE t (a dint)
+
+statement error 23514 value for domain dint violates check constraint "dint_check"
+SELECT dint '-5'
+
+statement error 23514 value for domain dint violates check constraint "dint_check"
+INSERT INTO t VALUES (dint '-5')
+
+query
+INSERT INTO t VALUES (dint '5') RETURNING a, pg_typeof(a)
+----
+a:int4 | pg_typeof:regtype
+5 | dint
+
+statement error 22P02 invalid input syntax for type integer: "x"
+SELECT dint 'x'
+
+# The literal is read when the statement is analyzed, and checked when a row needs it
+query
+SELECT dint '-5' WHERE false
+----
+dint:int4
+
+statement error 22P02 invalid input syntax for type integer: "x"
+SELECT dint 'x' WHERE false
+
+query
+SELECT CASE WHEN true THEN dint '7' ELSE dint '-5' END
+----
+case:int4
+7
+
+# A domain over a domain has the constraints of both
+statement ok
+CREATE DOMAIN dsmall AS dint CHECK (VALUE < 10)
+
+statement error 23514 value for domain dsmall violates check constraint "dint_check"
+SELECT dsmall '-5'
+
+statement error 23514 value for domain dsmall violates check constraint "dsmall_check"
+SELECT dsmall '50'
+
+query
+SELECT dsmall '5', pg_typeof(dsmall '5')
+----
+dsmall:int4 | pg_typeof:regtype
+5 | dsmall
+
+statement error 23514 value for domain dsmall violates check constraint "dint_check"
+INSERT INTO t VALUES (dsmall '-5')
+
+# Every conversion to a domain over a domain names that one, but for a cast to the other in it
+statement error 23514 value for domain dsmall violates check constraint "dint_check"
+SELECT '-5'::dsmall
+
+statement error 23514 value for domain dsmall violates check constraint "dint_check"
+SELECT (-5)::dsmall
+
+statement error 23514 value for domain dint violates check constraint "dint_check"
+SELECT ('-5'::dint)::dsmall
+
+statement error 23514 value for domain dint violates check constraint "dint_check"
+SELECT (dint '-5')::dsmall
+
+statement ok
+CREATE DOMAIN dodd AS dsmall CHECK (VALUE % 2 = 1)
+
+statement error 23514 value for domain dodd violates check constraint "dint_check"
+SELECT dodd '-5'
+
+statement error 23514 value for domain dodd violates check constraint "dsmall_check"
+SELECT dodd '50'
+
+statement error 23514 value for domain dodd violates check constraint "dodd_check"
+SELECT dodd '4'
+
+statement error 23514 value for domain dsmall violates check constraint "dsmall_check"
+SELECT (dsmall '50')::dodd
+
+statement ok
+CREATE DOMAIN dfull AS int NOT NULL
+
+statement ok
+CREATE DOMAIN dfull2 AS dfull
+
+statement error 23502 domain dfull2 does not allow null values
+SELECT NULL::dfull2
+
+# The domain's length or precision comes before its checks
+statement ok
+CREATE DOMAIN dnum AS numeric(4,1) NOT NULL CHECK (VALUE <> 1.3)
+
+statement error 23514 value for domain dnum violates check constraint "dnum_check"
+SELECT dnum '1.25'
+
+query
+SELECT dnum '1.35'
+----
+dnum:numeric
+1.4
+
+# In what a table and a view store
+statement ok
+CREATE TABLE u (id int, a int DEFAULT dint '-5')
+
+statement error 23514 value for domain dint violates check constraint "dint_check"
+INSERT INTO u (id) VALUES (1)
+
+query
+INSERT INTO u VALUES (1, 2) RETURNING a
+----
+a:int4
+2
+
+statement ok
+CREATE VIEW v AS SELECT dint '-5' AS a
+
+statement error 23514 value for domain dint violates check constraint "dint_check"
+SELECT a FROM v
+
+query
+SELECT pg_get_viewdef('v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT ('-5'::integer)::dint AS a;
+
+# As the default of an added column, which the rows already in the table read
+statement ok
+CREATE TABLE w (id int)
+
+statement ok
+INSERT INTO w VALUES (1), (2)
+
+statement ok
+ALTER TABLE w ADD COLUMN a int DEFAULT dint '5'
+
+statement ok
+ALTER TABLE w ADD COLUMN b int DEFAULT '6'::dint
+
+statement ok
+ALTER TABLE w ADD COLUMN c int NOT NULL DEFAULT dint '7'
+
+statement ok
+ALTER TABLE w ADD COLUMN d dint DEFAULT dint '8'
+
+query
+SELECT * FROM w ORDER BY id
+----
+id:int4 | a:int4 | b:int4 | c:int4 | d:int4
+1 | 5 | 6 | 7 | 8
+2 | 5 | 6 | 7 | 8
+
+statement error 23514 value for domain dint violates check constraint "dint_check"
+ALTER TABLE w ADD COLUMN e int DEFAULT dint '-5'
+
+statement error 23514 value for domain dint violates check constraint "dint_check"
+ALTER TABLE w ADD COLUMN e int DEFAULT '-5'::dint
+
+# Evaluated for a table without rows too, but not for a partitioned table without partitions
+statement ok
+CREATE TABLE w0 (id int)
+
+statement error 23514 value for domain dint violates check constraint "dint_check"
+ALTER TABLE w0 ADD COLUMN e int DEFAULT dint '-5'
+
+statement ok
+CREATE TABLE wp (id int) PARTITION BY LIST (id)
+
+statement ok
+ALTER TABLE wp ADD COLUMN e int DEFAULT dint '-5'
+
+statement ok
+ALTER TABLE wp DROP COLUMN e
+
+statement ok
+CREATE TABLE wp1 PARTITION OF wp FOR VALUES IN (1)
+
+statement ok
+INSERT INTO wp VALUES (1)
+
+statement ok
+ALTER TABLE wp ADD COLUMN a int NOT NULL DEFAULT dint '5'
+
+query
+SELECT * FROM wp
+----
+id:int4 | a:int4
+1 | 5
+
+statement error 23514 value for domain dint violates check constraint "dint_check"
+ALTER TABLE wp ADD COLUMN e int DEFAULT dint '-5'

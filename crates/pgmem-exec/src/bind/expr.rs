@@ -311,20 +311,34 @@ impl Binder<'_> {
         let pgmem_catalog::TypeDefKind::Domain { base, typmod: dmod, not_null, checks, .. } = &def.kind else {
             return Err(SqlError::internal(format!("type {} is not a domain", def.name)));
         };
-        let inner = coerce_inner(self, e, from, base, if typmod >= 0 { typmod } else { *dmod }, context, explicit).map_err(|mut e| {
-            // A row that does not fit the composite type under the domain does not fit the domain.
-            if *from == Type::Record && e.message == SqlError::cannot_coerce("record", &base.name()).message {
-                e.message = SqlError::cannot_coerce("record", &Type::Domain(oid).name()).message;
-            }
-            e
-        })?;
+        let mut inner =
+            coerce_inner(self, e, from, base, if typmod >= 0 { typmod } else { *dmod }, context, explicit).map_err(|mut e| {
+                // A row that does not fit the composite type under the domain does not fit the domain.
+                if *from == Type::Record && e.message == SqlError::cannot_coerce("record", &base.name()).message {
+                    e.message = SqlError::cannot_coerce("record", &Type::Domain(oid).name()).message;
+                }
+                e
+            })?;
+        let domain = Type::Domain(oid).name();
+        // The errors of the domains under it name this one, up to a conversion that is `e`'s own.
+        let (mut under, mut ty) = (&mut inner, base.clone());
+        while let (Expr::CoerceToDomain(d), Type::Domain(oid)) = (under, &ty)
+            && *from != ty
+        {
+            d.domain.clone_from(&domain);
+            under = &mut d.expr;
+            ty = match domain_def(self.catalog, *oid).map(|t| &t.kind) {
+                Some(pgmem_catalog::TypeDefKind::Domain { base, .. }) => base.clone(),
+                _ => break,
+            };
+        }
         let mut checks =
             checks.iter().map(|c| Ok((c.name.clone(), self.bind_domain_check(&c.expr, base)?))).collect::<SqlResult<Vec<_>>>()?;
         // `load_domaintype_info` sorts each domain's by name; those of a domain under it run first.
         checks.sort_by(|(a, _), (b, _)| a.cmp(b));
         Ok(Expr::CoerceToDomain(Box::new(crate::plan::DomainCoercion {
             expr: inner,
-            domain: Type::Domain(oid).name(),
+            domain,
             not_null: not_null.is_some(),
             checks,
             json_default: None,
@@ -743,6 +757,13 @@ impl Binder<'_> {
             }
             ir::Expr::TypedString { ty, value } => {
                 let (t, typmod) = resolve_type_name(self.catalog, ty)?;
+                if t.is_domain() {
+                    // As `'...'::domain`: the domain's constraints are checked when the statement runs.
+                    let text = Expr::Const(Value::Text(value.clone()));
+                    let e = coerce_inner(self, text, &Type::Unknown, &t, typmod, CoercionContext::Explicit, true)?;
+                    self.described.set(Described::computed(typmod));
+                    return Ok((e, t));
+                }
                 self.described.set(Described::computed(typmod));
                 if resolved_at_run_time(&t) {
                     check_reg_constant(self, self.constant_text(value, &t), &t)?;
