@@ -133,3 +133,98 @@ acn_nv | 1 | t | f
 
 statement ok
 DROP TABLE acn_p CASCADE
+
+# A table that inherits from the parent directly and through another child counts both.
+statement ok
+CREATE TABLE acn_p (id int)
+
+statement ok
+CREATE TABLE acn_m (x int) INHERITS (acn_p)
+
+statement ok
+CREATE TABLE acn_g () INHERITS (acn_p, acn_m)
+
+statement ok
+ALTER TABLE acn_p ADD COLUMN x int NOT NULL
+
+query
+SELECT conrelid::regclass, conname, coninhcount, conislocal FROM pg_constraint WHERE conrelid IN ('acn_p'::regclass, 'acn_m'::regclass, 'acn_g'::regclass) AND contype = 'n' ORDER BY conrelid::regclass::text, conname
+----
+conrelid:regclass | conname:name | coninhcount:int2 | conislocal:bool
+acn_g | acn_p_x_not_null | 2 | f
+acn_m | acn_p_x_not_null | 1 | f
+acn_p | acn_p_x_not_null | 0 | t
+
+statement ok
+ALTER TABLE acn_p ALTER x DROP NOT NULL
+
+query
+SELECT conrelid::regclass, conname, coninhcount, conislocal FROM pg_constraint WHERE conrelid IN ('acn_p'::regclass, 'acn_m'::regclass, 'acn_g'::regclass) AND contype = 'n' ORDER BY conrelid::regclass::text, conname
+----
+conrelid:regclass | conname:name | coninhcount:int2 | conislocal:bool
+
+statement ok
+ALTER TABLE acn_p ADD NOT NULL x
+
+query
+SELECT conrelid::regclass, conname, coninhcount, conislocal FROM pg_constraint WHERE conrelid IN ('acn_p'::regclass, 'acn_m'::regclass, 'acn_g'::regclass) AND contype = 'n' ORDER BY conrelid::regclass::text, conname
+----
+conrelid:regclass | conname:name | coninhcount:int2 | conislocal:bool
+acn_g | acn_p_x_not_null | 2 | f
+acn_m | acn_p_x_not_null | 1 | f
+acn_p | acn_p_x_not_null | 0 | t
+
+statement ok
+ALTER TABLE acn_p ALTER id SET NOT NULL
+
+query
+SELECT conrelid::regclass, conname, coninhcount, conislocal FROM pg_constraint WHERE conrelid IN ('acn_p'::regclass, 'acn_m'::regclass, 'acn_g'::regclass) AND contype = 'n' ORDER BY conrelid::regclass::text, conname
+----
+conrelid:regclass | conname:name | coninhcount:int2 | conislocal:bool
+acn_g | acn_p_id_not_null | 2 | f
+acn_g | acn_p_x_not_null | 2 | f
+acn_m | acn_p_id_not_null | 1 | f
+acn_m | acn_p_x_not_null | 1 | f
+acn_p | acn_p_id_not_null | 0 | t
+acn_p | acn_p_x_not_null | 0 | t
+
+# Neither has the column yet.
+statement ok
+ALTER TABLE acn_p ADD COLUMN y int NOT NULL
+
+query
+SELECT conrelid::regclass, conname, coninhcount, conislocal FROM pg_constraint WHERE conrelid IN ('acn_p'::regclass, 'acn_m'::regclass, 'acn_g'::regclass) AND contype = 'n' ORDER BY conrelid::regclass::text, conname
+----
+conrelid:regclass | conname:name | coninhcount:int2 | conislocal:bool
+acn_g | acn_p_id_not_null | 2 | f
+acn_g | acn_p_x_not_null | 2 | f
+acn_g | acn_p_y_not_null | 2 | f
+acn_m | acn_p_id_not_null | 1 | f
+acn_m | acn_p_x_not_null | 1 | f
+acn_m | acn_p_y_not_null | 1 | f
+acn_p | acn_p_id_not_null | 0 | t
+acn_p | acn_p_x_not_null | 0 | t
+acn_p | acn_p_y_not_null | 0 | t
+
+query
+SELECT attname, attnotnull, attislocal, attinhcount FROM pg_attribute WHERE attrelid = 'acn_g'::regclass AND attnum > 0 ORDER BY attnum
+----
+attname:name | attnotnull:bool | attislocal:bool | attinhcount:int2
+id | t | f | 2
+x | t | f | 2
+y | t | f | 2
+
+# A CHECK takes the same two paths.
+statement ok
+ALTER TABLE acn_p ADD CONSTRAINT acn_check CHECK (id > 0)
+
+query
+SELECT conrelid::regclass, conname, coninhcount, conislocal FROM pg_constraint WHERE conrelid IN ('acn_p'::regclass, 'acn_m'::regclass, 'acn_g'::regclass) AND contype = 'c' ORDER BY conrelid::regclass::text, conname
+----
+conrelid:regclass | conname:name | coninhcount:int2 | conislocal:bool
+acn_g | acn_check | 2 | f
+acn_m | acn_check | 1 | f
+acn_p | acn_check | 0 | t
+
+statement ok
+DROP TABLE acn_p CASCADE
