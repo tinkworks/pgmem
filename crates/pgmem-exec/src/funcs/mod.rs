@@ -132,6 +132,10 @@ pub fn resolve_function(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>
         let f = strict("octet_length", |a, _| Ok(Value::Int4(i32::try_from(a[0].as_str().map_or(0, str::len)).unwrap_or(i32::MAX))));
         return resolved(f, vec![Type::Bpchar], Type::Int4);
     }
+    // An array of a domain over an array holds values of the domain, not of its base type.
+    if name == "array_fill" && args.first().is_some_and(array::holds_arrays) {
+        return array::resolve(name, args);
+    }
     let args: Vec<Type> = args.iter().map(lookup_type).collect();
     let args = args.as_slice();
     if let Some(r) = range::resolve(name, args)? {
@@ -630,6 +634,11 @@ fn resolve_base_binary(op: &str, l: &Type, r: &Type) -> SqlResult<Resolved> {
         if let Some(ci) = ci {
             return resolve_binary(ci, &Type::Text, &Type::Text);
         }
+    }
+    if op == "||"
+        && let Some(r) = array::resolve_element_concat(l, r)
+    {
+        return Ok(r);
     }
     let (declared_l, declared_r) = (l.base(), r.base());
     let (l, r) = (&lookup_type(l), &lookup_type(r));

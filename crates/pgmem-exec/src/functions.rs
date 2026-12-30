@@ -843,7 +843,8 @@ impl UserCall {
     pub fn collect_variadic(&self, args: &mut Vec<Expr>, leading: usize) {
         if let Some(from) = self.variadic_from {
             let elements = args.split_off(leading + from);
-            args.push(Expr::Array(elements));
+            let elem = self.targets.get(from).unwrap_or(&Type::Unknown);
+            args.push(Expr::Array(elements.into_iter().map(|e| crate::funcs::array::element_expr(e, elem)).collect()));
         }
     }
 }

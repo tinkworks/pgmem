@@ -884,6 +884,7 @@ fn oids(v: Value) -> Value {
         Value::Reg(_, oid, _) => Value::Oid(oid),
         Value::Array(a) => Value::Array(a.into_iter().map(oids).collect()),
         Value::BoundedArray(lower, a) => Value::BoundedArray(lower, a.into_iter().map(oids).collect()),
+        Value::ArrayElement(a) => Value::ArrayElement(Box::new(oids(*a))),
         other => other,
     }
 }

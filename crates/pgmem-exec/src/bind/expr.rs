@@ -163,8 +163,7 @@ fn coerce_inner(b: &Binder, mut e: Expr, from: &Type, to: &Type, typmod: i32, co
         if matches!(e, Expr::Const(Value::Null)) {
             return Ok(e);
         }
-        let of_arrays = matches!(a.base(), Type::Array(_));
-        return Ok(Expr::ArrayCoerce(Box::new(crate::plan::ArrayCoercion { expr: e, element, of_arrays })));
+        return Ok(Expr::ArrayCoerce(Box::new(crate::plan::ArrayCoercion { expr: e, element })));
     }
     if let Type::Composite(oid) = to
         && *from == Type::Record
@@ -629,8 +628,12 @@ fn aggregate_types(kind: AggKind, name: &str, args: &[Type]) -> SqlResult<(Vec<T
             _ => return Err(err()),
         },
         AggKind::ArrayAgg => {
-            let t = if first == Type::Unknown { Type::Text } else { first };
-            // array_agg(anyarray) stacks the inputs into one more dimension.
+            // array_agg(anyarray) stacks the inputs into one more dimension, those of a domain over an array too.
+            let t = match first {
+                Type::Unknown => Type::Text,
+                Type::Domain(_) if matches!(first.base(), Type::Array(_)) => first.base(),
+                _ => first,
+            };
             let ret = if matches!(t, Type::Array(_)) { t.clone() } else { Type::array_of(t.clone()) };
             (vec![t], ret)
         }
@@ -841,9 +844,15 @@ impl Binder<'_> {
                 let (bound, parts) = self.bind_parts(items, ctx)?;
                 let types: Vec<Type> = bound.iter().map(|(_, t)| t.clone()).collect();
                 let t = common_of_exprs(&types, "ARRAY", super::expr_ref(e), &items.iter().collect::<Vec<_>>())?;
+                // Domains over arrays that differ, or one next to an untyped item, meet at the array type,
+                // of which there are no arrays.
+                if matches!(t, Type::Array(_)) && !types.iter().any(|t| matches!(t, Type::Array(_))) {
+                    return Err(funcs::array::no_array_type(&t));
+                }
                 let items =
                     bound.into_iter().map(|(e, et)| coerce(self, e, &et, &t, CoercionContext::Implicit)).collect::<SqlResult<Vec<_>>>()?;
                 self.described.set(Described::common(&t, types.iter().zip(parts)));
+                let items = items.into_iter().map(|i| funcs::array::element_expr(i, &t)).collect();
                 // ARRAY[ARRAY[...], ...] builds a multidimensional array of the same type.
                 let ty = if matches!(t, Type::Array(_)) { t } else { Type::array_of(t) };
                 Ok((fold(Expr::Array(items)), ty))
@@ -1781,7 +1790,7 @@ impl Binder<'_> {
             } else {
                 coerce_inner(self, e, &from, to, typmod, CoercionContext::Explicit, true)
             };
-            out.push(cast.map_err(|e| super::at_expr(e, culprit))?);
+            out.push(funcs::array::element_expr(cast.map_err(|e| super::at_expr(e, culprit))?, to));
         }
         Ok((fold(Expr::Array(out)), array))
     }
@@ -1898,9 +1907,9 @@ impl Binder<'_> {
                 return Err(SqlError::new(code::DATATYPE_MISMATCH, "VARIADIC argument must be an array"));
             };
             match fold(last) {
-                Expr::Array(items) => bound.extend(items.into_iter().map(|e| (e, (**elem).clone()))),
+                Expr::Array(items) => bound.extend(items.into_iter().map(|e| (funcs::array::item_expr(e), (**elem).clone()))),
                 Expr::Const(Value::Array(items)) => {
-                    bound.extend(items.into_iter().map(|v| (Expr::Const(v), (**elem).clone())));
+                    bound.extend(items.into_iter().map(|v| (Expr::Const(v.into_item()), (**elem).clone())));
                 }
                 Expr::Const(Value::Null) => {
                     return Ok((
@@ -2672,8 +2681,10 @@ impl Binder<'_> {
             }
             ir::Expr::ArraySubquery(query) => {
                 let Sublink { plan, ty, correlated, names } = self.bind_subquery_column(query, ctx, misfit)?;
-                let kind = SubqueryKind::Array;
-                Ok((Expr::Subquery { id: self.fresh_id(), names, plan: Box::new(plan), kind, correlated }, Type::array_of(ty)))
+                let stacked = matches!(ty, Type::Array(_));
+                let kind = SubqueryKind::Array { stacked };
+                let ty = if stacked { ty } else { Type::array_of(ty) };
+                Ok((Expr::Subquery { id: self.fresh_id(), names, plan: Box::new(plan), kind, correlated }, ty))
             }
             _ => Err(SqlError::internal("not a subquery expression")),
         }
@@ -2757,6 +2768,7 @@ impl Binder<'_> {
         }
         chain.reverse();
         let (mut base, t) = self.bind_expr(cur, ctx)?;
+        let t = t.base();
         let array = self.described.get();
         if t == Type::Jsonb {
             for index in chain {

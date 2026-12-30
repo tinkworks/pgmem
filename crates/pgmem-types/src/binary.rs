@@ -11,6 +11,9 @@ fn bad(ty: &Type, why: &str) -> SqlError {
 /// Encodes a non-null value in binary format for `ty`. Integer and float values are converted
 /// to the declared width (the binder guarantees the value fits).
 pub fn encode(v: &Value, ty: &Type) -> SqlResult<Vec<u8>> {
+    if let Value::ArrayElement(array) = v {
+        return encode(array, ty);
+    }
     let mismatch = || SqlError::internal(format!("cannot binary-encode {} as {}", v.kind(), ty.name()));
     Ok(match ty {
         Type::Xid | Type::Cid => {
@@ -499,7 +502,7 @@ fn decode_array(b: &[u8], elem: &Type, ty: &Type) -> SqlResult<(Vec<i32>, Vec<Va
             flat.push(Value::Null);
         } else {
             let chunk = r.bytes(usize::try_from(n).map_err(|_| bad(ty, "bad length"))?)?;
-            flat.push(decode(chunk, elem)?);
+            flat.push(decode(chunk, elem)?.into_element());
         }
     }
     Ok((lower, nest(&mut flat.into_iter(), &dims)))

@@ -218,6 +218,7 @@ fn rewrite_value(cat: &Catalog, ty: &Type, v: &mut Value, rowtype: Oid, change: 
     }
     match (ty, v) {
         (_, Value::Null) => {}
+        (ty, Value::ArrayElement(v)) => rewrite_value(cat, ty, v, rowtype, change, depth),
         (Type::Composite(o), Value::Record(_, fields)) if *o == rowtype => match change {
             FieldChange::Append => fields.push(Value::Null),
             FieldChange::Remove(i) if i < fields.len() => {
@@ -279,6 +280,7 @@ fn reshape_value(old: &Catalog, new: &Catalog, ty: &Type, v: &mut Value, depth: 
         return;
     }
     match (ty, v) {
+        (ty, Value::ArrayElement(v)) => reshape_value(old, new, ty, v, depth),
         (Type::Composite(o), Value::Record(_, fields)) => {
             let had = stored_fields(old, *o);
             let mut before: Vec<Value> = std::mem::take(fields);
