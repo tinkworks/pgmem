@@ -888,7 +888,7 @@ impl Session {
                 Ok(tag("DISCARD SEQUENCES"))
             }
             K::Temp => {
-                self.discard_temp();
+                self.discard_temp()?;
                 Ok(tag("DISCARD TEMP"))
             }
             K::All => {
@@ -903,21 +903,26 @@ impl Session {
                 self.reset(None)?;
                 self.currval.clear();
                 self.lastval = None;
-                self.discard_temp();
+                self.discard_temp()?;
                 Ok(tag("DISCARD ALL"))
             }
         }
     }
 
     /// Drops the session's temporary objects inside the current transaction.
-    fn discard_temp(&mut self) {
-        let Some(temp) = self.temp_schema.clone() else { return };
-        let Some(txn) = self.txn.as_mut() else { return };
+    fn discard_temp(&mut self) -> SqlResult<()> {
+        let Some(temp) = self.temp_schema.clone() else { return Ok(()) };
+        let env = self.env();
+        let Some(txn) = self.txn.as_mut() else { return Ok(()) };
+        txn.begin_statement()?;
+        txn.begin_restartable();
         if txn.catalog().schema(&temp).is_none() {
-            return;
+            return Ok(());
         }
-        crate::ddl::drop_schema_contents(txn, &temp);
-        txn.catalog_mut().drop_schema(&temp);
+        crate::temp_schema::lock_with_users(&temp, txn, &env)?;
+        let before = txn.catalog().clone();
+        crate::temp_schema::drop_with_users(&temp, txn, &env, &StatementState::default())?;
+        crate::ddl_claims::claim_changes(&before, txn)
     }
 
     /// EXPLAIN: the statement is analyzed (and run, with ANALYZE) and its plan shown, where

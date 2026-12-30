@@ -1,0 +1,316 @@
+# TEMP on CREATE VIEW and CREATE SEQUENCE, and the views that become temporary (#689).
+
+statement ok
+CREATE TABLE tr_perm (id int); CREATE TEMP TABLE tr_tab (id int)
+
+statement ok
+CREATE TEMP VIEW tr_v AS SELECT 1 AS x
+
+statement ok
+CREATE LOCAL TEMPORARY VIEW tr_v2 AS SELECT 1 AS x
+
+statement ok
+CREATE TEMPORARY SEQUENCE tr_q
+
+statement ok
+CREATE OR REPLACE TEMP VIEW tr_v AS SELECT 1 AS x, 2 AS y
+
+statement ok
+CREATE TEMP SEQUENCE IF NOT EXISTS tr_q
+
+statement ok
+CREATE TEMP VIEW pg_temp.tr_v3 AS SELECT 1 AS x; CREATE TEMP SEQUENCE pg_temp.tr_q3
+
+statement error 42P07 relation "tr_v" already exists
+CREATE TEMP VIEW tr_v AS SELECT 1
+
+statement error 42P07 relation "tr_q" already exists
+CREATE TEMP SEQUENCE tr_q
+
+# Only the temporary schema can hold them
+statement error 42P16 cannot create temporary relation in non-temporary schema
+CREATE TEMP VIEW public.tr_no AS SELECT 1
+
+statement error 42P16 cannot create temporary relation in non-temporary schema
+CREATE OR REPLACE TEMP VIEW public.tr_no AS SELECT 1
+
+statement error 42P16 cannot create temporary relation in non-temporary schema
+CREATE TEMP SEQUENCE public.tr_no
+
+statement error 42P16 cannot create temporary relation in non-temporary schema
+CREATE TEMP SEQUENCE IF NOT EXISTS public.tr_no
+
+statement error 42703 column "nosuch" does not exist
+CREATE TEMP VIEW public.tr_no AS SELECT nosuch
+
+statement error 3F000 schema "tr_nosuch" does not exist
+CREATE TEMP VIEW tr_nosuch.v AS SELECT 1
+
+statement error 3F000 schema "tr_nosuch" does not exist
+CREATE TEMP SEQUENCE tr_nosuch.q
+
+statement error 42601 syntax error at or near "MATERIALIZED"
+CREATE TEMP MATERIALIZED VIEW tr_no AS SELECT 1
+
+# A sequence is in the schema of the table that owns it
+statement error 55000 sequence must be in same schema as table it is linked to
+CREATE TEMP SEQUENCE tr_owned OWNED BY tr_perm.id
+
+statement ok
+CREATE TEMP SEQUENCE tr_owned OWNED BY tr_tab.id
+
+# A view that reads a temporary relation is temporary
+statement ok
+CREATE VIEW tr_a1 AS SELECT * FROM tr_tab
+
+statement ok
+CREATE VIEW tr_a2 AS SELECT * FROM tr_v
+
+statement ok
+CREATE VIEW tr_a3 AS SELECT * FROM tr_perm WHERE id IN (SELECT id FROM tr_tab)
+
+statement ok
+CREATE VIEW tr_a4 AS WITH w AS (SELECT * FROM tr_tab) SELECT * FROM w
+
+statement error 42P16 cannot create temporary relation in non-temporary schema
+CREATE VIEW public.tr_no AS SELECT * FROM tr_tab
+
+statement error 0A000 materialized views must not use temporary tables or views
+CREATE MATERIALIZED VIEW tr_no AS SELECT * FROM tr_tab
+
+# Not one that only names a temporary sequence, or a WITH query called like a temporary table
+statement ok
+CREATE VIEW tr_p1 AS SELECT nextval('tr_q'); CREATE VIEW tr_p2 AS WITH tr_tab AS (SELECT 1 AS a) SELECT * FROM tr_tab
+
+query
+SELECT relname, relkind, relpersistence, relnamespace = pg_my_temp_schema() AS mine FROM pg_class WHERE relname LIKE 'tr\_%' ORDER BY 1
+----
+relname:name | relkind:char | relpersistence:char | mine:bool
+tr_a1 | v | t | t
+tr_a2 | v | t | t
+tr_a3 | v | t | t
+tr_a4 | v | t | t
+tr_owned | S | t | t
+tr_p1 | v | p | f
+tr_p2 | v | p | f
+tr_perm | r | p | f
+tr_q | S | t | t
+tr_q3 | S | t | t
+tr_tab | r | t | t
+tr_v | v | t | t
+tr_v2 | v | t | t
+tr_v3 | v | t | t
+
+query
+SELECT table_name, table_type, table_schema LIKE 'pg\_temp\_%' AS temp FROM information_schema.tables WHERE table_name LIKE 'tr\_%' ORDER BY 1
+----
+table_name:name | table_type:varchar | temp:bool
+tr_a1 | LOCAL TEMPORARY | t
+tr_a2 | LOCAL TEMPORARY | t
+tr_a3 | LOCAL TEMPORARY | t
+tr_a4 | LOCAL TEMPORARY | t
+tr_p1 | VIEW | f
+tr_p2 | VIEW | f
+tr_perm | BASE TABLE | f
+tr_tab | LOCAL TEMPORARY | t
+tr_v | LOCAL TEMPORARY | t
+tr_v2 | LOCAL TEMPORARY | t
+tr_v3 | LOCAL TEMPORARY | t
+
+query
+SELECT nextval('tr_q'), currval('pg_temp.tr_q'), (SELECT y FROM pg_temp.tr_v)
+----
+nextval:int8 | currval:int8 | y:int4
+1 | 1 | 2
+
+# Another session does not see them, and can use their names
+connection other
+statement error 42P01 relation "tr_v" does not exist
+SELECT * FROM tr_v
+
+connection other
+statement ok
+CREATE TEMP VIEW tr_v AS SELECT 'other' AS who; CREATE TEMP SEQUENCE tr_q START 50
+
+connection other
+query
+SELECT who, nextval('tr_q') FROM tr_v
+----
+who:text | nextval:int8
+other | 50
+
+query
+SELECT x, nextval('tr_q') FROM tr_v
+----
+x:int4 | nextval:int8
+1 | 2
+
+# Wherever the query reads the temporary relation
+statement ok
+CREATE VIEW tr_r1 AS WITH tr_tab AS (SELECT * FROM tr_tab) SELECT * FROM tr_tab
+
+statement ok
+CREATE VIEW tr_r2 AS WITH w AS (WITH tr_tab AS (SELECT * FROM tr_tab) SELECT * FROM tr_tab) SELECT * FROM w
+
+statement ok
+CREATE VIEW tr_r3 AS SELECT * FROM unnest(ARRAY(SELECT id FROM tr_tab)) x
+
+statement ok
+CREATE VIEW tr_r4 AS SELECT 1 AS x LIMIT (SELECT count(*) FROM tr_tab)
+
+statement ok
+CREATE VIEW tr_r5 AS SELECT 1 AS x OFFSET (SELECT count(*) FROM tr_tab)
+
+statement ok
+CREATE VIEW tr_r6 AS SELECT DISTINCT ON ((SELECT count(*) FROM tr_tab)) 1 AS x
+
+statement ok
+CREATE VIEW tr_r7 AS SELECT sum(1) OVER (ORDER BY (SELECT count(*) FROM tr_tab)) AS x
+
+statement ok
+CREATE VIEW tr_r8 AS SELECT count(*) FILTER (WHERE EXISTS (SELECT FROM tr_tab)) AS x
+
+statement ok
+CREATE VIEW tr_r9 AS WITH RECURSIVE tr_tab AS (SELECT 1 AS a UNION ALL SELECT a + 1 FROM tr_tab WHERE a < 3) SELECT * FROM tr_tab
+
+query
+SELECT relname, relpersistence FROM pg_class WHERE relname LIKE 'tr\_r_' ORDER BY 1
+----
+relname:name | relpersistence:char
+tr_r1 | t
+tr_r2 | t
+tr_r3 | t
+tr_r4 | t
+tr_r5 | t
+tr_r6 | t
+tr_r7 | t
+tr_r8 | t
+tr_r9 | p
+
+statement error 0A000 materialized views must not use temporary tables or views
+CREATE MATERIALIZED VIEW tr_no AS WITH tr_tab AS (SELECT * FROM tr_tab) SELECT * FROM tr_tab
+
+statement error 0A000 materialized views must not use temporary tables or views
+CREATE MATERIALIZED VIEW tr_no AS SELECT * FROM unnest(ARRAY(SELECT id FROM tr_tab)) x
+
+statement ok
+DROP VIEW tr_r9
+
+# In functions and DO blocks
+statement ok
+DO $$ BEGIN CREATE TEMP VIEW tr_dv AS SELECT 1 AS x; CREATE TEMP SEQUENCE tr_dq; CREATE TEMP TABLE tr_dt (a int); CREATE VIEW tr_da AS SELECT * FROM tr_dt; END $$
+
+statement ok
+CREATE FUNCTION tr_make() RETURNS void LANGUAGE sql AS 'CREATE TEMP VIEW tr_fv AS SELECT 1 AS x; CREATE TEMP SEQUENCE tr_fq'
+
+statement ok
+DO $$ BEGIN PERFORM tr_make(); END $$
+
+query
+SELECT relname, relpersistence, relnamespace = pg_my_temp_schema() AS mine FROM pg_class WHERE relname LIKE 'tr\_d%' OR relname LIKE 'tr\_f%' ORDER BY 1
+----
+relname:name | relpersistence:char | mine:bool
+tr_da | t | t
+tr_dq | t | t
+tr_dt | t | t
+tr_dv | t | t
+tr_fq | t | t
+tr_fv | t | t
+
+statement error 42P16 cannot create temporary relation in non-temporary schema
+DO $$ BEGIN CREATE TEMP VIEW public.tr_no AS SELECT 1; END $$
+
+statement error 42P16 cannot create temporary relation in non-temporary schema
+DO $$ BEGIN CREATE TEMP TABLE public.tr_no (a int); END $$
+
+# They stay in the temporary schema
+statement error 0A000 cannot move objects into or out of temporary schemas
+ALTER VIEW tr_v SET SCHEMA public
+
+statement error 0A000 cannot move objects into or out of temporary schemas
+ALTER SEQUENCE tr_q SET SCHEMA public
+
+statement error 0A000 cannot move objects into or out of temporary schemas
+ALTER TABLE tr_tab SET SCHEMA public
+
+statement error 0A000 cannot move objects into or out of temporary schemas
+ALTER VIEW tr_p2 SET SCHEMA pg_temp
+
+# Refused in a read-only transaction
+statement ok
+BEGIN READ ONLY
+
+statement error 25006 cannot execute CREATE VIEW in a read-only transaction
+CREATE TEMP VIEW tr_ro AS SELECT 1
+
+statement ok
+ROLLBACK
+
+# DISCARD TEMP drops them, with what depends on them in permanent objects
+statement ok
+CREATE TABLE tr_def (id int DEFAULT nextval('tr_q'), x int CHECK (x < nextval('tr_q')), r tr_tab)
+
+statement ok
+CREATE VIEW tr_p3 AS SELECT * FROM tr_p1
+
+statement ok
+CREATE FUNCTION tr_arg(a bigint DEFAULT nextval('tr_q')) RETURNS bigint LANGUAGE sql AS 'SELECT a'
+
+statement ok
+CREATE DOMAIN tr_dom AS int CHECK (value < nextval('tr_q'))
+
+statement ok
+BEGIN; DISCARD TEMP; ROLLBACK
+
+query
+SELECT count(*) FROM pg_attrdef WHERE adrelid = 'tr_def'::regclass
+----
+count:int8
+1
+
+statement ok
+DISCARD TEMP
+
+query
+INSERT INTO tr_def (x) VALUES (1000) RETURNING *
+----
+id:int4 | x:int4
+NULL | 1000
+
+query
+SELECT relname FROM pg_class WHERE relname LIKE 'tr\_p%' ORDER BY 1
+----
+relname:name
+tr_p2
+tr_perm
+
+query
+SELECT count(*) FROM pg_proc WHERE proname = 'tr_arg'
+----
+count:int8
+0
+
+query
+SELECT 1000::tr_dom
+----
+tr_dom:int4
+1000
+
+query
+SELECT relname FROM pg_class WHERE relname LIKE 'tr\_%' AND relnamespace = pg_my_temp_schema()
+----
+relname:name
+
+connection other
+query
+SELECT who FROM tr_v
+----
+who:text
+other
+
+connection other
+statement ok
+DISCARD TEMP
+
+statement ok
+DROP VIEW tr_p2; DROP TABLE tr_perm, tr_def; DROP DOMAIN tr_dom; DROP FUNCTION tr_make()

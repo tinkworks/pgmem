@@ -393,6 +393,9 @@ fn like_clause(spec: &str, position: usize) -> SqlResult<pgmem_ir::LikeClause> {
 }
 
 pub(crate) fn lower_create_view(cv: sq::CreateView) -> SqlResult<CreateView> {
+    if cv.temporary && cv.materialized {
+        return Err(SqlError::syntax("syntax error at or near \"MATERIALIZED\""));
+    }
     let name = object_name(&cv.name)?;
     let (check_option, check_local, with_data) = crate::take_view_options(name.base());
     Ok(CreateView {
@@ -401,6 +404,7 @@ pub(crate) fn lower_create_view(cv: sq::CreateView) -> SqlResult<CreateView> {
         reloptions: with_options(&cv.options)?,
         with_data,
         name,
+        temporary: cv.temporary,
         or_replace: cv.or_replace,
         columns: cv.columns.iter().map(|c| ident(&c.name)).collect(),
         query: Box::new(lower_query(*cv.query)?),
@@ -443,8 +447,13 @@ fn const_i64(e: &sq::Expr) -> SqlResult<i64> {
     }
 }
 
-pub(crate) fn lower_create_sequence(name: &sq::ObjectName, if_not_exists: bool, opts: &[sq::SequenceOptions]) -> SqlResult<CreateSequence> {
-    Ok(CreateSequence { name: object_name(name)?, if_not_exists, options: lower_sequence_options(opts)? })
+pub(crate) fn lower_create_sequence(
+    name: &sq::ObjectName,
+    temporary: bool,
+    if_not_exists: bool,
+    opts: &[sq::SequenceOptions],
+) -> SqlResult<CreateSequence> {
+    Ok(CreateSequence { name: object_name(name)?, temporary, if_not_exists, options: lower_sequence_options(opts)? })
 }
 
 pub(crate) fn lower_sequence_options(opts: &[sq::SequenceOptions]) -> SqlResult<pgmem_ir::SequenceOptions> {
