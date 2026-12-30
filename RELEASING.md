@@ -74,10 +74,12 @@ an older release whose bump was not merged): raise the version first, then dispa
 7. **It opens the bump pull request** from the branch `release-bump`, written on `main`'s tip as it is then.
    `release-plan bump` moves the workspace version to the higher of `main`'s and the released one's next patch
    (`workspace.package.version`, the `=X.Y.Z` pins in `[workspace.dependencies]`, every own `Cargo.lock` entry, and
-   README pins written `<name>@X.Y.Z` below the version just released) and runs `release-plan changelog cut` so
-   CHANGELOG.md's Unreleased entries move under the released version. Its `ci` checks only that the diff moves
-   versions and the changelog (`release-plan scope`, run from `main`'s pin), so it can merge while `main` is red;
-   anything else in it, or a `main` whose release-plan has no `scope`, gets a full CI run.
+   README pins written `<name>@X.Y.Z` below the version just released) and runs `scripts/changelog_cut.py`, which
+   moves the Unreleased entries that CHANGELOG.md has at C under the released version; entries merged after C stay
+   under Unreleased. If a pull request with a changelog entry merges while the bump is open, re-run the run's `bump`
+   job: git can merge that entry into the released section without a conflict. The bump's `ci` checks only that the
+   diff moves versions and the changelog (`release-plan scope`, run from `main`'s pin), so it can merge while `main`
+   is red; anything else in it, or a `main` whose release-plan has no `scope`, gets a full CI run.
 
 The lock stays until `main` carries a version above the released one. Merge the bump pull request; the next
 dispatch sees that and deletes the lock. A release whose bump changes nothing deletes it at once.

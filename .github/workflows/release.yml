@@ -601,14 +601,12 @@ jobs:
           fi
           plan bump --released "$VERSION"
           next=$(field version)
-          # Move CHANGELOG.md's Unreleased entries under the released version, as the old release script did.
+          # The Unreleased entries that CHANGELOG.md has at C move under the released version. What main got after C
+          # stays under Unreleased, so a re-run is right too when main moved while this pull request was open.
           if [[ -f CHANGELOG.md ]]; then
-            if ! "$PLAN" changelog cut "$VERSION" "$(date -u +%F)" >"$RUNNER_TEMP/changelog-cut" 2>"$RUNNER_TEMP/changelog-err"; then
-              if ! grep -q "nothing under '## \[Unreleased\]'" "$RUNNER_TEMP/changelog-err"; then
-                sed 's/^/::error::/' "$RUNNER_TEMP/changelog-err"
-                exit 2
-              fi
-            fi
+            gh api -H "Accept: application/vnd.github.raw+json" \
+              "repos/$GITHUB_REPOSITORY/contents/CHANGELOG.md?ref=$C" >"$RUNNER_TEMP/changelog-released"
+            python3 scripts/changelog_cut.py "$VERSION" "$(date -u +%F)" --released "$RUNNER_TEMP/changelog-released"
           fi
           if git diff --quiet; then
             echo "main carries $next and its pins already: nothing to bump." | tee -a "$GITHUB_STEP_SUMMARY"
