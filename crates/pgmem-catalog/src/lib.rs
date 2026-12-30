@@ -1081,6 +1081,15 @@ pub fn is_system_schema(name: &str) -> bool {
 }
 
 impl Catalog {
+    /// Whether `other` has the same types and relations with a row type, as far as copies that nothing
+    /// changed tell. It compares no definitions.
+    pub fn has_types_of(&self, other: &Catalog) -> bool {
+        self.tables.shares_all(&other.tables)
+            && self.views.shares_all(&other.views)
+            && self.types.shares_all(&other.types)
+            && self.extensions.shares_all(&other.extensions)
+    }
+
     pub fn new() -> Catalog {
         let mut schemas = Map::default();
         schemas.insert(
