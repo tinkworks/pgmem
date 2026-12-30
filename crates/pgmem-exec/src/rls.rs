@@ -147,14 +147,17 @@ pub(crate) fn enabled_for(catalog: &Catalog, user: &RlsUser, table: &TableDef, n
 }
 
 /// The (permissive, restrictive) policies of `table` for command `cmd` that apply to
-/// `role`, by name.
+/// `role`: the restrictive ones by name, the permissive ones by name backwards, as
+/// `RelationBuildRowSecurity` lists them.
 pub(crate) fn applicable(catalog: &Catalog, table: Oid, cmd: char, role: &str) -> (Vec<Arc<PolicyDef>>, Vec<Arc<PolicyDef>>) {
     let member_of = catalog.roles_of(role);
-    catalog
+    let (mut permissive, restrictive): (Vec<_>, Vec<_>) = catalog
         .table_policies(table)
         .into_iter()
         .filter(|p| p.applies_to(cmd) && (p.roles.is_empty() || p.roles.iter().any(|r| member_of.contains(r))))
-        .partition(|p| p.permissive)
+        .partition(|p| p.permissive);
+    permissive.reverse();
+    (permissive, restrictive)
 }
 
 /// `polcmd` as `pg_policies.cmd` shows it.

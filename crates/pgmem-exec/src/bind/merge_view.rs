@@ -19,6 +19,8 @@ pub struct ViewLevel {
     pub filter: Option<Expr>,
     /// A CHECK OPTION makes new rows satisfy `filter`.
     pub checked: bool,
+    /// A `security_barrier` view.
+    pub barrier: bool,
     /// The view's row, over the row below it.
     pub exprs: Vec<Expr>,
 }
@@ -274,7 +276,8 @@ fn bind_level(b: &Binder, view: &ViewDef, input: impl Fn(&str) -> Scope) -> SqlR
     }
     exprs.truncate(view.columns.len());
     sources.truncate(view.columns.len());
-    Ok((ViewLevel { view: view.name.clone(), filter, checked: false, exprs }, sources))
+    let barrier = crate::reloptions::bool_option(&view.reloptions, "security_barrier");
+    Ok((ViewLevel { view: view.name.clone(), filter, checked: false, barrier, exprs }, sources))
 }
 
 impl ViewTarget {
