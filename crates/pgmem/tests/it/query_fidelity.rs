@@ -31,6 +31,11 @@ fn full_join_using_merges_the_key_with_coalesce() {
     assert_eq!(message(&e), "invalid reference to FROM-clause entry for table \"l\"");
     let e = expect_code(c.simple_query("SELECT * FROM l JOIN r USING (nope)"), "42703");
     assert_eq!(message(&e), "column \"nope\" specified in USING clause does not exist in left table");
+    let e = expect_code(c.simple_query("SELECT * FROM l JOIN r USING (k, k)"), "42701");
+    assert_eq!(message(&e), "column name \"k\" appears more than once in USING clause");
+    // System columns are not among those that USING can name.
+    let e = expect_code(c.simple_query("SELECT * FROM l JOIN r USING (ctid)"), "42703");
+    assert_eq!(message(&e), "column \"ctid\" specified in USING clause does not exist in left table");
     let e = expect_code(c.simple_query("SELECT * FROM l JOIN r"), "42601");
     assert_eq!(message(&e), "syntax error at end of input");
 }
