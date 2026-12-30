@@ -440,9 +440,12 @@ pub(crate) fn scan(txn: &Txn, table: Oid) -> Option<Vec<(Oid, RowId, Row)>> {
     }
     let root = catalog.table_by_oid(table)?;
     let mut out: Vec<(Oid, RowId, Row)> = txn.scan(table).into_iter().map(|(id, r)| (table, id, r)).collect();
+    txn.count_seq_scan(table, out.len());
     for child in children {
         txn.note_read(child.oid);
-        for (id, mut row) in txn.scan(child.oid) {
+        let rows = txn.scan(child.oid);
+        txn.count_seq_scan(child.oid, rows.len());
+        for (id, mut row) in rows {
             crate::dml::pad(&mut row, &child);
             out.push((child.oid, id, crate::partition::remap(&row, &child, root)));
         }

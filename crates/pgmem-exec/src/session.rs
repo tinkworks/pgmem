@@ -934,7 +934,9 @@ impl Session {
             Statement::Listen { channel } => Some(Ok(self.listen(Some((channel.clone(), true))))),
             Statement::Unlisten { channel } => Some(Ok(self.listen(channel.clone().map(|c| (c, false))))),
             Statement::Notify { channel, payload } => Some(self.notify(channel, payload.as_deref())),
-            Statement::Maintenance { tag, tables, in_block_ok } => Some(self.maintenance(tag, tables, *in_block_ok)),
+            Statement::Maintenance { tag, tables, in_block_ok, full, analyze } => {
+                Some(self.maintenance(tag, tables, *in_block_ok, (*full, *analyze)))
+            }
             _ if self.in_block()
                 && let Some(command) = refused_in_block(stmt) =>
             {
@@ -1167,6 +1169,7 @@ impl Session {
         let temp_schema = self.temp_schema.clone();
         let user = self.user.clone();
         let txn = self.txn.as_mut().ok_or_else(|| SqlError::internal("no transaction"))?;
+        txn.set_now(self.clock.now_micros());
         txn.begin_statement()?;
         txn.begin_restartable();
         // Temporary objects live in the session's pg_temp_N schema, created on first use.

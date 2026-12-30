@@ -1,9 +1,10 @@
-//! `REINDEX`. pgmem keeps no index structures, so there is nothing to rebuild except what a
+//! `REINDEX`. pgmem keeps no index structures, so a rebuilt one only gets another `relfilenode`, except what a
 //! failed `CREATE INDEX CONCURRENTLY` left behind: an invalid index (`indisvalid` and
 //! `indisready` false). Rebuilding computes its keys over the table again and, once that
-//! succeeds, makes it valid and ready. A valid index is left alone.
+//! succeeds, makes it valid and ready.
 
 use crate::eval::StatementState;
+use crate::scan_counts::count_table_scan;
 use crate::session::{Notice, QueryResult, SessionEnv};
 use pgmem_catalog::{IndexDef, QualName, Relation, TableDef};
 use pgmem_ir as ir;
@@ -101,10 +102,19 @@ fn rebuild(
     env: &SessionEnv,
     state: &StatementState,
 ) -> SqlResult<()> {
-    if index.ready {
+    let def = txn.catalog().table_q(table).cloned().ok_or_else(|| SqlError::undefined_table(&table.name))?;
+    if txn.catalog().is_partitioned(def.oid) {
         return Ok(());
     }
-    let def = txn.catalog().table_q(table).cloned().ok_or_else(|| SqlError::undefined_table(&table.name))?;
+    if concurrently {
+        // The new index is scanned for once more, for the rows written meanwhile.
+        count_table_scan(txn, def.oid);
+    }
+    if index.ready {
+        count_table_scan(txn, def.oid);
+        txn.new_filenode(index.oid);
+        return Ok(());
+    }
     let mut probe = (*def).clone();
     let mut copy = None;
     if concurrently {
@@ -125,5 +135,6 @@ fn rebuild(
         return Err(e);
     }
     txn.catalog_mut().set_index_valid(index.oid, true);
+    txn.new_filenode(index.oid);
     Ok(())
 }

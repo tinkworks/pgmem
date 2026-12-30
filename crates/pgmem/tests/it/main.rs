@@ -193,6 +193,7 @@ mod system_catalogs;
 mod table_alias;
 mod table_fk;
 mod table_locks;
+mod table_stats;
 mod text_numeric_funcs;
 mod text_search;
 mod time_zones;

@@ -568,7 +568,7 @@ fn class_rows(ctx: &EvalCtx, want: impl Fn(u32) -> bool) -> Vec<Row> {
                     ("reltype", oid(rowtype_oid(t.oid))),
                     ("reloftype", oid(t.of_type.unwrap_or(0))),
                     ("relam", oid(if partitioned { 0 } else { 2 })),
-                    ("relfilenode", oid(if partitioned { 0 } else { t.oid })),
+                    ("relfilenode", oid(if partitioned { 0 } else { ctx.txn.filenode(t.oid) })),
                     ("reltoastrelid", oid(toast)),
                     ("relacl", acl(ctx, &m, t.oid)),
                     ("reloptions", crate::reloptions::as_value(&t.reloptions)),
@@ -597,7 +597,7 @@ fn class_rows(ctx: &EvalCtx, want: impl Fn(u32) -> bool) -> Vec<Row> {
                 3,
                 vec![
                     ("relam", oid(2)),
-                    ("relfilenode", oid(toast)),
+                    ("relfilenode", oid(ctx.txn.filenode(toast))),
                     ("relhasindex", boolean(true)),
                     ("relpersistence", ch(persistence)),
                     ("reloptions", crate::reloptions::as_value(&t.toast_reloptions)),
@@ -630,7 +630,7 @@ fn class_rows(ctx: &EvalCtx, want: impl Fn(u32) -> bool) -> Vec<Row> {
             m.namespace(&seq.schema),
             'S',
             3,
-            vec![("relfilenode", oid(seq.oid)), ("relacl", acl(ctx, &m, seq.oid)), temp_persistence(&seq.schema)],
+            vec![("relfilenode", oid(ctx.txn.filenode(seq.oid))), ("relacl", acl(ctx, &m, seq.oid)), temp_persistence(&seq.schema)],
         ));
     }
     for t in m.catalog.types() {
@@ -654,7 +654,7 @@ fn class_rows(ctx: &EvalCtx, want: impl Fn(u32) -> bool) -> Vec<Row> {
             natts,
             vec![
                 ("relam", oid(crate::opclass::method_oid(&idx.method).unwrap_or(403))),
-                ("relfilenode", oid(if partitioned { 0 } else { idx.oid })),
+                ("relfilenode", oid(if partitioned { 0 } else { ctx.txn.filenode(idx.oid) })),
                 ("relispartition", boolean(m.catalog.index_parent(idx.oid).is_some())),
                 ("relhassubclass", boolean(m.catalog.had_inherit_children(idx.oid))),
                 temp_persistence(&t.schema),

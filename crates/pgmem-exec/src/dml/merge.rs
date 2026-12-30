@@ -622,13 +622,17 @@ fn target_rows(txn: &Txn, table: &TableDef, children: &[Arc<TableDef>]) -> Vec<T
         return rows.into_iter().map(|(leaf, id, row)| Target { leaf, id, row, own: None }).collect();
     }
     let mut out = Vec::new();
-    for (id, mut row) in txn.scan(table.oid) {
+    let rows = txn.scan(table.oid);
+    txn.count_seq_scan(table.oid, rows.len());
+    for (id, mut row) in rows {
         pad(&mut row, table);
         out.push(Target { leaf: table.oid, id, row, own: None });
     }
     for child in children {
         txn.note_read(child.oid);
-        for (id, mut own) in txn.scan(child.oid) {
+        let rows = txn.scan(child.oid);
+        txn.count_seq_scan(child.oid, rows.len());
+        for (id, mut own) in rows {
             pad(&mut own, child);
             out.push(Target { leaf: child.oid, id, row: remap(&own, child, table), own: Some(own) });
         }

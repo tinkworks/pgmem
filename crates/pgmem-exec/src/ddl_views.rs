@@ -292,6 +292,7 @@ pub(crate) fn refresh_matview(
         for row in rows {
             txn.insert(def.oid, row);
         }
+        crate::scan_counts::copied(txn, &def, false);
     }
     let mut new_def = (*def).clone();
     new_def.matview = Some(Box::new(MatView { populated: with_data, ..*mv }));

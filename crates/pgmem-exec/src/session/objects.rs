@@ -626,6 +626,7 @@ impl Session {
     /// do not survive it, and (on commit) applies LISTEN / UNLISTEN and sends notifications.
     /// A commit runs what the transaction owes ([`Self::run_owed`]) before this.
     pub(super) fn finish_txn(&mut self, mut txn: Txn, commit: bool) -> SqlResult<()> {
+        txn.set_now(self.clock.now_micros());
         self.pending.clear();
         self.constraint_modes = super::ConstraintModes::default();
         let result = if commit {
@@ -995,8 +996,15 @@ impl Session {
         crate::cluster::refused_in_block(&self.catalog_snapshot(), table, index)
     }
 
-    /// VACUUM / ANALYZE / database-wide CLUSTER: checked, otherwise no effect.
-    pub(super) fn maintenance(&mut self, tag_name: &str, tables: &[ir::ObjectName], in_block_ok: bool) -> SqlResult<QueryResult> {
+    /// VACUUM / ANALYZE / database-wide CLUSTER: checked, and noted in the statistics; `VACUUM (FULL)` gives
+    /// each table new files.
+    pub(super) fn maintenance(
+        &mut self,
+        tag_name: &str,
+        tables: &[ir::ObjectName],
+        in_block_ok: bool,
+        (full, analyze): (bool, bool),
+    ) -> SqlResult<QueryResult> {
         if !in_block_ok && self.in_block() {
             return Err(SqlError::new(code::ACTIVE_SQL_TRANSACTION, format!("{tag_name} cannot run inside a transaction block")));
         }
@@ -1025,7 +1033,42 @@ impl Session {
                 exist(&catalog, tables)?;
             }
         }
+        if matches!(tag_name, "VACUUM" | "ANALYZE") {
+            self.note_maintenance(tables, (tag_name == "VACUUM", full, analyze))?;
+        }
         Ok(tag(tag_name))
+    }
+
+    /// What `VACUUM` and `ANALYZE` of `tables`, or of every table, leave in `pg_stat_all_tables`.
+    fn note_maintenance(&self, tables: &[ir::ObjectName], (vacuum, full, analyze): (bool, bool, bool)) -> SqlResult<()> {
+        let _ctx = pgmem_types::context::enter(self.format_context());
+        let catalog = self.catalog_snapshot();
+        let mut targets: Vec<std::sync::Arc<pgmem_catalog::TableDef>> = Vec::new();
+        for name in tables {
+            if let Some(pgmem_catalog::Relation::Table(t)) = catalog.find_relation(name)? {
+                targets.extend(catalog.partition_descendants(t.oid));
+                targets.push(t);
+            }
+        }
+        if tables.is_empty() {
+            targets.extend(catalog.tables().cloned());
+        }
+        let now = self.clock.now_micros();
+        // A partitioned table has no rows to vacuum.
+        let stored = targets.iter().filter(|t| vacuum && !catalog.is_partitioned(t.oid));
+        if full {
+            let mut txn = self.db.begin(pgmem_storage::Isolation::ReadCommitted);
+            txn.set_now(now);
+            txn.begin_statement()?;
+            stored.for_each(|t| crate::scan_counts::copied(&mut txn, t, true));
+            txn.commit()?;
+        } else {
+            stored.for_each(|t| self.db.stats().vacuumed(t.oid, now));
+        }
+        for t in targets.iter().filter(|_| analyze) {
+            self.db.stats().analyzed(t.oid, now);
+        }
+        Ok(())
     }
 
     /// `LOCK [TABLE] [ONLY] name [, ...] [IN mode MODE] [NOWAIT]`: each table with its

@@ -40,6 +40,8 @@ pub fn run(rel: &Rel, ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
             Ok(rows)
         }
         Rel::Filter { input, .. } if matches!(**input, Rel::Join { .. } | Rel::Virtual { .. }) => run_where(rel, Vec::new(), ctx),
+        // PostgreSQL plans no scan for a condition that is never true.
+        Rel::Filter { input, pred: Expr::Const(Value::Bool(false) | Value::Null) } if matches!(**input, Rel::Scan { .. }) => Ok(Vec::new()),
         Rel::Filter { input, pred } => {
             if let Some(rows) = crate::keyscan::filtered(rel, ctx)? {
                 return Ok(rows);

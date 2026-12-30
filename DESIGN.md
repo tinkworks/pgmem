@@ -610,6 +610,14 @@ body.
   and its temporary objects stay until its next call or its drop.
   A thread per database waits for the idle deadlines (`idle.rs`); there is none while no session sets the timeout.
   `pg_stat_activity` lists the sessions of one database, but both functions find a pid in any of them.
+- **Table statistics** (`pgmem-storage/src/stats.rs`, `scan_counts.rs`): `pg_stat_xact_all_tables` shows what the running
+  transaction counted, `pg_stat_all_tables` what the ended ones did, rolled back or not. pgmem counts the scans
+  PostgreSQL makes, not its own: `CREATE INDEX` on a plain column reads nothing here and counts one scan. For queries
+  that is the planner's choice, which depends on sizes and statistics; a lookup by key counts as an index scan, any other
+  read as a sequential one, and `LIMIT` and cursors count the whole table. Reads of system catalogs are not counted, and
+  what depends on pages (HOT updates, dead rows) is 0. A partition counts if the statement locked it, so not if it was pruned.
+- **`relfilenode`** is the relation's OID until a statement stores it anew (`Txn::new_filenode`). The numbers are kept
+  apart from the catalog, so `TRUNCATE` does not change definitions, and savepoints and rollbacks restore them.
 - A client that goes away
   while its statement waits keeps its session and locks until the wait ends, as Postgres does
   with `client_connection_check_interval = 0`.

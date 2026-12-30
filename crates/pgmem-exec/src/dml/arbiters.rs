@@ -78,7 +78,11 @@ impl<'a> Arbiters<'a> {
                 }
             };
             let Some(k) = unique_key(u, row, ctx)? else { continue };
-            if let Some((id, r)) = indexed::first_match(&inserter.stored, updated, u, &k, row, ctx)? {
+            let stored = indexed::first_match(&inserter.stored, updated, u, &k, row, ctx)?;
+            if let Some(index) = self.rules.table.indexes.iter().find(|i| i.name == u.name) {
+                ctx.txn.count_index_scans(self.rules.table.oid, index.oid, 1, usize::from(stored.is_some()));
+            }
+            if let Some((id, r)) = stored {
                 return Ok(Some(Conflict::Stored(id, r)));
             }
             for r in pending {

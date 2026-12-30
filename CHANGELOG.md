@@ -9,9 +9,12 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 ### Added
 
 - `pg_stat_ssl` (#469): one row per session, `ssl` false, as pgmem has no TLS.
+- `pg_stat_all_tables`, `pg_stat_user_tables`, `pg_stat_sys_tables` and their `pg_stat_xact_` forms (#503): a test can see whether a statement scanned a table. `seq_scan` counts the scans PostgreSQL makes, also for `ALTER TABLE`, `CREATE INDEX`, `VALIDATE CONSTRAINT` and `ATTACH PARTITION`, and none where a constraint makes them needless. A lookup by an index's key counts as an index scan, whatever the size of the table. `pg_stat_force_next_flush()` and `pg_stat_clear_snapshot()` do nothing: the views are never late.
 
 ### Fixed
 
+- A statement that stores a table, index or sequence anew gives it another `pg_class.relfilenode` (#503), as `ALTER COLUMN ... TYPE`, `TRUNCATE`, `CLUSTER`, `VACUUM (FULL)`, `REINDEX`, `REFRESH MATERIALIZED VIEW`, `SET UNLOGGED` and `ALTER SEQUENCE` do in PostgreSQL. It was always the OID.
+- `ALTER COLUMN ... TYPE` no longer rewrites a table whose values stay as they are (#503): a `numeric` or `timestamp` of a higher precision, an `integer` that becomes an `oid`, or `USING` the column itself. `ADD COLUMN` of a domain with constraints does, and checks them for each row.
 - `ALTER TABLE ... RENAME CONSTRAINT` of a `CHECK` or `NOT NULL` constraint (#528) is refused with `cannot rename inherited constraint` (`42P16`) when a child also inherits it from a parent that is not renamed. A `NOT NULL` constraint that a child inherits twice from the renamed table is renamed; it failed with `42704`.
 - `information_schema.columns` lists the columns of `pg_catalog` and `information_schema` (#469): filter by `table_schema`, as on PostgreSQL. `identity_cycle` is `NO`, not NULL, for a column that is no identity. The `yes_or_no` columns of `information_schema` are described as `varchar(3)` (type modifier 7), its time stamps as `timestamptz(2)`.
 - A deferred foreign key broken by a `DELETE` or `UPDATE` of the referenced table names that side (`update or delete on table "p" violates ...`) (#469), also when a rollback to a savepoint undid the row that mended it, and when the referencing row came later.

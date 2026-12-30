@@ -22,6 +22,7 @@ mod idle;
 mod lineage;
 pub mod locks;
 pub mod notify;
+pub mod stats;
 pub mod wait;
 
 pub use locks::Claim;
@@ -161,6 +162,8 @@ pub struct DbState {
     pub catalog_version: u64,
     /// The rows later commits replaced without changing their keys.
     later: lineage::Lineage,
+    /// `pg_class.relfilenode` of the relations stored anew since they were created. Another one's is its OID.
+    filenodes: HashMap<Oid, Oid>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -230,6 +233,7 @@ pub struct Database {
     notify: notify::NotifyHub,
     advisory: advisory::AdvisoryLocks,
     activity: activity::Activity,
+    stats: stats::TableStats,
     /// See [`Database::superuser_logins`].
     superuser_logins: Mutex<Arc<BTreeSet<String>>>,
     locks: Arc<locks::LockTable>,
@@ -318,6 +322,7 @@ impl Database {
             notify: notify::NotifyHub::default(),
             advisory: advisory::AdvisoryLocks::default(),
             activity: activity::Activity::default(),
+            stats: stats::TableStats::default(),
             superuser_logins: Mutex::default(),
             locks,
             waits,
@@ -543,6 +548,16 @@ impl Database {
         &self.activity
     }
 
+    /// How many committed rows `table` has.
+    pub fn committed_rows(&self, table: Oid) -> usize {
+        self.state.read().unwrap_or_else(PoisonError::into_inner).tables.get(&table).map_or(0, |d| d.rows.len())
+    }
+
+    /// What the database's ended transactions did to its tables.
+    pub fn stats(&self) -> &stats::TableStats {
+        &self.stats
+    }
+
     /// The advisory lock table shared by every session.
     pub fn advisory(&self) -> &advisory::AdvisoryLocks {
         &self.advisory
@@ -648,6 +663,9 @@ impl Database {
             uncommitted_enum_values: HashSet::new(),
             cache_resets: Vec::new(),
             superuser_login: None,
+            files: Files::default(),
+            stats: Arc::default(),
+            committed: false,
         }
     }
 
@@ -846,6 +864,7 @@ struct Savepoint {
     unchecked: bool,
     /// `seq_undo` length when the savepoint was set.
     seq_undo: usize,
+    files: Files,
 }
 
 /// Sequence states to restore if the transaction rolls back: a transactional sequence reset
@@ -890,6 +909,7 @@ pub struct OuterStatement {
     dirty: Dirty,
     claims: usize,
     repeated: HashSet<Claim>,
+    stats: stats::StatementStats,
 }
 
 /// A transaction. Dropping it without committing rolls it back.
@@ -972,6 +992,20 @@ pub struct Txn {
     cache_resets: Vec<Oid>,
     /// See [`Txn::set_superuser_login`].
     superuser_login: Option<String>,
+    files: Files,
+    /// What the transaction counted, shared with its [`Txn::with_side`] copy.
+    stats: Arc<Mutex<stats::XactStats>>,
+    committed: bool,
+}
+
+/// The relations a transaction created or stored anew.
+#[derive(Clone, Debug, Default)]
+struct Files {
+    /// Their new `relfilenode`.
+    nodes: HashMap<Oid, Oid>,
+    /// How many savepoints were open: `TRUNCATE` keeps a file made at the same level
+    /// (`rd_createSubid`, `rd_newRelfilelocatorSubid`).
+    made: HashMap<Oid, usize>,
 }
 
 impl Txn {
@@ -1032,6 +1066,9 @@ impl Txn {
                 uncommitted_enum_values: self.uncommitted_enum_values.clone(),
                 cache_resets: Vec::new(),
                 superuser_login: None,
+                files: self.files.clone(),
+                stats: Arc::clone(&self.stats),
+                committed: false,
             })
         });
         f(fork)
@@ -1081,6 +1118,7 @@ impl Txn {
             return Ok(());
         }
         let table_locks = self.side_savepoints.borrow_mut().pop();
+        self.end_stats_level(self.subtransaction_depth(), rollback);
         if rollback {
             // The copy, if any, was made inside the block: all of it is the block's.
             if let Some(mut fork) = side.take() {
@@ -1132,6 +1170,7 @@ impl Txn {
         self.uncommitted_enum_values = std::mem::take(&mut fork.uncommitted_enum_values);
         self.cache_resets.append(&mut fork.cache_resets);
         self.superuser_login = fork.superuser_login.take().or(self.superuser_login.take());
+        self.files = std::mem::take(&mut fork.files);
     }
 
     /// Adds `name` to [`Database::superuser_logins`] when this transaction commits.
@@ -1191,7 +1230,7 @@ impl Txn {
 
     /// `ALTER SEQUENCE ... RESTART [WITH at]`.
     pub fn restart_sequence(&mut self, seq: &SequenceDef, at: Option<i64>) {
-        self.settle();
+        self.new_filenode(seq.oid);
         let prev = self.db.restart_sequence(seq, at);
         self.seq_undo.entries.push((seq.oid, prev));
     }
@@ -1200,7 +1239,7 @@ impl Txn {
     /// sequence goes on from where it is, even a never-used one given another start. A rollback
     /// takes back the values drawn since. `relog`: an option that sets `log_cnt` to 0 was given.
     pub fn alter_sequence(&mut self, seq: &SequenceDef, relog: bool) {
-        self.settle();
+        self.new_filenode(seq.oid);
         let prev = self.db.keep_sequence(seq, relog);
         self.seq_undo.entries.push((seq.oid, prev));
     }
@@ -1305,6 +1344,7 @@ impl Txn {
             tables,
             catalog_version: cur.catalog_version,
             later: self.base.later.clone(),
+            filenodes: self.base.filenodes.clone(),
         });
     }
 
@@ -1476,7 +1516,9 @@ impl Txn {
 
     /// True if this transaction has written anything (rows or DDL).
     pub fn has_writes(&self) -> bool {
-        self.catalog.is_some() || self.changes.values().any(|c| c.truncated || !c.inserted.is_empty() || !c.deleted.is_empty())
+        self.catalog.is_some()
+            || !self.files.nodes.is_empty()
+            || self.changes.values().any(|c| c.truncated || !c.inserted.is_empty() || !c.deleted.is_empty())
     }
 
     /// The rows of a table visible to this transaction, in row-id (heap) order.
@@ -1510,6 +1552,11 @@ impl Txn {
 
     /// [`Txn::insert`] with an id from [`Txn::reserve_row_id`].
     pub fn insert_as(&mut self, table: Oid, id: RowId, row: Row) {
+        self.count_rows(table, stats::RowCounts { inserted: 1, ..Default::default() });
+        self.store(table, id, row);
+    }
+
+    fn store(&mut self, table: Oid, id: RowId, row: Row) {
         self.settle();
         self.writes.insert(table);
         self.changes.entry(table).or_default().insert(id, row);
@@ -1519,6 +1566,13 @@ impl Txn {
     }
 
     pub fn delete(&mut self, table: Oid, id: RowId) {
+        if self.remove(table, id) {
+            self.count_rows(table, stats::RowCounts { deleted: 1, ..Default::default() });
+        }
+    }
+
+    /// Whether the row was there.
+    fn remove(&mut self, table: Oid, id: RowId) -> bool {
         self.settle();
         self.writes.insert(table);
         let ch = self.changes.entry(table).or_default();
@@ -1529,11 +1583,12 @@ impl Txn {
             self.claim_delete(table, id);
             Undo::Deleted(table, id, None)
         } else {
-            return;
+            return false;
         };
         if let Some(log) = &mut self.stmt_undo {
             log.push(undo);
         }
+        true
     }
 
     /// Replaces a row; the new version gets a fresh row id (moves to the end of the heap).
@@ -1545,8 +1600,9 @@ impl Txn {
 
     /// [`Txn::update`] whose new version gets id `new`, from [`Txn::reserve_row_id`].
     pub fn update_as(&mut self, table: Oid, id: RowId, new: RowId, row: Row) {
-        self.delete(table, id);
-        self.insert_as(table, new, row);
+        self.count_rows(table, stats::RowCounts { updated: 1, ..Default::default() });
+        self.remove(table, id);
+        self.store(table, new, row);
         self.db.locks.carry_row_locks(self.id, table, id, new);
     }
 
@@ -1600,6 +1656,7 @@ impl Txn {
 
     pub fn truncate(&mut self, table: Oid) {
         self.settle();
+        lock(&self.stats).truncated(table, self.subtransaction_depth());
         self.stmt_dirty = Dirty::Yes;
         let ch = self.changes.entry(table).or_default();
         ch.truncated = true;
@@ -1640,6 +1697,84 @@ impl Txn {
         self.settle();
         self.log_table(table);
         self.changes.entry(table).or_default().truncated = true;
+        self.log_file(table);
+        self.files.made.insert(table, self.subtransaction_depth());
+    }
+
+    /// Records the file of `relation`, before the statement gives it another.
+    fn log_file(&mut self, relation: Oid) {
+        if let Some(log) = &mut self.stmt_undo {
+            log.push(Undo::File(relation, self.files.nodes.get(&relation).copied(), self.files.made.get(&relation).copied()));
+        }
+    }
+
+    /// Gives a table, index or sequence that PostgreSQL stores anew another `relfilenode`.
+    pub fn new_filenode(&mut self, relation: Oid) {
+        self.settle();
+        self.log_file(relation);
+        let node = self.catalog().alloc_oid();
+        self.files.nodes.insert(relation, node);
+        self.files.made.insert(relation, self.subtransaction_depth());
+    }
+
+    /// Whether `TRUNCATE` empties the file of `relation` instead of making another: it was made since the
+    /// latest savepoint, so no rollback needs the rows.
+    pub fn truncates_in_place(&self, relation: Oid) -> bool {
+        self.files.made.get(&relation) == Some(&self.subtransaction_depth())
+    }
+
+    /// `pg_class.relfilenode` of a relation that has a file.
+    pub fn filenode(&self, relation: Oid) -> Oid {
+        self.files.nodes.get(&relation).or_else(|| self.base.filenodes.get(&relation)).copied().unwrap_or(relation)
+    }
+
+    fn count_rows(&self, table: Oid, rows: stats::RowCounts) {
+        lock(&self.stats).wrote(table, self.subtransaction_depth(), rows);
+    }
+
+    /// Counts a sequential scan of `table` that read `rows` rows.
+    pub fn count_seq_scan(&self, table: Oid, rows: usize) {
+        let read = i64::try_from(rows).unwrap_or(i64::MAX);
+        lock(&self.stats).scanned(table, stats::ScanCounts { scans: 1, read, fetched: 0 });
+    }
+
+    /// Counts a sequential scan of `table` by a statement that need not look at the rows here.
+    pub fn count_full_scan(&self, table: Oid) {
+        self.count_seq_scan(table, self.row_count(table));
+    }
+
+    /// Counts `scans` scans through `index` that fetched `rows` rows of `table`.
+    pub fn count_index_scans(&self, table: Oid, index: Oid, scans: usize, rows: usize) {
+        let count = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
+        let mut stats = lock(&self.stats);
+        stats.scanned(index, stats::ScanCounts { scans: count(scans), ..Default::default() });
+        stats.scanned(table, stats::ScanCounts { fetched: count(rows), ..Default::default() });
+    }
+
+    /// How many rows of `table` this transaction sees.
+    fn row_count(&self, table: Oid) -> usize {
+        let committed = self.base.tables.get(&table).map_or(0, |d| d.rows.len());
+        match self.read_changes().get(&table) {
+            Some(c) if c.truncated => c.inserted.len(),
+            Some(c) => committed.saturating_sub(c.deleted.len()) + c.inserted.len(),
+            None => committed,
+        }
+    }
+
+    /// What this transaction counted for a table or index so far.
+    pub fn xact_stats(&self, relation: Oid) -> (stats::ScanCounts, stats::RowCounts) {
+        lock(&self.stats).get(relation)
+    }
+
+    /// Tells the transaction the time, for the statistics it leaves (`last_seq_scan`).
+    pub fn set_now(&self, now: i64) {
+        lock(&self.stats).now = now;
+    }
+
+    /// The savepoints beyond the first `depth` ended.
+    fn end_stats_level(&self, depth: usize, rollback: bool) {
+        let mut stats = lock(&self.stats);
+        if rollback { stats.roll_back(depth) } else { stats.release(depth) }
     }
 
     pub fn savepoint(&mut self, name: &str) {
@@ -1656,6 +1791,7 @@ impl Txn {
             changes: self.changes.clone(),
             unchecked: self.unchecked.get(),
             seq_undo: self.seq_undo.entries.len(),
+            files: self.files.clone(),
         });
     }
 
@@ -1677,6 +1813,8 @@ impl Txn {
         self.catalog_base = sp.catalog_base;
         self.changes = sp.changes;
         self.unchecked.set(sp.unchecked);
+        self.files = sp.files;
+        self.end_stats_level(self.outer_savepoints + idx, true);
         self.seq_undo.undo_to(sp.seq_undo);
         self.savepoints.truncate(idx + 1);
         self.stmt_dirty = Dirty::Yes;
@@ -1693,6 +1831,9 @@ impl Txn {
         self.settle();
         let idx = self.find_savepoint(name)?;
         self.savepoints.truncate(idx);
+        let depth = self.subtransaction_depth();
+        self.files.made.values_mut().for_each(|made| *made = depth.min(*made));
+        self.end_stats_level(depth, false);
         Ok(())
     }
 
@@ -1709,6 +1850,7 @@ impl Txn {
         self.settle();
         let undo = std::mem::take(&mut self.seq_undo.entries);
         let result = self.commit_changes(check);
+        self.committed = result.is_ok();
         if result.is_err() {
             self.seq_undo.entries = undo;
         }
@@ -1768,12 +1910,21 @@ impl Txn {
         next.later.advance(replaced);
         if let Some(catalog) = self.catalog.take() {
             // Only tables of the committed catalog have rows here.
-            for oid in catalog.lost_relations(&next.catalog) {
-                next.tables.remove(&oid);
+            let mut lost: HashSet<Oid> = catalog.lost_relations(&next.catalog).into_iter().collect();
+            for oid in &lost {
+                next.tables.remove(oid);
+            }
+            if !lost.is_empty() {
+                let indexes: Vec<Oid> =
+                    lost.iter().filter_map(|t| next.catalog.table_by_oid(*t)).flat_map(|t| t.indexes.iter().map(|i| i.oid)).collect();
+                lost.extend(indexes);
+                next.filenodes.retain(|oid, _| !lost.contains(oid));
+                db.stats.forget(&lost);
             }
             next.catalog = Arc::new(catalog);
             next.catalog_version += 1;
         }
+        next.filenodes.extend(self.files.nodes.drain());
         for (oid, ch) in std::mem::take(&mut self.changes) {
             if next.catalog.table_by_oid(oid).is_none() {
                 continue;
@@ -2245,11 +2396,13 @@ impl Txn {
         self.stmt_dirty = Dirty::No;
         self.stmt_claims = self.claims.get_mut().len();
         lock(&self.undone).repeated.clear();
+        lock(&self.stats).record(Some(HashMap::new()));
     }
 
     /// Stops recording ([`Txn::begin_restartable`]).
     pub fn end_restartable(&mut self) {
         self.stmt_undo = None;
+        lock(&self.stats).record(None);
         let Undone { claims, repeated } = std::mem::take(&mut *lock(&self.undone));
         let left: HashSet<Claim> = claims.difference(&repeated).cloned().collect();
         if !left.is_empty() {
@@ -2271,6 +2424,7 @@ impl Txn {
             dirty: std::mem::take(&mut self.stmt_dirty),
             claims: std::mem::replace(&mut self.stmt_claims, self.claims.borrow().len()),
             repeated: lock(&self.undone).repeated.clone(),
+            stats: lock(&self.stats).record(restartable.then(HashMap::new)),
         }
     }
 
@@ -2297,6 +2451,7 @@ impl Txn {
         self.stmt_dirty = if clean { outer.dirty } else { Dirty::Yes };
         self.stmt_undo = outer.undo;
         self.stmt_claims = outer.claims;
+        lock(&self.stats).end_nested(outer.stats);
         if let (Some(log), Some(mut more)) = (&mut self.stmt_undo, inner) {
             log.append(&mut more);
         }
@@ -2340,8 +2495,19 @@ impl Txn {
         let claims = self.claims.get_mut();
         let mark = self.stmt_claims.min(claims.len());
         lock(&self.undone).claims.extend(claims[mark..].iter().cloned());
+        lock(&self.stats).undo();
         for u in log.into_iter().rev() {
             match u {
+                Undo::File(relation, node, made) => {
+                    match node {
+                        Some(node) => self.files.nodes.insert(relation, node),
+                        None => self.files.nodes.remove(&relation),
+                    };
+                    match made {
+                        Some(level) => self.files.made.insert(relation, level),
+                        None => self.files.made.remove(&relation),
+                    };
+                }
                 Undo::Inserted(t, id) => {
                     if let Some(ch) = self.changes.get_mut(&t) {
                         ch.remove_inserted(id);
@@ -2399,6 +2565,11 @@ impl Txn {
             }
             locks::Acquired::Granted { .. } => Ok(()),
         }
+    }
+
+    /// Whether this transaction holds a lock on `table`, in any mode.
+    pub fn has_lock_on(&self, table: Oid) -> bool {
+        self.db.locks.holds_table(self.id, table)
     }
 
     /// Takes the relation lock a statement implicitly takes at run time (`nextval`'s ROW
@@ -2518,6 +2689,8 @@ enum Undo {
     /// The changes to a table before the statement replaced them ([`Txn::log_table`]).
     Table(Oid, Option<Box<TableChanges>>),
     Inserted(Oid, RowId),
+    /// The `relfilenode` of a relation and its level ([`Files`]) before the statement gave it another.
+    File(Oid, Option<Oid>, Option<usize>),
     /// A deleted row id, with the row when the transaction had inserted it itself.
     Deleted(Oid, RowId, Option<Row>),
 }
@@ -2564,6 +2737,20 @@ pub enum LockWait {
     SkipLocked,
 }
 
+impl Txn {
+    /// Adds what the transaction counted to the database's statistics.
+    fn end_stats(&self) {
+        let mut ended = lock(&self.stats);
+        if ended.is_empty() {
+            return;
+        }
+        // Not a snapshot: a commit copies a state that is shared.
+        let state = self.db.state.read().unwrap_or_else(PoisonError::into_inner);
+        let exists = |oid| state.catalog.table_by_oid(oid).is_some() || state.catalog.index_by_oid(oid).is_some();
+        self.db.stats.add(&mut ended, self.committed, exists);
+    }
+}
+
 impl Drop for Txn {
     fn drop(&mut self) {
         // An unsettled copy's sequence undo runs first: it holds the later states.
@@ -2571,6 +2758,7 @@ impl Drop for Txn {
         if self.forked {
             return;
         }
+        self.end_stats();
         self.db.locks.release_all(self.id, self.pid, &self.db.waits);
         if self.isolation == Isolation::Serializable {
             let mut ssi = lock(&self.db.ssi);
