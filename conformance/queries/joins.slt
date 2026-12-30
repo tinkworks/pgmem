@@ -198,6 +198,51 @@ SELECT * FROM l JOIN r USING (nope)
 statement error 42703 column "dept_id" specified in USING clause does not exist in right table
 SELECT * FROM emp JOIN dept USING (dept_id)
 
+# A name twice in USING; the names are looked up, in order, before the types are compared
+statement error 42701 column name "k" appears more than once in USING clause
+SELECT * FROM l JOIN r USING (k, k)
+
+statement error 42701 column name "k" appears more than once in USING clause
+SELECT * FROM l NATURAL JOIN r JOIN l l2 USING (k, v, k)
+
+statement error 42703 column "nope" specified in USING clause does not exist in left table
+SELECT * FROM l JOIN r USING (nope, nope)
+
+statement error 42701 column name "k" appears more than once in USING clause
+SELECT * FROM l JOIN (SELECT 'x'::text AS k) s USING (k, k)
+
+statement error 42703 column "nope" specified in USING clause does not exist in left table
+SELECT * FROM l JOIN (SELECT 'x'::text AS k) s USING (k, nope)
+
+# USING finds only the columns that * shows, not system columns
+statement error 42703 column "ctid" specified in USING clause does not exist in left table
+SELECT * FROM l JOIN r USING (ctid)
+
+statement error 42703 column "xmin" specified in USING clause does not exist in left table
+SELECT * FROM l JOIN r USING (xmin)
+
+statement error 42703 column "tableoid" specified in USING clause does not exist in left table
+SELECT * FROM l JOIN r USING (tableoid)
+
+statement error 42703 column "ctid" specified in USING clause does not exist in left table
+SELECT * FROM l JOIN r USING (k, ctid)
+
+statement error 42703 column "ctid" specified in USING clause does not exist in right table
+SELECT * FROM (SELECT 1 AS ctid) s JOIN r USING (ctid)
+
+query
+SELECT * FROM (SELECT 1 AS ctid) s JOIN (SELECT 1 AS ctid, 2 AS b) t USING (ctid)
+----
+ctid:int4 | b:int4
+1 | 2
+
+query
+SELECT * FROM l JOIN r USING (k) JOIN (SELECT 2 AS k, 5 AS z) s USING (k) ORDER BY v
+----
+k:int4 | v:text | w:text | z:int4
+2 | l2 | r2 | 5
+2 | l2b | r2 | 5
+
 # Self joins
 query
 SELECT e.name AS employee, m.name AS manager FROM emp e LEFT JOIN emp m ON e.manager_id = m.id ORDER BY e.id

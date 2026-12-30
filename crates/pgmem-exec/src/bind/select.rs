@@ -1012,11 +1012,18 @@ impl Binder<'_> {
             }
             _ => Vec::new(),
         };
-        // USING columns: (left index, right index, merged type).
+        // All names are looked up before any types are compared, as in `transformFromClauseItem`.
+        let mut found = Vec::new();
+        for (n, name) in using.iter().enumerate() {
+            if using[..n].contains(name) {
+                let message = format!("column name \"{name}\" appears more than once in USING clause");
+                return Err(SqlError::new(code::DUPLICATE_COLUMN, message));
+            }
+            found.push((common_col(&lscope, name, "left")?, common_col(&rscope, name, "right")?));
+        }
+        // USING columns: (left index, right index, left type, right type, merged type).
         let mut pairs = Vec::new();
-        for name in &using {
-            let li = common_col(&lscope, name, "left")?;
-            let ri = common_col(&rscope, name, "right")?;
+        for (li, ri) in found {
             let (lt, rt) = (lscope.cols[li].ty.clone(), rscope.cols[ri].ty.clone());
             self.note_read(&lscope.cols[li]);
             self.note_read(&rscope.cols[ri]);
@@ -1830,8 +1837,9 @@ fn sibling_reference(e: SqlError, left: &Scope) -> SqlError {
     }
 }
 
+/// The column `name` among those that `*` shows, which are all that `USING` can name: no system column.
 fn find_col(scope: &Scope, name: &str) -> Option<usize> {
-    scope.cols.iter().position(|c| !c.dropped && !c.hidden_unqualified && c.name == name)
+    scope.star.iter().copied().find(|i| scope.cols[*i].name == name)
 }
 
 /// The column `name` of one side of a `USING` or `NATURAL` join.
