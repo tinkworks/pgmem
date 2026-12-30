@@ -56,7 +56,6 @@ impl<K, V> Map<K, V> {
     }
 
     /// Whether the two are copies that nothing changed.
-    #[cfg(test)]
     pub fn shares_all(&self, other: &Map<K, V>) -> bool {
         Arc::ptr_eq(&self.chunks, &other.chunks)
     }

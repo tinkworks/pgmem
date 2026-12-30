@@ -1,0 +1,251 @@
+# Variables of a row type (`t%ROWTYPE`, `t`) and `record`s that a query, a loop or an assignment gives a row (#702).
+
+statement ok
+CREATE TABLE t (a int, b text); INSERT INTO t VALUES (1, 'x'); CREATE TABLE m (n numeric(5,2), v varchar(3)); CREATE TYPE ct AS (x numeric(5,2), y text)
+
+# %ROWTYPE keeps its fields after a query with other columns: by position, NULL for a missing one, no extra ones
+statement ok
+CREATE FUNCTION few() RETURNS t LANGUAGE plpgsql AS $$ DECLARE r t%ROWTYPE; BEGIN SELECT a INTO r FROM t; RETURN r; END $$
+
+statement ok
+CREATE FUNCTION few_none() RETURNS t LANGUAGE plpgsql AS $$ DECLARE r t%ROWTYPE; BEGIN SELECT a INTO r FROM t; SELECT a INTO r FROM t WHERE a = 2; RETURN r; END $$
+
+statement ok
+CREATE FUNCTION many() RETURNS t LANGUAGE plpgsql AS $$ DECLARE r t%ROWTYPE; BEGIN SELECT a, b, 3 INTO r FROM t; RETURN r; END $$
+
+statement ok
+CREATE FUNCTION names() RETURNS t LANGUAGE plpgsql AS $$ DECLARE r t%ROWTYPE; BEGIN SELECT a AS x, b AS y INTO r FROM t; r.b := r.b || r.a; RETURN r; END $$
+
+statement ok
+CREATE FUNCTION dyn() RETURNS t LANGUAGE plpgsql AS $$ DECLARE r t%ROWTYPE; BEGIN EXECUTE 'SELECT 5' INTO r; RETURN r; END $$
+
+query
+SELECT few(), few_none(), many(), names(), dyn()
+----
+few:t | few_none:t | many:t | names:t | dyn:t
+(1,) | (,) | (1,x) | (1,x1) | (5,)
+
+# Each value is cast to the type of its field, through its text if there is no cast
+statement ok
+CREATE FUNCTION casts() RETURNS t LANGUAGE plpgsql AS $$ DECLARE r t%ROWTYPE; BEGIN SELECT 7.6, 8 INTO r; RETURN r; END $$
+
+statement ok
+CREATE FUNCTION typmod() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r m%ROWTYPE; BEGIN SELECT 1.239, 'abc' INTO r; RETURN r::text; END $$
+
+statement ok
+CREATE FUNCTION by_text() RETURNS t LANGUAGE plpgsql AS $$ DECLARE r t%ROWTYPE; BEGIN SELECT '12'::json, 1 INTO r; RETURN r; END $$
+
+query
+SELECT casts(), typmod(), by_text()
+----
+casts:t | typmod:text | by_text:t
+(8,8) | (1.24,abc) | (12,1)
+
+statement error 22001 value too long for type character varying(3)
+DO $$ DECLARE r m%ROWTYPE; BEGIN SELECT 1, 'abcdef' INTO r; END $$
+
+statement error 22P02 invalid input syntax for type integer: "2020-01-02"
+DO $$ DECLARE r t%ROWTYPE; BEGIN SELECT DATE '2020-01-02' INTO r; END $$
+
+statement error 22P02 invalid input syntax for type integer: "2020-01-02"
+DO $$ DECLARE x int := DATE '2020-01-02'; BEGIN NULL; END $$
+
+# A column of the row type is not the row
+statement error 22P02 invalid input syntax for type integer: "(1,x)"
+DO $$ DECLARE r t%ROWTYPE; BEGIN SELECT t INTO r FROM t; END $$
+
+# An assignment converts the row too
+statement ok
+CREATE FUNCTION set_short() RETURNS t LANGUAGE plpgsql AS $$ DECLARE r t%ROWTYPE; BEGIN r := ROW(3); RETURN r; END $$
+
+statement ok
+CREATE FUNCTION set_long() RETURNS t LANGUAGE plpgsql AS $$ DECLARE r t; BEGIN r := ROW(3, 4, 5); RETURN r; END $$
+
+statement ok
+CREATE FUNCTION set_text() RETURNS t LANGUAGE plpgsql AS $$ DECLARE r t%ROWTYPE; BEGIN r := '(3,x)'; RETURN r; END $$
+
+statement ok
+CREATE FUNCTION set_default() RETURNS t LANGUAGE plpgsql AS $$ DECLARE r t := ROW('3'::text, 4); BEGIN r.b := r.b || r.a; RETURN r; END $$
+
+statement ok
+CREATE FUNCTION set_null() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r t; BEGIN r.a := 1; r := NULL; RETURN concat_ws(' ', r IS NOT DISTINCT FROM NULL, r.a IS NULL); END $$
+
+query
+SELECT set_short(), set_long(), set_text(), set_default(), set_null()
+----
+set_short:t | set_long:t | set_text:t | set_default:t | set_null:text
+(3,) | (3,4) | (3,x) | (3,43) | t t
+
+statement error 22P02 malformed record literal: "3"
+DO $$ DECLARE r t%ROWTYPE; BEGIN r := 3; END $$
+
+statement error 42804 cannot assign non-composite value to a record variable
+DO $$ DECLARE r t := '(3,4)'; BEGIN NULL; END $$
+
+statement error 22004 null value cannot be assigned to variable "r" declared NOT NULL
+DO $$ DECLARE r t NOT NULL := ROW(3, 4); BEGIN r := NULL; END $$
+
+# A FOR loop whose query finds no row gives its target NULLs
+statement ok
+CREATE FUNCTION loop_row() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r t%ROWTYPE; BEGIN r.a := 5; FOR r IN SELECT a FROM t WHERE a = 2 LOOP END LOOP; RETURN concat_ws(' ', r::text, found); END $$
+
+statement ok
+CREATE FUNCTION loop_dyn() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r t; BEGIN r.a := 5; FOR r IN EXECUTE 'SELECT a FROM t WHERE a = 2' LOOP END LOOP; RETURN concat_ws(' ', r::text, found); END $$
+
+statement ok
+CREATE FUNCTION loop_rec() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN SELECT 1 AS z INTO r; FOR r IN SELECT a, b, 1 AS c FROM t WHERE a = 2 LOOP END LOOP; RETURN concat_ws(' ', to_jsonb(r), found); END $$
+
+statement ok
+CREATE FUNCTION loop_scalars() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x int := 1; y text := 'q'; BEGIN FOR x, y IN SELECT a, b FROM t WHERE a = 2 LOOP END LOOP; RETURN concat_ws(' ', x IS NULL, y IS NULL, found); END $$
+
+statement ok
+CREATE FUNCTION loop_last() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r t%ROWTYPE; BEGIN FOR r IN SELECT a FROM t LOOP END LOOP; RETURN concat_ws(' ', r::text, found); END $$
+
+query
+SELECT loop_row(), loop_dyn(), loop_rec(), loop_scalars(), loop_last()
+----
+loop_row:text | loop_dyn:text | loop_rec:text | loop_scalars:text | loop_last:text
+(,) f | (,) f | {"a": null, "b": null, "c": null} f | t t f | (1,) t
+
+statement error 22004 null value cannot be assigned to variable "x" declared NOT NULL
+DO $$ DECLARE x int NOT NULL := 1; BEGIN FOR x IN SELECT a FROM t WHERE a = 2 LOOP END LOOP; END $$
+
+# A variable declared with the name of a composite type has its fields
+statement ok
+CREATE FUNCTION ct_into() RETURNS t LANGUAGE plpgsql AS $$ DECLARE r t; BEGIN SELECT * INTO r FROM t; RETURN r; END $$
+
+statement ok
+CREATE FUNCTION ct_none() RETURNS t LANGUAGE plpgsql AS $$ DECLARE r t; BEGIN SELECT * INTO r FROM t WHERE a = 2; RETURN r; END $$
+
+statement ok
+CREATE FUNCTION ct_never() RETURNS t LANGUAGE plpgsql AS $$ DECLARE r t; BEGIN RETURN r; END $$
+
+statement ok
+CREATE FUNCTION ct_field() RETURNS t LANGUAGE plpgsql AS $$ DECLARE r t; BEGIN r.a := 3; RETURN r; END $$
+
+statement ok
+CREATE FUNCTION ct_type() RETURNS ct LANGUAGE plpgsql AS $$ DECLARE r ct; BEGIN SELECT 1.239, 'y' INTO r; r.x := r.x + 1; RETURN r; END $$
+
+statement ok
+CREATE FUNCTION ct_ref() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r t; q r%TYPE; BEGIN SELECT * INTO q FROM t; RETURN q.b || q::text; END $$
+
+query
+SELECT ct_into(), ct_none(), ct_never(), ct_field(), ct_type(), ct_ref()
+----
+ct_into:t | ct_none:t | ct_never:t | ct_field:t | ct_type:ct | ct_ref:text
+(1,x) | (,) | NULL | (3,) | (2.24,y) | x(1,x)
+
+statement ok
+CREATE FUNCTION ct_loop() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r t; s text := ''; BEGIN FOR r IN SELECT * FROM t LOOP s := s || r.b || (r).a; END LOOP; RETURN s; END $$
+
+statement ok
+CREATE FUNCTION ct_each() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r t; s text := ''; BEGIN FOREACH r IN ARRAY ARRAY[ROW(1, 'p')::t, ROW(2, 'q')::t] LOOP s := s || r.b || r.a; END LOOP; RETURN s; END $$
+
+statement ok
+CREATE FUNCTION ct_json() RETURNS jsonb LANGUAGE plpgsql AS $$ DECLARE r t; BEGIN SELECT * INTO r FROM t; RETURN to_jsonb(r); END $$
+
+query
+SELECT ct_loop(), ct_each(), ct_json()
+----
+ct_loop:text | ct_each:text | ct_json:jsonb
+x1 | p1q2 | {"a": 1, "b": "x"}
+
+statement error 42703 record "r" has no field "nosuch"
+DO $$ DECLARE r t; BEGIN r.nosuch := 3; END $$
+
+# RETURN NEXT of a variable that holds no row, and the field names of a `record` result
+statement ok
+CREATE FUNCTION nexts() RETURNS SETOF t LANGUAGE plpgsql AS $$ DECLARE r t; q t%ROWTYPE; BEGIN RETURN NEXT r; RETURN NEXT q; SELECT * INTO r FROM t; RETURN NEXT r; END $$
+
+query
+SELECT * FROM nexts()
+----
+a:int4 | b:text
+NULL | NULL
+NULL | NULL
+1 | x
+
+statement ok
+CREATE FUNCTION named() RETURNS record LANGUAGE plpgsql AS $$ DECLARE r t; BEGIN SELECT * INTO r FROM t; RETURN r; END $$
+
+query
+SELECT to_jsonb(named())
+----
+to_jsonb:jsonb
+{"a": 1, "b": "x"}
+
+# The function changes the type itself: a table made again, before and after the declaration
+statement ok
+CREATE TABLE u (a int, b text); INSERT INTO u VALUES (1, 'x')
+
+statement ok
+CREATE FUNCTION again() RETURNS text LANGUAGE plpgsql AS $$ BEGIN DROP TABLE u; CREATE TABLE u (a int, b text); INSERT INTO u VALUES (2, 'y'); DECLARE r u%ROWTYPE; q u; s text; BEGIN SELECT * INTO r FROM u; s := concat_ws(' ', r.a, r); r.a := 1; SELECT * INTO q FROM u; q.b := 'z'; RETURN concat_ws(' ', s, r, q); END; END $$
+
+query
+SELECT again()
+----
+again:text
+2 (2,y) (1,y) (2,z)
+
+statement ok
+CREATE FUNCTION after() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r u%ROWTYPE; q u; BEGIN DROP TABLE u; CREATE TABLE u (a int, b text); INSERT INTO u VALUES (3, 'w'); SELECT * INTO r FROM u; SELECT 4, 'v' INTO q; RETURN concat_ws(' ', r, q); END $$
+
+query
+SELECT after()
+----
+after:text
+(3,w) (4,v)
+
+# A column added before the declaration, and after it
+statement ok
+CREATE FUNCTION added() RETURNS text LANGUAGE plpgsql AS $$ DECLARE s text; BEGIN ALTER TABLE u ADD c int DEFAULT 5; DECLARE r u%ROWTYPE; BEGIN SELECT * INTO r FROM u; s := r.c; r.c := 1; RETURN concat_ws(' ', s, r); END; END $$
+
+query
+SELECT added()
+----
+added:text
+5 (3,w,1)
+
+statement ok
+CREATE FUNCTION added_later() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r u%ROWTYPE; q u%ROWTYPE; BEGIN ALTER TABLE u ADD d int DEFAULT 6; SELECT * INTO r FROM u; q.d := 7; RETURN concat_ws(' ', r.d, r, q); END $$
+
+query
+SELECT added_later()
+----
+added_later:text
+6 (3,w,5,6) (,,,7)
+
+# The change is undone with the block that made it
+statement ok
+CREATE FUNCTION undone() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r u%ROWTYPE; s text; BEGIN BEGIN ALTER TABLE u DROP d; SELECT * INTO r FROM u; s := r::text; RAISE EXCEPTION '%', s; EXCEPTION WHEN raise_exception THEN s := SQLERRM; END; SELECT * INTO r FROM u; RETURN concat_ws(' ', s, r); END $$
+
+query
+SELECT undone()
+----
+undone:text
+(3,w,5) (3,w,5,6)
+
+statement ok
+DROP FUNCTION again, after, added, added_later, undone
+
+statement ok
+DROP TABLE u
+
+# NEW is a `record`: it takes the columns of the query
+statement ok
+CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN SELECT a AS q INTO NEW FROM t WHERE a = 2; RAISE EXCEPTION '%', to_jsonb(NEW); END $$; CREATE TRIGGER trg BEFORE INSERT ON m FOR EACH ROW EXECUTE FUNCTION trg()
+
+statement error P0001 {"q": null}
+INSERT INTO m VALUES (1, 'a')
+
+statement ok
+DROP TABLE m
+
+statement ok
+DROP FUNCTION few, few_none, many, names, dyn, casts, typmod, by_text, set_short, set_long, set_text, set_default, set_null, loop_row, loop_dyn, loop_rec, loop_scalars, loop_last, ct_into, ct_none, ct_never, ct_field, ct_type, ct_ref, ct_loop, ct_each, ct_json, nexts, named, trg
+
+statement ok
+DROP TYPE ct
+
+statement ok
+DROP TABLE t

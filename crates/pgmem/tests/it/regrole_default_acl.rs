@@ -408,6 +408,29 @@ fn a_name_that_only_connected_is_free_for_another_superuser() {
     admin.batch_execute("SET ROLE itr_boot").expect("set role");
 }
 
+/// A CREATE ROLE that a savepoint or an exception block undid does not count either, whatever else the
+/// transaction commits; one from before the savepoint does. On pgmem alone, as the test above.
+#[test]
+fn a_create_role_undone_by_a_savepoint_leaves_the_name_free() {
+    let db = TestDb::pgmem();
+    let mut c = db.connect();
+    c.batch_execute("CREATE ROLE itr_admin LOGIN SUPERUSER").expect("role");
+    let mut admin = login(&db, "itr_admin");
+    let undone = "BEGIN; SAVEPOINT s; CREATE ROLE itr_x; ROLLBACK TO s; CREATE TABLE itr_t1 (a int); COMMIT";
+    login(&db, "itr_app").batch_execute(undone).expect("savepoint");
+    admin.batch_execute("CREATE ROLE itr_app").expect("free after ROLLBACK TO");
+    let caught = "DO $$ BEGIN
+            BEGIN CREATE ROLE itr_x; RAISE EXCEPTION 'undo'; EXCEPTION WHEN raise_exception THEN NULL; END;
+            CREATE TABLE itr_t2 (a int);
+        END $$";
+    login(&db, "itr_app2").batch_execute(caught).expect("exception block");
+    admin.batch_execute("CREATE ROLE itr_app2").expect("free after an exception block");
+    let kept = "BEGIN; CREATE ROLE itr_y; SAVEPOINT s; CREATE ROLE itr_x; ROLLBACK TO s; COMMIT";
+    login(&db, "itr_boot").batch_execute(kept).expect("role before the savepoint");
+    let e = expect_code(admin.batch_execute("CREATE ROLE itr_boot"), "42710");
+    assert_eq!(message(&e), "role \"itr_boot\" already exists");
+}
+
 /// OWNER TO by another superuser than the one that created the object rewrites its ACL.
 #[test]
 fn another_superuser_changes_the_owner() {

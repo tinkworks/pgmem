@@ -977,6 +977,15 @@ impl Exec<'_, '_> {
         }
     }
 
+    /// Runs `f` with the transaction as the function's next statement finds it: with the changes that
+    /// functions of the calling statement made ([`Txn::with_side`]).
+    pub(crate) fn with_txn<R>(&self, f: impl FnOnce(&Txn) -> SqlResult<R>) -> SqlResult<R> {
+        match self {
+            Exec::Volatile(c) if c.txn.has_side() => c.txn.with_side(|txn| f(txn)),
+            _ => f(self.txn()),
+        }
+    }
+
     pub fn env(&self) -> &SessionEnv {
         match self {
             Exec::Read(c) | Exec::Volatile(c) => c.env,
