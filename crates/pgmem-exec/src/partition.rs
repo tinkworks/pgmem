@@ -2028,9 +2028,6 @@ pub(crate) fn recurses(
             let mut column = column.clone();
             // The parent's foreign key is copied once the column exists (`partition_fk`).
             column.constraints.retain(|c| !matches!(c.kind, ir::ColumnConstraintKind::References(_)));
-            for con in column.constraints.iter_mut().filter(|c| matches!(c.kind, ir::ColumnConstraintKind::Check(_))) {
-                con.name = new_checks.next();
-            }
             // A serial or identity column's sequence is the parent's.
             if let Some(added) = catalog.table_by_oid(parent.oid).and_then(|t| t.column(&column.name)) {
                 share_sequence(&mut column, added);

@@ -233,6 +233,14 @@ pub(crate) fn constraint_name_in_schema(catalog: &Catalog, schema: &str, name: &
     catalog.has_constraint_named(schema, name)
 }
 
+/// Postgres' `ChooseConstraintName` for a CHECK or a foreign key of `table`: a name that is not
+/// in `used` and that no constraint of the schema has.
+fn choose_constraint_name(catalog: &Catalog, table: &TableDef, columns: &[&str], label: &str, used: &[String]) -> String {
+    pgmem_catalog::choose_object_name(&table.name, columns, label, |n| {
+        !used.iter().any(|u| u == n) && !constraint_name_in_schema(catalog, &table.schema, n)
+    })
+}
+
 /// Postgres' `ChooseConstraintName(table, column, "not_null", schema, others)` for an
 /// auto-generated NOT NULL constraint name; `occupied` collects names already reserved in
 /// this statement and receives the chosen one.
@@ -895,7 +903,7 @@ pub fn add_constraint(
                 [only] => vec![only.as_str()],
                 _ => Vec::new(),
             };
-            let name = cname.unwrap_or_else(|| choose_name(catalog, &schema, &used, &tname, &only, "check"));
+            let name = cname.unwrap_or_else(|| choose_constraint_name(catalog, table, &only, "check", &used));
             taken.push(name.clone());
             let mut expr = e.clone();
             store_regclass_literals(catalog, &Type::Bool, &mut expr);
@@ -986,11 +994,7 @@ pub fn add_constraint(
                 ));
             }
             let names: Vec<&str> = columns.iter().map(String::as_str).collect();
-            let name = cname.unwrap_or_else(|| {
-                pgmem_catalog::choose_object_name(&tname, &names, "fkey", |n| {
-                    !used.iter().any(|u| u == n) && !constraint_name_in_schema(catalog, &schema, n)
-                })
-            });
+            let name = cname.unwrap_or_else(|| choose_constraint_name(catalog, table, &names, "fkey", &used));
             for (l, r) in local.iter().zip(&ref_cols) {
                 let (lt, rt) = (&table.columns[*l].ty, &parent.columns[*r].ty);
                 if !crate::funcs::key_comparable(lt, rt) {

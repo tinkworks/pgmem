@@ -14,6 +14,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- `ALTER TABLE ... ADD COLUMN ... CHECK` on a parent gives the tables that inherit from it the parent's constraint (#796), as in PostgreSQL: with its name, inherited, and counted once per parent. An unnamed one got a name of its own there and stayed when the parent's was dropped, and a child that had the column already got none. The `CHECK` can name a column that the same statement adds later. The automatic name of a `CHECK` is one that no constraint of the schema has.
 - `UPDATE view SET column = DEFAULT`, also in `ON CONFLICT DO UPDATE`, uses the default of the view's column (#781), as in PostgreSQL: that of its type if it is a domain with one, else NULL. It used the table's. `MERGE` into a view uses the domain's too, where it set NULL.
 - `INSERT INTO view ... ON CONFLICT ON CONSTRAINT name` fails with `42704`, `constraint "name" for table "view" does not exist` (#781), as in PostgreSQL: a view has no constraints. It used the table's.
 - `FOR UPDATE` / `SHARE OF t` applies the `UPDATE` policies of row-level security only to the first table called `t` (#787), whose rows it locks, as in PostgreSQL. `FROM (a t JOIN b USING (id)) k, c t` left out rows of `c` that the role may read but not update.
