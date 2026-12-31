@@ -14,6 +14,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- `INSERT`, `UPDATE`, `DELETE` and `MERGE` through a `security_invoker` view need the caller's privileges on what the view reads (#780), as in PostgreSQL: the same privilege on the columns written, and `SELECT` on every column the view uses when the statement reads the view. They checked the view's privileges only; now they fail with `42501`.
+- `repeat` fails with `54000`, `requested length too large`, when its result would be over 1 GB, as in PostgreSQL. It took the memory, which could end the process.
 - `CREATE TABLE AS` stores the length of a `CASE` or `COALESCE` in two more queries with `GROUP BY` (#757), as PostgreSQL 18 does. A NULL is no longer taken for a `GROUP BY` item that is a NULL of another type (`COALESCE(NULL, k) ... GROUP BY NULL::int, k`), and `COLLATE` drops the length only if the `GROUP BY` item is what is left of its operand. `GROUP BY k` over `JOIN ... USING (k)` with the new table failed with `42803`.
 - A `DEFAULT` in a `JSON_TABLE` column is evaluated (#653), as in PostgreSQL: `COLUMNS (a int PATH '$.a' DEFAULT 5 ON EMPTY)`. Any but `DEFAULT NULL` failed with `0A000` when a row needed it.
 - `INSERT ... ON CONFLICT DO UPDATE` that changes the partition key so that the row belongs in another partition fails with `0A000`, `invalid ON UPDATE specification` (#779), as in PostgreSQL. It stored the row in the partition of the old one, where partition pruning could miss it.

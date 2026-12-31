@@ -7,14 +7,14 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **24980 / 24980 records (100.0%)**.
+pgmem passes **25263 / 25263 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
 | catalog | 964 | 964 | 100.0% |
 | constraints | 543 | 543 | 100.0% |
 | ddl | 13517 | 13517 | 100.0% |
-| dml | 1529 | 1529 | 100.0% |
+| dml | 1812 | 1812 | 100.0% |
 | functions | 2012 | 2012 | 100.0% |
 | queries | 1992 | 1992 | 100.0% |
 | session | 2187 | 2187 | 100.0% |
@@ -177,6 +177,8 @@ pgmem passes **24980 / 24980 records (100.0%)**.
 | dml/insert_select_constants.slt | 15 | 15 | 100.0% |
 | dml/insert_select_untyped.slt | 114 | 114 | 100.0% |
 | dml/insert_values_constants.slt | 12 | 12 | 100.0% |
+| dml/invoker_view_write_columns.slt | 101 | 101 | 100.0% |
+| dml/invoker_view_writes.slt | 182 | 182 | 100.0% |
 | dml/keyed_lookups.slt | 37 | 37 | 100.0% |
 | dml/merge.slt | 92 | 92 | 100.0% |
 | dml/merge_source_constants.slt | 108 | 108 | 100.0% |
