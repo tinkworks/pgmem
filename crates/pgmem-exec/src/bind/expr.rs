@@ -845,7 +845,7 @@ impl Binder<'_> {
             ir::Expr::Unary { op, expr } => {
                 let (inner, t) = self.bind_expr(expr, ctx)?;
                 let r = self.resolve_prefix_operator(op, &t).map_err(|err| match is_located(&err) {
-                    true => super::keyed_about(err, ErrorRef::PrefixOperator(op.written()), e),
+                    true => super::at_part(err, "operator", e),
                     false => err,
                 })?;
                 let arg = coerce(self, inner, &t, &r.args[0], CoercionContext::Explicit)?;

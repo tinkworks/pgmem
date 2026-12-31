@@ -42,10 +42,10 @@ pub(crate) fn lower_expr(e: sq::Expr) -> SqlResult<Expr> {
         if matches!(out, Expr::Subquery(_) | Expr::Exists { .. } | Expr::ArraySubquery(_)) {
             note_ref(ErrorRef::Subquery(format!("{out:?}")), at);
         }
+        if prefix && matches!(out, Expr::Unary { .. }) {
+            crate::note_part("operator", &out, Some(at));
+        }
         if let Some(key) = pgmem_types::node_key(&out) {
-            if prefix && let Expr::Unary { op, .. } = &out {
-                note_ref(ErrorRef::Keyed(Box::new(ErrorRef::PrefixOperator(op.written())), key.clone()), at);
-            }
             crate::note_in_clauses(at, |clause| ErrorRef::InClause(clause, Box::new(ErrorRef::Expr(key.clone()))));
             note_ref(ErrorRef::Expr(key), at);
         }
@@ -72,6 +72,8 @@ fn keyword_operator(e: &sq::Expr) -> Option<sqlparser::tokenizer::Location> {
         E::IsDistinctFrom(_, right) | E::IsNotDistinctFrom(_, right) => before(right, &["IS"]),
         E::Collate { collation, .. } => crate::name_start(collation).and_then(crate::token_before),
         E::AtTimeZone { time_zone, .. } => before(time_zone, &["AT"]),
+        E::AnyOp { compare_op: sq::BinaryOperator::PGCustomBinaryOperator(_), right, .. }
+        | E::AllOp { compare_op: sq::BinaryOperator::PGCustomBinaryOperator(_), right, .. } => before(right, &["OPERATOR"]),
         E::AnyOp { right, .. } | E::AllOp { right, .. } => crate::token_before(before(right, &["ANY", "SOME", "ALL"])?),
         _ => None,
     }
@@ -368,6 +370,8 @@ fn lower_expr_node(e: sq::Expr) -> SqlResult<Expr> {
                         Expr::Column(parts)
                     }
                 }
+                // Nothing can be selected from `a OPERATOR(pg_catalog.=) ANY (b)`.
+                E::Function(f) if is_quantifier(&f) => return Err(subscripted_comparison(chain.peek())),
                 other => lower_expr(other)?,
             };
             for (i, access) in chain.enumerate() {
@@ -482,6 +486,21 @@ fn lower_value(v: sq::Value) -> SqlResult<Expr> {
     })
 }
 
+/// The syntax error of a subscript or a field, `first`, after `ANY (...)`.
+fn subscripted_comparison(first: Option<&sq::AccessExpr>) -> SqlError {
+    let (token, inner) = match first {
+        Some(sq::AccessExpr::Subscript(sq::Subscript::Index { index })) => ("[", Some(index)),
+        Some(sq::AccessExpr::Subscript(_)) => ("[", None),
+        _ => (".", None),
+    };
+    let e = SqlError::syntax(format!("syntax error at or near \"{token}\""));
+    let at = inner.and_then(|i| crate::token_before_failing(expr_start(i))).and_then(crate::position_in_parsed);
+    match at {
+        Some(at) => e.with_position(at),
+        None => e,
+    }
+}
+
 /// A part of an operator's name as sqlparser keeps it: the text of its token.
 fn name_part(written: &str) -> String {
     match written.strip_prefix('"').and_then(|p| p.strip_suffix('"')) {
@@ -504,6 +523,49 @@ fn quantified(e: &mut sq::Expr) -> Option<(sq::Expr, bool)> {
         sq::FunctionArg::Unnamed(sq::FunctionArgExpr::Expr(e)) if list.args.is_empty() => Some((e, all)),
         _ => None,
     }
+}
+
+/// Whether `f` is a marker call that [`quantified`] reads.
+fn is_quantifier(f: &sq::Function) -> bool {
+    let marker = |name: &str| name == crate::ANY_MARKER || name == crate::ALL_MARKER;
+    matches!(f.name.0.as_slice(), [sq::ObjectNamePart::Identifier(name)] if marker(&name.value))
+}
+
+/// The marker call of [`quantified`] that `right` starts with, when something is applied to it:
+/// `ANY (b)::text`, `ANY (b)::int + 1`.
+fn applied_quantifier(right: &mut sq::Expr) -> Option<&mut sq::Expr> {
+    let mut e = right;
+    let mut applied = false;
+    loop {
+        e = match e {
+            sq::Expr::Function(f) => {
+                return (applied && is_quantifier(f)).then_some(e);
+            }
+            sq::Expr::Cast { kind: sq::CastKind::DoubleColon, expr, .. } | sq::Expr::Collate { expr, .. } => expr,
+            sq::Expr::AtTimeZone { timestamp, .. } => timestamp,
+            sq::Expr::BinaryOp { left, .. } => left,
+            _ => return None,
+        };
+        applied = true;
+    }
+}
+
+/// `left op right` where `right` is something applied to `ANY (...)` or `ALL (...)`. PostgreSQL applies it to
+/// the whole comparison: `a OPERATOR(pg_catalog.=) ANY (b)::text` is `(a OPERATOR(pg_catalog.=) ANY (b))::text`.
+fn apply_to_comparison(left: Box<sq::Expr>, op: sq::BinaryOperator, mut right: Box<sq::Expr>) -> sq::Expr {
+    if matches!(op, sq::BinaryOperator::PGCustomBinaryOperator(_))
+        && let Some(marker) = applied_quantifier(&mut right)
+        && let Some((operand, all)) = quantified(marker)
+    {
+        let operand = Box::new(operand);
+        *marker = if all {
+            sq::Expr::AllOp { left, compare_op: op, right: operand }
+        } else {
+            sq::Expr::AnyOp { left, compare_op: op, right: operand, is_some: false }
+        };
+        return *right;
+    }
+    sq::Expr::BinaryOp { left, op, right }
 }
 
 pub(crate) fn binary_op_name(op: &sq::BinaryOperator) -> SqlResult<OperatorName> {
@@ -693,8 +755,14 @@ fn lower_chain(e: sq::Expr) -> SqlResult<Expr> {
     loop {
         match leaf {
             sq::Expr::BinaryOp { left, op, right } if !matches!(op, sq::BinaryOperator::Overlaps) => {
-                links.push((op, *right));
-                leaf = *left;
+                match apply_to_comparison(left, op, right) {
+                    // Never a marker again: its place has the comparison.
+                    sq::Expr::BinaryOp { left, op, right } => {
+                        links.push((op, *right));
+                        leaf = *left;
+                    }
+                    applied => leaf = applied,
+                }
             }
             other => {
                 leaf = other;

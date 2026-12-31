@@ -61,8 +61,6 @@ pub enum ErrorRef {
     Function(String),
     /// A binary operator by its Postgres name.
     Operator(String),
-    /// A prefix operator by its Postgres name.
-    PrefixOperator(String),
     /// A string literal by its value.
     Literal(String),
     /// A type name as written, parts joined with `.`.
@@ -121,7 +119,7 @@ impl ErrorRef {
     /// contexts of different types): resolving by name needs exactly one match.
     fn needs_unique(&self) -> bool {
         match self {
-            ErrorRef::Function(_) | ErrorRef::Operator(_) | ErrorRef::PrefixOperator(_) | ErrorRef::Literal(_) => true,
+            ErrorRef::Function(_) | ErrorRef::Operator(_) | ErrorRef::Literal(_) => true,
             ErrorRef::Column(_)
             | ErrorRef::Ungrouped(_)
             | ErrorRef::Target(_)

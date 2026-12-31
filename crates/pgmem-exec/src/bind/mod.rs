@@ -1478,15 +1478,6 @@ pub(crate) fn call_ref(call: &pgmem_ir::FunctionCall) -> Option<pgmem_types::Err
     Some(pgmem_types::ErrorRef::Keyed(Box::new(pgmem_types::ErrorRef::Function(call.written_name().to_string())), key))
 }
 
-/// `e` about the node `node`, one of possibly several in the statement that look alike as
-/// `subject` (see [`pgmem_types::ErrorRef::Keyed`]).
-pub(crate) fn keyed_about(e: SqlError, subject: pgmem_types::ErrorRef, node: &dyn std::fmt::Debug) -> SqlError {
-    match pgmem_types::node_key(node) {
-        Some(key) => e.about(pgmem_types::ErrorRef::Keyed(Box::new(subject), key)),
-        None => e.about(subject),
-    }
-}
-
 pub(crate) fn feature(what: &str) -> SqlError {
     SqlError::feature_not_supported(format!("{what} is not supported by pgmem"))
 }

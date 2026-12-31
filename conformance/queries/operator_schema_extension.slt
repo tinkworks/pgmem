@@ -86,3 +86,61 @@ SELECT * FROM v
 own:bool | builtin:bool
 t | f
 
+# The text of a stored comparison converts citext as the comparison does.
+statement ok
+CREATE VIEW arrays AS SELECT c OPERATOR(pg_catalog.=) ANY (ARRAY['AB'::s3.citext]) AS a, c OPERATOR(pg_catalog.<>) ALL (ARRAY['AB'::s3.citext]) AS b, c OPERATOR(pg_catalog.~~) ANY (ARRAY['A%']) AS c, b OPERATOR(pg_catalog.=) ANY (ARRAY[c]) AS d, c OPERATOR(pg_catalog.=) ANY ('{Ab}') AS e FROM t
+
+query
+SELECT pg_get_viewdef('arrays')
+----
+pg_get_viewdef:text
+ SELECT ((c)::text = ANY ((ARRAY['AB'::s3.citext])::text[])) AS a,\n    ((c)::text <> ALL ((ARRAY['AB'::s3.citext])::text[])) AS b,\n    ((c)::text ~~ ANY (ARRAY['A%'::text])) AS c,\n    (b = ANY ((ARRAY[c])::text[])) AS d,\n    ((c)::text = ANY ('{Ab}'::text[])) AS e\n   FROM t;
+
+query
+SELECT * FROM arrays
+----
+a:bool | b:bool | c:bool | d:bool | e:bool
+f | t | t | f | t
+
+statement ok
+CREATE VIEW subqueries AS SELECT c OPERATOR(pg_catalog.=) ANY (SELECT c FROM t) AS a, c OPERATOR(pg_catalog.<>) ALL (SELECT b FROM t) AS b, b OPERATOR(pg_catalog.=) ANY (SELECT c FROM t) AS c, c OPERATOR(pg_catalog.~) ANY (SELECT c FROM t) AS d FROM t
+
+query
+SELECT pg_get_viewdef('subqueries')
+----
+pg_get_viewdef:text
+ SELECT ((c)::text IN ( SELECT t_1.c\n           FROM t t_1)) AS a,\n    ((c)::text <> ALL ( SELECT t_1.b\n           FROM t t_1)) AS b,\n    (b IN ( SELECT t_1.c\n           FROM t t_1)) AS c,\n    ((c)::text ~ ANY ( SELECT t_1.c\n           FROM t t_1)) AS d\n   FROM t;
+
+query
+SELECT * FROM subqueries
+----
+a:bool | b:bool | c:bool | d:bool
+t | t | f | t
+
+statement ok
+CREATE VIEW rows AS SELECT (c, 1) OPERATOR(pg_catalog.=) (c, 1) AS a, (c, 1) OPERATOR(pg_catalog.<) ('AB', 1) AS b FROM t
+
+query
+SELECT pg_get_viewdef('rows')
+----
+pg_get_viewdef:text
+ SELECT (((c)::text = (c)::text) AND (1 = 1)) AS a,\n    (ROW((c)::text, 1) < ROW('AB'::text, 1)) AS b\n   FROM t;
+
+query
+SELECT * FROM rows
+----
+a:bool | b:bool
+t | f
+
+statement ok
+CREATE TABLE checked (c s3.citext CHECK (c OPERATOR(pg_catalog.=) ANY (ARRAY['AB'::s3.citext])))
+
+query
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'checked'::regclass
+----
+pg_get_constraintdef:text
+CHECK (((c)::text = ANY ((ARRAY['AB'::s3.citext])::text[])))
+
+statement error 23514 new row for relation "checked" violates check constraint "checked_c_check"
+INSERT INTO checked VALUES ('ab')
+

@@ -1136,6 +1136,12 @@ fn named_operator_and_time_zone_positions() {
         ("SELECT a ^OPERATOR(nosuch.=) ALL (SELECT 1) FROM no", "3F000"),
         ("SELECT ^OPERATOR(pg_catalog.-) b FROM no", "42883"),
         ("SELECT a + ^OPERATOR(nosuch.-) a FROM no", "3F000"),
+        ("SELECT ^OPERATOR(pg_catalog.-) 3 ::int::text", "42883"),
+        ("SELECT a, ^OPERATOR(pg_catalog.-) lower(b)::text::varchar FROM no", "42883"),
+        ("SELECT a ^OPERATOR(nosuch.=) ANY (ARRAY[1])::text FROM no", "3F000"),
+        ("SELECT a ^OPERATOR(s1.=) ALL (SELECT 1)::int + 1 FROM no", "42883"),
+        ("SELECT a OPERATOR(pg_catalog.=) ANY (ARRAY[1]) ^* 2 FROM no", "42883"),
+        ("SELECT a OPERATOR(pg_catalog.=) ANY (ARRAY[1])^[1] FROM no", "42601"),
         ("SELECT ts ^AT TIME ZONE a FROM no", "42883"),
         ("SELECT ts ^AT TIME ZONE 1 AT TIME ZONE 2 FROM no", "42883"),
     ] {
