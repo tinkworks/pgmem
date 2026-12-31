@@ -646,3 +646,250 @@ NULL | {abc} | {1.3,NULL} | {1.3} | NULL | {2.3}
 
 statement error 22001 value too long for type character varying(3)
 SELECT JSON_QUERY('["abcdef"]', '$' RETURNING jshort ERROR ON ERROR)
+
+# A DEFAULT is a constant, a function call or an operator, by the node that analysis gives: a conversion is as its
+# argument is, unless it calls a function.
+statement ok
+CREATE TABLE jdeft (x int, s text)
+
+statement ok
+INSERT INTO jdeft VALUES (1, 'a')
+
+statement ok
+CREATE DOMAIN jshortv AS varchar(3)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT COALESCE(1, 2) ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT COALESCE(1, 2)::text ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT COALESCE(1, 2)::text::bigint ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT COALESCE(1, 2)::jposint ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT COALESCE('a', 'b')::varchar ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT COALESCE('a'::varchar(3), 'b'::varchar(3))::varchar(3) ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT COALESCE('a', 'b') COLLATE "C" ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT COALESCE(ARRAY[1], ARRAY[2])::text[] ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT GREATEST(1, 2) ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT NULLIF(1, 2) ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT CASE WHEN true THEN 1 END ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT (SELECT 5) ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT EXISTS (SELECT 1) ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT ARRAY[1, 2] ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT ARRAY[1, 2]::bigint[] ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT ARRAY[]::int[] ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT ('{1,2}'::int[])[1] ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT ROW(1, 2) ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT ('(1,a)'::jparts).p ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT NOT true ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT true AND false ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT 1 IS NULL ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT true IS TRUE ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT 1 IS DISTINCT FROM 2 ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT 1 BETWEEN 0 AND 2 ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT 1 IN (1, 2) ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT (1, 2) = (1, 2) ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT 1 = ANY ('{1}'::int[]) ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT CURRENT_DATE ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT CURRENT_USER ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT CURRENT_SCHEMA ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT JSON_OBJECT('a': 1) ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT JSON_SCALAR(1) ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT '1' IS JSON ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT JSON_VALUE('1', '$') ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT count(*) ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT row_number() OVER () ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT x ON EMPTY) FROM jdeft
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT s ON EMPTY) FROM jdeft
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT jdeft ON EMPTY) FROM jdeft
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT (SELECT x) ON EMPTY) FROM jdeft
+
+# The columns of its own query are refused also below; what only a subquery reads is not found.
+statement error 42804 DEFAULT expression must not contain column references
+SELECT JSON_VALUE('{}', '$.a' DEFAULT x + 1 ON EMPTY) FROM jdeft
+
+statement error 42804 DEFAULT expression must not contain column references
+SELECT JSON_VALUE('{}', '$.a' DEFAULT s || 'a' ON EMPTY) FROM jdeft
+
+statement error 42804 DEFAULT expression must not contain column references
+SELECT JSON_VALUE('{}', '$.a' DEFAULT max(x) + 1 ON EMPTY) FROM jdeft
+
+statement error 42804 DEFAULT expression must not return a set
+SELECT JSON_VALUE('{}', '$.a' DEFAULT generate_series(1, 2) ON EMPTY)
+
+query
+SELECT JSON_VALUE('{}', '$.a' DEFAULT 1 + (SELECT x) ON EMPTY), (SELECT JSON_VALUE('{}', '$.a' DEFAULT x + 1 ON EMPTY)) FROM jdeft
+----
+json_value:text | json_value:text
+2 | 2
+
+# It is refused also when no row needs it.
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{"a": 1}', '$.a' DEFAULT 7 ON EMPTY DEFAULT x ON ERROR) FROM jdeft
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_QUERY('{}', '$.a' DEFAULT COALESCE('1'::jsonb, '2') ON EMPTY)
+
+statement error 42804 DEFAULT expression must not contain column references
+SELECT JSON_QUERY('{}', '$.a' DEFAULT to_jsonb(x) ON ERROR) FROM jdeft
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT a FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a text DEFAULT COALESCE(1, 2) ON EMPTY)) j
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT a FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a text DEFAULT COALESCE(1, 2)::text ON EMPTY)) j
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT a FROM jdeft, JSON_TABLE('[{}]', '$[*]' COLUMNS (a text DEFAULT x ON EMPTY)) j
+
+statement error 42804 DEFAULT expression must not contain column references
+SELECT a FROM jdeft, JSON_TABLE('[{}]', '$[*]' COLUMNS (a text DEFAULT x + 1 ON EMPTY)) j
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT a FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a text DEFAULT (SELECT 5) ON EMPTY)) j
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT * FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (z int, NESTED PATH '$.b' COLUMNS (a int DEFAULT 1 ON EMPTY DEFAULT COALESCE(1, 2) ON ERROR)))
+
+query
+SELECT a FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a text DEFAULT COALESCE(1, 2)::bigint ON EMPTY)) j
+----
+a:text
+1
+
+query
+SELECT (SELECT a FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a int DEFAULT x + 1 ON EMPTY)) j) FROM jdeft
+----
+a:int4
+2
+
+# A conversion that calls a function is a call.
+query
+SELECT JSON_VALUE('{}', '$.a' DEFAULT COALESCE(1, 2)::bigint ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT COALESCE(1, 2)::bigint::text ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT COALESCE(1, 2)::bigint::jposint ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT COALESCE('a', 'b')::varchar(3) ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT COALESCE('a', 'b')::jshortv ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT COALESCE('a'::varchar(3), 'b'::varchar(3))::varchar(2) ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT COALESCE(1.5, 2)::numeric(5,2) ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT COALESCE(ARRAY[1], ARRAY[2])::bigint[] ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT COALESCE(ARRAY['a'], ARRAY['b'])::varchar(3)[] ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT CASE WHEN true THEN 1 END::bigint ON EMPTY)
+----
+json_value:text | json_value:text | json_value:text | json_value:text | json_value:text | json_value:text | json_value:text | json_value:text | json_value:text | json_value:text
+1 | 1 | 1 | a | a | a | 1.50 | {1} | {a} | 1
+
+query
+SELECT JSON_VALUE('{}', '$.a' DEFAULT - (-5) ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT interval '1 day' ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT '5'::jposint ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT '(1,a)'::jparts ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT 1 IN (1) ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT 1 NOT IN (1) ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT ROW(1) = ROW(1) ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT 1 = (SELECT 1) ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT 'a' NOT LIKE 'b' ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT substring('abc' FROM 1 FOR 2) ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT json_build_object('a', 1) ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT 1 + (SELECT 5) ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT count(*) + 1 ON EMPTY)
+----
+json_value:text | json_value:text | json_value:text | json_value:text | json_value:text | json_value:text | json_value:text | json_value:text | json_value:text | json_value:text | json_value:text | json_value:text | json_value:text
+5 | 1 day | 5 | (1,a) | false | false | false | false | false | ab | {"a" : 1} | 6 | 2
+
+# VALUE is no column, but no constant either.
+statement ok
+CREATE DOMAIN jvalue AS int CHECK (JSON_VALUE('{}', '$.a' RETURNING int DEFAULT VALUE + 1 ON EMPTY) > 3)
+
+query
+SELECT 5::jvalue
+----
+jvalue:int4
+5
+
+statement error 23514 value for domain jvalue violates check constraint "jvalue_check"
+SELECT 1::jvalue
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+CREATE DOMAIN jvalue2 AS int CHECK (JSON_VALUE('{}', '$.a' RETURNING int DEFAULT VALUE ON EMPTY) > 3)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+CREATE VIEW jrefusedv AS SELECT JSON_VALUE('{}', '$.a' DEFAULT x ON EMPTY) FROM jdeft
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+PREPARE jparam(int) AS SELECT JSON_VALUE('{}', '$.a' DEFAULT $1 ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+PREPARE jparam(int) AS SELECT JSON_VALUE('{}', '$.a' DEFAULT $1::text ON EMPTY)
+
+statement ok
+PREPARE jparam(int) AS SELECT JSON_VALUE('{}', '$.a' DEFAULT $1 + 1 ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT $1::bigint ON EMPTY)
+
+query
+EXECUTE jparam(4)
+----
+json_value:text | json_value:text
+5 | 4
+
+# A PL/pgSQL variable is a parameter.
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+DO $$ DECLARE v int := 3; BEGIN PERFORM JSON_VALUE('{}', '$.a' DEFAULT v ON EMPTY); END $$
+
+statement ok
+DO $$ DECLARE v int := 3; BEGIN PERFORM JSON_VALUE('{}', '$.a' DEFAULT v + 1 ON EMPTY); END $$

@@ -33,6 +33,7 @@ use pgmem_catalog::{
 };
 use pgmem_ir as ir;
 use pgmem_types::{SqlResult, Type};
+pub(crate) use print::cast_method;
 pub use print::with_pretty;
 use print::{FunctionNames, Printer, expr_text, looks_like_function};
 use query::Query;

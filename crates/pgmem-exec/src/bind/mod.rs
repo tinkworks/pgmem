@@ -7,6 +7,7 @@ pub mod ddl;
 pub(crate) mod describe;
 pub mod dml;
 pub(crate) mod expr;
+pub(crate) mod json_default;
 pub(crate) mod keys;
 pub(crate) mod like;
 
@@ -22,6 +23,7 @@ pub(crate) mod select;
 pub(crate) mod sublink;
 mod view_row;
 
+pub(crate) use ddl::bind_new_type;
 pub(crate) use ddl::stored_column_types;
 pub use ddl::{bind_alter_table, bind_create_index, bind_create_sequence, bind_create_table, bind_create_view};
 pub(crate) use dml::returning_aliases;
@@ -289,6 +291,8 @@ pub enum Clause {
     FromFunction,
     Returning,
     Check,
+    /// The CHECK expression of a domain: `VALUE` is no column.
+    DomainCheck,
     Default,
     /// A row-level security policy's USING / WITH CHECK expression.
     Policy,
@@ -342,7 +346,7 @@ impl Clause {
             Clause::Values => "VALUES",
             Clause::FromFunction => "functions in FROM",
             Clause::Returning => "RETURNING",
-            Clause::Check => "check constraints",
+            Clause::Check | Clause::DomainCheck => "check constraints",
             Clause::Default => "DEFAULT expressions",
             Clause::Policy => "policy expressions",
             Clause::ExecuteParam => "EXECUTE parameters",
@@ -610,6 +614,8 @@ pub struct Binder<'a> {
     last_collation: Cell<collate::Collation>,
     /// The type modifier and source column of the expression bound last.
     described: Cell<describe::Described>,
+    /// Whether the expression bound last can be the `DEFAULT` of an SQL/JSON clause.
+    json_default: Cell<bool>,
     /// The same of each item of the `ROW(...)` bound last.
     row_items: RefCell<Vec<describe::Described>>,
     /// The FROM item that the name bound last stands for the row of, when the row has a type of its own.
@@ -735,6 +741,7 @@ impl<'a> Binder<'a> {
             last_collation: Cell::new(collate::Collation::None),
             read_simplified: Cell::new(false),
             described: Cell::default(),
+            json_default: Cell::default(),
             row_items: RefCell::default(),
             item_row: RefCell::default(),
             constant_types: None,
@@ -866,16 +873,13 @@ impl<'a> Binder<'a> {
         }
     }
 
-    /// Locks a table with its indexes and partitions, as the planner opens them.
-    pub fn lock_table_and_indexes(&self, table: &pgmem_catalog::TableDef, mode: pgmem_storage::locks::TableLockMode) -> SqlResult<()> {
-        self.lock_table_pruned(table, mode, None)
-    }
-
-    /// As [`Binder::lock_table_and_indexes`], leaving out the partitions the `hint` rules out.
+    /// Locks a table with its indexes and, without `only`, its partitions, as the planner opens them,
+    /// leaving out the partitions the `hint` rules out.
     pub(crate) fn lock_table_pruned(
         &self,
         table: &pgmem_catalog::TableDef,
         mode: pgmem_storage::locks::TableLockMode,
+        only: bool,
         hint: Option<&crate::partition_prune::PruneHint>,
     ) -> SqlResult<()> {
         if self.locker.is_some() {
@@ -884,7 +888,8 @@ impl<'a> Binder<'a> {
                 hint.map(|h| crate::partition_prune::reachable(self.catalog, table, h, &self.bound, &self.params.borrow())).transpose()?;
             // Off, the constants are folded as before (with their errors) and nothing is pruned.
             let reachable = reachable.filter(|_| self.pruning || hint.is_some_and(crate::partition_prune::PruneHint::is_removed));
-            crate::lock_levels::table_with_indexes(self.catalog, table, mode, reachable.as_deref(), &mut locks);
+            let reachable = if only { Some(&[][..]) } else { reachable.as_deref() };
+            crate::lock_levels::table_with_indexes(self.catalog, table, mode, reachable, &mut locks);
             for (oid, m) in locks {
                 self.lock(oid, m)?;
             }

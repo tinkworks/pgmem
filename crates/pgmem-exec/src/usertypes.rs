@@ -540,7 +540,8 @@ mod tests {
             ("CREATE VIEW v AS SELECT 1 AS a", false),
             ("ALTER TYPE mood ADD VALUE 'ok'", false),
             ("ALTER TABLE p ATTACH PARTITION c FOR VALUES IN (1)", false),
-            ("ALTER TABLE t DROP b; ALTER TABLE t INHERIT h", false),
+            ("ALTER TABLE t DROP b", false),
+            ("ALTER TABLE t INHERIT h", false),
             ("DROP TABLE t", false),
         ] {
             let types = registry(&c, &none);

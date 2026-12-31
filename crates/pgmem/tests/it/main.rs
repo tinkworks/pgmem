@@ -99,6 +99,7 @@ mod generate_series;
 mod generated_columns;
 mod group_by;
 mod index_access_method;
+mod index_entries;
 mod index_error_detail;
 mod index_noop;
 mod inheritance;

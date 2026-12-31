@@ -1,0 +1,90 @@
+# ALTER COLUMN TYPE on a parent whose grandchild also inherits the column from a parent outside the
+# tree. PostgreSQL finds that while it prepares the statement: after the errors in the action itself,
+# before those of dependent objects, defaults and rows.
+
+statement ok
+CREATE TABLE aop_p (a int, t text, n int DEFAULT 1, g int GENERATED ALWAYS AS (n * 2) STORED, v int GENERATED ALWAYS AS (n * 2) VIRTUAL, d text DEFAULT 'x' || 'y')
+
+statement ok
+CREATE TABLE aop_m () INHERITS (aop_p)
+
+statement ok
+CREATE TABLE aop_q (a int, t text, n int, g int GENERATED ALWAYS AS (n * 2) STORED, v int GENERATED ALWAYS AS (n * 2) VIRTUAL, d text)
+
+statement ok
+CREATE TABLE aop_x () INHERITS (aop_m, aop_q)
+
+statement ok
+CREATE VIEW aop_v AS SELECT a FROM aop_p
+
+statement ok
+INSERT INTO aop_p (a, t) VALUES (1, 'no')
+
+# A view uses the column.
+statement error 42P16 cannot alter inherited column "a" of relation "aop_x"
+ALTER TABLE aop_p ALTER COLUMN a TYPE bigint
+
+# A row of the parent doesn't convert.
+statement error 42P16 cannot alter inherited column "t" of relation "aop_x"
+ALTER TABLE aop_p ALTER COLUMN t TYPE int USING t::int
+
+# The default doesn't convert.
+statement error 42P16 cannot alter inherited column "d" of relation "aop_x"
+ALTER TABLE aop_p ALTER COLUMN d TYPE int USING 1
+
+# The generation expression doesn't convert.
+statement error 42P16 cannot alter inherited column "v" of relation "aop_x"
+ALTER TABLE aop_p ALTER COLUMN v TYPE date
+
+# Errors in the action itself come first.
+statement error 42703 column "nosuch" does not exist
+ALTER TABLE aop_p ALTER COLUMN a TYPE bigint USING nosuch
+
+statement error 42804 result of USING clause for column "a" cannot be cast automatically to type bigint
+ALTER TABLE aop_p ALTER COLUMN a TYPE bigint USING true
+
+statement error 0A000 cannot use subquery in transform expression
+ALTER TABLE aop_p ALTER COLUMN a TYPE bigint USING (SELECT 1)
+
+statement error 42704 type "nosuch" does not exist
+ALTER TABLE aop_p ALTER COLUMN a TYPE nosuch
+
+statement error 42804 collations are not supported by type bigint
+ALTER TABLE aop_p ALTER COLUMN a TYPE bigint COLLATE "C"
+
+statement error 42804 column "t" cannot be cast automatically to type integer
+ALTER TABLE aop_p ALTER COLUMN t TYPE int
+
+statement error 42804 column "g" cannot be cast automatically to type date
+ALTER TABLE aop_p ALTER COLUMN g TYPE date
+
+statement error 42611 cannot specify USING when altering type of generated column
+ALTER TABLE aop_p ALTER COLUMN g TYPE bigint USING 1
+
+statement error 42703 column "nosuch" of relation "aop_p" does not exist
+ALTER TABLE aop_p ALTER COLUMN nosuch TYPE bigint
+
+# Without the outside parent, the later errors are reported.
+statement ok
+DROP TABLE aop_x
+
+statement error 0A000 cannot alter type of a column used by a view or rule
+ALTER TABLE aop_p ALTER COLUMN a TYPE bigint
+
+statement error 22P02 invalid input syntax for type integer: "no"
+ALTER TABLE aop_p ALTER COLUMN t TYPE int USING t::int
+
+statement error 42804 column "d" cannot be cast automatically to type integer
+ALTER TABLE aop_p ALTER COLUMN d TYPE int
+
+statement error 42804 generation expression for column "v" cannot be cast automatically to type date
+ALTER TABLE aop_p ALTER COLUMN v TYPE date
+
+statement error 42804 collations are not supported by type date
+ALTER TABLE aop_p ALTER COLUMN g TYPE date COLLATE "C"
+
+statement ok
+DROP VIEW aop_v
+
+statement ok
+DROP TABLE aop_m, aop_p, aop_q

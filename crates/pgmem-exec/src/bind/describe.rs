@@ -4,7 +4,7 @@
 use super::collate::Collation;
 use super::expr::{Bound, output_name};
 use super::select::{bare_name, map_children, ordinal};
-use super::{Binder, Clause, Ctx, Scope, ScopeCol};
+use super::{Binder, Clause, Ctx, Scope, ScopeCol, resolve_cast_type};
 use crate::plan::{Expr, OutCol, Rel};
 use pgmem_catalog::{ColumnDef, FunctionDef, Oid};
 use pgmem_ir as ir;
@@ -241,10 +241,17 @@ impl Described {
     }
 }
 
+/// The conversions of a NULL that is only cast, each to a type with a modifier: `NULL::int::numeric(8,2)` is an
+/// `int4`, then a `numeric`, then one of that precision. PostgreSQL's parser keeps them all, pgmem's binder only
+/// the NULL.
+type NullCasts = Vec<(Type, i32)>;
+
 /// An item of GROUP BY, bound.
 pub(crate) struct GroupItem {
     expr: Expr,
     ty: Type,
+    /// If it is a NULL, how it is converted.
+    casts: Option<NullCasts>,
     /// Tells one with a `COLLATE` clause from one without.
     collation: Collation,
     described: Described,
@@ -256,9 +263,15 @@ impl GroupItem {
         matches!(self.described.doubt, Doubt::Planner(_))
     }
 
-    /// Whether it is `e`, of type `ty`. A NULL is bound to the same constant whatever its type.
-    fn is(&self, e: &Expr, ty: &Type) -> bool {
-        self.expr == *e && (!matches!(e, Expr::Const(_)) || self.ty == *ty)
+    /// Whether it is `e`, of type `ty`, or if `e` is a NULL converted by `casts`, what that is before the last of
+    /// them. A NULL is bound to the same constant whatever its type.
+    fn is(&self, e: &Expr, ty: &Type, casts: Option<&NullCasts>) -> bool {
+        self.expr == *e
+            && match (e, &self.casts, casts) {
+                (Expr::Const(Value::Null), Some(item), Some(casts)) => casts.starts_with(item),
+                (Expr::Const(_), ..) => self.ty == *ty,
+                _ => true,
+            }
     }
 }
 
@@ -434,7 +447,8 @@ impl Binder<'_> {
             if let Ok(((expr, ty), collation)) = self.quietly(|| self.apart(|| self.bind_with_collation(e, &ctx))) {
                 // `GROUP BY NULL` is of a text.
                 let ty = if ty == Type::Unknown { Type::Text } else { ty };
-                items.push(GroupItem { expr, ty, collation, described: self.described.get() });
+                let casts = self.null_casts(e, &ty);
+                items.push(GroupItem { expr, ty, casts, collation, described: self.described.get() });
             }
         }
         *self.params.borrow_mut() = params;
@@ -460,9 +474,9 @@ impl Binder<'_> {
 
     /// `e` with a column in the place of each part that is a GROUP BY item of the query, if it reads its groups:
     /// PostgreSQL 18 doesn't fold such a part with the rest. In a subquery only columns stand for items.
-    /// `ty` is the type of `e`; None: `e` is the comparison that a `CASE` with an operand makes of it, which isn't
-    /// written.
-    fn read_groups(&self, e: &Expr, ty: Option<&Type>, ctx: &Ctx) -> Expr {
+    /// `written` is what was bound to `e`, its type, and the type it is converted to; None: `e` is the comparison
+    /// that a `CASE` with an operand makes of it, which isn't written.
+    fn read_groups(&self, e: &Expr, written: Option<(Option<&ir::Expr>, &Type, &Type)>, ctx: &Ctx) -> Expr {
         fn read(e: Expr, items: &[GroupItem]) -> SqlResult<Expr> {
             if items.iter().any(|item| item.expr == e) {
                 return Ok(Expr::Col(usize::MAX));
@@ -474,16 +488,51 @@ impl Binder<'_> {
         if !level.reads_groups.get() || items.is_empty() {
             return e.clone();
         }
-        let read = match ty {
-            Some(ty) if items.iter().any(|item| item.is(e, ty)) => return Expr::Col(usize::MAX),
-            _ => map_children(e.clone(), &mut |part| read(part, &items)),
-        };
+        if let Some((node, ty, to)) = written {
+            let casts = node.filter(|_| matches!(e, Expr::Const(Value::Null))).and_then(|node| self.null_casts(node, to));
+            if items.iter().any(|item| item.is(e, ty, casts.as_ref())) {
+                return Expr::Col(usize::MAX);
+            }
+        }
+        let read = map_children(e.clone(), &mut |part| read(part, &items));
         read.unwrap_or_else(|_| e.clone())
     }
 
-    /// What the planner does with the argument `e` of a `COALESCE`, of type `ty` before its conversion.
-    pub(super) fn argument_left(&self, e: &Expr, ty: &Type, ctx: &Ctx) -> Left {
-        match crate::fold::check_stored(&self.pull_up(&self.read_groups(e, Some(ty), ctx), ctx)) {
+    /// The conversions of `node` if it is a NULL that is only cast, up to the implicit one to `to`.
+    fn null_casts(&self, node: &ir::Expr, to: &Type) -> Option<NullCasts> {
+        fn convert(casts: &mut NullCasts, ty: Type, typmod: i32) {
+            // A length or precision is a conversion of its own, after that to the type.
+            if casts.last().is_none_or(|(last, _)| *last != ty) {
+                casts.push((ty.clone(), -1));
+            }
+            if casts.last().is_some_and(|(_, last)| *last != typmod) {
+                casts.push((ty, typmod));
+            }
+        }
+        let mut written = Vec::new();
+        let mut node = node;
+        while let ir::Expr::Cast { expr, ty } = node {
+            written.push(ty);
+            node = expr;
+        }
+        if !matches!(node, ir::Expr::Literal(ir::Literal::Null)) {
+            return None;
+        }
+        let mut casts = Vec::new();
+        for ty in written.into_iter().rev() {
+            let (ty, typmod) = resolve_cast_type(self.catalog, ty).ok()?;
+            convert(&mut casts, ty, typmod);
+        }
+        if casts.last().is_none_or(|(last, _)| last != to) {
+            convert(&mut casts, to.clone(), -1);
+        }
+        Some(casts)
+    }
+
+    /// What the planner does with the argument `e` of a `COALESCE`, which `node` of type `ty` was bound and
+    /// converted to; `to` is the type of the `COALESCE`. No `node`: it is an element of a `VARIADIC` array.
+    pub(super) fn argument_left(&self, e: &Expr, node: Option<&ir::Expr>, ty: &Type, to: &Type, ctx: &Ctx) -> Left {
+        match crate::fold::check_stored(&self.pull_up(&self.read_groups(e, Some((node, ty, to)), ctx), ctx)) {
             Ok(Expr::Const(Value::Null)) => Left::Out,
             Ok(Expr::Const(_)) => Left::Last,
             Ok(e) if self.may_be_constant(&e) => Left::Unknown,
@@ -491,10 +540,11 @@ impl Binder<'_> {
         }
     }
 
-    /// What the planner does with the result of a `CASE` for the condition `e`, or for `e`, its operand `compared`
-    /// to a value.
-    pub(super) fn result_left(&self, e: &Expr, compared: bool, ctx: &Ctx) -> Left {
-        match crate::fold::check_stored(&self.pull_up(&self.read_groups(e, (!compared).then_some(&Type::Bool), ctx), ctx)) {
+    /// What the planner does with the result of a `CASE` for the condition `e`, which `node` was bound to, or
+    /// without a `node` for `e`, its operand compared to a value.
+    pub(super) fn result_left(&self, e: &Expr, node: Option<&ir::Expr>, ctx: &Ctx) -> Left {
+        let written = node.map(|node| (Some(node), &Type::Bool, &Type::Bool));
+        match crate::fold::check_stored(&self.pull_up(&self.read_groups(e, written, ctx), ctx)) {
             Ok(Expr::Const(Value::Bool(true))) => Left::Last,
             Ok(Expr::Const(_)) => Left::Out,
             Ok(e) if self.may_be_constant(&e) => Left::Unknown,

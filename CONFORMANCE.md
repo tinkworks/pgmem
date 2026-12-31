@@ -7,20 +7,20 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **26057 / 26057 records (100.0%)**.
+pgmem passes **26194 / 26194 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
 | catalog | 976 | 976 | 100.0% |
 | constraints | 646 | 646 | 100.0% |
-| ddl | 13589 | 13589 | 100.0% |
+| ddl | 13616 | 13616 | 100.0% |
 | dml | 1960 | 1960 | 100.0% |
-| functions | 2012 | 2012 | 100.0% |
+| functions | 2049 | 2049 | 100.0% |
 | queries | 2107 | 2107 | 100.0% |
 | session | 2225 | 2225 | 100.0% |
 | smoke | 7 | 7 | 100.0% |
 | transactions | 656 | 656 | 100.0% |
-| types | 1879 | 1879 | 100.0% |
+| types | 1952 | 1952 | 100.0% |
 
 ## By file
 
@@ -70,6 +70,7 @@ pgmem passes **26057 / 26057 records (100.0%)**.
 | ddl/alter_table_attrs.slt | 39 | 39 | 100.0% |
 | ddl/alter_table_combined.slt | 142 | 142 | 100.0% |
 | ddl/alter_type_foreign_key.slt | 49 | 49 | 100.0% |
+| ddl/alter_type_outside_parent.slt | 27 | 27 | 100.0% |
 | ddl/argument_defaults.slt | 21 | 21 | 100.0% |
 | ddl/attribute_readers.slt | 48 | 48 | 100.0% |
 | ddl/cast_domains_arrays.slt | 117 | 117 | 100.0% |
@@ -210,7 +211,7 @@ pgmem passes **26057 / 26057 records (100.0%)**.
 | dml/view_defaults.slt | 50 | 50 | 100.0% |
 | dml/view_upsert_hidden.slt | 77 | 77 | 100.0% |
 | dml/writable_cte.slt | 21 | 21 | 100.0% |
-| functions/arrays.slt | 60 | 60 | 100.0% |
+| functions/arrays.slt | 89 | 89 | 100.0% |
 | functions/call_output.slt | 31 | 31 | 100.0% |
 | functions/collation_for.slt | 40 | 40 | 100.0% |
 | functions/conditional_misc.slt | 49 | 49 | 100.0% |
@@ -225,7 +226,7 @@ pgmem passes **26057 / 26057 records (100.0%)**.
 | functions/math.slt | 62 | 62 | 100.0% |
 | functions/plpgsql_into_no_row.slt | 27 | 27 | 100.0% |
 | functions/plpgsql_return_query.slt | 52 | 52 | 100.0% |
-| functions/plpgsql_row_variables.slt | 115 | 115 | 100.0% |
+| functions/plpgsql_row_variables.slt | 123 | 123 | 100.0% |
 | functions/plpgsql_rows.slt | 183 | 183 | 100.0% |
 | functions/regex.slt | 34 | 34 | 100.0% |
 | functions/security_definer.slt | 46 | 46 | 100.0% |
@@ -341,7 +342,7 @@ pgmem passes **26057 / 26057 records (100.0%)**.
 | types/integers.slt | 36 | 36 | 100.0% |
 | types/interval_fields.slt | 22 | 22 | 100.0% |
 | types/json.slt | 34 | 34 | 100.0% |
-| types/json_returning_domain.slt | 154 | 154 | 100.0% |
+| types/json_returning_domain.slt | 227 | 227 | 100.0% |
 | types/jsonb_order.slt | 22 | 22 | 100.0% |
 | types/modifiers_on_input.slt | 35 | 35 | 100.0% |
 | types/numeric.slt | 27 | 27 | 100.0% |

@@ -986,6 +986,42 @@ fn a_using_column_from_a_case_on_a_subquery_s_constant_is_still_the_key() {
     }
 }
 
+/// A NULL is a GROUP BY item only if it is converted as the item is, whether the conversions are written or not
+/// (#818). PostgreSQL 18 leaves out any other NULL of a `COALESCE`.
+#[test]
+fn a_null_is_a_group_by_item_only_with_the_same_conversions() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE q (n numeric(10,2), k varchar(10), o varchar(5))").expect("setup");
+    for (value, item, ty) in [
+        ("COALESCE(NULL::int, n)", "NULL::int::numeric", "numeric"),
+        ("COALESCE(NULL::int::numeric, n)", "NULL::int::numeric", "numeric"),
+        ("COALESCE(NULL::int::int, n)", "NULL::int::numeric", "numeric"),
+        ("COALESCE(NULL::int::bigint, n)", "NULL::int::bigint::numeric", "numeric"),
+        ("COALESCE(NULL, n)", "NULL::numeric", "numeric"),
+        // The item is what is converted.
+        ("COALESCE(NULL::int, n)", "NULL::int", "numeric"),
+        ("COALESCE(NULL::int::numeric, n)", "NULL::int", "numeric"),
+        ("COALESCE(NULL::int::bigint, n)", "NULL::int", "numeric"),
+        ("COALESCE(NULL::numeric(5,1), n)", "NULL::numeric", "numeric"),
+        ("CASE WHEN NULL::int::bool THEN o ELSE k END", "NULL::int, k, o", "character varying"),
+        // Other conversions.
+        ("COALESCE(NULL::int, n)", "NULL::numeric", "numeric(10,2)"),
+        ("COALESCE(NULL::int, n)", "NULL::bigint::numeric", "numeric(10,2)"),
+        ("COALESCE(NULL::int, n)", "NULL::numeric::int", "numeric(10,2)"),
+        ("COALESCE(NULL, n)", "NULL::int::numeric", "numeric(10,2)"),
+        ("COALESCE(NULL::numeric, n)", "NULL::int::numeric", "numeric(10,2)"),
+        ("COALESCE(NULL::numeric, n)", "NULL::numeric(5,1)", "numeric(10,2)"),
+        ("COALESCE(NULL::int::bigint::numeric, n)", "NULL::int::numeric", "numeric(10,2)"),
+        ("COALESCE(NULL::varchar, k)", "NULL::text::varchar, k", "character varying(10)"),
+        ("CASE WHEN NULL::bool THEN o ELSE k END", "NULL::int::bool, k, o", "character varying(10)"),
+    ] {
+        let query = format!("SELECT {value} AS c FROM q GROUP BY {item}, n");
+        c.batch_execute(&format!("CREATE TABLE made AS {query}")).expect(&query);
+        assert_eq!(first_column_type(&mut c, "made"), ty, "{query}");
+        c.batch_execute("DROP TABLE made").expect("drop");
+    }
+}
+
 /// The planner folds a `CASE` whose condition is constant, and `CREATE TABLE AS` with data stores the length or
 /// precision of the result it leaves (#650).
 #[test]

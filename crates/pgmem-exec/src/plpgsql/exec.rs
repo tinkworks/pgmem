@@ -860,7 +860,14 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
                     Declared::Type(name) => Ok(Some(crate::bind::resolve_cast_type(txn.catalog(), name)?.0)),
                     Declared::Column => Ok(None),
                 })?;
-                let ty = if let Some(Type::Composite(oid)) = now { usertype::lookup(oid) } else { None };
+                let ty = match now {
+                    Some(Type::Composite(oid)) => usertype::lookup(oid),
+                    // PostgreSQL takes a domain over a composite type, which is not supported here.
+                    Some(ty) if !ty.base().is_composite() => {
+                        return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("type {} is not composite", ty.name())));
+                    }
+                    _ => None,
+                };
                 ty.ok_or_else(|| SqlError::new(code::UNDEFINED_OBJECT, format!("type with OID {oid} does not exist")))?
             }
         };

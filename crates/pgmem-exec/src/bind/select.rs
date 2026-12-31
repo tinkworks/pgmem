@@ -1166,11 +1166,16 @@ impl Binder<'_> {
         let own_level = Level::new(Scope::default());
         let fctx = if left.cols.is_empty() { ctx.from_item(&[&own_level]) } else { ctx.from_item(&[&left_level, &own_level]) }
             .with_clause(Clause::FromFunction);
-        let bound = super::expr::without_void_params(call.args.iter().map(|a| self.bind_expr(a, &fctx)).collect::<SqlResult<Vec<_>>>()?);
-        let types: Vec<Type> = bound.iter().map(|(_, t)| t.clone()).collect();
         // Another schema has only user functions, besides information_schema._pg_expandarray.
         let builtin = !matches!(call.name.0.as_slice(), [.., s, _] if s != "pg_catalog");
-        if builtin && let Some(kind) = crate::funcs::json::record_function(name) {
+        let record_function = crate::funcs::json::record_function(name).filter(|_| builtin);
+        let bound = match record_function {
+            Some(crate::funcs::json::RecordFn::JsonTable) => self.bind_json_table_args(&call.args, &fctx, !left.cols.is_empty())?,
+            _ => call.args.iter().map(|a| self.bind_expr(a, &fctx)).collect::<SqlResult<Vec<_>>>()?,
+        };
+        let bound = super::expr::without_void_params(bound);
+        let types: Vec<Type> = bound.iter().map(|(_, t)| t.clone()).collect();
+        if let Some(kind) = record_function {
             let correlated = !left.cols.is_empty() && own_level.correlated.get();
             let (rel, scope) = self.bind_json_record_scan(kind, name, bound, alias, ordinality)?;
             return Ok((rel, scope, correlated));
@@ -1535,7 +1540,7 @@ impl Binder<'_> {
             .with_hint("Use the REFRESH MATERIALIZED VIEW command.")),
             Some(Relation::Table(def)) => {
                 let mode = self.read_lock_mode(&qualifier);
-                self.lock_table_pruned(&def, mode, hint.as_ref())?;
+                self.lock_table_pruned(&def, mode, only, hint.as_ref())?;
                 if !only {
                     self.lock_inherit_children(&def, mode)?;
                 }

@@ -46,7 +46,21 @@ pub struct RowRules {
     pub generated: Vec<Option<Expr>>,
     pub checks: Vec<(String, Expr)>,
     pub uniques: Vec<UniqueCheck>,
+    /// The other indexes with expressions or a predicate, in the order of their creation.
+    pub computed: Vec<ComputedIndex>,
     pub exclusions: Vec<ExclusionCheck>,
+}
+
+/// An index that enforces nothing. Storing a row still computes its entry, which can fail.
+#[derive(Clone, Debug)]
+pub struct ComputedIndex {
+    /// How many of [`RowRules::uniques`] are older: a row goes into the indexes in the order of their creation.
+    pub after_uniques: usize,
+    pub exprs: Vec<Expr>,
+    pub predicate: Option<Expr>,
+    /// The columns an UPDATE must change to get an entry here. If it changes no indexed column of the table,
+    /// Postgres adds none (`heap_update`: HOT), and if only BRIN indexes have the changed ones, only to those.
+    pub entered_by: Vec<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -469,10 +483,25 @@ impl Binder<'_> {
         // `CheckNNConstraintFetch` sorts them by name, so the first failing one by name is reported.
         checks.sort_by(|(a, _), (b, _)| a.cmp(b));
         let mut uniques = Vec::new();
+        let mut computed = Vec::new();
         // An index that is not ready is not maintained, so it enforces nothing.
-        for idx in table.indexes.iter().filter(|i| i.unique && i.ready) {
+        for idx in table.indexes.iter().filter(|i| i.ready) {
+            // An exclusion constraint computes the entries of its own index.
+            let excludes = || table.constraints.iter().any(|c| c.name == idx.name && matches!(c.kind, ConstraintKind::Exclude { .. }));
+            if !idx.unique && (idx.exprs.is_empty() && idx.predicate.is_none() || excludes()) {
+                continue;
+            }
             let exprs = idx.exprs.iter().map(|e| Ok(crate::fold::stored(self.bind_expr(e, &row_ctx)?.0))).collect::<SqlResult<Vec<_>>>()?;
             let predicate = idx.predicate.as_ref().map(|p| self.bind_predicate(p, "WHERE", &row_ctx)).transpose()?.map(crate::fold::stored);
+            if !idx.unique {
+                computed.push(ComputedIndex {
+                    after_uniques: uniques.len(),
+                    exprs,
+                    predicate,
+                    entered_by: self.entered_by(table, idx, &row_ctx)?,
+                });
+                continue;
+            }
             uniques.push(UniqueCheck {
                 name: idx.name.clone(),
                 columns: idx.columns.clone(),
@@ -505,7 +534,26 @@ impl Binder<'_> {
             let predicate = predicate.as_ref().map(|p| self.bind_predicate(p, "WHERE", &row_ctx)).transpose()?;
             exclusions.push(ExclusionCheck { name: con.name.clone(), keys, ops, predicate, columns });
         }
-        Ok(RowRules { table: Arc::clone(table), defaults, generated, checks, uniques, exclusions })
+        Ok(RowRules { table: Arc::clone(table), defaults, generated, checks, uniques, computed, exclusions })
+    }
+
+    /// [`ComputedIndex::entered_by`] of `index`.
+    fn entered_by(&self, table: &TableDef, index: &pgmem_catalog::IndexDef, row_ctx: &Ctx) -> SqlResult<Vec<usize>> {
+        let summarizing = |i: &pgmem_catalog::IndexDef| i.method == "brin";
+        let mut slots = std::collections::BTreeSet::new();
+        for i in table.indexes.iter().filter(|i| summarizing(index) || !summarizing(i)) {
+            slots.extend(i.columns.iter().chain(&i.include));
+            // As they are stored: folding could drop a column.
+            let keys = i.exprs.iter().map(|e| Ok(self.bind_expr(e, row_ctx)?.0));
+            for e in keys.chain(i.predicate.iter().map(|p| self.bind_predicate(p, "WHERE", row_ctx))) {
+                e?.walk(&mut |x| {
+                    if let Expr::Col(slot) = x {
+                        slots.insert(*slot);
+                    }
+                });
+            }
+        }
+        Ok(slots.into_iter().collect())
     }
 
     /// The default of a column without its own DEFAULT whose type is a domain: the nearest
@@ -1405,7 +1453,7 @@ pub(crate) fn bind_update_on(b: &Binder, upd: &ir::Update, outer: &Ctx, child: O
         b.bound_params(),
         &b.params.borrow(),
     );
-    b.lock_table_pruned(&table, crate::lock_levels::ROW_EXCLUSIVE, hint.as_ref())?;
+    b.lock_table_pruned(&table, crate::lock_levels::ROW_EXCLUSIVE, upd.only, hint.as_ref())?;
     if !upd.only {
         b.lock_inherit_children(&table, crate::lock_levels::ROW_EXCLUSIVE)?;
     }
@@ -1488,7 +1536,7 @@ pub(crate) fn bind_delete_on(b: &Binder, del: &ir::Delete, outer: &Ctx, child: O
         b.bound_params(),
         &b.params.borrow(),
     );
-    b.lock_table_pruned(&table, crate::lock_levels::ROW_EXCLUSIVE, hint.as_ref())?;
+    b.lock_table_pruned(&table, crate::lock_levels::ROW_EXCLUSIVE, del.only, hint.as_ref())?;
     if !del.only {
         b.lock_inherit_children(&table, crate::lock_levels::ROW_EXCLUSIVE)?;
     }

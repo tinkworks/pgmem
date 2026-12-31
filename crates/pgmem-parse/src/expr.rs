@@ -418,7 +418,7 @@ fn lower_identifier(i: &sq::Ident) -> Expr {
             "default" => return Expr::Default,
             "current_timestamp" | "current_date" | "current_time" | "localtimestamp" | "localtime" | "current_user" | "session_user"
             | "current_role" | "user" | "current_catalog" | "current_schema" => {
-                return Expr::Function(Box::new(FunctionCall::new(&lower, Vec::new())));
+                return sql_syntax_call(&lower, Vec::new());
             }
             _ => {}
         }

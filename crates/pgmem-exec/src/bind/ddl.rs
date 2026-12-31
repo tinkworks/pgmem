@@ -1566,6 +1566,101 @@ fn check_no_other_default(column: &pgmem_catalog::ColumnDef, table: &str, set: b
     Ok(())
 }
 
+/// What `ALTER COLUMN ... TYPE` gives the column.
+pub(crate) struct NewColumnType {
+    slot: usize,
+    ty: Type,
+    typmod: i32,
+    collation: Option<pgmem_catalog::Oid>,
+}
+
+/// Whether only an explicit cast, if any, converts `from` to `to`.
+fn explicit_only(from: &Type, to: &Type) -> bool {
+    matches!(crate::cast::cast_context(from, to), None | Some(crate::cast::CoercionContext::Explicit))
+}
+
+fn no_generated_cast(what: &str, column: &str, ty: &Type) -> SqlError {
+    SqlError::datatype_mismatch(format!("{what}column \"{column}\" cannot be cast automatically to type {}", ty.name()))
+}
+
+/// Checks the column, type, collation and `USING` of `ALTER COLUMN ... TYPE`: what PostgreSQL does
+/// while it prepares the statement (`ATPrepAlterColumnType`), before it looks at the tables below.
+pub(crate) fn bind_new_type(
+    b: &Binder,
+    table: &TableDef,
+    column: &str,
+    ty: &ir::TypeName,
+    collation: Option<&ir::ObjectName>,
+    using: Option<&ir::Expr>,
+) -> SqlResult<NewColumnType> {
+    let tname = &table.name;
+    let slot = table.column_index(column).ok_or_else(|| SqlError::undefined_column(&format!("\"{column}\" of relation \"{tname}\"")))?;
+    if crate::column_drop::in_partition_key(b.catalog, table, slot) {
+        return Err(SqlError::new(
+            code::INVALID_TABLE_DEFINITION,
+            format!("cannot alter column \"{column}\" because it is part of the partition key of relation \"{tname}\""),
+        ));
+    }
+    let (t, typmod) = resolve_type_name(b.catalog, ty).map_err(|e| pseudo_type_column(column, ty, e))?;
+    if table.columns[slot].identity.is_some() && !matches!(t, Type::Int2 | Type::Int4 | Type::Int8) {
+        return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, "identity column type must be smallint, integer, or bigint"));
+    }
+    if table.columns[slot].generated.is_some() && using.is_some() {
+        return Err(SqlError::new(code::INVALID_COLUMN_DEFINITION, "cannot specify USING when altering type of generated column"));
+    }
+    let collation = match collation {
+        Some(c) => crate::collation::resolve_for_column(b.catalog, &t, c).map_err(|e| super::at_part(e, "collate", &(column, c)))?,
+        None => None,
+    };
+    // A stored column's values are converted; a virtual one has none, only its expression.
+    if table.columns[slot].generated.is_some()
+        && table.columns[slot].generated_kind != pgmem_ir::GeneratedKind::Virtual
+        && explicit_only(&table.columns[slot].ty, &t)
+    {
+        return Err(no_generated_cast("", column, &t));
+    }
+    let old = &table.columns[slot].ty;
+    if using.is_none() && table.columns[slot].generated.is_none() && explicit_only(old, &t) {
+        return Err(SqlError::datatype_mismatch(format!("column \"{column}\" cannot be cast automatically to type {}", t.name()))
+            .with_hint(format!("You might need to specify \"USING {column}::{}\".", t.name())));
+    }
+    // Postgres transforms and coerces the USING expression during parse analysis,
+    // even when the table has no rows. Subqueries are not allowed in transform
+    // expressions.
+    if let Some(u) = using {
+        let mut subquery: Option<String> = None;
+        u.walk(&mut |node| {
+            if subquery.is_none()
+                && (matches!(
+                    node,
+                    ir::Expr::Subquery(_) | ir::Expr::Exists { .. } | ir::Expr::InSubquery { .. } | ir::Expr::ArraySubquery(_)
+                ) || matches!(node, ir::Expr::AnyAll { right: ir::AnyAllRight::Subquery(_), .. }))
+            {
+                subquery = Some(format!("{node:?}"));
+            }
+        });
+        if let Some(key) = subquery {
+            return Err(
+                SqlError::feature_not_supported("cannot use subquery in transform expression").about(pgmem_types::ErrorRef::Subquery(key))
+            );
+        }
+        let level = Level::new(physical_scope(table, &table.name));
+        let ctx = Ctx::new(&level);
+        let (e, ut) = b.bind_expr(u, &ctx)?;
+        if crate::cast::cast_context(&ut, &t).is_none_or(|c| c > crate::cast::CoercionContext::Assignment)
+            && !crate::usercast::converts(b.catalog, &ut, &t, crate::cast::CoercionContext::Assignment)
+        {
+            return Err(SqlError::datatype_mismatch(format!(
+                "result of USING clause for column \"{column}\" cannot be cast automatically to type {}",
+                t.name()
+            ))
+            .with_hint("You might need to add an explicit cast."));
+        }
+        super::coerce_assignment(b, e, &ut, &t, typmod, column)?;
+    }
+    Ok(NewColumnType { slot, ty: t, typmod, collation })
+}
+
 pub fn bind_alter_table(
     b: &Binder,
     table: &TableDef,
@@ -1769,80 +1864,14 @@ pub fn bind_alter_table(
             Ok(AlterOutcome::Replace { def: Box::new(def), rename_from: None, sequences: vec![], validate: Validation::None })
         }
         ir::AlterTableAction::AlterType { column, ty, collation, using } => {
-            let slot = def.column_index(column).ok_or_else(|| not_found(column))?;
-            if crate::column_drop::in_partition_key(b.catalog, table, slot) {
-                return Err(SqlError::new(
-                    code::INVALID_TABLE_DEFINITION,
-                    format!("cannot alter column \"{column}\" because it is part of the partition key of relation \"{tname}\""),
-                ));
-            }
-            let (t, typmod) = resolve_type_name(b.catalog, ty).map_err(|e| pseudo_type_column(column, ty, e))?;
-            if def.columns[slot].identity.is_some() && !matches!(t, Type::Int2 | Type::Int4 | Type::Int8) {
-                return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, "identity column type must be smallint, integer, or bigint"));
-            }
-            if def.columns[slot].generated.is_some() && using.is_some() {
-                return Err(SqlError::new(code::INVALID_COLUMN_DEFINITION, "cannot specify USING when altering type of generated column"));
-            }
-            let explicit_only =
-                |from: &Type| matches!(crate::cast::cast_context(from, &t), None | Some(crate::cast::CoercionContext::Explicit));
+            let NewColumnType { slot, ty: t, typmod, collation } = bind_new_type(b, table, column, ty, collation.as_ref(), using.as_ref())?;
             if let Some(g) = &def.columns[slot].generated {
-                let no_cast = |what: &str| {
-                    SqlError::datatype_mismatch(format!("{what}column \"{column}\" cannot be cast automatically to type {}", t.name()))
-                };
-                // A stored column's values are converted; a virtual one has none, only its expression.
-                if def.columns[slot].generated_kind != pgmem_ir::GeneratedKind::Virtual && explicit_only(&def.columns[slot].ty) {
-                    return Err(no_cast(""));
-                }
                 let level = Level::new(physical_scope(&def, &def.name));
                 let ctx = Ctx::new(&level).with_clause(Clause::Check);
                 let (_, gty) = b.bind_expr(g, &ctx)?;
-                if explicit_only(&gty) {
-                    return Err(no_cast("generation expression for "));
+                if explicit_only(&gty, &t) {
+                    return Err(no_generated_cast("generation expression for ", column, &t));
                 }
-            }
-            let collation = match collation {
-                Some(c) => {
-                    crate::collation::resolve_for_column(b.catalog, &t, c).map_err(|e| super::at_part(e, "collate", &(column, c)))?
-                }
-                None => None,
-            };
-            let old = &def.columns[slot].ty;
-            if using.is_none() && explicit_only(old) {
-                return Err(SqlError::datatype_mismatch(format!("column \"{column}\" cannot be cast automatically to type {}", t.name()))
-                    .with_hint(format!("You might need to specify \"USING {column}::{}\".", t.name())));
-            }
-            // Postgres transforms and coerces the USING expression during parse analysis,
-            // even when the table has no rows. Subqueries are not allowed in transform
-            // expressions.
-            if let Some(u) = using {
-                let mut subquery: Option<String> = None;
-                u.walk(&mut |node| {
-                    if subquery.is_none()
-                        && (matches!(
-                            node,
-                            ir::Expr::Subquery(_) | ir::Expr::Exists { .. } | ir::Expr::InSubquery { .. } | ir::Expr::ArraySubquery(_)
-                        ) || matches!(node, ir::Expr::AnyAll { right: ir::AnyAllRight::Subquery(_), .. }))
-                    {
-                        subquery = Some(format!("{node:?}"));
-                    }
-                });
-                if let Some(key) = subquery {
-                    return Err(SqlError::feature_not_supported("cannot use subquery in transform expression")
-                        .about(pgmem_types::ErrorRef::Subquery(key)));
-                }
-                let level = Level::new(physical_scope(&def, &def.name));
-                let ctx = Ctx::new(&level);
-                let (e, ut) = b.bind_expr(u, &ctx)?;
-                if crate::cast::cast_context(&ut, &t).is_none_or(|c| c > crate::cast::CoercionContext::Assignment)
-                    && !crate::usercast::converts(b.catalog, &ut, &t, crate::cast::CoercionContext::Assignment)
-                {
-                    return Err(SqlError::datatype_mismatch(format!(
-                        "result of USING clause for column \"{column}\" cannot be cast automatically to type {}",
-                        t.name()
-                    ))
-                    .with_hint("You might need to add an explicit cast."));
-                }
-                super::coerce_assignment(b, e, &ut, &t, typmod, column)?;
             }
             convert_column_default(b, &mut def.columns[slot], &t)?;
             let old = def.clone();

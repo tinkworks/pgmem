@@ -76,9 +76,17 @@ impl<'a> Scan<'a> {
         }
     }
 
+    /// Whether this reads `ONLY` a partitioned table, which stores no rows itself.
+    fn is_empty(&self, catalog: &pgmem_catalog::Catalog) -> bool {
+        !self.inherit && catalog.is_partitioned(self.table)
+    }
+
     /// Every row the scan reads.
     pub(crate) fn all(&self, ctx: &EvalCtx) -> Vec<Row> {
         ctx.txn.note_read(self.table);
+        if self.is_empty(ctx.txn.catalog()) {
+            return Vec::new();
+        }
         // A partitioned table's rows are its leaf partitions' (each row's tableoid is its
         // partition's); an inheritance parent's are its own and its children's.
         let stored = crate::partition::scan(ctx.txn, self.table)
@@ -112,6 +120,9 @@ impl<'a> Scan<'a> {
     fn note_reads(&self, ctx: &EvalCtx) {
         let catalog = ctx.txn.catalog();
         ctx.txn.note_read(self.table);
+        if self.is_empty(catalog) {
+            return;
+        }
         if catalog.is_partitioned(self.table) {
             catalog.partition_leaves(self.table).iter().for_each(|t| ctx.txn.note_read(t.oid));
         } else if self.inherit {
@@ -152,6 +163,9 @@ impl<'a> Scan<'a> {
     fn lookup(&self, cols: &[usize], keys: &[Vec<Value>], ctx: &EvalCtx) -> Option<Vec<Stored>> {
         let txn = ctx.txn;
         let catalog = txn.catalog();
+        if self.is_empty(catalog) {
+            return Some(Vec::new());
+        }
         let root = catalog.table_by_oid(self.table)?;
         let slots: Vec<usize> = cols.iter().map(|c| self.slots.get(*c).copied()).collect::<Option<_>>()?;
         let partitioned = catalog.is_partitioned(self.table);

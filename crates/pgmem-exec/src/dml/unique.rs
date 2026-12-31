@@ -18,8 +18,8 @@
 
 use super::exclusion::Exclusions;
 use super::{Checks, deferrable, pad, unique_key, unique_violation};
-use crate::bind::dml::{ExclusionCheck, RowRules, UniqueCheck};
-use crate::eval::EvalCtx;
+use crate::bind::dml::{ComputedIndex, ExclusionCheck, RowRules, UniqueCheck};
+use crate::eval::{EvalCtx, eval, eval_pred};
 use crate::plan::Row;
 use pgmem_catalog::TableDef;
 use pgmem_storage::locks::{Claimed, KeyId};
@@ -108,6 +108,22 @@ fn key_values(u: &UniqueCheck, row: &Row) -> Vec<Value> {
     u.columns.iter().map(|c| row.get(*c).cloned().unwrap_or(Value::Null)).collect()
 }
 
+/// The indexes that enforce nothing in which storing `row`, which replaces `old` for an update, makes an entry.
+pub(super) fn entries_due<'a>(rules: &'a RowRules, old: Option<&'a Row>, row: &'a Row) -> impl Iterator<Item = &'a ComputedIndex> {
+    let entered = move |c: &&ComputedIndex| old.is_none_or(|old| c.entered_by.iter().any(|s| old.get(*s) != row.get(*s)));
+    rules.computed.iter().filter(entered)
+}
+
+/// Computes the entry of `row` in `index` and drops it: only its errors matter.
+pub(super) fn compute_entry(index: &ComputedIndex, row: &Row, ctx: &EvalCtx) -> SqlResult<()> {
+    if let Some(p) = &index.predicate
+        && !eval_pred(p, row, ctx)?
+    {
+        return Ok(());
+    }
+    index.exprs.iter().try_for_each(|e| eval(e, row, ctx).map(drop))
+}
+
 /// `rows`, padded, whose key in `u` is `k`.
 fn holding(u: &UniqueCheck, k: &[GroupKey], rows: Vec<(RowId, Row)>, table: &TableDef, ctx: &EvalCtx) -> SqlResult<Vec<(RowId, Row)>> {
     let mut out = Vec::new();
@@ -161,14 +177,21 @@ impl<'a> Inserter<'a> {
     /// Checks and claims the keys of `row`, which replaces the stored row `old` for an update,
     /// in the indexes checked at once, and in the exclusion constraints. Rows not added yet
     /// still hold their old keys, so `SET pos = pos + 1` fails on the transient duplicate as in
-    /// Postgres.
+    /// Postgres. The entries of the other indexes are computed in between, for their errors.
     pub fn add(&mut self, old: Option<(RowId, &Row)>, row: &Row, ctx: &EvalCtx) -> SqlResult<()> {
         if let Some((id, _)) = old {
             self.remove(id, ctx);
         }
         let table = &self.rules.table;
         let placed = std::mem::take(&mut self.placed);
-        for (i, u) in self.rules.uniques.iter().enumerate().filter(|(_, u)| !deferrable(self.rules, &u.name)) {
+        let mut computed = entries_due(self.rules, old.map(|(_, old)| old), row).peekable();
+        for (i, u) in self.rules.uniques.iter().enumerate() {
+            while let Some(c) = computed.next_if(|c| c.after_uniques <= i) {
+                compute_entry(c, row, ctx)?;
+            }
+            if deferrable(self.rules, &u.name) {
+                continue;
+            }
             let Some(k) = unique_key(u, row, ctx)? else { continue };
             // A key the row keeps is protected by its row lock.
             let kept = match old {
@@ -199,6 +222,7 @@ impl<'a> Inserter<'a> {
                 ctx.txn.start_over()?;
             }
         }
+        computed.try_for_each(|c| compute_entry(c, row, ctx))?;
         self.exclusions.add(old.map(|(_, old)| old), row, &self.replaced, ctx)
     }
 
