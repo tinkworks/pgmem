@@ -716,7 +716,9 @@ fn arbiters_for(
                     u.exprs.len() == keys.len() && u.exprs.iter().all(|e| keys.contains(e))
                 }
             };
-            let matches = |u: &&UniqueCheck| (u.predicate.is_none() || u.predicate == selection) && same_keys(u);
+            // One that is constant true (`WHERE true`, `WHERE 1 < 2`) is implied by any clause, or none.
+            let implied = |p: &Expr| matches!(p, Expr::Const(pgmem_types::Value::Bool(true))) || selection.as_ref() == Some(p);
+            let matches = |u: &&UniqueCheck| u.predicate.as_ref().is_none_or(implied) && same_keys(u);
             // An insert through a partitioned table infers there: a partition's own indexes, below none
             // of that table's, are no arbiters (`ExecInitPartitionInfo`).
             let root = b.partition_root(table);

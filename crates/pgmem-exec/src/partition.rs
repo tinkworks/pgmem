@@ -1688,6 +1688,7 @@ pub(crate) fn exec_update(
             match r {
                 Ok(r) => results.push(r),
                 Err(e) => {
+                    let e = if owner { earlier_move_error(e, txn, params, env, state) } else { e };
                     if owner {
                         *state.moved_rows.borrow_mut() = None;
                     }
@@ -1733,6 +1734,18 @@ pub(crate) fn postpone_foreign_keys(table: &Arc<TableDef>, rows: &[Row], state: 
         }
         _ => false,
     }
+}
+
+/// The error of an UPDATE whose scan of a partition failed with `e`: Postgres moves each row before it
+/// looks at the next, so a row that waited and cannot be moved failed first.
+fn earlier_move_error(e: SqlError, txn: &mut Txn, params: &[Value], env: &SessionEnv, state: &StatementState) -> SqlError {
+    // The statement runs again, or was told to end.
+    if [code::STATEMENT_RESTART, code::QUERY_CANCELED].contains(&e.code) {
+        return e;
+    }
+    txn.settle();
+    let waiting = state.moved_rows.borrow_mut().as_mut().map(|m| std::mem::take(&mut m.waiting)).unwrap_or_default();
+    waiting.into_iter().find_map(|row| move_row(row, txn, params, env, state).err()).unwrap_or(e)
 }
 
 /// Ends the UPDATE of one partition: moves the rows that waited for it and checks the foreign keys
