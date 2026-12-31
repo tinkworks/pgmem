@@ -84,6 +84,17 @@ impl PartialEq for SchemaAdded {
 
 impl Eq for SchemaAdded {}
 
+/// The OID of the user function a stored call means, once an overload added later could take the call
+/// over. It says nothing new about the call: calls that differ only here are equal.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FunctionPin(pub Option<u32>);
+
+impl PartialEq for FunctionPin {
+    fn eq(&self, _: &FunctionPin) -> bool {
+        true
+    }
+}
+
 /// A possibly schema-qualified name (`public.users` → `["public", "users"]`).
 #[derive(Clone, PartialEq, Eq, Hash, Default)]
 pub struct ObjectName(pub Vec<String>);
@@ -1114,7 +1125,7 @@ pub enum Leaf<'a> {
     /// The table a data-modifying statement writes, never a WITH query.
     Target(&'a mut ObjectName),
     /// The function a call names, and whether its schema was added to the name.
-    Function(&'a mut ObjectName, &'a mut SchemaAdded),
+    Function(&'a mut ObjectName, &'a mut SchemaAdded, &'a mut FunctionPin),
     /// A function in FROM, its alias and what a stored query calls its columns, before the leaves of the call.
     FromFunction(&'a FunctionCall, &'a mut Option<TableAlias>, &'a mut Option<ItemColumns>),
     /// The schema and table a column reference (`s.t.c`) or `s.t.*` is qualified with.
@@ -1309,6 +1320,7 @@ impl UnaryOp {
 pub struct FunctionCall {
     pub name: ObjectName,
     pub schema_added: SchemaAdded,
+    pub pin: FunctionPin,
     pub args: Vec<Expr>,
     /// `count(*)`.
     pub star: bool,
@@ -1347,7 +1359,8 @@ impl PartialEq for CallForm {
 
 impl std::fmt::Debug for FunctionCall {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let FunctionCall { name: _, schema_added: _, args, star, distinct, order_by, filter, over, within_group, variadic, form } = self;
+        let FunctionCall { name: _, schema_added: _, pin: _, args, star, distinct, order_by, filter, over, within_group, variadic, form } =
+            self;
         f.debug_struct("FunctionCall")
             .field("name", &self.written_name())
             .field("args", args)
@@ -1373,6 +1386,7 @@ impl FunctionCall {
         FunctionCall {
             name: ObjectName::simple(name),
             schema_added: SchemaAdded(false),
+            pin: FunctionPin(None),
             args,
             star: false,
             distinct: false,
@@ -2981,7 +2995,7 @@ impl Expr {
 
 impl FunctionCall {
     fn walk_leaves_mut(&mut self, f: &mut dyn FnMut(Leaf)) {
-        f(Leaf::Function(&mut self.name, &mut self.schema_added));
+        f(Leaf::Function(&mut self.name, &mut self.schema_added, &mut self.pin));
         self.args.iter_mut().for_each(|e| e.walk_leaves_mut(f));
         self.order_by.iter_mut().for_each(|o| o.expr.walk_leaves_mut(f));
         if let Some(filter) = &mut self.filter {

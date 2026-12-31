@@ -35,6 +35,10 @@ pub(crate) fn may_columns_be_used(cat: &Catalog, columns: &[Column]) -> bool {
 
 /// Whether anything can depend on one of `relations` or on what goes with them. True too often is only slow.
 fn may_be_used(cat: &Catalog, relations: &[Oid]) -> bool {
+    // An extension depends on what its members do.
+    if !cat.extension_members().is_empty() {
+        return true;
+    }
     let mut all = relations.to_vec();
     all.extend(relations.iter().flat_map(|r| cat.partition_descendants(*r)).map(|p| p.oid));
     let tables: Vec<_> = all.iter().filter_map(|r| cat.table_by_oid(*r)).collect();
