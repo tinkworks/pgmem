@@ -206,6 +206,8 @@ struct ViewTarget {
 pub(super) struct ViewColumns {
     pub view: Arc<pgmem_catalog::ViewDef>,
     pub slots: Vec<Option<usize>>,
+    /// Per column: it is a column of the view below.
+    pub from_view: Vec<bool>,
 }
 
 /// The error for writing (`verb`) `column` of `view`, which computes it.
@@ -327,10 +329,11 @@ impl ViewTarget {
             let slot = |name: &String| base.live_columns().find(|(_, c)| c.name == *name).map(|(i, _)| i);
             columns.iter().map(|(_, from)| from.as_ref().and_then(slot)).collect()
         };
-        let mut out = vec![ViewColumns { view: Arc::clone(&self.view), slots: slots(&self.u.columns) }];
+        let mut out =
+            vec![ViewColumns { view: Arc::clone(&self.view), slots: slots(&self.u.columns), from_view: self.u.from_view.clone() }];
         for (view, _) in &self.u.below {
             let below = crate::views::resolve(b.catalog, view)?.map_err(|reason| not_updatable(view, "insert", reason))?;
-            out.push(ViewColumns { view: Arc::clone(view), slots: slots(&below.columns) });
+            out.push(ViewColumns { view: Arc::clone(view), slots: slots(&below.columns), from_view: below.from_view });
         }
         Ok(out)
     }
@@ -579,9 +582,8 @@ impl Binder<'_> {
         Ok(slots.into_iter().collect())
     }
 
-    /// The default of a column without its own DEFAULT whose type is a domain: the nearest
-    /// domain DEFAULT along the domain's base chain, else NULL coerced to the domain (so its
-    /// NOT NULL and CHECK constraints apply), else none.
+    /// The default of a column without its own DEFAULT whose type is a domain: the domain's, else NULL
+    /// coerced to the domain (so its NOT NULL and CHECK constraints apply), else none.
     fn domain_default(&self, ty: &Type, typmod: i32, column: &str, ctx: &Ctx) -> SqlResult<Option<Expr>> {
         let (default, constrained) = self.declared_default(ty);
         if let Some(d) = default {
@@ -594,20 +596,22 @@ impl Binder<'_> {
         Ok(Some(coerce_assignment(self, Expr::null(), &Type::Unknown, ty, typmod, column)?))
     }
 
-    /// The nearest DEFAULT along the base chain of `ty`, and whether a domain before it has constraints.
+    /// The DEFAULT of `ty` when it is a domain, and whether that or a domain it is based on has constraints. The
+    /// default of a base domain doesn't count: `CREATE DOMAIN` copied it, and either may have changed since.
     fn declared_default(&self, ty: &Type) -> (Option<ir::Expr>, bool) {
         let mut cur = ty.clone();
+        let mut own = None;
         let mut constrained = false;
         while let Type::Domain(oid) = cur {
             let Some(def) = domain_def(self.catalog, oid).filter(|t| t.oid == oid) else { break };
             let pgmem_catalog::TypeDefKind::Domain { base, not_null, default, checks, .. } = &def.kind else { break };
-            if default.is_some() {
-                return (default.clone(), constrained);
+            if cur == *ty {
+                own.clone_from(default);
             }
             constrained |= not_null.is_some() || !checks.is_empty();
             cur = base.clone();
         }
-        (None, constrained)
+        (own, constrained)
     }
 
     /// Makes an INSERT (`verb`: insert into / merge into) through the views `levels`, outermost first, use the
@@ -619,10 +623,12 @@ impl Binder<'_> {
         if self.rule_action.get() {
             return Ok(());
         }
-        // One that a view computes is computed for the views above it too.
-        for level in levels.iter().rev() {
+        // The outermost view that computes one refuses it. One that a view below computes is that view's to refuse.
+        for level in levels {
             let computed = |(i, (ty, _)): &(usize, &(Type, i32))| {
-                level.slots.get(*i).is_none_or(Option::is_none) && self.declared_default(ty).0.is_some()
+                level.slots.get(*i).is_none_or(Option::is_none)
+                    && !level.from_view.get(*i).is_some_and(|below| *below)
+                    && self.declared_default(ty).0.is_some()
             };
             if let Some((i, _)) = level.view.column_types.iter().enumerate().find(computed) {
                 let column = level.view.columns.get(i).map_or("", String::as_str);

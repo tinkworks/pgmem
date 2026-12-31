@@ -301,6 +301,20 @@ pub fn deparse_domain_default(
     deparse_default(catalog, &empty, &col)
 }
 
+/// Whether the default of a domain over `base` is a NULL constant, which Postgres stores as no default.
+/// A conversion that stays in the expression makes it no constant: one to a length, or to a base that
+/// is a domain.
+pub fn is_null_domain_default(catalog: &Catalog, base: &pgmem_types::Type, typmod: i32, default: &ir::Expr) -> SqlResult<bool> {
+    if matches!(base, pgmem_types::Type::Domain(_)) {
+        return Ok(false);
+    }
+    guarded(|| {
+        let mut col = ColumnDef::new("value", base.clone());
+        col.typmod = typmod;
+        Ok(matches!(column_expr(catalog, &TableDef::empty("", ""), &col, default), Node::Const { value: None, .. }))
+    })
+}
+
 /// The generation expression of a `GENERATED ALWAYS AS (...) STORED` column, as
 /// `pg_get_expr(adbin, adrelid)` and `information_schema.columns.generation_expression` print it.
 pub fn deparse_generated(catalog: &Catalog, table: &TableDef, column: &ColumnDef) -> SqlResult<Option<String>> {

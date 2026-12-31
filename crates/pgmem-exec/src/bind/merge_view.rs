@@ -294,6 +294,7 @@ impl ViewTarget {
         let level = |(i, view): (usize, &Arc<ViewDef>)| ViewColumns {
             view: Arc::clone(view),
             slots: (0..view.columns.len()).map(|slot| below(i, slot)).collect(),
+            from_view: self.sources[i].iter().map(|s| s.is_ok() && i + 1 < self.chain.len()).collect(),
         };
         self.chain.iter().enumerate().map(level).collect()
     }

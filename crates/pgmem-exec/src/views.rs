@@ -65,6 +65,8 @@ pub struct Updatable {
     pub below: Vec<(Arc<ViewDef>, bool)>,
     /// Per view column, in order: (view column name, the base column it is, if any).
     pub columns: Columns,
+    /// Per view column: it is a column of the view this one reads.
+    pub from_view: Vec<bool>,
 }
 
 fn contains_call(e: &ir::Expr, window: bool) -> bool {
@@ -225,19 +227,28 @@ fn resolve_below(catalog: &Catalog, v: &ViewDef, cascaded: bool) -> SqlResult<Re
             below_columns.iter_mut().zip(aliases).for_each(|(c, a)| c.0.clone_from(a));
         }
     }
+    let reads_view = !below.is_empty();
     let mut columns = Vec::new();
+    let mut from_view = Vec::new();
     for item in &sel.projection {
+        let mut plain = true;
         match item {
             ir::SelectItem::Wildcard | ir::SelectItem::QualifiedWildcard(_) => {
                 columns.extend(below_columns.iter().filter(|(n, _)| !crate::stored_names::is_unseen(n)).cloned());
             }
             ir::SelectItem::Expr { expr: ir::Expr::Column(parts), .. } => {
                 let source = parts.last().cloned().unwrap_or_default();
-                let target = below_columns.iter().find(|(n, _)| *n == source).and_then(|(_, b)| b.clone());
+                let target = below_columns.iter().find(|(n, _)| *n == source);
+                plain = target.is_some();
+                let target = target.and_then(|(_, b)| b.clone());
                 columns.push((source, target));
             }
-            ir::SelectItem::Expr { .. } | ir::SelectItem::FieldStar(_) => columns.push((String::new(), None)),
+            ir::SelectItem::Expr { .. } | ir::SelectItem::FieldStar(_) => {
+                plain = false;
+                columns.push((String::new(), None));
+            }
         }
+        from_view.resize(columns.len(), plain && reads_view);
     }
     // The view's own column names (a column list or aliases rename them).
     for (i, out) in v.columns.iter().enumerate() {
@@ -245,7 +256,7 @@ fn resolve_below(catalog: &Catalog, v: &ViewDef, cascaded: bool) -> SqlResult<Re
             c.0.clone_from(out);
         }
     }
-    Ok(Ok(Updatable { base, only, checked, below, columns }))
+    Ok(Ok(Updatable { base, only, checked, below, columns, from_view }))
 }
 
 /// What a view's query reads: relations as written (resolve them with the view's search

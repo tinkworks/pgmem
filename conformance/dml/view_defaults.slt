@@ -407,3 +407,95 @@ INSERT INTO vkn (id) SELECT 1 WHERE false
 
 statement error 22003 smallint out of range
 INSERT INTO vkb (id) SELECT 1 WHERE false
+
+# A domain whose default is a NULL constant has none, so the table's counts
+statement ok
+CREATE DOMAIN dnull AS int DEFAULT NULL; CREATE DOMAIN dset AS int DEFAULT 5; ALTER DOMAIN dset SET DEFAULT NULL; CREATE DOMAIN dcast AS int DEFAULT NULL::int; CREATE TABLE tnull (id int, a dnull DEFAULT 9, b dset DEFAULT 9, c dcast DEFAULT 9); CREATE VIEW vnull AS SELECT * FROM tnull; CREATE VIEW vnull2 AS SELECT id, (id + 1)::dnull AS y FROM tnull; CREATE TABLE tgnull (id int, g dnull GENERATED ALWAYS AS (id + 1) STORED); CREATE VIEW vgnull AS SELECT * FROM tgnull
+
+query
+INSERT INTO vnull (id) VALUES (1) RETURNING *
+----
+id:int4 | a:int4 | b:int4 | c:int4
+1 | 9 | 9 | 9
+
+query
+INSERT INTO vnull VALUES (2, DEFAULT, DEFAULT, DEFAULT) RETURNING *
+----
+id:int4 | a:int4 | b:int4 | c:int4
+2 | 9 | 9 | 9
+
+query
+MERGE INTO vnull USING (VALUES (3)) n (k) ON false WHEN NOT MATCHED THEN INSERT (id) VALUES (n.k) RETURNING vnull.*
+----
+id:int4 | a:int4 | b:int4 | c:int4
+3 | 9 | 9 | 9
+
+query
+INSERT INTO vnull2 (id) VALUES (4) RETURNING *
+----
+id:int4 | y:int4
+4 | 5
+
+query
+INSERT INTO vgnull (id) VALUES (1) RETURNING *
+----
+id:int4 | g:int4
+1 | 2
+
+# A NULL that is converted when it is used is a default: to a length, another type or a base domain
+statement ok
+CREATE DOMAIN dlen AS varchar(5) DEFAULT NULL; CREATE DOMAIN dbig AS int DEFAULT NULL::bigint; CREATE DOMAIN dover AS dnull DEFAULT NULL; CREATE TABLE tconv (id int, a dlen DEFAULT 'x', b dbig DEFAULT 9, c dover DEFAULT 9); CREATE VIEW vconv AS SELECT * FROM tconv
+
+query
+INSERT INTO vconv (id) VALUES (1) RETURNING *
+----
+id:int4 | a:varchar | b:int4 | c:int4
+1 | NULL | NULL | NULL
+
+# The default of a base domain is copied when the domain is created, and doesn't count after that
+statement ok
+CREATE DOMAIN ddrop AS d; ALTER DOMAIN ddrop DROP DEFAULT; CREATE DOMAIN dlate0 AS int; CREATE DOMAIN dlate AS dlate0; ALTER DOMAIN dlate0 SET DEFAULT 5; CREATE DOMAIN dcopy AS int DEFAULT 5; CREATE DOMAIN dcopied AS dcopy; ALTER DOMAIN dcopy SET DEFAULT 6; CREATE TABLE tbase (id int, a ddrop DEFAULT 9, b dlate DEFAULT 9, c dcopied DEFAULT 9, x ddrop, y dlate); CREATE VIEW vbase AS SELECT * FROM tbase; CREATE VIEW vbase2 AS SELECT id, (id + 1)::dlate AS z FROM tbase
+
+query
+INSERT INTO vbase (id) VALUES (1) RETURNING *
+----
+id:int4 | a:int4 | b:int4 | c:int4 | x:int4 | y:int4
+1 | 9 | 9 | 5 | NULL | NULL
+
+query
+INSERT INTO tbase (id) VALUES (2) RETURNING *
+----
+id:int4 | a:int4 | b:int4 | c:int4 | x:int4 | y:int4
+2 | 9 | 9 | 9 | NULL | NULL
+
+query
+INSERT INTO vbase2 (id) VALUES (3) RETURNING *
+----
+id:int4 | z:int4
+3 | 4
+
+# The constraints of a base domain still hold for the NULL
+statement ok
+CREATE DOMAIN dnn0 AS int DEFAULT 5 NOT NULL; CREATE DOMAIN dnn AS dnn0; ALTER DOMAIN dnn DROP DEFAULT; CREATE TABLE tnn (id int, a dnn)
+
+statement error 23502 domain dnn does not allow null values
+INSERT INTO tnn (id) VALUES (1)
+
+# The outermost view that computes such a column is named, unless the column is one of the view below
+statement ok
+CREATE VIEW o1 AS SELECT id, (id + 1)::d AS y FROM tnull; CREATE VIEW o2 AS SELECT id, (id + 2)::d AS z FROM o1; CREATE VIEW o3 AS SELECT y, id, (id + 2)::d AS z FROM o1; CREATE VIEW o4 AS SELECT * FROM o1
+
+statement error 0A000 cannot insert into column "z" of view "o2"
+INSERT INTO o2 (id) VALUES (1)
+
+statement error 0A000 cannot insert into column "z" of view "o3"
+INSERT INTO o3 (id) VALUES (1)
+
+statement error 0A000 cannot insert into column "y" of view "o1"
+INSERT INTO o4 (id) VALUES (1)
+
+statement error 0A000 cannot merge into column "z" of view "o3"
+MERGE INTO o3 USING (VALUES (1)) n (k) ON false WHEN NOT MATCHED THEN INSERT (id) VALUES (n.k)
+
+statement error 0A000 cannot merge into column "y" of view "o1"
+MERGE INTO o4 USING (VALUES (1)) n (k) ON false WHEN NOT MATCHED THEN INSERT (id) VALUES (n.k)
