@@ -509,3 +509,124 @@ DROP TABLE r
 
 statement ok
 DROP ROLE partition_view_owner, partition_view_user
+
+# ON CONFLICT DO UPDATE fails for a row in a partition that the view does not show (#784)
+statement ok
+CREATE TABLE h (a int PRIMARY KEY, b int, c text) PARTITION BY RANGE (a)
+
+statement ok
+CREATE TABLE h1 PARTITION OF h FOR VALUES FROM (0) TO (10)
+
+# A partition with columns of its own order, and a dropped one
+statement ok
+CREATE TABLE h2 (c text, junk int, b int, a int NOT NULL)
+
+statement ok
+ALTER TABLE h2 DROP COLUMN junk
+
+statement ok
+ALTER TABLE h ATTACH PARTITION h2 FOR VALUES FROM (10) TO (20)
+
+statement ok
+INSERT INTO h VALUES (1, 50, 'hidden'), (2, 2, 'shown'), (11, 50, 'hidden'), (12, 2, 'shown'), (13, NULL, 'null'), (14, -5, 'negative')
+
+statement ok
+CREATE VIEW hv AS SELECT c, a, b FROM h WHERE b < 10
+
+statement error 55000 conflicting row is not visible through view "hv"
+INSERT INTO hv VALUES ('new', 1, 1) ON CONFLICT (a) DO UPDATE SET b = 3
+
+statement error 55000 conflicting row is not visible through view "hv"
+INSERT INTO hv VALUES ('new', 11, 1) ON CONFLICT (a) DO UPDATE SET b = 3
+
+# A NULL condition hides the row
+statement error 55000 conflicting row is not visible through view "hv"
+INSERT INTO hv VALUES ('new', 13, 1) ON CONFLICT (a) DO UPDATE SET b = 3
+
+# The rows before it, in either partition, are not kept
+statement error 55000 conflicting row is not visible through view "hv"
+INSERT INTO hv VALUES ('new', 2, 7), ('new', 12, 7), ('new', 15, 7), ('new', 11, 7) ON CONFLICT (a) DO UPDATE SET b = excluded.b RETURNING *
+
+# Before the WHERE of DO UPDATE
+statement error 55000 conflicting row is not visible through view "hv"
+INSERT INTO hv VALUES ('new', 11, 1) ON CONFLICT (a) DO UPDATE SET b = 3 WHERE false
+
+statement error 55000 conflicting row is not visible through view "hv"
+INSERT INTO hv VALUES ('new', 13, 1) ON CONFLICT (a) DO UPDATE SET b = 3 WHERE false
+
+query
+INSERT INTO hv VALUES ('new', 12, 1) ON CONFLICT (a) DO UPDATE SET b = 3 WHERE false RETURNING *
+----
+c:text | a:int4 | b:int4
+
+# DO NOTHING leaves the row alone
+query
+INSERT INTO hv VALUES ('new', 1, 1), ('new', 11, 1), ('new', 13, 1) ON CONFLICT (a) DO NOTHING RETURNING *
+----
+c:text | a:int4 | b:int4
+
+query
+INSERT INTO hv VALUES ('new', 11, 1) ON CONFLICT DO NOTHING RETURNING *
+----
+c:text | a:int4 | b:int4
+
+# Views over a view: the innermost that hides the row is named
+statement ok
+CREATE VIEW hin AS SELECT b, c, a FROM h WHERE b > 0
+
+statement ok
+CREATE VIEW hout AS SELECT a AS x, b AS y FROM hin WHERE b < 10
+
+statement error 55000 conflicting row is not visible through view "hin"
+INSERT INTO hout VALUES (14, 1) ON CONFLICT (x) DO UPDATE SET y = 3
+
+statement error 55000 conflicting row is not visible through view "hin"
+INSERT INTO hout VALUES (13, 1) ON CONFLICT (x) DO UPDATE SET y = 3
+
+statement error 55000 conflicting row is not visible through view "hout"
+INSERT INTO hout VALUES (11, 1) ON CONFLICT (x) DO UPDATE SET y = 3
+
+statement error 55000 conflicting row is not visible through view "hout"
+INSERT INTO hout VALUES (11, 1) ON CONFLICT (x) DO UPDATE SET y = 3 WHERE false
+
+query
+INSERT INTO hout VALUES (11, 1), (13, 1), (14, 1) ON CONFLICT (x) DO NOTHING RETURNING *
+----
+x:int4 | y:int4
+
+query
+SELECT tableoid::regclass::text AS part, * FROM h ORDER BY a
+----
+part:text | a:int4 | b:int4 | c:text
+h1 | 1 | 50 | hidden
+h1 | 2 | 2 | shown
+h2 | 11 | 50 | hidden
+h2 | 12 | 2 | shown
+h2 | 13 | NULL | null
+h2 | 14 | -5 | negative
+
+# A row that the views show is updated
+query
+INSERT INTO hv VALUES ('new', 2, 1), ('new', 12, 1) ON CONFLICT (a) DO UPDATE SET b = hv.b + excluded.b, c = excluded.c RETURNING *
+----
+c:text | a:int4 | b:int4
+new | 2 | 3
+new | 12 | 3
+
+query
+INSERT INTO hout VALUES (2, 4), (12, 4) ON CONFLICT (x) DO UPDATE SET y = hout.y + excluded.y RETURNING *
+----
+x:int4 | y:int4
+2 | 7
+12 | 7
+
+query
+SELECT tableoid::regclass::text AS part, * FROM h ORDER BY a
+----
+part:text | a:int4 | b:int4 | c:text
+h1 | 1 | 50 | hidden
+h1 | 2 | 7 | new
+h2 | 11 | 50 | hidden
+h2 | 12 | 7 | new
+h2 | 13 | NULL | null
+h2 | 14 | -5 | negative
