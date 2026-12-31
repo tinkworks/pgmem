@@ -372,6 +372,51 @@ SELECT array_remove('[0:2]={5,6,5}'::int[], 6), array_remove('[0:2]={5,6,5}'::in
 array_remove:_int4 | array_remove:_int4 | array_remove:_int4
 [0:1]={5,5} | [0:2]={5,6,5} | {}
 
+# The same with `ARRAY[...]` (#776)
+query
+SELECT ARRAY['[0:1]={1,2}'::int[]], ARRAY['[0:1]={1,2}'::int[], '[0:1]={3,4}'], (ARRAY['[0:1]={1,2}'::int[]])[1][0], array_dims(ARRAY['[0:1]={1,2}'::int[]])
+----
+array:_int4 | array:_int4 | array:int4 | array_dims:text
+[1:1][0:1]={{1,2}} | [1:2][0:1]={{1,2},{3,4}} | 1 | [1:1][0:1]
+
+query
+SELECT ARRAY[ARRAY['[0:1]={1,2}'::int[]], ARRAY['[0:1]={3,4}'::int[]]], ARRAY['[2:3][0:1]={{1,2},{3,4}}'::int[]], ARRAY['[0:1]={1,2}'::aad, '[0:1]={3,4}'::int[]]
+----
+array:_int4 | array:_int4 | array:_int4
+[1:2][1:1][0:1]={{{1,2}},{{3,4}}} | [1:1][2:3][0:1]={{{1,2},{3,4}}} | [1:2][0:1]={{1,2},{3,4}}
+
+query
+SELECT ARRAY['[0:1]={1,2}'::int[]]::text[], ARRAY['[0:1]={1,2}'::int[]] = ARRAY[ARRAY[1, 2]], 2 = ANY (ARRAY['[0:1]={1,2}'::int[]]), to_json(ARRAY['[0:1]={1,2}'::int[]])
+----
+array:_text | ?column?:bool | ?column?:bool | to_json:json
+[1:1][0:1]={{1,2}} | f | t | [[1,2]]
+
+query
+SELECT ARRAY[x], ARRAY[x, x] FROM (VALUES (1, '[0:1]={1,2}'::int[]), (2, '{1,2}'), (3, NULL)) v (id, x) ORDER BY id
+----
+array:_int4 | array:_int4
+[1:1][0:1]={{1,2}} | [1:2][0:1]={{1,2},{1,2}}
+{{1,2}} | {{1,2},{1,2}}
+{} | {}
+
+query
+SELECT ARRAY[indkey::int2[]] FROM pg_index WHERE indexrelid = 'aat_c_idx'::regclass
+----
+array:_int2
+[1:1][0:0]={{2}}
+
+statement error 2202E multidimensional arrays must have array expressions with matching dimensions
+SELECT ARRAY['[0:1]={1,2}'::int[], '[0:2]={1,2,3}'::int[]]
+
+statement error 2202E multidimensional arrays must have array expressions with matching dimensions
+SELECT ARRAY['[0:1]={1,2}'::int[], '{1,2}'::int[]]
+
+statement error 2202E multidimensional arrays must have array expressions with matching dimensions
+SELECT ARRAY['{1,2}'::int[], '[0:1]={1,2}'::int[]]
+
+statement error 2202E multidimensional arrays must have array expressions with matching dimensions
+SELECT ARRAY['[0:1]={1,2}'::int[], NULL]
+
 statement ok
 CREATE VIEW aastack AS SELECT COALESCE(ARRAY(SELECT '{1}'::int[]), '{}') AS a, COALESCE(array_agg(c[1]), '{}') AS b, COALESCE(array_agg(c[1]::int[]), '{}') AS c, COALESCE(ARRAY(SELECT '{1}'::aad), '{}') AS d FROM aat WHERE id IN (1, 2)
 

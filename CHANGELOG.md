@@ -15,6 +15,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 ### Fixed
 
 - `INSERT ... ON CONFLICT DO UPDATE` that changes the partition key so that the row belongs in another partition fails with `0A000`, `invalid ON UPDATE specification` (#779), as in PostgreSQL. It stored the row in the partition of the old one, where partition pruning could miss it.
+- `ARRAY[...]` of arrays whose lower bound is not 1 stacks them (#776), as in PostgreSQL: `ARRAY['[0:1]={1,2}'::int[]]` is `[1:1][0:1]={{1,2}}`. It was `{"[0:1]={1,2}"}`, and failed with an internal error in the binary format. Arrays of different lengths or lower bounds fail with `2202E`.
 - A view or materialized view keeps the conversions its casts had when it was made (#773), as in PostgreSQL. It used a cast that `CREATE CAST` made later, and lost one that `DROP CAST` removed. `CREATE OR REPLACE VIEW` takes the casts of that moment.
 - `UPDATE ONLY` and `DELETE FROM ONLY` on a partitioned table change no rows (#778), as in PostgreSQL: the table itself stores none. They changed the rows of its partitions.
 - `array_position` and `array_positions` on an `int2vector` or `oidvector`, such as `pg_index.indkey`, count from 0 (#777), as in PostgreSQL. They counted from 1. The third argument of `array_position` counts the same way.
