@@ -15,6 +15,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 ### Fixed
 
 - `CREATE TABLE AS` stores the length of a `CASE` or `COALESCE` in two more queries with `GROUP BY` (#757), as PostgreSQL 18 does. A NULL is no longer taken for a `GROUP BY` item that is a NULL of another type (`COALESCE(NULL, k) ... GROUP BY NULL::int, k`), and `COLLATE` drops the length only if the `GROUP BY` item is what is left of its operand. `GROUP BY k` over `JOIN ... USING (k)` with the new table failed with `42803`.
+- A `DEFAULT` in a `JSON_TABLE` column is evaluated (#653), as in PostgreSQL: `COLUMNS (a int PATH '$.a' DEFAULT 5 ON EMPTY)`. Any but `DEFAULT NULL` failed with `0A000` when a row needed it.
 - `INSERT ... ON CONFLICT DO UPDATE` that changes the partition key so that the row belongs in another partition fails with `0A000`, `invalid ON UPDATE specification` (#779), as in PostgreSQL. It stored the row in the partition of the old one, where partition pruning could miss it.
 - A PL/pgSQL `t%ROWTYPE` variable whose function dropped `t` fails with `type "t" does not exist` (`42704`) when it gets a value (#753), as in PostgreSQL. It said `relation "t" does not exist` (`42P01`). A composite type made in the table's place is taken.
 - A row trigger that assigns to a field of `NEW` no longer goes through every table for each row (#753).

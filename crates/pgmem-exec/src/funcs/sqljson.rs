@@ -30,7 +30,6 @@ const ON_EMPTY_OBJECT: i64 = 4;
 const ON_TRUE: i64 = 5;
 const ON_FALSE: i64 = 6;
 const ON_UNKNOWN: i64 = 7;
-const ON_COLUMN_DEFAULT: i64 = 8;
 
 /// The context item type: json and character input are read as jsonb.
 fn context_type(t: &Type) -> Type {
@@ -96,9 +95,10 @@ pub fn take_defaults(args: &mut Vec<(Expr, Type)>) -> Option<Vec<Expr>> {
     (empty.is_some() || error.is_some()).then(|| [empty, error].map(|d| d.unwrap_or_else(Expr::null)).into())
 }
 
-/// The `DEFAULT` expressions of [`Expr::JsonDefaults`], with the domains they are cast to marked: a value that does not fit
-/// one is the clause's error (`ExecInitJsonExpr` compiles a DEFAULT with the call's `escontext`). An error in
-/// a function that a DEFAULT calls stays that function's.
+/// The `DEFAULT` expressions of [`Expr::JsonDefaults`], or the pairs of a `JSON_TABLE`'s columns, with
+/// the domains they are cast to marked: a value that does not fit one is the clause's error (`ExecInitJsonExpr`
+/// compiles a DEFAULT with the call's `escontext`). An error in a function that a DEFAULT calls stays that
+/// function's.
 pub fn mark_domains(defaults: Vec<Expr>) -> SqlResult<Vec<Expr>> {
     let mark = |(default, clause): (Expr, &'static str)| {
         default.transform(&mut |e| {
@@ -111,7 +111,7 @@ pub fn mark_domains(defaults: Vec<Expr>) -> SqlResult<Vec<Expr>> {
             })
         })
     };
-    defaults.into_iter().zip([ON_EMPTY_CLAUSE, ON_ERROR_CLAUSE]).map(mark).collect()
+    defaults.into_iter().zip([ON_EMPTY_CLAUSE, ON_ERROR_CLAUSE].into_iter().cycle()).map(mark).collect()
 }
 
 /// The error for what `clause` gives (`what`) when it does not fit a domain, which `e` says.
@@ -213,12 +213,6 @@ impl Behavior<'_> {
             ON_DEFAULT => {
                 let Some(DefaultExpr { expr, row }) = self.default else { return Err(SqlError::internal("DEFAULT without an expression")) };
                 ("DEFAULT", crate::eval::eval(expr, row, ctx)?.unbounded())
-            }
-            ON_COLUMN_DEFAULT => {
-                return Err(SqlError::feature_not_supported(format!(
-                    "a DEFAULT other than NULL {} is not supported in a JSON_TABLE column",
-                    self.clause
-                )));
             }
             ON_EMPTY_ARRAY => ("EMPTY ARRAY", target.coerce(Value::Jsonb(Jsonb::from_value(J::Array(vec![]))?))?),
             ON_EMPTY_OBJECT => {
@@ -379,6 +373,12 @@ fn json_exists(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
 /// scalar columns, JSON_QUERY rules for json/jsonb ones, EXISTS columns, ordinality), NESTED
 /// paths producing a row per nested item.
 pub fn json_table(a: &[Value], ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
+    json_table_with_defaults(a, &[], ctx)
+}
+
+/// [`json_table`] with the `DEFAULT` expressions of its columns ([`crate::plan::Rel::FuncScan`]): a pair, ON EMPTY's
+/// and ON ERROR's, for each column that has one.
+pub fn json_table_with_defaults(a: &[Value], defaults: &[Expr], ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     if a[0].is_null() {
         return Ok(Vec::new());
     }
@@ -396,7 +396,7 @@ pub fn json_table(a: &[Value], ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let J::Array(cols) = spec else { return Ok(Vec::new()) };
     let mut out = Vec::new();
     for (i, item) in rows.iter().enumerate() {
-        for row in table_rows(item, &cols, &fields, 0, i + 1, ctx)? {
+        for row in table_rows(item, &cols, &fields, defaults, 0, i + 1, ctx)? {
             out.push(row);
         }
     }
@@ -409,6 +409,7 @@ fn table_rows(
     item: &J,
     cols: &[J],
     fields: &[pgmem_types::usertype::Field],
+    defaults: &[Expr],
     start: usize,
     ord: usize,
     ctx: &EvalCtx,
@@ -428,7 +429,7 @@ fn table_rows(
                 let items = super::json::run_path(&doc, &Value::Text(path.to_owned()), None, true, true)?.unwrap_or_default();
                 let mut rows = Vec::new();
                 for (j, sub) in items.iter().enumerate() {
-                    rows.extend(table_rows(sub, &inner, fields, start + pos, j + 1, ctx)?);
+                    rows.extend(table_rows(sub, &inner, fields, defaults, start + pos, j + 1, ctx)?);
                 }
                 nested.push((pos, rows));
                 pos += n;
@@ -439,7 +440,7 @@ fn table_rows(
             }
             _ => {
                 let f = &fields[start + pos];
-                base[pos] = column_value(item, col, kind, &f.ty, f.typmod, ctx)?;
+                base[pos] = column_value(item, col, kind, &f.ty, f.typmod, defaults, ctx)?;
                 pos += 1;
             }
         }
@@ -475,17 +476,16 @@ fn count_fields(cols: &[J]) -> usize {
         .sum()
 }
 
-fn column_value(item: &J, col: &J, kind: &str, ty: &Type, typmod: i32, ctx: &EvalCtx) -> SqlResult<Value> {
+fn column_value(item: &J, col: &J, kind: &str, ty: &Type, typmod: i32, defaults: &[Expr], ctx: &EvalCtx) -> SqlResult<Value> {
     let path = col.get("p").and_then(J::as_str).unwrap_or("$");
     let doc = Value::Jsonb(Jsonb::from_value(item.clone())?);
     let pathv = Value::Text(path.to_owned());
     let code = |k: &str, default: i64| col.get(k).and_then(J::as_i64).unwrap_or(default);
     let oid = Value::Oid(ty.oid());
     let typmod = Value::Int4(typmod);
-    // The spec's `ON_DEFAULT` is a DEFAULT NULL.
-    let null = Expr::null();
-    let default = |k: &str| (code(k, ON_NULL) == ON_DEFAULT).then_some(DefaultExpr { expr: &null, row: &[] });
-    let defaults = [default("e"), default("r")];
+    let pair = col.get("d").and_then(J::as_i64).and_then(|d| usize::try_from(d).ok()).and_then(|d| defaults.chunks(2).nth(d));
+    let default = |i: usize| pair.and_then(|p| p.get(i)).map(|expr| DefaultExpr { expr, row: &[] });
+    let defaults = [default(0), default(1)];
     match kind {
         "exists" => json_exists(
             &[doc, pathv, Value::Null, Value::Null, Value::Int4(i32::try_from(code("r", ON_FALSE)).unwrap_or(0)), oid, typmod],

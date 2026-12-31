@@ -849,13 +849,14 @@ impl<'a, 'c> Folder<'a, 'c> {
                 Rel::Join { kind, left, right, on, lateral, left_width, right_width }
             }
             Rel::Values { rows } => Rel::Values { rows: rows.into_iter().map(|r| self.wholes(r)).collect::<SqlResult<_>>()? },
-            Rel::FuncScan { srf, args, ordinality } => {
+            Rel::FuncScan { srf, args, json_defaults, ordinality } => {
                 // They are folded before any subquery is pulled up (`preprocess_function_rtes`).
                 let rows = self.rows.replace(vec![Vec::new()]);
-                let args = self.simples(args);
+                let folded = self.simples(args).and_then(|args| Ok((args, self.simples(json_defaults)?)));
                 self.rows.replace(rows);
-                let args = self.wholes(args?)?;
-                Rel::FuncScan { srf: self.set_call(srf, &args, ordinality, live)?, args, ordinality }
+                let (args, json_defaults) = folded?;
+                let (args, json_defaults) = (self.wholes(args)?, self.wholes(json_defaults)?);
+                Rel::FuncScan { srf: self.set_call(srf, &args, ordinality, live)?, args, json_defaults, ordinality }
             }
             Rel::ProjectSet { input, width, srfs } => {
                 let constants = self.constants(&input, None);
