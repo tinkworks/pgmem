@@ -155,6 +155,23 @@ fn from_clause_correlation_in_every_subquery_kind() {
     }
 }
 
+/// A row's fields are compared one by one with three-valued logic (#842).
+#[test]
+fn row_in_subquery_with_null_fields() {
+    let (_db, mut c) = setup();
+    let cases: &[(&str, &[&str])] = &[
+        ("SELECT ((NULL::int, 1) IN (SELECT 1, 1)) IS NULL, ((NULL::int, 1) NOT IN (SELECT 1, 1)) IS NULL", &["t|t"]),
+        ("SELECT ((1, 1) IN (SELECT NULL::int, 1)) IS NULL, ((1, 1) NOT IN (SELECT NULL::int, 1)) IS NULL", &["t|t"]),
+        ("SELECT (NULL::int, 1) IN (SELECT 1, 2), (NULL::int, 1) NOT IN (SELECT 1, 2)", &["f|t"]),
+        ("SELECT 5 WHERE (NULL::int, 1) NOT IN (SELECT 1, 1)", &[]),
+        ("SELECT 5 WHERE (NULL::int, 1) IN (SELECT NULL::int, 1)", &[]),
+        ("SELECT (1, 1) IN (SELECT * FROM (VALUES (NULL::int, 1), (1, 1)) v)", &["t"]),
+    ];
+    for (sql, want) in cases {
+        assert_eq!(lines(&mut c, sql), *want, "{sql}");
+    }
+}
+
 #[test]
 fn from_clause_correlation_in_update_and_delete() {
     let (_db, mut c) = setup();

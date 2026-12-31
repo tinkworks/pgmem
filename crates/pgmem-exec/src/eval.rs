@@ -578,7 +578,13 @@ fn quantified(l: &Value, items: impl Iterator<Item = Value>, cmp: &crate::plan::
             saw_null = true;
             continue;
         }
-        let hit = (cmp.f)(&[l.clone(), item], ctx)?.is_true();
+        let hit = (cmp.f)(&[l.clone(), item], ctx)?;
+        // Rows with a NULL field can compare as NULL.
+        if hit.is_null() {
+            saw_null = true;
+            continue;
+        }
+        let hit = hit.is_true();
         if all && !hit {
             return Ok(Value::Bool(false));
         }
