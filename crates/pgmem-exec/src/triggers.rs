@@ -985,6 +985,9 @@ pub(crate) fn instead_of(
         let ectx = crate::eval::EvalCtx::new(txn, params, env, state);
         match stmt {
             ir::Statement::Insert(i) => {
+                if let Some(ir::OnConflict { target: ir::ConflictTarget::Constraint(name), .. }) = &i.on_conflict {
+                    return Err(crate::bind::dml::undefined_constraint(name, &view.name));
+                }
                 let slots: Vec<usize> = if i.columns.is_empty() {
                     (0..width).collect()
                 } else {
