@@ -1452,12 +1452,16 @@ fn insert(
 /// of the FROM rows that first match them, and a target row matched by several FROM rows is
 /// changed once, with the first (Postgres skips the later joins as already updated by this
 /// command). RETURNING follows this order (DESIGN.md, "DML row order").
+///
+/// Without FROM/USING, an error of the filter comes back with the rows that matched before it:
+/// Postgres changes each row before it looks at the next, so an error in one of those comes first.
+#[allow(clippy::type_complexity)]
 fn matching_rows(
     table: &TableDef,
     extra: Option<&(crate::plan::Rel, usize)>,
     filter: Option<&crate::plan::Expr>,
     ctx: &EvalCtx,
-) -> SqlResult<Vec<(RowId, Row, Row)>> {
+) -> SqlResult<(Vec<(RowId, Row, Row)>, Option<SqlError>)> {
     let pass = |row: &Row| match filter {
         None => Ok(true),
         Some(f) => eval_pred(f, row, ctx),
@@ -1486,11 +1490,15 @@ fn matching_rows(
         #[cfg(test)]
         crate::keyscan::tests::count(rows.len());
         for (id, row, target) in rows.into_iter().map(|(id, row)| target_of(id, row)) {
-            if pass(&target)? {
-                out.push((id, row, target));
+            match pass(&target) {
+                Ok(true) => out.push((id, row, target)),
+                Ok(false) => {}
+                // The statement runs again, or was told to end.
+                Err(e) if [code::STATEMENT_RESTART, code::QUERY_CANCELED].contains(&e.code) => return Err(e),
+                Err(e) => return Ok((out, Some(e))),
             }
         }
-        return Ok(out);
+        return Ok((out, None));
     };
     let extra_rows = run(rel, ctx)?;
     let targets: Vec<(RowId, Row, Row)> = ctx.txn.scan(table.oid).into_iter().map(|(id, row)| target_of(id, row)).collect();
@@ -1509,7 +1517,7 @@ fn matching_rows(
             }
         }
     }
-    Ok(out)
+    Ok((out, None))
 }
 
 pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &SessionEnv, state: &StatementState) -> SqlResult<DmlResult> {
@@ -1527,7 +1535,7 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
     let mut returning_rows = Vec::new();
     {
         let ctx = EvalCtx::new(txn, params, env, state);
-        let mut targets = matching_rows(&table, plan.from.as_ref(), plan.filter.as_ref(), &ctx)?;
+        let (mut targets, filter_error) = matching_rows(&table, plan.from.as_ref(), plan.filter.as_ref(), &ctx)?;
         // On a partition of a partitioned table's UPDATE: rows that UPDATE stored itself (moved
         // here from a partition scanned earlier) are not seen.
         if let Some(horizon) = state.moved_rows.borrow().as_ref().map(|m| m.horizon).filter(|_| is_partition) {
@@ -1623,6 +1631,9 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
                 returning_rows.push(plan.returning.iter().map(|e| eval(e, &out_row, &ctx)).collect::<SqlResult<Vec<_>>>()?);
             }
             changes.push((id, old, new_row));
+        }
+        if let Some(e) = filter_error {
+            return Err(e);
         }
         if !at_once {
             inserter.finish(&changes.iter().map(|(_, _, new)| new).collect::<Vec<_>>(), &ctx)?;
@@ -1738,7 +1749,11 @@ pub fn exec_delete(plan: &DeletePlan, txn: &mut Txn, params: &[Value], env: &Ses
     let mut returning_rows = Vec::new();
     {
         let ctx = EvalCtx::new(txn, params, env, state);
-        for (id, row, combined) in matching_rows(&table, plan.using.as_ref(), plan.filter.as_ref(), &ctx)? {
+        let (matched, filter_error) = matching_rows(&table, plan.using.as_ref(), plan.filter.as_ref(), &ctx)?;
+        if let Some(e) = filter_error {
+            return Err(e);
+        }
+        for (id, row, combined) in matched {
             // Self-modified in this statement: skipped before any trigger, as in Postgres.
             if ctx.txn.self_modified(table.oid, id) {
                 continue;
