@@ -15,7 +15,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
-- `(a, b) IN (SELECT ...)` and `NOT IN` compare field by field (#842), as in PostgreSQL: a NULL field gives NULL unless another field differs. `(NULL, 1) IN (SELECT 1, 1)` gave false and `NOT IN` true, and a NULL equalled a NULL.
+- `(a, b) IN (SELECT ...)` and `NOT IN` compare field by field (#842), as in PostgreSQL: a NULL field gives NULL unless another field differs. `(NULL, 1) IN (SELECT 1, 1)` gave false and `NOT IN` true, and two NULLs were equal.
 - The `DEFAULT` of `JSON_VALUE`, `JSON_QUERY` and a `JSON_TABLE` column must be a constant, a function call or an operator (#825), as in PostgreSQL. A column, a parameter, a subquery, `COALESCE`, `CASE`, `ARRAY[...]`, `CURRENT_DATE` and the like fail with `42804`, `can only specify a constant, non-aggregate function, or operator expression for DEFAULT`, also under a cast that calls no function (`COALESCE(1, 2)::text`); so do column references (`x + 1`) and set-returning functions within it. They were evaluated.
 - `ALTER COLUMN ... TYPE` on a parent reports a table below that also inherits the column from a parent outside the tree (`42P16`) before a view that uses the column, or a default, a generation expression or a row that doesn't convert (#829), as in PostgreSQL. Errors in the type, `COLLATE` and `USING` still come first, now also a wrong `COLLATE` before a generated column that can't be cast.
 - A PL/pgSQL row variable whose table the function dropped fails with `42809`, `type u is not composite`, when an enum, a domain or a range now has the table's name (#817), as in PostgreSQL. It failed with `42704` and an OID.
