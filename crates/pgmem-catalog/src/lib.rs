@@ -7,6 +7,7 @@
 
 use pgmem_ir::Expr;
 pub use pgmem_ir::GeneratedKind;
+pub use pgmem_types::usertype::CastDef;
 use pgmem_types::usertype::{EnumLabel, Field, UserKind, UserType};
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
 use std::collections::BTreeSet;
@@ -26,6 +27,7 @@ mod named;
 mod names;
 mod partitions;
 mod policies;
+mod query_context;
 mod rewrite;
 mod roles;
 mod rules;
@@ -42,6 +44,7 @@ use named::{ArrayNames, By, Named, Object};
 pub use names::{CLASS_NAME_INDEX, CatalogName, CatalogRow};
 pub use partitions::{PartitionBound, PartitionKey, PartitionKeyPart, PartitionOf, PartitionStrategy, RangeDatum};
 pub use policies::{PolicyDef, PolicyExpr};
+pub use query_context::QueryContext;
 pub use roles::{DefaultItem, DefaultPrivilege, ExtensionDef, Grant, GrantObject, RoleDef};
 pub use rules::RuleDef;
 use shared::Shared;
@@ -481,8 +484,8 @@ pub struct ViewDef {
     pub query: pgmem_ir::Query,
     /// The user objects those constants name: the view depends on them.
     pub constants: Vec<Oid>,
-    /// The effective search path when the view was created: the names of its functions resolve against it.
-    pub search_path: Vec<String>,
+    /// What its query was analyzed with.
+    pub context: QueryContext,
     /// `WITH CHECK OPTION`: rows written through the view must stay visible in it.
     pub check_option: bool,
     /// `pg_class.reloptions` (`name=value`, in Postgres' order); empty means NULL.
@@ -495,7 +498,8 @@ pub struct MatView {
     pub query: pgmem_ir::Query,
     /// As [`ViewDef::constants`].
     pub constants: Vec<Oid>,
-    pub search_path: Vec<String>,
+    /// As [`ViewDef::context`].
+    pub context: QueryContext,
     pub populated: bool,
 }
 
@@ -733,22 +737,6 @@ pub struct StatisticsDef {
     pub kinds: Vec<char>,
     /// `stxstattarget`; None is the default (NULL).
     pub target: Option<i16>,
-}
-
-/// A user-defined cast (`pg_cast` rows with a user OID).
-#[derive(Clone, Debug, PartialEq)]
-pub struct CastDef {
-    pub oid: Oid,
-    pub source: Type,
-    pub target: Type,
-    /// The conversion function, None for binary-coercible and I/O-conversion casts.
-    pub function: Option<Oid>,
-    /// `castcontext`: `i`, `a` or `e`.
-    pub context: char,
-    /// `castmethod`: `f` (function), `b` (binary) or `i` (I/O conversion).
-    pub method: char,
-    /// The number of arguments of the conversion function (1 to 3).
-    pub function_args: usize,
 }
 
 /// A named CHECK constraint of a domain; `expr` refers to the value as `VALUE`.
@@ -1804,6 +1792,12 @@ impl Catalog {
 
     pub fn find_cast(&self, source: &Type, target: &Type) -> Option<&Arc<CastDef>> {
         self.casts.values().find(|c| c.source == *source && c.target == *target)
+    }
+
+    /// The user-defined cast that converts `source` to `target` where an expression is analyzed: in a stored
+    /// query one there was when it was stored, whatever was created or dropped since.
+    pub fn cast_in_effect(&self, source: &Type, target: &Type) -> Option<Arc<CastDef>> {
+        pgmem_types::context::pinned_cast(source, target).unwrap_or_else(|| self.find_cast(source, target).cloned())
     }
 
     pub fn put_cast(&mut self, def: CastDef) {

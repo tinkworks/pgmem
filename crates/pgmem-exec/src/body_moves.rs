@@ -260,7 +260,7 @@ fn calls_of(
     }
     let overloads = || staying.iter().copied().chain([moved]);
     let functions = stand_ins.iter().flat_map(|n| overloads().map(|oid| (n.clone(), oid))).collect();
-    let pins = Arc::new(Pins { relations: Vec::new(), functions });
+    let pins = Arc::new(Pins { functions, ..Pins::default() });
     let (arguments, types) = crate::functions::standard_arguments(def);
     let called = in_body(Some(Rc::clone(&arguments)), || {
         context::with_pins(path, &pins, || {

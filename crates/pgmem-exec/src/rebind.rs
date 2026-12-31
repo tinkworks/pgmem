@@ -12,7 +12,9 @@ use crate::enum_labels::{constants_stay, reused_labels};
 use crate::functions::{bind_statement, standard_arguments};
 use crate::plan::OutCol;
 use crate::stored_exprs::Stored;
-use pgmem_catalog::{Catalog, ConstraintKind, FuncReturn, FunctionDef, Oid, PartitionKeyPart, PolicyDef, TableDef, TypeDef, TypeDefKind};
+use pgmem_catalog::{
+    Catalog, ConstraintKind, FuncReturn, FunctionDef, Oid, PartitionKeyPart, PolicyDef, QueryContext, TableDef, TypeDef, TypeDefKind,
+};
 use pgmem_ir::{self as ir, Statement};
 use pgmem_types::context::{self, Context, with_search_path};
 use pgmem_types::usertype::Registry;
@@ -107,7 +109,7 @@ impl Definitions {
             out.table(catalog, t);
         }
         for v in catalog.views().filter(|v| new.views().any(|n| n.oid == v.oid)) {
-            out.query(catalog, (v.oid, 0), &v.query, &v.search_path);
+            out.query(catalog, (v.oid, 0), &v.query, &v.context);
         }
         for t in new.types().filter_map(|t| catalog.type_by_oid(t.oid)) {
             out.domain(catalog, t);
@@ -187,9 +189,9 @@ impl Definitions {
         self.expr(catalog, place, e, physical_scope(table, &table.name), None);
     }
 
-    fn query(&mut self, catalog: &Catalog, place: Place, q: &ir::Query, search_path: &[String]) {
+    fn query(&mut self, catalog: &Catalog, place: Place, q: &ir::Query, context: &QueryContext) {
         let top = Level::new(Scope::default());
-        self.add_columns(catalog, place, q, &[], |b, q| with_search_path(search_path, || Ok(b.bind_query(q, &Ctx::new(&top))?.columns)));
+        self.add_columns(catalog, place, q, &[], |b, q| context.enter(|| Ok(b.bind_query(q, &Ctx::new(&top))?.columns)));
     }
 
     fn table(&mut self, catalog: &Catalog, table: &TableDef) {
@@ -219,7 +221,7 @@ impl Definitions {
             }
         }
         if let Some(m) = &table.matview {
-            self.query(catalog, (table.oid, usize::MAX), &m.query, &m.search_path);
+            self.query(catalog, (table.oid, usize::MAX), &m.query, &m.context);
         }
         for (i, part) in catalog.partition_key(table.oid).iter().flat_map(|k| &k.parts).enumerate() {
             if let PartitionKeyPart::Expr(e) = part {

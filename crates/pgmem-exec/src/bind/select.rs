@@ -1564,9 +1564,7 @@ impl Binder<'_> {
                 // caller's when the view is `security_invoker`.
                 let run = || {
                     self.as_view_owner(&view, || {
-                        pgmem_types::context::with_search_path(&view.search_path, || {
-                            self.locking_into(&qualifier, || self.bind_query(&view.query, &vctx))
-                        })
+                        view.context.enter(|| self.locking_into(&qualifier, || self.bind_query(&view.query, &vctx)))
                     })
                 };
                 let attributes = self.attributes.take();

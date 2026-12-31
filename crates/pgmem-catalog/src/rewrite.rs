@@ -74,14 +74,14 @@ impl Catalog {
         let snapshot = self.clone();
         for t in snapshot.tables() {
             let mut def = (**t).clone();
-            if def.matview.as_mut().is_some_and(|mv| replace(&mut mv.search_path)) {
+            if def.matview.as_mut().is_some_and(|mv| replace(&mut mv.context.search_path)) {
                 let key = def.qualified();
                 self.replace_table(&key, def);
             }
         }
         for v in snapshot.views() {
             let mut def = (**v).clone();
-            if replace(&mut def.search_path) {
+            if replace(&mut def.context.search_path) {
                 self.replace_view(&QualName::new(&def.schema, &def.name), def);
             }
         }

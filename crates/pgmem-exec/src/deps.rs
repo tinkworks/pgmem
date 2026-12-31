@@ -1,20 +1,18 @@
 //! What depends on a relation (Postgres' `pg_depend` for the cases pgmem models): views on
 //! the relations they read, column defaults on the sequences they draw from.
 
-use pgmem_catalog::{Catalog, Oid, QualName, TableDef, ViewDef};
+use pgmem_catalog::{Catalog, Oid, QualName, QueryContext, TableDef, ViewDef};
 use pgmem_ir as ir;
 use std::sync::Arc;
 
 /// The OIDs of the relations `view` reads.
 fn view_reads(catalog: &Catalog, view: &ViewDef) -> Vec<Oid> {
-    reads(catalog, &view.query, &view.search_path)
+    reads(catalog, &view.query, &view.context)
 }
 
-fn reads(catalog: &Catalog, query: &ir::Query, search_path: &[String]) -> Vec<Oid> {
+fn reads(catalog: &Catalog, query: &ir::Query, context: &QueryContext) -> Vec<Oid> {
     let names = crate::views::referenced_relations(query);
-    pgmem_types::context::with_search_path(search_path, || {
-        names.iter().filter_map(|n| catalog.find_relation(n).ok().flatten().map(|r| r.oid())).collect()
-    })
+    context.enter(|| names.iter().filter_map(|n| catalog.find_relation(n).ok().flatten().map(|r| r.oid())).collect())
 }
 
 /// Views reading relation `oid` directly.
@@ -38,7 +36,7 @@ pub fn views_using_column(catalog: &Catalog, oid: Oid, slot: usize) -> Vec<Arc<V
 pub(crate) fn dependent_matviews(catalog: &Catalog, oid: Oid, slot: Option<usize>) -> Vec<Oid> {
     let reads = |t: &TableDef| match slot {
         Some(slot) => crate::catalog_views::matview_reads_column(catalog, t, oid, slot),
-        None => t.matview.as_ref().is_some_and(|m| m.constants.contains(&oid) || reads(catalog, &m.query, &m.search_path).contains(&oid)),
+        None => t.matview.as_ref().is_some_and(|m| m.constants.contains(&oid) || reads(catalog, &m.query, &m.context).contains(&oid)),
     };
     catalog.tables().filter(|t| t.oid != oid && reads(t)).map(|t| t.oid).collect()
 }

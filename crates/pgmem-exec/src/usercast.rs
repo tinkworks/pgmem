@@ -8,6 +8,7 @@ use pgmem_catalog::{CastDef, Catalog, FuncReturn};
 use pgmem_ir as ir;
 use pgmem_storage::Txn;
 use pgmem_types::{SqlError, SqlResult, Type, code};
+use std::sync::Arc;
 
 /// `pg_cast`'s class OID (the `classoid` of comments on casts).
 pub const CAST_CLASS_OID: u32 = 2605;
@@ -22,12 +23,12 @@ pub fn context_of(c: char) -> CoercionContext {
 }
 
 /// The user cast from `from` to `to` usable in `context` (a domain converts like its base).
-pub fn find(cat: &Catalog, from: &Type, to: &Type, context: CoercionContext) -> Option<CastDef> {
+pub fn find(cat: &Catalog, from: &Type, to: &Type, context: CoercionContext) -> Option<Arc<CastDef>> {
     let (from, to) = (from.base(), to.base());
     if from == to || from == Type::Unknown {
         return None;
     }
-    cat.find_cast(&from, &to).filter(|c| context_of(c.context) <= context).map(|c| (**c).clone())
+    cat.cast_in_effect(&from, &to).filter(|c| context_of(c.context) <= context)
 }
 
 /// Whether a user cast converts `from` to `to` in `context`: one between the types themselves or, where
@@ -41,7 +42,7 @@ pub fn converts(cat: &Catalog, from: &Type, to: &Type, context: CoercionContext)
 pub fn elements<'t>(cat: &Catalog, from: &'t Type, to: &'t Type, context: CoercionContext) -> Option<(&'t Type, &'t Type)> {
     let (Some(a), Type::Array(b)) = (from.element(), to) else { return None };
     // A cast between the arrays counts also where `context` doesn't allow it.
-    (cat.find_cast(from, to).is_none() && converts(cat, a, b, context)).then_some((a, &**b))
+    (cat.cast_in_effect(from, to).is_none() && converts(cat, a, b, context)).then_some((a, &**b))
 }
 
 fn pseudo(t: &Type) -> bool {

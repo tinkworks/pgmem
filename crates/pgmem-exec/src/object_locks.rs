@@ -324,7 +324,7 @@ impl Uses {
             out.schema(catalog, &v.schema, CREATE_IN);
             out.query(catalog, &v.query, &v.constants);
             v.column_types.iter().for_each(|(ty, _)| out.column(catalog, ty));
-            out.oids(views::functions_of_query(catalog, &v.query, &v.search_path, &v.constants));
+            out.oids(views::functions_of_query(catalog, &v.query, &v.context, &v.constants));
         }
         for t in defs.types() {
             out.schema(catalog, &t.schema, USE);
