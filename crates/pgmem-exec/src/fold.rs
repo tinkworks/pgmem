@@ -196,6 +196,7 @@ impl Part {
                 let mut exprs: Vec<&Expr> = plan.view_checks.iter().map(|(_, e)| e).chain(&plan.returning).collect();
                 if let Some(update) = plan.on_conflict.as_ref().and_then(|c| c.update.as_ref()) {
                     exprs.extend(set(&update.assignments).chain(&update.filter));
+                    exprs.extend(update.view_filters.iter().map(|(_, e)| e));
                 }
                 match &plan.rows {
                     InsertRows::DefaultValues => (Vec::new(), exprs),
@@ -536,6 +537,8 @@ impl<'a, 'c> Folder<'a, 'c> {
         if let Some(update) = &mut update {
             self.rls_checks(&mut update.policies.existing)?;
             self.rls_checks(&mut update.policies.updated)?;
+            // They include the conditions of `view_checks`, in the same order.
+            self.view_checks(&mut update.view_filters)?;
         }
         self.view_checks(&mut plan.view_checks)?;
         self.fold_all(&mut plan.returning)?;
@@ -561,7 +564,7 @@ impl<'a, 'c> Folder<'a, 'c> {
         self.fold_from_and_filter(plan.from.as_mut(), &mut plan.filter, table, set, returning, &from)
     }
 
-    /// Folds the conditions a new row must meet for the views WITH CHECK OPTION it is written through.
+    /// Folds the conditions a row must meet for the views it is written through.
     fn view_checks(&mut self, checks: &mut [(String, Expr)]) -> SqlResult<()> {
         checks.iter_mut().try_for_each(|(_, e)| self.fold(e))
     }
@@ -573,12 +576,21 @@ impl<'a, 'c> Folder<'a, 'c> {
     }
 
     /// Folds the WHERE of the view at `level` of those a MERGE names. What the levels below it select
-    /// is folded with it as far as it reads that: it takes the place of the columns.
+    /// is folded with it as far as it reads that: it takes the place of the columns. The other columns are
+    /// left out, volatile ones too: they are in no expression that is planned (`rewriteTargetView`).
     fn view_condition(&mut self, view: &mut MergeView, level: usize) -> SqlResult<()> {
         let (below, rest) = view.levels.split_at_mut(level);
         let Some(filter) = rest.first_mut().and_then(|l| l.filter.as_mut()) else { return Ok(()) };
-        let input =
-            below.iter().fold(Rel::Values { rows: Vec::new() }, |input, l| Rel::Project { input: Box::new(input), exprs: l.exprs.clone() });
+        let mut live = columns_of([&*filter]);
+        let mut rows = Vec::with_capacity(below.len());
+        for l in below.iter().rev() {
+            let read = |(i, e): (usize, &Expr)| if is_live(&live, i) { e.clone() } else { Expr::null() };
+            let exprs: Vec<Expr> = l.exprs.iter().enumerate().map(read).collect();
+            live = columns_of(&exprs);
+            rows.push(exprs);
+        }
+        let input = Rel::Values { rows: Vec::new() };
+        let input = rows.into_iter().rev().fold(input, |input, exprs| Rel::Project { input: Box::new(input), exprs });
         let rel = Rel::Filter { input: Box::new(input), pred: filter.clone() };
         if let Rel::Filter { pred, .. } = self.rel(rel, Some(BTreeSet::new()))? {
             *filter = pred;
@@ -837,13 +849,14 @@ impl<'a, 'c> Folder<'a, 'c> {
                 Rel::Join { kind, left, right, on, lateral, left_width, right_width }
             }
             Rel::Values { rows } => Rel::Values { rows: rows.into_iter().map(|r| self.wholes(r)).collect::<SqlResult<_>>()? },
-            Rel::FuncScan { srf, args, ordinality } => {
+            Rel::FuncScan { srf, args, json_defaults, ordinality } => {
                 // They are folded before any subquery is pulled up (`preprocess_function_rtes`).
                 let rows = self.rows.replace(vec![Vec::new()]);
-                let args = self.simples(args);
+                let folded = self.simples(args).and_then(|args| Ok((args, self.simples(json_defaults)?)));
                 self.rows.replace(rows);
-                let args = self.wholes(args?)?;
-                Rel::FuncScan { srf: self.set_call(srf, &args, ordinality, live)?, args, ordinality }
+                let (args, json_defaults) = folded?;
+                let (args, json_defaults) = (self.wholes(args)?, self.wholes(json_defaults)?);
+                Rel::FuncScan { srf: self.set_call(srf, &args, ordinality, live)?, args, json_defaults, ordinality }
             }
             Rel::ProjectSet { input, width, srfs } => {
                 let constants = self.constants(&input, None);
@@ -1485,11 +1498,26 @@ impl<'a, 'c> Folder<'a, 'c> {
         exprs.into_iter().map(|e| self.simplify(e)).collect()
     }
 
+    /// Whether the planner converts the elements of a constant array with `element`: it only calls immutable
+    /// functions. An enum's input and output are not, and a domain's checks wait for the row.
+    fn is_fixed_conversion(&self, element: &Expr) -> bool {
+        let mut fixed = true;
+        element.walk(&mut |e| {
+            fixed &= match e {
+                Expr::Const(_) | Expr::Element => true,
+                Expr::ArrayCoerce(_) => true,
+                Expr::Call { func, args } if func.name == USER_FUNCTION => user_volatility(self.ctx.txn.catalog(), args) == 'i',
+                _ => false,
+            };
+        });
+        fixed
+    }
+
     /// `eval_const_expressions`, without the plans of subqueries.
     fn simplify(&self, e: Expr) -> SqlResult<Expr> {
         pgmem_types::stack::check()?;
         Ok(match e {
-            Expr::Const(_) | Expr::Col(_) | Expr::Grouping { .. } => e,
+            Expr::Const(_) | Expr::Col(_) | Expr::Element | Expr::Grouping { .. } => e,
             Expr::Outer { depth, idx } => {
                 let rows = self.rows.borrow();
                 let row = rows.len().checked_sub(depth + 1).and_then(|level| rows.get(level));
@@ -1591,10 +1619,10 @@ impl<'a, 'c> Folder<'a, 'c> {
     /// [`Self::simplify`] for the less usual nodes.
     fn simplify_rest(&self, e: Expr) -> SqlResult<Expr> {
         Ok(match e {
-            Expr::Array(items) => {
+            Expr::Array { items, stacked } => {
                 let items = self.simples(items)?;
                 let fixed = items.iter().all(|a| constant(a).is_some());
-                self.generic(Expr::Array(items), fixed)?
+                self.generic(Expr::Array { items, stacked }, fixed)?
             }
             Expr::Subscript { expr, subs, slice } => {
                 let expr = self.simple(*expr)?;
@@ -1614,6 +1642,15 @@ impl<'a, 'c> Folder<'a, 'c> {
             Expr::CoerceToDomain(mut d) => {
                 d.expr = self.simplify(d.expr)?;
                 Expr::CoerceToDomain(d)
+            }
+            Expr::ArrayCoerce(mut a) => {
+                a.expr = self.simplify(a.expr)?;
+                if is_null(&a.expr) {
+                    return Ok(Expr::null());
+                }
+                a.element = self.simplify(a.element)?;
+                let fixed = constant(&a.expr).is_some() && self.is_fixed_conversion(&a.element);
+                self.generic(Expr::ArrayCoerce(a), fixed)?
             }
             Expr::JsonDefaults { call, defaults } => Expr::JsonDefaults { call: self.simple(*call)?, defaults: self.simples(defaults)? },
             Expr::SrfCall { srf, args, cols } => Expr::SrfCall { srf, args: self.simples(args)?, cols },

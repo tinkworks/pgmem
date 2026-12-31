@@ -3,12 +3,14 @@
 //! later checks NOT NULL and CHECK row by row, and foreign keys come last. So with rows that break
 //! several constraints, the one reported does not depend on the order the actions were written in.
 
-use crate::bind::{self, Binder, Ctx, Level};
-use crate::ddl::{fk_orphan, newest_rows, rows_to_check, validate_unique};
+use crate::bind::ddl::index_uses;
+use crate::bind::{self, Binder, Clause, Ctx, Level};
+use crate::catalog_views::reads_column;
+use crate::ddl::{fk_orphan, newest_rows, rows_to_check, validate_index_build};
 use crate::eval::{EvalCtx, StatementState, eval};
 use crate::scan_counts::count_table_scan;
 use crate::session::SessionEnv;
-use pgmem_catalog::{ConstraintKind, Oid, TableDef};
+use pgmem_catalog::{Catalog, ConstraintKind, Oid, TableDef};
 use pgmem_ir as ir;
 use pgmem_storage::Txn;
 use pgmem_types::{SqlError, SqlResult, Value, code};
@@ -105,6 +107,34 @@ impl RowChecks {
         Ok(())
     }
 
+    /// The column in `slot` of `def` has new values: queues what depends on them, as PostgreSQL makes it anew
+    /// (`RememberAllDependentForRebuilding`). That is the indexes and constraints that read the column, and the foreign
+    /// keys that reference it. A constraint that is `NOT VALID` stays so, unchecked.
+    pub(crate) fn dependents(&mut self, catalog: &Catalog, def: &TableDef, slot: usize) {
+        let name = &def.columns[slot].name;
+        for index in def.indexes.iter().filter(|i| i.valid && index_uses(i, slot, name)) {
+            push_new(&mut self.table(def.oid).indexes, &index.name);
+        }
+        for con in def.constraints.iter().filter(|c| c.validated) {
+            let checks = self.table(def.oid);
+            match &con.kind {
+                ConstraintKind::Check { expr } if reads_column(catalog, def, expr, slot) => push_new(&mut checks.checks, &con.name),
+                ConstraintKind::ForeignKey { columns, .. } if columns.contains(&slot) => push_new(&mut checks.foreign_keys, &con.name),
+                // The others have an index.
+                _ => {}
+            }
+        }
+        let this = def.qualified();
+        for table in catalog.tables() {
+            for con in table.constraints.iter().filter(|c| c.validated) {
+                if matches!(&con.kind, ConstraintKind::ForeignKey { ref_table, ref_columns, .. } if *ref_table == this && ref_columns.contains(&slot))
+                {
+                    push_new(&mut self.table(table.oid).foreign_keys, &con.name);
+                }
+            }
+        }
+    }
+
     /// Builds the indexes queued so far, except those of rewritten tables.
     pub(crate) fn build_indexes(&mut self, txn: &Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
         self.0.iter_mut().filter(|t| !t.rewritten).try_for_each(|t| t.build_indexes(txn, env, state))
@@ -134,6 +164,13 @@ impl RowChecks {
     }
 }
 
+/// Queues `name`, unless another action did.
+fn push_new(names: &mut Vec<String>, name: &str) {
+    if names.iter().all(|n| n != name) {
+        names.push(name.to_owned());
+    }
+}
+
 /// The conditions that `AND` joins in `e`.
 pub(crate) fn conjuncts(e: &ir::Expr) -> Vec<&ir::Expr> {
     match e {
@@ -158,7 +195,7 @@ impl TableChecks {
                     txn.count_index_scans(def.oid, index.oid, rows.len(), rows.len());
                 }
             } else {
-                validate_unique(txn, def, &name, env, state)?;
+                validate_index_build(txn, def, &name, env, state)?;
             }
         }
         Ok(())
@@ -201,7 +238,7 @@ impl TableChecks {
         let mut checks = Vec::new();
         for name in &self.checks {
             if let Some(ConstraintKind::Check { expr }) = def.constraints.iter().find(|c| c.name == *name).map(|c| &c.kind) {
-                checks.push((name, b.bind_predicate(expr, "CHECK", &Ctx::new(&level))?));
+                checks.push((name, b.bind_predicate(expr, "CHECK", &Ctx::new(&level).with_clause(Clause::Check))?));
             }
         }
         let has_nulls = |slot: usize| {

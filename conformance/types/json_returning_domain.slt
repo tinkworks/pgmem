@@ -216,3 +216,203 @@ a:int4
 
 statement error 42804 could not coerce ON EMPTY expression (DEFAULT) to the RETURNING type
 SELECT * FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a jnn PATH '$.a' DEFAULT NULL ON EMPTY))
+
+# It is evaluated for each row that needs it, and cast to the column's type.
+query
+SELECT * FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a int PATH '$.a' DEFAULT 5 ON EMPTY))
+----
+a:int4
+5
+
+query
+SELECT * FROM JSON_TABLE('[{"a":"x"}]', '$[*]' COLUMNS (a int PATH '$.a' DEFAULT 1+5 ON ERROR))
+----
+a:int4
+6
+
+query
+SELECT * FROM JSON_TABLE('[{}, {"a": 1}, {"a": "x"}]', '$[*]' COLUMNS (a int PATH '$.a' DEFAULT NULL::int ON EMPTY DEFAULT 6 ON ERROR, b text PATH '$.a' DEFAULT 7 ON EMPTY, c jsonb PATH '$.c' DEFAULT '{"z": 1}' ON EMPTY, d int[] PATH '$.d' DEFAULT '{1,2}' ON EMPTY, e numeric(4,1) DEFAULT 1.26 ON EMPTY, f jnn DEFAULT 4 ON EMPTY))
+----
+a:int4 | b:text | c:jsonb | d:_int4 | e:numeric | f:int4
+NULL | 7 | {"z": 1} | {1,2} | 1.3 | 4
+1 | 1 | {"z": 1} | {1,2} | 1.3 | 4
+6 | x | {"z": 1} | {1,2} | 1.3 | 4
+
+query
+SELECT o, a, b, p, c FROM JSON_TABLE('[{"n": [{}, {"b": 2}]}, {}]', '$[*]' COLUMNS (o FOR ORDINALITY, a int DEFAULT 5 ON EMPTY, NESTED PATH '$.n[*]' COLUMNS (b int DEFAULT 7 ON EMPTY, p FOR ORDINALITY), c int DEFAULT 9 ON EMPTY))
+----
+o:int4 | a:int4 | b:int4 | p:int4 | c:int4
+1 | 5 | 7 | 1 | 9
+1 | 5 | 2 | 2 | 9
+2 | 5 | NULL | NULL | 9
+
+query
+SELECT x, a FROM generate_series(1, 2) x, JSON_TABLE(jsonb_build_array(jsonb_build_object('k', x)), '$[*]' COLUMNS (a int PATH '$.k ? (@ > 1)' DEFAULT 50 ON EMPTY)) ORDER BY x
+----
+x:int4 | a:int4
+1 | 50
+2 | 2
+
+statement ok
+CREATE SEQUENCE jseq
+
+query
+SELECT * FROM JSON_TABLE('[{}, {"a": 0}, {}]', '$[*]' COLUMNS (a int PATH '$.a' DEFAULT nextval('jseq') ON EMPTY))
+----
+a:int4
+1
+0
+2
+
+# With a NESTED PATH, a DEFAULT of the parent's columns is evaluated for each row, before the nested columns.
+query
+SELECT a, b FROM JSON_TABLE('[{"n":[1,2]}]', '$[*]' COLUMNS (a int DEFAULT nextval('jseq') ON EMPTY, NESTED PATH '$.n[*]' COLUMNS (b int PATH '$')))
+----
+a:int4 | b:int4
+3 | 1
+4 | 2
+
+query
+SELECT nextval('jseq')
+----
+nextval:int8
+5
+
+query
+SELECT a, b, c, d, e, f FROM JSON_TABLE('[{"n":[1,2],"m":[3]},{}]', '$[*]' COLUMNS (a int DEFAULT nextval('jseq') ON EMPTY, NESTED PATH '$.n[*]' COLUMNS (b int PATH '$', c int DEFAULT nextval('jseq') ON EMPTY), d int DEFAULT nextval('jseq') ON EMPTY, NESTED PATH '$.m[*]' COLUMNS (e int PATH '$', f int DEFAULT nextval('jseq') ON EMPTY)))
+----
+a:int4 | b:int4 | c:int4 | d:int4 | e:int4 | f:int4
+6 | 1 | 8 | 7 | NULL | NULL
+9 | 2 | 11 | 10 | NULL | NULL
+12 | NULL | NULL | 13 | 3 | 14
+15 | NULL | NULL | 16 | NULL | NULL
+
+query
+SELECT a, b, c FROM JSON_TABLE('[{"n":[{"k":[1,2]},{}]}]', '$[*]' COLUMNS (a int DEFAULT nextval('jseq') ON EMPTY, NESTED PATH '$.n[*]' COLUMNS (b int DEFAULT nextval('jseq') ON EMPTY, NESTED PATH '$.k[*]' COLUMNS (c int DEFAULT nextval('jseq') ON EMPTY))))
+----
+a:int4 | b:int4 | c:int4
+17 | 18 | 19
+20 | 21 | 22
+23 | 24 | NULL
+
+# One too long for a string or bit string is an error, not cut; other types are cast.
+statement error 22001 value too long for type character varying(3)
+SELECT * FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a varchar(3) DEFAULT 'abcdef' ON EMPTY))
+
+statement error 22001 value too long for type character varying(3)
+SELECT * FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a varchar(3) DEFAULT 'abcdef'::text ON EMPTY))
+
+statement error 22001 value too long for type character varying(3)
+SELECT * FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a varchar(3) DEFAULT 12345 ON EMPTY))
+
+statement error 22001 value too long for type character(3)
+SELECT * FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a char(3) DEFAULT 'abcdef' ON EMPTY))
+
+statement error 22026 bit string length 5 does not match type bit(3)
+SELECT * FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a bit(3) DEFAULT B'10101' ON EMPTY))
+
+statement error 22001 bit string too long for type bit varying(3)
+SELECT * FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a varbit(3) DEFAULT B'10101' ON EMPTY))
+
+statement error 42846 cannot cast behavior expression of type integer to bit
+SELECT * FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a bit(3) DEFAULT 5 ON EMPTY))
+
+statement error 42846 cannot cast behavior expression of type timestamp with time zone to integer
+SELECT * FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a int DEFAULT now() ON EMPTY))
+
+query
+SELECT * FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a varchar(3) DEFAULT 'ab    ' ON EMPTY))
+----
+a:varchar
+ab 
+
+query
+SELECT * FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a varchar(3)[] DEFAULT '{abcdef}' ON EMPTY))
+----
+a:_varchar
+{abc}
+
+statement error 22001 value too long for type character varying(3)
+SELECT * FROM JSON_TABLE('[{"a": "x"}]', '$[*]' COLUMNS (a varchar(3) DEFAULT 'abcdef' ON EMPTY))
+
+# So it is in JSON_VALUE and JSON_QUERY.
+statement error 22001 value too long for type character varying(3)
+SELECT JSON_VALUE('{}', '$.a' RETURNING varchar(3) DEFAULT 'abcdef' ON EMPTY)
+
+statement error 22001 value too long for type character varying(3)
+SELECT JSON_VALUE('"abcdef"', '$' RETURNING varchar(3) DEFAULT 'ghijkl' ON ERROR)
+
+statement error 22001 value too long for type character varying(3)
+SELECT JSON_VALUE('{"a": "x"}', '$.a' RETURNING varchar(3) DEFAULT 'abcdef' ON EMPTY)
+
+statement error 22001 value too long for type character varying(3)
+SELECT JSON_VALUE('{}', '$.a' RETURNING varchar(3) DEFAULT 'abcdef'::text ON EMPTY)
+
+statement error 22001 value too long for type character varying(3)
+SELECT JSON_VALUE('{}', '$.a' RETURNING varchar(3) DEFAULT 'abcdef'::varchar ON EMPTY)
+
+statement error 22001 value too long for type character varying(3)
+SELECT JSON_VALUE('{}', '$.a' RETURNING varchar(3) DEFAULT 12345 ON EMPTY)
+
+statement error 22001 value too long for type character(3)
+SELECT JSON_VALUE('{}', '$.a' RETURNING char(3) DEFAULT 'abcdef' ON EMPTY)
+
+statement error 22026 bit string length 5 does not match type bit(3)
+SELECT JSON_VALUE('{}', '$.a' RETURNING bit(3) DEFAULT B'10101' ON EMPTY)
+
+statement error 22001 bit string too long for type bit varying(3)
+SELECT JSON_VALUE('{}', '$.a' RETURNING varbit(3) DEFAULT B'10101' ON EMPTY)
+
+statement error 42846 cannot cast behavior expression of type integer to bit
+SELECT JSON_VALUE('{}', '$.a' RETURNING bit(3) DEFAULT 5 ON EMPTY)
+
+statement error 42846 cannot cast behavior expression of type timestamp with time zone to integer
+SELECT JSON_VALUE('{}', '$.a' RETURNING int DEFAULT now() ON EMPTY)
+
+statement error 22001 value too long for type character varying(3)
+SELECT JSON_QUERY('{}', '$.a' RETURNING varchar(3) DEFAULT 'abcdef' ON EMPTY)
+
+statement error 22001 value too long for type character(3)
+SELECT JSON_QUERY('[1, 2]', '$[*]' RETURNING char(3) DEFAULT 'abcdef' ON ERROR)
+
+statement error 22026 bit string length 5 does not match type bit(3)
+SELECT JSON_QUERY('{}', '$.a' RETURNING bit(3) DEFAULT B'10101' ON EMPTY)
+
+statement error 22001 bit string too long for type bit varying(3)
+SELECT JSON_QUERY('{}', '$.a' RETURNING varbit(3) DEFAULT B'10101' ON EMPTY)
+
+query
+SELECT JSON_VALUE('{}', '$.a' RETURNING varchar(3) DEFAULT 'ab    ' ON EMPTY), JSON_VALUE('{}', '$.a' RETURNING varchar(3)[] DEFAULT '{abcdef}' ON EMPTY), JSON_VALUE('{}', '$.a' RETURNING numeric(3,1) DEFAULT 12.345 ON EMPTY), JSON_QUERY('{}', '$.a' RETURNING varchar(3) DEFAULT 'abc' ON EMPTY)
+----
+json_value:varchar | json_value:_varchar | json_value:numeric | json_query:varchar
+ab  | {abc} | 12.3 | abc
+
+statement error 42804 could not coerce ON EMPTY expression (DEFAULT) to the RETURNING type
+SELECT * FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a jposint PATH '$.a' DEFAULT -5 ON EMPTY))
+
+statement error 42804 could not coerce ON ERROR expression (DEFAULT) to the RETURNING type
+SELECT * FROM JSON_TABLE('[{"a": "x"}]', '$[*]' COLUMNS (a int PATH '$.a' DEFAULT 6 ON EMPTY DEFAULT (-5)::jposint ON ERROR))
+
+query
+SELECT * FROM JSON_TABLE('[{"a": 1}]', '$[*]' COLUMNS (a int PATH '$.a' DEFAULT (-5)::jposint ON EMPTY))
+----
+a:int4
+1
+
+statement error 22P02 invalid input syntax for type integer: "x"
+SELECT * FROM JSON_TABLE('[{"a": 1}]', '$[*]' COLUMNS (a int PATH '$.a' DEFAULT 'x' ON EMPTY))
+
+statement ok
+CREATE FUNCTION jfive() RETURNS int LANGUAGE sql AS 'SELECT 5'
+
+statement ok
+CREATE VIEW jtdefv AS SELECT a FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a int PATH '$.a' DEFAULT jfive() ON EMPTY)) j
+
+query
+SELECT a FROM jtdefv
+----
+a:int4
+5
+
+statement error 2BP01 cannot drop function jfive() because other objects depend on it
+DROP FUNCTION jfive()

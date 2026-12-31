@@ -3,7 +3,7 @@
 use super::{Resolved, no_function, no_operator, resolved, strict};
 use crate::collation::Linguistic;
 use crate::eval::EvalCtx;
-use crate::plan::{Row, SrfFn};
+use crate::plan::{Expr, Func, Row, SrfFn};
 use pgmem_types::datetime::add_interval;
 use pgmem_types::{Numeric, SqlError, SqlResult, Type, Value, code, compare_values};
 
@@ -28,9 +28,69 @@ fn dims(v: &Value) -> Vec<usize> {
     if it.is_empty() { Vec::new() } else { pgmem_types::binary::array_dims(it) }
 }
 
-/// Elements in storage order (all dimensions flattened).
+/// The lower bound and the length of each dimension of an array value.
+fn bounds(v: &Value) -> Vec<(i64, i64)> {
+    dims(v).into_iter().enumerate().map(|(k, n)| (lower_bound(v, k), i64::try_from(n).unwrap_or(i64::MAX))).collect()
+}
+
+/// [`bounds`] of an `int2vector` or `oidvector`, whose value doesn't say that it counts from 0. Unlike an
+/// array it has its one dimension also when empty.
+fn vector_bounds(v: &Value) -> Vec<(i64, i64)> {
+    vec![(0, i64::try_from(items(v).len()).unwrap_or(i64::MAX))]
+}
+
+/// Elements in storage order (all dimensions flattened), each a value of its own.
 fn flat(v: &Value) -> Vec<Value> {
-    pgmem_types::binary::array_flatten(items(v)).into_iter().cloned().collect()
+    pgmem_types::binary::array_flatten(items(v)).into_iter().cloned().map(Value::into_item).collect()
+}
+
+/// The name of the function [`element_expr`] calls.
+pub const ELEMENT: &str = "__pgmem_array_element";
+
+/// Whether the elements of an array of `elem` are arrays themselves, not inner dimensions of it.
+pub fn holds_arrays(elem: &Type) -> bool {
+    match elem {
+        Type::Int2Vector | Type::OidVector => true,
+        Type::Domain(_) => matches!(elem.base(), Type::Array(_) | Type::Int2Vector | Type::OidVector),
+        _ => false,
+    }
+}
+
+/// `e`, a value of type `elem`, as an item of `ARRAY[...]` ([`Value::into_element`]).
+pub fn element_expr(e: Expr, elem: &Type) -> Expr {
+    match e {
+        e if !holds_arrays(elem) => e,
+        Expr::Const(v) => Expr::Const(v.into_element()),
+        e => {
+            let func = Func { name: ELEMENT, f: |a, _| Ok(a[0].clone().into_element()), strict: true, immutable: Some(true) };
+            Expr::Call { func, args: vec![e] }
+        }
+    }
+}
+
+/// The value that [`element_expr`] made an item of `ARRAY[...]`.
+pub fn item_expr(e: Expr) -> Expr {
+    match e {
+        Expr::Const(v) => Expr::Const(v.into_item()),
+        Expr::Call { func, mut args } if func.name == ELEMENT && args.len() == 1 => args.remove(0),
+        e => e,
+    }
+}
+
+/// There are no arrays of `t`, an array itself.
+pub fn no_array_type(t: &Type) -> SqlError {
+    SqlError::new(code::UNDEFINED_OBJECT, format!("could not find array type for data type {}", t.name()))
+}
+
+/// `||` of an array and one of its elements, a domain over an array: other operators see the domain as its
+/// base type, but this is no concatenation of two arrays.
+pub fn resolve_element_concat(l: &Type, r: &Type) -> Option<Resolved> {
+    let (func, ret) = match (l, r) {
+        (Type::Array(e), r) if **e == *r && holds_arrays(r) => (super::lenient("array_append", array_append), l),
+        (l, Type::Array(e)) if **e == *l && holds_arrays(l) => (super::lenient("array_prepend", array_prepend), r),
+        _ => return None,
+    };
+    Some(Resolved { func, args: vec![l.clone(), r.clone()], ret: ret.clone() })
 }
 
 fn is_multi(v: &Value) -> bool {
@@ -57,16 +117,32 @@ fn arr_type(t: &Type) -> Option<Type> {
     }
 }
 
+fn is_vector(t: &Type) -> bool {
+    matches!(t, Type::Int2Vector | Type::OidVector)
+}
+
+/// The array type an `anycompatiblearray` argument is converted to: `int2vector` and `oidvector`
+/// become arrays, whose subscripts still start at 0.
+fn compatible_arr_type(t: &Type) -> Option<Type> {
+    match t {
+        Type::Int2Vector | Type::OidVector => Some(Type::array_of(elem_of(t))),
+        _ => arr_type(t),
+    }
+}
+
 pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
     let err = || no_function(name, args);
     let n = args.len();
     match name {
         "array_length" | "array_upper" | "array_lower" if n == 2 => {
             let a = arr_type(&args[0]).ok_or_else(err)?;
-            let f = match name {
-                "array_length" => strict("array_length", array_length),
-                "array_upper" => strict("array_upper", array_upper),
-                _ => strict("array_lower", array_lower),
+            let f = match (name, is_vector(&a)) {
+                ("array_length", false) => strict("array_length", |a, _| Ok(array_length(&bounds(&a[0]), &a[1]))),
+                ("array_length", true) => strict("array_length", |a, _| Ok(array_length(&vector_bounds(&a[0]), &a[1]))),
+                ("array_upper", false) => strict("array_upper", |a, _| Ok(array_upper(&bounds(&a[0]), &a[1]))),
+                ("array_upper", true) => strict("array_upper", |a, _| Ok(array_upper(&vector_bounds(&a[0]), &a[1]))),
+                (_, false) => strict("array_lower", |a, _| Ok(array_lower(&bounds(&a[0]), &a[1]))),
+                (_, true) => strict("array_lower", |a, _| Ok(array_lower(&vector_bounds(&a[0]), &a[1]))),
             };
             resolved(f, vec![a, Type::Int4], Type::Int4)
         }
@@ -75,34 +151,29 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
             vec![arr_type(&args[0]).ok_or_else(err)?],
             Type::Int4,
         ),
-        "array_ndims" if n == 1 => resolved(
-            strict("array_ndims", |a, _| {
-                Ok(match dims(&a[0]).len() {
-                    0 => Value::Null,
-                    d => len_i32(d),
-                })
-            }),
-            vec![arr_type(&args[0]).ok_or_else(err)?],
-            Type::Int4,
-        ),
-        "array_dims" if n == 1 => resolved(
-            strict("array_dims", |a, _| {
-                let d = dims(&a[0]);
-                let text: String = d
-                    .iter()
-                    .enumerate()
-                    .map(|(k, n)| {
-                        let lo = lower_bound(&a[0], k);
-                        format!("[{lo}:{}]", lo + i64::try_from(*n).unwrap_or(0) - 1)
-                    })
-                    .collect();
-                Ok(if d.is_empty() { Value::Null } else { Value::Text(text) })
-            }),
-            vec![arr_type(&args[0]).ok_or_else(err)?],
-            Type::Text,
-        ),
+        "array_ndims" if n == 1 => {
+            let a = arr_type(&args[0]).ok_or_else(err)?;
+            let f = if is_vector(&a) {
+                strict("array_ndims", |a, _| Ok(array_ndims(&vector_bounds(&a[0]))))
+            } else {
+                strict("array_ndims", |a, _| Ok(array_ndims(&bounds(&a[0]))))
+            };
+            resolved(f, vec![a], Type::Int4)
+        }
+        "array_dims" if n == 1 => {
+            let a = arr_type(&args[0]).ok_or_else(err)?;
+            let f = if is_vector(&a) {
+                strict("array_dims", |a, _| Ok(array_dims(&vector_bounds(&a[0]))))
+            } else {
+                strict("array_dims", |a, _| Ok(array_dims(&bounds(&a[0]))))
+            };
+            resolved(f, vec![a], Type::Text)
+        }
         "array_fill" if n == 2 || n == 3 => {
             let t = if args[0] == Type::Unknown { Type::Text } else { args[0].clone() };
+            if matches!(t, Type::Array(_)) {
+                return Err(no_array_type(&t));
+            }
             let mut targets = vec![t.clone(), Type::array_of(Type::Int4)];
             if n == 3 {
                 targets.push(Type::array_of(Type::Int4));
@@ -149,7 +220,7 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
             resolved(super::lenient("array_replace", array_replace), vec![a.clone(), elem_of(&a), elem_of(&a)], a)
         }
         "array_position" if n == 2 || n == 3 => {
-            let a = arr_type(&args[0]).ok_or_else(err)?;
+            let a = compatible_arr_type(&args[0]).ok_or_else(err)?;
             let mut t = vec![a.clone(), elem_of(&a)];
             if n == 3 {
                 t.push(Type::Int4);
@@ -157,7 +228,7 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
             resolved(super::lenient("array_position", array_position), t, Type::Int4)
         }
         "array_positions" if n == 2 => {
-            let a = arr_type(&args[0]).ok_or_else(err)?;
+            let a = compatible_arr_type(&args[0]).ok_or_else(err)?;
             resolved(super::lenient("array_positions", array_positions), vec![a.clone(), elem_of(&a)], Type::array_of(Type::Int4))
         }
         "array_to_string" if n == 2 || n == 3 => {
@@ -455,15 +526,32 @@ fn generate_subscripts_zero(a: &[Value], c: &EvalCtx) -> SqlResult<Vec<Row>> {
     Ok(generate_subscripts(a, c)?.into_iter().map(|r| r.into_iter().map(|v| int4(v.as_i64().unwrap_or(1) - 1)).collect()).collect())
 }
 
-/// The length of dimension `a[1]` (1-based), NULL when there is none.
-fn dim_len(a: &[Value]) -> Option<usize> {
-    let d = dims(&a[0]);
-    let k = usize::try_from(a[1].as_i64()? - 1).ok()?;
-    d.get(k).copied()
+/// Dimension `k` (1-based) of `bounds`.
+fn dimension(bounds: &[(i64, i64)], k: &Value) -> Option<(i64, i64)> {
+    bounds.get(usize::try_from(k.as_i64()? - 1).ok()?).copied()
 }
 
-fn array_length(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    Ok(dim_len(a).map_or(Value::Null, len_i32))
+fn array_length(bounds: &[(i64, i64)], k: &Value) -> Value {
+    dimension(bounds, k).map_or(Value::Null, |(_, n)| int4(n))
+}
+
+fn array_lower(bounds: &[(i64, i64)], k: &Value) -> Value {
+    dimension(bounds, k).map_or(Value::Null, |(lo, _)| int4(lo))
+}
+
+fn array_upper(bounds: &[(i64, i64)], k: &Value) -> Value {
+    dimension(bounds, k).map_or(Value::Null, |(lo, n)| int4(lo + n - 1))
+}
+
+fn array_ndims(bounds: &[(i64, i64)]) -> Value {
+    if bounds.is_empty() { Value::Null } else { len_i32(bounds.len()) }
+}
+
+fn array_dims(bounds: &[(i64, i64)]) -> Value {
+    if bounds.is_empty() {
+        return Value::Null;
+    }
+    Value::Text(bounds.iter().map(|(lo, n)| format!("[{lo}:{}]", lo + n - 1)).collect())
 }
 
 fn dim_index(a: &[Value]) -> usize {
@@ -472,14 +560,6 @@ fn dim_index(a: &[Value]) -> usize {
 
 fn int4(n: i64) -> Value {
     Value::Int4(i32::try_from(n).unwrap_or(i32::MAX))
-}
-
-fn array_lower(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    Ok(dim_len(a).map_or(Value::Null, |_| int4(lower_bound(&a[0], dim_index(a)))))
-}
-
-fn array_upper(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    Ok(dim_len(a).map_or(Value::Null, |n| int4(lower_bound(&a[0], dim_index(a)) + i64::try_from(n).unwrap_or(0) - 1)))
 }
 
 fn one_dimensional(v: &Value) -> SqlResult<()> {
@@ -492,13 +572,13 @@ fn one_dimensional(v: &Value) -> SqlResult<()> {
 fn array_append(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     one_dimensional(&a[0])?;
     let mut v = items(&a[0]).to_vec();
-    v.push(a[1].clone());
+    v.push(a[1].clone().into_element());
     Ok(Value::Array(v))
 }
 
 fn array_prepend(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     one_dimensional(&a[1])?;
-    let mut v = vec![a[0].clone()];
+    let mut v = vec![a[0].clone().into_element()];
     v.extend_from_slice(items(&a[1]));
     Ok(Value::Array(v))
 }
@@ -569,7 +649,7 @@ fn array_fill(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     if d.contains(&0) {
         return Ok(Value::Array(Vec::new()));
     }
-    Ok(Value::array_with_bounds(lower, build(&a[0], &d)))
+    Ok(Value::array_with_bounds(lower, build(&a[0].clone().into_element(), &d)))
 }
 
 fn trim_array(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
@@ -680,7 +760,11 @@ fn array_remove(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     if is_multi(&a[0]) {
         return Err(SqlError::feature_not_supported("removing elements from multidimensional arrays is not supported"));
     }
-    Ok(Value::Array(items(&a[0]).iter().filter(|v| !same(v, &a[1])).cloned().collect()))
+    let kept = items(&a[0]).iter().filter(|v| !same(v, &a[1])).cloned().collect();
+    Ok(match &a[0] {
+        Value::BoundedArray(lower, _) => Value::array_with_bounds(lower.clone(), kept),
+        _ => Value::Array(kept),
+    })
 }
 
 fn array_replace(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
@@ -697,7 +781,7 @@ fn array_replace(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
             })
             .collect()
     }
-    let replaced = replace(items(&a[0]), &a[1], &a[2]);
+    let replaced = replace(items(&a[0]), &a[1], &a[2].clone().into_element());
     Ok(match &a[0] {
         Value::BoundedArray(lower, _) => Value::array_with_bounds(lower.clone(), replaced),
         _ => Value::Array(replaced),
@@ -716,9 +800,8 @@ fn array_position(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
         return Ok(Value::Null);
     }
     searching_multi(&a[0])?;
-    let start = a.get(2).and_then(Value::as_i64).unwrap_or(1).max(1);
-    let skip = usize::try_from(start - 1).unwrap_or(0);
-    Ok(items(&a[0]).iter().enumerate().skip(skip).find(|(_, v)| same(v, &a[1])).map_or(Value::Null, |(i, _)| len_i32(i + 1)))
+    let start = a.get(2).and_then(Value::as_i64).unwrap_or(i64::MIN);
+    Ok(subscripted(&a[0]).find(|(i, v)| *i >= start && same(v, &a[1])).map_or(Value::Null, |(i, _)| subscript(i)))
 }
 
 fn array_positions(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
@@ -726,7 +809,16 @@ fn array_positions(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
         return Ok(Value::Null);
     }
     searching_multi(&a[0])?;
-    Ok(Value::Array(items(&a[0]).iter().enumerate().filter(|(_, v)| same(v, &a[1])).map(|(i, _)| len_i32(i + 1)).collect()))
+    Ok(Value::Array(subscripted(&a[0]).filter(|(_, v)| same(v, &a[1])).map(|(i, _)| subscript(i)).collect()))
+}
+
+/// The items of the first dimension with their subscripts, which count from its lower bound.
+fn subscripted(v: &Value) -> impl Iterator<Item = (i64, &Value)> {
+    (lower_bound(v, 0)..).zip(items(v))
+}
+
+fn subscript(i: i64) -> Value {
+    Value::Int4(i32::try_from(i).unwrap_or(i32::MAX))
 }
 
 fn array_to_string(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
@@ -865,14 +957,14 @@ pub(crate) fn store(old: &Value, subs: &[StoreSubscript], new: Value) -> SqlResu
     };
     let out_of_range = || SqlError::new(code::ARRAY_SUBSCRIPT_ERROR, "array subscript out of range");
     if subs.iter().all(|(_, _, range)| !range) {
-        return Ok(Value::Array(set_element(base, subs, new, &out_of_range)?));
+        return Ok(Value::Array(set_element(base, subs, new.into_element(), &out_of_range)?));
     }
     // Slice assignment: replace the addressed block with the source's elements in order.
     let source: Vec<Value> = match &new {
         Value::Null => return Ok(old.clone()),
         v => flat(v),
     };
-    let mut src = source.into_iter();
+    let mut src = source.into_iter().map(Value::into_element).collect::<Vec<_>>().into_iter();
     let shape = if base.is_empty() { Vec::new() } else { pgmem_types::binary::array_dims(&base) };
     if shape.len() > 1 && shape.len() != subs.len() {
         return Err(out_of_range());

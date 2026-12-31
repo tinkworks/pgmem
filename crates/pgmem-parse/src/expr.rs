@@ -1,8 +1,8 @@
 //! Expression lowering.
 
 use crate::query::{lower_order_by_expr, lower_query, lower_window_spec};
-use crate::{ident, note_ref, object_name, token_location, unsupported};
-use pgmem_ir::{AnyAllRight, CallForm, Expr, FunctionCall, Literal, Subscript, TypeName, UnaryOp};
+use crate::{ident, note_ref, object_name, unsupported};
+use pgmem_ir::{AnyAllRight, CallForm, Expr, FunctionCall, Literal, OperatorName, Subscript, TypeName, UnaryOp};
 use pgmem_types::datetime::IntervalRange;
 use pgmem_types::{ErrorRef, SqlError, SqlResult};
 use sqlparser::ast as sq;
@@ -31,38 +31,52 @@ pub(crate) fn lower_expr(e: sq::Expr) -> SqlResult<Expr> {
         return lower_expr_node(e);
     }
     // An expression sits where it starts (a parenthesized one where its contents start).
-    let prefix = matches!(e, sq::Expr::UnaryOp { .. });
-    let at = match &e {
-        sq::Expr::Nested(_) => None,
-        // sqlparser spans a prefix operation as its operand.
-        sq::Expr::UnaryOp { expr, .. } => crate::token_before(expr.span().start),
-        other => Some(other.span().start),
-    };
+    let prefix = matches!(e, sq::Expr::UnaryOp { .. } | sq::Expr::Prefixed { .. });
+    let at = (!matches!(e, sq::Expr::Nested(_))).then(|| expr_start(&e));
+    let operator = keyword_operator(&e);
     let out = lower_expr_node(e)?;
     if let Some(at) = at {
+        // `a NOT IN (...)` can lower to a negated node: the operator is the inner node's.
+        let node = if let (Expr::Not(inner), false) = (&out, prefix) { inner.as_ref() } else { &out };
+        crate::note_part("operator", node, operator);
         if matches!(out, Expr::Subquery(_) | Expr::Exists { .. } | Expr::ArraySubquery(_)) {
-            // A scalar subquery is located at its opening parenthesis and EXISTS / ARRAY
-            // subqueries at their keyword (sqlparser's span starts at SELECT).
-            let located = match &out {
-                Expr::Subquery(_) => crate::token_before(at).unwrap_or(at),
-                Expr::Exists { .. } => {
-                    let paren = crate::token_before(at).unwrap_or(at);
-                    crate::token_before(paren).unwrap_or(at)
-                }
-                Expr::ArraySubquery(_) => at,
-                _ => at,
-            };
-            note_ref(ErrorRef::Subquery(format!("{out:?}")), located);
+            note_ref(ErrorRef::Subquery(format!("{out:?}")), at);
+        }
+        if prefix && matches!(out, Expr::Unary { .. }) {
+            crate::note_part("operator", &out, Some(at));
         }
         if let Some(key) = pgmem_types::node_key(&out) {
-            if prefix && let Expr::Unary { op, .. } = &out {
-                note_ref(ErrorRef::Keyed(Box::new(ErrorRef::PrefixOperator(op.name().to_owned())), key.clone()), at);
-            }
             crate::note_in_clauses(at, |clause| ErrorRef::InClause(clause, Box::new(ErrorRef::Expr(key.clone()))));
             note_ref(ErrorRef::Expr(key), at);
         }
     }
     Ok(out)
+}
+
+/// Where the operator of an expression with a keyword operator is: the first word of `IN`,
+/// `NOT IN`, `LIKE`, `IS DISTINCT FROM`, `BETWEEN` and the like, and the operator before
+/// `ANY` / `ALL`. The `AT` of `AT TIME ZONE`.
+fn keyword_operator(e: &sq::Expr) -> Option<sqlparser::tokenizer::Location> {
+    use sq::Expr as E;
+    let before = |right: &sq::Expr, words: &[&str]| crate::keyword_before(expr_start(right), words);
+    match e {
+        E::In { target, .. } => match target {
+            sq::InTarget::List(list) => before(list.first()?, &["IN"]),
+            sq::InTarget::Subquery(q) => crate::keyword_before(q.span().start, &["IN"]),
+            sq::InTarget::Unnest(array) => before(array, &["IN"]),
+            sq::InTarget::Table { .. } => None,
+        },
+        E::Between { low, .. } => before(low, &["BETWEEN"]),
+        E::Like { pattern, .. } | E::ILike { pattern, .. } => before(pattern, &["LIKE", "ILIKE"]),
+        E::SimilarTo { pattern, .. } => before(pattern, &["SIMILAR"]),
+        E::IsDistinctFrom(_, right) | E::IsNotDistinctFrom(_, right) => before(right, &["IS"]),
+        E::Collate { collation, .. } => crate::name_start(collation).and_then(crate::token_before),
+        E::AtTimeZone { time_zone, .. } => before(time_zone, &["AT"]),
+        E::AnyOp { compare_op: sq::BinaryOperator::PGCustomBinaryOperator(_), right, .. }
+        | E::AllOp { compare_op: sq::BinaryOperator::PGCustomBinaryOperator(_), right, .. } => before(right, &["OPERATOR"]),
+        E::AnyOp { right, .. } | E::AllOp { right, .. } => crate::token_before(before(right, &["ANY", "SOME", "ALL"])?),
+        _ => None,
+    }
 }
 
 fn lower_expr_node(e: sq::Expr) -> SqlResult<Expr> {
@@ -89,10 +103,12 @@ fn lower_expr_node(e: sq::Expr) -> SqlResult<Expr> {
                 note_ref(ErrorRef::Literal(s), v.span.start);
             }
             let at = v.span.start;
-            lower_value(v.value).map_err(|e| match crate::position_in_parsed(at) {
+            let out = lower_value(v.value).map_err(|e| match crate::position_in_parsed(at) {
                 Some(p) if e.code == pgmem_types::code::SYNTAX_ERROR && e.position().is_none() => e.with_position(p),
                 _ => e,
-            })?
+            })?;
+            note_typed_literal(&out, at);
+            out
         }
         E::Nested(inner) => lower_expr(*inner)?,
         E::IsNull(x) => Expr::IsNull { expr: b(lower_expr(*x)?), negated: false },
@@ -211,9 +227,19 @@ fn lower_expr_node(e: sq::Expr) -> SqlResult<Expr> {
             escape: escape_char.map(|e| lower_expr(*e)).transpose()?.map(Box::new),
             negated,
         },
-        E::AnyOp { left, compare_op, right, .. } => lower_any_all(*left, &compare_op, *right, false)?,
-        E::AllOp { left, compare_op, right } => lower_any_all(*left, &compare_op, *right, true)?,
+        E::AnyOp { left, compare_op, right, .. } => {
+            let op = binary_op_name(&compare_op)?;
+            lower_any_all(lower_expr(*left)?, op, *right, false)?
+        }
+        E::AllOp { left, compare_op, right } => {
+            let op = binary_op_name(&compare_op)?;
+            lower_any_all(lower_expr(*left)?, op, *right, true)?
+        }
         E::UnaryOp { op, expr } => lower_unary(op, *expr)?,
+        // `OPERATOR(schema.op) x` (see `crate::dialect`).
+        E::Prefixed { prefix, value } => {
+            Expr::Unary { op: UnaryOp::Named(crate::dialect::prefix_operator(&prefix)), expr: b(lower_expr(*value)?) }
+        }
         E::Cast { expr, data_type, .. } => Expr::Cast { expr: b(lower_expr(*expr)?), ty: lower_type(&data_type)? },
         E::AtTimeZone { timestamp, time_zone } => Expr::AtTimeZone { expr: b(lower_expr(*timestamp)?), zone: b(lower_expr(*time_zone)?) },
         E::Extract { field, expr, .. } => {
@@ -288,15 +314,32 @@ fn lower_expr_node(e: sq::Expr) -> SqlResult<Expr> {
         E::TypedString(ts) => {
             let ty = lower_type(&ts.data_type)?;
             match string_value(&ts.value.value) {
-                Some(value) => Expr::TypedString { ty, value },
+                Some(value) => {
+                    let out = Expr::TypedString { ty, value };
+                    note_typed_literal(&out, ts.value.span.start);
+                    out
+                }
                 None => return Err(SqlError::syntax("typed literal must be a string")),
             }
         }
-        E::Interval(iv) => lower_interval(iv)?,
+        E::Interval(iv) => {
+            let at = expr_start(&iv.value);
+            let out = lower_interval(iv)?;
+            note_typed_literal(&out, at);
+            out
+        }
         E::Function(f) => lower_function(f)?,
         E::Case { operand, conditions, else_result, .. } => Expr::Case {
             operand: operand.map(|o| lower_expr(*o)).transpose()?.map(Box::new),
-            whens: conditions.into_iter().map(|w| Ok((lower_expr(w.condition)?, lower_expr(w.result)?))).collect::<SqlResult<Vec<_>>>()?,
+            whens: conditions
+                .into_iter()
+                .map(|w| {
+                    let at = crate::collecting().then(|| crate::keyword_before(expr_start(&w.condition), &["WHEN"])).flatten();
+                    let when = (lower_expr(w.condition)?, lower_expr(w.result)?);
+                    crate::note_part("when", &when, at);
+                    Ok(when)
+                })
+                .collect::<SqlResult<Vec<_>>>()?,
             else_result: else_result.map(|e| lower_expr(*e)).transpose()?.map(Box::new),
         },
         E::Exists { subquery, negated } => Expr::Exists { query: Box::new(lower_query(*subquery)?), negated },
@@ -327,6 +370,8 @@ fn lower_expr_node(e: sq::Expr) -> SqlResult<Expr> {
                         Expr::Column(parts)
                     }
                 }
+                // Nothing can be selected from `a OPERATOR(pg_catalog.=) ANY (b)`.
+                E::Function(f) if is_quantifier(&f) => return Err(subscripted_comparison(chain.peek())),
                 other => lower_expr(other)?,
             };
             for (i, access) in chain.enumerate() {
@@ -381,6 +426,14 @@ fn lower_identifier(i: &sq::Ident) -> Expr {
     Expr::Column(vec![ident(i)])
 }
 
+/// Records where the string of a typed literal (`numeric '1'`, `interval '1' day`, `B'1'`) starts. Not as an
+/// [`ErrorRef::Literal`]: a literal without a type may have the same text.
+fn note_typed_literal(e: &Expr, at: sqlparser::tokenizer::Location) {
+    if matches!(e, Expr::TypedString { .. }) {
+        crate::note_part("literal", e, Some(at));
+    }
+}
+
 fn string_value(v: &sq::Value) -> Option<String> {
     match v {
         sq::Value::SingleQuotedString(s)
@@ -433,7 +486,89 @@ fn lower_value(v: sq::Value) -> SqlResult<Expr> {
     })
 }
 
-pub(crate) fn binary_op_name(op: &sq::BinaryOperator) -> SqlResult<String> {
+/// The syntax error of a subscript or a field, `first`, after `ANY (...)`.
+fn subscripted_comparison(first: Option<&sq::AccessExpr>) -> SqlError {
+    let (token, inner) = match first {
+        Some(sq::AccessExpr::Subscript(sq::Subscript::Index { index })) => ("[", Some(index)),
+        Some(sq::AccessExpr::Subscript(_)) => ("[", None),
+        _ => (".", None),
+    };
+    let e = SqlError::syntax(format!("syntax error at or near \"{token}\""));
+    let at = inner.and_then(|i| crate::token_before_failing(expr_start(i))).and_then(crate::position_in_parsed);
+    match at {
+        Some(at) => e.with_position(at),
+        None => e,
+    }
+}
+
+/// A part of an operator's name as sqlparser keeps it: the text of its token.
+fn name_part(written: &str) -> String {
+    match written.strip_prefix('"').and_then(|p| p.strip_suffix('"')) {
+        Some(quoted) => quoted.replace("\"\"", "\""),
+        None => written.to_lowercase(),
+    }
+}
+
+/// What `ANY`, `SOME` or `ALL` after `OPERATOR(...)` applies to, when `e` is the marker call it is parsed
+/// as, and whether it is `ALL`.
+fn quantified(e: &mut sq::Expr) -> Option<(sq::Expr, bool)> {
+    let sq::Expr::Function(f) = e else { return None };
+    let [sq::ObjectNamePart::Identifier(name)] = f.name.0.as_slice() else { return None };
+    let all = name.value == crate::ALL_MARKER;
+    if !all && name.value != crate::ANY_MARKER {
+        return None;
+    }
+    let sq::FunctionArguments::List(list) = &mut f.args else { return None };
+    match list.args.pop()? {
+        sq::FunctionArg::Unnamed(sq::FunctionArgExpr::Expr(e)) if list.args.is_empty() => Some((e, all)),
+        _ => None,
+    }
+}
+
+/// Whether `f` is a marker call that [`quantified`] reads.
+fn is_quantifier(f: &sq::Function) -> bool {
+    let marker = |name: &str| name == crate::ANY_MARKER || name == crate::ALL_MARKER;
+    matches!(f.name.0.as_slice(), [sq::ObjectNamePart::Identifier(name)] if marker(&name.value))
+}
+
+/// The marker call of [`quantified`] that `right` starts with, when something is applied to it:
+/// `ANY (b)::text`, `ANY (b)::int + 1`.
+fn applied_quantifier(right: &mut sq::Expr) -> Option<&mut sq::Expr> {
+    let mut e = right;
+    let mut applied = false;
+    loop {
+        e = match e {
+            sq::Expr::Function(f) => {
+                return (applied && is_quantifier(f)).then_some(e);
+            }
+            sq::Expr::Cast { kind: sq::CastKind::DoubleColon, expr, .. } | sq::Expr::Collate { expr, .. } => expr,
+            sq::Expr::AtTimeZone { timestamp, .. } => timestamp,
+            sq::Expr::BinaryOp { left, .. } => left,
+            _ => return None,
+        };
+        applied = true;
+    }
+}
+
+/// `left op right` where `right` is something applied to `ANY (...)` or `ALL (...)`. PostgreSQL applies it to
+/// the whole comparison: `a OPERATOR(pg_catalog.=) ANY (b)::text` is `(a OPERATOR(pg_catalog.=) ANY (b))::text`.
+fn apply_to_comparison(left: Box<sq::Expr>, op: sq::BinaryOperator, mut right: Box<sq::Expr>) -> sq::Expr {
+    if matches!(op, sq::BinaryOperator::PGCustomBinaryOperator(_))
+        && let Some(marker) = applied_quantifier(&mut right)
+        && let Some((operand, all)) = quantified(marker)
+    {
+        let operand = Box::new(operand);
+        *marker = if all {
+            sq::Expr::AllOp { left, compare_op: op, right: operand }
+        } else {
+            sq::Expr::AnyOp { left, compare_op: op, right: operand, is_some: false }
+        };
+        return *right;
+    }
+    sq::Expr::BinaryOp { left, op, right }
+}
+
+pub(crate) fn binary_op_name(op: &sq::BinaryOperator) -> SqlResult<OperatorName> {
     use sq::BinaryOperator as B;
     Ok(match op {
         B::Plus => "+".into(),
@@ -479,8 +614,8 @@ pub(crate) fn binary_op_name(op: &sq::BinaryOperator) -> SqlResult<String> {
         B::QuestionPipe => "?|".into(),
         B::AtQuestion => "@?".into(),
         B::AtAt => "@@".into(),
-        B::Custom(s) => s.clone(),
-        B::PGCustomBinaryOperator(parts) => parts.last().cloned().unwrap_or_default(),
+        B::Custom(s) => s.as_str().into(),
+        B::PGCustomBinaryOperator(parts) => OperatorName::qualified(parts.iter().map(|p| name_part(p)).collect()),
         other => return Err(unsupported(&format!("operator {other}"))),
     })
 }
@@ -591,9 +726,19 @@ fn place_named_args(func: &str, positional: Vec<Expr>, named: Vec<(String, Expr)
 }
 
 /// Where an expression starts (a parenthesized one where its contents start).
-fn expr_start(e: &sq::Expr) -> sqlparser::tokenizer::Location {
+pub(crate) fn expr_start(e: &sq::Expr) -> sqlparser::tokenizer::Location {
+    let before = |at| crate::token_before(at).unwrap_or(at);
     match e {
         sq::Expr::Nested(inner) => expr_start(inner),
+        // sqlparser spans a prefix operation as its operand.
+        sq::Expr::UnaryOp { expr, .. } => before(expr_start(expr)),
+        sq::Expr::Prefixed { prefix, .. } => prefix.span.start,
+        // A scalar subquery is located at its opening parenthesis and EXISTS at its keyword
+        // (sqlparser's span starts at SELECT).
+        sq::Expr::Subquery(q) => before(q.span().start),
+        sq::Expr::Exists { subquery, .. } => before(before(subquery.span().start)),
+        // A row at its opening parenthesis.
+        sq::Expr::Tuple(items) => items.first().map_or_else(|| e.span().start, |first| before(expr_start(first))),
         other => other.span().start,
     }
 }
@@ -610,8 +755,14 @@ fn lower_chain(e: sq::Expr) -> SqlResult<Expr> {
     loop {
         match leaf {
             sq::Expr::BinaryOp { left, op, right } if !matches!(op, sq::BinaryOperator::Overlaps) => {
-                links.push((op, *right));
-                leaf = *left;
+                match apply_to_comparison(left, op, right) {
+                    // Never a marker again: its place has the comparison.
+                    sq::Expr::BinaryOp { left, op, right } => {
+                        links.push((op, *right));
+                        leaf = *left;
+                    }
+                    applied => leaf = applied,
+                }
             }
             other => {
                 leaf = other;
@@ -719,7 +870,7 @@ fn lower_link(
     start: Option<sqlparser::tokenizer::Location>,
     left_end: sqlparser::tokenizer::Location,
     op: &sq::BinaryOperator,
-    right: sq::Expr,
+    mut right: sq::Expr,
 ) -> SqlResult<Expr> {
     match op {
         sq::BinaryOperator::And | sq::BinaryOperator::Or => {
@@ -737,9 +888,20 @@ fn lower_link(
         }
         _ => {
             let name = binary_op_name(op)?;
-            let at = if start.is_some() { token_location(left_end, &name) } else { None };
+            let at = match op {
+                _ if start.is_none() => None,
+                sq::BinaryOperator::PGCustomBinaryOperator(_) => crate::written_operator_location(left_end, expr_start(&right)),
+                _ => crate::operator_location(left_end, expr_start(&right), &name),
+            };
             if let Some(at) = at {
-                note_ref(ErrorRef::Operator(name.clone()), at);
+                note_ref(ErrorRef::Operator(name.written()), at);
+            }
+            if let sq::BinaryOperator::PGCustomBinaryOperator(_) = op
+                && let Some((right, all)) = quantified(&mut right)
+            {
+                let e = lower_any_all(l, name, right, all)?;
+                crate::note_part("operator", &e, at);
+                return Ok(e);
             }
             let r = lower_expr(right)?;
             Ok(binary_node(name, l, r, at))
@@ -748,15 +910,16 @@ fn lower_link(
 }
 
 /// `l op r`, noted at the operator when collecting.
-fn binary_node(name: String, l: Expr, r: Expr, at: Option<sqlparser::tokenizer::Location>) -> Expr {
+fn binary_node(name: OperatorName, l: Expr, r: Expr, at: Option<sqlparser::tokenizer::Location>) -> Expr {
     if let Some(at) = at
-        && let Some(key) = pgmem_types::node_key(&(name.as_str(), &l, &r))
+        && let Some(key) = pgmem_types::node_key(&(&name, &l, &r))
     {
-        note_ref(ErrorRef::Keyed(Box::new(ErrorRef::Operator(name.clone())), key), at);
+        note_ref(ErrorRef::Keyed(Box::new(ErrorRef::Operator(name.written())), key), at);
     }
-    // `~~` and friends are LIKE spelled as operators.
+    // `~~` and friends are LIKE spelled as operators, unless they name a schema.
     let like = |negated, ci| Expr::Like { expr: b(l.clone()), pattern: b(r.clone()), escape: None, negated, case_insensitive: ci };
     match name.as_str() {
+        _ if !name.qualifier.is_empty() => Expr::Binary { op: name, left: b(l), right: b(r) },
         "~~" => like(false, false),
         "!~~" => like(true, false),
         "~~*" => like(false, true),
@@ -778,8 +941,7 @@ fn lower_overlaps(left: sq::Expr, right: sq::Expr) -> SqlResult<Expr> {
     Ok(Expr::Function(Box::new(FunctionCall::new("overlaps", args))))
 }
 
-fn lower_any_all(left: sq::Expr, op: &sq::BinaryOperator, right: sq::Expr, all: bool) -> SqlResult<Expr> {
-    let op = binary_op_name(op)?;
+fn lower_any_all(left: Expr, op: OperatorName, right: sq::Expr, all: bool) -> SqlResult<Expr> {
     let right = match right {
         sq::Expr::Subquery(q) => AnyAllRight::Subquery(Box::new(lower_query(*q)?)),
         sq::Expr::Nested(inner) if matches!(*inner, sq::Expr::Subquery(_)) => match *inner {
@@ -788,7 +950,7 @@ fn lower_any_all(left: sq::Expr, op: &sq::BinaryOperator, right: sq::Expr, all: 
         },
         other => AnyAllRight::Array(b(lower_expr(other)?)),
     };
-    Ok(Expr::AnyAll { left: b(lower_expr(left)?), op, right, all })
+    Ok(Expr::AnyAll { left: b(left), op, right, all })
 }
 
 fn unreachable_expr() -> SqlResult<AnyAllRight> {
@@ -1070,7 +1232,11 @@ fn lower_function_call(f: sq::Function, name: pgmem_ir::ObjectName) -> SqlResult
     }
     call.over = match f.over {
         None => None,
-        Some(sq::WindowType::NamedWindow(n)) => Some(pgmem_ir::WindowSpec { base: Some(ident(&n)), ..Default::default() }),
+        Some(sq::WindowType::NamedWindow(n)) => {
+            let spec = pgmem_ir::WindowSpec { base: Some(ident(&n)), ..Default::default() };
+            crate::note_part("window", &spec, Some(n.span.start));
+            Some(spec)
+        }
         Some(sq::WindowType::WindowSpec(spec)) => Some(lower_window_spec(spec)?),
     };
     Ok(Expr::Function(Box::new(call)))
@@ -1078,6 +1244,12 @@ fn lower_function_call(f: sq::Function, name: pgmem_ir::ObjectName) -> SqlResult
 
 /// Lowers a sqlparser data type to a type name as Postgres would canonicalize it.
 pub(crate) fn lower_type(dt: &sq::DataType) -> SqlResult<TypeName> {
+    let ty = lower_type_name(dt)?;
+    crate::note_type_modifiers(&ty.name, &ty.modifiers);
+    Ok(ty)
+}
+
+fn lower_type_name(dt: &sq::DataType) -> SqlResult<TypeName> {
     use sq::DataType as D;
     let char_len = |l: &Option<sq::CharacterLength>| match l {
         Some(sq::CharacterLength::IntegerLength { length, .. }) => i64::try_from(*length).map(|n| vec![n]).unwrap_or_default(),
@@ -1090,6 +1262,10 @@ pub(crate) fn lower_type(dt: &sq::DataType) -> SqlResult<TypeName> {
     };
     let simple = |n: &str| TypeName::simple(n);
     Ok(match dt {
+        // The binder refuses the modifier of `int4(5)`.
+        D::Int4(Some(n)) => TypeName { modifiers: vec![i64::try_from(*n).unwrap_or(i64::MAX)], ..simple("int4") },
+        D::Int8(Some(n)) => TypeName { modifiers: vec![i64::try_from(*n).unwrap_or(i64::MAX)], ..simple("int8") },
+        D::Int2(Some(n)) => TypeName { modifiers: vec![i64::try_from(*n).unwrap_or(i64::MAX)], ..simple("int2") },
         D::Int(_) | D::Int4(_) | D::Integer(_) => simple("int4"),
         D::BigInt(_) | D::Int8(_) => simple("int8"),
         D::SmallInt(_) | D::Int2(_) => simple("int2"),
@@ -1165,7 +1341,7 @@ pub(crate) fn lower_type(dt: &sq::DataType) -> SqlResult<TypeName> {
                 sq::ArrayElemTypeDef::Qualified(t, _) | sq::ArrayElemTypeDef::ParenthesisNotNull(t) => t,
                 sq::ArrayElemTypeDef::None => return Err(SqlError::syntax("array type without element type")),
             };
-            let mut t = lower_type(inner)?;
+            let mut t = lower_type_name(inner)?;
             t.array_dims += 1;
             t
         }

@@ -231,6 +231,182 @@ DROP FUNCTION again, after, added, added_later, undone
 statement ok
 DROP TABLE u
 
+# A failed conversion leaves the variable as it was, also when the table has other columns by then
+statement ok
+CREATE TABLE u (a int, b text); INSERT INTO u VALUES (1, 'x')
+
+statement ok
+CREATE FUNCTION failed_into() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r u%ROWTYPE; s text; BEGIN SELECT * INTO r FROM u; ALTER TABLE u DROP a; ALTER TABLE u ADD n int; BEGIN SELECT 'q', 'bad'::text INTO r; EXCEPTION WHEN invalid_text_representation THEN s := SQLERRM; END; RETURN concat_ws(' ', s, r.b); END $$
+
+query
+SELECT failed_into()
+----
+failed_into:text
+invalid input syntax for type integer: "bad" x
+
+statement ok
+DROP TABLE u
+
+statement ok
+DROP FUNCTION failed_into
+
+statement ok
+CREATE TABLE u (a int, b text); INSERT INTO u VALUES (1, 'x')
+
+statement ok
+CREATE FUNCTION failed_text() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r u%ROWTYPE; s text; BEGIN SELECT * INTO r FROM u; ALTER TABLE u DROP a; ALTER TABLE u ADD n int; BEGIN r := '(q,bad)'; EXCEPTION WHEN invalid_text_representation THEN s := SQLERRM; END; RETURN concat_ws(' ', s, r.b); END $$
+
+query
+SELECT failed_text()
+----
+failed_text:text
+invalid input syntax for type integer: "bad" x
+
+statement ok
+DROP TABLE u
+
+statement ok
+DROP FUNCTION failed_text
+
+statement ok
+CREATE TABLE u (a int, b text); INSERT INTO u VALUES (1, 'x')
+
+statement ok
+CREATE FUNCTION failed_row() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r u%ROWTYPE; s text; BEGIN SELECT * INTO r FROM u; ALTER TABLE u DROP a; ALTER TABLE u ADD n int; BEGIN r := ROW('q', 'bad'::text); EXCEPTION WHEN invalid_text_representation THEN s := SQLERRM; END; RETURN concat_ws(' ', s, r.b); END $$
+
+query
+SELECT failed_row()
+----
+failed_row:text
+invalid input syntax for type integer: "bad" x
+
+statement ok
+DROP TABLE u
+
+statement ok
+DROP FUNCTION failed_row
+
+statement ok
+CREATE TABLE u (a int, b text); INSERT INTO u VALUES (1, 'x')
+
+statement ok
+CREATE FUNCTION failed_loop() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r u%ROWTYPE; s text; BEGIN SELECT * INTO r FROM u; ALTER TABLE u DROP a; ALTER TABLE u ADD n int; BEGIN FOR r IN SELECT 'q', 'bad'::text LOOP NULL; END LOOP; EXCEPTION WHEN invalid_text_representation THEN s := SQLERRM; END; RETURN concat_ws(' ', s, r.b); END $$
+
+query
+SELECT failed_loop()
+----
+failed_loop:text
+invalid input syntax for type integer: "bad" x
+
+statement ok
+DROP TABLE u
+
+statement ok
+DROP FUNCTION failed_loop
+
+# A variable that holds no row has the fields of the table as it is now after a failed conversion
+statement ok
+CREATE TABLE u (a int, b text)
+
+statement ok
+CREATE FUNCTION failed_into_no_row() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r u%ROWTYPE; s text; BEGIN ALTER TABLE u ADD n int; BEGIN SELECT 'bad'::text INTO r; EXCEPTION WHEN invalid_text_representation THEN s := SQLERRM; END; RETURN concat_ws(' ', s, r.n IS NULL); END $$
+
+query
+SELECT failed_into_no_row()
+----
+failed_into_no_row:text
+invalid input syntax for type integer: "bad" t
+
+statement ok
+DROP TABLE u
+
+statement ok
+DROP FUNCTION failed_into_no_row
+
+statement ok
+CREATE TABLE u (a int, b text)
+
+statement ok
+CREATE FUNCTION failed_loop_no_row() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r u%ROWTYPE; s text; BEGIN ALTER TABLE u ADD n int; BEGIN FOR r IN SELECT 'bad'::text LOOP NULL; END LOOP; EXCEPTION WHEN invalid_text_representation THEN s := SQLERRM; END; RETURN concat_ws(' ', s, r.n IS NULL); END $$
+
+query
+SELECT failed_loop_no_row()
+----
+failed_loop_no_row:text
+invalid input syntax for type integer: "bad" t
+
+statement ok
+DROP TABLE u
+
+statement ok
+DROP FUNCTION failed_loop_no_row
+
+# The function dropped the table of the variable: its name is looked up as a type's
+statement ok
+CREATE SCHEMA rv
+
+statement ok
+CREATE TABLE rv.u (a int, b text)
+
+statement error 42704 type "rv.u" does not exist
+DO $$ DECLARE r rv.u%ROWTYPE; BEGIN DROP TABLE rv.u; SELECT 1, 'x' INTO r; END $$
+
+statement error 42704 type "rv.u" does not exist
+DO $$ DECLARE r rv.u%ROWTYPE; BEGIN DROP TABLE rv.u; r.a := 1; END $$
+
+statement error 42704 type "rv.u" does not exist
+DO $$ DECLARE r rv.u%ROWTYPE; BEGIN DROP TABLE rv.u; FOR r IN SELECT 1, 'x' LOOP NULL; END LOOP; END $$
+
+statement error 42704 type "rv.u" does not exist
+DO $$ DECLARE r rv.u; BEGIN DROP TABLE rv.u; SELECT 1, 'x' INTO r; END $$
+
+statement error 3F000 schema "rv" does not exist
+DO $$ DECLARE r rv.u%ROWTYPE; BEGIN DROP SCHEMA rv CASCADE; SELECT 1, 'x' INTO r; END $$
+
+statement ok
+DROP SCHEMA rv CASCADE
+
+statement ok
+CREATE TABLE u (a int, b text)
+
+statement error 42704 type "u" does not exist
+DO $$ DECLARE r u%ROWTYPE; BEGIN DROP TABLE u; SELECT 1, 'x' INTO r; END $$
+
+statement ok
+CREATE FUNCTION type_for_table() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r u%ROWTYPE; BEGIN DROP TABLE u; CREATE TYPE u AS (a int, b text, c int); SELECT '1', 'x', '3' INTO r; RETURN concat_ws(' ', r.a + 1, r.b, r.c + 1); END $$
+
+query
+SELECT type_for_table()
+----
+type_for_table:text
+2 x 4
+
+statement ok
+DROP FUNCTION type_for_table
+
+statement ok
+DROP TYPE u
+
+# A trigger function that changes the types between two assignments to NEW reads them as they are then
+statement ok
+CREATE TABLE u (a int, b text); CREATE TABLE w (a int, b text)
+
+statement ok
+CREATE FUNCTION trg_ddl() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE r u%ROWTYPE; BEGIN NEW.b := 'n' || NEW.a; r.a := NEW.a; EXECUTE format('ALTER TABLE u ADD c%s int', NEW.a); SELECT NEW.a, 'x', '5' INTO r; NEW.b := NEW.b || to_jsonb(r)::text; RETURN NEW; END $$; CREATE TRIGGER trg_ddl BEFORE INSERT ON w FOR EACH ROW EXECUTE FUNCTION trg_ddl()
+
+query
+INSERT INTO w VALUES (1, 'a'), (2, 'b') RETURNING *
+----
+a:int4 | b:text
+1 | n1{"a": 1, "b": "x", "c1": 5}
+2 | n2{"a": 2, "b": "x", "c1": 5, "c2": null}
+
+statement ok
+DROP TABLE w, u
+
+statement ok
+DROP FUNCTION trg_ddl
+
 # NEW is a `record`: it takes the columns of the query
 statement ok
 CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN SELECT a AS q INTO NEW FROM t WHERE a = 2; RAISE EXCEPTION '%', to_jsonb(NEW); END $$; CREATE TRIGGER trg BEFORE INSERT ON m FOR EACH ROW EXECUTE FUNCTION trg()

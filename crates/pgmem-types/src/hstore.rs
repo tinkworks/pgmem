@@ -23,72 +23,108 @@ pub fn concat(left: &[(String, Option<String>)], right: &[(String, Option<String
     normalize(out)
 }
 
-fn syntax(s: &str) -> SqlError {
-    SqlError::new(code::SYNTAX_ERROR, "syntax error in hstore: unexpected end of string").with_detail(s.to_owned())
+/// Reads an `hstore` literal (`HSParser`).
+struct Parser<'a> {
+    text: &'a str,
+    /// The byte offset of the next character.
+    pos: usize,
 }
 
-/// One token: a double-quoted string (with `\` escapes) or a bare word up to a delimiter.
-fn token(chars: &[char], i: &mut usize) -> Option<(String, bool)> {
-    while *i < chars.len() && chars[*i].is_whitespace() {
-        *i += 1;
+impl Parser<'_> {
+    fn peek(&self) -> Option<char> {
+        self.text.get(self.pos..)?.chars().next()
     }
-    if *i >= chars.len() {
-        return None;
+
+    fn next(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.pos += c.len_utf8();
+        Some(c)
     }
-    let mut out = String::new();
-    if chars[*i] == '"' {
-        *i += 1;
-        while *i < chars.len() && chars[*i] != '"' {
-            if chars[*i] == '\\' && *i + 1 < chars.len() {
-                *i += 1;
+
+    fn skip_space(&mut self) {
+        while self.peek().is_some_and(is_space) {
+            self.next();
+        }
+    }
+
+    /// `prseof` at the end of the text, `prssyntaxerror` at any other character.
+    fn error(&self) -> SqlError {
+        let message = match self.peek() {
+            None => "syntax error in hstore: unexpected end of string".to_owned(),
+            Some(c) => format!("syntax error in hstore, near \"{c}\" at position {}", self.pos),
+        };
+        SqlError::new(code::SYNTAX_ERROR, message)
+    }
+
+    /// The next character, which must be `c`.
+    fn expect(&mut self, c: char) -> SqlResult<()> {
+        if self.peek() != Some(c) {
+            return Err(self.error());
+        }
+        self.next();
+        Ok(())
+    }
+
+    /// A key or a value, and whether it was quoted; None at the end of the text (`get_val`). Unquoted, a
+    /// key ends before `=` and a value before `,`; the other character is part of it.
+    fn token(&mut self, is_key: bool) -> SqlResult<Option<(String, bool)>> {
+        self.skip_space();
+        let quoted = match self.peek() {
+            None => return Ok(None),
+            Some('=') if is_key => return Err(self.error()),
+            c => c == Some('"'),
+        };
+        if quoted {
+            self.next();
+        }
+        let end = if is_key { '=' } else { ',' };
+        let mut out = String::new();
+        loop {
+            match self.peek() {
+                Some('"') if quoted => {
+                    self.next();
+                    break;
+                }
+                None if quoted => return Err(self.error()),
+                None => break,
+                // The first character of a value is part of it, also a `,`.
+                Some(c) if !quoted && (is_space(c) || (c == end && !out.is_empty())) => break,
+                Some('\\') => {
+                    self.next();
+                    out.push(self.next().ok_or_else(|| self.error())?);
+                }
+                Some(c) => {
+                    self.next();
+                    out.push(c);
+                }
             }
-            out.push(chars[*i]);
-            *i += 1;
         }
-        *i += 1;
-        return Some((out, true));
+        Ok(Some((out, quoted)))
     }
-    while *i < chars.len() && !chars[*i].is_whitespace() && chars[*i] != ',' && chars[*i] != '=' {
-        if chars[*i] == '\\' && *i + 1 < chars.len() {
-            *i += 1;
-        }
-        out.push(chars[*i]);
-        *i += 1;
-    }
-    Some((out, false))
+}
+
+/// `scanner_isspace`.
+fn is_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
 }
 
 /// `hstore_in`: `key => value, ...` (keys and values optionally double-quoted, `NULL`
 /// unquoted for a NULL value).
 pub fn parse(s: &str) -> SqlResult<Vec<(String, Option<String>)>> {
-    let chars: Vec<char> = s.chars().collect();
-    let mut i = 0;
+    let mut p = Parser { text: s, pos: 0 };
     let mut pairs = Vec::new();
-    let bad = || {
-        SqlError::new(
-            code::SYNTAX_ERROR,
-            format!("syntax error in hstore, near \"{}\" at position {}", s.chars().last().unwrap_or(' '), s.len()),
-        )
-    };
-    while let Some((key, _)) = token(&chars, &mut i) {
-        while i < chars.len() && chars[i].is_whitespace() {
-            i += 1;
-        }
-        if !(chars.get(i) == Some(&'=') && chars.get(i + 1) == Some(&'>')) {
-            return Err(bad());
-        }
-        i += 2;
-        let (value, quoted) = token(&chars, &mut i).ok_or_else(|| syntax(s))?;
+    while let Some((key, _)) = p.token(true)? {
+        p.skip_space();
+        p.expect('=')?;
+        p.expect('>')?;
+        let (value, quoted) = p.token(false)?.ok_or_else(|| p.error())?;
         let value = if !quoted && value.eq_ignore_ascii_case("null") { None } else { Some(value) };
         pairs.push((key, value));
-        while i < chars.len() && chars[i].is_whitespace() {
-            i += 1;
+        p.skip_space();
+        if p.peek().is_none() {
+            break;
         }
-        match chars.get(i) {
-            Some(',') => i += 1,
-            None => break,
-            Some(_) => return Err(bad()),
-        }
+        p.expect(',')?;
     }
     Ok(normalize(pairs))
 }

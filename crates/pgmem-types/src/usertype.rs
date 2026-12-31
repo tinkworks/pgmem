@@ -7,6 +7,7 @@
 //! way Postgres consults the syscache.
 
 use crate::{SqlError, SqlResult, Type, Value, code};
+use std::any::Any;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -56,6 +57,22 @@ pub enum UserKind {
     Multirange { subtype: Type, range: u32 },
 }
 
+/// A user-defined cast (`pg_cast` rows with a user OID).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CastDef {
+    pub oid: u32,
+    pub source: Type,
+    pub target: Type,
+    /// The conversion function, None for binary-coercible and I/O-conversion casts.
+    pub function: Option<u32>,
+    /// `castcontext`: `i`, `a` or `e`.
+    pub context: char,
+    /// `castmethod`: `f` (function), `b` (binary) or `i` (I/O conversion).
+    pub method: char,
+    /// The number of arguments of the conversion function (1 to 3).
+    pub function_args: usize,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct UserType {
     pub oid: u32,
@@ -96,13 +113,15 @@ impl UserType {
 
 /// Where a [`Registry`] finds the types it was not given: the running statement's catalog. Asked
 /// for one type at a time, so that a statement does not pay for the types it does not use.
-pub trait TypeSource: Send + Sync + std::fmt::Debug {
+pub trait TypeSource: Any + Send + Sync + std::fmt::Debug {
     fn by_oid(&self, oid: u32) -> Option<Arc<UserType>>;
     fn by_name(&self, schema: &str, name: &str) -> Option<Arc<UserType>>;
     /// The element type OID of a user type's array type.
     fn array_element(&self, array_oid: u32) -> Option<u32>;
     /// The row types of the direct parents of the table of row type `child`.
     fn row_parents(&self, child: u32) -> Vec<u32>;
+    /// The composite type that the table of row type `row` was created `OF`.
+    fn typed_as(&self, row: u32) -> Option<u32>;
 }
 
 /// The user types visible to a statement, by OID (and array OID).
@@ -150,6 +169,17 @@ impl Registry {
         Registry { source: Some(source), ..Registry::default() }
     }
 
+    /// The source, if it is a `T` and all the types are the source's.
+    pub fn only_source<T: TypeSource>(&self) -> Option<&T> {
+        let source: &dyn Any = self.source.as_deref().filter(|_| self.types.is_empty())?;
+        source.downcast_ref()
+    }
+
+    /// Whether `labels` are the enum label OIDs that the running transaction may not use yet.
+    pub fn has_uncommitted_enum_values(&self, labels: &HashSet<u32>) -> bool {
+        self.uncommitted_enum_values == *labels
+    }
+
     /// Adds a type, for a statement that uses it before the catalog has it.
     #[must_use]
     pub fn with_type(mut self, t: UserType) -> Registry {
@@ -175,6 +205,10 @@ impl Registry {
     fn inherits_from(&self, child: u32, parent: u32) -> bool {
         let direct = self.source.as_ref().map(|s| s.row_parents(child)).unwrap_or_default();
         direct.iter().any(|p| *p == parent || self.inherits_from(*p, parent))
+    }
+
+    fn row_converts(&self, from: u32, to: u32) -> bool {
+        self.inherits_from(from, to) || self.source.as_ref().and_then(|s| s.typed_as(from)) == Some(to)
     }
 
     pub fn get(&self, oid: u32) -> Option<Arc<UserType>> {
@@ -210,10 +244,10 @@ pub fn lookup(oid: u32) -> Option<Arc<UserType>> {
     crate::context::with_types(|r| r.get(oid)).or_else(|| SYSTEM.get()?.get(oid))
 }
 
-/// Whether the table of row type `child` inherits, directly or not, from that of row type
-/// `parent` (`typeInheritsFrom`).
-pub fn inherits_from(child: u32, parent: u32) -> bool {
-    crate::context::with_types(|r| r.inherits_from(child, parent))
+/// Whether a value of the row type `from` is one of the composite type `to` too: `from`'s table inherits, directly
+/// or not, from `to`'s (`typeInheritsFrom`), or is a typed table of `to` (`typeIsOfTypedTable`).
+pub fn row_converts(from: u32, to: u32) -> bool {
+    crate::context::with_types(|r| r.row_converts(from, to))
 }
 
 /// Anonymous record types with field names are given OIDs from here up, like Postgres'

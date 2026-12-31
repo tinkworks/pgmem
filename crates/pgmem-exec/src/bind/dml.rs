@@ -9,7 +9,7 @@ use crate::stored_names;
 use crate::system_domains::domain_def;
 use pgmem_catalog::{ColumnDef, ConstraintKind, Identity, IndexDef, TableDef};
 use pgmem_ir as ir;
-use pgmem_types::{SqlError, SqlResult, Type, code};
+use pgmem_types::{ErrorRef, SqlError, SqlResult, Type, code};
 use std::sync::Arc;
 
 /// A unique index to enforce, with its key expressions bound against the physical row.
@@ -74,6 +74,9 @@ pub struct DoUpdatePlan {
     pub assignments: Vec<(usize, Option<Expr>)>,
     pub filter: Option<Expr>,
     pub policies: super::rls::UpsertPolicies,
+    /// The WHERE clauses of the views written through, innermost first, which the existing row must
+    /// satisfy: (view name, predicate over that row and its system columns).
+    pub view_filters: Vec<(String, Expr)>,
 }
 
 #[derive(Clone, Debug)]
@@ -347,11 +350,37 @@ impl ViewTarget {
     }
 }
 
+/// The table that a statement writes through the view `name`, called as the conditions of the statement call
+/// its columns: the names of the view's.
+pub(crate) fn written_through(b: &Binder, name: &ir::ObjectName, verb: &str) -> SqlResult<ir::ObjectName> {
+    match view_target(b, name, verb)? {
+        Some(vt) => vt.base_target(b, name),
+        None => Ok(name.clone()),
+    }
+}
+
+/// The conditions that a new row of `leaf` must satisfy when an UPDATE through the view `name` of its partitioned
+/// table moves it there.
+pub(crate) fn moved_row_checks(b: &Binder, name: &ir::ObjectName, leaf: &TableDef) -> SqlResult<Vec<(String, Expr)>> {
+    let Some(mut vt) = view_target(b, name, "update")? else { return Ok(Vec::new()) };
+    vt.write_to(Some(leaf));
+    Ok(vt.bind_through(b, name, "update", || Ok(()))?.checks)
+}
+
 /// The error for column `name` of an INSERT's list, which comes after `earlier` others of that name.
 fn specified_twice(name: &str, earlier: usize) -> SqlError {
     // Postgres points at the repeat.
     SqlError::new(code::DUPLICATE_COLUMN, format!("column \"{name}\" specified more than once"))
-        .about(pgmem_types::ErrorRef::Nth(Box::new(pgmem_types::ErrorRef::Target(name.to_owned())), earlier))
+        .about(ErrorRef::Nth(Box::new(ErrorRef::Target(name.to_owned())), earlier))
+}
+
+/// Refuses `WHERE CURRENT OF cursor`, the condition `selection`, for a target `name` that is a view.
+pub(crate) fn check_current_of(catalog: &pgmem_catalog::Catalog, name: &ir::ObjectName, selection: Option<&ir::Expr>) -> SqlResult<()> {
+    let current_of = matches!(selection, Some(ir::Expr::Function(f)) if f.name.base() == pgmem_parse::CURRENT_OF_FN);
+    if current_of && matches!(catalog.find_relation(name)?, Some(pgmem_catalog::Relation::View(_))) {
+        return Err(SqlError::feature_not_supported("WHERE CURRENT OF on a view is not implemented"));
+    }
+    Ok(())
 }
 
 /// ANDs the view's restrictions into a DML filter.
@@ -377,7 +406,7 @@ pub(crate) fn lookup_table(b: &Binder, name: &ir::ObjectName) -> SqlResult<Arc<T
         Some(pgmem_catalog::Relation::View(_)) => Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("cannot modify view \"{base}\""))
             .with_detail("Views that do not select from a single table or view are not automatically updatable.")),
         Some(other) => Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("cannot modify {} \"{base}\"", other.kind_name()))),
-        None => Err(b.catalog.missing_relation(name).about(pgmem_types::ErrorRef::Relation(name.0.join(".")))),
+        None => Err(b.catalog.missing_relation(name).about(ErrorRef::Relation(name.0.join(".")))),
     }
 }
 
@@ -501,6 +530,15 @@ impl Binder<'_> {
         Ok(Some(coerce_assignment(self, Expr::null(), &Type::Unknown, ty, typmod, column)?))
     }
 
+    /// What `SET col = DEFAULT` assigns to the column of a view that shows `col`: the default of its type, or
+    /// NULL. The table's own default is not the view's (`rewriteTargetListIU` runs on the view first).
+    pub(crate) fn view_default(&self, col: &ColumnDef) -> SqlResult<Expr> {
+        let empty = Level::new(Scope::default());
+        let ctx = Ctx::new(&empty).with_clause(Clause::Default);
+        let of_type = self.quietly(|| self.deferring_conversions(|| self.domain_default(&col.ty, col.typmod, &col.name, &ctx)))?;
+        Ok(of_type.unwrap_or_else(Expr::null))
+    }
+
     /// Binds RETURNING over the statement's row followed by the old and the new version of
     /// the target row, each with its system columns (Postgres 18's `old.col` / `new.col`, renamed by
     /// `RETURNING WITH (OLD AS o, NEW AS n)`), as the executor evaluates it.
@@ -555,16 +593,9 @@ impl Binder<'_> {
                     }
                 }
                 ir::SelectItem::QualifiedWildcard(q) => {
-                    let qual = q.base();
-                    if !scope.has_qualifier(qual) {
-                        return Err(SqlError::new(code::UNDEFINED_TABLE, format!("missing FROM-clause entry for table \"{qual}\""))
-                            .about(pgmem_types::ErrorRef::Column(format!("{q}.*"))));
-                    }
-                    for i in scope.qualified_star(qual) {
-                        let c = &scope.cols[i];
-                        self.note_read(c);
-                        exprs.push(self.column_expr(scope, i, 0)?);
-                        cols.push(OutCol::of_scope(c));
+                    for (e, column) in self.bind_qualified_star(q, scope)? {
+                        exprs.push(e);
+                        cols.push(column);
                     }
                 }
                 ir::SelectItem::FieldStar(expr) => {
@@ -625,6 +656,11 @@ fn lock_arbiters(b: &Binder, table: &TableDef, target: &ir::ConflictTarget) -> S
     indexes.into_iter().try_for_each(|oid| b.lock(oid, crate::lock_levels::ROW_EXCLUSIVE))
 }
 
+/// The error for `ON CONFLICT ON CONSTRAINT name` when `relation` has no such constraint. A view has none.
+pub(crate) fn undefined_constraint(name: &str, relation: &str) -> SqlError {
+    SqlError::new(code::UNDEFINED_OBJECT, format!("constraint \"{name}\" for table \"{relation}\" does not exist"))
+}
+
 /// Finds the unique indexes matching an ON CONFLICT column list (order-insensitive), as
 /// Postgres' `infer_arbiter_indexes` does.
 fn arbiters_for(
@@ -636,6 +672,8 @@ fn arbiters_for(
     target: &ir::ConflictTarget,
     via: Option<(&ViewTarget, &ir::Insert)>,
 ) -> SqlResult<Option<Vec<UniqueCheck>>> {
+    // The table as the statement names it.
+    let written = via.map_or(&ins.table, |(_, written)| &written.table);
     match target {
         ir::ConflictTarget::None => Ok(None),
         ir::ConflictTarget::Columns { columns, exprs, selection } => {
@@ -651,7 +689,10 @@ fn arbiters_for(
             let mut wanted = Vec::new();
             for c in columns {
                 let slot = stored_names::listed_slot(&ins.table, table, c);
-                wanted.push(slot.ok_or_else(|| SqlError::undefined_column(&format!("\"{c}\"")))?);
+                wanted.push(slot.ok_or_else(|| {
+                    let e = SqlError::undefined_column(&format!("\"{c}\""));
+                    super::at_part(e, "conflict target", written)
+                })?);
             }
             // The arbiter's columns are read: a view's by the names the statement gives them.
             match via.map(|(vt, written)| (vt, written.on_conflict.as_ref().map(|oc| &oc.target))) {
@@ -667,6 +708,14 @@ fn arbiters_for(
             // With expression elements, the index's key expressions must be the same set.
             let mut keys: Vec<Expr> = wanted.iter().map(|i| Expr::Col(*i)).collect();
             for e in exprs {
+                // The collation must exist; Postgres does not ask whether the type takes one.
+                let e = match e {
+                    ir::Expr::Collate { expr, collation } => {
+                        crate::collation::lookup(b.catalog, collation).map_err(|e| super::at_part(e, "conflict target", written))?;
+                        expr.as_ref()
+                    }
+                    e => e,
+                };
                 let bound = crate::fold::stored(b.bind_expr(&as_stored(e), &row_ctx)?.0);
                 if !keys.contains(&bound) {
                     keys.push(bound);
@@ -681,10 +730,12 @@ fn arbiters_for(
                     u.exprs.len() == keys.len() && u.exprs.iter().all(|e| keys.contains(e))
                 }
             };
-            let matches = |u: &&UniqueCheck| (u.predicate.is_none() || u.predicate == selection) && same_keys(u);
+            // One that is constant true (`WHERE true`, `WHERE 1 < 2`) is implied by any clause, or none.
+            let implied = |p: &Expr| matches!(p, Expr::Const(pgmem_types::Value::Bool(true))) || selection.as_ref() == Some(p);
+            let matches = |u: &&UniqueCheck| u.predicate.as_ref().is_none_or(implied) && same_keys(u);
             // An insert through a partitioned table infers there: a partition's own indexes, below none
             // of that table's, are no arbiters (`ExecInitPartitionInfo`).
-            let root = b.returning_root(table);
+            let root = b.partition_root(table);
             let inherited: Option<Vec<&str>> = root.as_ref().map(|r| {
                 let own = |i: &IndexDef| crate::partition_index::below(b.catalog, i.oid, table).map(|x| x.name.as_str());
                 r.indexes.iter().filter_map(own).collect()
@@ -694,9 +745,9 @@ fn arbiters_for(
             Ok(Some(found))
         }
         ir::ConflictTarget::Constraint(name) => {
-            let arbiter = rules.uniques.iter().find(|u| &u.name == name).cloned().ok_or_else(|| {
-                SqlError::new(code::UNDEFINED_OBJECT, format!("constraint \"{name}\" for table \"{}\" does not exist", table.name))
-            })?;
+            // A view has no constraints: its table's are not looked at.
+            let (relation, uniques) = via.map_or((&table.name, rules.uniques.as_slice()), |(vt, _)| (&vt.view.name, &[]));
+            let arbiter = uniques.iter().find(|u| &u.name == name).cloned().ok_or_else(|| undefined_constraint(name, relation))?;
             // Naming the constraint reads its columns, as listing them does.
             for c in &arbiter.columns {
                 b.note_target_use(table.oid, i16::try_from(c + 1).unwrap_or(i16::MAX), 'r');
@@ -704,6 +755,13 @@ fn arbiters_for(
             Ok(Some(vec![arbiter]))
         }
     }
+}
+
+/// `ins` with each `(expr).*` in its `VALUES` written out as the fields of that value, if there is any.
+pub(crate) fn expand_insert(b: &Binder, ins: &ir::Insert, ctx: &Ctx) -> SqlResult<Option<ir::Insert>> {
+    let ir::InsertSource::Values(rows) = &ins.source else { return Ok(None) };
+    let Some(rows) = b.expand_rows(rows, ctx)? else { return Ok(None) };
+    Ok(Some(ir::Insert { source: ir::InsertSource::Values(rows), ..ins.clone() }))
 }
 
 /// The first RETURNING item `RETURNING WITH (OLD AS o, NEW AS n)` is parsed into.
@@ -724,27 +782,46 @@ pub(crate) fn returning_aliases(items: &[ir::SelectItem]) -> ((String, String), 
 }
 
 pub fn bind_insert(b: &Binder, ins: &ir::Insert, outer: &Ctx) -> SqlResult<InsertPlan> {
+    bind_insert_on(b, ins, outer, None)
+}
+
+/// [`bind_insert`] into the partition `leaf` alone, for an INSERT into a view of its partitioned table that
+/// has the rows ready: they, and the list of their columns, are the partition's.
+pub(crate) fn bind_insert_on(b: &Binder, ins: &ir::Insert, outer: &Ctx, leaf: Option<&TableDef>) -> SqlResult<InsertPlan> {
+    if let Some(ins) = expand_insert(b, ins, outer)? {
+        return bind_insert_on(b, &ins, outer, leaf);
+    }
     crate::transition::check_target(&ins.table)?;
-    if let Some(vt) = view_target(b, &ins.table, "insert")? {
+    if let Some(mut vt) = view_target(b, &ins.table, "insert")? {
+        vt.write_to(leaf);
         // INSERT through a view: the base table, the view's columns mapped onto it.
         let mut base = ins.clone();
         base.table = vt.base_target(b, &ins.table)?;
         base.alias = Some(ins.alias.clone().unwrap_or_else(|| ins.table.base().to_owned()));
         base.columns = match &ins.source {
+            _ if leaf.is_some() => ins.columns.clone(),
             _ if !ins.columns.is_empty() => vt.insert_columns(b, &ins.columns)?,
             ir::InsertSource::Values(rows) => {
                 let width = rows.first().map_or(0, Vec::len);
                 let shown = vt.u.columns.len();
-                let at = |e: SqlError| if width > shown { e.about(pgmem_types::ErrorRef::ValuesItem(0, shown)) } else { e };
+                let at = |e: SqlError| if width > shown { super::at_value(e, rows, 0, shown) } else { e };
                 vt.leading_columns(b, width).map_err(at)?
             }
             // A query's width is known once it is bound; DEFAULT VALUES names no column.
             ir::InsertSource::Query(_) | ir::InsertSource::DefaultValues => Vec::new(),
         };
         if let Some(conflict) = &mut base.on_conflict {
-            if let ir::ConflictTarget::Columns { columns, .. } = &mut conflict.target {
-                for c in columns {
-                    *c = vt.base_column(c, "insert into")?;
+            if let ir::ConflictTarget::Columns { columns, exprs, .. } = &mut conflict.target {
+                for c in std::mem::take(columns) {
+                    match vt.u.columns.iter().find(|(n, _)| *n == c) {
+                        Some((_, Some(base))) => columns.push(base.clone()),
+                        // Computed by the view: an index on that expression can match.
+                        Some((_, None)) => exprs.push(ir::Expr::Column(vec![c])),
+                        None => {
+                            let e = SqlError::undefined_column(&format!("\"{c}\""));
+                            return Err(super::at_part(e, "conflict target", &ins.table));
+                        }
+                    }
                 }
             }
             if let ir::ConflictAction::Update { assignments, .. } = &mut conflict.action {
@@ -753,6 +830,9 @@ pub fn bind_insert(b: &Binder, ins: &ir::Insert, outer: &Ctx) -> SqlResult<Inser
         }
         let mut bound = vt.bind_through(b, &ins.table, "insert", || bind_table_insert(b, &base, outer, Some((&vt, ins))))?;
         bound.plan.view_checks.append(&mut bound.checks);
+        if let Some(up) = bound.plan.on_conflict.as_mut().and_then(|oc| oc.update.as_mut()) {
+            up.view_filters = bound.filters;
+        }
         return Ok(bound.plan);
     }
     bind_table_insert(b, ins, outer, None)
@@ -764,12 +844,7 @@ fn bind_table_insert(b: &Binder, ins: &ir::Insert, outer: &Ctx, via: Option<(&Vi
     b.lock(table.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
     let qualifier = ins.alias.clone().unwrap_or_else(|| ins.table.base().to_owned());
     let rules = b.bind_row_rules(&table)?;
-    let slot_of = |c: &str| {
-        stored_names::listed_slot(&ins.table, &table, c).ok_or_else(|| {
-            SqlError::undefined_column(&format!("\"{c}\" of relation \"{}\"", table.name))
-                .about(pgmem_types::ErrorRef::Target(c.to_owned()))
-        })
-    };
+    let slot_of = |c: &str| stored_names::listed_slot(&ins.table, &table, c).ok_or_else(|| undefined_target(&table, c));
     let mut columns: Vec<usize> = if ins.columns.is_empty() {
         // Without a column list, the source fills the leading columns (the rest get defaults).
         let n = match &ins.source {
@@ -806,14 +881,14 @@ fn bind_table_insert(b: &Binder, ins: &ir::Insert, outer: &Ctx, via: Option<(&Vi
             let mut out = Vec::with_capacity(rows.len());
             for (n, row) in rows.iter().enumerate() {
                 if n > 0 && row.len() != rows[0].len() {
-                    return Err(SqlError::syntax("VALUES lists must all be the same length").about(pgmem_types::ErrorRef::ValuesItem(n, 0)));
+                    return Err(super::at_value(SqlError::syntax("VALUES lists must all be the same length"), rows, n, 0));
                 }
                 if row.len() > columns.len() {
-                    return Err(SqlError::syntax("INSERT has more expressions than target columns")
-                        .about(pgmem_types::ErrorRef::ValuesItem(n, columns.len())));
+                    let e = SqlError::syntax("INSERT has more expressions than target columns");
+                    return Err(super::at_value(e, rows, n, columns.len()));
                 }
                 if row.len() < columns.len() {
-                    return Err(SqlError::syntax("INSERT has more target columns than expressions"));
+                    return Err(missing_expressions(&ins.columns, row.len()));
                 }
                 // The whole row is bound before a column gives a parameter its type.
                 let source = row
@@ -833,7 +908,14 @@ fn bind_table_insert(b: &Binder, ins: &ir::Insert, outer: &Ctx, via: Option<(&Vi
                             let before = rows[..n].iter().flatten().chain(&row[..bound.len()]);
                             super::at_param(err, p - 1, before.filter(|x| *x == e).count())
                         }
-                        _ => super::at_uncastable(err, e),
+                        _ => match err.subject() {
+                            // The literal itself, which other rows may repeat.
+                            Some(ErrorRef::Literal(_)) if matches!(e, ir::Expr::Literal(_)) => {
+                                super::at_value(err.without_position(), rows, n, bound.len())
+                            }
+                            None if err.code == code::DATATYPE_MISMATCH => super::at_value(err, rows, n, bound.len()),
+                            _ => super::at_uncastable(err, e),
+                        },
                     })?));
                 }
                 out.push(bound);
@@ -852,7 +934,7 @@ fn bind_table_insert(b: &Binder, ins: &ir::Insert, outer: &Ctx, via: Option<(&Vi
                     None => columns.truncate(bound.columns.len()),
                 }
             }
-            let rel = assign_columns(b, bound, &table, &columns)?;
+            let rel = assign_columns(b, bound, &table, &columns, Some((&q.body, &ins.columns)))?;
             note_inserted(&columns);
             InsertRows::Query(rel)
         }
@@ -898,14 +980,25 @@ fn bind_table_insert(b: &Binder, ins: &ir::Insert, outer: &Ctx, via: Option<(&Vi
 }
 
 /// The rows of `source`, the query of an INSERT, as values of the columns `slots` of `table`. Literals
-/// and parameters without a type take the column's, as in a VALUES list.
-pub(crate) fn assign_columns(b: &Binder, source: BoundQuery, table: &TableDef, slots: &[usize]) -> SqlResult<Rel> {
+/// and parameters without a type take the column's, as in a VALUES list. `written`: the query's body and the
+/// column list in the statement, which errors point into.
+pub(crate) fn assign_columns(
+    b: &Binder,
+    source: BoundQuery,
+    table: &TableDef,
+    slots: &[usize],
+    written: Option<(&ir::SetExpr, &[String])>,
+) -> SqlResult<Rel> {
     let BoundQuery { rel, columns, untyped } = source;
+    let at_output = |e: SqlError, i: usize| match written {
+        Some((body, _)) => super::at_output(e, body, i),
+        None => e,
+    };
     if columns.len() > slots.len() {
-        return Err(SqlError::syntax("INSERT has more expressions than target columns"));
+        return Err(at_output(SqlError::syntax("INSERT has more expressions than target columns"), slots.len()));
     }
     if columns.len() < slots.len() {
-        return Err(SqlError::syntax("INSERT has more target columns than expressions"));
+        return Err(missing_expressions(written.map_or(&[], |(_, names)| names), columns.len()));
     }
     let mut exprs = Vec::with_capacity(slots.len());
     for (i, (out, &slot)) in columns.iter().zip(slots).enumerate() {
@@ -917,10 +1010,22 @@ pub(crate) fn assign_columns(b: &Binder, source: BoundQuery, table: &TableDef, s
             Expr::Param(p) if e.code == code::AMBIGUOUS_PARAMETER => {
                 super::at_param(e, p, untyped.iter().filter(|(n, x)| *n < i && *x == value).count())
             }
+            _ if matches!(e.subject(), Some(ErrorRef::Literal(_))) => at_output(e.without_position(), i),
+            _ if e.code == code::DATATYPE_MISMATCH => at_output(e, i),
             _ => e,
         })?);
     }
     Ok(Rel::Project { input: Box::new(rel), exprs })
+}
+
+/// An INSERT with only `given` values for its column list `columns`: about the first column
+/// without one.
+fn missing_expressions(columns: &[String], given: usize) -> SqlError {
+    let e = SqlError::syntax("INSERT has more target columns than expressions");
+    match columns.get(given) {
+        Some(c) => e.about(ErrorRef::Target(c.clone())),
+        None => e,
+    }
 }
 
 /// What ON CONFLICT DO UPDATE sees: the existing row, the proposed one as `excluded`, and the existing one's
@@ -965,14 +1070,16 @@ fn bind_on_conflict(
                 ir::ConflictAction::Nothing => None,
                 ir::ConflictAction::Update { assignments, selection } => {
                     if matches!(oc.target, ir::ConflictTarget::None) {
-                        return Err(SqlError::syntax("ON CONFLICT DO UPDATE requires inference specification or constraint name")
-                            .with_hint("For example, ON CONFLICT (column_name)."));
+                        let e = SqlError::syntax("ON CONFLICT DO UPDATE requires inference specification or constraint name")
+                            .with_hint("For example, ON CONFLICT (column_name).");
+                        return Err(super::at_part(e, "on conflict", via.map_or(&ins.table, |(_, written)| &written.table)));
                     }
                     let combined = Level::new(conflict_scope(row_scope)?);
                     let uctx = Ctx::new(&combined);
                     let assigns = bind_assignments(b, (&ins.table, table), assignments, &uctx)?;
                     let filter = selection.as_ref().map(|s| b.bind_predicate(s, "WHERE", &uctx.with_clause(Clause::Where))).transpose()?;
-                    Some(DoUpdatePlan { assignments: assigns, filter, policies: super::rls::UpsertPolicies::default() })
+                    let policies = super::rls::UpsertPolicies::default();
+                    Some(DoUpdatePlan { assignments: assigns, filter, policies, view_filters: Vec::new() })
                 }
             };
             let unmatched = arbiters.as_ref().is_some_and(Vec::is_empty);
@@ -1008,32 +1115,37 @@ pub(crate) fn bind_assignments(
     // Assignments (positions in `out`) of a parameter without a type, which gets its column's only
     // after every value is bound.
     let mut untyped = Vec::new();
-    for a in assignments {
-        check_assignment_source(a)?;
+    for (n, a) in assignments.iter().enumerate() {
+        let at_assigned = |e| super::at_part(e, "assigned", &(pgmem_types::node_hash(&a.value), n));
+        check_assignment_source(a).map_err(at_assigned)?;
         if a.columns.len() > 1
             && let ir::Expr::Subquery(q) = &a.value
         {
             // SET (a, b) = (SELECT x, y ...): one record, its fields assigned in order.
             let (sub, types) = b.bind_row_subquery(q, &ctx.with_clause(Clause::UpdateSet))?;
             if types.len() != a.columns.len() {
-                return Err(SqlError::syntax("number of columns does not match number of values"));
+                return Err(at_assigned(SqlError::syntax("number of columns does not match number of values")));
             }
             for (i, (target, ty)) in a.columns.iter().zip(&types).enumerate() {
                 let column = target.last().map_or("", String::as_str);
-                let slot = stored_names::listed_slot(name, table, column)
-                    .ok_or_else(|| SqlError::undefined_column(&format!("\"{column}\" of relation \"{}\"", table.name)))?;
+                let slot = stored_names::listed_slot(name, table, column).ok_or_else(|| undefined_target(table, column))?;
                 let col = &table.columns[slot];
                 let field = Expr::Field { expr: Box::new(sub.clone()), idx: i };
-                out.push((slot, Some(coerce_assignment(b, field, ty, &col.ty, col.typmod, &col.name)?)));
+                let value = coerce_assignment(b, field, ty, &col.ty, col.typmod, &col.name)
+                    .map_err(|e| if e.code == code::DATATYPE_MISMATCH { super::at_output(e, &q.body, i) } else { e })?;
+                out.push((slot, Some(value)));
             }
         } else if a.columns.len() > 1 {
             // SET (a, b) = (x, y)
             let ir::Expr::Row(values) = &a.value else { return Err(SqlError::internal("SET list without a row")) };
-            for (c, v) in a.columns.iter().zip(values) {
-                bind_one_assignment(b, (name, table), c, v, ctx, &mut out, &mut partly, &mut untyped)?;
+            for (i, (c, v)) in a.columns.iter().zip(values).enumerate() {
+                let at = || ErrorRef::Part("assigned", pgmem_types::node_hash(&(pgmem_types::node_hash(&a.value), n, i)));
+                bind_one_assignment(b, (name, table), c, v, ctx, &mut out, &mut partly, &mut untyped)
+                    .map_err(|e| super::about(e, &[code::DATATYPE_MISMATCH], at))?;
             }
         } else {
-            bind_one_assignment(b, (name, table), &a.columns[0], &a.value, ctx, &mut out, &mut partly, &mut untyped)?;
+            bind_one_assignment(b, (name, table), &a.columns[0], &a.value, ctx, &mut out, &mut partly, &mut untyped)
+                .map_err(|e| if e.code == code::DATATYPE_MISMATCH { at_assigned(e) } else { e })?;
         }
     }
     for i in untyped {
@@ -1091,6 +1203,11 @@ pub(crate) fn check_inserted(b: &Binder, table: &TableDef, given: impl Iterator<
     })
 }
 
+/// A column an INSERT or UPDATE names that `table` does not have.
+fn undefined_target(table: &TableDef, column: &str) -> SqlError {
+    SqlError::undefined_column(&format!("\"{column}\" of relation \"{}\"", table.name)).about(ErrorRef::Target(column.to_owned()))
+}
+
 /// One SET target: `col`, or a part of it (`col.field`, `col[i].field`). A qualified target whose
 /// first part is not a column is an error, as in Postgres, which reads it as a field too.
 #[allow(clippy::too_many_arguments)]
@@ -1105,14 +1222,11 @@ fn bind_one_assignment(
     untyped: &mut Vec<usize>,
 ) -> SqlResult<()> {
     let column = target.first().map_or("", String::as_str);
-    let slot = stored_names::listed_slot(name, table, column).ok_or_else(|| {
-        SqlError::undefined_column(&format!("\"{column}\" of relation \"{}\"", table.name))
-            .about(pgmem_types::ErrorRef::Target(column.to_owned()))
-    })?;
+    let slot = stored_names::listed_slot(name, table, column).ok_or_else(|| undefined_target(table, column))?;
     let col = &table.columns[slot];
     let (steps, value) = target_steps(target, value)?;
     if steps.is_empty() && matches!(value, ir::Expr::Default) {
-        out.push((slot, None));
+        out.push((slot, if b.through_view(table) { Some(b.view_default(col)?) } else { None }));
         return Ok(());
     }
     if steps.is_empty() {
@@ -1180,7 +1294,7 @@ pub(crate) fn target_steps<'a>(target: &'a [String], value: &'a ir::Expr) -> Sql
 /// `SET col.field = value`, `SET col[i].field = value`: `old`, the column's value, with the
 /// part `steps` lead to replaced (`transformAssignmentIndirection`).
 fn bind_store(b: &Binder, col: &ColumnDef, old: Expr, steps: &[TargetStep], value: &ir::Expr, ctx: &Ctx) -> SqlResult<Expr> {
-    let at_target = |e: SqlError| e.about(pgmem_types::ErrorRef::Target(col.name.clone()));
+    let at_target = |e: SqlError| e.about(ErrorRef::Target(col.name.clone()));
     if matches!(value, ir::Expr::Default) {
         let what = if matches!(steps, [TargetStep::Field(_), ..]) { "a subfield" } else { "an array element" };
         return Err(at_target(SqlError::feature_not_supported(format!("cannot set {what} to DEFAULT"))));
@@ -1259,6 +1373,7 @@ pub fn bind_update(b: &Binder, upd: &ir::Update, outer: &Ctx) -> SqlResult<Updat
 /// [`bind_update`] of `child` alone, for an UPDATE of its inheritance parent or of a view of it.
 pub(crate) fn bind_update_on(b: &Binder, upd: &ir::Update, outer: &Ctx, child: Option<&TableDef>) -> SqlResult<UpdatePlan> {
     crate::transition::check_target(&upd.table)?;
+    check_current_of(b.catalog, &upd.table, upd.selection.as_ref())?;
     let _marks = b.marking_rows(true);
     if let Some(mut vt) = view_target(b, &upd.table, "update")? {
         vt.write_to(child);
@@ -1345,6 +1460,7 @@ pub fn bind_delete(b: &Binder, del: &ir::Delete, outer: &Ctx) -> SqlResult<Delet
 /// [`bind_delete`] from `child` alone, for a DELETE from its inheritance parent or a view of it.
 pub(crate) fn bind_delete_on(b: &Binder, del: &ir::Delete, outer: &Ctx, child: Option<&TableDef>) -> SqlResult<DeletePlan> {
     crate::transition::check_target(&del.table)?;
+    check_current_of(b.catalog, &del.table, del.selection.as_ref())?;
     let _marks = b.marking_rows(true);
     if let Some(mut vt) = view_target(b, &del.table, "delete")? {
         vt.write_to(child);

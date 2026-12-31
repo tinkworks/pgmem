@@ -916,6 +916,14 @@ fn a_using_column_from_a_case_on_a_subquery_s_constant_is_still_the_key() {
         ("SELECT CASE WHEN 1 = 1 OR 2 = 2 THEN k ELSE other END AS k FROM q GROUP BY 1 = 1, k, other", true),
         ("SELECT CASE 1 WHEN 1 THEN k ELSE other END AS k FROM q GROUP BY 1 = 1, k, other", true),
         ("SELECT (SELECT CASE WHEN 1 = 1 THEN q.k ELSE q.other END) AS k FROM q GROUP BY 1 = 1, k, other", true),
+        // A NULL is no item that is a NULL of another type (#757).
+        ("SELECT COALESCE(NULL, k) AS k FROM q GROUP BY NULL::int, k", true),
+        ("SELECT CASE WHEN NULL THEN other ELSE k END AS k FROM q GROUP BY NULL::int, k, other", true),
+        // `COLLATE` over an item that folding leaves out (#757).
+        (
+            "SELECT CASE WHEN true THEN k ELSE CASE WHEN b THEN k ELSE other END END COLLATE \"C\" AS k FROM (SELECT true AS b, k, other FROM q) s GROUP BY k, CASE WHEN s.b THEN s.k ELSE s.other END",
+            true,
+        ),
         // PostgreSQL finds another length.
         ("SELECT CASE WHEN s.b THEN other ELSE k END AS k FROM (SELECT true AS b, k, other FROM q) s", false),
         // It finds none: no constant, the side of an outer join that may have no row, a subquery it doesn't pull up.
@@ -955,6 +963,12 @@ fn a_using_column_from_a_case_on_a_subquery_s_constant_is_still_the_key() {
         ("SELECT CASE WHEN 1 = 1 THEN k ELSE other END AS k, 1 = 1 AS c FROM q GROUP BY 2, k, other", false),
         ("SELECT CASE WHEN 1 = 1 THEN k ELSE other END AS k, 1 = 1 AS c FROM q GROUP BY c, k, other", false),
         ("SELECT COALESCE(NULL::varchar, k) AS k FROM q GROUP BY NULL::varchar, k", false),
+        ("SELECT COALESCE(NULL, k) AS k FROM q GROUP BY NULL::varchar, k", false),
+        ("SELECT CASE WHEN NULL THEN other ELSE k END AS k FROM q GROUP BY NULL::bool, k, other", false),
+        (
+            "SELECT CASE WHEN true THEN CASE WHEN b THEN k ELSE other END ELSE k END COLLATE \"C\" AS k FROM (SELECT true AS b, k, other FROM q) s GROUP BY k, CASE WHEN s.b THEN s.k ELSE s.other END",
+            false,
+        ),
         (
             "SELECT CASE WHEN b THEN k ELSE other END COLLATE \"C\" AS k FROM (SELECT true AS b, k, other FROM q) s GROUP BY CASE WHEN s.b THEN s.k ELSE s.other END",
             false,
@@ -1141,4 +1155,30 @@ fn fields_of_a_row_go_by_the_column_aliases_of_its_item() {
     assert_eq!((row.get::<_, &str>(0), row.get::<_, &str>(1)), ("was k", "was o"));
     let e = c.batch_execute("ALTER TABLE al DROP COLUMN q").expect_err("the view reads it");
     assert_eq!(e.code().map(|c| c.code()), Some("2BP01"));
+}
+
+/// A view keeps the conversions its casts had when it was made (#773).
+#[test]
+fn view_keeps_its_casts() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TYPE mood AS ENUM ('low', 'high');
+         CREATE FUNCTION to_mood(text) RETURNS mood LANGUAGE sql IMMUTABLE AS $$ SELECT 'high'::mood $$;
+         CREATE VIEW before AS SELECT 'low'::text::mood::text AS m, x::mood::text AS x FROM (VALUES ('low'::text)) q(x);
+         CREATE CAST (text AS mood) WITH FUNCTION to_mood(text) AS ASSIGNMENT;
+         CREATE VIEW after AS SELECT 'low'::text::mood::text AS m, x::mood::text AS x FROM (VALUES ('low'::text)) q(x);",
+    )
+    .expect("setup");
+    let read = |c: &mut Client, view: &str| -> (String, String) {
+        let row = c.query_one(&format!("SELECT m, x FROM {view}"), &[]).expect(view);
+        (row.get(0), row.get(1))
+    };
+    let both = |s: &str| (s.to_owned(), s.to_owned());
+    assert_eq!(read(&mut c, "before"), both("low"));
+    assert_eq!(read(&mut c, "after"), both("high"));
+    c.batch_execute("DROP CAST (text AS mood)").expect("DROP CAST");
+    assert_eq!(read(&mut c, "before"), both("low"));
+    assert_eq!(read(&mut c, "after"), both("high"));
+    // The view calls the function still.
+    expect_code(c.batch_execute("DROP FUNCTION to_mood(text)"), "2BP01");
 }

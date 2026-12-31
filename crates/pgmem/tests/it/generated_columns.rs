@@ -332,3 +332,30 @@ fn virtual_generated_type_change_errors_like_postgres() {
     assert_eq!(message(&e), "generation expression for column \"v\" cannot be cast automatically to type boolean");
     c.batch_execute("ALTER TABLE vb ALTER COLUMN v TYPE bigint").expect("bigint");
 }
+
+/// The corpus has the messages (`ddl/set_expression_checks.slt`): this is the rows, which a refused change leaves
+/// alone, and the DETAIL.
+#[test]
+fn set_expression_checks_new_values() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE parent (id int PRIMARY KEY); INSERT INTO parent VALUES (1), (2);
+         CREATE TABLE g (a int, b int GENERATED ALWAYS AS (a) STORED CHECK (b > 0) REFERENCES parent);
+         CREATE UNIQUE INDEX g_expr ON g ((b + 1), lower('X'));
+         INSERT INTO g VALUES (1), (2)",
+    )
+    .expect("tables");
+    let rows = |c: &mut postgres::Client| texts(c, "SELECT a::text, b::text FROM g ORDER BY a");
+    let before = rows(&mut c);
+    for (expr, code, detail) in [
+        ("-a", "23514", None),
+        ("a / a", "23505", Some("Key ((b + 1), lower('X'::text))=(2, x) is duplicated.")),
+        ("a + 7", "23503", Some("Key (b)=(8) is not present in table \"parent\".")),
+    ] {
+        let e = expect_code(c.batch_execute(&format!("ALTER TABLE g ALTER COLUMN b SET EXPRESSION AS ({expr})")), code);
+        assert_eq!(e.as_db_error().and_then(|e| e.detail()), detail, "{expr}");
+        assert_eq!(rows(&mut c), before, "{expr}");
+    }
+    c.batch_execute("ALTER TABLE g ALTER COLUMN b SET EXPRESSION AS (3 - a)").expect("valid values");
+    assert_eq!(texts(&mut c, "SELECT b::text FROM g ORDER BY a"), vec![vec![Some("2".into())], vec![Some("1".into())]]);
+}

@@ -433,7 +433,7 @@ fn strict_call(catalog: &Catalog, f: &ir::FunctionCall) -> bool {
 
 /// Whether `e` may be an array: an array constructor or cast, a parameter, a column of an
 /// array type (`column_type`; None: unknown, taken as one), or `||` of one.
-fn maybe_array(e: &Expr, column_type: &dyn Fn(&[String]) -> Option<Option<Type>>) -> bool {
+pub(super) fn maybe_array(e: &Expr, column_type: &dyn Fn(&[String]) -> Option<Option<Type>>) -> bool {
     match e {
         Expr::Array(_) | Expr::ArraySubquery(_) | Expr::Param(_) => true,
         Expr::Cast { ty, .. } => ty.array_dims > 0 || ty.name.starts_with('_') || ty.name.ends_with("[]"),
@@ -452,26 +452,6 @@ fn maybe_array(e: &Expr, column_type: &dyn Fn(&[String]) -> Option<Option<Type>>
         Expr::Literal(Literal::String(s)) => s.trim_start().starts_with('{'),
         Expr::Literal(_) | Expr::Binary { .. } | Expr::Unary { .. } | Expr::TypedString { .. } => false,
         _ => true,
-    }
-}
-
-/// Whether the array of `op ALL (array)` is a constant with an element (`is_strict_saop`:
-/// over an empty array ALL is true, also for NULL). A parameter is the value bound to it, as
-/// a custom plan has it as a constant before `reduce_outer_joins` (`params` is empty for a
-/// generic plan).
-fn nonempty_array(e: &Expr, params: &[Value]) -> bool {
-    match e {
-        Expr::Array(items) => !items.is_empty(),
-        Expr::Cast { expr, .. } => nonempty_array(expr, params),
-        Expr::Literal(Literal::String(s)) => {
-            let inner = s.trim().trim_start_matches('{').trim_end_matches('}').trim();
-            s.trim().starts_with('{') && !inner.is_empty()
-        }
-        Expr::Param(n) => matches!(
-            n.checked_sub(1).and_then(|i| params.get(i)),
-            Some(Value::Array(items) | Value::BoundedArray(_, items)) if !items.is_empty()
-        ),
-        _ => false,
     }
 }
 
@@ -876,7 +856,7 @@ impl<'a> Planner<'a> {
             }
             Expr::IsNull { expr, negated: true } if top => out.extend(self.nonnullable(scope, expr, false)),
             Expr::AnyAll { left, all: true, right, .. } => {
-                if matches!(right, ir::AnyAllRight::Array(a) if nonempty_array(a, self.params)) {
+                if matches!(right, ir::AnyAllRight::Array(a) if self.nonempty_array(scope, a)) {
                     out.extend(self.nonnullable(scope, left, false));
                 }
             }
@@ -900,6 +880,38 @@ impl<'a> Planner<'a> {
     /// `maybe_array` with the types of the columns in `scope`.
     fn maybe_array(&self, scope: &[&Node], e: &Expr) -> bool {
         maybe_array(e, &|path| Some(self.resolve(scope, path).and_then(|m| self.member_type(&m))))
+    }
+
+    /// Whether the array of `op ALL (array)` has an element (`is_strict_saop`: over an empty array ALL is true, also
+    /// for NULL). A parameter is the value bound to it, as a custom plan has it as a constant before
+    /// `reduce_outer_joins` (`params` is empty for a generic plan).
+    fn nonempty_array(&self, scope: &[&Node], e: &Expr) -> bool {
+        match e {
+            // Sub-arrays that are all NULL or empty make an empty array.
+            Expr::Array(items) if items.iter().any(|i| self.is_array(scope, i)) => {
+                matches!(self.fold.scalar(e), Ok(Some(Value::Array(items) | Value::BoundedArray(_, items))) if !items.is_empty())
+            }
+            Expr::Array(items) => !items.is_empty(),
+            Expr::Cast { expr, .. } => self.nonempty_array(scope, expr),
+            Expr::Literal(Literal::String(s)) => {
+                let inner = s.trim().trim_start_matches('{').trim_end_matches('}').trim();
+                s.trim().starts_with('{') && !inner.is_empty()
+            }
+            Expr::Param(n) => matches!(
+                n.checked_sub(1).and_then(|i| self.params.get(i)),
+                Some(Value::Array(items) | Value::BoundedArray(_, items)) if !items.is_empty()
+            ),
+            _ => false,
+        }
+    }
+
+    /// [`Fold::is_array`] with the types of the columns in `scope`.
+    fn is_array(&self, scope: &[&Node], e: &Expr) -> bool {
+        let cols = self
+            .leaves
+            .iter()
+            .flat_map(|l| l.cols.iter().map(|(_, name, ty, ..)| crate::bind::ScopeCol::new(Some(l.qualifier.clone()), name, ty.clone())));
+        self.fold.is_array(e, cols.collect(), &|path| Some(self.resolve(scope, path).and_then(|m| self.member_type(&m))))
     }
 
     /// `reduce_outer_joins_pass2`.

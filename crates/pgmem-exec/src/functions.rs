@@ -274,7 +274,9 @@ pub(crate) fn create_function(cf: &ir::CreateFunction, txn: &mut Txn, env: &Sess
         apply_config(&mut def.config, c, txn.catalog(), env)?;
     }
     // Unlike a body in a string, a standard one is analyzed before the function exists.
-    def.sql_body = cf.standard_body.as_ref().map(|b| standard_body(b, &def, &catalog)).transpose()?.map(Arc::new);
+    let standard = cf.standard_body.as_ref().map(|b| standard_body(b, &def, &catalog)).transpose()?;
+    let (sql_body, returned) = standard.map_or((None, None), |(body, returned)| (Some(Arc::new(body)), returned));
+    def.sql_body = sql_body;
     let inputs = def.input_types();
     let existing = catalog.functions().find(|f| f.schema == schema && f.name == name && f.input_types() == inputs).cloned();
     // One an installed extension provides: a replacement takes its OID and stays the extension's.
@@ -297,17 +299,25 @@ pub(crate) fn create_function(cf: &ir::CreateFunction, txn: &mut Txn, env: &Sess
         }
         None => def.oid = txn.catalog_mut().alloc_oid(),
     }
-    // SQL bodies are checked when created (check_function_bodies): they must parse.
-    // Positions inside the body are not positions in the CREATE FUNCTION text.
-    if def.sql_body.is_some() {
-        // Analyzed above.
-    } else if def.language == "sql" {
-        pgmem_parse::parse(&def.body).map_err(SqlError::without_position)?;
-    } else {
-        crate::plpgsql::parse(&def.body)?;
+    let checked = env.setting("check_function_bodies").is_none_or(|v| v != "off");
+    if checked && def.language != "sql" {
+        crate::plpgsql::parse(&def.body).map_err(|e| e.in_query(&def.body, true))?;
     }
     let oid = def.oid;
+    let sql_body = (checked && def.language == "sql").then(|| def.clone());
     txn.catalog_mut().put_function(def);
+    // Checked once it exists: the body may call the function itself.
+    if let Some(def) = &sql_body
+        && let Some(last) = returned
+    {
+        check_returned_by(def, &catalog, &last)?;
+    } else if let Some(def) = sql_body.filter(|def| def.sql_body.is_none()) {
+        // Of the function's environment only its search_path matters here.
+        let config = def.config.iter().filter(|c| c.to_ascii_lowercase().starts_with("search_path=")).cloned().collect();
+        let def = FunctionDef { security_definer: false, config, ..def };
+        let state = StatementState::default();
+        in_function_env(&def, &mut Exec::Write { txn, env, state: &state }, |exec| check_sql_body(&def, exec.txn().catalog()))?;
+    }
     if let Some(ext) = provided.and_then(|p| catalog.extension(p.extension)) {
         txn.catalog_mut().add_extension_member(ext.oid, pgmem_catalog::ExtMemberClass::Function, oid);
     }
@@ -319,32 +329,54 @@ pub(crate) fn create_function(cf: &ir::CreateFunction, txn: &mut Txn, env: &Sess
     Ok(tag(if cf.procedure { "CREATE PROCEDURE" } else { "CREATE FUNCTION" }))
 }
 
-/// Parses and analyzes the SQL-standard body of `def` (`interpret_AS_clause`).
-fn standard_body(body: &ir::StandardBody, def: &FunctionDef, catalog: &Catalog) -> SqlResult<SqlBody> {
+/// What a statement of a SQL function body returns.
+#[derive(Default)]
+struct Returned {
+    /// The types of its columns; `None` when it returns no rows.
+    columns: Option<Vec<Type>>,
+    /// It reads a catalog column whose type pgmem simplifies.
+    simplified: bool,
+}
+
+/// Parses and analyzes the SQL-standard body of `def` (`interpret_AS_clause`), and tells what its last
+/// statement returns, when pgmem can bind all of them.
+fn standard_body(body: &ir::StandardBody, def: &FunctionDef, catalog: &Catalog) -> SqlResult<(SqlBody, Option<Returned>)> {
     let is_return = matches!(body, ir::StandardBody::Return(_));
-    let mut statements = pgmem_parse::parse(body.text()).map_err(SqlError::without_position)?;
-    statements.retain(|s| !matches!(s, ir::Statement::Empty));
+    let text = body.text();
+    let mut statements = pgmem_parse::parse(text).map_err(|e| in_new_body(text, 0, e))?;
     let (arguments, types) = standard_arguments(def);
-    let last = statements.len().saturating_sub(1);
-    for (i, s) in statements.iter_mut().enumerate() {
+    let count = statements.len();
+    let mut returned = Some(Returned::default());
+    for (n, s) in statements.iter_mut().enumerate().filter(|(_, s)| !matches!(s, ir::Statement::Empty)) {
         crate::usertypes::canonicalize_type_names(s, catalog);
-        crate::bind::in_body(Some(Rc::clone(&arguments)), || {
-            analyze(s, &types, catalog)?;
-            if i == last {
+        let last = crate::bind::in_body(Some(Rc::clone(&arguments)), || {
+            let last = analyze(s, &types, catalog)?;
+            if n + 1 == count {
                 crate::rebind::check_returned_row(&Binder::new(catalog, &types), s, &def.ret)?;
             }
             crate::fielddeps::expand_body_stars(catalog, s, &types);
             crate::usertypes::qualify_functions(s, catalog);
             crate::usertypes::store_relations(s, catalog);
-            crate::enum_labels::store_body_constants(catalog, s, &types)
+            crate::enum_labels::store_body_constants(catalog, s, &types)?;
+            Ok(last)
         })
-        .map_err(SqlError::without_position)?;
+        .map_err(|e| in_new_body(text, n, e))?;
+        returned = returned.and(last);
     }
-    Ok(SqlBody { function: def.name.clone(), statements, is_return, search_path: catalog.resolved_search_path() })
+    statements.retain(|s| !matches!(s, ir::Statement::Empty));
+    let body = SqlBody { function: def.name.clone(), statements, is_return, search_path: catalog.resolved_search_path() };
+    Ok((body, returned))
 }
 
-/// Checks that statement `s` of a SQL-standard body, whose parameters have these `types`, can be bound.
-fn analyze(s: &ir::Statement, types: &[Type], catalog: &Catalog) -> SqlResult<()> {
+/// `e`, an error of statement number `n` of the body `text` of a function being created, with its place
+/// there.
+fn in_new_body(text: &str, n: usize, e: SqlError) -> SqlError {
+    pgmem_parse::locate_error(text, n, e).in_query(text, true).without_position()
+}
+
+/// Checks that statement `s` of a SQL-standard body, whose parameters have these `types`, can be bound:
+/// what it returns, unless only pgmem cannot bind it.
+fn analyze(s: &ir::Statement, types: &[Type], catalog: &Catalog) -> SqlResult<Option<Returned>> {
     use ir::TransactionStmt as T;
     let utility = match s {
         ir::Statement::Query(_)
@@ -363,14 +395,11 @@ fn analyze(s: &ir::Statement, types: &[Type], catalog: &Catalog) -> SqlResult<()
     }
     let mut binder = Binder::new(catalog, types);
     binder.checks_constants = true;
-    match bind_statement(&binder, s, Purpose::Create) {
+    match body_columns(s, types, &binder) {
+        Ok(columns) => Ok(Some(Returned { columns, simplified: binder.read_simplified.get() })),
         // What only pgmem cannot do fails when the function runs.
-        Err(e) if !matches!(e.code, code::FEATURE_NOT_SUPPORTED | code::INTERNAL_ERROR) => return Err(e),
-        _ => {}
-    }
-    match binder.params.borrow().len() {
-        n if n > types.len() => Err(SqlError::new(code::UNDEFINED_PARAMETER, format!("there is no parameter ${n}"))),
-        _ => Ok(()),
+        Err(e) if matches!(e.code, code::FEATURE_NOT_SUPPORTED | code::INTERNAL_ERROR) => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
@@ -814,7 +843,9 @@ impl UserCall {
     pub fn collect_variadic(&self, args: &mut Vec<Expr>, leading: usize) {
         if let Some(from) = self.variadic_from {
             let elements = args.split_off(leading + from);
-            args.push(Expr::Array(elements));
+            let elem = self.targets.get(from).unwrap_or(&Type::Unknown);
+            let items = elements.into_iter().map(|e| crate::funcs::array::element_expr(e, elem)).collect();
+            args.push(Expr::Array { items, stacked: false });
         }
     }
 }
@@ -905,13 +936,13 @@ pub fn precedes_text_search(name: &str, cands: &[Arc<FunctionDef>], types: &[Typ
 /// The columns of `def` as a FROM item called `name`, by its declaration.
 fn item_columns(def: &FunctionDef, name: &str) -> Vec<(String, Type)> {
     let outs: Vec<&FuncArg> = def.args.iter().filter(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut)).collect();
+    if let Some(Type::Composite(oid)) = single_result(&def.ret).map(Type::base) {
+        return crate::usertypes::composite_fields(oid).into_iter().map(|f| (f.name, f.ty)).collect();
+    }
     match (&def.ret, outs.as_slice()) {
         (FuncReturn::Scalar(t), [out]) => vec![(out.name.clone().unwrap_or_else(|| name.to_owned()), t.clone())],
         (FuncReturn::Scalar(_), [_, _, ..]) => {
             outs.iter().enumerate().map(|(i, a)| (a.name.clone().unwrap_or_else(|| format!("column{}", i + 1)), a.ty.clone())).collect()
-        }
-        (FuncReturn::Scalar(t) | FuncReturn::SetOf(t), _) if let Type::Composite(oid) = t.base() => {
-            crate::usertypes::composite_fields(oid).into_iter().map(|f| (f.name, f.ty)).collect()
         }
         _ => result_columns(def, name),
     }
@@ -1258,14 +1289,10 @@ fn read_query(stmt: &ir::Statement, types: &[Type], params: &[Value], c: &EvalCt
     Ok(QueryResult { tag: format!("SELECT {}", rows.len()), columns: bound.columns, returns_rows: true, rows, ..Default::default() })
 }
 
-/// The names of the input arguments (`$n` for unnamed ones), with their types.
-fn input_names(def: &FunctionDef) -> Vec<(String, Type)> {
-    def.args
-        .iter()
-        .filter(|a| a.mode.is_input())
-        .enumerate()
-        .map(|(i, a)| (a.name.clone().unwrap_or_else(|| format!("${}", i + 1)), a.ty.clone()))
-        .collect()
+/// The input arguments of the SQL function `def`: their names, and their types.
+fn body_arguments(def: &FunctionDef) -> (Rc<BodyArguments>, Vec<Type>) {
+    let (names, types) = def.args.iter().filter(|a| a.mode.is_input()).map(|a| (a.name.clone(), a.ty.clone())).unzip();
+    (Rc::new(BodyArguments { function: def.name.clone(), names }), types)
 }
 
 /// The statements of a SQL function, the names its body has for its arguments and their types.
@@ -1278,10 +1305,192 @@ fn body_statements(def: &FunctionDef) -> SqlResult<BodyStatements<'_>> {
         let (arguments, types) = standard_arguments(def);
         return Ok((Cow::Borrowed(&body.statements), Some(arguments), types));
     }
-    let (names, types): (Vec<String>, Vec<Type>) = input_names(def).into_iter().unzip();
-    let mut statements = pgmem_parse::parse(&crate::plpgsql::substitute(&def.body, &names))?;
+    let statements = parse_body(def)?;
+    let (arguments, types) = body_arguments(def);
+    Ok((Cow::Owned(statements), Some(arguments), types))
+}
+
+/// The statements of the body, a string, of the SQL function `def`; an error's position is in it.
+fn parse_body(def: &FunctionDef) -> SqlResult<Vec<ir::Statement>> {
+    // An empty body is the only one with an empty statement, so their numbers stay.
+    let mut statements = pgmem_parse::parse(&def.body).map_err(|e| pgmem_parse::locate_internal(&def.body, &def.body, 0, e))?;
     statements.retain(|s| !matches!(s, ir::Statement::Empty));
-    Ok((Cow::Owned(statements), None, types))
+    Ok(statements)
+}
+
+/// Checks the body of the SQL function `def` as Postgres does when it is created
+/// (`fmgr_sql_validator`): each statement is analyzed, though not run, and the last one must
+/// return what the function declares.
+fn check_sql_body(def: &FunctionDef, catalog: &Catalog) -> SqlResult<()> {
+    let in_body = |n: usize, e: SqlError| in_new_body(&def.body, n, e);
+    let stmts = pgmem_parse::parse(&def.body).map_err(|e| in_body(0, e))?;
+    let mut last = Returned::default();
+    for (n, s) in stmts.iter().enumerate().filter(|(_, s)| !matches!(s, ir::Statement::Empty)) {
+        let (arguments, params) = body_arguments(def);
+        let (columns, simplified) = crate::bind::in_body(Some(arguments), || {
+            let binder = Binder::new(catalog, &params);
+            (body_columns(s, &params, &binder), binder.read_simplified.get())
+        });
+        last = match columns {
+            Ok(columns) => Returned { columns, simplified },
+            // What only pgmem cannot do fails when the function runs.
+            Err(e) if unsupported(&e, simplified, catalog) => return Ok(()),
+            Err(e) => return Err(in_body(n, e)),
+        };
+    }
+    check_returned_by(def, catalog, &last)
+}
+
+/// [`check_returned`] for the `last` statement of the body of `def`.
+fn check_returned_by(def: &FunctionDef, catalog: &Catalog, last: &Returned) -> SqlResult<()> {
+    check_returned(def, catalog, last.columns.as_deref(), last.simplified)
+        .map_err(|e| e.with_context(format!("SQL function \"{}\"", def.name)))
+}
+
+/// Whether `e` may be about something PostgreSQL has and pgmem does not. `simplified`: the
+/// statement reads a catalog column whose type pgmem simplifies. The error's message says what
+/// is missing.
+fn unsupported(e: &SqlError, simplified: bool, catalog: &Catalog) -> bool {
+    use crate::catalog_views::{builtin_function_named, builtin_relation_named, builtin_type_named};
+    use crate::extensions::{provides, provides_operator};
+    // The name in `<kind> "name" does not exist`.
+    let missing = |kind: &str| e.message.strip_prefix(kind)?.strip_prefix(" \"")?.strip_suffix("\" does not exist");
+    match e.code {
+        code::FEATURE_NOT_SUPPORTED | code::INTERNAL_ERROR => true,
+        code::UNDEFINED_TABLE => missing("relation").is_some_and(|n| builtin_relation_named(n) || provides(catalog, "relation", n)),
+        code::UNDEFINED_OBJECT => {
+            missing("type").is_some_and(|n| builtin_type_named(n) || provides(catalog, "type", n.trim_end_matches("[]")))
+                || missing("text search dictionary").is_some_and(|n| provides(catalog, "dictionary", n))
+        }
+        code::UNDEFINED_FUNCTION | code::AMBIGUOUS_FUNCTION | code::DATATYPE_MISMATCH | code::CANNOT_COERCE if simplified => true,
+        code::UNDEFINED_FUNCTION => {
+            if let Some(operator) = e.message.strip_prefix("operator does not exist: ") {
+                return crate::reg::written_operator(catalog, operator).is_some_and(|(schema, op, l, r)| {
+                    schema.is_none_or(|s| s == pgmem_catalog::PG_CATALOG) && crate::reg::operator_taking(op, l.as_ref(), &r)
+                        || provides_operator(catalog, schema, op, l.as_ref(), &r)
+                });
+            }
+            // `function name(types) does not exist`, or a `regproc` / `regprocedure` constant.
+            let called = missing("function").or_else(|| e.message.strip_prefix("function "));
+            called.and_then(|c| c.split('(').next()).is_some_and(|n| builtin_function_named(n) || provides(catalog, "function", n))
+        }
+        code::CANNOT_COERCE => {
+            let types = e.message.strip_prefix("cannot cast type ").and_then(|t| t.split_once(" to "));
+            types
+                .and_then(|(from, to)| Some((crate::reg::written_type(from)?, crate::reg::written_type(to)?)))
+                .is_some_and(|(from, to)| crate::catalog_views::builtin_cast_exists(from.base().oid(), to.base().oid()))
+        }
+        _ => false,
+    }
+}
+
+/// The types of the columns statement `s` of a SQL function body with these parameters returns,
+/// bound with `binder`; `None` when it returns no rows.
+fn body_columns(s: &ir::Statement, params: &[Type], binder: &Binder) -> SqlResult<Option<Vec<Type>>> {
+    let top = Level::new(Scope::default());
+    let ctx = Ctx::new(&top);
+    let columns = match s {
+        _ if crate::statement::leading_with(s).is_some() => crate::statement::describe_with(s, binder, &ctx)?,
+        ir::Statement::Query(q) => Some(binder.bind_query(q, &ctx)?.columns),
+        ir::Statement::Insert(_) | ir::Statement::Update(_) | ir::Statement::Delete(_) | ir::Statement::Merge(_) => {
+            Some(crate::rules::analyze(s, binder, &ctx)?).filter(|cols| !cols.is_empty())
+        }
+        // Utility statements are not analyzed before they run.
+        _ => None,
+    };
+    let used = binder.params.borrow().len();
+    if used > params.len() {
+        let e = SqlError::new(code::UNDEFINED_PARAMETER, format!("there is no parameter ${used}"));
+        return Err(crate::bind::at_expr(e, &ir::Expr::Param(used)));
+    }
+    Ok(columns.map(|c| c.into_iter().map(|c| c.ty).collect()))
+}
+
+/// The type of each result of a function that is one value: a lone column of `RETURNS TABLE`
+/// makes its type the function's result type.
+pub(crate) fn single_result(ret: &FuncReturn) -> Option<&Type> {
+    match ret {
+        FuncReturn::Table(cols) => match cols.as_slice() {
+            [(_, t)] => Some(t),
+            _ => None,
+        },
+        FuncReturn::Scalar(t) | FuncReturn::SetOf(t) => Some(t),
+        FuncReturn::EventTrigger | FuncReturn::None => None,
+    }
+}
+
+/// Checks the columns of a SQL function's last statement against its declared result
+/// (`check_sql_fn_retval`): only their number when their types are not PostgreSQL's
+/// (`simplified`, see [`unsupported`]).
+fn check_returned(def: &FunctionDef, catalog: &Catalog, columns: Option<&[Type]>, simplified: bool) -> SqlResult<()> {
+    let outs: Vec<Type> = def.args.iter().filter(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut)).map(|a| a.ty.clone()).collect();
+    // The declared type's name, and its columns when it is a row.
+    let (declared, row) = match &def.ret {
+        FuncReturn::None | FuncReturn::EventTrigger | FuncReturn::Scalar(Type::Void | Type::Unknown) | FuncReturn::SetOf(Type::Void) => {
+            return Ok(());
+        }
+        FuncReturn::Scalar(Type::Record) if outs.len() > 1 => ("record".to_owned(), Some(outs)),
+        ret => match (ret, single_result(ret)) {
+            (_, Some(t)) => match t.base() {
+                Type::Composite(oid) => (t.name(), Some(crate::usertypes::composite_fields(oid).into_iter().map(|f| f.ty).collect())),
+                _ => (t.name(), None),
+            },
+            (FuncReturn::Table(cols), None) => ("record".to_owned(), Some(cols.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>())),
+            _ => return Ok(()),
+        },
+    };
+    let mismatch = |detail: String| {
+        let message = format!("return type mismatch in function declared to return {declared}");
+        Err(SqlError::new(code::INVALID_FUNCTION_DEFINITION, message).with_detail(detail))
+    };
+    let assignable = |from: &Type, to: &Type| {
+        let context = crate::cast::CoercionContext::Assignment;
+        simplified
+            || from == to
+            || crate::cast::cast_context(from, to).is_some_and(|c| c <= context)
+            || crate::usercast::converts(catalog, from, to, context)
+    };
+    let Some(columns) = columns else {
+        return mismatch("Function's final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING.".into());
+    };
+    let single = single_result(&def.ret);
+    match row {
+        None => match (columns, single) {
+            // `RETURNS record` without OUT parameters takes any row.
+            (_, Some(Type::Record) | None) => Ok(()),
+            ([from], Some(to)) if assignable(from, to) => Ok(()),
+            ([from], _) => mismatch(format!("Actual return type is {}.", from.name())),
+            _ => mismatch("Final statement must return exactly one column.".into()),
+        },
+        Some(row) => {
+            // One column holding the whole row: of the declared type, or any row for `record`
+            // (and any `record` for a row type), as `can_coerce_type` has it.
+            if let [from] = columns {
+                let (from, to) = (from.base(), single.map_or(Type::Record, Type::base));
+                let is_row = |t: &Type| matches!(t, Type::Record | Type::Composite(_));
+                if from == to
+                    || (is_row(&from) && is_row(&to) && (from == Type::Record || to == Type::Record))
+                    || single.is_some_and(|to| crate::cast::converts_row(&from, to))
+                    || crate::usercast::find(catalog, &from, &to, crate::cast::CoercionContext::Assignment).is_some()
+                {
+                    return Ok(());
+                }
+            }
+            for (n, to) in row.iter().enumerate() {
+                match columns.get(n) {
+                    None => return mismatch("Final statement returns too few columns.".into()),
+                    Some(from) if !assignable(from, to) => {
+                        return mismatch(format!("Final statement returns {} instead of {} at column {}.", from.name(), to.name(), n + 1));
+                    }
+                    Some(_) => {}
+                }
+            }
+            if columns.len() > row.len() {
+                return mismatch("Final statement returns too many columns.".into());
+            }
+            Ok(())
+        }
+    }
 }
 
 /// The input argument (from 0) that the SQL function `def` returns as it is, where PostgreSQL's planner puts
@@ -1320,7 +1529,18 @@ pub(crate) fn bind_body(def: &FunctionDef, ctx: &EvalCtx) -> Option<(Rel, usize)
     // The binder takes the names of the arguments when it is made.
     let bind = || function_binder(catalog, &types, &[], ctx.env).bind_query(q, &Ctx::new(&Level::new(Scope::default())));
     let bound = crate::transition::with_tables(Rc::new([]), || crate::bind::in_body(arguments, bind)).ok()?;
-    Some((bound.rel, bound.columns.len()))
+    let (width, columns) = (bound.columns.len(), column_types(&bound.columns));
+    let rel = match bound.rel {
+        Rel::Project { input, exprs } => {
+            let casts = result_casts(def, catalog, &columns, |i| exprs.get(i).cloned().unwrap_or(Expr::Col(i))).ok()?;
+            Rel::Project { input, exprs: casts.unwrap_or(exprs) }
+        }
+        rel => match result_casts(def, catalog, &columns, Expr::Col).ok()? {
+            Some(exprs) => Rel::Project { input: Box::new(rel), exprs },
+            None => rel,
+        },
+    };
+    Some((rel, width))
 }
 
 /// Runs a SQL function body; the rows of its last statement, and whether their column is the whole result
@@ -1329,14 +1549,72 @@ fn run_sql(def: &FunctionDef, args: &[Value], planned: bool, exec: &mut Exec) ->
     let (statements, arguments, types) = body_statements(def)?;
     let body = if planned || statements.len() != 1 { Body::Statement } else { Body::of(def) };
     let mut last = QueryResult::default();
-    for s in &*statements {
-        last = exec.body_statement(body, arguments.clone(), Rc::new([]), s, &types, args)?;
+    for (n, s) in statements.iter().enumerate() {
+        last = exec.body_statement(body, arguments.clone(), Rc::new([]), s, &types, args).map_err(|e| match def.sql_body {
+            Some(_) => e,
+            None => pgmem_parse::locate_internal(&def.body, &def.body, n, e),
+        })?;
     }
-    let whole = match (&def.ret, last.columns.as_slice()) {
-        (FuncReturn::Scalar(t) | FuncReturn::SetOf(t), [column]) => is_whole_result(&column.ty, t),
-        _ => false,
-    };
+    let columns = column_types(&last.columns);
+    let whole = is_whole(def, exec.txn().catalog(), &columns);
+    if let Some(casts) = result_casts(def, exec.txn().catalog(), &columns, Expr::Col)? {
+        // A function that returns one value, or a procedure, reads one row.
+        if matches!(def.ret, FuncReturn::Scalar(_) | FuncReturn::None) {
+            last.rows.truncate(1);
+        }
+        last.rows = exec.with_txn(|txn| {
+            let ctx = EvalCtx::new(txn, &[], exec.env(), exec.state());
+            last.rows.iter().map(|row| casts.iter().map(|e| crate::eval::eval(e, row, &ctx)).collect()).collect()
+        })?;
+    }
     Ok((last.rows, whole))
+}
+
+fn column_types(columns: &[crate::plan::OutCol]) -> Vec<Type> {
+    columns.iter().map(|c| c.ty.clone()).collect()
+}
+
+/// Whether the final statement's only column, of `columns`, is the whole result of the SQL function `def`: by its
+/// type ([`is_whole_result`]), or as a user's cast makes it one.
+fn is_whole(def: &FunctionDef, catalog: &Catalog, columns: &[Type]) -> bool {
+    match (single_result(&def.ret), columns) {
+        (Some(t), [column]) => {
+            is_whole_result(column, t) || crate::usercast::find(catalog, column, t, CoercionContext::Assignment).is_some()
+        }
+        _ => false,
+    }
+}
+
+/// The conversions of a result row of the SQL function `def`, whose final statement returns `columns`, where a user's
+/// cast or that of a row to its parent's makes one of them (`coerce_fn_result_column`); `source` is the
+/// expression of a column. `None`: no such cast does.
+fn result_casts(def: &FunctionDef, catalog: &Catalog, columns: &[Type], source: impl Fn(usize) -> Expr) -> SqlResult<Option<Vec<Expr>>> {
+    let targets: Vec<Type> = match (&def.ret, single_result(&def.ret)) {
+        // A procedure's row is always its output arguments, also when it has only one.
+        (FuncReturn::Scalar(Type::Record) | FuncReturn::None, _) => {
+            def.args.iter().filter(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut)).map(|a| a.ty.clone()).collect()
+        }
+        (_, Some(t)) => match t.base() {
+            Type::Composite(oid) if !is_whole(def, catalog, columns) => {
+                crate::usertypes::composite_fields(oid).into_iter().map(|f| f.ty).collect()
+            }
+            _ => vec![t.clone()],
+        },
+        (FuncReturn::Table(cols), None) => cols.iter().map(|(_, t)| t.clone()).collect(),
+        _ => return Ok(None),
+    };
+    let context = CoercionContext::Assignment;
+    let cast =
+        |from: &Type, to: &Type| crate::cast::converts_row(&from.base(), to) || crate::usercast::converts(catalog, from, to, context);
+    if targets.len() != columns.len() || !columns.iter().zip(&targets).any(|(from, to)| cast(from, to)) {
+        return Ok(None);
+    }
+    let binder = Binder::new(catalog, &[]);
+    let convert = |(i, (from, to)): (usize, (&Type, &Type))| match cast(from, to) {
+        true => crate::bind::coerce_assignment(&binder, source(i), from, to, -1, ""),
+        false => Ok(source(i)),
+    };
+    columns.iter().zip(&targets).enumerate().map(convert).collect::<SqlResult<_>>().map(Some)
 }
 
 /// Runs function `def` on `args`: its result rows (one row for a scalar function).
@@ -1390,6 +1668,23 @@ pub fn in_function_env<R>(def: &FunctionDef, exec: &mut Exec, f: impl FnOnce(&mu
     }
 }
 
+/// The `columns` values of a result row that may hold them all in one composite value.
+fn whole_row(mut row: Row, columns: usize) -> SqlResult<Row> {
+    if columns < 2 || row.len() != 1 {
+        return Ok(row);
+    }
+    match row.pop() {
+        Some(Value::Record(_, fields)) if fields.len() == columns => Ok(fields),
+        Some(Value::Record(_, fields)) => {
+            let (n, s) = (fields.len(), if fields.len() == 1 { "" } else { "s" });
+            Err(SqlError::new(code::DATATYPE_MISMATCH, "function return row and query-specified return row do not match")
+                .with_detail(format!("Returned row contains {n} attribute{s}, but query expects {columns}.")))
+        }
+        Some(Value::Null) => Ok(vec![Value::Null; columns]),
+        other => Ok(other.into_iter().collect()),
+    }
+}
+
 /// `planned`: the statements of a SQL function are planned for `args` in any case.
 fn run_function_in(def: &FunctionDef, args: &[Value], planned: bool, exec: &mut Exec) -> SqlResult<Vec<Row>> {
     let _guard = enter_call()?;
@@ -1414,8 +1709,10 @@ fn run_function_in(def: &FunctionDef, args: &[Value], planned: bool, exec: &mut 
     Ok(match &def.ret {
         FuncReturn::Scalar(Type::Void) => vec![vec![Value::Text(String::new())]],
         FuncReturn::Scalar(Type::Record) => {
+            let outs = def.args.iter().filter(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut)).count();
             vec![vec![rows.into_iter().next().map_or(Value::Null, |r| match r.as_slice() {
                 [v @ Value::Record(..)] => v.clone(),
+                [Value::Null] if outs > 1 => Value::Null,
                 _ => Value::Record(pgmem_types::usertype::RECORD_OID, r),
             })]]
         }
@@ -1433,7 +1730,11 @@ fn run_function_in(def: &FunctionDef, args: &[Value], planned: bool, exec: &mut 
         }
         FuncReturn::Table(cols) => {
             let types: Vec<Type> = cols.iter().map(|(_, t)| t.clone()).collect();
-            rows.into_iter().map(|r| coerce_row(r, &types)).collect::<SqlResult<_>>()?
+            let one = |r: Row| match types.as_slice() {
+                [t] if !whole && def.language == "sql" => coerce_row(as_composite(def, r, t)?, &types),
+                _ => coerce_row(whole_row(r, types.len())?, &types),
+            };
+            rows.into_iter().map(one).collect::<SqlResult<_>>()?
         }
         // A procedure's output arguments, as its CALL returns them.
         FuncReturn::EventTrigger | FuncReturn::None => rows,
@@ -1447,7 +1748,9 @@ fn is_whole_result(column: &Type, t: &Type) -> bool {
     match column.base() {
         Type::Record => true,
         Type::Composite(c) => {
-            c == oid || !matches!(crate::usertypes::composite_fields(oid).as_slice(), [f] if f.ty.base() == column.base())
+            c == oid
+                || crate::cast::converts_row(&column.base(), t)
+                || !matches!(crate::usertypes::composite_fields(oid).as_slice(), [f] if f.ty.base() == column.base())
         }
         _ => false,
     }

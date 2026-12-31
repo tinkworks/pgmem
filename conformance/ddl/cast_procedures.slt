@@ -1,0 +1,131 @@
+# The output arguments of a SQL procedure use casts made with CREATE CAST (#772).
+
+statement ok
+CREATE TYPE mood AS ENUM ('low', 'high')
+
+statement ok
+CREATE TYPE pair AS (m mood, n int)
+
+statement ok
+CREATE DOMAIN dmood AS mood
+
+statement ok
+CREATE DOMAIN dlow AS mood CHECK (VALUE = 'low')
+
+statement ok
+CREATE FUNCTION to_mood(text) RETURNS mood LANGUAGE sql IMMUTABLE AS $$ SELECT 'high'::mood $$
+
+statement ok
+CREATE CAST (text AS mood) WITH FUNCTION to_mood(text) AS ASSIGNMENT
+
+statement ok
+CREATE PROCEDURE p(IN t text, OUT m mood) LANGUAGE sql AS $$ SELECT $1 $$
+
+query
+CALL p('low', NULL)
+----
+m:mood
+high
+
+statement ok
+CREATE PROCEDURE p_inout(INOUT m mood[], IN t text[]) LANGUAGE sql AS $$ SELECT $2 $$
+
+query
+CALL p_inout(NULL, '{low}')
+----
+m:_mood
+{high}
+
+# Only the arguments that need the cast use it.
+
+statement ok
+CREATE PROCEDURE p_many(IN t text, OUT a mood, OUT b text, INOUT c int, OUT d mood) LANGUAGE sql AS $$ SELECT t, t, c + 1, 'low'::mood $$
+
+query
+CALL p_many('low', NULL, NULL, 1, NULL)
+----
+a:mood | b:text | c:int4 | d:mood
+high | low | 2 | low
+
+statement ok
+CREATE PROCEDURE p_domain(IN t text, OUT m dmood) LANGUAGE sql AS $$ SELECT t $$
+
+query
+CALL p_domain('low', NULL)
+----
+m:mood
+high
+
+statement ok
+CREATE PROCEDURE p_check(IN t text, OUT m dlow) LANGUAGE sql AS $$ SELECT t $$
+
+statement error 23514 value for domain dlow violates check constraint "dlow_check"
+CALL p_check('low', NULL)
+
+# A single composite argument is one column, not a row of its fields.
+
+statement ok
+CREATE PROCEDURE p_pair(OUT p pair) LANGUAGE sql AS $$ SELECT ROW('low', 1)::pair $$
+
+query
+CALL p_pair(NULL)
+----
+p:pair
+(low,1)
+
+statement ok
+CREATE PROCEDURE p_atomic(IN t text, OUT m mood) LANGUAGE sql BEGIN ATOMIC SELECT t; END
+
+query
+CALL p_atomic('low', NULL)
+----
+m:mood
+high
+
+# The last statement can be a RETURNING.
+
+statement ok
+CREATE TABLE log (t text)
+
+statement ok
+CREATE PROCEDURE p_returning(IN t text, OUT m mood) LANGUAGE sql AS $$ INSERT INTO log VALUES (t) RETURNING log.t $$
+
+query
+CALL p_returning('low', NULL)
+----
+m:mood
+high
+
+query
+SELECT t FROM log
+----
+t:text
+low
+
+# Only the first row is converted.
+
+statement ok
+CREATE FUNCTION to_mood_strict(int) RETURNS mood LANGUAGE sql IMMUTABLE AS $$ SELECT CASE 1 / $1 WHEN 1 THEN 'high'::mood END $$
+
+statement ok
+CREATE CAST (int AS mood) WITH FUNCTION to_mood_strict(int) AS ASSIGNMENT
+
+statement ok
+CREATE PROCEDURE p_rows(OUT m mood) LANGUAGE sql AS $$ SELECT i FROM (VALUES (1), (0)) v(i) $$
+
+query
+CALL p_rows(NULL)
+----
+m:mood
+high
+
+# So does a CALL in PL/pgSQL.
+
+statement ok
+CREATE PROCEDURE outer_p(OUT m mood) LANGUAGE plpgsql AS $$ BEGIN CALL p('low', m); END $$
+
+query
+CALL outer_p(NULL)
+----
+m:mood
+high

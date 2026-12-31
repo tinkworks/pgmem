@@ -1,0 +1,100 @@
+# ALTER TABLE on a parent changes a table that inherits from it through two paths once.
+
+statement ok
+CREATE TABLE atp_p (a int, d int DEFAULT 1, k int GENERATED ALWAYS AS (d * 2) STORED)
+
+statement ok
+CREATE TABLE atp_m () INHERITS (atp_p)
+
+statement ok
+CREATE TABLE atp_g () INHERITS (atp_p, atp_m)
+
+statement ok
+INSERT INTO atp_p VALUES (10)
+
+statement ok
+INSERT INTO atp_m VALUES (20)
+
+statement ok
+INSERT INTO atp_g VALUES (1)
+
+# The USING expression is evaluated once on each row.
+statement ok
+ALTER TABLE atp_p ALTER COLUMN a TYPE bigint USING a + 1
+
+query
+SELECT tableoid::regclass, a FROM atp_p ORDER BY a
+----
+tableoid:regclass | a:int8
+atp_g | 2
+atp_p | 11
+atp_m | 21
+
+statement ok
+ALTER TABLE atp_p RENAME COLUMN a TO b
+
+query
+SELECT attrelid::regclass, attname, atttypid::regtype, attinhcount FROM pg_attribute WHERE attrelid IN ('atp_p'::regclass, 'atp_m'::regclass, 'atp_g'::regclass) AND attnum = 1 ORDER BY attrelid::regclass::text
+----
+attrelid:regclass | attname:name | atttypid:regtype | attinhcount:int2
+atp_g | b | bigint | 2
+atp_m | b | bigint | 1
+atp_p | b | bigint | 0
+
+statement ok
+ALTER TABLE atp_p ALTER COLUMN d SET DEFAULT 7, ALTER COLUMN d SET STATISTICS 5
+
+statement ok
+ALTER TABLE atp_p ALTER COLUMN k SET EXPRESSION AS (d * 3)
+
+statement ok
+INSERT INTO atp_g (b) VALUES (3)
+
+query
+SELECT tableoid::regclass, b, d, k FROM atp_p ORDER BY b
+----
+tableoid:regclass | b:int8 | d:int4 | k:int4
+atp_g | 2 | 1 | 3
+atp_g | 3 | 7 | 21
+atp_p | 11 | 1 | 3
+atp_m | 21 | 1 | 3
+
+# ONLY leaves the tables below alone.
+statement ok
+ALTER TABLE ONLY atp_p ALTER COLUMN d DROP DEFAULT
+
+query
+SELECT adrelid::regclass, pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid IN ('atp_p'::regclass, 'atp_m'::regclass, 'atp_g'::regclass) ORDER BY adrelid::regclass::text, 2
+----
+adrelid:regclass | pg_get_expr:text
+atp_g | (d * 3)
+atp_g | 7
+atp_m | (d * 3)
+atp_m | 7
+atp_p | (d * 3)
+
+# The first table below the parent is reported for a name that is taken.
+statement error 42701 column "d" of relation "atp_m" already exists
+ALTER TABLE atp_p RENAME COLUMN b TO d
+
+# A column that also comes from a parent outside the tree keeps its name and type.
+statement ok
+CREATE TABLE atp_q (b bigint)
+
+statement ok
+CREATE TABLE atp_x () INHERITS (atp_m, atp_q)
+
+statement error 42P16 cannot rename inherited column "b"
+ALTER TABLE atp_p RENAME COLUMN b TO c
+
+statement error 42P16 cannot alter inherited column "b" of relation "atp_x"
+ALTER TABLE atp_p ALTER COLUMN b TYPE numeric
+
+statement error 42P16 cannot alter inherited column "b" of relation "atp_x"
+ALTER TABLE atp_q ALTER COLUMN b TYPE numeric
+
+statement ok
+DROP TABLE atp_x, atp_q
+
+statement ok
+DROP TABLE atp_p CASCADE

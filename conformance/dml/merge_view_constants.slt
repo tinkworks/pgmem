@@ -121,6 +121,55 @@ MERGE INTO reads_bad USING s ON a = x WHEN MATCHED THEN DELETE
 statement ok
 MERGE INTO reads_a USING s ON a = x WHEN MATCHED THEN DELETE
 
+# Nor a volatile one, at any level.
+statement ok
+CREATE VIEW volatile_low AS SELECT a, b, random() + 1 / 0 AS bad, random() + 1 AS r FROM t
+
+statement ok
+CREATE VIEW volatile_top AS SELECT a, b FROM volatile_low WHERE a > 0
+
+statement ok
+CREATE VIEW volatile_checked AS SELECT a, b FROM volatile_low WHERE a > 0 WITH CHECK OPTION
+
+statement ok
+CREATE VIEW volatile_barrier WITH (security_barrier) AS SELECT a, b FROM volatile_low WHERE a > 0
+
+statement ok
+CREATE VIEW volatile_middle AS SELECT a, b, bad AS passed, bad + 1 AS more, r FROM volatile_low
+
+statement ok
+CREATE VIEW volatile_third AS SELECT a, b FROM volatile_middle WHERE r > 0
+
+statement ok
+CREATE VIEW reads_volatile AS SELECT a, b FROM volatile_low WHERE bad > 0
+
+statement ok
+CREATE VIEW reads_passed AS SELECT a, b FROM volatile_middle WHERE passed > 0
+
+statement ok
+CREATE VIEW reads_in_subquery AS SELECT a, b FROM volatile_low WHERE EXISTS (SELECT FROM s WHERE x > bad)
+
+statement ok
+MERGE INTO volatile_top USING s ON a = x WHEN MATCHED THEN DELETE
+
+statement ok
+MERGE INTO volatile_checked USING s ON a = x WHEN MATCHED THEN UPDATE SET b = 1
+
+statement ok
+MERGE INTO volatile_barrier USING s ON a = x WHEN MATCHED THEN DELETE
+
+statement ok
+MERGE INTO volatile_third USING s ON a = x WHEN MATCHED THEN DELETE
+
+statement error 22012 division by zero
+MERGE INTO reads_volatile USING s ON a = x WHEN MATCHED THEN DELETE
+
+statement error 22012 division by zero
+MERGE INTO reads_passed USING s ON a = x WHEN MATCHED THEN DELETE
+
+statement error 22012 division by zero
+MERGE INTO reads_in_subquery USING s ON a = x WHEN MATCHED THEN DELETE
+
 # A subquery in the condition.
 statement ok
 CREATE VIEW sub AS SELECT a, b FROM t WHERE a > (SELECT ln(0::float8) FROM s WHERE x > t.a)

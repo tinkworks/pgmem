@@ -362,6 +362,10 @@ struct Mark {
     constraint_modes: ConstraintModes,
 }
 
+/// How long the end of a session waits for the locks on what it drops. An embedded session can end on the thread
+/// that has the other transaction open, so it must not wait for ever.
+const END_LOCK_WAIT: Duration = Duration::from_secs(5);
+
 /// How many times a READ COMMITTED statement is rerun after concurrent changes before it
 /// fails with 40001 (each rerun means another transaction committed a change it needed).
 /// The custom setting `pgmem.max_statement_restarts` overrides it (a no-op placeholder on
@@ -1064,6 +1068,7 @@ impl Session {
             lock_timeout: self.timeout("lock_timeout"),
             deadlock_timeout: self.timeout("deadlock_timeout").unwrap_or(Duration::from_secs(1)),
             statement_deadline: self.timeout("statement_timeout").map(|t| Instant::now() + t),
+            interruptible: true,
         }
     }
 
@@ -1287,7 +1292,8 @@ impl Session {
         read_only_violation(stmt, &self.catalog_snapshot(), self.temp_schema.as_deref())
     }
 
-    /// Drops the session's temporary objects (at disconnect).
+    /// Drops the session's temporary objects (at disconnect), and what permanent objects have of them. For those it
+    /// waits until the transactions that have them locked end, as Postgres does, but only for [`END_LOCK_WAIT`].
     pub fn drop_temp_objects(&mut self) {
         let Some(temp) = self.temp_schema.clone() else { return };
         if self.db.current().catalog.schema(&temp).is_none() {
@@ -1296,25 +1302,56 @@ impl Session {
         self.txn = None;
         let _ctx = pgmem_types::context::enter(self.format_context());
         let env = self.env();
+        let limits = WaitLimits {
+            can_wait: self.can_wait,
+            statement_deadline: Some(Instant::now() + END_LOCK_WAIT),
+            interruptible: false,
+            ..WaitLimits::default()
+        };
+        // It isn't idle: a request to end it must not release the locks it takes now.
+        self.db.session_ends(self.backend_pid);
         // The commit fails if another session changes a permanent object that goes along at the same time.
+        // If the locks don't come, it goes on without them.
         const ATTEMPTS: usize = 5;
-        for _ in 0..ATTEMPTS {
-            let mut txn = self.db.begin(Isolation::ReadCommitted);
-            let dropped = txn
-                .begin_statement()
-                .and_then(|()| crate::temp_schema::drop_with_users(&temp, &mut txn, &env, &StatementState::default()))
-                .and_then(|()| txn.commit());
-            if dropped.is_ok() {
-                return;
+        let dropped =
+            [true, false].into_iter().any(|locked| (0..ATTEMPTS).any(|_| self.drop_temp_schema(&temp, &env, limits, locked).is_ok()));
+        if !dropped {
+            self.drop_only_temp_schema(&temp);
+        }
+        self.db.statement_ended(self.backend_pid);
+    }
+
+    /// Drops the temporary schema `temp` and what uses it, in a transaction of its own; `locked`: with the locks
+    /// of `DROP SCHEMA ... CASCADE`.
+    fn drop_temp_schema(&self, temp: &str, env: &SessionEnv, limits: WaitLimits, locked: bool) -> SqlResult<()> {
+        let mut txn = self.db.begin(Isolation::ReadCommitted);
+        txn.set_backend_pid(self.backend_pid);
+        txn.set_wait_limits(limits);
+        txn.begin_statement()?;
+        if locked {
+            txn.begin_restartable();
+            while let Err(e) = crate::temp_schema::lock_with_users(temp, &txn, env) {
+                if e.code != code::STATEMENT_RESTART || !txn.undo_statement() {
+                    return Err(e);
+                }
+                // It has the lock now, and looks again at what there is to drop.
+                txn.take_lock_restart();
+                txn.begin_statement()?;
+                txn.begin_restartable();
             }
         }
-        // At least the temporary objects go.
+        crate::temp_schema::drop_with_users(temp, &mut txn, env, &StatementState::default())?;
+        txn.commit()
+    }
+
+    /// At least the temporary objects go.
+    fn drop_only_temp_schema(&self, temp: &str) {
         let mut txn = self.db.begin(Isolation::ReadCommitted);
         if txn.begin_statement().is_err() {
             return;
         }
-        crate::ddl::drop_schema_contents(&mut txn, &temp);
-        txn.catalog_mut().drop_schema(&temp);
+        crate::ddl::drop_schema_contents(&mut txn, temp);
+        txn.catalog_mut().drop_schema(temp);
         let _ = txn.commit();
     }
 

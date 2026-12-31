@@ -1,0 +1,137 @@
+# MERGE through a view WITH CHECK OPTION checks the unique indexes before the view's condition (#791)
+statement ok
+CREATE TABLE t (a int PRIMARY KEY, b int, c int UNIQUE, CHECK (b < 100))
+
+statement ok
+CREATE VIEW v AS SELECT a, b, c FROM t WHERE b < 10 WITH CHECK OPTION
+
+statement ok
+INSERT INTO v VALUES (1, 1, 1), (2, 2, 2)
+
+# INSERT: a row that breaks both.
+statement error 23505 duplicate key value violates unique constraint "t_pkey"
+MERGE INTO v USING (VALUES (1, 20, 3)) s(a, b, c) ON false WHEN NOT MATCHED THEN INSERT VALUES (s.a, s.b, s.c)
+
+statement error 23505 duplicate key value violates unique constraint "t_c_key"
+MERGE INTO v USING (VALUES (3, 20, 2)) s(a, b, c) ON v.a = s.a WHEN NOT MATCHED THEN INSERT VALUES (s.a, s.b, s.c)
+
+# UPDATE: a row that breaks both.
+statement error 23505 duplicate key value violates unique constraint "t_pkey"
+MERGE INTO v USING (VALUES (1)) s(a) ON v.a = s.a WHEN MATCHED THEN UPDATE SET a = 2, b = 20
+
+statement error 23505 duplicate key value violates unique constraint "t_c_key"
+MERGE INTO v USING (VALUES (1)) s(a) ON v.a = s.a WHEN MATCHED THEN UPDATE SET b = 20, c = 2
+
+statement error 23505 duplicate key value violates unique constraint "t_pkey"
+MERGE INTO v USING (VALUES (1)) s(a) ON v.a = s.a WHEN NOT MATCHED BY SOURCE THEN UPDATE SET a = 1, b = 20
+
+# Two rows of one statement.
+statement error 23505 duplicate key value violates unique constraint "t_pkey"
+MERGE INTO v USING (VALUES (3, 3, 3), (3, 20, 4)) s(a, b, c) ON v.a = s.a WHEN NOT MATCHED THEN INSERT VALUES (s.a, s.b, s.c)
+
+statement error 44000 new row violates check option for view "v"
+MERGE INTO v USING (VALUES (3, 20, 3), (3, 3, 4)) s(a, b, c) ON v.a = s.a WHEN NOT MATCHED THEN INSERT VALUES (s.a, s.b, s.c)
+
+# A row that breaks only the view's condition, before RETURNING is evaluated.
+statement error 44000 new row violates check option for view "v"
+MERGE INTO v USING (VALUES (3, 20, 3)) s(a, b, c) ON v.a = s.a WHEN NOT MATCHED THEN INSERT VALUES (s.a, s.b, s.c) RETURNING 1 / (v.b - 20)
+
+statement error 44000 new row violates check option for view "v"
+MERGE INTO v USING (VALUES (1)) s(a) ON v.a = s.a WHEN MATCHED THEN UPDATE SET b = 20 RETURNING 1 / (v.b - 20)
+
+# RETURNING comes after the unique indexes too.
+statement error 23505 duplicate key value violates unique constraint "t_pkey"
+MERGE INTO v USING (VALUES (1, 5, 3)) s(a, b, c) ON false WHEN NOT MATCHED THEN INSERT VALUES (s.a, s.b, s.c) RETURNING 1 / (v.b - 5)
+
+statement error 23505 duplicate key value violates unique constraint "t_pkey"
+MERGE INTO v USING (VALUES (1)) s(a) ON v.a = s.a WHEN MATCHED THEN UPDATE SET a = 2, b = 5 RETURNING 1 / (v.b - 5)
+
+# The table's CHECK comes first.
+statement error 23514 new row for relation "t" violates check constraint "t_b_check"
+MERGE INTO v USING (VALUES (1, 100, 3)) s(a, b, c) ON false WHEN NOT MATCHED THEN INSERT VALUES (s.a, s.b, s.c)
+
+statement error 23514 new row for relation "t" violates check constraint "t_b_check"
+MERGE INTO v USING (VALUES (1)) s(a) ON v.a = s.a WHEN MATCHED THEN UPDATE SET a = 2, b = 100
+
+query rowsort
+SELECT * FROM t
+----
+a:int4 | b:int4 | c:int4
+1 | 1 | 1
+2 | 2 | 2
+
+# An exclusion constraint comes before the condition.
+statement ok
+CREATE TABLE x (b int, r int4range, EXCLUDE USING gist (r WITH &&))
+
+statement ok
+CREATE VIEW xv AS SELECT b, r FROM x WHERE b < 10 WITH CHECK OPTION
+
+statement ok
+INSERT INTO xv VALUES (1, '[1,5)'), (2, '[5,9)')
+
+statement error 23P01 conflicting key value violates exclusion constraint "x_r_excl"
+MERGE INTO xv USING (VALUES (20)) s(b) ON false WHEN NOT MATCHED THEN INSERT VALUES (s.b, '[3,4)')
+
+statement error 23P01 conflicting key value violates exclusion constraint "x_r_excl"
+MERGE INTO xv USING (VALUES (1)) s(b) ON xv.b = s.b WHEN MATCHED THEN UPDATE SET b = 20, r = '[3,6)'
+
+# A deferrable constraint is checked at the end of the statement, after the condition.
+statement ok
+CREATE TABLE d (a int UNIQUE DEFERRABLE, b int)
+
+statement ok
+CREATE VIEW dv AS SELECT a, b FROM d WHERE b < 10 WITH CHECK OPTION
+
+statement ok
+INSERT INTO dv VALUES (1, 1), (2, 2)
+
+statement error 44000 new row violates check option for view "dv"
+MERGE INTO dv USING (VALUES (1)) s(a) ON false WHEN NOT MATCHED THEN INSERT VALUES (s.a, 20)
+
+statement error 44000 new row violates check option for view "dv"
+MERGE INTO dv USING (VALUES (1)) s(a) ON dv.a = s.a WHEN MATCHED THEN UPDATE SET a = 2, b = 20
+
+# Partitions, with an UPDATE that moves the row.
+statement ok
+CREATE TABLE p (a int PRIMARY KEY, b int) PARTITION BY RANGE (a)
+
+statement ok
+CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)
+
+statement ok
+CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (10) TO (20)
+
+statement ok
+CREATE VIEW pv AS SELECT a, b FROM p WHERE b < 10 WITH CHECK OPTION
+
+statement ok
+INSERT INTO pv VALUES (1, 1), (2, 2), (11, 1)
+
+statement error 23505 duplicate key value violates unique constraint "p1_pkey"
+MERGE INTO pv USING (VALUES (1)) s(a) ON false WHEN NOT MATCHED THEN INSERT VALUES (s.a, 20)
+
+statement error 23505 duplicate key value violates unique constraint "p1_pkey"
+MERGE INTO pv USING (VALUES (1)) s(a) ON pv.a = s.a WHEN MATCHED THEN UPDATE SET a = 2, b = 20
+
+statement error 23505 duplicate key value violates unique constraint "p2_pkey"
+MERGE INTO pv USING (VALUES (1)) s(a) ON pv.a = s.a WHEN MATCHED THEN UPDATE SET a = 11, b = 20
+
+statement error 44000 new row violates check option for view "pv"
+MERGE INTO pv USING (VALUES (1)) s(a) ON pv.a = s.a WHEN MATCHED THEN UPDATE SET a = 12, b = 20
+
+# An inheritance child's own unique index.
+statement ok
+CREATE TABLE parent (a int, b int)
+
+statement ok
+CREATE TABLE child (UNIQUE (a)) INHERITS (parent)
+
+statement ok
+CREATE VIEW iv AS SELECT a, b FROM parent WHERE b < 10 WITH CHECK OPTION
+
+statement ok
+INSERT INTO child VALUES (1, 1), (2, 2)
+
+statement error 23505 duplicate key value violates unique constraint "child_a_key"
+MERGE INTO iv USING (VALUES (1)) s(a) ON iv.a = s.a WHEN MATCHED THEN UPDATE SET a = 2, b = 20

@@ -1285,7 +1285,8 @@ fn pg_statistic_ext(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
         .collect())
 }
 
-/// `pg_cast`: the builtin casts recorded from Postgres 18 and the ones `CREATE CAST` made.
+/// `pg_cast`: the builtin casts recorded from Postgres 18, those of the installed extensions and the
+/// ones `CREATE CAST` made.
 fn pg_cast(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let s = Spec::parse(PG_CAST);
     let mut rows: Vec<Row> = PG_CAST_DATA
@@ -1305,7 +1306,18 @@ fn pg_cast(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
             ])
         })
         .collect();
-    for c in ctx.txn.catalog_rows().casts() {
+    let catalog = ctx.txn.catalog_rows();
+    for c in crate::extensions::extension_casts().iter().filter(|c| catalog.extension(c.extension).is_some()) {
+        rows.push(s.row(vec![
+            ("oid", oid(c.oid)),
+            ("castsource", oid(c.source)),
+            ("casttarget", oid(c.target)),
+            ("castfunc", oid(c.function)),
+            ("castcontext", ch(c.context)),
+            ("castmethod", ch(c.method())),
+        ]));
+    }
+    for c in catalog.casts() {
         rows.push(s.row(vec![
             ("oid", oid(c.oid)),
             ("castsource", oid(c.source.oid())),
@@ -2265,6 +2277,11 @@ pub fn builtin_implicit_cast(source: u32, target: u32) -> bool {
 /// The builtin `pg_cast` row OID from type OID `source` to `target`.
 pub fn builtin_cast_oid(source: u32, target: u32) -> Option<u32> {
     builtin_casts().get(&(source, target)).map(|(oid, _)| *oid)
+}
+
+/// The OID of the cast from type OID `source` to `target` that Postgres or an extension provides.
+pub fn provided_cast_oid(source: u32, target: u32) -> Option<u32> {
+    builtin_cast_oid(source, target).or_else(|| Some(crate::extensions::provided_cast(source, target)?.oid))
 }
 
 /// `castmethod` of the builtin cast from type OID `source` to `target`.

@@ -13,7 +13,7 @@ use crate::session::{Notice, QueryResult, SessionEnv};
 use pgmem_catalog::{Catalog, FuncReturn, FunctionDef, Oid, Relation, TableDef, TriggerDef, TriggerTiming};
 use pgmem_ir as ir;
 use pgmem_storage::Txn;
-use pgmem_types::{SqlError, SqlResult, Type, Value, code};
+use pgmem_types::{ErrorRef, SqlError, SqlResult, Type, Value, code};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -104,10 +104,10 @@ pub(crate) fn create_trigger(ct: &ir::CreateTrigger, txn: &mut Txn) -> SqlResult
         None => 0,
     };
     let constraint = if ct.constraint { txn.catalog_mut().alloc_oid() } else { 0 };
-    let when = ct.when.as_deref().map(|w| parse_when(&catalog, w)).transpose()?;
-    if let (Some(when), Some(table)) = (&when, catalog.table_by_oid(rel.oid())) {
-        check_when(&catalog, table, when)?;
-    }
+    let when = match &ct.when {
+        Some(text) => Some(new_when(&catalog, catalog.table_by_oid(rel.oid()).map(|t| &**t), text).map_err(|e| at_when(ct, text, e))?),
+        None => None,
+    };
     let when_functions = when.as_ref().and_then(|w| when_functions(&catalog, rel.oid(), w));
     let def = TriggerDef {
         oid: 0,
@@ -191,8 +191,36 @@ fn transition_names(ct: &ir::CreateTrigger, catalog: &Catalog, rel: &Relation) -
     Ok((old, new))
 }
 
+/// What precedes a WHEN condition in the statement it is parsed and checked as.
+const WHEN_QUERY: &str = "SELECT ";
+
+/// The WHEN condition `text` of a new trigger on `table`, checked. The position of an error is in the
+/// condition's query.
+fn new_when(catalog: &Catalog, table: Option<&TableDef>, text: &str) -> SqlResult<ir::Expr> {
+    let mut when = parse_when(catalog, text)?;
+    if let Some(table) = table {
+        // Before the names of functions change: errors are located by what the text says.
+        check_when(catalog, table, &when).map_err(|e| pgmem_parse::locate_error(&format!("{WHEN_QUERY}{text}"), 0, e))?;
+    }
+    crate::usertypes::qualify_expr_functions(&mut when, catalog);
+    Ok(when)
+}
+
+/// `e`, an error of [`new_when`], about the same place in the statement `ct`.
+fn at_when(ct: &ir::CreateTrigger, text: &str, e: SqlError) -> SqlError {
+    let lead = u32::try_from(WHEN_QUERY.len()).unwrap_or(0) + 1;
+    let offset = e.position().and_then(|p| p.checked_sub(lead));
+    let e = e.without_position();
+    match offset {
+        Some(offset) if usize::try_from(offset).is_ok_and(|o| o < text.chars().count()) => {
+            e.about(ErrorRef::trigger_when(&ct.name, ct.table.base(), text, offset))
+        }
+        _ => e,
+    }
+}
+
 fn parse_when(catalog: &Catalog, when: &str) -> SqlResult<ir::Expr> {
-    let mut stmts = pgmem_parse::parse(&format!("SELECT {when}"))?;
+    let mut stmts = pgmem_parse::parse(&format!("{WHEN_QUERY}{when}"))?;
     if stmts.len() != 1 {
         return Err(SqlError::syntax(format!("syntax error in trigger WHEN condition: {when}")));
     }
@@ -207,12 +235,10 @@ fn parse_when(catalog: &Catalog, when: &str) -> SqlResult<ir::Expr> {
         _ => return Err(SqlError::syntax(format!("syntax error in trigger WHEN condition: {when}"))),
     };
     crate::usertypes::canonicalize_expr_type_names(&mut expr, catalog);
-    crate::usertypes::qualify_expr_functions(&mut expr, catalog);
     Ok(expr)
 }
 
-/// Checks that the WHEN condition of a new trigger on `table` can be bound. Its text is not at its place in the
-/// statement, so errors have no position.
+/// Checks that the WHEN condition of a new trigger on `table` can be bound.
 fn check_when(catalog: &Catalog, table: &TableDef, when: &ir::Expr) -> SqlResult<()> {
     let mut scope = Scope::default();
     for row in ["new", "old"] {
@@ -224,7 +250,7 @@ fn check_when(catalog: &Catalog, table: &TableDef, when: &ir::Expr) -> SqlResult
     let bound = binder.deferring_conversions(|| binder.bind_predicate(when, "WHEN", &Ctx::new(&level)));
     match bound {
         // What only pgmem cannot do fails when the trigger fires.
-        Err(e) if !matches!(e.code, code::FEATURE_NOT_SUPPORTED | code::INTERNAL_ERROR) => Err(e.without_position()),
+        Err(e) if !matches!(e.code, code::FEATURE_NOT_SUPPORTED | code::INTERNAL_ERROR) => Err(e),
         _ => Ok(()),
     }
 }
@@ -932,13 +958,14 @@ pub(crate) fn instead_of(
     env: &crate::session::SessionEnv,
     state: &crate::eval::StatementState,
 ) -> SqlResult<Option<QueryResult>> {
-    let (name, event) = match stmt {
-        ir::Statement::Insert(i) => (&i.table, Event::Insert),
-        ir::Statement::Update(u) => (&u.table, Event::Update),
-        ir::Statement::Delete(d) => (&d.table, Event::Delete),
+    let (name, event, selection) = match stmt {
+        ir::Statement::Insert(i) => (&i.table, Event::Insert, None),
+        ir::Statement::Update(u) => (&u.table, Event::Update, u.selection.as_ref()),
+        ir::Statement::Delete(d) => (&d.table, Event::Delete, d.selection.as_ref()),
         _ => return Ok(None),
     };
     let Ok(Some(Relation::View(view))) = txn.catalog().find_relation(name) else { return Ok(None) };
+    crate::bind::dml::check_current_of(txn.catalog(), name, selection)?;
     let trigs = instead_of_triggers(txn, &view, event, env);
     if trigs.is_empty() {
         return Ok(None);
@@ -946,6 +973,7 @@ pub(crate) fn instead_of(
     let table = crate::bind::merge_view::view_table(&view);
     let width = table.columns.len();
     let catalog = txn.catalog().clone();
+    // With the statement's parameters, so that a function body can name them.
     let binder = crate::bind::Binder::new(&catalog, types);
     // The rows the trigger sees, and what INSERT ... SELECT and subqueries read, go through
     // row-level security like the statement would (the view's owner's policies inside it).
@@ -969,6 +997,9 @@ pub(crate) fn instead_of(
                         })
                         .collect::<SqlResult<_>>()?
                 };
+                if let Some(ir::OnConflict { target: ir::ConflictTarget::Constraint(name), .. }) = &i.on_conflict {
+                    return Err(crate::bind::dml::undefined_constraint(name, &view.name));
+                }
                 let sources: Vec<Row> = match &i.source {
                     ir::InsertSource::DefaultValues => vec![Vec::new()],
                     ir::InsertSource::Values(rows) => {
@@ -998,7 +1029,7 @@ pub(crate) fn instead_of(
                         let bound = binder.bind_query(q, &ctx.with_clause(crate::bind::Clause::InsertSource))?;
                         // Without a column list, the query fills the leading columns.
                         let given = if i.columns.is_empty() { bound.columns.len().min(width) } else { slots.len() };
-                        let rel = crate::bind::dml::assign_columns(&binder, bound, &table, &slots[..given])?;
+                        let rel = crate::bind::dml::assign_columns(&binder, bound, &table, &slots[..given], Some((&q.body, &i.columns)))?;
                         crate::run::run_query(rel, &ectx)?
                     }
                 };
@@ -1016,24 +1047,30 @@ pub(crate) fn instead_of(
             ir::Statement::Update(u) => {
                 let mut targets = Vec::new();
                 let mut exprs = Vec::new();
+                // By the position in `targets`: what DEFAULT assigns, worked out for each row.
+                let mut defaults = Vec::new();
                 for a in &u.assignments {
                     crate::bind::dml::check_assignment_source(a)?;
+                    let first = targets.len();
                     for c in &a.columns {
                         let slot = table
                             .column_index(&c[0])
                             .ok_or_else(|| SqlError::undefined_column(&format!("\"{}\" of relation \"{}\"", c[0], view.name)))?;
                         targets.push(slot);
                     }
-                    // `SET (a, b) = (x, y)` sets each column; DEFAULT is the view column's
-                    // default, which a view without one has as NULL.
+                    // `SET (a, b) = (x, y)` sets each column; DEFAULT is the default of the view's column.
                     let values = match &a.value {
                         ir::Expr::Row(items) if a.columns.len() > 1 && items.len() == a.columns.len() => items.clone(),
                         v => vec![v.clone()],
                     };
-                    exprs.extend(values.into_iter().map(|e| match e {
-                        ir::Expr::Default => ir::Expr::Literal(ir::Literal::Null),
-                        e => e,
-                    }));
+                    for (at, e) in (first..).zip(values) {
+                        exprs.push(if matches!(e, ir::Expr::Default) {
+                            defaults.push((at, binder.view_default(&table.columns[targets[at]])?));
+                            ir::Expr::Literal(ir::Literal::Null)
+                        } else {
+                            e
+                        });
+                    }
                 }
                 let q = select_from(&u.table, u.alias.as_ref(), exprs, u.selection.clone());
                 let bound = binder.bind_query(&q, &ctx)?;
@@ -1045,9 +1082,12 @@ pub(crate) fn instead_of(
                         for (slot, v) in targets.iter().zip(r[width..].iter()) {
                             new[*slot] = v.clone();
                         }
-                        (Some(old), Some(new))
+                        for (at, default) in &defaults {
+                            new[targets[*at]] = crate::eval::eval(default, &[], &ectx)?;
+                        }
+                        Ok((Some(old), Some(new)))
                     })
-                    .collect()
+                    .collect::<SqlResult<_>>()?
             }
             ir::Statement::Delete(d) => {
                 let q = select_from(&d.table, d.alias.as_ref(), Vec::new(), d.selection.clone());

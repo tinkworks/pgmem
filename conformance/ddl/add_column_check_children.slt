@@ -1,0 +1,221 @@
+# ADD COLUMN ... CHECK on a parent: a child gets the parent's constraint, with its name, as an
+# inherited one, counted once for each path.
+
+statement ok
+CREATE TABLE acc_p (id int)
+
+statement ok
+CREATE TABLE acc_m () INHERITS (acc_p)
+
+statement ok
+CREATE TABLE acc_g () INHERITS (acc_m)
+
+statement ok
+ALTER TABLE acc_p ADD COLUMN y int CHECK (y > 0)
+
+query
+SELECT conrelid::regclass, conname, coninhcount, conislocal, connoinherit, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid IN ('acc_p'::regclass, 'acc_m'::regclass, 'acc_g'::regclass) ORDER BY conrelid::regclass::text, conname
+----
+conrelid:regclass | conname:name | coninhcount:int2 | conislocal:bool | connoinherit:bool | pg_get_constraintdef:text
+acc_g | acc_p_y_check | 1 | f | f | CHECK ((y > 0))
+acc_m | acc_p_y_check | 1 | f | f | CHECK ((y > 0))
+acc_p | acc_p_y_check | 0 | t | f | CHECK ((y > 0))
+
+statement error 23514 new row for relation "acc_m" violates check constraint "acc_p_y_check"
+INSERT INTO acc_m VALUES (1, 0)
+
+statement error 42P16 cannot drop inherited constraint "acc_p_y_check" of relation "acc_m"
+ALTER TABLE acc_m DROP CONSTRAINT acc_p_y_check
+
+statement error 42P16 cannot rename inherited constraint "acc_p_y_check"
+ALTER TABLE acc_m RENAME CONSTRAINT acc_p_y_check TO other
+
+# Several constraints in one column, one named and one that stays on the parent.
+statement ok
+ALTER TABLE acc_p ADD COLUMN z int CHECK (z > 0) CONSTRAINT acc_named CHECK (z < 100) CHECK (z <> 7) NO INHERIT CHECK (z <> id)
+
+query
+SELECT conrelid::regclass, conname, coninhcount, conislocal, connoinherit, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid IN ('acc_p'::regclass, 'acc_m'::regclass, 'acc_g'::regclass) ORDER BY conrelid::regclass::text, conname
+----
+conrelid:regclass | conname:name | coninhcount:int2 | conislocal:bool | connoinherit:bool | pg_get_constraintdef:text
+acc_g | acc_named | 1 | f | f | CHECK ((z < 100))
+acc_g | acc_p_check | 1 | f | f | CHECK ((z <> id))
+acc_g | acc_p_y_check | 1 | f | f | CHECK ((y > 0))
+acc_g | acc_p_z_check | 1 | f | f | CHECK ((z > 0))
+acc_m | acc_named | 1 | f | f | CHECK ((z < 100))
+acc_m | acc_p_check | 1 | f | f | CHECK ((z <> id))
+acc_m | acc_p_y_check | 1 | f | f | CHECK ((y > 0))
+acc_m | acc_p_z_check | 1 | f | f | CHECK ((z > 0))
+acc_p | acc_named | 0 | t | f | CHECK ((z < 100))
+acc_p | acc_p_check | 0 | t | f | CHECK ((z <> id))
+acc_p | acc_p_y_check | 0 | t | f | CHECK ((y > 0))
+acc_p | acc_p_z_check | 0 | t | f | CHECK ((z > 0))
+acc_p | acc_p_z_check1 | 0 | t | t | CHECK ((z <> 7)) NO INHERIT
+
+# Dropping the parent's constraint takes the copies with it.
+statement ok
+ALTER TABLE acc_p DROP CONSTRAINT acc_p_y_check
+
+statement ok
+ALTER TABLE acc_p DROP COLUMN z
+
+query
+SELECT conrelid::regclass, conname FROM pg_constraint WHERE conrelid IN ('acc_p'::regclass, 'acc_m'::regclass, 'acc_g'::regclass) ORDER BY conrelid::regclass::text, conname
+----
+conrelid:regclass | conname:name
+
+# A child reached through two parents counts both; its own child counts one.
+statement ok
+CREATE TABLE acc_top (id int)
+
+statement ok
+CREATE TABLE acc_a () INHERITS (acc_top)
+
+statement ok
+CREATE TABLE acc_b () INHERITS (acc_top)
+
+statement ok
+CREATE TABLE acc_two () INHERITS (acc_a, acc_b)
+
+statement ok
+CREATE TABLE acc_below () INHERITS (acc_two)
+
+statement ok
+ALTER TABLE acc_top ADD COLUMN y int CHECK (y > 0)
+
+query
+SELECT conrelid::regclass, conname, coninhcount, conislocal FROM pg_constraint WHERE conrelid IN ('acc_top'::regclass, 'acc_a'::regclass, 'acc_b'::regclass, 'acc_two'::regclass, 'acc_below'::regclass) ORDER BY conrelid::regclass::text, conname
+----
+conrelid:regclass | conname:name | coninhcount:int2 | conislocal:bool
+acc_a | acc_top_y_check | 1 | f
+acc_b | acc_top_y_check | 1 | f
+acc_below | acc_top_y_check | 1 | f
+acc_top | acc_top_y_check | 0 | t
+acc_two | acc_top_y_check | 2 | f
+
+query
+SELECT attrelid::regclass, attinhcount, attislocal FROM pg_attribute WHERE attname = 'y' AND attrelid IN ('acc_top'::regclass, 'acc_a'::regclass, 'acc_b'::regclass, 'acc_two'::regclass, 'acc_below'::regclass) ORDER BY attrelid::regclass::text
+----
+attrelid:regclass | attinhcount:int2 | attislocal:bool
+acc_a | 1 | f
+acc_b | 1 | f
+acc_below | 1 | f
+acc_top | 0 | t
+acc_two | 2 | f
+
+statement ok
+ALTER TABLE acc_two NO INHERIT acc_b
+
+query
+SELECT conrelid::regclass, conname, coninhcount, conislocal FROM pg_constraint WHERE conrelid IN ('acc_two'::regclass, 'acc_below'::regclass) ORDER BY conrelid::regclass::text, conname
+----
+conrelid:regclass | conname:name | coninhcount:int2 | conislocal:bool
+acc_below | acc_top_y_check | 1 | f
+acc_two | acc_top_y_check | 1 | f
+
+statement ok
+ALTER TABLE acc_top DROP CONSTRAINT acc_top_y_check
+
+query
+SELECT count(*) FROM pg_constraint WHERE conrelid IN ('acc_top'::regclass, 'acc_a'::regclass, 'acc_b'::regclass, 'acc_two'::regclass, 'acc_below'::regclass)
+----
+count:int8
+0
+
+# A child that has the column already gets the constraint too. An automatic name is one that no
+# table of the schema uses; a constraint of the same name as the parent's merges with it.
+statement ok
+CREATE TABLE acc_q (id int)
+
+statement ok
+CREATE TABLE acc_has (y int) INHERITS (acc_q)
+
+statement ok
+CREATE TABLE acc_same (y int CONSTRAINT acc_q_y_check CHECK (y > 0), w int CONSTRAINT acc_w_ok CHECK (w > 0)) INHERITS (acc_q)
+
+statement ok
+ALTER TABLE acc_q ADD COLUMN y int CHECK (y > 0)
+
+statement ok
+ALTER TABLE acc_q ADD COLUMN w int CONSTRAINT acc_w_ok CHECK (w > 0)
+
+query
+SELECT conrelid::regclass, conname, coninhcount, conislocal FROM pg_constraint WHERE conrelid IN ('acc_q'::regclass, 'acc_has'::regclass, 'acc_same'::regclass) ORDER BY conrelid::regclass::text, conname
+----
+conrelid:regclass | conname:name | coninhcount:int2 | conislocal:bool
+acc_has | acc_q_y_check1 | 1 | f
+acc_has | acc_w_ok | 1 | f
+acc_q | acc_q_y_check1 | 0 | t
+acc_q | acc_w_ok | 0 | t
+acc_same | acc_q_y_check | 0 | t
+acc_same | acc_q_y_check1 | 1 | f
+acc_same | acc_w_ok | 1 | t
+
+# One of the same name and another expression is an error, and so is a row that breaks it.
+statement ok
+CREATE TABLE acc_r (id int)
+
+statement ok
+CREATE TABLE acc_other (CONSTRAINT acc_r_y_check CHECK (id > 0)) INHERITS (acc_r)
+
+statement error 42710 constraint "acc_r_y_check" for relation "acc_other" already exists
+ALTER TABLE acc_r ADD COLUMN y int CONSTRAINT acc_r_y_check CHECK (y > 0)
+
+statement ok
+CREATE TABLE acc_s (id int)
+
+statement ok
+CREATE TABLE acc_rows () INHERITS (acc_s)
+
+statement ok
+INSERT INTO acc_rows VALUES (1)
+
+statement error 23514 check constraint "acc_s_y_check" of relation "acc_rows" is violated by some row
+ALTER TABLE acc_s ADD COLUMN y int DEFAULT 0 CHECK (y > 0)
+
+statement error 42P16 column must be added to child tables too
+ALTER TABLE ONLY acc_s ADD COLUMN y int CHECK (y > 0)
+
+statement ok
+ALTER TABLE acc_s ADD COLUMN y int DEFAULT 1 CHECK (y > 0)
+
+# IF NOT EXISTS skips the constraint with the column.
+statement ok
+ALTER TABLE acc_s ADD COLUMN IF NOT EXISTS y int CHECK (y > 5)
+
+# A CHECK can name a column that the same statement adds later.
+statement ok
+ALTER TABLE acc_s ADD COLUMN lo int CHECK (lo < hi), ADD COLUMN hi int
+
+query
+SELECT conrelid::regclass, conname, coninhcount, conislocal, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid IN ('acc_s'::regclass, 'acc_rows'::regclass) ORDER BY conrelid::regclass::text, conname
+----
+conrelid:regclass | conname:name | coninhcount:int2 | conislocal:bool | pg_get_constraintdef:text
+acc_rows | acc_s_check | 1 | f | CHECK ((lo < hi))
+acc_rows | acc_s_y_check | 1 | f | CHECK ((y > 0))
+acc_s | acc_s_check | 0 | t | CHECK ((lo < hi))
+acc_s | acc_s_y_check | 0 | t | CHECK ((y > 0))
+
+# Partitions.
+statement ok
+CREATE TABLE acc_part (id int) PARTITION BY RANGE (id)
+
+statement ok
+CREATE TABLE acc_part1 PARTITION OF acc_part FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (id)
+
+statement ok
+CREATE TABLE acc_part11 PARTITION OF acc_part1 FOR VALUES FROM (0) TO (5)
+
+statement ok
+ALTER TABLE acc_part ADD COLUMN y int CHECK (y > 0) CHECK (y < 9)
+
+query
+SELECT conrelid::regclass, conname, coninhcount, conislocal, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid IN ('acc_part'::regclass, 'acc_part1'::regclass, 'acc_part11'::regclass) AND contype = 'c' ORDER BY conrelid::regclass::text, conname
+----
+conrelid:regclass | conname:name | coninhcount:int2 | conislocal:bool | pg_get_constraintdef:text
+acc_part | acc_part_y_check | 0 | t | CHECK ((y > 0))
+acc_part | acc_part_y_check1 | 0 | t | CHECK ((y < 9))
+acc_part1 | acc_part_y_check | 1 | f | CHECK ((y > 0))
+acc_part1 | acc_part_y_check1 | 1 | f | CHECK ((y < 9))
+acc_part11 | acc_part_y_check | 1 | f | CHECK ((y > 0))
+acc_part11 | acc_part_y_check1 | 1 | f | CHECK ((y < 9))

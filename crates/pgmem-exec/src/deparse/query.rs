@@ -1055,6 +1055,9 @@ impl Analyzer<'_> {
                     out.extend(known.map(|&(rte, col)| self.var_target(rte, col)));
                 }
                 ir::SelectItem::QualifiedWildcard(name) => {
+                    if !self.level_ref().rtes.iter().any(|r| r.qualifier == name.base()) {
+                        self.argument_targets(name, &mut out);
+                    }
                     let level = self.level_ref();
                     // The columns under a USING alias are entries of their own.
                     for (rte, r) in level.rtes.iter().enumerate().filter(|(_, r)| r.qualifier == name.base()) {
@@ -1088,6 +1091,16 @@ impl Analyzer<'_> {
             }
         }
         out
+    }
+
+    /// The fields of the function's argument `name`, for `name.*`.
+    fn argument_targets(&mut self, name: &ir::ObjectName, out: &mut Vec<Target>) {
+        let whole = ir::Expr::Column(name.0.clone());
+        let Type::Composite(oid) = self.expr(&whole).ty().base() else { return };
+        for f in crate::usertypes::composite_fields(oid) {
+            let field = ir::Expr::FieldAccess { expr: Box::new(whole.clone()), field: f.name.clone() };
+            out.push(Target { expr: self.expr(&field), resname: f.name });
+        }
     }
 
     fn var_target(&self, rte: usize, col: usize) -> Target {

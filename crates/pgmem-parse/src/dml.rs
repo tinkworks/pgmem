@@ -8,7 +8,7 @@ use pgmem_ir::{
     Assignment, ConflictAction, ConflictTarget, Delete, Expr, Insert, InsertSource, ObjectName, OnConflict, SelectItem, SetExpr, TableRef,
     Update,
 };
-use pgmem_types::{SqlError, SqlResult};
+use pgmem_types::{SqlError, SqlResult, code};
 use sqlparser::ast as sq;
 
 fn lower_returning(items: Option<Vec<sq::SelectItem>>) -> SqlResult<Vec<SelectItem>> {
@@ -34,7 +34,13 @@ fn lower_returning(items: Option<Vec<sq::SelectItem>>) -> SqlResult<Vec<SelectIt
 fn lower_assignments(items: Vec<sq::Assignment>) -> SqlResult<Vec<Assignment>> {
     items
         .into_iter()
-        .map(|a| {
+        .enumerate()
+        .map(|(n, a)| {
+            let at = crate::collecting().then(|| crate::expr::expr_start(&a.value));
+            let fields: Vec<_> = match &a.value {
+                sq::Expr::Tuple(items) if at.is_some() => items.iter().map(crate::expr::expr_start).collect(),
+                _ => Vec::new(),
+            };
             let (columns, list) = match a.target {
                 sq::AssignmentTarget::ColumnName(n) => (vec![column_target(&n)?], false),
                 sq::AssignmentTarget::Tuple(names) => (names.iter().map(column_target).collect::<SqlResult<Vec<_>>>()?, true),
@@ -49,6 +55,13 @@ fn lower_assignments(items: Vec<sq::Assignment>) -> SqlResult<Vec<Assignment>> {
             {
                 value = item;
                 parenthesized = false;
+            }
+            if at.is_some() {
+                let hash = pgmem_types::node_hash(&value);
+                crate::note_part("assigned", &(hash, n), at);
+                for (i, at) in fields.into_iter().enumerate() {
+                    crate::note_part("assigned", &(hash, n, i), Some(at));
+                }
             }
             Ok(Assignment { columns, value, parenthesized })
         })
@@ -115,12 +128,21 @@ pub(crate) fn lower_insert(i: sq::Insert) -> SqlResult<Insert> {
             target: match oc.conflict_target {
                 None => ConflictTarget::None,
                 Some(sq::ConflictTarget::Columns { columns, predicate }) => {
+                    // Errors about the target as a whole point at its opening parenthesis.
+                    let at = columns.first().and_then(|c| crate::token_before(c.span.start));
+                    crate::note_part("conflict target", &table, at);
                     let mut names = Vec::new();
                     let mut exprs = Vec::new();
                     for c in &columns {
                         let name = ident(c);
                         match crate::conflict_expr(&name) {
-                            Some(text) => exprs.push(conflict_target_expr(&text)?),
+                            Some(text) => exprs.push(conflict_target_expr(&text).map_err(|e| {
+                                let at = columns.first().and_then(|c| crate::token_before_failing(c.span.start));
+                                match at.and_then(crate::position_in_parsed) {
+                                    Some(p) if e.code == code::INVALID_COLUMN_REFERENCE => e.with_position(p),
+                                    _ => e,
+                                }
+                            })?),
                             None => names.push(name),
                         }
                     }
@@ -130,10 +152,15 @@ pub(crate) fn lower_insert(i: sq::Insert) -> SqlResult<Insert> {
             },
             action: match oc.action {
                 sq::OnConflictAction::DoNothing => ConflictAction::Nothing,
-                sq::OnConflictAction::DoUpdate(du) => ConflictAction::Update {
-                    assignments: lower_assignments(du.assignments)?,
-                    selection: du.selection.map(|e| in_clause("WHERE", || lower_expr(e))).transpose()?,
-                },
+                sq::OnConflictAction::DoUpdate(du) => {
+                    let first = du.assignments.first().map(|a| crate::expr::expr_start(&a.value));
+                    let on = first.and_then(|at| crate::keyword_before(at, &["CONFLICT"])).and_then(crate::token_before);
+                    crate::note_part("on conflict", &table, on);
+                    ConflictAction::Update {
+                        assignments: lower_assignments(du.assignments)?,
+                        selection: du.selection.map(|e| in_clause("WHERE", || lower_expr(e))).transpose()?,
+                    }
+                }
             },
         }),
         Some(sq::OnInsert::DuplicateKeyUpdate(_)) => return Err(SqlError::syntax("syntax error at or near \"DUPLICATE\"")),
@@ -294,6 +321,15 @@ pub(crate) fn lower_merge(m: sq::Merge) -> SqlResult<pgmem_ir::Merge> {
 
 /// An ON CONFLICT target element that is an expression (`lower(email)`, `(a + b)`).
 fn conflict_target_expr(text: &str) -> SqlResult<pgmem_ir::Expr> {
-    let e = crate::depth::parser().try_with_sql(text).and_then(|mut p| p.parse_expr()).map_err(|e| SqlError::syntax(e.to_string()))?;
-    lower_expr(e)
+    let mut parser =
+        crate::depth::parser().try_with_sql(text).map_err(|e: sqlparser::parser::ParserError| SqlError::syntax(e.to_string()))?;
+    let e = parser.parse_expr().map_err(|e| SqlError::syntax(e.to_string()))?;
+    let next = |words: &[&str]| words.iter().any(|w| crate::is_keyword(&parser.peek_token().token, w));
+    if next(&["ASC", "DESC"]) {
+        return Err(SqlError::new(code::INVALID_COLUMN_REFERENCE, "ASC/DESC is not allowed in ON CONFLICT clause"));
+    }
+    if next(&["NULLS"]) {
+        return Err(SqlError::new(code::INVALID_COLUMN_REFERENCE, "NULLS FIRST/LAST is not allowed in ON CONFLICT clause"));
+    }
+    crate::lower_apart(text, || lower_expr(e))
 }

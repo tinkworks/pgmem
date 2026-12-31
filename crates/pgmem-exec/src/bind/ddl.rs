@@ -5,7 +5,8 @@
 use super::dml::physical_scope;
 use super::{Binder, Clause, Ctx, Level, Scope, resolve_type_name};
 use pgmem_catalog::{
-    Catalog, ColumnDef, Constraint, ConstraintKind, FkAction, Identity, IndexDef, IndexKeyOptions, QualName, SequenceDef, TableDef, ViewDef,
+    Catalog, ColumnDef, Constraint, ConstraintKind, FkAction, Identity, IndexDef, IndexKeyOptions, QualName, QueryContext, SequenceDef,
+    TableDef, ViewDef,
 };
 use pgmem_ir as ir;
 use pgmem_types::{RegKind, SqlError, SqlResult, Type, Value, code};
@@ -232,6 +233,14 @@ pub(crate) fn constraint_name_in_schema(catalog: &Catalog, schema: &str, name: &
     catalog.has_constraint_named(schema, name)
 }
 
+/// Postgres' `ChooseConstraintName` for a CHECK or a foreign key of `table`: a name that is not
+/// in `used` and that no constraint of the schema has.
+fn choose_constraint_name(catalog: &Catalog, table: &TableDef, columns: &[&str], label: &str, used: &[String]) -> String {
+    pgmem_catalog::choose_object_name(&table.name, columns, label, |n| {
+        !used.iter().any(|u| u == n) && !constraint_name_in_schema(catalog, &table.schema, n)
+    })
+}
+
 /// Postgres' `ChooseConstraintName(table, column, "not_null", schema, others)` for an
 /// auto-generated NOT NULL constraint name; `occupied` collects names already reserved in
 /// this statement and receives the chosen one.
@@ -380,7 +389,10 @@ pub fn bind_create_table(
                 ir::ColumnConstraintKind::Compression(method) => {
                     col.compression = crate::ddl_attrs::compression_code(&col.ty, col.typmod, method)?;
                 }
-                ir::ColumnConstraintKind::Collate(n) => col.collation = crate::collation::resolve_for_column(catalog, &col.ty, n)?,
+                ir::ColumnConstraintKind::Collate(n) => {
+                    col.collation = crate::collation::resolve_for_column(catalog, &col.ty, n)
+                        .map_err(|e| super::at_part(e, "collate", &(&c.name, n)))?;
+                }
                 ir::ColumnConstraintKind::Identity { always, options } => {
                     if col.default.is_some() && serial_type(&c.ty.name).is_some() {
                         return Err(SqlError::syntax(format!(
@@ -626,7 +638,13 @@ pub(crate) fn check_generated(b: &Binder, table: &TableDef, slot: usize) -> SqlR
     let Some(g) = &col.generated else { return Ok(()) };
     let level = Level::new(physical_scope(table, &table.name));
     let ctx = Ctx::new(&level).with_clause(Clause::Check);
-    let (bound, _) = b.bind_expr(g, &ctx)?;
+    let (bound, _) = b.bind_expr(g, &ctx).map_err(|mut e| {
+        let column = e.message.strip_prefix("system column ").and_then(|m| m.strip_suffix(" reference in check constraint is invalid"));
+        if let Some(column) = column {
+            e.message = format!("cannot use system column {column} in column generation expression");
+        }
+        e
+    })?;
     if super::expr::contains_agg(&bound) {
         return Err(super::agg_misuse(Clause::Check, "aggregate functions"));
     }
@@ -879,12 +897,13 @@ pub fn add_constraint(
             // Postgres names a CHECK after its column when the expression references exactly one
             // column of the table, wherever the constraint was written.
             let _ = column_level;
-            let cols: Vec<String> = e.referenced_columns().into_iter().filter(|c| table.column_index(c).is_some()).collect();
+            let cols: Vec<String> =
+                e.referenced_columns().into_iter().filter(|c| c == "tableoid" || table.column_index(c).is_some()).collect();
             let only: Vec<&str> = match cols.as_slice() {
                 [only] => vec![only.as_str()],
                 _ => Vec::new(),
             };
-            let name = cname.unwrap_or_else(|| choose_name(catalog, &schema, &used, &tname, &only, "check"));
+            let name = cname.unwrap_or_else(|| choose_constraint_name(catalog, table, &only, "check", &used));
             taken.push(name.clone());
             let mut expr = e.clone();
             store_regclass_literals(catalog, &Type::Bool, &mut expr);
@@ -975,11 +994,7 @@ pub fn add_constraint(
                 ));
             }
             let names: Vec<&str> = columns.iter().map(String::as_str).collect();
-            let name = cname.unwrap_or_else(|| {
-                pgmem_catalog::choose_object_name(&tname, &names, "fkey", |n| {
-                    !used.iter().any(|u| u == n) && !constraint_name_in_schema(catalog, &schema, n)
-                })
-            });
+            let name = cname.unwrap_or_else(|| choose_constraint_name(catalog, table, &names, "fkey", &used));
             for (l, r) in local.iter().zip(&ref_cols) {
                 let (lt, rt) = (&table.columns[*l].ty, &parent.columns[*r].ty);
                 if !crate::funcs::key_comparable(lt, rt) {
@@ -1047,7 +1062,7 @@ pub(crate) fn check_not_null_merge(table: &TableDef, column: &ColumnDef, new: ir
 }
 
 /// The error for a foreign key `name` from column `from` to `to`, whose types have no `=`.
-fn incompatible_keys(name: &str, from: &ColumnDef, to: &ColumnDef) -> SqlError {
+pub(crate) fn incompatible_keys(name: &str, from: &ColumnDef, to: &ColumnDef) -> SqlError {
     SqlError::datatype_mismatch(format!("foreign key constraint \"{name}\" cannot be implemented")).with_detail(format!(
         "Key columns \"{}\" of the referencing table and \"{}\" of the referenced table are of incompatible types: {} and {}.",
         from.name,
@@ -1116,11 +1131,11 @@ fn reread_expressions(catalog: &Catalog, old: &TableDef, def: &mut TableDef, slo
 pub(crate) fn stored_column_types(
     catalog: &Catalog,
     query: &ir::Query,
-    search_path: &[String],
+    context: &QueryContext,
     bound: &[crate::plan::OutCol],
     transitions: &[crate::transition::TransitionTable],
 ) -> Vec<(Type, i32)> {
-    let analyzed = crate::deparse::view_column_types(catalog, query, search_path, transitions);
+    let analyzed = crate::deparse::view_column_types(catalog, query, context, transitions);
     let column_type = |(i, c): (usize, &crate::plan::OutCol)| {
         let ty = if c.ty == Type::Unknown { Type::Text } else { c.ty.clone() };
         let typmod = analyzed.get(i).filter(|(t, _)| *t == ty && analyzed.len() == bound.len()).map_or(c.typmod, |(_, m)| *m);
@@ -1145,7 +1160,7 @@ pub fn bind_create_view(b: &Binder, cv: &ir::CreateView) -> SqlResult<ViewDef> {
     if b.params.borrow().iter().any(|_| true) {
         return Err(SqlError::new(code::UNDEFINED_PARAMETER, "there is no parameter $1"));
     }
-    let search_path = b.catalog.resolved_search_path();
+    let context = QueryContext::new(b.catalog);
     // `WITH [LOCAL | CASCADED] CHECK OPTION` is the `check_option` option appended last.
     let mut opts = cv.reloptions.clone();
     if cv.check_option {
@@ -1157,9 +1172,9 @@ pub fn bind_create_view(b: &Binder, cv: &ir::CreateView) -> SqlResult<ViewDef> {
     let mut query = (*cv.query).clone();
     crate::fielddeps::expand_stars(b.catalog, &mut query);
     crate::usertypes::store_relations(&mut query, b.catalog);
-    let column_types = stored_column_types(b.catalog, &query, &search_path, &bound.columns, &[]);
+    let column_types = stored_column_types(b.catalog, &query, &context, &bound.columns, &[]);
     let constants = crate::enum_labels::store_reg_constants(b.catalog, &mut query)?;
-    let def = ViewDef { oid: 0, schema, name, columns, column_types, query, constants, search_path, check_option, reloptions };
+    let def = ViewDef { oid: 0, schema, name, columns, column_types, query, constants, context, check_option, reloptions };
     if check_option {
         crate::views::check_option_allowed(b.catalog, &def)?;
     }
@@ -1482,7 +1497,7 @@ fn add_column_action(
     let generated_needs_rewrite = generated.as_ref().is_some_and(|(_, kind)| *kind == pgmem_ir::GeneratedKind::Stored || col.not_null);
     // A domain's constraints are checked on the value of each row.
     let checked = generated.is_none() && crate::rowtype_deps::domain_has_constraints(b.catalog, &col.ty);
-    let needs_rewrite = col.default.as_ref().is_some_and(|d| !is_constant_expr(d)) || generated_needs_rewrite || checked;
+    let mut needs_rewrite = col.default.as_ref().is_some_and(|d| !is_constant_expr(d)) || generated_needs_rewrite || checked;
     if !needs_rewrite && let Some(d) = &col.default {
         let empty = Level::new(Scope::default());
         let ctx = Ctx::new(&empty);
@@ -1490,10 +1505,11 @@ fn add_column_action(
         let e = super::expr::convert_constants(super::coerce_assignment(b, e, &t, &col.ty, col.typmod, &col.name)?)?;
         // A partitioned table holds no rows of its own: only its partitions get the fast
         // default (the ALTER recurses into them).
-        if let crate::plan::Expr::Const(v) = e
-            && !b.catalog.is_partitioned(def.oid)
-        {
-            col.missing = v;
+        match e {
+            crate::plan::Expr::Const(v) if !b.catalog.is_partitioned(def.oid) => col.missing = v,
+            crate::plan::Expr::Const(_) => {}
+            // Literals that bind to more than a constant (a domain's check): evaluated once, when the action runs.
+            _ => needs_rewrite = true,
         }
     }
     if crate::reloptions::column_needs_toast(&col) && !b.catalog.is_partitioned(def.oid) {
@@ -1630,6 +1646,12 @@ pub fn bind_alter_table(
                     code::OBJECT_NOT_IN_PREREQUISITE_STATE,
                     format!("column \"{column}\" of relation \"{tname}\" is not a generated column"),
                 ));
+            }
+            if is_virtual_generated(&def.columns[slot]) && def.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Check { .. })) {
+                return Err(SqlError::feature_not_supported(
+                    "ALTER TABLE / SET EXPRESSION is not supported for virtual generated columns in tables with check constraints",
+                )
+                .with_detail(format!("Column \"{column}\" of relation \"{tname}\" is a virtual generated column.")));
             }
             let mut expr = expr.clone();
             normalize_generated_expr(&tname, &mut expr);
@@ -1778,7 +1800,12 @@ pub fn bind_alter_table(
                     return Err(no_cast("generation expression for "));
                 }
             }
-            let collation = collation.as_ref().map(|c| crate::collation::resolve_for_column(b.catalog, &t, c)).transpose()?.flatten();
+            let collation = match collation {
+                Some(c) => {
+                    crate::collation::resolve_for_column(b.catalog, &t, c).map_err(|e| super::at_part(e, "collate", &(column, c)))?
+                }
+                None => None,
+            };
             let old = &def.columns[slot].ty;
             if using.is_none() && explicit_only(old) {
                 return Err(SqlError::datatype_mismatch(format!("column \"{column}\" cannot be cast automatically to type {}", t.name()))
@@ -1807,7 +1834,7 @@ pub fn bind_alter_table(
                 let ctx = Ctx::new(&level);
                 let (e, ut) = b.bind_expr(u, &ctx)?;
                 if crate::cast::cast_context(&ut, &t).is_none_or(|c| c > crate::cast::CoercionContext::Assignment)
-                    && crate::usercast::find(b.catalog, &ut, &t, crate::cast::CoercionContext::Assignment).is_none()
+                    && !crate::usercast::converts(b.catalog, &ut, &t, crate::cast::CoercionContext::Assignment)
                 {
                     return Err(SqlError::datatype_mismatch(format!(
                         "result of USING clause for column \"{column}\" cannot be cast automatically to type {}",
@@ -2052,6 +2079,10 @@ fn add_exclusion(
     if !include.is_empty() && !crate::opclass::capabilities(method).2 {
         return Err(SqlError::feature_not_supported(format!("access method \"{method}\" does not support included columns")));
     }
+    let system = |e: &ir::Expr| e.referenced_columns().iter().any(|c| crate::bind::SYSTEM_COLUMNS.iter().any(|(n, _)| n == c));
+    if elements.iter().map(|(e, _)| e).chain(&predicate).any(system) {
+        return Err(SqlError::feature_not_supported("index creation on system columns is not supported"));
+    }
     let level = Level::new(physical_scope(table, &table.name));
     let ctx = Ctx::new(&level).with_clause(Clause::Check);
     for (e, op) in &elements {
@@ -2154,7 +2185,7 @@ fn convert_column_default(b: &Binder, col: &mut ColumnDef, new: &Type) -> SqlRes
             }
         };
         if crate::cast::cast_context(&from, new).is_none_or(|c| c > crate::cast::CoercionContext::Assignment)
-            && crate::usercast::find(b.catalog, &from, new, crate::cast::CoercionContext::Assignment).is_none()
+            && !crate::usercast::converts(b.catalog, &from, new, crate::cast::CoercionContext::Assignment)
         {
             return Err(SqlError::datatype_mismatch(format!(
                 "default for column \"{}\" cannot be cast automatically to type {}",

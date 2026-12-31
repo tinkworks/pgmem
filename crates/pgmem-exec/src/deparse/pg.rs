@@ -364,6 +364,8 @@ pub fn aggregate(name: &str, args: &[Type]) -> (Vec<Type>, Type) {
                 (vec![Text, Text], Text)
             }
         }
+        // Arrays, those of a domain over an array too, become the inner dimensions of an array of their own type.
+        "array_agg" if matches!(first.base(), Array(_)) => (vec![first.base()], first.base()),
         "array_agg" => (vec![resolved(&first)], Type::array_of(resolved(&first))),
         "bool_and" | "bool_or" | "every" => (vec![Bool], Bool),
         "jsonb_agg" => (vec![resolved(&first)], Jsonb),
@@ -423,16 +425,14 @@ pub fn window_function(name: &str, args: &[Type]) -> Option<(Vec<Type>, Type)> {
         "row_number" | "rank" | "dense_rank" => (vec![], Int8),
         "percent_rank" | "cume_dist" => (vec![], Float8),
         "ntile" => (vec![Int4], Int4),
-        "lag" | "lead" => {
-            let mut a = vec![value.clone()];
-            if args.len() > 1 {
-                a.push(Int4);
-            }
-            if args.len() > 2 {
-                a.push(value.clone());
-            }
-            (a, value)
+        // `lag(anycompatible, integer, anycompatible)`: the value and its default meet at their common
+        // type, in which an untyped literal has no say: it becomes a value of a domain.
+        "lag" | "lead" if let [value, _, default] = args => {
+            let known: Vec<Type> = [value, default].into_iter().filter(|t| **t != Unknown).cloned().collect();
+            let ty = common_type(&known);
+            (vec![ty.clone(), Int4, ty.clone()], ty)
         }
+        "lag" | "lead" => (vec![value.clone(), Int4], value),
         "first_value" | "last_value" => (vec![value.clone()], value),
         "nth_value" => (vec![value.clone(), Int4], value),
         _ => return None,

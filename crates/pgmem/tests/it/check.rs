@@ -60,3 +60,34 @@ fn domain_checks_run_in_name_order() {
     assert_eq!(violated(&mut c, "SELECT 0::e"), "a_d");
     assert_eq!(violated(&mut c, "SELECT 2::e"), "00_e");
 }
+
+/// A typed literal of a domain (`d '-5'`) is checked as `'-5'::d` is, and the error names the domain
+/// converted to, also when a domain under it refuses the value (#748).
+#[test]
+fn typed_literals_of_domains_are_checked() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE DOMAIN dint AS int CHECK (VALUE > 0);
+         CREATE DOMAIN dsmall AS dint CHECK (VALUE < 10);
+         CREATE DOMAIN dodd AS dsmall CHECK (VALUE % 2 = 1);
+         CREATE TABLE dt (v dint);",
+    )
+    .expect("create");
+    for (sql, domain, constraint) in [
+        ("SELECT dint '-5'", "dint", "dint_check"),
+        ("INSERT INTO dt VALUES (dint '-5')", "dint", "dint_check"),
+        ("SELECT dsmall '-5'", "dsmall", "dint_check"),
+        ("SELECT dsmall '50'", "dsmall", "dsmall_check"),
+        ("SELECT dodd '-5'", "dodd", "dint_check"),
+        ("SELECT '-5'::dsmall", "dsmall", "dint_check"),
+        ("SELECT (dint '-5')::dsmall", "dint", "dint_check"),
+    ] {
+        let e = c.batch_execute(sql).expect_err(sql);
+        let e = e.as_db_error().expect("database error");
+        assert_eq!(e.code().code(), "23514", "{sql}");
+        assert_eq!(e.message(), format!("value for domain {domain} violates check constraint \"{constraint}\""), "{sql}");
+    }
+    c.batch_execute("INSERT INTO dt VALUES (dint '5'), (dsmall '6')").expect("allowed values");
+    let sum: i64 = c.query_one("SELECT sum(v) FROM dt", &[]).expect("sum").get(0);
+    assert_eq!(sum, 11);
+}

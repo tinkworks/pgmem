@@ -9,7 +9,7 @@ use crate::functions::Exec;
 use crate::plan::Row;
 use exec::{Interp, Var};
 use pgmem_catalog::{ArgMode, FuncReturn, FunctionDef};
-use pgmem_types::{ErrorRef, SqlError, SqlResult, Type, Value, code};
+use pgmem_types::{SqlError, SqlResult, Type, Value, code};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::tokenizer::{Token, Tokenizer};
 
@@ -36,43 +36,18 @@ fn spread_ranges(src: &str) -> String {
 
 fn parse_src(body: &str) -> SqlResult<parse::Block> {
     let spread = spread_ranges(body);
-    parse::parse_body(&spread).map_err(|e| match e.position().and_then(|p| pgmem_parse::position_before_rewrite(body, &spread, p)) {
-        Some(p) => e.without_position().about(ErrorRef::Body(body.to_owned(), p)),
-        None => e.without_position(),
+    parse::parse_body(&spread).map_err(|e| match e.position() {
+        Some(p) if spread != body => match pgmem_parse::position_before_rewrite(body, &spread, p) {
+            Some(p) => e.with_position(p),
+            None => e.without_position(),
+        },
+        _ => e,
     })
 }
 
 /// Checks a function body parses (`plpgsql_validator`). An error may be about a place in it.
 pub fn parse(body: &str) -> SqlResult<()> {
     parse_src(body).map(|_| ())
-}
-
-/// Replaces references to `names` (function arguments) in a SQL function body with `$n`.
-pub fn substitute(body: &str, names: &[String]) -> String {
-    let Ok(toks) = Tokenizer::new(&PostgreSqlDialect {}, body).tokenize() else { return body.to_owned() };
-    let sig: Vec<usize> = toks.iter().enumerate().filter(|(_, t)| !matches!(t, Token::Whitespace(_))).map(|(i, _)| i).collect();
-    let mut out = String::new();
-    let mut pos_of = std::collections::HashMap::new();
-    for (k, &i) in sig.iter().enumerate() {
-        pos_of.insert(i, k);
-    }
-    for (i, t) in toks.iter().enumerate() {
-        let replaced = match (t, pos_of.get(&i)) {
-            (Token::Word(w), Some(&k)) => {
-                let prev_dot = k > 0 && toks[sig[k - 1]] == Token::Period;
-                let next = sig.get(k + 1).map(|&j| &toks[j]);
-                let name = if w.quote_style.is_some() { w.value.clone() } else { w.value.to_lowercase() };
-                if prev_dot || next == Some(&Token::LParen) || next == Some(&Token::Period) {
-                    None
-                } else {
-                    names.iter().position(|n| *n == name).map(|p| format!("${}", p + 1))
-                }
-            }
-            _ => None,
-        };
-        out.push_str(&replaced.unwrap_or_else(|| pgmem_parse::token_sql(t)));
-    }
-    out
 }
 
 /// The variables a function body starts with: its arguments by name and as `$n`.
@@ -120,8 +95,12 @@ pub fn run_function(def: &FunctionDef, args: &[Value], exec: &mut Exec) -> SqlRe
             Ok(vec![if row.len() == 1 { row } else { vec![Value::Record(pgmem_types::usertype::RECORD_OID, row)] }])
         }
         FuncReturn::Scalar(Type::Void) => Ok(vec![vec![Value::Text(String::new())]]),
-        _ => match (flow, it.result.take()) {
-            (_, Some(v)) => Ok(vec![vec![v]]),
+        ret => match (flow, it.result.take()) {
+            // After the body: none of its exception handlers sees an error of the conversion.
+            (_, Some(v)) => Ok(vec![vec![match ret {
+                FuncReturn::Scalar(ty) => exec::returned_value(v, ty)?,
+                _ => v,
+            }]]),
             _ => Err(SqlError::new(code::FUNCTION_EXECUTED_NO_RETURN_STATEMENT, "control reached end of function without RETURN")),
         },
     }
@@ -129,9 +108,16 @@ pub fn run_function(def: &FunctionDef, args: &[Value], exec: &mut Exec) -> SqlRe
 
 /// Runs a DO block. Only an error of parsing it is about a place in the statement.
 pub fn run_block(body: &str, exec: &mut Exec) -> SqlResult<()> {
-    let block = parse_src(body)?;
+    let block = parse_src(body).map_err(|e| e.in_query(body, true))?;
     let mut it = Interp::new(exec, Vec::new());
-    it.run_block(&block).map_err(SqlError::without_position)?;
+    it.run_block(&block).map_err(|e| match e.internal_query() {
+        // Postgres parses the block's SQL before it runs any: a syntax error points into the block.
+        Some(q) if e.code == code::SYNTAX_ERROR && !q.in_statement => match pgmem_parse::position_of_piece(body, q) {
+            Some(p) => e.moved_to_statement(p).in_query(body, true),
+            None => e,
+        },
+        _ => e,
+    })?;
     Ok(())
 }
 
