@@ -3,6 +3,7 @@
 use super::collate::Collation;
 use super::describe::{Computed, Described, Doubt};
 use super::expr::{common_of, contains_agg, contains_window, output_name};
+use super::rls::LockedItems;
 use super::{Binder, Clause, CteBinding, Ctx, Level, Scope, ScopeCol, collate};
 use crate::cast::CoercionContext;
 use crate::catalog_views::FromRelation;
@@ -463,17 +464,13 @@ impl Binder<'_> {
         s: &ir::Select,
         order_by: &[ir::OrderByExpr],
         locking: &[ir::LockClause],
-        inherited_lock: Option<Vec<String>>,
+        inherited_lock: Option<LockedItems>,
         ctx: &Ctx,
     ) -> SqlResult<(BoundQuery, usize)> {
         // FROM (the tables FOR UPDATE / SHARE applies to take ROW SHARE locks; the locking
         // clause, or one reaching this query from an enclosing one, adds the UPDATE policies of
         // the relations it locks).
-        let lock_mode = if locking.is_empty() {
-            inherited_lock
-        } else {
-            Some(locking.iter().flat_map(|l| l.of.iter().map(|n| n.base().to_owned())).collect())
-        };
+        let lock_mode = if locking.is_empty() { inherited_lock } else { Some(LockedItems::of(locking)) };
         let _marks = self.marking_rows(lock_mode.is_some());
         let hints = self.prune_hints(s, order_by);
         let mark_item = self.mark_item.take();
@@ -1567,7 +1564,7 @@ impl Binder<'_> {
                     c.perm = Some((def.oid, c.attnum));
                     c
                 }));
-                let locked = self.locked(&qualifier);
+                let locked = self.take_locked(&qualifier);
                 let scan = self.rls_scan(
                     &def,
                     Rel::Scan { table: def.oid, slots: slots.clone(), missing, system: true, inherit: !only },
