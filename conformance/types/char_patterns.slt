@@ -56,6 +56,25 @@ SELECT 'x' LIKE 'x'::char(4), 'x'::char(4) LIKE 'x'::char(4), 'x'::char(4)::text
 ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
 t | f | t | t
 
+# So does each char(n) pattern of an array or a subquery
+query
+SELECT 'x'::char(4) LIKE ANY (ARRAY['x'::char(4)]), 'x'::char(4) NOT LIKE ALL (ARRAY['x'::char(4)]), 'x'::char(4) ~~ ANY (SELECT 'x'::char(4))
+----
+?column?:bool | ?column?:bool | ?column?:bool
+f | t | f
+
+query
+SELECT 'abcd'::char(4) LIKE ANY (ARRAY[NULL, 'x', 'abcd']::char(4)[]), 'x'::char(4) LIKE ANY (ARRAY[NULL, 'x']::char(4)[]), 'x'::char(4) LIKE ANY (NULL::char(4)[])
+----
+?column?:bool | ?column?:bool | ?column?:bool
+t | NULL | NULL
+
+query
+SELECT 'x' LIKE ANY (ARRAY['x'::char(4)]), 'x' ~~ ANY (SELECT 'x'::char(4)), 'x'::char(4) ~ ANY (ARRAY['^x$'::char(4)]), 'x'::char(4) OPERATOR(pg_catalog.^@) ANY (ARRAY['x'::char(4)])
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+t | t | f | t
+
 # ^@ has no form for char(n)
 query
 SELECT 'x'::char(4) ^@ 'x ', 'x'::char(4) ^@ 'x'
@@ -87,6 +106,14 @@ SELECT c FROM char_patterns WHERE c NOT LIKE 'x' ORDER BY c
 c:bpchar
 abcd
 x   
+
+query
+SELECT c, c LIKE ANY (ARRAY[c]), c LIKE ANY (ARRAY[d]), d LIKE ANY (ARRAY[d]), c ~~ ANY (SELECT d), d NOT LIKE ALL (ARRAY[c]) FROM char_patterns ORDER BY c
+----
+c:bpchar | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+abcd | t | t | t | t | f
+x    | f | f | f | f | t
+NULL | NULL | NULL | NULL | NULL | NULL
 
 statement ok
 CREATE TABLE char_checks (c char(4) CHECK (c LIKE 'x'))

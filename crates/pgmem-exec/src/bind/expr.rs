@@ -2915,7 +2915,12 @@ impl Binder<'_> {
                 let res = resolve(&lt, &elem)?;
                 check(&res)?;
                 let l = coerce(self, l, &lt, &res.args[0], CoercionContext::Implicit)?;
-                let a = coerce(self, a, &at, &Type::array_of(res.args[1].clone()), CoercionContext::Implicit)?;
+                let a = if drops_padding(&elem, &res.args[1]) {
+                    let element = coerce(self, Expr::Element, &elem, &res.args[1], CoercionContext::Implicit)?;
+                    Expr::ArrayCoerce(Box::new(crate::plan::ArrayCoercion { expr: a, element }))
+                } else {
+                    coerce(self, a, &at, &Type::array_of(res.args[1].clone()), CoercionContext::Implicit)?
+                };
                 Ok((Expr::AnyAll { left: Box::new(l), array: Box::new(a), cmp: res.func, all }, Type::Bool))
             }
             ir::AnyAllRight::Subquery(q) => {
@@ -2923,7 +2928,12 @@ impl Binder<'_> {
                 let res = resolve(&lt, &ct)?;
                 check(&res)?;
                 let l = coerce(self, l, &lt, &res.args[0], CoercionContext::Implicit)?;
-                let plan = cast_plan_column(plan, &ct, &res.args[1]);
+                let plan = if drops_padding(&ct, &res.args[1]) {
+                    let pattern = coerce(self, Expr::Col(0), &ct, &res.args[1], CoercionContext::Implicit)?;
+                    crate::plan::Rel::Project { input: Box::new(plan), exprs: vec![pattern] }
+                } else {
+                    cast_plan_column(plan, &ct, &res.args[1])
+                };
                 let kind = SubqueryKind::Quantified { probe: Box::new(l), cmp: res.func, all };
                 Ok((Expr::Subquery { id: self.fresh_id(), names, plan: Box::new(plan), kind, correlated }, Type::Bool))
             }
@@ -3281,6 +3291,12 @@ fn field_of(e: Expr, idx: usize) -> Expr {
 /// Whether the operator orders its operands (`=` and `<>` do not depend on a collation).
 fn orders(op: &str) -> bool {
     matches!(op, "<" | "<=" | ">" | ">=")
+}
+
+/// Whether `from` is `char(n)`, or a domain over it, and `to` another string type: the conversion then drops
+/// the padding, which only [`coerce`] of a single value does, not the cast of an array or of a plan's column.
+fn drops_padding(from: &Type, to: &Type) -> bool {
+    from.base() == Type::Bpchar && *to != Type::Bpchar && (to.is_string() || *to == Type::CiText)
 }
 
 /// Wraps a single-column plan in a cast when its column type differs from `to`.
