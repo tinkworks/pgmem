@@ -348,13 +348,13 @@ fn exec_part(
             let rows = run_query(bound.rel, &ectx)?;
             QueryResult { tag: format!("SELECT {}", rows.len()), columns: bound.columns, returns_rows: true, rows, ..Default::default() }
         }
-        Statement::Insert(i) if let Some(target) = crate::partition::partitioned_target(txn.catalog(), &i.table, true) => {
+        Statement::Insert(i) if let Some(target) = crate::partition::insert_target(txn.catalog(), &i.table) => {
             crate::partition::exec_insert(i, &target, binder, ctx, txn, params, env, state)?
         }
-        Statement::Update(u) if let Some(target) = crate::partition::partitioned_target(txn.catalog(), &u.table, false) => {
+        Statement::Update(u) if let Some(target) = crate::partition::change_target(txn.catalog(), &u.table, u.only) => {
             crate::partition::exec_update(u, &target, binder, ctx, txn, params, env, state)?
         }
-        Statement::Delete(d) if let Some(target) = crate::partition::partitioned_target(txn.catalog(), &d.table, false) => {
+        Statement::Delete(d) if let Some(target) = crate::partition::change_target(txn.catalog(), &d.table, d.only) => {
             crate::partition::exec_delete(d, &target, binder, ctx, txn, params, env, state)?
         }
         Statement::Update(u) if let Some(root) = crate::inherit::target(txn.catalog(), &u.table, u.only) => {
