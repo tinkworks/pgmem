@@ -1295,6 +1295,10 @@ fn insert(
                             }
                         }
                         apply_generated(&plan.rules, &mut new_row, &ctx)?;
+                        // Unlike an UPDATE, it never moves the row, also when it names the partition itself.
+                        if is_partition && !crate::partition::satisfies_constraint(ctx.txn.catalog(), &table, &new_row, &ctx)? {
+                            return Err(crate::partition::on_conflict_move_error());
+                        }
                         crate::rls::check_row(&up.policies.updated, &new_row, &ctx)?;
                         check_not_null(&table, &new_row)?;
                         check_checks(&plan.rules, &new_row, &ctx)?;

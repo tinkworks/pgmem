@@ -1,0 +1,122 @@
+# ON CONFLICT DO UPDATE never moves a row to another partition: the statement fails instead (#779).
+
+statement ok
+CREATE TABLE q (a int PRIMARY KEY, b int CHECK (b < 100)) PARTITION BY RANGE (a); CREATE TABLE q1 PARTITION OF q FOR VALUES FROM (0) TO (10); CREATE TABLE q2 PARTITION OF q FOR VALUES FROM (10) TO (20) PARTITION BY LIST (a); CREATE TABLE q2a PARTITION OF q2 FOR VALUES IN (10, 11); CREATE TABLE q2b PARTITION OF q2 DEFAULT; INSERT INTO q VALUES (1, 1), (10, 1), (15, 1)
+
+statement error 0A000 invalid ON UPDATE specification
+INSERT INTO q VALUES (1, 1) ON CONFLICT (a) DO UPDATE SET a = 12
+
+# The statement names the partition itself
+statement error 0A000 invalid ON UPDATE specification
+INSERT INTO q1 VALUES (1, 1) ON CONFLICT (a) DO UPDATE SET a = 12
+
+# No partition takes the new key
+statement error 0A000 invalid ON UPDATE specification
+INSERT INTO q VALUES (1, 1) ON CONFLICT (a) DO UPDATE SET a = 50
+
+# From one partition of a partition to another, to and from a default partition
+statement error 0A000 invalid ON UPDATE specification
+INSERT INTO q VALUES (10, 1) ON CONFLICT (a) DO UPDATE SET a = 12
+
+statement error 0A000 invalid ON UPDATE specification
+INSERT INTO q2 VALUES (10, 1) ON CONFLICT (a) DO UPDATE SET a = 12
+
+statement error 0A000 invalid ON UPDATE specification
+INSERT INTO q2 VALUES (15, 1) ON CONFLICT (a) DO UPDATE SET a = 11
+
+statement error 0A000 invalid ON UPDATE specification
+INSERT INTO q2b VALUES (15, 1) ON CONFLICT (a) DO UPDATE SET a = 1
+
+# Before NOT NULL, CHECK and unique constraints
+statement error 0A000 invalid ON UPDATE specification
+INSERT INTO q VALUES (1, 1) ON CONFLICT (a) DO UPDATE SET a = NULL
+
+statement error 0A000 invalid ON UPDATE specification
+INSERT INTO q VALUES (1, 1) ON CONFLICT (a) DO UPDATE SET a = 12, b = 100
+
+statement error 0A000 invalid ON UPDATE specification
+INSERT INTO q VALUES (1, 1) ON CONFLICT (a) DO UPDATE SET a = 10
+
+# After the WHERE, which can leave the row alone
+query
+INSERT INTO q VALUES (1, 1) ON CONFLICT (a) DO UPDATE SET a = 12 WHERE q.b > 1 RETURNING *
+----
+a:int4 | b:int4
+
+# None of the statement's rows stay
+statement error 0A000 invalid ON UPDATE specification
+INSERT INTO q VALUES (2, 2), (1, 1) ON CONFLICT (a) DO UPDATE SET a = 12
+
+# Through a view
+statement ok
+CREATE VIEW qv AS SELECT a AS x, b AS y FROM q
+
+statement error 0A000 invalid ON UPDATE specification
+INSERT INTO qv VALUES (1, 1) ON CONFLICT (x) DO UPDATE SET x = 12
+
+query
+SELECT tableoid::regclass::text AS part, a, b FROM q ORDER BY a
+----
+part:text | a:int4 | b:int4
+q1 | 1 | 1
+q2a | 10 | 1
+q2b | 15 | 1
+
+# A key that stays in its partition
+query
+INSERT INTO q VALUES (1, 1), (10, 1), (15, 1) ON CONFLICT (a) DO UPDATE SET a = excluded.a + 1 RETURNING *
+----
+a:int4 | b:int4
+2 | 1
+11 | 1
+16 | 1
+
+query
+INSERT INTO q1 VALUES (2, 1) ON CONFLICT (a) DO UPDATE SET a = 9 RETURNING *
+----
+a:int4 | b:int4
+9 | 1
+
+query
+SELECT tableoid::regclass::text AS part, a, b FROM q ORDER BY a
+----
+part:text | a:int4 | b:int4
+q1 | 9 | 1
+q2a | 11 | 1
+q2b | 16 | 1
+
+# A partition whose columns have another order
+statement ok
+CREATE TABLE q3 (b int CONSTRAINT q_b_check CHECK (b < 100), a int NOT NULL); ALTER TABLE q ATTACH PARTITION q3 FOR VALUES FROM (20) TO (30); INSERT INTO q VALUES (20, 5)
+
+statement error 0A000 invalid ON UPDATE specification
+INSERT INTO q VALUES (20, 1) ON CONFLICT (a) DO UPDATE SET a = 5
+
+query
+INSERT INTO q VALUES (20, 1) ON CONFLICT (a) DO UPDATE SET a = 25 RETURNING *
+----
+a:int4 | b:int4
+25 | 5
+
+# A BEFORE UPDATE trigger that changes the key
+statement ok
+CREATE FUNCTION far() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.a := NEW.b; RETURN NEW; END $$; CREATE TRIGGER far BEFORE UPDATE ON q FOR EACH ROW EXECUTE FUNCTION far()
+
+statement error 0A000 invalid ON UPDATE specification
+INSERT INTO q VALUES (9, 1) ON CONFLICT (a) DO UPDATE SET b = 12
+
+query
+INSERT INTO q VALUES (9, 1) ON CONFLICT (a) DO UPDATE SET a = 12, b = 3 RETURNING *
+----
+a:int4 | b:int4
+3 | 3
+
+# The policy of a row that would move is not looked at
+statement ok
+CREATE TABLE p (a int PRIMARY KEY, b int) PARTITION BY RANGE (a); CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10); CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (10) TO (20); INSERT INTO p VALUES (1, 1); ALTER TABLE p ENABLE ROW LEVEL SECURITY; CREATE POLICY pp ON p USING (true) WITH CHECK (a < 10); CREATE ROLE conflict_mover; GRANT ALL ON p TO conflict_mover; SET ROLE conflict_mover
+
+statement error 0A000 invalid ON UPDATE specification
+INSERT INTO p VALUES (1, 1) ON CONFLICT (a) DO UPDATE SET a = 12
+
+statement ok
+RESET ROLE; DROP TABLE p; DROP ROLE conflict_mover

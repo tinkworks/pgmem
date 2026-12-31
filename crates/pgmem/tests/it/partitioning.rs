@@ -2254,3 +2254,23 @@ fn writes_through_a_view_reach_the_partitions() {
     assert_eq!(c.execute("DELETE FROM vv WHERE id = $1 OR k = $2", &[&11, &8]).expect("delete"), 2);
     assert_eq!(stored(&mut c), []);
 }
+
+#[test]
+fn on_conflict_update_does_not_move_a_row() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE q (a int PRIMARY KEY, b int) PARTITION BY RANGE (a);
+         CREATE TABLE q1 PARTITION OF q FOR VALUES FROM (0) TO (10);
+         CREATE TABLE q2 PARTITION OF q FOR VALUES FROM (10) TO (20);
+         INSERT INTO q VALUES (1, 1)",
+    )
+    .expect("setup");
+    // The partition itself fails the same way: not with `violates partition constraint`, as an UPDATE of it does.
+    for target in ["q", "q1"] {
+        let sql = format!("INSERT INTO {target} VALUES (1, 1) ON CONFLICT (a) DO UPDATE SET a = 12");
+        let e = expect_code(c.batch_execute(&sql), "0A000");
+        assert_eq!(message(&e), "invalid ON UPDATE specification");
+        assert_eq!(detail(&e).as_deref(), Some("The result tuple would appear in a different partition than the original tuple."));
+    }
+    assert_eq!(rows(&mut c, "SELECT tableoid::regclass::text, a::text FROM q"), [["q1", "1"]]);
+}
