@@ -130,6 +130,23 @@ fn compatible_arr_type(t: &Type) -> Option<Type> {
     }
 }
 
+/// The types an `anycompatiblearray` and the `anycompatible` searched for in it are converted to: the
+/// one the elements and the value have in common, a domain only if neither is of another type.
+fn compatible_search(array: &Type, value: &Type, no_function: impl Fn() -> SqlError) -> SqlResult<Vec<Type>> {
+    let elem = match (&array.base(), value) {
+        (Type::Unknown, Type::Unknown) => Type::Text,
+        (Type::Unknown, v) => v.clone(),
+        (a, v) => {
+            let e = compatible_arr_type(a).map(|a| elem_of(&a)).ok_or_else(&no_function)?;
+            if *v == Type::Unknown || *v == e { e } else { super::selected_type(&e, v).ok_or_else(&no_function)? }
+        }
+    };
+    if matches!(elem, Type::Array(_)) {
+        return Err(no_array_type(&elem));
+    }
+    Ok(vec![Type::array_of(elem.clone()), elem])
+}
+
 pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
     let err = || no_function(name, args);
     let n = args.len();
@@ -220,16 +237,15 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
             resolved(super::lenient("array_replace", array_replace), vec![a.clone(), elem_of(&a), elem_of(&a)], a)
         }
         "array_position" if n == 2 || n == 3 => {
-            let a = compatible_arr_type(&args[0]).ok_or_else(err)?;
-            let mut t = vec![a.clone(), elem_of(&a)];
+            let mut t = compatible_search(&args[0], &args[1], err)?;
             if n == 3 {
                 t.push(Type::Int4);
             }
             resolved(super::lenient("array_position", array_position), t, Type::Int4)
         }
         "array_positions" if n == 2 => {
-            let a = compatible_arr_type(&args[0]).ok_or_else(err)?;
-            resolved(super::lenient("array_positions", array_positions), vec![a.clone(), elem_of(&a)], Type::array_of(Type::Int4))
+            let t = compatible_search(&args[0], &args[1], err)?;
+            resolved(super::lenient("array_positions", array_positions), t, Type::array_of(Type::Int4))
         }
         "array_to_string" if n == 2 || n == 3 => {
             let a = arr_type(&args[0]).ok_or_else(err)?;
@@ -800,7 +816,15 @@ fn array_position(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
         return Ok(Value::Null);
     }
     searching_multi(&a[0])?;
-    let start = a.get(2).and_then(Value::as_i64).unwrap_or(i64::MIN);
+    // Nothing to find: PostgreSQL returns before it looks at the start.
+    if items(&a[0]).is_empty() || (a[1].is_null() && !items(&a[0]).iter().any(Value::is_null)) {
+        return Ok(Value::Null);
+    }
+    let start = match a.get(2) {
+        None => i64::MIN,
+        Some(Value::Null) => return Err(SqlError::new(code::NULL_VALUE_NOT_ALLOWED, "initial position must not be null")),
+        Some(v) => v.as_i64().unwrap_or(i64::MIN),
+    };
     Ok(subscripted(&a[0]).find(|(i, v)| *i >= start && same(v, &a[1])).map_or(Value::Null, |(i, _)| subscript(i)))
 }
 
