@@ -14,6 +14,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- `UPDATE view SET column = DEFAULT`, also in `ON CONFLICT DO UPDATE`, uses the default of the view's column (#781), as in PostgreSQL: that of its type if it is a domain with one, else NULL. It used the table's. `MERGE` into a view uses the domain's too, where it set NULL.
+- `INSERT INTO view ... ON CONFLICT ON CONSTRAINT name` fails with `42704`, `constraint "name" for table "view" does not exist` (#781), as in PostgreSQL: a view has no constraints. It used the table's.
 - `OPERATOR(schema.op)` finds only the operators of its schema (#788), as in PostgreSQL: `1 OPERATOR(public.+) 1` fails with `42883` and `1 OPERATOR(nosuch.+) 1` with `3F000`; both gave `2`. The operators of an extension are in its schema, so `OPERATOR(pg_catalog.=)` on `citext` compares with case. It also takes a schema before `ANY`, `SOME` and `ALL`, stands before a single operand (`OPERATOR(pg_catalog.-) a`) and binds tighter than `LIKE`. Its errors name the schema and have a position.
 - `AT TIME ZONE` and `timezone()` take a string or an interval as the zone (#788), as in PostgreSQL. `now() AT TIME ZONE 1` fails with `42883`; it gave a timestamp.
 - `FOR UPDATE` / `SHARE OF t` applies the `UPDATE` policies of row-level security only to the first table called `t` (#787), whose rows it locks, as in PostgreSQL. `FROM (a t JOIN b USING (id)) k, c t` left out rows of `c` that the role may read but not update.

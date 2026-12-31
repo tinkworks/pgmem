@@ -1648,7 +1648,7 @@ pub(crate) fn exec_update(
             let events = after_triggers::queued(state);
             let mut lu = u.clone();
             lu.alias = Some(alias.clone());
-            crate::inherit::root_defaults(&mut lu.assignments, root, leaf, &|c| target.base_column(c));
+            crate::inherit::root_defaults(&mut lu.assignments, target, leaf);
             let r = binder.with_policy_root(root, || {
                 routed(state, leaf.oid, || {
                     if target.view.is_none() {

@@ -997,6 +997,9 @@ pub(crate) fn instead_of(
                         })
                         .collect::<SqlResult<_>>()?
                 };
+                if let Some(ir::OnConflict { target: ir::ConflictTarget::Constraint(name), .. }) = &i.on_conflict {
+                    return Err(crate::bind::dml::undefined_constraint(name, &view.name));
+                }
                 let sources: Vec<Row> = match &i.source {
                     ir::InsertSource::DefaultValues => vec![Vec::new()],
                     ir::InsertSource::Values(rows) => {
@@ -1044,24 +1047,30 @@ pub(crate) fn instead_of(
             ir::Statement::Update(u) => {
                 let mut targets = Vec::new();
                 let mut exprs = Vec::new();
+                // By the position in `targets`: what DEFAULT assigns, worked out for each row.
+                let mut defaults = Vec::new();
                 for a in &u.assignments {
                     crate::bind::dml::check_assignment_source(a)?;
+                    let first = targets.len();
                     for c in &a.columns {
                         let slot = table
                             .column_index(&c[0])
                             .ok_or_else(|| SqlError::undefined_column(&format!("\"{}\" of relation \"{}\"", c[0], view.name)))?;
                         targets.push(slot);
                     }
-                    // `SET (a, b) = (x, y)` sets each column; DEFAULT is the view column's
-                    // default, which a view without one has as NULL.
+                    // `SET (a, b) = (x, y)` sets each column; DEFAULT is the default of the view's column.
                     let values = match &a.value {
                         ir::Expr::Row(items) if a.columns.len() > 1 && items.len() == a.columns.len() => items.clone(),
                         v => vec![v.clone()],
                     };
-                    exprs.extend(values.into_iter().map(|e| match e {
-                        ir::Expr::Default => ir::Expr::Literal(ir::Literal::Null),
-                        e => e,
-                    }));
+                    for (at, e) in (first..).zip(values) {
+                        exprs.push(if matches!(e, ir::Expr::Default) {
+                            defaults.push((at, binder.view_default(&table.columns[targets[at]])?));
+                            ir::Expr::Literal(ir::Literal::Null)
+                        } else {
+                            e
+                        });
+                    }
                 }
                 let q = select_from(&u.table, u.alias.as_ref(), exprs, u.selection.clone());
                 let bound = binder.bind_query(&q, &ctx)?;
@@ -1073,9 +1082,12 @@ pub(crate) fn instead_of(
                         for (slot, v) in targets.iter().zip(r[width..].iter()) {
                             new[*slot] = v.clone();
                         }
-                        (Some(old), Some(new))
+                        for (at, default) in &defaults {
+                            new[targets[*at]] = crate::eval::eval(default, &[], &ectx)?;
+                        }
+                        Ok((Some(old), Some(new)))
                     })
-                    .collect()
+                    .collect::<SqlResult<_>>()?
             }
             ir::Statement::Delete(d) => {
                 let q = select_from(&d.table, d.alias.as_ref(), Vec::new(), d.selection.clone());
