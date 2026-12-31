@@ -7,7 +7,7 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **25914 / 25914 records (100.0%)**.
+pgmem passes **25956 / 25956 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
@@ -20,7 +20,7 @@ pgmem passes **25914 / 25914 records (100.0%)**.
 | session | 2187 | 2187 | 100.0% |
 | smoke | 7 | 7 | 100.0% |
 | transactions | 656 | 656 | 100.0% |
-| types | 1804 | 1804 | 100.0% |
+| types | 1846 | 1846 | 100.0% |
 
 ## By file
 
@@ -336,9 +336,9 @@ pgmem passes **25914 / 25914 records (100.0%)**.
 | types/information_schema_domain_calls.slt | 13 | 13 | 100.0% |
 | types/information_schema_domains.slt | 27 | 27 | 100.0% |
 | types/integers.slt | 36 | 36 | 100.0% |
-| types/interval_fields.slt | 18 | 18 | 100.0% |
+| types/interval_fields.slt | 22 | 22 | 100.0% |
 | types/json.slt | 34 | 34 | 100.0% |
-| types/json_returning_domain.slt | 83 | 83 | 100.0% |
+| types/json_returning_domain.slt | 121 | 121 | 100.0% |
 | types/jsonb_order.slt | 22 | 22 | 100.0% |
 | types/modifiers_on_input.slt | 35 | 35 | 100.0% |
 | types/numeric.slt | 27 | 27 | 100.0% |

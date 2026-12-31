@@ -56,12 +56,23 @@ pub fn coerce_assignment(b: &Binder, e: Expr, from: &Type, to: &Type, typmod: i3
     coerce_inner(b, e, from, to, typmod, CoercionContext::Assignment, false)
 }
 
-/// A `DEFAULT` expression of a `JSON_TABLE` column of type `to` (`transformJsonBehavior`). Into a string or bit
-/// string it is assigned: what is too long is an error, which an explicit cast would cut.
+/// A `DEFAULT` expression of an SQL/JSON call that returns `to`, or of a `JSON_TABLE` column of that type
+/// (`transformJsonBehavior`). A `jsonb` one is left as it is, marked: its value is read as JSON when a row needs
+/// it. Any other is cast, but into a string or bit string it is assigned: what is too long is an error, which an
+/// explicit cast would cut.
 pub(super) fn coerce_json_default(b: &Binder, e: Expr, from: &Type, to: &Type, typmod: i32) -> SqlResult<Expr> {
+    // PostgreSQL takes any boolean for a constant one, and that for FALSE unless ON EMPTY or ON ERROR says TRUE
+    // itself: `DEFAULT true` gives `false`. Only to an integer it is cast, unless it is a NULL.
+    if *from == Type::Bool && *to != Type::Bool && (to.base() != Type::Int4 || matches!(e, Expr::Const(Value::Null))) {
+        let json = pgmem_types::Jsonb::from_value(pgmem_types::jsonval::J::Bool(false))?;
+        return Ok(funcs::sqljson::json_default(Expr::Const(Value::Jsonb(json))));
+    }
     // Whether a domain takes a NULL is found when a row needs it.
     if matches!(e, Expr::Const(Value::Null)) {
         return Ok(e);
+    }
+    if *from == Type::Jsonb && *to != Type::Jsonb {
+        return Ok(funcs::sqljson::json_default(e));
     }
     let explicit = !matches!(to.base().category(), 'S' | 'V');
     let context = if explicit { CoercionContext::Explicit } else { CoercionContext::Assignment };
@@ -2054,7 +2065,7 @@ impl Binder<'_> {
         let mut json_described = None;
         let sql_json = matches!(name, "__pgmem_json_value" | "__pgmem_json_query" | "__pgmem_json_exists");
         if sql_json && let Some((_, t)) = bound.get(3) {
-            let oid = t.oid();
+            let (t, oid) = (t.clone(), t.oid());
             let typmod = match f.args.get(3) {
                 Some(ir::Expr::Cast { ty, .. }) => resolve_cast_type(self.catalog, ty)?.1,
                 _ => -1,
@@ -2062,7 +2073,7 @@ impl Binder<'_> {
             // The call checks a domain, under ON ERROR: the typed NULL is not checked here.
             bound[3].0 = Expr::null();
             if name != "__pgmem_json_exists" {
-                json_defaults = funcs::sqljson::take_defaults(&mut bound);
+                json_defaults = self.bind_json_defaults(f, funcs::sqljson::take_defaults(&mut bound), &t, typmod)?;
                 json_described = Some(Described::computed(typmod));
             }
             bound.push((Expr::Const(Value::Oid(oid)), Type::Oid));
@@ -2199,11 +2210,30 @@ impl Binder<'_> {
         }
         Ok((
             match json_defaults {
-                Some(defaults) => Expr::JsonDefaults { call: Box::new(call), defaults: funcs::sqljson::mark_domains(defaults)? },
+                Some(defaults) => Expr::JsonDefaults { call: Box::new(call), defaults },
                 None => call,
             },
             res.ret,
         ))
+    }
+
+    /// The `DEFAULT` expressions of the SQL/JSON call `f`, ON EMPTY's and ON ERROR's, converted to its `RETURNING`
+    /// type `ty`.
+    fn bind_json_defaults(
+        &self,
+        f: &ir::FunctionCall,
+        defaults: Option<[Bound; 2]>,
+        ty: &Type,
+        typmod: i32,
+    ) -> SqlResult<Option<Vec<Expr>>> {
+        let Some(defaults) = defaults else { return Ok(None) };
+        // Each follows the code of its clause, at the end of the arguments.
+        let written = f.args.iter().rev().step_by(2).take(2).rev();
+        let converted = defaults.into_iter().zip(written).map(|((e, from), arg)| {
+            coerce_json_default(self, e, &from, ty, typmod)
+                .map_err(|e| if e.code == code::CANNOT_COERCE { super::at_expr(e, arg) } else { e })
+        });
+        funcs::sqljson::mark_domains(converted.collect::<SqlResult<_>>()?).map(Some)
     }
 
     /// Notes the parameters among the arguments of `f` that its `targets` leave without a type.

@@ -206,6 +206,13 @@ struct Behavior {
     default: Option<String>,
 }
 
+impl Behavior {
+    /// Its `DEFAULT` expression; `NULL` for a clause without one.
+    fn default_expr(&self) -> String {
+        self.default.as_ref().map_or_else(|| "NULL".to_owned(), |e| format!("({e})"))
+    }
+}
+
 #[derive(Default, Clone)]
 struct Call {
     context: String,
@@ -474,13 +481,10 @@ impl Call {
         format!("jsonb_build_object({})", args.join(", "))
     }
 
-    fn behavior_args(b: &Behavior, default_code: i32, ty: &str) -> String {
+    /// The code of a clause and its `DEFAULT` expression, which the binder converts to the `RETURNING` type.
+    fn behavior_args(b: &Behavior, default_code: i32) -> String {
         let code = b.code.unwrap_or(default_code);
-        let default = match &b.default {
-            Some(e) => format!("CAST(({e}) AS {ty})"),
-            None => format!("CAST(NULL AS {ty})"),
-        };
-        format!("{code}, {default}")
+        format!("{code}, {}", b.default_expr())
     }
 
     fn render(&self, name: &str) -> Option<String> {
@@ -492,8 +496,8 @@ impl Call {
                 let ty = self.returning.clone().unwrap_or_else(|| "text".into());
                 format!(
                     "__pgmem_json_value(({ctx}), ({path}), {vars}, CAST(NULL AS {ty}), {}, {})",
-                    Self::behavior_args(&self.on_empty, ON_NULL, &ty),
-                    Self::behavior_args(&self.on_error, ON_NULL, &ty)
+                    Self::behavior_args(&self.on_empty, ON_NULL),
+                    Self::behavior_args(&self.on_error, ON_NULL)
                 )
             }
             "json_query" => {
@@ -502,8 +506,8 @@ impl Call {
                     "__pgmem_json_query(({ctx}), ({path}), {vars}, CAST(NULL AS {ty}), {}, {}, {}, {})",
                     self.wrapper,
                     self.omit_quotes,
-                    Self::behavior_args(&self.on_empty, ON_NULL, &ty),
-                    Self::behavior_args(&self.on_error, ON_NULL, &ty)
+                    Self::behavior_args(&self.on_empty, ON_NULL),
+                    Self::behavior_args(&self.on_error, ON_NULL)
                 )
             }
             _ => {
@@ -549,8 +553,7 @@ impl Call {
                         ));
                         if on_empty.default.is_some() || on_error.default.is_some() {
                             spec.push_str(&format!(",\"d\":{}", defaults.len()));
-                            let expr = |b: &Behavior| b.default.as_ref().map_or_else(|| "NULL".to_owned(), |e| format!("({e})"));
-                            defaults.push(format!("{}, {}, {}", defs.len() - 1, expr(on_empty), expr(on_error)));
+                            defaults.push(format!("{}, {}, {}", defs.len() - 1, on_empty.default_expr(), on_error.default_expr()));
                         }
                         spec.push('}');
                     }

@@ -779,20 +779,18 @@ impl Interval {
 /// [`parse_interval`] for a type with these fields: they say what a number without a unit counts.
 pub fn parse_interval_fields(input: &str, fields: IntervalRange) -> SqlResult<Interval> {
     let err = || SqlError::new(code::INVALID_DATETIME_FORMAT, format!("invalid input syntax for type interval: \"{input}\""));
-    let mut s = input.trim().to_ascii_lowercase();
-    if s.is_empty() {
-        return Err(err());
-    }
-    match s.as_str() {
-        "infinity" | "+infinity" => return Ok(Interval::INFINITY),
-        "-infinity" => return Ok(Interval::NEG_INFINITY),
-        _ => {}
-    }
+    let s = input.trim().to_ascii_lowercase();
     if let Some(rest) = s.strip_prefix('p') {
         return parse_iso_interval(rest).ok_or_else(err);
     }
-    if let Some(rest) = s.strip_prefix('@') {
-        s = rest.trim().to_owned();
+    // `ParseDateTime` skips any other punctuation, such as the quotes of a JSON string and the `@` of the verbose style.
+    let skipped = |c: char| c.is_ascii_punctuation() && !matches!(c, '+' | '-' | '.' | ':' | '/');
+    let mut s = s.replace(skipped, " ").trim().to_owned();
+    match s.as_str() {
+        "" => return Err(err()),
+        "infinity" | "+infinity" => return Ok(Interval::INFINITY),
+        "-infinity" => return Ok(Interval::NEG_INFINITY),
+        _ => {}
     }
     let mut ago = false;
     if let Some(rest) = s.strip_suffix("ago") {
@@ -1054,6 +1052,8 @@ mod tests {
             ("P1Y2M3DT4H5M6S", "1 year 2 mons 3 days 04:05:06"),
             ("0 seconds", "00:00:00"),
             ("7 days", "7 days"),
+            ("\"1 day, 02:00\"", "1 day 02:00:00"),
+            ("\"infinity\"", "infinity"),
         ];
         for (input, want) in cases {
             let iv = parse_interval(input).unwrap_or_else(|e| panic!("{input}: {e}"));
