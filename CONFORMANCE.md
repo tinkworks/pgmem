@@ -187,6 +187,7 @@ pgmem passes **25100 / 25100 records (100.0%)**.
 | dml/orm_patterns.slt | 29 | 29 | 100.0% |
 | dml/partition_leaf_layout.slt | 25 | 25 | 100.0% |
 | dml/partition_on_conflict.slt | 15 | 15 | 100.0% |
+| dml/partition_on_conflict_move.slt | 28 | 28 | 100.0% |
 | dml/partition_only.slt | 33 | 33 | 100.0% |
 | dml/partition_row_movement.slt | 42 | 42 | 100.0% |
 | dml/partition_views.slt | 102 | 102 | 100.0% |

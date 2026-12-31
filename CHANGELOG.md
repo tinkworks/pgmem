@@ -15,6 +15,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 ### Fixed
 
 - `INSERT`, `UPDATE`, `DELETE` and `MERGE` through a `security_invoker` view need the caller's privileges on what the view reads (#780), as in PostgreSQL: the same privilege on the columns written, and `SELECT` on every column the view uses when the statement reads the view. They checked the view's privileges only; now they fail with `42501`.
+- `INSERT ... ON CONFLICT DO UPDATE` that changes the partition key so that the row belongs in another partition fails with `0A000`, `invalid ON UPDATE specification` (#779), as in PostgreSQL. It stored the row in the partition of the old one, where partition pruning could miss it.
 - `ARRAY[...]` of arrays whose lower bound is not 1 stacks them (#776), as in PostgreSQL: `ARRAY['[0:1]={1,2}'::int[]]` is `[1:1][0:1]={{1,2}}`. It was `{"[0:1]={1,2}"}`, and failed with an internal error in the binary format. Arrays of different lengths or lower bounds fail with `2202E`.
 - A view or materialized view keeps the conversions its casts had when it was made (#773), as in PostgreSQL. It used a cast that `CREATE CAST` made later, and lost one that `DROP CAST` removed. `CREATE OR REPLACE VIEW` takes the casts of that moment.
 - `UPDATE ONLY` and `DELETE FROM ONLY` on a partitioned table change no rows (#778), as in PostgreSQL: the table itself stores none. They changed the rows of its partitions.

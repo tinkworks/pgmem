@@ -698,6 +698,12 @@ pub(crate) fn constraint_error(table: &TableDef, row: &Row) -> SqlError {
     .with_table(table.name.clone())
 }
 
+/// `ON CONFLICT DO UPDATE` gave the row a partition key of another partition.
+pub(crate) fn on_conflict_move_error() -> SqlError {
+    SqlError::new(code::FEATURE_NOT_SUPPORTED, "invalid ON UPDATE specification")
+        .with_detail("The result tuple would appear in a different partition than the original tuple.")
+}
+
 /// The rows of a partitioned table, read from its leaves in its layout: (leaf, row id, row).
 pub(crate) fn scan(txn: &Txn, table: pgmem_catalog::Oid) -> Option<Vec<(pgmem_catalog::Oid, RowId, Row)>> {
     let catalog = txn.catalog();
