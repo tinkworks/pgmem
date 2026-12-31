@@ -741,6 +741,33 @@ impl Binder<'_> {
         Ok((bound, self.last_collation.get()))
     }
 
+    /// `type 'value'`. An error in the value is about [`ErrorRef::Literal`].
+    fn bind_typed_string(&self, ty: &ir::TypeName, value: &str) -> SqlResult<Bound> {
+        let (t, typmod) = resolve_type_name(self.catalog, ty)?;
+        if t.is_domain() {
+            // As `'...'::domain`: the domain's constraints are checked when the statement runs.
+            let text = Expr::Const(Value::Text(value.to_owned()));
+            let e = coerce_inner(self, text, &Type::Unknown, &t, typmod, CoercionContext::Explicit, true)?;
+            self.described.set(Described::computed(typmod));
+            return Ok((e, t));
+        }
+        self.described.set(Described::computed(typmod));
+        if resolved_at_run_time(&t) {
+            check_reg_constant(self, self.constant_text(value, &t), &t)?;
+            let e = Expr::Cast {
+                expr: Box::new(Expr::Const(Value::Text(self.constant_text(value, &t).to_owned()))),
+                to: t.clone(),
+                typmod: -1,
+                explicit: true,
+                total: false,
+            };
+            return Ok((e, t));
+        }
+        let v = crate::cast::decode(self.constant_text(value, &t), &t, typmod).map_err(|e| e.about(ErrorRef::Literal(value.to_owned())))?;
+        let v = cast_value(v, &t, typmod)?;
+        Ok((Expr::Const(v), t))
+    }
+
     fn bind_node(&self, e: &ir::Expr, ctx: &Ctx) -> SqlResult<Bound> {
         pgmem_types::stack::check()?;
         if matches!(e, ir::Expr::Subquery(_) | ir::Expr::Exists { .. } | ir::Expr::InSubquery { .. } | ir::Expr::ArraySubquery(_)) {
@@ -767,32 +794,10 @@ impl Binder<'_> {
                 self.note_param(idx);
                 Ok((Expr::Param(idx), self.param_type(idx)))
             }
-            ir::Expr::TypedString { ty, value } => {
-                let (t, typmod) = resolve_type_name(self.catalog, ty)?;
-                if t.is_domain() {
-                    // As `'...'::domain`: the domain's constraints are checked when the statement runs.
-                    let text = Expr::Const(Value::Text(value.clone()));
-                    let e = coerce_inner(self, text, &Type::Unknown, &t, typmod, CoercionContext::Explicit, true)?;
-                    self.described.set(Described::computed(typmod));
-                    return Ok((e, t));
-                }
-                self.described.set(Described::computed(typmod));
-                if resolved_at_run_time(&t) {
-                    check_reg_constant(self, self.constant_text(value, &t), &t)?;
-                    let e = Expr::Cast {
-                        expr: Box::new(Expr::Const(Value::Text(self.constant_text(value, &t).to_owned()))),
-                        to: t.clone(),
-                        typmod: -1,
-                        explicit: true,
-                        total: false,
-                    };
-                    return Ok((e, t));
-                }
-                let v = crate::cast::decode(self.constant_text(value, &t), &t, typmod)
-                    .map_err(|e| e.about(ErrorRef::Literal(value.clone())))?;
-                let v = cast_value(v, &t, typmod)?;
-                Ok((Expr::Const(v), t))
-            }
+            ir::Expr::TypedString { ty, value } => self.bind_typed_string(ty, value).map_err(|err| match err.subject() {
+                Some(ErrorRef::Literal(_)) => err.about_instead(ErrorRef::Part("literal", pgmem_types::node_hash(e))),
+                _ => err,
+            }),
             ir::Expr::Unary { op, expr } => {
                 let (inner, t) = self.bind_expr(expr, ctx)?;
                 let name = op.name();

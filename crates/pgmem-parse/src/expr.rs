@@ -100,10 +100,12 @@ fn lower_expr_node(e: sq::Expr) -> SqlResult<Expr> {
                 note_ref(ErrorRef::Literal(s), v.span.start);
             }
             let at = v.span.start;
-            lower_value(v.value).map_err(|e| match crate::position_in_parsed(at) {
+            let out = lower_value(v.value).map_err(|e| match crate::position_in_parsed(at) {
                 Some(p) if e.code == pgmem_types::code::SYNTAX_ERROR && e.position().is_none() => e.with_position(p),
                 _ => e,
-            })?
+            })?;
+            note_typed_literal(&out, at);
+            out
         }
         E::Nested(inner) => lower_expr(*inner)?,
         E::IsNull(x) => Expr::IsNull { expr: b(lower_expr(*x)?), negated: false },
@@ -300,13 +302,19 @@ fn lower_expr_node(e: sq::Expr) -> SqlResult<Expr> {
             let ty = lower_type(&ts.data_type)?;
             match string_value(&ts.value.value) {
                 Some(value) => {
-                    note_ref(ErrorRef::Literal(value.clone()), ts.value.span.start);
-                    Expr::TypedString { ty, value }
+                    let out = Expr::TypedString { ty, value };
+                    note_typed_literal(&out, ts.value.span.start);
+                    out
                 }
                 None => return Err(SqlError::syntax("typed literal must be a string")),
             }
         }
-        E::Interval(iv) => lower_interval(iv)?,
+        E::Interval(iv) => {
+            let at = expr_start(&iv.value);
+            let out = lower_interval(iv)?;
+            note_typed_literal(&out, at);
+            out
+        }
         E::Function(f) => lower_function(f)?,
         E::Case { operand, conditions, else_result, .. } => Expr::Case {
             operand: operand.map(|o| lower_expr(*o)).transpose()?.map(Box::new),
@@ -401,6 +409,14 @@ fn lower_identifier(i: &sq::Ident) -> Expr {
         }
     }
     Expr::Column(vec![ident(i)])
+}
+
+/// Records where the string of a typed literal (`numeric '1'`, `interval '1' day`, `B'1'`) starts. Not as an
+/// [`ErrorRef::Literal`]: a literal without a type may have the same text.
+fn note_typed_literal(e: &Expr, at: sqlparser::tokenizer::Location) {
+    if matches!(e, Expr::TypedString { .. }) {
+        crate::note_part("literal", e, Some(at));
+    }
 }
 
 fn string_value(v: &sq::Value) -> Option<String> {
