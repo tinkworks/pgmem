@@ -916,6 +916,14 @@ fn a_using_column_from_a_case_on_a_subquery_s_constant_is_still_the_key() {
         ("SELECT CASE WHEN 1 = 1 OR 2 = 2 THEN k ELSE other END AS k FROM q GROUP BY 1 = 1, k, other", true),
         ("SELECT CASE 1 WHEN 1 THEN k ELSE other END AS k FROM q GROUP BY 1 = 1, k, other", true),
         ("SELECT (SELECT CASE WHEN 1 = 1 THEN q.k ELSE q.other END) AS k FROM q GROUP BY 1 = 1, k, other", true),
+        // A NULL is no item that is a NULL of another type (#757).
+        ("SELECT COALESCE(NULL, k) AS k FROM q GROUP BY NULL::int, k", true),
+        ("SELECT CASE WHEN NULL THEN other ELSE k END AS k FROM q GROUP BY NULL::int, k, other", true),
+        // `COLLATE` over an item that folding leaves out (#757).
+        (
+            "SELECT CASE WHEN true THEN k ELSE CASE WHEN b THEN k ELSE other END END COLLATE \"C\" AS k FROM (SELECT true AS b, k, other FROM q) s GROUP BY k, CASE WHEN s.b THEN s.k ELSE s.other END",
+            true,
+        ),
         // PostgreSQL finds another length.
         ("SELECT CASE WHEN s.b THEN other ELSE k END AS k FROM (SELECT true AS b, k, other FROM q) s", false),
         // It finds none: no constant, the side of an outer join that may have no row, a subquery it doesn't pull up.
@@ -955,6 +963,12 @@ fn a_using_column_from_a_case_on_a_subquery_s_constant_is_still_the_key() {
         ("SELECT CASE WHEN 1 = 1 THEN k ELSE other END AS k, 1 = 1 AS c FROM q GROUP BY 2, k, other", false),
         ("SELECT CASE WHEN 1 = 1 THEN k ELSE other END AS k, 1 = 1 AS c FROM q GROUP BY c, k, other", false),
         ("SELECT COALESCE(NULL::varchar, k) AS k FROM q GROUP BY NULL::varchar, k", false),
+        ("SELECT COALESCE(NULL, k) AS k FROM q GROUP BY NULL::varchar, k", false),
+        ("SELECT CASE WHEN NULL THEN other ELSE k END AS k FROM q GROUP BY NULL::bool, k, other", false),
+        (
+            "SELECT CASE WHEN true THEN CASE WHEN b THEN k ELSE other END ELSE k END COLLATE \"C\" AS k FROM (SELECT true AS b, k, other FROM q) s GROUP BY k, CASE WHEN s.b THEN s.k ELSE s.other END",
+            false,
+        ),
         (
             "SELECT CASE WHEN b THEN k ELSE other END COLLATE \"C\" AS k FROM (SELECT true AS b, k, other FROM q) s GROUP BY CASE WHEN s.b THEN s.k ELSE s.other END",
             false,

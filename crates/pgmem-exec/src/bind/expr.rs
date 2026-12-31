@@ -2002,7 +2002,10 @@ impl Binder<'_> {
                     bound.into_iter().map(|(e, et)| coerce(self, e, &et, &t, CoercionContext::Implicit)).collect::<SqlResult<Vec<_>>>()?;
                 let parts = types.iter().zip(parts);
                 self.described.set(match name {
-                    "coalesce" => Described::simplified(&t, parts, |i| self.argument_left(&args[i], ctx)),
+                    "coalesce" => Described::simplified(&t, parts, |i| {
+                        let ty = if types[i] == Type::Unknown { &t } else { &types[i] };
+                        self.argument_left(&args[i], ty, ctx)
+                    }),
                     _ => Described::common(&t, parts),
                 });
                 let e = match name {

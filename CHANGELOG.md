@@ -14,6 +14,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- `CREATE TABLE AS` stores the length of a `CASE` or `COALESCE` in two more queries with `GROUP BY` (#757), as PostgreSQL 18 does. A NULL is no longer taken for a `GROUP BY` item that is a NULL of another type (`COALESCE(NULL, k) ... GROUP BY NULL::int, k`), and `COLLATE` drops the length only if the `GROUP BY` item is what is left of its operand. `GROUP BY k` over `JOIN ... USING (k)` with the new table failed with `42803`.
 - `INSERT ... ON CONFLICT DO UPDATE` that changes the partition key so that the row belongs in another partition fails with `0A000`, `invalid ON UPDATE specification` (#779), as in PostgreSQL. It stored the row in the partition of the old one, where partition pruning could miss it.
 - `ARRAY[...]` of arrays whose lower bound is not 1 stacks them (#776), as in PostgreSQL: `ARRAY['[0:1]={1,2}'::int[]]` is `[1:1][0:1]={{1,2}}`. It was `{"[0:1]={1,2}"}`, and failed with an internal error in the binary format. Arrays of different lengths or lower bounds fail with `2202E`.
 - A view or materialized view keeps the conversions its casts had when it was made (#773), as in PostgreSQL. It used a cast that `CREATE CAST` made later, and lost one that `DROP CAST` removed. `CREATE OR REPLACE VIEW` takes the casts of that moment.
