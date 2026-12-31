@@ -1674,8 +1674,10 @@ pub(super) fn returned_value(v: Value, ty: &Type) -> SqlResult<Value> {
     }
 }
 
-/// Whether `value` converts to `to` only by a cast of the hstore extension, which an assignment can't use:
-/// `hstore` to `json` or `jsonb`, an array to `hstore`, or arrays of these.
+/// Whether `value` converts to `to` only by a cast that is explicit only (`castcontext` `e`, built in or of the
+/// hstore extension), which an assignment can't use, or is an array of such values. Also yes where PostgreSQL
+/// has no cast but `cast_value_ctx` converts: `smallint` to `boolean` or `bit`, `varbit` to an integer. A
+/// `"char"` needs no arm: it is held as text.
 fn explicit_only(value: &Value, to: &Type) -> bool {
     let to = &to.base();
     match (value, to) {
@@ -1686,6 +1688,9 @@ fn explicit_only(value: &Value, to: &Type) -> bool {
         // An element that is itself an array, of a domain over an array.
         (Value::ArrayElement(array), to) => explicit_only(array, to),
         (Value::HStore(_), Type::Json | Type::Jsonb) | (Value::Array(_) | Value::BoundedArray(..), Type::HStore) => true,
+        (Value::Int2(_) | Value::Int4(_) | Value::Int8(_), Type::Bool | Type::Bit) | (Value::Bool(_), Type::Int4) => true,
+        (Value::Bit(_), Type::Int4 | Type::Int8) | (Value::Range(_), Type::Multirange(_)) => true,
+        (Value::Jsonb(_), Type::Bool | Type::Int2 | Type::Int4 | Type::Int8 | Type::Float4 | Type::Float8 | Type::Numeric) => true,
         _ => false,
     }
 }

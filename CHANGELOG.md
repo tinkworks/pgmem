@@ -14,6 +14,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- PL/pgSQL no longer uses a cast that is explicit only for an assignment, `INTO`, `RETURN` or `RETURN NEXT` (#803): it converts the value's text, as PostgreSQL does. `b := 5` for a `boolean` and `RETURN true` from a function that returns `integer` fail with `22P02`; they gave `true` and `1`. The same goes for integers and `bit`, a `jsonb` scalar and a number or `boolean`, a range and its multirange, and arrays of these.
 - A row of a typed table (`CREATE TABLE o OF ct`) converts to its type (#769), as in PostgreSQL: `v::ct`, an argument, an assignment, `ALTER COLUMN ... TYPE ct`. It failed with `42846`. `COALESCE`, `CASE`, `ARRAY[...]` and `UNION` of a partition's or child's row and its parent's have the parent's type; they failed with `42804`. A SQL function can return a child's row as its parent's. A child's row no longer converts to a domain over the parent's type, nor an array of a domain over the child's type to an array of the parent's (`42846`).
 - `ON CONFLICT (k)` infers a unique index whose predicate is constant true, such as `WHERE true` (#674), as in PostgreSQL. It failed with `42P10`.
 - An `UPDATE` of a partitioned table reports a row that cannot move to another partition before an error in a later row (#674), as in PostgreSQL. It reported the later row's.
