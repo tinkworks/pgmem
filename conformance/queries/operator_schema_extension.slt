@@ -144,3 +144,110 @@ CHECK (((c)::text = ANY ((ARRAY['AB'::s3.citext])::text[])))
 statement error 23514 new row for relation "checked" violates check constraint "checked_c_check"
 INSERT INTO checked VALUES ('ab')
 
+# A stored expression takes the operators of the extension only, for the operands it has them for (#845).
+statement ok
+CREATE TABLE stored (g int, x text, c s3.citext)
+
+statement ok
+INSERT INTO stored VALUES (1, 'x', 'Ab')
+
+statement error 42883 operator does not exist: integer s3.> integer
+CREATE VIEW refused AS SELECT g OPERATOR(s3.>) 1 FROM stored
+
+statement error 42883 operator does not exist: text s3.= s3.citext
+CREATE VIEW refused AS SELECT x OPERATOR(s3.=) c FROM stored
+
+statement error 42883 operator does not exist: integer s3.= integer
+CREATE VIEW refused AS SELECT g OPERATOR(s3.=) ANY (ARRAY[1]) FROM stored
+
+statement error 42883 operator does not exist: text s3.~~ text
+CREATE VIEW refused AS SELECT x OPERATOR(s3.~~) ANY (SELECT x FROM stored) FROM stored
+
+statement error 42883 operator does not exist: integer s3.= integer
+CREATE VIEW refused AS SELECT (c, g) OPERATOR(s3.=) (c, 1) FROM stored
+
+statement error 42883 operator does not exist: s1.- integer
+CREATE VIEW refused AS SELECT OPERATOR(s1.-) g FROM stored
+
+statement error 42883 operator does not exist: integer s3.> integer
+CREATE MATERIALIZED VIEW refused AS SELECT g OPERATOR(s3.>) 1 FROM stored
+
+statement error 42883 operator does not exist: integer s3.> integer
+CREATE TABLE refused AS SELECT g OPERATOR(s3.>) 1 FROM stored
+
+statement error 42883 operator does not exist: integer s3.> integer
+CREATE TABLE refused (g int CHECK (g OPERATOR(s3.>) 1))
+
+statement error 42883 operator does not exist: integer s3.> integer
+CREATE TABLE refused (g int, b bool DEFAULT 1 OPERATOR(s3.>) 1)
+
+statement error 42883 operator does not exist: integer s3.> integer
+CREATE TABLE refused (g int, b bool GENERATED ALWAYS AS (g OPERATOR(s3.>) 1) STORED)
+
+statement error 42883 operator does not exist: integer s3.> integer
+ALTER TABLE stored ADD CONSTRAINT refused CHECK (g OPERATOR(s3.>) 1)
+
+statement error 42883 operator does not exist: integer s3.> integer
+ALTER TABLE stored ADD COLUMN refused int CHECK (refused OPERATOR(s3.>) 1)
+
+statement error 42883 operator does not exist: integer s3.> integer
+ALTER TABLE stored ADD COLUMN refused bool DEFAULT 1 OPERATOR(s3.>) 1
+
+statement error 42883 operator does not exist: integer s3.> integer
+CREATE INDEX refused ON stored ((g OPERATOR(s3.>) 1))
+
+statement error 42883 operator does not exist: integer s3.> integer
+CREATE INDEX refused ON stored (g) WHERE g OPERATOR(s3.>) 1
+
+statement error 42883 operator does not exist: integer s3.> integer
+CREATE DOMAIN refused AS int CHECK (VALUE OPERATOR(s3.>) 1)
+
+statement error 42883 operator does not exist: integer s3.> integer
+CREATE POLICY refused ON stored USING (g OPERATOR(s3.>) 1)
+
+statement error 42883 operator does not exist: integer s3.> integer
+CREATE FUNCTION refused(int) RETURNS bool LANGUAGE sql RETURN $1 OPERATOR(s3.>) 1
+
+# Two extensions in one schema: each operator stays that of its own when one of them moves.
+statement ok
+CREATE TABLE both_kinds (c s3.citext CHECK (c OPERATOR(s3.<>) 'no'), h s1.hstore)
+
+statement ok
+INSERT INTO both_kinds VALUES ('Ab', 'a=>1')
+
+statement ok
+ALTER EXTENSION citext SET SCHEMA s1
+
+statement ok
+CREATE VIEW moved AS SELECT c OPERATOR(s1.=) 'AB' AS a, h OPERATOR(s1.=) h AS b, h OPERATOR(s1.->) 'a' AS c, (c, c) OPERATOR(s1.<=) ('AB', 'AC') AS d FROM both_kinds
+
+statement ok
+CREATE SCHEMA s2
+
+statement ok
+ALTER EXTENSION hstore SET SCHEMA s2
+
+query
+SELECT * FROM moved
+----
+a:bool | b:bool | c:text | d:bool
+t | t | 1 | t
+
+statement error 23514 new row for relation "both_kinds" violates check constraint "both_kinds_c_check"
+INSERT INTO both_kinds VALUES ('NO')
+
+# Storing an operator takes the right to its schema, reading what is stored doesn't.
+statement ok
+CREATE ROLE op_user; CREATE SCHEMA op_own AUTHORIZATION op_user; GRANT USAGE ON SCHEMA public TO op_user; GRANT SELECT ON stored, moved TO op_user; SET ROLE op_user
+
+query
+SELECT a FROM moved
+----
+a:bool
+t
+
+statement error 42501 permission denied for schema s1
+CREATE VIEW op_own.refused AS SELECT c OPERATOR(s1.=) c FROM stored
+
+statement ok
+RESET ROLE; DROP SCHEMA op_own; REVOKE ALL ON SCHEMA public FROM op_user; REVOKE ALL ON stored, moved FROM op_user; DROP ROLE op_user

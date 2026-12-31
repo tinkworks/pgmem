@@ -3,7 +3,7 @@
 //! and those of the installed extensions, each in the schema of its extension.
 
 use super::Binder;
-use crate::extensions::{operator_in_schema, provides_named_operator};
+use crate::extensions::{extensions_with_operator, operator_from};
 use crate::funcs::{self, Resolved, trgm};
 use pgmem_catalog::PG_CATALOG;
 use pgmem_ir::{OperatorName, UnaryOp};
@@ -37,10 +37,13 @@ impl Binder<'_> {
     /// for an operator of the schema that `op` names.
     pub(super) fn operand_types(&self, op: &OperatorName, l: &Type, r: &Type) -> SqlResult<(Type, Type)> {
         let missing = || funcs::no_operator(&op.written(), Some(l), r);
+        if !op.extensions.is_empty() {
+            return operator_from(self.catalog, |e| op.extensions.contains(&e.name), op, l, r).ok_or_else(missing);
+        }
         match self.operator_schema(op)?.as_deref() {
             None => Ok((l.clone(), r.clone())),
             Some(PG_CATALOG) => builtin_operands(op, l, r).ok_or_else(missing),
-            Some(schema) => operator_in_schema(self.catalog, schema, op, l, r).ok_or_else(missing),
+            Some(schema) => operator_from(self.catalog, |e| e.schema == schema, op, l, r).ok_or_else(missing),
         }
     }
 
@@ -65,7 +68,7 @@ impl Binder<'_> {
         let UnaryOp::Named(name) = op else { return funcs::resolve_unary(op.name(), t) };
         let missing = || funcs::no_operator(&name.written(), None, t);
         // pgmem has no prefix operator of an extension.
-        if self.operator_schema(name)?.is_some_and(|s| s != PG_CATALOG) {
+        if !name.extensions.is_empty() || self.operator_schema(name)?.is_some_and(|s| s != PG_CATALOG) {
             return Err(missing());
         }
         funcs::resolve_unary(name, t).map_err(|e| match e.code {
@@ -95,12 +98,14 @@ pub(crate) fn builtin_operands(op: &str, l: &Type, r: &Type) -> Option<(Type, Ty
     Some((own(l, lb.clone(), &rb)?, own(r, rb, &lb)?))
 }
 
-/// Without the schema of an extension: a stored expression finds the extension's operator by the types of its
-/// operands, wherever the extension is moved.
+/// Notes the extensions of an operator that names their schema: a stored expression keeps their operator
+/// wherever they are moved, and whoever reads it needs no right to the schema. Without that right the name stays
+/// as it is, which the binder refuses.
 pub(crate) fn canonicalize_operator(catalog: &pgmem_catalog::Catalog, op: &mut OperatorName) {
     if let [schema] = op.qualifier.as_slice()
-        && provides_named_operator(catalog, schema, op)
+        && op.extensions.is_empty()
+        && !pgmem_types::context::search_path().no_usage.contains(schema)
     {
-        op.qualifier.clear();
+        op.extensions = extensions_with_operator(catalog, schema, op);
     }
 }

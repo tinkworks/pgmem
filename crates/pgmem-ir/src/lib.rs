@@ -1033,6 +1033,9 @@ impl TypeName {
 pub struct OperatorName {
     /// The parts before the name: none, a schema, or more than PostgreSQL takes.
     pub qualifier: Vec<String>,
+    /// In a stored expression that names an extension's schema: the extensions that had the operator there.
+    /// It is one of theirs, wherever they are moved.
+    pub extensions: Vec<String>,
     name: String,
 }
 
@@ -1040,13 +1043,13 @@ impl OperatorName {
     /// `parts` with the operator last.
     pub fn qualified(mut parts: Vec<String>) -> OperatorName {
         let name = parts.pop().unwrap_or_default();
-        OperatorName { qualifier: parts, name }
+        OperatorName { qualifier: parts, extensions: Vec::new(), name }
     }
 
-    /// The operator `name` of the same schema.
+    /// The operator `name` of the same schema or extensions.
     #[must_use]
     pub fn sibling(&self, name: &str) -> OperatorName {
-        OperatorName { qualifier: self.qualifier.clone(), name: name.to_owned() }
+        OperatorName { name: name.to_owned(), ..self.clone() }
     }
 
     /// The name without a schema.
@@ -1096,7 +1099,7 @@ impl PartialEq<&str> for OperatorName {
 
 impl From<&str> for OperatorName {
     fn from(name: &str) -> OperatorName {
-        OperatorName { qualifier: Vec::new(), name: name.to_owned() }
+        OperatorName { qualifier: Vec::new(), extensions: Vec::new(), name: name.to_owned() }
     }
 }
 
