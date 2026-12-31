@@ -23,6 +23,7 @@ pub(crate) mod select;
 pub(crate) mod sublink;
 mod view_row;
 
+pub(crate) use ddl::bind_new_type;
 pub(crate) use ddl::stored_column_types;
 pub use ddl::{bind_alter_table, bind_create_index, bind_create_sequence, bind_create_table, bind_create_view};
 pub(crate) use dml::returning_aliases;
