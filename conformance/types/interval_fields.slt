@@ -92,3 +92,19 @@ SELECT * FROM json_populate_record(null::ivj, '{"a": "1", "b": "1:2", "c": ["1"]
 ----
 a:interval | b:interval | c:_interval | d:interval
 1 day | 00:01:02 | {"1 day"} | 1 day
+
+# Punctuation that means nothing in an interval is skipped, such as the quotes of a JSON string.
+query
+SELECT '"1 day"'::interval, '1 day, 02:03'::interval, '(-1 hour)'::interval, '"infinity"'::interval, '"@ 1 day ago"'::interval
+----
+interval:interval | interval:interval | interval:interval | interval:interval | interval:interval
+1 day | 1 day 02:03:00 | -01:00:00 | infinity | -1 days
+
+statement error 22007 invalid input syntax for type interval: """"
+SELECT '""'::interval
+
+statement error 22007 invalid input syntax for type interval: "@"
+SELECT '@'::interval
+
+statement error 22007 invalid input syntax for type interval: ""P1D""
+SELECT '"P1D"'::interval
