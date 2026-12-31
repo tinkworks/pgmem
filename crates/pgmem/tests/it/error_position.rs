@@ -109,6 +109,33 @@ fn invalid_literal_position() {
 }
 
 #[test]
+fn typed_literal_positions() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE DOMAIN small AS int").expect("create");
+    at(&mut c, "SELECT numeric 'abc'", "22P02", Some(16));
+    at(&mut c, "SELECT date 'nope'", "22007", Some(13));
+    at(&mut c, "SELECT small 'abc'", "22P02", Some(14));
+    at(&mut c, "SELECT regclass 'nope'", "42P01", Some(17));
+    at(&mut c, "SELECT interval 'x'", "22007", Some(17));
+    at(&mut c, "SELECT interval 'x' day", "22007", Some(17));
+    at(&mut c, "SELECT interval(2) 'x'", "22007", Some(20));
+    at(&mut c, "SELECT B'12'", "22P02", Some(8));
+    at(&mut c, "SELECT 1, X'zz'", "22P02", Some(11));
+    let long = "x".repeat(300);
+    at(&mut c, &format!("SELECT '{long}', numeric '{long}'"), "22P02", Some(320));
+}
+
+#[test]
+fn typed_literal_positions_tell_equal_texts_apart() {
+    let (_db, mut c) = setup();
+    at(&mut c, "SELECT 'abc', numeric 'abc'", "22P02", Some(23));
+    at(&mut c, "SELECT text 'abc', numeric 'abc'", "22P02", Some(28));
+    at(&mut c, "SELECT numeric 'abc', numeric 'abc'", "22P02", Some(16));
+    at(&mut c, "SELECT text 'abc', 'abc'::int", "22P02", Some(20));
+    at(&mut c, "SELECT interval '1 day', '1 day'::int", "22P02", Some(26));
+}
+
+#[test]
 fn extended_protocol_parse_errors_carry_positions() {
     let (_db, mut c) = setup();
     assert_eq!(extended(&mut c, "SELEC 1", "42601"), Some(1));
