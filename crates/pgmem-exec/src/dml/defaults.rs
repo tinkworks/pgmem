@@ -58,7 +58,7 @@ fn check(rules: &RowRules, slot: usize, ctx: &EvalCtx) -> SqlResult<()> {
 }
 
 /// Evaluates the parts of `e` the planner folds.
-fn check_constant(e: &Expr, ctx: &EvalCtx) -> SqlResult<()> {
+pub(crate) fn check_constant(e: &Expr, ctx: &EvalCtx) -> SqlResult<()> {
     match e {
         Expr::Const(_) => Ok(()),
         _ if is_constant(e) => eval(e, &[], ctx).map(drop),
