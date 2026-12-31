@@ -1,117 +1,117 @@
-amcheck	1.0	t
-amcheck	1.1	t
-amcheck	1.2	t
-amcheck	1.3	t
-amcheck	1.4	t
-amcheck	1.5	t
-autoinc	1.0	t
-bloom	1.0	t
-btree_gin	1.0	t
-btree_gin	1.1	t
-btree_gin	1.2	t
-btree_gin	1.3	t
-btree_gist	1.2	t
-btree_gist	1.3	t
-btree_gist	1.4	t
-btree_gist	1.5	t
-btree_gist	1.6	t
-btree_gist	1.7	t
-btree_gist	1.8	t
-citext	1.4	t
-citext	1.5	t
-citext	1.6	t
-citext	1.7	t
-citext	1.8	t
-cube	1.2	t
-cube	1.3	t
-cube	1.4	t
-cube	1.5	t
-dblink	1.2	t
-dict_int	1.0	t
-dict_xsyn	1.0	t
-earthdistance	1.1	t
-earthdistance	1.2	t
-file_fdw	1.0	t
-fuzzystrmatch	1.1	t
-fuzzystrmatch	1.2	t
-hstore	1.4	t
-hstore	1.5	t
-hstore	1.6	t
-hstore	1.7	t
-hstore	1.8	t
-insert_username	1.0	t
-intagg	1.1	t
-intarray	1.2	t
-intarray	1.3	t
-intarray	1.4	t
-intarray	1.5	t
-isn	1.1	t
-isn	1.2	t
-isn	1.3	t
-lo	1.1	t
-lo	1.2	t
-ltree	1.1	t
-ltree	1.2	t
-ltree	1.3	t
-moddatetime	1.0	t
-pageinspect	1.10	t
-pageinspect	1.11	t
-pageinspect	1.12	t
-pageinspect	1.13	t
-pageinspect	1.5	t
-pageinspect	1.6	t
-pageinspect	1.7	t
-pageinspect	1.8	t
-pageinspect	1.9	t
-pg_buffercache	1.2	t
-pg_buffercache	1.3	t
-pg_buffercache	1.4	t
-pg_buffercache	1.5	t
-pg_buffercache	1.6	t
-pg_freespacemap	1.1	t
-pg_freespacemap	1.2	t
-pg_freespacemap	1.3	t
-pg_logicalinspect	1.0	t
-pg_prewarm	1.1	t
-pg_prewarm	1.2	t
-pg_stat_statements	1.10	t
-pg_stat_statements	1.11	t
-pg_stat_statements	1.12	t
-pg_stat_statements	1.4	t
-pg_stat_statements	1.5	t
-pg_stat_statements	1.6	t
-pg_stat_statements	1.7	t
-pg_stat_statements	1.8	t
-pg_stat_statements	1.9	t
-pg_surgery	1.0	t
-pg_trgm	1.3	t
-pg_trgm	1.4	t
-pg_trgm	1.5	t
-pg_trgm	1.6	t
-pg_visibility	1.1	t
-pg_visibility	1.2	t
-pg_walinspect	1.0	t
-pg_walinspect	1.1	t
-pgcrypto	1.3	t
-pgcrypto	1.4	t
-pgrowlocks	1.2	t
-pgstattuple	1.4	t
-pgstattuple	1.5	t
-plpgsql	1.0	f
-postgres_fdw	1.0	t
-postgres_fdw	1.1	t
-postgres_fdw	1.2	t
-refint	1.0	t
-seg	1.1	t
-seg	1.2	t
-seg	1.3	t
-seg	1.4	t
-sslinfo	1.2	t
-tablefunc	1.0	t
-tcn	1.0	t
-tsm_system_rows	1.0	t
-tsm_system_time	1.0	t
-unaccent	1.1	t
-uuid-ossp	1.1	t
-xml2	1.1	f
-xml2	1.2	f
+amcheck	1.0	t	t	f		
+amcheck	1.1	t	t	f		
+amcheck	1.2	t	t	f		
+amcheck	1.3	t	t	f		
+amcheck	1.4	t	t	f		
+amcheck	1.5	t	t	f		
+autoinc	1.0	t	t	f		
+bloom	1.0	t	t	f		
+btree_gin	1.0	t	t	t		
+btree_gin	1.1	t	t	t		
+btree_gin	1.2	t	t	t		
+btree_gin	1.3	t	t	t		
+btree_gist	1.2	t	t	t		
+btree_gist	1.3	t	t	t		
+btree_gist	1.4	t	t	t		
+btree_gist	1.5	t	t	t		
+btree_gist	1.6	t	t	t		
+btree_gist	1.7	t	t	t		
+btree_gist	1.8	t	t	t		
+citext	1.4	t	t	t		
+citext	1.5	t	t	t		
+citext	1.6	t	t	t		
+citext	1.7	t	t	t		
+citext	1.8	t	t	t		
+cube	1.2	t	t	t		
+cube	1.3	t	t	t		
+cube	1.4	t	t	t		
+cube	1.5	t	t	t		
+dblink	1.2	t	t	f		
+dict_int	1.0	t	t	t		
+dict_xsyn	1.0	t	t	f		
+earthdistance	1.1	t	t	f		cube
+earthdistance	1.2	t	t	f		cube
+file_fdw	1.0	t	t	f		
+fuzzystrmatch	1.1	t	t	t		
+fuzzystrmatch	1.2	t	t	t		
+hstore	1.4	t	t	t		
+hstore	1.5	t	t	t		
+hstore	1.6	t	t	t		
+hstore	1.7	t	t	t		
+hstore	1.8	t	t	t		
+insert_username	1.0	t	t	f		
+intagg	1.1	t	t	f		
+intarray	1.2	t	t	t		
+intarray	1.3	t	t	t		
+intarray	1.4	t	t	t		
+intarray	1.5	t	t	t		
+isn	1.1	t	t	t		
+isn	1.2	t	t	t		
+isn	1.3	t	t	t		
+lo	1.1	t	t	t		
+lo	1.2	t	t	t		
+ltree	1.1	t	t	t		
+ltree	1.2	t	t	t		
+ltree	1.3	t	t	t		
+moddatetime	1.0	t	t	f		
+pageinspect	1.10	t	t	f		
+pageinspect	1.11	t	t	f		
+pageinspect	1.12	t	t	f		
+pageinspect	1.13	t	t	f		
+pageinspect	1.5	t	t	f		
+pageinspect	1.6	t	t	f		
+pageinspect	1.7	t	t	f		
+pageinspect	1.8	t	t	f		
+pageinspect	1.9	t	t	f		
+pg_buffercache	1.2	t	t	f		
+pg_buffercache	1.3	t	t	f		
+pg_buffercache	1.4	t	t	f		
+pg_buffercache	1.5	t	t	f		
+pg_buffercache	1.6	t	t	f		
+pg_freespacemap	1.1	t	t	f		
+pg_freespacemap	1.2	t	t	f		
+pg_freespacemap	1.3	t	t	f		
+pg_logicalinspect	1.0	t	t	f		
+pg_prewarm	1.1	t	t	f		
+pg_prewarm	1.2	t	t	f		
+pg_stat_statements	1.10	t	t	f		
+pg_stat_statements	1.11	t	t	f		
+pg_stat_statements	1.12	t	t	f		
+pg_stat_statements	1.4	t	t	f		
+pg_stat_statements	1.5	t	t	f		
+pg_stat_statements	1.6	t	t	f		
+pg_stat_statements	1.7	t	t	f		
+pg_stat_statements	1.8	t	t	f		
+pg_stat_statements	1.9	t	t	f		
+pg_surgery	1.0	t	t	f		
+pg_trgm	1.3	t	t	t		
+pg_trgm	1.4	t	t	t		
+pg_trgm	1.5	t	t	t		
+pg_trgm	1.6	t	t	t		
+pg_visibility	1.1	t	t	f		
+pg_visibility	1.2	t	t	f		
+pg_walinspect	1.0	t	t	f		
+pg_walinspect	1.1	t	t	f		
+pgcrypto	1.3	t	t	t		
+pgcrypto	1.4	t	t	t		
+pgrowlocks	1.2	t	t	f		
+pgstattuple	1.4	t	t	f		
+pgstattuple	1.5	t	t	f		
+plpgsql	1.0	f	t	t	pg_catalog	
+postgres_fdw	1.0	t	t	f		
+postgres_fdw	1.1	t	t	f		
+postgres_fdw	1.2	t	t	f		
+refint	1.0	t	t	f		
+seg	1.1	t	t	t		
+seg	1.2	t	t	t		
+seg	1.3	t	t	t		
+seg	1.4	t	t	t		
+sslinfo	1.2	t	t	f		
+tablefunc	1.0	t	t	t		
+tcn	1.0	t	t	t		
+tsm_system_rows	1.0	t	t	t		
+tsm_system_time	1.0	t	t	t		
+unaccent	1.1	t	t	t		
+uuid-ossp	1.1	t	t	t		
+xml2	1.1	f	t	f		
+xml2	1.2	f	t	f		

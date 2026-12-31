@@ -2291,9 +2291,12 @@ impl Binder<'_> {
         bound: Vec<Bound>,
         ctx: &Ctx,
     ) -> SqlResult<Option<(std::sync::Arc<pgmem_catalog::FunctionDef>, Vec<Expr>)>> {
-        let cands = self.catalog.find_functions(&f.name);
+        let mut cands = self.catalog.find_functions(&f.name);
         if cands.is_empty() {
             return Ok(None);
+        }
+        if let Some(pinned) = cands.iter().find(|c| f.pin.0 == Some(c.oid)).cloned() {
+            cands = vec![pinned];
         }
         let types: Vec<Type> = bound.iter().map(|(_, t)| t.clone()).collect();
         let array = f.variadic && matches!(types.last(), Some(Type::Array(_) | Type::Unknown));

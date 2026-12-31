@@ -249,7 +249,7 @@ fn canonicalize_leaf(leaf: pgmem_ir::Leaf, catalog: &Catalog) {
 /// statement keeps meaning them whatever the path is when it runs.
 pub(crate) fn qualify_functions(stmt: &mut pgmem_ir::Statement, catalog: &Catalog) {
     stmt.walk_leaves_mut(&mut |leaf| {
-        if let pgmem_ir::Leaf::Function(name, added) = leaf {
+        if let pgmem_ir::Leaf::Function(name, added, _) = leaf {
             qualify_function(name, added, catalog);
         }
     });
@@ -317,7 +317,7 @@ pub(crate) fn calls_shared_function(stmt: &mut pgmem_ir::Statement, catalog: &Ca
     let mut found = false;
     if stores_expressions(stmt) {
         stmt.walk_leaves_mut(&mut |leaf| {
-            if let pgmem_ir::Leaf::Function(name, _) = leaf {
+            if let pgmem_ir::Leaf::Function(name, ..) = leaf {
                 found |= name.0.len() == 1 && is_shared(name.base()) && !catalog.find_functions(name).is_empty();
             }
         });
@@ -367,7 +367,7 @@ impl crate::stored_exprs::Rewriter for QualifyShared<'_> {
         use pgmem_ir::Leaf;
         let mut holds = false;
         stored.leaves(&mut |leaf| {
-            holds |= matches!(leaf, Leaf::Function(name, _) if name.0.len() == 1 && !self.catalog.find_functions(name).is_empty());
+            holds |= matches!(leaf, Leaf::Function(name, ..) if name.0.len() == 1 && !self.catalog.find_functions(name).is_empty());
         });
         if !holds {
             return;
@@ -376,7 +376,7 @@ impl crate::stored_exprs::Rewriter for QualifyShared<'_> {
         // What was bound before an error counts.
         let _ = b.deferring_conversions(|| bind(&b, stored));
         stored.leaves(&mut |leaf| {
-            if let Leaf::Function(name, added) = leaf
+            if let Leaf::Function(name, added, _) = leaf
                 && name.0.len() == 1
                 && let Some(f) = b.function_called_at(name).and_then(|oid| self.catalog.function_by_oid(oid))
             {
@@ -393,7 +393,7 @@ impl crate::stored_exprs::Rewriter for QualifyShared<'_> {
 pub(crate) fn qualify_stored_functions(stmt: &mut pgmem_ir::Statement, catalog: &Catalog) {
     if stores_expressions(stmt) {
         stmt.walk_leaves_mut(&mut |leaf| {
-            if let pgmem_ir::Leaf::Function(name, added) = leaf {
+            if let pgmem_ir::Leaf::Function(name, added, _) = leaf {
                 qualify_function(name, added, catalog);
             }
         });
@@ -414,7 +414,7 @@ pub(crate) fn stores_expressions(stmt: &pgmem_ir::Statement) -> bool {
 /// [`qualify_stored_functions`] of one expression.
 pub(crate) fn qualify_expr_functions(expr: &mut pgmem_ir::Expr, catalog: &Catalog) {
     expr.walk_leaves_mut(&mut |leaf| {
-        if let pgmem_ir::Leaf::Function(name, added) = leaf {
+        if let pgmem_ir::Leaf::Function(name, added, _) = leaf {
             qualify_function(name, added, catalog);
         }
     });

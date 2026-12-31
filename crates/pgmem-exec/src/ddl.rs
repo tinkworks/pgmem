@@ -186,6 +186,7 @@ fn comment_target(
 pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &SessionEnv, state: &StatementState) -> SqlResult<QueryResult> {
     let shared = crate::usertypes::calls_shared_function(&mut stmt.clone(), binder.catalog);
     let constants = crate::enum_labels::names_reg_objects(stmt, binder.catalog);
+    crate::function_pins::pin(stmt, txn);
     let result = run_ddl(stmt, txn, binder, env, state)?;
     if constants {
         crate::enum_labels::store_definition_constants(binder.catalog, txn)?;
@@ -461,6 +462,9 @@ pub(crate) fn alter_table_action(
                 column_view_dependencies(txn, &table, action)?;
             }
             let mut def = *def;
+            if let ir::AlterTableAction::AlterType { column, .. } = action {
+                crate::function_pins::unpin_readers(&mut def, column);
+            }
             assign_oids(txn.catalog_mut(), &mut def);
             sequences.iter_mut().for_each(|seq| seq.oid = txn.catalog_mut().alloc_oid());
             bind::ddl::own_sequences(txn.catalog(), &mut def, &sequences);

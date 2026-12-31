@@ -55,6 +55,11 @@ pub(crate) trait Rewriter {
 
     /// Rewrites `stored`, whose value is converted to `ty` without a cast (a default).
     fn value(&self, _stored: &mut Expr, _ty: &Type) {}
+
+    /// Whether [`Rewriter::apply`] changed something that comparing does not show, since this was last asked.
+    fn changed_unseen(&self) -> bool {
+        false
+    }
 }
 
 /// An object some of whose expressions a [`Rewriter`] changed: as it was and as it is now.
@@ -181,7 +186,7 @@ pub(crate) fn changes_of<R: Rewriter>(defs: &Catalog, catalog: &Catalog, rewrite
     let mut out = Vec::new();
     for t in defs.tables() {
         let def = r.table(t);
-        if def != **t {
+        if rewriter.changed_unseen() || def != **t {
             out.push(Change::Table(Arc::clone(t), def));
         }
         if let Some(old) = catalog.partition_key(t.oid) {
@@ -191,7 +196,7 @@ pub(crate) fn changes_of<R: Rewriter>(defs: &Catalog, catalog: &Catalog, rewrite
                     r.over_table(e, t, None);
                 }
             }
-            if key != *old {
+            if rewriter.changed_unseen() || key != *old {
                 out.push(Change::PartitionKey(Arc::clone(t), key));
             }
         }
@@ -199,7 +204,7 @@ pub(crate) fn changes_of<R: Rewriter>(defs: &Catalog, catalog: &Catalog, rewrite
     for v in defs.views() {
         let mut def = (**v).clone();
         r.query(&mut def.query, &v.context);
-        if def != **v {
+        if rewriter.changed_unseen() || def != **v {
             out.push(Change::View(Arc::clone(v), def));
         }
     }
@@ -213,13 +218,13 @@ pub(crate) fn changes_of<R: Rewriter>(defs: &Catalog, catalog: &Catalog, rewrite
                 r.apply(&mut c.expr, |b, e| b.bind_domain_check(e, base).map(|_| ()));
             }
         }
-        if def != **t {
+        if rewriter.changed_unseen() || def != **t {
             out.push(Change::Type(Arc::clone(t), def));
         }
     }
     for f in defs.functions() {
         let def = r.function(f);
-        if def != **f {
+        if rewriter.changed_unseen() || def != **f {
             out.push(Change::Function(def));
         }
     }
@@ -234,7 +239,7 @@ pub(crate) fn changes_of<R: Rewriter>(defs: &Catalog, catalog: &Catalog, rewrite
                 stored.in_context(|| b.bind_predicate(e, "POLICY", &ctx)).map(|_| ())
             });
         }
-        if def != **p {
+        if rewriter.changed_unseen() || def != **p {
             out.push(Change::Policy(def));
         }
     }
@@ -245,7 +250,7 @@ pub(crate) fn changes_of<R: Rewriter>(defs: &Catalog, catalog: &Catalog, rewrite
         let keys = crate::rules::action_keys(&mut body.actions);
         r.apply(&mut body, |b, body| rule.in_context(|| crate::rules::bind_body_noting(b, &table, body, &keys)));
         let def = RuleDef { condition: body.condition, actions: body.actions, ..(**rule).clone() };
-        if def != **rule {
+        if rewriter.changed_unseen() || def != **rule {
             out.push(Change::Rule(def));
         }
     }
@@ -253,7 +258,7 @@ pub(crate) fn changes_of<R: Rewriter>(defs: &Catalog, catalog: &Catalog, rewrite
         let Some(table) = catalog.table_by_oid(s.table) else { continue };
         let mut def = (**s).clone();
         def.exprs.iter_mut().for_each(|e| r.over_table(e, table, None));
-        if def != **s {
+        if rewriter.changed_unseen() || def != **s {
             out.push(Change::Statistics(def));
         }
     }
@@ -265,7 +270,7 @@ pub(crate) fn changes_of<R: Rewriter>(defs: &Catalog, catalog: &Catalog, rewrite
             scope.cols.extend(physical_scope(table, "old").cols);
             r.over_scope(e, scope, None);
         }
-        if def != **t {
+        if rewriter.changed_unseen() || def != **t {
             out.push(Change::Trigger(def));
         }
     }

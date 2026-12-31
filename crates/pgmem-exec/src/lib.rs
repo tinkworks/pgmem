@@ -40,6 +40,7 @@ mod fold;
 mod follow_names;
 pub mod funcs;
 mod function_deps;
+mod function_pins;
 pub mod functions;
 mod hashorder;
 mod inherit;

@@ -12,17 +12,70 @@ use pgmem_types::{SqlError, SqlResult, code};
 
 const VERSIONS: &str = include_str!("catalog_views/pg_extension_versions.tsv");
 
+/// A version of an extension Postgres 18 can install, as its control file describes it.
+pub(crate) struct ExtensionVersion {
+    pub name: &'static str,
+    pub version: &'static str,
+    pub relocatable: bool,
+    pub superuser: bool,
+    pub trusted: bool,
+    pub schema: Option<&'static str>,
+    /// The extensions it needs, comma-separated.
+    pub requires: Option<&'static str>,
+}
+
+/// Every version of every extension Postgres 18 ships (recorded from
+/// `pg_available_extension_versions`).
+pub(crate) fn all_versions() -> impl Iterator<Item = ExtensionVersion> {
+    VERSIONS.lines().filter_map(|l| {
+        let f: Vec<&'static str> = l.split('\t').collect();
+        let [name, version, relocatable, superuser, trusted, schema, requires] = f[..] else { return None };
+        let given = |s: &'static str| (!s.is_empty()).then_some(s);
+        Some(ExtensionVersion {
+            name,
+            version,
+            relocatable: relocatable == "t",
+            superuser: superuser == "t",
+            trusted: trusted == "t",
+            schema: given(schema),
+            requires: given(requires),
+        })
+    })
+}
+
 /// The versions of an extension Postgres 18 ships, oldest first, with whether it is relocatable.
 fn versions(name: &str) -> Vec<(&'static str, bool)> {
-    let mut v: Vec<_> = VERSIONS
-        .lines()
-        .filter_map(|l| {
-            let mut f = l.split('\t');
-            (f.next()? == name).then_some((f.next()?, f.next()? == "t"))
-        })
-        .collect();
+    let mut v: Vec<_> = all_versions().filter(|v| v.name == name).map(|v| (v.version, v.relocatable)).collect();
     v.sort_by_key(|(ver, _)| version_key(ver));
     v
+}
+
+/// `check_valid_version_name`: versions are parts of script file names.
+fn check_version_name(version: &str) -> SqlResult<()> {
+    let detail = if version.is_empty() {
+        "Version names must not be empty."
+    } else if version.contains("--") {
+        "Version names must not contain \"--\"."
+    } else if version.starts_with('-') || version.ends_with('-') {
+        "Version names must not begin or end with \"-\"."
+    } else if version.contains('/') {
+        "Version names must not contain directory separator characters."
+    } else {
+        return Ok(());
+    };
+    Err(SqlError::new(code::INVALID_PARAMETER_VALUE, format!("invalid extension version name: \"{version}\"")).with_detail(detail))
+}
+
+/// Fails when `CREATE EXTENSION name VERSION version` names a version that cannot be installed.
+pub(crate) fn check_installable(name: &str, version: &str) -> SqlResult<()> {
+    check_version_name(version)?;
+    if versions(name).iter().any(|(v, _)| *v == version) {
+        return Ok(());
+    }
+    Err(SqlError::new(
+        code::INVALID_PARAMETER_VALUE,
+        format!("extension \"{name}\" has no installation script nor update path for version \"{version}\""),
+    ))
 }
 
 fn version_key(v: &str) -> Vec<u64> {
@@ -76,6 +129,7 @@ pub(crate) fn alter_extension(name: &str, action: &AlterExtensionAction, txn: &m
 fn update(name: &str, current: &str, target: Option<&str>, txn: &mut Txn) -> SqlResult<QueryResult> {
     let default = crate::catalog_views::available_extension(name).map_or(current, |(_, v)| v);
     let target = target.unwrap_or(default);
+    check_version_name(target)?;
     if target == current {
         return Ok(notice_result(format!("version \"{target}\" of extension \"{name}\" is already installed")));
     }
@@ -315,9 +369,13 @@ fn dropped_object(cat: &Catalog, kind: ObjectType, name: &ir::ObjectName) -> Opt
 }
 
 /// DROP EXTENSION removes the extension's member objects with it.
-pub(crate) fn drop_members(ext: Oid, cascade: bool, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
-    let members = txn.catalog().members_of_extension(ext);
-    txn.catalog_mut().clear_extension_members(ext);
+pub(crate) fn drop_members(
+    members: Vec<ExtMember>,
+    cascade: bool,
+    txn: &mut Txn,
+    env: &SessionEnv,
+    state: &StatementState,
+) -> SqlResult<()> {
     // Views before tables, then sequences, routines, types and schemas.
     let order = |m: &ExtMember| -> u8 {
         match (m.class, txn.catalog().relation_by_oid(m.oid)) {

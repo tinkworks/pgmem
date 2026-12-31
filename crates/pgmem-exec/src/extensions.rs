@@ -4,9 +4,7 @@
 
 use crate::eval::StatementState;
 use crate::session::{Notice, QueryResult, SessionEnv};
-use pgmem_catalog::{
-    ArgMode, Catalog, EXTENSION_PROC_OID_BASE, ExtMemberClass, ExtensionDef, FuncArg, FuncReturn, FunctionDef, Oid, QualName,
-};
+use pgmem_catalog::{ArgMode, Catalog, EXTENSION_PROC_OID_BASE, ExtensionDef, FuncArg, FuncReturn, FunctionDef, Oid, QualName};
 use pgmem_ir as ir;
 use pgmem_storage::Txn;
 use pgmem_types::{CITEXT_OID, HSTORE_OID, SqlError, SqlResult, Type, code};
@@ -412,6 +410,8 @@ pub(crate) fn create_extension(
         }
         return Err(SqlError::new(code::DUPLICATE_OBJECT, format!("extension \"{name}\" already exists")));
     }
+    let version = version.unwrap_or(default_version).to_owned();
+    crate::ext_alter::check_installable(name, &version)?;
     let schema = match schema {
         Some(s) => {
             if txn.catalog().schema(s).is_none() {
@@ -423,7 +423,6 @@ pub(crate) fn create_extension(
     };
     check_names_free(txn.catalog(), name, &schema, false)?;
     let oid = txn.catalog_mut().alloc_oid();
-    let version = version.map_or_else(|| default_version.to_owned(), str::to_owned);
     txn.catalog_mut().put_extension(ExtensionDef { oid, name: name.to_owned(), schema, version });
     Ok(QueryResult { tag: "CREATE EXTENSION".into(), ..Default::default() })
 }
@@ -481,40 +480,25 @@ fn drop_with_dependents(
     env: &SessionEnv,
     state: &StatementState,
 ) -> SqlResult<Vec<String>> {
-    // Its member relations and types go with it.
-    let cat = txn.catalog();
-    let mut dropping = dropping.to_vec();
-    dropping.extend(cat.members_of_extension(oid).iter().filter_map(|m| match m.class {
-        ExtMemberClass::Relation => cat.relation_by_oid(m.oid).map(|r| QualName::new(r.schema(), r.name())),
-        ExtMemberClass::Type => cat.type_by_oid(m.oid).map(|t| QualName::new(&t.schema, &t.name)),
-        ExtMemberClass::Function | ExtMemberClass::Schema => None,
-    }));
-    if !cascade {
-        let lines = crate::readers::user_lines(cat, oid, &dropping);
-        if !lines.is_empty() {
-            return Err(crate::ddl::dependents_error("extension", name, lines));
-        }
-    }
-    let mut cascaded: Vec<String> = Vec::new();
-    for ty in types_of(cat, oid) {
-        crate::typeddl::drop_dependents(txn, ty.oid(), &dropping, &mut cascaded, env, state)?;
-    }
-    crate::ext_alter::drop_members(oid, cascade, txn, env, state)?;
-    // Functions marked DEPENDS ON EXTENSION go with it (no CASCADE needed), but what
-    // depends on them (column defaults, triggers, casts) needs CASCADE. Members were
-    // dropped above, so each is dropped once.
+    use crate::catalog_views::{EXTENSION_CLASS_OID, dependents_of};
     let cat = txn.catalog().clone();
-    let mut marked: Vec<Oid> = cat.functions().filter(|f| f.extensions.iter().any(|e| e == name)).map(|f| f.oid).collect();
-    // The extension's dependents are visited from the newest.
-    marked.sort_unstable_by_key(|oid| std::cmp::Reverse(*oid));
-    let mut users = crate::catalog_views::dependents_of(&cat, env, crate::catalog_views::PROC_CLASS_OID, &marked);
+    let members = cat.members_of_extension(oid);
+    let mut users = dependents_of(&cat, env, EXTENSION_CLASS_OID, &[oid]);
     users.retain(|u| crate::ddl::container(&cat, env, u.class, u.oid).is_none_or(|c| !dropping.contains(&c)));
     if !users.is_empty() && !cascade {
         return Err(crate::functions::still_used(&format!("extension {name}"), &users));
     }
+    // No longer members, so a user that is an extension itself does not come back to this one.
+    txn.catalog_mut().clear_extension_members(oid);
     crate::collation::drop_with_users(&[], &users, txn, env, state)?;
+    let notices = state.notices.borrow().len();
+    crate::ext_alter::drop_members(members, cascade, txn, env, state)?;
+    state.notices.borrow_mut().truncate(notices);
+    // Functions marked DEPENDS ON EXTENSION go with it (no CASCADE needed). What depends on them is
+    // among the users.
+    let marked: Vec<Oid> = cat.functions().filter(|f| f.extensions.iter().any(|e| e == name)).map(|f| f.oid).collect();
     crate::functions::drop_all(txn, &marked);
-    cascaded.extend(users.into_iter().map(|u| u.label));
+    let cascaded = users.into_iter().map(|u| u.label).collect();
     // The casts have the same OIDs when the extension is created again, so their comments go here.
     extension_casts().iter().filter(|c| c.extension == name).for_each(|c| txn.catalog_mut().drop_comments(c.oid));
     txn.catalog_mut().drop_extension(name);
