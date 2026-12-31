@@ -429,6 +429,62 @@ SELECT pg_get_viewdef('pos_view')
 pg_get_viewdef:text
  SELECT array_position((a)::integer[], i) AS p,\n    array_positions((a)::integer[], i) AS q,\n    array_position((a)::integer[], i, 2) AS r,\n    array_position(v, (t)::character varying) AS s,\n    array_position(f, (i)::real) AS u\n   FROM pos;
 
+# Both arguments keep their own types: a citext is no text, and a domain that both share stays.
+statement ok
+CREATE EXTENSION citext
+
+statement ok
+CREATE DOMAIN citext_list AS citext[]
+
+query
+SELECT array_position('{A,b}'::citext[], 'a'::citext), array_positions('{A,b,a}'::citext[], 'a'::citext), array_position('{A,b}'::citext_list, 'a'::citext), array_position('{A,b}'::citext[], 'a')
+----
+array_position:int4 | array_positions:_int4 | array_position:int4 | array_position:int4
+1 | {1,3} | 1 | 1
+
+query
+SELECT array_position('{A,b}'::citext[], 'a'::text), array_position('{A,b}'::text[], 'a'::citext), array_position('{A,b}'::varchar[], 'b'::citext)
+----
+array_position:int4 | array_position:int4 | array_position:int4
+NULL | NULL | 2
+
+# Of bit and bit varying, and of macaddr and macaddr8, the first stays.
+query
+SELECT array_position('{101}'::bit(3)[], '101'::varbit), array_position('{101}'::varbit[], '101'::bit(3)), array_positions('{101,1}'::varbit[], '101'::bit(3))
+----
+array_position:int4 | array_position:int4 | array_positions:_int4
+1 | 1 | {1}
+
+query
+SELECT array_position('{08:00:2b:01:02:03}'::macaddr[], '08:00:2b:ff:fe:01:02:03'::macaddr8), array_position('{08:00:2b:ff:fe:01:02:03}'::macaddr8[], '08:00:2b:01:02:03'::macaddr)
+----
+array_position:int4 | array_position:int4
+1 | 1
+
+statement error 22003 macaddr8 data out of range to convert to macaddr
+SELECT array_position('{08:00:2b:01:02:03}'::macaddr[], '08:00:2b:00:00:01:02:03'::macaddr8)
+
+statement error 42883 function array_position(integer[], character varying) does not exist
+SELECT array_position('{1}'::int[], 'x'::varchar)
+
+query
+SELECT pg_typeof(coalesce('1'::varbit, '101'::bit(3))), pg_typeof(coalesce('101'::bit(3), '1'::varbit)), pg_typeof(coalesce('08:00:2b:01:02:03'::macaddr, '08:00:2b:ff:fe:01:02:03'::macaddr8)), pg_typeof(coalesce('a'::citext, 'b'::varchar))
+----
+pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype
+bit varying | bit | macaddr | character varying
+
+statement ok
+CREATE TABLE pos_types (d small_int[], di small_int, q "char"[], qi "char", c citext[], ci citext, l citext_list, v varchar[], b bit(3)[], vb varbit, m8 macaddr8[], m macaddr)
+
+statement ok
+CREATE VIEW pos_types_view AS SELECT array_position(d, di) AS d, array_positions(q, qi) AS q, array_position(c, ci) AS c, array_position(l, ci) AS l, array_position(v, ci) AS v, array_position(b, vb) AS b, array_position(m8, m) AS m FROM pos_types
+
+query
+SELECT pg_get_viewdef('pos_types_view')
+----
+pg_get_viewdef:text
+ SELECT array_position(d, di) AS d,\n    array_positions(q, qi) AS q,\n    array_position(c, ci) AS c,\n    array_position((l)::citext[], ci) AS l,\n    array_position(v, (ci)::character varying) AS v,\n    array_position(b, (vb)::"bit") AS b,\n    array_position(m8, (m)::macaddr8) AS m\n   FROM pos_types;
+
 # The start must not be NULL, unless there is nothing to search or to find.
 statement error 22004 initial position must not be null
 SELECT array_position('{3}'::int[], 3, NULL)

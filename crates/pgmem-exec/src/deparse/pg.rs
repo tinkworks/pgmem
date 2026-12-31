@@ -23,6 +23,8 @@ pub fn format_type(t: &Type, typmod: i32) -> String {
     match t {
         Type::Array(elem) => format!("{}[]", format_type(elem, typmod)),
         Type::Bpchar if typmod < 0 => "bpchar".into(),
+        // Quoted, so that it is not read back as `bit(1)`.
+        Type::Bit if typmod < 0 => "\"bit\"".into(),
         other => crate::funcs::catalog::with_typmod(other, typmod),
     }
 }

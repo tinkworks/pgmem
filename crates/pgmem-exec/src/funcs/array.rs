@@ -133,7 +133,7 @@ fn compatible_arr_type(t: &Type) -> Option<Type> {
 /// The types an `anycompatiblearray` and the `anycompatible` searched for in it are converted to: the
 /// one the elements and the value have in common, a domain only if neither is of another type.
 fn compatible_search(array: &Type, value: &Type, no_function: impl Fn() -> SqlError) -> SqlResult<Vec<Type>> {
-    let elem = match (array, value) {
+    let elem = match (&array.base(), value) {
         (Type::Unknown, Type::Unknown) => Type::Text,
         (Type::Unknown, v) => v.clone(),
         (a, v) => {

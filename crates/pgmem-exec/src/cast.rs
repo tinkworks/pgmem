@@ -105,9 +105,9 @@ pub fn cast_context(from: &Type, to: &Type) -> Option<CoercionContext> {
         (Array(a), Array(b)) => cast_context(a, b)?,
         (Int2Vector, Array(b)) => cast_context(&Int2, b)?,
         (OidVector, Array(b)) => cast_context(&Oid, b)?,
-        (Bit, VarBit) | (VarBit, Bit) | (Cidr, Inet) => Implicit,
+        (Bit, VarBit) | (VarBit, Bit) | (Cidr, Inet) | (MacAddr, MacAddr8) | (MacAddr8, MacAddr) => Implicit,
         (Int4 | Int8, Bit) | (Bit, Int4 | Int8) => Explicit,
-        (Int4 | Int8 | Numeric, Money) | (Money, Numeric) | (Inet, Cidr) | (MacAddr, MacAddr8) | (MacAddr8, MacAddr) => Assignment,
+        (Int4 | Int8 | Numeric, Money) | (Money, Numeric) | (Inet, Cidr) => Assignment,
         // Row constructors convert to any composite type; every composite is a record.
         (Record, Composite(_)) | (Composite(_), Record) => Implicit,
         // A range converts to its multirange (`int4multirange(int4range)`) when asked.
@@ -326,7 +326,7 @@ fn convert(v: Value, to: &Type) -> SqlResult<Value> {
         (V::MacAddr(b), Type::MacAddr8) if b.len() == 6 => V::MacAddr([&b[..3], &[0xff, 0xfe], &b[3..]].concat()),
         (V::MacAddr(b), Type::MacAddr) if b.len() == 8 => {
             if b[3] != 0xff || b[4] != 0xfe {
-                return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, "macaddr8 data out of range to convert to macaddr")
+                return Err(SqlError::new(code::NUMERIC_VALUE_OUT_OF_RANGE, "macaddr8 data out of range to convert to macaddr")
                     .with_hint("Only addresses that have FF and FE as values in the 4th and 5th bytes from the left, for example xx:xx:xx:ff:fe:xx:xx:xx, are eligible to be converted from macaddr8 to macaddr."));
             }
             V::MacAddr([&b[..3], &b[5..]].concat())
