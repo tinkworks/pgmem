@@ -883,28 +883,36 @@ impl Fold<'_> {
             // The elements of an array have been tried one by one.
             None if matches!(e, Expr::Array(_)) => Ok(None),
             None => Ok(match self.immutable_value(e)? {
-                None if self.null_timestamptz(e)? => Some(Value::Null),
+                None => self.timestamptz_call(e)?,
                 v => v,
             }),
         }
     }
 
-    /// Whether `e` is a function of type timestamptz, which `fold` does not take, that is NULL for
-    /// its NULL arguments: a strict one with any, whatever its volatility, or `coalesce` of
-    /// nothing else (`date_trunc('day', NULL::timestamptz)`).
-    fn null_timestamptz(&self, e: &Expr) -> SqlResult<bool> {
-        let Expr::Function(f) = e else { return Ok(false) };
+    /// The value of a function of type timestamptz, which `fold` does not take, where its arguments
+    /// give it: NULL for a strict one with a NULL argument, whatever its volatility
+    /// (`date_trunc('day', NULL::timestamptz)`), and for `coalesce` its first constant that is not
+    /// NULL, or NULL when it has nothing else.
+    fn timestamptz_call(&self, e: &Expr) -> SqlResult<Option<Value>> {
+        let Expr::Function(f) = e else { return Ok(None) };
         let coalesce = matches!(f.name.0.as_slice(), [n] if n == "coalesce");
         if !coalesce && !super::joins::strict_call(self.catalog, f) {
-            return Ok(false);
+            return Ok(None);
         }
         let mut nulls = 0;
-        // Every argument is folded, for its errors.
         for a in &f.args {
-            nulls += usize::from(matches!(self.scalar(a)?, Some(Value::Null)));
+            match self.scalar(a)? {
+                Some(Value::Null) => nulls += 1,
+                // The planner evaluates nothing after a constant that is not NULL. An argument not
+                // known here may be one: the errors of those after it are left to `fold`. A
+                // constant of another type is converted by the time zone, so it is none.
+                v if coalesce => return Ok(v.filter(|v| matches!(v, Value::Timestamptz(_)))),
+                // Every argument of a strict function is folded, for its errors.
+                _ => {}
+            }
         }
-        let null = if coalesce { nulls == f.args.len() } else { nulls > 0 };
-        Ok(null && self.bound_type(e).is_some_and(|t| t.base() == Type::Timestamptz))
+        let null = (coalesce || nulls > 0) && self.bound_type(e).is_some_and(|t| t.base() == Type::Timestamptz);
+        Ok(null.then_some(Value::Null))
     }
 
     /// [`Fold::scalar`] without the functions and operators of `fold`: literals, casts to
