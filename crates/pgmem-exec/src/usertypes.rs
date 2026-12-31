@@ -125,6 +125,11 @@ impl TypeSource for CatalogTypes {
         let partition_of = self.catalog.partition_of(child).map(|of| of.parent);
         partition_of.into_iter().chain(self.catalog.inherit_parents(child).iter().copied()).map(rowtype_oid_of).collect()
     }
+
+    fn typed_as(&self, row: u32) -> Option<u32> {
+        let (table, false) = rowtype_relid(row)? else { return None };
+        self.catalog.table_by_oid(table)?.of_type
+    }
 }
 
 /// The number of the column in place `i` (from 0) of a relation.

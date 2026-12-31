@@ -162,6 +162,10 @@ fn coerce_inner(b: &Binder, mut e: Expr, from: &Type, to: &Type, typmod: i32, co
             deduce_param(b, *i, to)?;
             return Ok(e);
         }
+        // A row does not become its parent's on the way to a domain, but a user's cast does count.
+        if crate::cast::converts_row(&from.base(), &to.base()) && crate::usercast::find(b.catalog, from, to, context).is_none() {
+            return Err(SqlError::cannot_coerce(&from.name(), &to.name()));
+        }
         return b.coerce_to_domain(e, from, *oid, typmod, context, explicit);
     }
     // Out of a domain: the value already is a value of the base type.
@@ -536,10 +540,27 @@ pub(super) fn common_of_idx(types: &[Type], what: &str) -> Result<Type, (SqlErro
         acc = match (&acc, t) {
             (Type::Unknown, t) => t.clone(),
             (a, Type::Unknown) => a.clone(),
+            // Of two row types the first stays, unless only it converts to the other.
+            (a, t) if a != t && matches!((a.base(), t.base()), (Type::Composite(_), Type::Composite(_))) => {
+                funcs::selected_type(a, t).unwrap_or_else(|| a.base())
+            }
             (a, t) => funcs::selected_type(a, t)
                 .filter(|c| *c != Type::Unknown)
                 .ok_or_else(|| (SqlError::datatype_mismatch(format!("{what} types {} and {} cannot be matched", a.name(), t.name())), i))?,
         };
+    }
+    if matches!(acc, Type::Composite(_)) {
+        // `coerce_to_common_type`: two children of one table meet only where their parent is there too.
+        let stays = |t: &Type| !matches!(t.base(), Type::Composite(_)) || t.base() == acc || crate::cast::converts_row(&t.base(), &acc);
+        if let Some(i) = types.iter().position(|t| !stays(t)) {
+            let what = match (what, i) {
+                ("CASE", 0) => "CASE/ELSE",
+                ("CASE", _) => "CASE/WHEN",
+                _ => what,
+            };
+            let message = format!("{what} could not convert type {} to {}", types[i].name(), acc.name());
+            return Err((SqlError::new(code::CANNOT_COERCE, message), i));
+        }
     }
     Ok(match acc {
         Type::Unknown => Type::Text,
@@ -1542,7 +1563,9 @@ impl Binder<'_> {
         let items = list.iter().map(|i| self.bind_expr(i, ctx)).collect::<SqlResult<Vec<_>>>()?;
         // A `timestamp` that is compared by itself doesn't fail to convert, one in the array does.
         let zoned = std::iter::once(&pt).chain(items.iter().map(|(_, t)| t)).any(|t| t.base() == Type::Timestamptz);
-        let split = |t: &Type| *t == Type::Unknown || t.base() == Type::Float4 || zoned && t.base() == Type::Timestamp;
+        let other_row = |t: &Type| matches!((t.base(), pt.base()), (Type::Composite(a), Type::Composite(b)) if a != b);
+        let rows = items.iter().any(|(_, t)| other_row(t));
+        let split = |t: &Type| *t == Type::Unknown || t.base() == Type::Float4 || zoned && t.base() == Type::Timestamp || rows;
         if !(split(&pt) || items.iter().any(|(_, t)| split(t)))
             || items.len() == 1
             || !items.iter().any(|(e, _)| super::sublink::reads_own_column(e))
@@ -1551,7 +1574,7 @@ impl Binder<'_> {
         }
         // Only the items without a column of this query, also in their subqueries, make an array, of one
         // type, and only several of them. Any other is compared with the probe by itself
-        // (`transformAExprIn`), a `real` with a numeric column as double precision, and an untyped value
+        // (`transformAExprIn`), a `real` with a numeric column as double precision, a row as it is, and an untyped value
         // takes its type from that comparison only. Lists without either are bound as one.
         let mut pt = pt;
         let mut alts = Vec::new();
@@ -1581,6 +1604,12 @@ impl Binder<'_> {
             [probe, item] if matches!(probe.base(), Type::Reg(_)) || Type::Float4 == probe.base() || Type::Float4 == item.base() => {
                 funcs::comparison_type(probe, item).ok_or(())
             }
+            // Rows of a table and of its parent are compared as they are.
+            [probe, item]
+                if crate::cast::converts_row(&probe.base(), &item.base()) || crate::cast::converts_row(&item.base(), &probe.base()) =>
+            {
+                Ok(Type::Record)
+            }
             _ => common_of(&types, "IN").or_else(|_| {
                 // Rows of different types are each compared with the probe, as records.
                 let row = |t: &Type| matches!(t.base(), Type::Composite(_) | Type::Record | Type::Unknown);
@@ -1598,6 +1627,8 @@ impl Binder<'_> {
         let t = match pt.base() {
             Type::Unknown | Type::Float4 => elements.clone(),
             _ if elements == Type::Float4 => Type::Float8,
+            // The items convert to the row type they have in common, the probe is compared as it is.
+            Type::Composite(row) if matches!(elements.base(), Type::Composite(common) if common != row) => Type::Record,
             _ => elements.clone(),
         };
         let single = items.len() == 1;
