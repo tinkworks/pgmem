@@ -2201,16 +2201,18 @@ impl Binder<'_> {
         }
         // The function's OID is the first argument.
         call.collect_variadic(&mut args, 1);
-        // Defaults are bound on their own (they cannot see the call's scope).
+        // Defaults are bound on their own: they cannot see the call's scope, and the casts that a view calling
+        // the function was made with are not theirs.
         let _ = ctx;
         let empty = Level::new(super::Scope::default());
         let dctx = Ctx::new(&empty);
         for a in call.def.args.iter().filter(|a| a.mode.is_input()).skip(args.len() - 1) {
             let d = a.default.as_ref().ok_or_else(|| SqlError::internal("argument without default"))?;
-            args.push(self.quietly(|| {
+            let bind = || {
                 let (e, t) = self.bind_expr(d, &dctx)?;
                 coerce(self, e, &t, &a.ty, CoercionContext::Assignment)
-            })?);
+            };
+            args.push(self.quietly(|| pgmem_types::context::without_casts(bind))?);
         }
         Ok(Some((call.def, args)))
     }

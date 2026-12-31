@@ -190,3 +190,31 @@ query
 SELECT ev_class::regclass FROM pg_depend d JOIN pg_rewrite r ON r.oid = d.objid WHERE refobjid = 'to_mood'::regproc
 ----
 ev_class:regclass
+
+# The default of a function's argument is the function's, not the view's: it has the casts of its own time.
+statement ok
+DROP CAST (text AS mood)
+
+statement ok
+CREATE FUNCTION g(m mood DEFAULT 'low') RETURNS mood LANGUAGE sql AS $$ SELECT m $$
+
+statement ok
+CREATE VIEW defaults AS SELECT g() AS m, f AS n, 'low'::text::mood AS own FROM g() f
+
+query
+SELECT * FROM defaults
+----
+m:mood | n:mood | own:mood
+low | low | low
+
+statement ok
+CREATE CAST (text AS mood) WITH FUNCTION to_mood(text) AS ASSIGNMENT
+
+statement ok
+CREATE OR REPLACE FUNCTION g(m mood DEFAULT 'low'::text::mood) RETURNS mood LANGUAGE sql AS $$ SELECT m $$
+
+query
+SELECT * FROM defaults
+----
+m:mood | n:mood | own:mood
+high | high | low
