@@ -21,7 +21,7 @@ use super::fold::unpadded;
 use super::{constant, key_value};
 use crate::partition::KeyOrder;
 use pgmem_catalog::{Catalog, ColumnDef, PartitionBound, PartitionStrategy, RangeDatum};
-use pgmem_ir::{AnyAllRight, Expr, Literal, UnaryOp};
+use pgmem_ir::{AnyAllRight, Expr, Literal};
 use pgmem_types::{SqlError, SqlResult, Type, Value, compare_values};
 use std::cmp::Ordering;
 
@@ -717,7 +717,7 @@ impl Fold<'_> {
                 }
                 if v.is_null() { Some(Value::Null) } else { Some(crate::cast::cast_value(v, &target, typmod)?) }
             }
-            Expr::Unary { op: UnaryOp::Minus, expr } => match self.scalar(expr)? {
+            Expr::Unary { op, expr } if op.name() == "-" => match self.scalar(expr)? {
                 Some(Value::Null) => Some(Value::Null),
                 Some(v) => arith('-', &int_zero(&v), &v)?,
                 None => None,

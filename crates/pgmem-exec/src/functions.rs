@@ -1365,8 +1365,9 @@ fn unsupported(e: &SqlError, simplified: bool, catalog: &Catalog) -> bool {
         code::UNDEFINED_FUNCTION | code::AMBIGUOUS_FUNCTION | code::DATATYPE_MISMATCH | code::CANNOT_COERCE if simplified => true,
         code::UNDEFINED_FUNCTION => {
             if let Some(operator) = e.message.strip_prefix("operator does not exist: ") {
-                return crate::reg::written_operator(catalog, operator).is_some_and(|(op, l, r)| {
-                    crate::reg::operator_taking(op, l.as_ref(), &r) || provides_operator(catalog, op, l.as_ref(), &r)
+                return crate::reg::written_operator(catalog, operator).is_some_and(|(schema, op, l, r)| {
+                    schema.is_none_or(|s| s == pgmem_catalog::PG_CATALOG) && crate::reg::operator_taking(op, l.as_ref(), &r)
+                        || provides_operator(catalog, schema, op, l.as_ref(), &r)
                 });
             }
             // `function name(types) does not exist`, or a `regproc` / `regprocedure` constant.

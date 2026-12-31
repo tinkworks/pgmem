@@ -105,7 +105,7 @@ pub fn ambiguous_function(name: &str, types: &[Type]) -> SqlError {
 }
 
 /// No best candidate among the operators `op` that take `l` and `r`.
-fn ambiguous_operator(op: &str, l: Option<&Type>, r: &Type) -> SqlError {
+pub fn ambiguous_operator(op: &str, l: Option<&Type>, r: &Type) -> SqlError {
     let left = l.map(|l| format!("{} ", l.name())).unwrap_or_default();
     SqlError::new(code::AMBIGUOUS_FUNCTION, format!("operator is not unique: {left}{op} {}", r.name()))
         .with_hint("Could not choose a best candidate operator. You might need to add explicit type casts.")

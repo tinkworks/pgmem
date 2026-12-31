@@ -1118,3 +1118,35 @@ fn errors_in_a_trigger_condition_have_a_position() {
     let sql = on_tb.replace('#', "^new.x > 0");
     assert_eq!(original(&expect_code(c.execute(&sql.replace('^', ""), &[]), "42703")), Some(mark_position(&sql)));
 }
+
+/// `OPERATOR(...)` is where its error is, whatever its operands are, and `AT TIME ZONE` at its `AT` (#788).
+#[test]
+fn named_operator_and_time_zone_positions() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE SCHEMA s1; CREATE TABLE no (a int, b text, ts timestamptz)").expect("create");
+    for (sql, code) in [
+        ("SELECT a ^OPERATOR(pg_catalog.+) b FROM no", "42883"),
+        ("SELECT (a) ^OPERATOR ( pg_catalog . + ) b FROM no", "42883"),
+        ("SELECT a::int ^OPERATOR(pg_catalog.+) (b) FROM no", "42883"),
+        ("SELECT abs(a) ^OPERATOR(s1.+) 1 FROM no", "42883"),
+        ("SELECT 'é', a OPERATOR(pg_catalog.+) 1 ^OPERATOR(nosuch.+) 1 FROM no", "3F000"),
+        ("SELECT a + 1, a ^OPERATOR(s1.+) 1 FROM no", "42883"),
+        ("SELECT (a, b) ^OPERATOR(s1.=) (1, 'x') FROM no", "42883"),
+        ("SELECT a ^OPERATOR(s1.=) ANY (ARRAY[1]) FROM no", "42883"),
+        ("SELECT a ^OPERATOR(nosuch.=) ALL (SELECT 1) FROM no", "3F000"),
+        ("SELECT ^OPERATOR(pg_catalog.-) b FROM no", "42883"),
+        ("SELECT a + ^OPERATOR(nosuch.-) a FROM no", "3F000"),
+        ("SELECT ^OPERATOR(pg_catalog.-) 3 ::int::text", "42883"),
+        ("SELECT a, ^OPERATOR(pg_catalog.-) lower(b)::text::varchar FROM no", "42883"),
+        ("SELECT a ^OPERATOR(nosuch.=) ANY (ARRAY[1])::text FROM no", "3F000"),
+        ("SELECT a ^OPERATOR(s1.=) ALL (SELECT 1)::int + 1 FROM no", "42883"),
+        ("SELECT a OPERATOR(pg_catalog.=) ANY (ARRAY[1]) ^* 2 FROM no", "42883"),
+        ("SELECT a OPERATOR(pg_catalog.=) ANY (ARRAY[1])^[1] FROM no", "42601"),
+        ("SELECT ts ^AT TIME ZONE a FROM no", "42883"),
+        ("SELECT ts ^AT TIME ZONE 1 AT TIME ZONE 2 FROM no", "42883"),
+    ] {
+        let sent = sql.replace('^', "");
+        assert_eq!(simple(&mut c, &sent, code), Some(mark_position(sql)), "{sql}");
+        assert_eq!(extended(&mut c, &sent, code), Some(mark_position(sql)), "{sql}");
+    }
+}

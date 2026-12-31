@@ -172,7 +172,7 @@ fn constant_as(ty: &Type, e: &Expr) -> Option<Value> {
     let int = |e: &Expr| -> Option<i64> {
         match e {
             Expr::Literal(Literal::Integer(s) | Literal::String(s)) => s.trim().parse().ok(),
-            Expr::Unary { op: ir::UnaryOp::Minus, expr } => match &**expr {
+            Expr::Unary { op, expr } if op.name() == "-" => match &**expr {
                 Expr::Literal(Literal::Integer(s)) => s.parse::<i64>().ok().and_then(i64::checked_neg),
                 _ => None,
             },
@@ -380,7 +380,7 @@ impl<'a> Keys<'a> {
             // `NOT (a > 5)`, which is `a <= 5` by now, for the key `(a > 5)`.
             let opposite = match &e {
                 Expr::Binary { op, left, right } if col.ty.base() == Type::Bool => {
-                    joins::negator(op).map(|op| Expr::Binary { op: op.to_owned(), left: left.clone(), right: right.clone() })
+                    joins::negator(op).map(|op| Expr::Binary { op: op.into(), left: left.clone(), right: right.clone() })
                 }
                 _ => None,
             };

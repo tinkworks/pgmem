@@ -471,6 +471,22 @@ pub(crate) fn operator_location(
     })
 }
 
+/// The location of the first `OPERATOR(` between `left_end`, where a left operand ends, and `right`,
+/// where the right one starts.
+pub(crate) fn written_operator_location(
+    left_end: sqlparser::tokenizer::Location,
+    right: sqlparser::tokenizer::Location,
+) -> Option<sqlparser::tokenizer::Location> {
+    if !collecting() || left_end.line == 0 {
+        return None;
+    }
+    with_tokens(|tokens| {
+        let mut later = tokens.windows(2).skip(tokens.partition_point(|t| starts_before(t, left_end)));
+        let found = later.find(|w| is_keyword(&w[0].token, "OPERATOR") && w[1].token == sqlparser::tokenizer::Token::LParen)?;
+        (right.line == 0 || starts_before(&found[0], right)).then_some(found[0].span.start)
+    })
+}
+
 /// The location of the last of the keywords `words` before `at`, or of the `NOT` in front of it
 /// (`NOT IN`, `NOT LIKE`).
 pub(crate) fn keyword_before(at: sqlparser::tokenizer::Location, words: &[&str]) -> Option<sqlparser::tokenizer::Location> {
@@ -1281,6 +1297,10 @@ pub fn parse_one(sql: &str) -> SqlResult<Statement> {
 /// Wraps the argument of `VARIADIC` in function calls (sqlparser lacks the keyword).
 pub(crate) const VARIADIC_MARKER: &str = "__pgmem_variadic";
 
+/// The calls that `ANY` / `SOME` and `ALL` after `OPERATOR(...)` are parsed as (see [`rewrite_operator_any`]).
+pub(crate) const ANY_MARKER: &str = "__pgmem_quantified_any";
+pub(crate) const ALL_MARKER: &str = "__pgmem_quantified_all";
+
 /// The index (into `sig`) of the parenthesis closing the one at `sig[k]`.
 fn matching_paren(tokens: &[sqlparser::tokenizer::Token], sig: &[usize], k: usize) -> Option<usize> {
     use sqlparser::tokenizer::Token;
@@ -2010,22 +2030,26 @@ fn rewrite_whole_row(tokens: &Tokens, sig: &[usize], k: usize, replace: &mut [Op
     }
 }
 
-/// `x OPERATOR(pg_catalog.=) ANY (...)` → `x = ANY (...)`: sqlparser takes only the bare
-/// comparison operators before `ANY`, `SOME` and `ALL`.
-fn rewrite_operator_any(tokens: &Tokens, sig: &[usize], k: usize, drop: &mut [bool]) {
+/// `x OPERATOR(pg_catalog.=) ANY (...)` → `x OPERATOR(pg_catalog.=) __pgmem_quantified_any((...))`:
+/// sqlparser takes only the bare comparison operators before `ANY`, `SOME` and `ALL`.
+fn rewrite_operator_any(tokens: &Tokens, sig: &[usize], k: usize, replace: &mut [Option<&str>]) {
     use sqlparser::tokenizer::Token;
     if !is_word(tokens, sig, k, "OPERATOR") || sig.get(k + 1).is_none_or(|&j| tokens[j] != Token::LParen) {
         return;
     }
-    let Some(close) = matching_paren(tokens, sig, k + 1) else { return };
-    let quantified = ["ANY", "SOME", "ALL"].iter().any(|w| is_word(tokens, sig, close + 1, w));
-    let qualified = is_word(tokens, sig, k + 2, "pg_catalog") && sig.get(k + 3).is_some_and(|&j| tokens[j] == Token::Period);
-    // What is left must be one operator token.
-    let operator = k + if qualified { 4 } else { 2 };
-    if quantified && operator + 1 == close {
-        for &j in sig[k..=close].iter().filter(|&&j| j != sig[operator]) {
-            drop[j] = true;
-        }
+    let Some(quantifier) = matching_paren(tokens, sig, k + 1).map(|close| close + 1) else { return };
+    let marker = if is_word(tokens, sig, quantifier, "ALL") {
+        "__pgmem_quantified_all("
+    } else if ["ANY", "SOME"].iter().any(|w| is_word(tokens, sig, quantifier, w)) {
+        "__pgmem_quantified_any("
+    } else {
+        return;
+    };
+    if sig.get(quantifier + 1).is_some_and(|&j| tokens[j] == Token::LParen)
+        && let Some(end) = matching_paren(tokens, sig, quantifier + 1)
+    {
+        replace[sig[quantifier]] = Some(marker);
+        replace[sig[end]] = Some("))");
     }
 }
 
@@ -2128,7 +2152,7 @@ fn rewrite_unsupported(sql: &str) -> Option<String> {
             continue;
         }
         rewrite_grouping_elements(&tokens, &sig, k, &mut insert_after);
-        rewrite_operator_any(&tokens, &sig, k, &mut drop);
+        rewrite_operator_any(&tokens, &sig, k, &mut replace);
         rewrite_whole_row(&tokens, &sig, k, &mut replace);
         rewrite_frame_exclude(&tokens, &sig, k, &mut drop, &mut insert_after);
         rewrite_current_of(&tokens, &sig, k, &mut drop, &mut insert_after);

@@ -1,0 +1,146 @@
+# OPERATOR(schema.op) and the operators of extensions (#788).
+
+statement ok
+CREATE SCHEMA s1
+
+statement ok
+CREATE SCHEMA s2
+
+statement ok
+CREATE EXTENSION citext WITH SCHEMA s1
+
+statement ok
+CREATE EXTENSION hstore WITH SCHEMA s1
+
+statement ok
+CREATE EXTENSION pg_trgm WITH SCHEMA s1
+
+statement ok
+CREATE TABLE t (b text, c s1.citext, h s1.hstore)
+
+statement ok
+INSERT INTO t VALUES ('x', 'Ab', 'a=>1')
+
+# citext's own operators ignore case; text's, which it converts to, don't.
+query
+SELECT c OPERATOR(s1.=) 'AB', c OPERATOR(pg_catalog.=) 'AB', c OPERATOR(s1.~~) 'AB', c OPERATOR(pg_catalog.~~) 'AB', c OPERATOR(s1.~) 'AB', c OPERATOR(pg_catalog.~) 'AB' FROM t
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+t | f | t | f | t | f
+
+query
+SELECT c OPERATOR(s1.=) ANY (ARRAY['AB']::s1.citext[]), c OPERATOR(pg_catalog.=) ANY (ARRAY['AB']::s1.citext[]), c OPERATOR(pg_catalog.||) 'z' FROM t
+----
+?column?:bool | ?column?:bool | ?column?:text
+t | f | Abz
+
+statement error 42883 operator does not exist: s1.citext s2.= unknown
+SELECT c OPERATOR(s2.=) 'AB' FROM t
+
+statement error 42883 operator does not exist: s1.citext s1.|| unknown
+SELECT c OPERATOR(s1.||) 'AB' FROM t
+
+statement error 42883 operator does not exist: text s1.= unknown
+SELECT b OPERATOR(s1.=) 'x' FROM t
+
+query
+SELECT h OPERATOR(s1.->) 'a', h OPERATOR(s1.=) h, h OPERATOR(s1.?) 'b' FROM t
+----
+?column?:text | ?column?:bool | ?column?:bool
+1 | t | f
+
+statement error 42883 operator does not exist: s1.hstore pg_catalog.-> unknown
+SELECT h OPERATOR(pg_catalog.->) 'a' FROM t
+
+statement error 42883 operator does not exist: s1.hstore pg_catalog.= s1.hstore
+SELECT h OPERATOR(pg_catalog.=) h FROM t
+
+query
+SELECT b OPERATOR(s1.%) 'x' FROM t
+----
+?column?:bool
+t
+
+statement error 42883 operator does not exist: text pg_catalog.% unknown
+SELECT b OPERATOR(pg_catalog.%) 'x' FROM t
+
+# A stored expression keeps its operators when the extension moves.
+statement ok
+CREATE VIEW v AS SELECT c OPERATOR(s1.=) 'AB' AS own, c OPERATOR(pg_catalog.=) 'AB' AS builtin FROM t
+
+statement ok
+ALTER EXTENSION citext SET SCHEMA s2
+
+query
+SELECT * FROM v
+----
+own:bool | builtin:bool
+t | f
+
+statement ok
+ALTER SCHEMA s2 RENAME TO s3
+
+query
+SELECT * FROM v
+----
+own:bool | builtin:bool
+t | f
+
+# The text of a stored comparison converts citext as the comparison does.
+statement ok
+CREATE VIEW arrays AS SELECT c OPERATOR(pg_catalog.=) ANY (ARRAY['AB'::s3.citext]) AS a, c OPERATOR(pg_catalog.<>) ALL (ARRAY['AB'::s3.citext]) AS b, c OPERATOR(pg_catalog.~~) ANY (ARRAY['A%']) AS c, b OPERATOR(pg_catalog.=) ANY (ARRAY[c]) AS d, c OPERATOR(pg_catalog.=) ANY ('{Ab}') AS e FROM t
+
+query
+SELECT pg_get_viewdef('arrays')
+----
+pg_get_viewdef:text
+ SELECT ((c)::text = ANY ((ARRAY['AB'::s3.citext])::text[])) AS a,\n    ((c)::text <> ALL ((ARRAY['AB'::s3.citext])::text[])) AS b,\n    ((c)::text ~~ ANY (ARRAY['A%'::text])) AS c,\n    (b = ANY ((ARRAY[c])::text[])) AS d,\n    ((c)::text = ANY ('{Ab}'::text[])) AS e\n   FROM t;
+
+query
+SELECT * FROM arrays
+----
+a:bool | b:bool | c:bool | d:bool | e:bool
+f | t | t | f | t
+
+statement ok
+CREATE VIEW subqueries AS SELECT c OPERATOR(pg_catalog.=) ANY (SELECT c FROM t) AS a, c OPERATOR(pg_catalog.<>) ALL (SELECT b FROM t) AS b, b OPERATOR(pg_catalog.=) ANY (SELECT c FROM t) AS c, c OPERATOR(pg_catalog.~) ANY (SELECT c FROM t) AS d FROM t
+
+query
+SELECT pg_get_viewdef('subqueries')
+----
+pg_get_viewdef:text
+ SELECT ((c)::text IN ( SELECT t_1.c\n           FROM t t_1)) AS a,\n    ((c)::text <> ALL ( SELECT t_1.b\n           FROM t t_1)) AS b,\n    (b IN ( SELECT t_1.c\n           FROM t t_1)) AS c,\n    ((c)::text ~ ANY ( SELECT t_1.c\n           FROM t t_1)) AS d\n   FROM t;
+
+query
+SELECT * FROM subqueries
+----
+a:bool | b:bool | c:bool | d:bool
+t | t | f | t
+
+statement ok
+CREATE VIEW rows AS SELECT (c, 1) OPERATOR(pg_catalog.=) (c, 1) AS a, (c, 1) OPERATOR(pg_catalog.<) ('AB', 1) AS b FROM t
+
+query
+SELECT pg_get_viewdef('rows')
+----
+pg_get_viewdef:text
+ SELECT (((c)::text = (c)::text) AND (1 = 1)) AS a,\n    (ROW((c)::text, 1) < ROW('AB'::text, 1)) AS b\n   FROM t;
+
+query
+SELECT * FROM rows
+----
+a:bool | b:bool
+t | f
+
+statement ok
+CREATE TABLE checked (c s3.citext CHECK (c OPERATOR(pg_catalog.=) ANY (ARRAY['AB'::s3.citext])))
+
+query
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'checked'::regclass
+----
+pg_get_constraintdef:text
+CHECK (((c)::text = ANY ((ARRAY['AB'::s3.citext])::text[])))
+
+statement error 23514 new row for relation "checked" violates check constraint "checked_c_check"
+INSERT INTO checked VALUES ('ab')
+
