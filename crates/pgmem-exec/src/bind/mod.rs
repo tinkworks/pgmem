@@ -866,16 +866,13 @@ impl<'a> Binder<'a> {
         }
     }
 
-    /// Locks a table with its indexes and partitions, as the planner opens them.
-    pub fn lock_table_and_indexes(&self, table: &pgmem_catalog::TableDef, mode: pgmem_storage::locks::TableLockMode) -> SqlResult<()> {
-        self.lock_table_pruned(table, mode, None)
-    }
-
-    /// As [`Binder::lock_table_and_indexes`], leaving out the partitions the `hint` rules out.
+    /// Locks a table with its indexes and, without `only`, its partitions, as the planner opens them,
+    /// leaving out the partitions the `hint` rules out.
     pub(crate) fn lock_table_pruned(
         &self,
         table: &pgmem_catalog::TableDef,
         mode: pgmem_storage::locks::TableLockMode,
+        only: bool,
         hint: Option<&crate::partition_prune::PruneHint>,
     ) -> SqlResult<()> {
         if self.locker.is_some() {
@@ -884,7 +881,8 @@ impl<'a> Binder<'a> {
                 hint.map(|h| crate::partition_prune::reachable(self.catalog, table, h, &self.bound, &self.params.borrow())).transpose()?;
             // Off, the constants are folded as before (with their errors) and nothing is pruned.
             let reachable = reachable.filter(|_| self.pruning || hint.is_some_and(crate::partition_prune::PruneHint::is_removed));
-            crate::lock_levels::table_with_indexes(self.catalog, table, mode, reachable.as_deref(), &mut locks);
+            let reachable = if only { Some(&[][..]) } else { reachable.as_deref() };
+            crate::lock_levels::table_with_indexes(self.catalog, table, mode, reachable, &mut locks);
             for (oid, m) in locks {
                 self.lock(oid, m)?;
             }

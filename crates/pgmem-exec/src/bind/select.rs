@@ -1535,7 +1535,7 @@ impl Binder<'_> {
             .with_hint("Use the REFRESH MATERIALIZED VIEW command.")),
             Some(Relation::Table(def)) => {
                 let mode = self.read_lock_mode(&qualifier);
-                self.lock_table_pruned(&def, mode, hint.as_ref())?;
+                self.lock_table_pruned(&def, mode, only, hint.as_ref())?;
                 if !only {
                     self.lock_inherit_children(&def, mode)?;
                 }
