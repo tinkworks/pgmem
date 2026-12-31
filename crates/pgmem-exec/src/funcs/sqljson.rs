@@ -6,21 +6,26 @@
 //!   T's modifier)`
 //! - `__pgmem_json_exists(ctx, path, vars, NULL::T, error_code, T's oid, T's modifier)`
 //!
-//! Behaviour codes are `pgmem_parse::sqljson`'s. The parser writes a DEFAULT after each code; the binder
-//! converts them to `T` and moves them to [`Expr::JsonDefaults`] ([`take_defaults`]). When `T` is a domain, the
-//! call checks its result, under ON ERROR.
+//! Behaviour codes are `pgmem_parse::sqljson`'s. The parser writes a DEFAULT after each code; the binder converts
+//! them to `T`, or marks them ([`json_default`]), and moves them to [`Expr::JsonDefaults`] ([`take_defaults`]).
+//! When `T` is a domain, the call checks its result, under ON ERROR.
 
 use super::{Resolved, lenient, resolved};
 use crate::bind::{Binder, coerce_assignment};
 use crate::eval::EvalCtx;
 use crate::plan::{Expr, Row};
 use crate::rowtype_deps::domain_has_constraints;
+use crate::usertypes::composite_fields;
+use pgmem_catalog::Catalog;
 use pgmem_types::jsonpath::Item;
 use pgmem_types::jsonval::J;
 use pgmem_types::{Jsonb, SqlError, SqlResult, Type, Value, code};
 
 const ON_EMPTY_CLAUSE: &str = "ON EMPTY";
 const ON_ERROR_CLAUSE: &str = "ON ERROR";
+
+/// Not a function PostgreSQL has: it isn't immutable, so the marked expression is not folded.
+const JSON_DEFAULT: &str = "__pgmem_json_default";
 
 const ON_NULL: i64 = 0;
 const ON_ERROR_RAISE: i64 = 1;
@@ -82,7 +87,7 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
 }
 
 /// Takes the `DEFAULT` expressions, which follow the codes of ON EMPTY and ON ERROR, off the arguments the parser wrote:
-/// ON EMPTY's and ON ERROR's, a NULL for a clause without one, or None when neither has one.
+/// what [`Expr::JsonDefaults`] holds once converted, or None when neither clause has one.
 pub fn take_defaults(args: &mut Vec<(Expr, Type)>) -> Option<[(Expr, Type); 2]> {
     let on_error = args.len().checked_sub(1)?;
     let mut take = |at: usize| {
@@ -93,6 +98,16 @@ pub fn take_defaults(args: &mut Vec<(Expr, Type)>) -> Option<[(Expr, Type); 2]> 
     let error = take(on_error);
     let empty = take(on_error.checked_sub(2)?);
     (empty.is_some() || error.is_some()).then(|| [empty, error].map(|d| d.unwrap_or_else(|| (Expr::null(), Type::Unknown))))
+}
+
+/// Marks a `DEFAULT` expression of type `jsonb`: [`Behavior::apply`] reads its value into the `RETURNING` type
+/// (`coerce_at_runtime`).
+pub fn json_default(expr: Expr) -> Expr {
+    Expr::Call { func: lenient(JSON_DEFAULT, |a, _| Ok(a[0].clone())), args: vec![expr] }
+}
+
+fn is_json_default(expr: &Expr) -> bool {
+    matches!(expr, Expr::Call { func, .. } if func.name == JSON_DEFAULT)
 }
 
 /// The `DEFAULT` expressions of [`Expr::JsonDefaults`], or the pairs of a `JSON_TABLE`'s columns, with
@@ -136,9 +151,36 @@ impl Target {
         Target { ty, typmod }
     }
 
-    /// Whether `JSON_QUERY` gives a JSON string to the type's input function without its quotes.
-    fn reads_strings(&self) -> bool {
-        self.ty.lookup_type() != Type::Text && crate::cast::cast_context(&Type::Jsonb, &self.ty).is_none()
+    /// `json_populate_type`: `json` read into the type. OMIT QUOTES makes any JSON a string, its text, for the type's
+    /// input function. Without it an array fills an array and an object a composite value; a scalar type reads the
+    /// JSON's text, quotes included.
+    fn populate(&self, json: &J, omit_quotes: bool) -> SqlResult<Value> {
+        let text = || Ok::<_, SqlError>(Jsonb::from_value(json.clone())?.to_string());
+        let text = match (json, omit_quotes) {
+            (J::String(s), true) => s.clone(),
+            (_, true) => text()?,
+            (_, false) => match (self.ty.base(), json) {
+                (Type::Jsonb, _) => return Ok(Value::Jsonb(Jsonb::from_value(json.clone())?)),
+                (base @ Type::Array(_), J::Array(_)) | (base @ Type::Composite(_), J::Object(_)) => {
+                    return super::json::json_to_field(json, &base, self.base_typmod());
+                }
+                (Type::Array(_), _) => return Err(SqlError::new(code::INVALID_TEXT_REPRESENTATION, "expected JSON array")),
+                (Type::Composite(_), _) => {
+                    let what = if matches!(json, J::Array(_)) { "an array" } else { "a scalar" };
+                    return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, format!("cannot call populate_composite on {what}")));
+                }
+                _ => text()?,
+            },
+        };
+        pgmem_types::typmod::input(&text, &self.ty, self.typmod)
+    }
+
+    /// The modifier of the base type: a domain's own when the call has none.
+    fn base_typmod(&self) -> i32 {
+        match self.ty {
+            Type::Domain(oid) if self.typmod < 0 => pgmem_types::usertype::domain_base(oid).map_or(-1, |(_, own)| own),
+            _ => self.typmod,
+        }
     }
 
     /// A string goes through the type's input function, which gets the modifier; what does not fit is an error.
@@ -159,19 +201,9 @@ impl Target {
         matches!(self.ty.base(), Type::Json | Type::Jsonb)
     }
 
-    /// The constraint of a domain that `v` violates. An error the CHECK expression itself raises is `Err`:
-    /// ON ERROR does not catch it.
+    /// The constraint that `v` violates, of the type's domain or of one inside it ([`violation`]).
     fn violation(&self, v: &Value, ctx: &EvalCtx) -> SqlResult<Option<SqlError>> {
-        if !domain_has_constraints(ctx.txn.catalog(), &self.ty) {
-            return Ok(None);
-        }
-        let binder = Binder::new(ctx.txn.catalog(), &[]);
-        let checked = coerce_assignment(&binder, Expr::Const(v.clone()), &self.ty.base(), &self.ty, -1, "")?;
-        match crate::eval::eval(&checked, &[], ctx) {
-            Ok(_) => Ok(None),
-            Err(e) if matches!(e.code, code::CHECK_VIOLATION | code::NOT_NULL_VIOLATION) => Ok(Some(e)),
-            Err(e) => Err(e),
-        }
+        if has_checked_domain(ctx.txn.catalog(), &self.ty) { violation(&self.ty, v, ctx) } else { Ok(None) }
     }
 
     /// The result `v` of a call: what does not fit the type goes to ON ERROR.
@@ -187,6 +219,50 @@ impl Target {
     }
 }
 
+/// Whether `ty` is a domain with constraints or holds values of one: as an array's element or a composite type's attribute.
+fn has_checked_domain(catalog: &Catalog, ty: &Type) -> bool {
+    match ty {
+        Type::Domain(_) => domain_has_constraints(catalog, ty) || has_checked_domain(catalog, &ty.base()),
+        Type::Array(elem) => has_checked_domain(catalog, elem),
+        Type::Composite(oid) => composite_fields(*oid).iter().any(|f| has_checked_domain(catalog, &f.ty)),
+        _ => false,
+    }
+}
+
+/// The first constraint of a domain in `ty` that the value `v` violates, the parts of a value before the value, as
+/// `populate_domain` and `domain_in` find it. An error a CHECK expression itself raises is `Err`: ON ERROR does not
+/// catch it.
+fn violation(ty: &Type, v: &Value, ctx: &EvalCtx) -> SqlResult<Option<SqlError>> {
+    let catalog = ctx.txn.catalog();
+    match (ty, v) {
+        (_, Value::ArrayElement(v)) => violation(ty, v, ctx),
+        (Type::Domain(_), _) => {
+            let base = ty.base();
+            if let Some(e) = violation(&base, v, ctx)? {
+                return Ok(Some(e));
+            }
+            if !domain_has_constraints(catalog, ty) {
+                return Ok(None);
+            }
+            let checked = coerce_assignment(&Binder::new(catalog, &[]), Expr::Const(v.clone()), &base, ty, -1, "")?;
+            match crate::eval::eval(&checked, &[], ctx) {
+                Ok(_) => Ok(None),
+                Err(e) if matches!(e.code, code::CHECK_VIOLATION | code::NOT_NULL_VIOLATION) => Ok(Some(e)),
+                Err(e) => Err(e),
+            }
+        }
+        (Type::Array(elem), Value::Array(items) | Value::BoundedArray(_, items)) if has_checked_domain(catalog, elem) => {
+            // Inner dimensions are nested arrays of the same type.
+            let part = |v| violation(if matches!(v, &Value::Array(_)) { ty } else { elem }, v, ctx).transpose();
+            items.iter().find_map(part).transpose()
+        }
+        (Type::Composite(oid), Value::Record(_, values)) => {
+            composite_fields(*oid).iter().zip(values).find_map(|(f, v)| violation(&f.ty, v, ctx).transpose()).transpose()
+        }
+        _ => Ok(None),
+    }
+}
+
 fn code_of(v: &Value) -> i64 {
     v.as_i64().unwrap_or(ON_NULL)
 }
@@ -196,6 +272,10 @@ struct Behavior<'a> {
     clause: &'static str,
     code: i64,
     default: Option<DefaultExpr<'a>>,
+    /// Whether a `jsonb` DEFAULT is read as with OMIT QUOTES.
+    omit_quotes: bool,
+    /// ERROR ON ERROR: what the clause gives raises its own error when it does not fit the type.
+    raises: bool,
 }
 
 /// A DEFAULT expression and the row it is evaluated for.
@@ -212,7 +292,13 @@ impl Behavior<'_> {
             ON_ERROR_RAISE => return Err(err),
             ON_DEFAULT => {
                 let Some(DefaultExpr { expr, row }) = self.default else { return Err(SqlError::internal("DEFAULT without an expression")) };
-                ("DEFAULT", crate::eval::eval(expr, row, ctx)?.unbounded())
+                let v = match crate::eval::eval(expr, row, ctx)?.unbounded() {
+                    Value::Jsonb(j) if is_json_default(expr) => {
+                        target.populate(j.as_value(), self.omit_quotes).map_err(|e| self.unfit("DEFAULT", e))?
+                    }
+                    v => v,
+                };
+                ("DEFAULT", v)
             }
             ON_EMPTY_ARRAY => ("EMPTY ARRAY", target.coerce(Value::Jsonb(Jsonb::from_value(J::Array(vec![]))?))?),
             ON_EMPTY_OBJECT => {
@@ -225,9 +311,14 @@ impl Behavior<'_> {
         };
         // `ExecEvalJsonCoercionFinish`.
         match target.violation(&v, ctx)? {
-            Some(e) => Err(unfit(self.clause, name, e)),
+            Some(e) => Err(self.unfit(name, e)),
             None => Ok(v),
         }
+    }
+
+    /// The error for what the clause gives (`what`) when it does not fit the type, which `e` says.
+    fn unfit(&self, what: &str, e: SqlError) -> SqlError {
+        if self.raises { e } else { unfit(self.clause, what, e) }
     }
 }
 
@@ -261,8 +352,9 @@ fn json_query(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
 
 fn value(a: &[Value], [empty, error]: [Option<DefaultExpr>; 2], ctx: &EvalCtx) -> SqlResult<Value> {
     let target = Target::of(&a[6], &a[7]);
-    let on_empty = Behavior { clause: ON_EMPTY_CLAUSE, code: code_of(&a[4]), default: empty };
-    let on_error = Behavior { clause: ON_ERROR_CLAUSE, code: code_of(&a[5]), default: error };
+    let raises = code_of(&a[5]) == ON_ERROR_RAISE;
+    let on_empty = Behavior { clause: ON_EMPTY_CLAUSE, code: code_of(&a[4]), default: empty, omit_quotes: true, raises };
+    let on_error = Behavior { clause: ON_ERROR_CLAUSE, code: code_of(&a[5]), default: error, omit_quotes: true, raises };
     if a[0].is_null() || a[1].is_null() {
         return target.finish(Ok(Value::Null), &on_error, ctx);
     }
@@ -304,8 +396,9 @@ fn value(a: &[Value], [empty, error]: [Option<DefaultExpr>; 2], ctx: &EvalCtx) -
 fn query(a: &[Value], [empty, error]: [Option<DefaultExpr>; 2], ctx: &EvalCtx) -> SqlResult<Value> {
     let target = Target::of(&a[8], &a[9]);
     let (wrapper, omit_quotes) = (code_of(&a[4]), a[5].as_bool() == Some(true));
-    let on_empty = Behavior { clause: ON_EMPTY_CLAUSE, code: code_of(&a[6]), default: empty };
-    let on_error = Behavior { clause: ON_ERROR_CLAUSE, code: code_of(&a[7]), default: error };
+    let raises = code_of(&a[7]) == ON_ERROR_RAISE;
+    let on_empty = Behavior { clause: ON_EMPTY_CLAUSE, code: code_of(&a[6]), default: empty, omit_quotes, raises };
+    let on_error = Behavior { clause: ON_ERROR_CLAUSE, code: code_of(&a[7]), default: error, omit_quotes, raises };
     if a[0].is_null() || a[1].is_null() {
         return target.finish(Ok(Value::Null), &on_error, ctx);
     }
@@ -335,17 +428,7 @@ fn query(a: &[Value], [empty, error]: [Option<DefaultExpr>; 2], ctx: &EvalCtx) -
             ctx,
         );
     };
-    let value = match (&result, omit_quotes) {
-        (J::String(s), true) if !matches!(target.ty, Type::Jsonb | Type::Json) => Value::Text(s.clone()),
-        (J::String(s), true) => match pgmem_types::json::parse_json(s) {
-            Ok(j) => Value::Jsonb(Jsonb::from_value(j)?),
-            Err(e) => return on_error.apply(&target, e, ctx),
-        },
-        // `json_populate_type`: a type jsonb has no cast to reads the string itself.
-        (J::String(s), false) if target.reads_strings() => Value::Text(s.clone()),
-        _ => Value::Jsonb(Jsonb::from_value(result)?),
-    };
-    target.finish(target.coerce(value), &on_error, ctx)
+    target.finish(target.populate(&result, omit_quotes), &on_error, ctx)
 }
 
 fn json_exists(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
@@ -354,7 +437,7 @@ fn json_exists(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
         code @ (ON_ERROR_RAISE | ON_TRUE | ON_UNKNOWN) => code,
         _ => ON_FALSE,
     };
-    let on_error = Behavior { clause: ON_ERROR_CLAUSE, code, default: None };
+    let on_error = Behavior { clause: ON_ERROR_CLAUSE, code, default: None, omit_quotes: false, raises: false };
     if a[0].is_null() || a[1].is_null() {
         return target.finish(Ok(Value::Null), &on_error, ctx);
     }
@@ -506,6 +589,9 @@ fn count_fields(cols: &[J]) -> usize {
 }
 
 fn column_value(item: &Value, col: &J, kind: &str, field: &pgmem_types::usertype::Field, pair: &[Expr], ctx: &EvalCtx) -> SqlResult<Value> {
+    // `isCompositeType`: an array, a composite value and a domain over JSON are read as with FORMAT JSON.
+    let composite = matches!(field.ty.base(), Type::Array(_) | Type::Composite(_) | Type::Json | Type::Jsonb);
+    let kind = if kind == "value" && composite { "query" } else { kind };
     let path = col.get("p").and_then(J::as_str).unwrap_or("$");
     let doc = item.clone();
     let pathv = Value::Text(path.to_owned());

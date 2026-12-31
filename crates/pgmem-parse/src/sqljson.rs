@@ -206,6 +206,13 @@ struct Behavior {
     default: Option<String>,
 }
 
+impl Behavior {
+    /// Its `DEFAULT` expression; `NULL` for a clause without one.
+    fn default_expr(&self) -> String {
+        self.default.as_ref().map_or_else(|| "NULL".to_owned(), |e| format!("({e})"))
+    }
+}
+
 #[derive(Default, Clone)]
 struct Call {
     context: String,
@@ -474,12 +481,10 @@ impl Call {
         format!("jsonb_build_object({})", args.join(", "))
     }
 
-    /// The code of a clause and its `DEFAULT` expression (`NULL` without one), which the binder converts to the
-    /// `RETURNING` type.
+    /// The code of a clause and its `DEFAULT` expression, which the binder converts to the `RETURNING` type.
     fn behavior_args(b: &Behavior, default_code: i32) -> String {
         let code = b.code.unwrap_or(default_code);
-        let default = b.default.as_ref().map_or_else(|| "NULL".to_owned(), |e| format!("({e})"));
-        format!("{code}, {default}")
+        format!("{code}, {}", b.default_expr())
     }
 
     fn render(&self, name: &str) -> Option<String> {
@@ -548,8 +553,7 @@ impl Call {
                         ));
                         if on_empty.default.is_some() || on_error.default.is_some() {
                             spec.push_str(&format!(",\"d\":{}", defaults.len()));
-                            let expr = |b: &Behavior| b.default.as_ref().map_or_else(|| "NULL".to_owned(), |e| format!("({e})"));
-                            defaults.push(format!("{}, {}, {}", defs.len() - 1, expr(on_empty), expr(on_error)));
+                            defaults.push(format!("{}, {}, {}", defs.len() - 1, on_empty.default_expr(), on_error.default_expr()));
                         }
                         spec.push('}');
                     }
