@@ -6,7 +6,7 @@ use super::operator::is_located;
 use super::{Binder, Clause, Ctx, Level, agg_misuse, resolve_cast_type, resolve_type_name, window_misuse};
 use crate::cast::{CoercionContext, cast_context, cast_operand, cast_value, cast_value_ctx, is_operand_cast};
 use crate::collation::{self, Linguistic};
-use crate::funcs::{self, EQ, common_type, comparison, resolve_function};
+use crate::funcs::{self, EQ, ROW_EQ, common_type, comparison, resolve_function};
 use crate::plan::{AggCall, AggKind, Expr, Frame, FrameBound, FrameUnits, OutCol, SortKey, SubqueryKind, WinCall, WinKind};
 use crate::system_domains::domain_def;
 use pgmem_ir as ir;
@@ -3081,7 +3081,7 @@ impl Binder<'_> {
             plan: Box::new(plan),
             kind: SubqueryKind::Quantified {
                 probe: Box::new(Expr::Row { fields: probe, types, type_oid: RECORD_OID, whole: None }),
-                cmp: EQ,
+                cmp: ROW_EQ,
                 all: false,
             },
             correlated,
