@@ -372,3 +372,75 @@ SELECT * FROM slv
 ----
 x:int4 | y:_int4 | z:int4 | w:_int4 | q:int4
 2 | {{1},{4}} | NULL | {{1,2,3}} | 5
+
+
+# array_position and array_positions compare in the type that the elements and the value have in common.
+query
+SELECT array_position('{3}'::int2[], 100000), array_positions('{3}'::int2[], 100000), array_position('{3,4}'::int2[], 4), array_position('{3,4}'::int2[], 4::bigint, 2), array_positions('{3,4,3}'::int2[], 3.0)
+----
+array_position:int4 | array_positions:_int4 | array_position:int4 | array_position:int4 | array_positions:_int4
+NULL | {} | 2 | 2 | {1,3}
+
+query
+SELECT array_position('{1,2,3}'::int[], 2.5), array_positions('{1,2,3}'::int[], 2.5), array_position('{16777216}'::real[], 16777217), array_position('{0.1}'::real[], 0.1::float8), array_position('{2020-01-01}'::date[], '2020-01-01 01:00'::timestamp)
+----
+array_position:int4 | array_positions:_int4 | array_position:int4 | array_position:int4 | array_position:int4
+NULL | {} | 1 | NULL | NULL
+
+query
+SELECT array_position('3 1 3'::int2vector, 100000), array_positions('3 1 3'::int2vector, 3), array_position('{1,2}', 2), array_position('{a,b}'::name[], 'b'::text), array_position('{a,b}'::varchar[], 'b'::text)
+----
+array_position:int4 | array_positions:_int4 | array_position:int4 | array_position:int4 | array_position:int4
+NULL | {0,2} | 2 | 2 | 2
+
+statement error 42883 function array_position(integer[], text) does not exist
+SELECT array_position('{1}'::int[], 'x'::text)
+
+statement error 42883 function array_positions(integer[], boolean) does not exist
+SELECT array_positions('{1}'::int[], true)
+
+statement error 22P02 invalid input syntax for type integer: "x"
+SELECT array_position('{1}'::int[], 'x')
+
+statement error 42883 function array_position(integer[], integer[]) does not exist
+SELECT array_position('{1,2}'::int[], ARRAY[1])
+
+statement ok
+CREATE DOMAIN small_int AS int CHECK (VALUE < 10)
+
+query
+SELECT array_position('{3}'::small_int[], 100000), array_position('{3}'::small_int[], 3::small_int), array_positions('{3}'::small_int[], '3')
+----
+array_position:int4 | array_position:int4 | array_positions:_int4
+NULL | 1 | {1}
+
+statement error 23514 value for domain small_int violates check constraint "small_int_check"
+SELECT array_position('{3}'::small_int[], '100')
+
+statement ok
+CREATE TABLE pos (a int2[], i int, v varchar[], t text, f real[])
+
+statement ok
+CREATE VIEW pos_view AS SELECT array_position(a, i) AS p, array_positions(a, i) AS q, array_position(a, i, 2) AS r, array_position(v, t) AS s, array_position(f, i) AS u FROM pos
+
+query
+SELECT pg_get_viewdef('pos_view')
+----
+pg_get_viewdef:text
+ SELECT array_position((a)::integer[], i) AS p,\n    array_positions((a)::integer[], i) AS q,\n    array_position((a)::integer[], i, 2) AS r,\n    array_position(v, (t)::character varying) AS s,\n    array_position(f, (i)::real) AS u\n   FROM pos;
+
+# The start must not be NULL, unless there is nothing to search or to find.
+statement error 22004 initial position must not be null
+SELECT array_position('{3}'::int[], 3, NULL)
+
+statement error 22004 initial position must not be null
+SELECT array_position('{1,NULL}'::int[], NULL, NULL::int)
+
+query
+SELECT array_position(NULL::int[], 3, NULL), array_position('{}'::int[], 3, NULL), array_position('{1}'::int[], NULL, NULL)
+----
+array_position:int4 | array_position:int4 | array_position:int4
+NULL | NULL | NULL
+
+statement error 0A000 searching for elements in multidimensional arrays is not supported
+SELECT array_position('{{1,2}}'::int[], 1, NULL)

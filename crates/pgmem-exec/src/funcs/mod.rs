@@ -136,6 +136,12 @@ pub fn resolve_function(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>
     if name == "array_fill" && args.first().is_some_and(array::holds_arrays) {
         return array::resolve(name, args);
     }
+    // The same for the value searched for in one.
+    if let ("array_position" | "array_positions", [Type::Array(_) | Type::Unknown, v, ..]) = (name, args)
+        && array::holds_arrays(v)
+    {
+        return array::resolve(name, args);
+    }
     let args: Vec<Type> = args.iter().map(lookup_type).collect();
     let args = args.as_slice();
     if let Some(r) = range::resolve(name, args)? {

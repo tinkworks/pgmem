@@ -1263,9 +1263,9 @@ fn function_signature(name: &str, types: &[Type]) -> (Vec<Type>, Type) {
         && r.args.len() == types.len()
     {
         // The executor's resolver widens unknown to its own choice; polymorphic arguments
-        // (anyarray, anyelement) keep the argument's type. `width_bucket` takes `anycompatible`
-        // and `anycompatiblearray`, which the resolver gives their common type.
-        if name == "width_bucket" {
+        // (anyarray, anyelement) keep the argument's type. These take `anycompatible` and
+        // `anycompatiblearray`, which the resolver gives their common type.
+        if matches!(name, "array_position" | "array_positions" | "width_bucket") {
             return (r.args, r.ret);
         }
         let args = r
