@@ -251,7 +251,9 @@ pub fn common_type(l: &Type, r: &Type) -> Option<Type> {
                 (Type::Time, Type::TimeTz) | (Type::TimeTz, Type::Time) => Some(Type::TimeTz),
                 (Type::Inet, Type::Cidr) | (Type::Cidr, Type::Inet) => Some(Type::Inet),
                 // Rows convert to their parent's type, arrays of them do not.
-                (Type::Array(a), Type::Array(b)) if matches!((&**a, &**b), (Type::Composite(_), Type::Composite(_))) => None,
+                (Type::Array(a), Type::Array(b)) if matches!((a.base(), b.base()), (Type::Composite(a), Type::Composite(b)) if a != b) => {
+                    None
+                }
                 (Type::Array(a), Type::Array(b)) => common_type(a, b).map(Type::array_of),
                 _ if crate::cast::converts_row(l, r) => Some(r.clone()),
                 _ if crate::cast::converts_row(r, l) => Some(l.clone()),

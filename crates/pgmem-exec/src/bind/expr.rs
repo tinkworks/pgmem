@@ -1605,6 +1605,8 @@ impl Binder<'_> {
         let t = match pt.base() {
             Type::Unknown | Type::Float4 => elements.clone(),
             _ if elements == Type::Float4 => Type::Float8,
+            // The items convert to the row type they have in common, the probe is compared as it is.
+            Type::Composite(row) if matches!(elements.base(), Type::Composite(common) if common != row) => Type::Record,
             _ => elements.clone(),
         };
         let single = items.len() == 1;

@@ -1838,7 +1838,7 @@ fn rows_of_partitions_and_typed_tables_convert() {
         [["(1,r)", "(2,q)", "(3,s)", "(3,s)", "(5,o)", "q"]]
     );
     c.batch_execute(
-        "CREATE DOMAIN dp AS p; CREATE DOMAIN dq AS q; CREATE DOMAIN dc AS ct; CREATE TABLE oc () INHERITS (o);
+        "CREATE DOMAIN dp AS p; CREATE DOMAIN dq AS q; CREATE DOMAIN dc AS ct; CREATE DOMAIN d_o AS o; CREATE TABLE oc () INHERITS (o);
          CREATE FUNCTION fp(p) RETURNS text LANGUAGE sql AS 'SELECT $1.b';
          CREATE FUNCTION fc(ct) RETURNS text LANGUAGE sql AS 'SELECT $1.b'",
     )
@@ -1851,6 +1851,9 @@ fn rows_of_partitions_and_typed_tables_convert() {
         ("SELECT vc::o FROM t", "cannot cast type ct to o"),
         ("SELECT NULL::q[]::p[]", "cannot cast type q[] to p[]"),
         ("SELECT NULL::o[]::ct[]", "cannot cast type o[] to ct[]"),
+        ("SELECT NULL::dq[]::p[]", "cannot cast type dq[] to p[]"),
+        ("SELECT NULL::d_o[]::ct[]", "cannot cast type d_o[] to ct[]"),
+        ("SELECT NULL::o[]::dc[]", "cannot cast type o[] to dc[]"),
         ("SELECT vr::dp FROM t", "cannot cast type r to dp"),
         ("SELECT vo::dc FROM t", "cannot cast type o to dc"),
         ("SELECT NULL::oc::ct", "cannot cast type oc to ct"),
@@ -1859,6 +1862,7 @@ fn rows_of_partitions_and_typed_tables_convert() {
     }
     c.batch_execute("CREATE TABLE d (x dp)").expect("table");
     expect_code(c.simple_query("INSERT INTO d SELECT vr FROM t"), "42804");
+    assert_eq!(rows(&mut c, "SELECT (NULL::d_o[]::o[] IS NULL)::text, (NULL::o[]::d_o[] IS NULL)::text"), [["true", "true"]]);
     // Only while the table is a partition, or of the type.
     c.batch_execute("ALTER TABLE p DETACH PARTITION r; ALTER TABLE o NOT OF").expect("alter");
     expect_code(c.simple_query("SELECT vr::p FROM t"), "42846");
@@ -1895,6 +1899,28 @@ fn row_types_meet_at_the_parents() {
     assert_eq!(rows(&mut c, "SELECT x::text FROM (SELECT vq FROM t UNION ALL SELECT vp FROM t) u(x) ORDER BY 1"), [["(1,r)"], ["(2,q)"]]);
     // Compared as they are, not as rows of the parent.
     assert_eq!(rows(&mut c, "SELECT (vp IN (vr))::text, (vp IN (vr, vs))::text FROM t"), [["true", "true"]]);
+    // The constants of a list convert to the type they have in common with the probe, the probe itself does not.
+    c.batch_execute(
+        "CREATE TABLE i (a int, b int) PARTITION BY LIST (a);
+         CREATE TABLE j (b int, a int);
+         ALTER TABLE i ATTACH PARTITION j FOR VALUES IN (2);
+         CREATE DOMAIN dj AS j;
+         CREATE TABLE l (vi i, vj j, vd dj);
+         INSERT INTO l VALUES (ROW(2, 1), ROW(1, 2), ROW(1, 2))",
+    )
+    .expect("schema");
+    for (condition, found) in [
+        ("vj IN (ROW(2, 1)::i, ROW(9, 9)::i)", "false"),
+        ("vj NOT IN (ROW(2, 1)::i, ROW(9, 9)::i)", "true"),
+        ("vj IN (ROW(1, 2)::i, ROW(9, 9)::i)", "true"),
+        ("vj IN (vi, ROW(2, 1)::i, ROW(9, 9)::i)", "false"),
+        ("vj IN (ROW(1, 2)::j, ROW(9, 9)::i)", "false"),
+        ("vd IN (ROW(2, 1)::i, ROW(9, 9)::i)", "false"),
+        ("vi IN (ROW(1, 2)::j, ROW(9, 9)::j)", "true"),
+        ("ROW(2, 1)::i IN (ROW(1, 2)::j, ROW(9, 9)::j)", "true"),
+    ] {
+        assert_eq!(rows(&mut c, &format!("SELECT ({condition})::text FROM l")), [[found]], "{condition}");
+    }
     for (sql, message_) in [
         ("SELECT COALESCE(vr, vq) FROM t", "COALESCE could not convert type q to r"),
         ("SELECT CASE WHEN true THEN vr ELSE vq END FROM t", "CASE/WHEN could not convert type r to q"),

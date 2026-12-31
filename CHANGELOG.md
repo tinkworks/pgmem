@@ -14,7 +14,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
-- A row of a typed table (`CREATE TABLE o OF ct`) converts to its type (#769), as in PostgreSQL: `v::ct`, an argument, an assignment, `ALTER COLUMN ... TYPE ct`. It failed with `42846`. `COALESCE`, `CASE`, `ARRAY[...]` and `UNION` of a partition's or child's row and its parent's have the parent's type; they failed with `42804`. A SQL function can return a child's row as its parent's. A child's row no longer converts to a domain over the parent's type (`42846`).
+- A row of a typed table (`CREATE TABLE o OF ct`) converts to its type (#769), as in PostgreSQL: `v::ct`, an argument, an assignment, `ALTER COLUMN ... TYPE ct`. It failed with `42846`. `COALESCE`, `CASE`, `ARRAY[...]` and `UNION` of a partition's or child's row and its parent's have the parent's type; they failed with `42804`. A SQL function can return a child's row as its parent's. A child's row no longer converts to a domain over the parent's type, nor an array of a domain over the child's type to an array of the parent's (`42846`).
 - `ON CONFLICT (k)` infers a unique index whose predicate is constant true, such as `WHERE true` (#674), as in PostgreSQL. It failed with `42P10`.
 - An `UPDATE` of a partitioned table reports a row that cannot move to another partition before an error in a later row (#674), as in PostgreSQL. It reported the later row's.
 - `INSERT`, `UPDATE`, `DELETE` and `MERGE` through a `security_invoker` view need the caller's privileges on what the view reads (#780), as in PostgreSQL: the same privilege on the columns written, and `SELECT` on every column the view uses when the statement reads the view. They checked the view's privileges only; now they fail with `42501`.

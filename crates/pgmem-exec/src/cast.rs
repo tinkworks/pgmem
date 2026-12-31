@@ -101,7 +101,7 @@ pub fn cast_context(from: &Type, to: &Type) -> Option<CoercionContext> {
         // A child table's row is a row of its parent, and a typed table's one of its type, but not so
         // arrays of them, nor (above) a domain over the parent or type.
         _ if converts_row(from, to) => Implicit,
-        (Array(a), Array(b)) if matches!((&**a, &**b), (Composite(_), Composite(_))) => return None,
+        (Array(a), Array(b)) if matches!((a.base(), b.base()), (Composite(a), Composite(b)) if a != b) => return None,
         (Array(a), Array(b)) => cast_context(a, b)?,
         (Int2Vector, Array(b)) => cast_context(&Int2, b)?,
         (OidVector, Array(b)) => cast_context(&Oid, b)?,
