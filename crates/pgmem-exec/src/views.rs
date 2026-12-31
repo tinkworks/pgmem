@@ -152,7 +152,7 @@ pub fn with_invoker_reads(catalog: &Catalog, names: Vec<ir::ObjectName>) -> Vec<
         if !security_invoker(&v) {
             continue;
         }
-        let inner = pgmem_types::context::with_search_path(&v.search_path, || {
+        let inner = v.context.enter(|| {
             let reads = referenced_relations(&v.query);
             let qualified: Vec<ir::ObjectName> = reads
                 .iter()
@@ -197,7 +197,7 @@ fn resolve_below(catalog: &Catalog, v: &ViewDef, cascaded: bool) -> SqlResult<Re
     }
     let ir::SetExpr::Select(sel) = &v.query.body else { return Ok(Err("")) };
     let [ir::TableRef::Table { name, alias, only, .. }] = sel.from.as_slice() else { return Ok(Err("")) };
-    let rel = pgmem_types::context::with_search_path(&v.search_path, || catalog.find_relation(name))?;
+    let rel = v.context.enter(|| catalog.find_relation(name))?;
     // The columns below this view, by name, and how to write them.
     let (base, only, mut below_columns, below): (ir::ObjectName, _, Columns, _) = match rel {
         Some(Relation::Table(t)) => {

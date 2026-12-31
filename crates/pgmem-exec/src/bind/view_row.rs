@@ -154,9 +154,7 @@ pub(super) fn bind(b: &Binder, steps: &[ViewStep], root: &TableDef, table: &Tabl
         for (i, step) in steps.iter().enumerate().rev() {
             let level = |cols| bind_step(b, step.view, &hidden, cols);
             // A view's own conditions and expressions run with its owner's privileges.
-            let bound = super::merge_view::as_owners(b, &chain[..=i], || {
-                b.quietly(|| pgmem_types::context::with_search_path(&step.view.search_path, || level(cols)))
-            })?;
+            let bound = super::merge_view::as_owners(b, &chain[..=i], || b.quietly(|| step.view.context.enter(|| level(cols))))?;
             let Some((shown, filter)) = bound else { return Ok(None) };
             cols = shown;
             filters.extend(filter.map(|f| (step.view.name.clone(), f, step.checked)));

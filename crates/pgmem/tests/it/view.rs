@@ -1142,3 +1142,29 @@ fn fields_of_a_row_go_by_the_column_aliases_of_its_item() {
     let e = c.batch_execute("ALTER TABLE al DROP COLUMN q").expect_err("the view reads it");
     assert_eq!(e.code().map(|c| c.code()), Some("2BP01"));
 }
+
+/// A view keeps the conversions its casts had when it was made (#773).
+#[test]
+fn view_keeps_its_casts() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TYPE mood AS ENUM ('low', 'high');
+         CREATE FUNCTION to_mood(text) RETURNS mood LANGUAGE sql IMMUTABLE AS $$ SELECT 'high'::mood $$;
+         CREATE VIEW before AS SELECT 'low'::text::mood::text AS m, x::mood::text AS x FROM (VALUES ('low'::text)) q(x);
+         CREATE CAST (text AS mood) WITH FUNCTION to_mood(text) AS ASSIGNMENT;
+         CREATE VIEW after AS SELECT 'low'::text::mood::text AS m, x::mood::text AS x FROM (VALUES ('low'::text)) q(x);",
+    )
+    .expect("setup");
+    let read = |c: &mut Client, view: &str| -> (String, String) {
+        let row = c.query_one(&format!("SELECT m, x FROM {view}"), &[]).expect(view);
+        (row.get(0), row.get(1))
+    };
+    let both = |s: &str| (s.to_owned(), s.to_owned());
+    assert_eq!(read(&mut c, "before"), both("low"));
+    assert_eq!(read(&mut c, "after"), both("high"));
+    c.batch_execute("DROP CAST (text AS mood)").expect("DROP CAST");
+    assert_eq!(read(&mut c, "before"), both("low"));
+    assert_eq!(read(&mut c, "after"), both("high"));
+    // The view calls the function still.
+    expect_code(c.batch_execute("DROP FUNCTION to_mood(text)"), "2BP01");
+}
