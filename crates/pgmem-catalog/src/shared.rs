@@ -17,6 +17,13 @@ impl<T> Clone for Shared<T> {
     }
 }
 
+impl<T> Shared<T> {
+    /// Whether `other` is a copy of this one that nothing changed since.
+    pub(crate) fn shares_all(&self, other: &Shared<T>) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 impl<T> From<T> for Shared<T> {
     fn from(part: T) -> Shared<T> {
         Shared(Arc::new(part))
