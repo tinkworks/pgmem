@@ -88,7 +88,7 @@ fn bind_actions(b: &Binder, m: &ir::Merge, table: &Arc<TableDef>, view: Option<&
     let target = view.map_or(table, |v| &v.table);
     let only = view.map_or(m.only, |v| v.only);
     if view.is_none_or(|v| v.scan.is_none()) {
-        b.lock_table_and_indexes(target, crate::lock_levels::ROW_EXCLUSIVE)?;
+        b.lock_table_pruned(target, crate::lock_levels::ROW_EXCLUSIVE, only, None)?;
         if !only {
             b.lock_inherit_children(target, crate::lock_levels::ROW_EXCLUSIVE)?;
         }

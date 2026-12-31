@@ -1405,7 +1405,7 @@ pub(crate) fn bind_update_on(b: &Binder, upd: &ir::Update, outer: &Ctx, child: O
         b.bound_params(),
         &b.params.borrow(),
     );
-    b.lock_table_pruned(&table, crate::lock_levels::ROW_EXCLUSIVE, hint.as_ref())?;
+    b.lock_table_pruned(&table, crate::lock_levels::ROW_EXCLUSIVE, upd.only, hint.as_ref())?;
     if !upd.only {
         b.lock_inherit_children(&table, crate::lock_levels::ROW_EXCLUSIVE)?;
     }
@@ -1488,7 +1488,7 @@ pub(crate) fn bind_delete_on(b: &Binder, del: &ir::Delete, outer: &Ctx, child: O
         b.bound_params(),
         &b.params.borrow(),
     );
-    b.lock_table_pruned(&table, crate::lock_levels::ROW_EXCLUSIVE, hint.as_ref())?;
+    b.lock_table_pruned(&table, crate::lock_levels::ROW_EXCLUSIVE, del.only, hint.as_ref())?;
     if !del.only {
         b.lock_inherit_children(&table, crate::lock_levels::ROW_EXCLUSIVE)?;
     }
