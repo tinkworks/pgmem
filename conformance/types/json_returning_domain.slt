@@ -571,3 +571,78 @@ SELECT a, b FROM jbdefv
 ----
 a:text | b:_int4
 x | {1}
+
+# A JSON_TABLE column of a domain over jsonb is read as with FORMAT JSON too: a string keeps its quotes.
+query
+SELECT * FROM JSON_TABLE('[{}, {"a": "t", "b": "t"}, {"a": {"k": 1}, "b": [2]}, {"a": 1}]', '$[*]' COLUMNS (a jdoc DEFAULT '"s"'::jsonb ON EMPTY, b jdoc))
+----
+a:jsonb | b:jsonb
+"s" | NULL
+"t" | "t"
+{"k": 1} | [2]
+NULL | NULL
+
+statement ok
+CREATE DOMAIN jtext AS json
+
+query
+SELECT * FROM JSON_TABLE('[{}, {"a": "t"}, {"a": [1]}]', '$[*]' COLUMNS (a jtext DEFAULT '"s"'::jsonb ON EMPTY))
+----
+a:json
+"s"
+"t"
+[1]
+
+# The domains inside an array or a composite value are checked, a NULL and an attribute the JSON lacks too.
+statement ok
+CREATE TYPE jparts AS (p jposint, t text)
+
+statement ok
+CREATE TYPE jneeds AS (n jnn, t text)
+
+query
+SELECT JSON_QUERY('[-5]', '$' RETURNING jposint[]), JSON_QUERY('[5, null]', '$' RETURNING jposint[]), JSON_QUERY('[1, null]', '$' RETURNING jnn[]), JSON_QUERY('{"p": -1}', '$' RETURNING jparts), JSON_QUERY('{"p": 1}', '$' RETURNING jparts), JSON_QUERY('{"t": "a"}', '$' RETURNING jneeds), JSON_QUERY('{"n": 1}', '$' RETURNING jneeds), JSON_QUERY('[{"p": 1}, {"p": -1}]', '$' RETURNING jparts[]), JSON_QUERY('"{-5}"', '$' RETURNING jposint[] OMIT QUOTES), JSON_VALUE('"{5,-5}"', '$' RETURNING jposint[]), JSON_VALUE('"{5,6}"', '$' RETURNING jposint[])
+----
+json_query:_jposint | json_query:_jposint | json_query:_jnn | json_query:jparts | json_query:jparts | json_query:jneeds | json_query:jneeds | json_query:_jparts | json_query:_jposint | json_value:_jposint | json_value:_jposint
+NULL | {5,NULL} | NULL | NULL | (1,) | NULL | (1,) | NULL | NULL | NULL | {5,6}
+
+statement error 23514 value for domain jposint violates check constraint "jposint_check"
+SELECT JSON_QUERY('[5, -5]', '$' RETURNING jposint[] ERROR ON ERROR)
+
+statement error 23502 domain jnn does not allow null values
+SELECT JSON_QUERY('{"t": "a"}', '$' RETURNING jneeds ERROR ON ERROR)
+
+statement error 42804 could not coerce ON EMPTY expression (DEFAULT) to the RETURNING type
+SELECT JSON_QUERY('{}', '$.a' RETURNING jposint[] DEFAULT '[-5]'::jsonb ON EMPTY)
+
+statement error 23514 value for domain jposint violates check constraint "jposint_check"
+SELECT JSON_QUERY('{}', '$.a' RETURNING jparts DEFAULT '{"p": -5}'::jsonb ON EMPTY ERROR ON ERROR)
+
+statement error 22012 division by zero
+SELECT JSON_QUERY('[0]', '$' RETURNING jinv[])
+
+query
+SELECT * FROM JSON_TABLE('[{"a": [1], "b": {"p": 1}}, {"a": [-1], "b": {"p": -1}}]', '$[*]' COLUMNS (a jposint[], b jparts))
+----
+a:_jposint | b:jparts
+{1} | (1,)
+NULL | NULL
+
+# A domain over an array has a modifier of its own, and may have constraints.
+statement ok
+CREATE DOMAIN jshort AS varchar(3)[]
+
+statement ok
+CREATE DOMAIN jtenths AS numeric(4,1)[]
+
+statement ok
+CREATE DOMAIN jtenths2 AS jtenths CHECK (VALUE[1] > 1)
+
+query
+SELECT JSON_QUERY('["abcdef"]', '$' RETURNING jshort), JSON_QUERY('["abc"]', '$' RETURNING jshort), JSON_QUERY('[1.26, null]', '$' RETURNING jtenths), JSON_QUERY('[1.26]', '$' RETURNING jtenths2), JSON_QUERY('[1.04]', '$' RETURNING jtenths2), JSON_QUERY('{}', '$.a' RETURNING jtenths DEFAULT '[2.34]'::jsonb ON EMPTY)
+----
+json_query:_varchar | json_query:_varchar | json_query:_numeric | json_query:_numeric | json_query:_numeric | json_query:_numeric
+NULL | {abc} | {1.3,NULL} | {1.3} | NULL | {2.3}
+
+statement error 22001 value too long for type character varying(3)
+SELECT JSON_QUERY('["abcdef"]', '$' RETURNING jshort ERROR ON ERROR)

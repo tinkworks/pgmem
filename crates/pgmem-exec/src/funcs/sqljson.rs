@@ -15,6 +15,8 @@ use crate::bind::{Binder, coerce_assignment};
 use crate::eval::EvalCtx;
 use crate::plan::{Expr, Row};
 use crate::rowtype_deps::domain_has_constraints;
+use crate::usertypes::composite_fields;
+use pgmem_catalog::Catalog;
 use pgmem_types::jsonpath::Item;
 use pgmem_types::jsonval::J;
 use pgmem_types::{Jsonb, SqlError, SqlResult, Type, Value, code};
@@ -160,7 +162,7 @@ impl Target {
             (_, false) => match (self.ty.base(), json) {
                 (Type::Jsonb, _) => return Ok(Value::Jsonb(Jsonb::from_value(json.clone())?)),
                 (base @ Type::Array(_), J::Array(_)) | (base @ Type::Composite(_), J::Object(_)) => {
-                    return super::json::json_to_field(json, &base, self.typmod);
+                    return super::json::json_to_field(json, &base, self.base_typmod());
                 }
                 (Type::Array(_), _) => return Err(SqlError::new(code::INVALID_TEXT_REPRESENTATION, "expected JSON array")),
                 (Type::Composite(_), _) => {
@@ -171,6 +173,14 @@ impl Target {
             },
         };
         pgmem_types::typmod::input(&text, &self.ty, self.typmod)
+    }
+
+    /// The modifier of the base type: a domain's own when the call has none.
+    fn base_typmod(&self) -> i32 {
+        match self.ty {
+            Type::Domain(oid) if self.typmod < 0 => pgmem_types::usertype::domain_base(oid).map_or(-1, |(_, own)| own),
+            _ => self.typmod,
+        }
     }
 
     /// A string goes through the type's input function, which gets the modifier; what does not fit is an error.
@@ -191,19 +201,9 @@ impl Target {
         matches!(self.ty.base(), Type::Json | Type::Jsonb)
     }
 
-    /// The constraint of a domain that `v` violates. An error the CHECK expression itself raises is `Err`:
-    /// ON ERROR does not catch it.
+    /// The constraint that `v` violates, of the type's domain or of one inside it ([`violation`]).
     fn violation(&self, v: &Value, ctx: &EvalCtx) -> SqlResult<Option<SqlError>> {
-        if !domain_has_constraints(ctx.txn.catalog(), &self.ty) {
-            return Ok(None);
-        }
-        let binder = Binder::new(ctx.txn.catalog(), &[]);
-        let checked = coerce_assignment(&binder, Expr::Const(v.clone()), &self.ty.base(), &self.ty, -1, "")?;
-        match crate::eval::eval(&checked, &[], ctx) {
-            Ok(_) => Ok(None),
-            Err(e) if matches!(e.code, code::CHECK_VIOLATION | code::NOT_NULL_VIOLATION) => Ok(Some(e)),
-            Err(e) => Err(e),
-        }
+        if has_checked_domain(ctx.txn.catalog(), &self.ty) { violation(&self.ty, v, ctx) } else { Ok(None) }
     }
 
     /// The result `v` of a call: what does not fit the type goes to ON ERROR.
@@ -216,6 +216,50 @@ impl Target {
             Some(e) => on_error.apply(self, e, ctx),
             None => Ok(v),
         }
+    }
+}
+
+/// Whether `ty` is a domain with constraints or holds values of one: as an array's element or a composite type's attribute.
+fn has_checked_domain(catalog: &Catalog, ty: &Type) -> bool {
+    match ty {
+        Type::Domain(_) => domain_has_constraints(catalog, ty) || has_checked_domain(catalog, &ty.base()),
+        Type::Array(elem) => has_checked_domain(catalog, elem),
+        Type::Composite(oid) => composite_fields(*oid).iter().any(|f| has_checked_domain(catalog, &f.ty)),
+        _ => false,
+    }
+}
+
+/// The first constraint of a domain in `ty` that the value `v` violates, the parts of a value before the value, as
+/// `populate_domain` and `domain_in` find it. An error a CHECK expression itself raises is `Err`: ON ERROR does not
+/// catch it.
+fn violation(ty: &Type, v: &Value, ctx: &EvalCtx) -> SqlResult<Option<SqlError>> {
+    let catalog = ctx.txn.catalog();
+    match (ty, v) {
+        (_, Value::ArrayElement(v)) => violation(ty, v, ctx),
+        (Type::Domain(_), _) => {
+            let base = ty.base();
+            if let Some(e) = violation(&base, v, ctx)? {
+                return Ok(Some(e));
+            }
+            if !domain_has_constraints(catalog, ty) {
+                return Ok(None);
+            }
+            let checked = coerce_assignment(&Binder::new(catalog, &[]), Expr::Const(v.clone()), &base, ty, -1, "")?;
+            match crate::eval::eval(&checked, &[], ctx) {
+                Ok(_) => Ok(None),
+                Err(e) if matches!(e.code, code::CHECK_VIOLATION | code::NOT_NULL_VIOLATION) => Ok(Some(e)),
+                Err(e) => Err(e),
+            }
+        }
+        (Type::Array(elem), Value::Array(items) | Value::BoundedArray(_, items)) if has_checked_domain(catalog, elem) => {
+            // Inner dimensions are nested arrays of the same type.
+            let part = |v| violation(if matches!(v, &Value::Array(_)) { ty } else { elem }, v, ctx).transpose();
+            items.iter().find_map(part).transpose()
+        }
+        (Type::Composite(oid), Value::Record(_, values)) => {
+            composite_fields(*oid).iter().zip(values).find_map(|(f, v)| violation(&f.ty, v, ctx).transpose()).transpose()
+        }
+        _ => Ok(None),
     }
 }
 
@@ -545,8 +589,9 @@ fn count_fields(cols: &[J]) -> usize {
 }
 
 fn column_value(item: &Value, col: &J, kind: &str, field: &pgmem_types::usertype::Field, pair: &[Expr], ctx: &EvalCtx) -> SqlResult<Value> {
-    // `isCompositeType`: an array or a composite value is read as with FORMAT JSON.
-    let kind = if kind == "value" && matches!(field.ty.base(), Type::Array(_) | Type::Composite(_)) { "query" } else { kind };
+    // `isCompositeType`: an array, a composite value and a domain over JSON are read as with FORMAT JSON.
+    let composite = matches!(field.ty.base(), Type::Array(_) | Type::Composite(_) | Type::Json | Type::Jsonb);
+    let kind = if kind == "value" && composite { "query" } else { kind };
     let path = col.get("p").and_then(J::as_str).unwrap_or("$");
     let doc = item.clone();
     let pathv = Value::Text(path.to_owned());
