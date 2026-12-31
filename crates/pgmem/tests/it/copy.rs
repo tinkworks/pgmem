@@ -638,11 +638,15 @@ fn modifiers_of_domains_over_arrays() {
     assert_eq!(copy_in(&mut c, sql, rows).expect("ignore"), 1);
 }
 
-/// Arrays with other lower bounds, stacked by `ARRAY(SELECT ...)` and `array_agg`, keep them in the binary format.
+/// Arrays with other lower bounds, stacked by `ARRAY(SELECT ...)`, `array_agg` and `ARRAY[...]`, keep them in the binary format.
 #[test]
 fn binary_output_of_stacked_arrays_with_lower_bounds() {
     let (_srv, mut c) = setup();
-    for sql in ["SELECT ARRAY(SELECT '[0:1]={1,2}'::int[])", "SELECT array_agg(x) FROM (VALUES ('[0:1]={1,2}'::int[])) v (x)"] {
+    for sql in [
+        "SELECT ARRAY(SELECT '[0:1]={1,2}'::int[])",
+        "SELECT array_agg(x) FROM (VALUES ('[0:1]={1,2}'::int[])) v (x)",
+        "SELECT ARRAY['[0:1]={1,2}'::int[]]",
+    ] {
         let mut data = Vec::new();
         c.copy_out(&format!("COPY ({sql}) TO STDOUT (FORMAT binary)")).expect("binary out").read_to_end(&mut data).expect("read");
         // Two dimensions of `int4` (OID 23) without NULLs, each a length and a lower bound; then the elements with their sizes.
