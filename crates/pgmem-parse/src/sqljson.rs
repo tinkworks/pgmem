@@ -474,12 +474,11 @@ impl Call {
         format!("jsonb_build_object({})", args.join(", "))
     }
 
-    fn behavior_args(b: &Behavior, default_code: i32, ty: &str) -> String {
+    /// The code of a clause and its `DEFAULT` expression (`NULL` without one), which the binder converts to the
+    /// `RETURNING` type.
+    fn behavior_args(b: &Behavior, default_code: i32) -> String {
         let code = b.code.unwrap_or(default_code);
-        let default = match &b.default {
-            Some(e) => format!("CAST(({e}) AS {ty})"),
-            None => format!("CAST(NULL AS {ty})"),
-        };
+        let default = b.default.as_ref().map_or_else(|| "NULL".to_owned(), |e| format!("({e})"));
         format!("{code}, {default}")
     }
 
@@ -492,8 +491,8 @@ impl Call {
                 let ty = self.returning.clone().unwrap_or_else(|| "text".into());
                 format!(
                     "__pgmem_json_value(({ctx}), ({path}), {vars}, CAST(NULL AS {ty}), {}, {})",
-                    Self::behavior_args(&self.on_empty, ON_NULL, &ty),
-                    Self::behavior_args(&self.on_error, ON_NULL, &ty)
+                    Self::behavior_args(&self.on_empty, ON_NULL),
+                    Self::behavior_args(&self.on_error, ON_NULL)
                 )
             }
             "json_query" => {
@@ -502,8 +501,8 @@ impl Call {
                     "__pgmem_json_query(({ctx}), ({path}), {vars}, CAST(NULL AS {ty}), {}, {}, {}, {})",
                     self.wrapper,
                     self.omit_quotes,
-                    Self::behavior_args(&self.on_empty, ON_NULL, &ty),
-                    Self::behavior_args(&self.on_error, ON_NULL, &ty)
+                    Self::behavior_args(&self.on_empty, ON_NULL),
+                    Self::behavior_args(&self.on_error, ON_NULL)
                 )
             }
             _ => {
