@@ -82,11 +82,13 @@ fn atoms(a: &Node, b: &Node, exprs: &Exprs) -> bool {
         | (x, Node::BoolTest { arg, test: "IS FALSE" | "IS NOT TRUE" | "IS UNKNOWN" }) => (exprs.text)(arg) == (exprs.text)(x),
         (Node::Op { .. }, Node::Op { .. }) if same_operands(a, b, exprs) => true,
         _ => match (comparison(a, exprs), comparison(b, exprs)) {
-            // Nothing compares with NULL.
+            // Nothing compares with NULL; two comparisons with it have the same operands, which
+            // decide first (`same_operands`).
             (Some(a), Some(b)) => {
                 a.0 == b.0
                     && match (&a.2, &b.2) {
                         (Some(v), Some(w)) => contradict((a.1, v), (b.1, w)),
+                        (None, None) => false,
                         _ => true,
                     }
             }
@@ -156,7 +158,7 @@ impl Op {
 }
 
 /// `expression op constant` (None: NULL), with the expression printed; integers of any width
-/// as one type.
+/// as one type, and dates as timestamps, which one operator family compares.
 fn comparison(n: &Node, exprs: &Exprs) -> Option<(String, Op, Option<Value>)> {
     let Node::Op { op, left: Some(left), right, .. } = n else { return None };
     let (of, constant, swapped) = match (&**left, &**right) {
@@ -167,7 +169,11 @@ fn comparison(n: &Node, exprs: &Exprs) -> Option<(String, Op, Option<Value>)> {
     let Node::Const { ty, value, .. } = constant else { return None };
     let op = Op::parse(op, swapped)?;
     let ty = if matches!(ty, Type::Int2 | Type::Int4) { &Type::Int8 } else { ty };
-    let value = value.as_ref().map(|v| text::decode(v, ty)).transpose().ok()?.map(|v| (exprs.ordered)(of, ty, v));
+    let value = value.as_ref().map(|v| text::decode(v, ty)).transpose().ok()?;
+    let value = match value {
+        Some(v @ Value::Date(_)) => Some(crate::cast::cast_value(v, &Type::Timestamp, -1).ok()?),
+        v => v.map(|v| (exprs.ordered)(of, ty, v)),
+    };
     Some(((exprs.text)(of), op, value))
 }
 

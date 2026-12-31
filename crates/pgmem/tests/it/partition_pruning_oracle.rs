@@ -13,7 +13,7 @@
 
 use crate::support::{TestDb, sqlstate};
 use postgres::Client;
-use postgres::types::ToSql;
+use postgres::types::{ToSql, Type as PgType};
 
 /// Clauses generated per table and mode.
 const CLAUSES: usize = 120;
@@ -43,6 +43,8 @@ enum Kind {
     Int,
     Text,
     Date,
+    Timestamp,
+    Timestamptz,
 }
 
 struct Table {
@@ -186,6 +188,40 @@ const TABLES: &[Table] = &[
     },
 ];
 
+/// Timestamp keys, in a time zone where a day is not UTC's.
+const TIME_TABLES: &[Table] = &[
+    Table {
+        name: "sr",
+        setup: "SET TIME ZONE 'America/New_York'; CREATE TABLE sr (k timestamp, v int) PARTITION BY RANGE (k); \
+                CREATE TABLE sr1 PARTITION OF sr FOR VALUES FROM (MINVALUE) TO ('2024-02-01'); \
+                CREATE TABLE sr2 PARTITION OF sr FOR VALUES FROM ('2024-02-01') TO ('2024-04-01'); \
+                CREATE TABLE sr3 PARTITION OF sr FOR VALUES FROM ('2024-05-01') TO ('2024-06-01'); \
+                CREATE TABLE srd PARTITION OF sr DEFAULT; \
+                INSERT INTO sr SELECT d + t, extract(month FROM d) * 100 + extract(hour FROM t) \
+                FROM generate_series(timestamp '2024-01-01', '2024-08-01', '1 month') d, (VALUES (interval '0'), ('-1 us'), ('4 hours'), ('5 hours')) t(t); \
+                INSERT INTO sr VALUES (NULL, 100)",
+        keys: &[("k", Kind::Timestamp)],
+        overflow: false,
+        movable: false,
+        points: &[],
+    },
+    Table {
+        name: "zr",
+        setup: "SET TIME ZONE 'America/New_York'; CREATE TABLE zr (k timestamptz, v int) PARTITION BY RANGE (k); \
+                CREATE TABLE zr1 PARTITION OF zr FOR VALUES FROM (MINVALUE) TO ('2024-02-01'); \
+                CREATE TABLE zr2 PARTITION OF zr FOR VALUES FROM ('2024-02-01') TO ('2024-04-01'); \
+                CREATE TABLE zr3 PARTITION OF zr FOR VALUES FROM ('2024-05-01') TO ('2024-06-01'); \
+                CREATE TABLE zrd PARTITION OF zr DEFAULT; \
+                INSERT INTO zr SELECT d + t, extract(month FROM d) * 100 + extract(hour FROM t) \
+                FROM generate_series(timestamptz '2024-01-01', '2024-08-01', '1 month') d, (VALUES (interval '0'), ('-1 us'), ('4 hours'), ('5 hours')) t(t); \
+                INSERT INTO zr VALUES (NULL, 100)",
+        keys: &[("k", Kind::Timestamptz)],
+        overflow: false,
+        movable: false,
+        points: &[],
+    },
+];
+
 /// One generated clause: its text and, with parameters, their values.
 struct Gen<'r> {
     rng: &'r mut Rng,
@@ -232,10 +268,22 @@ impl<'r> Gen<'r> {
             }
             Kind::Text if self.rng.chance(8) => "NULL".to_owned(),
             Kind::Text => format!("'{}'", ["a", "b", "c", "d", "e", "f", ""][self.rng.below(7)]),
-            Kind::Date if self.rng.chance(8) => "NULL".to_owned(),
+            Kind::Date | Kind::Timestamp | Kind::Timestamptz if self.rng.chance(8) => "NULL".to_owned(),
             Kind::Date => {
                 format!("'2024-{:02}-{:02}'", 1 + self.rng.below(12), 1 + self.rng.below(28))
                     + if self.rng.chance(50) { "" } else { "::date" }
+            }
+            Kind::Timestamp | Kind::Timestamptz => {
+                let day = format!("2024-{:02}-{:02}", 1 + self.rng.below(8), [1, 15][self.rng.below(2)]);
+                let time = ["", " 04:00", " 05:00", " 23:59:59.999999", " 00:00-05"][self.rng.below(5)];
+                let ty = Self::type_name(kind);
+                match self.rng.below(5) {
+                    0 | 1 => format!("'{day}{time}'"),
+                    2 => format!("{ty} '{day}{time}'"),
+                    3 => format!("'{day}{time}'::{ty}"),
+                    // Of another type, or cast when the statement runs.
+                    _ => format!("'{day}'::{}", ["date", "timestamp", "timestamptz", "text::timestamptz"][self.rng.below(4)]),
+                }
             }
         }
     }
@@ -245,6 +293,8 @@ impl<'r> Gen<'r> {
             Kind::Int => "int",
             Kind::Text => "text",
             Kind::Date => "date",
+            Kind::Timestamp => "timestamp",
+            Kind::Timestamptz => "timestamptz",
         }
     }
 
@@ -258,13 +308,26 @@ impl<'r> Gen<'r> {
             }
             2 => {
                 let n = 1 + self.rng.below(3);
-                let items: Vec<String> = (0..n).map(|_| self.value(kind, true)).collect();
+                let mut items: Vec<String> = (0..n).map(|_| self.value(kind, true)).collect();
+                // A NULL gives the list its type, as which the literals are read, offset and all.
+                if matches!(kind, Kind::Date | Kind::Timestamp | Kind::Timestamptz) && self.rng.chance(40) {
+                    items.push(format!("'2024-{:02}-01 {}'", 1 + self.rng.below(8), ["02:00+05", "22:00-05"][self.rng.below(2)]));
+                    items.push(format!("NULL::{}", ["date", "timestamp", "timestamptz"][self.rng.below(3)]));
+                }
                 format!("{col} {}IN ({})", if self.rng.chance(40) { "NOT " } else { "" }, items.join(", "))
             }
             3 => {
                 let n = self.rng.below(4);
                 let items: Vec<String> = (0..n).map(|_| self.value(kind, false)).collect();
                 let quant = if self.rng.chance(30) { "ALL" } else { "ANY" };
+                // Without a cast the elements give the array its type, and its untyped literals theirs.
+                if n > 0 && matches!(kind, Kind::Date | Kind::Timestamp | Kind::Timestamptz) && self.rng.chance(60) {
+                    let of = ["date", "date", "timestamp", "timestamptz"][self.rng.below(4)];
+                    // A NULL gives it too, and prunes nothing that would hide a misread literal.
+                    let typed =
+                        if self.rng.chance(40) { format!("NULL::{of}") } else { format!("{of} '2024-{:02}-01'", 1 + self.rng.below(8)) };
+                    return format!("{col} {op} {quant} (ARRAY[{}, {typed}])", items.join(", "));
+                }
                 format!("{col} {op} {quant} (ARRAY[{}]::{}[])", items.join(", "), Self::type_name(kind))
             }
             4 => {
@@ -407,9 +470,17 @@ fn check(c: &mut Client, table: &Table, clause: &str, set_key: Option<&str>, all
 
 #[test]
 fn pruned_statements_reach_every_matching_row() {
-    let mut rng = Rng(0x5EED_0414_0000_0001);
+    reach_every_matching_row(TABLES, Rng(0x5EED_0414_0000_0001));
+}
+
+#[test]
+fn pruned_statements_on_timestamp_keys_reach_every_matching_row() {
+    reach_every_matching_row(TIME_TABLES, Rng(0x5EED_0142_0000_0001));
+}
+
+fn reach_every_matching_row(tables: &'static [Table], mut rng: Rng) {
     let mut failures = Vec::new();
-    for table in TABLES {
+    for table in tables {
         let db = TestDb::new();
         let mut c = db.connect();
         c.batch_execute(table.setup).expect("setup");
@@ -835,9 +906,11 @@ fn differential(f: &Fixture, stmts: &[Stmt]) {
 /// text (`s`) and varchar (`v`, `w`) with partitions `1` and `2` (`'a'` and `'b'`) and a
 /// default; plain tables over a domain over int (`d`) and over text (`x`), numeric (`n`) and
 /// `p` with an array; `h` hashed, `m` by range of two columns, `rg` by range with MINVALUE;
-/// list tables over numeric (`kn`), date (`kt`) and a domain over int (`km`), and `sp` by list
-/// with a sub-partition by range; uuid keys by list (`ku`) and hash (`hu`); expression keys by list
-/// (`xl`), range (`xr`), hash (`xh`), beside a column (`xm`) and on two levels (`xs`); keys that cast a domain
+/// list tables over numeric (`kn`), date (`kt`), timestamp (`ks`) and a domain over int (`km`),
+/// `ht` hashed over timestamp, `rs` by range over timestamp, `rm` by range of that and an int,
+/// `kz` by range over timestamptz, and `sp` by list with a sub-partition by range; uuid keys by
+/// list (`ku`) and hash (`hu`); expression keys by list (`xl`), range (`xr`), hash (`xh`), beside a
+/// column (`xm`) and on two levels (`xs`); keys that cast a domain
 /// over int to int (`de`, `dr`, `dk`)
 /// or varchar to text (`vk`), a domain over text to text (`xk`, `xe`), or a column to its own type
 /// (`tk`, `ck`, `ik`, `tl`, `cl`, `ie`); keys with a type modifier (`na` to `no`, `va` to `vh`)
@@ -897,6 +970,29 @@ const SHAPES: Fixture = Fixture {
         CREATE TABLE kt (k date, v int) PARTITION BY LIST (k); CREATE TABLE kt1 PARTITION OF kt FOR VALUES IN ('2020-01-01'); \
         CREATE TABLE kt2 PARTITION OF kt FOR VALUES IN ('2021-01-01'); CREATE TABLE ktd PARTITION OF kt DEFAULT; \
         INSERT INTO kt VALUES ('2020-01-01', 1), ('2021-01-01', 2), ('2027-01-01', 7), (NULL, 0); \
+        CREATE TABLE ks (k timestamp, v int) PARTITION BY LIST (k); CREATE TABLE ks1 PARTITION OF ks FOR VALUES IN ('2020-01-01'); \
+        CREATE TABLE ks2 PARTITION OF ks FOR VALUES IN ('2021-01-01 12:00'); CREATE TABLE ksd PARTITION OF ks DEFAULT; \
+        INSERT INTO ks VALUES ('2020-01-01', 1), ('2021-01-01 12:00', 2), ('2027-01-01', 7), (NULL, 0); \
+        CREATE TABLE ht (k timestamp, v int) PARTITION BY HASH (k); \
+        CREATE TABLE ht0 PARTITION OF ht FOR VALUES WITH (MODULUS 3, REMAINDER 0); \
+        CREATE TABLE ht1 PARTITION OF ht FOR VALUES WITH (MODULUS 3, REMAINDER 1); \
+        CREATE TABLE ht2 PARTITION OF ht FOR VALUES WITH (MODULUS 3, REMAINDER 2); \
+        INSERT INTO ht VALUES ('2020-01-01', 1), ('2021-01-01', 2), ('2021-01-01 12:00', 3), (NULL, 0); \
+        CREATE TABLE rs (k timestamp, v int) PARTITION BY RANGE (k); \
+        CREATE TABLE rs1 PARTITION OF rs FOR VALUES FROM ('2024-01-01') TO ('2024-01-01 12:00'); \
+        CREATE TABLE rs2 PARTITION OF rs FOR VALUES FROM ('2024-01-01 12:00') TO ('2024-02-01'); \
+        CREATE TABLE rs3 PARTITION OF rs FOR VALUES FROM ('2024-02-01') TO ('2024-03-01'); \
+        INSERT INTO rs VALUES ('2024-01-01', 1), ('2024-01-01 13:00', 2), ('2024-02-01', 3); \
+        CREATE TABLE rm (k timestamp, v int) PARTITION BY RANGE (k, v); \
+        CREATE TABLE rm1 PARTITION OF rm FOR VALUES FROM ('2024-01-01', 0) TO ('2024-01-01 12:00', 0); \
+        CREATE TABLE rm2 PARTITION OF rm FOR VALUES FROM ('2024-01-01 12:00', 0) TO ('2024-02-01', 0); \
+        CREATE TABLE rm3 PARTITION OF rm FOR VALUES FROM ('2024-02-01', 0) TO ('2024-03-01', 0); \
+        INSERT INTO rm VALUES ('2024-01-01', 1), ('2024-01-01 13:00', 2), ('2024-02-01', 3); \
+        CREATE TABLE kz (k timestamptz, v int) PARTITION BY RANGE (k); \
+        CREATE TABLE kz1 PARTITION OF kz FOR VALUES FROM (MINVALUE) TO ('2021-01-01 00:00+00'); \
+        CREATE TABLE kz2 PARTITION OF kz FOR VALUES FROM ('2021-01-01 00:00+00') TO ('2022-01-01 00:00+00'); \
+        CREATE TABLE kzd PARTITION OF kz DEFAULT; \
+        INSERT INTO kz VALUES ('2020-01-01 00:00+00', 1), ('2021-01-01 12:00+00', 2), ('2027-01-01 00:00+00', 7), (NULL, 0); \
         CREATE TABLE km (k dint, v int) PARTITION BY LIST (k); CREATE TABLE km1 PARTITION OF km FOR VALUES IN (1); \
         CREATE TABLE km2 PARTITION OF km FOR VALUES IN (2); CREATE TABLE kmd PARTITION OF km DEFAULT; \
         INSERT INTO km VALUES (1, 1), (2, 2), (7, 7), (NULL, 0); \
@@ -1074,6 +1170,21 @@ const SHAPES: Fixture = Fixture {
         ("kt1", "kt"),
         ("kt2", "kt"),
         ("ktd", "kt"),
+        ("ks1", "ks"),
+        ("ks2", "ks"),
+        ("ksd", "ks"),
+        ("ht0", "ht"),
+        ("ht1", "ht"),
+        ("ht2", "ht"),
+        ("rs1", "rs"),
+        ("rs2", "rs"),
+        ("rs3", "rs"),
+        ("rm1", "rm"),
+        ("rm2", "rm"),
+        ("rm3", "rm"),
+        ("kz1", "kz"),
+        ("kz2", "kz"),
+        ("kzd", "kz"),
         ("km1", "km"),
         ("km2", "km"),
         ("kmd", "km"),
@@ -2080,6 +2191,247 @@ fn two_constants_compare_as_the_key_type() {
                 if !held.contains(&part) {
                     failures.push(format!("{}: a row of {part}, which it does not lock (locked: {held:?})", s.key()));
                 }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// Tables with a date or time key: `tz` and `tr` by range over timestamptz and timestamp, split
+/// at noon, `tl` by list over timestamptz, `th` and `tg` hashed over the same, `dk`, `dl`, `dh` and `dm` by range, by list, hashed
+/// and by range with a second column over date, `ny` by range over timestamp, read in New York's time.
+const TIME_KEYS: &str = "SET timezone = 'UTC'; \
+    CREATE TABLE tz (k timestamptz, v int) PARTITION BY RANGE (k); \
+    CREATE TABLE tz1 PARTITION OF tz FOR VALUES FROM ('2024-01-01') TO ('2024-01-01 12:00'); \
+    CREATE TABLE tz2 PARTITION OF tz FOR VALUES FROM ('2024-01-01 12:00') TO ('2024-02-01'); \
+    INSERT INTO tz VALUES ('2024-01-01', 1), ('2024-01-01 13:00', 2); \
+    CREATE TABLE tl (k timestamptz, v int) PARTITION BY LIST (k); \
+    CREATE TABLE tl1 PARTITION OF tl FOR VALUES IN ('2024-01-01'); \
+    CREATE TABLE tl2 PARTITION OF tl FOR VALUES IN ('2024-01-01 13:00'); \
+    INSERT INTO tl VALUES ('2024-01-01', 1), ('2024-01-01 13:00', 2); \
+    CREATE TABLE tr (k timestamp, v int) PARTITION BY RANGE (k); \
+    CREATE TABLE tr1 PARTITION OF tr FOR VALUES FROM ('2024-01-01') TO ('2024-01-01 12:00'); \
+    CREATE TABLE tr2 PARTITION OF tr FOR VALUES FROM ('2024-01-01 12:00') TO ('2024-02-01'); \
+    INSERT INTO tr VALUES ('2024-01-01', 1), ('2024-01-01 13:00', 2); \
+    CREATE TABLE th (k timestamptz, v int) PARTITION BY HASH (k); \
+    CREATE TABLE th1 PARTITION OF th FOR VALUES WITH (MODULUS 2, REMAINDER 0); \
+    CREATE TABLE th2 PARTITION OF th FOR VALUES WITH (MODULUS 2, REMAINDER 1); \
+    INSERT INTO th VALUES ('2024-01-01', 1), ('2024-01-01 13:00', 2); \
+    CREATE TABLE tg (k timestamp, v int) PARTITION BY HASH (k); \
+    CREATE TABLE tg1 PARTITION OF tg FOR VALUES WITH (MODULUS 2, REMAINDER 0); \
+    CREATE TABLE tg2 PARTITION OF tg FOR VALUES WITH (MODULUS 2, REMAINDER 1); \
+    INSERT INTO tg VALUES ('2024-01-01', 1), ('2024-01-01 13:00', 2); \
+    CREATE TABLE dk (k date, v int) PARTITION BY RANGE (k); \
+    CREATE TABLE dk1 PARTITION OF dk FOR VALUES FROM ('2023-12-01') TO ('2024-01-01'); \
+    CREATE TABLE dk2 PARTITION OF dk FOR VALUES FROM ('2024-01-01') TO ('2024-02-01'); \
+    INSERT INTO dk VALUES ('2023-12-31', 1), ('2024-01-01', 2); \
+    CREATE TABLE dl (k date, v int) PARTITION BY LIST (k); \
+    CREATE TABLE dl1 PARTITION OF dl FOR VALUES IN ('2023-12-31'); \
+    CREATE TABLE dl2 PARTITION OF dl FOR VALUES IN ('2024-01-01'); \
+    INSERT INTO dl VALUES ('2023-12-31', 1), ('2024-01-01', 2); \
+    CREATE TABLE dh (k date, v int) PARTITION BY HASH (k); \
+    CREATE TABLE dh1 PARTITION OF dh FOR VALUES WITH (MODULUS 2, REMAINDER 0); \
+    CREATE TABLE dh2 PARTITION OF dh FOR VALUES WITH (MODULUS 2, REMAINDER 1); \
+    INSERT INTO dh VALUES ('2023-12-31', 1), ('2024-01-01', 2); \
+    CREATE TABLE dm (k date, v int) PARTITION BY RANGE (k, v); \
+    CREATE TABLE dm1 PARTITION OF dm FOR VALUES FROM ('2023-12-01', 0) TO ('2024-01-01', 0); \
+    CREATE TABLE dm2 PARTITION OF dm FOR VALUES FROM ('2024-01-01', 0) TO ('2024-02-01', 0); \
+    INSERT INTO dm VALUES ('2023-12-31', 1), ('2024-01-01', 2); \
+    CREATE TABLE tm (k timestamp, v int) PARTITION BY RANGE (k, v); \
+    CREATE TABLE tm1 PARTITION OF tm FOR VALUES FROM ('2024-01-01', 0) TO ('2024-02-01', 0); \
+    CREATE TABLE tm2 PARTITION OF tm FOR VALUES FROM ('2024-02-01', 0) TO ('2024-03-01', 0); \
+    INSERT INTO tm VALUES ('2024-01-01', 1), ('2024-02-01', 2); \
+    CREATE TABLE ts (k timestamp, v int) PARTITION BY LIST (k); \
+    CREATE TABLE ts1 PARTITION OF ts FOR VALUES IN ('2024-01-01'); \
+    CREATE TABLE ts2 PARTITION OF ts FOR VALUES IN ('2024-01-01 13:00'); \
+    INSERT INTO ts VALUES ('2024-01-01', 1), ('2024-01-01 13:00', 2); \
+    CREATE TABLE ny (k timestamp, v int) PARTITION BY RANGE (k); \
+    CREATE TABLE ny1 PARTITION OF ny FOR VALUES FROM ('2024-03-01') TO ('2024-03-10 03:00'); \
+    CREATE TABLE ny2 PARTITION OF ny FOR VALUES FROM ('2024-03-10 03:00') TO ('2024-04-01'); \
+    INSERT INTO ny VALUES ('2024-03-10 01:00', 1), ('2024-03-10 03:30', 2); \
+    CREATE FUNCTION same_i(date) RETURNS date IMMUTABLE LANGUAGE plpgsql AS 'BEGIN RETURN $1; END'; \
+    CREATE FUNCTION same_s(date) RETURNS date STABLE LANGUAGE plpgsql AS 'BEGIN RETURN $1; END'";
+
+/// A table of [`TIME_KEYS`], a condition, the types declared for its `$1` when it has one
+/// (bound to NULL; empty: inferred), the `v` of the matching rows and the partitions PostgreSQL locks.
+type TypedNull = (&'static str, &'static str, Option<&'static [PgType]>, &'static [i32], &'static [&'static str]);
+
+const TYPED_NULLS: &[TypedNull] = &[
+    ("tz", "k = ANY (ARRAY['2024-01-01 13:00', NULL::date])", None, &[1], &["tz1", "tz2"]),
+    ("tz", "k = ANY (ARRAY[NULL::date, '2024-01-01 13:00'])", None, &[1], &["tz1", "tz2"]),
+    ("tz", "k = ANY (ARRAY['2024-01-01 13:00', NULL::timestamp])", None, &[2], &["tz1", "tz2"]),
+    ("tz", "k = ANY (ARRAY['2024-01-01 13:00', NULL::timestamptz])", None, &[2], &["tz2"]),
+    ("tz", "k = ANY (ARRAY['2024-01-01 13:00', NULL::date, NULL::timestamptz])", None, &[2], &["tz2"]),
+    ("tz", "k = ANY (ARRAY['2024-01-01 13:00', $1::date])", Some(&[]), &[1], &["tz1", "tz2"]),
+    ("tz", "k = ANY (ARRAY['2024-01-01 13:00', $1::timestamptz])", Some(&[]), &[2], &["tz2"]),
+    ("tz", "k IN ('2024-01-01 13:00', NULL::date)", None, &[2], &["tz2"]),
+    ("tz", "k = ANY (ARRAY[NULL::date])", None, &[], &["tz1", "tz2"]),
+    ("tz", "k >= ALL (ARRAY['2024-01-01 13:00', NULL::date])", None, &[], &["tz1", "tz2"]),
+    ("th", "k = ANY (ARRAY['2024-01-01 13:00', NULL::date])", None, &[1], &["th1", "th2"]),
+    ("dk", "k < ANY (ARRAY['2024-01-01 13:00', NULL::timestamp])", None, &[1, 2], &["dk1", "dk2"]),
+    ("dk", "k < ANY (ARRAY['2024-01-01 13:00', $1::timestamp])", Some(&[]), &[1, 2], &["dk1", "dk2"]),
+    ("dk", "k < ANY (ARRAY['2024-01-01 13:00', NULL::timestamptz])", None, &[1, 2], &["dk1", "dk2"]),
+    ("dk", "k < ANY (ARRAY['2024-01-01', NULL::date])", None, &[1], &["dk1"]),
+    ("dk", "k = ANY (ARRAY[date '2024-01-01', NULL::timestamptz])", None, &[2], &["dk1", "dk2"]),
+    ("tr", "k = ANY (ARRAY['2024-01-01 13:00', NULL::date])", None, &[1], &["tr1"]),
+    ("tr", "k = ANY (ARRAY['2024-01-01 13:00', NULL::timestamptz])", None, &[2], &["tr1", "tr2"]),
+    ("tr", "k = ANY (ARRAY[date '2024-01-01', NULL::timestamptz])", None, &[1], &["tr1", "tr2"]),
+    // A list takes the type it shares with the key: the literals below are midnight of
+    // 2024-01-01 as timestamptz, and another time or day as the key's type.
+    ("tr", "k IN ('2024-01-01 13:00+13', NULL::timestamptz)", None, &[1], &["tr1", "tr2"]),
+    ("tr", "k IN (NULL::timestamptz, '2024-01-01 13:00+13')", None, &[1], &["tr1", "tr2"]),
+    ("tr", "k IN ('2024-01-01 13:00+13', NULL::timestamptz + NULL)", None, &[1], &["tr1", "tr2"]),
+    ("tr", "k IN ('2024-01-01 13:00+13', $1::timestamptz)", Some(&[]), &[1], &["tr1", "tr2"]),
+    ("tr", "k IN ('2024-01-01 13:00+13', $1)", Some(&[PgType::TIMESTAMPTZ]), &[1], &["tr1", "tr2"]),
+    ("tr", "k NOT IN ('2024-01-01 13:00+13', NULL::timestamptz)", None, &[], &["tr1", "tr2"]),
+    ("tr", "k IN ('2024-01-01 13:00+13', NULL::date)", None, &[2], &["tr2"]),
+    ("tr", "k IN ('2024-01-01 13:00+13', $1)", Some(&[]), &[2], &["tr2"]),
+    ("tr", "k IN ('2024-01-01 13:00+13', NULL)", None, &[2], &["tr2"]),
+    ("tg", "k IN ('2024-01-01 13:00+13', NULL::timestamptz)", None, &[1], &["tg1", "tg2"]),
+    ("tg", "k IN ('2024-01-01 13:00+13', $1)", Some(&[PgType::TIMESTAMPTZ]), &[1], &["tg1", "tg2"]),
+    ("dk", "k IN ('2023-12-31 19:00-05', NULL::timestamptz)", None, &[2], &["dk1", "dk2"]),
+    ("dk", "k IN ('2023-12-31 19:00-05', $1::timestamptz)", Some(&[]), &[2], &["dk1", "dk2"]),
+    ("dk", "k IN ('2023-12-31 19:00-05', $1)", Some(&[PgType::TIMESTAMPTZ]), &[2], &["dk1", "dk2"]),
+    ("dk", "k IN ('2023-12-31 19:00-05', NULL::date)", None, &[1], &["dk1"]),
+    ("dk", "k IN ('2023-12-31 19:00-05', $1)", Some(&[]), &[1], &["dk1"]),
+    // A declared type, without a cast, gives an array its type too.
+    ("tz", "k = ANY (ARRAY['2024-01-01 13:00', $1])", Some(&[PgType::DATE]), &[1], &["tz1", "tz2"]),
+    ("tr", "k = ANY (ARRAY['2024-01-01 13:00', $1])", Some(&[PgType::DATE]), &[1], &["tr1"]),
+    ("dk", "k < ANY (ARRAY['2024-01-01 13:00', $1])", Some(&[PgType::TIMESTAMP]), &[1, 2], &["dk1", "dk2"]),
+    // Beside a timestamp a date key is compared as its midnight, and still pruned.
+    ("dk", "k IN ('2023-12-31', $1)", Some(&[PgType::TIMESTAMP]), &[1], &["dk1"]),
+    ("dk", "k = ANY (ARRAY['2023-12-31', $1])", Some(&[PgType::TIMESTAMP]), &[1], &["dk1"]),
+    ("dk", "k IN ('2023-12-31 19:00-05', $1)", Some(&[PgType::TIMESTAMP]), &[], &["dk1"]),
+    ("dk", "k IN ('2023-12-31 19:00-05', NULL::timestamp)", None, &[], &["dk1"]),
+    ("dk", "k NOT IN ('2023-12-31', NULL::timestamp)", None, &[], &["dk1", "dk2"]),
+    ("dk", "k = ANY (ARRAY[date '2023-12-31', timestamp '2023-12-31 19:00'])", None, &[1], &["dk1"]),
+    ("dk", "k < ANY (ARRAY['2024-01-01', NULL::timestamp])", None, &[1], &["dk1"]),
+    ("dk", "k <= ANY (ARRAY['2023-12-31 19:00', NULL::timestamp])", None, &[1], &["dk1"]),
+    ("dk", "k > ANY (ARRAY['2023-12-31 19:00', NULL::timestamp])", None, &[2], &["dk1", "dk2"]),
+    ("dk", "k >= ANY (ARRAY['2023-12-31 19:00', NULL::timestamp])", None, &[2], &["dk1", "dk2"]),
+    ("dk", "k < ANY (ARRAY['infinity', NULL::timestamp])", None, &[1, 2], &["dk1", "dk2"]),
+    ("dl", "k IN ('2023-12-31', $1)", Some(&[PgType::TIMESTAMP]), &[1], &["dl1"]),
+    ("dl", "k IN ('2023-12-31 19:00', NULL::timestamp)", None, &[], &[]),
+    ("dl", "k <> ALL (ARRAY['2023-12-31', timestamp '2023-12-31 19:00'])", None, &[2], &["dl2"]),
+    ("dm", "k IN ('2023-12-31 19:00', $1)", Some(&[PgType::TIMESTAMP]), &[], &["dm1"]),
+    ("dm", "k > ANY (ARRAY['2023-12-31 19:00', NULL::timestamp])", None, &[2], &["dm1", "dm2"]),
+    // An array with a cast that depends on settings is no constant: none of its elements prunes.
+    ("dm", "k >= ALL (ARRAY['2024-01-01', '2024-01-01'::text::timestamp])", None, &[2], &["dm1", "dm2"]),
+    ("dl", "k >= ALL (ARRAY[NULL, '2024-01-01'::text::timestamp])", None, &[], &["dl1", "dl2"]),
+    ("dl", "k NOT IN (NULL, '2024-01-01'::text::timestamp)", None, &[], &["dl1", "dl2"]),
+    ("tz", "k < ALL (ARRAY[NULL, timestamp '2024-01-01', NULL::timestamptz])", None, &[], &["tz1", "tz2"]),
+    ("tl", "k NOT IN (NULL, timestamp '2024-01-01')", None, &[], &["tl1", "tl2"]),
+    // Nor with a function that is not immutable, or a column.
+    ("tm", "k < ALL (ARRAY[timestamp '2024-01-15', localtimestamp])", None, &[1], &["tm1", "tm2"]),
+    ("tm", "k < ALL (ARRAY[timestamp '2024-01-15', k + interval '1 day'])", None, &[1], &["tm1", "tm2"]),
+    ("tr", "k < ALL (ARRAY[NULL::timestamp, localtimestamp])", None, &[], &["tr1", "tr2"]),
+    ("tr", "k < ALL (ARRAY[NULL::timestamp, k])", None, &[], &["tr1", "tr2"]),
+    ("ts", "k NOT IN (NULL::timestamp, localtimestamp)", None, &[], &["ts1", "ts2"]),
+    ("ts", "k NOT IN (timestamp '2024-01-01', localtimestamp)", None, &[2], &["ts1", "ts2"]),
+    ("dm", "k < ALL (ARRAY[date '2024-01-01', current_date])", None, &[1], &["dm1", "dm2"]),
+    ("dm", "k < ALL (ARRAY[date '2024-01-01', same_s('2024-01-15')])", None, &[1], &["dm1", "dm2"]),
+    ("dm", "k < ALL (ARRAY[date '2024-01-01', same_i(current_date)])", None, &[1], &["dm1", "dm2"]),
+    // The planner folds an immutable one of constants, also a user's.
+    ("dm", "k < ALL (ARRAY[date '2024-01-01', date '2024-01-14' + 1])", None, &[1], &["dm1"]),
+    ("dm", "k < ALL (ARRAY[date '2024-01-01', same_i('2024-01-15')])", None, &[1], &["dm1"]),
+    ("ts", "k NOT IN (timestamp '2024-01-01', timestamp '2024-01-01' + interval '13 hours')", None, &[], &[]),
+    // An element of a list with a column is compared by itself: the other one still prunes.
+    ("ts", "k NOT IN (NULL::timestamp, k + interval '1 day')", None, &[], &[]),
+    // A NULL of an expression has a type too: that of timestamptz arithmetic makes the array one.
+    ("tr", "k = ANY (ARRAY[timestamp '2024-01-01', NULL::timestamptz + interval '1 day'])", None, &[1], &["tr1", "tr2"]),
+    ("tr", "k = ANY (ARRAY[date '2024-01-01', NULL::timestamptz + interval '1 day'])", None, &[1], &["tr1", "tr2"]),
+    ("tr", "k = ANY (ARRAY[timestamp '2024-01-01', $1 + interval '1 day'])", Some(&[PgType::TIMESTAMPTZ]), &[1], &["tr1", "tr2"]),
+    ("tr", "k = ANY (ARRAY[timestamp '2024-01-01', NULL::timestamp + interval '1 day'])", None, &[1], &["tr1"]),
+    ("dk", "k = ANY (ARRAY[timestamp '2024-01-01', NULL::timestamptz + interval '1 day'])", None, &[2], &["dk1", "dk2"]),
+    ("dk", "k = ANY (ARRAY[date '2024-01-01', NULL::timestamptz + interval '1 day'])", None, &[2], &["dk1", "dk2"]),
+    ("dk", "k = ANY (ARRAY[date '2024-01-01', NULL::date + 1])", None, &[2], &["dk2"]),
+    ("tm", "k = ANY (ARRAY[timestamp '2024-01-01', NULL::timestamptz + interval '1 day'])", None, &[1], &["tm1", "tm2"]),
+    ("tz", "k = ANY (ARRAY['2024-01-01 13:00', NULL::timestamptz + interval '1 day'])", None, &[2], &["tz2"]),
+    // 02:30 is in the gap of a daylight saving change, and 03:30 as a timestamptz.
+    ("ny", "k = ANY (ARRAY[timestamp '2024-03-10 02:30', NULL::timestamptz + interval '1 day'])", None, &[2], &["ny1", "ny2"]),
+    ("tz", "k >= ALL (ARRAY['2024-01-01', date_trunc('day', NULL::timestamptz)])", None, &[], &[]),
+    ("tz", "k >= ALL (ARRAY['2024-01-01', date_trunc('day', timestamptz '2024-01-01')])", None, &[1, 2], &["tz1", "tz2"]),
+    ("tl", "k NOT IN (NULL, coalesce(NULL::timestamptz, NULL))", None, &[], &[]),
+    ("tr", "k = ANY (ARRAY[timestamp '2024-01-01', date_trunc('day', NULL::timestamptz)])", None, &[1], &["tr1", "tr2"]),
+    // The type of a whole array decides as well, also when it is NULL or has only NULLs.
+    ("tr", "k = ANY (NULL::timestamptz[])", None, &[], &["tr1", "tr2"]),
+    ("tr", "k < ALL ('{NULL}'::timestamptz[])", None, &[], &["tr1", "tr2"]),
+    ("tr", "k = ANY ($1::timestamptz[])", Some(&[]), &[], &["tr1", "tr2"]),
+    ("tr", "k = ANY ($1)", Some(&[PgType::TIMESTAMPTZ_ARRAY]), &[], &["tr1", "tr2"]),
+    ("tr", "k = ANY (NULL::timestamp[])", None, &[], &[]),
+    ("tr", "k = ANY ($1)", Some(&[PgType::TIMESTAMP_ARRAY]), &[], &[]),
+    ("tr", "k = ANY ($1)", Some(&[PgType::DATE_ARRAY]), &[], &[]),
+    ("tr", "k < ALL ('{NULL}'::date[])", None, &[], &[]),
+    ("tm", "k = ANY (NULL::timestamptz[])", None, &[], &["tm1", "tm2"]),
+    ("tm", "k < ALL ('{NULL}'::timestamptz[])", None, &[], &["tm1", "tm2"]),
+    ("tm", "k = ANY (NULL::timestamp[])", None, &[], &[]),
+    ("ts", "k = ANY (NULL::timestamptz[])", None, &[], &["ts1", "ts2"]),
+    ("tg", "k = ANY (NULL::timestamptz[])", None, &[], &["tg1", "tg2"]),
+    ("tg", "k = ANY (NULL::timestamp[])", None, &[], &[]),
+    ("tg", "k = ANY (NULL::date[])", None, &[], &["tg1", "tg2"]),
+    ("dk", "k = ANY (NULL::timestamptz[])", None, &[], &["dk1", "dk2"]),
+    ("dk", "k = ANY ($1)", Some(&[PgType::TIMESTAMPTZ_ARRAY]), &[], &["dk1", "dk2"]),
+    ("dk", "k = ANY (NULL::timestamp[])", None, &[], &[]),
+    ("dk", "k = ANY (NULL::date[])", None, &[], &[]),
+    ("dh", "k = ANY (NULL::timestamp[])", None, &[], &["dh1", "dh2"]),
+    ("dh", "k = ANY (NULL::date[])", None, &[], &[]),
+    ("tz", "k = ANY (NULL::date[])", None, &[], &["tz1", "tz2"]),
+    ("tz", "k < ALL ('{NULL}'::timestamp[])", None, &[], &["tz1", "tz2"]),
+    ("tz", "k = ANY ($1)", Some(&[PgType::DATE_ARRAY]), &[], &["tz1", "tz2"]),
+    ("tz", "k = ANY (NULL::timestamptz[])", None, &[], &[]),
+    ("th", "k = ANY (NULL::date[])", None, &[], &["th1", "th2"]),
+    ("tl", "k = ANY (NULL::timestamp[])", None, &[], &["tl1", "tl2"]),
+    // An array's cast that depends on settings is no constant, also of a NULL array.
+    ("dk", "k = ANY (NULL::timestamptz[]::date[])", None, &[], &["dk1", "dk2"]),
+    ("dk", "k = ANY (NULL::text[]::date[])", None, &[], &["dk1", "dk2"]),
+    ("dk", "k = ANY (NULL::timestamp[]::date[])", None, &[], &[]),
+    ("dk", "k = ANY (ARRAY[NULL::timestamptz]::date[])", None, &[], &["dk1", "dk2"]),
+    ("tr", "k < ALL ('{NULL}'::timestamptz[]::timestamp[])", None, &[], &["tr1", "tr2"]),
+    ("tm", "k = ANY (NULL::timestamptz[]::timestamp[])", None, &[], &["tm1", "tm2"]),
+    ("tl", "k = ANY (NULL::date[]::timestamptz[])", None, &[], &["tl1", "tl2"]),
+    // `<>` prunes a list level only, by a NULL array too.
+    ("tr", "k <> ALL (NULL::timestamp[])", None, &[], &["tr1", "tr2"]),
+    ("tm", "k <> ALL (NULL::timestamp[])", None, &[], &["tm1", "tm2"]),
+    ("tg", "k < ALL (NULL::timestamp[])", None, &[], &["tg1", "tg2"]),
+    ("ts", "k <> ALL (NULL::timestamp[])", None, &[], &[]),
+    // That `=` is in no hash operator family.
+    ("dh", "k IN ('2023-12-31', $1)", Some(&[PgType::TIMESTAMP]), &[1], &["dh1", "dh2"]),
+    ("dh", "k = ANY (ARRAY['2023-12-31', NULL::timestamp])", None, &[1], &["dh1", "dh2"]),
+];
+
+/// A NULL with a type gives a list or an array its type like any other element: the untyped literals beside
+/// it are read as that type, and the comparison is that type's.
+#[test]
+fn a_typed_null_types_the_list_or_array_a_key_is_compared_with() {
+    let db = TestDb::new();
+    let mut c = db.connect();
+    c.batch_execute(TIME_KEYS).expect("setup");
+    let mut failures = Vec::new();
+    for &(table, clause, types, want, parts) in TYPED_NULLS {
+        for sql in [
+            format!("SELECT v FROM {table} WHERE {clause}"),
+            format!("UPDATE {table} SET v = v WHERE {clause} RETURNING v"),
+            format!("DELETE FROM {table} WHERE {clause} RETURNING v"),
+        ] {
+            c.batch_execute("BEGIN").expect("BEGIN");
+            if table == "ny" {
+                c.batch_execute("SET LOCAL timezone = 'America/New_York'").expect("SET");
+            }
+            let stmt = c.prepare_typed(&sql, types.unwrap_or_default()).expect(&sql);
+            let null = TextParam(None);
+            let params: &[&(dyn ToSql + Sync)] = if types.is_some() { &[&null] } else { &[] };
+            let rows = c.query(&stmt, params).map_err(|e| sqlstate(&e));
+            let rows = rows.map(|rows| {
+                let mut v: Vec<i32> = rows.iter().map(|r| r.get(0)).collect();
+                v.sort_unstable();
+                v
+            });
+            let mut held: Vec<String> = locked(&mut c).into_iter().filter(|l| l.len() == 3 && l.starts_with(table)).collect();
+            c.batch_execute("ROLLBACK").expect("ROLLBACK");
+            held.sort();
+            held.dedup();
+            if rows.as_deref() != Ok(want) || held != parts {
+                failures.push(format!("{sql} {types:?}: {rows:?} locking {held:?}, want {want:?} locking {parts:?}"));
             }
         }
     }
