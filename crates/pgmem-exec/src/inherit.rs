@@ -798,11 +798,22 @@ fn alter_each(
         tables.extend(txn.catalog().inherit_descendants(table.oid));
     }
     let tree: Vec<Oid> = tables.iter().map(|t| t.oid).collect();
-    if matches!(action, A::RenameColumn { .. }) {
+    let rename = matches!(action, A::RenameColumn { .. });
+    if let A::AlterType { column, ty, collation, using } = action
+        && let Err(outside) = tables.iter().skip(1).try_for_each(|t| check_outside_parent(txn.catalog(), t, &tree, action))
+    {
+        // PostgreSQL finds this while it prepares the statement: after the errors in the action
+        // itself, before those of dependent objects and of the rows.
+        let b = Binder::new(txn.catalog(), &[]);
+        b.set_ddl_role(env);
+        crate::bind::bind_new_type(&b, table, column, ty, collation.as_ref(), using.as_ref())?;
+        return Err(outside);
+    }
+    if rename {
         tables.rotate_left(1);
     }
     for t in &tables {
-        if t.oid != table.oid {
+        if rename && t.oid != table.oid {
             check_outside_parent(txn.catalog(), t, &tree, action)?;
         }
         crate::ddl::alter_table_action(txn, &t.qualified(), action, recurse, env, state)?;
