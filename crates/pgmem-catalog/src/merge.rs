@@ -37,6 +37,9 @@
 //! ([`Catalog::follow_functions`]), so a renamed one is not a change here. So it does for enum labels, attributes and
 //! the columns that row types show (`Database::set_type_names`), unless a definition would then mean something else.
 //!
+//! First of all, each side's stored calls are pinned to their functions where the other side added an overload
+//! (`Database::set_function_pins`): definitions that differ in pins only are equal here.
+//!
 //! `CREATE` / `DROP DATABASE` and `ALTER DATABASE ... OWNER TO` record the owners of databases: no object
 //! refers to one. They merge per database, unless one side changed the grants on the session's database while
 //! the other changed its owner, who is their grantor. When the owners are all that one side changed, the other

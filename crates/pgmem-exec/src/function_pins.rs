@@ -28,17 +28,50 @@ pub(crate) fn pin(stmt: &Statement, txn: &mut Txn) {
         }
         _ => {}
     }
-    if !txn.catalog().functions().any(|f| names.contains(&f.name.as_str())) {
-        return;
+    let changes = pinned(txn.catalog(), names);
+    if !changes.is_empty() {
+        crate::stored_exprs::store(txn, changes);
     }
-    let catalog = txn.catalog().clone();
-    let mut changes = crate::stored_exprs::changes(&catalog, &Pin { catalog: &catalog, names, pinned: Cell::new(false) });
+}
+
+/// `side`, changed since `base`, with pins in the stored calls that a function which `other` created, renamed or
+/// moved since `base` could take over once the two are merged. None if there are none. The merge does not see pins
+/// (definitions that differ only there are equal), so it may drop the ones a side has: each side gets them again.
+pub(crate) fn pin_against(base: &Catalog, side: &Catalog, other: &Catalog) -> Option<Catalog> {
+    let mut names = Vec::new();
+    for f in other.functions() {
+        match base.function_by_oid(f.oid) {
+            None => names.push(f.name.as_str()),
+            Some(b) if (&b.schema, &b.name) != (&f.schema, &f.name) => names.extend([b.name.as_str(), &f.name]),
+            Some(_) => {}
+        }
+    }
+    if names.is_empty() {
+        return None;
+    }
+    // Another transaction's definitions can use types the session has not seen.
+    let _types = crate::rebind::enter_types_of(side);
+    let changes = pinned(side, names);
+    if changes.is_empty() {
+        return None;
+    }
+    let mut out = side.clone();
+    crate::stored_exprs::store_in(&mut out, changes);
+    Some(out)
+}
+
+/// The definitions of `catalog` with a stored call of one of `names` that gets a pin.
+fn pinned(catalog: &Catalog, names: Vec<&str>) -> Vec<Change> {
+    if !catalog.functions().any(|f| names.contains(&f.name.as_str())) {
+        return Vec::new();
+    }
+    let mut changes = crate::stored_exprs::changes(catalog, &Pin { catalog, names, pinned: Cell::new(false) });
     changes.retain(|c| match c {
         Change::Table(_, def) => def.matview.is_none(),
         Change::PartitionKey(..) | Change::Type(..) | Change::Function(_) | Change::Statistics(_) => true,
         Change::View(..) | Change::Policy(_) | Change::Rule(_) | Change::Trigger(_) => false,
     });
-    crate::stored_exprs::store(txn, changes);
+    changes
 }
 
 struct Pin<'a> {
