@@ -1,0 +1,389 @@
+# INSERT, UPDATE and DELETE on foreign keys whose two columns have different types.
+
+# A date column that got another type
+
+statement ok
+CREATE TABLE w3 (d date PRIMARY KEY); INSERT INTO w3 VALUES ('2020-01-02'), ('2020-01-03')
+
+statement ok
+CREATE TABLE w4 (d date REFERENCES w3); INSERT INTO w4 VALUES ('2020-01-02')
+
+statement ok
+ALTER TABLE w4 ALTER d TYPE timestamp
+
+statement error 23503 update or delete on table "w3" violates foreign key constraint "w4_d_fkey" on table "w4"
+DELETE FROM w3
+
+statement error 23503 update or delete on table "w3" violates foreign key constraint "w4_d_fkey" on table "w4"
+UPDATE w3 SET d = '2021-01-01' WHERE d = '2020-01-02'
+
+statement ok
+DELETE FROM w3 WHERE d = '2020-01-03'
+
+query rowsort
+SELECT * FROM w3
+----
+d:date
+2020-01-02
+
+# A timestamp that references a date
+
+statement ok
+CREATE TABLE q1 (d date PRIMARY KEY); INSERT INTO q1 VALUES ('2020-01-01'), ('2020-01-02'), ('infinity'), ('300000-01-01')
+
+statement ok
+CREATE TABLE q2 (id int, d timestamp REFERENCES q1 ON DELETE CASCADE ON UPDATE CASCADE)
+
+statement ok
+INSERT INTO q2 VALUES (1, '2020-01-01'), (2, '2020-01-02'), (3, 'infinity'), (4, NULL)
+
+statement error 23503 insert or update on table "q2" violates foreign key constraint "q2_d_fkey"
+INSERT INTO q2 VALUES (5, '2020-01-01 00:00:01')
+
+statement error 23503 insert or update on table "q2" violates foreign key constraint "q2_d_fkey"
+UPDATE q2 SET d = d + interval '1 hour' WHERE id = 1
+
+statement ok
+UPDATE q2 SET d = '2020-01-02' WHERE id = 1
+
+statement ok
+UPDATE q1 SET d = '2020-02-01' WHERE d = '2020-01-02'
+
+query rowsort
+SELECT * FROM q2
+----
+id:int4 | d:timestamp
+3 | infinity
+4 | NULL
+2 | 2020-02-01 00:00:00
+1 | 2020-02-01 00:00:00
+
+statement ok
+DELETE FROM q1 WHERE d > '2020-01-15'
+
+query rowsort
+SELECT * FROM q2
+----
+id:int4 | d:timestamp
+4 | NULL
+
+# A date that references a timestamp: the cascade assigns, and a date that it changes must be a key
+
+statement ok
+CREATE TABLE r1 (ts timestamp PRIMARY KEY); INSERT INTO r1 VALUES ('2020-01-01'), ('2020-01-02')
+
+statement ok
+CREATE TABLE r2 (d date REFERENCES r1 ON UPDATE CASCADE ON DELETE SET NULL); INSERT INTO r2 VALUES ('2020-01-01'), ('2020-01-02')
+
+statement error 23503 insert or update on table "r2" violates foreign key constraint "r2_d_fkey"
+INSERT INTO r2 VALUES ('2020-01-03')
+
+statement ok
+UPDATE r1 SET ts = '2020-03-01' WHERE ts = '2020-01-01'
+
+query rowsort
+SELECT * FROM r2
+----
+d:date
+2020-01-02
+2020-03-01
+
+statement ok
+UPDATE r1 SET ts = '2020-03-01 10:00' WHERE ts = '2020-03-01'
+
+statement error 23503 insert or update on table "r2" violates foreign key constraint "r2_d_fkey"
+UPDATE r1 SET ts = '2020-05-05 10:00' WHERE ts = '2020-01-02'
+
+statement ok
+DELETE FROM r1 WHERE ts = '2020-01-02'
+
+query rowsort
+SELECT * FROM r2
+----
+d:date
+2020-03-01
+NULL
+
+# A timestamptz and a timestamp, in the time zone of the session
+
+statement ok
+SET timezone = 'America/New_York'
+
+statement ok
+CREATE TABLE z1 (t timestamp PRIMARY KEY); INSERT INTO z1 VALUES ('2020-01-01 12:00')
+
+statement ok
+CREATE TABLE z2 (t timestamptz REFERENCES z1); INSERT INTO z2 VALUES ('2020-01-01 17:00+00')
+
+statement error 23503 insert or update on table "z2" violates foreign key constraint "z2_t_fkey"
+INSERT INTO z2 VALUES ('2020-01-01 12:00+00')
+
+statement error 23503 update or delete on table "z1" violates foreign key constraint "z2_t_fkey" on table "z2"
+DELETE FROM z1
+
+statement ok
+RESET timezone
+
+# char(n) and text
+
+statement ok
+CREATE TABLE c1 (t text PRIMARY KEY); INSERT INTO c1 VALUES ('ab'), ('cd'), ('ef ')
+
+statement ok
+CREATE TABLE c2 (t char(4) REFERENCES c1 ON UPDATE CASCADE ON DELETE CASCADE); INSERT INTO c2 VALUES ('ab'), ('cd')
+
+statement error 23503 insert or update on table "c2" violates foreign key constraint "c2_t_fkey"
+INSERT INTO c2 VALUES ('ef')
+
+statement error 22001 value too long for type character(4)
+UPDATE c1 SET t = 'abcde' WHERE t = 'ab'
+
+statement ok
+UPDATE c1 SET t = 'xyz' WHERE t = 'ab'
+
+query rowsort
+SELECT t, octet_length(t) FROM c2
+----
+t:bpchar | octet_length:int4
+cd   | 4
+xyz  | 4
+
+statement ok
+DELETE FROM c1 WHERE t = 'cd'
+
+query rowsort
+SELECT t FROM c2
+----
+t:bpchar
+xyz 
+
+# text that references a char(n), and two lengths of char(n)
+
+statement ok
+CREATE TABLE e1 (t char(4) PRIMARY KEY); INSERT INTO e1 VALUES ('ab'), ('cd')
+
+statement ok
+CREATE TABLE e2 (t text REFERENCES e1 ON UPDATE CASCADE); INSERT INTO e2 VALUES ('ab'), ('ab  ')
+
+statement ok
+CREATE TABLE e3 (t char(3) REFERENCES e1 ON DELETE SET NULL); INSERT INTO e3 VALUES ('cd')
+
+statement error 23503 insert or update on table "e3" violates foreign key constraint "e3_t_fkey"
+INSERT INTO e3 VALUES ('x')
+
+statement ok
+UPDATE e1 SET t = 'gh' WHERE t = 'ab'
+
+query rowsort
+SELECT t, length(t) FROM e2
+----
+t:text | length:int4
+gh | 2
+gh | 2
+
+statement ok
+DELETE FROM e1 WHERE t = 'cd'
+
+query rowsort
+SELECT * FROM e3
+----
+t:bpchar
+NULL
+
+statement error 23503 update or delete on table "e1" violates foreign key constraint "e2_t_fkey" on table "e2"
+DELETE FROM e1
+
+# Numbers
+
+statement ok
+CREATE TABLE n1 (n numeric PRIMARY KEY, m float8 UNIQUE); INSERT INTO n1 VALUES (1.0, 0.5), (2, 1.5), (3, 2)
+
+statement ok
+CREATE TABLE n2 (n int REFERENCES n1 ON UPDATE CASCADE ON DELETE CASCADE, m float4 REFERENCES n1 (m)); INSERT INTO n2 VALUES (1, 0.5), (2, NULL)
+
+statement error 23503 insert or update on table "n2" violates foreign key constraint "n2_n_fkey"
+INSERT INTO n2 VALUES (4, NULL)
+
+statement error 23503 insert or update on table "n2" violates foreign key constraint "n2_m_fkey"
+INSERT INTO n2 VALUES (NULL, 0.7)
+
+statement error 23503 insert or update on table "n2" violates foreign key constraint "n2_n_fkey"
+UPDATE n1 SET n = 7.4 WHERE n = 2
+
+statement ok
+UPDATE n1 SET n = 7 WHERE n = 2
+
+query rowsort
+SELECT * FROM n2
+----
+n:int4 | m:float4
+1 | 0.5
+7 | NULL
+
+statement error 22003 integer out of range
+UPDATE n1 SET n = 99999999999 WHERE n = 7
+
+statement ok
+DELETE FROM n1 WHERE n = 1
+
+statement ok
+DELETE FROM n1 WHERE n = 7
+
+query rowsort
+SELECT * FROM n2
+----
+n:int4 | m:float4
+
+# The cascade cuts nothing off, and checks a domain
+
+statement ok
+CREATE TABLE v1 (t varchar(10) PRIMARY KEY); INSERT INTO v1 VALUES ('a'), ('b')
+
+statement ok
+CREATE DOMAIN short AS text CHECK (length(value) < 4)
+
+statement ok
+CREATE TABLE v3 (t short REFERENCES v1 ON UPDATE CASCADE); INSERT INTO v3 VALUES ('b')
+
+statement error 23514 value for domain short violates check constraint "short_check"
+UPDATE v1 SET t = 'abcd' WHERE t = 'b'
+
+statement ok
+CREATE TABLE v2 (t varchar(3) REFERENCES v1 ON UPDATE CASCADE); INSERT INTO v2 VALUES ('a')
+
+statement error 22001 value too long for type character varying(3)
+UPDATE v1 SET t = 'abcd' WHERE t = 'a'
+
+statement ok
+UPDATE v1 SET t = t || 'x'
+
+query rowsort
+SELECT t FROM v2 UNION ALL SELECT t FROM v3
+----
+t:varchar
+ax
+bx
+
+# SET DEFAULT and RESTRICT
+
+statement ok
+CREATE TABLE s1 (d date PRIMARY KEY); INSERT INTO s1 VALUES ('2020-01-01'), ('2020-01-02'), ('2020-01-03')
+
+statement ok
+CREATE TABLE s2 (d timestamp DEFAULT '2020-01-01' REFERENCES s1 ON DELETE SET DEFAULT); INSERT INTO s2 VALUES ('2020-01-02')
+
+statement ok
+CREATE TABLE s3 (d timestamp REFERENCES s1 ON DELETE RESTRICT); INSERT INTO s3 VALUES ('2020-01-03')
+
+statement ok
+DELETE FROM s1 WHERE d = '2020-01-02'
+
+query rowsort
+SELECT * FROM s2
+----
+d:timestamp
+2020-01-01 00:00:00
+
+statement error 23503 update or delete on table "s1" violates foreign key constraint "s2_d_fkey" on table "s2"
+DELETE FROM s1 WHERE d = '2020-01-01'
+
+statement error 23001 update or delete on table "s1" violates RESTRICT setting of foreign key constraint "s3_d_fkey" on table "s3"
+DELETE FROM s1 WHERE d = '2020-01-03'
+
+# Deferred
+
+statement ok
+CREATE TABLE f1 (d date PRIMARY KEY); INSERT INTO f1 VALUES ('2020-01-01')
+
+statement ok
+CREATE TABLE f2 (d timestamp REFERENCES f1 DEFERRABLE INITIALLY DEFERRED); INSERT INTO f2 VALUES ('2020-01-01')
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM f1
+
+statement error 23503 update or delete on table "f1" violates foreign key constraint "f2_d_fkey" on table "f2"
+SET CONSTRAINTS ALL IMMEDIATE
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM f1
+
+statement ok
+INSERT INTO f1 VALUES ('2020-01-01'), ('2020-01-05')
+
+statement ok
+INSERT INTO f2 VALUES ('2020-01-05')
+
+statement ok
+COMMIT
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO f2 VALUES ('2020-01-06')
+
+statement error 23503 insert or update on table "f2" violates foreign key constraint "f2_d_fkey"
+COMMIT
+
+# Two columns, a partitioned parent, and MERGE
+
+statement ok
+CREATE TABLE p1 (a int, d date, PRIMARY KEY (a, d)) PARTITION BY RANGE (a); CREATE TABLE p1a PARTITION OF p1 FOR VALUES FROM (0) TO (10); CREATE TABLE p1b PARTITION OF p1 FOR VALUES FROM (10) TO (20)
+
+statement ok
+INSERT INTO p1 VALUES (1, '2020-01-01'), (11, '2020-01-01')
+
+statement ok
+CREATE TABLE p2 (a bigint, d timestamp, FOREIGN KEY (a, d) REFERENCES p1 ON UPDATE CASCADE)
+
+statement ok
+INSERT INTO p2 VALUES (1, '2020-01-01'), (11, '2020-01-01'), (5, NULL)
+
+statement error 23503 insert or update on table "p2" violates foreign key constraint "p2_a_d_fkey"
+INSERT INTO p2 VALUES (1, '2020-01-02')
+
+statement error 23503 insert or update on table "p2" violates foreign key constraint "p2_a_d_fkey"
+MERGE INTO p2 USING (VALUES (12)) v (a) ON p2.a = v.a WHEN NOT MATCHED THEN INSERT VALUES (12, '2020-01-01')
+
+statement error 23503 update or delete on table "p1b" violates foreign key constraint "p2_a_d_fkey_2" on table "p2"
+DELETE FROM p1 WHERE a = 11
+
+statement ok
+UPDATE p1 SET d = '2020-05-05' WHERE a = 1
+
+query rowsort
+SELECT * FROM p2
+----
+a:int8 | d:timestamp
+11 | 2020-01-01 00:00:00
+5 | NULL
+1 | 2020-05-05 00:00:00
+
+# A table that references itself
+
+statement error 42804 foreign key constraint "t1_up_fkey" cannot be implemented
+CREATE TABLE t1 (id int PRIMARY KEY, up numeric REFERENCES t1 ON DELETE CASCADE)
+
+statement ok
+CREATE TABLE t2 (id numeric PRIMARY KEY, up int REFERENCES t2 ON DELETE CASCADE); INSERT INTO t2 VALUES (1, NULL), (2, 1), (3.0, 2), (4, 4)
+
+statement error 23503 insert or update on table "t2" violates foreign key constraint "t2_up_fkey"
+INSERT INTO t2 VALUES (5, 6)
+
+statement ok
+DELETE FROM t2 WHERE id = 1
+
+query rowsort
+SELECT * FROM t2
+----
+id:numeric | up:int4
+4 | 4
