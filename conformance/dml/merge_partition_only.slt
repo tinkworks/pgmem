@@ -1,0 +1,145 @@
+# MERGE INTO ONLY a partitioned table matches no target rows: it stores none itself (#811)
+statement ok
+CREATE TABLE q (a int PRIMARY KEY, b int) PARTITION BY RANGE (a)
+
+statement ok
+CREATE TABLE q1 PARTITION OF q FOR VALUES FROM (0) TO (10)
+
+statement ok
+CREATE TABLE q2 PARTITION OF q FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (a)
+
+statement ok
+CREATE TABLE q2a PARTITION OF q2 FOR VALUES FROM (10) TO (20)
+
+statement ok
+INSERT INTO q VALUES (1, 1), (11, 2)
+
+query
+MERGE INTO ONLY q USING (VALUES (1), (11)) v (k) ON q.a = v.k WHEN MATCHED THEN DELETE RETURNING merge_action(), q.*
+----
+merge_action:text | a:int4 | b:int4
+
+query
+MERGE INTO ONLY q USING (VALUES (1), (11)) v (k) ON q.a = v.k WHEN MATCHED THEN UPDATE SET b = 5 RETURNING merge_action(), q.*
+----
+merge_action:text | a:int4 | b:int4
+
+query
+WITH m AS (MERGE INTO ONLY q USING (VALUES (1)) v (k) ON q.a = v.k WHEN MATCHED THEN DELETE RETURNING a) SELECT count(*) FROM m
+----
+count:int8
+0
+
+query
+MERGE INTO ONLY q USING (VALUES (1)) v (k) ON q.a = v.k WHEN NOT MATCHED BY SOURCE THEN DELETE RETURNING merge_action(), q.*
+----
+merge_action:text | a:int4 | b:int4
+
+# A partition that is partitioned itself
+query
+MERGE INTO ONLY q2 USING (VALUES (11)) v (k) ON q2.a = v.k WHEN MATCHED THEN DELETE RETURNING merge_action(), q2.*
+----
+merge_action:text | a:int4 | b:int4
+
+query
+SELECT tableoid::regclass::text AS part, * FROM q ORDER BY a
+----
+part:text | a:int4 | b:int4
+q1 | 1 | 1
+q2a | 11 | 2
+
+# Every source row is unmatched, and an INSERT goes to the partitions
+query
+MERGE INTO ONLY q USING (VALUES (2), (12)) v (k) ON q.a = v.k WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT VALUES (k, 0) RETURNING merge_action(), q.*
+----
+merge_action:text | a:int4 | b:int4
+INSERT | 2 | 0
+INSERT | 12 | 0
+
+statement error 23505 duplicate key value violates unique constraint "q1_pkey"
+MERGE INTO ONLY q USING (VALUES (1)) v (k) ON q.a = v.k WHEN NOT MATCHED THEN INSERT VALUES (k, 0)
+
+statement error 23514 no partition of relation "q" found for row
+MERGE INTO ONLY q USING (VALUES (30)) v (k) ON q.a = v.k WHEN NOT MATCHED THEN INSERT VALUES (k, 0)
+
+query
+SELECT tableoid::regclass::text AS part, * FROM q ORDER BY a
+----
+part:text | a:int4 | b:int4
+q1 | 1 | 1
+q1 | 2 | 0
+q2a | 11 | 2
+q2a | 12 | 0
+
+# The statement is checked all the same
+statement error 42703 column "nope" of relation "q" does not exist
+MERGE INTO ONLY q USING (VALUES (1)) v (k) ON q.a = v.k WHEN MATCHED THEN UPDATE SET nope = 1
+
+# ONLY a partition with rows of its own
+query
+MERGE INTO ONLY q1 USING (VALUES (1)) v (k) ON q1.a = v.k WHEN MATCHED THEN UPDATE SET b = 6 RETURNING merge_action(), q1.*
+----
+merge_action:text | a:int4 | b:int4
+UPDATE | 1 | 6
+
+# A view of ONLY the table shows no rows; ONLY before the name of another view means nothing
+statement ok
+CREATE VIEW qo AS SELECT * FROM ONLY q
+
+statement ok
+CREATE VIEW qv AS SELECT * FROM q
+
+query
+MERGE INTO qo USING (VALUES (1)) v (k) ON qo.a = v.k WHEN MATCHED THEN DELETE RETURNING merge_action(), qo.*
+----
+merge_action:text | a:int4 | b:int4
+
+query
+MERGE INTO qo USING (VALUES (3)) v (k) ON qo.a = v.k WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT VALUES (k, 0) RETURNING merge_action(), qo.*
+----
+merge_action:text | a:int4 | b:int4
+INSERT | 3 | 0
+
+query
+MERGE INTO ONLY qv USING (VALUES (1)) v (k) ON qv.a = v.k WHEN MATCHED THEN UPDATE SET b = 7 RETURNING merge_action(), qv.*
+----
+merge_action:text | a:int4 | b:int4
+UPDATE | 1 | 7
+
+# Statement triggers fire
+statement ok
+CREATE TABLE fired (id serial, op text, lvl text, tm text)
+
+statement ok
+CREATE FUNCTION note() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO fired (op, lvl, tm) VALUES (TG_OP, TG_LEVEL, TG_WHEN); RETURN NULL; END $$
+
+statement ok
+CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON q FOR EACH STATEMENT EXECUTE FUNCTION note()
+
+statement ok
+CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON q FOR EACH STATEMENT EXECUTE FUNCTION note()
+
+statement ok
+CREATE TRIGGER t3 AFTER UPDATE OR DELETE ON q FOR EACH ROW EXECUTE FUNCTION note()
+
+statement ok
+MERGE INTO ONLY q USING (VALUES (1), (2)) v (k) ON q.a = v.k WHEN MATCHED AND k = 1 THEN DELETE WHEN MATCHED THEN UPDATE SET b = 5
+
+query
+SELECT op, lvl, tm FROM fired ORDER BY id
+----
+op:text | lvl:text | tm:text
+UPDATE | STATEMENT | BEFORE
+DELETE | STATEMENT | BEFORE
+DELETE | STATEMENT | AFTER
+UPDATE | STATEMENT | AFTER
+
+query
+SELECT tableoid::regclass::text AS part, * FROM q ORDER BY a
+----
+part:text | a:int4 | b:int4
+q1 | 1 | 7
+q1 | 2 | 0
+q1 | 3 | 0
+q2a | 11 | 2
+q2a | 12 | 0
