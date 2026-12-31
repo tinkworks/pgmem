@@ -203,7 +203,7 @@ fn implicit_locks_conflict_with_lock_nowait() {
 fn only_leaves_the_partitions_unlocked() {
     let (db, mut a) = setup();
     a.batch_execute(SCHEMA).expect("setup");
-    a.batch_execute("INSERT INTO u VALUES (1, 1); CREATE VIEW po AS SELECT id FROM ONLY p").expect("setup");
+    a.batch_execute("INSERT INTO u VALUES (1, 1); INSERT INTO p VALUES (2), (11); CREATE VIEW po AS SELECT id FROM ONLY p").expect("setup");
     let cases: &[(&str, &[&str])] = &[
         ("SELECT * FROM ONLY p", &["p AccessShareLock", "p_pkey AccessShareLock"]),
         ("SELECT * FROM ONLY p WHERE id = 1", &["p AccessShareLock", "p_pkey AccessShareLock"]),
@@ -247,6 +247,42 @@ fn only_leaves_the_partitions_unlocked() {
         a.batch_execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
     b.batch_execute("ROLLBACK").expect("ROLLBACK");
+}
+
+/// The rows of a partitioned table are its partitions': `ONLY` reads none, whose locks it does not take (#812).
+#[test]
+fn only_reads_no_partition_rows() {
+    let (db, mut a) = setup();
+    a.batch_execute(SCHEMA).expect("setup");
+    a.batch_execute("INSERT INTO u VALUES (2, 2); INSERT INTO p VALUES (2), (11); CREATE VIEW po AS SELECT id FROM ONLY p").expect("setup");
+    a.batch_execute("SET lock_timeout = '5s'").expect("lock_timeout");
+    let reads = [
+        "SELECT id FROM ONLY p",
+        "SELECT id FROM ONLY p WHERE id = 2",
+        "SELECT id FROM ONLY p WHERE id IN (2, 11)",
+        "SELECT id FROM ONLY p FOR UPDATE",
+        "SELECT id FROM ONLY p WHERE id = 2 FOR UPDATE",
+        "SELECT 1 WHERE EXISTS (SELECT 1 FROM ONLY p)",
+        "SELECT u.id FROM u JOIN ONLY p ON p.id = u.id",
+        "SELECT id FROM po",
+        "SELECT id FROM po WHERE id = 2",
+    ];
+    for sql in reads {
+        assert!(texts(&mut a, sql).is_empty(), "{sql}");
+    }
+    assert_eq!(texts(&mut a, "SELECT count(*)::text FROM ONLY p"), [[Some("0".to_owned())]]);
+    assert_eq!(texts(&mut a, "SELECT count(*)::text FROM p"), [[Some("2".to_owned())]]);
+    // Another session's TRUNCATE of a partition neither blocks these reads nor shows in them.
+    let mut b = db.connect();
+    b.batch_execute("SET lock_timeout = '5s'; BEGIN; TRUNCATE p1").expect("TRUNCATE p1");
+    for sql in reads {
+        assert!(texts(&mut a, sql).is_empty(), "{sql}");
+    }
+    b.batch_execute("ROLLBACK").expect("ROLLBACK");
+    // Nor does FOR UPDATE hold the rows of a partition.
+    a.batch_execute("BEGIN; SELECT id FROM ONLY p FOR UPDATE").expect("FOR UPDATE");
+    b.batch_execute("TRUNCATE p1").expect("TRUNCATE p1");
+    a.batch_execute("ROLLBACK").expect("ROLLBACK");
 }
 
 #[test]
