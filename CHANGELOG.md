@@ -15,6 +15,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 ### Fixed
 
 - `ARRAY[...]` of arrays whose lower bound is not 1 stacks them (#776), as in PostgreSQL: `ARRAY['[0:1]={1,2}'::int[]]` is `[1:1][0:1]={{1,2}}`. It was `{"[0:1]={1,2}"}`, and failed with an internal error in the binary format. Arrays of different lengths or lower bounds fail with `2202E`.
+- `UPDATE ONLY` and `DELETE FROM ONLY` on a partitioned table change no rows (#778), as in PostgreSQL: the table itself stores none. They changed the rows of its partitions.
 - `array_position` and `array_positions` on an `int2vector` or `oidvector`, such as `pg_index.indkey`, count from 0 (#777), as in PostgreSQL. They counted from 1. The third argument of `array_position` counts the same way.
 - `CALL` of a procedure in SQL converts its `OUT` and `INOUT` arguments with the casts made by `CREATE CAST` (#772), as in PostgreSQL. It used the builtin conversion, which gave another value without an error, or failed with `42846`.
 - `RETURN` and `RETURN NEXT` in PL/pgSQL convert the value as an assignment does (#771), as in PostgreSQL. They used the casts of `hstore` that are explicit only, so a function that returns `jsonb` could return an `hstore`; it fails with `22P02`. So does the assignment of an `hstore[]` to an array of a domain over `jsonb`. A value with no cast to the result type is converted through its text; it failed with `42846`.
