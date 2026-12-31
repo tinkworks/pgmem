@@ -14,6 +14,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- `ALTER TABLE ... ADD COLUMN ... CHECK` on a parent gives the tables that inherit from it the parent's constraint (#796), as in PostgreSQL: with its name, inherited, and counted once per parent. An unnamed one got a name of its own there and stayed when the parent's was dropped, and a child that had the column already got none. The `CHECK` can name a column that the same statement adds later. The automatic name of a `CHECK` is one that no constraint of the schema has.
 - `UPDATE view SET column = DEFAULT`, also in `ON CONFLICT DO UPDATE`, uses the default of the view's column (#781), as in PostgreSQL: that of its type if it is a domain with one, else NULL. It used the table's. `MERGE` into a view uses the domain's too, where it set NULL.
 - `INSERT INTO view ... ON CONFLICT ON CONSTRAINT name` fails with `42704`, `constraint "name" for table "view" does not exist` (#781), as in PostgreSQL: a view has no constraints. It used the table's.
 - `OPERATOR(schema.op)` finds only the operators of its schema (#788), as in PostgreSQL: `1 OPERATOR(public.+) 1` fails with `42883` and `1 OPERATOR(nosuch.+) 1` with `3F000`; both gave `2`. The operators of an extension are in its schema, so `OPERATOR(pg_catalog.=)` on `citext` compares with case. It also takes a schema before `ANY`, `SOME` and `ALL`, stands before a single operand (`OPERATOR(pg_catalog.-) a`) and binds tighter than `LIKE`. Its errors name the schema and have a position.
