@@ -1,0 +1,696 @@
+# PL/pgSQL can't use a cast that is explicit only (`castcontext` `e`) for an assignment or RETURN: it converts
+# the text of the value.
+
+# integer and boolean
+statement ok
+CREATE FUNCTION a1() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x boolean; BEGIN x := 5; RETURN x::text; END $$
+
+statement error 22P02 invalid input syntax for type boolean: "5"
+SELECT a1()
+
+statement ok
+CREATE FUNCTION a2() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x boolean; BEGIN x := 1; RETURN x::text; END $$
+
+query
+SELECT a2()
+----
+a2:text
+true
+
+statement ok
+CREATE FUNCTION a3() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x boolean; BEGIN x := 0; RETURN x::text; END $$
+
+query
+SELECT a3()
+----
+a3:text
+false
+
+statement ok
+CREATE FUNCTION a4() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x boolean; BEGIN x := 5::int2; RETURN x::text; END $$
+
+statement error 22P02 invalid input syntax for type boolean: "5"
+SELECT a4()
+
+statement ok
+CREATE FUNCTION a5() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x boolean; BEGIN x := 5::int8; RETURN x::text; END $$
+
+statement error 22P02 invalid input syntax for type boolean: "5"
+SELECT a5()
+
+statement ok
+CREATE FUNCTION a6() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x integer; BEGIN x := true; RETURN x::text; END $$
+
+statement error 22P02 invalid input syntax for type integer: "t"
+SELECT a6()
+
+# Integers and bit strings
+statement ok
+CREATE FUNCTION a7() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x bit(3); BEGIN x := 5; RETURN x::text; END $$
+
+statement error 22P02 "5" is not a valid binary digit
+SELECT a7()
+
+statement ok
+CREATE FUNCTION a8() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x bit(3); BEGIN x := 101; RETURN x::text; END $$
+
+query
+SELECT a8()
+----
+a8:text
+101
+
+statement ok
+CREATE FUNCTION a9() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x bit(3); BEGIN x := 1010; RETURN x::text; END $$
+
+statement error 22026 bit string length 4 does not match type bit(3)
+SELECT a9()
+
+statement ok
+CREATE FUNCTION a10() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x bit(3); BEGIN x := 5::int8; RETURN x::text; END $$
+
+statement error 22P02 "5" is not a valid binary digit
+SELECT a10()
+
+statement ok
+CREATE FUNCTION a11() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x integer; BEGIN x := B'101'; RETURN x::text; END $$
+
+query
+SELECT a11()
+----
+a11:text
+101
+
+statement ok
+CREATE FUNCTION a12() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x bigint; BEGIN x := B'101'; RETURN x::text; END $$
+
+query
+SELECT a12()
+----
+a12:text
+101
+
+statement ok
+CREATE FUNCTION a13() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x integer; BEGIN x := B'101'::varbit; RETURN x::text; END $$
+
+query
+SELECT a13()
+----
+a13:text
+101
+
+# integer and "char"
+statement ok
+CREATE FUNCTION a14() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x "char"; BEGIN x := 65; RETURN x::text; END $$
+
+query
+SELECT a14()
+----
+a14:text
+6
+
+statement ok
+CREATE FUNCTION a15() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x integer; BEGIN x := '5'::"char"; RETURN x::text; END $$
+
+query
+SELECT a15()
+----
+a15:text
+5
+
+statement ok
+CREATE FUNCTION a16() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x integer; BEGIN x := 'A'::"char"; RETURN x::text; END $$
+
+statement error 22P02 invalid input syntax for type integer: "A"
+SELECT a16()
+
+# jsonb scalars
+statement ok
+CREATE FUNCTION a17() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x integer; BEGIN x := '7'::jsonb; RETURN x::text; END $$
+
+query
+SELECT a17()
+----
+a17:text
+7
+
+statement ok
+CREATE FUNCTION a18() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x integer; BEGIN x := '1.5'::jsonb; RETURN x::text; END $$
+
+statement error 22P02 invalid input syntax for type integer: "1.5"
+SELECT a18()
+
+statement ok
+CREATE FUNCTION a19() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x numeric; BEGIN x := '1.5'::jsonb; RETURN x::text; END $$
+
+query
+SELECT a19()
+----
+a19:text
+1.5
+
+statement ok
+CREATE FUNCTION a20() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x double precision; BEGIN x := '1e2'::jsonb; RETURN x::text; END $$
+
+query
+SELECT a20()
+----
+a20:text
+100
+
+statement ok
+CREATE FUNCTION a21() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x boolean; BEGIN x := 'true'::jsonb; RETURN x::text; END $$
+
+query
+SELECT a21()
+----
+a21:text
+true
+
+statement ok
+CREATE FUNCTION a22() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x boolean; BEGIN x := '1'::jsonb; RETURN x::text; END $$
+
+query
+SELECT a22()
+----
+a22:text
+true
+
+statement ok
+CREATE FUNCTION a23() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x integer; BEGIN x := '"7"'::jsonb; RETURN x::text; END $$
+
+statement error 22P02 invalid input syntax for type integer: ""7""
+SELECT a23()
+
+statement ok
+CREATE FUNCTION a24() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x integer; BEGIN x := 'null'::jsonb; RETURN x::text; END $$
+
+statement error 22P02 invalid input syntax for type integer: "null"
+SELECT a24()
+
+# A range and its multirange
+statement ok
+CREATE FUNCTION a25() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x int4multirange; BEGIN x := int4range(1,3); RETURN x::text; END $$
+
+statement error 22P02 malformed multirange literal: "[1,3)"
+SELECT a25()
+
+# Arrays of them
+statement ok
+CREATE FUNCTION a26() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x boolean[]; BEGIN x := array[1,0]; RETURN x::text; END $$
+
+query
+SELECT a26()
+----
+a26:text
+{t,f}
+
+statement ok
+CREATE FUNCTION a27() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x boolean[]; BEGIN x := array[5]; RETURN x::text; END $$
+
+statement error 22P02 invalid input syntax for type boolean: "5"
+SELECT a27()
+
+statement ok
+CREATE FUNCTION a28() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x boolean[]; BEGIN x := array[[1],[5]]; RETURN x::text; END $$
+
+statement error 22P02 invalid input syntax for type boolean: "5"
+SELECT a28()
+
+statement ok
+CREATE FUNCTION a29() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x boolean[]; BEGIN x := array[null::int]; RETURN x::text; END $$
+
+query
+SELECT a29()
+----
+a29:text
+{NULL}
+
+statement ok
+CREATE FUNCTION a30() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x boolean[]; BEGIN x := '[0:1]={1,0}'::int[]; RETURN x::text; END $$
+
+query
+SELECT a30()
+----
+a30:text
+[0:1]={t,f}
+
+statement ok
+CREATE FUNCTION a31() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x integer[]; BEGIN x := array[true]; RETURN x::text; END $$
+
+statement error 22P02 invalid input syntax for type integer: "t"
+SELECT a31()
+
+statement ok
+CREATE FUNCTION a32() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x bit(3)[]; BEGIN x := array[101,null]; RETURN x::text; END $$
+
+query
+SELECT a32()
+----
+a32:text
+{101,NULL}
+
+statement ok
+CREATE FUNCTION a33() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x integer[]; BEGIN x := array['7'::jsonb]; RETURN x::text; END $$
+
+query
+SELECT a33()
+----
+a33:text
+{7}
+
+statement ok
+CREATE FUNCTION a34() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x int4multirange[]; BEGIN x := array[int4range(1,3)]; RETURN x::text; END $$
+
+statement error 22P02 malformed multirange literal: "[1,3)"
+SELECT a34()
+
+# An explicit cast still works
+statement ok
+CREATE FUNCTION a35() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x boolean; BEGIN x := 5::boolean; RETURN x::text; END $$
+
+query
+SELECT a35()
+----
+a35:text
+true
+
+# Domains
+statement ok
+CREATE DOMAIN db AS boolean
+
+statement ok
+CREATE DOMAIN di AS integer
+
+statement ok
+CREATE FUNCTION a36() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x db; BEGIN x := 5; RETURN x::text; END $$
+
+statement error 22P02 invalid input syntax for type boolean: "5"
+SELECT a36()
+
+statement ok
+CREATE FUNCTION a37() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x boolean; BEGIN x := 5::di; RETURN x::text; END $$
+
+statement error 22P02 invalid input syntax for type boolean: "5"
+SELECT a37()
+
+# Every form of assignment
+statement error 22P02 invalid input syntax for type boolean: "5"
+DO $$ DECLARE b boolean := 5; BEGIN END $$
+
+statement error 22P02 invalid input syntax for type boolean: "5"
+DO $$ DECLARE b boolean; BEGIN SELECT 5 INTO b; END $$
+
+statement ok
+CREATE TYPE pb AS (b boolean, m int4multirange)
+
+statement error 22P02 invalid input syntax for type boolean: "5"
+DO $$ DECLARE r pb; BEGIN r.b := 5; END $$
+
+statement error 22P02 invalid input syntax for type boolean: "5"
+DO $$ DECLARE r pb; BEGIN r := row(5, null); END $$
+
+statement error 22P02 malformed multirange literal: "[1,3)"
+DO $$ DECLARE r pb; BEGIN SELECT 1, int4range(1,3) INTO r; END $$
+
+# RETURN and RETURN NEXT
+statement ok
+CREATE FUNCTION return_int() RETURNS integer LANGUAGE plpgsql AS $$ BEGIN RETURN true; END $$
+
+statement error 22P02 invalid input syntax for type integer: "t"
+SELECT return_int()
+
+statement ok
+CREATE FUNCTION return_bool() RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN RETURN 5; END $$
+
+statement error 22P02 invalid input syntax for type boolean: "5"
+SELECT return_bool()
+
+statement ok
+CREATE FUNCTION return_bool_one() RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$
+
+query
+SELECT return_bool_one()
+----
+return_bool_one:bool
+t
+
+statement ok
+CREATE FUNCTION return_domain() RETURNS db LANGUAGE plpgsql AS $$ BEGIN RETURN 5; END $$
+
+statement error 22P02 invalid input syntax for type boolean: "5"
+SELECT return_domain()
+
+statement ok
+CREATE FUNCTION return_jsonb_int() RETURNS integer LANGUAGE plpgsql AS $$ BEGIN RETURN '1.5'::jsonb; END $$
+
+statement error 22P02 invalid input syntax for type integer: "1.5"
+SELECT return_jsonb_int()
+
+statement ok
+CREATE FUNCTION return_next_bool() RETURNS SETOF boolean LANGUAGE plpgsql AS $$ BEGIN RETURN NEXT 1; RETURN NEXT 0; END $$
+
+query
+SELECT * FROM return_next_bool()
+----
+return_next_bool:bool
+t
+f
+
+statement ok
+CREATE FUNCTION return_next_bool_five() RETURNS SETOF boolean LANGUAGE plpgsql AS $$ BEGIN RETURN NEXT 5; END $$
+
+statement error 22P02 invalid input syntax for type boolean: "5"
+SELECT * FROM return_next_bool_five()
+
+# A row in a row or in an array: a row of another type also converts as text
+statement ok
+CREATE TYPE inr AS (b boolean)
+
+statement ok
+CREATE TYPE outr AS (i inr, n int)
+
+statement ok
+CREATE TYPE inr_int AS (b int)
+
+statement ok
+CREATE TYPE inr_text AS (v varchar(2), f float8)
+
+statement ok
+CREATE TYPE outr_text AS (i inr_text)
+
+statement ok
+CREATE TYPE outr_array AS (a inr[])
+
+statement ok
+CREATE DOMAIN dinr AS inr
+
+statement ok
+CREATE TYPE outr_domain AS (i dinr)
+
+statement ok
+CREATE TABLE row_parent (b int)
+
+statement ok
+CREATE TABLE row_child (c text) INHERITS (row_parent)
+
+statement ok
+CREATE TYPE outr_parent AS (p row_parent)
+
+statement ok
+CREATE FUNCTION rows1() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x outr; BEGIN x := row(row(5), 1); RETURN x::text; END $$
+
+statement error 22P02 invalid input syntax for type boolean: "5"
+SELECT rows1()
+
+statement ok
+CREATE FUNCTION rows2() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x outr; BEGIN x := row(row(1), 1); RETURN x::text; END $$
+
+query
+SELECT rows2()
+----
+rows2:text
+("(t)",1)
+
+statement ok
+CREATE FUNCTION rows3() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x outr; BEGIN x := row(null, 1); RETURN x::text; END $$
+
+query
+SELECT rows3()
+----
+rows3:text
+(,1)
+
+statement ok
+CREATE FUNCTION rows4() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x outr; BEGIN x.i := row(5); RETURN x::text; END $$
+
+statement error 22P02 invalid input syntax for type boolean: "5"
+SELECT rows4()
+
+statement ok
+CREATE FUNCTION rows5() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x outr; BEGIN SELECT row(5), 1 INTO x; RETURN x::text; END $$
+
+statement error 22P02 invalid input syntax for type boolean: "5"
+SELECT rows5()
+
+statement ok
+CREATE FUNCTION rows6() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x outr; y inr_int; BEGIN y := row(5); x.i := y; RETURN x::text; END $$
+
+statement error 22P02 invalid input syntax for type boolean: "5"
+SELECT rows6()
+
+statement ok
+CREATE FUNCTION rows7() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x outr; y inr; BEGIN y := row(true); x.i := y; RETURN x::text; END $$
+
+query
+SELECT rows7()
+----
+rows7:text
+("(t)",)
+
+statement ok
+CREATE FUNCTION rows8() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x inr[]; BEGIN x := array[row(5)]; RETURN x::text; END $$
+
+statement error 22P02 invalid input syntax for type boolean: "5"
+SELECT rows8()
+
+statement ok
+CREATE FUNCTION rows9() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x inr[]; BEGIN x := array[row(1)]; RETURN x::text; END $$
+
+query
+SELECT rows9()
+----
+rows9:text
+{(t)}
+
+statement ok
+CREATE FUNCTION rows10() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x inr[]; BEGIN x := array[row(5)::inr_int]; RETURN x::text; END $$
+
+statement error 22P02 invalid input syntax for type boolean: "5"
+SELECT rows10()
+
+statement ok
+CREATE FUNCTION rows11() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x outr_array; BEGIN x := row(array[row(5)]); RETURN x::text; END $$
+
+statement error 22P02 invalid input syntax for type boolean: "5"
+SELECT rows11()
+
+statement ok
+CREATE FUNCTION rows12() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x outr_domain; BEGIN x := row(row(5)); RETURN x::text; END $$
+
+statement error 22P02 invalid input syntax for type boolean: "5"
+SELECT rows12()
+
+statement ok
+CREATE FUNCTION rows13() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x outr_text; BEGIN x := row(row('abc', 1.5)); RETURN x::text; END $$
+
+statement error 22001 value too long for type character varying(2)
+SELECT rows13()
+
+statement ok
+CREATE FUNCTION rows14() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x outr_text; BEGIN x.i := row('abc', 1.5)::inr_text; RETURN x::text; END $$
+
+query
+SELECT rows14()
+----
+rows14:text
+("(ab,1.5)")
+
+statement ok
+CREATE FUNCTION rows15() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x outr_text; BEGIN x := row(row('ab', 1.5, 2)); RETURN x::text; END $$
+
+statement error 22P02 malformed record literal: "(ab,1.5,2)"
+SELECT rows15()
+
+statement ok
+CREATE FUNCTION rows16() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x outr_text; y inr_text; BEGIN y := row('ab', 1.0 / 3); x.i := y; RETURN x::text; END $$
+
+query
+SELECT rows16()
+----
+rows16:text
+("(ab,0.3333333333333333)")
+
+statement ok
+CREATE FUNCTION rows17() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x outr_parent; BEGIN x.p := row(3, 'x')::row_child; RETURN x::text; END $$
+
+statement error 22P02 malformed record literal: "(3,x)"
+SELECT rows17()
+
+statement ok
+CREATE FUNCTION rows18() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x row_parent[]; BEGIN x := array[row(3, 'x')::row_child]; RETURN x::text; END $$
+
+statement error 22P02 malformed record literal: "(3,x)"
+SELECT rows18()
+
+statement ok
+CREATE FUNCTION rows19() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x outr_parent; BEGIN x.p := row(1.6); RETURN x::text; END $$
+
+statement error 22P02 invalid input syntax for type integer: "1.6"
+SELECT rows19()
+
+statement ok
+CREATE FUNCTION return_row_array() RETURNS inr[] LANGUAGE plpgsql AS $$ BEGIN RETURN array[row(5)]; END $$
+
+statement error 22P02 invalid input syntax for type boolean: "5"
+SELECT return_row_array()
+
+# jsonb and a type it has no cast to
+statement ok
+CREATE TYPE digit AS ENUM ('5')
+
+statement ok
+CREATE DOMAIN ddate AS date
+
+statement ok
+CREATE FUNCTION jsonb_other1() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x date; BEGIN x := '"2020-01-01"'::jsonb; RETURN x::text; END $$
+
+query
+SELECT jsonb_other1()
+----
+jsonb_other1:text
+2020-01-01
+
+statement ok
+CREATE FUNCTION jsonb_other2() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x date; BEGIN x := '5'::jsonb; RETURN x::text; END $$
+
+statement error 22007 invalid input syntax for type date: "5"
+SELECT jsonb_other2()
+
+statement ok
+CREATE FUNCTION jsonb_other3() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x ddate; BEGIN x := '"2020-01-01"'::jsonb; RETURN x::text; END $$
+
+query
+SELECT jsonb_other3()
+----
+jsonb_other3:text
+2020-01-01
+
+statement ok
+CREATE FUNCTION jsonb_other4() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x timestamptz; BEGIN x := 'null'::jsonb; RETURN x::text; END $$
+
+statement error 22007 invalid input syntax for type timestamp with time zone: "null"
+SELECT jsonb_other4()
+
+statement ok
+CREATE FUNCTION jsonb_other5() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x oid; BEGIN x := '5'::jsonb; RETURN x::text; END $$
+
+query
+SELECT jsonb_other5()
+----
+jsonb_other5:text
+5
+
+statement ok
+CREATE FUNCTION jsonb_other6() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x oid; BEGIN x := '"5"'::jsonb; RETURN x::text; END $$
+
+statement error 22P02 invalid input syntax for type oid: ""5""
+SELECT jsonb_other6()
+
+statement ok
+CREATE FUNCTION jsonb_other7() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x money; BEGIN x := '5'::jsonb; RETURN x::text; END $$
+
+query
+SELECT jsonb_other7()
+----
+jsonb_other7:text
+$5.00
+
+statement ok
+CREATE FUNCTION jsonb_other8() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x interval; BEGIN x := '5'::jsonb; RETURN x::text; END $$
+
+query
+SELECT jsonb_other8()
+----
+jsonb_other8:text
+00:00:05
+
+statement ok
+CREATE FUNCTION jsonb_other9() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x uuid; BEGIN x := '5'::jsonb; RETURN x::text; END $$
+
+statement error 22P02 invalid input syntax for type uuid: "5"
+SELECT jsonb_other9()
+
+statement ok
+CREATE FUNCTION jsonb_other10() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x bytea; BEGIN x := '5'::jsonb; RETURN x::text; END $$
+
+query
+SELECT jsonb_other10()
+----
+jsonb_other10:text
+\x35
+
+statement ok
+CREATE FUNCTION jsonb_other11() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x bit(1); BEGIN x := '1'::jsonb; RETURN x::text; END $$
+
+query
+SELECT jsonb_other11()
+----
+jsonb_other11:text
+1
+
+statement ok
+CREATE FUNCTION jsonb_other12() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x digit; BEGIN x := '5'::jsonb; RETURN x::text; END $$
+
+query
+SELECT jsonb_other12()
+----
+jsonb_other12:text
+5
+
+statement ok
+CREATE FUNCTION jsonb_other13() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x digit; BEGIN x := '"5"'::jsonb; RETURN x::text; END $$
+
+statement error 22P02 invalid input value for enum digit: ""5""
+SELECT jsonb_other13()
+
+statement ok
+CREATE FUNCTION jsonb_other14() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x int[]; BEGIN x := '[1]'::jsonb; RETURN x::text; END $$
+
+statement error 22P02 malformed array literal: "[1]"
+SELECT jsonb_other14()
+
+statement ok
+CREATE FUNCTION jsonb_other15() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x int4range; BEGIN x := '[1]'::jsonb; RETURN x::text; END $$
+
+statement error 22P02 malformed range literal: "[1]"
+SELECT jsonb_other15()
+
+statement ok
+CREATE FUNCTION jsonb_other16() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x inr; BEGIN x := '5'::jsonb; RETURN x::text; END $$
+
+statement error 22P02 malformed record literal: "5"
+SELECT jsonb_other16()
+
+statement ok
+CREATE FUNCTION jsonb_other17() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x text; BEGIN x := '"a"'::jsonb; RETURN x::text; END $$
+
+query
+SELECT jsonb_other17()
+----
+jsonb_other17:text
+"a"
+
+statement ok
+CREATE FUNCTION jsonb_other18() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x varchar(2); BEGIN x := '123'::jsonb; RETURN x::text; END $$
+
+statement error 22001 value too long for type character varying(2)
+SELECT jsonb_other18()
+
+statement ok
+CREATE FUNCTION jsonb_other19() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x name; BEGIN x := '"a"'::jsonb; RETURN x::text; END $$
+
+query
+SELECT jsonb_other19()
+----
+jsonb_other19:text
+"a"
+
+statement ok
+CREATE FUNCTION jsonb_other20() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x json; BEGIN x := '[1]'::jsonb; RETURN x::text; END $$
+
+query
+SELECT jsonb_other20()
+----
+jsonb_other20:text
+[1]
