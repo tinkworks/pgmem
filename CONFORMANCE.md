@@ -7,7 +7,7 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **26019 / 26019 records (100.0%)**.
+pgmem passes **26048 / 26048 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
@@ -15,7 +15,7 @@ pgmem passes **26019 / 26019 records (100.0%)**.
 | constraints | 646 | 646 | 100.0% |
 | ddl | 13589 | 13589 | 100.0% |
 | dml | 1960 | 1960 | 100.0% |
-| functions | 2012 | 2012 | 100.0% |
+| functions | 2041 | 2041 | 100.0% |
 | queries | 2107 | 2107 | 100.0% |
 | session | 2187 | 2187 | 100.0% |
 | smoke | 7 | 7 | 100.0% |
@@ -210,7 +210,7 @@ pgmem passes **26019 / 26019 records (100.0%)**.
 | dml/view_defaults.slt | 50 | 50 | 100.0% |
 | dml/view_upsert_hidden.slt | 77 | 77 | 100.0% |
 | dml/writable_cte.slt | 21 | 21 | 100.0% |
-| functions/arrays.slt | 60 | 60 | 100.0% |
+| functions/arrays.slt | 89 | 89 | 100.0% |
 | functions/call_output.slt | 31 | 31 | 100.0% |
 | functions/collation_for.slt | 40 | 40 | 100.0% |
 | functions/conditional_misc.slt | 49 | 49 | 100.0% |

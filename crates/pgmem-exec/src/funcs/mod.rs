@@ -136,6 +136,11 @@ pub fn resolve_function(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>
     if name == "array_fill" && args.first().is_some_and(array::holds_arrays) {
         return array::resolve(name, args);
     }
+    // The value searched for and the elements meet at a common type of the types they have: a `citext`
+    // is no `text`, and a domain that both share stays.
+    if matches!(name, "array_position" | "array_positions") {
+        return array::resolve(name, args);
+    }
     let args: Vec<Type> = args.iter().map(lookup_type).collect();
     let args = args.as_slice();
     if let Some(r) = range::resolve(name, args)? {
@@ -284,6 +289,11 @@ pub fn selected_type(l: &Type, r: &Type) -> Option<Type> {
             selected_type(&a, &b).map(Type::array_of)
         }
         (Type::Float4, t) | (t, Type::Float4) if t.is_integer() || t == Type::Numeric => Some(Type::Float4),
+        // Each converts to the other implicitly, so the first stays.
+        (a @ Type::Bit, Type::VarBit) | (a @ Type::VarBit, Type::Bit) => Some(a),
+        (a @ Type::MacAddr, Type::MacAddr8) | (a @ Type::MacAddr8, Type::MacAddr) => Some(a),
+        // citext converts to varchar implicitly and not back.
+        (Type::CiText, Type::Varchar) | (Type::Varchar, Type::CiText) => Some(Type::Varchar),
         _ => common_type(l, r),
     }
 }
