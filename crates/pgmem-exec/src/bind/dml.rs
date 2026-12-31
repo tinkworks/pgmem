@@ -530,6 +530,15 @@ impl Binder<'_> {
         Ok(Some(coerce_assignment(self, Expr::null(), &Type::Unknown, ty, typmod, column)?))
     }
 
+    /// What `SET col = DEFAULT` assigns to the column of a view that shows `col`: the default of its type, or
+    /// NULL. The table's own default is not the view's (`rewriteTargetListIU` runs on the view first).
+    pub(crate) fn view_default(&self, col: &ColumnDef) -> SqlResult<Expr> {
+        let empty = Level::new(Scope::default());
+        let ctx = Ctx::new(&empty).with_clause(Clause::Default);
+        let of_type = self.quietly(|| self.deferring_conversions(|| self.domain_default(&col.ty, col.typmod, &col.name, &ctx)))?;
+        Ok(of_type.unwrap_or_else(Expr::null))
+    }
+
     /// Binds RETURNING over the statement's row followed by the old and the new version of
     /// the target row, each with its system columns (Postgres 18's `old.col` / `new.col`, renamed by
     /// `RETURNING WITH (OLD AS o, NEW AS n)`), as the executor evaluates it.
@@ -647,6 +656,11 @@ fn lock_arbiters(b: &Binder, table: &TableDef, target: &ir::ConflictTarget) -> S
     indexes.into_iter().try_for_each(|oid| b.lock(oid, crate::lock_levels::ROW_EXCLUSIVE))
 }
 
+/// The error for `ON CONFLICT ON CONSTRAINT name` when `relation` has no such constraint. A view has none.
+pub(crate) fn undefined_constraint(name: &str, relation: &str) -> SqlError {
+    SqlError::new(code::UNDEFINED_OBJECT, format!("constraint \"{name}\" for table \"{relation}\" does not exist"))
+}
+
 /// Finds the unique indexes matching an ON CONFLICT column list (order-insensitive), as
 /// Postgres' `infer_arbiter_indexes` does.
 fn arbiters_for(
@@ -731,9 +745,9 @@ fn arbiters_for(
             Ok(Some(found))
         }
         ir::ConflictTarget::Constraint(name) => {
-            let arbiter = rules.uniques.iter().find(|u| &u.name == name).cloned().ok_or_else(|| {
-                SqlError::new(code::UNDEFINED_OBJECT, format!("constraint \"{name}\" for table \"{}\" does not exist", table.name))
-            })?;
+            // A view has no constraints: its table's are not looked at.
+            let (relation, uniques) = via.map_or((&table.name, rules.uniques.as_slice()), |(vt, _)| (&vt.view.name, &[]));
+            let arbiter = uniques.iter().find(|u| &u.name == name).cloned().ok_or_else(|| undefined_constraint(name, relation))?;
             // Naming the constraint reads its columns, as listing them does.
             for c in &arbiter.columns {
                 b.note_target_use(table.oid, i16::try_from(c + 1).unwrap_or(i16::MAX), 'r');
@@ -1212,7 +1226,7 @@ fn bind_one_assignment(
     let col = &table.columns[slot];
     let (steps, value) = target_steps(target, value)?;
     if steps.is_empty() && matches!(value, ir::Expr::Default) {
-        out.push((slot, None));
+        out.push((slot, if b.through_view(table) { Some(b.view_default(col)?) } else { None }));
         return Ok(());
     }
     if steps.is_empty() {
