@@ -17,6 +17,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- A stored call (in a `CHECK`, default, index or domain) keeps its function when a transaction adds an overload that fits better and another session commits DDL before it does (#767), as in PostgreSQL. It went over to the new overload, and `DROP FUNCTION` no longer saw that the old one was in use. So did a call that one session stored while the other's overload was not committed.
 - Partition pruning evaluates no argument of `coalesce` after a constant that is not NULL (#762), as in PostgreSQL: `WHERE k = coalesce(timestamptz '2024-01-01', to_timestamp(1/0))` failed with `22012`. That constant now prunes a `timestamptz` key too.
 - `(a, b) IN (SELECT ...)` and `NOT IN` compare field by field (#842), as in PostgreSQL: a NULL field gives NULL unless another field differs. `(NULL, 1) IN (SELECT 1, 1)` gave false and `NOT IN` true, and two NULLs were equal.
 - The `DEFAULT` of `JSON_VALUE`, `JSON_QUERY` and a `JSON_TABLE` column must be a constant, a function call or an operator (#825), as in PostgreSQL. A column, a parameter, a subquery, `COALESCE`, `CASE`, `ARRAY[...]`, `CURRENT_DATE` and the like fail with `42804`, `can only specify a constant, non-aggregate function, or operator expression for DEFAULT`, also under a cast that calls no function (`COALESCE(1, 2)::text`); so do column references (`x + 1`) and set-returning functions within it. They were evaluated.

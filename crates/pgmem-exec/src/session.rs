@@ -413,6 +413,7 @@ impl Session {
         db.set_schema_rename(crate::ddl::rename_schema);
         db.set_function_rename(crate::body_moves::rename_functions);
         db.set_type_names(crate::follow_names::follow_type_names);
+        db.set_function_pins(crate::function_pins::pin_against);
         db.set_row_reshape(crate::rowtype_deps::reshape);
         let mut settings = default_settings();
         settings.insert("session_authorization".into(), user.to_owned());
