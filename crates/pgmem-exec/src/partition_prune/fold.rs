@@ -95,6 +95,13 @@ impl Fold<'_> {
         (plain(&ty) && immutable_plan(&bound, &immutable_calls(e, &binder, &ctx))).then_some(ty)
     }
 
+    /// The type of an expression of constants and parameters; None when it does not bind.
+    pub(super) fn bound_type(&self, e: &Expr) -> Option<Type> {
+        let binder = Binder::new(self.catalog, self.types);
+        let level = Level::new(Scope::default());
+        binder.bind_expr(e, &Ctx::new(&level)).ok().map(|(_, ty)| ty)
+    }
+
     /// Whether `e` is made of nodes that fold when their arguments do, and is no constant already.
     fn may_fold(&self, e: &Expr) -> bool {
         let (mut nodes, mut ok) = (0, !matches!(e, Expr::Literal(_) | Expr::Param(_) | Expr::Column(_)));

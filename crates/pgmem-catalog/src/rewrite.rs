@@ -58,7 +58,7 @@ impl Catalog {
     pub fn rewrite_schema_refs(&mut self, old: &str, new: &str) {
         self.rewrite_names(&mut |leaf| match leaf {
             Leaf::Type(ty) if ty.schema.as_deref() == Some(old) => ty.schema = Some(new.to_owned()),
-            Leaf::Collation(name) | Leaf::Relation(name) | Leaf::Target(name) | Leaf::Function(name, _) if name.schema() == Some(old) => {
+            Leaf::Collation(name) | Leaf::Relation(name) | Leaf::Target(name) | Leaf::Function(name, ..) if name.schema() == Some(old) => {
                 new.clone_into(&mut name.0[0]);
             }
             _ => {}

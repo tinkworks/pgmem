@@ -20,7 +20,8 @@
 //! clauses). Immutable builtin functions of constants are constants too (`fold`). Everything else
 //! reaches every partition: other functions, subqueries, a key expression written another way than
 //! in the key, and a value of another type than the key's operators take (a text for a `character`
-//! key, a numeric for an integer one).
+//! key, a numeric for an integer one, a date or timestamp for a timestamptz one, whose comparison
+//! depends on the time zone, so the planner does not fold it).
 
 mod casts;
 mod fold;
@@ -127,6 +128,7 @@ fn integer(v: &Value) -> Option<i64> {
 /// an integer key (PostgreSQL's `integer_ops` compare across widths; a value out of the key's
 /// range prunes nothing), an integer or numeric for a numeric key (the integer is cast to
 /// numeric), any number for a double precision key, a string for a text key, a date for a date
+/// key, a timestamp or a date (its midnight) for a timestamp key, a timestamptz for a timestamptz
 /// key. A domain key is its base type:
 /// the comparison relabels the column, and pruning looks through that (`RelabelType`).
 fn key_value(col: &pgmem_catalog::ColumnDef, v: Value) -> Option<Value> {
@@ -145,7 +147,8 @@ fn value_as(ty: &Type, v: Value) -> Option<Value> {
         (Type::Int8, _) => integer(&v).map(Value::Int8),
         (Type::Numeric, Value::Numeric(_)) => Some(v),
         (Type::Numeric, _) => integer(&v).map(|n| Value::Numeric(pgmem_types::Numeric::from_i64(n))),
-        (Type::Date, Value::Date(_)) => Some(v),
+        (Type::Date, Value::Date(_)) | (Type::Timestamp, Value::Timestamp(_)) | (Type::Timestamptz, Value::Timestamptz(_)) => Some(v),
+        (Type::Timestamp, Value::Date(_)) => crate::cast::cast_value(v, ty, -1).ok(),
         (Type::Uuid, Value::Uuid(_)) | (Type::Bool, Value::Bool(_)) | (Type::Float8, Value::Float8(_)) => Some(v),
         (Type::Float4, Value::Float4(_) | Value::Float8(_)) => Some(v),
         // Any other number compares with a `real` as double precision (`float48eq`).
@@ -187,6 +190,8 @@ fn constant_as(ty: &Type, e: &Expr) -> Option<Value> {
             pgmem_types::Numeric::parse(s.trim()).ok().map(Value::Numeric)
         }
         (Type::Date, Expr::Literal(Literal::String(s))) => pgmem_types::datetime::parse_date(s).ok().map(Value::Date),
+        (Type::Timestamp, Expr::Literal(Literal::String(s))) => pgmem_types::datetime::parse_timestamp(s).ok().map(Value::Timestamp),
+        (Type::Timestamptz, Expr::Literal(Literal::String(s))) => pgmem_types::datetime::parse_timestamptz(s).ok().map(Value::Timestamptz),
         (Type::Uuid, Expr::Literal(Literal::String(s))) => pgmem_types::text::parse_uuid(s).ok().map(Value::Uuid),
         (Type::Bool, Expr::Literal(Literal::Bool(b))) => Some(Value::Bool(*b)),
         (Type::Bool, Expr::Literal(Literal::String(s))) => pgmem_types::text::parse_bool(s).ok().map(Value::Bool),
