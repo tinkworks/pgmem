@@ -202,6 +202,20 @@ struct ViewTarget {
     root: Arc<TableDef>,
 }
 
+/// A view that an INSERT goes through, and per column of it the slot of the target that it is, if any.
+pub(super) struct ViewColumns {
+    pub view: Arc<pgmem_catalog::ViewDef>,
+    pub slots: Vec<Option<usize>>,
+    /// Per column: it is a column of the view below.
+    pub from_view: Vec<bool>,
+}
+
+/// The error for writing (`verb`) `column` of `view`, which computes it.
+fn not_a_base_column(verb: &str, column: &str, view: &pgmem_catalog::ViewDef) -> SqlError {
+    SqlError::feature_not_supported(format!("cannot {verb} column \"{column}\" of view \"{}\"", view.name))
+        .with_detail("View columns that are not columns of their base relation are not updatable.")
+}
+
 /// A statement bound on the base table of the view it names.
 struct Through<T> {
     plan: T,
@@ -304,12 +318,24 @@ impl ViewTarget {
     fn base_column(&self, column: &str, verb: &str) -> SqlResult<String> {
         match self.u.columns.iter().find(|(n, _)| n == column) {
             Some((_, Some(base))) => Ok(base.clone()),
-            Some((_, None)) => {
-                Err(SqlError::feature_not_supported(format!("cannot {verb} column \"{column}\" of view \"{}\"", self.view.name))
-                    .with_detail("View columns that are not columns of their base relation are not updatable."))
-            }
+            Some((_, None)) => Err(not_a_base_column(verb, column, &self.view)),
             None => Err(SqlError::undefined_column(&format!("\"{column}\" of relation \"{}\"", self.view.name))),
         }
+    }
+
+    /// The views down to the base table `base`, outermost first.
+    fn levels(&self, b: &Binder, base: &TableDef) -> SqlResult<Vec<ViewColumns>> {
+        let slots = |columns: &crate::views::Columns| {
+            let slot = |name: &String| base.live_columns().find(|(_, c)| c.name == *name).map(|(i, _)| i);
+            columns.iter().map(|(_, from)| from.as_ref().and_then(slot)).collect()
+        };
+        let mut out =
+            vec![ViewColumns { view: Arc::clone(&self.view), slots: slots(&self.u.columns), from_view: self.u.from_view.clone() }];
+        for (view, _) in &self.u.below {
+            let below = crate::views::resolve(b.catalog, view)?.map_err(|reason| not_updatable(view, "insert", reason))?;
+            out.push(ViewColumns { view: Arc::clone(view), slots: slots(&below.columns), from_view: below.from_view });
+        }
+        Ok(out)
     }
 
     /// Makes a SET list name the base table's columns.
@@ -556,21 +582,13 @@ impl Binder<'_> {
         Ok(slots.into_iter().collect())
     }
 
-    /// The default of a column without its own DEFAULT whose type is a domain: the nearest
-    /// domain DEFAULT along the domain's base chain, else NULL coerced to the domain (so its
-    /// NOT NULL and CHECK constraints apply), else none.
+    /// The default of a column without its own DEFAULT whose type is a domain: the domain's, else NULL
+    /// coerced to the domain (so its NOT NULL and CHECK constraints apply), else none.
     fn domain_default(&self, ty: &Type, typmod: i32, column: &str, ctx: &Ctx) -> SqlResult<Option<Expr>> {
-        let mut cur = ty.clone();
-        let mut constrained = false;
-        while let Type::Domain(oid) = cur {
-            let Some(def) = domain_def(self.catalog, oid).filter(|t| t.oid == oid) else { break };
-            let pgmem_catalog::TypeDefKind::Domain { base, not_null, default, checks, .. } = &def.kind else { break };
-            if let Some(d) = default {
-                let (e, t) = self.bind_expr(d, ctx)?;
-                return Ok(Some(coerce_assignment(self, e, &t, ty, typmod, column)?));
-            }
-            constrained |= not_null.is_some() || !checks.is_empty();
-            cur = base.clone();
+        let (default, constrained) = self.declared_default(ty);
+        if let Some(d) = default {
+            let (e, t) = self.bind_expr(&d, ctx)?;
+            return Ok(Some(coerce_assignment(self, e, &t, ty, typmod, column)?));
         }
         if !constrained {
             return Ok(None);
@@ -578,7 +596,71 @@ impl Binder<'_> {
         Ok(Some(coerce_assignment(self, Expr::null(), &Type::Unknown, ty, typmod, column)?))
     }
 
-    /// What `SET col = DEFAULT` assigns to the column of a view that shows `col`: the default of its type, or
+    /// The DEFAULT of `ty` when it is a domain, and whether that or a domain it is based on has constraints. The
+    /// default of a base domain doesn't count: `CREATE DOMAIN` copied it, and either may have changed since.
+    fn declared_default(&self, ty: &Type) -> (Option<ir::Expr>, bool) {
+        let mut cur = ty.clone();
+        let mut own = None;
+        let mut constrained = false;
+        while let Type::Domain(oid) = cur {
+            let Some(def) = domain_def(self.catalog, oid).filter(|t| t.oid == oid) else { break };
+            let pgmem_catalog::TypeDefKind::Domain { base, not_null, default, checks, .. } = &def.kind else { break };
+            if cur == *ty {
+                own.clone_from(default);
+            }
+            constrained |= not_null.is_some() || !checks.is_empty();
+            cur = base.clone();
+        }
+        (own, constrained)
+    }
+
+    /// Makes an INSERT (`verb`: insert into / merge into) through the views `levels`, outermost first, use the
+    /// default of a column's type before the table's own, which `rules` have. Each view gives the columns it
+    /// shows, whether or not the statement or the view above names them (`rewriteTargetListIU` runs on every
+    /// view before the table), so one that cannot be written fails.
+    pub(super) fn default_through_views(&self, rules: &mut RowRules, levels: &[ViewColumns], verb: &str) -> SqlResult<()> {
+        // A statement that is only stored is not rewritten.
+        if self.rule_action.get() {
+            return Ok(());
+        }
+        // The outermost view that computes one refuses it. One that a view below computes is that view's to refuse.
+        for level in levels {
+            let computed = |(i, (ty, _)): &(usize, &(Type, i32))| {
+                level.slots.get(*i).is_none_or(Option::is_none)
+                    && !level.from_view.get(*i).is_some_and(|below| *below)
+                    && self.declared_default(ty).0.is_some()
+            };
+            if let Some((i, _)) = level.view.column_types.iter().enumerate().find(computed) {
+                let column = level.view.columns.get(i).map_or("", String::as_str);
+                return Err(not_a_base_column(verb, column, &level.view));
+            }
+        }
+        let table = Arc::clone(&rules.table);
+        let mut filled = Vec::new();
+        for level in levels {
+            let shown: Vec<usize> = level.slots.iter().copied().flatten().collect();
+            for (n, &slot) in shown.iter().enumerate() {
+                let col = &table.columns[slot];
+                if self.declared_default(&col.ty).0.is_none() {
+                    continue;
+                }
+                if shown[..n].contains(&slot) {
+                    return Err(SqlError::syntax(format!("multiple assignments to same column \"{}\"", col.name)));
+                }
+                if !filled.contains(&slot) {
+                    filled.push(slot);
+                }
+            }
+        }
+        // To the table, the view's default is a value.
+        check_inserted(self, &table, filled.iter().copied(), true)?;
+        for slot in filled {
+            rules.defaults[slot] = Some(self.view_default(&table.columns[slot])?);
+        }
+        Ok(())
+    }
+
+    /// What `DEFAULT` gives the column of a view that shows `col`: the default of its type, or
     /// NULL. The table's own default is not the view's (`rewriteTargetListIU` runs on the view first).
     pub(crate) fn view_default(&self, col: &ColumnDef) -> SqlResult<Expr> {
         let empty = Level::new(Scope::default());
@@ -877,6 +959,11 @@ pub(crate) fn bind_insert_on(b: &Binder, ins: &ir::Insert, outer: &Ctx, leaf: Op
             }
         }
         let mut bound = vt.bind_through(b, &ins.table, "insert", || bind_table_insert(b, &base, outer, Some((&vt, ins))))?;
+        // The rows for a partition have their defaults.
+        if leaf.is_none() {
+            let levels = vt.levels(b, &bound.plan.rules.table)?;
+            b.default_through_views(&mut bound.plan.rules, &levels, "insert into")?;
+        }
         bound.plan.view_checks.append(&mut bound.checks);
         if let Some(up) = bound.plan.on_conflict.as_mut().and_then(|oc| oc.update.as_mut()) {
             up.view_filters = bound.filters;

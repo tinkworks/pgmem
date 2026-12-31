@@ -94,7 +94,7 @@ fn bind_actions(b: &Binder, m: &ir::Merge, table: &Arc<TableDef>, view: Option<&
         }
     }
     let qualifier = m.alias.clone().unwrap_or_else(|| m.table.base().to_owned());
-    let rules = b.bind_row_rules(target)?;
+    let mut rules = b.bind_row_rules(target)?;
     let tscope = if view.is_some() { merge_view::shown_scope(table, &qualifier) } else { target_scope(table, &qualifier) };
     let tscope = stored_names::name_target(tscope, &m.table, table, table);
     let width = tscope.width();
@@ -195,6 +195,11 @@ fn bind_actions(b: &Binder, m: &ir::Merge, table: &Arc<TableDef>, view: Option<&
             }
             _ => {}
         }
+    }
+    if let Some(v) = view
+        && clauses.iter().any(|c| matches!(c.action, MergeActionPlan::Insert { .. }))
+    {
+        b.default_through_views(&mut rules, &v.columns_by_view(), "merge into")?;
     }
     Ok(MergePlan {
         rules,

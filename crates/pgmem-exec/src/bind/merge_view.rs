@@ -3,7 +3,7 @@
 //! table: each row of that is projected through the views in between ([`ViewLevel`]). A view with
 //! an INSTEAD OF trigger for every action is the target itself; its rows come from its query.
 
-use super::dml::{physical_scope, target_scope};
+use super::dml::{ViewColumns, physical_scope, target_scope};
 use super::{Binder, Clause, Ctx, Level, Purpose, Scope};
 use crate::plan::{Expr, Rel};
 use pgmem_catalog::{ColumnDef, Oid, Relation, TableDef, TriggerTiming, ViewDef};
@@ -284,6 +284,19 @@ impl ViewTarget {
     /// Runs `f` with row-level security as the base table's reader: the innermost view's owner.
     pub fn as_owner<T>(&self, b: &Binder, f: impl FnOnce() -> T) -> T {
         as_owners(b, &self.chain, f)
+    }
+
+    /// The views down to the target, outermost first.
+    pub fn columns_by_view(&self) -> Vec<ViewColumns> {
+        let below = |from: usize, slot: usize| {
+            self.sources[from..].iter().try_fold(slot, |at, sources| sources.get(at).and_then(|s| s.as_ref().ok()).copied())
+        };
+        let level = |(i, view): (usize, &Arc<ViewDef>)| ViewColumns {
+            view: Arc::clone(view),
+            slots: (0..view.columns.len()).map(|slot| below(i, slot)).collect(),
+            from_view: self.sources[i].iter().map(|s| s.is_ok() && i + 1 < self.chain.len()).collect(),
+        };
+        self.chain.iter().enumerate().map(level).collect()
     }
 
     /// The slot of the target that view column `slot` writes, or Postgres' error for a column
