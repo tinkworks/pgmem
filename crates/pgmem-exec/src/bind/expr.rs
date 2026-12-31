@@ -398,7 +398,7 @@ impl Binder<'_> {
     /// Binds a domain CHECK expression; `VALUE` is the only column in scope.
     pub fn bind_domain_check(&self, e: &ir::Expr, base: &Type) -> SqlResult<Expr> {
         let level = Level::new(super::Scope::from_cols(vec![super::ScopeCol::new(None, "value", base.clone())]));
-        let ctx = Ctx::new(&level).with_clause(Clause::Check);
+        let ctx = Ctx::new(&level).with_clause(Clause::DomainCheck);
         pgmem_types::context::without_casts(|| self.bind_predicate(e, "CHECK", &ctx))
     }
 
@@ -784,6 +784,7 @@ impl Binder<'_> {
         let bound = self.bind_node(e, ctx);
         self.leave_node(e, bound.as_ref().map_or(&Type::Unknown, |(_, t)| t), siblings);
         self.leave_described(e, bound.as_ref().ok().map(|(b, _)| b));
+        self.leave_json_default(e, bound.as_ref().ok().map(|(b, _)| b));
         if ctx.current().reads_groups.get() {
             self.describe_as_group_item(e, &bound, ctx);
         }
@@ -827,7 +828,7 @@ impl Binder<'_> {
         pgmem_types::stack::check()?;
         if matches!(e, ir::Expr::Subquery(_) | ir::Expr::Exists { .. } | ir::Expr::InSubquery { .. } | ir::Expr::ArraySubquery(_)) {
             let place = match ctx.clause {
-                Clause::Check => Some("check constraint"),
+                Clause::Check | Clause::DomainCheck => Some("check constraint"),
                 Clause::Default => Some("DEFAULT expression"),
                 Clause::ExecuteParam => Some("EXECUTE parameter"),
                 Clause::CallArg => Some("CALL argument"),
@@ -1871,6 +1872,7 @@ impl Binder<'_> {
             && matches!(t, Type::Array(_))
         {
             self.described.set(Described::computed(typmod));
+            self.json_default.set(false);
             return Ok((Expr::Const(Value::Array(Vec::new())), t));
         }
         let ((e, et), described) = match (expr, t.base()) {
@@ -1879,6 +1881,7 @@ impl Binder<'_> {
             }
             _ => (self.bind_expr(expr, ctx)?, self.described.get()),
         };
+        let json_default = !matches!(expr, ir::Expr::Array(_)) && self.json_default.get();
         if et != Type::Unknown
             && cast_context(&et, &t).is_none()
             && !crate::usercast::converts(self.catalog, &et, &t, CoercionContext::Explicit)
@@ -1889,6 +1892,7 @@ impl Binder<'_> {
         // A converted row is not the item's any more, also after a cast back: its fields go by their type.
         self.item_row.borrow_mut().take_if(|row| et != t && ![&et, &t].iter().all(|ty| row.has_type(ty)));
         self.described.set(described.cast(&et, &t, typmod));
+        self.note_json_default_cast(json_default, (&et, described.typmod), (&t, typmod));
         // A cast always produces the target type even when no conversion was needed.
         Ok((if typmod < 0 { merged_column(out, &t, ctx) } else { out }, t))
     }
@@ -2029,7 +2033,10 @@ impl Binder<'_> {
         if f.star {
             return Err(SqlError::syntax(format!("{name}(*) specified, but {name} is not an aggregate function")));
         }
-        let (mut bound, parts) = self.bind_parts(&f.args, ctx)?;
+        let (mut bound, parts) = match name {
+            "__pgmem_json_value" | "__pgmem_json_query" => (self.bind_json_args(&f.args, ctx)?, Vec::new()),
+            _ => self.bind_parts(&f.args, ctx)?,
+        };
         // A user VARIADIC function takes the array as it is.
         if f.variadic
             && matches!(bound.last(), Some((_, Type::Array(_) | Type::Unknown)))
