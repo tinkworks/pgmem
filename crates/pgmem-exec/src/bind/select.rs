@@ -1206,7 +1206,7 @@ impl Binder<'_> {
             if let Some(t) = crate::functions::single_result(&def.ret)
                 && let Some(oid) = expanded_type(t)
             {
-                let rows = Rel::FuncScan { srf, args: uargs, ordinality };
+                let rows = Rel::FuncScan { srf, args: uargs, json_defaults: Vec::new(), ordinality };
                 let (rel, scope) = attribute_columns(rows, oid, t, alias_name, alias, ordinality)?;
                 return Ok((rel, scope, !left.cols.is_empty() && own_level.correlated.get()));
             }
@@ -1227,7 +1227,7 @@ impl Binder<'_> {
                 c.whole_item = true;
             }
             let correlated = !left.cols.is_empty() && own_level.correlated.get();
-            return Ok((Rel::FuncScan { srf, args: uargs, ordinality }, Scope::from_cols(cols), correlated));
+            return Ok((Rel::FuncScan { srf, args: uargs, json_defaults: Vec::new(), ordinality }, Scope::from_cols(cols), correlated));
         } else {
             let (rel, scope) = self.bind_scalar_function_scan(call, alias, ordinality, &fctx)?;
             let correlated = !left.cols.is_empty() && own_level.correlated.get();
@@ -1240,7 +1240,7 @@ impl Binder<'_> {
             .collect::<SqlResult<Vec<_>>>()?;
         let alias_name = alias.map_or_else(|| name.to_owned(), |a| a.name.clone());
         let correlated = !left.cols.is_empty() && own_level.correlated.get();
-        let rel = Rel::FuncScan { srf: crate::plan::Srf { name: "srf", f: srf }, args, ordinality };
+        let rel = Rel::FuncScan { srf: crate::plan::Srf { name: "srf", f: srf }, args, json_defaults: Vec::new(), ordinality };
         // A function returning one composite column (unnest of a row type array) yields the
         // type's fields as columns.
         if let [(_, t)] = out_cols.as_slice()
@@ -1405,6 +1405,8 @@ impl Binder<'_> {
                 (crate::usertypes::composite_fields(oid), super::coerce(self, doc, &dt, &doc_type, CoercionContext::Implicit)?, Some(base))
             }
             RecordFn::ToRecord { .. } | RecordFn::JsonTable => {
+                // The DEFAULT expressions of its columns follow the arguments of a JSON_TABLE.
+                let defaults = if kind == RecordFn::JsonTable { bound.split_off(bound.len().min(5)) } else { Vec::new() };
                 let expected = if kind == RecordFn::JsonTable { 5 } else { 1 };
                 if bound.len() != expected {
                     return Err(wrong());
@@ -1424,9 +1426,14 @@ impl Binder<'_> {
                     for ((e, t), target) in std::mem::take(&mut bound).into_iter().zip(targets) {
                         args.push(super::coerce(self, e, &t, &target, CoercionContext::Explicit)?);
                     }
+                    let json_defaults = self.bind_json_table_defaults(defaults, &fields)?;
                     let desc = pgmem_types::usertype::bless(fields.clone());
                     args.push(Expr::Const(Value::Record(desc, Vec::new())));
-                    return self.record_scan_result(kind, name, fields, args, alias, ordinality);
+                    let (mut rel, scope) = self.record_scan_result(kind, name, fields, args, alias, ordinality)?;
+                    if let Rel::FuncScan { json_defaults: held, .. } = &mut rel {
+                        *held = json_defaults;
+                    }
+                    return Ok((rel, scope));
                 }
                 let (doc, dt) = bound.pop().ok_or_else(wrong)?;
                 (fields, super::coerce(self, doc, &dt, &doc_type, CoercionContext::Implicit)?, None)
@@ -1441,6 +1448,22 @@ impl Binder<'_> {
             scope.cols.iter_mut().zip(numbers).for_each(|(c, id)| c.attribute = Some((ty, id)));
         }
         Ok((rel, scope))
+    }
+
+    /// The `DEFAULT` expressions of a `JSON_TABLE`'s columns, `fields`, converted to the type of theirs: pairs, from
+    /// the groups of three arguments that the parser wrote (position, ON EMPTY's, ON ERROR's).
+    fn bind_json_table_defaults(&self, args: Vec<(Expr, Type)>, fields: &[pgmem_types::usertype::Field]) -> SqlResult<Vec<Expr>> {
+        let mut out = Vec::new();
+        let mut args = args.into_iter();
+        while let Some((position, _)) = args.next() {
+            let Expr::Const(position) = position else { return Err(SqlError::internal("a JSON_TABLE's DEFAULT without its column")) };
+            let field = position.as_i64().and_then(|i| usize::try_from(i).ok()).and_then(|i| fields.get(i));
+            let field = field.ok_or_else(|| SqlError::internal("a JSON_TABLE's DEFAULT without its column"))?;
+            for (e, t) in args.by_ref().take(2) {
+                out.push(super::expr::coerce_json_default(self, e, &t, &field.ty, field.typmod)?);
+            }
+        }
+        crate::funcs::sqljson::mark_domains(out)
     }
 
     fn record_scan_result(
@@ -1471,7 +1494,7 @@ impl Binder<'_> {
             apply_column_aliases(&mut cols, &a.columns, &a.name)?;
         }
         let srf = crate::plan::Srf { name: "srf", f: crate::funcs::json::record_srf(kind) };
-        Ok((Rel::FuncScan { srf, args, ordinality }, Scope::from_cols(cols)))
+        Ok((Rel::FuncScan { srf, args, json_defaults: Vec::new(), ordinality }, Scope::from_cols(cols)))
     }
 
     /// A named relation in FROM: CTE, table, view, or virtual catalog table.

@@ -55,6 +55,28 @@ pub fn coerce_assignment(b: &Binder, e: Expr, from: &Type, to: &Type, typmod: i3
     coerce_inner(b, e, from, to, typmod, CoercionContext::Assignment, false)
 }
 
+/// A `DEFAULT` expression of a `JSON_TABLE` column of type `to` (`transformJsonBehavior`). Into a string or bit
+/// string it is assigned: what is too long is an error, which an explicit cast would cut.
+pub(super) fn coerce_json_default(b: &Binder, e: Expr, from: &Type, to: &Type, typmod: i32) -> SqlResult<Expr> {
+    // Whether a domain takes a NULL is found when a row needs it.
+    if matches!(e, Expr::Const(Value::Null)) {
+        return Ok(e);
+    }
+    let explicit = !matches!(to.base().category(), 'S' | 'V');
+    let context = if explicit { CoercionContext::Explicit } else { CoercionContext::Assignment };
+    if *from != Type::Unknown
+        && cast_context(from, to).is_none_or(|c| c > context)
+        && !crate::usercast::converts(b.catalog, from, to, context)
+    {
+        return Err(SqlError::new(
+            code::CANNOT_COERCE,
+            format!("cannot cast behavior expression of type {} to {}", from.name(), to.name()),
+        )
+        .with_hint(format!("You will need to explicitly cast the expression to type {}.", to.name())));
+    }
+    coerce_inner(b, e, from, to, typmod, context, explicit)
+}
+
 /// Types whose input names catalog objects: `reg*`, and `aclitem` (roles).
 fn resolved_at_run_time(t: &Type) -> bool {
     match t {

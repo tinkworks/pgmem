@@ -17,8 +17,6 @@ pub const ON_EMPTY_OBJECT: i32 = 4;
 pub const ON_TRUE: i32 = 5;
 pub const ON_FALSE: i32 = 6;
 pub const ON_UNKNOWN: i32 = 7;
-/// A `DEFAULT` other than NULL in a JSON_TABLE column: the column's spec doesn't hold its expression.
-pub const ON_COLUMN_DEFAULT: i32 = 8;
 
 /// Rewrites every SQL/JSON query function in `sql`; None when there is none.
 pub fn rewrite(sql: &str) -> Option<String> {
@@ -516,9 +514,12 @@ impl Call {
     }
 
     /// `JSON_TABLE(...) alias`: an internal table function with the columns as a column
-    /// definition list and their paths and behaviours as a JSON spec.
+    /// definition list and their paths and behaviours as a JSON spec. For each column that has a `DEFAULT`,
+    /// three arguments follow the others: the column's position in the list, ON EMPTY's expression and ON
+    /// ERROR's (`NULL` for a clause without one). The column's spec holds the number of this group (`d`). The
+    /// binder converts the expressions to the column's type.
     fn json_table(&self, alias: &str) -> Option<String> {
-        fn flat(cols: &[Column], defs: &mut Vec<String>, spec: &mut String) {
+        fn flat(cols: &[Column], defs: &mut Vec<String>, spec: &mut String, defaults: &mut Vec<String>) {
             spec.push('[');
             for (i, col) in cols.iter().enumerate() {
                 if i > 0 {
@@ -539,21 +540,23 @@ impl Call {
                         } else {
                             "value"
                         };
-                        let code = |b: &Behavior| match (&b.default, b.code) {
-                            (Some(e), _) if !e.eq_ignore_ascii_case("null") => ON_COLUMN_DEFAULT.to_string(),
-                            (_, Some(c)) => c.to_string(),
-                            (_, None) => "null".to_owned(),
-                        };
+                        let code = |b: &Behavior| b.code.map_or_else(|| "null".to_owned(), |c| c.to_string());
                         spec.push_str(&format!(
-                            "{{\"k\":\"{kind}\",\"p\":{},\"w\":{wrapper},\"q\":{omit_quotes},\"e\":{},\"r\":{}}}",
+                            "{{\"k\":\"{kind}\",\"p\":{},\"w\":{wrapper},\"q\":{omit_quotes},\"e\":{},\"r\":{}",
                             json_string(&p),
                             code(on_empty),
                             code(on_error)
                         ));
+                        if on_empty.default.is_some() || on_error.default.is_some() {
+                            spec.push_str(&format!(",\"d\":{}", defaults.len()));
+                            let expr = |b: &Behavior| b.default.as_ref().map_or_else(|| "NULL".to_owned(), |e| format!("({e})"));
+                            defaults.push(format!("{}, {}, {}", defs.len() - 1, expr(on_empty), expr(on_error)));
+                        }
+                        spec.push('}');
                     }
                     Column::Nested { path, columns } => {
                         spec.push_str(&format!("{{\"k\":\"nested\",\"p\":{},\"c\":", json_string(&unquote(path))));
-                        flat(columns, defs, spec);
+                        flat(columns, defs, spec, defaults);
                         spec.push('}');
                     }
                 }
@@ -562,9 +565,11 @@ impl Call {
         }
         let mut defs = Vec::new();
         let mut spec = String::new();
-        flat(&self.columns, &mut defs, &mut spec);
+        let mut defaults = Vec::new();
+        flat(&self.columns, &mut defs, &mut spec, &mut defaults);
+        let defaults: String = defaults.iter().map(|group| format!(", {group}")).collect();
         Some(format!(
-            "__pgmem_json_table(({}), ({}), {}, {}, {}) AS {alias}({})",
+            "__pgmem_json_table(({}), ({}), {}, {}, {}{defaults}) AS {alias}({})",
             self.context,
             self.path,
             self.vars(),
@@ -624,14 +629,19 @@ mod tests {
             let sql = format!("SELECT * FROM JSON_TABLE('[{{}}]', '$[*]' COLUMNS (a int PATH '$.a' {clause}))");
             rewrite(&sql).expect("rewritten")
         };
-        for (clause, codes) in [
-            ("DEFAULT NULL ON EMPTY", r#""e":2,"r":null"#),
-            ("DEFAULT null ON ERROR", r#""e":null,"r":2"#),
-            ("DEFAULT 5 ON EMPTY DEFAULT NULL ON ERROR", r#""e":8,"r":2"#),
-            ("DEFAULT 'null' ON ERROR", r#""e":null,"r":8"#),
+        for (clause, codes, args) in [
+            ("NULL ON EMPTY", r#""e":0,"r":null}"#, "-1)"),
+            ("DEFAULT NULL ON EMPTY", r#""e":2,"r":null,"d":0}"#, "-1, 0, (NULL), NULL)"),
+            ("DEFAULT 'null' ON ERROR", r#""e":null,"r":2,"d":0}"#, "-1, 0, NULL, ('null'))"),
+            ("DEFAULT 5 ON EMPTY DEFAULT 1+5 ON ERROR", r#""e":2,"r":2,"d":0}"#, "-1, 0, (5), (1+5))"),
+            (
+                "ERROR ON ERROR, NESTED PATH '$.n' COLUMNS (b text DEFAULT 'x' ON EMPTY), c int DEFAULT 7 ON ERROR",
+                r#""e":null,"r":2,"d":1}"#,
+                "-1, 1, ('x'), NULL, 2, NULL, (7))",
+            ),
         ] {
             let out = spec(clause);
-            assert!(out.contains(codes), "{clause}: {out}");
+            assert!(out.contains(codes) && out.contains(args), "{clause}: {out}");
         }
     }
 }

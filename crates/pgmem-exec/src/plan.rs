@@ -889,6 +889,9 @@ pub enum Rel {
     FuncScan {
         srf: Srf,
         args: Vec<Expr>,
+        /// The `DEFAULT` expressions of a `JSON_TABLE`'s columns. They are no arguments: one is evaluated for
+        /// each value that needs it ([`crate::funcs::sqljson::json_table_with_defaults`]).
+        json_defaults: Vec<Expr>,
         ordinality: bool,
     },
     Filter {
@@ -984,7 +987,7 @@ impl Rel {
             Rel::Virtual { .. } | Rel::Scan { .. } | Rel::CteScan { .. } => (Vec::new(), Vec::new()),
             Rel::Values { rows } => (Vec::new(), rows.iter().flatten().collect()),
             Rel::ProjectSet { input, srfs, .. } => (vec![input], srfs.iter().flat_map(|(_, args, _)| args).collect()),
-            Rel::FuncScan { args, .. } => (Vec::new(), args.iter().collect()),
+            Rel::FuncScan { args, json_defaults, .. } => (Vec::new(), args.iter().chain(json_defaults).collect()),
             Rel::Filter { input, pred } => (vec![input], vec![pred]),
             Rel::Barrier { input } => (vec![input], Vec::new()),
             Rel::Project { input, exprs } => (vec![input], exprs.iter().collect()),
