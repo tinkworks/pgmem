@@ -29,9 +29,13 @@ pub fn run(rel: &Rel, ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
             }
             Ok(out)
         }
-        Rel::FuncScan { srf, args, ordinality } => {
+        Rel::FuncScan { srf, args, json_defaults, ordinality } => {
             let vals = args.iter().map(|a| eval(a, &[], ctx)).collect::<SqlResult<Vec<_>>>()?;
-            let mut rows = (srf.f)(&vals, ctx)?;
+            let mut rows = if json_defaults.is_empty() {
+                (srf.f)(&vals, ctx)?
+            } else {
+                crate::funcs::sqljson::json_table_with_defaults(&vals, json_defaults, ctx)?
+            };
             if *ordinality {
                 for (i, r) in rows.iter_mut().enumerate() {
                     r.push(Value::Int8(i64::try_from(i + 1).unwrap_or(i64::MAX)));
