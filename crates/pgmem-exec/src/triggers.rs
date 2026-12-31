@@ -1000,15 +1000,30 @@ pub(crate) fn instead_of(
                 if let Some(ir::OnConflict { target: ir::ConflictTarget::Constraint(name), .. }) = &i.on_conflict {
                     return Err(crate::bind::dml::undefined_constraint(name, &view.name));
                 }
-                let sources: Vec<Row> = match &i.source {
-                    ir::InsertSource::DefaultValues => vec![Vec::new()],
+                // By slot: what a row gets that has DEFAULT there or no value, worked out for each row.
+                let defaults = table.columns.iter().map(|c| binder.view_default(c)).collect::<SqlResult<Vec<_>>>()?;
+                let completed = |given: Row, slots: &[usize]| -> SqlResult<(Option<Row>, Option<Row>)> {
+                    let mut row = vec![None; width];
+                    for (v, slot) in given.into_iter().zip(slots) {
+                        row[*slot] = Some(v);
+                    }
+                    let value = |(v, d): (Option<Value>, &crate::plan::Expr)| v.map_or_else(|| crate::eval::eval(d, &[], &ectx), Ok);
+                    Ok((None, Some(row.into_iter().zip(&defaults).map(value).collect::<SqlResult<_>>()?)))
+                };
+                // The planner folds the constant ones it uses, also when there is no row.
+                let check_defaults = |slots: &[usize]| {
+                    let used = defaults.iter().enumerate().filter(|(slot, _)| !slots.contains(slot));
+                    used.map(|(_, d)| d).try_for_each(|d| crate::dml::defaults::check_constant(d, &ectx))
+                };
+                match &i.source {
+                    ir::InsertSource::DefaultValues => vec![completed(Vec::new(), &[])?],
                     ir::InsertSource::Values(rows) => {
                         let mut out = Vec::new();
                         for r in rows {
                             let mut vals = Vec::new();
                             for (e, slot) in r.iter().zip(&slots) {
                                 if matches!(e, ir::Expr::Default) {
-                                    vals.push(Value::Null);
+                                    vals.push(crate::eval::eval(&defaults[*slot], &[], &ectx)?);
                                     continue;
                                 }
                                 let (b, t) = binder.bind_expr(e, &ctx)?;
@@ -1021,7 +1036,7 @@ pub(crate) fn instead_of(
                                 )?;
                                 vals.push(crate::eval::eval(&b, &[], &ectx)?);
                             }
-                            out.push(vals);
+                            out.push(completed(vals, &slots)?);
                         }
                         out
                     }
@@ -1030,19 +1045,10 @@ pub(crate) fn instead_of(
                         // Without a column list, the query fills the leading columns.
                         let given = if i.columns.is_empty() { bound.columns.len().min(width) } else { slots.len() };
                         let rel = crate::bind::dml::assign_columns(&binder, bound, &table, &slots[..given], Some((&q.body, &i.columns)))?;
-                        crate::run::run_query(rel, &ectx)?
+                        check_defaults(&slots[..given])?;
+                        crate::run::run_query(rel, &ectx)?.into_iter().map(|r| completed(r, &slots[..given])).collect::<SqlResult<_>>()?
                     }
-                };
-                sources
-                    .into_iter()
-                    .map(|src| {
-                        let mut row = vec![Value::Null; width];
-                        for (v, slot) in src.into_iter().zip(&slots) {
-                            row[*slot] = v;
-                        }
-                        (None, Some(row))
-                    })
-                    .collect()
+                }
             }
             ir::Statement::Update(u) => {
                 let mut targets = Vec::new();

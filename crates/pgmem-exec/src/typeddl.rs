@@ -118,8 +118,7 @@ pub fn create_domain(cd: &ir::CreateDomain, txn: &mut Txn, binder: &Binder) -> S
     let (default, typdefault) = match &cd.default {
         Some(d) => {
             validate_default(binder, d, &base, &name)?;
-            let text = crate::deparse::deparse_domain_default(binder.catalog, "", &base, typmod, d).or_else(too_deep_only)?;
-            (Some(d.clone()), text)
+            stored_default(binder.catalog, &base, typmod, d)?
         }
         // A domain over a domain starts with a copy of the base domain's default (DefineDomain
         // copies typdefaultbin and typdefault text); later changes to the base's default do not
@@ -220,6 +219,15 @@ fn validate_default(binder: &Binder, d: &ir::Expr, base: &Type, domain: &str) ->
         }
         bound => bound.map(|_| ()),
     }
+}
+
+/// What a domain over `base` keeps of its DEFAULT `d`: the expression and `typdefault`. Nothing of a NULL constant.
+fn stored_default(cat: &Catalog, base: &Type, typmod: i32, d: &ir::Expr) -> SqlResult<(Option<ir::Expr>, Option<String>)> {
+    if crate::deparse::is_null_domain_default(cat, base, typmod, d)? {
+        return Ok((None, None));
+    }
+    let text = crate::deparse::deparse_domain_default(cat, "", base, typmod, d).or_else(too_deep_only)?;
+    Ok((Some(d.clone()), text))
 }
 
 fn user_type(cat: &Catalog, name: &ir::ObjectName) -> SqlResult<TypeDef> {
@@ -435,8 +443,7 @@ pub fn alter_domain(
     match &ad.action {
         ir::AlterDomainAction::SetDefault(e) => {
             validate_default(binder, e, &base, &def.name)?;
-            *default = Some(e.clone());
-            *typdefault = crate::deparse::deparse_domain_default(binder.catalog, "", &base, typmod, e).or_else(too_deep_only)?;
+            (*default, *typdefault) = stored_default(binder.catalog, &base, typmod, e)?;
         }
         ir::AlterDomainAction::DropDefault => {
             *default = None;

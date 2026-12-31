@@ -30,7 +30,7 @@ id:int4 | x:int4 | y:text
 statement error 23502 null value in column "id" of relation "t" violates not-null constraint
 UPDATE v SET i = DEFAULT WHERE i = 1
 
-# An INSERT takes the table's
+# An INSERT takes the table's, as the type of the view's column has none
 query
 INSERT INTO v (i, a) VALUES (4, DEFAULT), (5, 5) RETURNING *
 ----
@@ -224,3 +224,278 @@ UPDATE vti SET b = DEFAULT
 
 statement ok
 UPDATE vti SET b = DEFAULT WHERE id = 3
+
+# An INSERT takes the type's default before the table's, for DEFAULT and for a column left out
+statement ok
+CREATE TABLE tn (id int PRIMARY KEY, a d DEFAULT 9, b dn DEFAULT 9, c dd DEFAULT 9, x int DEFAULT 9); CREATE VIEW vn AS SELECT * FROM tn
+
+query
+INSERT INTO vn (id) VALUES (1) RETURNING *
+----
+id:int4 | a:int4 | b:int4 | c:int4 | x:int4
+1 | 5 | 9 | 5 | 9
+
+query
+INSERT INTO vn VALUES (2, DEFAULT, DEFAULT, 1, DEFAULT), (3, 1, 1, DEFAULT, 1) RETURNING *
+----
+id:int4 | a:int4 | b:int4 | c:int4 | x:int4
+2 | 5 | 9 | 1 | 9
+3 | 1 | 1 | 5 | 1
+
+query
+INSERT INTO vn (id) SELECT 4 RETURNING *
+----
+id:int4 | a:int4 | b:int4 | c:int4 | x:int4
+4 | 5 | 9 | 5 | 9
+
+query
+INSERT INTO tn (id) VALUES (5) RETURNING *
+----
+id:int4 | a:int4 | b:int4 | c:int4 | x:int4
+5 | 9 | 9 | 9 | 9
+
+query
+INSERT INTO vn (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET x = excluded.a + 100 RETURNING *
+----
+id:int4 | a:int4 | b:int4 | c:int4 | x:int4
+1 | 5 | 9 | 5 | 105
+
+query
+MERGE INTO vn USING (VALUES (6)) n (k) ON vn.id = n.k WHEN NOT MATCHED THEN INSERT (id, c) VALUES (n.k, DEFAULT) RETURNING vn.*
+----
+id:int4 | a:int4 | b:int4 | c:int4 | x:int4
+6 | 5 | 9 | 5 | 9
+
+# Of the columns that a view on the way shows
+statement ok
+CREATE VIEW vn1 AS SELECT id AS i, c AS cc FROM tn; CREATE VIEW vn2 AS SELECT i FROM vn1; INSERT INTO vn1 (i) VALUES (10); INSERT INTO vn2 VALUES (11); INSERT INTO vn2 SELECT 12; MERGE INTO vn2 USING (VALUES (13)) n (k) ON i = n.k WHEN NOT MATCHED THEN INSERT VALUES (n.k)
+
+query
+SELECT * FROM tn WHERE id >= 10 ORDER BY id
+----
+id:int4 | a:int4 | b:int4 | c:int4 | x:int4
+10 | 9 | 9 | 5 | 9
+11 | 9 | 9 | 5 | 9
+12 | 9 | 9 | 5 | 9
+13 | 9 | 9 | 5 | 9
+
+statement ok
+CREATE TABLE tv (a d DEFAULT 9, x int DEFAULT 9); CREATE VIEW vv1 AS SELECT * FROM tv
+
+query
+INSERT INTO vv1 DEFAULT VALUES RETURNING *
+----
+a:int4 | x:int4
+5 | 9
+
+query
+MERGE INTO vv1 USING (VALUES (1)) n (k) ON false WHEN NOT MATCHED THEN INSERT DEFAULT VALUES RETURNING vv1.*
+----
+a:int4 | x:int4
+5 | 9
+
+# So a column that cannot take it fails the statement
+statement ok
+CREATE VIEW ve AS SELECT id, (x + 1)::d AS y FROM tn; CREATE VIEW ve1 AS SELECT id FROM ve; CREATE VIEW vt AS SELECT id, a, a AS a2 FROM tn; CREATE TABLE tgd (id int, g d GENERATED ALWAYS AS (id + 1) STORED); CREATE VIEW vgd AS SELECT * FROM tgd
+
+statement error 0A000 cannot insert into column "y" of view "ve"
+INSERT INTO ve (id) VALUES (20)
+
+statement error 0A000 cannot insert into column "y" of view "ve"
+INSERT INTO ve1 (id) VALUES (20)
+
+statement error 0A000 cannot merge into column "y" of view "ve"
+MERGE INTO ve1 USING (VALUES (20)) n (k) ON false WHEN NOT MATCHED THEN INSERT (id) VALUES (n.k)
+
+statement error 42601 multiple assignments to same column "a"
+INSERT INTO vt (id) VALUES (20)
+
+statement error 42601 multiple assignments to same column "a"
+MERGE INTO vt USING (VALUES (20)) n (k) ON false WHEN NOT MATCHED THEN INSERT (id) VALUES (n.k)
+
+statement error 428C9 cannot insert a non-DEFAULT value into column "g"
+INSERT INTO vgd (id) VALUES (1)
+
+statement error 428C9 cannot insert a non-DEFAULT value into column "g"
+INSERT INTO vgd VALUES (1, DEFAULT)
+
+statement error 428C9 cannot insert a non-DEFAULT value into column "g"
+MERGE INTO vgd USING (VALUES (20)) n (k) ON false WHEN NOT MATCHED THEN INSERT (id) VALUES (n.k)
+
+statement ok
+CREATE DOMAIN db AS smallint DEFAULT 100000; CREATE TABLE tb (id int, a db DEFAULT 1); CREATE VIEW vb AS SELECT * FROM tb; INSERT INTO tb (id) VALUES (1)
+
+statement error 22003 smallint out of range
+INSERT INTO vb (id) SELECT 1 WHERE false
+
+# CHECK OPTION and the partition see it
+statement ok
+CREATE VIEW vnc AS SELECT * FROM tn WHERE a = 5 WITH CHECK OPTION; CREATE TABLE pd (k int PRIMARY KEY, a d DEFAULT 9, x int DEFAULT 7) PARTITION BY RANGE (k); CREATE TABLE pd1 PARTITION OF pd (a DEFAULT 8, x DEFAULT 8) FOR VALUES FROM (0) TO (10); CREATE VIEW vpd AS SELECT a AS aa, k AS kk FROM pd; CREATE TABLE pl (k int, a d DEFAULT 9) PARTITION BY LIST (a); CREATE TABLE pl5 PARTITION OF pl FOR VALUES IN (5); CREATE VIEW vpl AS SELECT * FROM pl
+
+query
+INSERT INTO vnc (id) VALUES (30) RETURNING *
+----
+id:int4 | a:int4 | b:int4 | c:int4 | x:int4
+30 | 5 | 9 | 5 | 9
+
+query
+INSERT INTO vpd (kk) VALUES (1) RETURNING *
+----
+aa:int4 | kk:int4
+5 | 1
+
+query
+INSERT INTO vpd (kk) VALUES (1) ON CONFLICT (kk) DO UPDATE SET aa = excluded.aa + 1 RETURNING *
+----
+aa:int4 | kk:int4
+6 | 1
+
+query
+INSERT INTO vpl (k) VALUES (1) RETURNING *
+----
+k:int4 | a:int4
+1 | 5
+
+query
+SELECT * FROM pd
+----
+k:int4 | a:int4 | x:int4
+1 | 6 | 7
+
+# INSTEAD OF INSERT triggers get it, worked out for each row, and NULL must be a value of the type
+statement ok
+CREATE SEQUENCE sn; CREATE DOMAIN dsn AS int DEFAULT nextval('sn'); CREATE TABLE got (id int, a int, c int, n int, x int); CREATE TABLE tk (id int, a d DEFAULT 9, c dd DEFAULT 9, n dsn DEFAULT 9, x int DEFAULT 9); CREATE VIEW vk AS SELECT * FROM tk; CREATE FUNCTION tk() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO got VALUES (NEW.id, NEW.a, NEW.c, NEW.n, NEW.x); RETURN NEW; END $$; CREATE TRIGGER tk INSTEAD OF INSERT ON vk FOR EACH ROW EXECUTE FUNCTION tk()
+
+statement ok
+INSERT INTO vk (id) VALUES (1), (2)
+
+statement ok
+INSERT INTO vk VALUES (3, DEFAULT, 1, DEFAULT, DEFAULT), (4, NULL, DEFAULT, 100, 4)
+
+statement ok
+INSERT INTO vk (x, id) SELECT 1, 5
+
+statement ok
+INSERT INTO vk SELECT 6, 6
+
+statement ok
+INSERT INTO vk DEFAULT VALUES
+
+query
+SELECT * FROM got ORDER BY id
+----
+id:int4 | a:int4 | c:int4 | n:int4 | x:int4
+1 | 5 | 5 | 1 | NULL
+2 | 5 | 5 | 2 | NULL
+3 | 5 | 1 | 3 | NULL
+4 | NULL | 5 | 100 | 4
+5 | 5 | 5 | 4 | 1
+6 | 6 | 5 | 5 | NULL
+NULL | 5 | 5 | 6 | NULL
+
+statement ok
+CREATE VIEW vkn AS SELECT * FROM tn; CREATE TRIGGER tk INSTEAD OF INSERT ON vkn FOR EACH ROW EXECUTE FUNCTION tr(); CREATE VIEW vkb AS SELECT * FROM tb; CREATE TRIGGER tk INSTEAD OF INSERT ON vkb FOR EACH ROW EXECUTE FUNCTION tr()
+
+statement error P0001 got (1,5,1,5,)
+INSERT INTO vkn (id, b) VALUES (1, 1)
+
+statement error 23502 domain dn does not allow null values
+INSERT INTO vkn (id) VALUES (1)
+
+statement ok
+INSERT INTO vkn (id) SELECT 1 WHERE false
+
+statement error 22003 smallint out of range
+INSERT INTO vkb (id) SELECT 1 WHERE false
+
+# A domain whose default is a NULL constant has none, so the table's counts
+statement ok
+CREATE DOMAIN dnull AS int DEFAULT NULL; CREATE DOMAIN dset AS int DEFAULT 5; ALTER DOMAIN dset SET DEFAULT NULL; CREATE DOMAIN dcast AS int DEFAULT NULL::int; CREATE TABLE tnull (id int, a dnull DEFAULT 9, b dset DEFAULT 9, c dcast DEFAULT 9); CREATE VIEW vnull AS SELECT * FROM tnull; CREATE VIEW vnull2 AS SELECT id, (id + 1)::dnull AS y FROM tnull; CREATE TABLE tgnull (id int, g dnull GENERATED ALWAYS AS (id + 1) STORED); CREATE VIEW vgnull AS SELECT * FROM tgnull
+
+query
+INSERT INTO vnull (id) VALUES (1) RETURNING *
+----
+id:int4 | a:int4 | b:int4 | c:int4
+1 | 9 | 9 | 9
+
+query
+INSERT INTO vnull VALUES (2, DEFAULT, DEFAULT, DEFAULT) RETURNING *
+----
+id:int4 | a:int4 | b:int4 | c:int4
+2 | 9 | 9 | 9
+
+query
+MERGE INTO vnull USING (VALUES (3)) n (k) ON false WHEN NOT MATCHED THEN INSERT (id) VALUES (n.k) RETURNING vnull.*
+----
+id:int4 | a:int4 | b:int4 | c:int4
+3 | 9 | 9 | 9
+
+query
+INSERT INTO vnull2 (id) VALUES (4) RETURNING *
+----
+id:int4 | y:int4
+4 | 5
+
+query
+INSERT INTO vgnull (id) VALUES (1) RETURNING *
+----
+id:int4 | g:int4
+1 | 2
+
+# A NULL that is converted when it is used is a default: to a length, another type or a base domain
+statement ok
+CREATE DOMAIN dlen AS varchar(5) DEFAULT NULL; CREATE DOMAIN dbig AS int DEFAULT NULL::bigint; CREATE DOMAIN dover AS dnull DEFAULT NULL; CREATE TABLE tconv (id int, a dlen DEFAULT 'x', b dbig DEFAULT 9, c dover DEFAULT 9); CREATE VIEW vconv AS SELECT * FROM tconv
+
+query
+INSERT INTO vconv (id) VALUES (1) RETURNING *
+----
+id:int4 | a:varchar | b:int4 | c:int4
+1 | NULL | NULL | NULL
+
+# The default of a base domain is copied when the domain is created, and doesn't count after that
+statement ok
+CREATE DOMAIN ddrop AS d; ALTER DOMAIN ddrop DROP DEFAULT; CREATE DOMAIN dlate0 AS int; CREATE DOMAIN dlate AS dlate0; ALTER DOMAIN dlate0 SET DEFAULT 5; CREATE DOMAIN dcopy AS int DEFAULT 5; CREATE DOMAIN dcopied AS dcopy; ALTER DOMAIN dcopy SET DEFAULT 6; CREATE TABLE tbase (id int, a ddrop DEFAULT 9, b dlate DEFAULT 9, c dcopied DEFAULT 9, x ddrop, y dlate); CREATE VIEW vbase AS SELECT * FROM tbase; CREATE VIEW vbase2 AS SELECT id, (id + 1)::dlate AS z FROM tbase
+
+query
+INSERT INTO vbase (id) VALUES (1) RETURNING *
+----
+id:int4 | a:int4 | b:int4 | c:int4 | x:int4 | y:int4
+1 | 9 | 9 | 5 | NULL | NULL
+
+query
+INSERT INTO tbase (id) VALUES (2) RETURNING *
+----
+id:int4 | a:int4 | b:int4 | c:int4 | x:int4 | y:int4
+2 | 9 | 9 | 9 | NULL | NULL
+
+query
+INSERT INTO vbase2 (id) VALUES (3) RETURNING *
+----
+id:int4 | z:int4
+3 | 4
+
+# The constraints of a base domain still hold for the NULL
+statement ok
+CREATE DOMAIN dnn0 AS int DEFAULT 5 NOT NULL; CREATE DOMAIN dnn AS dnn0; ALTER DOMAIN dnn DROP DEFAULT; CREATE TABLE tnn (id int, a dnn)
+
+statement error 23502 domain dnn does not allow null values
+INSERT INTO tnn (id) VALUES (1)
+
+# The outermost view that computes such a column is named, unless the column is one of the view below
+statement ok
+CREATE VIEW o1 AS SELECT id, (id + 1)::d AS y FROM tnull; CREATE VIEW o2 AS SELECT id, (id + 2)::d AS z FROM o1; CREATE VIEW o3 AS SELECT y, id, (id + 2)::d AS z FROM o1; CREATE VIEW o4 AS SELECT * FROM o1
+
+statement error 0A000 cannot insert into column "z" of view "o2"
+INSERT INTO o2 (id) VALUES (1)
+
+statement error 0A000 cannot insert into column "z" of view "o3"
+INSERT INTO o3 (id) VALUES (1)
+
+statement error 0A000 cannot insert into column "y" of view "o1"
+INSERT INTO o4 (id) VALUES (1)
+
+statement error 0A000 cannot merge into column "z" of view "o3"
+MERGE INTO o3 USING (VALUES (1)) n (k) ON false WHEN NOT MATCHED THEN INSERT (id) VALUES (n.k)
+
+statement error 0A000 cannot merge into column "y" of view "o1"
+MERGE INTO o4 USING (VALUES (1)) n (k) ON false WHEN NOT MATCHED THEN INSERT (id) VALUES (n.k)
