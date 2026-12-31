@@ -743,7 +743,7 @@ impl ActionTriggers<'_> {
         for (id, old, new) in updates {
             let Some(mut new) = self.before_row(txn, id, &old, Some(new))? else { continue };
             if let Some(rules) = rules {
-                finish_acted_row(rules, &mut new, txn, self.ck)?;
+                finish_acted_row(rules, &old, &mut new, txn, self.ck)?;
             }
             let replaced = (!txn.wrote_version(self.child.oid, id)).then(|| old.clone());
             let id = txn.update(self.child.oid, id, new.clone());
@@ -766,13 +766,14 @@ impl ActionTriggers<'_> {
     }
 }
 
-/// Computes the generated columns of a row that a foreign key's action updates, and checks its
-/// constraints.
-fn finish_acted_row(rules: &RowRules, row: &mut Row, txn: &Txn, ck: Checks) -> SqlResult<()> {
+/// Computes the generated columns of a row that a foreign key's action updates from `old`, checks its
+/// constraints and computes its entries in the indexes that enforce nothing.
+fn finish_acted_row(rules: &RowRules, old: &Row, row: &mut Row, txn: &Txn, ck: Checks) -> SqlResult<()> {
     let ctx = EvalCtx::new(txn, &[], ck.env, ck.state);
     apply_generated(rules, row, &ctx)?;
     check_not_null(&rules.table, row)?;
-    check_checks(rules, row, &ctx)
+    check_checks(rules, row, &ctx)?;
+    unique::entries_due(rules, Some(old), row).try_for_each(|c| unique::compute_entry(c, row, &ctx))
 }
 
 /// The foreign keys that reference `table`, in the order PostgreSQL fires the triggers they have on
