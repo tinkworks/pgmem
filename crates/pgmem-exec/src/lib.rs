@@ -42,6 +42,7 @@ mod function_deps;
 pub mod functions;
 mod hashorder;
 mod inherit;
+mod invoker_writes;
 mod join;
 mod keyscan;
 pub mod lock_levels;

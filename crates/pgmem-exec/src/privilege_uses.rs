@@ -16,6 +16,9 @@ pub(crate) enum Need {
     Privilege(char),
     /// A DML target: SELECT on each of its own columns the statement reads, if any.
     TargetRead,
+    /// A DML target, after the relations of its query level: what a write with this privilege needs below
+    /// the `security_invoker` views it goes through. `rows`: the statement looks for the target's rows.
+    Below { privilege: char, rows: bool },
 }
 
 /// The relations `stmt` uses, as written (resolve them with the session's search path).
@@ -123,12 +126,12 @@ impl Walk {
     }
 
     fn statement(&mut self, stmt: &ir::Statement, outer: &[String]) {
-        let with = match stmt {
+        let (with, target) = match stmt {
             ir::Statement::Query(q) => return self.query(q, outer),
-            ir::Statement::Insert(i) => i.with.as_ref(),
-            ir::Statement::Update(u) => u.with.as_ref(),
-            ir::Statement::Delete(d) => d.with.as_ref(),
-            ir::Statement::Merge(m) => m.with.as_ref(),
+            ir::Statement::Insert(i) => (i.with.as_ref(), &i.table),
+            ir::Statement::Update(u) => (u.with.as_ref(), &u.table),
+            ir::Statement::Delete(d) => (d.with.as_ref(), &d.table),
+            ir::Statement::Merge(m) => (m.with.as_ref(), &m.table),
             ir::Statement::Truncate(t) => {
                 for n in &t.tables {
                     self.push(n, Need::Privilege('D'));
@@ -139,6 +142,7 @@ impl Walk {
         };
         let (scope, each) = cte_scopes(with, outer);
         let mut nested = Vec::new();
+        let start = self.out.len();
         match stmt {
             ir::Statement::Insert(i) => self.insert(i, &mut nested),
             ir::Statement::Update(u) => {
@@ -162,6 +166,14 @@ impl Walk {
             }
             ir::Statement::Merge(m) => self.merge(m, &scope, &mut nested),
             _ => {}
+        }
+        let rows = !matches!(stmt, ir::Statement::Insert(_));
+        let written = self.out[start..].iter().filter_map(|(_, need)| match need {
+            Need::Privilege(privilege @ ('a' | 'w' | 'd')) => Some(*privilege),
+            _ => None,
+        });
+        for privilege in written.collect::<Vec<char>>() {
+            self.push(target, Need::Below { privilege, rows });
         }
         self.finish(nested, &scope);
         self.ctes(with, &each);
@@ -313,27 +325,46 @@ mod tests {
         statement_uses(&stmt).into_iter().map(|(n, need)| (n.to_string(), need)).collect()
     }
 
+    /// [`uses`] but for what views need.
+    fn direct_uses(sql: &str) -> Vec<(String, Need)> {
+        uses(sql).into_iter().filter(|(_, need)| !matches!(need, Need::Below { .. })).collect()
+    }
+
+    #[test]
+    fn below_a_target_comes_after_its_level() {
+        use Need::{Below, Privilege as P, TargetRead as T};
+        let below = |privilege, rows| ("v".to_owned(), Below { privilege, rows });
+        assert_eq!(
+            uses("UPDATE v SET a = (SELECT 1 FROM s) FROM u"),
+            [("v".into(), P('w')), ("v".into(), T), ("u".into(), P('r')), below('w', true), ("s".into(), P('r'))]
+        );
+        assert_eq!(
+            uses("INSERT INTO v SELECT * FROM s ON CONFLICT (a) DO UPDATE SET a = 1"),
+            [("v".into(), P('a')), ("v".into(), P('w')), ("v".into(), T), below('a', false), below('w', false), ("s".into(), P('r'))]
+        );
+    }
+
     #[test]
     fn order_and_cte_references() {
         use Need::{Privilege as P, TargetRead as T};
         assert_eq!(
-            uses("UPDATE t SET v = (SELECT w FROM s) FROM u WHERE EXISTS (SELECT 1 FROM x)"),
+            direct_uses("UPDATE t SET v = (SELECT w FROM s) FROM u WHERE EXISTS (SELECT 1 FROM x)"),
             [("t".into(), P('w')), ("t".into(), T), ("u".into(), P('r')), ("s".into(), P('r')), ("x".into(), P('r'))]
         );
-        assert_eq!(uses("WITH c AS (SELECT * FROM s) SELECT 1"), []);
+        assert_eq!(direct_uses("WITH c AS (SELECT * FROM s) SELECT 1"), []);
         assert_eq!(
-            uses("WITH c AS (SELECT * FROM s), d AS (SELECT * FROM c) SELECT * FROM d, t"),
+            direct_uses("WITH c AS (SELECT * FROM s), d AS (SELECT * FROM c) SELECT * FROM d, t"),
             [("t".into(), P('r')), ("s".into(), P('r'))]
         );
-        assert_eq!(uses("WITH c AS (DELETE FROM s) SELECT * FROM t"), [("t".into(), P('r')), ("s".into(), P('d')), ("s".into(), T)]);
+        assert_eq!(direct_uses("WITH c AS (DELETE FROM s) SELECT * FROM t"), [("t".into(), P('r')), ("s".into(), P('d')), ("s".into(), T)]);
         // A non-recursive WITH query cannot see a later one: that name is a table.
-        assert_eq!(uses("WITH a AS (SELECT * FROM b), b AS (SELECT 1) SELECT * FROM a"), [("b".into(), P('r'))]);
+        assert_eq!(direct_uses("WITH a AS (SELECT * FROM b), b AS (SELECT 1) SELECT * FROM a"), [("b".into(), P('r'))]);
         assert_eq!(
-            uses("MERGE INTO t USING s ON true WHEN MATCHED THEN DO NOTHING"),
+            direct_uses("MERGE INTO t USING s ON true WHEN MATCHED THEN DO NOTHING"),
             [("t".into(), P('r')), ("t".into(), T), ("s".into(), P('r'))]
         );
         assert_eq!(
-            uses("MERGE INTO t USING s ON true WHEN MATCHED THEN UPDATE SET v = 1 WHEN NOT MATCHED THEN INSERT VALUES (1)"),
+            direct_uses("MERGE INTO t USING s ON true WHEN MATCHED THEN UPDATE SET v = 1 WHEN NOT MATCHED THEN INSERT VALUES (1)"),
             [("t".into(), P('w')), ("t".into(), P('a')), ("t".into(), T), ("s".into(), P('r'))]
         );
     }

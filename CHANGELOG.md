@@ -14,6 +14,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- `INSERT`, `UPDATE`, `DELETE` and `MERGE` through a `security_invoker` view need the caller's privileges on what the view reads (#780), as in PostgreSQL: the same privilege on the columns written, and `SELECT` on every column the view uses when the statement reads the view. They checked the view's privileges only; now they fail with `42501`.
 - A view or materialized view keeps the conversions its casts had when it was made (#773), as in PostgreSQL. It used a cast that `CREATE CAST` made later, and lost one that `DROP CAST` removed. `CREATE OR REPLACE VIEW` takes the casts of that moment.
 - `UPDATE ONLY` and `DELETE FROM ONLY` on a partitioned table change no rows (#778), as in PostgreSQL: the table itself stores none. They changed the rows of its partitions.
 - `array_position` and `array_positions` on an `int2vector` or `oidvector`, such as `pg_index.indkey`, count from 0 (#777), as in PostgreSQL. They counted from 1. The third argument of `array_position` counts the same way.
