@@ -761,15 +761,72 @@ pub(crate) fn alter(
     if let A::DropColumn { name, cascade, .. } = action {
         crate::column_drop::prepare(txn, &table, name, !only, *cascade, env, state)?;
     }
-    if matches!(action, A::DropExpression { .. }) {
-        // Once per descendant (`ATSimpleRecursion`), also one that inherits the column twice.
-        let descendants = txn.catalog().inherit_descendants(table.oid);
-        for t in std::iter::once(&table).chain(&descendants) {
-            crate::ddl::alter_table_action(txn, &t.qualified(), action, true, env, state)?;
-        }
-        return Ok(current.clone());
+    if once_per_table(action) {
+        return alter_each(txn, &table, action, !only, env, state);
     }
     alter_tree(txn, current, action, !only, env, state)
+}
+
+/// Actions that change each table below the parent once, however many paths lead to it.
+fn once_per_table(action: &A) -> bool {
+    matches!(
+        action,
+        A::RenameColumn { .. }
+            | A::AlterType { .. }
+            | A::SetDefault { .. }
+            | A::DropDefault { .. }
+            | A::SetStatistics { .. }
+            | A::SetStorage { .. }
+            | A::SetExpression { .. }
+            | A::DropExpression { .. }
+    )
+}
+
+/// Applies the action to `table` and, with `recurse`, once to each table that inherits from it
+/// (`find_all_inheritors`). A rename starts below the parent (`renameatt_internal`), the others
+/// at the parent (`ATSimpleRecursion`, `ATPrepAlterColumnType`).
+fn alter_each(
+    txn: &mut Txn,
+    table: &Arc<TableDef>,
+    action: &A,
+    recurse: bool,
+    env: &SessionEnv,
+    state: &StatementState,
+) -> SqlResult<QualName> {
+    let mut tables = vec![Arc::clone(table)];
+    if recurse {
+        tables.extend(txn.catalog().inherit_descendants(table.oid));
+    }
+    let tree: Vec<Oid> = tables.iter().map(|t| t.oid).collect();
+    if matches!(action, A::RenameColumn { .. }) {
+        tables.rotate_left(1);
+    }
+    for t in &tables {
+        if t.oid != table.oid {
+            check_outside_parent(txn.catalog(), t, &tree, action)?;
+        }
+        crate::ddl::alter_table_action(txn, &t.qualified(), action, recurse, env, state)?;
+    }
+    Ok(table.qualified())
+}
+
+/// Refuses to rename or retype a column that `child` also inherits from a parent outside `tree`.
+fn check_outside_parent(catalog: &Catalog, child: &TableDef, tree: &[Oid], action: &A) -> SqlResult<()> {
+    let (A::RenameColumn { old: name, .. } | A::AlterType { column: name, .. }) = action else { return Ok(()) };
+    let Some(slot) = child.column_index(name) else { return Ok(()) };
+    let count = catalog.column_inheritance(child.oid, slot).count;
+    if usize::try_from(count).is_ok_and(|count| count <= parents_in(catalog, child.oid, tree)) {
+        return Ok(());
+    }
+    Err(table_def_error(match action {
+        A::RenameColumn { .. } => format!("cannot rename inherited column \"{name}\""),
+        _ => format!("cannot alter inherited column \"{name}\" of relation \"{}\"", child.name),
+    }))
+}
+
+/// How many direct parents of `table` are in `tree`.
+fn parents_in(catalog: &Catalog, table: Oid, tree: &[Oid]) -> usize {
+    catalog.inherit_parents(table).iter().filter(|p| tree.contains(p)).count()
 }
 
 /// Whether renaming constraint `name` renames its copies on the children too.
@@ -802,7 +859,7 @@ fn rename_constraint(
         } else if catalog.partition_of(t.oid).is_some() {
             1
         } else {
-            catalog.inherit_parents(t.oid).iter().filter(|p| tree.contains(p)).count()
+            parents_in(catalog, t.oid, &tree)
         };
         if inherited_count(catalog, t, old).is_some_and(|count| usize::try_from(count).is_ok_and(|count| count > expected)) {
             return Err(table_def_error(format!("cannot rename inherited constraint \"{old}\"")));
@@ -1022,7 +1079,6 @@ struct Step<'a> {
 }
 
 fn propagate(txn: &mut Txn, s: &Step, action: &A, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
-    let q = s.child.qualified();
     match action {
         A::AddColumn { column, .. } => add_column(txn, s, column, env, state),
         A::DropColumn { name, cascade, .. } => drop_column(txn, s, name, *cascade, env, state),
@@ -1045,17 +1101,6 @@ fn propagate(txn: &mut Txn, s: &Step, action: &A, env: &SessionEnv, state: &Stat
         }
         A::DropNotNull { column } if s.before.column(column).is_some_and(|c| c.not_null && !c.not_null_no_inherit) => {
             drop_not_null(txn, s, column, env, state)
-        }
-        A::RenameColumn { .. }
-        | A::AlterType { .. }
-        | A::SetDefault { .. }
-        | A::DropDefault { .. }
-        | A::SetStatistics { .. }
-        | A::SetStorage { .. }
-        | A::SetExpression { .. }
-            if s.recurse =>
-        {
-            alter_tree(txn, &q, action, true, env, state).map(|_| ())
         }
         _ => Ok(()),
     }
