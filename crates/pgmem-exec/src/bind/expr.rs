@@ -56,8 +56,9 @@ pub fn coerce_assignment(b: &Binder, e: Expr, from: &Type, to: &Type, typmod: i3
     coerce_inner(b, e, from, to, typmod, CoercionContext::Assignment, false)
 }
 
-/// A `DEFAULT` expression of a `JSON_TABLE` column of type `to` (`transformJsonBehavior`). Into a string or bit
-/// string it is assigned: what is too long is an error, which an explicit cast would cut.
+/// A `DEFAULT` expression of `JSON_VALUE`, `JSON_QUERY` or a `JSON_TABLE` column, for a result of type `to`
+/// (`transformJsonBehavior`). Into a string or bit string it is assigned: what is too long is an error, which an
+/// explicit cast would cut.
 pub(super) fn coerce_json_default(b: &Binder, e: Expr, from: &Type, to: &Type, typmod: i32) -> SqlResult<Expr> {
     // Whether a domain takes a NULL is found when a row needs it.
     if matches!(e, Expr::Const(Value::Null)) {
@@ -2054,7 +2055,7 @@ impl Binder<'_> {
         let mut json_described = None;
         let sql_json = matches!(name, "__pgmem_json_value" | "__pgmem_json_query" | "__pgmem_json_exists");
         if sql_json && let Some((_, t)) = bound.get(3) {
-            let oid = t.oid();
+            let (t, oid) = (t.clone(), t.oid());
             let typmod = match f.args.get(3) {
                 Some(ir::Expr::Cast { ty, .. }) => resolve_cast_type(self.catalog, ty)?.1,
                 _ => -1,
@@ -2062,7 +2063,12 @@ impl Binder<'_> {
             // The call checks a domain, under ON ERROR: the typed NULL is not checked here.
             bound[3].0 = Expr::null();
             if name != "__pgmem_json_exists" {
-                json_defaults = funcs::sqljson::take_defaults(&mut bound);
+                json_defaults = funcs::sqljson::take_defaults(&mut bound)
+                    .map(|defaults| {
+                        let convert = |(e, from)| coerce_json_default(self, e, &from, &t, typmod);
+                        defaults.into_iter().map(convert).collect::<SqlResult<Vec<_>>>()
+                    })
+                    .transpose()?;
                 json_described = Some(Described::computed(typmod));
             }
             bound.push((Expr::Const(Value::Oid(oid)), Type::Oid));

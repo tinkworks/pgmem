@@ -335,6 +335,58 @@ a:_varchar
 statement error 22001 value too long for type character varying(3)
 SELECT * FROM JSON_TABLE('[{"a": "x"}]', '$[*]' COLUMNS (a varchar(3) DEFAULT 'abcdef' ON EMPTY))
 
+# So it is in JSON_VALUE and JSON_QUERY.
+statement error 22001 value too long for type character varying(3)
+SELECT JSON_VALUE('{}', '$.a' RETURNING varchar(3) DEFAULT 'abcdef' ON EMPTY)
+
+statement error 22001 value too long for type character varying(3)
+SELECT JSON_VALUE('"abcdef"', '$' RETURNING varchar(3) DEFAULT 'ghijkl' ON ERROR)
+
+statement error 22001 value too long for type character varying(3)
+SELECT JSON_VALUE('{"a": "x"}', '$.a' RETURNING varchar(3) DEFAULT 'abcdef' ON EMPTY)
+
+statement error 22001 value too long for type character varying(3)
+SELECT JSON_VALUE('{}', '$.a' RETURNING varchar(3) DEFAULT 'abcdef'::text ON EMPTY)
+
+statement error 22001 value too long for type character varying(3)
+SELECT JSON_VALUE('{}', '$.a' RETURNING varchar(3) DEFAULT 'abcdef'::varchar ON EMPTY)
+
+statement error 22001 value too long for type character varying(3)
+SELECT JSON_VALUE('{}', '$.a' RETURNING varchar(3) DEFAULT 12345 ON EMPTY)
+
+statement error 22001 value too long for type character(3)
+SELECT JSON_VALUE('{}', '$.a' RETURNING char(3) DEFAULT 'abcdef' ON EMPTY)
+
+statement error 22026 bit string length 5 does not match type bit(3)
+SELECT JSON_VALUE('{}', '$.a' RETURNING bit(3) DEFAULT B'10101' ON EMPTY)
+
+statement error 22001 bit string too long for type bit varying(3)
+SELECT JSON_VALUE('{}', '$.a' RETURNING varbit(3) DEFAULT B'10101' ON EMPTY)
+
+statement error 42846 cannot cast behavior expression of type integer to bit
+SELECT JSON_VALUE('{}', '$.a' RETURNING bit(3) DEFAULT 5 ON EMPTY)
+
+statement error 42846 cannot cast behavior expression of type timestamp with time zone to integer
+SELECT JSON_VALUE('{}', '$.a' RETURNING int DEFAULT now() ON EMPTY)
+
+statement error 22001 value too long for type character varying(3)
+SELECT JSON_QUERY('{}', '$.a' RETURNING varchar(3) DEFAULT 'abcdef' ON EMPTY)
+
+statement error 22001 value too long for type character(3)
+SELECT JSON_QUERY('[1, 2]', '$[*]' RETURNING char(3) DEFAULT 'abcdef' ON ERROR)
+
+statement error 22026 bit string length 5 does not match type bit(3)
+SELECT JSON_QUERY('{}', '$.a' RETURNING bit(3) DEFAULT B'10101' ON EMPTY)
+
+statement error 22001 bit string too long for type bit varying(3)
+SELECT JSON_QUERY('{}', '$.a' RETURNING varbit(3) DEFAULT B'10101' ON EMPTY)
+
+query
+SELECT JSON_VALUE('{}', '$.a' RETURNING varchar(3) DEFAULT 'ab    ' ON EMPTY), JSON_VALUE('{}', '$.a' RETURNING varchar(3)[] DEFAULT '{abcdef}' ON EMPTY), JSON_VALUE('{}', '$.a' RETURNING numeric(3,1) DEFAULT 12.345 ON EMPTY), JSON_QUERY('{}', '$.a' RETURNING varchar(3) DEFAULT 'abc' ON EMPTY)
+----
+json_value:varchar | json_value:_varchar | json_value:numeric | json_query:varchar
+ab  | {abc} | 12.3 | abc
+
 statement error 42804 could not coerce ON EMPTY expression (DEFAULT) to the RETURNING type
 SELECT * FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a jposint PATH '$.a' DEFAULT -5 ON EMPTY))
 
