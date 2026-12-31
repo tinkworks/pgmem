@@ -72,3 +72,40 @@ SELECT pg_get_indexdef('i_mix'::regclass), pg_get_indexdef('i_mix'::regclass, 2,
 pg_get_indexdef:text | pg_get_indexdef:text
 CREATE INDEX i_mix ON public.t USING btree (a, lower(b)) | lower(b)
 
+# array_position and array_positions count from 0, the lower bound of these types, as does the third argument.
+query
+SELECT array_position('3 1 3'::int2vector, 3::int2), array_position('3 1 3'::int2vector, 3::int2, 0), array_position('3 1 3'::int2vector, 3::int2, 1), array_position('3 1 3'::int2vector, 3::int2, 3), array_position('3 1 3'::int2vector, 1), array_position('5 6'::oidvector, 6::oid), array_position('5 6'::oidvector, 5, 1)
+----
+array_position:int4 | array_position:int4 | array_position:int4 | array_position:int4 | array_position:int4 | array_position:int4 | array_position:int4
+0 | 0 | 2 | NULL | 1 | 1 | NULL
+
+query
+SELECT array_positions('3 1 3'::int2vector, 3::int2), array_positions('5 6 5'::oidvector, 5::oid), array_positions('3 1'::int2vector, 9::int2), array_positions(''::int2vector, 1::int2)
+----
+array_positions:_int4 | array_positions:_int4 | array_positions:_int4 | array_positions:_int4
+{0,2} | {0,2} | {} | {}
+
+query
+SELECT array_position(NULL::int2vector, 1::int2), array_positions(NULL::oidvector, 1::oid), array_position('1 2'::int2vector, NULL)
+----
+array_position:int4 | array_positions:_int4 | array_position:int4
+NULL | NULL | NULL
+
+statement ok
+CREATE INDEX i_ca ON t (c, a)
+
+query
+SELECT a.attname, array_position(i.indkey, a.attnum), array_positions(i.indkey, a.attnum) FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey) WHERE i.indexrelid = 'i_ca'::regclass ORDER BY 2
+----
+attname:name | array_position:int4 | array_positions:_int4
+c | 0 | {0}
+a | 1 | {1}
+
+statement ok
+CREATE VIEW v_pos AS SELECT array_position(indkey, 3::int2) AS p, array_positions(indclass, 1978::oid) AS q FROM pg_index
+
+query
+SELECT pg_get_viewdef('v_pos'::regclass)
+----
+pg_get_viewdef:text
+ SELECT array_position((indkey)::smallint[], (3)::smallint) AS p,\n    array_positions((indclass)::oid[], (1978)::oid) AS q\n   FROM pg_index;

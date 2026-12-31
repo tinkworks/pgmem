@@ -106,6 +106,15 @@ fn arr_type(t: &Type) -> Option<Type> {
     }
 }
 
+/// The array type an `anycompatiblearray` argument is converted to: `int2vector` and `oidvector`
+/// become arrays, whose subscripts still start at 0.
+fn compatible_arr_type(t: &Type) -> Option<Type> {
+    match t {
+        Type::Int2Vector | Type::OidVector => Some(Type::array_of(elem_of(t))),
+        _ => arr_type(t),
+    }
+}
+
 pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
     let err = || no_function(name, args);
     let n = args.len();
@@ -201,7 +210,7 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
             resolved(super::lenient("array_replace", array_replace), vec![a.clone(), elem_of(&a), elem_of(&a)], a)
         }
         "array_position" if n == 2 || n == 3 => {
-            let a = arr_type(&args[0]).ok_or_else(err)?;
+            let a = compatible_arr_type(&args[0]).ok_or_else(err)?;
             let mut t = vec![a.clone(), elem_of(&a)];
             if n == 3 {
                 t.push(Type::Int4);
@@ -209,7 +218,7 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
             resolved(super::lenient("array_position", array_position), t, Type::Int4)
         }
         "array_positions" if n == 2 => {
-            let a = arr_type(&args[0]).ok_or_else(err)?;
+            let a = compatible_arr_type(&args[0]).ok_or_else(err)?;
             resolved(super::lenient("array_positions", array_positions), vec![a.clone(), elem_of(&a)], Type::array_of(Type::Int4))
         }
         "array_to_string" if n == 2 || n == 3 => {
