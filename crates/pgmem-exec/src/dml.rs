@@ -6,10 +6,12 @@
 
 use crate::after_triggers::{self, Origin};
 use crate::bind::dml::{RowRules, UniqueCheck};
+use crate::bind::expr::coerce_assignment;
 use crate::bind::{Binder, DeletePlan, InsertPlan, InsertRows, SYSTEM_COLUMNS, UpdatePlan};
 use crate::copy_rows::{Progress, Stage};
 use crate::eval::{EvalCtx, StatementState, eval, eval_pred};
-use crate::plan::Row;
+use crate::fk_compare::{ComparedKey, KeyTypes};
+use crate::plan::{Expr, Row};
 use crate::run::{each_row, run};
 use crate::session::SessionEnv;
 use pgmem_catalog::{ConstraintKind, FkAction, Oid, TableDef};
@@ -320,6 +322,17 @@ fn key_equal(a: &[Value], b: &[Value]) -> bool {
         && a.iter().zip(b).all(|(x, y)| !x.is_null() && !y.is_null() && pgmem_types::compare_values(x, y).is_ok_and(|o| o.is_eq()))
 }
 
+/// The values of `columns` in `r`.
+fn key_values(r: &Row, columns: &[usize]) -> Vec<Value> {
+    columns.iter().map(|c| r.get(*c).cloned().unwrap_or(Value::Null)).collect()
+}
+
+/// The first of `keys` that equals `key`, both as their foreign key compares them.
+fn key_position(keys: &[ComparedKey], key: &ComparedKey) -> Option<usize> {
+    let key = key.as_ref()?;
+    keys.iter().position(|k| k.as_ref().is_some_and(|k| key_equal(k, key)))
+}
+
 /// The statement's view of constraint timing: deferred checks are queued, not run.
 #[derive(Clone, Copy)]
 pub(crate) struct Checks<'a> {
@@ -357,31 +370,40 @@ impl Checks<'_> {
 struct Parents<'a> {
     table: &'a TableDef,
     columns: &'a [usize],
+    types: KeyTypes,
     fresh: bool,
-    /// Every row (its table and id, in `table`'s layout), read when an index lookup does not
-    /// find a key.
-    all: Option<Vec<(Oid, RowId, Row)>>,
+    /// The table, id and key of every row, read when an index lookup does not find a key.
+    all: Option<Vec<(Oid, RowId, ComparedKey)>>,
 }
 
 impl Parents<'_> {
-    /// The stored row with key `key`: its table (a partition of a partitioned parent) and id.
-    fn find(&mut self, key: &[Value], txn: &Txn) -> Option<(Oid, RowId)> {
-        let ref_key = |p: &Row| self.columns.iter().map(|c| p.get(*c).cloned().unwrap_or(Value::Null)).collect::<Vec<_>>();
+    /// The stored row that `key` of a referencing row references: its table (a partition of a partitioned
+    /// parent) and id.
+    fn find(&mut self, key: &[Value], txn: &Txn) -> SqlResult<Option<(Oid, RowId)>> {
+        let Some(compared) = self.types.child(key.to_vec())? else { return Ok(None) };
         if !txn.catalog().is_partitioned(self.table.oid) {
+            let probe = self.types.probe(key, &compared);
             let rows = if self.fresh {
-                txn.lookup_current(self.table, self.columns, key)
+                txn.lookup_current(self.table, self.columns, &probe)
             } else {
-                txn.lookup_latest(self.table, self.columns, key)
+                txn.lookup_latest(self.table, self.columns, &probe)
             };
             for (id, mut p) in rows {
                 pad(&mut p, self.table);
-                if key_equal(key, &ref_key(&p)) {
-                    return Some((self.table.oid, id));
+                if self.types.parent(key_values(&p, self.columns))?.is_some_and(|p| key_equal(&compared, &p)) {
+                    return Ok(Some((self.table.oid, id)));
                 }
             }
         }
-        let all = self.all.get_or_insert_with(|| crate::partition::latest_rows(txn, self.table, self.fresh));
-        all.iter().find(|(_, _, p)| key_equal(key, &ref_key(p))).map(|(oid, id, _)| (*oid, *id))
+        let all = match &mut self.all {
+            Some(all) => all,
+            none => {
+                let rows = crate::partition::latest_rows(txn, self.table, self.fresh).into_iter();
+                let keys = rows.map(|(oid, id, p)| Ok((oid, id, self.types.parent(key_values(&p, self.columns))?)));
+                none.insert(keys.collect::<SqlResult<_>>()?)
+            }
+        };
+        Ok(all.iter().find(|(_, _, p)| p.as_ref().is_some_and(|p| key_equal(&compared, p))).map(|(oid, id, _)| (*oid, *id)))
     }
 
     /// Whether a parent row has key `key`, locking it FOR KEY SHARE as Postgres' check does:
@@ -389,7 +411,7 @@ impl Parents<'_> {
     /// others from doing so until this transaction ends.
     fn lock(&mut self, key: &[Value], txn: &Txn) -> SqlResult<bool> {
         count_lookups(txn, self.table, self.columns, 1, 1);
-        while let Some((oid, id)) = self.find(key, txn) {
+        while let Some((oid, id)) = self.find(key, txn)? {
             if txn.lock_found(oid, id, RowLockMode::KeyShare)? {
                 return Ok(true);
             }
@@ -455,9 +477,10 @@ pub(crate) fn check_foreign_keys(
         }
         let parent = txn.catalog().table_q(ref_table).cloned().ok_or_else(|| SqlError::undefined_table(&ref_table.name))?;
         let fresh = txn.isolation() == Isolation::ReadCommitted;
-        let mut parents = Parents { table: &parent, columns: ref_columns, fresh, all: None };
+        let types = KeyTypes::new(&con.name, (table, columns), (&parent, ref_columns))?;
+        let mut parents = Parents { table: &parent, columns: ref_columns, types, fresh, all: None };
         for row in rows {
-            let key: Vec<Value> = columns.iter().map(|c| row.get(*c).cloned().unwrap_or(Value::Null)).collect();
+            let key = key_values(row, columns);
             if key.iter().any(Value::is_null) {
                 continue;
             }
@@ -526,18 +549,16 @@ pub(crate) fn check_referenced(gone: &triggers::ReferencedKeys, txn: &Txn) -> Sq
         rows.iter_mut().for_each(|(_, r)| pad(r, t));
         rows
     };
-    let key_of = |r: &Row, columns: &[usize]| columns.iter().map(|c| r.get(*c).cloned().unwrap_or(Value::Null)).collect::<Vec<_>>();
+    let types = KeyTypes::new(&con.name, (&child, columns), (table, ref_columns))?;
+    let gone_keys = gone.keys.iter().map(|k| types.parent(k.clone())).collect::<SqlResult<Vec<_>>>()?;
     // The first of the keys that a row references and no parent row has, with that row.
-    let orphan = || {
-        let mut found: Vec<(usize, RowId)> = scan(&child)
-            .iter()
-            .filter_map(|(id, r)| {
-                let key = key_of(r, columns);
-                gone.keys.iter().position(|g| key_equal(g, &key)).map(|at| (at, *id))
-            })
-            .collect();
+    let orphan = || -> SqlResult<Option<(usize, RowId)>> {
+        let mut found: Vec<(usize, RowId)> = Vec::new();
+        for (id, r) in scan(&child) {
+            found.extend(key_position(&gone_keys, &types.child(key_values(&r, columns))?).map(|at| (at, id)));
+        }
         if found.is_empty() {
-            return None;
+            return Ok(None);
         }
         found.sort_unstable();
         let parts = if catalog.is_partitioned(table.oid) { catalog.partition_leaves(table.oid) } else { vec![Arc::clone(table)] };
@@ -545,17 +566,18 @@ pub(crate) fn check_referenced(gone: &triggers::ReferencedKeys, txn: &Txn) -> Sq
         for part in &parts {
             for (_, r) in scan(part) {
                 let r = if part.oid == table.oid { r } else { crate::partition::remap(&r, part, table) };
-                present.push(key_of(&r, ref_columns));
+                present.push(key_values(&r, ref_columns));
             }
         }
         let mut at_present: BTreeMap<usize, bool> = BTreeMap::new();
-        found.into_iter().find(|(at, _)| !*at_present.entry(*at).or_insert_with(|| present.iter().any(|p| key_equal(&gone.keys[*at], p))))
+        let has_parent = |at: usize| present.iter().any(|p| key_equal(&gone.keys[at], p));
+        Ok(found.into_iter().find(|(at, _)| !*at_present.entry(*at).or_insert_with(|| has_parent(*at))))
     };
     count_lookups(txn, table, ref_columns, gone.keys.len(), 0);
     count_lookups(txn, &child, columns, gone.keys.len(), 0);
     // Another transaction may be deleting the row that references the key.
     let mut met = std::collections::HashSet::new();
-    while let Some((at, id)) = orphan() {
+    while let Some((at, id)) = orphan()? {
         if txn.lock_found(child.oid, id, RowLockMode::KeyShare)? || !met.insert(id) {
             let name = crate::partition::fk_clone_name(&catalog, table, leaf, &owner, &declared);
             return Err(still_referenced_error(table, ref_columns, &gone.keys[at], &leaf.name, &name, &owner.name));
@@ -780,7 +802,7 @@ fn lock_referencing(
     mut found: Vec<(RowId, Row)>,
     mode: RowLockMode,
     changes: bool,
-    find: impl Fn(&Txn) -> Vec<(RowId, Row)>,
+    find: impl Fn(&Txn) -> SqlResult<Vec<(RowId, Row)>>,
 ) -> SqlResult<Vec<(RowId, Row)>> {
     let read_committed = txn.isolation() == Isolation::ReadCommitted;
     'lock: while !found.is_empty() {
@@ -790,7 +812,7 @@ fn lock_referencing(
                     return Err(concurrent_update());
                 }
                 txn.start_over()?;
-                found = find(txn);
+                found = find(txn)?;
                 continue 'lock;
             }
             if changes {
@@ -806,20 +828,42 @@ fn lock_referencing(
     Ok(found)
 }
 
-/// The parent row that row `row` of the referencing table follows in an ON UPDATE CASCADE: the new
-/// version of the one it references when known; otherwise a parent row with a key that was not
-/// there before.
-fn new_parent<'r>(
-    row: &Row,
-    (columns, ref_columns): (&[usize], &[usize]),
-    (removed, replaced): (&[Row], &'r [Row]),
-    parent_now: &'r [Row],
-) -> Option<&'r Row> {
-    let key = |r: &Row, columns: &[usize]| columns.iter().map(|c| r.get(*c).cloned().unwrap_or(Value::Null)).collect::<Vec<_>>();
-    let old_key = key(row, columns);
-    let pos = removed.iter().position(|r| key_equal(&old_key, &key(r, ref_columns)))?;
-    let added = |p: &&Row| !removed.iter().any(|r| key_equal(&key(r, ref_columns), &key(p, ref_columns)));
+/// The parent row that a row of the referencing table follows in an ON UPDATE CASCADE, which referenced the row
+/// at `pos` of `removed`: the new version of that one when known; otherwise a parent row with a key that was
+/// not there before.
+fn new_parent<'r>(pos: usize, ref_columns: &[usize], (removed, replaced): (&[Row], &'r [Row]), parent_now: &'r [Row]) -> Option<&'r Row> {
+    let added = |p: &&Row| !removed.iter().any(|r| key_equal(&key_values(r, ref_columns), &key_values(p, ref_columns)));
     replaced.get(pos).or_else(|| parent_now.iter().find(added))
+}
+
+/// The updates (id, old row, new row) by which ON UPDATE CASCADE copies the new keys of `parent` into the rows
+/// `referencing` of `child`: an assignment, which converts to the type and length of the column.
+fn cascaded_updates(
+    b: &Binder,
+    (child, columns): (&TableDef, &[usize]),
+    (parent, ref_columns): (&TableDef, &[usize]),
+    types: &KeyTypes,
+    referencing: Vec<(RowId, Row)>,
+    (removed, replaced, parent_now): (&[Row], &[Row], &[Row]),
+    ctx: &EvalCtx,
+) -> SqlResult<Vec<(RowId, Row, Row)>> {
+    let value = |(c, rc): (&usize, &usize)| {
+        let (to, from) = (&child.columns[*c], &parent.columns[*rc]);
+        coerce_assignment(b, Expr::Col(*rc), &from.ty, &to.ty, to.typmod, &to.name)
+    };
+    let values = columns.iter().zip(ref_columns).map(value).collect::<SqlResult<Vec<_>>>()?;
+    let removed_keys = removed.iter().map(|r| types.parent(key_values(r, ref_columns))).collect::<SqlResult<Vec<_>>>()?;
+    let mut updates = Vec::new();
+    for (id, row) in referencing {
+        let pos = key_position(&removed_keys, &types.child(key_values(&row, columns))?);
+        let Some(np) = pos.and_then(|at| new_parent(at, ref_columns, (removed, replaced), parent_now)) else { continue };
+        let mut new_row = row.clone();
+        for (c, value) in columns.iter().zip(&values) {
+            new_row[*c] = eval(value, np, ctx)?;
+        }
+        updates.push((id, row, new_row));
+    }
+    Ok(updates)
 }
 
 /// `leaf` is the table the rows physically left; violations name it (and its copy of the
@@ -862,13 +906,9 @@ fn referential_actions_from(
         // Keys that disappeared from the parent.
         let gone: Vec<Vec<Value>> = removed
             .iter()
-            .map(|r| ref_columns.iter().map(|c| r.get(*c).cloned().unwrap_or(Value::Null)).collect::<Vec<_>>())
-            .filter(|k: &Vec<Value>| !k.iter().any(Value::is_null))
-            .filter(|k| {
-                !parent_now
-                    .iter()
-                    .any(|p| key_equal(k, &ref_columns.iter().map(|c| p.get(*c).cloned().unwrap_or(Value::Null)).collect::<Vec<_>>()))
-            })
+            .map(|r| key_values(r, ref_columns))
+            .filter(|k| !k.iter().any(Value::is_null))
+            .filter(|k| !parent_now.iter().any(|p| key_equal(k, &key_values(p, ref_columns))))
             .collect();
         if gone.is_empty() {
             continue;
@@ -880,6 +920,8 @@ fn referential_actions_from(
             ck.state.deferred.borrow_mut().push(triggers::Deferred::Referenced(Arc::new(event)));
             continue;
         }
+        let types = KeyTypes::new(&con.name, (&child, columns), (table, ref_columns))?;
+        let gone_keys = gone.iter().map(|k| types.parent(k.clone())).collect::<SqlResult<Vec<_>>>()?;
         // The action is an UPDATE or DELETE of the referencing table (`ri_PerformCheck`).
         let changes = !matches!(action, FkAction::NoAction | FkAction::Restrict);
         if changes {
@@ -895,19 +937,21 @@ fn referential_actions_from(
         }
         // The rows that reference a gone key now: also ones committed after this statement
         // started, which held it up at the parent row until then.
-        let referencing = |txn: &Txn| -> Vec<(RowId, Row)> {
-            let mut rows = txn.scan_current(child.oid);
-            rows.iter_mut().for_each(|(_, r)| pad(r, &child));
-            rows.retain(|(_, r)| {
-                let k: Vec<Value> = columns.iter().map(|c| r.get(*c).cloned().unwrap_or(Value::Null)).collect();
-                gone.iter().any(|g| key_equal(g, &k))
-            });
-            rows
+        let turn = |r: &Row| Ok::<_, SqlError>(key_position(&gone_keys, &types.child(key_values(r, columns))?));
+        let referencing = |txn: &Txn| -> SqlResult<Vec<(RowId, Row)>> {
+            let mut rows = Vec::new();
+            for (id, mut r) in txn.scan_current(child.oid) {
+                pad(&mut r, &child);
+                if turn(&r)?.is_some() {
+                    rows.push((id, r));
+                }
+            }
+            Ok(rows)
         };
         if action == FkAction::NoAction {
             count_lookups(txn, table, ref_columns, gone.len(), 0);
         }
-        let found = referencing(txn);
+        let found = referencing(txn)?;
         count_lookups(txn, &child, columns, gone.len(), found.len());
         if found.is_empty() {
             // The action's statement runs all the same.
@@ -966,16 +1010,10 @@ fn referential_actions_from(
                 due.push_back(Acted { table, removed, replaced, is_delete: true, depth: depth + 1 });
             }
             FkAction::Cascade => {
-                // ON UPDATE CASCADE: copy the parent's new key into the children.
-                let mut updates = Vec::new();
-                for (id, row) in referencing {
-                    let Some(np) = new_parent(&row, (columns, ref_columns), (removed, replaced), &parent_now) else { continue };
-                    let mut new_row = row.clone();
-                    for (c, rc) in columns.iter().zip(ref_columns) {
-                        new_row[*c] = np.get(*rc).cloned().unwrap_or(Value::Null);
-                    }
-                    updates.push((id, row, new_row));
-                }
+                let Some(b) = &binder else { continue };
+                let ctx = EvalCtx::new(txn, &[], ck.env, ck.state);
+                let versions = (removed, replaced, parent_now.as_slice());
+                let updates = cascaded_updates(b, (&child, columns), (table, ref_columns), &types, referencing, versions, &ctx)?;
                 let (old_versions, new_versions) = fired.update(txn, updates, rules.as_ref())?;
                 fired.after(txn, &old_versions, &new_versions)?;
                 let (table, removed, replaced) = (Arc::clone(&child), old_versions, new_versions);
@@ -1011,12 +1049,16 @@ fn referential_actions_from(
                     // default is that key, or a BEFORE trigger kept them. PostgreSQL handles one parent
                     // row at a time, so a row that moved on to a key whose turn was before is no such row:
                     // its new key is checked at the end of the statement.
-                    let key = |r: &Row| columns.iter().map(|c| r.get(*c).cloned().unwrap_or(Value::Null)).collect::<Vec<_>>();
-                    let turn = |r: &Row| gone.iter().position(|g| key_equal(g, &key(r)));
-                    let moved_back: Vec<&Row> =
-                        old_versions.iter().zip(&new_versions).filter(|(old, new)| turn(new) < turn(old)).map(|(_, new)| new).collect();
-                    let left = still_referencing(txn).into_iter().find(|(_, r)| !moved_back.contains(&r));
-                    if let Some(at) = left.and_then(|(_, r)| turn(&r)) {
+                    let mut moved_back: Vec<&Row> = Vec::new();
+                    for (old, new) in old_versions.iter().zip(&new_versions) {
+                        if turn(new)? < turn(old)? {
+                            moved_back.push(new);
+                        }
+                    }
+                    let left = still_referencing(txn)?.into_iter().find(|(_, r)| !moved_back.contains(&r));
+                    if let Some((_, r)) = left
+                        && let Some(at) = turn(&r)?
+                    {
                         return Err(still_referenced_error(at));
                     }
                 }

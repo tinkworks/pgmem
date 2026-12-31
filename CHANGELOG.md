@@ -14,6 +14,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- `INSERT`, `UPDATE`, `DELETE` and `MERGE` enforce a foreign key whose two columns have different types (#798), such as `date` and `timestamp`, or `char(n)` and `text`, as in PostgreSQL. They refused rows whose key exists, and a deleted or changed parent left orphans without an error or its `ON DELETE` or `ON UPDATE` action. `ON UPDATE CASCADE` converts the new key to the type and length of the referencing column, also when only the length differs.
 - `ON CONFLICT (k)` infers a unique index whose predicate is constant true, such as `WHERE true` (#674), as in PostgreSQL. It failed with `42P10`.
 - An `UPDATE` of a partitioned table reports a row that cannot move to another partition before an error in a later row (#674), as in PostgreSQL. It reported the later row's.
 - `INSERT`, `UPDATE`, `DELETE` and `MERGE` through a `security_invoker` view need the caller's privileges on what the view reads (#780), as in PostgreSQL: the same privilege on the columns written, and `SELECT` on every column the view uses when the statement reads the view. They checked the view's privileges only; now they fail with `42501`.
