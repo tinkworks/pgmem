@@ -15,6 +15,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 ### Fixed
 
 - A view or materialized view keeps the conversions its casts had when it was made (#773), as in PostgreSQL. It used a cast that `CREATE CAST` made later, and lost one that `DROP CAST` removed. `CREATE OR REPLACE VIEW` takes the casts of that moment.
+- `CALL` of a procedure in SQL converts its `OUT` and `INOUT` arguments with the casts made by `CREATE CAST` (#772), as in PostgreSQL. It used the builtin conversion, which gave another value without an error, or failed with `42846`.
 - `RETURN` and `RETURN NEXT` in PL/pgSQL convert the value as an assignment does (#771), as in PostgreSQL. They used the casts of `hstore` that are explicit only, so a function that returns `jsonb` could return an `hstore`; it fails with `22P02`. So does the assignment of an `hstore[]` to an array of a domain over `jsonb`. A value with no cast to the result type is converted through its text; it failed with `42846`.
 - An error in the value of an `interval` or bit string literal (`interval 'x'`, `B'12'`) has a position (#749), as in PostgreSQL. So does one in any typed literal, such as `numeric 'abc'`, when the statement repeats its text.
 - `ARRAY[NULL::int[]]` is `{}` (#763), as in PostgreSQL: an element of an array type is a sub-array, also when it is NULL. It was `{NULL}`, so `k < ALL (ARRAY[NULL::int[]])` found no rows, and partition pruning left out every partition. A NULL array next to one with elements fails with `2202E`.
