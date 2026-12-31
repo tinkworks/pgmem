@@ -342,7 +342,7 @@ fn conversion_immutable(catalog: Option<&Catalog>, from: &Type, to: &Type) -> bo
     if from == to || from == Type::Unknown {
         return true;
     }
-    if let Some((catalog, cast)) = catalog.and_then(|c| Some((c, c.find_cast(&from, &to)?))) {
+    if let Some((catalog, cast)) = catalog.and_then(|c| Some((c, c.cast_in_effect(&from, &to)?))) {
         return match (cast.function, cast.method) {
             (Some(function), _) => catalog.function_by_oid(function).is_some_and(|f| f.volatility == 'i'),
             // WITH INOUT.

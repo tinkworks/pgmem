@@ -5,7 +5,7 @@ use crate::bind::{self, Binder, Ctx, Level, Scope};
 use crate::eval::{EvalCtx, StatementState};
 use crate::run::run_query;
 use crate::session::{Notice, QueryResult, SessionEnv};
-use pgmem_catalog::{ColumnDef, MatView, QualName, Relation, TableDef};
+use pgmem_catalog::{ColumnDef, MatView, QualName, QueryContext, Relation, TableDef};
 use pgmem_ir as ir;
 use pgmem_storage::Txn;
 use pgmem_types::{SqlError, SqlResult, Value, code};
@@ -144,20 +144,20 @@ fn create_from_query(
     if matview && crate::temp_schema::reads_temporary(query, binder.catalog) {
         return Err(SqlError::feature_not_supported("materialized views must not use temporary tables or views"));
     }
-    let search_path = binder.catalog.resolved_search_path();
+    let context = QueryContext::new(binder.catalog);
     let mut stored = query.clone();
     crate::fielddeps::expand_statement_stars(binder.catalog, &mut stored);
     // A transition table hides a table of its name.
     crate::usertypes::store_relations_except(&mut stored, binder.catalog, crate::transition::is_visible);
     let from_plan = with_data && !matview;
-    let types = bind::stored_column_types(binder.catalog, &stored, &search_path, &bound.columns, &binder.transitions);
+    let types = bind::stored_column_types(binder.catalog, &stored, &context, &bound.columns, &binder.transitions);
     let columns = query_columns(names, &bound.columns, types, from_plan)?;
     crate::ownership::check_column_types(binder.catalog, env, &bound.columns)?;
     let rows = if with_data { run_query(bound.rel, &EvalCtx::new(txn, &[], env, state))? } else { Vec::new() };
     let oid = txn.catalog_mut().alloc_oid();
     let matview = if matview {
         let constants = crate::enum_labels::store_reg_constants(binder.catalog, &mut stored)?;
-        Some(Box::new(MatView { query: stored, constants, search_path, populated: with_data }))
+        Some(Box::new(MatView { query: stored, constants, context, populated: with_data }))
     } else {
         None
     };
@@ -306,7 +306,7 @@ pub(crate) fn refresh_matview(
         // The query runs as the materialized view's owner, under the owner's policies.
         binder.set_rls(crate::rls::RlsUser::from_env(&catalog, env).as_owner_of(&catalog, def.oid));
         let top = Level::new(Scope::default());
-        let bound = pgmem_types::context::with_search_path(&mv.search_path, || binder.bind_query(&mv.query, &Ctx::new(&top)))?;
+        let bound = mv.context.enter(|| binder.bind_query(&mv.query, &Ctx::new(&top)))?;
         run_query(bound.rel, &EvalCtx::new(txn, &[], env, state))?
     } else {
         Vec::new()

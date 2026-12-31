@@ -29,7 +29,7 @@ mod tests;
 use crate::transition::TransitionTable;
 use node::{Analyzer, CteScope, Level, Node, Rte, ScopeCol, coerce};
 use pgmem_catalog::{
-    Catalog, ColumnDef, Constraint, ConstraintKind, FkAction, FuncReturn, FunctionDef, IndexDef, SqlBody, TableDef, ViewDef,
+    Catalog, ColumnDef, Constraint, ConstraintKind, FkAction, FuncReturn, FunctionDef, IndexDef, QueryContext, SqlBody, TableDef, ViewDef,
 };
 use pgmem_ir as ir;
 use pgmem_types::{SqlResult, Type};
@@ -524,21 +524,21 @@ pub fn relation_name(catalog: &Catalog, schema: &str, name: &str) -> String {
 }
 
 pub fn deparse_view(catalog: &Catalog, view: &ViewDef) -> SqlResult<String> {
-    deparse_view_query(catalog, &view.query, &view.columns, &view.search_path)
+    deparse_view_query(catalog, &view.query, &view.columns, &view.context)
 }
 
 /// A materialized view's query as `pg_get_viewdef` prints it; `None` for other tables.
 pub fn deparse_matview(catalog: &Catalog, table: &TableDef) -> Option<SqlResult<String>> {
     let mv = table.matview.as_ref()?;
     let columns: Vec<String> = table.live_columns().map(|(_, c)| c.name.clone()).collect();
-    Some(deparse_view_query(catalog, &mv.query, &columns, &mv.search_path))
+    Some(deparse_view_query(catalog, &mv.query, &columns, &mv.context))
 }
 
-fn deparse_view_query<'a>(catalog: &'a Catalog, query: &'a ir::Query, columns: &[String], search_path: &[String]) -> SqlResult<String> {
+fn deparse_view_query<'a>(catalog: &'a Catalog, query: &'a ir::Query, columns: &[String], context: &QueryContext) -> SqlResult<String> {
     guarded(|| {
-        let q = analyze_view_query(catalog, query, search_path, &[]);
-        let mut p = Printer::new(q.varprefix, catalog, Some(search_path));
-        p.query_def(&q, Some(columns), true, 0);
+        let q = analyze_view_query(catalog, query, context, &[]);
+        let mut p = Printer::new(q.varprefix, catalog, Some(&context.search_path));
+        context.printing(|| p.query_def(&q, Some(columns), true, 0));
         p.buf.push(';');
         Ok(p.buf)
     })
@@ -548,7 +548,7 @@ fn deparse_view_query<'a>(catalog: &'a Catalog, query: &'a ir::Query, columns: &
 fn analyze_view_query<'a>(
     catalog: &'a Catalog,
     query: &'a ir::Query,
-    search_path: &[String],
+    context: &QueryContext,
     transitions: &[TransitionTable],
 ) -> query::Query {
     let scope = |t: &TransitionTable| CteScope {
@@ -571,7 +571,7 @@ fn analyze_view_query<'a>(
         arguments: None,
         keep_unknown: None,
     };
-    pgmem_types::context::with_search_path(search_path, || a.query(query, false))
+    context.enter(|| a.query(query, false))
 }
 
 /// The types and type modifiers of the columns of a view's query, by PostgreSQL's `exprTypmod`: the
@@ -579,10 +579,10 @@ fn analyze_view_query<'a>(
 pub(crate) fn view_column_types(
     catalog: &Catalog,
     query: &ir::Query,
-    search_path: &[String],
+    context: &QueryContext,
     transitions: &[TransitionTable],
 ) -> Vec<(Type, i32)> {
-    let q = guarded(|| Ok(analyze_view_query(catalog, query, search_path, transitions)));
+    let q = guarded(|| Ok(analyze_view_query(catalog, query, context, transitions)));
     q.map(|q| q.columns.into_iter().map(|c| (c.ty, c.typmod)).collect()).unwrap_or_default()
 }
 

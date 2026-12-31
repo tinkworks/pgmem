@@ -5,8 +5,8 @@ use crate::bind::dml::physical_scope;
 use crate::bind::{self, Binder, Clause, Ctx, Level, Scope};
 use crate::policy_refs::RuleBody;
 use pgmem_catalog::{
-    Catalog, ConstraintKind, FunctionDef, PartitionKey, PartitionKeyPart, PolicyDef, QualName, RuleDef, SqlBody, StatisticsDef, TableDef,
-    TriggerDef, TypeDef, TypeDefKind, ViewDef,
+    Catalog, ConstraintKind, FunctionDef, PartitionKey, PartitionKeyPart, PolicyDef, QualName, QueryContext, RuleDef, SqlBody,
+    StatisticsDef, TableDef, TriggerDef, TypeDef, TypeDefKind, ViewDef,
 };
 use pgmem_ir::{Expr, Leaf, Query, Statement};
 use pgmem_storage::Txn;
@@ -99,9 +99,9 @@ impl<R: Rewriter> Visitor<'_, R> {
         });
     }
 
-    fn query(&self, q: &mut Query, search_path: &[String]) {
+    fn query(&self, q: &mut Query, context: &QueryContext) {
         let top = Level::new(Scope::default());
-        self.apply(q, |b, q| with_search_path(search_path, || b.bind_query(q, &Ctx::new(&top)).map(|_| ())));
+        self.apply(q, |b, q| context.enter(|| b.bind_query(q, &Ctx::new(&top)).map(|_| ())));
     }
 
     fn table(&self, table: &TableDef) -> TableDef {
@@ -128,8 +128,7 @@ impl<R: Rewriter> Visitor<'_, R> {
             i.exprs.iter_mut().chain(&mut i.predicate).for_each(|e| self.over_table(e, table, None));
         }
         if let Some(mv) = &mut def.matview {
-            let path = mv.search_path.clone();
-            self.query(&mut mv.query, &path);
+            self.query(&mut mv.query, &mv.context);
         }
         def
     }
@@ -199,7 +198,7 @@ pub(crate) fn changes_of<R: Rewriter>(defs: &Catalog, catalog: &Catalog, rewrite
     }
     for v in defs.views() {
         let mut def = (**v).clone();
-        r.query(&mut def.query, &v.search_path);
+        r.query(&mut def.query, &v.context);
         if def != **v {
             out.push(Change::View(Arc::clone(v), def));
         }

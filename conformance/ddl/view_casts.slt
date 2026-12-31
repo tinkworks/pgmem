@@ -1,0 +1,220 @@
+# A view keeps the conversions its casts had when it was made, whatever CREATE CAST and DROP CAST do since (#773).
+
+statement ok
+CREATE TYPE mood AS ENUM ('low', 'high')
+
+statement ok
+CREATE FUNCTION to_mood(text) RETURNS mood LANGUAGE sql IMMUTABLE AS $$ SELECT 'high'::mood $$
+
+statement ok
+CREATE FUNCTION in_body(text) RETURNS mood LANGUAGE sql AS $$ SELECT $1::mood $$
+
+statement ok
+CREATE DOMAIN word AS text
+
+statement ok
+CREATE TABLE t (x text, y text, m mood)
+
+statement ok
+INSERT INTO t VALUES ('lo', 'w', 'low')
+
+statement ok
+CREATE VIEW v AS SELECT 'low'::text::mood AS c, (x || y)::mood AS m, (x || y)::mood::text || '!' AS s, ARRAY[x || y]::mood[] AS a FROM t
+
+statement ok
+CREATE VIEW calls AS SELECT in_body(x || y) AS b, in_body('low') AS c FROM t
+
+statement ok
+CREATE VIEW words AS SELECT (x || y)::word AS w FROM t
+
+statement ok
+CREATE VIEW checked AS SELECT x, m FROM t WHERE (x || 'w')::mood = 'low' WITH CHECK OPTION
+
+statement ok
+CREATE MATERIALIZED VIEW mv AS SELECT 'low'::text::mood AS c, (x || y)::mood AS m, (x || y)::mood::text || '!' AS s, ARRAY[x || y]::mood[] AS a FROM t
+
+statement ok
+CREATE CAST (text AS mood) WITH FUNCTION to_mood(text) AS ASSIGNMENT
+
+query
+SELECT * FROM v
+----
+c:mood | m:mood | s:text | a:_mood
+low | low | low! | {low}
+
+# A body in a string is analyzed when it runs.
+query
+SELECT * FROM calls
+----
+b:mood | c:mood
+high | high
+
+# So is a subquery around the view.
+query
+SELECT m, 'low'::text::mood AS now FROM (SELECT * FROM v) s
+----
+m:mood | now:mood
+low | high
+
+statement ok
+REFRESH MATERIALIZED VIEW mv
+
+query
+SELECT * FROM mv
+----
+c:mood | m:mood | s:text | a:_mood
+low | low | low! | {low}
+
+# A constraint of a domain has the casts of its own time.
+statement ok
+ALTER DOMAIN word ADD CHECK (VALUE::mood = 'high')
+
+query
+SELECT * FROM words
+----
+w:text
+low
+
+statement ok
+DROP VIEW words
+
+statement ok
+DROP DOMAIN word
+
+query
+SELECT x FROM checked
+----
+x:text
+lo
+
+statement ok
+UPDATE checked SET x = 'lo'
+
+statement ok
+INSERT INTO checked VALUES ('lo', 'high')
+
+statement ok
+MERGE INTO checked USING (VALUES ('lo')) n(x) ON checked.x = n.x WHEN MATCHED THEN UPDATE SET m = 'low'
+
+query
+SELECT * FROM t
+----
+x:text | y:text | m:mood
+lo | w | low
+lo | NULL | low
+
+statement ok
+DELETE FROM checked WHERE m = 'low'
+
+query
+SELECT count(*) FROM t
+----
+count:int8
+0
+
+statement ok
+INSERT INTO t VALUES ('lo', 'w', 'low')
+
+statement ok
+CREATE VIEW after AS SELECT 'low'::text::mood AS c, (x || y)::mood AS m, (x || y)::mood::text || '!' AS s, ARRAY[x || y]::mood[] AS a FROM t
+
+query
+SELECT * FROM after
+----
+c:mood | m:mood | s:text | a:_mood
+high | high | high! | {high}
+
+# A conversion that calls a function takes other parentheses than one through text.
+query
+SELECT pg_get_viewdef('v'::regclass, true)
+----
+pg_get_viewdef:text
+ SELECT 'low'::text::mood AS c,\n    (x || y)::mood AS m,\n    (((x || y)::mood)::text) || '!'::text AS s,\n    ARRAY[(x || y)::mood] AS a\n   FROM t;
+
+query
+SELECT pg_get_viewdef('after'::regclass, true)
+----
+pg_get_viewdef:text
+ SELECT 'low'::text::mood AS c,\n    (x || y)::mood AS m,\n    (x || y)::mood::text || '!'::text AS s,\n    ARRAY[(x || y)::mood] AS a\n   FROM t;
+
+query
+SELECT ev_class::regclass, refobjid::regprocedure FROM pg_depend d JOIN pg_rewrite r ON r.oid = d.objid WHERE refobjid = 'to_mood'::regproc
+----
+ev_class:regclass | refobjid:regprocedure
+after | to_mood(text)
+
+statement ok
+DROP CAST (text AS mood)
+
+query
+SELECT * FROM v
+----
+c:mood | m:mood | s:text | a:_mood
+low | low | low! | {low}
+
+query
+SELECT * FROM after
+----
+c:mood | m:mood | s:text | a:_mood
+high | high | high! | {high}
+
+statement error 2BP01 cannot drop function to_mood(text) because other objects depend on it
+DROP FUNCTION to_mood(text)
+
+statement ok
+CREATE CAST (text AS mood) WITH INOUT AS IMPLICIT
+
+query
+SELECT * FROM after
+----
+c:mood | m:mood | s:text | a:_mood
+high | high | high! | {high}
+
+query
+SELECT pg_get_viewdef('after'::regclass, true)
+----
+pg_get_viewdef:text
+ SELECT 'low'::text::mood AS c,\n    (x || y)::mood AS m,\n    (x || y)::mood::text || '!'::text AS s,\n    ARRAY[(x || y)::mood] AS a\n   FROM t;
+
+# A replaced view has the casts of now.
+statement ok
+CREATE OR REPLACE VIEW after AS SELECT 'low'::text::mood AS c, (x || y)::mood AS m, (x || y)::mood::text || '!' AS s, ARRAY[x || y]::mood[] AS a FROM t
+
+query
+SELECT * FROM after
+----
+c:mood | m:mood | s:text | a:_mood
+low | low | low! | {low}
+
+query
+SELECT ev_class::regclass FROM pg_depend d JOIN pg_rewrite r ON r.oid = d.objid WHERE refobjid = 'to_mood'::regproc
+----
+ev_class:regclass
+
+# The default of a function's argument is the function's, not the view's: it has the casts of its own time.
+statement ok
+DROP CAST (text AS mood)
+
+statement ok
+CREATE FUNCTION g(m mood DEFAULT 'low') RETURNS mood LANGUAGE sql AS $$ SELECT m $$
+
+statement ok
+CREATE VIEW defaults AS SELECT g() AS m, f AS n, 'low'::text::mood AS own FROM g() f
+
+query
+SELECT * FROM defaults
+----
+m:mood | n:mood | own:mood
+low | low | low
+
+statement ok
+CREATE CAST (text AS mood) WITH FUNCTION to_mood(text) AS ASSIGNMENT
+
+statement ok
+CREATE OR REPLACE FUNCTION g(m mood DEFAULT 'low'::text::mood) RETURNS mood LANGUAGE sql AS $$ SELECT m $$
+
+query
+SELECT * FROM defaults
+----
+m:mood | n:mood | own:mood
+high | high | low

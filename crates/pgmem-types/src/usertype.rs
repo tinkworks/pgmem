@@ -56,6 +56,22 @@ pub enum UserKind {
     Multirange { subtype: Type, range: u32 },
 }
 
+/// A user-defined cast (`pg_cast` rows with a user OID).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CastDef {
+    pub oid: u32,
+    pub source: Type,
+    pub target: Type,
+    /// The conversion function, None for binary-coercible and I/O-conversion casts.
+    pub function: Option<u32>,
+    /// `castcontext`: `i`, `a` or `e`.
+    pub context: char,
+    /// `castmethod`: `f` (function), `b` (binary) or `i` (I/O conversion).
+    pub method: char,
+    /// The number of arguments of the conversion function (1 to 3).
+    pub function_args: usize,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct UserType {
     pub oid: u32,

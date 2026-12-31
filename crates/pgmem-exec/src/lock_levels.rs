@@ -67,7 +67,7 @@ fn lock_target(catalog: &Catalog, name: &ir::ObjectName, only: bool, out: &mut V
         Relation::View(v) => {
             out.push((v.oid, v.name.clone()));
             if depth < 32 {
-                for base in pgmem_types::context::with_search_path(&v.search_path, || crate::views::referenced_relations(&v.query)) {
+                for base in v.context.enter(|| crate::views::referenced_relations(&v.query)) {
                     if catalog.find_relation(&base).ok().flatten().is_some() {
                         lock_target(catalog, &base, false, out, depth + 1)?;
                     }
@@ -656,7 +656,7 @@ impl Locks<'_> {
             }
         }
         for v in catalog.views() {
-            if goes(views::functions_of_query(catalog, &v.query, &v.search_path, &v.constants)) {
+            if goes(views::functions_of_query(catalog, &v.query, &v.context, &v.constants)) {
                 self.out.push((v.oid, ACCESS_EXCLUSIVE));
             }
         }
