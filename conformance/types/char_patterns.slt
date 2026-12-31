@@ -1,0 +1,105 @@
+# LIKE and the regex operators on char(n) see its padding (bpcharlike, bpcharregexeq, ...).
+
+query
+SELECT 'x'::char(4) LIKE 'x', 'x'::char(4) LIKE 'x   ', 'x'::char(4) NOT LIKE 'x', 'x'::char(4) LIKE 'x%', 'x'::char(4) LIKE 'x___'
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+f | t | t | t | t
+
+query
+SELECT 'X'::char(4) ILIKE 'x', 'X'::char(4) ILIKE 'x   ', 'X'::char(4) NOT ILIKE 'x'
+----
+?column?:bool | ?column?:bool | ?column?:bool
+f | t | t
+
+query
+SELECT 'x'::char(4) LIKE 'x' ESCAPE '!', 'x'::char(4) LIKE 'x   ' ESCAPE '!'
+----
+?column?:bool | ?column?:bool
+f | t
+
+query
+SELECT 'x'::char(4) SIMILAR TO 'x', 'x'::char(4) SIMILAR TO 'x +', 'x'::char(4) NOT SIMILAR TO 'x'
+----
+?column?:bool | ?column?:bool | ?column?:bool
+f | t | t
+
+query
+SELECT 'x'::char(4) ~ '^x$', 'X'::char(4) ~* '^x +$', 'x'::char(4) !~ '^x$', 'X'::char(4) !~* '^x$'
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+f | t | t | t
+
+query
+SELECT 'x'::char(4) OPERATOR(pg_catalog.~~) 'x', 'x'::char(4) OPERATOR(pg_catalog.!~~) 'x'
+----
+?column?:bool | ?column?:bool
+f | t
+
+# LIKE ANY and ALL
+query
+SELECT 'x'::char(4) LIKE ANY (ARRAY['x', 'y']), 'x'::char(4) NOT LIKE ALL (ARRAY['x']), 'X'::char(4) ILIKE ANY (ARRAY['x   ']), 'x'::char(4) ~ ANY (ARRAY['^x$'])
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+f | t | t | f
+
+query
+SELECT 'x'::char(4) ~~ ANY (SELECT 'x'), 'x'::char(4) ~~ ANY (SELECT 'x   ')
+----
+?column?:bool | ?column?:bool
+f | t
+
+# The pattern is text, so a char(n) one loses its padding, and so does a value cast to text
+query
+SELECT 'x' LIKE 'x'::char(4), 'x'::char(4) LIKE 'x'::char(4), 'x'::char(4)::text LIKE 'x', 'x'::char(4)::varchar LIKE 'x'
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+t | f | t | t
+
+# ^@ has no form for char(n)
+query
+SELECT 'x'::char(4) ^@ 'x ', 'x'::char(4) ^@ 'x'
+----
+?column?:bool | ?column?:bool
+f | t
+
+# Columns, and a domain over char(n)
+statement ok
+CREATE DOMAIN char4 AS char(4)
+
+statement ok
+CREATE TABLE char_patterns (c char(4), d char4)
+
+statement ok
+INSERT INTO char_patterns VALUES ('x', 'x'), ('abcd', 'abcd'), (NULL, NULL)
+
+query
+SELECT c, c LIKE 'x', c LIKE 'x   ', c LIKE 'abcd', d LIKE 'x', d LIKE 'x   ', d ILIKE ANY (ARRAY['X']), d ~ '^x$' FROM char_patterns ORDER BY c
+----
+c:bpchar | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+abcd | f | f | t | f | f | f | f
+x    | f | t | f | f | t | f | f
+NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL
+
+query
+SELECT c FROM char_patterns WHERE c NOT LIKE 'x' ORDER BY c
+----
+c:bpchar
+abcd
+x   
+
+statement ok
+CREATE TABLE char_checks (c char(4) CHECK (c LIKE 'x'))
+
+statement error 23514 new row for relation "char_checks" violates check constraint "char_checks_c_check"
+INSERT INTO char_checks VALUES ('x')
+
+# Next to citext, the operator of char(n) is chosen: it minds the case
+statement ok
+CREATE EXTENSION citext
+
+query
+SELECT 'X'::char(4) ~ '^X +$'::citext, 'X'::char(4) ~ '^x +$'::citext, 'X'::char(4) LIKE 'x   '::citext, 'X'::char(4) LIKE ANY (ARRAY['x   '::citext])
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+t | f | f | f

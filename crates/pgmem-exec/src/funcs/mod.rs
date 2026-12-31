@@ -649,8 +649,8 @@ fn resolve_base_binary(op: &str, l: &Type, r: &Type) -> SqlResult<Resolved> {
         }
         return Err(no_operator(op, Some(l), r));
     }
-    // citext's pattern operators are case-insensitive.
-    if *l == Type::CiText || *r == Type::CiText {
+    // citext's pattern operators are case-insensitive. Next to a `bpchar`, its own `bpchar ~~ text` is chosen.
+    if *l == Type::CiText || *r == Type::CiText && l.base() != Type::Bpchar {
         let ci = match op {
             "~~" => Some("~~*"),
             "!~~" => Some("!~~*"),
@@ -695,7 +695,11 @@ fn resolve_base_binary(op: &str, l: &Type, r: &Type) -> SqlResult<Resolved> {
     if let Some(r) = array::resolve_operator(op, l, r)? {
         return Ok(r);
     }
-    if let Some(r) = string::resolve_operator(op, l, r)? {
+    if let Some(mut r) = string::resolve_operator(op, l, r)? {
+        // `^@` has no `bpchar` form.
+        if op != "^@" {
+            r.args[0] = string::matched_type(&declared_l);
+        }
         return Ok(r);
     }
     match op {

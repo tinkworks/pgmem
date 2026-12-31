@@ -1799,7 +1799,7 @@ impl Binder<'_> {
             return Err(super::at_part(funcs::no_operator(opname, Some(&et), right), "operator", node));
         }
         let mut args = vec![
-            coerce(self, e, &et, &Type::Text, CoercionContext::Implicit)?,
+            coerce(self, e, &et, &funcs::string::matched_type(&et), CoercionContext::Implicit)?,
             coerce(self, p, &pt, &Type::Text, CoercionContext::Implicit)?,
         ];
         if let Some((x, xt)) = escape {
