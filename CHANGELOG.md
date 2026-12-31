@@ -14,6 +14,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- `INSERT ... ON CONFLICT DO UPDATE` that changes the partition key so that the row belongs in another partition fails with `0A000`, `invalid ON UPDATE specification` (#779), as in PostgreSQL. It stored the row in the partition of the old one, where partition pruning could miss it.
 - `UPDATE ONLY` and `DELETE FROM ONLY` on a partitioned table change no rows (#778), as in PostgreSQL: the table itself stores none. They changed the rows of its partitions.
 - `array_position` and `array_positions` on an `int2vector` or `oidvector`, such as `pg_index.indkey`, count from 0 (#777), as in PostgreSQL. They counted from 1. The third argument of `array_position` counts the same way.
 - `CALL` of a procedure in SQL converts its `OUT` and `INOUT` arguments with the casts made by `CREATE CAST` (#772), as in PostgreSQL. It used the builtin conversion, which gave another value without an error, or failed with `42846`.
