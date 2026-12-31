@@ -1426,11 +1426,12 @@ impl Binder<'_> {
                     for ((e, t), target) in std::mem::take(&mut bound).into_iter().zip(targets) {
                         args.push(super::coerce(self, e, &t, &target, CoercionContext::Explicit)?);
                     }
+                    let json_defaults = self.bind_json_table_defaults(defaults, &fields)?;
                     let desc = pgmem_types::usertype::bless(fields.clone());
                     args.push(Expr::Const(Value::Record(desc, Vec::new())));
                     let (mut rel, scope) = self.record_scan_result(kind, name, fields, args, alias, ordinality)?;
-                    if let Rel::FuncScan { json_defaults, .. } = &mut rel {
-                        *json_defaults = crate::funcs::sqljson::mark_domains(defaults.into_iter().map(|(e, _)| e).collect())?;
+                    if let Rel::FuncScan { json_defaults: held, .. } = &mut rel {
+                        *held = json_defaults;
                     }
                     return Ok((rel, scope));
                 }
@@ -1447,6 +1448,22 @@ impl Binder<'_> {
             scope.cols.iter_mut().zip(numbers).for_each(|(c, id)| c.attribute = Some((ty, id)));
         }
         Ok((rel, scope))
+    }
+
+    /// The `DEFAULT` expressions of a `JSON_TABLE`'s columns, `fields`, converted to the type of theirs: pairs, from
+    /// the groups of three arguments that the parser wrote (position, ON EMPTY's, ON ERROR's).
+    fn bind_json_table_defaults(&self, args: Vec<(Expr, Type)>, fields: &[pgmem_types::usertype::Field]) -> SqlResult<Vec<Expr>> {
+        let mut out = Vec::new();
+        let mut args = args.into_iter();
+        while let Some((position, _)) = args.next() {
+            let Expr::Const(position) = position else { return Err(SqlError::internal("a JSON_TABLE's DEFAULT without its column")) };
+            let field = position.as_i64().and_then(|i| usize::try_from(i).ok()).and_then(|i| fields.get(i));
+            let field = field.ok_or_else(|| SqlError::internal("a JSON_TABLE's DEFAULT without its column"))?;
+            for (e, t) in args.by_ref().take(2) {
+                out.push(super::expr::coerce_json_default(self, e, &t, &field.ty, field.typmod)?);
+            }
+        }
+        crate::funcs::sqljson::mark_domains(out)
     }
 
     fn record_scan_result(

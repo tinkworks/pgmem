@@ -514,9 +514,10 @@ impl Call {
     }
 
     /// `JSON_TABLE(...) alias`: an internal table function with the columns as a column
-    /// definition list and their paths and behaviours as a JSON spec. The `DEFAULT` expressions follow the
-    /// other arguments, cast to their column's type: a pair (ON EMPTY's, ON ERROR's) for each column that has
-    /// one, whose spec holds the pair's number (`d`).
+    /// definition list and their paths and behaviours as a JSON spec. For each column that has a `DEFAULT`,
+    /// three arguments follow the others: the column's position in the list, ON EMPTY's expression and ON
+    /// ERROR's (`NULL` for a clause without one). The column's spec holds the number of this group (`d`). The
+    /// binder converts the expressions to the column's type.
     fn json_table(&self, alias: &str) -> Option<String> {
         fn flat(cols: &[Column], defs: &mut Vec<String>, spec: &mut String, defaults: &mut Vec<String>) {
             spec.push('[');
@@ -548,9 +549,8 @@ impl Call {
                         ));
                         if on_empty.default.is_some() || on_error.default.is_some() {
                             spec.push_str(&format!(",\"d\":{}", defaults.len()));
-                            let cast =
-                                |b: &Behavior| b.default.as_ref().map_or_else(|| "NULL".to_owned(), |e| format!("CAST(({e}) AS {ty})"));
-                            defaults.push(format!("{}, {}", cast(on_empty), cast(on_error)));
+                            let expr = |b: &Behavior| b.default.as_ref().map_or_else(|| "NULL".to_owned(), |e| format!("({e})"));
+                            defaults.push(format!("{}, {}, {}", defs.len() - 1, expr(on_empty), expr(on_error)));
                         }
                         spec.push('}');
                     }
@@ -567,7 +567,7 @@ impl Call {
         let mut spec = String::new();
         let mut defaults = Vec::new();
         flat(&self.columns, &mut defs, &mut spec, &mut defaults);
-        let defaults: String = defaults.iter().map(|pair| format!(", {pair}")).collect();
+        let defaults: String = defaults.iter().map(|group| format!(", {group}")).collect();
         Some(format!(
             "__pgmem_json_table(({}), ({}), {}, {}, {}{defaults}) AS {alias}({})",
             self.context,
@@ -631,13 +631,13 @@ mod tests {
         };
         for (clause, codes, args) in [
             ("NULL ON EMPTY", r#""e":0,"r":null}"#, "-1)"),
-            ("DEFAULT NULL ON EMPTY", r#""e":2,"r":null,"d":0}"#, "-1, CAST((NULL) AS int), NULL)"),
-            ("DEFAULT 'null' ON ERROR", r#""e":null,"r":2,"d":0}"#, "-1, NULL, CAST(('null') AS int))"),
-            ("DEFAULT 5 ON EMPTY DEFAULT 1+5 ON ERROR", r#""e":2,"r":2,"d":0}"#, "-1, CAST((5) AS int), CAST((1+5) AS int))"),
+            ("DEFAULT NULL ON EMPTY", r#""e":2,"r":null,"d":0}"#, "-1, 0, (NULL), NULL)"),
+            ("DEFAULT 'null' ON ERROR", r#""e":null,"r":2,"d":0}"#, "-1, 0, NULL, ('null'))"),
+            ("DEFAULT 5 ON EMPTY DEFAULT 1+5 ON ERROR", r#""e":2,"r":2,"d":0}"#, "-1, 0, (5), (1+5))"),
             (
                 "ERROR ON ERROR, NESTED PATH '$.n' COLUMNS (b text DEFAULT 'x' ON EMPTY), c int DEFAULT 7 ON ERROR",
                 r#""e":null,"r":2,"d":1}"#,
-                "-1, CAST(('x') AS text), NULL, NULL, CAST((7) AS int))",
+                "-1, 1, ('x'), NULL, 2, NULL, (7))",
             ),
         ] {
             let out = spec(clause);

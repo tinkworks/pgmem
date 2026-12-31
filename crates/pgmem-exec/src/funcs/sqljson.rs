@@ -395,96 +395,124 @@ pub fn json_table_with_defaults(a: &[Value], defaults: &[Expr], ctx: &EvalCtx) -
     };
     let J::Array(cols) = spec else { return Ok(Vec::new()) };
     let mut out = Vec::new();
-    for (i, item) in rows.iter().enumerate() {
-        for row in table_rows(item, &cols, &fields, defaults, 0, i + 1, ctx)? {
-            out.push(row);
-        }
+    for (i, item) in rows.into_iter().enumerate() {
+        table_rows(&mut vec![Level::new(item, &cols, 0, i + 1)?], &fields, defaults, &mut out, ctx)?;
     }
     Ok(out)
 }
 
-/// The rows one item produces: its column values, crossed with each NESTED path's rows
-/// (a nested path with no rows still yields the parent with NULLs).
-fn table_rows(
-    item: &J,
-    cols: &[J],
-    fields: &[pgmem_types::usertype::Field],
-    defaults: &[Expr],
+/// An item of the row path or of a NESTED path, with the columns that read it.
+struct Level<'a> {
+    item: Value,
+    cols: &'a [J],
+    /// The position of the first of `cols` among all columns.
     start: usize,
     ord: usize,
-    ctx: &EvalCtx,
-) -> SqlResult<Vec<Row>> {
-    let width = count_fields(cols);
-    let mut base: Row = vec![Value::Null; width];
-    let mut nested: Vec<(usize, Vec<Row>)> = Vec::new();
-    let mut pos = 0;
-    for col in cols {
-        let kind = col.get("k").and_then(J::as_str).unwrap_or("value");
-        match kind {
-            "nested" => {
-                let inner = col.get("c").and_then(J::as_array).cloned().unwrap_or_default();
-                let n = count_fields(&inner);
-                let path = col.get("p").and_then(J::as_str).unwrap_or("$");
-                let doc = Value::Jsonb(Jsonb::from_value(item.clone())?);
-                let items = super::json::run_path(&doc, &Value::Text(path.to_owned()), None, true, true)?.unwrap_or_default();
-                let mut rows = Vec::new();
-                for (j, sub) in items.iter().enumerate() {
-                    rows.extend(table_rows(sub, &inner, fields, defaults, start + pos, j + 1, ctx)?);
+    /// By position in `cols`, the values that every row of the item shares.
+    shared: Vec<Option<Value>>,
+}
+
+impl<'a> Level<'a> {
+    fn new(item: J, cols: &'a [J], start: usize, ord: usize) -> SqlResult<Level<'a>> {
+        Ok(Level { item: Value::Jsonb(Jsonb::from_value(item)?), cols, start, ord, shared: vec![None; cols.len()] })
+    }
+
+    /// Sets the values of its own columns in `row`. A `DEFAULT` is evaluated for each row (`JsonTableGetValue`).
+    fn fill(&mut self, row: &mut Row, fields: &[pgmem_types::usertype::Field], defaults: &[Expr], ctx: &EvalCtx) -> SqlResult<()> {
+        let mut pos = self.start;
+        for (col, shared) in self.cols.iter().zip(&mut self.shared) {
+            let kind = col.get("k").and_then(J::as_str).unwrap_or("value");
+            if kind == "nested" {
+                pos += count_fields(nested_columns(col));
+                continue;
+            }
+            row[pos] = match (&*shared, kind) {
+                (Some(v), _) => v.clone(),
+                (None, "ord") => Value::Int4(i32::try_from(self.ord).unwrap_or(i32::MAX)),
+                (None, _) => {
+                    let pair = default_pair(col, defaults);
+                    let v = column_value(&self.item, col, kind, &fields[pos], pair, ctx)?;
+                    if pair.iter().all(|e| matches!(e, Expr::Const(_))) {
+                        *shared = Some(v.clone());
+                    }
+                    v
                 }
-                nested.push((pos, rows));
-                pos += n;
-            }
-            "ord" => {
-                base[pos] = Value::Int4(i32::try_from(ord).unwrap_or(i32::MAX));
-                pos += 1;
-            }
-            _ => {
-                let f = &fields[start + pos];
-                base[pos] = column_value(item, col, kind, &f.ty, f.typmod, defaults, ctx)?;
-                pos += 1;
-            }
+            };
+            pos += 1;
         }
+        Ok(())
     }
-    if nested.is_empty() {
-        return Ok(vec![base]);
-    }
-    // Sibling NESTED paths are unioned: each nested row fills its own columns only.
-    let mut out = Vec::new();
-    let mut any = false;
-    for (at, rows) in &nested {
-        for r in rows {
-            any = true;
-            let mut row = base.clone();
-            for (k, v) in r.iter().enumerate() {
-                row[at + k] = v.clone();
-            }
-            out.push(row);
+}
+
+/// Appends the rows of the innermost of `levels`: one for each row of its NESTED paths, which are unioned (a row
+/// fills the columns of one of them), or a single one when they have none. As in PostgreSQL, the
+/// columns of the outer levels are read first, wherever they are written.
+fn table_rows(
+    levels: &mut Vec<Level>,
+    fields: &[pgmem_types::usertype::Field],
+    defaults: &[Expr],
+    out: &mut Vec<Row>,
+    ctx: &EvalCtx,
+) -> SqlResult<()> {
+    let Some(Level { cols, start, .. }) = levels.last() else { return Ok(()) };
+    let (cols, mut pos) = (*cols, *start);
+    let before = out.len();
+    for col in cols {
+        if col.get("k").and_then(J::as_str) != Some("nested") {
+            pos += 1;
+            continue;
         }
+        let inner = nested_columns(col);
+        let path = Value::Text(col.get("p").and_then(J::as_str).unwrap_or("$").to_owned());
+        let items = match levels.last() {
+            Some(level) => super::json::run_path(&level.item, &path, None, true, true)?.unwrap_or_default(),
+            None => Vec::new(),
+        };
+        for (i, item) in items.into_iter().enumerate() {
+            levels.push(Level::new(item, inner, pos, i + 1)?);
+            table_rows(levels, fields, defaults, out, ctx)?;
+            levels.pop();
+        }
+        pos += count_fields(inner);
     }
-    if !any {
-        out.push(base);
+    if out.len() == before {
+        let mut row: Row = vec![Value::Null; fields.len()];
+        for level in levels {
+            level.fill(&mut row, fields, defaults, ctx)?;
+        }
+        out.push(row);
     }
-    Ok(out)
+    Ok(())
+}
+
+/// The columns of a NESTED path.
+fn nested_columns(col: &J) -> &[J] {
+    col.get("c").and_then(J::as_array).map_or(&[], Vec::as_slice)
+}
+
+/// The `DEFAULT` expressions of `col`, ON EMPTY's and ON ERROR's; none when it has no `DEFAULT`.
+fn default_pair<'a>(col: &J, defaults: &'a [Expr]) -> &'a [Expr] {
+    let pair = col.get("d").and_then(J::as_i64).and_then(|d| usize::try_from(d).ok());
+    pair.and_then(|d| defaults.chunks(2).nth(d)).unwrap_or(&[])
 }
 
 fn count_fields(cols: &[J]) -> usize {
     cols.iter()
         .map(|c| match c.get("k").and_then(J::as_str) {
-            Some("nested") => count_fields(c.get("c").and_then(J::as_array).map_or(&[][..], Vec::as_slice)),
+            Some("nested") => count_fields(nested_columns(c)),
             _ => 1,
         })
         .sum()
 }
 
-fn column_value(item: &J, col: &J, kind: &str, ty: &Type, typmod: i32, defaults: &[Expr], ctx: &EvalCtx) -> SqlResult<Value> {
+fn column_value(item: &Value, col: &J, kind: &str, field: &pgmem_types::usertype::Field, pair: &[Expr], ctx: &EvalCtx) -> SqlResult<Value> {
     let path = col.get("p").and_then(J::as_str).unwrap_or("$");
-    let doc = Value::Jsonb(Jsonb::from_value(item.clone())?);
+    let doc = item.clone();
     let pathv = Value::Text(path.to_owned());
     let code = |k: &str, default: i64| col.get(k).and_then(J::as_i64).unwrap_or(default);
-    let oid = Value::Oid(ty.oid());
-    let typmod = Value::Int4(typmod);
-    let pair = col.get("d").and_then(J::as_i64).and_then(|d| usize::try_from(d).ok()).and_then(|d| defaults.chunks(2).nth(d));
-    let default = |i: usize| pair.and_then(|p| p.get(i)).map(|expr| DefaultExpr { expr, row: &[] });
+    let oid = Value::Oid(field.ty.oid());
+    let typmod = Value::Int4(field.typmod);
+    let default = |i: usize| pair.get(i).map(|expr| DefaultExpr { expr, row: &[] });
     let defaults = [default(0), default(1)];
     match kind {
         "exists" => json_exists(
