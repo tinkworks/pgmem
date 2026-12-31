@@ -1,0 +1,71 @@
+# The zone of AT TIME ZONE is a string or an interval (#788).
+
+statement ok
+CREATE TABLE t (n int, ts timestamptz)
+
+statement ok
+INSERT INTO t VALUES (1, '2020-01-01 00:00:00+00')
+
+statement ok
+CREATE DOMAIN zt AS text
+
+statement ok
+CREATE DOMAIN zn AS int
+
+statement ok
+CREATE TYPE ze AS ENUM ('UTC')
+
+query
+SELECT ts AT TIME ZONE 'UTC', ts AT TIME ZONE 'UTC'::name, ts AT TIME ZONE 'UTC'::varchar, ts AT TIME ZONE 'UTC'::char(3), ts AT TIME ZONE 'UTC'::zt FROM t
+----
+timezone:timestamp | timezone:timestamp | timezone:timestamp | timezone:timestamp | timezone:timestamp
+2020-01-01 00:00:00 | 2020-01-01 00:00:00 | 2020-01-01 00:00:00 | 2020-01-01 00:00:00 | 2020-01-01 00:00:00
+
+query
+SELECT ts AT TIME ZONE interval '1 h', ts AT TIME ZONE time '01:00', ts AT TIME ZONE NULL FROM t
+----
+timezone:timestamp | timezone:timestamp | timezone:timestamp
+2020-01-01 01:00:00 | 2020-01-01 01:00:00 | NULL
+
+statement error 42883 function pg_catalog.timezone(integer, timestamp with time zone) does not exist
+SELECT ts AT TIME ZONE 1 FROM t
+
+statement error 42883 function pg_catalog.timezone(integer, timestamp with time zone) does not exist
+SELECT ts AT TIME ZONE n FROM t
+
+statement error 42883 function pg_catalog.timezone(boolean, timestamp with time zone) does not exist
+SELECT ts AT TIME ZONE true FROM t
+
+statement error 42883 function pg_catalog.timezone(numeric, timestamp with time zone) does not exist
+SELECT ts AT TIME ZONE 1.5 FROM t
+
+statement error 42883 function pg_catalog.timezone(timestamp with time zone, timestamp with time zone) does not exist
+SELECT ts AT TIME ZONE ts FROM t
+
+statement error 42883 function pg_catalog.timezone(zn, timestamp with time zone) does not exist
+SELECT ts AT TIME ZONE 1::zn FROM t
+
+statement error 42883 function pg_catalog.timezone(ze, timestamp with time zone) does not exist
+SELECT ts AT TIME ZONE 'UTC'::ze FROM t
+
+statement error 42883 function pg_catalog.timezone(text[], timestamp with time zone) does not exist
+SELECT ts AT TIME ZONE ARRAY['UTC'] FROM t
+
+statement error 42883 function pg_catalog.timezone(integer, date) does not exist
+SELECT ts::date AT TIME ZONE 1 FROM t
+
+statement error 42883 function pg_catalog.timezone(integer, time without time zone) does not exist
+SELECT ts::time AT TIME ZONE 1 FROM t
+
+statement error 42883 function pg_catalog.timezone(integer, unknown) does not exist
+SELECT '2020-01-01' AT TIME ZONE 1
+
+statement error 42883 function pg_catalog.timezone(unknown, integer) does not exist
+SELECT n AT TIME ZONE 'UTC' FROM t
+
+statement error 42883 function timezone(integer, timestamp with time zone) does not exist
+SELECT timezone(1, ts) FROM t
+
+statement error 42883 function timezone(integer, unknown) does not exist
+SELECT timezone(1, 'x')
+

@@ -545,10 +545,15 @@ impl Analyzer<'_> {
                 Node::Param { n: *n, ty }
             }
             ir::Expr::TypedString { ty, value } => typed_string(self.catalog, ty, value),
-            ir::Expr::Unary { op, expr } => self.unary(*op, expr),
+            ir::Expr::Unary { op, expr } => self.unary(op, expr),
             ir::Expr::Binary { op, left, right } => {
                 let (l, r) = (self.expr(left), self.expr(right));
-                make_op(op, l, r)
+                // `citext OPERATOR(pg_catalog.=) text` compares the text it converts to.
+                let own = op.qualifier.last().is_some_and(|s| s == pgmem_catalog::PG_CATALOG);
+                match crate::bind::operator::builtin_operands(op, &l.ty(), &r.ty()).filter(|_| own) {
+                    Some((lt, rt)) => make_op(op, implicit(l, &lt), implicit(r, &rt)),
+                    None => make_op(op, l, r),
+                }
             }
             ir::Expr::And(..) | ir::Expr::Or(..) => self.bool_expr(e),
             ir::Expr::Not(inner) => Node::Not(Box::new(self.boolean(inner))),
@@ -713,7 +718,7 @@ impl Analyzer<'_> {
             ir::Expr::AtTimeZone { expr, zone } => {
                 let ts = self.expr(expr);
                 let z = self.expr(zone);
-                let zt = if z.ty().base() == Type::Interval { Type::Interval } else { Type::Text };
+                let zt = if matches!(z.ty().base(), Type::Interval | Type::Time) { Type::Interval } else { Type::Text };
                 let (src, ret) = match ts.ty().base() {
                     Type::Timestamp => (Type::Timestamp, Type::Timestamptz),
                     Type::Time => (Type::Time, Type::TimeTz),
@@ -797,16 +802,8 @@ impl Analyzer<'_> {
         self.levels.iter().rev().find_map(|l| l.rtes.iter().find(|r| r.qualifier == name))
     }
 
-    fn unary(&mut self, op: ir::UnaryOp, expr: &ir::Expr) -> Node {
-        let name = match op {
-            ir::UnaryOp::Minus => "-",
-            ir::UnaryOp::Plus => "+",
-            ir::UnaryOp::BitNot => "~",
-            ir::UnaryOp::SquareRoot => "|/",
-            ir::UnaryOp::CubeRoot => "||/",
-            ir::UnaryOp::QueryNot => "!!",
-            ir::UnaryOp::Abs => "@",
-        };
+    fn unary(&mut self, op: &ir::UnaryOp, expr: &ir::Expr) -> Node {
+        let name = op.name();
         let arg = self.expr(expr);
         let (at, ret) = pg::resolve_unary(name, &arg.ty());
         Node::Op { op: name.to_owned(), left: None, right: Box::new(implicit(arg, &at)), ty: ret }

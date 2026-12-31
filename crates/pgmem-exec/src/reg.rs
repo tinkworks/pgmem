@@ -82,25 +82,28 @@ pub(crate) fn takes(to: &Type, from: &Type) -> bool {
     crate::cast::cast_context(from, to) == Some(crate::cast::CoercionContext::Implicit)
 }
 
-/// The operator and operand types in `integer + text` or `- text`, as errors write them. A domain of
+/// The schema, operator and operand types in `integer + text`, `- text` or `integer pg_catalog.+ text`, as errors
+/// write them. A domain of
 /// `catalog` counts as its base type.
-pub(crate) fn written_operator<'t>(catalog: &Catalog, text: &'t str) -> Option<(&'t str, Option<Type>, Type)> {
+pub(crate) fn written_operator<'t>(catalog: &Catalog, text: &'t str) -> Option<WrittenOperator<'t>> {
     let is_operator = |w: &&str| !w.is_empty() && w.chars().all(|c| "+-*/<>=~!@#%^&|`?".contains(c));
-    let op = text.split(' ').find(is_operator)?;
+    let parts = |w: &'t str| w.rsplit_once('.').map_or((None, w), |(schema, op)| (Some(schema), op));
+    let written = text.split(' ').find(|w| is_operator(&parts(w).1))?;
+    let (schema, op) = parts(written);
     let operand = |name: &str| {
         written_type(name).or_else(|| {
             let parts = parse_qualified(name).ok()?;
             Some(catalog.lookup_type(&pgmem_ir::ObjectName(parts)).ok()??.as_type().base())
         })
     };
-    let (left, right) = match text.strip_prefix(op) {
+    let (left, right) = match text.strip_prefix(written) {
         Some(right) => (None, right),
         None => {
-            let (left, right) = text.split_once(&format!(" {op} "))?;
+            let (left, right) = text.split_once(&format!(" {written} "))?;
             (Some(operand(left)?), right)
         }
     };
-    Some((op, left, operand(right.trim_start())?))
+    Some((schema, op, left, operand(right.trim_start())?))
 }
 
 /// The built-in type (or `citext`, `hstore`) an error names `text`.
@@ -230,7 +233,7 @@ pub fn parse_qualified(s: &str) -> SqlResult<Vec<String>> {
 
 /// The schema, if any, and name of an object's written name (`DeconstructQualifiedName`): a
 /// database before them must be the session's.
-fn schema_and_name(mut parts: Vec<String>) -> SqlResult<Vec<String>> {
+pub(crate) fn schema_and_name(mut parts: Vec<String>) -> SqlResult<Vec<String>> {
     match parts.as_slice() {
         [_] | [_, _] => {}
         [database, _, _] if pgmem_types::context::is_current_database(database) => {
@@ -515,6 +518,9 @@ fn lookup_builtin(s: &str, kind: RegKind) -> SqlResult<Value> {
     })?;
     Ok(Value::Reg(kind, oid, quote_ident(name)))
 }
+
+/// What [`written_operator`] reads.
+pub(crate) type WrittenOperator<'t> = (Option<&'t str>, &'t str, Option<Type>, Type);
 
 fn no_operator(s: &str) -> SqlError {
     SqlError::new(code::UNDEFINED_FUNCTION, format!("operator does not exist: {s}"))

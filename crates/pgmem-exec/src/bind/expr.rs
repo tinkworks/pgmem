@@ -2,10 +2,11 @@
 
 use super::collate::Collation;
 use super::describe::{Described, Left, whole_row_item};
+use super::operator::is_located;
 use super::{Binder, Clause, Ctx, Level, agg_misuse, resolve_cast_type, resolve_type_name, window_misuse};
 use crate::cast::{CoercionContext, cast_context, cast_operand, cast_value, cast_value_ctx, is_operand_cast};
 use crate::collation::{self, Linguistic};
-use crate::funcs::{self, EQ, common_type, comparison, resolve_binary, resolve_function, resolve_unary};
+use crate::funcs::{self, EQ, common_type, comparison, resolve_function};
 use crate::plan::{AggCall, AggKind, Expr, Frame, FrameBound, FrameUnits, OutCol, SortKey, SubqueryKind, WinCall, WinKind};
 use crate::system_domains::domain_def;
 use pgmem_ir as ir;
@@ -843,8 +844,10 @@ impl Binder<'_> {
             }),
             ir::Expr::Unary { op, expr } => {
                 let (inner, t) = self.bind_expr(expr, ctx)?;
-                let name = op.name();
-                let r = resolve_unary(name, &t).map_err(|err| super::keyed_about(err, ErrorRef::PrefixOperator(name.to_owned()), e))?;
+                let r = self.resolve_prefix_operator(op, &t).map_err(|err| match is_located(&err) {
+                    true => super::keyed_about(err, ErrorRef::PrefixOperator(op.written()), e),
+                    false => err,
+                })?;
                 let arg = coerce(self, inner, &t, &r.args[0], CoercionContext::Explicit)?;
                 Ok((fold(Expr::Call { func: r.func, args: vec![arg] }), r.ret))
             }
@@ -962,11 +965,12 @@ impl Binder<'_> {
             }
             ir::Expr::Collate { expr, collation } => self.bind_collate(e, expr, collation, ctx),
             ir::Expr::AtTimeZone { expr, zone } => {
-                let (e, t) = self.bind_expr(expr, ctx)?;
+                let (x, t) = self.bind_expr(expr, ctx)?;
                 let (z, zt) = self.bind_expr(zone, ctx)?;
-                let r = crate::funcs::datetime::resolve_at_time_zone(&t, &zt)?;
+                let r = crate::funcs::datetime::resolve_at_time_zone("pg_catalog.timezone", &t, &zt)
+                    .map_err(|err| super::at_part(err, "operator", e))?;
                 let z = coerce(self, z, &zt, &r.args[0], CoercionContext::Explicit)?;
-                let e = coerce(self, e, &t, &r.args[1], CoercionContext::Implicit)?;
+                let e = coerce(self, x, &t, &r.args[1], CoercionContext::Implicit)?;
                 Ok((Expr::Call { func: r.func, args: vec![z, e] }, r.ret))
             }
             ir::Expr::Default => Err(SqlError::syntax("DEFAULT is not allowed in this context")),
@@ -1407,7 +1411,7 @@ impl Binder<'_> {
         // The comparisons are not in the text: Postgres points at BETWEEN.
         let at = || ErrorRef::Part("operator", pgmem_types::node_hash(node));
         let compare =
-            |op: &str, bound: &ir::Expr| Ok::<_, SqlError>(self.apart(|| self.bind_binary_at(op, expr, bound, Some(&at), ctx))?.0);
+            |op: &str, bound: &ir::Expr| Ok::<_, SqlError>(self.apart(|| self.bind_binary_at(&op.into(), expr, bound, Some(&at), ctx))?.0);
         // `x >= low AND x <= high`; negated, `x < low OR x > high`.
         let range = |low: &ir::Expr, high: &ir::Expr| {
             Ok::<_, SqlError>(flatten(if negated {
@@ -1462,7 +1466,7 @@ impl Binder<'_> {
         Ok(bound)
     }
 
-    fn bind_binary(&self, op: &str, left: &ir::Expr, right: &ir::Expr, ctx: &Ctx) -> SqlResult<Bound> {
+    fn bind_binary(&self, op: &ir::OperatorName, left: &ir::Expr, right: &ir::Expr, ctx: &Ctx) -> SqlResult<Bound> {
         self.bind_binary_at(op, left, right, None, ctx)
     }
 
@@ -1470,14 +1474,14 @@ impl Binder<'_> {
     /// row comparison): its errors are about `at`.
     fn bind_binary_at(
         &self,
-        op: &str,
+        op: &ir::OperatorName,
         left: &ir::Expr,
         right: &ir::Expr,
         at: Option<&dyn Fn() -> ErrorRef>,
         ctx: &Ctx,
     ) -> SqlResult<Bound> {
         let written = || {
-            let name = ErrorRef::Operator(op.to_owned());
+            let name = ErrorRef::Operator(op.written());
             match (at, pgmem_types::node_key(&(op, left, right))) {
                 (Some(at), _) => at(),
                 (None, Some(key)) => ErrorRef::Keyed(Box::new(name), key),
@@ -1496,12 +1500,13 @@ impl Binder<'_> {
     }
 
     pub fn apply_binary(&self, op: &str, l: Expr, lt: Type, r: Expr, rt: Type) -> SqlResult<Bound> {
-        self.apply_collated(op, (l, lt), (r, rt), Collation::None)
+        self.apply_collated(&op.into(), (l, lt), (r, rt), Collation::None)
     }
 
     /// `l op r`, where `collation` is what the operands' collations merge to.
-    fn apply_collated(&self, op: &str, (l, lt): Bound, (r, rt): Bound, collation: Collation) -> SqlResult<Bound> {
-        let res = resolve_binary(op, &lt, &rt).map_err(|e| e.about(ErrorRef::Operator(op.to_owned())))?;
+    fn apply_collated(&self, op: &ir::OperatorName, (l, lt): Bound, (r, rt): Bound, collation: Collation) -> SqlResult<Bound> {
+        let located = |e: SqlError| if is_located(&e) { e.about(ErrorRef::Operator(op.written())) } else { e };
+        let res = self.resolve_operator(op, &lt, &rt).map_err(located)?;
         let operand = |e, from: &Type, to: &Type| match comparison(op) {
             Some(_) => coerce_operand(self, e, from, to),
             None => coerce(self, e, from, to, CoercionContext::Explicit),
@@ -1514,7 +1519,14 @@ impl Binder<'_> {
     }
 
     /// `(l...) op (r...)`, its errors about `at`, the operator.
-    fn bind_row_compare(&self, op: &str, l: &[ir::Expr], r: &[ir::Expr], at: &dyn Fn() -> ErrorRef, ctx: &Ctx) -> SqlResult<Bound> {
+    fn bind_row_compare(
+        &self,
+        op: &ir::OperatorName,
+        l: &[ir::Expr],
+        r: &[ir::Expr],
+        at: &dyn Fn() -> ErrorRef,
+        ctx: &Ctx,
+    ) -> SqlResult<Bound> {
         if l.len() != r.len() {
             return Err(SqlError::syntax("unequal number of entries in row expressions").about(at()));
         }
@@ -1523,23 +1535,24 @@ impl Binder<'_> {
             let (e, _) = self.bind_binary_at(op, a, b, Some(at), ctx)?;
             parts.push(e);
         }
-        match op {
+        match op.as_str() {
             "=" => Ok((Expr::And(parts), Type::Bool)),
             "<>" | "!=" => Ok((Expr::Or(parts), Type::Bool)),
             _ => {
                 // Lexicographic: (a1 op b1) OR (a1 = b1 AND a2 op b2) ...
-                let strict_op = match op {
+                let strict_op = op.sibling(match op.as_str() {
                     "<=" => "<",
                     ">=" => ">",
                     other => other,
-                };
+                });
+                let equal = op.sibling("=");
                 let mut alternatives = Vec::new();
                 for i in 0..l.len() {
                     let mut conj = Vec::new();
                     for j in 0..i {
-                        conj.push(self.bind_binary_at("=", &l[j], &r[j], Some(at), ctx)?.0);
+                        conj.push(self.bind_binary_at(&equal, &l[j], &r[j], Some(at), ctx)?.0);
                     }
-                    let last_op = if i == l.len() - 1 { op } else { strict_op };
+                    let last_op = if i == l.len() - 1 { op } else { &strict_op };
                     conj.push(self.bind_binary_at(last_op, &l[i], &r[i], Some(at), ctx)?.0);
                     alternatives.push(Expr::And(conj));
                 }
@@ -1554,7 +1567,7 @@ impl Binder<'_> {
             for item in list {
                 let ir::Expr::Row(rhs) = item else { return Err(SqlError::syntax("IN list items must be row expressions")) };
                 let at = || ErrorRef::Part("operator", pgmem_types::node_hash(node));
-                alts.push(self.bind_row_compare("=", lhs, rhs, &at, ctx)?.0);
+                alts.push(self.bind_row_compare(&"=".into(), lhs, rhs, &at, ctx)?.0);
             }
             let e = Expr::Or(alts);
             return Ok((if negated { Expr::Not(Box::new(e)) } else { e }, Type::Bool));
@@ -1649,9 +1662,22 @@ impl Binder<'_> {
         Ok(Expr::InList { probe: Box::new(probe), list, cmp, negated })
     }
 
-    fn bind_any_all(&self, node: &ir::Expr, left: &ir::Expr, op: &str, right: &ir::AnyAllRight, all: bool, ctx: &Ctx) -> SqlResult<Bound> {
+    fn bind_any_all(
+        &self,
+        node: &ir::Expr,
+        left: &ir::Expr,
+        op: &ir::OperatorName,
+        right: &ir::AnyAllRight,
+        all: bool,
+        ctx: &Ctx,
+    ) -> SqlResult<Bound> {
         let Some(cmp) = comparison(op) else { return self.bind_any_all_operator(node, left, op, right, all, ctx) };
         let ((l, lt), lc) = self.bind_with_collation(left, ctx)?;
+        let compared = |l: &Type, r: &Type| {
+            let at = |err| if is_located(&err) { super::at_part(err, "operator", node) } else { err };
+            let (lt, rt) = self.operand_types(op, l, r).map_err(at)?;
+            funcs::comparison_type(&lt, &rt).ok_or_else(|| at(funcs::no_operator(&op.written(), Some(l), r)))
+        };
         match right {
             ir::AnyAllRight::Array(arr) => {
                 let ((a, at), ac) = self.bind_with_collation(arr, ctx)?;
@@ -1674,8 +1700,7 @@ impl Binder<'_> {
                     }
                     _ => return Err(not_an_array(node)),
                 };
-                let t = funcs::comparison_type(&lt, &elem)
-                    .ok_or_else(|| super::at_part(funcs::no_operator(op, Some(&lt), &elem), "operator", node))?;
+                let t = compared(&lt, &elem)?;
                 let cmp = funcs::comparison_for(op, &t).unwrap_or(cmp);
                 let order = Linguistic::of(lc.merge(ac), &t).filter(|_| orders(op));
                 let l = collation::keyed(coerce_operand(self, l, &lt, &t)?, order);
@@ -1691,8 +1716,7 @@ impl Binder<'_> {
             }
             ir::AnyAllRight::Subquery(q) => {
                 let Sublink { plan, ty: ct, correlated, names } = self.bind_compared_column(node, q, ctx)?;
-                let t = funcs::comparison_type(&lt, &ct)
-                    .ok_or_else(|| super::at_part(funcs::no_operator(op, Some(&lt), &ct), "operator", node))?;
+                let t = compared(&lt, &ct)?;
                 let order = Linguistic::of(lc.merge(self.collation.get()), &t).filter(|_| orders(op));
                 let l = collation::keyed(coerce_operand(self, l, &lt, &t)?, order);
                 let mut plan = cast_plan_column(plan, &ct, &t);
@@ -1788,7 +1812,7 @@ impl Binder<'_> {
             let cond = match operand {
                 Some(op) => {
                     let at = || ErrorRef::Part("when", pgmem_types::node_hash(when));
-                    self.apart(|| self.bind_binary("=", op, w, ctx))
+                    self.apart(|| self.bind_binary(&"=".into(), op, w, ctx))
                         .map_err(|err| match (err.subject(), pgmem_types::node_key(&("=", op, w))) {
                             (Some(ErrorRef::Keyed(_, key)), Some(own)) if *key == own => err.about_instead(at()),
                             _ => err,
@@ -2822,12 +2846,15 @@ impl Binder<'_> {
         &self,
         node: &ir::Expr,
         left: &ir::Expr,
-        op: &str,
+        op: &ir::OperatorName,
         right: &ir::AnyAllRight,
         all: bool,
         ctx: &Ctx,
     ) -> SqlResult<Bound> {
-        let resolve = |l: &Type, r: &Type| funcs::resolve_binary(op, l, r).map_err(|err| super::at_part(err, "operator", node));
+        let resolve = |l: &Type, r: &Type| {
+            let at = |err| if is_located(&err) { super::at_part(err, "operator", node) } else { err };
+            self.resolve_operator(op, l, r).map_err(at)
+        };
         let (l, lt) = self.bind_expr(left, ctx)?;
         let check = |res: &funcs::Resolved| {
             if res.ret == Type::Bool {

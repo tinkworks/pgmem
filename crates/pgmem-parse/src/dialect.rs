@@ -7,6 +7,8 @@
 //! - Comparisons do not associate (`%nonassoc '<' '>' '=' ...`): `a = b = c` is a syntax error.
 //! - `NOT` and `CASE` are reserved words, never the name of a column. sqlparser tries them as one
 //!   when what follows does not parse, which turned its recursion limit into a syntax error.
+//! - `OPERATOR(schema.op)` can also stand before its only operand, and binds like a generic operator,
+//!   whatever its name.
 //! - `CREATE` and `GRANT` are reserved words, an alias only after `AS`: after a view's query they start
 //!   the next element of a `CREATE SCHEMA`.
 
@@ -38,6 +40,48 @@ fn starts_schema_element(kw: &Keyword) -> bool {
     matches!(kw, Keyword::CREATE | Keyword::GRANT)
 }
 
+/// Between the parts of an operator's name in the prefix that [`prefix_operator`] reads. No SQL text has it.
+const PART_SEPARATOR: char = '\0';
+
+/// The operator that a prefixed expression of [`PgDialect`] starts with.
+pub(crate) fn prefix_operator(prefix: &Ident) -> pgmem_ir::OperatorName {
+    pgmem_ir::OperatorName::qualified(prefix.value.split(PART_SEPARATOR).map(str::to_owned).collect())
+}
+
+/// The parts of the name in `OPERATOR(schema.op)`, when that comes next, and how many tokens it has.
+fn written_operator(parser: &Parser) -> Option<(Vec<String>, usize)> {
+    let word = |t: &Token| matches!(t, Token::Word(w) if w.quote_style.is_none() && w.keyword == Keyword::OPERATOR);
+    if !word(&parser.peek_nth_token_ref(0).token) || parser.peek_nth_token_ref(1).token != Token::LParen {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let mut n = 2;
+    while let Token::Word(w) = &parser.peek_nth_token_ref(n).token {
+        if parser.peek_nth_token_ref(n + 1).token != Token::Period {
+            return None;
+        }
+        parts.push(crate::ident(&w.to_ident(parser.peek_nth_token_ref(n).span)));
+        n += 2;
+    }
+    // sqlparser splits the names it does not know (`@@@`).
+    let mut op = String::new();
+    let mut end = None;
+    loop {
+        let t = parser.peek_nth_token_ref(n);
+        n += 1;
+        if t.token == Token::RParen && !op.is_empty() {
+            parts.push(op);
+            return Some((parts, n));
+        }
+        let text = t.token.to_string();
+        if !text.chars().all(|c| "+-*/<>=~!@#%^&|`?".contains(c)) || text.is_empty() || end.is_some_and(|e| e != t.span.start) {
+            return None;
+        }
+        op.push_str(&text);
+        end = Some(t.span.end);
+    }
+}
+
 fn is_comparison(op: &BinaryOperator) -> bool {
     use BinaryOperator::{Eq, Gt, GtEq, Lt, LtEq, NotEq};
     matches!(op, Eq | NotEq | Lt | Gt | LtEq | GtEq)
@@ -55,6 +99,13 @@ impl Dialect for PgDialect {
         // sqlparser's limit is sized by measured frames; a build with larger ones ends here.
         if pgmem_types::stack::exceeded() {
             return Some(Err(ParserError::RecursionLimitExceeded));
+        }
+        if let Some((parts, tokens)) = written_operator(parser) {
+            let mut prefix = Ident::new(parts.join(&PART_SEPARATOR.to_string()));
+            prefix.span = parser.peek_token_ref().span;
+            (0..tokens).for_each(|_| parser.advance_token());
+            let operand = parser.parse_subexpr(self.prec_value(Precedence::PgOther));
+            return Some(operand.map(|e| Expr::Prefixed { prefix, value: Box::new(e) }));
         }
         let (op, prec) = match parser.peek_token_ref().token {
             Token::Minus => (UnaryOperator::Minus, SIGN_PREC),
@@ -126,6 +177,9 @@ impl Dialect for PgDialect {
     }
 
     fn get_next_precedence_default(&self, parser: &Parser) -> Result<u8, ParserError> {
+        if written_operator(parser).is_some() {
+            return Ok(self.prec_value(Precedence::PgOther));
+        }
         BASE.get_next_precedence_default(parser)
     }
 

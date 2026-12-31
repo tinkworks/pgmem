@@ -205,14 +205,48 @@ pub(crate) fn provides(catalog: &Catalog, kind: &str, name: &str) -> bool {
     provided(catalog, kind).any(|(e, names)| schema.is_none_or(|s| s == e.schema) && names.split(' ').any(|n| n == name))
 }
 
-/// Whether an installed extension provides an operator `name` for operands of these types.
-pub(crate) fn provides_operator(catalog: &Catalog, name: &str, left: Option<&Type>, right: &Type) -> bool {
+/// Whether an installed extension, one in `schema` if given, provides an operator `name` for operands of
+/// these types.
+pub(crate) fn provides_operator(catalog: &Catalog, schema: Option<&str>, name: &str, left: Option<&Type>, right: &Type) -> bool {
     let takes = |to: &str, from: &Type| crate::reg::written_type(to).is_some_and(|to| crate::reg::takes(&to, from));
-    provided(catalog, "operator").any(|(_, line)| {
+    provided(catalog, "operator").filter(|(e, _)| schema.is_none_or(|s| s == e.schema)).any(|(_, line)| {
         let mut fields = line.split('\t');
         let (Some(n), Some(l), Some(r)) = (fields.next(), fields.next(), fields.next()) else { return false };
         n == name && takes(r, right) && left.map_or(l.is_empty(), |left| takes(l, left))
     })
+}
+
+/// The operand types of the operators `op` that extensions installed in `schema` provide.
+fn operators_in<'a>(catalog: &'a Catalog, schema: &'a str, op: &'a str) -> impl Iterator<Item = (Option<Type>, Type)> + 'a {
+    provided(catalog, "operator").filter(move |(e, _)| e.schema == schema).filter_map(move |(_, line)| {
+        let mut fields = line.split('\t');
+        let (name, left, right) = (fields.next()?, fields.next()?, fields.next()?);
+        let written = crate::reg::written_type;
+        (name == op).then_some(())?;
+        Some((if left.is_empty() { None } else { Some(written(left)?) }, written(right)?))
+    })
+}
+
+/// Whether an extension installed in `schema` provides an operator `op`.
+pub(crate) fn provides_named_operator(catalog: &Catalog, schema: &str, op: &str) -> bool {
+    operators_in(catalog, schema, op).next().is_some()
+}
+
+/// The operand types of the operator `op` that an extension installed in `schema` provides for operands of
+/// types `l` and `r` (`oper_select_candidate`).
+pub(crate) fn operator_in_schema(catalog: &Catalog, schema: &str, op: &str, l: &Type, r: &Type) -> Option<(Type, Type)> {
+    let (l, r) = (l.base(), r.base());
+    let takes = |to: &Type, from: &Type| *from == Type::Unknown || to == from || crate::reg::takes(to, from);
+    let fitting: Vec<(Type, Type)> = operators_in(catalog, schema, op)
+        .filter_map(|(lt, rt)| Some((lt?, rt)))
+        .filter(|(lt, rt)| takes(lt, &l) && takes(rt, &r))
+        .collect();
+    // An untyped operand is first taken to be of the other one's type, then a string.
+    let peer = |a: &Type, b: &Type| if *a == Type::Unknown { b.clone() } else { a.clone() };
+    let same = (peer(&l, &r), peer(&r, &l));
+    let exact = |given: &Type, to: &Type| given == to || *given == Type::Unknown && matches!(to, Type::Text | Type::CiText);
+    let best = fitting.iter().find(|c| **c == same).or_else(|| fitting.iter().find(|(lt, rt)| exact(&l, lt) && exact(&r, rt)));
+    best.or(fitting.first()).cloned()
 }
 
 /// Whether `oid` is that of a function an extension provides.

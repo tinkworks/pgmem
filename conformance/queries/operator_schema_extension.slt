@@ -1,0 +1,88 @@
+# OPERATOR(schema.op) and the operators of extensions (#788).
+
+statement ok
+CREATE SCHEMA s1
+
+statement ok
+CREATE SCHEMA s2
+
+statement ok
+CREATE EXTENSION citext WITH SCHEMA s1
+
+statement ok
+CREATE EXTENSION hstore WITH SCHEMA s1
+
+statement ok
+CREATE EXTENSION pg_trgm WITH SCHEMA s1
+
+statement ok
+CREATE TABLE t (b text, c s1.citext, h s1.hstore)
+
+statement ok
+INSERT INTO t VALUES ('x', 'Ab', 'a=>1')
+
+# citext's own operators ignore case; text's, which it converts to, don't.
+query
+SELECT c OPERATOR(s1.=) 'AB', c OPERATOR(pg_catalog.=) 'AB', c OPERATOR(s1.~~) 'AB', c OPERATOR(pg_catalog.~~) 'AB', c OPERATOR(s1.~) 'AB', c OPERATOR(pg_catalog.~) 'AB' FROM t
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+t | f | t | f | t | f
+
+query
+SELECT c OPERATOR(s1.=) ANY (ARRAY['AB']::s1.citext[]), c OPERATOR(pg_catalog.=) ANY (ARRAY['AB']::s1.citext[]), c OPERATOR(pg_catalog.||) 'z' FROM t
+----
+?column?:bool | ?column?:bool | ?column?:text
+t | f | Abz
+
+statement error 42883 operator does not exist: s1.citext s2.= unknown
+SELECT c OPERATOR(s2.=) 'AB' FROM t
+
+statement error 42883 operator does not exist: s1.citext s1.|| unknown
+SELECT c OPERATOR(s1.||) 'AB' FROM t
+
+statement error 42883 operator does not exist: text s1.= unknown
+SELECT b OPERATOR(s1.=) 'x' FROM t
+
+query
+SELECT h OPERATOR(s1.->) 'a', h OPERATOR(s1.=) h, h OPERATOR(s1.?) 'b' FROM t
+----
+?column?:text | ?column?:bool | ?column?:bool
+1 | t | f
+
+statement error 42883 operator does not exist: s1.hstore pg_catalog.-> unknown
+SELECT h OPERATOR(pg_catalog.->) 'a' FROM t
+
+statement error 42883 operator does not exist: s1.hstore pg_catalog.= s1.hstore
+SELECT h OPERATOR(pg_catalog.=) h FROM t
+
+query
+SELECT b OPERATOR(s1.%) 'x' FROM t
+----
+?column?:bool
+t
+
+statement error 42883 operator does not exist: text pg_catalog.% unknown
+SELECT b OPERATOR(pg_catalog.%) 'x' FROM t
+
+# A stored expression keeps its operators when the extension moves.
+statement ok
+CREATE VIEW v AS SELECT c OPERATOR(s1.=) 'AB' AS own, c OPERATOR(pg_catalog.=) 'AB' AS builtin FROM t
+
+statement ok
+ALTER EXTENSION citext SET SCHEMA s2
+
+query
+SELECT * FROM v
+----
+own:bool | builtin:bool
+t | f
+
+statement ok
+ALTER SCHEMA s2 RENAME TO s3
+
+query
+SELECT * FROM v
+----
+own:bool | builtin:bool
+t | f
+

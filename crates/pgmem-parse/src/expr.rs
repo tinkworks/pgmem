@@ -2,7 +2,7 @@
 
 use crate::query::{lower_order_by_expr, lower_query, lower_window_spec};
 use crate::{ident, note_ref, object_name, unsupported};
-use pgmem_ir::{AnyAllRight, CallForm, Expr, FunctionCall, Literal, Subscript, TypeName, UnaryOp};
+use pgmem_ir::{AnyAllRight, CallForm, Expr, FunctionCall, Literal, OperatorName, Subscript, TypeName, UnaryOp};
 use pgmem_types::datetime::IntervalRange;
 use pgmem_types::{ErrorRef, SqlError, SqlResult};
 use sqlparser::ast as sq;
@@ -31,7 +31,7 @@ pub(crate) fn lower_expr(e: sq::Expr) -> SqlResult<Expr> {
         return lower_expr_node(e);
     }
     // An expression sits where it starts (a parenthesized one where its contents start).
-    let prefix = matches!(e, sq::Expr::UnaryOp { .. });
+    let prefix = matches!(e, sq::Expr::UnaryOp { .. } | sq::Expr::Prefixed { .. });
     let at = (!matches!(e, sq::Expr::Nested(_))).then(|| expr_start(&e));
     let operator = keyword_operator(&e);
     let out = lower_expr_node(e)?;
@@ -44,7 +44,7 @@ pub(crate) fn lower_expr(e: sq::Expr) -> SqlResult<Expr> {
         }
         if let Some(key) = pgmem_types::node_key(&out) {
             if prefix && let Expr::Unary { op, .. } = &out {
-                note_ref(ErrorRef::Keyed(Box::new(ErrorRef::PrefixOperator(op.name().to_owned())), key.clone()), at);
+                note_ref(ErrorRef::Keyed(Box::new(ErrorRef::PrefixOperator(op.written())), key.clone()), at);
             }
             crate::note_in_clauses(at, |clause| ErrorRef::InClause(clause, Box::new(ErrorRef::Expr(key.clone()))));
             note_ref(ErrorRef::Expr(key), at);
@@ -55,7 +55,7 @@ pub(crate) fn lower_expr(e: sq::Expr) -> SqlResult<Expr> {
 
 /// Where the operator of an expression with a keyword operator is: the first word of `IN`,
 /// `NOT IN`, `LIKE`, `IS DISTINCT FROM`, `BETWEEN` and the like, and the operator before
-/// `ANY` / `ALL`.
+/// `ANY` / `ALL`. The `AT` of `AT TIME ZONE`.
 fn keyword_operator(e: &sq::Expr) -> Option<sqlparser::tokenizer::Location> {
     use sq::Expr as E;
     let before = |right: &sq::Expr, words: &[&str]| crate::keyword_before(expr_start(right), words);
@@ -71,6 +71,7 @@ fn keyword_operator(e: &sq::Expr) -> Option<sqlparser::tokenizer::Location> {
         E::SimilarTo { pattern, .. } => before(pattern, &["SIMILAR"]),
         E::IsDistinctFrom(_, right) | E::IsNotDistinctFrom(_, right) => before(right, &["IS"]),
         E::Collate { collation, .. } => crate::name_start(collation).and_then(crate::token_before),
+        E::AtTimeZone { time_zone, .. } => before(time_zone, &["AT"]),
         E::AnyOp { right, .. } | E::AllOp { right, .. } => crate::token_before(before(right, &["ANY", "SOME", "ALL"])?),
         _ => None,
     }
@@ -224,9 +225,19 @@ fn lower_expr_node(e: sq::Expr) -> SqlResult<Expr> {
             escape: escape_char.map(|e| lower_expr(*e)).transpose()?.map(Box::new),
             negated,
         },
-        E::AnyOp { left, compare_op, right, .. } => lower_any_all(*left, &compare_op, *right, false)?,
-        E::AllOp { left, compare_op, right } => lower_any_all(*left, &compare_op, *right, true)?,
+        E::AnyOp { left, compare_op, right, .. } => {
+            let op = binary_op_name(&compare_op)?;
+            lower_any_all(lower_expr(*left)?, op, *right, false)?
+        }
+        E::AllOp { left, compare_op, right } => {
+            let op = binary_op_name(&compare_op)?;
+            lower_any_all(lower_expr(*left)?, op, *right, true)?
+        }
         E::UnaryOp { op, expr } => lower_unary(op, *expr)?,
+        // `OPERATOR(schema.op) x` (see `crate::dialect`).
+        E::Prefixed { prefix, value } => {
+            Expr::Unary { op: UnaryOp::Named(crate::dialect::prefix_operator(&prefix)), expr: b(lower_expr(*value)?) }
+        }
         E::Cast { expr, data_type, .. } => Expr::Cast { expr: b(lower_expr(*expr)?), ty: lower_type(&data_type)? },
         E::AtTimeZone { timestamp, time_zone } => Expr::AtTimeZone { expr: b(lower_expr(*timestamp)?), zone: b(lower_expr(*time_zone)?) },
         E::Extract { field, expr, .. } => {
@@ -471,7 +482,31 @@ fn lower_value(v: sq::Value) -> SqlResult<Expr> {
     })
 }
 
-pub(crate) fn binary_op_name(op: &sq::BinaryOperator) -> SqlResult<String> {
+/// A part of an operator's name as sqlparser keeps it: the text of its token.
+fn name_part(written: &str) -> String {
+    match written.strip_prefix('"').and_then(|p| p.strip_suffix('"')) {
+        Some(quoted) => quoted.replace("\"\"", "\""),
+        None => written.to_lowercase(),
+    }
+}
+
+/// What `ANY`, `SOME` or `ALL` after `OPERATOR(...)` applies to, when `e` is the marker call it is parsed
+/// as, and whether it is `ALL`.
+fn quantified(e: &mut sq::Expr) -> Option<(sq::Expr, bool)> {
+    let sq::Expr::Function(f) = e else { return None };
+    let [sq::ObjectNamePart::Identifier(name)] = f.name.0.as_slice() else { return None };
+    let all = name.value == crate::ALL_MARKER;
+    if !all && name.value != crate::ANY_MARKER {
+        return None;
+    }
+    let sq::FunctionArguments::List(list) = &mut f.args else { return None };
+    match list.args.pop()? {
+        sq::FunctionArg::Unnamed(sq::FunctionArgExpr::Expr(e)) if list.args.is_empty() => Some((e, all)),
+        _ => None,
+    }
+}
+
+pub(crate) fn binary_op_name(op: &sq::BinaryOperator) -> SqlResult<OperatorName> {
     use sq::BinaryOperator as B;
     Ok(match op {
         B::Plus => "+".into(),
@@ -517,8 +552,8 @@ pub(crate) fn binary_op_name(op: &sq::BinaryOperator) -> SqlResult<String> {
         B::QuestionPipe => "?|".into(),
         B::AtQuestion => "@?".into(),
         B::AtAt => "@@".into(),
-        B::Custom(s) => s.clone(),
-        B::PGCustomBinaryOperator(parts) => parts.last().cloned().unwrap_or_default(),
+        B::Custom(s) => s.as_str().into(),
+        B::PGCustomBinaryOperator(parts) => OperatorName::qualified(parts.iter().map(|p| name_part(p)).collect()),
         other => return Err(unsupported(&format!("operator {other}"))),
     })
 }
@@ -635,6 +670,7 @@ pub(crate) fn expr_start(e: &sq::Expr) -> sqlparser::tokenizer::Location {
         sq::Expr::Nested(inner) => expr_start(inner),
         // sqlparser spans a prefix operation as its operand.
         sq::Expr::UnaryOp { expr, .. } => before(expr_start(expr)),
+        sq::Expr::Prefixed { prefix, .. } => prefix.span.start,
         // A scalar subquery is located at its opening parenthesis and EXISTS at its keyword
         // (sqlparser's span starts at SELECT).
         sq::Expr::Subquery(q) => before(q.span().start),
@@ -766,7 +802,7 @@ fn lower_link(
     start: Option<sqlparser::tokenizer::Location>,
     left_end: sqlparser::tokenizer::Location,
     op: &sq::BinaryOperator,
-    right: sq::Expr,
+    mut right: sq::Expr,
 ) -> SqlResult<Expr> {
     match op {
         sq::BinaryOperator::And | sq::BinaryOperator::Or => {
@@ -784,9 +820,20 @@ fn lower_link(
         }
         _ => {
             let name = binary_op_name(op)?;
-            let at = if start.is_some() { crate::operator_location(left_end, expr_start(&right), &name) } else { None };
+            let at = match op {
+                _ if start.is_none() => None,
+                sq::BinaryOperator::PGCustomBinaryOperator(_) => crate::written_operator_location(left_end, expr_start(&right)),
+                _ => crate::operator_location(left_end, expr_start(&right), &name),
+            };
             if let Some(at) = at {
-                note_ref(ErrorRef::Operator(name.clone()), at);
+                note_ref(ErrorRef::Operator(name.written()), at);
+            }
+            if let sq::BinaryOperator::PGCustomBinaryOperator(_) = op
+                && let Some((right, all)) = quantified(&mut right)
+            {
+                let e = lower_any_all(l, name, right, all)?;
+                crate::note_part("operator", &e, at);
+                return Ok(e);
             }
             let r = lower_expr(right)?;
             Ok(binary_node(name, l, r, at))
@@ -795,15 +842,16 @@ fn lower_link(
 }
 
 /// `l op r`, noted at the operator when collecting.
-fn binary_node(name: String, l: Expr, r: Expr, at: Option<sqlparser::tokenizer::Location>) -> Expr {
+fn binary_node(name: OperatorName, l: Expr, r: Expr, at: Option<sqlparser::tokenizer::Location>) -> Expr {
     if let Some(at) = at
-        && let Some(key) = pgmem_types::node_key(&(name.as_str(), &l, &r))
+        && let Some(key) = pgmem_types::node_key(&(&name, &l, &r))
     {
-        note_ref(ErrorRef::Keyed(Box::new(ErrorRef::Operator(name.clone())), key), at);
+        note_ref(ErrorRef::Keyed(Box::new(ErrorRef::Operator(name.written())), key), at);
     }
-    // `~~` and friends are LIKE spelled as operators.
+    // `~~` and friends are LIKE spelled as operators, unless they name a schema.
     let like = |negated, ci| Expr::Like { expr: b(l.clone()), pattern: b(r.clone()), escape: None, negated, case_insensitive: ci };
     match name.as_str() {
+        _ if !name.qualifier.is_empty() => Expr::Binary { op: name, left: b(l), right: b(r) },
         "~~" => like(false, false),
         "!~~" => like(true, false),
         "~~*" => like(false, true),
@@ -825,8 +873,7 @@ fn lower_overlaps(left: sq::Expr, right: sq::Expr) -> SqlResult<Expr> {
     Ok(Expr::Function(Box::new(FunctionCall::new("overlaps", args))))
 }
 
-fn lower_any_all(left: sq::Expr, op: &sq::BinaryOperator, right: sq::Expr, all: bool) -> SqlResult<Expr> {
-    let op = binary_op_name(op)?;
+fn lower_any_all(left: Expr, op: OperatorName, right: sq::Expr, all: bool) -> SqlResult<Expr> {
     let right = match right {
         sq::Expr::Subquery(q) => AnyAllRight::Subquery(Box::new(lower_query(*q)?)),
         sq::Expr::Nested(inner) if matches!(*inner, sq::Expr::Subquery(_)) => match *inner {
@@ -835,7 +882,7 @@ fn lower_any_all(left: sq::Expr, op: &sq::BinaryOperator, right: sq::Expr, all: 
         },
         other => AnyAllRight::Array(b(lower_expr(other)?)),
     };
-    Ok(Expr::AnyAll { left: b(lower_expr(left)?), op, right, all })
+    Ok(Expr::AnyAll { left: b(left), op, right, all })
 }
 
 fn unreachable_expr() -> SqlResult<AnyAllRight> {

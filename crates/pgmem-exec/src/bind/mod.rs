@@ -15,6 +15,7 @@ pub(crate) fn like_key_name(e: &pgmem_ir::Expr) -> String {
 }
 pub mod merge;
 pub mod merge_view;
+pub(crate) mod operator;
 pub(crate) mod own_type;
 mod rls;
 pub(crate) mod select;
