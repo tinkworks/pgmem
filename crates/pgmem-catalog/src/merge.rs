@@ -708,7 +708,7 @@ fn anonymous(t: &TableDef) -> TableDef {
     }
     t.indexes.iter_mut().for_each(|i| i.name.clear());
     if let Some(m) = &mut t.matview {
-        m.search_path.clear();
+        m.context.search_path.clear();
     }
     t
 }

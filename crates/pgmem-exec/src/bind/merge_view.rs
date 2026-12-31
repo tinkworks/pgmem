@@ -175,7 +175,7 @@ pub(super) fn resolve(b: &Binder, m: &ir::Merge, outer: Arc<ViewDef>) -> SqlResu
         }
         let below = match from_item(&view) {
             Some((name, _, only)) => {
-                let found = pgmem_types::context::with_search_path(&view.search_path, || b.catalog.find_relation(name))?;
+                let found = view.context.enter(|| b.catalog.find_relation(name))?;
                 found.map(|r| (r, only))
             }
             None => None,
@@ -200,7 +200,7 @@ pub(super) fn resolve(b: &Binder, m: &ir::Merge, outer: Arc<ViewDef>) -> SqlResu
             None if scan.is_some() => shown_scope(&table, q),
             None => target_scope(&table, q),
         };
-        let bind = || b.quietly(|| pgmem_types::context::with_search_path(&v.search_path, || bind_level(b, v, input)));
+        let bind = || b.quietly(|| v.context.enter(|| bind_level(b, v, input)));
         let (mut level, from) = as_owners(b, &chain[..=i], bind)?;
         // A view's CHECK OPTION reaches the views below it when CASCADED.
         level.checked =

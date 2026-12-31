@@ -457,7 +457,7 @@ pub(crate) fn create_rule(cr: &ir::CreateRule, txn: &mut Txn) -> SqlResult<Query
     let mut body = written.clone();
     let relations = body.resolve(&cat, &table);
     let search_path = cat.resolved_search_path();
-    let pins = Arc::new(Pins { relations, functions: b.function_pins() });
+    let pins = Arc::new(Pins { relations, functions: b.function_pins(), casts: None });
     let binds = pgmem_types::context::with_pins(&search_path, &pins, || bind_body(&b, &table, &body).is_ok());
     // A form the walk does not follow: the names stay as written.
     let RuleBody { condition, actions, .. } = if binds { body } else { written };
@@ -627,7 +627,7 @@ fn written_relation(cat: &Catalog, mut rel: Relation, event: RuleEvent) -> Relat
 fn relation_below(cat: &Catalog, view: &ViewDef) -> Option<Relation> {
     let ir::SetExpr::Select(s) = &view.query.body else { return None };
     let [ir::TableRef::Table { name, .. }] = s.from.as_slice() else { return None };
-    pgmem_types::context::with_search_path(&view.search_path, || cat.find_relation(name)).ok()?
+    view.context.enter(|| cat.find_relation(name)).ok()?
 }
 
 /// Whether an INSTEAD OF trigger or an unconditional INSTEAD rule takes the `event` on view `rel`, or

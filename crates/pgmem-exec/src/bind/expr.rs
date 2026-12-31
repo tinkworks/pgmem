@@ -361,7 +361,7 @@ impl Binder<'_> {
     pub fn bind_domain_check(&self, e: &ir::Expr, base: &Type) -> SqlResult<Expr> {
         let level = Level::new(super::Scope::from_cols(vec![super::ScopeCol::new(None, "value", base.clone())]));
         let ctx = Ctx::new(&level).with_clause(Clause::Check);
-        self.bind_predicate(e, "CHECK", &ctx)
+        pgmem_types::context::without_casts(|| self.bind_predicate(e, "CHECK", &ctx))
     }
 
     /// `coerce_record_to_complex`: a row value becomes a named composite, field by field.
@@ -1202,8 +1202,10 @@ impl Binder<'_> {
         }
         let level = Level::new(super::Scope { cols: temp_cols, star: Vec::new() });
         let tctx = Ctx::new(&level).with_clause(Clause::Check);
-        let (e, t) = self.bind_expr(g, &tctx)?;
-        let e = super::coerce_assignment(self, e, &t, &col.ty, col.typmod, &col.name)?;
+        let e = pgmem_types::context::without_casts(|| {
+            let (e, t) = self.bind_expr(g, &tctx)?;
+            super::coerce_assignment(self, e, &t, &col.ty, col.typmod, &col.name)
+        })?;
         if depth == 0 {
             Ok(e)
         } else {

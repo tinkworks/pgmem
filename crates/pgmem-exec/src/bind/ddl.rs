@@ -5,7 +5,8 @@
 use super::dml::physical_scope;
 use super::{Binder, Clause, Ctx, Level, Scope, resolve_type_name};
 use pgmem_catalog::{
-    Catalog, ColumnDef, Constraint, ConstraintKind, FkAction, Identity, IndexDef, IndexKeyOptions, QualName, SequenceDef, TableDef, ViewDef,
+    Catalog, ColumnDef, Constraint, ConstraintKind, FkAction, Identity, IndexDef, IndexKeyOptions, QualName, QueryContext, SequenceDef,
+    TableDef, ViewDef,
 };
 use pgmem_ir as ir;
 use pgmem_types::{RegKind, SqlError, SqlResult, Type, Value, code};
@@ -1126,11 +1127,11 @@ fn reread_expressions(catalog: &Catalog, old: &TableDef, def: &mut TableDef, slo
 pub(crate) fn stored_column_types(
     catalog: &Catalog,
     query: &ir::Query,
-    search_path: &[String],
+    context: &QueryContext,
     bound: &[crate::plan::OutCol],
     transitions: &[crate::transition::TransitionTable],
 ) -> Vec<(Type, i32)> {
-    let analyzed = crate::deparse::view_column_types(catalog, query, search_path, transitions);
+    let analyzed = crate::deparse::view_column_types(catalog, query, context, transitions);
     let column_type = |(i, c): (usize, &crate::plan::OutCol)| {
         let ty = if c.ty == Type::Unknown { Type::Text } else { c.ty.clone() };
         let typmod = analyzed.get(i).filter(|(t, _)| *t == ty && analyzed.len() == bound.len()).map_or(c.typmod, |(_, m)| *m);
@@ -1155,7 +1156,7 @@ pub fn bind_create_view(b: &Binder, cv: &ir::CreateView) -> SqlResult<ViewDef> {
     if b.params.borrow().iter().any(|_| true) {
         return Err(SqlError::new(code::UNDEFINED_PARAMETER, "there is no parameter $1"));
     }
-    let search_path = b.catalog.resolved_search_path();
+    let context = QueryContext::new(b.catalog);
     // `WITH [LOCAL | CASCADED] CHECK OPTION` is the `check_option` option appended last.
     let mut opts = cv.reloptions.clone();
     if cv.check_option {
@@ -1167,9 +1168,9 @@ pub fn bind_create_view(b: &Binder, cv: &ir::CreateView) -> SqlResult<ViewDef> {
     let mut query = (*cv.query).clone();
     crate::fielddeps::expand_stars(b.catalog, &mut query);
     crate::usertypes::store_relations(&mut query, b.catalog);
-    let column_types = stored_column_types(b.catalog, &query, &search_path, &bound.columns, &[]);
+    let column_types = stored_column_types(b.catalog, &query, &context, &bound.columns, &[]);
     let constants = crate::enum_labels::store_reg_constants(b.catalog, &mut query)?;
-    let def = ViewDef { oid: 0, schema, name, columns, column_types, query, constants, search_path, check_option, reloptions };
+    let def = ViewDef { oid: 0, schema, name, columns, column_types, query, constants, context, check_option, reloptions };
     if check_option {
         crate::views::check_option_allowed(b.catalog, &def)?;
     }
