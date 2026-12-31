@@ -502,8 +502,9 @@ impl<'a> Merger<'a, '_> {
                 };
                 self.touched.insert((leaf, id));
                 let new_system = system_values(to, Some(new_id), 0);
-                let new_seen = self.written(&new_row, &new_system)?;
                 self.write(effect)?;
+                // After the unique indexes, as in Postgres' ExecUpdateEpilogue.
+                let new_seen = self.written(&new_row, &new_system)?;
                 let current = self.current(&new_seen, to, Some(new_id), combined);
                 self.emit("UPDATE", &current, Some((&seen, self.system(combined))), Some((&new_seen, &new_system)))?;
             }
@@ -563,8 +564,9 @@ impl<'a> Merger<'a, '_> {
         self.place_in(leaf, &row)?;
         let new_id = self.ctx.txn.reserve_row_id();
         let system = system_values(leaf, Some(new_id), 0);
+        self.write(Effect::Insert { to: leaf, new_id, new: row.clone() })?;
+        // After the unique indexes and before RETURNING, as in Postgres' ExecInsert.
         let seen = self.written(&row, &system)?;
-        self.write(Effect::Insert { to: leaf, new_id, new: row })?;
         let current = self.current(&seen, leaf, Some(new_id), combined);
         self.emit("INSERT", &current, None, Some((&seen, &system)))
     }
