@@ -14,6 +14,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- `array_position` and `array_positions` on an `int2vector` or `oidvector`, such as `pg_index.indkey`, count from 0 (#777), as in PostgreSQL. They counted from 1. The third argument of `array_position` counts the same way.
 - `CALL` of a procedure in SQL converts its `OUT` and `INOUT` arguments with the casts made by `CREATE CAST` (#772), as in PostgreSQL. It used the builtin conversion, which gave another value without an error, or failed with `42846`.
 - `RETURN` and `RETURN NEXT` in PL/pgSQL convert the value as an assignment does (#771), as in PostgreSQL. They used the casts of `hstore` that are explicit only, so a function that returns `jsonb` could return an `hstore`; it fails with `22P02`. So does the assignment of an `hstore[]` to an array of a domain over `jsonb`. A value with no cast to the result type is converted through its text; it failed with `42846`.
 - An error in the value of an `interval` or bit string literal (`interval 'x'`, `B'12'`) has a position (#749), as in PostgreSQL. So does one in any typed literal, such as `numeric 'abc'`, when the statement repeats its text.
