@@ -28,6 +28,17 @@ fn dims(v: &Value) -> Vec<usize> {
     if it.is_empty() { Vec::new() } else { pgmem_types::binary::array_dims(it) }
 }
 
+/// The lower bound and the length of each dimension of an array value.
+fn bounds(v: &Value) -> Vec<(i64, i64)> {
+    dims(v).into_iter().enumerate().map(|(k, n)| (lower_bound(v, k), i64::try_from(n).unwrap_or(i64::MAX))).collect()
+}
+
+/// [`bounds`] of an `int2vector` or `oidvector`, whose value doesn't say that it counts from 0. Unlike an
+/// array it has its one dimension also when empty.
+fn vector_bounds(v: &Value) -> Vec<(i64, i64)> {
+    vec![(0, i64::try_from(items(v).len()).unwrap_or(i64::MAX))]
+}
+
 /// Elements in storage order (all dimensions flattened), each a value of its own.
 fn flat(v: &Value) -> Vec<Value> {
     pgmem_types::binary::array_flatten(items(v)).into_iter().cloned().map(Value::into_item).collect()
@@ -106,6 +117,10 @@ fn arr_type(t: &Type) -> Option<Type> {
     }
 }
 
+fn is_vector(t: &Type) -> bool {
+    matches!(t, Type::Int2Vector | Type::OidVector)
+}
+
 /// The array type an `anycompatiblearray` argument is converted to: `int2vector` and `oidvector`
 /// become arrays, whose subscripts still start at 0.
 fn compatible_arr_type(t: &Type) -> Option<Type> {
@@ -121,10 +136,13 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
     match name {
         "array_length" | "array_upper" | "array_lower" if n == 2 => {
             let a = arr_type(&args[0]).ok_or_else(err)?;
-            let f = match name {
-                "array_length" => strict("array_length", array_length),
-                "array_upper" => strict("array_upper", array_upper),
-                _ => strict("array_lower", array_lower),
+            let f = match (name, is_vector(&a)) {
+                ("array_length", false) => strict("array_length", |a, _| Ok(array_length(&bounds(&a[0]), &a[1]))),
+                ("array_length", true) => strict("array_length", |a, _| Ok(array_length(&vector_bounds(&a[0]), &a[1]))),
+                ("array_upper", false) => strict("array_upper", |a, _| Ok(array_upper(&bounds(&a[0]), &a[1]))),
+                ("array_upper", true) => strict("array_upper", |a, _| Ok(array_upper(&vector_bounds(&a[0]), &a[1]))),
+                (_, false) => strict("array_lower", |a, _| Ok(array_lower(&bounds(&a[0]), &a[1]))),
+                (_, true) => strict("array_lower", |a, _| Ok(array_lower(&vector_bounds(&a[0]), &a[1]))),
             };
             resolved(f, vec![a, Type::Int4], Type::Int4)
         }
@@ -133,32 +151,24 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
             vec![arr_type(&args[0]).ok_or_else(err)?],
             Type::Int4,
         ),
-        "array_ndims" if n == 1 => resolved(
-            strict("array_ndims", |a, _| {
-                Ok(match dims(&a[0]).len() {
-                    0 => Value::Null,
-                    d => len_i32(d),
-                })
-            }),
-            vec![arr_type(&args[0]).ok_or_else(err)?],
-            Type::Int4,
-        ),
-        "array_dims" if n == 1 => resolved(
-            strict("array_dims", |a, _| {
-                let d = dims(&a[0]);
-                let text: String = d
-                    .iter()
-                    .enumerate()
-                    .map(|(k, n)| {
-                        let lo = lower_bound(&a[0], k);
-                        format!("[{lo}:{}]", lo + i64::try_from(*n).unwrap_or(0) - 1)
-                    })
-                    .collect();
-                Ok(if d.is_empty() { Value::Null } else { Value::Text(text) })
-            }),
-            vec![arr_type(&args[0]).ok_or_else(err)?],
-            Type::Text,
-        ),
+        "array_ndims" if n == 1 => {
+            let a = arr_type(&args[0]).ok_or_else(err)?;
+            let f = if is_vector(&a) {
+                strict("array_ndims", |a, _| Ok(array_ndims(&vector_bounds(&a[0]))))
+            } else {
+                strict("array_ndims", |a, _| Ok(array_ndims(&bounds(&a[0]))))
+            };
+            resolved(f, vec![a], Type::Int4)
+        }
+        "array_dims" if n == 1 => {
+            let a = arr_type(&args[0]).ok_or_else(err)?;
+            let f = if is_vector(&a) {
+                strict("array_dims", |a, _| Ok(array_dims(&vector_bounds(&a[0]))))
+            } else {
+                strict("array_dims", |a, _| Ok(array_dims(&bounds(&a[0]))))
+            };
+            resolved(f, vec![a], Type::Text)
+        }
         "array_fill" if n == 2 || n == 3 => {
             let t = if args[0] == Type::Unknown { Type::Text } else { args[0].clone() };
             if matches!(t, Type::Array(_)) {
@@ -516,15 +526,32 @@ fn generate_subscripts_zero(a: &[Value], c: &EvalCtx) -> SqlResult<Vec<Row>> {
     Ok(generate_subscripts(a, c)?.into_iter().map(|r| r.into_iter().map(|v| int4(v.as_i64().unwrap_or(1) - 1)).collect()).collect())
 }
 
-/// The length of dimension `a[1]` (1-based), NULL when there is none.
-fn dim_len(a: &[Value]) -> Option<usize> {
-    let d = dims(&a[0]);
-    let k = usize::try_from(a[1].as_i64()? - 1).ok()?;
-    d.get(k).copied()
+/// Dimension `k` (1-based) of `bounds`.
+fn dimension(bounds: &[(i64, i64)], k: &Value) -> Option<(i64, i64)> {
+    bounds.get(usize::try_from(k.as_i64()? - 1).ok()?).copied()
 }
 
-fn array_length(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    Ok(dim_len(a).map_or(Value::Null, len_i32))
+fn array_length(bounds: &[(i64, i64)], k: &Value) -> Value {
+    dimension(bounds, k).map_or(Value::Null, |(_, n)| int4(n))
+}
+
+fn array_lower(bounds: &[(i64, i64)], k: &Value) -> Value {
+    dimension(bounds, k).map_or(Value::Null, |(lo, _)| int4(lo))
+}
+
+fn array_upper(bounds: &[(i64, i64)], k: &Value) -> Value {
+    dimension(bounds, k).map_or(Value::Null, |(lo, n)| int4(lo + n - 1))
+}
+
+fn array_ndims(bounds: &[(i64, i64)]) -> Value {
+    if bounds.is_empty() { Value::Null } else { len_i32(bounds.len()) }
+}
+
+fn array_dims(bounds: &[(i64, i64)]) -> Value {
+    if bounds.is_empty() {
+        return Value::Null;
+    }
+    Value::Text(bounds.iter().map(|(lo, n)| format!("[{lo}:{}]", lo + n - 1)).collect())
 }
 
 fn dim_index(a: &[Value]) -> usize {
@@ -533,14 +560,6 @@ fn dim_index(a: &[Value]) -> usize {
 
 fn int4(n: i64) -> Value {
     Value::Int4(i32::try_from(n).unwrap_or(i32::MAX))
-}
-
-fn array_lower(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    Ok(dim_len(a).map_or(Value::Null, |_| int4(lower_bound(&a[0], dim_index(a)))))
-}
-
-fn array_upper(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    Ok(dim_len(a).map_or(Value::Null, |n| int4(lower_bound(&a[0], dim_index(a)) + i64::try_from(n).unwrap_or(0) - 1)))
 }
 
 fn one_dimensional(v: &Value) -> SqlResult<()> {
