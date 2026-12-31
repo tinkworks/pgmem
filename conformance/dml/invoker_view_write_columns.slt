@@ -1,0 +1,316 @@
+# Which columns a write through a security_invoker view needs SELECT on: those the view uses when the statement
+# reads the view, and those of the subqueries that take part in it, also when the caller has column privileges only.
+# Roles are cluster-wide on PostgreSQL, so names are unique and dropped at the end.
+
+statement ok
+DROP ROLE IF EXISTS conf_ivc_u
+
+statement ok
+CREATE ROLE conf_ivc_u
+
+statement ok
+CREATE FUNCTION ic_trg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN coalesce(new, old); END $$
+
+statement ok
+CREATE TABLE ict (a int PRIMARY KEY, b text, c int)
+
+statement ok
+CREATE TABLE ics (a int, z int)
+
+statement ok
+INSERT INTO ict VALUES (1, 'x', 1); INSERT INTO ics VALUES (1, 1), (2, 2)
+
+# An INSERT that triggers take reads nothing of the view, whatever else it reads of the same table.
+statement ok
+CREATE VIEW ic_ti WITH (security_invoker) AS SELECT a, b FROM ict
+
+statement ok
+CREATE TRIGGER ic_ti1 INSTEAD OF INSERT ON ic_ti FOR EACH ROW EXECUTE FUNCTION ic_trg()
+
+statement ok
+GRANT INSERT ON ic_ti TO conf_ivc_u; GRANT SELECT (c) ON ict TO conf_ivc_u
+
+statement ok
+SET ROLE conf_ivc_u
+
+statement ok
+INSERT INTO ic_ti (a) SELECT c FROM ict
+
+statement error 42501 permission denied for table ict
+INSERT INTO ic_ti (a) SELECT a FROM ict
+
+statement ok
+RESET ROLE
+
+# The WHERE of a view without a CHECK OPTION takes no part in an INSERT.
+statement ok
+CREATE VIEW ic_sub WITH (security_invoker) AS SELECT a, b FROM ict WHERE a IN (SELECT a FROM ics)
+
+statement ok
+CREATE VIEW ic_chk WITH (security_invoker) AS SELECT a, b FROM ict WHERE a NOT IN (SELECT a FROM ics) WITH CHECK OPTION
+
+statement ok
+REVOKE ALL ON ict FROM conf_ivc_u; GRANT ALL ON ic_sub, ic_chk TO conf_ivc_u; GRANT INSERT ON ict TO conf_ivc_u; GRANT SELECT (z) ON ics TO conf_ivc_u
+
+statement ok
+SET ROLE conf_ivc_u
+
+statement ok
+INSERT INTO ic_sub (a) SELECT z + 10 FROM ics
+
+statement error 42501 permission denied for table ics
+INSERT INTO ic_sub (a) SELECT a + 20 FROM ics
+
+statement error 42501 permission denied for table ics
+INSERT INTO ic_chk (a) SELECT z + 30 FROM ics
+
+statement ok
+RESET ROLE
+
+# Nor does a computed column that the statement does not read.
+statement ok
+CREATE VIEW ic_col WITH (security_invoker) AS SELECT a, b, (SELECT max(a) FROM ics) AS m FROM ict
+
+statement ok
+GRANT ALL ON ic_col, ict TO conf_ivc_u
+
+statement ok
+SET ROLE conf_ivc_u
+
+statement ok
+UPDATE ic_col SET b = 'k' FROM ics WHERE ic_col.a = ics.z
+
+statement error 42501 permission denied for table ics
+UPDATE ic_col SET b = 'k' FROM ics WHERE m = ics.z
+
+statement ok
+INSERT INTO ic_col (a) VALUES (1) ON CONFLICT (a) DO UPDATE SET b = 'q'
+
+statement error 42501 permission denied for table ics
+INSERT INTO ic_col (a) VALUES (1) ON CONFLICT (a) DO UPDATE SET b = 'q' WHERE ic_col.m = 1
+
+statement ok
+RESET ROLE
+
+# A view over that one: its expressions and its WHERE read the computed column.
+statement ok
+CREATE VIEW ic_oe WITH (security_invoker) AS SELECT a, b, m + 1 AS n FROM ic_col
+
+statement ok
+CREATE VIEW ic_ow WITH (security_invoker) AS SELECT a, b FROM ic_col WHERE m > 0
+
+statement ok
+GRANT ALL ON ic_oe, ic_ow TO conf_ivc_u
+
+statement ok
+SET ROLE conf_ivc_u
+
+statement ok
+UPDATE ic_oe SET b = '1' WHERE a = 1
+
+statement error 42501 permission denied for table ics
+UPDATE ic_oe SET b = '1' WHERE n = 1
+
+statement error 42501 permission denied for table ics
+UPDATE ic_ow SET b = '2'
+
+statement ok
+INSERT INTO ic_ow (a) VALUES (77)
+
+statement ok
+RESET ROLE
+
+# A subquery that reads the table the view writes needs the columns it reads, not just any.
+statement ok
+CREATE VIEW ic_self WITH (security_invoker) AS SELECT a, b FROM ict WHERE a IN (SELECT c FROM ict)
+
+statement ok
+REVOKE ALL ON ict FROM conf_ivc_u; GRANT ALL ON ic_self TO conf_ivc_u; GRANT UPDATE, SELECT (a) ON ict TO conf_ivc_u
+
+statement ok
+SET ROLE conf_ivc_u
+
+statement error 42501 permission denied for table ict
+UPDATE ic_self SET b = 'g'
+
+statement ok
+RESET ROLE
+
+statement ok
+REVOKE SELECT (a) ON ict FROM conf_ivc_u; GRANT SELECT (c) ON ict TO conf_ivc_u
+
+statement ok
+SET ROLE conf_ivc_u
+
+statement ok
+UPDATE ic_self SET b = 'g'
+
+statement error 42501 permission denied for table ict
+UPDATE ic_self SET b = 'g' WHERE a = 1
+
+statement ok
+RESET ROLE
+
+# What a subquery reads of the row outside is the view's own use, needed when the statement reads the view.
+statement ok
+CREATE VIEW ic_corr WITH (security_invoker) AS SELECT a, b FROM ict WHERE EXISTS (SELECT 1 FROM ics WHERE ics.a = ict.c)
+
+statement ok
+REVOKE ALL ON ict FROM conf_ivc_u; GRANT ALL ON ic_corr TO conf_ivc_u; GRANT SELECT (a) ON ics TO conf_ivc_u; GRANT UPDATE, SELECT (a, b) ON ict TO conf_ivc_u
+
+statement ok
+SET ROLE conf_ivc_u
+
+statement ok
+UPDATE ic_corr SET b = 'c'
+
+statement error 42501 permission denied for table ict
+UPDATE ic_corr SET b = 'c' WHERE a = 1
+
+statement ok
+RESET ROLE
+
+statement ok
+GRANT SELECT (c) ON ict TO conf_ivc_u
+
+statement ok
+SET ROLE conf_ivc_u
+
+statement ok
+UPDATE ic_corr SET b = 'c' WHERE a = 1
+
+statement ok
+RESET ROLE
+
+# So is what its ORDER BY reads.
+statement ok
+CREATE VIEW ic_ord WITH (security_invoker) AS SELECT a, b FROM ict ORDER BY c
+
+statement ok
+REVOKE SELECT (c) ON ict FROM conf_ivc_u; GRANT ALL ON ic_ord TO conf_ivc_u
+
+statement ok
+SET ROLE conf_ivc_u
+
+statement ok
+UPDATE ic_ord SET b = 'o'
+
+statement error 42501 permission denied for table ict
+UPDATE ic_ord SET b = 'o' WHERE a = 1
+
+statement ok
+RESET ROLE
+
+# ON CONFLICT DO UPDATE is an INSERT: a trigger for UPDATE does not take it.
+statement ok
+CREATE VIEW ic_tu WITH (security_invoker) AS SELECT a, b FROM ict
+
+statement ok
+CREATE TRIGGER ic_tu1 INSTEAD OF UPDATE ON ic_tu FOR EACH ROW EXECUTE FUNCTION ic_trg()
+
+statement ok
+REVOKE ALL ON ict FROM conf_ivc_u; GRANT ALL ON ic_tu TO conf_ivc_u; GRANT INSERT, SELECT ON ict TO conf_ivc_u
+
+statement ok
+SET ROLE conf_ivc_u
+
+statement error 42501 permission denied for table ict
+INSERT INTO ic_tu VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'y'
+
+statement ok
+RESET ROLE
+
+statement ok
+GRANT UPDATE (b) ON ict TO conf_ivc_u
+
+statement ok
+SET ROLE conf_ivc_u
+
+statement ok
+INSERT INTO ic_tu VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'y'
+
+statement error 42501 permission denied for table ict
+INSERT INTO ic_tu VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET a = 5
+
+statement ok
+RESET ROLE
+
+# A rule that replaces the statement comes before the triggers.
+statement ok
+CREATE VIEW ic_r WITH (security_invoker) AS SELECT a, b FROM ict
+
+statement ok
+CREATE TRIGGER ic_r1 INSTEAD OF INSERT OR UPDATE OR DELETE ON ic_r FOR EACH ROW EXECUTE FUNCTION ic_trg()
+
+statement ok
+CREATE RULE ic_ru AS ON UPDATE TO ic_r DO INSTEAD NOTHING; CREATE RULE ic_rd AS ON DELETE TO ic_r DO INSTEAD NOTHING
+
+statement ok
+CREATE VIEW ic_ro WITH (security_invoker) AS SELECT a, b FROM ic_r
+
+statement ok
+REVOKE ALL ON ict FROM conf_ivc_u; GRANT ALL ON ic_r, ic_ro TO conf_ivc_u
+
+statement ok
+SET ROLE conf_ivc_u
+
+statement ok
+UPDATE ic_r SET b = 'r'
+
+statement ok
+DELETE FROM ic_r
+
+statement ok
+UPDATE ic_ro SET b = 'r'
+
+statement ok
+DELETE FROM ic_ro WHERE a = 1
+
+statement ok
+INSERT INTO ic_r VALUES (3, 'r')
+
+statement ok
+RESET ROLE
+
+# Triggers get the rows the view finds: UPDATE needs all its query reads, INSERT nothing.
+statement ok
+CREATE VIEW ic_ts WITH (security_invoker) AS SELECT a, b FROM ict WHERE a IN (SELECT a FROM ics)
+
+statement ok
+CREATE TRIGGER ic_ts1 INSTEAD OF INSERT OR UPDATE ON ic_ts FOR EACH ROW EXECUTE FUNCTION ic_trg()
+
+statement ok
+REVOKE ALL ON ics FROM conf_ivc_u; GRANT ALL ON ic_ts TO conf_ivc_u; GRANT SELECT (a, b) ON ict TO conf_ivc_u; GRANT SELECT (z) ON ics TO conf_ivc_u
+
+statement ok
+SET ROLE conf_ivc_u
+
+statement error 42501 permission denied for table ics
+UPDATE ic_ts SET b = 'r'
+
+statement ok
+INSERT INTO ic_ts (a) SELECT z FROM ics
+
+statement ok
+RESET ROLE
+
+statement ok
+GRANT SELECT (a) ON ics TO conf_ivc_u
+
+statement ok
+SET ROLE conf_ivc_u
+
+statement ok
+UPDATE ic_ts SET b = 'r'
+
+statement ok
+RESET ROLE
+
+statement ok
+DROP TABLE ict, ics CASCADE
+
+statement ok
+DROP FUNCTION ic_trg()
+
+statement ok
+DROP ROLE conf_ivc_u

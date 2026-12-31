@@ -1657,10 +1657,10 @@ pub(crate) fn check_statement(
     // A view target written by INSTEAD OF triggers (or not automatically updatable) is not
     // bound onto a base table: its columns come from the statement's column names.
     let trigger_view = target_view_columns(stmt, catalog);
-    let written: Vec<(ir::ObjectName, char)> = uses
+    let written: Vec<(ir::ObjectName, char, bool)> = uses
         .iter()
         .filter_map(|(name, need)| match need {
-            Need::Below { privilege, .. } => Some((name.clone(), *privilege)),
+            Need::Below { privilege, rows } => Some((name.clone(), *privilege, *rows)),
             _ => None,
         })
         .collect();
