@@ -2274,3 +2274,38 @@ fn on_conflict_update_does_not_move_a_row() {
     }
     assert_eq!(rows(&mut c, "SELECT tableoid::regclass::text, a::text FROM q"), [["q1", "1"]]);
 }
+
+/// Each row moves before the next is looked at, so the first row that fails gives the error, whether it
+/// cannot be moved or cannot be computed.
+#[test]
+fn update_reports_a_row_that_cannot_move_before_a_later_error() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE m (k int, v int, s text) PARTITION BY LIST (k);
+         CREATE TABLE m1 PARTITION OF m FOR VALUES IN (1, 2);
+         CREATE TABLE m2 PARTITION OF m (s NOT NULL, UNIQUE (v)) FOR VALUES IN (3);
+         INSERT INTO m VALUES (1, 8, 'a'), (2, 0, NULL), (3, 7, 'c')",
+    )
+    .expect("setup");
+    let no_partition = "no partition of relation \"m\" found for row";
+    let duplicate = "duplicate key value violates unique constraint \"m2_v_key\"";
+    let null = "null value in column \"s\" of relation \"m2\" violates not-null constraint";
+    for (set, expected, text) in [
+        ("k = 9 + 1 / v", "23514", no_partition),
+        ("k = 3, v = 7 + 0 / v", "23505", duplicate),
+        // A later row without a partition does not hide what is wrong with the first.
+        ("k = CASE v WHEN 8 THEN 3 ELSE 9 END, v = 7", "23505", duplicate),
+        ("k = 3, s = CASE v WHEN 8 THEN NULL ELSE (1 / v)::text END", "23502", null),
+        // The first row can move: the second row's error.
+        ("k = 3 + 0 / v", "22012", "division by zero"),
+        ("k = CASE v WHEN 8 THEN 3 ELSE 9 END", "23514", no_partition),
+    ] {
+        let e = expect_code(c.batch_execute(&format!("UPDATE m SET {set} WHERE k < 3")), expected);
+        assert_eq!(message(&e), text, "{set}");
+    }
+    // Nothing moved.
+    assert_eq!(
+        rows(&mut c, "SELECT tableoid::regclass::text, k::text, v::text FROM m ORDER BY k"),
+        [["m1", "1", "8"], ["m1", "2", "0"], ["m2", "3", "7"]]
+    );
+}
