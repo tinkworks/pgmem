@@ -56,7 +56,8 @@ pub fn cast_context(from: &Type, to: &Type) -> Option<CoercionContext> {
     }
     // A domain converts like its base type, in either direction.
     if from.is_domain() || to.is_domain() {
-        return cast_context(&from.base(), &to.base());
+        let (from, base) = (from.base(), to.base());
+        return if converts_row(&from, &base) && to.is_domain() { None } else { cast_context(&from, &base) };
     }
     Some(match (from, to) {
         (Int2, Int4 | Int8 | Float4 | Float8 | Numeric) | (Int4, Int8 | Float4 | Float8 | Numeric) | (Int8, Float4 | Float8 | Numeric) => {
@@ -97,9 +98,10 @@ pub fn cast_context(from: &Type, to: &Type) -> Option<CoercionContext> {
         // The casts of the hstore extension.
         (HStore, Json | Jsonb) => Explicit,
         (Array(a), HStore) if **a == Text => Explicit,
-        // A child table's row is a row of its parent, but not so arrays of them.
-        (Composite(a), Composite(b)) if pgmem_types::usertype::inherits_from(*a, *b) => Implicit,
-        (Array(a), Array(b)) if matches!((&**a, &**b), (Composite(_), Composite(_))) => return None,
+        // A child table's row is a row of its parent, and a typed table's one of its type, but not so
+        // arrays of them, nor (above) a domain over the parent or type.
+        _ if converts_row(from, to) => Implicit,
+        (Array(a), Array(b)) if matches!((a.base(), b.base()), (Composite(a), Composite(b)) if a != b) => return None,
         (Array(a), Array(b)) => cast_context(a, b)?,
         (Int2Vector, Array(b)) => cast_context(&Int2, b)?,
         (OidVector, Array(b)) => cast_context(&Oid, b)?,
@@ -112,6 +114,11 @@ pub fn cast_context(from: &Type, to: &Type) -> Option<CoercionContext> {
         (Range(a), Multirange(b)) if pgmem_types::range::multirange_of(*a) == *b => Explicit,
         _ => return None,
     })
+}
+
+/// Whether `from` is the row type of a table and `to` that of a table it inherits from, or the type it is `OF`.
+pub(crate) fn converts_row(from: &Type, to: &Type) -> bool {
+    matches!((from, to), (Type::Composite(a), Type::Composite(b)) if pgmem_types::usertype::row_converts(*a, *b))
 }
 
 /// Whether every value of `from` converts to `to` (without a type modifier): a wider integer, an
@@ -408,7 +415,7 @@ fn convert(v: Value, to: &Type) -> SqlResult<Value> {
         (V::Interval(iv), Type::Time) => V::Time(iv.micros.rem_euclid(USECS_PER_DAY)),
         (V::Jsonb(j), t) => jsonb_to_scalar(&j, t)?,
         // `ConvertRowtypeExpr`: the parent's columns, by name.
-        (V::Record(from, items), Type::Composite(oid)) if pgmem_types::usertype::inherits_from(from, *oid) => {
+        (V::Record(from, items), Type::Composite(oid)) if pgmem_types::usertype::row_converts(from, *oid) => {
             let own = crate::usertypes::composite_fields(from);
             let value = |name: &str| own.iter().position(|f| f.name == name).and_then(|i| items.get(i).cloned()).unwrap_or(V::Null);
             V::Record(*oid, crate::usertypes::composite_fields(*oid).iter().map(|f| value(&f.name)).collect())

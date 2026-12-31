@@ -120,6 +120,8 @@ pub trait TypeSource: Any + Send + Sync + std::fmt::Debug {
     fn array_element(&self, array_oid: u32) -> Option<u32>;
     /// The row types of the direct parents of the table of row type `child`.
     fn row_parents(&self, child: u32) -> Vec<u32>;
+    /// The composite type that the table of row type `row` was created `OF`.
+    fn typed_as(&self, row: u32) -> Option<u32>;
 }
 
 /// The user types visible to a statement, by OID (and array OID).
@@ -205,6 +207,10 @@ impl Registry {
         direct.iter().any(|p| *p == parent || self.inherits_from(*p, parent))
     }
 
+    fn row_converts(&self, from: u32, to: u32) -> bool {
+        self.inherits_from(from, to) || self.source.as_ref().and_then(|s| s.typed_as(from)) == Some(to)
+    }
+
     pub fn get(&self, oid: u32) -> Option<Arc<UserType>> {
         self.types.get(&oid).cloned().or_else(|| self.source.as_ref()?.by_oid(oid))
     }
@@ -238,10 +244,10 @@ pub fn lookup(oid: u32) -> Option<Arc<UserType>> {
     crate::context::with_types(|r| r.get(oid)).or_else(|| SYSTEM.get()?.get(oid))
 }
 
-/// Whether the table of row type `child` inherits, directly or not, from that of row type
-/// `parent` (`typeInheritsFrom`).
-pub fn inherits_from(child: u32, parent: u32) -> bool {
-    crate::context::with_types(|r| r.inherits_from(child, parent))
+/// Whether a value of the row type `from` is one of the composite type `to` too: `from`'s table inherits, directly
+/// or not, from `to`'s (`typeInheritsFrom`), or is a typed table of `to` (`typeIsOfTypedTable`).
+pub fn row_converts(from: u32, to: u32) -> bool {
+    crate::context::with_types(|r| r.row_converts(from, to))
 }
 
 /// Anonymous record types with field names are given OIDs from here up, like Postgres'
