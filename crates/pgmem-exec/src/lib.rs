@@ -34,6 +34,7 @@ mod explain;
 mod ext_alter;
 mod extensions;
 mod fielddeps;
+mod fk_compare;
 mod fk_deps;
 mod fold;
 mod follow_names;
