@@ -31,6 +31,7 @@ pub use wait::{Ending, WaitLimits};
 
 use pgmem_catalog::{Catalog, FunctionRename, Oid, SchemaRename, SequenceDef, TableDef};
 use pgmem_types::{GroupKey, SqlError, SqlResult, Value, code};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
@@ -258,6 +259,8 @@ pub struct Database {
     function_rename: OnceLock<FunctionRename>,
     /// See [`Database::set_type_names`].
     type_names: OnceLock<TypeNames>,
+    /// See [`Database::set_function_pins`].
+    function_pins: OnceLock<FunctionPins>,
     /// See [`Database::set_row_reshape`].
     row_reshape: OnceLock<RowReshape>,
 }
@@ -268,6 +271,10 @@ pub type DefinitionCheck = fn(&Catalog, &Catalog, &Catalog) -> bool;
 /// `(base, ours, theirs)`, each with the names the other side gave to enum labels, attributes and columns of row
 /// types, or None if there are none to give.
 pub type TypeNames = fn(&Catalog, &Catalog, &Catalog) -> Option<[Catalog; 3]>;
+
+/// `(base, side, other)`: `side` with its stored calls noted as calls of the functions they have there, where one
+/// that `other` added since `base` could take them over, or None if there are none to note.
+pub type FunctionPins = fn(&Catalog, &Catalog, &Catalog) -> Option<Catalog>;
 
 /// How rows of a table stored under the first catalog become ones of the second, if a composite or row
 /// type in one of its columns has other fields there.
@@ -338,6 +345,7 @@ impl Database {
             schema_rename: OnceLock::new(),
             function_rename: OnceLock::new(),
             type_names: OnceLock::new(),
+            function_pins: OnceLock::new(),
             row_reshape: OnceLock::new(),
         }
     }
@@ -361,6 +369,20 @@ impl Database {
     /// Sets how what a transaction defined follows the labels, attributes and columns another one renamed.
     pub fn set_type_names(&self, names: TypeNames) {
         let _ = self.type_names.set(names);
+    }
+
+    /// Sets how stored calls keep their functions when a merge adds overloads.
+    pub fn set_function_pins(&self, pins: FunctionPins) {
+        let _ = self.function_pins.set(pins);
+    }
+
+    /// `ours` and `theirs`, both changed since `base`, each with the pins the other's functions call for.
+    fn pin_functions<'a>(&self, base: &Catalog, ours: &'a Catalog, theirs: &'a Catalog) -> [Cow<'a, Catalog>; 2] {
+        let pinned = |side: &'a Catalog, other: &Catalog| {
+            let pins = self.function_pins.get().and_then(|pins| pins(base, side, other));
+            pins.map_or(Cow::Borrowed(side), Cow::Owned)
+        };
+        [pinned(ours, theirs), pinned(theirs, ours)]
     }
 
     /// Sets how the rows of an older snapshot are read by the newest catalog.
@@ -1386,7 +1408,10 @@ impl Txn {
         let Some(snapshot) = &self.snapshot_catalog else { return self.catalog() };
         let (Some(ours), Some(base)) = (&self.catalog, &self.catalog_base) else { return snapshot };
         // Changes the older catalog cannot take (of an object it does not have): the newest one is closest.
-        self.own_catalog_rows.get_or_init(|| Box::new(ours.rebase(base, snapshot, &|_| false).unwrap_or_else(|| ours.clone())))
+        self.own_catalog_rows.get_or_init(|| {
+            let [pinned, snapshot] = self.db.pin_functions(base, ours, snapshot);
+            Box::new(pinned.rebase(base, &snapshot, &|_| false).unwrap_or_else(|| ours.clone()))
+        })
     }
 
     /// This transaction's own catalog, if it has one, replayed onto `cur`'s when that is newer:
@@ -1397,10 +1422,13 @@ impl Txn {
             return Ok(None);
         }
         let db = &self.db;
+        // Stored calls stay calls of the functions they were made with. First, while each side has its own names.
+        let [ours, theirs] = db.pin_functions(base, ours, &cur.catalog);
+        let (ours, theirs): (&Catalog, &Catalog) = (&ours, &theirs);
         // Each side goes on in the schemas the other renamed.
-        let followed = db.schema_rename.get().and_then(|rename| ours.follow_schemas(base, &cur.catalog, *rename));
+        let followed = db.schema_rename.get().and_then(|rename| ours.follow_schemas(base, theirs, *rename));
         let (base, ours, theirs): (&Catalog, &Catalog, &Catalog) = match &followed {
-            None => (base, ours, &cur.catalog),
+            None => (base, ours, theirs),
             Some(Some([base, ours, theirs])) => (base, ours, theirs),
             Some(None) => return Err(concurrent_schema_change()),
         };

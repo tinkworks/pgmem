@@ -4535,3 +4535,99 @@ fn a_revoked_privilege_counts_until_it_is_granted_again() {
     assert!(texts(&mut a, "SELECT a FROM n").is_empty());
     a.batch_execute(&format!("DROP OWNED BY {role}; DROP ROLE {role}")).expect("clean up");
 }
+
+/// The functions the CHECK constraints of each table call, and of the domains (`-`), from `pg_depend`.
+fn calls(c: &mut postgres::Client) -> Vec<(String, String)> {
+    c.query(
+        "SELECT DISTINCT r.conrelid::regclass::text COLLATE \"C\", d.refobjid::regprocedure::text COLLATE \"C\" \
+         FROM pg_depend d JOIN pg_constraint r ON d.classid = 'pg_constraint'::regclass AND d.objid = r.oid \
+         WHERE d.refclassid = 'pg_proc'::regclass AND r.contype = 'c' ORDER BY 1, 2",
+        &[],
+    )
+    .expect("pg_depend")
+    .iter()
+    .map(|r| (r.get(0), r.get(1)))
+    .collect()
+}
+
+fn pairs(of: &[(&str, &str)]) -> Vec<(String, String)> {
+    of.iter().map(|(a, b)| ((*a).to_owned(), (*b).to_owned())).collect()
+}
+
+/// `g(bigint)` passes the checks that call it, `g(int)` fits their columns better and does not.
+const WIDE: &str = "CREATE FUNCTION g(bigint) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1'";
+const NARROW: &str = "CREATE FUNCTION g(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT -1'";
+
+/// #767: a stored call keeps its function when an overload that fits better is added in a transaction and another
+/// session commits DDL before that transaction does, or before its next statement.
+#[test]
+fn a_new_overload_leaves_stored_calls_alone_next_to_other_ddl() {
+    for next_statement in [false, true] {
+        for isolation in ["READ COMMITTED", "REPEATABLE READ"] {
+            let (db, mut a) = setup();
+            let mut b = db.connect();
+            a.batch_execute(&format!(
+                "{WIDE}; CREATE TABLE t (k int CHECK (g(k) > 0), n int GENERATED ALWAYS AS (g(k)) STORED, d int DEFAULT g(1)); \
+                 CREATE DOMAIN dom AS int CHECK (g(VALUE) > 0); CREATE TABLE w (k int); CREATE UNIQUE INDEX wi ON w (g(k))"
+            ))
+            .expect("setup");
+            a.batch_execute(&format!("BEGIN ISOLATION LEVEL {isolation}; {NARROW}")).expect("A");
+            b.batch_execute("CREATE TABLE other (a int)").expect("B");
+            if next_statement {
+                assert_eq!(calls(&mut a), pairs(&[("-", "g(bigint)"), ("t", "g(bigint)")]), "{isolation}");
+                a.batch_execute("INSERT INTO t (k) VALUES (1); SELECT 1::dom").expect("in A");
+                b.batch_execute("CREATE TABLE another (a int)").expect("B again");
+            }
+            a.batch_execute("COMMIT").expect("A commits");
+            for c in [&mut a, &mut b] {
+                assert_eq!(calls(c), pairs(&[("-", "g(bigint)"), ("t", "g(bigint)")]), "{isolation}");
+                c.batch_execute("INSERT INTO t (k) VALUES (1); SELECT 1::dom").expect("the checks call g(bigint)");
+                let row = c.query_one("SELECT min(n), min(d) FROM t", &[]).expect("t");
+                assert_eq!((row.get::<_, i32>(0), row.get::<_, i32>(1)), (1, 1), "{isolation}");
+            }
+            expect_code(b.batch_execute("DROP FUNCTION g(bigint)"), "2BP01");
+            b.batch_execute("DROP FUNCTION g(int)").expect("nothing calls g(int)");
+        }
+    }
+}
+
+/// So does a call that the other session stored, which the transaction with the overload had not seen, and one
+/// that the transaction stored before another session's overload.
+#[test]
+fn a_new_overload_leaves_calls_stored_by_the_other_session_alone() {
+    for overload_first in [true, false] {
+        let (db, mut a) = setup();
+        let mut b = db.connect();
+        a.batch_execute(WIDE).expect("setup");
+        let table = "CREATE TABLE t (k int CHECK (g(k) > 0))";
+        let (first, second) = if overload_first { (NARROW, table) } else { (table, NARROW) };
+        a.batch_execute(&format!("BEGIN; {first}")).expect("A");
+        b.batch_execute(second).expect("B");
+        a.batch_execute("CREATE TABLE later (k int CHECK (g(k) > 0)); COMMIT").expect("A commits");
+        // A knows both functions by then.
+        assert_eq!(calls(&mut b), pairs(&[("later", "g(integer)"), ("t", "g(bigint)")]), "{first}");
+        b.batch_execute("INSERT INTO t VALUES (1)").expect("t calls g(bigint)");
+        expect_code(b.batch_execute("INSERT INTO later VALUES (1)"), "23514");
+    }
+}
+
+/// A function renamed or moved to the name of a called one is a new overload too.
+#[test]
+fn a_function_renamed_to_an_overload_leaves_stored_calls_alone_next_to_other_ddl() {
+    for (create, alter) in [
+        ("CREATE FUNCTION h(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT -1'", "ALTER FUNCTION h(int) RENAME TO g"),
+        (
+            "CREATE SCHEMA s; CREATE FUNCTION s.g(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT -1'",
+            "ALTER FUNCTION s.g(int) SET SCHEMA public",
+        ),
+    ] {
+        let (db, mut a) = setup();
+        let mut b = db.connect();
+        a.batch_execute(&format!("{WIDE}; {create}; CREATE TABLE t (k int CHECK (g(k) > 0))")).expect("setup");
+        a.batch_execute(&format!("BEGIN; {alter}")).expect("A");
+        b.batch_execute("CREATE TABLE other (k int CHECK (g(k) > 0))").expect("B");
+        a.batch_execute("COMMIT").expect("A commits");
+        assert_eq!(calls(&mut b), pairs(&[("other", "g(bigint)"), ("t", "g(bigint)")]), "{alter}");
+        b.batch_execute("INSERT INTO t VALUES (1); INSERT INTO other VALUES (1)").expect(alter);
+    }
+}
