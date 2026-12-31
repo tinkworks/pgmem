@@ -4,7 +4,7 @@
 use super::collate::Collation;
 use super::expr::{Bound, output_name};
 use super::select::{bare_name, map_children, ordinal};
-use super::{Binder, Clause, Ctx, Scope, ScopeCol};
+use super::{Binder, Clause, Ctx, Scope, ScopeCol, resolve_cast_type};
 use crate::plan::{Expr, OutCol, Rel};
 use pgmem_catalog::{ColumnDef, FunctionDef, Oid};
 use pgmem_ir as ir;
@@ -95,6 +95,9 @@ fn put_constants(e: &Expr, constant: impl Fn(&Expr) -> Option<Expr>) -> Expr {
 pub(crate) struct Described {
     pub typmod: i32,
     pub doubt: Doubt,
+    /// Whether the planner finds the modifier only once it has put a GROUP BY item, folded by itself, in its
+    /// place ([`Binder::describe_as_group_item`]).
+    pub of_item: bool,
     /// The relation OID and attnum of the column the expression is; zeros when it is none.
     pub origin: (Oid, i16),
 }
@@ -108,7 +111,7 @@ impl Default for Described {
 impl Described {
     /// A value that is no column.
     pub(crate) fn computed(typmod: i32) -> Described {
-        Described { typmod, doubt: Doubt::None, origin: (0, 0) }
+        Described { typmod, doubt: Doubt::None, of_item: false, origin: (0, 0) }
     }
 
     /// The column `c` of a table, without saying which it is.
@@ -130,7 +133,7 @@ impl Described {
     fn planned(self) -> Described {
         match self.found() {
             Some(typmod) if typmod < 0 => Described::default(),
-            found => Described { doubt: Doubt::Planner(found), ..Described::default() },
+            found => Described { doubt: Doubt::Planner(found), of_item: self.of_item, ..Described::default() },
         }
     }
 
@@ -148,17 +151,18 @@ impl Described {
     /// The modifier as the parser has it, where the planner looks no further: a function in FROM, `UNION ALL`,
     /// a subscript.
     pub(super) fn as_parsed(self) -> Described {
-        Described { doubt: if matches!(self.doubt, Doubt::Planner(_)) { Doubt::None } else { self.doubt }, ..self }
+        Described { doubt: if matches!(self.doubt, Doubt::Planner(_)) { Doubt::None } else { self.doubt }, of_item: false, ..self }
     }
 
     /// A value made of `parts`, converted to `ty` where they have another type (`select_common_typmod`).
     pub(super) fn common<'t>(ty: &Type, parts: impl IntoIterator<Item = (&'t Type, Described)>) -> Described {
         let mut known = None;
-        let (mut all_known, mut planner, mut parser) = (true, false, false);
+        let (mut all_known, mut planner, mut parser, mut of_item) = (true, false, false, false);
         for (t, part) in parts {
             let part = if t == ty { part } else { Described::default() };
             planner |= matches!(part.doubt, Doubt::Planner(_));
             parser |= part.doubt == Doubt::Parser;
+            of_item |= part.of_item;
             match part.found() {
                 // None in common, whatever the others have.
                 Some(typmod) if typmod < 0 || known.is_some_and(|k| k != typmod) => return Described::default(),
@@ -173,7 +177,7 @@ impl Described {
             (_, true) => Doubt::Planner(found),
             (false, false) => return Described::computed(known.unwrap_or(-1)),
         };
-        Described { doubt, ..Described::default() }
+        Described { doubt, of_item, ..Described::default() }
     }
 
     /// [`Described::common`] of all `parts` of a `CASE` or `COALESCE`. Where these have no known modifier in
@@ -186,7 +190,9 @@ impl Described {
     ) -> Described {
         let all = Described::common(ty, parts.clone());
         let may_find = |(t, part): (&Type, Described)| t == ty && (part.typmod >= 0 || part.doubt != Doubt::None);
-        if all.found().is_some_and(|typmod| typmod >= 0) || !parts.clone().into_iter().any(may_find) {
+        let in_common = all.found().is_some_and(|typmod| typmod >= 0);
+        // What it leaves still tells whether the modifier is that of a GROUP BY item.
+        if in_common && !all.of_item || !parts.clone().into_iter().any(may_find) {
             return all;
         }
         let common = |parts: &[(&Type, Described)]| Described::common(ty, parts.iter().copied());
@@ -212,13 +218,16 @@ impl Described {
             }
         }
         let kept = common(&kept);
+        if in_common {
+            return Described { of_item: kept.of_item || !certain, ..all };
+        }
         if kept == Described::default() {
             return all;
         }
         let found = kept.found().filter(|_| certain);
         // Where the parser may have one, it need not be the planner's.
         let doubt = if all.doubt == Doubt::Parser { Doubt::Parser } else { Doubt::Planner(found) };
-        Described { doubt, ..all }
+        Described { doubt, of_item: kept.of_item, ..all }
     }
 
     /// A cast to `to` with `typmod` of a value of type `from`: the value itself when it is that already. If the
@@ -232,9 +241,17 @@ impl Described {
     }
 }
 
+/// The conversions of a NULL that is only cast, each to a type with a modifier: `NULL::int::numeric(8,2)` is an
+/// `int4`, then a `numeric`, then one of that precision. PostgreSQL's parser keeps them all, pgmem's binder only
+/// the NULL.
+type NullCasts = Vec<(Type, i32)>;
+
 /// An item of GROUP BY, bound.
 pub(crate) struct GroupItem {
     expr: Expr,
+    ty: Type,
+    /// If it is a NULL, how it is converted.
+    casts: Option<NullCasts>,
     /// Tells one with a `COLLATE` clause from one without.
     collation: Collation,
     described: Described,
@@ -244,6 +261,17 @@ impl GroupItem {
     /// Whether folding it found something that its description has only from there.
     fn is_folded(&self) -> bool {
         matches!(self.described.doubt, Doubt::Planner(_))
+    }
+
+    /// Whether it is `e`, of type `ty`, or if `e` is a NULL converted by `casts`, what that is before the last of
+    /// them. A NULL is bound to the same constant whatever its type.
+    fn is(&self, e: &Expr, ty: &Type, casts: Option<&NullCasts>) -> bool {
+        self.expr == *e
+            && match (e, &self.casts, casts) {
+                (Expr::Const(Value::Null), Some(item), Some(casts)) => casts.starts_with(item),
+                (Expr::Const(_), ..) => self.ty == *ty,
+                _ => true,
+            }
     }
 }
 
@@ -263,13 +291,13 @@ impl ScopeCol {
     pub(super) fn described(&self) -> Described {
         // A table or view scan's own column (0: a column of a view's table that the view doesn't show).
         let own = self.perm.filter(|(_, attnum)| *attnum != 0);
-        Described { typmod: self.typmod, doubt: self.doubt, origin: own.unwrap_or(self.source) }
+        Described { doubt: self.doubt, origin: own.unwrap_or(self.source), ..Described::computed(self.typmod) }
     }
 }
 
 impl OutCol {
     pub(crate) fn described(&self) -> Described {
-        Described { typmod: self.typmod, doubt: self.doubt, origin: (self.table_oid, self.attnum) }
+        Described { doubt: self.doubt, origin: (self.table_oid, self.attnum), ..Described::computed(self.typmod) }
     }
 
     pub(super) fn describe(&mut self, d: Described) {
@@ -416,8 +444,11 @@ impl Binder<'_> {
                 continue;
             }
             let ctx = sctx.with_clause(clause);
-            if let Ok(((expr, _), collation)) = self.quietly(|| self.apart(|| self.bind_with_collation(e, &ctx))) {
-                items.push(GroupItem { expr, collation, described: self.described.get() });
+            if let Ok(((expr, ty), collation)) = self.quietly(|| self.apart(|| self.bind_with_collation(e, &ctx))) {
+                // `GROUP BY NULL` is of a text.
+                let ty = if ty == Type::Unknown { Type::Text } else { ty };
+                let casts = self.null_casts(e, &ty);
+                items.push(GroupItem { expr, ty, casts, collation, described: self.described.get() });
             }
         }
         *self.params.borrow_mut() = params;
@@ -434,21 +465,18 @@ impl Binder<'_> {
         let same =
             |item: &&GroupItem| item.is_folded() && item.described.typmod == d.typmod && item.collation == collation && item.expr == *e;
         if let Some(item) = items.iter().find(same) {
-            self.described.set(Described { doubt: item.described.doubt, ..d });
-        } else if matches!(node, ir::Expr::Collate { .. }) && items.iter().any(GroupItem::is_folded) {
-            // `COLLATE` keeps the modifier that its operand has before the item is put there.
-            let mut reads_item = false;
-            e.walk(&mut |x| reads_item |= items.iter().any(|item| item.is_folded() && item.expr == *x));
-            if reads_item {
-                self.described.set(d.as_parsed());
-            }
+            self.described.set(Described { doubt: item.described.doubt, of_item: true, ..d });
+        } else if matches!(node, ir::Expr::Collate { .. }) && d.of_item {
+            // `COLLATE` keeps the modifier that its operand, folded, has before the item is put there.
+            self.described.set(d.as_parsed());
         }
     }
 
     /// `e` with a column in the place of each part that is a GROUP BY item of the query, if it reads its groups:
     /// PostgreSQL 18 doesn't fold such a part with the rest. In a subquery only columns stand for items.
-    /// `compared`: `e` is the comparison that a `CASE` with an operand makes of it, which isn't written.
-    fn read_groups(&self, e: &Expr, compared: bool, ctx: &Ctx) -> Expr {
+    /// `written` is what was bound to `e`, its type, and the type it is converted to; None: `e` is the comparison
+    /// that a `CASE` with an operand makes of it, which isn't written.
+    fn read_groups(&self, e: &Expr, written: Option<(Option<&ir::Expr>, &Type, &Type)>, ctx: &Ctx) -> Expr {
         fn read(e: Expr, items: &[GroupItem]) -> SqlResult<Expr> {
             if items.iter().any(|item| item.expr == e) {
                 return Ok(Expr::Col(usize::MAX));
@@ -460,13 +488,51 @@ impl Binder<'_> {
         if !level.reads_groups.get() || items.is_empty() {
             return e.clone();
         }
-        let read = if compared { map_children(e.clone(), &mut |part| read(part, &items)) } else { read(e.clone(), &items) };
+        if let Some((node, ty, to)) = written {
+            let casts = node.filter(|_| matches!(e, Expr::Const(Value::Null))).and_then(|node| self.null_casts(node, to));
+            if items.iter().any(|item| item.is(e, ty, casts.as_ref())) {
+                return Expr::Col(usize::MAX);
+            }
+        }
+        let read = map_children(e.clone(), &mut |part| read(part, &items));
         read.unwrap_or_else(|_| e.clone())
     }
 
-    /// What the planner does with the argument `e` of a `COALESCE`.
-    pub(super) fn argument_left(&self, e: &Expr, ctx: &Ctx) -> Left {
-        match crate::fold::check_stored(&self.pull_up(&self.read_groups(e, false, ctx), ctx)) {
+    /// The conversions of `node` if it is a NULL that is only cast, up to the implicit one to `to`.
+    fn null_casts(&self, node: &ir::Expr, to: &Type) -> Option<NullCasts> {
+        fn convert(casts: &mut NullCasts, ty: Type, typmod: i32) {
+            // A length or precision is a conversion of its own, after that to the type.
+            if casts.last().is_none_or(|(last, _)| *last != ty) {
+                casts.push((ty.clone(), -1));
+            }
+            if casts.last().is_some_and(|(_, last)| *last != typmod) {
+                casts.push((ty, typmod));
+            }
+        }
+        let mut written = Vec::new();
+        let mut node = node;
+        while let ir::Expr::Cast { expr, ty } = node {
+            written.push(ty);
+            node = expr;
+        }
+        if !matches!(node, ir::Expr::Literal(ir::Literal::Null)) {
+            return None;
+        }
+        let mut casts = Vec::new();
+        for ty in written.into_iter().rev() {
+            let (ty, typmod) = resolve_cast_type(self.catalog, ty).ok()?;
+            convert(&mut casts, ty, typmod);
+        }
+        if casts.last().is_none_or(|(last, _)| last != to) {
+            convert(&mut casts, to.clone(), -1);
+        }
+        Some(casts)
+    }
+
+    /// What the planner does with the argument `e` of a `COALESCE`, which `node` of type `ty` was bound and
+    /// converted to; `to` is the type of the `COALESCE`. No `node`: it is an element of a `VARIADIC` array.
+    pub(super) fn argument_left(&self, e: &Expr, node: Option<&ir::Expr>, ty: &Type, to: &Type, ctx: &Ctx) -> Left {
+        match crate::fold::check_stored(&self.pull_up(&self.read_groups(e, Some((node, ty, to)), ctx), ctx)) {
             Ok(Expr::Const(Value::Null)) => Left::Out,
             Ok(Expr::Const(_)) => Left::Last,
             Ok(e) if self.may_be_constant(&e) => Left::Unknown,
@@ -474,10 +540,11 @@ impl Binder<'_> {
         }
     }
 
-    /// What the planner does with the result of a `CASE` for the condition `e`, or for `e`, its operand `compared`
-    /// to a value.
-    pub(super) fn result_left(&self, e: &Expr, compared: bool, ctx: &Ctx) -> Left {
-        match crate::fold::check_stored(&self.pull_up(&self.read_groups(e, compared, ctx), ctx)) {
+    /// What the planner does with the result of a `CASE` for the condition `e`, which `node` was bound to, or
+    /// without a `node` for `e`, its operand compared to a value.
+    pub(super) fn result_left(&self, e: &Expr, node: Option<&ir::Expr>, ctx: &Ctx) -> Left {
+        let written = node.map(|node| (Some(node), &Type::Bool, &Type::Bool));
+        match crate::fold::check_stored(&self.pull_up(&self.read_groups(e, written, ctx), ctx)) {
             Ok(Expr::Const(Value::Bool(true))) => Left::Last,
             Ok(Expr::Const(_)) => Left::Out,
             Ok(e) if self.may_be_constant(&e) => Left::Unknown,

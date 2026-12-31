@@ -610,6 +610,8 @@ body.
   ends where a cancel request would end it, or at its end. The connection then sends the FATAL error
   (`57P01`, `25P03`) and closes. An embedded session has no connection: each later call fails with that error,
   and its temporary objects stay until its next call or its drop.
+  The end of any session locks what it drops with its temporary schema, as `DROP SCHEMA ... CASCADE` does. It waits
+  for these locks 5 seconds at most and then drops without them: an embedded session can end on the thread that holds one.
   A thread per database waits for the idle deadlines (`idle.rs`); there is none while no session sets the timeout.
   `pg_stat_activity` lists the sessions of one database, but both functions find a pid in any of them.
 - **Table statistics** (`pgmem-storage/src/stats.rs`, `scan_counts.rs`): `pg_stat_xact_all_tables` shows what the running

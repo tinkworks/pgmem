@@ -35,6 +35,10 @@ pub(crate) fn may_columns_be_used(cat: &Catalog, columns: &[Column]) -> bool {
 
 /// Whether anything can depend on one of `relations` or on what goes with them. True too often is only slow.
 fn may_be_used(cat: &Catalog, relations: &[Oid]) -> bool {
+    // An extension depends on what its members do.
+    if !cat.extension_members().is_empty() {
+        return true;
+    }
     let mut all = relations.to_vec();
     all.extend(relations.iter().flat_map(|r| cat.partition_descendants(*r)).map(|p| p.oid));
     let tables: Vec<_> = all.iter().filter_map(|r| cat.table_by_oid(*r)).collect();
@@ -87,7 +91,7 @@ impl Going {
                 next_function += 1;
                 let calling = cat.functions().filter(|f| views::functions_of_function(cat, f).contains(&oid));
                 add(&mut out.functions, calling.map(|f| f.oid));
-                let reading = cat.views().filter(|v| views::functions_of_query(cat, &v.query, &v.search_path, &v.constants).contains(&oid));
+                let reading = cat.views().filter(|v| views::functions_of_query(cat, &v.query, &v.context, &v.constants).contains(&oid));
                 let stored = cat.tables().filter(|t| t.matview.is_some() && views::functions_of_table(cat, t).contains(&oid));
                 add(&mut out.relations, reading.map(|v| v.oid).chain(stored.map(|t| t.oid)));
             } else {

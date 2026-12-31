@@ -545,9 +545,20 @@ impl Analyzer<'_> {
                 Node::Param { n: *n, ty }
             }
             ir::Expr::TypedString { ty, value } => typed_string(self.catalog, ty, value),
-            ir::Expr::Unary { op, expr } => self.unary(*op, expr),
+            ir::Expr::Unary { op, expr } => self.unary(op, expr),
             ir::Expr::Binary { op, left, right } => {
-                let (l, r) = (self.expr(left), self.expr(right));
+                let convert = |(l, r): (Node, Node)| {
+                    let (lt, rt) = named_operands(op, &l.ty(), &r.ty());
+                    (implicit(l, &lt), implicit(r, &rt))
+                };
+                let (l, r) = match (self.expr(left), self.expr(right)) {
+                    // Rows are compared field by field.
+                    (Node::Row(l), Node::Row(r)) if l.len() == r.len() => {
+                        let (l, r) = l.into_iter().zip(r).map(convert).unzip();
+                        (Node::Row(l), Node::Row(r))
+                    }
+                    operands => convert(operands),
+                };
                 make_op(op, l, r)
             }
             ir::Expr::And(..) | ir::Expr::Or(..) => self.bool_expr(e),
@@ -584,7 +595,7 @@ impl Analyzer<'_> {
     fn expr2(&mut self, e: &ir::Expr) -> Node {
         match e {
             ir::Expr::InSubquery { expr, query, negated } => {
-                let s = self.sublink_test(expr, "=", query, SubLinkKind::Any);
+                let s = self.sublink_test(expr, &"=".into(), query, SubLinkKind::Any);
                 if *negated { Node::Not(Box::new(s)) } else { s }
             }
             ir::Expr::Exists { query, negated } => {
@@ -599,7 +610,11 @@ impl Analyzer<'_> {
             }
             ir::Expr::ArraySubquery(query) => {
                 let q = self.subquery(query);
-                let ty = Type::array_of(q.columns.first().map_or(Type::Text, |c| c.ty.clone()));
+                // Arrays become the inner dimensions of an array of their own type.
+                let ty = match q.columns.first().map_or(Type::Text, |c| c.ty.clone()) {
+                    ty @ Type::Array(_) => ty,
+                    ty => Type::array_of(ty),
+                };
                 Node::SubLink { kind: SubLinkKind::Array, test: None, op: String::new(), query: Box::new(q), ty }
             }
             ir::Expr::AnyAll { left, op, right, all } => self.any_all(left, op, right, *all),
@@ -709,7 +724,7 @@ impl Analyzer<'_> {
             ir::Expr::AtTimeZone { expr, zone } => {
                 let ts = self.expr(expr);
                 let z = self.expr(zone);
-                let zt = if z.ty().base() == Type::Interval { Type::Interval } else { Type::Text };
+                let zt = if matches!(z.ty().base(), Type::Interval | Type::Time) { Type::Interval } else { Type::Text };
                 let (src, ret) = match ts.ty().base() {
                     Type::Timestamp => (Type::Timestamp, Type::Timestamptz),
                     Type::Time => (Type::Time, Type::TimeTz),
@@ -767,7 +782,8 @@ impl Analyzer<'_> {
                 None => param,
             };
         }
-        Node::Var { refname: qualifier.unwrap_or_default().to_owned(), name: name.to_owned(), ty: Type::Unknown, typmod: -1 }
+        let ty = crate::bind::SYSTEM_COLUMNS.iter().find(|(n, _)| *n == name).map_or(Type::Unknown, |(_, ty)| ty.clone());
+        Node::Var { refname: qualifier.unwrap_or_default().to_owned(), name: name.to_owned(), ty, typmod: -1 }
     }
 
     /// `(expr).field`; of a FROM item (`(t).c`) it is the column `t.c`.
@@ -792,16 +808,8 @@ impl Analyzer<'_> {
         self.levels.iter().rev().find_map(|l| l.rtes.iter().find(|r| r.qualifier == name))
     }
 
-    fn unary(&mut self, op: ir::UnaryOp, expr: &ir::Expr) -> Node {
-        let name = match op {
-            ir::UnaryOp::Minus => "-",
-            ir::UnaryOp::Plus => "+",
-            ir::UnaryOp::BitNot => "~",
-            ir::UnaryOp::SquareRoot => "|/",
-            ir::UnaryOp::CubeRoot => "||/",
-            ir::UnaryOp::QueryNot => "!!",
-            ir::UnaryOp::Abs => "@",
-        };
+    fn unary(&mut self, op: &ir::UnaryOp, expr: &ir::Expr) -> Node {
+        let name = op.name();
         let arg = self.expr(expr);
         let (at, ret) = pg::resolve_unary(name, &arg.ty());
         Node::Op { op: name.to_owned(), left: None, right: Box::new(implicit(arg, &at)), ty: ret }
@@ -877,34 +885,42 @@ impl Analyzer<'_> {
         result.unwrap_or_else(|| Node::Const { ty: Type::Bool, typmod: -1, value: Some(if negated { "t" } else { "f" }.into()) })
     }
 
-    fn any_all(&mut self, left: &ir::Expr, op: &str, right: &ir::AnyAllRight, all: bool) -> Node {
+    fn any_all(&mut self, left: &ir::Expr, op: &ir::OperatorName, right: &ir::AnyAllRight, all: bool) -> Node {
         match right {
             ir::AnyAllRight::Array(arr) => {
                 let l = self.expr(left);
                 let a = self.expr(arr);
-                scalar_array_op(op, !all, l, a)
+                let elem = match a.ty().base() {
+                    Type::Array(e) => *e,
+                    _ => Type::Unknown,
+                };
+                let (lt, et) = named_operands(op, &l.ty(), &elem);
+                let a = if et == elem { a } else { implicit(a, &Type::array_of(et)) };
+                scalar_array_op(op, !all, implicit(l, &lt), a)
             }
             ir::AnyAllRight::Subquery(q) => self.sublink_test(left, op, q, if all { SubLinkKind::All } else { SubLinkKind::Any }),
         }
     }
 
-    fn sublink_test(&mut self, left: &ir::Expr, op: &str, query: &ir::Query, kind: SubLinkKind) -> Node {
+    fn sublink_test(&mut self, left: &ir::Expr, op: &ir::OperatorName, query: &ir::Query, kind: SubLinkKind) -> Node {
         let l = self.expr(left);
         let q = self.subquery(query);
         // `(a, b) IN (...)` compares column by column.
         if let Node::Row(items) = l {
             let column = |i: usize| q.columns.get(i).map_or(Type::Unknown, |c| c.ty.clone());
             let compared = |(i, n): (usize, Node)| {
-                let (lt, _, _) = pg::resolve_binary(op, &n.ty(), &column(i));
+                let (lt, ct) = named_operands(op, &n.ty(), &column(i));
+                let (lt, _, _) = pg::resolve_binary(op, &lt, &ct);
                 implicit(n, &lt)
             };
             let test = Node::Row(items.into_iter().enumerate().map(compared).collect());
-            let op = if op == "!=" { "<>" } else { op }.to_owned();
+            let op = if op == "!=" { "<>" } else { op.as_str() }.to_owned();
             return Node::SubLink { kind, test: Some(Box::new(test)), op, query: Box::new(q), ty: Type::Bool };
         }
         let ct = q.columns.first().map_or(Type::Unknown, |c| c.ty.clone());
-        let (lt, _, _) = pg::resolve_binary(op, &l.ty(), &ct);
-        let op = if op == "!=" { "<>" } else { op };
+        let (lt, ct) = named_operands(op, &l.ty(), &ct);
+        let (lt, _, _) = pg::resolve_binary(op, &lt, &ct);
+        let op = if op == "!=" { "<>" } else { op.as_str() };
         Node::SubLink { kind, test: Some(Box::new(implicit(l, &lt))), op: op.to_owned(), query: Box::new(q), ty: Type::Bool }
     }
 
@@ -1247,9 +1263,9 @@ fn function_signature(name: &str, types: &[Type]) -> (Vec<Type>, Type) {
         && r.args.len() == types.len()
     {
         // The executor's resolver widens unknown to its own choice; polymorphic arguments
-        // (anyarray, anyelement) keep the argument's type. `width_bucket` takes `anycompatible`
-        // and `anycompatiblearray`, which the resolver gives their common type.
-        if name == "width_bucket" {
+        // (anyarray, anyelement) keep the argument's type. These take `anycompatible` and
+        // `anycompatiblearray`, which the resolver gives their common type.
+        if matches!(name, "array_position" | "array_positions" | "width_bucket") {
             return (r.args, r.ret);
         }
         let args = r
@@ -1346,6 +1362,14 @@ fn make_distinct(l: Node, r: Node) -> Node {
 fn plain_distinct(l: Node, r: Node) -> Node {
     let (lt, rt, _) = pg::resolve_binary("=", &l.ty(), &r.ty());
     Node::Distinct { left: Box::new(implicit(l, &lt)), right: Box::new(implicit(r, &rt)) }
+}
+
+/// The types that the operands of `op` are read as: `citext OPERATOR(pg_catalog.=) text` compares the text it
+/// converts to.
+fn named_operands(op: &ir::OperatorName, l: &Type, r: &Type) -> (Type, Type) {
+    let own = op.qualifier.last().is_some_and(|s| s == pgmem_catalog::PG_CATALOG);
+    let types = if own { crate::bind::operator::builtin_operands(op, l, r) } else { None };
+    types.unwrap_or_else(|| (l.clone(), r.clone()))
 }
 
 /// `make_scalar_array_op`: `left op ANY|ALL (array)`.

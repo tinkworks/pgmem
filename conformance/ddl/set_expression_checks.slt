@@ -1,0 +1,172 @@
+# SET EXPRESSION checks what depends on the column's new values (#742).
+
+statement ok
+CREATE TABLE parent (id int PRIMARY KEY); INSERT INTO parent VALUES (1), (2), (3)
+
+# CHECK
+statement ok
+CREATE TABLE c (a int, b int GENERATED ALWAYS AS (a * 2) STORED CHECK (b > 0)); INSERT INTO c VALUES (1), (2)
+
+statement error 23514 check constraint "c_b_check" of relation "c" is violated by some row
+ALTER TABLE c ALTER COLUMN b SET EXPRESSION AS (-a)
+
+query
+SELECT * FROM c ORDER BY a
+----
+a:int4 | b:int4
+1 | 2
+2 | 4
+
+statement ok
+ALTER TABLE c ALTER COLUMN b SET EXPRESSION AS (a * 3)
+
+# A constraint that is NOT VALID, or that does not read the column, is not checked
+statement ok
+ALTER TABLE c ADD CONSTRAINT big CHECK (b > 100) NOT VALID, ADD CONSTRAINT other CHECK (a > 100) NOT VALID
+
+statement ok
+ALTER TABLE c ALTER COLUMN b SET EXPRESSION AS (a * 4)
+
+query
+SELECT conname, convalidated FROM pg_constraint WHERE conrelid = 'c'::regclass ORDER BY conname
+----
+conname:name | convalidated:bool
+big | f
+c_b_check | t
+other | f
+
+# A field of the whole row
+statement ok
+CREATE TABLE w (a int, b int GENERATED ALWAYS AS (a) STORED, CONSTRAINT field CHECK ((w).b > 0)); INSERT INTO w VALUES (1)
+
+statement error 23514 check constraint "field" of relation "w" is violated by some row
+ALTER TABLE w ALTER COLUMN b SET EXPRESSION AS (-a)
+
+# Two columns of one constraint change together
+statement ok
+CREATE TABLE two (a int, b int GENERATED ALWAYS AS (a) STORED, c int GENERATED ALWAYS AS (a) STORED, CONSTRAINT same CHECK (b = c)); INSERT INTO two VALUES (1)
+
+statement error 23514 check constraint "same" of relation "two" is violated by some row
+ALTER TABLE two ALTER COLUMN b SET EXPRESSION AS (a + 1)
+
+statement ok
+ALTER TABLE two ALTER COLUMN b SET EXPRESSION AS (a + 1), ALTER COLUMN c SET EXPRESSION AS (1 + a)
+
+# Foreign keys of the table
+statement ok
+CREATE TABLE f (a int, b int GENERATED ALWAYS AS (a) STORED REFERENCES parent); INSERT INTO f VALUES (1), (2)
+
+statement error 23503 insert or update on table "f" violates foreign key constraint "f_b_fkey"
+ALTER TABLE f ALTER COLUMN b SET EXPRESSION AS (a + 7)
+
+statement ok
+ALTER TABLE f ALTER COLUMN b SET EXPRESSION AS (a + 1)
+
+query
+SELECT * FROM f ORDER BY a
+----
+a:int4 | b:int4
+1 | 2
+2 | 3
+
+# Foreign keys that reference it
+statement ok
+CREATE TABLE k (a int, b int GENERATED ALWAYS AS (a) STORED UNIQUE); INSERT INTO k VALUES (1), (2)
+
+statement ok
+CREATE TABLE r (x int REFERENCES k (b)); INSERT INTO r VALUES (1)
+
+statement error 23503 insert or update on table "r" violates foreign key constraint "r_x_fkey"
+ALTER TABLE k ALTER COLUMN b SET EXPRESSION AS (a + 7)
+
+statement ok
+ALTER TABLE k ALTER COLUMN b SET EXPRESSION AS (3 - a)
+
+# Unique indexes are built again
+statement error 23505 could not create unique index "k_b_key"
+ALTER TABLE k ALTER COLUMN b SET EXPRESSION AS (a / a)
+
+statement ok
+CREATE TABLE x (a int, b int GENERATED ALWAYS AS (a) STORED); CREATE UNIQUE INDEX x_expr ON x ((b + 1)); INSERT INTO x VALUES (1), (2)
+
+statement error 23505 could not create unique index "x_expr"
+ALTER TABLE x ALTER COLUMN b SET EXPRESSION AS (a / a)
+
+# So are the others, whose expressions can fail
+statement ok
+DROP INDEX x_expr; CREATE INDEX x_expr ON x ((1 / b))
+
+statement error 22012 division by zero
+ALTER TABLE x ALTER COLUMN b SET EXPRESSION AS (a * 0)
+
+statement ok
+CREATE TABLE e (a int, b int4range GENERATED ALWAYS AS (int4range(a, a + 1)) STORED, EXCLUDE USING gist (b WITH &&)); INSERT INTO e VALUES (1), (2)
+
+statement error 23P01 could not create exclusion constraint "e_b_excl"
+ALTER TABLE e ALTER COLUMN b SET EXPRESSION AS (int4range(0, 5))
+
+# With several broken: CHECK, then indexes, then foreign keys
+statement ok
+CREATE TABLE o (a int, b int GENERATED ALWAYS AS (a) STORED UNIQUE CHECK (b > 0) REFERENCES parent); INSERT INTO o VALUES (1), (2)
+
+statement error 23514 check constraint "o_b_check" of relation "o" is violated by some row
+ALTER TABLE o ALTER COLUMN b SET EXPRESSION AS (-1)
+
+statement error 23505 could not create unique index "o_b_key"
+ALTER TABLE o ALTER COLUMN b SET EXPRESSION AS (9)
+
+statement error 23503 insert or update on table "o" violates foreign key constraint "o_b_fkey"
+ALTER TABLE o ALTER COLUMN b SET EXPRESSION AS (a + 20)
+
+statement ok
+ALTER TABLE o ALTER COLUMN b SET EXPRESSION AS (a + 20), DROP CONSTRAINT o_b_fkey
+
+# Partitions and children
+statement ok
+CREATE TABLE p (id int, a int, b int GENERATED ALWAYS AS (a) STORED CHECK (b > 0)) PARTITION BY LIST (id); CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1); CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2); INSERT INTO p VALUES (1, 1), (2, 1)
+
+statement error 23514 check constraint "p_b_check" of relation "p2" is violated by some row
+ALTER TABLE p ALTER COLUMN b SET EXPRESSION AS (CASE WHEN id = 1 THEN 1 ELSE -1 END)
+
+statement ok
+CREATE TABLE i (a int, b int GENERATED ALWAYS AS (a) STORED CHECK (b > 0)); CREATE TABLE i1 () INHERITS (i); INSERT INTO i1 VALUES (1)
+
+statement error 23514 check constraint "i_b_check" of relation "i1" is violated by some row
+ALTER TABLE i ALTER COLUMN b SET EXPRESSION AS (-a)
+
+# ALTER COLUMN ... TYPE with a USING that changes the values checks the same
+statement ok
+CREATE TABLE y (a int CHECK (a > 0), b int UNIQUE, c int REFERENCES parent); INSERT INTO y VALUES (1, 1, 1), (2, 2, 2)
+
+statement error 23514 check constraint "y_a_check" of relation "y" is violated by some row
+ALTER TABLE y ALTER COLUMN a TYPE int USING -a
+
+statement error 23505 could not create unique index "y_b_key"
+ALTER TABLE y ALTER COLUMN b TYPE int USING 1
+
+statement error 23503 insert or update on table "y" violates foreign key constraint "y_c_fkey"
+ALTER TABLE y ALTER COLUMN c TYPE int USING c + 50
+
+# A virtual column: refused in a table with a CHECK constraint, whatever it reads
+statement ok
+CREATE TABLE v (a int CHECK (a > 0), b int GENERATED ALWAYS AS (a) VIRTUAL)
+
+statement error 0A000 ALTER TABLE / SET EXPRESSION is not supported for virtual generated columns in tables with check constraints
+ALTER TABLE v ALTER COLUMN b SET EXPRESSION AS (a + 1)
+
+# NOT NULL holds for a virtual column's new values
+statement ok
+CREATE TABLE n (a int, b int GENERATED ALWAYS AS (a) VIRTUAL NOT NULL); INSERT INTO n VALUES (1), (2)
+
+statement error 23502 column "b" of relation "n" contains null values
+ALTER TABLE n ALTER COLUMN b SET EXPRESSION AS (nullif(a, 2))
+
+statement ok
+ALTER TABLE n ALTER COLUMN b SET EXPRESSION AS (a + 1)
+
+query
+SELECT * FROM n ORDER BY a
+----
+a:int4 | b:int4
+1 | 2
+2 | 3

@@ -8,9 +8,9 @@
 //! [`current`]. Outside any session the context is UTC with MDY order, matching pgmem's
 //! defaults.
 
-use crate::usertype::Registry;
+use crate::usertype::{CastDef, Registry};
 use crate::zone::Zone;
-use crate::{RegKind, SqlResult, Value};
+use crate::{RegKind, SqlResult, Type, Value};
 use std::any::Any;
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -122,6 +122,8 @@ pub struct Context {
 pub struct Pins {
     pub relations: Vec<(Vec<String>, u32)>,
     pub functions: Vec<(Vec<String>, u32)>,
+    /// The user-defined casts there were. `None`: it is analyzed with those there are now.
+    pub casts: Option<Vec<Arc<CastDef>>>,
 }
 
 /// The session's `search_path` setting, as the catalog resolves names with it.
@@ -272,10 +274,37 @@ pub fn pinned_relation(name: &[String]) -> Option<u32> {
     })
 }
 
+/// Runs `f`, which prints a stored query, with the casts it was stored with.
+pub fn with_casts<R>(pins: &Arc<Pins>, f: impl FnOnce() -> R) -> R {
+    let _g = enter(Context { pins: Some(Arc::clone(pins)), ..current() });
+    f()
+}
+
+/// Runs `f`, which analyzes an expression of another object than the stored query being analyzed (a domain's
+/// CHECK constraint, a column's generation expression): the casts of that query are not its own.
+pub fn without_casts<R>(f: impl FnOnce() -> R) -> R {
+    let pins = CURRENT.with(|c| c.borrow().as_ref().and_then(|ctx| ctx.pins.clone()));
+    let _g = pins.filter(|p| p.casts.is_some()).map(|p| {
+        let pins = Pins { relations: p.relations.clone(), functions: p.functions.clone(), casts: None };
+        enter(Context { pins: Some(Arc::new(pins)), ..current() })
+    });
+    f()
+}
+
+/// The user-defined cast from `source` to `target` among those the stored query being analyzed was stored with.
+/// The outer `None`: no such query is analyzed.
+pub fn pinned_cast(source: &Type, target: &Type) -> Option<Option<Arc<CastDef>>> {
+    CURRENT.with(|c| {
+        let c = c.borrow();
+        let casts = c.as_ref()?.pins.as_ref()?.casts.as_ref()?;
+        Some(casts.iter().find(|c| c.source == *source && c.target == *target).cloned())
+    })
+}
+
 /// Runs `f`, in which the names in `functions` stand for those functions, whatever stored expression is
 /// analyzed.
 pub fn with_stand_ins<R>(functions: Vec<(Vec<String>, u32)>, f: impl FnOnce() -> R) -> R {
-    let _g = enter(Context { stand_ins: Some(Arc::new(Pins { relations: Vec::new(), functions })), ..current() });
+    let _g = enter(Context { stand_ins: Some(Arc::new(Pins { functions, ..Pins::default() })), ..current() });
     f()
 }
 

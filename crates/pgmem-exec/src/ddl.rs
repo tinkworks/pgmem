@@ -1,10 +1,11 @@
 //! DDL execution against the transaction's catalog.
 
 use crate::bind::ddl::{AlterOutcome, CreateTablePlan, Validation};
-use crate::bind::{self, Binder, Ctx, Level, Scope};
+use crate::bind::{self, Binder, Clause, Ctx, Level, Scope};
 use crate::cast::cast_value_ctx;
 use crate::catalog_views::Dependent;
 use crate::eval::{EvalCtx, StatementState, eval, eval_pred};
+use crate::fk_compare::KeyTypes;
 use crate::row_checks::RowChecks;
 use crate::rowtype_deps::FieldChange;
 use crate::scan_counts::{count_lookups, count_table_scan, stored_anew};
@@ -171,7 +172,7 @@ fn comment_target(
             let (t, _) = crate::bind::resolve_type_name(catalog, target)?;
             let oid = match catalog.find_cast(&s, &t) {
                 Some(c) => c.oid,
-                None => crate::catalog_views::builtin_cast_oid(s.oid(), t.oid())
+                None => crate::catalog_views::provided_cast_oid(s.oid(), t.oid())
                     .ok_or_else(|| crate::usercast::missing_cast(catalog, &s, &t))?,
             };
             (crate::usercast::CAST_CLASS_OID, oid, 0)
@@ -185,6 +186,7 @@ fn comment_target(
 pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &SessionEnv, state: &StatementState) -> SqlResult<QueryResult> {
     let shared = crate::usertypes::calls_shared_function(&mut stmt.clone(), binder.catalog);
     let constants = crate::enum_labels::names_reg_objects(stmt, binder.catalog);
+    crate::function_pins::pin(stmt, txn);
     let result = run_ddl(stmt, txn, binder, env, state)?;
     if constants {
         crate::enum_labels::store_definition_constants(binder.catalog, txn)?;
@@ -225,7 +227,7 @@ fn run_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &SessionEnv, s
             };
             let cat = txn.catalog_mut();
             sequences.iter_mut().for_each(|seq| seq.oid = cat.alloc_oid());
-            bind::ddl::own_sequences(&mut table, &sequences);
+            bind::ddl::own_sequences(cat, &mut table, &sequences);
             for seq in sequences {
                 cat.create_sequence(seq)?;
             }
@@ -383,7 +385,7 @@ pub(crate) fn alter_table_action(
         }
         _ => {}
     }
-    if crate::ddl_sequences::alter_identity(txn, &table, action, recurse, state)? {
+    if crate::ddl_sequences::alter_identity(txn, &table, action, recurse, env, state)? {
         return Ok(current.clone());
     }
     if let ir::AlterTableAction::RelOptions { reset, options } = action {
@@ -460,9 +462,12 @@ pub(crate) fn alter_table_action(
                 column_view_dependencies(txn, &table, action)?;
             }
             let mut def = *def;
+            if let ir::AlterTableAction::AlterType { column, .. } = action {
+                crate::function_pins::unpin_readers(&mut def, column);
+            }
             assign_oids(txn.catalog_mut(), &mut def);
             sequences.iter_mut().for_each(|seq| seq.oid = txn.catalog_mut().alloc_oid());
-            bind::ddl::own_sequences(&mut def, &sequences);
+            bind::ddl::own_sequences(txn.catalog(), &mut def, &sequences);
             for seq in sequences {
                 txn.catalog_mut().create_sequence(seq)?;
             }
@@ -729,11 +734,6 @@ fn padded(mut rows: Vec<(u64, Vec<Value>)>, def: &TableDef) -> Vec<(u64, Vec<Val
     rows
 }
 
-/// `CREATE UNIQUE INDEX` / `ADD PRIMARY KEY` over existing rows.
-pub(crate) fn validate_unique(txn: &Txn, def: &TableDef, index: &str, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
-    scan_index_keys(txn, def, index, true, env, state)
-}
-
 /// What building `CREATE INDEX` does to the existing rows: computes every key, so an error in an
 /// expression or predicate fails the statement, and a unique index fails on duplicates.
 pub(crate) fn validate_index_build(txn: &Txn, def: &TableDef, index: &str, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
@@ -786,7 +786,7 @@ fn scan_index_keys(
         let key: Vec<GroupKey> = vals.iter().map(Value::group_key).collect();
         if enforce_unique && !seen.insert(key) && duplicate.is_none() {
             let cols: Vec<String> =
-                if u.exprs.is_empty() { u.columns.iter().map(|c| def.columns[*c].name.clone()).collect() } else { vec!["expr".into()] };
+                if u.exprs.is_empty() { u.columns.iter().map(|c| def.columns[*c].name.clone()).collect() } else { u.labels.clone() };
             let keys: Vec<Option<usize>> = if u.exprs.is_empty() { u.columns.iter().map(|c| Some(*c)).collect() } else { vec![None] };
             let detail = crate::detail_privileges::key_visible(def.oid, keys)
                 .then(|| format!("Key ({})=({}) is duplicated.", cols.join(", "), vals.iter().map(display).collect::<Vec<_>>().join(", ")));
@@ -859,6 +859,7 @@ fn stored_alike(from: &ColumnDef, to: &ColumnDef, env: &SessionEnv) -> bool {
     let alike = a == b
         || (string(&a) && string(&b))
         || crate::catalog_views::builtin_cast_function(a.oid(), b.oid()) == Some(0)
+        || crate::extensions::provided_cast(a.oid(), b.oid()).is_some_and(|c| c.function == 0)
         || (matches!((&a, &b), (Type::Timestamp, Type::Timestamptz) | (Type::Timestamptz, Type::Timestamp)) && utc());
     let own_typmod = match to.ty {
         Type::Domain(oid) => pgmem_types::usertype::domain_base(oid).map_or(-1, |(_, typmod)| typmod),
@@ -945,8 +946,15 @@ fn apply_validation(
             let not_null = column.not_null && column.not_null_validated;
             let (using_expr, default_expr, generated_expr) = {
                 let level = Level::new(bind::dml::physical_scope(old, &old.name));
-                let ctx = Ctx::new(&level);
+                let ctx = Ctx::new(&level).with_clause(if column.generated.is_some() { Clause::Check } else { Clause::Other });
                 let u = using.as_ref().map(|u| b.bind_expr(u, &ctx)).transpose()?;
+                // A user's cast to the new type is part of the expression.
+                let u = match u {
+                    Some((e, from)) if crate::usercast::converts(&catalog, &from, &column.ty, crate::cast::CoercionContext::Assignment) => {
+                        Some(bind::coerce_assignment(&b, e, &from, &column.ty, column.typmod, &column.name)?)
+                    }
+                    u => u.map(|(e, _)| e),
+                };
                 let rules_def = Arc::new(def.clone());
                 let mut cat2 = snapshot.clone();
                 cat2.replace_table(&def.qualified(), def.clone());
@@ -974,8 +982,21 @@ fn apply_validation(
                 }
                 return Ok(());
             }
+            if !new_slot && column.generated_kind == ir::GeneratedKind::Virtual {
+                // No row holds its values: the scan computes them. A constant that fails does so without rows too.
+                if let Some(e) = &using_expr {
+                    crate::eval::check_constant_errors(e, &EvalCtx::new(txn, &[], env, state))?;
+                }
+                if not_null {
+                    checks.not_null(def.oid, slot);
+                }
+                return Ok(());
+            }
             if not_null && (new_slot || rewrites) {
                 checks.not_null(def.oid, slot);
+            }
+            if !new_slot && rewrites {
+                checks.dependents(snapshot, def, slot);
             }
             let rows = if rewrites || other_values { padded(txn.scan_to_rewrite(old.oid), old) } else { padded_rows(txn, old) };
             let mut new_values = Vec::with_capacity(rows.len());
@@ -987,7 +1008,7 @@ fn apply_validation(
             };
             {
                 let ctx = EvalCtx::new(txn, &[], env, state);
-                if let Some((e, _)) = &using_expr {
+                if let Some(e) = &using_expr {
                     crate::eval::check_constant_errors(e, &ctx)?;
                 }
                 for (_, row) in &rows {
@@ -1001,7 +1022,7 @@ fn apply_validation(
                         }
                     } else {
                         let src = match &using_expr {
-                            Some((e, _)) => eval(e, row, &ctx)?,
+                            Some(e) => eval(e, row, &ctx)?,
                             None => row[slot].clone(),
                         };
                         cast_value_ctx(src, &column.ty, column.typmod, false).map_err(|e| {
@@ -1438,7 +1459,7 @@ fn truncate(t: &ir::Truncate, txn: &mut Txn, env: &SessionEnv, state: &Statement
 
 /// How an object name prints in messages: unqualified when visible on the search path.
 pub(crate) fn display_name(cat: &Catalog, q: &QualName) -> String {
-    if crate::reg::relation_visible(cat, &q.schema, &q.name) { q.name.clone() } else { q.to_string() }
+    crate::deparse::relation_name(cat, &q.schema, &q.name)
 }
 
 /// Foreign keys in other tables that reference `t`: (table, constraint name). Partitions' copies
@@ -1870,18 +1891,22 @@ pub(crate) fn fk_orphan(txn: &Txn, def: &TableDef, con: &pgmem_catalog::Constrai
         txn.count_seq_scan(def.oid, children.len());
         count_lookups(txn, &parent, ref_columns, keys, keys);
     }
-    let parents: Vec<Vec<Value>> = scanned
-        .flat_map(|(t, rows)| rows.into_iter().map(|(_, r)| if t.oid == parent.oid { r } else { crate::partition::remap(&r, t, &parent) }))
-        .collect();
+    let types = KeyTypes::new(&con.name, (def, columns), (&parent, ref_columns))?;
+    let key_of = |row: &[Value], slots: &[usize]| slots.iter().map(|c| row[*c].clone()).collect::<Vec<_>>();
+    let group = |key: Vec<Value>| key.iter().map(Value::group_key).collect::<Vec<GroupKey>>();
+    let mut parents = std::collections::HashSet::new();
+    for (t, rows) in scanned {
+        for (_, row) in rows {
+            let row = if t.oid == parent.oid { row } else { crate::partition::remap(&row, t, &parent) };
+            parents.extend(types.parent(key_of(&row, ref_columns))?.map(group));
+        }
+    }
     for (_, row) in children {
-        let key: Vec<Value> = columns.iter().map(|c| row[*c].clone()).collect();
+        let key = key_of(&row, columns);
         if key.iter().any(Value::is_null) {
             continue;
         }
-        let found = parents
-            .iter()
-            .any(|p| ref_columns.iter().zip(&key).all(|(rc, k)| pgmem_types::compare_values(&p[*rc], k).is_ok_and(|o| o.is_eq())));
-        if !found {
+        if types.child(key.clone())?.is_none_or(|k| !parents.contains(&group(k))) {
             let names: Vec<&str> = columns.iter().map(|c| def.columns[*c].name.as_str()).collect();
             let detail = if crate::detail_privileges::key_visible(def.oid, columns.iter().map(|c| Some(*c))) {
                 format!(

@@ -84,7 +84,7 @@ impl Calls<'_> {
     /// Rewrites `stored`, which `bind` binds with parameters of the types `params`.
     fn rewrite<S: Stored>(&self, stored: &mut S, params: &[Type], bind: impl Fn(&Binder, &S) -> SqlResult<()>) {
         let mut may_call = false;
-        stored.leaves(&mut |leaf| may_call |= matches!(leaf, Leaf::Function(name, _) if self.may_call(name)));
+        stored.leaves(&mut |leaf| may_call |= matches!(leaf, Leaf::Function(name, ..) if self.may_call(name)));
         if !may_call {
             return;
         }
@@ -103,7 +103,7 @@ impl Calls<'_> {
                     *alias = Some(TableAlias { name: call.name.base().to_owned(), columns: Vec::new(), column_types: Vec::new() });
                 }
             }
-            Leaf::Function(name, added) if self.may_call(name) => {
+            Leaf::Function(name, added, _) if self.may_call(name) => {
                 if let Some(new) = called[n].and_then(|oid| self.new_name(oid)) {
                     *name = ObjectName(vec![new.schema.clone(), new.name.clone()]);
                     // PostgreSQL may have the new name too: the call is no longer bound without its schema.
@@ -125,7 +125,7 @@ impl Calls<'_> {
         let mut out = Vec::new();
         let mut settled = true;
         stored.leaves(&mut |leaf| {
-            if let Leaf::Function(name, _) = leaf
+            if let Leaf::Function(name, ..) = leaf
                 && self.may_call(name)
             {
                 let only = if let [oid] = named(name).as_slice() { Some(*oid) } else { None };
@@ -147,14 +147,14 @@ impl Calls<'_> {
         let mut n = 0;
         let mut sites = Vec::new();
         stored.leaves(&mut |leaf| {
-            if let Leaf::Function(name, _) = leaf
+            if let Leaf::Function(name, ..) = leaf
                 && self.may_call(name)
             {
                 sites.push(b.function_called_at(name));
             }
         });
         numbered.leaves(&mut |leaf| {
-            let Leaf::Function(name, _) = leaf else { return };
+            let Leaf::Function(name, ..) = leaf else { return };
             if !self.may_call(name) {
                 return;
             }
@@ -229,7 +229,7 @@ pub(crate) fn calling(catalog: &Catalog, f: &FunctionDef) -> Vec<Oid> {
 /// Visits the names of the calls in `s` that are written `function`.
 fn each_call(s: &mut Statement, function: &QualName, mut f: impl FnMut(&mut ObjectName)) {
     s.walk_leaves_mut(&mut |leaf| {
-        if let Leaf::Function(name, _) = leaf
+        if let Leaf::Function(name, ..) = leaf
             && matches!(name.0.as_slice(), [s, base] if *s == function.schema && *base == function.name)
         {
             f(name);
@@ -260,7 +260,7 @@ fn calls_of(
     }
     let overloads = || staying.iter().copied().chain([moved]);
     let functions = stand_ins.iter().flat_map(|n| overloads().map(|oid| (n.clone(), oid))).collect();
-    let pins = Arc::new(Pins { relations: Vec::new(), functions });
+    let pins = Arc::new(Pins { functions, ..Pins::default() });
     let (arguments, types) = crate::functions::standard_arguments(def);
     let called = in_body(Some(Rc::clone(&arguments)), || {
         context::with_pins(path, &pins, || {

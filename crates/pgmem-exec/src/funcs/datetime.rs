@@ -188,7 +188,7 @@ fn resolve_constructors(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>
                 Type::Bool,
             )
         }
-        "timezone" if n == 2 => resolve_at_time_zone(&args[1], &args[0]).map(Some),
+        "timezone" if n == 2 => resolve_at_time_zone(name, &args[1], &args[0]).map(Some),
         "overlaps" if n == 4 => {
             // Each period is (start, end) or (start, interval); endpoints share one type.
             let ends = [&args[0], &args[2]].into_iter().chain([&args[1], &args[3]].into_iter().filter(|t| **t != Type::Interval));
@@ -214,9 +214,15 @@ fn resolve_constructors(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>
 }
 
 /// `expr AT TIME ZONE zone` (also `timezone(zone, expr)`). The zone is a name, an
-/// abbreviation or a POSIX-style offset (text), or an interval (an offset east of UTC).
-pub fn resolve_at_time_zone(src: &Type, zone_ty: &Type) -> SqlResult<Resolved> {
-    let zt = if *zone_ty == Type::Interval { Type::Interval } else { Type::Text };
+/// abbreviation or a POSIX-style offset (text), or an interval (an offset east of UTC), which a `time`
+/// converts to. `name` is what an error calls the function.
+pub fn resolve_at_time_zone(name: &str, src: &Type, zone_ty: &Type) -> SqlResult<Resolved> {
+    let missing = || no_function(name, &[zone_ty.clone(), src.clone()]);
+    let zt = match zone_ty.base() {
+        Type::Interval | Type::Time => Type::Interval,
+        t if t.is_string() || matches!(t, Type::Unknown | Type::CiText) => Type::Text,
+        _ => return Err(missing()),
+    };
     match src {
         Type::Timestamptz | Type::Unknown => {
             Ok(Resolved { func: strict("timezone", tz_from_timestamptz), args: vec![zt, Type::Timestamptz], ret: Type::Timestamp })
@@ -227,7 +233,7 @@ pub fn resolve_at_time_zone(src: &Type, zone_ty: &Type) -> SqlResult<Resolved> {
         Type::TimeTz | Type::Time => {
             Ok(Resolved { func: strict("timezone", tz_of_timetz), args: vec![zt, Type::TimeTz], ret: Type::TimeTz })
         }
-        other => Err(no_function("timezone", &[zone_ty.clone(), other.clone()])),
+        _ => Err(missing()),
     }
 }
 

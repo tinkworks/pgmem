@@ -72,3 +72,109 @@ SELECT pg_get_indexdef('i_mix'::regclass), pg_get_indexdef('i_mix'::regclass, 2,
 pg_get_indexdef:text | pg_get_indexdef:text
 CREATE INDEX i_mix ON public.t USING btree (a, lower(b)) | lower(b)
 
+# array_position and array_positions count from 0, the lower bound of these types, as does the third argument.
+query
+SELECT array_position('3 1 3'::int2vector, 3::int2), array_position('3 1 3'::int2vector, 3::int2, 0), array_position('3 1 3'::int2vector, 3::int2, 1), array_position('3 1 3'::int2vector, 3::int2, 3), array_position('3 1 3'::int2vector, 1), array_position('5 6'::oidvector, 6::oid), array_position('5 6'::oidvector, 5, 1)
+----
+array_position:int4 | array_position:int4 | array_position:int4 | array_position:int4 | array_position:int4 | array_position:int4 | array_position:int4
+0 | 0 | 2 | NULL | 1 | 1 | NULL
+
+query
+SELECT array_positions('3 1 3'::int2vector, 3::int2), array_positions('5 6 5'::oidvector, 5::oid), array_positions('3 1'::int2vector, 9::int2), array_positions(''::int2vector, 1::int2)
+----
+array_positions:_int4 | array_positions:_int4 | array_positions:_int4 | array_positions:_int4
+{0,2} | {0,2} | {} | {}
+
+query
+SELECT array_position(NULL::int2vector, 1::int2), array_positions(NULL::oidvector, 1::oid), array_position('1 2'::int2vector, NULL)
+----
+array_position:int4 | array_positions:_int4 | array_position:int4
+NULL | NULL | NULL
+
+statement ok
+CREATE INDEX i_ca ON t (c, a)
+
+query
+SELECT a.attname, array_position(i.indkey, a.attnum), array_positions(i.indkey, a.attnum) FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey) WHERE i.indexrelid = 'i_ca'::regclass ORDER BY 2
+----
+attname:name | array_position:int4 | array_positions:_int4
+c | 0 | {0}
+a | 1 | {1}
+
+statement ok
+CREATE VIEW v_pos AS SELECT array_position(indkey, 3::int2) AS p, array_positions(indclass, 1978::oid) AS q FROM pg_index
+
+query
+SELECT pg_get_viewdef('v_pos'::regclass)
+----
+pg_get_viewdef:text
+ SELECT array_position((indkey)::smallint[], (3)::smallint) AS p,\n    array_positions((indclass)::oid[], (1978)::oid) AS q\n   FROM pg_index;
+
+# array_lower, array_upper and array_dims count from 0 too, on the vector itself. An empty vector has one dimension.
+query
+SELECT array_lower('3 1 4'::int2vector, 1), array_upper('3 1 4'::int2vector, 1), array_dims('3 1 4'::int2vector), array_length('3 1 4'::int2vector, 1), array_ndims('3 1 4'::int2vector)
+----
+array_lower:int4 | array_upper:int4 | array_dims:text | array_length:int4 | array_ndims:int4
+0 | 2 | [0:2] | 3 | 1
+
+query
+SELECT array_lower('5 6'::oidvector, 1), array_upper('5 6'::oidvector, 1), array_dims('5 6'::oidvector), array_length('5 6'::oidvector, 1), array_ndims('5 6'::oidvector)
+----
+array_lower:int4 | array_upper:int4 | array_dims:text | array_length:int4 | array_ndims:int4
+0 | 1 | [0:1] | 2 | 1
+
+query
+SELECT array_lower(''::int2vector, 1), array_upper(''::int2vector, 1), array_dims(''::int2vector), array_length(''::int2vector, 1), array_ndims(''::int2vector), cardinality(''::int2vector)
+----
+array_lower:int4 | array_upper:int4 | array_dims:text | array_length:int4 | array_ndims:int4 | cardinality:int4
+0 | -1 | [0:-1] | 0 | 1 | 0
+
+query
+SELECT array_lower(''::oidvector, 1), array_upper(''::oidvector, 1), array_dims(''::oidvector), array_length(''::oidvector, 1), array_ndims(''::oidvector), cardinality(''::oidvector)
+----
+array_lower:int4 | array_upper:int4 | array_dims:text | array_length:int4 | array_ndims:int4 | cardinality:int4
+0 | -1 | [0:-1] | 0 | 1 | 0
+
+query
+SELECT array_lower('3 1'::int2vector, 2), array_upper('3 1'::int2vector, 0), array_length('3 1'::int2vector, 2), array_lower('3 1'::int2vector, NULL), array_dims(NULL::oidvector)
+----
+array_lower:int4 | array_upper:int4 | array_length:int4 | array_lower:int4 | array_dims:text
+NULL | NULL | NULL | NULL | NULL
+
+query
+SELECT array_dims(ARRAY['3 1'::int2vector]), array_dims((ARRAY['3 1'::int2vector])[1]), array_dims('3 1'::int2vector::int2[]), array_dims('{3,1}'::int2[])
+----
+array_dims:text | array_dims:text | array_dims:text | array_dims:text
+[1:1] | [0:1] | [0:1] | [1:2]
+
+statement ok
+CREATE DOMAIN vec_dom AS int2vector
+
+query
+SELECT array_lower('3 1'::vec_dom, 1), array_upper('3 1'::vec_dom, 1), array_dims('3 1'::vec_dom)
+----
+array_lower:int4 | array_upper:int4 | array_dims:text
+0 | 1 | [0:1]
+
+query
+SELECT n, a.attname FROM pg_index i, generate_series(array_lower(i.indkey, 1), array_upper(i.indkey, 1)) n, pg_attribute a WHERE i.indexrelid = 'i_ca'::regclass AND a.attrelid = i.indrelid AND a.attnum = i.indkey[n] ORDER BY n
+----
+n:int4 | attname:name
+0 | c
+1 | a
+
+query
+SELECT proname, array_lower(proargtypes, 1), array_upper(proargtypes, 1), array_dims(proargtypes) FROM pg_proc WHERE proname IN ('now', 'vec_f') ORDER BY proname
+----
+proname:name | array_lower:int4 | array_upper:int4 | array_dims:text
+now | 0 | -1 | [0:-1]
+vec_f | 0 | 1 | [0:1]
+
+statement ok
+CREATE VIEW v_bounds AS SELECT array_lower(indkey, 1) AS l, array_upper(indclass, 1) AS u, array_dims(indkey) AS d FROM pg_index
+
+query
+SELECT pg_get_viewdef('v_bounds'::regclass)
+----
+pg_get_viewdef:text
+ SELECT array_lower(indkey, 1) AS l,\n    array_upper(indclass, 1) AS u,\n    array_dims(indkey) AS d\n   FROM pg_index;

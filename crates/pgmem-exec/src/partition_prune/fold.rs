@@ -6,6 +6,7 @@
 //! Only what is certainly immutable folds, for a partition left out by a value the planner does
 //! not have yet would not be locked where PostgreSQL locks it. A user's function never folds.
 
+use super::joins::maybe_array;
 use super::steps::Fold;
 use crate::bind::{Binder, Ctx, Level, Scope, ScopeCol};
 use crate::eval::{EvalCtx, StatementState, eval};
@@ -193,6 +194,20 @@ impl Fold<'_> {
         list.iter().any(|e| !matches!(e, Expr::Literal(_)) && binder.bind_expr(e, &ctx).is_ok_and(|(_, t)| t.base() == Type::Float8))
     }
 
+    /// Whether `e`, an item of `ARRAY[...]`, is an array, which makes the others its sub-arrays too: by the type
+    /// it is bound with next to columns `cols`, or, when it does not bind, as [`maybe_array`] finds.
+    pub(super) fn is_array(&self, e: &Expr, cols: Vec<ScopeCol>, column_type: &dyn Fn(&[String]) -> Option<Option<Type>>) -> bool {
+        if matches!(e, Expr::Literal(_)) {
+            return false;
+        }
+        let binder = Binder::new(self.catalog, self.types);
+        let level = Level::new(Scope::from_cols(cols));
+        match binder.bind_expr(e, &Ctx::new(&level)) {
+            Ok((_, ty)) => matches!(ty, Type::Array(_)),
+            Err(_) => maybe_array(e, column_type),
+        }
+    }
+
     /// Whether `e` is a parameter of type `character` or an array of it. Its trailing spaces do not
     /// count in a comparison, which is then not one by the operators of a text or varchar key.
     pub(super) fn padded_param(&self, e: &Expr) -> bool {
@@ -245,7 +260,7 @@ fn immutable_plan(e: &plan::Expr, vetted: &[String]) -> bool {
             | plan::Expr::Not(_) => true,
             plan::Expr::IsNull { .. } | plan::Expr::IsDistinct { .. } | plan::Expr::Case { .. } | plan::Expr::Coalesce(_) => true,
             plan::Expr::MinMax { .. } | plan::Expr::NullIf(..) | plan::Expr::InList { .. } | plan::Expr::AnyAll { .. } => true,
-            plan::Expr::Array(_) | plan::Expr::Subscript { .. } => true,
+            plan::Expr::Array { .. } | plan::Expr::Subscript { .. } => true,
             _ => false,
         };
     });

@@ -37,6 +37,27 @@ statement ok
 create index c12 on u ((email::name))
 
 statement ok
+create index c13 on u ((f::citext), (i::citext), (n::citext))
+
+statement error 42P17 functions in index expression must be marked IMMUTABLE
+create index c14 on u ((d::citext))
+
+statement ok
+create index c15 on u ((email::int))
+
+statement error 42P17 functions in index expression must be marked IMMUTABLE
+create index c16 on u ((email::date))
+
+statement error 42P17 functions in index expression must be marked IMMUTABLE
+create index c17 on u ((a::text::citext))
+
+statement ok
+create index h3 on u ((h::json::text), (h::jsonb))
+
+statement ok
+create index h4 on u ((a::hstore))
+
+statement ok
 create table g1(email citext, l text generated always as (lower(email::text)) stored)
 
 statement ok
@@ -68,6 +89,10 @@ c4 | CREATE INDEX c4 ON public.u USING btree (((s)::citext), ((b)::citext))
 c6 | CREATE INDEX c6 ON public.u USING btree (((emails)::text[]))
 c11 | CREATE INDEX c11 ON public.u USING btree (((a)::citext[]))
 c12 | CREATE INDEX c12 ON public.u USING btree (((email)::name))
+c13 | CREATE INDEX c13 ON public.u USING btree (((f)::citext), ((i)::citext), ((n)::citext))
+c15 | CREATE INDEX c15 ON public.u USING btree (((email)::integer))
+h3 | CREATE INDEX h3 ON public.u USING btree ((((h)::json)::text), ((h)::jsonb))
+h4 | CREATE INDEX h4 ON public.u USING btree (((a)::hstore))
 h1 | CREATE INDEX h1 ON public.u USING btree (((h)::text))
 h2 | CREATE INDEX h2 ON public.u USING btree (((s)::hstore))
 

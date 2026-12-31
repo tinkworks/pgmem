@@ -59,6 +59,31 @@ record pg_attribute.tsv "
   FROM pg_attribute a JOIN pg_class c ON c.oid = attrelid
   WHERE c.oid < 16384 AND relkind IN ('r', 'v') AND attnum > 0 ORDER BY attrelid, attnum"
 
+# What the extensions PostgreSQL ships provide, for bodies that use what pgmem lacks of them: one
+# line for each extension and kind with the names (functions SQL can call, types, relations, text
+# search dictionaries), and one for each operator on types pgmem has with its operand types.
+extensions=$(psql -XAtq "${args[@]}" -c "
+  SELECT string_agg(format('CREATE EXTENSION IF NOT EXISTS %I CASCADE;', name), ' ' ORDER BY name) FROM pg_available_extensions")
+record pg_extension_objects.tsv "BEGIN; SET LOCAL client_min_messages = warning; CREATE SCHEMA ext; SET LOCAL search_path = ext, pg_catalog; $extensions
+  WITH member AS (SELECT extname, classid, objid FROM pg_depend d JOIN pg_extension e ON e.oid = refobjid
+                  WHERE refclassid = 'pg_extension'::regclass AND deptype = 'e' AND extname <> 'plpgsql'),
+  named AS (
+    SELECT extname, 'function' AS kind, proname AS name FROM member JOIN pg_proc p ON p.oid = objid AND classid = 'pg_proc'::regclass
+      WHERE NOT ARRAY['internal', 'cstring', 'trigger', 'fdw_handler', 'index_am_handler', 'tsm_handler']::regtype[]
+        && (proargtypes::oid[] || prorettype)::regtype[]
+    UNION SELECT extname, 'aggregate', proname FROM member JOIN pg_proc p ON p.oid = objid AND classid = 'pg_proc'::regclass
+      WHERE prokind = 'a'
+    UNION SELECT extname, 'type', typname FROM member JOIN pg_type t ON t.oid = objid AND classid = 'pg_type'::regclass
+      WHERE typrelid = 0 AND typcategory <> 'A'
+    UNION SELECT extname, 'relation', relname FROM member JOIN pg_class c ON c.oid = objid AND classid = 'pg_class'::regclass
+    UNION SELECT extname, 'dictionary', dictname FROM member JOIN pg_ts_dict t ON t.oid = objid AND classid = 'pg_ts_dict'::regclass)
+  SELECT extname, kind, string_agg(name, ' ' ORDER BY name COLLATE \"C\"), NULL, NULL FROM named GROUP BY 1, 2
+  UNION ALL
+  SELECT extname, 'operator', oprname, format_type(nullif(oprleft, 0), NULL), format_type(oprright, NULL)
+    FROM member JOIN pg_operator o ON o.oid = objid AND classid = 'pg_operator'::regclass
+    WHERE NOT EXISTS (SELECT FROM pg_type t WHERE t.oid IN (oprleft, oprright) AND t.oid >= 16384 AND typname NOT IN ('citext', 'hstore', '_hstore'))
+  ORDER BY 1, 2, 3, 4, 5;
+  ROLLBACK"
 # The collations initdb imports from libc and ICU. An ICU one's locale is its name without -x-icu.
 record pg_collation.tsv "
   SELECT oid, collname, collcollate, collversion FROM pg_collation WHERE oid BETWEEN 12000 AND 16383 ORDER BY oid"

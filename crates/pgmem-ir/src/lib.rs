@@ -84,6 +84,17 @@ impl PartialEq for SchemaAdded {
 
 impl Eq for SchemaAdded {}
 
+/// The OID of the user function a stored call means, once an overload added later could take the call
+/// over. It says nothing new about the call: calls that differ only here are equal.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FunctionPin(pub Option<u32>);
+
+impl PartialEq for FunctionPin {
+    fn eq(&self, _: &FunctionPin) -> bool {
+        true
+    }
+}
+
 /// A possibly schema-qualified name (`public.users` → `["public", "users"]`).
 #[derive(Clone, PartialEq, Eq, Hash, Default)]
 pub struct ObjectName(pub Vec<String>);
@@ -1015,6 +1026,80 @@ impl TypeName {
     }
 }
 
+/// An operator by its Postgres name, with the schema it was written with: `OPERATOR(pg_catalog.+)`.
+/// Reads as the bare name; `Debug`, which error positions are found by, has the schema. Two are equal
+/// however they were written, as `a OPERATOR(pg_catalog.+) 1` is the expression `a + 1`.
+#[derive(Clone)]
+pub struct OperatorName {
+    /// The parts before the name: none, a schema, or more than PostgreSQL takes.
+    pub qualifier: Vec<String>,
+    name: String,
+}
+
+impl OperatorName {
+    /// `parts` with the operator last.
+    pub fn qualified(mut parts: Vec<String>) -> OperatorName {
+        let name = parts.pop().unwrap_or_default();
+        OperatorName { qualifier: parts, name }
+    }
+
+    /// The operator `name` of the same schema.
+    #[must_use]
+    pub fn sibling(&self, name: &str) -> OperatorName {
+        OperatorName { qualifier: self.qualifier.clone(), name: name.to_owned() }
+    }
+
+    /// The name without a schema.
+    pub fn as_str(&self) -> &str {
+        &self.name
+    }
+
+    /// The name as errors show it: `+`, `pg_catalog.+`.
+    pub fn written(&self) -> String {
+        self.qualifier.iter().chain([&self.name]).map(String::as_str).collect::<Vec<_>>().join(".")
+    }
+}
+
+impl std::fmt::Debug for OperatorName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.qualifier.is_empty() { self.name.fmt(f) } else { self.written().fmt(f) }
+    }
+}
+
+impl std::ops::Deref for OperatorName {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.name
+    }
+}
+
+impl PartialEq for OperatorName {
+    fn eq(&self, other: &OperatorName) -> bool {
+        self.name == other.name
+    }
+}
+
+impl Eq for OperatorName {}
+
+impl PartialEq<str> for OperatorName {
+    fn eq(&self, other: &str) -> bool {
+        self.name == other
+    }
+}
+
+impl PartialEq<&str> for OperatorName {
+    fn eq(&self, other: &&str) -> bool {
+        self.name == *other
+    }
+}
+
+impl From<&str> for OperatorName {
+    fn from(name: &str) -> OperatorName {
+        OperatorName { qualifier: Vec::new(), name: name.to_owned() }
+    }
+}
+
 /// What `walk_leaves_mut` visits.
 pub enum Leaf<'a> {
     Type(&'a mut TypeName),
@@ -1033,12 +1118,14 @@ pub enum Leaf<'a> {
     Projection(&'a mut Vec<SelectItem>),
     /// The collation of an [`Expr::Collate`].
     Collation(&'a mut ObjectName),
+    /// An operator that `OPERATOR(...)` can name.
+    Operator(&'a mut OperatorName),
     /// A relation in FROM: a WITH query when it is a bare name one in scope has (see [`Leaf::Cte`]).
     Relation(&'a mut ObjectName),
     /// The table a data-modifying statement writes, never a WITH query.
     Target(&'a mut ObjectName),
     /// The function a call names, and whether its schema was added to the name.
-    Function(&'a mut ObjectName, &'a mut SchemaAdded),
+    Function(&'a mut ObjectName, &'a mut SchemaAdded, &'a mut FunctionPin),
     /// A function in FROM, its alias and what a stored query calls its columns, before the leaves of the call.
     FromFunction(&'a FunctionCall, &'a mut Option<TableAlias>, &'a mut Option<ItemColumns>),
     /// The schema and table a column reference (`s.t.c`) or `s.t.*` is qualified with.
@@ -1068,7 +1155,7 @@ pub enum Expr {
     },
     /// A binary operator by its Postgres name (`=`, `<>`, `+`, `||`, `->>`, `@>`, `~~`, ...).
     Binary {
-        op: String,
+        op: OperatorName,
         left: Box<Expr>,
         right: Box<Expr>,
     },
@@ -1116,7 +1203,7 @@ pub enum Expr {
     /// `left op ANY|SOME|ALL (array_expr)` or `(subquery)`.
     AnyAll {
         left: Box<Expr>,
-        op: String,
+        op: OperatorName,
         right: AnyAllRight,
         all: bool,
     },
@@ -1189,7 +1276,7 @@ pub enum Subscript {
     Slice { lower: Option<Box<Expr>>, upper: Option<Box<Expr>> },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UnaryOp {
     Minus,
     Plus,
@@ -1201,11 +1288,13 @@ pub enum UnaryOp {
     /// `!!`: the negation of a `tsquery`.
     QueryNot,
     Abs,
+    /// `OPERATOR(schema.op)`: any name.
+    Named(OperatorName),
 }
 
 impl UnaryOp {
     /// The operator by its Postgres name.
-    pub fn name(self) -> &'static str {
+    pub fn name(&self) -> &str {
         match self {
             UnaryOp::Minus => "-",
             UnaryOp::Plus => "+",
@@ -1214,6 +1303,15 @@ impl UnaryOp {
             UnaryOp::CubeRoot => "||/",
             UnaryOp::QueryNot => "!!",
             UnaryOp::Abs => "@",
+            UnaryOp::Named(op) => op,
+        }
+    }
+
+    /// The name as errors show it, with the schema it was written with.
+    pub fn written(&self) -> String {
+        match self {
+            UnaryOp::Named(op) => op.written(),
+            _ => self.name().to_owned(),
         }
     }
 }
@@ -1222,6 +1320,7 @@ impl UnaryOp {
 pub struct FunctionCall {
     pub name: ObjectName,
     pub schema_added: SchemaAdded,
+    pub pin: FunctionPin,
     pub args: Vec<Expr>,
     /// `count(*)`.
     pub star: bool,
@@ -1260,7 +1359,8 @@ impl PartialEq for CallForm {
 
 impl std::fmt::Debug for FunctionCall {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let FunctionCall { name: _, schema_added: _, args, star, distinct, order_by, filter, over, within_group, variadic, form } = self;
+        let FunctionCall { name: _, schema_added: _, pin: _, args, star, distinct, order_by, filter, over, within_group, variadic, form } =
+            self;
         f.debug_struct("FunctionCall")
             .field("name", &self.written_name())
             .field("args", args)
@@ -1286,6 +1386,7 @@ impl FunctionCall {
         FunctionCall {
             name: ObjectName::simple(name),
             schema_added: SchemaAdded(false),
+            pin: FunctionPin(None),
             args,
             star: false,
             distinct: false,
@@ -2807,15 +2908,23 @@ impl Expr {
                 f(Leaf::Collation(collation));
                 expr.walk_leaves_mut(f);
             }
-            Expr::Unary { expr, .. } | Expr::Not(expr) | Expr::IsNull { expr, .. } | Expr::IsBool { expr, .. } => expr.walk_leaves_mut(f),
+            Expr::Unary { op, expr } => {
+                if let UnaryOp::Named(op) = op {
+                    f(Leaf::Operator(op));
+                }
+                expr.walk_leaves_mut(f);
+            }
+            Expr::Not(expr) | Expr::IsNull { expr, .. } | Expr::IsBool { expr, .. } => expr.walk_leaves_mut(f),
             Expr::FieldAccess { expr, field } => {
                 f(Leaf::Field(field));
                 expr.walk_leaves_mut(f);
             }
-            Expr::Binary { left, right, .. }
-            | Expr::And(left, right)
-            | Expr::Or(left, right)
-            | Expr::IsDistinctFrom { left, right, .. } => {
+            Expr::Binary { op, left, right } => {
+                f(Leaf::Operator(op));
+                left.walk_leaves_mut(f);
+                right.walk_leaves_mut(f);
+            }
+            Expr::And(left, right) | Expr::Or(left, right) | Expr::IsDistinctFrom { left, right, .. } => {
                 left.walk_leaves_mut(f);
                 right.walk_leaves_mut(f);
             }
@@ -2837,7 +2946,8 @@ impl Expr {
                 query.walk_leaves_mut(f);
             }
             Expr::Exists { query, .. } | Expr::Subquery(query) | Expr::ArraySubquery(query) => query.walk_leaves_mut(f),
-            Expr::AnyAll { left, right, .. } => {
+            Expr::AnyAll { left, op, right, .. } => {
+                f(Leaf::Operator(op));
                 left.walk_leaves_mut(f);
                 match right {
                     AnyAllRight::Array(a) => a.walk_leaves_mut(f),
@@ -2885,7 +2995,7 @@ impl Expr {
 
 impl FunctionCall {
     fn walk_leaves_mut(&mut self, f: &mut dyn FnMut(Leaf)) {
-        f(Leaf::Function(&mut self.name, &mut self.schema_added));
+        f(Leaf::Function(&mut self.name, &mut self.schema_added, &mut self.pin));
         self.args.iter_mut().for_each(|e| e.walk_leaves_mut(f));
         self.order_by.iter_mut().for_each(|o| o.expr.walk_leaves_mut(f));
         if let Some(filter) = &mut self.filter {

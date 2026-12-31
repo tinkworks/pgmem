@@ -251,10 +251,10 @@ select pg_get_viewdef('v24')
 pg_get_viewdef:text
  WITH RECURSIVE c(n) AS (\n         SELECT 1 AS "?column?"\n        UNION ALL\n         SELECT (y.n + 1)\n           FROM c y(n)\n          WHERE (y.n < 3)\n        )\n SELECT n\n   FROM c z(n);
 
-# The text can be run. (That of v5 is left out: pgmem does not find a table inside an aliased join for FOR UPDATE OF.)
+# The text can be run.
 
 statement ok
-do $$ begin for i in 1..24 loop continue when i = 5; execute format('create view c%s as %s', i, pg_get_viewdef(('v' || i)::regclass)); end loop; end $$
+do $$ begin for i in 1..24 loop execute format('create view c%s as %s', i, pg_get_viewdef(('v' || i)::regclass)); end loop; end $$
 
 query rowsort
 select * from v2

@@ -175,7 +175,7 @@ fn constant_as(ty: &Type, e: &Expr) -> Option<Value> {
     let int = |e: &Expr| -> Option<i64> {
         match e {
             Expr::Literal(Literal::Integer(s) | Literal::String(s)) => s.trim().parse().ok(),
-            Expr::Unary { op: ir::UnaryOp::Minus, expr } => match &**expr {
+            Expr::Unary { op, expr } if op.name() == "-" => match &**expr {
                 Expr::Literal(Literal::Integer(s)) => s.parse::<i64>().ok().and_then(i64::checked_neg),
                 _ => None,
             },
@@ -385,7 +385,7 @@ impl<'a> Keys<'a> {
             // `NOT (a > 5)`, which is `a <= 5` by now, for the key `(a > 5)`.
             let opposite = match &e {
                 Expr::Binary { op, left, right } if col.ty.base() == Type::Bool => {
-                    joins::negator(op).map(|op| Expr::Binary { op: op.to_owned(), left: left.clone(), right: right.clone() })
+                    joins::negator(op).map(|op| Expr::Binary { op: op.into(), left: left.clone(), right: right.clone() })
                 }
                 _ => None,
             };
@@ -481,7 +481,7 @@ fn refutes(
     neg: bool,
     fold: steps::Fold,
 ) -> SqlResult<bool> {
-    if empty_or(clause, neg, fold.params) {
+    if empty_or(clause, neg, fold) {
         return Ok(true);
     }
     let negated;
@@ -502,28 +502,28 @@ fn refutes(
 /// Whether predtest takes `e` (negated when `neg`) as an OR of no arms: `x op ANY` of an
 /// empty constant array (an array of up to `MAX_SAOP_ARRAY_SIZE` elements is the OR of its
 /// comparisons), or an AND with such an argument, or an OR of only such arguments.
-fn empty_or(e: &Expr, neg: bool, params: &[Value]) -> bool {
+fn empty_or(e: &Expr, neg: bool, fold: steps::Fold) -> bool {
     match e {
-        Expr::And(a, b) if !neg => empty_or(a, neg, params) || empty_or(b, neg, params),
-        Expr::Or(a, b) if neg => empty_or(a, neg, params) || empty_or(b, neg, params),
-        Expr::And(a, b) | Expr::Or(a, b) => empty_or(a, neg, params) && empty_or(b, neg, params),
-        Expr::Not(x) => empty_or(x, !neg, params),
-        Expr::AnyAll { right: ir::AnyAllRight::Array(a), all, .. } if *all == neg => empty_array(a, params),
+        Expr::And(a, b) if !neg => empty_or(a, neg, fold) || empty_or(b, neg, fold),
+        Expr::Or(a, b) if neg => empty_or(a, neg, fold) || empty_or(b, neg, fold),
+        Expr::And(a, b) | Expr::Or(a, b) => empty_or(a, neg, fold) && empty_or(b, neg, fold),
+        Expr::Not(x) => empty_or(x, !neg, fold),
+        Expr::AnyAll { right: ir::AnyAllRight::Array(a), all, .. } if *all == neg => empty_array(a, fold),
         _ => false,
     }
 }
 
 /// Whether `e` is a constant array without elements (a parameter: the value bound to it).
-fn empty_array(e: &Expr, params: &[Value]) -> bool {
+fn empty_array(e: &Expr, fold: steps::Fold) -> bool {
     match e {
-        Expr::Array(items) => items.is_empty(),
-        Expr::Cast { expr, .. } => empty_array(expr, params),
+        Expr::Array(items) => items.is_empty() || matches!(fold.scalar(e), Ok(Some(Value::Array(items))) if items.is_empty()),
+        Expr::Cast { expr, .. } => empty_array(expr, fold),
         Expr::Literal(Literal::String(s)) => {
             let s = s.trim();
             s.starts_with('{') && s.ends_with('}') && s[1..s.len() - 1].trim().is_empty()
         }
         Expr::Param(n) => matches!(
-            n.checked_sub(1).and_then(|i| params.get(i)),
+            n.checked_sub(1).and_then(|i| fold.params.get(i)),
             Some(Value::Array(items) | Value::BoundedArray(_, items)) if items.is_empty()
         ),
         _ => false,

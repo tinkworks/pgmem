@@ -245,3 +245,24 @@ fn on_conflict_waits_before_a_deferrable_arbiter() {
     a.batch_execute("COMMIT").expect("commit");
     assert_eq!(b.execute("INSERT INTO w VALUES (1, 2) ON CONFLICT DO NOTHING", &[]).expect("skipped"), 0);
 }
+
+/// An index `WHERE true`, or with another predicate that is constant true, needs no clause to be inferred.
+#[test]
+fn on_conflict_infers_an_index_whose_predicate_is_always_true() {
+    let (_db, mut c) = setup();
+    for predicate in ["true", "1 < 2", "'1.5'::float8 IS DISTINCT FROM '0.1'::float8", "true AND NOT false"] {
+        c.batch_execute(&format!("DROP TABLE IF EXISTS h; CREATE TABLE h (k int, v int); CREATE UNIQUE INDEX ON h (k) WHERE {predicate}"))
+            .expect(predicate);
+        let mut affected = |sql: &str| c.execute(sql, &[]).unwrap_or_else(|e| panic!("{predicate}: {sql}: {e}"));
+        assert_eq!(affected("INSERT INTO h VALUES (1, 1) ON CONFLICT (k) DO NOTHING"), 1);
+        assert_eq!(affected("INSERT INTO h VALUES (1, 2) ON CONFLICT (k) DO NOTHING"), 0);
+        assert_eq!(affected("INSERT INTO h VALUES (1, 3) ON CONFLICT (k) WHERE v > 0 DO UPDATE SET v = excluded.v"), 1);
+        assert_eq!(c.query_one("SELECT v FROM h", &[]).expect("one row").get::<_, i32>(0), 3);
+    }
+    // One that is not needs the clause.
+    for predicate in ["false", "k > 0"] {
+        c.batch_execute(&format!("DROP TABLE h; CREATE TABLE h (k int, v int); CREATE UNIQUE INDEX ON h (k) WHERE {predicate}"))
+            .expect(predicate);
+        expect_code(c.batch_execute("INSERT INTO h VALUES (1, 1) ON CONFLICT (k) DO NOTHING"), "42P10");
+    }
+}

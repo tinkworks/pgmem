@@ -65,6 +65,11 @@ fn pg_locks_lists_the_locks_statements_take() {
         locks_of(&mut c, "SELECT * FROM t, u FOR UPDATE OF u"),
         ["t AccessShareLock", "t_pkey AccessShareLock", "t_v AccessShareLock", "u RowShareLock", "u_pkey RowShareLock"]
     );
+    // Also on a second table of the name in OF, whose rows it does not lock.
+    assert_eq!(
+        locks_of(&mut c, "SELECT * FROM (u x CROSS JOIN (SELECT 1) y) k, t x FOR UPDATE OF x"),
+        ["t RowShareLock", "t_pkey RowShareLock", "t_v RowShareLock", "u RowShareLock", "u_pkey RowShareLock"]
+    );
     // INSERT locks its target; UPDATE and DELETE also lock its indexes.
     assert_eq!(locks_of(&mut c, "INSERT INTO t VALUES (1, 'a')"), ["t RowExclusiveLock"]);
     assert_eq!(
@@ -190,6 +195,93 @@ fn implicit_locks_conflict_with_lock_nowait() {
     // A DDL statement's lock: ALTER TABLE ... ADD COLUMN holds ACCESS EXCLUSIVE.
     a.batch_execute("BEGIN; ALTER TABLE u ADD COLUMN z int").expect("ALTER");
     expect_code(nowait(&mut b, "LOCK u IN ACCESS SHARE MODE NOWAIT"), "55P03");
+    a.batch_execute("ROLLBACK").expect("ROLLBACK");
+}
+
+/// With ONLY, a statement on a partitioned table locks it and its own indexes, not its partitions (#812).
+#[test]
+fn only_leaves_the_partitions_unlocked() {
+    let (db, mut a) = setup();
+    a.batch_execute(SCHEMA).expect("setup");
+    a.batch_execute("INSERT INTO u VALUES (1, 1); INSERT INTO p VALUES (2), (11); CREATE VIEW po AS SELECT id FROM ONLY p").expect("setup");
+    let cases: &[(&str, &[&str])] = &[
+        ("SELECT * FROM ONLY p", &["p AccessShareLock", "p_pkey AccessShareLock"]),
+        ("SELECT * FROM ONLY p WHERE id = 1", &["p AccessShareLock", "p_pkey AccessShareLock"]),
+        ("SELECT * FROM ONLY p FOR UPDATE", &["p RowShareLock", "p_pkey RowShareLock"]),
+        ("SELECT * FROM po", &["p AccessShareLock", "p_pkey AccessShareLock", "po AccessShareLock"]),
+        ("UPDATE ONLY p SET id = 2", &["p RowExclusiveLock", "p_pkey RowExclusiveLock"]),
+        ("UPDATE ONLY p SET id = 2 WHERE id = 1", &["p RowExclusiveLock", "p_pkey RowExclusiveLock"]),
+        ("UPDATE po SET id = 2", &["p RowExclusiveLock", "p_pkey RowExclusiveLock", "po RowExclusiveLock"]),
+        ("DELETE FROM ONLY p", &["p RowExclusiveLock", "p_pkey RowExclusiveLock"]),
+        ("DELETE FROM ONLY p WHERE id = 1", &["p RowExclusiveLock", "p_pkey RowExclusiveLock"]),
+        (
+            "MERGE INTO ONLY p USING u ON p.id = u.id WHEN MATCHED THEN DELETE",
+            &["p RowExclusiveLock", "p_pkey RowExclusiveLock", "u AccessShareLock", "u_pkey AccessShareLock"],
+        ),
+        // The partition an inserted row goes to is locked when the row is routed there.
+        (
+            "MERGE INTO ONLY p USING u ON p.id = u.id WHEN NOT MATCHED THEN INSERT VALUES (u.id)",
+            &["p RowExclusiveLock", "p1 RowExclusiveLock", "p_pkey RowExclusiveLock", "u AccessShareLock", "u_pkey AccessShareLock"],
+        ),
+        // Another reference to the table, without ONLY, still locks them.
+        (
+            "SELECT * FROM ONLY p JOIN p q USING (id)",
+            &[
+                "p AccessShareLock",
+                "p1 AccessShareLock",
+                "p1_pkey AccessShareLock",
+                "p2 AccessShareLock",
+                "p2_pkey AccessShareLock",
+                "p_pkey AccessShareLock",
+            ],
+        ),
+    ];
+    for (sql, expected) in cases {
+        assert_eq!(locks_of(&mut a, sql), *expected, "{sql}");
+    }
+    // So they do not wait for a lock on a partition.
+    let mut b = db.connect();
+    b.batch_execute("BEGIN; LOCK TABLE p1").expect("LOCK p1");
+    a.batch_execute("SET lock_timeout = '5s'").expect("lock_timeout");
+    for sql in ["SELECT * FROM ONLY p", "UPDATE ONLY p SET id = 2", "DELETE FROM ONLY p"] {
+        a.batch_execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    b.batch_execute("ROLLBACK").expect("ROLLBACK");
+}
+
+/// The rows of a partitioned table are its partitions': `ONLY` reads none, whose locks it does not take (#812).
+#[test]
+fn only_reads_no_partition_rows() {
+    let (db, mut a) = setup();
+    a.batch_execute(SCHEMA).expect("setup");
+    a.batch_execute("INSERT INTO u VALUES (2, 2); INSERT INTO p VALUES (2), (11); CREATE VIEW po AS SELECT id FROM ONLY p").expect("setup");
+    a.batch_execute("SET lock_timeout = '5s'").expect("lock_timeout");
+    let reads = [
+        "SELECT id FROM ONLY p",
+        "SELECT id FROM ONLY p WHERE id = 2",
+        "SELECT id FROM ONLY p WHERE id IN (2, 11)",
+        "SELECT id FROM ONLY p FOR UPDATE",
+        "SELECT id FROM ONLY p WHERE id = 2 FOR UPDATE",
+        "SELECT 1 WHERE EXISTS (SELECT 1 FROM ONLY p)",
+        "SELECT u.id FROM u JOIN ONLY p ON p.id = u.id",
+        "SELECT id FROM po",
+        "SELECT id FROM po WHERE id = 2",
+    ];
+    for sql in reads {
+        assert!(texts(&mut a, sql).is_empty(), "{sql}");
+    }
+    assert_eq!(texts(&mut a, "SELECT count(*)::text FROM ONLY p"), [[Some("0".to_owned())]]);
+    assert_eq!(texts(&mut a, "SELECT count(*)::text FROM p"), [[Some("2".to_owned())]]);
+    // Another session's TRUNCATE of a partition neither blocks these reads nor shows in them.
+    let mut b = db.connect();
+    b.batch_execute("SET lock_timeout = '5s'; BEGIN; TRUNCATE p1").expect("TRUNCATE p1");
+    for sql in reads {
+        assert!(texts(&mut a, sql).is_empty(), "{sql}");
+    }
+    b.batch_execute("ROLLBACK").expect("ROLLBACK");
+    // Nor does FOR UPDATE hold the rows of a partition.
+    a.batch_execute("BEGIN; SELECT id FROM ONLY p FOR UPDATE").expect("FOR UPDATE");
+    b.batch_execute("TRUNCATE p1").expect("TRUNCATE p1");
     a.batch_execute("ROLLBACK").expect("ROLLBACK");
 }
 

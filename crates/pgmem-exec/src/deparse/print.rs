@@ -104,10 +104,11 @@ pub fn with_pretty<T>(on: bool, f: impl FnOnce() -> T) -> T {
 }
 
 /// `castmethod` of the cast between two types: `f` calls a function, `b` leaves the value as it is.
-pub(super) fn cast_method(catalog: &Catalog, from: &Type, to: &Type) -> Option<char> {
-    match catalog.find_cast(from, to) {
+pub(crate) fn cast_method(catalog: &Catalog, from: &Type, to: &Type) -> Option<char> {
+    match catalog.cast_in_effect(from, to) {
         Some(cast) => Some(cast.method),
-        None => crate::catalog_views::builtin_cast_method(from.oid(), to.oid()),
+        None => crate::catalog_views::builtin_cast_method(from.oid(), to.oid())
+            .or_else(|| Some(crate::extensions::provided_cast(from.oid(), to.oid())?.method())),
     }
 }
 

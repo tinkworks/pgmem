@@ -8,6 +8,7 @@ use pgmem_catalog::{CastDef, Catalog, FuncReturn};
 use pgmem_ir as ir;
 use pgmem_storage::Txn;
 use pgmem_types::{SqlError, SqlResult, Type, code};
+use std::sync::Arc;
 
 /// `pg_cast`'s class OID (the `classoid` of comments on casts).
 pub const CAST_CLASS_OID: u32 = 2605;
@@ -22,11 +23,26 @@ pub fn context_of(c: char) -> CoercionContext {
 }
 
 /// The user cast from `from` to `to` usable in `context` (a domain converts like its base).
-pub fn find(cat: &Catalog, from: &Type, to: &Type, context: CoercionContext) -> Option<CastDef> {
-    if from == to || *from == Type::Unknown {
+pub fn find(cat: &Catalog, from: &Type, to: &Type, context: CoercionContext) -> Option<Arc<CastDef>> {
+    let (from, to) = (from.base(), to.base());
+    if from == to || from == Type::Unknown {
         return None;
     }
-    cat.find_cast(&from.base(), to).filter(|c| context_of(c.context) <= context).map(|c| (**c).clone())
+    cat.cast_in_effect(&from, &to).filter(|c| context_of(c.context) <= context)
+}
+
+/// Whether a user cast converts `from` to `to` in `context`: one between the types themselves or, where
+/// arrays have none, between their elements (`find_coercion_pathway`).
+pub fn converts(cat: &Catalog, from: &Type, to: &Type, context: CoercionContext) -> bool {
+    find(cat, from, to, context).is_some() || elements(cat, &from.base(), &to.base(), context).is_some()
+}
+
+/// The element types of the arrays `from` and `to` when a user cast converts one array to the other
+/// element by element.
+pub fn elements<'t>(cat: &Catalog, from: &'t Type, to: &'t Type, context: CoercionContext) -> Option<(&'t Type, &'t Type)> {
+    let (Some(a), Type::Array(b)) = (from.element(), to) else { return None };
+    // A cast between the arrays counts also where `context` doesn't allow it.
+    (cat.cast_in_effect(from, to).is_none() && converts(cat, a, b, context)).then_some((a, &**b))
 }
 
 fn pseudo(t: &Type) -> bool {
@@ -137,7 +153,7 @@ pub(crate) fn create_cast(cc: &ir::CreateCast, txn: &mut Txn, env: &SessionEnv) 
             return Err(bad("source data type and target data type are the same"));
         }
     }
-    if cat.find_cast(&source, &target).is_some() || crate::catalog_views::builtin_cast_exists(source.oid(), target.oid()) {
+    if cat.find_cast(&source, &target).is_some() || crate::catalog_views::provided_cast_oid(source.oid(), target.oid()).is_some() {
         return Err(already_exists(&cat, &source, &target));
     }
     let oid = txn.catalog_mut().alloc_oid();
@@ -169,6 +185,10 @@ pub(crate) fn drop_cast(source: &ir::TypeName, target: &ir::TypeName, if_exists:
             }
             txn.catalog_mut().drop_cast(c.oid);
             Ok(QueryResult { tag: "DROP CAST".into(), ..Default::default() })
+        }
+        None if let Some(c) = crate::extensions::provided_cast(s.oid(), t.oid()) => {
+            let cast = format!("cast from {} to {}", s.name(), t.name());
+            Err(crate::rangeddl::required(&cast, &format!("extension {}", c.extension)))
         }
         None if crate::catalog_views::builtin_cast_exists(s.oid(), t.oid()) => Err(SqlError::new(
             code::DEPENDENT_OBJECTS_STILL_EXIST,

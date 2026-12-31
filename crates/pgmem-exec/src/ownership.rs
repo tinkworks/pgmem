@@ -86,7 +86,7 @@ impl Checker<'_> {
     }
 
     fn cast_exists(&self, s: &pgmem_types::Type, t: &pgmem_types::Type) -> bool {
-        self.catalog.find_cast(s, t).is_some() || crate::catalog_views::builtin_cast_exists(s.oid(), t.oid())
+        self.catalog.find_cast(s, t).is_some() || crate::catalog_views::provided_cast_oid(s.oid(), t.oid()).is_some()
     }
 
     /// COMMENT ON / DROP / CREATE CAST: the owner of the source or target type. Builtin types
@@ -700,6 +700,8 @@ fn check_alter_table(ck: &Checker, at: &ir::AlterTable) -> SqlResult<()> {
                     // Postgres binds and checks CHECK expressions and NOT NULL names/conflicts
                     // on the parent before checking ownership of the children it recurses into.
                     let b = crate::bind::Binder::new(ck.catalog, &[]);
+                    // The constraint is checked again when it is added, after the columns.
+                    b.relations_to_come.set(at.actions.iter().any(|a| matches!(a, ir::AlterTableAction::AddColumn { .. })));
                     let state = crate::eval::StatementState::default();
                     crate::bind::bind_alter_table(&b, table, action, &state)?;
                 }

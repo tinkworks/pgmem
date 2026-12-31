@@ -105,7 +105,7 @@ pub fn ambiguous_function(name: &str, types: &[Type]) -> SqlError {
 }
 
 /// No best candidate among the operators `op` that take `l` and `r`.
-fn ambiguous_operator(op: &str, l: Option<&Type>, r: &Type) -> SqlError {
+pub fn ambiguous_operator(op: &str, l: Option<&Type>, r: &Type) -> SqlError {
     let left = l.map(|l| format!("{} ", l.name())).unwrap_or_default();
     SqlError::new(code::AMBIGUOUS_FUNCTION, format!("operator is not unique: {left}{op} {}", r.name()))
         .with_hint("Could not choose a best candidate operator. You might need to add explicit type casts.")
@@ -131,6 +131,15 @@ pub fn resolve_function(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>
     if name == "octet_length" && args == [Type::Bpchar] {
         let f = strict("octet_length", |a, _| Ok(Value::Int4(i32::try_from(a[0].as_str().map_or(0, str::len)).unwrap_or(i32::MAX))));
         return resolved(f, vec![Type::Bpchar], Type::Int4);
+    }
+    // An array of a domain over an array holds values of the domain, not of its base type.
+    if name == "array_fill" && args.first().is_some_and(array::holds_arrays) {
+        return array::resolve(name, args);
+    }
+    // The value searched for and the elements meet at a common type of the types they have: a `citext`
+    // is no `text`, and a domain that both share stays.
+    if matches!(name, "array_position" | "array_positions") {
+        return array::resolve(name, args);
     }
     let args: Vec<Type> = args.iter().map(lookup_type).collect();
     let args = args.as_slice();
@@ -246,7 +255,13 @@ pub fn common_type(l: &Type, r: &Type) -> Option<Type> {
                 (o @ (Type::Oid | Type::Reg(_)), t) | (t, o @ (Type::Oid | Type::Reg(_))) if t.is_integer() => Some(o.clone()),
                 (Type::Time, Type::TimeTz) | (Type::TimeTz, Type::Time) => Some(Type::TimeTz),
                 (Type::Inet, Type::Cidr) | (Type::Cidr, Type::Inet) => Some(Type::Inet),
+                // Rows convert to their parent's type, arrays of them do not.
+                (Type::Array(a), Type::Array(b)) if matches!((a.base(), b.base()), (Type::Composite(a), Type::Composite(b)) if a != b) => {
+                    None
+                }
                 (Type::Array(a), Type::Array(b)) => common_type(a, b).map(Type::array_of),
+                _ if crate::cast::converts_row(l, r) => Some(r.clone()),
+                _ if crate::cast::converts_row(r, l) => Some(l.clone()),
                 // A row constructor meets a named composite at the composite.
                 (Type::Composite(_), Type::Record) => Some(l.clone()),
                 (Type::Record, Type::Composite(_)) => Some(r.clone()),
@@ -274,22 +289,38 @@ pub fn selected_type(l: &Type, r: &Type) -> Option<Type> {
             selected_type(&a, &b).map(Type::array_of)
         }
         (Type::Float4, t) | (t, Type::Float4) if t.is_integer() || t == Type::Numeric => Some(Type::Float4),
+        // Each converts to the other implicitly, so the first stays.
+        (a @ Type::Bit, Type::VarBit) | (a @ Type::VarBit, Type::Bit) => Some(a),
+        (a @ Type::MacAddr, Type::MacAddr8) | (a @ Type::MacAddr8, Type::MacAddr) => Some(a),
+        // citext converts to varchar implicitly and not back.
+        (Type::CiText, Type::Varchar) | (Type::Varchar, Type::CiText) => Some(Type::Varchar),
         _ => common_type(l, r),
     }
 }
 
-/// Whether a foreign key column of type `fk` can reference a key of type `pk`: the key's index has an
-/// equality operator for the two, or `fk` converts to `pk` implicitly (`ATAddForeignKeyConstraint`).
+/// Whether a foreign key column of type `fk` can reference a key of type `pk`.
 pub fn key_comparable(fk: &Type, pk: &Type) -> bool {
+    foreign_key_type(fk, pk).is_some()
+}
+
+/// The type a foreign key column of type `fk` and the key of type `pk` it references are compared as: what the
+/// two meet at when the key's index has an equality operator for them, or else that of the key, if `fk` converts
+/// to it implicitly (`ATAddForeignKeyConstraint`).
+pub fn foreign_key_type(fk: &Type, pk: &Type) -> Option<Type> {
     let (fk, pk) = (fk.base(), pk.base());
     let one_family = |in_it: fn(&Type) -> bool| in_it(&fk) && in_it(&pk);
-    fk == pk
-        || one_family(Type::is_integer)
+    if fk == pk {
+        return Some(pk);
+    }
+    if one_family(Type::is_integer)
         || one_family(|t| matches!(t, Type::Float4 | Type::Float8))
         || one_family(|t| matches!(t, Type::Date | Type::Timestamp | Type::Timestamptz))
         || one_family(|t| matches!(t, Type::Text | Type::Varchar | Type::Name))
-        // One operator serves all arrays, but only for two of the same type.
-        || fk.element().is_none() && pk.element().is_none() && can_coerce(&fk, &pk, CoercionContext::Implicit)
+    {
+        return common_type(&fk, &pk);
+    }
+    // One operator serves all arrays, but only for two of the same type.
+    (fk.element().is_none() && pk.element().is_none() && can_coerce(&fk, &pk, CoercionContext::Implicit)).then_some(pk)
 }
 
 /// The type the operands of a comparison operator are compared as. A `reg*` type has no
@@ -572,11 +603,12 @@ fn resolve_base_unary(op: &str, t: &Type) -> SqlResult<Resolved> {
     if op == "!!" {
         return tsearch::resolve_not(&t.base());
     }
-    // `~` takes integers, bit strings, inet and macaddr, none of them preferred.
-    if op == "~" && *t == Type::Unknown {
+    // `-` takes numbers and intervals, `~` integers, bit strings, inet and macaddr: none of them preferred.
+    // Of the numeric types that the others take, PostgreSQL prefers double precision.
+    if *t == Type::Unknown && matches!(op, "-" | "~") {
         return Err(ambiguous_operator(op, None, t));
     }
-    let t = if *t == Type::Unknown { Type::Numeric } else { t.base() };
+    let t = if *t == Type::Unknown { Type::Float8 } else { t.base() };
     let ok = |func: Func| Ok(Resolved { func, args: vec![t.clone()], ret: t.clone() });
     match op {
         "-" if t.is_numeric() || t == Type::Interval => ok(strict("-", op_neg)),
@@ -629,6 +661,11 @@ fn resolve_base_binary(op: &str, l: &Type, r: &Type) -> SqlResult<Resolved> {
         if let Some(ci) = ci {
             return resolve_binary(ci, &Type::Text, &Type::Text);
         }
+    }
+    if op == "||"
+        && let Some(r) = array::resolve_element_concat(l, r)
+    {
+        return Ok(r);
     }
     let (declared_l, declared_r) = (l.base(), r.base());
     let (l, r) = (&lookup_type(l), &lookup_type(r));

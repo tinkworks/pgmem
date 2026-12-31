@@ -2217,3 +2217,95 @@ fn padded_character_parameters_reach_the_partition_of_their_rows() {
     let deleted: Vec<i32> = c.query("SELECT * FROM del('a  ')", &[]).expect("function").iter().map(|r| r.get(0)).collect();
     assert_eq!(deleted, [1]);
 }
+
+/// The view renames the key, and the partitions' columns are in another order than the table's: parameters of the
+/// rows, of ON CONFLICT and of conditions stay with their columns, and nothing is stored outside the partitions.
+#[test]
+fn writes_through_a_view_reach_the_partitions() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE vq (k int PRIMARY KEY, n int, s text DEFAULT 'd') PARTITION BY RANGE (k);
+         CREATE TABLE vq1 (s text, n int, k int NOT NULL);
+         ALTER TABLE vq ATTACH PARTITION vq1 FOR VALUES FROM (0) TO (10);
+         CREATE TABLE vq2 PARTITION OF vq FOR VALUES FROM (10) TO (20);
+         CREATE VIEW vv AS SELECT n AS k, k AS id FROM vq WHERE n < 100 WITH CHECK OPTION",
+    )
+    .expect("schema");
+    let stored = |c: &mut postgres::Client| -> Vec<(String, i32, i32, String)> {
+        let rows = c.query("SELECT tableoid::regclass::text, k, n, s FROM vq ORDER BY k", &[]).expect("rows");
+        rows.iter().map(|r| (r.get(0), r.get(1), r.get(2), r.get(3))).collect()
+    };
+    let row = |part: &str, k: i32, n: i32| (part.to_owned(), k, n, "d".to_owned());
+
+    let upsert = "INSERT INTO vv (id, k) VALUES ($1, $2), ($3, $4) ON CONFLICT (id) DO UPDATE SET k = excluded.k + $5 RETURNING id, k + $6";
+    for (added, expected) in [(0, [(1, 6), (11, 7)]), (30, [(1, 36), (11, 37)])] {
+        let r = c.query(upsert, &[&1, &5, &11, &6, &added, &1]).expect("upsert");
+        assert_eq!(r.iter().map(|r| (r.get(0), r.get(1))).collect::<Vec<(i32, i32)>>(), expected);
+    }
+    assert_eq!(stored(&mut c), [row("vq1", 1, 35), row("vq2", 11, 36)]);
+
+    // To the other partition, where the view's CHECK OPTION holds too.
+    let update = "UPDATE vv SET id = $2, k = $3 WHERE id = $1 RETURNING old.id, new.id, k";
+    expect_code(c.query(update, &[&1, &12, &100]), "44000");
+    let r = c.query_one(update, &[&1, &12, &8]).expect("update");
+    assert_eq!((r.get::<_, i32>(0), r.get::<_, i32>(1), r.get::<_, i32>(2)), (1, 12, 8));
+    assert_eq!(stored(&mut c), [row("vq2", 11, 36), row("vq2", 12, 8)]);
+
+    assert_eq!(c.execute("DELETE FROM vv WHERE id = $1 OR k = $2", &[&11, &8]).expect("delete"), 2);
+    assert_eq!(stored(&mut c), []);
+}
+
+#[test]
+fn on_conflict_update_does_not_move_a_row() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE q (a int PRIMARY KEY, b int) PARTITION BY RANGE (a);
+         CREATE TABLE q1 PARTITION OF q FOR VALUES FROM (0) TO (10);
+         CREATE TABLE q2 PARTITION OF q FOR VALUES FROM (10) TO (20);
+         INSERT INTO q VALUES (1, 1)",
+    )
+    .expect("setup");
+    // The partition itself fails the same way: not with `violates partition constraint`, as an UPDATE of it does.
+    for target in ["q", "q1"] {
+        let sql = format!("INSERT INTO {target} VALUES (1, 1) ON CONFLICT (a) DO UPDATE SET a = 12");
+        let e = expect_code(c.batch_execute(&sql), "0A000");
+        assert_eq!(message(&e), "invalid ON UPDATE specification");
+        assert_eq!(detail(&e).as_deref(), Some("The result tuple would appear in a different partition than the original tuple."));
+    }
+    assert_eq!(rows(&mut c, "SELECT tableoid::regclass::text, a::text FROM q"), [["q1", "1"]]);
+}
+
+/// Each row moves before the next is looked at, so the first row that fails gives the error, whether it
+/// cannot be moved or cannot be computed.
+#[test]
+fn update_reports_a_row_that_cannot_move_before_a_later_error() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE m (k int, v int, s text) PARTITION BY LIST (k);
+         CREATE TABLE m1 PARTITION OF m FOR VALUES IN (1, 2);
+         CREATE TABLE m2 PARTITION OF m (s NOT NULL, UNIQUE (v)) FOR VALUES IN (3);
+         INSERT INTO m VALUES (1, 8, 'a'), (2, 0, NULL), (3, 7, 'c')",
+    )
+    .expect("setup");
+    let no_partition = "no partition of relation \"m\" found for row";
+    let duplicate = "duplicate key value violates unique constraint \"m2_v_key\"";
+    let null = "null value in column \"s\" of relation \"m2\" violates not-null constraint";
+    for (set, expected, text) in [
+        ("k = 9 + 1 / v", "23514", no_partition),
+        ("k = 3, v = 7 + 0 / v", "23505", duplicate),
+        // A later row without a partition does not hide what is wrong with the first.
+        ("k = CASE v WHEN 8 THEN 3 ELSE 9 END, v = 7", "23505", duplicate),
+        ("k = 3, s = CASE v WHEN 8 THEN NULL ELSE (1 / v)::text END", "23502", null),
+        // The first row can move: the second row's error.
+        ("k = 3 + 0 / v", "22012", "division by zero"),
+        ("k = CASE v WHEN 8 THEN 3 ELSE 9 END", "23514", no_partition),
+    ] {
+        let e = expect_code(c.batch_execute(&format!("UPDATE m SET {set} WHERE k < 3")), expected);
+        assert_eq!(message(&e), text, "{set}");
+    }
+    // Nothing moved.
+    assert_eq!(
+        rows(&mut c, "SELECT tableoid::regclass::text, k::text, v::text FROM m ORDER BY k"),
+        [["m1", "1", "8"], ["m1", "2", "0"], ["m2", "3", "7"]]
+    );
+}

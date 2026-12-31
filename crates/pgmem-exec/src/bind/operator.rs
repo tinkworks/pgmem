@@ -1,0 +1,106 @@
+//! Operators named with a schema: `a OPERATOR(pg_catalog.+) b` finds only the operators of that schema
+//! (`LookupOperName`). pgmem has no user-defined operators, so they are PostgreSQL's own, in `pg_catalog`,
+//! and those of the installed extensions, each in the schema of its extension.
+
+use super::Binder;
+use crate::extensions::{operator_in_schema, provides_named_operator};
+use crate::funcs::{self, Resolved, trgm};
+use pgmem_catalog::PG_CATALOG;
+use pgmem_ir::{OperatorName, UnaryOp};
+use pgmem_types::{SqlError, SqlResult, Type, code};
+
+/// Whether an error of a named operator is about its place in the text. One about the name itself has none.
+pub(super) fn is_located(e: &SqlError) -> bool {
+    !matches!(e.code, code::FEATURE_NOT_SUPPORTED | code::SYNTAX_ERROR)
+}
+
+impl Binder<'_> {
+    /// The schema that `op` names, when it does: it must exist and the role may use it
+    /// (`LookupExplicitNamespace`).
+    fn operator_schema(&self, op: &OperatorName) -> SqlResult<Option<String>> {
+        if op.qualifier.is_empty() {
+            return Ok(None);
+        }
+        let mut parts = op.qualifier.clone();
+        parts.push(op.as_str().to_owned());
+        let schema = crate::reg::schema_and_name(parts)?.swap_remove(0);
+        if !self.catalog.schema_exists(&schema) {
+            return Err(pgmem_catalog::undefined_schema(&schema));
+        }
+        if pgmem_types::context::search_path().no_usage.contains(&schema) {
+            return Err(SqlError::new(code::INSUFFICIENT_PRIVILEGE, format!("permission denied for schema {schema}")));
+        }
+        Ok(Some(schema))
+    }
+
+    /// The types that `l op r` is looked up with: those of the operands, or what they are converted to
+    /// for an operator of the schema that `op` names.
+    pub(super) fn operand_types(&self, op: &OperatorName, l: &Type, r: &Type) -> SqlResult<(Type, Type)> {
+        let missing = || funcs::no_operator(&op.written(), Some(l), r);
+        match self.operator_schema(op)?.as_deref() {
+            None => Ok((l.clone(), r.clone())),
+            Some(PG_CATALOG) => builtin_operands(op, l, r).ok_or_else(missing),
+            Some(schema) => operator_in_schema(self.catalog, schema, op, l, r).ok_or_else(missing),
+        }
+    }
+
+    /// [`funcs::resolve_binary`] of an operator that may name its schema.
+    pub(super) fn resolve_operator(&self, op: &OperatorName, l: &Type, r: &Type) -> SqlResult<Resolved> {
+        if op.qualifier.is_empty() {
+            return funcs::resolve_binary(op, l, r);
+        }
+        let (lt, rt) = self.operand_types(op, l, r)?;
+        if op.as_str() == "%" && (&lt, &rt) == (&Type::Unknown, &Type::Unknown) {
+            return Err(funcs::ambiguous_operator(&op.written(), Some(l), r));
+        }
+        funcs::resolve_binary(op, &lt, &rt).map_err(|e| match e.code {
+            code::UNDEFINED_FUNCTION => funcs::no_operator(&op.written(), Some(l), r),
+            code::AMBIGUOUS_FUNCTION => funcs::ambiguous_operator(&op.written(), Some(l), r),
+            _ => e,
+        })
+    }
+
+    /// [`funcs::resolve_unary`] of an operator that may name its schema.
+    pub(super) fn resolve_prefix_operator(&self, op: &UnaryOp, t: &Type) -> SqlResult<Resolved> {
+        let UnaryOp::Named(name) = op else { return funcs::resolve_unary(op.name(), t) };
+        let missing = || funcs::no_operator(&name.written(), None, t);
+        // pgmem has no prefix operator of an extension.
+        if self.operator_schema(name)?.is_some_and(|s| s != PG_CATALOG) {
+            return Err(missing());
+        }
+        funcs::resolve_unary(name, t).map_err(|e| match e.code {
+            code::UNDEFINED_FUNCTION => missing(),
+            code::AMBIGUOUS_FUNCTION => funcs::ambiguous_operator(&name.written(), None, t),
+            _ => e,
+        })
+    }
+}
+
+/// The operand types for one of PostgreSQL's own operators, which take a `citext` as the `text` it converts
+/// to and know no `hstore`. `None` for an operator that only an extension has.
+pub(crate) fn builtin_operands(op: &str, l: &Type, r: &Type) -> Option<(Type, Type)> {
+    let (lb, rb) = (l.base(), r.base());
+    let untyped = lb == Type::Unknown && rb == Type::Unknown;
+    if !untyped && matches!(trgm::resolve_operator(op, &lb, &rb), Ok(Some(_))) {
+        return None;
+    }
+    let array = matches!(lb, Type::Array(_)) || matches!(rb, Type::Array(_));
+    let own = |given: &Type, base: Type, other: &Type| match base {
+        Type::CiText if !array => Some(Type::Text),
+        // `textanycat`, `anytextcat`: any type next to a string.
+        Type::HStore if op == "||" && (other.is_string() || matches!(other, Type::Unknown | Type::CiText)) => Some(Type::Text),
+        Type::HStore if !array => None,
+        _ => Some(given.clone()),
+    };
+    Some((own(l, lb.clone(), &rb)?, own(r, rb, &lb)?))
+}
+
+/// Without the schema of an extension: a stored expression finds the extension's operator by the types of its
+/// operands, wherever the extension is moved.
+pub(crate) fn canonicalize_operator(catalog: &pgmem_catalog::Catalog, op: &mut OperatorName) {
+    if let [schema] = op.qualifier.as_slice()
+        && provides_named_operator(catalog, schema, op)
+    {
+        op.qualifier.clear();
+    }
+}

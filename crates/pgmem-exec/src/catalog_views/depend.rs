@@ -22,7 +22,7 @@ use crate::typeddl::FIRST_UNPINNED_OID;
 use crate::usercast::CAST_CLASS_OID;
 use pgmem_catalog::{
     ArgMode, Catalog, ColumnDef, ConstraintKind, ExtMemberClass, FIRST_USER_OID, FuncArg, FuncReturn, MatView, Oid,
-    PG_CATALOG_NAMESPACE_OID, PartitionKeyPart, Relation, TableDef, TypeDefKind, ViewDef,
+    PG_CATALOG_NAMESPACE_OID, PartitionKeyPart, QueryContext, Relation, TableDef, TypeDefKind, ViewDef,
 };
 use pgmem_ir as ir;
 use pgmem_types::{SqlError, SqlResult, Type, Value};
@@ -883,8 +883,8 @@ fn find_column(items: &[Item], column: &str) -> Option<(Oid, i32)> {
 }
 
 /// What the query of a view references.
-fn query_refs(catalog: &Catalog, q: &ir::Query, search_path: &[String]) -> Refs {
-    pgmem_types::context::with_search_path(search_path, || {
+fn query_refs(catalog: &Catalog, q: &ir::Query, context: &QueryContext) -> Refs {
+    context.enter(|| {
         let mut a = Analyzer::new(catalog);
         a.root = Some(q);
         a.query(q, &[]);
@@ -898,12 +898,12 @@ fn query_refs(catalog: &Catalog, q: &ir::Query, search_path: &[String]) -> Refs 
 /// Whether view `v` reads the column in `slot` of relation `rel`. A whole-row reference (`t`)
 /// reads none.
 pub(crate) fn view_reads_column(catalog: &Catalog, v: &ViewDef, rel: Oid, slot: usize) -> bool {
-    query_refs(catalog, &v.query, &v.search_path).cols.contains(&(rel, attnum(slot)))
+    query_refs(catalog, &v.query, &v.context).cols.contains(&(rel, attnum(slot)))
 }
 
 /// [`view_reads_column`] for materialized view `t`.
 pub(crate) fn matview_reads_column(catalog: &Catalog, t: &TableDef, rel: Oid, slot: usize) -> bool {
-    let reads = |m: &MatView| query_refs(catalog, &m.query, &m.search_path).cols.contains(&(rel, attnum(slot)));
+    let reads = |m: &MatView| query_refs(catalog, &m.query, &m.context).cols.contains(&(rel, attnum(slot)));
     t.matview.as_deref().is_some_and(reads)
 }
 
@@ -912,12 +912,18 @@ fn table_expr_refs(catalog: &Catalog, t: &TableDef, exprs: &[&ir::Expr]) -> Refs
     converted_expr_refs(catalog, t, exprs, None)
 }
 
+/// Whether expression `e` over `t`'s columns reads the one in `slot`. A whole-row reference (`t`) reads none.
+pub(crate) fn reads_column(catalog: &Catalog, t: &TableDef, e: &ir::Expr, slot: usize) -> bool {
+    table_expr_refs(catalog, t, &[e]).cols.contains(&(t.oid, attnum(slot)))
+}
+
 /// [`table_expr_refs`] of a default or generated column of type `target`.
 fn converted_expr_refs(catalog: &Catalog, t: &TableDef, exprs: &[&ir::Expr], target: Option<&Type>) -> Refs {
     let path = [t.schema.clone(), "public".to_owned()];
     pgmem_types::context::with_search_path(&path, || {
         let mut a = Analyzer::new(catalog);
-        let cols = t.live_columns().map(|(i, c)| ItemColumn::new(&c.name, Some((t.oid, attnum(i))))).collect();
+        let mut cols: Vec<_> = t.live_columns().map(|(i, c)| ItemColumn::new(&c.name, Some((t.oid, attnum(i))))).collect();
+        cols.push(ItemColumn::new("tableoid", Some((t.oid, -6))));
         let levels = vec![vec![Item { alias: t.name.clone(), rel: Some(t.oid), cols }]];
         for e in exprs {
             a.expr(e, &levels);
@@ -1206,7 +1212,7 @@ fn relation_deps(m: &Model, d: &mut Deps) {
         d.namespace(me, m.namespace(&t.schema));
         d.rowtype(t.oid);
         if let Some(mv) = &t.matview {
-            d.rule(catalog, t.oid, query_refs(catalog, &mv.query, &mv.search_path), &mv.constants);
+            d.rule(catalog, t.oid, query_refs(catalog, &mv.query, &mv.context), &mv.constants);
         }
         if let Some(of) = catalog.partition_of(t.oid) {
             d.add(me, Addr(CLASS_CLASS_OID, of.parent, 0), 'a');
@@ -1282,7 +1288,7 @@ fn relation_deps(m: &Model, d: &mut Deps) {
         let me = Addr(CLASS_CLASS_OID, v.oid, 0);
         d.namespace(me, m.namespace(&v.schema));
         d.rowtype(v.oid);
-        d.rule(catalog, v.oid, query_refs(catalog, &v.query, &v.search_path), &v.constants);
+        d.rule(catalog, v.oid, query_refs(catalog, &v.query, &v.context), &v.constants);
         for a in m.view_atts(v) {
             d.column_type(v.oid, attnum(a.attnum - 1), type_oid(catalog, &a.ty));
         }
@@ -1457,7 +1463,7 @@ fn routine_deps(m: &Model, d: &mut Deps) {
 }
 
 /// The objects that belong to an extension depend on it with deptype `e`: those `ALTER EXTENSION
-/// ... ADD` attached, and the types and functions pgmem provides for an installed extension.
+/// ... ADD` attached, and the types, functions and casts pgmem provides for an installed extension.
 fn extension_deps(m: &Model, d: &mut Deps) {
     let catalog = m.catalog;
     for member in catalog.extension_members() {
@@ -1485,6 +1491,17 @@ fn extension_deps(m: &Model, d: &mut Deps) {
         }
         let me = Addr(PROC_CLASS_OID, p.oid, 0);
         d.namespace(me, m.namespace(&e.schema));
+        d.add(me, Addr(EXTENSION_CLASS_OID, e.oid, 0), 'e');
+    }
+    for c in crate::extensions::extension_casts() {
+        let Some(e) = catalog.extension(c.extension) else { continue };
+        let me = Addr(CAST_CLASS_OID, c.oid, 0);
+        for ty in [c.source, c.target].into_iter().filter(|t| user_type(*t)) {
+            d.add(me, Addr(TYPE_CLASS_OID, ty, 0), 'n');
+        }
+        if c.function != 0 {
+            d.add(me, Addr(PROC_CLASS_OID, c.function, 0), 'n');
+        }
         d.add(me, Addr(EXTENSION_CLASS_OID, e.oid, 0), 'e');
     }
 }
@@ -1683,7 +1700,7 @@ impl<'a> Dependencies<'a> {
 /// constraints, indexes, the partition key or its query.
 pub(crate) fn functions_of_table(catalog: &Catalog, t: &TableDef) -> Vec<Oid> {
     if let Some(m) = &t.matview {
-        return functions_of_query(catalog, &m.query, &m.search_path, &m.constants);
+        return functions_of_query(catalog, &m.query, &m.context, &m.constants);
     }
     let columns = t.live_columns().flat_map(|(_, c)| c.generated.iter().chain(&c.default).chain(&c.own_default).map(|e| (e, Some(&c.ty))));
     let checks = t.constraints.iter().filter_map(|c| if let ConstraintKind::Check { expr } = &c.kind { Some(expr) } else { None });
@@ -1696,11 +1713,11 @@ pub(crate) fn functions_of_table(catalog: &Catalog, t: &TableDef) -> Vec<Oid> {
 }
 
 /// The user functions a stored query calls. `constants` are the objects its constants name.
-pub(crate) fn functions_of_query(catalog: &Catalog, q: &ir::Query, search_path: &[String], constants: &[Oid]) -> Vec<Oid> {
+pub(crate) fn functions_of_query(catalog: &Catalog, q: &ir::Query, context: &QueryContext, constants: &[Oid]) -> Vec<Oid> {
     if catalog.functions().next().is_none() {
         return Vec::new();
     }
-    let mut out = query_refs(catalog, q, search_path).funcs;
+    let mut out = query_refs(catalog, q, context).funcs;
     constants.iter().filter(|o| catalog.function_by_oid(**o).is_some()).for_each(|o| push(&mut out, *o));
     out
 }
@@ -2328,10 +2345,13 @@ fn rule_info(m: &Model, o: Oid) -> Option<(String, Oid)> {
         .map(|v| (RETURN_RULE.to_owned(), v))
 }
 
-/// A cast's (source, target) type OIDs, builtin or `CREATE CAST`.
+/// A cast's (source, target) type OIDs: builtin, an installed extension's or `CREATE CAST`.
 fn cast_info(m: &Model, o: Oid) -> Option<(Oid, Oid)> {
     if let Some(c) = m.catalog.casts().find(|c| c.oid == o) {
         return Some((type_oid(m.catalog, &c.source), type_oid(m.catalog, &c.target)));
+    }
+    if let Some(c) = crate::extensions::extension_casts().iter().find(|c| c.oid == o) {
+        return m.catalog.extension(c.extension).map(|_| (c.source, c.target));
     }
     super::pg_catalog::builtin_cast_by_oid(o)
 }

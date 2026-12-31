@@ -575,6 +575,7 @@ impl Planner<'_> {
                 left.has_vars().then_some(Node::ScalarArrayOp { op, any, left, right })
             }
             Node::Array { elems, ty } => {
+                let stacked = elems.iter().any(|e| matches!(e.ty(), Type::Array(_)));
                 let values = elems
                     .into_iter()
                     .map(|e| match self.scalar(e)? {
@@ -583,7 +584,8 @@ impl Planner<'_> {
                         _ => None,
                     })
                     .collect::<Option<Vec<_>>>()?;
-                let value = Some(text::encode(&Value::Array(values), &ty).ok()?);
+                let array = if stacked { crate::eval::stack_arrays(values).ok()? } else { Value::Array(values) };
+                let value = Some(text::encode(&array, &ty).ok()?);
                 Some(Node::Const { ty, typmod: -1, value })
             }
             _ => None,

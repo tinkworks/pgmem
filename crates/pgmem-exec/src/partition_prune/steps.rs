@@ -21,7 +21,7 @@ use super::fold::unpadded;
 use super::{constant, key_value};
 use crate::partition::KeyOrder;
 use pgmem_catalog::{Catalog, ColumnDef, PartitionBound, PartitionStrategy, RangeDatum};
-use pgmem_ir::{AnyAllRight, Expr, Literal, UnaryOp};
+use pgmem_ir::{AnyAllRight, Expr, Literal};
 use pgmem_types::datetime::{DATE_INFINITY, DATE_NEG_INFINITY, TS_INFINITY, TS_NEG_INFINITY, USECS_PER_DAY};
 use pgmem_types::{SqlError, SqlResult, Type, Value, compare_values};
 use std::cmp::Ordering;
@@ -753,7 +753,16 @@ impl Fold<'_> {
     /// The values `ARRAY[items]` compares key column `col` with. The array has one type, which
     /// its untyped literals are read as and which picks the operator: beside a date, also
     /// `NULL::date`, `'2024-01-01 13:00'` is a date, whatever the type of the key.
+    ///
+    /// None, which prunes nothing, when a NULL among them is a sub-array: `ARRAY[NULL::int[]]` is `{}`.
     pub(super) fn elements(&self, col: &ColumnDef, items: &[Expr]) -> SqlResult<Vec<Operand>> {
+        let operands = self.typed_elements(col, items)?;
+        let null = operands.iter().any(|o| matches!(o, Operand::Null));
+        Ok(if null && self.stacks(items) { Vec::new() } else { operands })
+    }
+
+    /// [`Fold::elements`] with each item taken as an element of the array.
+    fn typed_elements(&self, col: &ColumnDef, items: &[Expr]) -> SqlResult<Vec<Operand>> {
         let key = col.ty.base();
         if !matches!(key, Type::Date | Type::Timestamp | Type::Timestamptz) {
             return items.iter().map(|e| self.operand(col, e)).collect();
@@ -854,6 +863,11 @@ impl Fold<'_> {
         !matches!(col.ty.base(), Type::Bpchar | Type::Float4)
     }
 
+    /// Whether `ARRAY[items]` is of sub-arrays.
+    fn stacks(&self, items: &[Expr]) -> bool {
+        items.iter().any(|e| self.is_array(e, Vec::new(), &|_| None))
+    }
+
     pub(super) fn typed(col: &ColumnDef, v: Value) -> Operand {
         if v.is_null() {
             return Operand::Null;
@@ -913,12 +927,18 @@ impl Fold<'_> {
                         None => return Ok(None),
                     }
                 }
-                Some(Value::Array(values))
+                let nested = values.iter().any(|v| matches!(v, Value::Array(_) | Value::BoundedArray(..)));
+                if nested || values.iter().any(Value::is_null) && self.stacks(items) {
+                    // Shapes that differ fail when the statement runs.
+                    crate::eval::stack_arrays(values).ok()
+                } else {
+                    Some(Value::Array(values))
+                }
             }
             // `date '2024-01-01'` is the cast of the string.
             Expr::TypedString { ty, value } => self.cast(&Expr::Literal(Literal::String(value.clone())), ty)?,
             Expr::Cast { expr, ty } => self.cast(expr, ty)?,
-            Expr::Unary { op: UnaryOp::Minus, expr } => match self.scalar(expr)? {
+            Expr::Unary { op, expr } if op.name() == "-" => match self.scalar(expr)? {
                 Some(Value::Null) => Some(Value::Null),
                 Some(v) => arith('-', &int_zero(&v), &v)?,
                 None => None,

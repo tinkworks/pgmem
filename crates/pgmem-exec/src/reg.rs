@@ -65,6 +65,55 @@ pub(crate) fn binary_operator(name: &str, left: u32, right: u32) -> Option<u32> 
     operators_named(name).find(|o| o.left == left && o.right == right).map(|o| o.oid)
 }
 
+/// Whether PostgreSQL has a built-in operator `name` that takes operands of these types, as they
+/// are or implicitly cast. Operators on polymorphic types are left out: pgmem has those.
+pub(crate) fn operator_taking(name: &str, left: Option<&Type>, right: &Type) -> bool {
+    operators_named(name).any(|o| {
+        let left = match left {
+            None => o.left == 0,
+            Some(t) => Type::from_oid(o.left).is_some_and(|to| takes(&to, t)),
+        };
+        left && Type::from_oid(o.right).is_some_and(|to| takes(&to, right))
+    })
+}
+
+/// Whether an operand of type `to` can be given as `from`.
+pub(crate) fn takes(to: &Type, from: &Type) -> bool {
+    crate::cast::cast_context(from, to) == Some(crate::cast::CoercionContext::Implicit)
+}
+
+/// The schema, operator and operand types in `integer + text`, `- text` or `integer pg_catalog.+ text`, as errors
+/// write them. A domain of
+/// `catalog` counts as its base type.
+pub(crate) fn written_operator<'t>(catalog: &Catalog, text: &'t str) -> Option<WrittenOperator<'t>> {
+    let is_operator = |w: &&str| !w.is_empty() && w.chars().all(|c| "+-*/<>=~!@#%^&|`?".contains(c));
+    let parts = |w: &'t str| w.rsplit_once('.').map_or((None, w), |(schema, op)| (Some(schema), op));
+    let written = text.split(' ').find(|w| is_operator(&parts(w).1))?;
+    let (schema, op) = parts(written);
+    let operand = |name: &str| {
+        written_type(name).or_else(|| {
+            let parts = parse_qualified(name).ok()?;
+            Some(catalog.lookup_type(&pgmem_ir::ObjectName(parts)).ok()??.as_type().base())
+        })
+    };
+    let (left, right) = match text.strip_prefix(written) {
+        Some(right) => (None, right),
+        None => {
+            let (left, right) = text.split_once(&format!(" {written} "))?;
+            (Some(operand(left)?), right)
+        }
+    };
+    Some((schema, op, left, operand(right.trim_start())?))
+}
+
+/// The built-in type (or `citext`, `hstore`) an error names `text`.
+pub(crate) fn written_type(text: &str) -> Option<Type> {
+    match crate::catalog_views::builtin_type_shown_as(text) {
+        Some(oid) => Type::from_oid(oid),
+        None => Type::from_sql_name(text),
+    }
+}
+
 /// The binary operator that runs `function`.
 pub(crate) fn operator_calling(function: &str) -> Option<&'static str> {
     operators().iter().find(|o| o.function == function && o.left != 0).map(|o| o.name)
@@ -184,7 +233,7 @@ pub fn parse_qualified(s: &str) -> SqlResult<Vec<String>> {
 
 /// The schema, if any, and name of an object's written name (`DeconstructQualifiedName`): a
 /// database before them must be the session's.
-fn schema_and_name(mut parts: Vec<String>) -> SqlResult<Vec<String>> {
+pub(crate) fn schema_and_name(mut parts: Vec<String>) -> SqlResult<Vec<String>> {
     match parts.as_slice() {
         [_] | [_, _] => {}
         [database, _, _] if pgmem_types::context::is_current_database(database) => {
@@ -346,6 +395,8 @@ fn lookup_type(s: &str, catalog: &Catalog) -> SqlResult<Value> {
             let parts = schema_and_name(parse_qualified(written)?)?;
             let builtin = match parts.as_slice() {
                 [schema, n] if schema == PG_CATALOG => Type::from_sql_name(n),
+                // In quotes it is the catalog's name, not SQL's: `"int4"`, but not `"integer"`.
+                [n] => Type::from_sql_name(n).filter(|t| t.typname() == *n),
                 _ => None,
             };
             match builtin {
@@ -469,6 +520,9 @@ fn lookup_builtin(s: &str, kind: RegKind) -> SqlResult<Value> {
     })?;
     Ok(Value::Reg(kind, oid, quote_ident(name)))
 }
+
+/// What [`written_operator`] reads.
+pub(crate) type WrittenOperator<'t> = (Option<&'t str>, &'t str, Option<Type>, Type);
 
 fn no_operator(s: &str) -> SqlError {
     SqlError::new(code::UNDEFINED_FUNCTION, format!("operator does not exist: {s}"))
@@ -838,6 +892,7 @@ fn oids(v: Value) -> Value {
         Value::Reg(_, oid, _) => Value::Oid(oid),
         Value::Array(a) => Value::Array(a.into_iter().map(oids).collect()),
         Value::BoundedArray(lower, a) => Value::BoundedArray(lower, a.into_iter().map(oids).collect()),
+        Value::ArrayElement(a) => Value::ArrayElement(Box::new(oids(*a))),
         other => other,
     }
 }
@@ -862,7 +917,7 @@ pub fn to_reg(v: Value, kind: RegKind, catalog: &Catalog, user: &str) -> SqlResu
             let oid = u32::try_from(n).or_else(|_| i32::try_from(n).map(i32::cast_unsigned)).map_err(|_| SqlError::out_of_range("OID"))?;
             Ok(from_oid(oid))
         }
-        Value::Text(s) => {
+        Value::Text(s) | Value::CiText(s) => {
             if let Some(oid) = stored_oid(&s).filter(|_| is_marked(kind)) {
                 return Ok(from_oid(oid));
             }

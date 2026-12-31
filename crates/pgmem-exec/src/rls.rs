@@ -253,14 +253,18 @@ fn analyze(catalog: &Catalog, table: &TableDef, e: &ir::Expr) -> SqlResult<Polic
     let e = &written;
     let mut resolved = e.clone();
     let relations = policy_refs::resolve(catalog, table, &mut resolved);
-    let resolved = PolicyExpr { expr: resolved, search_path, pins: Arc::new(Pins { relations, functions }) };
+    let resolved = PolicyExpr { expr: resolved, search_path, pins: Arc::new(Pins { relations, functions, casts: None }) };
     let binds = resolved.in_context(|| b.bind_predicate(&resolved.expr, "POLICY", &ctx).is_ok());
     if binds {
         return Ok(resolved);
     }
     // A form the rewrite does not follow: the names stay as written.
     let relations = expr_relations(catalog, e);
-    Ok(PolicyExpr { expr: e.clone(), pins: Arc::new(Pins { relations, functions: resolved.pins.functions.clone() }), ..resolved })
+    Ok(PolicyExpr {
+        expr: e.clone(),
+        pins: Arc::new(Pins { relations, functions: resolved.pins.functions.clone(), casts: None }),
+        ..resolved
+    })
 }
 
 /// CREATE POLICY.

@@ -3,6 +3,7 @@
 use super::collate::Collation;
 use super::describe::{Computed, Described, Doubt};
 use super::expr::{common_of, contains_agg, contains_window, output_name};
+use super::rls::LockedItems;
 use super::{Binder, Clause, CteBinding, Ctx, Level, Scope, ScopeCol, collate};
 use crate::cast::CoercionContext;
 use crate::catalog_views::FromRelation;
@@ -11,7 +12,7 @@ use crate::partition_prune::PruneHint;
 use crate::plan::{AggCall, CtePlan, Expr, JoinKind, OutCol, Rel, SetOpKind, SortKey, WinCall};
 use pgmem_catalog::Relation;
 use pgmem_ir as ir;
-use pgmem_types::{SqlError, SqlResult, Type, Value, code};
+use pgmem_types::{ErrorRef, SqlError, SqlResult, Type, Value, code};
 
 /// A bound query: its plan and result columns.
 #[derive(Clone, Debug)]
@@ -133,19 +134,20 @@ impl Binder<'_> {
                 ));
             }
             if step.columns.len() != columns.len() {
-                return Err(SqlError::syntax("each UNION query must have the same number of columns"));
+                return Err(super::at_output(SqlError::syntax("each UNION query must have the same number of columns"), right, 0));
             }
             for (n, (c, s)) in columns.iter().zip(&step.columns).enumerate() {
-                let common = common_of(&[c.1.clone(), s.ty.clone()], "UNION")?;
+                let common = common_of(&[c.1.clone(), s.ty.clone()], "UNION").map_err(|e| super::at_output(e, right, n))?;
                 if common != c.1 {
-                    return Err(SqlError::datatype_mismatch(format!(
+                    let e = SqlError::datatype_mismatch(format!(
                         "recursive query \"{}\" column {} has type {} in non-recursive term but type {} overall",
                         cte.name,
                         n + 1,
                         c.1.name(),
                         common.name()
                     ))
-                    .with_hint("Cast the output of the non-recursive term to the correct type."));
+                    .with_hint("Cast the output of the non-recursive term to the correct type.");
+                    return Err(super::at_output(e, left, n));
                 }
             }
             let described = |(b, s): (&OutCol, &OutCol)| Described::common(&b.ty, [b, s].map(|c| (&c.ty, c.described()))).as_parsed();
@@ -187,11 +189,18 @@ impl Binder<'_> {
                     ir::SetOperator::Except => "EXCEPT",
                 };
                 if l.columns.len() != r.columns.len() {
-                    return Err(SqlError::syntax(format!("each {name} query must have the same number of columns")));
+                    let e = SqlError::syntax(format!("each {name} query must have the same number of columns"));
+                    return Err(super::at_output(e, right, 0));
                 }
                 let mut types = Vec::new();
-                for (a, b) in l.columns.iter().zip(&r.columns) {
-                    types.push(common_of(&[a.ty.clone(), b.ty.clone()], name)?);
+                for (n, (a, b)) in l.columns.iter().zip(&r.columns).enumerate() {
+                    let t = common_of(&[a.ty.clone(), b.ty.clone()], name).map_err(|e| super::at_output(e, right, n))?;
+                    for (side, from) in [(left, &a.ty), (right, &b.ty)] {
+                        self.check_output_constant(side, n, from, |x, unknown| {
+                            super::coerce(self, x, unknown, &t, CoercionContext::Implicit)
+                        })?;
+                    }
+                    types.push(t);
                 }
                 let lrel = coerce_columns(self, l.rel, &l.untyped, &l.columns.iter().map(|c| c.ty.clone()).collect::<Vec<_>>(), &types)?;
                 let rrel = coerce_columns(self, r.rel, &r.untyped, &r.columns.iter().map(|c| c.ty.clone()).collect::<Vec<_>>(), &types)?;
@@ -214,15 +223,37 @@ impl Binder<'_> {
         }
     }
 
+    /// Fails as `convert` does on output column `column` of the query `body`, when that is a
+    /// string constant without a type (`from`) yet: Postgres converts it while it analyzes the
+    /// statement, whether or not a row needs it, and points at it.
+    pub(super) fn check_output_constant(
+        &self,
+        body: &ir::SetExpr,
+        column: usize,
+        from: &Type,
+        convert: impl FnOnce(Expr, &Type) -> SqlResult<Expr>,
+    ) -> SqlResult<()> {
+        if *from != Type::Unknown {
+            return Ok(());
+        }
+        let Some(ir::Expr::Literal(ir::Literal::String(s))) = super::output_expr(body, column) else { return Ok(()) };
+        match convert(Expr::Const(Value::Text(s.clone())), from) {
+            Err(e) if matches!(e.subject(), Some(ErrorRef::Literal(_))) => Err(super::at_output(e.without_position(), body, column)),
+            _ => Ok(()),
+        }
+    }
+
     fn bind_values(&self, rows: &[Vec<ir::Expr>], ctx: &Ctx) -> SqlResult<BoundQuery> {
+        let expanded = self.expand_rows(rows, ctx)?;
+        let rows = expanded.as_deref().unwrap_or(rows);
         let width = rows.first().map_or(0, Vec::len);
         let vctx = ctx.with_clause(Clause::Values);
         let mut bound_rows = Vec::with_capacity(rows.len());
         let mut collations = vec![collate::Collation::None; width];
         let mut described = vec![Vec::with_capacity(rows.len()); width];
-        for row in rows {
+        for (n, row) in rows.iter().enumerate() {
             if row.len() != width {
-                return Err(SqlError::syntax("VALUES lists must all be the same length"));
+                return Err(super::at_value(SqlError::syntax("VALUES lists must all be the same length"), rows, n, 0));
             }
             let mut bound = Vec::with_capacity(width);
             for ((e, merged), described) in row.iter().zip(&mut collations).zip(&mut described) {
@@ -236,7 +267,7 @@ impl Binder<'_> {
         let mut types = Vec::with_capacity(width);
         for col in 0..width {
             let col_types: Vec<Type> = bound_rows.iter().map(|r| r[col].1.clone()).collect();
-            types.push(common_of(&col_types, "VALUES")?);
+            types.push(super::expr::common_of_idx(&col_types, "VALUES").map_err(|(e, n)| super::at_value(e, rows, n, col))?);
         }
         let out_rows = bound_rows
             .into_iter()
@@ -280,9 +311,10 @@ impl Binder<'_> {
                     ));
                 }
                 None if set_op && !matches!(&o.expr, ir::Expr::Column(p) if p.len() == 1) => {
-                    return Err(SqlError::new(code::FEATURE_NOT_SUPPORTED, "invalid UNION/INTERSECT/EXCEPT ORDER BY clause")
+                    let e = SqlError::new(code::FEATURE_NOT_SUPPORTED, "invalid UNION/INTERSECT/EXCEPT ORDER BY clause")
                         .with_detail("Only result column names can be used, not expressions or functions.")
-                        .with_hint("Add the expression/function to every SELECT, or move the UNION into a FROM clause."));
+                        .with_hint("Add the expression/function to every SELECT, or move the UNION into a FROM clause.");
+                    return Err(super::at_expr_in_clause(e, "ORDER BY", &o.expr));
                 }
                 None => self.bind_sort_expr(&o.expr, &octx)?,
             };
@@ -432,26 +464,27 @@ impl Binder<'_> {
         s: &ir::Select,
         order_by: &[ir::OrderByExpr],
         locking: &[ir::LockClause],
-        inherited_lock: Option<Vec<String>>,
+        inherited_lock: Option<LockedItems>,
         ctx: &Ctx,
     ) -> SqlResult<(BoundQuery, usize)> {
         // FROM (the tables FOR UPDATE / SHARE applies to take ROW SHARE locks; the locking
         // clause, or one reaching this query from an enclosing one, adds the UPDATE policies of
         // the relations it locks).
-        let lock_mode = if locking.is_empty() {
-            inherited_lock
-        } else {
-            Some(locking.iter().flat_map(|l| l.of.iter().map(|n| n.base().to_owned())).collect())
-        };
+        let lock_mode = if locking.is_empty() { inherited_lock } else { Some(LockedItems::of(locking)) };
         let _marks = self.marking_rows(lock_mode.is_some());
         let hints = self.prune_hints(s, order_by);
-        let bind_from = || self.with_prune(hints, || self.with_lock_mode(lock_mode, || self.bind_from(&s.from, ctx)));
+        let mark_item = self.mark_item.take();
+        let from = || if mark_item { self.quietly(|| self.bind_from(&s.from, ctx)) } else { self.bind_from(&s.from, ctx) };
+        let bind_from = || self.with_prune(hints, || self.with_lock_mode(lock_mode, from));
         let (mut rel, mut scope) = if locking.is_empty() {
             bind_from()?
         } else {
             let targets = locking.iter().flat_map(|l| l.of.iter().map(|n| n.base().to_owned())).collect();
             self.with_row_share(Some(targets), bind_from)?
         };
+        if mark_item {
+            scope.cols.iter_mut().for_each(|c| c.marked = true);
+        }
         check_no_transition_locked(&s.from, locking, ctx)?;
         let lock_junk = lock_targets(&scope, locking)?;
         if let Some(l) = locking.first() {
@@ -500,16 +533,9 @@ impl Binder<'_> {
                     }
                 }
                 ir::SelectItem::QualifiedWildcard(q) => {
-                    let qual = q.base();
-                    if !level.scope.has_qualifier(qual) {
-                        return Err(SqlError::new(code::UNDEFINED_TABLE, format!("missing FROM-clause entry for table \"{qual}\""))
-                            .about(pgmem_types::ErrorRef::Column(format!("{q}.*"))));
-                    }
-                    for i in level.scope.qualified_star(qual) {
-                        let c = &level.scope.cols[i];
-                        self.note_read(c);
-                        exprs.push(self.column_expr(&level.scope, i, 0)?);
-                        columns.push(OutCol::of_scope(c));
+                    for (e, column) in self.bind_qualified_star(q, &level.scope)? {
+                        exprs.push(e);
+                        columns.push(column);
                     }
                 }
                 ir::SelectItem::FieldStar(expr) => {
@@ -558,15 +584,12 @@ impl Binder<'_> {
         for (c, e) in columns.iter_mut().zip(&exprs) {
             c.computed = Computed::of(e, &level.scope.cols);
         }
-        // What else tells two copies of a subquery apart: its range table and output names.
-        for c in &level.scope.cols {
-            self.hash_name(&(&c.qualifier, &c.name));
-        }
-        columns.iter().for_each(|c| self.hash_name(&c.name));
+        self.hash_names(&level.scope, &columns);
         rel = self.bind_where(rel, s.selection.as_ref(), &sctx)?;
         for param in untyped_outputs {
             super::coerce(self, param, &Type::Unknown, &Type::Text, CoercionContext::Implicit)?;
         }
+        check_named_windows(&s.windows)?;
         // GROUP BY
         let group = self.bind_group_by(&s.group_by, &exprs, &columns, &level.scope, &sctx)?;
         // HAVING
@@ -889,7 +912,7 @@ impl Binder<'_> {
         match item {
             ir::TableRef::Table { name, alias, only, .. } => {
                 let (rel, scope) = self.bind_relation(name, alias.as_ref(), *only, ctx).map_err(|e| {
-                    super::about(e, &[code::UNDEFINED_TABLE, code::WRONG_OBJECT_TYPE], || pgmem_types::ErrorRef::Relation(name.0.join(".")))
+                    super::about(e, &[code::UNDEFINED_TABLE, code::WRONG_OBJECT_TYPE], || ErrorRef::Relation(name.0.join(".")))
                 })?;
                 Ok((rel, scope, false))
             }
@@ -955,6 +978,7 @@ impl Binder<'_> {
                                 n.table_oid = c.table_oid;
                                 n.attnum = c.attnum;
                                 n.perm = c.perm;
+                                n.simplified = c.simplified;
                                 n.attribute = c.attribute;
                                 n.source = c.source;
                                 n.generated.clone_from(&c.generated);
@@ -962,8 +986,18 @@ impl Binder<'_> {
                             })
                             .collect();
                         apply_column_aliases(&mut cols, &a.columns, &a.name)?;
-                        let shown = carry_merged(&scope, &mut cols)?;
-                        let exprs = shown.into_iter().map(Expr::Col).collect();
+                        let mut shown = carry_merged(&scope, &mut cols)?;
+                        if self.locks_rows() {
+                            carry_lock_targets(&scope, &mut cols, &mut shown);
+                        }
+                        let mut exprs: Vec<Expr> = shown.into_iter().map(Expr::Col).collect();
+                        // The join's output has no `tableoid`: a virtual column that reads it is computed below.
+                        for (n, &i) in scope.star.iter().enumerate() {
+                            if cols[n].generated.as_ref().is_some_and(|g| g.referenced_columns().iter().any(|c| c == "tableoid")) {
+                                exprs[n] = self.column_expr(&scope, i, 0)?;
+                                cols[n].generated = None;
+                            }
+                        }
                         Ok((Rel::Project { input: Box::new(rel), exprs }, Scope::from_cols(cols), false))
                     }
                 }
@@ -1132,11 +1166,16 @@ impl Binder<'_> {
         let own_level = Level::new(Scope::default());
         let fctx = if left.cols.is_empty() { ctx.from_item(&[&own_level]) } else { ctx.from_item(&[&left_level, &own_level]) }
             .with_clause(Clause::FromFunction);
-        let bound = super::expr::without_void_params(call.args.iter().map(|a| self.bind_expr(a, &fctx)).collect::<SqlResult<Vec<_>>>()?);
-        let types: Vec<Type> = bound.iter().map(|(_, t)| t.clone()).collect();
         // Another schema has only user functions, besides information_schema._pg_expandarray.
         let builtin = !matches!(call.name.0.as_slice(), [.., s, _] if s != "pg_catalog");
-        if builtin && let Some(kind) = crate::funcs::json::record_function(name) {
+        let record_function = crate::funcs::json::record_function(name).filter(|_| builtin);
+        let bound = match record_function {
+            Some(crate::funcs::json::RecordFn::JsonTable) => self.bind_json_table_args(&call.args, &fctx, !left.cols.is_empty())?,
+            _ => call.args.iter().map(|a| self.bind_expr(a, &fctx)).collect::<SqlResult<Vec<_>>>()?,
+        };
+        let bound = super::expr::without_void_params(bound);
+        let types: Vec<Type> = bound.iter().map(|(_, t)| t.clone()).collect();
+        if let Some(kind) = record_function {
             let correlated = !left.cols.is_empty() && own_level.correlated.get();
             let (rel, scope) = self.bind_json_record_scan(kind, name, bound, alias, ordinality)?;
             return Ok((rel, scope, correlated));
@@ -1166,10 +1205,10 @@ impl Binder<'_> {
         {
             let alias_name = alias.map_or_else(|| name.to_owned(), |a| a.name.clone());
             let srf = crate::functions::USER_SRF;
-            if let pgmem_catalog::FuncReturn::SetOf(t) = &def.ret
+            if let Some(t) = crate::functions::single_result(&def.ret)
                 && let Some(oid) = expanded_type(t)
             {
-                let rows = Rel::FuncScan { srf, args: uargs, ordinality };
+                let rows = Rel::FuncScan { srf, args: uargs, json_defaults: Vec::new(), ordinality };
                 let (rel, scope) = attribute_columns(rows, oid, t, alias_name, alias, ordinality)?;
                 return Ok((rel, scope, !left.cols.is_empty() && own_level.correlated.get()));
             }
@@ -1190,7 +1229,7 @@ impl Binder<'_> {
                 c.whole_item = true;
             }
             let correlated = !left.cols.is_empty() && own_level.correlated.get();
-            return Ok((Rel::FuncScan { srf, args: uargs, ordinality }, Scope::from_cols(cols), correlated));
+            return Ok((Rel::FuncScan { srf, args: uargs, json_defaults: Vec::new(), ordinality }, Scope::from_cols(cols), correlated));
         } else {
             let (rel, scope) = self.bind_scalar_function_scan(call, alias, ordinality, &fctx)?;
             let correlated = !left.cols.is_empty() && own_level.correlated.get();
@@ -1203,7 +1242,7 @@ impl Binder<'_> {
             .collect::<SqlResult<Vec<_>>>()?;
         let alias_name = alias.map_or_else(|| name.to_owned(), |a| a.name.clone());
         let correlated = !left.cols.is_empty() && own_level.correlated.get();
-        let rel = Rel::FuncScan { srf: crate::plan::Srf { name: "srf", f: srf }, args, ordinality };
+        let rel = Rel::FuncScan { srf: crate::plan::Srf { name: "srf", f: srf }, args, json_defaults: Vec::new(), ordinality };
         // A function returning one composite column (unnest of a row type array) yields the
         // type's fields as columns.
         if let [(_, t)] = out_cols.as_slice()
@@ -1368,6 +1407,8 @@ impl Binder<'_> {
                 (crate::usertypes::composite_fields(oid), super::coerce(self, doc, &dt, &doc_type, CoercionContext::Implicit)?, Some(base))
             }
             RecordFn::ToRecord { .. } | RecordFn::JsonTable => {
+                // The DEFAULT expressions of its columns follow the arguments of a JSON_TABLE.
+                let defaults = if kind == RecordFn::JsonTable { bound.split_off(bound.len().min(5)) } else { Vec::new() };
                 let expected = if kind == RecordFn::JsonTable { 5 } else { 1 };
                 if bound.len() != expected {
                     return Err(wrong());
@@ -1387,9 +1428,14 @@ impl Binder<'_> {
                     for ((e, t), target) in std::mem::take(&mut bound).into_iter().zip(targets) {
                         args.push(super::coerce(self, e, &t, &target, CoercionContext::Explicit)?);
                     }
+                    let json_defaults = self.bind_json_table_defaults(defaults, &fields)?;
                     let desc = pgmem_types::usertype::bless(fields.clone());
                     args.push(Expr::Const(Value::Record(desc, Vec::new())));
-                    return self.record_scan_result(kind, name, fields, args, alias, ordinality);
+                    let (mut rel, scope) = self.record_scan_result(kind, name, fields, args, alias, ordinality)?;
+                    if let Rel::FuncScan { json_defaults: held, .. } = &mut rel {
+                        *held = json_defaults;
+                    }
+                    return Ok((rel, scope));
                 }
                 let (doc, dt) = bound.pop().ok_or_else(wrong)?;
                 (fields, super::coerce(self, doc, &dt, &doc_type, CoercionContext::Implicit)?, None)
@@ -1404,6 +1450,22 @@ impl Binder<'_> {
             scope.cols.iter_mut().zip(numbers).for_each(|(c, id)| c.attribute = Some((ty, id)));
         }
         Ok((rel, scope))
+    }
+
+    /// The `DEFAULT` expressions of a `JSON_TABLE`'s columns, `fields`, converted to the type of theirs: pairs, from
+    /// the groups of three arguments that the parser wrote (position, ON EMPTY's, ON ERROR's).
+    fn bind_json_table_defaults(&self, args: Vec<(Expr, Type)>, fields: &[pgmem_types::usertype::Field]) -> SqlResult<Vec<Expr>> {
+        let mut out = Vec::new();
+        let mut args = args.into_iter();
+        while let Some((position, _)) = args.next() {
+            let Expr::Const(position) = position else { return Err(SqlError::internal("a JSON_TABLE's DEFAULT without its column")) };
+            let field = position.as_i64().and_then(|i| usize::try_from(i).ok()).and_then(|i| fields.get(i));
+            let field = field.ok_or_else(|| SqlError::internal("a JSON_TABLE's DEFAULT without its column"))?;
+            for (e, t) in args.by_ref().take(2) {
+                out.push(super::expr::coerce_json_default(self, e, &t, &field.ty, field.typmod)?);
+            }
+        }
+        crate::funcs::sqljson::mark_domains(out)
     }
 
     fn record_scan_result(
@@ -1434,7 +1496,7 @@ impl Binder<'_> {
             apply_column_aliases(&mut cols, &a.columns, &a.name)?;
         }
         let srf = crate::plan::Srf { name: "srf", f: crate::funcs::json::record_srf(kind) };
-        Ok((Rel::FuncScan { srf, args, ordinality }, Scope::from_cols(cols)))
+        Ok((Rel::FuncScan { srf, args, json_defaults: Vec::new(), ordinality }, Scope::from_cols(cols)))
     }
 
     /// A named relation in FROM: CTE, table, view, or virtual catalog table.
@@ -1478,7 +1540,7 @@ impl Binder<'_> {
             .with_hint("Use the REFRESH MATERIALIZED VIEW command.")),
             Some(Relation::Table(def)) => {
                 let mode = self.read_lock_mode(&qualifier);
-                self.lock_table_pruned(&def, mode, hint.as_ref())?;
+                self.lock_table_pruned(&def, mode, only, hint.as_ref())?;
                 if !only {
                     self.lock_inherit_children(&def, mode)?;
                 }
@@ -1507,7 +1569,7 @@ impl Binder<'_> {
                     c.perm = Some((def.oid, c.attnum));
                     c
                 }));
-                let locked = self.locked(&qualifier);
+                let locked = self.take_locked(&qualifier);
                 let scan = self.rls_scan(
                     &def,
                     Rel::Scan { table: def.oid, slots: slots.clone(), missing, system: true, inherit: !only },
@@ -1532,9 +1594,7 @@ impl Binder<'_> {
                 // caller's when the view is `security_invoker`.
                 let run = || {
                     self.as_view_owner(&view, || {
-                        pgmem_types::context::with_search_path(&view.search_path, || {
-                            self.locking_into(&qualifier, || self.bind_query(&view.query, &vctx))
-                        })
+                        view.context.enter(|| self.locking_into(&qualifier, || self.bind_query(&view.query, &vctx)))
                     })
                 };
                 let attributes = self.attributes.take();
@@ -1596,6 +1656,14 @@ impl Binder<'_> {
         }
     }
 
+    /// What else tells two copies of a subquery apart: its range table and output names.
+    fn hash_names(&self, scope: &Scope, columns: &[OutCol]) {
+        for c in &scope.cols {
+            self.hash_name(&(&c.qualifier, &c.name));
+        }
+        columns.iter().for_each(|c| self.hash_name(&c.name));
+    }
+
     fn bind_virtual(&self, schema: &str, name: &str, qualifier: &str, alias: Option<&ir::TableAlias>) -> SqlResult<(Rel, Scope)> {
         let view = crate::catalog_views::lookup(schema, name).ok_or_else(|| SqlError::undefined_table(&format!("{schema}.{name}")))?;
         if let Some(def) = crate::catalog_views::system_relation(Some(schema), name) {
@@ -1608,11 +1676,21 @@ impl Binder<'_> {
             ..ScopeCol::new(Some(qualifier.to_owned()), n, t)
         };
         let mut cols: Vec<ScopeCol> = view.columns.into_iter().map(column).collect();
+        if let Some(def) = crate::catalog_views::system_relation(Some(schema), name) {
+            for (c, simplified) in cols.iter_mut().zip(crate::catalog_views::simplified_columns(def.spec)) {
+                c.simplified = simplified;
+            }
+        }
         if let Some(a) = alias {
             apply_column_aliases(&mut cols, &a.columns, &a.name)?;
         }
         Ok((Rel::Virtual { rows: view.rows }, Scope::from_cols(cols)))
     }
+}
+
+/// A named window can only refer to one before it.
+fn check_named_windows(windows: &[ir::NamedWindow]) -> SqlResult<()> {
+    windows.iter().enumerate().try_for_each(|(i, w)| super::expr::check_window_base(&w.spec, &windows[..i]))
 }
 
 /// Whether two bound expressions with their collations are the same expression: `a` and
@@ -1923,6 +2001,19 @@ fn carry_merged(scope: &Scope, cols: &mut Vec<ScopeCol>) -> SqlResult<Vec<usize>
     Ok(shown)
 }
 
+/// Adds to `cols`, the columns an aliased join shows of `scope`, those that tell the rows of the tables inside it
+/// apart, for [`lock_targets`]: a locking clause reaches these tables, though nothing else in the query can name
+/// them. `shown` has the position in `scope` of each column.
+fn carry_lock_targets(scope: &Scope, cols: &mut Vec<ScopeCol>, shown: &mut Vec<usize>) {
+    for (i, c) in scope.cols.iter().enumerate() {
+        if c.system && matches!(c.name.as_str(), "ctid" | "tableoid") {
+            let inside_join = c.lock_name().map(str::to_owned);
+            cols.push(ScopeCol { qualifier: None, dropped: true, inside_join, ..c.clone() });
+            shown.push(i);
+        }
+    }
+}
+
 /// `e` with each column it reads replaced by what `f` makes of it. For an expression without subqueries.
 fn map_columns(e: Expr, f: &mut dyn FnMut(usize) -> SqlResult<Expr>) -> SqlResult<Expr> {
     match e {
@@ -1960,7 +2051,8 @@ pub(crate) fn rename_columns(columns: &mut [(String, Type)], names: &[String], c
         return Err(SqlError::new(
             code::INVALID_COLUMN_REFERENCE,
             format!("WITH query \"{cte}\" has {} columns available but {} columns specified", columns.len(), names.len()),
-        ));
+        )
+        .about(ErrorRef::Cte(cte.to_owned())));
     }
     for (c, n) in columns.iter_mut().zip(names) {
         c.0 = n.clone();
@@ -2351,8 +2443,7 @@ impl Grouping<'_> {
     }
 
     /// How the text can name column `i` of the scope: bare or qualified.
-    fn written_as(&self, i: usize) -> pgmem_types::ErrorRef {
-        use pgmem_types::ErrorRef;
+    fn written_as(&self, i: usize) -> ErrorRef {
         let c = &self.scope.cols[i];
         let mut names = vec![ErrorRef::Ungrouped(c.name.clone())];
         if let Some(q) = &c.qualifier {
@@ -2434,7 +2525,13 @@ fn not_a_key(at: Option<&Option<pgmem_types::ErrorRef>>) -> SqlError {
 pub(super) fn map_children(e: Expr, f: &mut dyn FnMut(Expr) -> SqlResult<Expr>) -> SqlResult<Expr> {
     let b = |x: Box<Expr>, f: &mut dyn FnMut(Expr) -> SqlResult<Expr>| -> SqlResult<Box<Expr>> { Ok(Box::new(f(*x)?)) };
     Ok(match e {
-        leaf @ (Expr::Const(_) | Expr::Col(_) | Expr::Outer { .. } | Expr::Param(_) | Expr::AggCall(_) | Expr::WindowCall(_)) => leaf,
+        leaf @ (Expr::Const(_)
+        | Expr::Col(_)
+        | Expr::Outer { .. }
+        | Expr::Param(_)
+        | Expr::Element
+        | Expr::AggCall(_)
+        | Expr::WindowCall(_)) => leaf,
         Expr::Call { func, args } => Expr::Call { func, args: args.into_iter().map(&mut *f).collect::<SqlResult<Vec<_>>>()? },
         Expr::Cast { expr, to, typmod, explicit, total } => Expr::Cast { expr: b(expr, f)?, to, typmod, explicit, total },
         Expr::And(v) => Expr::And(v.into_iter().map(&mut *f).collect::<SqlResult<Vec<_>>>()?),
@@ -2468,7 +2565,7 @@ pub(super) fn map_children(e: Expr, f: &mut dyn FnMut(Expr) -> SqlResult<Expr>) 
             };
             Expr::Subquery { id, names, plan, kind, correlated }
         }
-        Expr::Array(v) => Expr::Array(v.into_iter().map(&mut *f).collect::<SqlResult<Vec<_>>>()?),
+        Expr::Array { items, stacked } => Expr::Array { items: items.into_iter().map(&mut *f).collect::<SqlResult<Vec<_>>>()?, stacked },
         Expr::SrfCall { srf, args, cols } => {
             Expr::SrfCall { srf, args: args.into_iter().map(&mut *f).collect::<SqlResult<Vec<_>>>()?, cols }
         }
@@ -2499,6 +2596,10 @@ pub(super) fn map_children(e: Expr, f: &mut dyn FnMut(Expr) -> SqlResult<Expr>) 
         Expr::CoerceToDomain(mut d) => {
             d.expr = f(d.expr)?;
             Expr::CoerceToDomain(d)
+        }
+        Expr::ArrayCoerce(mut a) => {
+            a.expr = f(a.expr)?;
+            Expr::ArrayCoerce(a)
         }
         Expr::JsonDefaults { call, defaults } => {
             Expr::JsonDefaults { call: b(call, f)?, defaults: defaults.into_iter().map(&mut *f).collect::<SqlResult<Vec<_>>>()? }
@@ -2611,35 +2712,27 @@ fn check_no_transition_locked(from: &[ir::TableRef], locking: &[ir::LockClause],
 }
 
 /// The `tableoid` and `ctid` columns of each table a locking clause applies to (all tables
-/// in FROM, or those named in OF), as pairs.
+/// in FROM, or those named in OF), as pairs. A table inside an aliased join can have the name of
+/// another one: OF means the first (`transformLockingClause`).
 fn lock_targets(scope: &Scope, locking: &[ir::LockClause]) -> SqlResult<Vec<Expr>> {
     let Some(first) = locking.first() else { return Ok(Vec::new()) };
-    let named: Vec<&str> = locking.iter().flat_map(|l| l.of.iter().map(|n| n.base())).collect();
-    for n in &named {
-        if !scope.cols.iter().any(|c| c.system && c.qualifier.as_deref() == Some(*n)) {
+    let system = |name: &'static str| scope.cols.iter().enumerate().filter(move |(_, c)| c.system && c.name == name);
+    // Each table has both columns, so the n-th of one kind goes with the n-th of the other.
+    let tables: Vec<(Option<&str>, usize, usize)> =
+        system("tableoid").zip(system("ctid")).map(|((oid, c), (ctid, _))| (c.lock_name(), oid, ctid)).collect();
+    let mut named = Vec::new();
+    for n in locking.iter().flat_map(|l| l.of.iter().map(|n| n.base())) {
+        let Some(i) = tables.iter().position(|(name, ..)| *name == Some(n)) else {
             return Err(SqlError::new(
                 code::UNDEFINED_TABLE,
                 format!("relation \"{n}\" in {} clause not found in FROM clause", lock_strength_name(first)),
             )
-            .about(pgmem_types::ErrorRef::LockTarget((*n).to_owned())));
-        }
+            .about(ErrorRef::LockTarget(n.to_owned())));
+        };
+        named.push(i);
     }
-    let mut out = Vec::new();
-    for (i, c) in scope.cols.iter().enumerate() {
-        if !(c.system && c.name == "ctid") {
-            continue;
-        }
-        let q = c.qualifier.as_deref().unwrap_or("");
-        if !named.is_empty() && !named.contains(&q) {
-            continue;
-        }
-        let oid_col = scope.cols.iter().position(|x| x.system && x.name == "tableoid" && x.qualifier == c.qualifier);
-        if let Some(o) = oid_col {
-            out.push(Expr::Col(o));
-            out.push(Expr::Col(i));
-        }
-    }
-    Ok(out)
+    let locked = tables.iter().enumerate().filter(|(i, _)| named.is_empty() || named.contains(i));
+    Ok(locked.flat_map(|(_, (_, oid, ctid))| [Expr::Col(*oid), Expr::Col(*ctid)]).collect())
 }
 
 /// A data-modifying WITH query below the statement's own WITH.

@@ -1,0 +1,427 @@
+# Arrays whose elements are arrays themselves: of a domain over an array (#547). `{"{1}"}` holds one element,
+# the array `{1}`; `{{1}}` would be a second dimension.
+
+statement ok
+CREATE DOMAIN aad AS integer[]
+
+statement ok
+CREATE DOMAIN aad2 AS integer[]
+
+statement ok
+CREATE DOMAIN aan AS numeric(5,1)[]
+
+statement ok
+CREATE DOMAIN aav AS varchar(3)[]
+
+statement ok
+CREATE DOMAIN aadd AS aad
+
+statement ok
+CREATE TABLE aat (id int, c aad[])
+
+statement ok
+INSERT INTO aat VALUES (1, ARRAY['{1}'::aad]), (2, '{"{1}"}'), (3, '{"{1,2}","{3}",NULL,"{}"}'), (4, '{{"{1,2}","{3}"},{"{4}","{5,6}"}}'), (5, '[0:1]={"[2:3]={1,2}","{{1,2},{3,4}}"}'), (6, '{}'), (7, ARRAY[ARRAY['{1}'::aad], ARRAY['{2,3}'::aad]])
+
+query
+SELECT id, c, c::text::aad[] = c FROM aat ORDER BY id
+----
+id:int4 | c:_aad | ?column?:bool
+1 | {"{1}"} | t
+2 | {"{1}"} | t
+3 | {"{1,2}","{3}",NULL,"{}"} | t
+4 | {{"{1,2}","{3}"},{"{4}","{5,6}"}} | t
+5 | [0:1]={"[2:3]={1,2}","{{1,2},{3,4}}"} | t
+6 | {} | t
+7 | {{"{1}"},{"{2,3}"}} | t
+
+query
+SELECT id, c[1], (c[1])[1], c[2], c[1][1], c[1:1], array_dims(c), cardinality(c) FROM aat ORDER BY id
+----
+id:int4 | c:_int4 | c:int4 | c:_int4 | c:_int4 | c:_aad | array_dims:text | cardinality:int4
+1 | {1} | 1 | NULL | NULL | {"{1}"} | [1:1] | 1
+2 | {1} | 1 | NULL | NULL | {"{1}"} | [1:1] | 1
+3 | {1,2} | 1 | {3} | NULL | {"{1,2}"} | [1:4] | 4
+4 | NULL | NULL | NULL | {1,2} | {{"{1,2}","{3}"}} | [1:2][1:2] | 4
+5 | {{1,2},{3,4}} | NULL | NULL | NULL | {"{{1,2},{3,4}}"} | [0:1] | 2
+6 | NULL | NULL | NULL | NULL | {} | NULL | 0
+7 | NULL | NULL | NULL | {1} | {{"{1}"}} | [1:2][1:1] | 2
+
+query
+SELECT id, u, pg_typeof(u) FROM aat, unnest(c) u ORDER BY id, u
+----
+id:int4 | u:_int4 | pg_typeof:regtype
+1 | {1} | aad
+2 | {1} | aad
+3 | {} | aad
+3 | {1,2} | aad
+3 | {3} | aad
+3 | NULL | aad
+4 | {1,2} | aad
+4 | {3} | aad
+4 | {4} | aad
+4 | {5,6} | aad
+5 | [2:3]={1,2} | aad
+5 | {{1,2},{3,4}} | aad
+7 | {1} | aad
+7 | {2,3} | aad
+
+# Conversions go element by element
+query
+SELECT id, c::aad2[], c::aan[], c::text[] FROM aat ORDER BY id
+----
+id:int4 | c:_aad2 | c:_aan | c:_text
+1 | {"{1}"} | {"{1.0}"} | {"{1}"}
+2 | {"{1}"} | {"{1.0}"} | {"{1}"}
+3 | {"{1,2}","{3}",NULL,"{}"} | {"{1.0,2.0}","{3.0}",NULL,"{}"} | {"{1,2}","{3}",NULL,"{}"}
+4 | {{"{1,2}","{3}"},{"{4}","{5,6}"}} | {{"{1.0,2.0}","{3.0}"},{"{4.0}","{5.0,6.0}"}} | {{"{1,2}","{3}"},{"{4}","{5,6}"}}
+5 | [0:1]={"[2:3]={1,2}","{{1,2},{3,4}}"} | [0:1]={"[2:3]={1.0,2.0}","{{1.0,2.0},{3.0,4.0}}"} | [0:1]={"[2:3]={1,2}","{{1,2},{3,4}}"}
+6 | {} | {} | {}
+7 | {{"{1}"},{"{2,3}"}} | {{"{1.0}"},{"{2.0,3.0}"}} | {{"{1}"},{"{2,3}"}}
+
+query
+SELECT '{"{1,2}","{3}"}'::aadd[]::aad[], ARRAY['{1}', '{2,3}']::aad[], ARRAY[ARRAY['{1}'], ARRAY['{2,3}']]::aad[], '{"{1}","{2,3}"}'::text[]::aad[]
+----
+aad:_aad | array:_aad | array:_aad | aad:_aad
+{"{1,2}","{3}"} | {"{1}","{2,3}"} | {{"{1}"},{"{2,3}"}} | {"{1}","{2,3}"}
+
+query
+SELECT '{"{1.26}","{2,3.33}"}'::aan[], '{"{abcd}"}'::text[]::aav[]
+----
+aan:_aan | aav:_aav
+{"{1.3}","{2.0,3.3}"} | {"{abc}"}
+
+statement error 42846 cannot cast type aad[] to integer[]
+SELECT c::int[] FROM aat
+
+statement error 42846 cannot cast type integer[] to aad[]
+SELECT ARRAY[1]::int[]::aad[]
+
+statement error 22P02 malformed array literal: "1"
+SELECT '{{1}}'::aad[]
+
+statement error 22P02 invalid input syntax for type integer: "a"
+SELECT '{"{a}"}'::aad[]
+
+# Constructors
+query
+SELECT ARRAY['{1}'::aad, '{2,3}'::aad], pg_typeof(ARRAY['{1}'::aad]), ARRAY['{1}'::aad, ARRAY[2]], pg_typeof(ARRAY['{1}'::aad, ARRAY[2]])
+----
+array:_aad | pg_typeof:regtype | array:_int4 | pg_typeof:regtype
+{"{1}","{2,3}"} | aad[] | {{1},{2}} | integer[]
+
+statement error 42704 could not find array type for data type integer[]
+SELECT ARRAY['{1}'::aad, '{2}'::aad2]
+
+statement error 42704 could not find array type for data type integer[]
+SELECT ARRAY['{1}'::aad, NULL]
+
+query
+SELECT ARRAY(SELECT unnest(c) FROM aat WHERE id = 3), pg_typeof(ARRAY(SELECT '{1}'::aad))
+----
+array:_aad | pg_typeof:regtype
+{"{1,2}","{3}",NULL,"{}"} | aad[]
+
+query
+SELECT ARRAY(SELECT ARRAY[1, x] FROM generate_series(1, 2) x), pg_typeof(ARRAY(SELECT ARRAY[1]))
+----
+array:_int4 | pg_typeof:regtype
+{{1,1},{1,2}} | integer[]
+
+statement error 2202E cannot accumulate arrays of different dimensionality
+SELECT ARRAY(SELECT x FROM (VALUES (ARRAY[1]), (ARRAY[2, 3])) v (x))
+
+statement error 2202E cannot accumulate empty arrays
+SELECT ARRAY(SELECT '{}'::int[])
+
+statement error 22004 cannot accumulate null arrays
+SELECT ARRAY(SELECT NULL::int[])
+
+query
+SELECT array_agg(x), pg_typeof(array_agg(x)) FROM (VALUES ('{1}'::aad), ('{2}')) v (x)
+----
+array_agg:_int4 | pg_typeof:regtype
+{{1},{2}} | integer[]
+
+query
+SELECT array_agg(c), pg_typeof(array_agg(c)) FROM aat WHERE id IN (1, 2)
+----
+array_agg:_aad | pg_typeof:regtype
+{{"{1}"},{"{1}"}} | aad[]
+
+query
+SELECT array_fill('{1,2}'::aad, '{2,1}'), pg_typeof(array_fill('{1,2}'::aad, '{2}'))
+----
+array_fill:_aad | pg_typeof:regtype
+{{"{1,2}"},{"{1,2}"}} | aad[]
+
+statement error 42704 could not find array type for data type integer[]
+SELECT array_fill(ARRAY[1, 2], '{2}')
+
+# Functions and operators
+query
+SELECT array_append('{"{1}"}'::aad[], '{2,3}'::aad), array_prepend('{2,3}'::aad, '{"{1}"}'::aad[]), array_cat('{"{1}"}'::aad[], '{"{2,3}"}'::aad[])
+----
+array_append:_aad | array_prepend:_aad | array_cat:_aad
+{"{1}","{2,3}"} | {"{2,3}","{1}"} | {"{1}","{2,3}"}
+
+query
+SELECT '{"{1}"}'::aad[] || '{2,3}'::aad, '{2,3}'::aad || '{"{1}"}'::aad[], '{"{1}"}'::aad[] || '{"{2,3}"}'::aad[], '{"{1}"}'::aad[] || '{{"{1}"}}'::aad[]
+----
+?column?:_aad | ?column?:_aad | ?column?:_aad | ?column?:_aad
+{"{1}","{2,3}"} | {"{2,3}","{1}"} | {"{1}","{2,3}"} | {{"{1}"},{"{1}"}}
+
+query
+SELECT array_remove('{"{1}","{2}"}'::aad[], '{1}'::aad), array_replace('{"{1}","{2}"}'::aad[], '{1}'::aad, '{3,4}'::aad), array_position('{"{1}","{2}"}'::aad[], '{2}'::aad), array_positions('{"{1}","{2}","{1}"}'::aad[], '{1}'::aad)
+----
+array_remove:_aad | array_replace:_aad | array_position:int4 | array_positions:_int4
+{"{2}"} | {"{3,4}","{2}"} | 2 | {1,3}
+
+query
+SELECT id, '{1}'::aad = ANY (c), '{3}'::int[] = ANY (c), '{1}'::aad = ALL (c) FROM aat ORDER BY id
+----
+id:int4 | ?column?:bool | ?column?:bool | ?column?:bool
+1 | t | f | t
+2 | t | f | t
+3 | NULL | t | f
+4 | f | t | f
+5 | f | f | f
+6 | f | f | t
+7 | t | f | f
+
+query
+SELECT '{"{1}"}'::aad[] = ARRAY['{1}'::aad], '{"{1}"}'::aad[] = '{{"{1}"}}'::aad[], '{"{1}"}'::aad[] < '{"{2}"}'::aad[], '{"{1}"}'::aad[] <@ '{"{1}","{2}"}'::aad[], '{"{3}"}'::aad[] && '{"{1}","{2}"}'::aad[]
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+t | f | t | t | f
+
+query
+SELECT count(*), c FROM aat GROUP BY c ORDER BY c
+----
+count:int8 | c:_aad
+1 | {}
+2 | {"{1}"}
+1 | {{"{1}"},{"{2,3}"}}
+1 | {{"{1,2}","{3}"},{"{4}","{5,6}"}}
+1 | {"{1,2}","{3}",NULL,"{}"}
+1 | [0:1]={"[2:3]={1,2}","{{1,2},{3,4}}"}
+
+query
+SELECT id, to_jsonb(c), array_to_json(c), array_to_string(c, '|', 'N') FROM aat ORDER BY id
+----
+id:int4 | to_jsonb:jsonb | array_to_json:json | array_to_string:text
+1 | [[1]] | [[1]] | {1}
+2 | [[1]] | [[1]] | {1}
+3 | [[1, 2], [3], null, []] | [[1,2],[3],null,[]] | {1,2}|{3}|N|{}
+4 | [[[1, 2], [3]], [[4], [5, 6]]] | [[[1,2],[3]],[[4],[5,6]]] | {1,2}|{3}|{4}|{5,6}
+5 | [[1, 2], [[1, 2], [3, 4]]] | [[1,2],[[1,2],[3,4]]] | [2:3]={1,2}|{{1,2},{3,4}}
+6 | [] | [] | (empty)
+7 | [[[1]], [[2, 3]]] | [[[1]],[[2,3]]] | {1}|{2,3}
+
+query
+SELECT '{1,2}'::aad || 3, ('{1,2}'::aad)[2]
+----
+?column?:_int4 | aad:int4
+{1,2,3} | 2
+
+# Assignments to elements
+query
+UPDATE aat SET c[2] = '{9,8}' WHERE id = 2 RETURNING c
+----
+c:_aad
+{"{1}","{9,8}"}
+
+query
+UPDATE aat SET c[1:2] = '{"{5}","{6,7}"}' WHERE id = 3 RETURNING c
+----
+c:_aad
+{"{5}","{6,7}",NULL,"{}"}
+
+query
+UPDATE aat SET c[1][2] = ARRAY[5] WHERE id = 4 RETURNING c
+----
+c:_aad
+{{"{1,2}","{5}"},{"{4}","{5,6}"}}
+
+# Composite types, functions and stored expressions
+statement ok
+CREATE TYPE aac AS (a aad[], b int)
+
+query
+SELECT '("{""{1}"",""{2,3}""}",1)'::aac, (ROW('{"{1}","{2,3}"}', 1)::aac).a[2]
+----
+aac:aac | a:_int4
+("{""{1}"",""{2,3}""}",1) | {2,3}
+
+query
+SELECT * FROM json_populate_record(NULL::aac, '{"a": ["{1}", "{2,3}"], "b": 1}')
+----
+a:_aad | b:int4
+{"{1}","{2,3}"} | 1
+
+statement ok
+CREATE FUNCTION aaf(VARIADIC a aad[]) RETURNS text LANGUAGE sql AS 'SELECT a::text'
+
+query
+SELECT aaf('{1}', '{2,3}'), aaf(VARIADIC '{"{1}"}')
+----
+aaf:text | aaf:text
+{"{1}","{2,3}"} | {"{1}"}
+
+statement ok
+CREATE FUNCTION aag(a aad[]) RETURNS text LANGUAGE plpgsql AS $$ DECLARE x aad; r text := ''; BEGIN FOREACH x IN ARRAY a LOOP r := r || x::text || x[1] || ';'; END LOOP; RETURN r; END $$
+
+query
+SELECT aag('{"{1}","{2,3}"}')
+----
+aag:text
+{1}1;{2,3}2;
+
+statement ok
+CREATE TABLE aadef (id int, c aad[] DEFAULT '{"{1}","{2,3}"}', e aad[] DEFAULT ARRAY['{1}'::aad], CHECK (c[1] <> '{5}'))
+
+query
+INSERT INTO aadef VALUES (1) RETURNING *
+----
+id:int4 | c:_aad | e:_aad
+1 | {"{1}","{2,3}"} | {"{1}"}
+
+statement error 23514 new row for relation "aadef" violates check constraint "aadef_c_check"
+INSERT INTO aadef VALUES (1, '{"{5}"}')
+
+statement ok
+CREATE VIEW aaview AS SELECT ARRAY[c[1], '{4}'::aad] AS a, c::aad2[] AS b, c || '{1}'::aad AS d FROM aadef
+
+query
+SELECT * FROM aaview
+----
+a:_aad | b:_aad2 | d:_aad
+{"{1}","{4}"} | {"{1}","{2,3}"} | {"{1}","{2,3}","{1}"}
+
+# Column types
+statement ok
+ALTER TABLE aat ALTER c TYPE aad2[] USING c::aad2[]
+
+query
+SELECT c FROM aat ORDER BY id
+----
+c:_aad2
+{"{1}"}
+{"{1}","{9,8}"}
+{"{5}","{6,7}",NULL,"{}"}
+{{"{1,2}","{5}"},{"{4}","{5,6}"}}
+[0:1]={"[2:3]={1,2}","{{1,2},{3,4}}"}
+{}
+{{"{1}"},{"{2,3}"}}
+
+statement ok
+ALTER TABLE aat ALTER c TYPE text[] USING c::text[]
+
+statement ok
+ALTER TABLE aat ALTER c TYPE aad[] USING c::aad[]
+
+statement ok
+CREATE UNIQUE INDEX ON aat (c)
+
+statement error 23505 duplicate key value violates unique constraint "aat_c_idx"
+INSERT INTO aat VALUES (8, '{}')
+
+# Arrays with other lower bounds: as inner dimensions, as the element looked for, and as the array searched.
+
+query
+SELECT ARRAY(SELECT '[0:1]={1,2}'::int[]), ARRAY(SELECT x FROM (VALUES ('[0:1]={1,2}'::int[]), ('[0:1]={3,4}')) v (x)), (ARRAY(SELECT '[0:1]={1,2}'::int[]))[1][0]
+----
+array:_int4 | array:_int4 | array:int4
+[1:1][0:1]={{1,2}} | [1:2][0:1]={{1,2},{3,4}} | 1
+
+query
+SELECT array_agg(x), array_agg(x::int[]), array_dims(array_agg(x)) FROM (VALUES ('[0:1]={1,2}'::aad), ('[0:1]={3,4}')) v (x)
+----
+array_agg:_int4 | array_agg:_int4 | array_dims:text
+[1:2][0:1]={{1,2},{3,4}} | [1:2][0:1]={{1,2},{3,4}} | [1:2][0:1]
+
+statement error 2202E cannot accumulate arrays of different dimensionality
+SELECT ARRAY(SELECT x FROM (VALUES ('[0:1]={1,2}'::int[]), ('{3,4}')) v (x))
+
+statement error 2202E cannot accumulate arrays of different dimensionality
+SELECT array_agg(x) FROM (VALUES ('{1,2}'::aad), ('[0:1]={3,4}')) v (x)
+
+statement error 2202E cannot accumulate arrays of different dimensionality
+SELECT array_agg(x) FROM (VALUES ('[0:1]={1,2}'::int[]), ('[0:2]={3,4,5}')) v (x)
+
+query
+SELECT array_position('{"[2:3]={1,2}"}'::aad[], '[2:3]={1,2}'::aad), array_position('{"{1,2}"}'::aad[], '[2:3]={1,2}'::aad), array_positions('{"[2:3]={1,2}","{1,2}"}'::aad[], '[2:3]={1,2}'::aad)
+----
+array_position:int4 | array_position:int4 | array_positions:_int4
+1 | NULL | {1}
+
+query
+SELECT array_remove('{"{1,2}"}'::aad[], '[2:3]={1,2}'::aad), array_remove('{"[2:3]={1,2}","{1,2}"}'::aad[], '[2:3]={1,2}'::aad)
+----
+array_remove:_aad | array_remove:_aad
+{"{1,2}"} | {"{1,2}"}
+
+query
+SELECT array_position('[0:2]={5,6,5}'::int[], 5), array_position('[0:2]={5,6,5}'::int[], 5, 1), array_position('[-1:1]={5,6,5}'::int[], 6, -5), array_positions('[0:2]={5,6,5}'::int[], 5), array_position('{5,6,5}'::int[], 5, -3)
+----
+array_position:int4 | array_position:int4 | array_position:int4 | array_positions:_int4 | array_position:int4
+0 | 2 | 0 | {0,2} | 1
+
+query
+SELECT array_remove('[0:2]={5,6,5}'::int[], 6), array_remove('[0:2]={5,6,5}'::int[], 7), array_remove('[0:1]={5,5}'::int[], 5)
+----
+array_remove:_int4 | array_remove:_int4 | array_remove:_int4
+[0:1]={5,5} | [0:2]={5,6,5} | {}
+
+# The same with `ARRAY[...]` (#776)
+query
+SELECT ARRAY['[0:1]={1,2}'::int[]], ARRAY['[0:1]={1,2}'::int[], '[0:1]={3,4}'], (ARRAY['[0:1]={1,2}'::int[]])[1][0], array_dims(ARRAY['[0:1]={1,2}'::int[]])
+----
+array:_int4 | array:_int4 | array:int4 | array_dims:text
+[1:1][0:1]={{1,2}} | [1:2][0:1]={{1,2},{3,4}} | 1 | [1:1][0:1]
+
+query
+SELECT ARRAY[ARRAY['[0:1]={1,2}'::int[]], ARRAY['[0:1]={3,4}'::int[]]], ARRAY['[2:3][0:1]={{1,2},{3,4}}'::int[]], ARRAY['[0:1]={1,2}'::aad, '[0:1]={3,4}'::int[]]
+----
+array:_int4 | array:_int4 | array:_int4
+[1:2][1:1][0:1]={{{1,2}},{{3,4}}} | [1:1][2:3][0:1]={{{1,2},{3,4}}} | [1:2][0:1]={{1,2},{3,4}}
+
+query
+SELECT ARRAY['[0:1]={1,2}'::int[]]::text[], ARRAY['[0:1]={1,2}'::int[]] = ARRAY[ARRAY[1, 2]], 2 = ANY (ARRAY['[0:1]={1,2}'::int[]]), to_json(ARRAY['[0:1]={1,2}'::int[]])
+----
+array:_text | ?column?:bool | ?column?:bool | to_json:json
+[1:1][0:1]={{1,2}} | f | t | [[1,2]]
+
+query
+SELECT ARRAY[x], ARRAY[x, x] FROM (VALUES (1, '[0:1]={1,2}'::int[]), (2, '{1,2}'), (3, NULL)) v (id, x) ORDER BY id
+----
+array:_int4 | array:_int4
+[1:1][0:1]={{1,2}} | [1:2][0:1]={{1,2},{1,2}}
+{{1,2}} | {{1,2},{1,2}}
+{} | {}
+
+query
+SELECT ARRAY[indkey::int2[]] FROM pg_index WHERE indexrelid = 'aat_c_idx'::regclass
+----
+array:_int2
+[1:1][0:0]={{2}}
+
+statement error 2202E multidimensional arrays must have array expressions with matching dimensions
+SELECT ARRAY['[0:1]={1,2}'::int[], '[0:2]={1,2,3}'::int[]]
+
+statement error 2202E multidimensional arrays must have array expressions with matching dimensions
+SELECT ARRAY['[0:1]={1,2}'::int[], '{1,2}'::int[]]
+
+statement error 2202E multidimensional arrays must have array expressions with matching dimensions
+SELECT ARRAY['{1,2}'::int[], '[0:1]={1,2}'::int[]]
+
+statement error 2202E multidimensional arrays must have array expressions with matching dimensions
+SELECT ARRAY['[0:1]={1,2}'::int[], NULL]
+
+statement ok
+CREATE VIEW aastack AS SELECT COALESCE(ARRAY(SELECT '{1}'::int[]), '{}') AS a, COALESCE(array_agg(c[1]), '{}') AS b, COALESCE(array_agg(c[1]::int[]), '{}') AS c, COALESCE(ARRAY(SELECT '{1}'::aad), '{}') AS d FROM aat WHERE id IN (1, 2)
+
+query
+SELECT pg_get_viewdef('aastack'::regclass), a, b, c, d FROM aastack
+----
+pg_get_viewdef:text | a:_int4 | b:_int4 | c:_int4 | d:_aad
+ SELECT COALESCE(ARRAY( SELECT '{1}'::integer[] AS int4), '{}'::integer[]) AS a,\n    COALESCE(array_agg((c[1])::integer[]), '{}'::integer[]) AS b,\n    COALESCE(array_agg((c[1])::integer[]), '{}'::integer[]) AS c,\n    COALESCE(ARRAY( SELECT ('{1}'::integer[])::aad AS aad), '{}'::aad[]) AS d\n   FROM aat\n  WHERE (id = ANY (ARRAY[1, 2])); | {{1}} | {{1},{1}} | {{1},{1}} | {"{1}"}

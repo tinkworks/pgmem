@@ -1,0 +1,233 @@
+# OPERATOR(schema.op) finds only the operators of that schema (#788).
+
+statement ok
+CREATE TABLE t (a int, b text)
+
+statement ok
+INSERT INTO t VALUES (1, 'x')
+
+statement ok
+CREATE SCHEMA s1
+
+query
+SELECT a OPERATOR(pg_catalog.+) 1, a OPERATOR(PG_CATALOG.+) 1, a OPERATOR(+) 1 FROM t
+----
+?column?:int4 | ?column?:int4 | ?column?:int4
+2 | 2 | 2
+
+statement error 3F000 schema "nosuch" does not exist
+SELECT a OPERATOR(nosuch.+) 1 FROM t
+
+statement error 3F000 schema "PG_catalog" does not exist
+SELECT a OPERATOR("PG_catalog".+) 1 FROM t
+
+statement error 42883 operator does not exist: integer s1.+ integer
+SELECT a OPERATOR(s1.+) 1 FROM t
+
+statement error 42883 operator does not exist: integer information_schema.+ integer
+SELECT a OPERATOR(information_schema.+) 1 FROM t
+
+statement error 42883 operator does not exist: text pg_catalog.+ integer
+SELECT b OPERATOR(pg_catalog.+) 1 FROM t
+
+statement error 42883 operator does not exist: text + integer
+SELECT b OPERATOR(+) 1 FROM t
+
+statement error 42883 operator does not exist: integer pg_catalog.<> text
+SELECT a OPERATOR(pg_catalog.!=) b FROM t
+
+statement error 0A000 cross-database references are not implemented: other.pg_catalog.+
+SELECT a OPERATOR(other.pg_catalog.+) 1 FROM t
+
+statement error 42601 improper qualified name (too many dotted names): w.x.y.+
+SELECT a OPERATOR(w.x.y.+) 1 FROM t
+
+# The operands come first.
+statement error 42703 column "nope" does not exist
+SELECT nope OPERATOR(nosuch.+) 1 FROM t
+
+query
+SELECT b OPERATOR(pg_catalog.~~) 'x', b OPERATOR(pg_catalog.!~~) 'x', b OPERATOR(pg_catalog.~~*) 'X' FROM t
+----
+?column?:bool | ?column?:bool | ?column?:bool
+t | f | t
+
+statement error 3F000 schema "nosuch" does not exist
+SELECT b OPERATOR(nosuch.~~) 'x' FROM t
+
+statement error 42883 operator does not exist: text s1.~~ unknown
+SELECT b OPERATOR(s1.~~) 'x' FROM t
+
+statement error 42883 operator does not exist: integer pg_catalog.~~ unknown
+SELECT a OPERATOR(pg_catalog.~~) 'x' FROM t
+
+query
+SELECT (a, b) OPERATOR(pg_catalog.=) (1, 'x'), (a, b) OPERATOR(pg_catalog.<) (1, 'y') FROM t
+----
+?column?:bool | ?column?:bool
+t | t
+
+statement error 3F000 schema "nosuch" does not exist
+SELECT (a, b) OPERATOR(nosuch.=) (1, 'x') FROM t
+
+statement error 42883 operator does not exist: integer s1.= integer
+SELECT (a, b) OPERATOR(s1.=) (1, 'x') FROM t
+
+# Before ANY and ALL.
+query
+SELECT a OPERATOR(pg_catalog.=) ANY (ARRAY[1, 2]), a OPERATOR(pg_catalog.<) ALL (SELECT 2), a OPERATOR(pg_catalog.=) SOME ('{3}') FROM t
+----
+?column?:bool | ?column?:bool | ?column?:bool
+t | t | f
+
+statement error 3F000 schema "nosuch" does not exist
+SELECT a OPERATOR(nosuch.=) ANY (ARRAY[1]) FROM t
+
+statement error 42883 operator does not exist: integer s1.= integer
+SELECT a OPERATOR(s1.=) ANY (ARRAY[1]) FROM t
+
+statement error 3F000 schema "nosuch" does not exist
+SELECT a OPERATOR(nosuch.=) ALL (SELECT 1) FROM t
+
+statement error 42883 operator does not exist: integer s1.< integer
+SELECT a OPERATOR(s1.<) ALL (SELECT 1) FROM t
+
+statement error 42883 operator does not exist: integer pg_catalog.= text
+SELECT a OPERATOR(pg_catalog.=) ANY (ARRAY['1'::text]) FROM t
+
+statement error 42883 operator does not exist: text s1.~~ text
+SELECT b OPERATOR(s1.~~) ANY (ARRAY['x']) FROM t
+
+statement error 42809 op ANY/ALL (array) requires operator to yield boolean
+SELECT a OPERATOR(pg_catalog.+) ALL (ARRAY[1]) FROM t
+
+# Before its only operand.
+query
+SELECT OPERATOR(pg_catalog.-) a, OPERATOR(-) a, OPERATOR(pg_catalog.|/) 16, OPERATOR(pg_catalog.~) 1, OPERATOR(pg_catalog.@) (-2), OPERATOR(pg_catalog.!!) 'a'::tsquery FROM t
+----
+?column?:int4 | ?column?:int4 | ?column?:float8 | ?column?:int4 | ?column?:int4 | ?column?:tsquery
+-1 | -1 | 4 | -2 | 2 | !'a'
+
+statement error 3F000 schema "nosuch" does not exist
+SELECT OPERATOR(nosuch.-) a FROM t
+
+statement error 42883 operator does not exist: s1.- integer
+SELECT OPERATOR(s1.-) a FROM t
+
+statement error 42883 operator does not exist: pg_catalog.- text
+SELECT OPERATOR(pg_catalog.-) b FROM t
+
+statement error 42883 operator does not exist: pg_catalog.* integer
+SELECT OPERATOR(pg_catalog.*) a FROM t
+
+statement error 42883 operator does not exist: pg_catalog.@@@ integer
+SELECT OPERATOR(pg_catalog.@@@) a FROM t
+
+statement error 42725 operator is not unique: pg_catalog.- unknown
+SELECT OPERATOR(pg_catalog.-) '5'
+
+# It binds like a generic operator, whatever its name.
+query
+SELECT OPERATOR(pg_catalog.-) 2 + 3, OPERATOR(pg_catalog.-) 2 OPERATOR(pg_catalog.-) 3, 7 OPERATOR(pg_catalog.*) 2 + 1, 7 - OPERATOR(pg_catalog.-) 3 - 1
+----
+?column?:int4 | ?column?:int4 | ?column?:int4 | ?column?:int4
+-5 | -5 | 21 | 9
+
+query
+SELECT 'xy' LIKE 'x' OPERATOR(pg_catalog.||) 'y', 1 = 1 OPERATOR(pg_catalog.+) 0
+----
+?column?:bool | ?column?:bool
+t | t
+
+# The same expression as without the schema.
+query
+SELECT a OPERATOR(pg_catalog.+) 1 FROM t GROUP BY a + 1
+----
+?column?:int4
+2
+
+query
+SELECT OPERATOR(pg_catalog.-) a FROM t GROUP BY - a
+----
+?column?:int4
+-1
+
+statement ok
+CREATE VIEW v AS SELECT a OPERATOR(pg_catalog.+) 1 AS x, OPERATOR(pg_catalog.-) a AS y, OPERATOR(pg_catalog.-) 5 AS z FROM t
+
+query
+SELECT pg_get_viewdef('v')
+----
+pg_get_viewdef:text
+ SELECT (a + 1) AS x,\n    (- a) AS y,\n    (- 5) AS z\n   FROM t;
+
+query
+SELECT * FROM v
+----
+x:int4 | y:int4 | z:int4
+2 | -1 | -5
+
+statement error 3F000 schema "nosuch" does not exist
+CREATE VIEW w AS SELECT a OPERATOR(nosuch.+) 1 AS x FROM t
+
+statement error 42883 operator does not exist: integer s1.> integer
+CREATE TABLE u (a int CHECK (a OPERATOR(s1.>) 0))
+
+statement error 3F000 schema "nosuch" does not exist
+CREATE TABLE u (a int DEFAULT 1 OPERATOR(nosuch.+) 1)
+
+statement error 42883 operator does not exist: integer s1.+ integer
+CREATE INDEX ON t ((a OPERATOR(s1.+) 1))
+
+statement error 42883 operator does not exist: integer s1.+ integer
+CREATE FUNCTION f(int) RETURNS int LANGUAGE sql AS 'SELECT $1 OPERATOR(s1.+) 1'
+
+statement ok
+CREATE ROLE operator_schema_role
+
+statement ok
+SET ROLE operator_schema_role
+
+statement error 42501 permission denied for schema s1
+SELECT 1 OPERATOR(s1.+) 1
+
+statement ok
+RESET ROLE
+
+statement ok
+DROP ROLE operator_schema_role
+
+# What follows ANY, SOME or ALL applies to the whole comparison.
+query
+SELECT 1 OPERATOR(pg_catalog.=) ANY (ARRAY[1])::text, 1 OPERATOR(pg_catalog.=) SOME (ARRAY[2])::text::varchar || '!'
+----
+text:text | ?column?:text
+true | false!
+
+query
+SELECT 1 OPERATOR(pg_catalog.=) ALL (SELECT 1)::int, 1 OPERATOR(pg_catalog.=) ANY (SELECT 2)::text, 1 OPERATOR(pg_catalog.=) ANY (ARRAY[1])::int + 1
+----
+int4:int4 | text:text | ?column?:int4
+1 | false | 2
+
+query
+SELECT 5 WHERE 1 OPERATOR(pg_catalog.=) ANY (ARRAY[1])::bool AND 2 * 1 OPERATOR(pg_catalog.<>) ALL (ARRAY[1])::bool
+----
+?column?:int4
+5
+
+query
+SELECT 1 OPERATOR(pg_catalog.=) ANY (ARRAY[1]) OPERATOR(pg_catalog.=) ANY (ARRAY[true])::text
+----
+text:text
+true
+
+statement error 42883 operator does not exist: boolean * integer
+SELECT 1 OPERATOR(pg_catalog.=) ANY (ARRAY[1]) * 2
+
+statement error 42804 collations are not supported by type boolean
+SELECT 1 OPERATOR(pg_catalog.=) ANY (ARRAY[1]) COLLATE "C"
+
+statement error 42601 syntax error at or near "["
+SELECT 1 OPERATOR(pg_catalog.=) ANY (ARRAY[1])[1]
+

@@ -525,6 +525,43 @@ fn security_invoker_views_run_with_the_callers_privileges() {
 }
 
 #[test]
+fn writes_through_security_invoker_views_need_the_callers_privileges() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE ROLE reloptions_writer;
+         CREATE TABLE t (a int, b int);
+         INSERT INTO t VALUES (1, 2);
+         CREATE VIEW invoker WITH (security_invoker = true) AS SELECT b AS vb, a AS va FROM t;
+         CREATE VIEW over_invoker AS SELECT * FROM invoker;
+         GRANT ALL ON invoker, over_invoker TO reloptions_writer;
+         SET ROLE reloptions_writer",
+    )
+    .expect("setup");
+    let denied = |c: &mut postgres::Client, sql: &str| {
+        let e = expect_code(c.execute(sql, &[&7i32]), "42501");
+        assert_eq!(message(&e), "permission denied for table t", "{sql}");
+    };
+    for view in ["invoker", "over_invoker"] {
+        denied(&mut c, &format!("INSERT INTO {view} (va) VALUES ($1)"));
+        denied(&mut c, &format!("UPDATE {view} SET vb = $1"));
+        denied(&mut c, &format!("DELETE FROM {view} WHERE va = $1"));
+    }
+    // On the columns the view's are, and SELECT on all it uses when the statement reads one.
+    c.batch_execute("RESET ROLE; GRANT INSERT (a), UPDATE (b), SELECT (a) ON t TO reloptions_writer; SET ROLE reloptions_writer")
+        .expect("grant");
+    for view in ["invoker", "over_invoker"] {
+        assert_eq!(c.execute(&format!("INSERT INTO {view} (va) VALUES ($1)"), &[&7i32]).expect("insert"), 1);
+        assert!(c.execute(&format!("UPDATE {view} SET vb = $1"), &[&7i32]).expect("update") > 0);
+        denied(&mut c, &format!("INSERT INTO {view} (vb) VALUES ($1)"));
+        denied(&mut c, &format!("UPDATE {view} SET va = $1"));
+        denied(&mut c, &format!("UPDATE {view} SET vb = 1 WHERE va = $1"));
+    }
+    c.batch_execute("RESET ROLE; GRANT SELECT (b) ON t TO reloptions_writer; SET ROLE reloptions_writer").expect("grant");
+    assert_eq!(c.execute("UPDATE invoker SET vb = 1 WHERE va = $1", &[&7i32]).expect("update"), 2);
+    c.batch_execute("RESET ROLE; DROP OWNED BY reloptions_writer; DROP ROLE reloptions_writer").expect("cleanup");
+}
+
+#[test]
 fn combined_set_with_attribute_actions() {
     let (_db, mut c) = setup();
     c.batch_execute("CREATE TABLE t (id int, c text)").expect("create");

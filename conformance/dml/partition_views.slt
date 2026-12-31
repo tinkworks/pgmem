@@ -1,0 +1,632 @@
+# INSERT, UPDATE and DELETE through views of a partitioned table reach its partitions (#732)
+statement ok
+CREATE TABLE q (a int PRIMARY KEY, b int DEFAULT 7, c text DEFAULT 'root', g int GENERATED ALWAYS AS (b * 2) STORED) PARTITION BY RANGE (a)
+
+statement ok
+CREATE TABLE q1 PARTITION OF q FOR VALUES FROM (0) TO (10)
+
+# A partition with columns of its own order, a dropped one, and other defaults
+statement ok
+CREATE TABLE q2 (junk int, c text DEFAULT 'leaf', g int GENERATED ALWAYS AS (b * 2) STORED, a int NOT NULL, b int DEFAULT 9)
+
+statement ok
+ALTER TABLE q2 DROP COLUMN junk
+
+statement ok
+ALTER TABLE q ATTACH PARTITION q2 FOR VALUES FROM (10) TO (20)
+
+statement ok
+CREATE TABLE q3 PARTITION OF q FOR VALUES FROM (20) TO (40) PARTITION BY RANGE (a)
+
+statement ok
+CREATE TABLE q3a PARTITION OF q3 FOR VALUES FROM (20) TO (30)
+
+statement ok
+CREATE VIEW qv AS SELECT * FROM q
+
+query
+INSERT INTO qv VALUES (1, 1), (11, 2), (21, 3) RETURNING *
+----
+a:int4 | b:int4 | c:text | g:int4
+1 | 1 | root | 2
+11 | 2 | root | 4
+21 | 3 | root | 6
+
+query
+INSERT INTO qv (a) VALUES (3), (13) RETURNING *, old.a AS old_a, new.g AS new_g
+----
+a:int4 | b:int4 | c:text | g:int4 | old_a:int4 | new_g:int4
+3 | 7 | root | 14 | NULL | 14
+13 | 7 | root | 14 | NULL | 14
+
+query
+INSERT INTO qv SELECT i, i FROM generate_series(4, 5) AS i RETURNING a, g
+----
+a:int4 | g:int4
+4 | 8
+5 | 10
+
+query
+SELECT tableoid::regclass::text AS part, * FROM q ORDER BY a
+----
+part:text | a:int4 | b:int4 | c:text | g:int4
+q1 | 1 | 1 | root | 2
+q1 | 3 | 7 | root | 14
+q1 | 4 | 4 | root | 8
+q1 | 5 | 5 | root | 10
+q2 | 11 | 2 | root | 4
+q2 | 13 | 7 | root | 14
+q3a | 21 | 3 | root | 6
+
+# Rows without a partition
+statement error 23514 no partition of relation "q3" found for row
+INSERT INTO qv VALUES (35, 1)
+
+statement error 23514 no partition of relation "q" found for row
+INSERT INTO qv VALUES (50, 1)
+
+statement error 23514 no partition of relation "q" found for row
+INSERT INTO qv DEFAULT VALUES
+
+statement error 428C9 cannot insert a non-DEFAULT value into column "g"
+INSERT INTO qv (a, g) VALUES (6, 6)
+
+# Swapped names, a system column, the whole row, and a CHECK OPTION
+statement ok
+CREATE VIEW sw AS SELECT b AS a, a AS b, a + b AS s, tableoid::regclass::text AS t, q AS r FROM q WHERE b < 100 WITH CHECK OPTION
+
+query
+INSERT INTO sw (a, b) VALUES (5, 14) RETURNING *
+----
+a:int4 | b:int4 | s:int4 | t:text | r:q
+5 | 14 | 19 | q2 | (14,5,root,10)
+
+statement error 44000 new row violates check option for view "sw"
+INSERT INTO sw (a, b) VALUES (500, 15)
+
+statement error 0A000 cannot insert into column "s" of view "sw"
+INSERT INTO sw (a, b, s) VALUES (5, 7, 1)
+
+query
+UPDATE sw SET a = a + 1 WHERE b = 14 RETURNING *
+----
+a:int4 | b:int4 | s:int4 | t:text | r:q
+6 | 14 | 20 | q2 | (14,6,root,12)
+
+query
+UPDATE sw SET a = a + 1 WHERE a = 6 RETURNING *
+----
+a:int4 | b:int4 | s:int4 | t:text | r:q
+7 | 14 | 21 | q2 | (14,7,root,14)
+
+statement error 44000 new row violates check option for view "sw"
+UPDATE sw SET a = 1000 WHERE b = 14
+
+# The row moves to another partition
+query
+UPDATE sw SET b = 8 WHERE b = 14 RETURNING *, old.t AS old_t, new.t AS new_t, old.s AS old_s, new.s AS new_s
+----
+a:int4 | b:int4 | s:int4 | t:text | r:q | old_t:text | new_t:text | old_s:int4 | new_s:int4
+7 | 8 | 15 | q1 | (8,7,root,14) | q2 | q1 | 21 | 15
+
+statement error 44000 new row violates check option for view "sw"
+UPDATE sw SET b = 15, a = 200 WHERE b = 8
+
+statement error 23514 no partition of relation "q" found for row
+UPDATE sw SET b = 99 WHERE b = 8
+
+query rowsort
+UPDATE sw AS x SET a = n.v FROM (VALUES (1, 41), (11, 42)) AS n (k, v) WHERE x.b = n.k RETURNING x.*, n.*
+----
+a:int4 | b:int4 | s:int4 | t:text | r:q | k:int4 | v:int4
+41 | 1 | 42 | q1 | (1,41,root,82) | 1 | 41
+42 | 11 | 53 | q2 | (11,42,root,84) | 11 | 42
+
+query rowsort
+UPDATE sw AS x SET b = n.v FROM (VALUES (1, 17), (11, 9)) AS n (k, v) WHERE x.b = n.k RETURNING x.b, x.s, n.*, old.t AS old_t, new.t AS new_t
+----
+b:int4 | s:int4 | k:int4 | v:int4 | old_t:text | new_t:text
+17 | 58 | 1 | 17 | q1 | q2
+9 | 51 | 11 | 9 | q2 | q1
+
+query
+DELETE FROM sw WHERE b = 17 RETURNING *
+----
+a:int4 | b:int4 | s:int4 | t:text | r:q
+41 | 17 | 58 | q2 | (17,41,root,82)
+
+query
+DELETE FROM sw AS x USING (VALUES (9)) AS n (k) WHERE x.b = n.k RETURNING x, n
+----
+x:sw | n:record
+(42,9,51,q1,"(9,42,root,84)") | (9)
+
+query
+SELECT tableoid::regclass::text AS part, * FROM q ORDER BY a
+----
+part:text | a:int4 | b:int4 | c:text | g:int4
+q1 | 3 | 7 | root | 14
+q1 | 4 | 4 | root | 8
+q1 | 5 | 5 | root | 10
+q1 | 8 | 7 | root | 14
+q2 | 13 | 7 | root | 14
+q3a | 21 | 3 | root | 6
+
+# ON CONFLICT
+query
+INSERT INTO qv VALUES (3, 5) ON CONFLICT DO NOTHING RETURNING *
+----
+a:int4 | b:int4 | c:text | g:int4
+
+query
+INSERT INTO qv VALUES (3, 5), (18, 1) ON CONFLICT (a) DO UPDATE SET b = excluded.b + qv.b RETURNING *
+----
+a:int4 | b:int4 | c:text | g:int4
+3 | 12 | root | 24
+18 | 1 | root | 2
+
+query
+INSERT INTO sw (a, b) VALUES (5, 3), (6, 18) ON CONFLICT (b) DO UPDATE SET a = excluded.s + sw.s WHERE sw.b > 0 RETURNING *
+----
+a:int4 | b:int4 | s:int4 | t:text | r:q
+23 | 3 | 26 | q1 | (3,23,root,46)
+43 | 18 | 61 | q2 | (18,43,root,86)
+
+statement error 44000 new row violates check option for view "sw"
+INSERT INTO sw (a, b) VALUES (5, 3) ON CONFLICT (b) DO UPDATE SET a = 100
+
+statement error 42P10 there is no unique or exclusion constraint matching the ON CONFLICT specification
+INSERT INTO sw (a, b) VALUES (5, 3) ON CONFLICT (a) DO NOTHING
+
+# A view of a view, which hides columns, and the reach of CHECK OPTION
+statement ok
+CREATE VIEW n1 AS SELECT a AS k, c AS d FROM q WHERE a > 3
+
+statement ok
+CREATE VIEW n2 AS SELECT d, k FROM n1 WHERE k < 25 WITH LOCAL CHECK OPTION
+
+statement ok
+CREATE VIEW n3 AS SELECT d, k FROM n1 WHERE k < 25 WITH CASCADED CHECK OPTION
+
+query
+INSERT INTO n2 VALUES ('x', 0), ('y', 19) RETURNING *
+----
+d:text | k:int4
+x | 0
+y | 19
+
+statement error 44000 new row violates check option for view "n1"
+INSERT INTO n3 VALUES ('x', 1)
+
+statement error 44000 new row violates check option for view "n3"
+INSERT INTO n3 VALUES ('x', 26)
+
+query
+INSERT INTO n3 (k) VALUES (9), (17) RETURNING *
+----
+d:text | k:int4
+root | 9
+root | 17
+
+statement error 44000 new row violates check option for view "n1"
+UPDATE n3 SET k = 1 WHERE k = 17
+
+query
+UPDATE n3 SET k = 16 WHERE k = 9 RETURNING *
+----
+d:text | k:int4
+root | 16
+
+query rowsort
+UPDATE n3 SET d = 'all' RETURNING k
+----
+k:int4
+4
+5
+8
+13
+18
+19
+17
+16
+21
+
+query
+DELETE FROM n2 WHERE d = 'all' AND k = 16 RETURNING *
+----
+d:text | k:int4
+all | 16
+
+query
+SELECT tableoid::regclass::text AS part, * FROM q ORDER BY a
+----
+part:text | a:int4 | b:int4 | c:text | g:int4
+q1 | 0 | 7 | x | 14
+q1 | 3 | 23 | root | 46
+q1 | 4 | 4 | all | 8
+q1 | 5 | 5 | all | 10
+q1 | 8 | 7 | all | 14
+q2 | 13 | 7 | all | 14
+q2 | 17 | 7 | all | 14
+q2 | 18 | 43 | all | 86
+q2 | 19 | 7 | all | 14
+q3a | 21 | 3 | all | 6
+
+# ONLY in the view leaves the partitions out of UPDATE and DELETE; before the view's name it means nothing
+statement ok
+CREATE VIEW o AS SELECT * FROM ONLY q
+
+query
+INSERT INTO o VALUES (7, 7) RETURNING a
+----
+a:int4
+7
+
+query
+UPDATE o SET b = 1 RETURNING *
+----
+a:int4 | b:int4 | c:text | g:int4
+
+query
+DELETE FROM o RETURNING *
+----
+a:int4 | b:int4 | c:text | g:int4
+
+query
+UPDATE ONLY qv SET b = 70 WHERE a = 7 RETURNING a, b
+----
+a:int4 | b:int4
+7 | 70
+
+# In WITH, and with a subquery in ON CONFLICT
+query
+WITH i AS (INSERT INTO qv VALUES (6, 8) RETURNING a), u AS (UPDATE qv SET b = 0 WHERE a = 7 RETURNING a) SELECT i.a AS i, u.a AS u FROM i, u
+----
+i:int4 | u:int4
+6 | 7
+
+query
+WITH s AS (SELECT 8 AS k) INSERT INTO qv SELECT k, k FROM s ON CONFLICT (a) DO UPDATE SET b = (SELECT max(a) FROM q) RETURNING *
+----
+a:int4 | b:int4 | c:text | g:int4
+8 | 21 | all | 42
+
+# The partition key among the view's columns: twice, as an expression, and hidden behind another column's name
+statement ok
+CREATE VIEW twice AS SELECT a AS x, a AS y, -a AS a, b FROM q
+
+query rowsort
+UPDATE twice SET b = 50 WHERE x = 7 OR y = 19 RETURNING *
+----
+x:int4 | y:int4 | a:int4 | b:int4
+7 | 7 | -7 | 50
+19 | 19 | -19 | 50
+
+query
+UPDATE twice SET b = 51 WHERE a = -18 RETURNING *
+----
+x:int4 | y:int4 | a:int4 | b:int4
+18 | 18 | -18 | 51
+
+query
+DELETE FROM twice WHERE y = 7 AND a < 0 RETURNING x
+----
+x:int4
+7
+
+statement ok
+CREATE VIEW hides AS SELECT b AS a, c FROM q
+
+query rowsort
+UPDATE hides SET c = 'h' WHERE a = 50 RETURNING *
+----
+a:int4 | c:text
+50 | h
+
+query rowsort
+DELETE FROM hides WHERE a IN (50, 51) RETURNING *
+----
+a:int4 | c:text
+51 | all
+50 | h
+
+query
+SELECT tableoid::regclass::text AS part, * FROM q ORDER BY a
+----
+part:text | a:int4 | b:int4 | c:text | g:int4
+q1 | 0 | 7 | x | 14
+q1 | 3 | 23 | root | 46
+q1 | 4 | 4 | all | 8
+q1 | 5 | 5 | all | 10
+q1 | 6 | 8 | root | 16
+q1 | 8 | 21 | all | 42
+q2 | 13 | 7 | all | 14
+q2 | 17 | 7 | all | 14
+q3a | 21 | 3 | all | 6
+
+# The statement's triggers are the partitioned table's, for the columns of that table
+statement ok
+CREATE TABLE fired (n serial, what text)
+
+statement ok
+CREATE FUNCTION note() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO fired (what) VALUES (concat_ws(' ', TG_NAME, TG_TABLE_NAME, TG_WHEN, TG_LEVEL, TG_OP)); RETURN coalesce(NEW, OLD); END $$
+
+statement ok
+CREATE TRIGGER sb BEFORE INSERT OR UPDATE OR DELETE ON q FOR EACH STATEMENT EXECUTE FUNCTION note()
+
+statement ok
+CREATE TRIGGER sa AFTER INSERT OR UPDATE OR DELETE ON q FOR EACH STATEMENT EXECUTE FUNCTION note()
+
+statement ok
+CREATE TRIGGER of_a AFTER UPDATE OF a ON q FOR EACH STATEMENT EXECUTE FUNCTION note()
+
+statement ok
+CREATE TRIGGER of_b AFTER UPDATE OF b ON q FOR EACH STATEMENT EXECUTE FUNCTION note()
+
+statement ok
+CREATE TRIGGER leaf AFTER INSERT OR UPDATE OR DELETE ON q1 FOR EACH STATEMENT EXECUTE FUNCTION note()
+
+statement ok
+CREATE TRIGGER ra AFTER INSERT OR UPDATE OR DELETE ON q FOR EACH ROW EXECUTE FUNCTION note()
+
+statement ok
+CREATE TRIGGER rb BEFORE INSERT OR UPDATE OR DELETE ON q FOR EACH ROW EXECUTE FUNCTION note()
+
+statement error 23505 duplicate key value violates unique constraint "q1_pkey"
+INSERT INTO sw (a, b) VALUES (1, 6), (1, 10)
+
+statement ok
+UPDATE sw SET a = 2 WHERE b IN (6, 10)
+
+statement ok
+UPDATE sw SET b = 27 WHERE b = 6
+
+statement ok
+INSERT INTO sw (a, b) VALUES (1, 27) ON CONFLICT (b) DO UPDATE SET a = 44
+
+statement ok
+DELETE FROM sw WHERE b IN (10, 27)
+
+query
+SELECT what FROM fired ORDER BY n
+----
+what:text
+sb q BEFORE STATEMENT UPDATE
+rb q1 BEFORE ROW UPDATE
+ra q1 AFTER ROW UPDATE
+of_b q AFTER STATEMENT UPDATE
+sa q AFTER STATEMENT UPDATE
+sb q BEFORE STATEMENT UPDATE
+rb q1 BEFORE ROW UPDATE
+rb q1 BEFORE ROW DELETE
+rb q3a BEFORE ROW INSERT
+ra q1 AFTER ROW DELETE
+ra q3a AFTER ROW INSERT
+of_a q AFTER STATEMENT UPDATE
+sa q AFTER STATEMENT UPDATE
+sb q BEFORE STATEMENT INSERT
+sb q BEFORE STATEMENT UPDATE
+rb q3a BEFORE ROW INSERT
+rb q3a BEFORE ROW UPDATE
+ra q3a AFTER ROW UPDATE
+of_b q AFTER STATEMENT UPDATE
+sa q AFTER STATEMENT UPDATE
+sa q AFTER STATEMENT INSERT
+sb q BEFORE STATEMENT DELETE
+rb q3a BEFORE ROW DELETE
+ra q3a AFTER ROW DELETE
+sa q AFTER STATEMENT DELETE
+
+# The policies of the partitioned table apply as they do to the view's owner
+statement ok
+CREATE TABLE r (a int, b int) PARTITION BY LIST (a)
+
+statement ok
+CREATE TABLE r1 PARTITION OF r FOR VALUES IN (1)
+
+statement ok
+CREATE TABLE r2 PARTITION OF r DEFAULT
+
+statement ok
+CREATE ROLE partition_view_owner
+
+statement ok
+CREATE ROLE partition_view_user
+
+statement ok
+GRANT ALL ON r TO partition_view_owner
+
+statement ok
+CREATE VIEW rv AS SELECT b, a FROM r
+
+statement ok
+ALTER VIEW rv OWNER TO partition_view_owner
+
+statement ok
+GRANT ALL ON rv TO partition_view_user
+
+statement ok
+ALTER TABLE r ENABLE ROW LEVEL SECURITY
+
+statement ok
+CREATE POLICY p ON r TO partition_view_owner USING (b < 10) WITH CHECK (b < 5)
+
+statement ok
+INSERT INTO r VALUES (1, 20), (2, 7)
+
+statement ok
+SET ROLE partition_view_user
+
+query
+INSERT INTO rv VALUES (1, 1), (2, 2) RETURNING *
+----
+b:int4 | a:int4
+1 | 1
+2 | 2
+
+statement error 42501 new row violates row-level security policy for table "r"
+INSERT INTO rv VALUES (6, 1)
+
+query rowsort
+UPDATE rv SET b = 3 RETURNING *
+----
+b:int4 | a:int4
+3 | 1
+3 | 2
+3 | 2
+
+statement error 42501 new row violates row-level security policy for table "r"
+UPDATE rv SET a = 3, b = 6 WHERE a = 1
+
+query
+UPDATE rv SET a = 3 WHERE a = 1 RETURNING *
+----
+b:int4 | a:int4
+3 | 3
+
+query rowsort
+DELETE FROM rv RETURNING *
+----
+b:int4 | a:int4
+3 | 2
+3 | 2
+3 | 3
+
+statement ok
+RESET ROLE
+
+query
+SELECT * FROM r ORDER BY a, b
+----
+a:int4 | b:int4
+1 | 20
+
+statement ok
+DROP VIEW rv
+
+statement ok
+DROP TABLE r
+
+statement ok
+DROP ROLE partition_view_owner, partition_view_user
+
+# ON CONFLICT DO UPDATE fails for a row in a partition that the view does not show (#784)
+statement ok
+CREATE TABLE h (a int PRIMARY KEY, b int, c text) PARTITION BY RANGE (a)
+
+statement ok
+CREATE TABLE h1 PARTITION OF h FOR VALUES FROM (0) TO (10)
+
+# A partition with columns of its own order, and a dropped one
+statement ok
+CREATE TABLE h2 (c text, junk int, b int, a int NOT NULL)
+
+statement ok
+ALTER TABLE h2 DROP COLUMN junk
+
+statement ok
+ALTER TABLE h ATTACH PARTITION h2 FOR VALUES FROM (10) TO (20)
+
+statement ok
+INSERT INTO h VALUES (1, 50, 'hidden'), (2, 2, 'shown'), (11, 50, 'hidden'), (12, 2, 'shown'), (13, NULL, 'null'), (14, -5, 'negative')
+
+statement ok
+CREATE VIEW hv AS SELECT c, a, b FROM h WHERE b < 10
+
+statement error 55000 conflicting row is not visible through view "hv"
+INSERT INTO hv VALUES ('new', 1, 1) ON CONFLICT (a) DO UPDATE SET b = 3
+
+statement error 55000 conflicting row is not visible through view "hv"
+INSERT INTO hv VALUES ('new', 11, 1) ON CONFLICT (a) DO UPDATE SET b = 3
+
+# A NULL condition hides the row
+statement error 55000 conflicting row is not visible through view "hv"
+INSERT INTO hv VALUES ('new', 13, 1) ON CONFLICT (a) DO UPDATE SET b = 3
+
+# The rows before it, in either partition, are not kept
+statement error 55000 conflicting row is not visible through view "hv"
+INSERT INTO hv VALUES ('new', 2, 7), ('new', 12, 7), ('new', 15, 7), ('new', 11, 7) ON CONFLICT (a) DO UPDATE SET b = excluded.b RETURNING *
+
+# Before the WHERE of DO UPDATE
+statement error 55000 conflicting row is not visible through view "hv"
+INSERT INTO hv VALUES ('new', 11, 1) ON CONFLICT (a) DO UPDATE SET b = 3 WHERE false
+
+statement error 55000 conflicting row is not visible through view "hv"
+INSERT INTO hv VALUES ('new', 13, 1) ON CONFLICT (a) DO UPDATE SET b = 3 WHERE false
+
+query
+INSERT INTO hv VALUES ('new', 12, 1) ON CONFLICT (a) DO UPDATE SET b = 3 WHERE false RETURNING *
+----
+c:text | a:int4 | b:int4
+
+# DO NOTHING leaves the row alone
+query
+INSERT INTO hv VALUES ('new', 1, 1), ('new', 11, 1), ('new', 13, 1) ON CONFLICT (a) DO NOTHING RETURNING *
+----
+c:text | a:int4 | b:int4
+
+query
+INSERT INTO hv VALUES ('new', 11, 1) ON CONFLICT DO NOTHING RETURNING *
+----
+c:text | a:int4 | b:int4
+
+# Views over a view: the innermost that hides the row is named
+statement ok
+CREATE VIEW hin AS SELECT b, c, a FROM h WHERE b > 0
+
+statement ok
+CREATE VIEW hout AS SELECT a AS x, b AS y FROM hin WHERE b < 10
+
+statement error 55000 conflicting row is not visible through view "hin"
+INSERT INTO hout VALUES (14, 1) ON CONFLICT (x) DO UPDATE SET y = 3
+
+statement error 55000 conflicting row is not visible through view "hin"
+INSERT INTO hout VALUES (13, 1) ON CONFLICT (x) DO UPDATE SET y = 3
+
+statement error 55000 conflicting row is not visible through view "hout"
+INSERT INTO hout VALUES (11, 1) ON CONFLICT (x) DO UPDATE SET y = 3
+
+statement error 55000 conflicting row is not visible through view "hout"
+INSERT INTO hout VALUES (11, 1) ON CONFLICT (x) DO UPDATE SET y = 3 WHERE false
+
+query
+INSERT INTO hout VALUES (11, 1), (13, 1), (14, 1) ON CONFLICT (x) DO NOTHING RETURNING *
+----
+x:int4 | y:int4
+
+query
+SELECT tableoid::regclass::text AS part, * FROM h ORDER BY a
+----
+part:text | a:int4 | b:int4 | c:text
+h1 | 1 | 50 | hidden
+h1 | 2 | 2 | shown
+h2 | 11 | 50 | hidden
+h2 | 12 | 2 | shown
+h2 | 13 | NULL | null
+h2 | 14 | -5 | negative
+
+# A row that the views show is updated
+query
+INSERT INTO hv VALUES ('new', 2, 1), ('new', 12, 1) ON CONFLICT (a) DO UPDATE SET b = hv.b + excluded.b, c = excluded.c RETURNING *
+----
+c:text | a:int4 | b:int4
+new | 2 | 3
+new | 12 | 3
+
+query
+INSERT INTO hout VALUES (2, 4), (12, 4) ON CONFLICT (x) DO UPDATE SET y = hout.y + excluded.y RETURNING *
+----
+x:int4 | y:int4
+2 | 7
+12 | 7
+
+query
+SELECT tableoid::regclass::text AS part, * FROM h ORDER BY a
+----
+part:text | a:int4 | b:int4 | c:text
+h1 | 1 | 50 | hidden
+h1 | 2 | 7 | new
+h2 | 11 | 50 | hidden
+h2 | 12 | 7 | new
+h2 | 13 | NULL | null
+h2 | 14 | -5 | negative

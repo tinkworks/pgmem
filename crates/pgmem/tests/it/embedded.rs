@@ -342,6 +342,21 @@ fn dropping_a_session_ends_it_before_drop_returns() {
     assert_eq!(one(&mut watcher, "select count(*) from pg_class where relname in ('gone', 'never')").as_deref(), Some("0"));
 }
 
+/// #731: the end of a session waits for the lock on a table that uses a temporary sequence, but the thread that ends
+/// it can be the one that has the lock. PostgreSQL has no embedded sessions.
+#[test]
+fn a_session_ends_on_the_thread_that_has_a_lock_it_needs() {
+    let e = Embedded::new();
+    let (mut a, mut b) = (e.session(), e.session());
+    a.query("CREATE TEMP SEQUENCE q; CREATE TABLE p (id int DEFAULT nextval('q'), x int)").expect("p");
+    b.query("BEGIN; LOCK TABLE p").expect("lock");
+    drop(a);
+    assert_eq!(b.query("SELECT count(*) FROM pg_class WHERE relname = 'q'").expect("q").rows, vec![vec![Some("0".into())]]);
+    // The default that calls `q` went with it.
+    assert_eq!(one(&mut b, "SELECT count(*) FROM pg_attrdef WHERE adrelid = 'p'::regclass").as_deref(), Some("0"));
+    b.query("COMMIT").expect("commit");
+}
+
 /// `pg_cancel_backend` from another session ends a session's lock wait with 57014, and the
 /// session serves the next statement.
 #[test]

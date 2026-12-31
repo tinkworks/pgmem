@@ -101,33 +101,61 @@ fn from_kv(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
 }
 
 fn from_arrays(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    let keys = texts(&a[0]);
-    let vals = if a.len() > 1 { texts(&a[1]) } else { Vec::new() };
     if a.len() == 1 {
-        // hstore(text[]): alternating keys and values.
-        if !keys.len().is_multiple_of(2) {
-            return Err(SqlError::new(code::ARRAY_SUBSCRIPT_ERROR, "array must have even number of elements"));
-        }
-        let ps = keys.chunks(2).map(|c| (c[0].clone().unwrap_or_default(), c[1].clone())).collect();
-        return Ok(Value::HStore(normalize(ps)));
+        return from_pairs(&a[0]);
     }
+    let (keys, vals) = (texts(&a[0]), texts(&a[1]));
     if keys.len() != vals.len() {
         return Err(SqlError::new(code::ARRAY_SUBSCRIPT_ERROR, "arrays must have same bounds"));
     }
     let mut ps = Vec::new();
     for (k, v) in keys.into_iter().zip(vals) {
-        let k = k.ok_or_else(|| SqlError::new(code::NULL_VALUE_NOT_ALLOWED, "null value not allowed for hstore key"))?;
-        ps.push((k, v));
+        ps.push((k.ok_or_else(null_key)?, v));
     }
     Ok(Value::HStore(normalize(ps)))
 }
 
+fn null_key() -> SqlError {
+    SqlError::new(code::NULL_VALUE_NOT_ALLOWED, "null value not allowed for hstore key")
+}
+
+/// `hstore(text[])`: keys and values in turn, or an array of (key, value) rows.
+pub(crate) fn from_pairs(v: &Value) -> SqlResult<Value> {
+    let bad = |m: &str| SqlError::new(code::ARRAY_SUBSCRIPT_ERROR, m);
+    let v = v.clone().unbounded();
+    let items: Vec<Option<String>> = match &v {
+        Value::Array(rows) if let Some(Value::Array(row)) = rows.first() => {
+            if matches!(row.first(), Some(Value::Array(_))) {
+                return Err(bad("wrong number of array subscripts"));
+            }
+            if row.len() != 2 {
+                return Err(bad("array must have two columns"));
+            }
+            rows.iter().flat_map(texts).collect()
+        }
+        v => texts(v),
+    };
+    if !items.len().is_multiple_of(2) {
+        return Err(bad("array must have even number of elements"));
+    }
+    let pair = |c: &[Option<String>]| Ok((c[0].clone().ok_or_else(null_key)?, c[1].clone()));
+    Ok(Value::HStore(normalize(items.chunks(2).map(pair).collect::<SqlResult<_>>()?)))
+}
+
+/// The object `hstore_to_json` and `hstore_to_jsonb` make, of type `to`.
+pub(crate) fn json_value(pairs: &Pairs, to: &Type) -> SqlResult<Value> {
+    use pgmem_types::jsonval::{J, Map};
+    let map: Map = pairs.iter().map(|(k, v)| (k.clone(), v.clone().map_or(J::Null, J::String))).collect();
+    let v = Value::Jsonb(pgmem_types::Jsonb::from_value(J::Object(map))?);
+    Ok(if *to == Type::Json { Value::Json(pgmem_types::text::encode(&v, &Type::Jsonb)?) } else { v })
+}
+
 fn to_json(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    let map: pgmem_types::jsonval::Map = pairs(&a[0])?
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone().map_or(pgmem_types::jsonval::J::Null, pgmem_types::jsonval::J::String)))
-        .collect();
-    Ok(Value::Jsonb(pgmem_types::Jsonb::from_value(pgmem_types::jsonval::J::Object(map))?))
+    json_value(pairs(&a[0])?, &Type::Json)
+}
+
+fn to_jsonb(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
+    json_value(pairs(&a[0])?, &Type::Jsonb)
 }
 
 pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
@@ -145,10 +173,8 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
         ("exist", 2) if first_hstore => resolved(strict("exist", exists), vec![HStore, Text], Bool),
         ("defined", 2) if first_hstore => resolved(strict("defined", defined), vec![HStore, Text], Bool),
         ("delete", 2) if first_hstore => resolved(strict("delete", delete_key), vec![HStore, Text], HStore),
-        ("hstore_to_json" | "hstore_to_jsonb", 1) if first_hstore => {
-            let ret = if name == "hstore_to_json" { Type::Json } else { Type::Jsonb };
-            resolved(strict("hstore_to_jsonb", to_json), vec![HStore], ret)
-        }
+        ("hstore_to_json", 1) if first_hstore => resolved(strict("hstore_to_json", to_json), vec![HStore], Type::Json),
+        ("hstore_to_jsonb", 1) if first_hstore => resolved(strict("hstore_to_jsonb", to_jsonb), vec![HStore], Type::Jsonb),
         _ => Ok(None),
     }
 }

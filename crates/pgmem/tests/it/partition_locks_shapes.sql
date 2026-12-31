@@ -225,6 +225,8 @@ SELECT * FROM t JOIN p ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND t.k <> 2
 SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND t.k <> ALL ('{}'::int[])
 SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND t.k <> ALL ('{2}'::int[])
 SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND t.k <> ALL (ARRAY[2])
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND t.k <> ALL (ARRAY['{2,3}'::int[]])
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND t.k <> ALL (ARRAY['[0:1]={2,3}'::int[]])
 SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND t.k <> ALL (ARRAY[]::int[])
 SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND NOT (t.k = ANY ('{}'::int[]))
 SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND NOT (t.k = ANY (ARRAY[]::int[]))

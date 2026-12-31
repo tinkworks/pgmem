@@ -88,7 +88,7 @@ fn bind_actions(b: &Binder, m: &ir::Merge, table: &Arc<TableDef>, view: Option<&
     let target = view.map_or(table, |v| &v.table);
     let only = view.map_or(m.only, |v| v.only);
     if view.is_none_or(|v| v.scan.is_none()) {
-        b.lock_table_and_indexes(target, crate::lock_levels::ROW_EXCLUSIVE)?;
+        b.lock_table_pruned(target, crate::lock_levels::ROW_EXCLUSIVE, only, None)?;
         if !only {
             b.lock_inherit_children(target, crate::lock_levels::ROW_EXCLUSIVE)?;
         }
@@ -121,7 +121,7 @@ fn bind_actions(b: &Binder, m: &ir::Merge, table: &Arc<TableDef>, view: Option<&
             ir::MergeAction::Update(assignments) => {
                 let bound = bind_assignments(b, (&m.table, table), assignments, &ctx)?;
                 MergeActionPlan::Update(match view {
-                    Some(v) => target_assignments(v, bound)?,
+                    Some(v) => target_assignments(b, v, bound)?,
                     None => bound,
                 })
             }
@@ -225,13 +225,14 @@ fn target_slots(view: &ViewTarget, slots: &[usize]) -> SqlResult<Vec<usize>> {
     Ok(out)
 }
 
-/// The assignments to a view's columns as ones to the target's. DEFAULT is the view column's,
-/// which is NULL, not the target's (`rewriteTargetListIU` runs on the view first).
-fn target_assignments(view: &ViewTarget, bound: Vec<(usize, Option<Expr>)>) -> SqlResult<Vec<(usize, Option<Expr>)>> {
+/// The assignments to a view's columns as ones to the target's. DEFAULT is the view column's
+/// ([`Binder::view_default`]).
+fn target_assignments(b: &Binder, view: &ViewTarget, bound: Vec<(usize, Option<Expr>)>) -> SqlResult<Vec<(usize, Option<Expr>)>> {
     let slots = target_slots(view, &bound.iter().map(|(slot, _)| *slot).collect::<Vec<_>>())?;
     let mut out = Vec::with_capacity(bound.len());
-    for (to, (_, value)) in slots.into_iter().zip(bound) {
-        out.push((to, Some(value.unwrap_or_else(Expr::null))));
+    for (to, (shown, value)) in slots.into_iter().zip(bound) {
+        let value = value.map_or_else(|| b.view_default(&view.shown.columns[shown]), Ok)?;
+        out.push((to, Some(value)));
     }
     Ok(out)
 }

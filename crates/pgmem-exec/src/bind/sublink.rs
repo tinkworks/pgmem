@@ -82,7 +82,9 @@ pub(crate) fn rewrite_rel(rel: Rel, k: usize, f: &mut Visit) -> SqlResult<Rel> {
             width,
             srfs: srfs.into_iter().map(|(s, args, n)| Ok((s, exprs(args, k, f)?, n))).collect::<SqlResult<_>>()?,
         },
-        Rel::FuncScan { srf, args, ordinality } => Rel::FuncScan { srf, args: exprs(args, k, f)?, ordinality },
+        Rel::FuncScan { srf, args, json_defaults, ordinality } => {
+            Rel::FuncScan { srf, args: exprs(args, k, f)?, json_defaults: exprs(json_defaults, k, f)?, ordinality }
+        }
         Rel::Filter { input, pred } => Rel::Filter { input: b(input, k, f)?, pred: rewrite_expr(pred, k, f)? },
         Rel::Barrier { input } => Rel::Barrier { input: b(input, k, f)? },
         Rel::Project { input, exprs: es } => Rel::Project { input: b(input, k, f)?, exprs: exprs(es, k, f)? },

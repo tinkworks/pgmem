@@ -216,3 +216,680 @@ a:int4
 
 statement error 42804 could not coerce ON EMPTY expression (DEFAULT) to the RETURNING type
 SELECT * FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a jnn PATH '$.a' DEFAULT NULL ON EMPTY))
+
+# It is evaluated for each row that needs it, and cast to the column's type.
+query
+SELECT * FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a int PATH '$.a' DEFAULT 5 ON EMPTY))
+----
+a:int4
+5
+
+query
+SELECT * FROM JSON_TABLE('[{"a":"x"}]', '$[*]' COLUMNS (a int PATH '$.a' DEFAULT 1+5 ON ERROR))
+----
+a:int4
+6
+
+query
+SELECT * FROM JSON_TABLE('[{}, {"a": 1}, {"a": "x"}]', '$[*]' COLUMNS (a int PATH '$.a' DEFAULT NULL::int ON EMPTY DEFAULT 6 ON ERROR, b text PATH '$.a' DEFAULT 7 ON EMPTY, c jsonb PATH '$.c' DEFAULT '{"z": 1}' ON EMPTY, d int[] PATH '$.d' DEFAULT '{1,2}' ON EMPTY, e numeric(4,1) DEFAULT 1.26 ON EMPTY, f jnn DEFAULT 4 ON EMPTY))
+----
+a:int4 | b:text | c:jsonb | d:_int4 | e:numeric | f:int4
+NULL | 7 | {"z": 1} | {1,2} | 1.3 | 4
+1 | 1 | {"z": 1} | {1,2} | 1.3 | 4
+6 | x | {"z": 1} | {1,2} | 1.3 | 4
+
+query
+SELECT o, a, b, p, c FROM JSON_TABLE('[{"n": [{}, {"b": 2}]}, {}]', '$[*]' COLUMNS (o FOR ORDINALITY, a int DEFAULT 5 ON EMPTY, NESTED PATH '$.n[*]' COLUMNS (b int DEFAULT 7 ON EMPTY, p FOR ORDINALITY), c int DEFAULT 9 ON EMPTY))
+----
+o:int4 | a:int4 | b:int4 | p:int4 | c:int4
+1 | 5 | 7 | 1 | 9
+1 | 5 | 2 | 2 | 9
+2 | 5 | NULL | NULL | 9
+
+query
+SELECT x, a FROM generate_series(1, 2) x, JSON_TABLE(jsonb_build_array(jsonb_build_object('k', x)), '$[*]' COLUMNS (a int PATH '$.k ? (@ > 1)' DEFAULT 50 ON EMPTY)) ORDER BY x
+----
+x:int4 | a:int4
+1 | 50
+2 | 2
+
+statement ok
+CREATE SEQUENCE jseq
+
+query
+SELECT * FROM JSON_TABLE('[{}, {"a": 0}, {}]', '$[*]' COLUMNS (a int PATH '$.a' DEFAULT nextval('jseq') ON EMPTY))
+----
+a:int4
+1
+0
+2
+
+# With a NESTED PATH, a DEFAULT of the parent's columns is evaluated for each row, before the nested columns.
+query
+SELECT a, b FROM JSON_TABLE('[{"n":[1,2]}]', '$[*]' COLUMNS (a int DEFAULT nextval('jseq') ON EMPTY, NESTED PATH '$.n[*]' COLUMNS (b int PATH '$')))
+----
+a:int4 | b:int4
+3 | 1
+4 | 2
+
+query
+SELECT nextval('jseq')
+----
+nextval:int8
+5
+
+query
+SELECT a, b, c, d, e, f FROM JSON_TABLE('[{"n":[1,2],"m":[3]},{}]', '$[*]' COLUMNS (a int DEFAULT nextval('jseq') ON EMPTY, NESTED PATH '$.n[*]' COLUMNS (b int PATH '$', c int DEFAULT nextval('jseq') ON EMPTY), d int DEFAULT nextval('jseq') ON EMPTY, NESTED PATH '$.m[*]' COLUMNS (e int PATH '$', f int DEFAULT nextval('jseq') ON EMPTY)))
+----
+a:int4 | b:int4 | c:int4 | d:int4 | e:int4 | f:int4
+6 | 1 | 8 | 7 | NULL | NULL
+9 | 2 | 11 | 10 | NULL | NULL
+12 | NULL | NULL | 13 | 3 | 14
+15 | NULL | NULL | 16 | NULL | NULL
+
+query
+SELECT a, b, c FROM JSON_TABLE('[{"n":[{"k":[1,2]},{}]}]', '$[*]' COLUMNS (a int DEFAULT nextval('jseq') ON EMPTY, NESTED PATH '$.n[*]' COLUMNS (b int DEFAULT nextval('jseq') ON EMPTY, NESTED PATH '$.k[*]' COLUMNS (c int DEFAULT nextval('jseq') ON EMPTY))))
+----
+a:int4 | b:int4 | c:int4
+17 | 18 | 19
+20 | 21 | 22
+23 | 24 | NULL
+
+# One too long for a string or bit string is an error, not cut; other types are cast.
+statement error 22001 value too long for type character varying(3)
+SELECT * FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a varchar(3) DEFAULT 'abcdef' ON EMPTY))
+
+statement error 22001 value too long for type character varying(3)
+SELECT * FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a varchar(3) DEFAULT 'abcdef'::text ON EMPTY))
+
+statement error 22001 value too long for type character varying(3)
+SELECT * FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a varchar(3) DEFAULT 12345 ON EMPTY))
+
+statement error 22001 value too long for type character(3)
+SELECT * FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a char(3) DEFAULT 'abcdef' ON EMPTY))
+
+statement error 22026 bit string length 5 does not match type bit(3)
+SELECT * FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a bit(3) DEFAULT B'10101' ON EMPTY))
+
+statement error 22001 bit string too long for type bit varying(3)
+SELECT * FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a varbit(3) DEFAULT B'10101' ON EMPTY))
+
+statement error 42846 cannot cast behavior expression of type integer to bit
+SELECT * FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a bit(3) DEFAULT 5 ON EMPTY))
+
+statement error 42846 cannot cast behavior expression of type timestamp with time zone to integer
+SELECT * FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a int DEFAULT now() ON EMPTY))
+
+query
+SELECT * FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a varchar(3) DEFAULT 'ab    ' ON EMPTY))
+----
+a:varchar
+ab 
+
+query
+SELECT * FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a varchar(3)[] DEFAULT '{abcdef}' ON EMPTY))
+----
+a:_varchar
+{abc}
+
+statement error 22001 value too long for type character varying(3)
+SELECT * FROM JSON_TABLE('[{"a": "x"}]', '$[*]' COLUMNS (a varchar(3) DEFAULT 'abcdef' ON EMPTY))
+
+# So it is in JSON_VALUE and JSON_QUERY.
+statement error 22001 value too long for type character varying(3)
+SELECT JSON_VALUE('{}', '$.a' RETURNING varchar(3) DEFAULT 'abcdef' ON EMPTY)
+
+statement error 22001 value too long for type character varying(3)
+SELECT JSON_VALUE('"abcdef"', '$' RETURNING varchar(3) DEFAULT 'ghijkl' ON ERROR)
+
+statement error 22001 value too long for type character varying(3)
+SELECT JSON_VALUE('{"a": "x"}', '$.a' RETURNING varchar(3) DEFAULT 'abcdef' ON EMPTY)
+
+statement error 22001 value too long for type character varying(3)
+SELECT JSON_VALUE('{}', '$.a' RETURNING varchar(3) DEFAULT 'abcdef'::text ON EMPTY)
+
+statement error 22001 value too long for type character varying(3)
+SELECT JSON_VALUE('{}', '$.a' RETURNING varchar(3) DEFAULT 'abcdef'::varchar ON EMPTY)
+
+statement error 22001 value too long for type character varying(3)
+SELECT JSON_VALUE('{}', '$.a' RETURNING varchar(3) DEFAULT 12345 ON EMPTY)
+
+statement error 22001 value too long for type character(3)
+SELECT JSON_VALUE('{}', '$.a' RETURNING char(3) DEFAULT 'abcdef' ON EMPTY)
+
+statement error 22026 bit string length 5 does not match type bit(3)
+SELECT JSON_VALUE('{}', '$.a' RETURNING bit(3) DEFAULT B'10101' ON EMPTY)
+
+statement error 22001 bit string too long for type bit varying(3)
+SELECT JSON_VALUE('{}', '$.a' RETURNING varbit(3) DEFAULT B'10101' ON EMPTY)
+
+statement error 42846 cannot cast behavior expression of type integer to bit
+SELECT JSON_VALUE('{}', '$.a' RETURNING bit(3) DEFAULT 5 ON EMPTY)
+
+statement error 42846 cannot cast behavior expression of type timestamp with time zone to integer
+SELECT JSON_VALUE('{}', '$.a' RETURNING int DEFAULT now() ON EMPTY)
+
+statement error 22001 value too long for type character varying(3)
+SELECT JSON_QUERY('{}', '$.a' RETURNING varchar(3) DEFAULT 'abcdef' ON EMPTY)
+
+statement error 22001 value too long for type character(3)
+SELECT JSON_QUERY('[1, 2]', '$[*]' RETURNING char(3) DEFAULT 'abcdef' ON ERROR)
+
+statement error 22026 bit string length 5 does not match type bit(3)
+SELECT JSON_QUERY('{}', '$.a' RETURNING bit(3) DEFAULT B'10101' ON EMPTY)
+
+statement error 22001 bit string too long for type bit varying(3)
+SELECT JSON_QUERY('{}', '$.a' RETURNING varbit(3) DEFAULT B'10101' ON EMPTY)
+
+query
+SELECT JSON_VALUE('{}', '$.a' RETURNING varchar(3) DEFAULT 'ab    ' ON EMPTY), JSON_VALUE('{}', '$.a' RETURNING varchar(3)[] DEFAULT '{abcdef}' ON EMPTY), JSON_VALUE('{}', '$.a' RETURNING numeric(3,1) DEFAULT 12.345 ON EMPTY), JSON_QUERY('{}', '$.a' RETURNING varchar(3) DEFAULT 'abc' ON EMPTY)
+----
+json_value:varchar | json_value:_varchar | json_value:numeric | json_query:varchar
+ab  | {abc} | 12.3 | abc
+
+statement error 42804 could not coerce ON EMPTY expression (DEFAULT) to the RETURNING type
+SELECT * FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a jposint PATH '$.a' DEFAULT -5 ON EMPTY))
+
+statement error 42804 could not coerce ON ERROR expression (DEFAULT) to the RETURNING type
+SELECT * FROM JSON_TABLE('[{"a": "x"}]', '$[*]' COLUMNS (a int PATH '$.a' DEFAULT 6 ON EMPTY DEFAULT (-5)::jposint ON ERROR))
+
+query
+SELECT * FROM JSON_TABLE('[{"a": 1}]', '$[*]' COLUMNS (a int PATH '$.a' DEFAULT (-5)::jposint ON EMPTY))
+----
+a:int4
+1
+
+statement error 22P02 invalid input syntax for type integer: "x"
+SELECT * FROM JSON_TABLE('[{"a": 1}]', '$[*]' COLUMNS (a int PATH '$.a' DEFAULT 'x' ON EMPTY))
+
+statement ok
+CREATE FUNCTION jfive() RETURNS int LANGUAGE sql AS 'SELECT 5'
+
+statement ok
+CREATE VIEW jtdefv AS SELECT a FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a int PATH '$.a' DEFAULT jfive() ON EMPTY)) j
+
+query
+SELECT a FROM jtdefv
+----
+a:int4
+5
+
+statement error 2BP01 cannot drop function jfive() because other objects depend on it
+DROP FUNCTION jfive()
+
+# A jsonb DEFAULT of another type is read as JSON (`json_populate_type`), not cast. JSON_VALUE reads its text, a
+# string's without the quotes.
+query
+SELECT JSON_VALUE('{}', '$.a' DEFAULT '"abc"'::jsonb ON EMPTY), JSON_VALUE('{}', '$.a' RETURNING text DEFAULT '{"a": 1}'::jsonb ON EMPTY), JSON_VALUE('{}', '$.a' RETURNING text DEFAULT 'null'::jsonb ON EMPTY) IS NULL, JSON_VALUE('{}', '$.a' RETURNING int DEFAULT '"5"'::jsonb ON EMPTY), JSON_VALUE('{}', '$.a' RETURNING bool DEFAULT '1'::jsonb ON EMPTY), JSON_VALUE('{}', '$.a' RETURNING int[] DEFAULT '"{1,2}"'::jsonb ON EMPTY), JSON_VALUE('{}', '$.a' RETURNING date DEFAULT '"2020-01-02"'::jsonb ON EMPTY), JSON_VALUE('{}', '$.a' RETURNING json DEFAULT '{"b": 1}'::jsonb ON EMPTY), JSON_VALUE('{}', '$.a' RETURNING jsonb DEFAULT '"abc"'::jsonb ON EMPTY)
+----
+json_value:text | json_value:text | ?column?:bool | json_value:int4 | json_value:bool | json_value:_int4 | json_value:date | json_value:json | json_value:jsonb
+abc | {"a": 1} | f | 5 | t | {1,2} | 2020-01-02 | {"b": 1} | "abc"
+
+query
+SELECT JSON_VALUE('{}', '$.a' RETURNING varchar(3) DEFAULT '"abc"'::jsonb ON EMPTY), JSON_VALUE('{}', '$.a' RETURNING numeric(4,1) DEFAULT '1.26'::jsonb ON EMPTY), JSON_VALUE('{}', '$.a' RETURNING bit(3) DEFAULT '"101"'::jsonb ON EMPTY), JSON_VALUE('{}', '$.a' RETURNING jposint DEFAULT '"5"'::jsonb ON EMPTY), JSON_VALUE('"x"', '$' RETURNING int DEFAULT '"8"'::jsonb ON ERROR), JSON_VALUE('{}', '$.a' RETURNING int[] DEFAULT NULL::jsonb ON EMPTY)
+----
+json_value:varchar | json_value:numeric | json_value:bit | json_value:int4 | json_value:int4 | json_value:_int4
+abc | 1.3 | 101 | 5 | 8 | NULL
+
+# What does not fit the type is the clause's error, but the type's own with ERROR ON ERROR.
+statement error 42804 could not coerce ON EMPTY expression (DEFAULT) to the RETURNING type
+SELECT JSON_VALUE('{}', '$.a' RETURNING int DEFAULT '"x"'::jsonb ON EMPTY DEFAULT 7 ON ERROR)
+
+statement error 22P02 invalid input syntax for type integer: "x"
+SELECT JSON_VALUE('{}', '$.a' RETURNING int DEFAULT '"x"'::jsonb ON EMPTY ERROR ON ERROR)
+
+statement error 42804 could not coerce ON EMPTY expression (DEFAULT) to the RETURNING type
+SELECT JSON_VALUE('{}', '$.a' RETURNING int DEFAULT '5.6'::jsonb ON EMPTY)
+
+statement error 42804 could not coerce ON ERROR expression (DEFAULT) to the RETURNING type
+SELECT JSON_VALUE('"x"', '$' RETURNING int DEFAULT '"y"'::jsonb ON ERROR)
+
+statement error 42804 could not coerce ON EMPTY expression (DEFAULT) to the RETURNING type
+SELECT JSON_VALUE('{}', '$.a' RETURNING int[] DEFAULT '[1,2]'::jsonb ON EMPTY)
+
+statement error 42804 could not coerce ON EMPTY expression (DEFAULT) to the RETURNING type
+SELECT JSON_VALUE('{}', '$.a' RETURNING json DEFAULT '"abc"'::jsonb ON EMPTY)
+
+statement error 42804 could not coerce ON EMPTY expression (DEFAULT) to the RETURNING type
+SELECT JSON_VALUE('{}', '$.a' RETURNING varchar(3) DEFAULT '"abcdef"'::jsonb ON EMPTY)
+
+statement error 22001 value too long for type character varying(3)
+SELECT JSON_VALUE('{}', '$.a' RETURNING varchar(3) DEFAULT '"abcdef"'::jsonb ON EMPTY ERROR ON ERROR)
+
+statement error 42804 could not coerce ON EMPTY expression (DEFAULT) to the RETURNING type
+SELECT JSON_VALUE('{}', '$.a' RETURNING jposint DEFAULT '-5'::jsonb ON EMPTY)
+
+statement error 23514 value for domain jposint violates check constraint "jposint_check"
+SELECT JSON_VALUE('{}', '$.a' RETURNING jposint DEFAULT '-5'::jsonb ON EMPTY ERROR ON ERROR)
+
+statement error 42804 could not coerce ON EMPTY expression (DEFAULT) to the RETURNING type
+SELECT JSON_VALUE('{}', '$.a' RETURNING jword DEFAULT '"bad"'::jsonb ON EMPTY)
+
+statement error 23502 domain jnn does not allow null values
+SELECT JSON_VALUE('{}', '$.a' RETURNING jnn DEFAULT NULL::jsonb ON EMPTY ERROR ON ERROR)
+
+statement error 42804 could not coerce ON EMPTY expression (DEFAULT) to the RETURNING type
+SELECT JSON_VALUE('{}', '$.a' RETURNING jdoc DEFAULT '"s"'::jsonb ON EMPTY)
+
+# A domain over jsonb is cast like any other type.
+query
+SELECT JSON_VALUE('{}', '$.a' RETURNING text DEFAULT '"s"'::jdoc ON EMPTY), JSON_VALUE('{}', '$.a' RETURNING jsonb DEFAULT '"s"'::jdoc ON EMPTY)
+----
+json_value:text | json_value:jsonb
+"s" | "s"
+
+statement error 42846 cannot cast behavior expression of type jdoc to integer[]
+SELECT JSON_VALUE('{}', '$.a' RETURNING int[] DEFAULT '[3]'::jdoc ON EMPTY)
+
+# It is read only when it is needed.
+query
+SELECT JSON_VALUE(v, '$.a' RETURNING int DEFAULT '"x"'::jsonb ON EMPTY) FROM (VALUES (jsonb '{"a": 1}'), ('{"a": "y"}')) t(v)
+----
+json_value:int4
+1
+NULL
+
+# JSON_QUERY keeps the quotes of a string, unless it omits those of the item.
+statement ok
+CREATE TYPE jcomp AS (x int, y text)
+
+query
+SELECT JSON_QUERY('{}', '$.a' RETURNING text DEFAULT '"abc"'::jsonb ON EMPTY), JSON_QUERY('{}', '$.a' RETURNING text OMIT QUOTES DEFAULT '"abc"'::jsonb ON EMPTY), JSON_QUERY('{}', '$.a' RETURNING int[] DEFAULT '["1", null]'::jsonb ON EMPTY), JSON_QUERY('{}', '$.a' RETURNING jcomp DEFAULT '{"x": 1, "y": "q"}'::jsonb ON EMPTY), JSON_QUERY('{}', '$.a' RETURNING date DEFAULT '"2020-01-02"'::jsonb ON EMPTY), JSON_QUERY('{}', '$.a' RETURNING json DEFAULT '"abc"'::jsonb ON EMPTY), JSON_QUERY('{}', '$.a' RETURNING jdoc OMIT QUOTES DEFAULT '"[2]"'::jsonb ON EMPTY), JSON_QUERY('{}', '$.a' RETURNING jword DEFAULT '"bad"'::jsonb ON EMPTY)
+----
+json_query:text | json_query:text | json_query:_int4 | json_query:jcomp | json_query:date | json_query:json | json_query:jsonb | json_query:text
+"abc" | abc | {1,NULL} | (1,q) | 2020-01-02 | "abc" | [2] | "bad"
+
+statement error 22P02 invalid input syntax for type integer: ""5""
+SELECT JSON_QUERY('{}', '$.a' RETURNING int DEFAULT '"5"'::jsonb ON EMPTY ERROR ON ERROR)
+
+statement error 22P02 expected JSON array
+SELECT JSON_QUERY('{}', '$.a' RETURNING int[] DEFAULT '"{1,2}"'::jsonb ON EMPTY ERROR ON ERROR)
+
+statement error 22023 cannot call populate_composite on an array
+SELECT JSON_QUERY('{}', '$.a' RETURNING jcomp DEFAULT '[1]'::jsonb ON EMPTY ERROR ON ERROR)
+
+statement error 22023 cannot call populate_composite on a scalar
+SELECT JSON_QUERY('{}', '$.a' RETURNING jcomp DEFAULT '1'::jsonb ON EMPTY ERROR ON ERROR)
+
+statement error 42804 could not coerce ON EMPTY expression (DEFAULT) to the RETURNING type
+SELECT JSON_QUERY('{}', '$.a' RETURNING varchar(3) DEFAULT '"abc"'::jsonb ON EMPTY)
+
+# It reads its item the same way.
+query
+SELECT JSON_QUERY('[1, 2]', '$' RETURNING int[]), JSON_QUERY('"{1,2}"', '$' RETURNING int[]), JSON_QUERY('"{1,2}"', '$' RETURNING int[] OMIT QUOTES), JSON_QUERY('{"x": 1}', '$' RETURNING jcomp), JSON_QUERY('1.5', '$' RETURNING int), JSON_QUERY('"ab"', '$' RETURNING bytea), JSON_QUERY('"1 day 02:00"', '$' RETURNING interval), JSON_QUERY('"int4"', '$' RETURNING regtype), JSON_QUERY('"1.2.3.4"', '$' RETURNING inet), JSON_QUERY('null', '$' RETURNING jsonb)
+----
+json_query:_int4 | json_query:_int4 | json_query:_int4 | json_query:jcomp | json_query:int4 | json_query:bytea | json_query:interval | json_query:regtype | json_query:inet | json_query:jsonb
+{1,2} | NULL | {1,2} | (1,) | NULL | \x22616222 | 1 day 02:00:00 | integer | NULL | null
+
+# A boolean DEFAULT is read as the JSON `false`, whatever it is; to an integer it is cast.
+query
+SELECT JSON_VALUE('{}', '$.a' RETURNING text DEFAULT true ON EMPTY), JSON_VALUE('{}', '$.a' RETURNING varchar(5) DEFAULT 1 = 1 ON EMPTY), JSON_VALUE('{}', '$.a' RETURNING text DEFAULT NULL::bool ON EMPTY), JSON_VALUE('{}', '$.a' RETURNING jsonb DEFAULT true ON EMPTY), JSON_QUERY('{}', '$.a' DEFAULT true ON EMPTY), JSON_VALUE('{}', '$.a' RETURNING int DEFAULT true ON EMPTY), JSON_VALUE('{}', '$.a' RETURNING jposint DEFAULT true ON EMPTY), JSON_VALUE('{}', '$.a' RETURNING bool DEFAULT true ON EMPTY), JSON_VALUE('{"a": 1}', '$.a' RETURNING date DEFAULT true ON EMPTY)
+----
+json_value:text | json_value:varchar | json_value:text | json_value:jsonb | json_query:jsonb | json_value:int4 | json_value:int4 | json_value:bool | json_value:date
+false | false | false | false | false | 1 | 1 | t | NULL
+
+statement error 42804 could not coerce ON EMPTY expression (DEFAULT) to the RETURNING type
+SELECT JSON_VALUE('{}', '$.a' RETURNING bigint DEFAULT true ON EMPTY)
+
+statement error 22P02 invalid input syntax for type integer: "false"
+SELECT JSON_VALUE('{}', '$.a' RETURNING int DEFAULT NULL::bool ON EMPTY ERROR ON ERROR)
+
+# Other types are cast as a JSON_TABLE column's.
+statement error 22001 value too long for type character varying(3)
+SELECT JSON_VALUE('{"a": 1}', '$.a' RETURNING varchar(3) DEFAULT 'abcdef' ON EMPTY)
+
+statement error 42846 cannot cast behavior expression of type integer to bit
+SELECT JSON_VALUE('{}', '$.a' RETURNING bit(3) DEFAULT 5 ON EMPTY)
+
+statement error 42846 cannot cast behavior expression of type integer to jsonb
+SELECT JSON_QUERY('{}', '$.a' DEFAULT 5 ON EMPTY)
+
+# In a JSON_TABLE, a column of an array or a composite type is read as with FORMAT JSON.
+query
+SELECT * FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a text DEFAULT '"abc"'::jsonb ON EMPTY, b int[] DEFAULT '[1,2]'::jsonb ON EMPTY, c jsonb DEFAULT '"abc"'::jsonb ON EMPTY, d json DEFAULT '"abc"'::jsonb ON EMPTY, e text FORMAT JSON DEFAULT '"abc"'::jsonb ON EMPTY, f text FORMAT JSON OMIT QUOTES DEFAULT '"abc"'::jsonb ON EMPTY, g text DEFAULT true ON EMPTY, h jcomp DEFAULT '{"x": 4}'::jsonb ON EMPTY))
+----
+a:text | b:_int4 | c:jsonb | d:json | e:text | f:text | g:text | h:jcomp
+abc | {1,2} | "abc" | "abc" | "abc" | abc | false | (4,)
+
+query
+SELECT * FROM JSON_TABLE('[{"a": [1, 2], "b": {"x": 4}, "c": "{7}"}]', '$[*]' COLUMNS (a int[] DEFAULT '"x"'::jsonb ON EMPTY, b jcomp, c int[]))
+----
+a:_int4 | b:jcomp | c:_int4
+{1,2} | (4,) | NULL
+
+statement error 22P02 expected JSON array
+SELECT * FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a int[] DEFAULT '"x"'::jsonb ON EMPTY ERROR ON ERROR))
+
+statement error 42804 could not coerce ON EMPTY expression (DEFAULT) to the RETURNING type
+SELECT * FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a varchar(3) DEFAULT '"abcdef"'::jsonb ON EMPTY) ERROR ON ERROR)
+
+statement ok
+CREATE VIEW jbdefv AS SELECT JSON_VALUE('{}', '$.a' RETURNING text DEFAULT '"x"'::jsonb ON EMPTY) AS a, JSON_QUERY('{}', '$.a' RETURNING int[] DEFAULT '[1]'::jsonb ON EMPTY) AS b
+
+query
+SELECT a, b FROM jbdefv
+----
+a:text | b:_int4
+x | {1}
+
+# A JSON_TABLE column of a domain over jsonb is read as with FORMAT JSON too: a string keeps its quotes.
+query
+SELECT * FROM JSON_TABLE('[{}, {"a": "t", "b": "t"}, {"a": {"k": 1}, "b": [2]}, {"a": 1}]', '$[*]' COLUMNS (a jdoc DEFAULT '"s"'::jsonb ON EMPTY, b jdoc))
+----
+a:jsonb | b:jsonb
+"s" | NULL
+"t" | "t"
+{"k": 1} | [2]
+NULL | NULL
+
+statement ok
+CREATE DOMAIN jtext AS json
+
+query
+SELECT * FROM JSON_TABLE('[{}, {"a": "t"}, {"a": [1]}]', '$[*]' COLUMNS (a jtext DEFAULT '"s"'::jsonb ON EMPTY))
+----
+a:json
+"s"
+"t"
+[1]
+
+# The domains inside an array or a composite value are checked, a NULL and an attribute the JSON lacks too.
+statement ok
+CREATE TYPE jparts AS (p jposint, t text)
+
+statement ok
+CREATE TYPE jneeds AS (n jnn, t text)
+
+query
+SELECT JSON_QUERY('[-5]', '$' RETURNING jposint[]), JSON_QUERY('[5, null]', '$' RETURNING jposint[]), JSON_QUERY('[1, null]', '$' RETURNING jnn[]), JSON_QUERY('{"p": -1}', '$' RETURNING jparts), JSON_QUERY('{"p": 1}', '$' RETURNING jparts), JSON_QUERY('{"t": "a"}', '$' RETURNING jneeds), JSON_QUERY('{"n": 1}', '$' RETURNING jneeds), JSON_QUERY('[{"p": 1}, {"p": -1}]', '$' RETURNING jparts[]), JSON_QUERY('"{-5}"', '$' RETURNING jposint[] OMIT QUOTES), JSON_VALUE('"{5,-5}"', '$' RETURNING jposint[]), JSON_VALUE('"{5,6}"', '$' RETURNING jposint[])
+----
+json_query:_jposint | json_query:_jposint | json_query:_jnn | json_query:jparts | json_query:jparts | json_query:jneeds | json_query:jneeds | json_query:_jparts | json_query:_jposint | json_value:_jposint | json_value:_jposint
+NULL | {5,NULL} | NULL | NULL | (1,) | NULL | (1,) | NULL | NULL | NULL | {5,6}
+
+statement error 23514 value for domain jposint violates check constraint "jposint_check"
+SELECT JSON_QUERY('[5, -5]', '$' RETURNING jposint[] ERROR ON ERROR)
+
+statement error 23502 domain jnn does not allow null values
+SELECT JSON_QUERY('{"t": "a"}', '$' RETURNING jneeds ERROR ON ERROR)
+
+statement error 42804 could not coerce ON EMPTY expression (DEFAULT) to the RETURNING type
+SELECT JSON_QUERY('{}', '$.a' RETURNING jposint[] DEFAULT '[-5]'::jsonb ON EMPTY)
+
+statement error 23514 value for domain jposint violates check constraint "jposint_check"
+SELECT JSON_QUERY('{}', '$.a' RETURNING jparts DEFAULT '{"p": -5}'::jsonb ON EMPTY ERROR ON ERROR)
+
+statement error 22012 division by zero
+SELECT JSON_QUERY('[0]', '$' RETURNING jinv[])
+
+query
+SELECT * FROM JSON_TABLE('[{"a": [1], "b": {"p": 1}}, {"a": [-1], "b": {"p": -1}}]', '$[*]' COLUMNS (a jposint[], b jparts))
+----
+a:_jposint | b:jparts
+{1} | (1,)
+NULL | NULL
+
+# A domain over an array has a modifier of its own, and may have constraints.
+statement ok
+CREATE DOMAIN jshort AS varchar(3)[]
+
+statement ok
+CREATE DOMAIN jtenths AS numeric(4,1)[]
+
+statement ok
+CREATE DOMAIN jtenths2 AS jtenths CHECK (VALUE[1] > 1)
+
+query
+SELECT JSON_QUERY('["abcdef"]', '$' RETURNING jshort), JSON_QUERY('["abc"]', '$' RETURNING jshort), JSON_QUERY('[1.26, null]', '$' RETURNING jtenths), JSON_QUERY('[1.26]', '$' RETURNING jtenths2), JSON_QUERY('[1.04]', '$' RETURNING jtenths2), JSON_QUERY('{}', '$.a' RETURNING jtenths DEFAULT '[2.34]'::jsonb ON EMPTY)
+----
+json_query:_varchar | json_query:_varchar | json_query:_numeric | json_query:_numeric | json_query:_numeric | json_query:_numeric
+NULL | {abc} | {1.3,NULL} | {1.3} | NULL | {2.3}
+
+statement error 22001 value too long for type character varying(3)
+SELECT JSON_QUERY('["abcdef"]', '$' RETURNING jshort ERROR ON ERROR)
+
+# A DEFAULT is a constant, a function call or an operator, by the node that analysis gives: a conversion is as its
+# argument is, unless it calls a function.
+statement ok
+CREATE TABLE jdeft (x int, s text)
+
+statement ok
+INSERT INTO jdeft VALUES (1, 'a')
+
+statement ok
+CREATE DOMAIN jshortv AS varchar(3)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT COALESCE(1, 2) ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT COALESCE(1, 2)::text ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT COALESCE(1, 2)::text::bigint ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT COALESCE(1, 2)::jposint ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT COALESCE('a', 'b')::varchar ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT COALESCE('a'::varchar(3), 'b'::varchar(3))::varchar(3) ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT COALESCE('a', 'b') COLLATE "C" ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT COALESCE(ARRAY[1], ARRAY[2])::text[] ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT GREATEST(1, 2) ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT NULLIF(1, 2) ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT CASE WHEN true THEN 1 END ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT (SELECT 5) ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT EXISTS (SELECT 1) ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT ARRAY[1, 2] ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT ARRAY[1, 2]::bigint[] ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT ARRAY[]::int[] ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT ('{1,2}'::int[])[1] ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT ROW(1, 2) ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT ('(1,a)'::jparts).p ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT NOT true ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT true AND false ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT 1 IS NULL ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT true IS TRUE ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT 1 IS DISTINCT FROM 2 ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT 1 BETWEEN 0 AND 2 ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT 1 IN (1, 2) ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT (1, 2) = (1, 2) ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT 1 = ANY ('{1}'::int[]) ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT CURRENT_DATE ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT CURRENT_USER ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT CURRENT_SCHEMA ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT JSON_OBJECT('a': 1) ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT JSON_SCALAR(1) ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT '1' IS JSON ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT JSON_VALUE('1', '$') ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT count(*) ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT row_number() OVER () ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT x ON EMPTY) FROM jdeft
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT s ON EMPTY) FROM jdeft
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT jdeft ON EMPTY) FROM jdeft
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{}', '$.a' DEFAULT (SELECT x) ON EMPTY) FROM jdeft
+
+# The columns of its own query are refused also below; what only a subquery reads is not found.
+statement error 42804 DEFAULT expression must not contain column references
+SELECT JSON_VALUE('{}', '$.a' DEFAULT x + 1 ON EMPTY) FROM jdeft
+
+statement error 42804 DEFAULT expression must not contain column references
+SELECT JSON_VALUE('{}', '$.a' DEFAULT s || 'a' ON EMPTY) FROM jdeft
+
+statement error 42804 DEFAULT expression must not contain column references
+SELECT JSON_VALUE('{}', '$.a' DEFAULT max(x) + 1 ON EMPTY) FROM jdeft
+
+statement error 42804 DEFAULT expression must not return a set
+SELECT JSON_VALUE('{}', '$.a' DEFAULT generate_series(1, 2) ON EMPTY)
+
+query
+SELECT JSON_VALUE('{}', '$.a' DEFAULT 1 + (SELECT x) ON EMPTY), (SELECT JSON_VALUE('{}', '$.a' DEFAULT x + 1 ON EMPTY)) FROM jdeft
+----
+json_value:text | json_value:text
+2 | 2
+
+# It is refused also when no row needs it.
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_VALUE('{"a": 1}', '$.a' DEFAULT 7 ON EMPTY DEFAULT x ON ERROR) FROM jdeft
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT JSON_QUERY('{}', '$.a' DEFAULT COALESCE('1'::jsonb, '2') ON EMPTY)
+
+statement error 42804 DEFAULT expression must not contain column references
+SELECT JSON_QUERY('{}', '$.a' DEFAULT to_jsonb(x) ON ERROR) FROM jdeft
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT a FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a text DEFAULT COALESCE(1, 2) ON EMPTY)) j
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT a FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a text DEFAULT COALESCE(1, 2)::text ON EMPTY)) j
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT a FROM jdeft, JSON_TABLE('[{}]', '$[*]' COLUMNS (a text DEFAULT x ON EMPTY)) j
+
+statement error 42804 DEFAULT expression must not contain column references
+SELECT a FROM jdeft, JSON_TABLE('[{}]', '$[*]' COLUMNS (a text DEFAULT x + 1 ON EMPTY)) j
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT a FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a text DEFAULT (SELECT 5) ON EMPTY)) j
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+SELECT * FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (z int, NESTED PATH '$.b' COLUMNS (a int DEFAULT 1 ON EMPTY DEFAULT COALESCE(1, 2) ON ERROR)))
+
+query
+SELECT a FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a text DEFAULT COALESCE(1, 2)::bigint ON EMPTY)) j
+----
+a:text
+1
+
+query
+SELECT (SELECT a FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (a int DEFAULT x + 1 ON EMPTY)) j) FROM jdeft
+----
+a:int4
+2
+
+# A conversion that calls a function is a call.
+query
+SELECT JSON_VALUE('{}', '$.a' DEFAULT COALESCE(1, 2)::bigint ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT COALESCE(1, 2)::bigint::text ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT COALESCE(1, 2)::bigint::jposint ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT COALESCE('a', 'b')::varchar(3) ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT COALESCE('a', 'b')::jshortv ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT COALESCE('a'::varchar(3), 'b'::varchar(3))::varchar(2) ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT COALESCE(1.5, 2)::numeric(5,2) ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT COALESCE(ARRAY[1], ARRAY[2])::bigint[] ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT COALESCE(ARRAY['a'], ARRAY['b'])::varchar(3)[] ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT CASE WHEN true THEN 1 END::bigint ON EMPTY)
+----
+json_value:text | json_value:text | json_value:text | json_value:text | json_value:text | json_value:text | json_value:text | json_value:text | json_value:text | json_value:text
+1 | 1 | 1 | a | a | a | 1.50 | {1} | {a} | 1
+
+query
+SELECT JSON_VALUE('{}', '$.a' DEFAULT - (-5) ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT interval '1 day' ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT '5'::jposint ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT '(1,a)'::jparts ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT 1 IN (1) ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT 1 NOT IN (1) ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT ROW(1) = ROW(1) ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT 1 = (SELECT 1) ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT 'a' NOT LIKE 'b' ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT substring('abc' FROM 1 FOR 2) ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT json_build_object('a', 1) ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT 1 + (SELECT 5) ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT count(*) + 1 ON EMPTY)
+----
+json_value:text | json_value:text | json_value:text | json_value:text | json_value:text | json_value:text | json_value:text | json_value:text | json_value:text | json_value:text | json_value:text | json_value:text | json_value:text
+5 | 1 day | 5 | (1,a) | false | false | false | false | false | ab | {"a" : 1} | 6 | 2
+
+# VALUE is no column, but no constant either.
+statement ok
+CREATE DOMAIN jvalue AS int CHECK (JSON_VALUE('{}', '$.a' RETURNING int DEFAULT VALUE + 1 ON EMPTY) > 3)
+
+query
+SELECT 5::jvalue
+----
+jvalue:int4
+5
+
+statement error 23514 value for domain jvalue violates check constraint "jvalue_check"
+SELECT 1::jvalue
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+CREATE DOMAIN jvalue2 AS int CHECK (JSON_VALUE('{}', '$.a' RETURNING int DEFAULT VALUE ON EMPTY) > 3)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+CREATE VIEW jrefusedv AS SELECT JSON_VALUE('{}', '$.a' DEFAULT x ON EMPTY) FROM jdeft
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+PREPARE jparam(int) AS SELECT JSON_VALUE('{}', '$.a' DEFAULT $1 ON EMPTY)
+
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+PREPARE jparam(int) AS SELECT JSON_VALUE('{}', '$.a' DEFAULT $1::text ON EMPTY)
+
+statement ok
+PREPARE jparam(int) AS SELECT JSON_VALUE('{}', '$.a' DEFAULT $1 + 1 ON EMPTY), JSON_VALUE('{}', '$.a' DEFAULT $1::bigint ON EMPTY)
+
+query
+EXECUTE jparam(4)
+----
+json_value:text | json_value:text
+5 | 4
+
+# A PL/pgSQL variable is a parameter.
+statement error 42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+DO $$ DECLARE v int := 3; BEGIN PERFORM JSON_VALUE('{}', '$.a' DEFAULT v ON EMPTY); END $$
+
+statement ok
+DO $$ DECLARE v int := 3; BEGIN PERFORM JSON_VALUE('{}', '$.a' DEFAULT v + 1 ON EMPTY); END $$

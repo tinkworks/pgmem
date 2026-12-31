@@ -105,7 +105,7 @@ impl Node {
 /// Whether `text || value` for a value of type `ty` is immutable: the cast to text is. `textanycat` is
 /// stable and strict, so it is planned as its body only if the function of a user's cast is strict too.
 fn concatenates_immutably(catalog: &Catalog, ty: &Type) -> bool {
-    let function = catalog.find_cast(&ty.base(), &Type::Text).and_then(|c| c.function).and_then(|f| catalog.function_by_oid(f));
+    let function = catalog.cast_in_effect(&ty.base(), &Type::Text).and_then(|c| c.function).and_then(|f| catalog.function_by_oid(f));
     function.is_none_or(|f| f.strict) && cast_immutable_in(catalog, ty, &Type::Text)
 }
 

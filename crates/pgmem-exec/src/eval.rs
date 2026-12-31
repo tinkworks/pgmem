@@ -70,6 +70,8 @@ pub struct Moves {
     pub horizon: pgmem_storage::RowId,
     /// The partitioned table the UPDATE names: moved rows are routed from it.
     pub root: Arc<TableDef>,
+    /// The view of that table it names instead, whose CHECK OPTION the moved rows must satisfy.
+    pub view: Option<pgmem_ir::ObjectName>,
     /// Whose policies check the moved rows (None: nobody's).
     pub rls: Option<crate::rls::RlsUser>,
     /// The name RETURNING knows it by.
@@ -163,6 +165,7 @@ pub fn check_constant_errors(expr: &Expr, ctx: &EvalCtx) -> SqlResult<()> {
         let mut ok = true;
         e.walk(&mut |node| match node {
             Expr::Col(_)
+            | Expr::Element
             | Expr::Outer { .. }
             | Expr::Param(_)
             | Expr::Subquery { .. }
@@ -388,7 +391,9 @@ pub fn eval(expr: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
             let items = match arr.unbounded() {
                 Value::Null => return Ok(Value::Null),
                 // Every element counts, whatever the dimensions.
-                Value::Array(items) => pgmem_types::binary::array_flatten(&items).into_iter().cloned().collect::<Vec<_>>(),
+                Value::Array(items) => {
+                    pgmem_types::binary::array_flatten(&items).into_iter().cloned().map(Value::into_item).collect::<Vec<_>>()
+                }
                 other => return Err(SqlError::internal(format!("ANY/ALL over non-array {}", other.kind()))),
             };
             quantified(&l, items.into_iter(), cmp, *all, ctx)?
@@ -433,7 +438,7 @@ pub fn eval(expr: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
                         ));
                     }
                 },
-                SubqueryKind::Array => Value::Array(rows.iter().map(|r| r.first().cloned().unwrap_or(Value::Null)).collect()),
+                SubqueryKind::Array { stacked } => array_subquery(&rows, *stacked)?,
                 SubqueryKind::Quantified { probe, cmp, all } => {
                     let p = eval(probe, row, ctx)?;
                     quantified(&p, rows.iter().map(|r| r.first().cloned().unwrap_or(Value::Null)), cmp, *all, ctx)?
@@ -443,27 +448,9 @@ pub fn eval(expr: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
         Expr::SrfCall { .. } => {
             return Err(SqlError::feature_not_supported("set-returning function called in a context that cannot accept a set"));
         }
-        Expr::Array(items) => {
+        Expr::Array { items, stacked } => {
             let vals = items.iter().map(|e| eval(e, row, ctx)).collect::<SqlResult<Vec<_>>>()?;
-            // Sub-arrays become an inner dimension; they must all have the same shape.
-            if vals.iter().any(|v| matches!(v, Value::Array(_))) {
-                let shape = |v: &Value| match v {
-                    Value::Array(a) => Some(pgmem_types::binary::array_dims(a)),
-                    _ => None,
-                };
-                let first = shape(&vals[0]);
-                if first.is_none() || vals.iter().any(|v| shape(v) != first) {
-                    return Err(SqlError::new(
-                        code::ARRAY_SUBSCRIPT_ERROR,
-                        "multidimensional arrays must have array expressions with matching dimensions",
-                    ));
-                }
-                // ARRAY[ARRAY[]::int[], ...] is empty.
-                if first.as_deref() == Some(&[0][..]) {
-                    return Ok(Value::Array(Vec::new()));
-                }
-            }
-            Value::Array(vals)
+            if *stacked { stack_arrays(vals)? } else { Value::Array(vals) }
         }
         Expr::Subscript { expr, subs, slice } => {
             let arr = eval(expr, row, ctx)?;
@@ -509,6 +496,9 @@ pub fn eval(expr: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
             check_domain(d, &v, ctx)?;
             v
         }
+        Expr::ArrayCoerce(a) => convert_elements(a, eval(&a.expr, row, ctx)?, ctx)?,
+        // `convert_elements` passes the element as the row.
+        Expr::Element => row.first().cloned().ok_or_else(|| SqlError::internal("array element outside a conversion"))?,
         Expr::JsonDefaults { call, defaults } => {
             let Expr::Call { func, args } = &**call else { return Err(SqlError::internal("DEFAULT without an SQL/JSON call")) };
             let args = args.iter().map(|a| Ok(eval(a, row, ctx)?.unbounded())).collect::<SqlResult<Vec<_>>>()?;
@@ -518,12 +508,54 @@ pub fn eval(expr: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
     })
 }
 
+/// `ARRAY[...]` of arrays, which become its inner dimensions (`ExecEvalArrayExpr`): all of one shape
+/// (lengths and lower bounds), or all NULL or empty, which makes the empty array.
+pub(crate) fn stack_arrays(vals: Vec<Value>) -> SqlResult<Value> {
+    let empty = |v: &Value| match v {
+        Value::Null => true,
+        Value::Array(a) | Value::BoundedArray(_, a) => a.is_empty(),
+        _ => false,
+    };
+    let empties = vals.iter().filter(|v| empty(v)).count();
+    if empties == vals.len() {
+        return Ok(Value::Array(Vec::new()));
+    }
+    let first = crate::agg::shape(&vals[0]);
+    if empties > 0 || vals.iter().any(|v| crate::agg::shape(v) != first) {
+        return Err(SqlError::new(
+            code::ARRAY_SUBSCRIPT_ERROR,
+            "multidimensional arrays must have array expressions with matching dimensions",
+        ));
+    }
+    Ok(crate::agg::array_of_items(vals))
+}
+
+/// `ARRAY(SELECT ...)`: the first column of each row, or the arrays it holds stacked into one more dimension.
+fn array_subquery(rows: &[Vec<Value>], stacked: bool) -> SqlResult<Value> {
+    let mut items = Vec::with_capacity(rows.len());
+    for r in rows {
+        let v = r.first().cloned().unwrap_or(Value::Null);
+        if stacked {
+            crate::agg::check_stackable(&items, &v)?;
+        }
+        items.push(if stacked { v } else { v.into_element() });
+    }
+    Ok(crate::agg::array_of_items(items))
+}
+
 /// Functions that see arrays' lower bounds (the rest see bounded arrays as plain ones).
 const BOUND_AWARE: &[&str] = &[
+    crate::funcs::array::ELEMENT,
     "__pgmem_collation_key",
+    "array_append",
     "array_dims",
     "array_eq",
+    "array_fill",
     "array_lower",
+    "array_position",
+    "array_positions",
+    "array_prepend",
+    "array_remove",
     "array_replace",
     "array_upper",
     "greatest",
@@ -606,7 +638,7 @@ fn array_element(items: &[Value], subs: &[(Option<i64>, Option<i64>, bool)]) -> 
         let Some(i) = *i else { return Value::Null };
         let Some(item) = usize::try_from(i - 1).ok().and_then(|i| cur.get(i)) else { return Value::Null };
         if k + 1 == subs.len() {
-            return if matches!(item, Value::Array(_)) { Value::Null } else { item.clone() };
+            return if matches!(item, Value::Array(_)) { Value::Null } else { item.clone().into_item() };
         }
         match item {
             Value::Array(inner) => cur = inner,
@@ -641,6 +673,24 @@ fn array_slice(items: &[Value], subs: &[(Option<i64>, Option<i64>, bool)]) -> Va
         Some(out)
     }
     Value::Array(go(items, subs).unwrap_or_default())
+}
+
+/// `ExecEvalArrayCoerce`: the array `v`, with its bounds, each element converted.
+fn convert_elements(a: &crate::plan::ArrayCoercion, v: Value, ctx: &EvalCtx) -> SqlResult<Value> {
+    let all = |items: Vec<Value>| {
+        let one = |item: Value| match item {
+            // An inner dimension.
+            Value::Array(_) => convert_elements(a, item, ctx),
+            item => eval(&a.element, &[item.into_item()], ctx).map(Value::into_element),
+        };
+        items.into_iter().map(one).collect::<SqlResult<Vec<_>>>()
+    };
+    Ok(match v {
+        Value::Null => Value::Null,
+        Value::Array(items) => Value::Array(all(items)?),
+        Value::BoundedArray(bounds, items) => Value::array_with_bounds(bounds, all(items)?),
+        other => return Err(SqlError::internal(format!("conversion of the elements of {}", other.kind()))),
+    })
 }
 
 /// Evaluates a predicate: true only for SQL TRUE.

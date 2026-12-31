@@ -364,7 +364,7 @@ struct Calls<'a> {
 impl Rewriter for Calls<'_> {
     fn apply<S: Stored>(&self, stored: &mut S, bind: impl Fn(&Binder, &S) -> SqlResult<()>) {
         let mut holds = false;
-        stored.leaves(&mut |leaf| holds |= matches!(leaf, Leaf::Function(name, _) if name.base() == self.function.name));
+        stored.leaves(&mut |leaf| holds |= matches!(leaf, Leaf::Function(name, ..) if name.base() == self.function.name));
         if !holds {
             return;
         }
@@ -373,7 +373,7 @@ impl Rewriter for Calls<'_> {
         let _ = b.deferring_conversions(|| bind(&b, stored));
         let names = b.function_names();
         stored.leaves(&mut |leaf| {
-            if let Leaf::Function(name, _) = leaf
+            if let Leaf::Function(name, ..) = leaf
                 && names.iter().any(|(n, oid)| *n == name.0 && *oid == self.function.oid)
             {
                 name.0 = vec![String::new()];

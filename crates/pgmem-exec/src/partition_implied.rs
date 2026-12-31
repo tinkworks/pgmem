@@ -77,7 +77,7 @@ impl Known {
         let value = |e: &Expr| constant(e, column, b, ctx);
         match e {
             Expr::IsNull { expr, negated: true } if is_column(expr) => self.not_null = true,
-            Expr::Binary { op, left, right } if is_column(left) => self.compared.extend(value(right).map(|v| (op.clone(), v))),
+            Expr::Binary { op, left, right } if is_column(left) => self.compared.extend(value(right).map(|v| (op.as_str().to_owned(), v))),
             Expr::Binary { op, left, right } if is_column(right) => {
                 let turned = match op.as_str() {
                     "<" => ">",

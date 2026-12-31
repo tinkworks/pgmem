@@ -6,10 +6,9 @@ use super::parse::{Block, Decl, Query, Raise, Stmt};
 use crate::functions::Exec;
 use crate::plan::Row;
 use crate::session::Notice;
-use pgmem_catalog::Catalog;
 use pgmem_ir as ir;
 use pgmem_parse::token_sql;
-use pgmem_types::context::{self, Context};
+use pgmem_types::context;
 use pgmem_types::usertype::Registry;
 use pgmem_types::{SqlError, SqlResult, Type, Value, code, usertype};
 use sqlparser::dialect::PostgreSqlDialect;
@@ -119,8 +118,8 @@ pub struct Interp<'x, 'b, 'a> {
     /// The transition tables a trigger function's statements may read.
     pub transitions: crate::transition::TransitionTables,
     vars: Vec<Var>,
-    /// The types of the catalog that the last conversion of a row read.
-    types: Option<(Catalog, Arc<Registry>)>,
+    /// The types that the last conversion of a row read.
+    types: Option<Arc<Registry>>,
     /// What the function returns, for RETURN QUERY (None in a trigger function or a DO block).
     pub returns: Option<&'x pgmem_catalog::FuncReturn>,
     /// The function returns a set (RETURN NEXT / RETURN QUERY accumulate here).
@@ -732,7 +731,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
         Ok((out, types, values))
     }
 
-    /// Runs one SQL statement (variables substituted).
+    /// Runs one SQL statement (variables substituted). Its errors point into `text`.
     fn run_sql(&mut self, text: &str) -> SqlResult<crate::session::QueryResult> {
         Ok(self.run_text(text, false)?.0)
     }
@@ -741,14 +740,19 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
     /// expression of the function.
     fn run_text(&mut self, text: &str, expression: bool) -> SqlResult<(crate::session::QueryResult, Vec<Type>)> {
         let (sql, types, values) = self.substitute(text)?;
-        let mut stmts = pgmem_parse::parse(&sql)?;
+        let r = self.run_substituted(&sql, expression, &types, &values).map_err(|e| pgmem_parse::locate_internal(text, &sql, 0, e))?;
+        Ok((r, types))
+    }
+
+    fn run_substituted(&mut self, sql: &str, expression: bool, types: &[Type], values: &[Value]) -> SqlResult<crate::session::QueryResult> {
+        let mut stmts = pgmem_parse::parse(sql)?;
         if stmts.len() != 1 {
             return Err(SqlError::syntax(format!("syntax error at or near \"{sql}\"")));
         }
         let stmt = stmts.remove(0);
-        let r = self.exec.plpgsql_statement(Rc::clone(&self.transitions), expression, &stmt, &types, &values)?;
+        let r = self.exec.plpgsql_statement(Rc::clone(&self.transitions), expression, &stmt, types, values)?;
         self.row_count = row_count(&r);
-        Ok((r, types))
+        Ok(r)
     }
 
     /// CALL: the procedure's output arguments are assigned to the variables passed for them.
@@ -785,7 +789,23 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
 
     /// Evaluates an expression: its value and type.
     fn eval_typed(&mut self, expr: &str) -> SqlResult<(Value, Type)> {
-        let (r, _) = self.run_text(&format!("SELECT {expr}"), true)?;
+        self.eval_after("", expr)
+    }
+
+    /// [`Self::eval_typed`]; `lead` is the source before the expression that Postgres shows with it
+    /// in errors (`x := `).
+    fn eval_after(&mut self, lead: &str, expr: &str) -> SqlResult<(Value, Type)> {
+        const SELECT: &str = "SELECT ";
+        let text = format!("{SELECT}{expr}");
+        let (r, _) = self.run_text(&text, true).map_err(|e| match e.internal_query() {
+            // The position is in the query made up here.
+            Some(q) if q.query == text => {
+                let before = |s: &str| u32::try_from(s.chars().count()).unwrap_or(0);
+                let position = q.position.saturating_sub(before(SELECT)).max(1).saturating_add(before(lead));
+                e.moved_to_statement(position).in_query(&format!("{lead}{expr}"), false)
+            }
+            _ => e,
+        })?;
         let ty = r.columns.first().map_or(Type::Unknown, |c| c.ty.clone());
         if r.columns.len() > 1 {
             return Err(SqlError::syntax(format!("query \"SELECT {expr}\" returned {} columns", r.columns.len())));
@@ -806,59 +826,84 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
         }
     }
 
-    /// Installs the types as the function's statements left them: the calling statement's context does
-    /// not have what they changed.
+    /// Installs the types as the function's statements left them. Those of the calling statement serve until
+    /// a statement changes them: a registry finds the tables once, and a trigger function runs for each row.
     fn enter_types(&mut self) -> SqlResult<context::Guard> {
+        let mut context = context::current();
         let known = &mut self.types;
-        let types = self.exec.with_txn(|txn| {
-            let catalog = txn.catalog();
-            if let Some((of, types)) = known
-                && of.has_types_of(catalog)
-            {
-                return Ok(Arc::clone(types));
+        self.exec.with_txn(|txn| {
+            let (catalog, uncommitted) = (txn.catalog(), txn.uncommitted_enum_values());
+            let is_current = |types: &Arc<Registry>| crate::usertypes::is_registry_of(types, catalog, uncommitted);
+            if !is_current(&context.types) {
+                let types = known.take().filter(is_current).unwrap_or_else(|| crate::usertypes::registry(catalog, uncommitted));
+                context.types = Arc::clone(known.insert(types));
             }
-            let types = crate::usertypes::registry(catalog, txn.uncommitted_enum_values());
-            *known = Some((catalog.clone(), Arc::clone(&types)));
-            Ok(types)
+            Ok(())
         })?;
-        Ok(context::enter(Context { types, ..context::current() }))
+        Ok(context::enter(context))
     }
 
-    /// The row type that variable `i` is declared with, as it is now, if it is; the variable gets its
-    /// fields. The caller has entered the types ([`Self::enter_types`]).
-    fn refresh_fields(&mut self, i: usize) -> SqlResult<Option<Arc<usertype::UserType>>> {
+    /// The row type that variable `i` is declared with, as it is now, if it is. The variable stays as it
+    /// is: its fields must keep describing the value it holds until it gets another. The caller has
+    /// entered the types ([`Self::enter_types`]).
+    fn declared_row_type(&mut self, i: usize) -> SqlResult<Option<Arc<usertype::UserType>>> {
         let (Some(declared), Some(oid)) = (self.vars[i].declared.clone(), self.vars[i].row_type) else { return Ok(None) };
         let ty = match usertype::lookup(oid) {
             Some(ty) => ty,
             // The function dropped the type: another may have its name.
             None => {
                 let now = self.exec.with_txn(|txn| match &declared {
-                    Declared::Table(name) => {
-                        Ok(Some(Type::Composite(crate::catalog_views::rowtype_oid_of(txn.catalog().lookup_table(name)?.oid))))
-                    }
+                    // PostgreSQL looks the name up as a type's too, so a composite type can take the table's place.
+                    Declared::Table(name) => crate::usertypes::lookup_type(txn.catalog(), name)?
+                        .map(Some)
+                        .ok_or_else(|| SqlError::new(code::UNDEFINED_OBJECT, format!("type \"{name}\" does not exist"))),
                     Declared::Type(name) => Ok(Some(crate::bind::resolve_cast_type(txn.catalog(), name)?.0)),
                     Declared::Column => Ok(None),
                 })?;
-                let ty = if let Some(Type::Composite(oid)) = now { usertype::lookup(oid) } else { None };
+                let ty = match now {
+                    Some(Type::Composite(oid)) => usertype::lookup(oid),
+                    // PostgreSQL takes a domain over a composite type, which is not supported here.
+                    Some(ty) if !ty.base().is_composite() => {
+                        return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("type {} is not composite", ty.name())));
+                    }
+                    _ => None,
+                };
                 ty.ok_or_else(|| SqlError::new(code::UNDEFINED_OBJECT, format!("type with OID {oid} does not exist")))?
             }
         };
+        Ok(Some(ty))
+    }
+
+    /// Gives variable `i` the fields of its row type as it is now ([`Self::declared_row_type`]). Only for
+    /// a variable that holds no row.
+    fn refresh_fields(&mut self, i: usize) -> SqlResult<()> {
+        if let Some(ty) = self.declared_row_type(i)? {
+            self.set_fields(i, &ty);
+        }
+        Ok(())
+    }
+
+    fn set_fields(&mut self, i: usize, ty: &usertype::UserType) {
         let v = &mut self.vars[i];
         v.row_type = Some(ty.oid);
         let same = |fields: &Vec<(String, Type)>| fields.iter().map(|(n, t)| (n, t)).eq(ty.fields().iter().map(|f| (&f.name, &f.ty)));
         if !v.fields.as_ref().is_some_and(same) {
             v.fields = Some(ty.fields().iter().map(|f| (f.name.clone(), f.ty.clone())).collect());
         }
-        Ok(Some(ty))
     }
 
     /// Stores a row in variable `i` if it is declared with a row type (`exec_move_row_from_fields`): by
     /// position, each value cast to its field's type, NULL for a missing one, and without the extra ones.
-    /// The caller has entered the types.
+    /// A failed cast leaves the value as it was. The caller has entered the types.
     fn store_converted(&mut self, i: usize, row: Row) -> SqlResult<()> {
-        let Some(ty) = self.refresh_fields(i)? else { return Ok(()) };
+        let Some(ty) = self.declared_row_type(i)? else { return Ok(()) };
+        // Without a row there is no value to misread, and a field read after a failure is of the type as it is now.
+        if self.vars[i].row_values().is_none() {
+            self.set_fields(i, &ty);
+        }
         let values = row.into_iter().chain(std::iter::repeat(Value::Null));
         let row = ty.fields().iter().zip(values).map(|(f, v)| assignment_cast(v, &f.ty, f.typmod, None)).collect::<SqlResult<_>>()?;
+        self.set_fields(i, &ty);
         self.vars[i].value = Value::Record(usertype::RECORD_OID, row);
         Ok(())
     }
@@ -942,7 +987,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
             Value::Record(_, row) => row,
             // `r := '(1,x)'`.
             value => {
-                let Some(ty) = self.refresh_fields(i)? else { return Ok(()) };
+                let Some(ty) = self.declared_row_type(i)? else { return Ok(()) };
                 match assignment_cast(value, &ty.as_type(), -1, expr)? {
                     Value::Record(_, row) => row,
                     _ => return Err(SqlError::datatype_mismatch("cannot assign non-composite value to a record variable".to_owned())),
@@ -1039,7 +1084,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
             let _types = self.enter_types()?;
             match default {
                 Value::Record(_, row) => self.store_converted(i, row)?,
-                Value::Null => drop(self.refresh_fields(i)?),
+                Value::Null => self.refresh_fields(i)?,
                 _ => return Err(SqlError::datatype_mismatch("cannot assign non-composite value to a record variable".to_owned())),
             }
         }
@@ -1167,8 +1212,8 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
     fn run_stmt(&mut self, s: &Stmt) -> SqlResult<Flow> {
         match s {
             Stmt::Null => {}
-            Stmt::Assign { target, expr } => {
-                let v = self.eval(expr)?;
+            Stmt::Assign { target, lead, expr } => {
+                let v = self.eval_after(lead, expr)?.0;
                 self.assign_from(target, v, Some(expr))?;
             }
             Stmt::If { branches, otherwise } => {
@@ -1261,7 +1306,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
                 let arr = self.eval(array)?;
                 let items = match arr {
                     Value::Array(items) | Value::BoundedArray(_, items) => {
-                        pgmem_types::binary::array_flatten(&items).into_iter().cloned().collect::<Vec<_>>()
+                        pgmem_types::binary::array_flatten(&items).into_iter().cloned().map(Value::into_item).collect::<Vec<_>>()
                     }
                     Value::Null => return Err(SqlError::new(code::NULL_VALUE_NOT_ALLOWED, "FOREACH expression must not be null")),
                     _ => return Err(SqlError::datatype_mismatch("FOREACH expression must yield an array, not type".to_owned())),
@@ -1314,7 +1359,10 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
                     }
                     Some(e) => match self.eval(e)? {
                         Value::Record(_, vals) => vals,
-                        v => vec![v],
+                        v => match self.returns {
+                            Some(pgmem_catalog::FuncReturn::SetOf(ty)) => vec![returned_value(v, ty)?],
+                            _ => vec![v],
+                        },
                     },
                     // OUT parameters form the row.
                     None => self.vars.iter().filter(|v| v.name.starts_with("out:")).map(|v| v.value.clone()).collect(),
@@ -1476,11 +1524,14 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
             types.push(t);
             values.push(v);
         }
-        let mut stmts = pgmem_parse::parse(text)?;
+        let mut stmts = pgmem_parse::parse(text).map_err(|e| e.in_query(text, false))?;
         if stmts.len() != 1 {
             return Err(SqlError::syntax("cannot insert multiple commands into a prepared statement"));
         }
-        let r = self.exec.plpgsql_statement(Rc::clone(&self.transitions), false, &stmts.remove(0), &types, &values)?;
+        let r = self
+            .exec
+            .plpgsql_statement(Rc::clone(&self.transitions), false, &stmts.remove(0), &types, &values)
+            .map_err(|e| pgmem_parse::locate_internal(text, text, 0, e))?;
         self.row_count = row_count(&r);
         Ok(r)
     }
@@ -1610,10 +1661,50 @@ fn assignment_cast(value: Value, ty: &Type, typmod: i32, expr: Option<&str>) -> 
         },
         (value, _) => value,
     };
+    let through_text = |value: &Value| crate::cast::cast_value_ctx(Value::Text(display(value)?), ty, typmod, false);
+    // Without a cast it may use, PL/pgSQL converts the text of the value (`get_cast_hashentry`).
+    if explicit_only(&value, ty) {
+        return through_text(&value);
+    }
     match crate::cast::cast_value_ctx(value.clone(), ty, typmod, false) {
-        // Without a cast between the types, PL/pgSQL converts the text of the value (`get_cast_hashentry`).
-        Err(e) if e.code == code::CANNOT_COERCE => crate::cast::cast_value_ctx(Value::Text(display(&value)?), ty, typmod, false),
+        Err(e) if e.code == code::CANNOT_COERCE => through_text(&value),
         converted => converted,
+    }
+}
+
+/// The value `v` that a function returns, as the scalar type `ty` of its result (`exec_cast_value`). The rows of a
+/// composite type or a `record` stay as they are.
+pub(super) fn returned_value(v: Value, ty: &Type) -> SqlResult<Value> {
+    match ty.base() {
+        Type::Composite(_) | Type::Record => Ok(v),
+        _ => assignment_cast(v, ty, -1, None),
+    }
+}
+
+/// Whether `value` converts to `to` only by a cast that is explicit only (`castcontext` `e`, built in or of the
+/// hstore extension), which an assignment can't use, or is an array of such values. Also yes where PostgreSQL
+/// has no cast but `cast_value_ctx` converts, or fails with another error: `smallint` to `boolean` or `bit`,
+/// `varbit` to an integer, a row to another row type, `jsonb` to a `date`. A `"char"` needs no arm: it is held
+/// as text.
+fn explicit_only(value: &Value, to: &Type) -> bool {
+    let to = &to.base();
+    match (value, to) {
+        (Value::Array(items) | Value::BoundedArray(_, items), Type::Array(elem)) => {
+            // Inner dimensions are nested arrays of the same type.
+            items.iter().any(|i| explicit_only(i, if matches!(i, Value::Array(_)) { to } else { elem }))
+        }
+        // An element that is itself an array, of a domain over an array.
+        (Value::ArrayElement(array), to) => explicit_only(array, to),
+        (Value::HStore(_), Type::Json | Type::Jsonb) | (Value::Array(_) | Value::BoundedArray(..), Type::HStore) => true,
+        (Value::Int2(_) | Value::Int4(_) | Value::Int8(_), Type::Bool | Type::Bit) | (Value::Bool(_), Type::Int4) => true,
+        (Value::Bit(_), Type::Int4 | Type::Int8) | (Value::Range(_), Type::Multirange(_)) => true,
+        // Only `json` and the string types have a cast from `jsonb` that an assignment can use.
+        (Value::Jsonb(_), to) => {
+            !matches!(to, Type::Jsonb | Type::Json | Type::Text | Type::Varchar | Type::Bpchar | Type::Name | Type::Char | Type::CiText)
+        }
+        // A row of another type, also of a child table or an anonymous `ROW(...)`.
+        (Value::Record(from, _), Type::Composite(oid)) => from != oid,
+        _ => false,
     }
 }
 

@@ -106,13 +106,7 @@ fn run_with(
         let binding = match &cte.query.body {
             ir::SetExpr::Dml(inner) if leading_with(inner).is_none() && !cte_is_read(&cte.name, &with.ctes[i + 1..], &body) => {
                 deferred.push((inner, ctx.fresh(ctx.clause)));
-                let cols = match inner.as_ref() {
-                    Statement::Insert(ins) => bind::bind_insert(binder, ins, &ctx)?.returning_cols,
-                    Statement::Update(u) => bind::bind_update(binder, u, &ctx)?.returning_cols,
-                    Statement::Delete(d) => bind::bind_delete(binder, d, &ctx)?.returning_cols,
-                    Statement::Merge(m) => bind::merge::bind_merge(binder, m, &ctx)?.returning_cols,
-                    _ => Vec::new(),
-                };
+                let cols = crate::rules::analyze(inner, binder, &ctx)?;
                 dml_binding(cte, &cols, binder)?
             }
             ir::SetExpr::Dml(inner) => {
@@ -282,14 +276,10 @@ fn describe_parts(with: &ir::With, body: &Statement, binder: &Binder, ctx: &Ctx)
     for cte in &with.ctes {
         let binding = match &cte.query.body {
             ir::SetExpr::Dml(inner) => {
-                let cols = match inner.as_ref() {
-                    _ if leading_with(inner).is_some() => return Err(bind::dml_not_top_level()),
-                    Statement::Insert(i) => bind::bind_insert(binder, i, &ctx)?.returning_cols,
-                    Statement::Update(u) => bind::bind_update(binder, u, &ctx)?.returning_cols,
-                    Statement::Delete(d) => bind::bind_delete(binder, d, &ctx)?.returning_cols,
-                    Statement::Merge(m) => bind::merge::bind_merge(binder, m, &ctx)?.returning_cols,
-                    _ => Vec::new(),
-                };
+                if leading_with(inner).is_some() {
+                    return Err(bind::dml_not_top_level());
+                }
+                let cols = crate::rules::analyze(inner, binder, &ctx)?;
                 dml_binding(cte, &cols, binder)?
             }
             _ => binder.bind_cte(cte, with.recursive, &ctx)?.1,
@@ -298,11 +288,7 @@ fn describe_parts(with: &ir::With, body: &Statement, binder: &Binder, ctx: &Ctx)
     }
     let cols = match body {
         Statement::Query(q) => binder.bind_query(q, &ctx)?.columns,
-        Statement::Insert(i) => bind::bind_insert(binder, i, &ctx)?.returning_cols,
-        Statement::Update(u) => bind::bind_update(binder, u, &ctx)?.returning_cols,
-        Statement::Delete(d) => bind::bind_delete(binder, d, &ctx)?.returning_cols,
-        Statement::Merge(m) => bind::merge::bind_merge(binder, m, &ctx)?.returning_cols,
-        _ => Vec::new(),
+        dml => crate::rules::analyze(dml, binder, &ctx)?,
     };
     Ok(match body {
         Statement::Query(_) => Some(cols),
@@ -343,6 +329,11 @@ fn exec_part(
         Statement::Delete(d) => crate::transition::check_target(&d.table)?,
         _ => {}
     }
+    let expanded = match stmt {
+        Statement::Insert(i) => bind::dml::expand_insert(binder, i, ctx)?.map(|i| Statement::Insert(Box::new(i))),
+        _ => None,
+    };
+    let stmt = expanded.as_ref().unwrap_or(stmt);
     if let Some(r) = crate::rules::apply(stmt, binder, ctx, env, state)? {
         return Ok(r);
     }
@@ -357,14 +348,14 @@ fn exec_part(
             let rows = run_query(bound.rel, &ectx)?;
             QueryResult { tag: format!("SELECT {}", rows.len()), columns: bound.columns, returns_rows: true, rows, ..Default::default() }
         }
-        Statement::Insert(i) if let Some(root) = crate::partition::partitioned_target(txn.catalog(), &i.table) => {
-            crate::partition::exec_insert(i, &root, binder, ctx, txn, params, env, state)?
+        Statement::Insert(i) if let Some(target) = crate::partition::insert_target(txn.catalog(), &i.table) => {
+            crate::partition::exec_insert(i, &target, binder, ctx, txn, params, env, state)?
         }
-        Statement::Update(u) if let Some(root) = crate::partition::partitioned_target(txn.catalog(), &u.table) => {
-            crate::partition::exec_update(u, &root, binder, ctx, txn, params, env, state)?
+        Statement::Update(u) if let Some(target) = crate::partition::change_target(txn.catalog(), &u.table, u.only) => {
+            crate::partition::exec_update(u, &target, binder, ctx, txn, params, env, state)?
         }
-        Statement::Delete(d) if let Some(root) = crate::partition::partitioned_target(txn.catalog(), &d.table) => {
-            crate::partition::exec_delete(d, &root, binder, ctx, txn, params, env, state)?
+        Statement::Delete(d) if let Some(target) = crate::partition::change_target(txn.catalog(), &d.table, d.only) => {
+            crate::partition::exec_delete(d, &target, binder, ctx, txn, params, env, state)?
         }
         Statement::Update(u) if let Some(root) = crate::inherit::target(txn.catalog(), &u.table, u.only) => {
             crate::inherit::exec_update(u, &root, binder, ctx, txn, params, env, state)?

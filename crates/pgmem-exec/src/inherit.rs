@@ -10,7 +10,7 @@ use crate::plan::Row;
 use crate::session::{Notice, QueryResult, SessionEnv};
 use crate::stored_names;
 use crate::triggers::{Event, routed};
-use pgmem_catalog::{Catalog, ColumnDef, Constraint, ConstraintKind, Inherited, Oid, QualName, Relation, TableDef, TriggerTiming};
+use pgmem_catalog::{Catalog, ColumnDef, Constraint, ConstraintKind, Inherited, Oid, QualName, Relation, TableDef, TriggerTiming, ViewDef};
 use pgmem_ir::{self as ir, AlterTableAction as A};
 use pgmem_storage::{RowId, Txn};
 use pgmem_types::{SqlError, SqlResult, Value, code};
@@ -453,19 +453,46 @@ pub(crate) fn scan(txn: &Txn, table: Oid) -> Option<Vec<(Oid, RowId, Row)>> {
     Some(out)
 }
 
-/// What an UPDATE or DELETE that reaches inheritance children names: the parent, or an
-/// automatically updatable view of it.
+/// What a statement that reaches inheritance children or partitions names: the table above them, or
+/// an automatically updatable view of it.
 pub(crate) struct Target {
-    root: Arc<TableDef>,
-    /// For a view, the base column of each of its columns.
-    view: Option<crate::views::Columns>,
+    pub root: Arc<TableDef>,
+    pub view: Option<ViewOf>,
+}
+
+/// A view that a statement writes a table through.
+pub(crate) struct ViewOf {
+    pub view: Arc<ViewDef>,
+    /// The base column of each of its columns.
+    columns: crate::views::Columns,
+    /// It reads `ONLY` the table.
+    pub only: bool,
 }
 
 impl Target {
+    /// `name`, when it is a table or an automatically updatable view.
+    pub(crate) fn of(catalog: &Catalog, name: &ir::ObjectName) -> Option<Target> {
+        match catalog.find_relation(name).ok()?? {
+            Relation::Table(root) => Some(Target { root, view: None }),
+            Relation::View(view) => {
+                let u = crate::views::resolve(catalog, &view).ok()?.ok()?;
+                let Relation::Table(root) = catalog.find_relation(&u.base).ok()?? else { return None };
+                Some(Target { root, view: Some(ViewOf { view, columns: u.columns, only: u.only }) })
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether an UPDATE / DELETE leaves out the tables below the root; `only`: it says ONLY. As in Postgres,
+    /// ONLY before a view's name changes nothing: the view's own FROM says whether it includes them.
+    pub(crate) fn only(&self, only: bool) -> bool {
+        self.view.as_ref().map_or(only, |v| v.only)
+    }
+
     /// The parent's column a target column names.
-    fn base_column<'a>(&'a self, name: &'a str) -> Option<&'a str> {
+    pub(crate) fn base_column<'a>(&'a self, name: &'a str) -> Option<&'a str> {
         match &self.view {
-            Some(columns) => columns.iter().find(|(n, _)| n == name)?.1.as_deref(),
+            Some(v) => v.columns.iter().find(|(n, _)| n == name)?.1.as_deref(),
             None => Some(name),
         }
     }
@@ -483,31 +510,19 @@ impl Target {
 }
 
 /// The inheritance parent (or view of one) an UPDATE / DELETE targets, if it has children the
-/// statement reaches. As in Postgres, ONLY before a view's name changes nothing: the view's own
-/// FROM says whether it includes them.
+/// statement reaches.
 pub(crate) fn target(catalog: &Catalog, name: &ir::ObjectName, only: bool) -> Option<Target> {
-    let has_children = |t: &TableDef| !catalog.inherit_children(t.oid).is_empty();
-    match catalog.find_relation(name).ok()?? {
-        Relation::Table(t) if !only && has_children(&t) => Some(Target { root: t, view: None }),
-        Relation::View(v) => {
-            let u = crate::views::resolve(catalog, &v).ok()?.ok()?;
-            match catalog.find_relation(&u.base).ok()?? {
-                Relation::Table(t) if !u.only && has_children(&t) => Some(Target { root: t, view: Some(u.columns) }),
-                _ => None,
-            }
-        }
-        _ => None,
-    }
+    let target = Target::of(catalog, name)?;
+    (!target.only(only) && !catalog.inherit_children(target.root.oid).is_empty()).then_some(target)
 }
 
-/// `SET column = DEFAULT` on a table below `root` means the root's default: `assignments` with
-/// it written out where `child`'s own differs. `base` names the root's column a target sets.
-pub(crate) fn root_defaults<'a>(
-    assignments: &'a mut [ir::Assignment],
-    root: &TableDef,
-    child: &TableDef,
-    base: &dyn Fn(&'a str) -> Option<&'a str>,
-) {
+/// `SET column = DEFAULT` on a table below the target's root means the root's default: `assignments` with
+/// it written out where `child`'s own differs. Through a view it is the view's, whatever the table.
+pub(crate) fn root_defaults(assignments: &mut [ir::Assignment], target: &Target, child: &TableDef) {
+    if target.view.is_some() {
+        return;
+    }
+    let root = &target.root;
     for a in assignments {
         let values: Vec<&mut ir::Expr> = match (&mut a.value, a.columns.len()) {
             (ir::Expr::Row(items), n) if n > 1 => items.iter_mut().collect(),
@@ -518,7 +533,6 @@ pub(crate) fn root_defaults<'a>(
             if !matches!(value, ir::Expr::Default) {
                 continue;
             }
-            let Some(column) = base(column) else { continue };
             let (Some(r), Some(c)) = (root.column(column), child.column(column)) else { continue };
             if r.default != c.default && r.generated.is_none() && r.identity.is_none() {
                 *value = r.default.clone().unwrap_or(ir::Expr::Literal(ir::Literal::Null));
@@ -580,7 +594,7 @@ pub(crate) fn exec_update(
             let mut tu = u.clone();
             tu.alias = Some(alias.clone());
             tu.returning = returning_for(&u.returning, star.as_deref(), &alias);
-            root_defaults(&mut tu.assignments, root, &t, &|c| target.base_column(c));
+            root_defaults(&mut tu.assignments, target, &t);
             // The rows of every table below the parent take the parent's policies.
             results.push(binder.with_policy_root(root, || {
                 routed(state, t.oid, || {
@@ -747,15 +761,83 @@ pub(crate) fn alter(
     if let A::DropColumn { name, cascade, .. } = action {
         crate::column_drop::prepare(txn, &table, name, !only, *cascade, env, state)?;
     }
-    if matches!(action, A::DropExpression { .. }) {
-        // Once per descendant (`ATSimpleRecursion`), also one that inherits the column twice.
-        let descendants = txn.catalog().inherit_descendants(table.oid);
-        for t in std::iter::once(&table).chain(&descendants) {
-            crate::ddl::alter_table_action(txn, &t.qualified(), action, true, env, state)?;
-        }
-        return Ok(current.clone());
+    if once_per_table(action) {
+        return alter_each(txn, &table, action, !only, env, state);
     }
     alter_tree(txn, current, action, !only, env, state)
+}
+
+/// Actions that change each table below the parent once, however many paths lead to it.
+fn once_per_table(action: &A) -> bool {
+    matches!(
+        action,
+        A::RenameColumn { .. }
+            | A::AlterType { .. }
+            | A::SetDefault { .. }
+            | A::DropDefault { .. }
+            | A::SetStatistics { .. }
+            | A::SetStorage { .. }
+            | A::SetExpression { .. }
+            | A::DropExpression { .. }
+    )
+}
+
+/// Applies the action to `table` and, with `recurse`, once to each table that inherits from it
+/// (`find_all_inheritors`). A rename starts below the parent (`renameatt_internal`), the others
+/// at the parent (`ATSimpleRecursion`, `ATPrepAlterColumnType`).
+fn alter_each(
+    txn: &mut Txn,
+    table: &Arc<TableDef>,
+    action: &A,
+    recurse: bool,
+    env: &SessionEnv,
+    state: &StatementState,
+) -> SqlResult<QualName> {
+    let mut tables = vec![Arc::clone(table)];
+    if recurse {
+        tables.extend(txn.catalog().inherit_descendants(table.oid));
+    }
+    let tree: Vec<Oid> = tables.iter().map(|t| t.oid).collect();
+    let rename = matches!(action, A::RenameColumn { .. });
+    if let A::AlterType { column, ty, collation, using } = action
+        && let Err(outside) = tables.iter().skip(1).try_for_each(|t| check_outside_parent(txn.catalog(), t, &tree, action))
+    {
+        // PostgreSQL finds this while it prepares the statement: after the errors in the action
+        // itself, before those of dependent objects and of the rows.
+        let b = Binder::new(txn.catalog(), &[]);
+        b.set_ddl_role(env);
+        crate::bind::bind_new_type(&b, table, column, ty, collation.as_ref(), using.as_ref())?;
+        return Err(outside);
+    }
+    if rename {
+        tables.rotate_left(1);
+    }
+    for t in &tables {
+        if rename && t.oid != table.oid {
+            check_outside_parent(txn.catalog(), t, &tree, action)?;
+        }
+        crate::ddl::alter_table_action(txn, &t.qualified(), action, recurse, env, state)?;
+    }
+    Ok(table.qualified())
+}
+
+/// Refuses to rename or retype a column that `child` also inherits from a parent outside `tree`.
+fn check_outside_parent(catalog: &Catalog, child: &TableDef, tree: &[Oid], action: &A) -> SqlResult<()> {
+    let (A::RenameColumn { old: name, .. } | A::AlterType { column: name, .. }) = action else { return Ok(()) };
+    let Some(slot) = child.column_index(name) else { return Ok(()) };
+    let count = catalog.column_inheritance(child.oid, slot).count;
+    if usize::try_from(count).is_ok_and(|count| count <= parents_in(catalog, child.oid, tree)) {
+        return Ok(());
+    }
+    Err(table_def_error(match action {
+        A::RenameColumn { .. } => format!("cannot rename inherited column \"{name}\""),
+        _ => format!("cannot alter inherited column \"{name}\" of relation \"{}\"", child.name),
+    }))
+}
+
+/// How many direct parents of `table` are in `tree`.
+fn parents_in(catalog: &Catalog, table: Oid, tree: &[Oid]) -> usize {
+    catalog.inherit_parents(table).iter().filter(|p| tree.contains(p)).count()
 }
 
 /// Whether renaming constraint `name` renames its copies on the children too.
@@ -788,7 +870,7 @@ fn rename_constraint(
         } else if catalog.partition_of(t.oid).is_some() {
             1
         } else {
-            catalog.inherit_parents(t.oid).iter().filter(|p| tree.contains(p)).count()
+            parents_in(catalog, t.oid, &tree)
         };
         if inherited_count(catalog, t, old).is_some_and(|count| usize::try_from(count).is_ok_and(|count| count > expected)) {
             return Err(table_def_error(format!("cannot rename inherited constraint \"{old}\"")));
@@ -984,9 +1066,11 @@ fn alter_tree_with(
         txn.catalog_mut().set_column_inheritance(before.oid, slot, Inherited::default());
         txn.catalog_mut().set_not_null_inheritance(before.oid, slot, Inherited::default());
     }
-    let children: Vec<Arc<TableDef>> =
-        txn.catalog().inherit_children(before.oid).iter().filter_map(|o| txn.catalog().table_by_oid(*o).cloned()).collect();
-    for child in children {
+    let children = txn.catalog().inherit_children(before.oid);
+    for oid in children {
+        // Read here, not before the loop: an earlier child can be a parent of this one too, and
+        // has then changed it already.
+        let Some(child) = txn.catalog().table_by_oid(oid).cloned() else { continue };
         let step = Step { before: &before, after: &after, child: &child, recurse };
         propagate(txn, &step, action, env, state)?;
     }
@@ -1006,7 +1090,6 @@ struct Step<'a> {
 }
 
 fn propagate(txn: &mut Txn, s: &Step, action: &A, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
-    let q = s.child.qualified();
     match action {
         A::AddColumn { column, .. } => add_column(txn, s, column, env, state),
         A::DropColumn { name, cascade, .. } => drop_column(txn, s, name, *cascade, env, state),
@@ -1030,23 +1113,12 @@ fn propagate(txn: &mut Txn, s: &Step, action: &A, env: &SessionEnv, state: &Stat
         A::DropNotNull { column } if s.before.column(column).is_some_and(|c| c.not_null && !c.not_null_no_inherit) => {
             drop_not_null(txn, s, column, env, state)
         }
-        A::RenameColumn { .. }
-        | A::AlterType { .. }
-        | A::SetDefault { .. }
-        | A::DropDefault { .. }
-        | A::SetStatistics { .. }
-        | A::SetStorage { .. }
-        | A::SetExpression { .. }
-            if s.recurse =>
-        {
-            alter_tree(txn, &q, action, true, env, state).map(|_| ())
-        }
         _ => Ok(()),
     }
 }
 
 /// The column definition a child gets for a column added to its parent: the parent's resolved
-/// type and default (a serial's sequence is the parent's), its NOT NULL and CHECKs.
+/// type and default (a serial's sequence is the parent's), its NOT NULL. (Its CHECKs are actions of their own.)
 fn child_column(column: &ir::ColumnDef, added: &ColumnDef) -> ir::ColumnDef {
     let mut c = column.clone();
     let serial = match c.ty.name.as_str() {
@@ -1061,7 +1133,6 @@ fn child_column(column: &ir::ColumnDef, added: &ColumnDef) -> ir::ColumnDef {
             ir::ColumnConstraintKind::NotNull
                 | ir::ColumnConstraintKind::Null
                 | ir::ColumnConstraintKind::Default(_)
-                | ir::ColumnConstraintKind::Check(_)
                 | ir::ColumnConstraintKind::Collate(_)
                 | ir::ColumnConstraintKind::Generated { .. }
                 | ir::ColumnConstraintKind::Storage(_)

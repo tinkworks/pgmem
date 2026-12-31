@@ -241,17 +241,17 @@ pub(crate) fn alter_columns(
             build_indexes(txn, env, state)?;
         }
         for action in std::mem::take(&mut passes[i]) {
-            // A new column's REFERENCES can name a key that a later pass adds.
-            let (action, foreign_keys) = match &*action {
+            // A new column's REFERENCES can name a key that a later pass adds, its CHECKs a column.
+            let (action, constraints) = match &*action {
                 A::AddColumn { if_not_exists, column } => {
                     let exists = txn.catalog().table_q(&current).is_some_and(|t| t.column_index(&column.name).is_some());
-                    let (column, foreign_keys) = split_references(column);
+                    let (column, constraints) = split_constraints(column);
                     let action = A::AddColumn { if_not_exists: *if_not_exists, column };
-                    (Cow::Owned(action), if exists { Vec::new() } else { foreign_keys })
+                    (Cow::Owned(action), if exists { Vec::new() } else { constraints })
                 }
                 _ => (action, Vec::new()),
             };
-            passes[INLINE_REFERENCES].extend(foreign_keys.into_iter().map(Cow::Owned));
+            passes[INLINE_CONSTRAINTS].extend(constraints.into_iter().map(Cow::Owned));
             // DROP COLUMN takes the sequences its column (or a recursed-into child's) owns.
             let owned = matches!(*action, A::DropColumn { .. }).then(|| crate::ddl_sequences::column_owned(txn.catalog()));
             for column in new_key_columns(txn, &current, &action, only) {
@@ -298,29 +298,38 @@ pub(crate) fn nullable_key_columns(table: &TableDef, kind: &K) -> Vec<String> {
     key.into_iter().filter(|name| table.column(name).is_some_and(|c| !c.not_null)).cloned().collect()
 }
 
-/// A new column without its `REFERENCES`, and those as `ADD FOREIGN KEY` actions.
-fn split_references(column: &ir::ColumnDef) -> (ir::ColumnDef, Vec<A>) {
+/// A new column without its `CHECK`s and `REFERENCES`, and those as `ADD CONSTRAINT` actions,
+/// which reach the children as constraints of the parent do (`transformAlterTableStmt`).
+fn split_constraints(column: &ir::ColumnDef) -> (ir::ColumnDef, Vec<A>) {
     let mut column = column.clone();
+    let mut checks = Vec::new();
     let mut foreign_keys = Vec::new();
     column.constraints.retain(|c| {
-        let ir::ColumnConstraintKind::References(references) = &c.kind else { return true };
-        foreign_keys.push(A::AddConstraint(ir::TableConstraint {
+        let (list, kind) = match &c.kind {
+            ir::ColumnConstraintKind::Check(expr) => (&mut checks, K::Check(expr.clone())),
+            ir::ColumnConstraintKind::References(references) => {
+                (&mut foreign_keys, K::ForeignKey { columns: vec![column.name.clone()], references: references.clone() })
+            }
+            _ => return true,
+        };
+        list.push(A::AddConstraint(ir::TableConstraint {
             name: c.name.clone(),
-            kind: K::ForeignKey { columns: vec![column.name.clone()], references: references.clone() },
+            kind,
             timing: c.timing,
             reloptions: Vec::new(),
             include: Vec::new(),
         }));
         false
     });
-    (column, foreign_keys)
+    checks.append(&mut foreign_keys);
+    (column, checks)
 }
 
 const PASSES: usize = 11;
 /// The pass of constraints with an index. Those written with a new column are built first.
 const INDEXES: usize = 6;
-/// The pass of the foreign keys written with a new column, ahead of the other constraints.
-const INLINE_REFERENCES: usize = 8;
+/// The pass of the checks and foreign keys written with a new column, ahead of the other constraints.
+const INLINE_CONSTRAINTS: usize = 8;
 
 /// The pass an action runs in (`AlterTablePass`): whatever their order in the statement, drops
 /// come first, then type changes, new columns, constraints, and the attribute actions last. The
