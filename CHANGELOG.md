@@ -14,6 +14,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- `RETURN` and `RETURN NEXT` in PL/pgSQL convert the value as an assignment does (#771), as in PostgreSQL. They used the casts of `hstore` that are explicit only, so a function that returns `jsonb` could return an `hstore`; it fails with `22P02`. So does the assignment of an `hstore[]` to an array of a domain over `jsonb`. A value with no cast to the result type is converted through its text; it failed with `42846`.
 - An error in the value of an `interval` or bit string literal (`interval 'x'`, `B'12'`) has a position (#749), as in PostgreSQL. So does one in any typed literal, such as `numeric 'abc'`, when the statement repeats its text.
 - `ARRAY[NULL::int[]]` is `{}` (#763), as in PostgreSQL: an element of an array type is a sub-array, also when it is NULL. It was `{NULL}`, so `k < ALL (ARRAY[NULL::int[]])` found no rows, and partition pruning left out every partition. A NULL array next to one with elements fails with `2202E`.
 - `pg_get_viewdef` prints the casts PostgreSQL does for `lag` and `lead` with a default (#756): the value and the default have one type, `lag((i)::numeric, 1, 2.5)`. It cast the default to the type of the value, so the printed text made a view with another column type.

@@ -95,8 +95,12 @@ pub fn run_function(def: &FunctionDef, args: &[Value], exec: &mut Exec) -> SqlRe
             Ok(vec![if row.len() == 1 { row } else { vec![Value::Record(pgmem_types::usertype::RECORD_OID, row)] }])
         }
         FuncReturn::Scalar(Type::Void) => Ok(vec![vec![Value::Text(String::new())]]),
-        _ => match (flow, it.result.take()) {
-            (_, Some(v)) => Ok(vec![vec![v]]),
+        ret => match (flow, it.result.take()) {
+            // After the body: none of its exception handlers sees an error of the conversion.
+            (_, Some(v)) => Ok(vec![vec![match ret {
+                FuncReturn::Scalar(ty) => exec::returned_value(v, ty)?,
+                _ => v,
+            }]]),
             _ => Err(SqlError::new(code::FUNCTION_EXECUTED_NO_RETURN_STATEMENT, "control reached end of function without RETURN")),
         },
     }
