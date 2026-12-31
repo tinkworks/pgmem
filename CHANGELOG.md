@@ -14,6 +14,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- `ALTER TABLE` on a parent changes a table that inherits from it through two paths once (#795), as in PostgreSQL. `ALTER COLUMN ... TYPE ... USING` converted its rows twice, which could store wrong values, and `RENAME COLUMN` failed with `42703`. Both now fail with `42P16` when a table below also inherits the column from a parent outside the tree; they changed it there.
 - `ON CONFLICT (k)` infers a unique index whose predicate is constant true, such as `WHERE true` (#674), as in PostgreSQL. It failed with `42P10`.
 - An `UPDATE` of a partitioned table reports a row that cannot move to another partition before an error in a later row (#674), as in PostgreSQL. It reported the later row's.
 - `INSERT`, `UPDATE`, `DELETE` and `MERGE` through a `security_invoker` view need the caller's privileges on what the view reads (#780), as in PostgreSQL: the same privilege on the columns written, and `SELECT` on every column the view uses when the statement reads the view. They checked the view's privileges only; now they fail with `42501`.
