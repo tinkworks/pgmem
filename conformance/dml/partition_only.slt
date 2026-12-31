@@ -1,0 +1,139 @@
+# UPDATE ONLY and DELETE FROM ONLY a partitioned table change no rows: it stores none itself (#778)
+statement ok
+CREATE TABLE q (a int PRIMARY KEY, b int) PARTITION BY RANGE (a)
+
+statement ok
+CREATE TABLE q1 PARTITION OF q FOR VALUES FROM (0) TO (10)
+
+statement ok
+CREATE TABLE q2 PARTITION OF q FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (a)
+
+statement ok
+CREATE TABLE q2a PARTITION OF q2 FOR VALUES FROM (10) TO (20)
+
+statement ok
+CREATE TABLE s (k int)
+
+statement ok
+INSERT INTO s VALUES (1), (11)
+
+statement ok
+INSERT INTO q VALUES (1, 1), (11, 2)
+
+statement ok
+UPDATE ONLY q SET b = 5
+
+query
+UPDATE ONLY q SET b = 5 RETURNING *
+----
+a:int4 | b:int4
+
+query
+UPDATE ONLY q AS x SET b = s.k FROM s WHERE x.a = s.k RETURNING x.*, s.k
+----
+a:int4 | b:int4 | k:int4
+
+# A key without a partition: no row, so no error
+statement ok
+UPDATE ONLY q SET a = 100
+
+statement ok
+DELETE FROM ONLY q
+
+query
+DELETE FROM ONLY q RETURNING *
+----
+a:int4 | b:int4
+
+query
+DELETE FROM ONLY q AS x USING s WHERE x.a = s.k RETURNING *
+----
+a:int4 | b:int4 | k:int4
+
+query
+WITH d AS (DELETE FROM ONLY q RETURNING a) SELECT count(*) FROM d
+----
+count:int8
+0
+
+# A partition that is partitioned itself
+statement ok
+UPDATE ONLY q2 SET b = 5
+
+statement ok
+DELETE FROM ONLY q2
+
+query
+SELECT tableoid::regclass::text AS part, * FROM q ORDER BY a
+----
+part:text | a:int4 | b:int4
+q1 | 1 | 1
+q2a | 11 | 2
+
+# The statement is checked all the same
+statement error 42703 column "nope" of relation "q" does not exist
+UPDATE ONLY q SET nope = 1
+
+statement error 22P02 invalid input syntax for type integer: "x"
+UPDATE ONLY q SET b = 'x'
+
+# Statement triggers fire
+statement ok
+CREATE TABLE fired (id serial, op text, lvl text, tm text)
+
+statement ok
+CREATE FUNCTION note() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO fired (op, lvl, tm) VALUES (TG_OP, TG_LEVEL, TG_WHEN); RETURN NULL; END $$
+
+statement ok
+CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON q FOR EACH STATEMENT EXECUTE FUNCTION note()
+
+statement ok
+CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON q FOR EACH STATEMENT EXECUTE FUNCTION note()
+
+statement ok
+CREATE TRIGGER t3 AFTER UPDATE OR DELETE ON q FOR EACH ROW EXECUTE FUNCTION note()
+
+statement ok
+UPDATE ONLY q SET b = 5
+
+statement ok
+DELETE FROM ONLY q
+
+query
+SELECT op, lvl, tm FROM fired ORDER BY id
+----
+op:text | lvl:text | tm:text
+UPDATE | STATEMENT | BEFORE
+UPDATE | STATEMENT | AFTER
+DELETE | STATEMENT | BEFORE
+DELETE | STATEMENT | AFTER
+
+# ONLY a partition with rows of its own, and ONLY before a view's name, which means nothing
+query
+UPDATE ONLY q1 SET b = 6 RETURNING *
+----
+a:int4 | b:int4
+1 | 6
+
+statement ok
+CREATE VIEW qv AS SELECT * FROM q
+
+query rowsort
+UPDATE ONLY qv SET b = b + 1 RETURNING *
+----
+a:int4 | b:int4
+1 | 7
+11 | 3
+
+query rowsort
+DELETE FROM ONLY qv RETURNING *
+----
+a:int4 | b:int4
+1 | 7
+11 | 3
+
+query
+SELECT count(*) FROM q
+----
+count:int8
+0
