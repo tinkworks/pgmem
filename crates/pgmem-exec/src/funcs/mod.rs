@@ -379,6 +379,25 @@ fn op_ge(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
 
 pub const EQ: Func = strict("=", op_eq);
 
+/// `(a, b) = (c, d)` on two rows as records: their fields are compared one by one with three-valued
+/// logic. [`EQ`] compares the records as wholes (`record_eq`), where NULL equals NULL.
+pub const ROW_EQ: Func = strict("=", row_eq);
+
+fn row_eq(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
+    let (Value::Record(_, l), Value::Record(_, r)) = (&a[0], &a[1]) else {
+        return Err(SqlError::internal("row comparison of values that are not rows"));
+    };
+    let mut null = false;
+    for (l, r) in l.iter().zip(r) {
+        if l.is_null() || r.is_null() {
+            null = true;
+        } else if !compare_values(l, r)?.is_eq() {
+            return Ok(Value::Bool(false));
+        }
+    }
+    Ok(if null { Value::Null } else { Value::Bool(true) })
+}
+
 /// The comparison implementation for an operator name, if it is one.
 pub fn comparison(op: &str) -> Option<Func> {
     Some(match op {
