@@ -1469,6 +1469,7 @@ fn check_returned(def: &FunctionDef, catalog: &Catalog, columns: Option<&[Type]>
                 let is_row = |t: &Type| matches!(t, Type::Record | Type::Composite(_));
                 if from == to
                     || (is_row(&from) && is_row(&to) && (from == Type::Record || to == Type::Record))
+                    || single.is_some_and(|to| crate::cast::converts_row(&from, to))
                     || crate::usercast::find(catalog, &from, &to, crate::cast::CoercionContext::Assignment).is_some()
                 {
                     return Ok(());
@@ -1584,8 +1585,8 @@ fn is_whole(def: &FunctionDef, catalog: &Catalog, columns: &[Type]) -> bool {
 }
 
 /// The conversions of a result row of the SQL function `def`, whose final statement returns `columns`, where a user's
-/// cast makes one of them (`coerce_fn_result_column`); `source` is the expression of a column. `None`: no user's
-/// cast does.
+/// cast or that of a row to its parent's makes one of them (`coerce_fn_result_column`); `source` is the
+/// expression of a column. `None`: no such cast does.
 fn result_casts(def: &FunctionDef, catalog: &Catalog, columns: &[Type], source: impl Fn(usize) -> Expr) -> SqlResult<Option<Vec<Expr>>> {
     let targets: Vec<Type> = match (&def.ret, single_result(&def.ret)) {
         // A procedure's row is always its output arguments, also when it has only one.
@@ -1602,7 +1603,8 @@ fn result_casts(def: &FunctionDef, catalog: &Catalog, columns: &[Type], source: 
         _ => return Ok(None),
     };
     let context = CoercionContext::Assignment;
-    let cast = |from: &Type, to: &Type| crate::usercast::converts(catalog, from, to, context);
+    let cast =
+        |from: &Type, to: &Type| crate::cast::converts_row(&from.base(), to) || crate::usercast::converts(catalog, from, to, context);
     if targets.len() != columns.len() || !columns.iter().zip(&targets).any(|(from, to)| cast(from, to)) {
         return Ok(None);
     }
@@ -1745,7 +1747,9 @@ fn is_whole_result(column: &Type, t: &Type) -> bool {
     match column.base() {
         Type::Record => true,
         Type::Composite(c) => {
-            c == oid || !matches!(crate::usertypes::composite_fields(oid).as_slice(), [f] if f.ty.base() == column.base())
+            c == oid
+                || crate::cast::converts_row(&column.base(), t)
+                || !matches!(crate::usertypes::composite_fields(oid).as_slice(), [f] if f.ty.base() == column.base())
         }
         _ => false,
     }

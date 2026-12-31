@@ -14,6 +14,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- A row of a typed table (`CREATE TABLE o OF ct`) converts to its type (#769), as in PostgreSQL: `v::ct`, an argument, an assignment, `ALTER COLUMN ... TYPE ct`. It failed with `42846`. `COALESCE`, `CASE`, `ARRAY[...]` and `UNION` of a partition's or child's row and its parent's have the parent's type; they failed with `42804`. A SQL function can return a child's row as its parent's. A child's row no longer converts to a domain over the parent's type (`42846`).
 - `INSERT`, `UPDATE`, `DELETE` and `MERGE` through a `security_invoker` view need the caller's privileges on what the view reads (#780), as in PostgreSQL: the same privilege on the columns written, and `SELECT` on every column the view uses when the statement reads the view. They checked the view's privileges only; now they fail with `42501`.
 - `repeat` fails with `54000`, `requested length too large`, when its result would be over 1 GB, as in PostgreSQL. It took the memory, which could end the process.
 - `CREATE TABLE AS` stores the length of a `CASE` or `COALESCE` in two more queries with `GROUP BY` (#757), as PostgreSQL 18 does. A NULL is no longer taken for a `GROUP BY` item that is a NULL of another type (`COALESCE(NULL, k) ... GROUP BY NULL::int, k`), and `COLLATE` drops the length only if the `GROUP BY` item is what is left of its operand. `GROUP BY k` over `JOIN ... USING (k)` with the new table failed with `42803`.

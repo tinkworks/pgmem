@@ -1816,6 +1816,113 @@ fn child_rows_convert_to_the_parents_type() {
     expect_code(c.simple_query("SELECT p::c FROM p"), "42846");
 }
 
+/// Tables whose row types convert to another: partitions of `p`, one with its columns in another order and one a level
+/// down, and `o`, a table of the type `ct`.
+const CONVERTING_ROWS: &str = "CREATE TABLE p (a int, b text) PARTITION BY LIST (a);
+     CREATE TABLE r PARTITION OF p FOR VALUES IN (1);
+     CREATE TABLE q (b text, a int);
+     ALTER TABLE p ATTACH PARTITION q FOR VALUES IN (2);
+     CREATE TABLE s PARTITION OF p FOR VALUES IN (3) PARTITION BY LIST (a);
+     CREATE TABLE s3 PARTITION OF s FOR VALUES IN (3);
+     CREATE TYPE ct AS (a int, b text);
+     CREATE TABLE o OF ct;
+     CREATE TABLE t (vp p, vr r, vq q, vs s3, vo o, vc ct);
+     INSERT INTO t VALUES (ROW(1, 'r'), ROW(1, 'r'), ROW('q', 2), ROW(3, 's'), ROW(5, 'o'), ROW(5, 'o'))";
+
+#[test]
+fn rows_of_partitions_and_typed_tables_convert() {
+    let (_db, mut c) = setup();
+    c.batch_execute(CONVERTING_ROWS).expect("schema");
+    assert_eq!(
+        rows(&mut c, "SELECT (vr::p)::text, (vq::p)::text, (vs::p)::text, (vs::s)::text, (vo::ct)::text, (vq::p).b FROM t"),
+        [["(1,r)", "(2,q)", "(3,s)", "(3,s)", "(5,o)", "q"]]
+    );
+    c.batch_execute(
+        "CREATE DOMAIN dp AS p; CREATE DOMAIN dq AS q; CREATE DOMAIN dc AS ct; CREATE TABLE oc () INHERITS (o);
+         CREATE FUNCTION fp(p) RETURNS text LANGUAGE sql AS 'SELECT $1.b';
+         CREATE FUNCTION fc(ct) RETURNS text LANGUAGE sql AS 'SELECT $1.b'",
+    )
+    .expect("schema");
+    assert_eq!(rows(&mut c, "SELECT fp(vq), fc(vo), (ROW('d', 4)::dq::p)::text FROM t"), [["q", "o", "(4,d)"]]);
+    // Not back, nor between siblings, arrays or to a domain, and a child of a typed table is not of its type.
+    for (sql, message_) in [
+        ("SELECT vp::r FROM t", "cannot cast type p to r"),
+        ("SELECT vr::q FROM t", "cannot cast type r to q"),
+        ("SELECT vc::o FROM t", "cannot cast type ct to o"),
+        ("SELECT NULL::q[]::p[]", "cannot cast type q[] to p[]"),
+        ("SELECT NULL::o[]::ct[]", "cannot cast type o[] to ct[]"),
+        ("SELECT vr::dp FROM t", "cannot cast type r to dp"),
+        ("SELECT vo::dc FROM t", "cannot cast type o to dc"),
+        ("SELECT NULL::oc::ct", "cannot cast type oc to ct"),
+    ] {
+        assert_eq!(message(&expect_code(c.simple_query(sql), "42846")), message_, "{sql}");
+    }
+    c.batch_execute("CREATE TABLE d (x dp)").expect("table");
+    expect_code(c.simple_query("INSERT INTO d SELECT vr FROM t"), "42804");
+    // Only while the table is a partition, or of the type.
+    c.batch_execute("ALTER TABLE p DETACH PARTITION r; ALTER TABLE o NOT OF").expect("alter");
+    expect_code(c.simple_query("SELECT vr::p FROM t"), "42846");
+    expect_code(c.simple_query("SELECT vo::ct FROM t"), "42846");
+}
+
+#[test]
+fn a_column_changes_to_the_row_type_its_values_convert_to() {
+    let (_db, mut c) = setup();
+    c.batch_execute(CONVERTING_ROWS).expect("schema");
+    c.batch_execute(
+        "ALTER TABLE t ALTER COLUMN vr TYPE p USING vr::p;
+         ALTER TABLE t ALTER COLUMN vq TYPE p;
+         ALTER TABLE t ALTER COLUMN vo TYPE ct;
+         INSERT INTO t (vp, vc) SELECT s3, o FROM (VALUES (ROW('n', 7)::q)) v(s3), (VALUES (ROW(8, 'm')::o)) w(o)",
+    )
+    .expect("alter and insert");
+    assert_eq!(
+        rows(&mut c, "SELECT vp::text, vr::text, vq::text, vo::text, vc::text FROM t WHERE vr IS NOT NULL"),
+        [["(1,r)", "(1,r)", "(2,q)", "(5,o)", "(5,o)"]]
+    );
+    assert_eq!(rows(&mut c, "SELECT vp::text, vc::text FROM t WHERE vr IS NULL"), [["(7,n)", "(8,m)"]]);
+}
+
+#[test]
+fn row_types_meet_at_the_parents() {
+    let (_db, mut c) = setup();
+    c.batch_execute(CONVERTING_ROWS).expect("schema");
+    assert_eq!(
+        rows(&mut c, "SELECT COALESCE(vq, vp)::text, pg_typeof(COALESCE(vr, vq, vp))::text, ARRAY[vo, vc]::text FROM t"),
+        [["(2,q)", "p", "{\"(5,o)\",\"(5,o)\"}"]]
+    );
+    assert_eq!(rows(&mut c, "SELECT (CASE WHEN a_p.a > 0 THEN vq ELSE vp END)::text FROM t, (SELECT 1 AS a) a_p"), [["(2,q)"]]);
+    assert_eq!(rows(&mut c, "SELECT x::text FROM (SELECT vq FROM t UNION ALL SELECT vp FROM t) u(x) ORDER BY 1"), [["(1,r)"], ["(2,q)"]]);
+    // Compared as they are, not as rows of the parent.
+    assert_eq!(rows(&mut c, "SELECT (vp IN (vr))::text, (vp IN (vr, vs))::text FROM t"), [["true", "true"]]);
+    for (sql, message_) in [
+        ("SELECT COALESCE(vr, vq) FROM t", "COALESCE could not convert type q to r"),
+        ("SELECT CASE WHEN true THEN vr ELSE vq END FROM t", "CASE/WHEN could not convert type r to q"),
+        ("SELECT CASE WHEN true THEN vp ELSE vo END FROM t", "CASE/WHEN could not convert type p to o"),
+        ("SELECT vr FROM t UNION SELECT vq FROM t", "UNION could not convert type q to r"),
+    ] {
+        assert_eq!(message(&expect_code(c.simple_query(sql), "42846")), message_, "{sql}");
+    }
+}
+
+#[test]
+fn functions_return_the_rows_of_a_child() {
+    let (_db, mut c) = setup();
+    c.batch_execute(CONVERTING_ROWS).expect("schema");
+    c.batch_execute(
+        "CREATE FUNCTION one() RETURNS p LANGUAGE sql AS 'SELECT vq FROM t';
+         CREATE FUNCTION typed() RETURNS ct LANGUAGE sql AS 'SELECT vo FROM t';
+         CREATE FUNCTION many() RETURNS SETOF p LANGUAGE sql AS 'SELECT vq FROM t';
+         CREATE FUNCTION outs(OUT x p, OUT y ct) LANGUAGE sql AS 'SELECT vq, vo FROM t'",
+    )
+    .expect("functions");
+    assert_eq!(rows(&mut c, "SELECT one()::text, typed()::text"), [["(2,q)", "(5,o)"]]);
+    assert_eq!(rows(&mut c, "SELECT a::text, b FROM many()"), [["2", "q"]]);
+    assert_eq!(rows(&mut c, "SELECT x::text, y::text FROM outs()"), [["(2,q)", "(5,o)"]]);
+    let e = expect_code(c.batch_execute("CREATE FUNCTION back() RETURNS q LANGUAGE sql AS 'SELECT vp FROM t'"), "42P13");
+    assert_eq!(message(&e), "return type mismatch in function declared to return q");
+}
+
 #[test]
 fn generated_columns_must_agree() {
     let (_db, mut c) = setup();
