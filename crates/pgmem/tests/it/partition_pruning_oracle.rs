@@ -2352,6 +2352,10 @@ const TYPED_NULLS: &[TypedNull] = &[
     ("tz", "k >= ALL (ARRAY['2024-01-01', date_trunc('day', NULL::timestamptz)])", None, &[], &[]),
     ("tz", "k >= ALL (ARRAY['2024-01-01', date_trunc('day', timestamptz '2024-01-01')])", None, &[1, 2], &["tz1", "tz2"]),
     ("tl", "k NOT IN (NULL, coalesce(NULL::timestamptz, NULL))", None, &[], &[]),
+    // The planner evaluates no argument of `coalesce` after a constant that is not NULL.
+    ("tz", "k = coalesce(timestamptz '2024-01-01', to_timestamp(1/0))", None, &[1], &["tz1"]),
+    ("tz", "k = coalesce(NULL::timestamptz, timestamptz '2024-01-01', to_timestamp(1/0))", None, &[1], &["tz1"]),
+    ("tz", "k = date_trunc('day', coalesce(timestamptz '2024-01-01', to_timestamp(1/0)))", None, &[1], &["tz1", "tz2"]),
     ("tr", "k = ANY (ARRAY[timestamp '2024-01-01', date_trunc('day', NULL::timestamptz)])", None, &[1], &["tr1", "tr2"]),
     // The type of a whole array decides as well, also when it is NULL or has only NULLs.
     ("tr", "k = ANY (NULL::timestamptz[])", None, &[], &["tr1", "tr2"]),
@@ -2436,4 +2440,25 @@ fn a_typed_null_types_the_list_or_array_a_key_is_compared_with() {
         }
     }
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// The planner evaluates the arguments of `coalesce` up to its first constant that is not NULL: an error of
+/// one after a NULL or after an argument that is no constant fails the statement.
+#[test]
+fn an_error_in_a_coalesce_argument_that_is_reached_fails_the_statement() {
+    let db = TestDb::new();
+    let mut c = db.connect();
+    c.batch_execute(TIME_KEYS).expect("setup");
+    for clause in [
+        "k = coalesce(NULL::timestamptz, to_timestamp(1/0))",
+        "k = coalesce(now(), to_timestamp(1/0))",
+        "k = coalesce(timestamp '2024-01-01', to_timestamp(1/0))",
+        "k = coalesce(date_trunc('day', timestamptz '2024-01-01'), to_timestamp(1/0))",
+        "k = date_trunc('day', coalesce(NULL::timestamptz, to_timestamp(1/0)))",
+    ] {
+        for sql in [format!("SELECT v FROM tz WHERE {clause}"), format!("DELETE FROM tz WHERE {clause} RETURNING v")] {
+            let e = c.query(&sql, &[]).expect_err(&sql);
+            assert_eq!(sqlstate(&e), "22012", "{sql}");
+        }
+    }
 }
