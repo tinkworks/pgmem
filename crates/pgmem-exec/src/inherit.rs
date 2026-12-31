@@ -1107,7 +1107,7 @@ fn propagate(txn: &mut Txn, s: &Step, action: &A, env: &SessionEnv, state: &Stat
 }
 
 /// The column definition a child gets for a column added to its parent: the parent's resolved
-/// type and default (a serial's sequence is the parent's), its NOT NULL and CHECKs.
+/// type and default (a serial's sequence is the parent's), its NOT NULL. (Its CHECKs are actions of their own.)
 fn child_column(column: &ir::ColumnDef, added: &ColumnDef) -> ir::ColumnDef {
     let mut c = column.clone();
     let serial = match c.ty.name.as_str() {
@@ -1122,7 +1122,6 @@ fn child_column(column: &ir::ColumnDef, added: &ColumnDef) -> ir::ColumnDef {
             ir::ColumnConstraintKind::NotNull
                 | ir::ColumnConstraintKind::Null
                 | ir::ColumnConstraintKind::Default(_)
-                | ir::ColumnConstraintKind::Check(_)
                 | ir::ColumnConstraintKind::Collate(_)
                 | ir::ColumnConstraintKind::Generated { .. }
                 | ir::ColumnConstraintKind::Storage(_)
