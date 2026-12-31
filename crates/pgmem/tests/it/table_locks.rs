@@ -65,6 +65,11 @@ fn pg_locks_lists_the_locks_statements_take() {
         locks_of(&mut c, "SELECT * FROM t, u FOR UPDATE OF u"),
         ["t AccessShareLock", "t_pkey AccessShareLock", "t_v AccessShareLock", "u RowShareLock", "u_pkey RowShareLock"]
     );
+    // Also on a second table of the name in OF, whose rows it does not lock.
+    assert_eq!(
+        locks_of(&mut c, "SELECT * FROM (u x CROSS JOIN (SELECT 1) y) k, t x FOR UPDATE OF x"),
+        ["t RowShareLock", "t_pkey RowShareLock", "t_v RowShareLock", "u RowShareLock", "u_pkey RowShareLock"]
+    );
     // INSERT locks its target; UPDATE and DELETE also lock its indexes.
     assert_eq!(locks_of(&mut c, "INSERT INTO t VALUES (1, 'a')"), ["t RowExclusiveLock"]);
     assert_eq!(
