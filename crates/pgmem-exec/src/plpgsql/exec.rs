@@ -1353,7 +1353,10 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
                     }
                     Some(e) => match self.eval(e)? {
                         Value::Record(_, vals) => vals,
-                        v => vec![v],
+                        v => match self.returns {
+                            Some(pgmem_catalog::FuncReturn::SetOf(ty)) => vec![returned_value(v, ty)?],
+                            _ => vec![v],
+                        },
                     },
                     // OUT parameters form the row.
                     None => self.vars.iter().filter(|v| v.name.starts_with("out:")).map(|v| v.value.clone()).collect(),
@@ -1654,7 +1657,7 @@ fn assignment_cast(value: Value, ty: &Type, typmod: i32, expr: Option<&str>) -> 
     };
     let through_text = |value: &Value| crate::cast::cast_value_ctx(Value::Text(display(value)?), ty, typmod, false);
     // Without a cast it may use, PL/pgSQL converts the text of the value (`get_cast_hashentry`).
-    if explicit_only(&value, &ty.base()) {
+    if explicit_only(&value, ty) {
         return through_text(&value);
     }
     match crate::cast::cast_value_ctx(value.clone(), ty, typmod, false) {
@@ -1663,16 +1666,26 @@ fn assignment_cast(value: Value, ty: &Type, typmod: i32, expr: Option<&str>) -> 
     }
 }
 
+/// The value `v` that a function returns, as the scalar type `ty` of its result (`exec_cast_value`). The rows of a
+/// composite type or a `record` stay as they are.
+pub(super) fn returned_value(v: Value, ty: &Type) -> SqlResult<Value> {
+    match ty.base() {
+        Type::Composite(_) | Type::Record => Ok(v),
+        _ => assignment_cast(v, ty, -1, None),
+    }
+}
+
 /// Whether `value` converts to `to` only by a cast of the hstore extension, which an assignment can't use:
 /// `hstore` to `json` or `jsonb`, an array to `hstore`, or arrays of these.
 fn explicit_only(value: &Value, to: &Type) -> bool {
+    let to = &to.base();
     match (value, to) {
         (Value::Array(items) | Value::BoundedArray(_, items), Type::Array(elem)) => {
             // Inner dimensions are nested arrays of the same type.
             items.iter().any(|i| explicit_only(i, if matches!(i, Value::Array(_)) { to } else { elem }))
         }
         // An element that is itself an array, of a domain over an array.
-        (Value::ArrayElement(array), to) => explicit_only(array, &to.base()),
+        (Value::ArrayElement(array), to) => explicit_only(array, to),
         (Value::HStore(_), Type::Json | Type::Jsonb) | (Value::Array(_) | Value::BoundedArray(..), Type::HStore) => true,
         _ => false,
     }

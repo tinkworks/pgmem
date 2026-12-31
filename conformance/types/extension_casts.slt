@@ -521,6 +521,71 @@ SELECT explicit_casts()
 explicit_casts:text
 {"a": "1"}"b"=>"2"
 
+statement error 22P02 invalid input syntax for type json
+DO $$ declare j dj[]; h hstore[] := array['a=>1'::hstore]; begin j := h; end $$
+
+# Nor can RETURN and RETURN NEXT.
+statement ok
+CREATE FUNCTION return_jsonb() RETURNS jsonb LANGUAGE plpgsql AS $$ declare h hstore := 'a=>1'; begin return h; end $$
+
+statement error 22P02 invalid input syntax for type json
+SELECT return_jsonb()
+
+statement ok
+CREATE FUNCTION return_hstore() RETURNS hstore LANGUAGE plpgsql AS $$ begin return array['a','1']; end $$
+
+statement error 42601 syntax error in hstore: unexpected end of string
+SELECT return_hstore()
+
+statement ok
+CREATE FUNCTION return_next_jsonb() RETURNS SETOF jsonb LANGUAGE plpgsql AS $$ declare h hstore := 'a=>1'; begin return next h; end $$
+
+statement error 22P02 invalid input syntax for type json
+SELECT * FROM return_next_jsonb()
+
+statement ok
+CREATE FUNCTION return_domain_array() RETURNS dj[] LANGUAGE plpgsql AS $$ begin return array['a=>1'::hstore]; end $$
+
+statement error 22P02 invalid input syntax for type json
+SELECT return_domain_array()
+
+# RETURN converts the value after the body, so no handler in it sees the error. RETURN NEXT does it at once.
+statement ok
+CREATE FUNCTION return_handler() RETURNS jsonb LANGUAGE plpgsql AS $$ begin return 'a=>1'::hstore; exception when others then return '1'::jsonb; end $$
+
+statement error 22P02 invalid input syntax for type json
+SELECT return_handler()
+
+statement ok
+CREATE FUNCTION return_next_handler() RETURNS SETOF jsonb LANGUAGE plpgsql AS $$ begin return next 'a=>1'::hstore; exception when others then return next '1'::jsonb; end $$
+
+query
+SELECT * FROM return_next_handler()
+----
+return_next_handler:jsonb
+1
+
+# A value with no cast to the result type is converted through its text.
+statement ok
+CREATE FUNCTION return_date() RETURNS date LANGUAGE plpgsql AS $$ begin return '{2026-01-02}'::text[]; end $$
+
+query
+SELECT return_date()
+----
+return_date:date
+2026-01-02
+
+statement ok
+CREATE FUNCTION return_next_int() RETURNS SETOF int LANGUAGE plpgsql AS $$ begin return next '5'::json; return next 2.5; return next null; end $$
+
+query
+SELECT * FROM return_next_int()
+----
+return_next_int:int4
+5
+3
+NULL
+
 # Where the text of an hstore ends too early, and where it goes wrong.
 statement error 42601 syntax error in hstore: unexpected end of string
 SELECT 'a'::hstore
