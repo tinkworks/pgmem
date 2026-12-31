@@ -1396,7 +1396,7 @@ fn field_text(v: &J) -> String {
 }
 
 /// `populate_record_field`: a JSON value converted to a column's type.
-fn json_to_field(v: &J, ty: &Type, typmod: i32) -> SqlResult<Value> {
+pub(super) fn json_to_field(v: &J, ty: &Type, typmod: i32) -> SqlResult<Value> {
     Ok(match (v, ty) {
         (J::Null, _) => Value::Null,
         (_, Type::Json) => Value::Json(field_text(v)),

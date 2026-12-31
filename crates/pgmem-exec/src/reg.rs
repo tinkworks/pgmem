@@ -395,6 +395,8 @@ fn lookup_type(s: &str, catalog: &Catalog) -> SqlResult<Value> {
             let parts = schema_and_name(parse_qualified(written)?)?;
             let builtin = match parts.as_slice() {
                 [schema, n] if schema == PG_CATALOG => Type::from_sql_name(n),
+                // In quotes it is the catalog's name, not SQL's: `"int4"`, but not `"integer"`.
+                [n] => Type::from_sql_name(n).filter(|t| t.typname() == *n),
                 _ => None,
             };
             match builtin {
