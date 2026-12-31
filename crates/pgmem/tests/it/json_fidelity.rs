@@ -151,3 +151,20 @@ fn json_records() {
         vec![vec![Some(r#"{"b": 2}"#.into()), Some(r#"{"a": [0, 1, "new", 2]}"#.into())]]
     );
 }
+
+/// The corpus does not record an error's detail.
+#[test]
+fn a_jsonb_default_that_does_not_fit_says_why() {
+    let (_db, mut c) = setup();
+    for (call, detail) in [
+        (r#"JSON_VALUE('{}', '$.a' RETURNING int DEFAULT '"x"'::jsonb ON EMPTY)"#, r#"invalid input syntax for type integer: "x""#),
+        ("JSON_VALUE('{}', '$.a' RETURNING int[] DEFAULT '[1,2]'::jsonb ON EMPTY)", r#"malformed array literal: "[1, 2]""#),
+        (r#"JSON_QUERY('{}', '$.a' RETURNING int DEFAULT '"5"'::jsonb ON EMPTY)"#, r#"invalid input syntax for type integer: ""5"""#),
+        (r#"JSON_QUERY('{}', '$.a' RETURNING int[] DEFAULT '"x"'::jsonb ON EMPTY)"#, "expected JSON array"),
+        ("JSON_VALUE('{}', '$.a' RETURNING date DEFAULT true ON EMPTY)", r#"invalid input syntax for type date: "false""#),
+    ] {
+        let e = c.simple_query(&format!("SELECT {call}")).expect_err(call);
+        let e = e.as_db_error().expect(call);
+        assert_eq!((e.code().code(), e.detail()), ("42804", Some(detail)), "{call}");
+    }
+}
