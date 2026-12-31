@@ -516,14 +516,13 @@ pub(crate) fn target(catalog: &Catalog, name: &ir::ObjectName, only: bool) -> Op
     (!target.only(only) && !catalog.inherit_children(target.root.oid).is_empty()).then_some(target)
 }
 
-/// `SET column = DEFAULT` on a table below `root` means the root's default: `assignments` with
-/// it written out where `child`'s own differs. `base` names the root's column a target sets.
-pub(crate) fn root_defaults<'a>(
-    assignments: &'a mut [ir::Assignment],
-    root: &TableDef,
-    child: &TableDef,
-    base: &dyn Fn(&'a str) -> Option<&'a str>,
-) {
+/// `SET column = DEFAULT` on a table below the target's root means the root's default: `assignments` with
+/// it written out where `child`'s own differs. Through a view it is the view's, whatever the table.
+pub(crate) fn root_defaults(assignments: &mut [ir::Assignment], target: &Target, child: &TableDef) {
+    if target.view.is_some() {
+        return;
+    }
+    let root = &target.root;
     for a in assignments {
         let values: Vec<&mut ir::Expr> = match (&mut a.value, a.columns.len()) {
             (ir::Expr::Row(items), n) if n > 1 => items.iter_mut().collect(),
@@ -534,7 +533,6 @@ pub(crate) fn root_defaults<'a>(
             if !matches!(value, ir::Expr::Default) {
                 continue;
             }
-            let Some(column) = base(column) else { continue };
             let (Some(r), Some(c)) = (root.column(column), child.column(column)) else { continue };
             if r.default != c.default && r.generated.is_none() && r.identity.is_none() {
                 *value = r.default.clone().unwrap_or(ir::Expr::Literal(ir::Literal::Null));
@@ -596,7 +594,7 @@ pub(crate) fn exec_update(
             let mut tu = u.clone();
             tu.alias = Some(alias.clone());
             tu.returning = returning_for(&u.returning, star.as_deref(), &alias);
-            root_defaults(&mut tu.assignments, root, &t, &|c| target.base_column(c));
+            root_defaults(&mut tu.assignments, target, &t);
             // The rows of every table below the parent take the parent's policies.
             results.push(binder.with_policy_root(root, || {
                 routed(state, t.oid, || {
