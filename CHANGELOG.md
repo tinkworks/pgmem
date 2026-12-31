@@ -17,6 +17,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- `ALTER COLUMN ... TYPE` on a column that a `CHECK` or index expression uses together with `JSON_VALUE` or `JSON_QUERY` keeps their `DEFAULT`s and what they do `ON ERROR` (#850), as in PostgreSQL. It failed with `42703` or `42804` on a text `DEFAULT`, or lost `ERROR ON ERROR` and `DEFAULT ... ON ERROR`.
 - A stored call (in a `CHECK`, default, index or domain) keeps its function when a transaction adds an overload that fits better and another session commits DDL before it does (#767), as in PostgreSQL. It went over to the new overload, and `DROP FUNCTION` no longer saw that the old one was in use. So did a call that one session stored while the other's overload was not committed.
 - Partition pruning evaluates no argument of `coalesce` after a constant that is not NULL (#762), as in PostgreSQL: `WHERE k = coalesce(timestamptz '2024-01-01', to_timestamp(1/0))` failed with `22012`. That constant now prunes a `timestamptz` key too.
 - `(a, b) IN (SELECT ...)` and `NOT IN` compare field by field (#842), as in PostgreSQL: a NULL field gives NULL unless another field differs. `(NULL, 1) IN (SELECT 1, 1)` gave false and `NOT IN` true, and two NULLs were equal.
