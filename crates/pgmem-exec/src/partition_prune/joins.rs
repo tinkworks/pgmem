@@ -889,7 +889,7 @@ impl<'a> Planner<'a> {
         match e {
             // Sub-arrays that are all NULL or empty make an empty array.
             Expr::Array(items) if items.iter().any(|i| self.is_array(scope, i)) => {
-                matches!(self.fold.scalar(e), Ok(Some(Value::Array(items))) if !items.is_empty())
+                matches!(self.fold.scalar(e), Ok(Some(Value::Array(items) | Value::BoundedArray(_, items))) if !items.is_empty())
             }
             Expr::Array(items) => !items.is_empty(),
             Expr::Cast { expr, .. } => self.nonempty_array(scope, expr),
