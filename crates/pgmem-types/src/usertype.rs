@@ -7,6 +7,7 @@
 //! way Postgres consults the syscache.
 
 use crate::{SqlError, SqlResult, Type, Value, code};
+use std::any::Any;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -112,7 +113,7 @@ impl UserType {
 
 /// Where a [`Registry`] finds the types it was not given: the running statement's catalog. Asked
 /// for one type at a time, so that a statement does not pay for the types it does not use.
-pub trait TypeSource: Send + Sync + std::fmt::Debug {
+pub trait TypeSource: Any + Send + Sync + std::fmt::Debug {
     fn by_oid(&self, oid: u32) -> Option<Arc<UserType>>;
     fn by_name(&self, schema: &str, name: &str) -> Option<Arc<UserType>>;
     /// The element type OID of a user type's array type.
@@ -164,6 +165,17 @@ impl Registry {
     /// The types of `source`.
     pub fn from_source(source: Arc<dyn TypeSource>) -> Registry {
         Registry { source: Some(source), ..Registry::default() }
+    }
+
+    /// The source, if it is a `T` and all the types are the source's.
+    pub fn only_source<T: TypeSource>(&self) -> Option<&T> {
+        let source: &dyn Any = self.source.as_deref().filter(|_| self.types.is_empty())?;
+        source.downcast_ref()
+    }
+
+    /// Whether `labels` are the enum label OIDs that the running transaction may not use yet.
+    pub fn has_uncommitted_enum_values(&self, labels: &HashSet<u32>) -> bool {
+        self.uncommitted_enum_values == *labels
     }
 
     /// Adds a type, for a statement that uses it before the catalog has it.

@@ -34,6 +34,13 @@ pub fn registry(catalog: &Catalog, uncommitted_enum_values: &HashSet<u32>) -> Ar
     )
 }
 
+/// Whether `types` is what [`registry`] makes of `catalog` and `uncommitted_enum_values`. It can say no when
+/// it is ([`Catalog::has_types_of`]).
+pub(crate) fn is_registry_of(types: &Registry, catalog: &Catalog, uncommitted_enum_values: &HashSet<u32>) -> bool {
+    types.only_source::<CatalogTypes>().is_some_and(|of| of.catalog.has_types_of(catalog))
+        && types.has_uncommitted_enum_values(uncommitted_enum_values)
+}
+
 /// The types of a catalog, for the [`Registry`] of a statement that reads it.
 #[derive(Debug)]
 struct CatalogTypes {
@@ -67,6 +74,8 @@ impl CatalogTypes {
 
     fn relation(&self, oid: u32) -> Option<&RowTypeOf> {
         let by_oid = || {
+            #[cfg(test)]
+            tests::INDEXED.with(|n| n.set(n.get() + 1));
             let tables = self.catalog.tables().map(|t| (t.oid, RowTypeOf::Table(Arc::clone(t))));
             tables.chain(self.catalog.views().map(|v| (v.oid, RowTypeOf::View(Arc::clone(v))))).collect()
         };
@@ -462,6 +471,11 @@ mod tests {
     use super::*;
     use crate::session::{ServerClock, Session};
 
+    thread_local! {
+        /// How often the relations of a catalog were indexed by OID.
+        pub(super) static INDEXED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     fn catalog(sql: &str) -> Arc<Catalog> {
         let db = Arc::new(pgmem_storage::Database::new());
         let mut s = Session::new(Arc::clone(&db), Arc::new(ServerClock::default()), "postgres", "postgres", 1);
@@ -469,6 +483,68 @@ mod tests {
             s.execute(&stmt, &[], &[]).unwrap_or_else(|e| panic!("{}", e.message));
         }
         Arc::clone(&db.current().catalog)
+    }
+
+    /// A row trigger that assigns to NEW reads the types of the statement: it goes through the tables once,
+    /// not for every row (#753).
+    #[test]
+    fn a_trigger_does_not_index_the_tables_for_each_row() {
+        let db = Arc::new(pgmem_storage::Database::new());
+        let mut s = Session::new(Arc::clone(&db), Arc::new(ServerClock::default()), "postgres", "postgres", 1);
+        let mut indexed = |sql: &str| {
+            let before = INDEXED.get();
+            for stmt in pgmem_parse::parse(sql).expect("parse") {
+                s.execute(&stmt, &[], &[]).unwrap_or_else(|e| panic!("{}", e.message));
+            }
+            INDEXED.get() - before
+        };
+        indexed(
+            "CREATE TABLE t (a int4, b int4);
+             CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := NEW.a; RETURN NEW; END $$;
+             CREATE TRIGGER f BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()",
+        );
+        let one = indexed("INSERT INTO t VALUES (1)");
+        let many = indexed("INSERT INTO t SELECT g FROM generate_series(1, 20) g");
+        assert_eq!((one, many), (1, 1));
+        // Also in a transaction that changed the types.
+        indexed("BEGIN; CREATE TABLE later (a int4)");
+        assert_eq!(indexed("INSERT INTO t SELECT g FROM generate_series(1, 20) g"), 1);
+    }
+
+    /// A registry serves a catalog until its types, or what a row type can be converted to, change (#753).
+    #[test]
+    fn a_registry_serves_a_catalog_with_the_same_types() {
+        let none = HashSet::new();
+        let before = "CREATE TABLE p (a int4) PARTITION BY LIST (a); CREATE TABLE h (a int4); CREATE TABLE c (a int4);
+             CREATE TYPE mood AS ENUM ('sad')";
+        let db = Arc::new(pgmem_storage::Database::new());
+        let mut s = Session::new(Arc::clone(&db), Arc::new(ServerClock::default()), "postgres", "postgres", 1);
+        let mut run = |sql: &str| {
+            for stmt in pgmem_parse::parse(sql).expect("parse") {
+                s.execute(&stmt, &[], &[]).unwrap_or_else(|e| panic!("{}", e.message));
+            }
+            Arc::clone(&db.current().catalog)
+        };
+        let mut c = run(before);
+        for (sql, same) in [
+            ("INSERT INTO h VALUES (1)", true),
+            ("CREATE SEQUENCE s", true),
+            ("CREATE TABLE t (a int4)", false),
+            ("ALTER TABLE t ADD b int4", false),
+            ("CREATE VIEW v AS SELECT 1 AS a", false),
+            ("ALTER TYPE mood ADD VALUE 'ok'", false),
+            ("ALTER TABLE p ATTACH PARTITION c FOR VALUES IN (1)", false),
+            ("ALTER TABLE t DROP b; ALTER TABLE t INHERIT h", false),
+            ("DROP TABLE t", false),
+        ] {
+            let types = registry(&c, &none);
+            c = run(sql);
+            assert_eq!(is_registry_of(&types, &c, &none), same, "{sql}");
+        }
+        assert!(!is_registry_of(&registry(&c, &none), &c, &HashSet::from([1])));
+        assert!(!is_registry_of(&Registry::default(), &c, &none));
+        let added = (*registry(&c, &none)).clone().with_type(row_type(c.tables().next().expect("a table")));
+        assert!(!is_registry_of(&added, &c, &none));
     }
 
     #[test]

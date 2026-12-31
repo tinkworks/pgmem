@@ -6,10 +6,9 @@ use super::parse::{Block, Decl, Query, Raise, Stmt};
 use crate::functions::Exec;
 use crate::plan::Row;
 use crate::session::Notice;
-use pgmem_catalog::Catalog;
 use pgmem_ir as ir;
 use pgmem_parse::token_sql;
-use pgmem_types::context::{self, Context};
+use pgmem_types::context;
 use pgmem_types::usertype::Registry;
 use pgmem_types::{SqlError, SqlResult, Type, Value, code, usertype};
 use sqlparser::dialect::PostgreSqlDialect;
@@ -119,8 +118,8 @@ pub struct Interp<'x, 'b, 'a> {
     /// The transition tables a trigger function's statements may read.
     pub transitions: crate::transition::TransitionTables,
     vars: Vec<Var>,
-    /// The types of the catalog that the last conversion of a row read.
-    types: Option<(Catalog, Arc<Registry>)>,
+    /// The types that the last conversion of a row read.
+    types: Option<Arc<Registry>>,
     /// What the function returns, for RETURN QUERY (None in a trigger function or a DO block).
     pub returns: Option<&'x pgmem_catalog::FuncReturn>,
     /// The function returns a set (RETURN NEXT / RETURN QUERY accumulate here).
@@ -827,22 +826,21 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
         }
     }
 
-    /// Installs the types as the function's statements left them: the calling statement's context does
-    /// not have what they changed.
+    /// Installs the types as the function's statements left them. Those of the calling statement serve until
+    /// a statement changes them: a registry finds the tables once, and a trigger function runs for each row.
     fn enter_types(&mut self) -> SqlResult<context::Guard> {
+        let mut context = context::current();
         let known = &mut self.types;
-        let types = self.exec.with_txn(|txn| {
-            let catalog = txn.catalog();
-            if let Some((of, types)) = known
-                && of.has_types_of(catalog)
-            {
-                return Ok(Arc::clone(types));
+        self.exec.with_txn(|txn| {
+            let (catalog, uncommitted) = (txn.catalog(), txn.uncommitted_enum_values());
+            let is_current = |types: &Arc<Registry>| crate::usertypes::is_registry_of(types, catalog, uncommitted);
+            if !is_current(&context.types) {
+                let types = known.take().filter(is_current).unwrap_or_else(|| crate::usertypes::registry(catalog, uncommitted));
+                context.types = Arc::clone(known.insert(types));
             }
-            let types = crate::usertypes::registry(catalog, txn.uncommitted_enum_values());
-            *known = Some((catalog.clone(), Arc::clone(&types)));
-            Ok(types)
+            Ok(())
         })?;
-        Ok(context::enter(Context { types, ..context::current() }))
+        Ok(context::enter(context))
     }
 
     /// The row type that variable `i` is declared with, as it is now, if it is. The variable stays as it
@@ -855,9 +853,10 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
             // The function dropped the type: another may have its name.
             None => {
                 let now = self.exec.with_txn(|txn| match &declared {
-                    Declared::Table(name) => {
-                        Ok(Some(Type::Composite(crate::catalog_views::rowtype_oid_of(txn.catalog().lookup_table(name)?.oid))))
-                    }
+                    // PostgreSQL looks the name up as a type's too, so a composite type can take the table's place.
+                    Declared::Table(name) => crate::usertypes::lookup_type(txn.catalog(), name)?
+                        .map(Some)
+                        .ok_or_else(|| SqlError::new(code::UNDEFINED_OBJECT, format!("type \"{name}\" does not exist"))),
                     Declared::Type(name) => Ok(Some(crate::bind::resolve_cast_type(txn.catalog(), name)?.0)),
                     Declared::Column => Ok(None),
                 })?;
