@@ -6,9 +6,9 @@
 //!   T's modifier)`
 //! - `__pgmem_json_exists(ctx, path, vars, NULL::T, error_code, T's oid, T's modifier)`
 //!
-//! Behaviour codes are `pgmem_parse::sqljson`'s. The parser writes a DEFAULT, cast to `T`, after each code;
-//! the binder moves them to [`Expr::JsonDefaults`] ([`take_defaults`]). When `T` is a domain, the call checks
-//! its result, under ON ERROR.
+//! Behaviour codes are `pgmem_parse::sqljson`'s. The parser writes a DEFAULT after each code; the binder
+//! converts them to `T` and moves them to [`Expr::JsonDefaults`] ([`take_defaults`]). When `T` is a domain, the
+//! call checks its result, under ON ERROR.
 
 use super::{Resolved, lenient, resolved};
 use crate::bind::{Binder, coerce_assignment};
@@ -82,17 +82,17 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
 }
 
 /// Takes the `DEFAULT` expressions, which follow the codes of ON EMPTY and ON ERROR, off the arguments the parser wrote:
-/// what [`Expr::JsonDefaults`] holds, or None when neither clause has one.
-pub fn take_defaults(args: &mut Vec<(Expr, Type)>) -> Option<Vec<Expr>> {
+/// ON EMPTY's and ON ERROR's, a NULL for a clause without one, or None when neither has one.
+pub fn take_defaults(args: &mut Vec<(Expr, Type)>) -> Option<[(Expr, Type); 2]> {
     let on_error = args.len().checked_sub(1)?;
     let mut take = |at: usize| {
-        let default = args.remove(at).0;
+        let default = args.remove(at);
         let used = matches!(args.get(at - 1), Some((Expr::Const(code), _)) if code_of(code) == ON_DEFAULT);
         used.then_some(default)
     };
     let error = take(on_error);
     let empty = take(on_error.checked_sub(2)?);
-    (empty.is_some() || error.is_some()).then(|| [empty, error].map(|d| d.unwrap_or_else(Expr::null)).into())
+    (empty.is_some() || error.is_some()).then(|| [empty, error].map(|d| d.unwrap_or_else(|| (Expr::null(), Type::Unknown))))
 }
 
 /// The `DEFAULT` expressions of [`Expr::JsonDefaults`], or the pairs of a `JSON_TABLE`'s columns, with
