@@ -618,8 +618,11 @@ impl<'a> Merger<'a, '_> {
 }
 
 /// The target's stored rows: a partitioned target's from its leaves, an inheritance parent's
-/// own and then those of `children`.
-fn target_rows(txn: &Txn, table: &TableDef, children: &[Arc<TableDef>]) -> Vec<Target> {
+/// own and then those of `children`. `ONLY` a partitioned table has none: it stores no rows itself.
+fn target_rows(txn: &Txn, table: &TableDef, only: bool, children: &[Arc<TableDef>]) -> Vec<Target> {
+    if only && txn.catalog().is_partitioned(table.oid) {
+        return Vec::new();
+    }
     if let Some(rows) = crate::partition::scan(txn, table.oid) {
         return rows.into_iter().map(|(leaf, id, row)| Target { leaf, id, row, own: None }).collect();
     }
@@ -660,7 +663,7 @@ fn plan_effects(m: &mut Merger) -> SqlResult<()> {
             let leaf = plan.rules.table.oid;
             run(rows, ctx)?.into_iter().map(|row| Target { leaf, id: 0, row, own: None }).collect()
         }
-        None => target_rows(ctx.txn, &plan.rules.table, &children),
+        None => target_rows(ctx.txn, &plan.rules.table, plan.only, &children),
     };
     // Rows the SELECT policies or the view hide are neither matched nor "not matched by source".
     let mut targets: Vec<Seen> = Vec::with_capacity(stored.len());
