@@ -525,8 +525,10 @@ body.
   settings and stay), but pgmem folds no user function, and none in an expression of more than 64
   parts. A comparison prunes only if it is in the operator family and the collation of the key:
   a `character(n)` key is not pruned by a `text` value, nor a key by a value with another
-  `COLLATE`, and equivalence classes keep their collation. Timestamps are not
-  pruned. An expression key is pruned like a column where the
+  `COLLATE`, and equivalence classes keep their collation. A `timestamptz` key is pruned by
+  `timestamptz` values only: its comparison with a date or timestamp depends on the time zone, which
+  Postgres' planner does not fold either. A `date` key is pruned by a timestamp in a list or an array
+  of several values, not yet in a comparison of its own (#142). An expression key is pruned like a column where the
   conditions have the expression as the key does, but for casts of a varchar to text
   (`partition_prune::Keys`), unless a function or
   type in it shares its name with a user's: the key is stored by names, which `search_path` could
