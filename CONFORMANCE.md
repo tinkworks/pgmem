@@ -7,19 +7,19 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **25647 / 25647 records (100.0%)**.
+pgmem passes **25683 / 25683 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
 | catalog | 976 | 976 | 100.0% |
 | constraints | 646 | 646 | 100.0% |
 | ddl | 13541 | 13541 | 100.0% |
-| dml | 1853 | 1853 | 100.0% |
+| dml | 1862 | 1862 | 100.0% |
 | functions | 2012 | 2012 | 100.0% |
 | queries | 1992 | 1992 | 100.0% |
 | session | 2187 | 2187 | 100.0% |
 | smoke | 7 | 7 | 100.0% |
-| transactions | 629 | 629 | 100.0% |
+| transactions | 656 | 656 | 100.0% |
 | types | 1804 | 1804 | 100.0% |
 
 ## By file
@@ -204,7 +204,7 @@ pgmem passes **25647 / 25647 records (100.0%)**.
 | dml/view_check_constants.slt | 37 | 37 | 100.0% |
 | dml/view_check_upsert.slt | 32 | 32 | 100.0% |
 | dml/view_columns.slt | 139 | 139 | 100.0% |
-| dml/view_defaults.slt | 41 | 41 | 100.0% |
+| dml/view_defaults.slt | 50 | 50 | 100.0% |
 | dml/view_upsert_hidden.slt | 77 | 77 | 100.0% |
 | dml/writable_cte.slt | 21 | 21 | 100.0% |
 | functions/arrays.slt | 60 | 60 | 100.0% |
@@ -305,7 +305,7 @@ pgmem passes **25647 / 25647 records (100.0%)**.
 | transactions/chain.slt | 28 | 28 | 100.0% |
 | transactions/deferred.slt | 59 | 59 | 100.0% |
 | transactions/row_locks.slt | 61 | 61 | 100.0% |
-| transactions/row_locks_aliased_join.slt | 60 | 60 | 100.0% |
+| transactions/row_locks_aliased_join.slt | 87 | 87 | 100.0% |
 | transactions/savepoints.slt | 86 | 86 | 100.0% |
 | transactions/serialization.slt | 59 | 59 | 100.0% |
 | transactions/settings.slt | 52 | 52 | 100.0% |

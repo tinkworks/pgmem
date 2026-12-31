@@ -184,3 +184,43 @@ id:int4 | x:int4 | y:text
 3 | 7 | c
 4 | NULL | NULL
 5 | NULL | NULL
+
+statement error 42703 column "nope" of relation "vi" does not exist
+INSERT INTO vi (nope) VALUES (1) ON CONFLICT ON CONSTRAINT t_pkey DO NOTHING
+
+# There too, DEFAULT is that of the type, worked out for each row, and NULL must be a value of the type
+statement ok
+CREATE SEQUENCE s; CREATE DOMAIN ds AS int DEFAULT nextval('s'); CREATE TABLE ti (id int PRIMARY KEY, a d DEFAULT 9, b dn DEFAULT 9, c dd DEFAULT 9, n ds DEFAULT 9, x int DEFAULT 9); INSERT INTO ti VALUES (1, 1, 1, 1, 0, 1), (2, 2, 2, 2, 0, 2); CREATE VIEW vti AS SELECT * FROM ti; CREATE FUNCTION tu() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE ti SET a = NEW.a, b = NEW.b, c = NEW.c, n = NEW.n, x = NEW.x WHERE id = OLD.id; RETURN NEW; END $$; CREATE TRIGGER tu INSTEAD OF UPDATE ON vti FOR EACH ROW EXECUTE FUNCTION tu()
+
+statement ok
+UPDATE vti SET a = DEFAULT, n = DEFAULT, x = DEFAULT
+
+query
+SELECT id, a, b, c, x FROM ti ORDER BY id
+----
+id:int4 | a:int4 | b:int4 | c:int4 | x:int4
+1 | 5 | 1 | 1 | NULL
+2 | 5 | 2 | 2 | NULL
+
+query
+SELECT n FROM ti ORDER BY n
+----
+n:int4
+1
+2
+
+statement ok
+UPDATE vti SET (x, c, a) = (3, DEFAULT, 4) WHERE id = 2
+
+query
+SELECT id, a, b, c, x FROM ti ORDER BY id
+----
+id:int4 | a:int4 | b:int4 | c:int4 | x:int4
+1 | 5 | 1 | 1 | NULL
+2 | 4 | 2 | 5 | 3
+
+statement error 23502 domain dn does not allow null values
+UPDATE vti SET b = DEFAULT
+
+statement ok
+UPDATE vti SET b = DEFAULT WHERE id = 3

@@ -569,9 +569,9 @@ pub struct Binder<'a> {
     /// While a partition stores the rows an UPDATE moved there: whether that UPDATE reads its
     /// target (see [`Binder::storing_moved_rows`]).
     rls_moved: Cell<Option<bool>>,
-    /// While binding the FROM of a SELECT with FOR UPDATE / SHARE: the relations it locks
-    /// (empty: all), whose UPDATE policies filter their scans too.
-    rls_lock: RefCell<Option<Vec<String>>>,
+    /// While binding the FROM of a SELECT with FOR UPDATE / SHARE: the relations it locks,
+    /// whose UPDATE policies filter their scans too.
+    rls_lock: RefCell<Option<rls::LockedItems>>,
     /// Set just before binding a FROM subquery or view the locking clause reaches: every
     /// relation in that query's FROM is locked.
     rls_lock_next: Cell<bool>,
@@ -905,7 +905,9 @@ impl<'a> Binder<'a> {
     }
 
     /// The lock a query takes on a relation it reads as `qualifier`: ROW SHARE when a
-    /// FOR UPDATE / SHARE clause applies to it, ACCESS SHARE otherwise.
+    /// FOR UPDATE / SHARE clause applies to it, ACCESS SHARE otherwise. Every relation with a name in OF
+    /// takes ROW SHARE, though only the rows of the first are locked: PostgreSQL opens the relations
+    /// before it looks up what OF means (`isLockedRefname`).
     pub(crate) fn read_lock_mode(&self, qualifier: &str) -> pgmem_storage::locks::TableLockMode {
         match &*self.row_share.borrow() {
             Some(names) if names.is_empty() || names.iter().any(|n| n == qualifier) => crate::lock_levels::ROW_SHARE,

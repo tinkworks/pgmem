@@ -532,7 +532,7 @@ impl Binder<'_> {
 
     /// What `SET col = DEFAULT` assigns to the column of a view that shows `col`: the default of its type, or
     /// NULL. The table's own default is not the view's (`rewriteTargetListIU` runs on the view first).
-    pub(super) fn view_default(&self, col: &ColumnDef) -> SqlResult<Expr> {
+    pub(crate) fn view_default(&self, col: &ColumnDef) -> SqlResult<Expr> {
         let empty = Level::new(Scope::default());
         let ctx = Ctx::new(&empty).with_clause(Clause::Default);
         let of_type = self.quietly(|| self.deferring_conversions(|| self.domain_default(&col.ty, col.typmod, &col.name, &ctx)))?;

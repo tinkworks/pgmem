@@ -301,3 +301,108 @@ SELECT k.ctid FROM (j1 j JOIN j2 USING (id)) k FOR UPDATE
 
 statement error 42P01 relation "nope" in FOR UPDATE clause not found in FROM clause
 SELECT 1 FROM (j1 j JOIN j2 USING (id)) k FOR UPDATE OF nope
+
+# Two tables with one name and policies: the UPDATE policies filter the first alone, whose rows are locked
+statement ok
+DROP ROLE IF EXISTS conf_rlsj_a
+
+statement ok
+CREATE ROLE conf_rlsj_a
+
+statement ok
+CREATE TABLE p1 (id int)
+
+statement ok
+CREATE TABLE p2 (id int)
+
+statement ok
+CREATE TABLE p3 (id int)
+
+statement ok
+INSERT INTO p1 VALUES (1), (2)
+
+statement ok
+INSERT INTO p2 VALUES (1), (2)
+
+statement ok
+INSERT INTO p3 VALUES (1), (2)
+
+statement ok
+GRANT ALL ON p1, p2, p3 TO conf_rlsj_a
+
+statement ok
+ALTER TABLE p1 ENABLE ROW LEVEL SECURITY
+
+statement ok
+ALTER TABLE p3 ENABLE ROW LEVEL SECURITY
+
+statement ok
+CREATE POLICY p1_sel ON p1 FOR SELECT USING (true)
+
+statement ok
+CREATE POLICY p1_upd ON p1 FOR UPDATE USING (id = 2)
+
+statement ok
+CREATE POLICY p3_sel ON p3 FOR SELECT USING (true)
+
+statement ok
+CREATE POLICY p3_upd ON p3 FOR UPDATE USING (id = 1)
+
+statement ok
+SET ROLE conf_rlsj_a
+
+query
+SELECT k.id, t.id FROM (p1 t JOIN p2 USING (id)) k, p3 t ORDER BY 1, 2 FOR UPDATE OF t
+----
+id:int4 | id:int4
+2 | 1
+2 | 2
+
+query
+SELECT k.id, t.id FROM p3 t, (p1 t JOIN p2 USING (id)) k ORDER BY 1, 2 FOR UPDATE OF t
+----
+id:int4 | id:int4
+1 | 1
+2 | 1
+
+# The name in two clauses
+query
+SELECT k.id, t.id FROM (p1 t JOIN p2 USING (id)) k, p3 t ORDER BY 1, 2 FOR SHARE OF t FOR UPDATE OF t
+----
+id:int4 | id:int4
+2 | 1
+2 | 2
+
+# Without OF, both
+query
+SELECT k.id, t.id FROM (p1 t JOIN p2 USING (id)) k, p3 t ORDER BY 1, 2 FOR UPDATE
+----
+id:int4 | id:int4
+2 | 1
+
+# The table lock goes by the name alone: both take ROW SHARE
+statement ok
+BEGIN
+
+statement ok
+SELECT 1 FROM (p1 t JOIN p2 USING (id)) k, p3 t FOR UPDATE OF t
+
+query
+SELECT relation::regclass::text AS name, mode FROM pg_locks WHERE pid = pg_backend_pid() AND relation IN ('p1'::regclass, 'p2'::regclass, 'p3'::regclass) ORDER BY 1
+----
+name:text | mode:text
+p1 | RowShareLock
+p2 | AccessShareLock
+p3 | RowShareLock
+
+statement ok
+COMMIT
+
+statement ok
+RESET ROLE
+
+statement ok
+DROP TABLE p1, p2, p3
+
+statement ok
+DROP ROLE conf_rlsj_a
