@@ -7,6 +7,7 @@ pub mod ddl;
 pub(crate) mod describe;
 pub mod dml;
 pub(crate) mod expr;
+pub(crate) mod json_default;
 pub(crate) mod keys;
 pub(crate) mod like;
 
@@ -289,6 +290,8 @@ pub enum Clause {
     FromFunction,
     Returning,
     Check,
+    /// The CHECK expression of a domain: `VALUE` is no column.
+    DomainCheck,
     Default,
     /// A row-level security policy's USING / WITH CHECK expression.
     Policy,
@@ -342,7 +345,7 @@ impl Clause {
             Clause::Values => "VALUES",
             Clause::FromFunction => "functions in FROM",
             Clause::Returning => "RETURNING",
-            Clause::Check => "check constraints",
+            Clause::Check | Clause::DomainCheck => "check constraints",
             Clause::Default => "DEFAULT expressions",
             Clause::Policy => "policy expressions",
             Clause::ExecuteParam => "EXECUTE parameters",
@@ -610,6 +613,8 @@ pub struct Binder<'a> {
     last_collation: Cell<collate::Collation>,
     /// The type modifier and source column of the expression bound last.
     described: Cell<describe::Described>,
+    /// Whether the expression bound last can be the `DEFAULT` of an SQL/JSON clause.
+    json_default: Cell<bool>,
     /// The same of each item of the `ROW(...)` bound last.
     row_items: RefCell<Vec<describe::Described>>,
     /// The FROM item that the name bound last stands for the row of, when the row has a type of its own.
@@ -735,6 +740,7 @@ impl<'a> Binder<'a> {
             last_collation: Cell::new(collate::Collation::None),
             read_simplified: Cell::new(false),
             described: Cell::default(),
+            json_default: Cell::default(),
             row_items: RefCell::default(),
             item_row: RefCell::default(),
             constant_types: None,
