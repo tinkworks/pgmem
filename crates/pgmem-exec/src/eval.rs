@@ -508,8 +508,8 @@ pub fn eval(expr: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
     })
 }
 
-/// `ARRAY[...]` of arrays, which become its inner dimensions (`ExecEvalArrayExpr`): all of one shape, or all NULL
-/// or empty, which makes the empty array.
+/// `ARRAY[...]` of arrays, which become its inner dimensions (`ExecEvalArrayExpr`): all of one shape
+/// (lengths and lower bounds), or all NULL or empty, which makes the empty array.
 pub(crate) fn stack_arrays(vals: Vec<Value>) -> SqlResult<Value> {
     let empty = |v: &Value| match v {
         Value::Null => true,
@@ -520,18 +520,14 @@ pub(crate) fn stack_arrays(vals: Vec<Value>) -> SqlResult<Value> {
     if empties == vals.len() {
         return Ok(Value::Array(Vec::new()));
     }
-    let shape = |v: &Value| match v {
-        Value::Array(a) => Some(pgmem_types::binary::array_dims(a)),
-        _ => None,
-    };
-    let first = shape(&vals[0]);
-    if empties > 0 || vals.iter().any(|v| shape(v) != first) {
+    let first = crate::agg::shape(&vals[0]);
+    if empties > 0 || vals.iter().any(|v| crate::agg::shape(v) != first) {
         return Err(SqlError::new(
             code::ARRAY_SUBSCRIPT_ERROR,
             "multidimensional arrays must have array expressions with matching dimensions",
         ));
     }
-    Ok(Value::Array(vals))
+    Ok(crate::agg::array_of_items(vals))
 }
 
 /// `ARRAY(SELECT ...)`: the first column of each row, or the arrays it holds stacked into one more dimension.

@@ -378,7 +378,7 @@ pub(crate) fn check_stackable(items: &[Value], v: &Value) -> SqlResult<()> {
 }
 
 /// The length and the lower bound of each dimension of an array.
-fn shape(v: &Value) -> Vec<(usize, i32)> {
+pub(crate) fn shape(v: &Value) -> Vec<(usize, i32)> {
     let (lower, items): (&[i32], _) = match v {
         Value::Array(items) => (&[], items),
         Value::BoundedArray(lower, items) => (lower, items),
@@ -388,7 +388,7 @@ fn shape(v: &Value) -> Vec<(usize, i32)> {
     dims.into_iter().enumerate().map(|(k, len)| (len, lower.get(k).copied().unwrap_or(1))).collect()
 }
 
-/// The array of `items`. Those that [`check_stackable`] let in become its inner dimensions, with their lower bounds.
+/// The array of `items`. Arrays of one [`shape`] become its inner dimensions, with their lower bounds.
 pub(crate) fn array_of_items(items: Vec<Value>) -> Value {
     let Some(Value::BoundedArray(inner, _)) = items.first() else { return Value::Array(items) };
     let lower = std::iter::once(1).chain(inner.iter().copied()).collect();
