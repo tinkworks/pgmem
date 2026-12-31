@@ -1657,7 +1657,14 @@ pub(crate) fn check_statement(
     // A view target written by INSTEAD OF triggers (or not automatically updatable) is not
     // bound onto a base table: its columns come from the statement's column names.
     let trigger_view = target_view_columns(stmt, catalog);
-    let columns = relation_checks(catalog, env, &role, uses)?;
+    let written: Vec<(ir::ObjectName, char, bool)> = uses
+        .iter()
+        .filter_map(|(name, need)| match need {
+            Need::Below { privilege, rows } => Some((name.clone(), *privilege, *rows)),
+            _ => None,
+        })
+        .collect();
+    let mut columns = relation_checks(catalog, env, &role, uses)?;
     let binder = crate::bind::Binder::new(catalog, param_types);
     binder.record_column_use();
     binder.set_rls(crate::rls::RlsUser::from_env(catalog, env));
@@ -1672,8 +1679,16 @@ pub(crate) fn check_statement(
         // A statement that fails to bind reports that, as Postgres reports parse-analysis errors
         // before permission errors.
         bound?;
-        column_checks(catalog, env, &role, &columns, &binder.column_use())?;
     }
+    let mut used = binder.column_use();
+    let below = crate::invoker_writes::uses_below(catalog, &written, &used)?;
+    used.extend(below.columns);
+    for c in columns.iter_mut().filter(|c| c.privilege == 'r' && below.no_column.contains(&c.rel)) {
+        c.only_if_used = false;
+    }
+    column_checks(catalog, env, &role, &columns, &used)?;
+    let read = below.reads.into_iter().map(|name| (name, Need::Privilege('r'))).collect();
+    column_checks(catalog, env, &role, &relation_checks(catalog, env, &role, read)?, &used)?;
     // What the policies use, after the statement's own: relations as the role they apply to
     // (inside a view, its owner), functions as the current role, whoever owns the view.
     let policies = binder.policy_uses();
@@ -1752,7 +1767,7 @@ fn column_checks(catalog: &Catalog, env: &SessionEnv, role: &str, columns: &[Col
 }
 
 /// `uses` plus, after each read of a `security_invoker` view, the reads of the relations its
-/// query uses: the invoker needs privileges on those too.
+/// query uses, and what a write needs below such views: the invoker needs privileges on those too.
 fn with_invoker_uses(
     catalog: &Catalog,
     uses: Vec<(ir::ObjectName, crate::privilege_uses::Need)>,
@@ -1760,11 +1775,13 @@ fn with_invoker_uses(
     use crate::privilege_uses::Need;
     let mut out = Vec::with_capacity(uses.len());
     for (name, need) in uses {
-        if need == Need::Privilege('r') {
-            let expanded = crate::views::with_invoker_reads(catalog, vec![name]);
-            out.extend(expanded.into_iter().map(|n| (n, need)));
-        } else {
-            out.push((name, need));
+        match need {
+            Need::Privilege('r') => {
+                let expanded = crate::views::with_invoker_reads(catalog, vec![name]);
+                out.extend(expanded.into_iter().map(|n| (n, need)));
+            }
+            Need::Below { privilege, rows } => out.extend(crate::invoker_writes::needs_below(catalog, &name, privilege, rows)),
+            _ => out.push((name, need)),
         }
     }
     out
@@ -1780,6 +1797,7 @@ fn relation_check(catalog: &Catalog, env: &SessionEnv, role: &str, rel: &Relatio
     let column_check =
         |privilege: char, only_if_used: bool| ColumnCheck { rel: oid, kind, name: rel.name().to_owned(), privilege, only_if_used };
     match need {
+        Need::Below { .. } => Ok(None),
         Need::TargetRead => Ok((matches!(rel, Relation::Table(_) | Relation::View(_))
             && !has_privilege(catalog, env, role, &GrantObject::Relation(oid), 'r'))
         .then(|| column_check('r', true))),

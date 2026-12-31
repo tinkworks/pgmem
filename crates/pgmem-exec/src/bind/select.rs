@@ -476,13 +476,18 @@ impl Binder<'_> {
         };
         let _marks = self.marking_rows(lock_mode.is_some());
         let hints = self.prune_hints(s, order_by);
-        let bind_from = || self.with_prune(hints, || self.with_lock_mode(lock_mode, || self.bind_from(&s.from, ctx)));
+        let mark_item = self.mark_item.take();
+        let from = || if mark_item { self.quietly(|| self.bind_from(&s.from, ctx)) } else { self.bind_from(&s.from, ctx) };
+        let bind_from = || self.with_prune(hints, || self.with_lock_mode(lock_mode, from));
         let (mut rel, mut scope) = if locking.is_empty() {
             bind_from()?
         } else {
             let targets = locking.iter().flat_map(|l| l.of.iter().map(|n| n.base().to_owned())).collect();
             self.with_row_share(Some(targets), bind_from)?
         };
+        if mark_item {
+            scope.cols.iter_mut().for_each(|c| c.marked = true);
+        }
         check_no_transition_locked(&s.from, locking, ctx)?;
         let lock_junk = lock_targets(&scope, locking)?;
         if let Some(l) = locking.first() {
