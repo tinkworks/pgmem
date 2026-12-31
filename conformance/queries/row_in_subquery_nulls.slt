@@ -1,0 +1,109 @@
+# `(a, b) IN (SELECT ...)` compares field by field with three-valued logic: a NULL field makes
+# the comparison NULL unless another field differs.
+
+statement ok
+CREATE TABLE l (id int, a int, b text)
+
+statement ok
+INSERT INTO l VALUES (1, 1, 'x'), (2, 1, NULL), (3, NULL, 'x'), (4, NULL, NULL), (5, 2, 'y'), (6, 3, NULL)
+
+statement ok
+CREATE TABLE r (a int, b text)
+
+statement ok
+INSERT INTO r VALUES (1, 'x'), (2, NULL)
+
+query
+SELECT (NULL::int, 1) IN (SELECT 1, 1), (NULL::int, 1) NOT IN (SELECT 1, 1)
+----
+?column?:bool | ?column?:bool
+NULL | NULL
+
+query
+SELECT (1, 1) IN (SELECT NULL::int, 1), (1, 1) NOT IN (SELECT NULL::int, 1)
+----
+?column?:bool | ?column?:bool
+NULL | NULL
+
+query
+SELECT (NULL::int, 1) IN (SELECT NULL::int, 1), (NULL::int, 1) NOT IN (SELECT NULL::int, 1)
+----
+?column?:bool | ?column?:bool
+NULL | NULL
+
+query
+SELECT (NULL::int, 1) IN (SELECT 1, 2), (NULL::int, 1) NOT IN (SELECT 1, 2)
+----
+?column?:bool | ?column?:bool
+f | t
+
+query
+SELECT (2, 1) IN (SELECT 1, NULL::int), (2, 1) NOT IN (SELECT 1, NULL::int)
+----
+?column?:bool | ?column?:bool
+f | t
+
+query
+SELECT (NULL::int, 1) IN (SELECT 1, 1 WHERE false), (NULL::int, 1) NOT IN (SELECT 1, 1 WHERE false)
+----
+?column?:bool | ?column?:bool
+f | t
+
+query
+SELECT 5 WHERE (NULL::int, 1) NOT IN (SELECT 1, 1)
+----
+?column?:int4
+
+query
+SELECT 5 WHERE (NULL::int, 1) IN (SELECT NULL::int, 1)
+----
+?column?:int4
+
+# A row that matches decides, whatever the others give.
+query
+SELECT (1, 1) IN (SELECT * FROM (VALUES (NULL::int, 1), (1, 1)) v), (1, 1) NOT IN (SELECT * FROM (VALUES (NULL::int, 1), (1, 1)) v)
+----
+?column?:bool | ?column?:bool
+t | f
+
+query
+SELECT id, (a, b) IN (SELECT a, b FROM r), (a, b) NOT IN (SELECT a, b FROM r) FROM l ORDER BY id
+----
+id:int4 | ?column?:bool | ?column?:bool
+1 | t | f
+2 | NULL | NULL
+3 | NULL | NULL
+4 | NULL | NULL
+5 | NULL | NULL
+6 | f | t
+
+query
+SELECT id FROM l WHERE (a, b) IN (SELECT a, b FROM r) ORDER BY id
+----
+id:int4
+1
+
+query
+SELECT id FROM l WHERE (a, b) NOT IN (SELECT a, b FROM r) ORDER BY id
+----
+id:int4
+6
+
+# The subquery reads the outer row.
+query
+SELECT id, (a, b) IN (SELECT r.a, l.b FROM r) FROM l ORDER BY id
+----
+id:int4 | ?column?:bool
+1 | t
+2 | NULL
+3 | NULL
+4 | NULL
+5 | t
+6 | f
+
+# A field that is itself a row is compared as a whole: there NULL equals NULL.
+query
+SELECT (ROW(1, NULL::int), 1) IN (SELECT ROW(1, NULL::int), 1), (ROW(1, NULL::int), 1) IN (SELECT ROW(1, 2), 1)
+----
+?column?:bool | ?column?:bool
+t | f
