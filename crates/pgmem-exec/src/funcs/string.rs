@@ -618,8 +618,14 @@ fn concat_ws(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
 }
 
 fn repeat(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
+    /// `MaxAllocSize` less the header of a `text` (`VARHDRSZ`).
+    const MAX_BYTES: usize = 0x3fff_ffff - 4;
     let n = usize::try_from(int(&a[1]).max(0)).unwrap_or(0);
-    Ok(Value::Text(s(&a[0]).repeat(n)))
+    let text = s(&a[0]);
+    if text.len().checked_mul(n).is_none_or(|bytes| bytes > MAX_BYTES) {
+        return Err(SqlError::new(code::PROGRAM_LIMIT_EXCEEDED, "requested length too large"));
+    }
+    Ok(Value::Text(text.repeat(n)))
 }
 
 fn pad(a: &[Value], left: bool) -> SqlResult<Value> {

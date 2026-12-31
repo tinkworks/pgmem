@@ -1,0 +1,562 @@
+# Writes through a security_invoker view need the caller's privileges on what is below it too
+# (rewriteTargetView): the same INSERT / UPDATE / DELETE, on the columns the view's columns are, and
+# SELECT on every column the view uses when the statement reads the view.
+# Roles are cluster-wide on PostgreSQL, so names are unique and dropped at the end.
+
+statement ok
+DROP ROLE IF EXISTS conf_ivw_u
+
+statement ok
+CREATE ROLE conf_ivw_u
+
+statement ok
+CREATE TABLE ivt (a int PRIMARY KEY, b text, c int DEFAULT 7)
+
+statement ok
+CREATE TABLE ivs (a int)
+
+statement ok
+INSERT INTO ivt VALUES (1, 'x', 1), (2, 'y', 2); INSERT INTO ivs VALUES (1), (2), (50)
+
+statement ok
+CREATE VIEW ivv WITH (security_invoker = true) AS SELECT b AS vb, a AS va FROM ivt
+
+statement ok
+GRANT ALL ON ivv TO conf_ivw_u
+
+statement ok
+SET ROLE conf_ivw_u
+
+statement error 42501 permission denied for table ivt
+INSERT INTO ivv (va, vb) VALUES (10, 'i')
+
+statement error 42501 permission denied for table ivt
+UPDATE ivv SET vb = 'u'
+
+statement error 42501 permission denied for table ivt
+UPDATE ivv SET vb = 'u' WHERE va = 1
+
+statement error 42501 permission denied for table ivt
+DELETE FROM ivv
+
+statement error 42501 permission denied for table ivt
+DELETE FROM ivv WHERE va = 1
+
+statement error 42501 permission denied for table ivt
+INSERT INTO ivv (va, vb) VALUES (10, 'i') ON CONFLICT DO NOTHING
+
+statement error 42501 permission denied for table ivt
+MERGE INTO ivv USING (VALUES (1)) s(x) ON va = x WHEN MATCHED THEN UPDATE SET vb = 'm'
+
+statement error 42501 permission denied for table ivt
+MERGE INTO ivv USING (VALUES (1)) s(x) ON va = x WHEN MATCHED THEN DELETE
+
+statement error 42501 permission denied for table ivt
+MERGE INTO ivv USING (VALUES (1)) s(x) ON va = x WHEN NOT MATCHED THEN INSERT VALUES ('m', x)
+
+statement error 42501 permission denied for table ivt
+WITH w AS (INSERT INTO ivv (va) VALUES (10) RETURNING va) SELECT * FROM w
+
+# The relations of the statement are checked before the table below the view, its subqueries after.
+statement error 42501 permission denied for table ivs
+UPDATE ivv SET vb = 'u' FROM ivs WHERE va = ivs.a
+
+statement error 42501 permission denied for table ivt
+UPDATE ivv SET vb = 'u' WHERE va IN (SELECT a FROM ivs)
+
+# The table's own privilege, without SELECT.
+statement ok
+RESET ROLE
+
+statement ok
+GRANT INSERT, UPDATE, DELETE ON ivt TO conf_ivw_u
+
+statement ok
+SET ROLE conf_ivw_u
+
+statement ok
+INSERT INTO ivv (va, vb) VALUES (10, 'i')
+
+statement error 42501 permission denied for table ivt
+INSERT INTO ivv (va, vb) VALUES (11, 'i') RETURNING va
+
+statement ok
+INSERT INTO ivv (va, vb) VALUES (11, 'i') RETURNING 1 AS one
+
+statement ok
+INSERT INTO ivv (va, vb) VALUES (10, 'i') ON CONFLICT DO NOTHING
+
+statement error 42501 permission denied for table ivt
+INSERT INTO ivv (va, vb) VALUES (10, 'i') ON CONFLICT (va) DO NOTHING
+
+statement error 42501 permission denied for table ivt
+INSERT INTO ivv (va, vb) VALUES (10, 'i') ON CONFLICT (va) DO UPDATE SET vb = 'c'
+
+statement ok
+UPDATE ivv SET vb = 'u'
+
+statement error 42501 permission denied for table ivt
+UPDATE ivv SET vb = vb
+
+statement error 42501 permission denied for table ivt
+UPDATE ivv SET vb = 'u' WHERE va = 1
+
+statement error 42501 permission denied for table ivt
+DELETE FROM ivv WHERE va = 1
+
+statement error 42501 permission denied for table ivt
+DELETE FROM ivv RETURNING va
+
+statement error 42501 permission denied for table ivt
+MERGE INTO ivv USING (VALUES (1)) s(x) ON va = x WHEN MATCHED THEN UPDATE SET vb = 'm'
+
+statement ok
+DELETE FROM ivv
+
+# Columns: the ones the view's columns are. Reading one column of the view needs all it uses.
+statement ok
+RESET ROLE
+
+statement ok
+REVOKE ALL ON ivt FROM conf_ivw_u; INSERT INTO ivt VALUES (1, 'x', 1), (2, 'y', 2)
+
+statement ok
+GRANT INSERT (a), UPDATE (b), SELECT (a) ON ivt TO conf_ivw_u
+
+statement ok
+SET ROLE conf_ivw_u
+
+statement ok
+INSERT INTO ivv (va) VALUES (20)
+
+statement error 42501 permission denied for table ivt
+INSERT INTO ivv (vb) VALUES ('no')
+
+statement error 42501 permission denied for table ivt
+INSERT INTO ivv VALUES ('no', 21)
+
+statement error 23502 null value in column "a" of relation "ivt" violates not-null constraint
+INSERT INTO ivv DEFAULT VALUES
+
+statement ok
+UPDATE ivv SET vb = 'u'
+
+statement error 42501 permission denied for table ivt
+UPDATE ivv SET va = 5
+
+statement error 42501 permission denied for table ivt
+UPDATE ivv SET vb = 'w' WHERE va = 1
+
+statement error 42501 permission denied for table ivt
+INSERT INTO ivv (va) VALUES (22) RETURNING va
+
+statement error 42501 permission denied for table ivt
+DELETE FROM ivv
+
+statement ok
+RESET ROLE
+
+statement ok
+GRANT SELECT (b) ON ivt TO conf_ivw_u
+
+statement ok
+SET ROLE conf_ivw_u
+
+statement ok
+UPDATE ivv SET vb = 'w' WHERE va = 1
+
+statement ok
+INSERT INTO ivv (va) VALUES (23) RETURNING va, vb
+
+statement ok
+INSERT INTO ivv (va) VALUES (23) ON CONFLICT (va) DO UPDATE SET vb = 'c'
+
+statement error 42501 permission denied for table ivt
+INSERT INTO ivv (va) VALUES (23) ON CONFLICT (va) DO UPDATE SET va = 24
+
+statement ok
+MERGE INTO ivv USING (VALUES (1)) s(x) ON va = x WHEN MATCHED THEN UPDATE SET vb = 'm'
+
+statement error 42501 permission denied for table ivt
+MERGE INTO ivv USING (VALUES (1)) s(x) ON va = x WHEN MATCHED THEN UPDATE SET va = 30
+
+statement ok
+MERGE INTO ivv USING (VALUES (40)) s(x) ON va = x WHEN NOT MATCHED THEN INSERT (va) VALUES (x)
+
+statement error 42501 permission denied for table ivt
+MERGE INTO ivv USING (VALUES (41)) s(x) ON va = x WHEN NOT MATCHED THEN INSERT (vb) VALUES ('n')
+
+statement ok
+RESET ROLE
+
+statement ok
+SELECT * FROM ivt
+
+# A view that uses a column only in its WHERE.
+statement ok
+CREATE VIEW ivw WITH (security_invoker) AS SELECT a, b FROM ivt WHERE c < 100
+
+statement ok
+GRANT ALL ON ivw TO conf_ivw_u
+
+statement ok
+SET ROLE conf_ivw_u
+
+statement ok
+UPDATE ivw SET b = 'q'
+
+statement error 42501 permission denied for table ivt
+UPDATE ivw SET b = 'q' WHERE a = 1
+
+statement ok
+RESET ROLE
+
+# Views over views: each security_invoker one makes the caller need the privilege below it.
+statement ok
+REVOKE ALL ON ivt FROM conf_ivw_u
+
+statement ok
+CREATE VIEW iv_in WITH (security_invoker) AS SELECT a, b FROM ivt
+
+statement ok
+CREATE VIEW iv_def AS SELECT a, b FROM ivt
+
+statement ok
+CREATE VIEW iv_ii WITH (security_invoker) AS SELECT b, a FROM iv_in
+
+statement ok
+CREATE VIEW iv_id WITH (security_invoker) AS SELECT b, a FROM iv_def
+
+statement ok
+CREATE VIEW iv_di AS SELECT b, a FROM iv_in
+
+statement ok
+GRANT ALL ON iv_ii, iv_id, iv_di TO conf_ivw_u
+
+statement ok
+SET ROLE conf_ivw_u
+
+statement error 42501 permission denied for view iv_in
+INSERT INTO iv_ii (a) VALUES (60)
+
+statement error 42501 permission denied for view iv_def
+INSERT INTO iv_id (a) VALUES (61)
+
+statement error 42501 permission denied for table ivt
+INSERT INTO iv_di (a) VALUES (62)
+
+statement error 42501 permission denied for table ivt
+DELETE FROM iv_di WHERE a = 1
+
+statement error 42501 permission denied for table ivt
+UPDATE iv_di SET b = 'z'
+
+statement ok
+RESET ROLE
+
+statement ok
+GRANT ALL ON iv_in TO conf_ivw_u; GRANT INSERT (a), UPDATE (b) ON iv_def TO conf_ivw_u
+
+statement ok
+SET ROLE conf_ivw_u
+
+statement error 42501 permission denied for table ivt
+INSERT INTO iv_ii (a) VALUES (60)
+
+statement ok
+INSERT INTO iv_id (a) VALUES (61)
+
+statement error 42501 permission denied for view iv_def
+INSERT INTO iv_id (b) VALUES ('no')
+
+statement ok
+UPDATE iv_id SET b = 'z'
+
+statement error 42501 permission denied for view iv_def
+UPDATE iv_id SET b = 'z' WHERE a = 1
+
+statement ok
+RESET ROLE
+
+statement ok
+GRANT INSERT (a), UPDATE (b) ON ivt TO conf_ivw_u
+
+statement ok
+SET ROLE conf_ivw_u
+
+statement ok
+INSERT INTO iv_ii (a) VALUES (63)
+
+statement error 42501 permission denied for table ivt
+INSERT INTO iv_ii (b) VALUES ('no')
+
+statement ok
+INSERT INTO iv_di (a) VALUES (64)
+
+statement error 42501 permission denied for table ivt
+UPDATE iv_di SET a = 1
+
+statement error 42501 permission denied for table ivt
+UPDATE iv_ii SET b = 'k' WHERE a = 1
+
+statement ok
+RESET ROLE
+
+# What a view's subqueries read: its WHERE for the rows it finds and those a CHECK OPTION tests, a
+# column's when the statement reads it.
+statement ok
+GRANT ALL ON ivt TO conf_ivw_u
+
+statement ok
+CREATE VIEW iv_sub WITH (security_invoker) AS SELECT a, b FROM ivt WHERE a IN (SELECT a FROM ivs)
+
+statement ok
+CREATE VIEW iv_subc WITH (security_invoker) AS SELECT a, b FROM ivt WHERE a IN (SELECT a FROM ivs) WITH CHECK OPTION
+
+statement ok
+CREATE VIEW iv_col WITH (security_invoker) AS SELECT a, b, (SELECT max(a) FROM ivs) AS m FROM ivt
+
+statement ok
+GRANT ALL ON iv_sub, iv_subc, iv_col TO conf_ivw_u
+
+statement ok
+SET ROLE conf_ivw_u
+
+statement ok
+INSERT INTO iv_sub VALUES (70, 's')
+
+statement error 42501 permission denied for table ivs
+UPDATE iv_sub SET b = 's'
+
+statement error 42501 permission denied for table ivs
+DELETE FROM iv_sub
+
+statement error 42501 permission denied for table ivs
+MERGE INTO iv_sub USING (VALUES (1)) s(x) ON a = x WHEN MATCHED THEN DELETE
+
+statement error 42501 permission denied for table ivs
+INSERT INTO iv_subc VALUES (50, 's')
+
+statement ok
+UPDATE iv_col SET b = 's' WHERE a = 1
+
+statement error 42501 permission denied for table ivs
+UPDATE iv_col SET b = 's' WHERE m = 1
+
+statement ok
+INSERT INTO iv_col (a) VALUES (71) RETURNING a
+
+statement error 42501 permission denied for table ivs
+INSERT INTO iv_col (a) VALUES (72) RETURNING m
+
+statement ok
+RESET ROLE
+
+statement ok
+GRANT SELECT (a) ON ivs TO conf_ivw_u
+
+statement ok
+SET ROLE conf_ivw_u
+
+statement ok
+UPDATE iv_sub SET b = 's'
+
+statement ok
+INSERT INTO iv_subc VALUES (50, 's')
+
+statement ok
+INSERT INTO iv_col (a) VALUES (72) RETURNING m
+
+statement ok
+RESET ROLE
+
+# No column of the table is used: SELECT on some column.
+statement ok
+CREATE VIEW iv_one WITH (security_invoker) AS SELECT 1 AS one FROM ivt
+
+statement ok
+REVOKE ALL ON ivt FROM conf_ivw_u; GRANT DELETE ON ivt TO conf_ivw_u; GRANT ALL ON iv_one TO conf_ivw_u
+
+statement ok
+SET ROLE conf_ivw_u
+
+statement error 42501 permission denied for table ivt
+DELETE FROM iv_one WHERE one = 2
+
+statement ok
+RESET ROLE
+
+statement ok
+GRANT SELECT (c) ON ivt TO conf_ivw_u
+
+statement ok
+SET ROLE conf_ivw_u
+
+statement ok
+DELETE FROM iv_one WHERE one = 2
+
+statement ok
+RESET ROLE
+
+# INSTEAD OF triggers: UPDATE and DELETE read the view's rows, INSERT nothing.
+statement ok
+REVOKE ALL ON ivt, ivs FROM conf_ivw_u
+
+statement ok
+CREATE FUNCTION iv_trg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN coalesce(new, old); END $$
+
+statement ok
+CREATE VIEW iv_t WITH (security_invoker) AS SELECT a, b FROM ivt
+
+statement ok
+CREATE TRIGGER iv_t1 INSTEAD OF INSERT OR UPDATE OR DELETE ON iv_t FOR EACH ROW EXECUTE FUNCTION iv_trg()
+
+statement ok
+GRANT ALL ON iv_t TO conf_ivw_u
+
+statement ok
+SET ROLE conf_ivw_u
+
+statement ok
+INSERT INTO iv_t VALUES (80, 't')
+
+statement error 42501 permission denied for table ivt
+UPDATE iv_t SET b = 't'
+
+statement error 42501 permission denied for table ivt
+DELETE FROM iv_t
+
+statement error 42501 permission denied for table ivt
+MERGE INTO iv_t USING (VALUES (1)) s(x) ON a = x WHEN MATCHED THEN DELETE
+
+statement ok
+RESET ROLE
+
+statement ok
+GRANT SELECT (a, b) ON ivt TO conf_ivw_u
+
+statement ok
+SET ROLE conf_ivw_u
+
+statement ok
+UPDATE iv_t SET b = 't'
+
+statement ok
+DELETE FROM iv_t
+
+statement ok
+RESET ROLE
+
+# A view over one with triggers writes that one; a rule that replaces the statement leaves nothing to check.
+statement ok
+REVOKE ALL ON ivt, iv_t FROM conf_ivw_u
+
+statement ok
+CREATE VIEW iv_ot WITH (security_invoker) AS SELECT b, a FROM iv_t
+
+statement ok
+CREATE VIEW iv_r WITH (security_invoker) AS SELECT a, b FROM ivt
+
+statement ok
+CREATE RULE iv_r1 AS ON INSERT TO iv_r DO INSTEAD NOTHING
+
+statement ok
+GRANT ALL ON iv_ot, iv_r TO conf_ivw_u
+
+statement ok
+SET ROLE conf_ivw_u
+
+statement ok
+INSERT INTO iv_r VALUES (81, 'r')
+
+statement error 42501 permission denied for table ivt
+DELETE FROM iv_r
+
+statement error 42501 permission denied for view iv_t
+INSERT INTO iv_ot (a) VALUES (82)
+
+statement error 42501 permission denied for view iv_t
+DELETE FROM iv_ot
+
+statement ok
+RESET ROLE
+
+# Whole rows, renamed columns, a column after them, ANY and a CASCADED check option below.
+statement ok
+CREATE VIEW iv_star (x, y, z, m) WITH (security_invoker) AS SELECT *, (SELECT max(a) FROM ivs) FROM ivt
+
+statement ok
+CREATE VIEW iv_any WITH (security_invoker) AS SELECT a, b FROM ivt WHERE a = ANY (SELECT a FROM ivs)
+
+statement ok
+CREATE VIEW iv_casc WITH (security_invoker) AS SELECT * FROM iv_any WITH CASCADED CHECK OPTION
+
+statement ok
+CREATE VIEW iv_loc WITH (security_invoker) AS SELECT * FROM iv_any WITH LOCAL CHECK OPTION
+
+statement ok
+GRANT ALL ON iv_star, iv_any, iv_casc, iv_loc TO conf_ivw_u; GRANT INSERT (a, b), UPDATE (b), SELECT ON ivt TO conf_ivw_u
+
+statement ok
+SET ROLE conf_ivw_u
+
+statement ok
+UPDATE iv_star SET y = 'st' WHERE x = 1
+
+statement error 42501 permission denied for table ivt
+UPDATE iv_star SET z = 3 WHERE x = 1
+
+statement error 42501 permission denied for table ivs
+UPDATE iv_star SET y = 'st' WHERE m = 1
+
+statement error 42501 permission denied for table ivs
+UPDATE iv_any SET b = 'any'
+
+statement ok
+INSERT INTO iv_any VALUES (83, 'any')
+
+statement error 42501 permission denied for table ivs
+INSERT INTO iv_casc VALUES (84, 'casc')
+
+statement ok
+INSERT INTO iv_loc VALUES (85, 'loc')
+
+statement ok
+PREPARE iv_p AS UPDATE iv_star SET z = $1
+
+statement error 42501 permission denied for table ivt
+EXECUTE iv_p (3)
+
+statement ok
+DEALLOCATE iv_p
+
+statement ok
+RESET ROLE
+
+# Without the option, the view's owner needs the privileges, not the caller.
+statement ok
+REVOKE ALL ON ivt FROM conf_ivw_u; ALTER VIEW ivv SET (security_invoker = false)
+
+statement ok
+SET ROLE conf_ivw_u
+
+statement ok
+INSERT INTO ivv (va) VALUES (90)
+
+statement ok
+UPDATE ivv SET vb = 'd' WHERE va = 90
+
+statement ok
+DELETE FROM ivv WHERE va = 90
+
+statement ok
+RESET ROLE
+
+statement ok
+DROP TABLE ivt, ivs CASCADE
+
+statement ok
+DROP FUNCTION iv_trg()
+
+statement ok
+DROP ROLE conf_ivw_u

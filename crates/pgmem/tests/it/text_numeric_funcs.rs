@@ -93,3 +93,14 @@ fn sha512_bytea() {
     let (_db, mut c) = setup();
     assert_eq!(one_bytes(&mut c, "SELECT sha512('hello'::bytea)").len(), 64);
 }
+
+/// Found by the fuzzer: it took the memory for the result.
+#[test]
+fn repeat_refuses_a_result_over_1_gb() {
+    let (_db, mut c) = setup();
+    for sql in ["SELECT repeat('9', 1638316383)", "SELECT repeat('9', 1073741820)", "SELECT repeat('ab', 2147483647)"] {
+        let e = expect_code(c.query_one(sql, &[]), "54000");
+        assert_eq!(e.as_db_error().map(|d| d.message()), Some("requested length too large"), "{sql}");
+    }
+    assert_eq!(one_string(&mut c, "SELECT repeat('', 2147483647)"), "");
+}

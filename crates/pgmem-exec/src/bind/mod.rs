@@ -67,6 +67,8 @@ pub struct ScopeCol {
     /// privilege checks: set by table and view scans, kept by join aliases, not by
     /// subqueries (whose own references were already noted).
     pub perm: Option<(Oid, i16)>,
+    /// Its reads are noted as those of [`FROM_ITEM`].
+    pub(crate) marked: bool,
     /// For a column of a subquery or WITH query: the table or view column (relation OID, attnum) it
     /// outputs, zeros when it is none.
     pub source: (Oid, i16),
@@ -93,6 +95,9 @@ pub struct ScopeCol {
     pub aliased: bool,
 }
 
+/// No relation's OID: see [`Binder::mark_item`].
+pub(crate) const FROM_ITEM: Oid = 0;
+
 impl ScopeCol {
     /// The unaddressable column with the composite result of the function item `qualifier`.
     pub fn whole_item(qualifier: String, ty: Type) -> ScopeCol {
@@ -115,6 +120,7 @@ impl ScopeCol {
             system: false,
             inside_join: None,
             perm: None,
+            marked: false,
             source: (0, 0),
             generated: None,
             stands_for: None,
@@ -541,6 +547,9 @@ pub struct Binder<'a> {
     /// letter): `r` read, `a` inserted, `w` updated (Postgres' selectedCols / insertedCols /
     /// updatedCols).
     column_use: RefCell<Option<Vec<(Oid, i16, char)>>>,
+    /// The next SELECT notes the columns it reads of its FROM items as those of [`FROM_ITEM`], and nothing
+    /// that is below them.
+    pub(crate) mark_item: Cell<bool>,
     /// Nonzero while binding what runs with other privileges (a view's query) or reads no
     /// user data (defaults, CHECK constraints, generated columns).
     quiet: Cell<u32>,
@@ -697,6 +706,7 @@ impl<'a> Binder<'a> {
             next_id: Cell::new(1),
             names: RefCell::default(),
             column_use: RefCell::new(None),
+            mark_item: Cell::new(false),
             quiet: Cell::new(0),
             target_view: RefCell::new(None),
             ddl_role: RefCell::new(None),
@@ -1024,7 +1034,7 @@ impl<'a> Binder<'a> {
     /// function's result it is.
     pub(crate) fn note_relation_read(&self, c: &ScopeCol) {
         if let Some((rel, attnum)) = c.perm {
-            self.note_use(rel, attnum, 'r');
+            self.note_use(if c.marked { FROM_ITEM } else { rel }, attnum, 'r');
         }
     }
 

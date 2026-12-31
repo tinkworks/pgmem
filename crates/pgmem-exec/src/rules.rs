@@ -596,7 +596,7 @@ pub(crate) fn column_dependents(cat: &Catalog, rel: Oid, slot: usize) -> Vec<Arc
 }
 
 /// `view_has_instead_trigger`, which does not ask whether the trigger is enabled.
-fn has_instead_trigger(cat: &Catalog, view: Oid, event: RuleEvent) -> bool {
+pub(crate) fn has_instead_trigger(cat: &Catalog, view: Oid, event: RuleEvent) -> bool {
     cat.table_triggers(view).iter().any(|t| {
         t.timing == pgmem_catalog::TriggerTiming::InsteadOf
             && match event {
@@ -624,18 +624,22 @@ fn written_relation(cat: &Catalog, mut rel: Relation, event: RuleEvent) -> Relat
 }
 
 /// The relation a view of a single one reads.
-fn relation_below(cat: &Catalog, view: &ViewDef) -> Option<Relation> {
+pub(crate) fn relation_below(cat: &Catalog, view: &ViewDef) -> Option<Relation> {
     let ir::SetExpr::Select(s) = &view.query.body else { return None };
     let [ir::TableRef::Table { name, .. }] = s.from.as_slice() else { return None };
     view.context.enter(|| cat.find_relation(name)).ok()?
+}
+
+/// Whether an unconditional INSTEAD rule of view `oid` replaces a statement of the kind `event` on it.
+pub(crate) fn is_replaced(cat: &Catalog, oid: Oid, event: RuleEvent) -> bool {
+    cat.table_rules(oid).iter().any(|r| r.event == event && r.instead && r.condition.is_none() && r.enabled != 'D')
 }
 
 /// Whether an INSTEAD OF trigger or an unconditional INSTEAD rule takes the `event` on view `rel`, or
 /// on a view below that it is automatically updatable onto: then that one need not be updatable.
 pub(crate) fn takes_over(cat: &Catalog, mut rel: Relation, event: RuleEvent) -> bool {
     while let Relation::View(v) = &rel {
-        let replaces = |r: &Arc<RuleDef>| r.event == event && r.instead && r.condition.is_none() && r.enabled != 'D';
-        if has_instead_trigger(cat, v.oid, event) || cat.table_rules(v.oid).iter().any(replaces) {
+        if has_instead_trigger(cat, v.oid, event) || is_replaced(cat, v.oid, event) {
             return true;
         }
         if crate::views::not_updatable_reason(v).is_some() {
