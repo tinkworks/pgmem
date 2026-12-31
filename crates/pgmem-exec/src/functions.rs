@@ -1556,8 +1556,8 @@ fn run_sql(def: &FunctionDef, args: &[Value], planned: bool, exec: &mut Exec) ->
     let columns = column_types(&last.columns);
     let whole = is_whole(def, exec.txn().catalog(), &columns);
     if let Some(casts) = result_casts(def, exec.txn().catalog(), &columns, Expr::Col)? {
-        // A function that returns one value reads one row.
-        if matches!(def.ret, FuncReturn::Scalar(_)) {
+        // A function that returns one value, or a procedure, reads one row.
+        if matches!(def.ret, FuncReturn::Scalar(_) | FuncReturn::None) {
             last.rows.truncate(1);
         }
         last.rows = exec.with_txn(|txn| {
@@ -1588,7 +1588,8 @@ fn is_whole(def: &FunctionDef, catalog: &Catalog, columns: &[Type]) -> bool {
 /// cast does.
 fn result_casts(def: &FunctionDef, catalog: &Catalog, columns: &[Type], source: impl Fn(usize) -> Expr) -> SqlResult<Option<Vec<Expr>>> {
     let targets: Vec<Type> = match (&def.ret, single_result(&def.ret)) {
-        (FuncReturn::Scalar(Type::Record), _) => {
+        // A procedure's row is always its output arguments, also when it has only one.
+        (FuncReturn::Scalar(Type::Record) | FuncReturn::None, _) => {
             def.args.iter().filter(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut)).map(|a| a.ty.clone()).collect()
         }
         (_, Some(t)) => match t.base() {
