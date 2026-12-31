@@ -1287,12 +1287,16 @@ pub(crate) fn detach(parent_name: &pgmem_catalog::QualName, partition: &ir::Obje
 // ---------------------------------------------------------------------------------------------
 // DML
 
-/// The partitioned table a DML statement targets, itself or through a view, if it targets one. An INSERT
-/// reaches the partitions also through a view of `ONLY` the table, which shows no rows to change.
-pub(crate) fn partitioned_target(catalog: &Catalog, name: &ir::ObjectName, insert: bool) -> Option<Target> {
-    let target = Target::of(catalog, name)?;
-    let reached = insert || !target.view.as_ref().is_some_and(|v| v.only);
-    (reached && catalog.is_partitioned(target.root.oid)).then_some(target)
+/// The partitioned table an INSERT targets, itself or through a view, if it targets one. ONLY, in the
+/// view, changes nothing: the rows go to the partitions.
+pub(crate) fn insert_target(catalog: &Catalog, name: &ir::ObjectName) -> Option<Target> {
+    Target::of(catalog, name).filter(|t| catalog.is_partitioned(t.root.oid))
+}
+
+/// The partitioned table (or view of one) an UPDATE / DELETE targets, if the statement reaches its
+/// partitions: `ONLY` the table has no rows to change.
+pub(crate) fn change_target(catalog: &Catalog, name: &ir::ObjectName, only: bool) -> Option<Target> {
+    Target::of(catalog, name).filter(|t| !t.only(only) && catalog.is_partitioned(t.root.oid))
 }
 
 impl Target {

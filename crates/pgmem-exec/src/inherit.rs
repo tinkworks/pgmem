@@ -483,6 +483,12 @@ impl Target {
         }
     }
 
+    /// Whether an UPDATE / DELETE leaves out the tables below the root; `only`: it says ONLY. As in Postgres,
+    /// ONLY before a view's name changes nothing: the view's own FROM says whether it includes them.
+    pub(crate) fn only(&self, only: bool) -> bool {
+        self.view.as_ref().map_or(only, |v| v.only)
+    }
+
     /// The parent's column a target column names.
     pub(crate) fn base_column<'a>(&'a self, name: &'a str) -> Option<&'a str> {
         match &self.view {
@@ -504,12 +510,10 @@ impl Target {
 }
 
 /// The inheritance parent (or view of one) an UPDATE / DELETE targets, if it has children the
-/// statement reaches. As in Postgres, ONLY before a view's name changes nothing: the view's own
-/// FROM says whether it includes them.
+/// statement reaches.
 pub(crate) fn target(catalog: &Catalog, name: &ir::ObjectName, only: bool) -> Option<Target> {
     let target = Target::of(catalog, name)?;
-    let only = target.view.as_ref().map_or(only, |v| v.only);
-    (!only && !catalog.inherit_children(target.root.oid).is_empty()).then_some(target)
+    (!target.only(only) && !catalog.inherit_children(target.root.oid).is_empty()).then_some(target)
 }
 
 /// `SET column = DEFAULT` on a table below `root` means the root's default: `assignments` with
