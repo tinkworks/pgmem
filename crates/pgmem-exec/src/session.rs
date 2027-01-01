@@ -2203,12 +2203,11 @@ pub(crate) fn record_new_owner(stmt: &Statement, before: &pgmem_catalog::Catalog
     let name = match stmt {
         Statement::CreateType(ct) => &ct.name,
         Statement::CreateDomain(cd) => &cd.name,
-        Statement::CreateExtension { name, .. } => {
-            if before.extension(name).is_none()
-                && let Some(oid) = txn.catalog().extension(name).map(|e| e.oid)
-            {
-                crate::roles::own_new(txn, env, oid);
-            }
+        Statement::CreateExtension { .. } => {
+            // With CASCADE also those it requires.
+            let new = |e: &&pgmem_catalog::ExtensionDef| before.extension(&e.name).is_none_or(|b| b.oid != e.oid);
+            let new: Vec<_> = txn.catalog().extensions().filter(new).map(|e| e.oid).collect();
+            new.into_iter().for_each(|oid| crate::roles::own_new(txn, env, oid));
             return;
         }
         _ => return,

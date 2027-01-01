@@ -66,6 +66,12 @@ fn check_version_name(version: &str) -> SqlResult<()> {
     Err(SqlError::new(code::INVALID_PARAMETER_VALUE, format!("invalid extension version name: \"{version}\"")).with_detail(detail))
 }
 
+/// The extensions that `version` of extension `name` requires.
+pub(crate) fn required_by(name: &str, version: &str) -> impl Iterator<Item = &'static str> {
+    let of_version = all_versions().find(|v| v.name == name && v.version == version);
+    of_version.and_then(|v| v.requires).into_iter().flat_map(|r| r.split(','))
+}
+
 /// Fails when `CREATE EXTENSION name VERSION version` names a version that cannot be installed.
 pub(crate) fn check_installable(name: &str, version: &str) -> SqlResult<()> {
     check_version_name(version)?;
@@ -334,15 +340,17 @@ pub(crate) fn check_member_drop(stmt: &ir::Statement, cat: &Catalog) -> SqlResul
     };
     for m in found {
         if let Some(ext) = cat.extension_of(m.oid) {
-            let ext = extension_name(cat, ext);
-            return Err(SqlError::new(
-                code::DEPENDENT_OBJECTS_STILL_EXIST,
-                format!("cannot drop {} because extension {ext} requires it", describe(cat, &m)),
-            )
-            .with_hint(format!("You can drop extension {ext} instead.")));
+            return Err(required(&describe(cat, &m), cat, ext));
         }
     }
     Ok(())
+}
+
+/// The error for dropping `what`, a member of extension `ext`.
+pub(crate) fn required(what: &str, cat: &Catalog, ext: Oid) -> SqlError {
+    let ext = extension_name(cat, ext);
+    SqlError::new(code::DEPENDENT_OBJECTS_STILL_EXIST, format!("cannot drop {what} because extension {ext} requires it"))
+        .with_hint(format!("You can drop extension {ext} instead."))
 }
 
 /// The object `DROP <kind> name` would remove, when it is of that kind.
@@ -368,14 +376,9 @@ fn dropped_object(cat: &Catalog, kind: ObjectType, name: &ir::ObjectName) -> Opt
     }
 }
 
-/// DROP EXTENSION removes the extension's member objects with it.
-pub(crate) fn drop_members(
-    members: Vec<ExtMember>,
-    cascade: bool,
-    txn: &mut Txn,
-    env: &SessionEnv,
-    state: &StatementState,
-) -> SqlResult<()> {
+/// DROP EXTENSION removes the extension's member objects with it. What still depends on one is a member of
+/// another extension that goes in the same statement, so it goes too.
+pub(crate) fn drop_members(members: Vec<ExtMember>, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
     // Views before tables, then sequences, routines, types and schemas.
     let order = |m: &ExtMember| -> u8 {
         match (m.class, txn.catalog().relation_by_oid(m.oid)) {
@@ -391,12 +394,12 @@ pub(crate) fn drop_members(
     let mut members: Vec<(u8, ExtMember)> = members.into_iter().map(|m| (order(&m), m)).collect();
     members.sort_by_key(|(r, _)| *r);
     for (_, m) in members {
-        drop_member(&m, cascade, txn, env, state)?;
+        drop_member(&m, txn, env, state)?;
     }
     Ok(())
 }
 
-fn drop_member(m: &ExtMember, cascade: bool, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
+fn drop_member(m: &ExtMember, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
     let cat = txn.catalog();
     let (object_type, name) = match m.class {
         ExtMemberClass::Relation => {
@@ -429,7 +432,7 @@ fn drop_member(m: &ExtMember, cascade: bool, txn: &mut Txn, env: &SessionEnv, st
         object_type,
         names: vec![name],
         if_exists: true,
-        cascade,
+        cascade: true,
         concurrently: false,
         arrays: Vec::new(),
     }));

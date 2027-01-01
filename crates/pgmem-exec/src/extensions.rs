@@ -4,7 +4,7 @@
 
 use crate::eval::StatementState;
 use crate::session::{Notice, QueryResult, SessionEnv};
-use pgmem_catalog::{ArgMode, Catalog, EXTENSION_PROC_OID_BASE, ExtensionDef, FuncArg, FuncReturn, FunctionDef, Oid, QualName};
+use pgmem_catalog::{ArgMode, Catalog, EXTENSION_PROC_OID_BASE, ExtensionDef, FuncArg, FuncReturn, FunctionDef, Oid};
 use pgmem_ir as ir;
 use pgmem_storage::Txn;
 use pgmem_types::{CITEXT_OID, HSTORE_OID, SqlError, SqlResult, Type, code};
@@ -392,21 +392,16 @@ pub(crate) fn hidden_function_schema(cat: &Catalog, name: &str, args: &[Type]) -
     (!schema_visible(cat, &e.schema)).then_some(e.schema)
 }
 
+/// `CREATE EXTENSION`. With `cascade` the extensions it requires are installed first, in the schema given.
 pub(crate) fn create_extension(
     name: &str,
     if_not_exists: bool,
     schema: Option<&str>,
     version: Option<&str>,
+    cascade: bool,
     txn: &mut Txn,
 ) -> SqlResult<QueryResult> {
-    let Some((_, default_version)) = crate::catalog_views::available_extension(name) else {
-        return Err(SqlError::feature_not_supported(format!("extension \"{name}\" is not available"))
-            .with_detail(format!(
-                "Could not open extension control file \"/usr/share/postgresql/18/extension/{name}.control\": No such file or directory."
-            ))
-            .with_hint("The extension must first be installed on the system where PostgreSQL is running."));
-    };
-    if name == "plpgsql" || txn.catalog().extension(name).is_some() {
+    if installed(txn.catalog(), name).is_some() {
         if if_not_exists {
             return Ok(crate::ddl::notice(
                 "CREATE EXTENSION",
@@ -416,9 +411,36 @@ pub(crate) fn create_extension(
         }
         return Err(SqlError::new(code::DUPLICATE_OBJECT, format!("extension \"{name}\" already exists")));
     }
+    let mut notices = Vec::new();
+    install(name, schema, version, cascade, txn, &mut notices)?;
+    Ok(QueryResult { tag: "CREATE EXTENSION".into(), notices, ..Default::default() })
+}
+
+/// The OID of extension `name`, when it is installed.
+fn installed(cat: &Catalog, name: &str) -> Option<Oid> {
+    if name == "plpgsql" {
+        return Some(crate::catalog_views::PLPGSQL_EXTENSION_OID);
+    }
+    cat.extension(name).map(|e| e.oid)
+}
+
+/// Installs one extension and returns its OID (`CreateExtensionInternal`).
+fn install(
+    name: &str,
+    schema: Option<&str>,
+    version: Option<&str>,
+    cascade: bool,
+    txn: &mut Txn,
+    notices: &mut Vec<Notice>,
+) -> SqlResult<Oid> {
+    let Some((_, default_version)) = crate::catalog_views::available_extension(name) else {
+        return Err(SqlError::feature_not_supported(format!("extension \"{name}\" is not available"))
+            .with_hint("The extension must first be installed on the system where PostgreSQL is running."));
+    };
     let version = version.unwrap_or(default_version).to_owned();
     crate::ext_alter::check_installable(name, &version)?;
-    let schema = match schema {
+    let given = schema;
+    let schema = match given {
         Some(s) => {
             if txn.catalog().schema(s).is_none() {
                 return Err(pgmem_catalog::undefined_schema(s));
@@ -427,10 +449,28 @@ pub(crate) fn create_extension(
         }
         None => txn.catalog().creation_schema(&ir::ObjectName(vec![name.to_owned()]))?,
     };
+    let mut requires = Vec::new();
+    for required in crate::ext_alter::required_by(name, &version) {
+        requires.push(match installed(txn.catalog(), required) {
+            Some(oid) => oid,
+            None if cascade => {
+                notices.push(Notice {
+                    severity: "NOTICE",
+                    code: "00000",
+                    message: format!("installing required extension \"{required}\""),
+                });
+                install(required, given, None, cascade, txn, notices)?
+            }
+            None => {
+                return Err(SqlError::new(code::UNDEFINED_OBJECT, format!("required extension \"{required}\" is not installed"))
+                    .with_hint("Use CREATE EXTENSION ... CASCADE to install required extensions too."));
+            }
+        });
+    }
     check_names_free(txn.catalog(), name, &schema, false)?;
     let oid = txn.catalog_mut().alloc_oid();
-    txn.catalog_mut().put_extension(ExtensionDef { oid, name: name.to_owned(), schema, version });
-    Ok(QueryResult { tag: "CREATE EXTENSION".into(), ..Default::default() })
+    txn.catalog_mut().put_extension(ExtensionDef { oid, name: name.to_owned(), schema, version, requires });
+    Ok(oid)
 }
 
 pub(crate) fn drop_extension(
@@ -442,73 +482,68 @@ pub(crate) fn drop_extension(
     state: &StatementState,
 ) -> SqlResult<QueryResult> {
     let mut notices = Vec::new();
+    let mut going: Vec<Oid> = Vec::new();
     for name in names {
-        if txn.catalog().extension(name).is_none() {
-            if if_exists {
-                notices.push(Notice {
-                    severity: "NOTICE",
-                    code: "00000",
-                    message: format!("extension \"{name}\" does not exist, skipping"),
-                });
-                continue;
-            }
-            return Err(SqlError::new(code::UNDEFINED_OBJECT, format!("extension \"{name}\" does not exist")));
+        match txn.catalog().extension(name) {
+            Some(e) => going.push(e.oid),
+            None if if_exists => notices.push(Notice {
+                severity: "NOTICE",
+                code: "00000",
+                message: format!("extension \"{name}\" does not exist, skipping"),
+            }),
+            None => return Err(SqlError::new(code::UNDEFINED_OBJECT, format!("extension \"{name}\" does not exist"))),
         }
-        // Everything that goes with the extension is reported by one notice.
-        let cascaded = drop_one(name, cascade, &[], txn, env, state)?;
-        if !cascaded.is_empty() {
-            notices.push(crate::ddl::cascade_notice(&cascaded));
-        }
+    }
+    // Everything that goes with the extensions is reported by one notice.
+    let cascaded = drop_together(&going, cascade, txn, env, state)?;
+    if !cascaded.is_empty() {
+        notices.push(crate::ddl::cascade_notice(&cascaded));
     }
     Ok(QueryResult { tag: "DROP EXTENSION".into(), notices, ..Default::default() })
 }
 
-/// Drops extension `name` and, with CASCADE, what depends on it; returns the descriptions of the
-/// latter. `dropping` are the relations and types the same statement drops itself.
-pub(crate) fn drop_one(
-    name: &str,
-    cascade: bool,
-    dropping: &[QualName],
-    txn: &mut Txn,
-    env: &SessionEnv,
-    state: &StatementState,
-) -> SqlResult<Vec<String>> {
-    let Some(oid) = txn.catalog().extension(name).map(|e| e.oid) else { return Ok(Vec::new()) };
-    crate::typeddl::with_extension(oid, || drop_with_dependents(name, oid, cascade, dropping, txn, env, state))
+/// Drops extension `name`, if it is still there, with what depends on it.
+pub(crate) fn drop_cascade(name: &str, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
+    let Some(oid) = txn.catalog().extension(name).map(|e| e.oid) else { return Ok(()) };
+    drop_together(&[oid], true, txn, env, state).map(|_| ())
 }
 
-fn drop_with_dependents(
-    name: &str,
-    oid: Oid,
-    cascade: bool,
-    dropping: &[QualName],
-    txn: &mut Txn,
-    env: &SessionEnv,
-    state: &StatementState,
-) -> SqlResult<Vec<String>> {
+/// Drops the extensions `named` and, with CASCADE, what depends on them; returns the descriptions of the
+/// latter. One named twice counts twice.
+fn drop_together(named: &[Oid], cascade: bool, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<Vec<String>> {
     use crate::catalog_views::{EXTENSION_CLASS_OID, dependents_of};
+    let Some(first) = named.first() else { return Ok(Vec::new()) };
     let cat = txn.catalog().clone();
-    let members = cat.members_of_extension(oid);
-    let mut users = dependents_of(&cat, env, EXTENSION_CLASS_OID, &[oid]);
-    users.retain(|u| crate::ddl::container(&cat, env, u.class, u.oid).is_none_or(|c| !dropping.contains(&c)));
+    let extensions: Vec<&ExtensionDef> = cat.extensions().filter(|e| named.contains(&e.oid)).collect();
+    let users = dependents_of(&cat, env, EXTENSION_CLASS_OID, named);
     if !users.is_empty() && !cascade {
-        return Err(crate::functions::still_used(&format!("extension {name}"), &users));
+        let name = extensions.iter().find(|e| e.oid == *first).map_or("", |e| e.name.as_str());
+        return Err(crate::functions::still_used_by(&format!("extension {name}"), named.len(), &users));
     }
-    // No longer members, so a user that is an extension itself does not come back to this one.
-    txn.catalog_mut().clear_extension_members(oid);
-    crate::collation::drop_with_users(&[], &users, txn, env, state)?;
+    // No longer members, so a user that is an extension itself does not come back to these.
+    for e in &extensions {
+        txn.catalog_mut().clear_extension_members(e.oid);
+    }
+    crate::typeddl::with_extension(*first, || crate::collation::drop_with_users(&[], &users, txn, env, state))?;
+    for e in extensions {
+        crate::typeddl::with_extension(e.oid, || drop_alone(e, &cat, txn, env, state))?;
+    }
+    Ok(users.into_iter().map(|u| u.label).collect())
+}
+
+/// Drops an extension of `cat` that nothing uses any more, with its members.
+fn drop_alone(e: &ExtensionDef, cat: &Catalog, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
     let notices = state.notices.borrow().len();
-    crate::ext_alter::drop_members(members, cascade, txn, env, state)?;
+    crate::ext_alter::drop_members(cat.members_of_extension(e.oid), txn, env, state)?;
     state.notices.borrow_mut().truncate(notices);
     // Functions marked DEPENDS ON EXTENSION go with it (no CASCADE needed). What depends on them is
     // among the users.
-    let marked: Vec<Oid> = cat.functions().filter(|f| f.extensions.iter().any(|e| e == name)).map(|f| f.oid).collect();
+    let marked: Vec<Oid> = cat.functions().filter(|f| f.extensions.contains(&e.name)).map(|f| f.oid).collect();
     crate::functions::drop_all(txn, &marked);
-    let cascaded = users.into_iter().map(|u| u.label).collect();
     // The casts have the same OIDs when the extension is created again, so their comments go here.
-    extension_casts().iter().filter(|c| c.extension == name).for_each(|c| txn.catalog_mut().drop_comments(c.oid));
-    txn.catalog_mut().drop_extension(name);
-    Ok(cascaded)
+    extension_casts().iter().filter(|c| c.extension == e.name).for_each(|c| txn.catalog_mut().drop_comments(c.oid));
+    txn.catalog_mut().drop_extension(&e.name);
+    Ok(())
 }
 
 #[cfg(test)]

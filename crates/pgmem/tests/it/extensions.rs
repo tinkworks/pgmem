@@ -839,3 +839,48 @@ fn a_stored_call_keeps_its_overload_until_its_column_changes_type() {
     c.batch_execute("ALTER TABLE t ALTER COLUMN k TYPE int").expect("a new type");
     assert_eq!(rows(&mut c, users), [["g(bigint)", "4"], ["g(integer)", "2"]]);
 }
+
+#[test]
+fn create_extension_needs_or_installs_what_it_requires() {
+    let (_db, mut c) = setup();
+    let e = expect_code(c.batch_execute("CREATE EXTENSION earthdistance"), "42704");
+    assert_eq!(message(&e), "required extension \"cube\" is not installed");
+    let hint = e.as_db_error().and_then(|d| d.hint());
+    assert_eq!(hint, Some("Use CREATE EXTENSION ... CASCADE to install required extensions too."));
+    c.batch_execute("CREATE SCHEMA e1; CREATE EXTENSION earthdistance SCHEMA e1 CASCADE").expect("with cascade");
+    let installed = "SELECT extname, extnamespace::regnamespace::text FROM pg_extension WHERE extname <> 'plpgsql' ORDER BY 1";
+    assert_eq!(rows(&mut c, installed), [["cube", "e1"], ["earthdistance", "e1"]]);
+    let detail = "extension earthdistance depends on extension cube".to_owned();
+    let drop_cube = "cannot drop extension cube because other objects depend on it".to_owned();
+    assert_eq!(refused(&mut c, "DROP EXTENSION cube"), (drop_cube, detail));
+    c.batch_execute("DROP EXTENSION cube, earthdistance").expect("both together");
+    assert!(rows(&mut c, installed).is_empty());
+    c.batch_execute("CREATE EXTENSION earthdistance CASCADE; DROP EXTENSION cube CASCADE").expect("the one that requires it goes too");
+    assert!(rows(&mut c, installed).is_empty());
+}
+
+#[test]
+fn drop_owned_keeps_the_members_of_others_extensions_and_drops_its_own() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE ROLE ext_role; CREATE EXTENSION hstore; CREATE TABLE t (a int); ALTER TABLE t OWNER TO ext_role;
+         ALTER EXTENSION hstore ADD TABLE t; CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1';
+         ALTER FUNCTION f() OWNER TO ext_role",
+    )
+    .expect("setup");
+    for drop in ["DROP OWNED BY ext_role", "DROP OWNED BY ext_role CASCADE"] {
+        let e = expect_code(c.batch_execute(drop), "2BP01");
+        assert_eq!(message(&e), "cannot drop table t because extension hstore requires it");
+        assert_eq!(e.as_db_error().and_then(|d| d.hint()), Some("You can drop extension hstore instead."));
+    }
+    assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_proc WHERE proname = 'f'"), [["1"]]);
+    c.batch_execute("DROP EXTENSION hstore; ALTER ROLE ext_role SUPERUSER; SET ROLE ext_role; CREATE EXTENSION citext; RESET ROLE")
+        .expect("an extension of the role");
+    let owner = "SELECT extowner::regrole::text FROM pg_extension WHERE extname = 'citext'";
+    assert_eq!(rows(&mut c, owner), [["ext_role"]]);
+    let e = expect_code(c.batch_execute("DROP ROLE ext_role"), "2BP01");
+    let detail = e.as_db_error().and_then(|d| d.detail()).unwrap_or_default();
+    assert!(detail.lines().any(|l| l == "owner of extension citext"), "{detail}");
+    c.batch_execute("DROP OWNED BY ext_role; DROP ROLE ext_role").expect("nothing is left");
+    assert!(rows(&mut c, owner).is_empty());
+}

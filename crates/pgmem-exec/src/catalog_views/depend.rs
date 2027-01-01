@@ -1457,7 +1457,11 @@ fn routine_deps(m: &Model, d: &mut Deps) {
         d.namespace(Addr(COLLATION_CLASS_OID, c.oid, 0), m.namespace(&c.schema));
     }
     for e in catalog.extensions() {
-        d.namespace(Addr(EXTENSION_CLASS_OID, e.oid, 0), m.namespace(&e.schema));
+        let me = Addr(EXTENSION_CLASS_OID, e.oid, 0);
+        d.namespace(me, m.namespace(&e.schema));
+        for required in &e.requires {
+            d.add(me, Addr(EXTENSION_CLASS_OID, *required, 0), 'n');
+        }
     }
     extension_deps(m, d);
 }
@@ -1637,6 +1641,21 @@ impl<'a> Dependencies<'a> {
     /// [`Dependencies::of`] for objects of several classes, each a class and an OID.
     pub(crate) fn of_objects(&self, objects: &[(Oid, Oid)]) -> Vec<Dependent> {
         self.of_roots(&objects.iter().map(|(class, o)| Addr(*class, *o, 0)).collect::<Vec<_>>())
+    }
+
+    /// The first of `objects`, each a class and an OID, that cannot be dropped with the others because it is a
+    /// member of an extension that is not among them, and that extension. One that an earlier object takes
+    /// along is not refused: its extension goes too.
+    pub(crate) fn kept_by_extension(&self, objects: &[(Oid, Oid)]) -> Option<((Oid, Oid), Oid)> {
+        let roots: Vec<Addr> = objects.iter().map(|(class, o)| Addr(*class, *o, 0)).collect();
+        let extension =
+            |root: Addr| self.edges().of(root).find(|(to, d)| *d == 'e' && !roots.contains(to)).map(|(to, _)| ((root.0, root.1), to.1));
+        // The walk is only needed when there is a member at all.
+        roots.iter().find_map(|r| extension(*r))?;
+        (0..roots.len()).find_map(|i| {
+            let (earlier, root) = (roots.get(..i)?, *roots.get(i)?);
+            extension(root).filter(|_| !self.walk(earlier).at.contains_key(&root))
+        })
     }
 
     /// Everything that goes along with `objects`, each a class, an OID and a column number or 0. Unlike
