@@ -840,6 +840,21 @@ pub struct SortKey {
     pub nulls_first: bool,
 }
 
+/// How FOR UPDATE / SHARE locks the rows of a table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowLock {
+    pub mode: pgmem_storage::locks::RowLockMode,
+    pub wait: pgmem_storage::LockWait,
+}
+
+/// A table whose rows [`Rel::LockRows`] locks: the columns of its input with their `tableoid` and `ctid`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LockTarget {
+    pub table: usize,
+    pub row: usize,
+    pub lock: RowLock,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JoinKind {
     Inner,
@@ -959,14 +974,11 @@ pub enum Rel {
     CteScan {
         id: BindId,
     },
-    /// SELECT ... FOR UPDATE / SHARE: locks the rows of each target (`(tableoid, ctid)`
-    /// column pairs), then applies OFFSET / LIMIT to the rows it locked; outputs the first
+    /// SELECT ... FOR UPDATE / SHARE: locks the rows of each target, then applies OFFSET / LIMIT to the rows it locked; outputs the first
     /// `visible` columns.
     LockRows {
         input: Box<Rel>,
-        targets: Vec<(usize, usize)>,
-        mode: pgmem_storage::locks::RowLockMode,
-        wait: pgmem_storage::LockWait,
+        targets: Vec<LockTarget>,
         limit: Option<Expr>,
         offset: Option<Expr>,
         visible: usize,

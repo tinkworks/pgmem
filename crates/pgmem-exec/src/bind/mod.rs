@@ -10,6 +10,7 @@ pub(crate) mod expr;
 pub(crate) mod json_default;
 pub(crate) mod keys;
 pub(crate) mod like;
+mod locking;
 
 pub(crate) fn like_key_name(e: &pgmem_ir::Expr) -> String {
     like::index_key_name(e)
@@ -63,9 +64,9 @@ pub struct ScopeCol {
     /// A system column (`ctid`, `xmin`, ...): addressable by name, not part of `*` or the
     /// row type.
     pub system: bool,
-    /// For a system column of a table inside an aliased join: what that table is called there. Only
-    /// FOR UPDATE / SHARE OF can use that name, so the column is `dropped` and has no qualifier.
-    pub inside_join: Option<String>,
+    /// On the `ctid` and `tableoid` of a table that FOR UPDATE / SHARE locks: how. Nothing can
+    /// name those of a table inside an aliased join or a subquery: they are `dropped` and have no qualifier.
+    pub(crate) lock: Option<crate::plan::RowLock>,
     /// The table or view column (relation OID, attnum) a reference reads, for column
     /// privilege checks: set by table and view scans, kept by join aliases, not by
     /// subqueries (whose own references were already noted).
@@ -121,7 +122,7 @@ impl ScopeCol {
             hidden_unqualified: false,
             dropped: false,
             system: false,
-            inside_join: None,
+            lock: None,
             perm: None,
             marked: false,
             source: (0, 0),
@@ -134,11 +135,6 @@ impl ScopeCol {
             attribute: None,
             aliased: false,
         }
-    }
-
-    /// What FOR UPDATE / SHARE OF calls the table of this system column.
-    fn lock_name(&self) -> Option<&str> {
-        self.inside_join.as_deref().or(self.qualifier.as_deref())
     }
 
     /// What the attribute that the column shows is called now, whatever the query calls it.
@@ -574,12 +570,12 @@ pub struct Binder<'a> {
     /// While a partition stores the rows an UPDATE moved there: whether that UPDATE reads its
     /// target (see [`Binder::storing_moved_rows`]).
     rls_moved: Cell<Option<bool>>,
-    /// While binding the FROM of a SELECT with FOR UPDATE / SHARE: the relations it locks,
-    /// whose UPDATE policies filter their scans too.
-    rls_lock: RefCell<Option<rls::LockedItems>>,
-    /// Set just before binding a FROM subquery or view the locking clause reaches: every
-    /// relation in that query's FROM is locked.
-    rls_lock_next: Cell<bool>,
+    /// While binding the FROM of a SELECT with FOR UPDATE / SHARE: the items it locks. The UPDATE policies of
+    /// those that are tables filter their scans too.
+    from_locks: RefCell<locking::FromLocks>,
+    /// Set just before binding a FROM subquery or view the locking clause reaches: every item of that
+    /// query's FROM is locked.
+    outer_lock: Cell<Option<locking::OuterLock>>,
     /// Whether the statement being bound marks the rows of the tables it reads
     /// ([`Binder::marking_rows`]).
     row_marks: Cell<bool>,
@@ -721,8 +717,8 @@ impl<'a> Binder<'a> {
             rls_expanding: RefCell::new(Vec::new()),
             rls_root: RefCell::new(None),
             rls_moved: Cell::new(None),
-            rls_lock: RefCell::new(None),
-            rls_lock_next: Cell::new(false),
+            from_locks: RefCell::default(),
+            outer_lock: Cell::new(None),
             row_marks: Cell::new(false),
             function_use: RefCell::new(Vec::new()),
             function_names: RefCell::new(Vec::new()),
@@ -911,9 +907,7 @@ impl<'a> Binder<'a> {
     }
 
     /// The lock a query takes on a relation it reads as `qualifier`: ROW SHARE when a
-    /// FOR UPDATE / SHARE clause applies to it, ACCESS SHARE otherwise. Every relation with a name in OF
-    /// takes ROW SHARE, though only the rows of the first are locked: PostgreSQL opens the relations
-    /// before it looks up what OF means (`isLockedRefname`).
+    /// FOR UPDATE / SHARE clause applies to it ([`locking::row_share_names`]), ACCESS SHARE otherwise.
     pub(crate) fn read_lock_mode(&self, qualifier: &str) -> pgmem_storage::locks::TableLockMode {
         match &*self.row_share.borrow() {
             Some(names) if names.is_empty() || names.iter().any(|n| n == qualifier) => crate::lock_levels::ROW_SHARE,

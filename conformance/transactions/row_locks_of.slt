@@ -1,0 +1,1158 @@
+# FOR UPDATE / SHARE OF names the first FROM item it fits, of any kind; each clause is resolved on its own; a locked
+# subquery or view locks the tables inside (`transformLockingClause`).
+
+statement ok
+CREATE TABLE la (id int, x int)
+
+statement ok
+CREATE TABLE lb (id int, y int)
+
+statement ok
+CREATE TABLE lc (id int)
+
+statement ok
+INSERT INTO la VALUES (1, 10), (2, 20), (3, 30)
+
+statement ok
+INSERT INTO lb VALUES (1, 1), (2, 2)
+
+statement ok
+INSERT INTO lc VALUES (1), (2)
+
+statement ok
+CREATE VIEW lv AS SELECT * FROM la WHERE id < 3
+
+statement ok
+CREATE VIEW lvv AS SELECT * FROM lv
+
+# `free` is what another session can still lock
+
+# A subquery that is pulled up: the rows left by the outer WHERE
+statement ok
+BEGIN
+
+query
+SELECT * FROM (SELECT * FROM la) s WHERE id = 1 FOR UPDATE OF s
+----
+id:int4 | x:int4
+1 | 10
+
+connection b
+query
+SELECT 'la' AS t, 'UPDATE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x) AS free UNION ALL SELECT 'la' AS t, 'SHARE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM la FOR SHARE SKIP LOCKED) x) AS free
+----
+t:text | lock:text | free:text
+la | UPDATE | 2,3
+la | SHARE | 2,3
+
+statement ok
+COMMIT
+
+# Without OF
+statement ok
+BEGIN
+
+query
+SELECT * FROM (SELECT * FROM la) s WHERE id = 1 FOR UPDATE
+----
+id:int4 | x:int4
+1 | 10
+
+connection b
+query
+SELECT 'la' AS t, 'UPDATE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x) AS free UNION ALL SELECT 'la' AS t, 'SHARE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM la FOR SHARE SKIP LOCKED) x) AS free
+----
+t:text | lock:text | free:text
+la | UPDATE | 2,3
+la | SHARE | 2,3
+
+statement ok
+COMMIT
+
+# Subqueries in subqueries
+statement ok
+BEGIN
+
+query
+SELECT * FROM (SELECT * FROM (SELECT x, id FROM la) q) s WHERE id = 1 FOR SHARE OF s
+----
+x:int4 | id:int4
+10 | 1
+
+connection b
+query
+SELECT 'la' AS t, 'UPDATE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x) AS free UNION ALL SELECT 'la' AS t, 'SHARE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM la FOR SHARE SKIP LOCKED) x) AS free
+----
+t:text | lock:text | free:text
+la | UPDATE | 2,3
+la | SHARE | 1,2,3
+
+statement ok
+COMMIT
+
+# One that is not pulled up locks its own rows, those the outer WHERE asks for
+statement ok
+BEGIN
+
+query
+SELECT * FROM (SELECT * FROM la ORDER BY id) s WHERE id = 1 FOR UPDATE OF s
+----
+id:int4 | x:int4
+1 | 10
+
+connection b
+query
+SELECT 'la' AS t, 'UPDATE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x) AS free UNION ALL SELECT 'la' AS t, 'SHARE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM la FOR SHARE SKIP LOCKED) x) AS free
+----
+t:text | lock:text | free:text
+la | UPDATE | 2,3
+la | SHARE | 2,3
+
+statement ok
+COMMIT
+
+# The WHERE of a join goes to the side it reads
+statement ok
+BEGIN
+
+query
+SELECT s.id FROM lb, (SELECT * FROM la ORDER BY id) s WHERE s.x > lb.y AND s.x = 10 AND lb.y = 1 FOR UPDATE OF s
+----
+id:int4
+1
+
+connection b
+query
+SELECT 'la' AS t, 'UPDATE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x) AS free UNION ALL SELECT 'la' AS t, 'SHARE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM la FOR SHARE SKIP LOCKED) x) AS free UNION ALL SELECT 'lb' AS t, 'UPDATE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM lb FOR UPDATE SKIP LOCKED) x) AS free UNION ALL SELECT 'lb' AS t, 'SHARE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM lb FOR SHARE SKIP LOCKED) x) AS free
+----
+t:text | lock:text | free:text
+la | UPDATE | 2,3
+la | SHARE | 2,3
+lb | UPDATE | 1,2
+lb | SHARE | 1,2
+
+statement ok
+COMMIT
+
+# Below its LIMIT, every row it reads is locked
+statement ok
+BEGIN
+
+query
+SELECT * FROM (SELECT id FROM la ORDER BY id LIMIT 2) s WHERE id = 2 FOR UPDATE OF s
+----
+id:int4
+2
+
+connection b
+query
+SELECT 'la' AS t, 'UPDATE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x) AS free UNION ALL SELECT 'la' AS t, 'SHARE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM la FOR SHARE SKIP LOCKED) x) AS free
+----
+t:text | lock:text | free:text
+la | UPDATE | 3
+la | SHARE | 3
+
+statement ok
+COMMIT
+
+statement ok
+CREATE VIEW lo AS SELECT * FROM la ORDER BY id
+
+statement ok
+CREATE VIEW loo AS SELECT * FROM lo
+
+statement ok
+CREATE VIEW lox AS SELECT * FROM lo ORDER BY x
+
+# A condition on a column that a volatile function computes stays above the locks: every row is locked
+statement ok
+BEGIN
+
+query
+SELECT * FROM (SELECT id, pg_try_advisory_xact_lock(id) AND id = 2 AS got FROM la FOR UPDATE SKIP LOCKED) s WHERE got
+----
+id:int4 | got:bool
+2 | t
+
+connection b
+query
+SELECT string_agg(id::text, ',' ORDER BY id) AS free FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x
+----
+free:text
+NULL
+
+statement ok
+COMMIT
+
+# The same with the clause outside
+statement ok
+BEGIN
+
+query
+SELECT * FROM (SELECT id, pg_try_advisory_xact_lock(id) AND id = 2 AS got FROM la) s WHERE got FOR UPDATE SKIP LOCKED
+----
+id:int4 | got:bool
+2 | t
+
+connection b
+query
+SELECT string_agg(id::text, ',' ORDER BY id) AS free FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x
+----
+free:text
+NULL
+
+statement ok
+COMMIT
+
+# Sorted by a column that is not in the select list
+statement ok
+BEGIN
+
+query
+SELECT * FROM (SELECT id, pg_try_advisory_xact_lock(id) AND id = 2 AS got FROM la ORDER BY x FOR UPDATE) s WHERE got
+----
+id:int4 | got:bool
+2 | t
+
+connection b
+query
+SELECT string_agg(id::text, ',' ORDER BY id) AS free FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x
+----
+free:text
+NULL
+
+statement ok
+COMMIT
+
+# A condition on another column is asked before, whichever comes first
+statement ok
+BEGIN
+
+query
+SELECT * FROM (SELECT id, pg_try_advisory_xact_lock(id) AS got FROM la ORDER BY x FOR UPDATE) s WHERE id < 3 AND got
+----
+id:int4 | got:bool
+1 | t
+2 | t
+
+connection b
+query
+SELECT string_agg(id::text, ',' ORDER BY id) AS free FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x
+----
+free:text
+3
+
+statement ok
+COMMIT
+
+# A view over one that is not pulled up
+statement ok
+BEGIN
+
+query
+SELECT * FROM loo WHERE id = 1 FOR UPDATE
+----
+id:int4 | x:int4
+1 | 10
+
+connection b
+query
+SELECT string_agg(id::text, ',' ORDER BY id) AS free FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x
+----
+free:text
+2,3
+
+statement ok
+COMMIT
+
+# It computes the column
+statement ok
+BEGIN
+
+query
+SELECT * FROM (SELECT id + 1 AS n FROM lo) s WHERE n = 2 FOR UPDATE
+----
+n:int4
+2
+
+connection b
+query
+SELECT string_agg(id::text, ',' ORDER BY id) AS free FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x
+----
+free:text
+2,3
+
+statement ok
+COMMIT
+
+# It sorts too
+statement ok
+BEGIN
+
+query
+SELECT * FROM lox WHERE id = 1 FOR UPDATE
+----
+id:int4 | x:int4
+1 | 10
+
+connection b
+query
+SELECT string_agg(id::text, ',' ORDER BY id) AS free FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x
+----
+free:text
+2,3
+
+statement ok
+COMMIT
+
+# It computes another column with a volatile function
+statement ok
+BEGIN
+
+query
+SELECT * FROM (SELECT id, pg_try_advisory_xact_lock(id) AS got FROM lo) s WHERE got AND id = 1 FOR UPDATE
+----
+id:int4 | got:bool
+1 | t
+
+connection b
+query
+SELECT string_agg(id::text, ',' ORDER BY id) AS free FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x
+----
+free:text
+2,3
+
+statement ok
+COMMIT
+
+# It computes this one with a volatile function
+statement ok
+BEGIN
+
+query
+SELECT * FROM (SELECT id, pg_try_advisory_xact_lock(id) AND id = 2 AS got FROM lo) s WHERE got FOR UPDATE
+----
+id:int4 | got:bool
+2 | t
+
+connection b
+query
+SELECT string_agg(id::text, ',' ORDER BY id) AS free FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x
+----
+free:text
+NULL
+
+statement ok
+COMMIT
+
+# It computes the column with a subquery
+statement ok
+BEGIN
+
+query
+SELECT * FROM (SELECT (SELECT max(y) FROM lb WHERE lb.id = lo.id) AS o, id FROM lo) s WHERE o = 1 FOR UPDATE
+----
+o:int4 | id:int4
+1 | 1
+
+connection b
+query
+SELECT string_agg(id::text, ',' ORDER BY id) AS free FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x
+----
+free:text
+NULL
+
+statement ok
+COMMIT
+
+# A subquery that locks rows of its own, and one in its FROM that does too
+statement ok
+BEGIN
+
+query
+SELECT * FROM (SELECT q.id, lb.y FROM (SELECT * FROM la ORDER BY id) q, lb WHERE q.id = lb.id ORDER BY lb.y) s WHERE id = 1 FOR UPDATE
+----
+id:int4 | y:int4
+1 | 1
+
+connection b
+query
+SELECT string_agg(id::text, ',' ORDER BY id) AS free FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x
+----
+free:text
+2,3
+
+statement ok
+COMMIT
+
+# The one in its FROM computes the column with a volatile function
+statement ok
+BEGIN
+
+query
+SELECT * FROM (SELECT q.id, got FROM (SELECT id, pg_try_advisory_xact_lock(id) AND id = 2 AS got FROM la) q JOIN lb USING (id) ORDER BY 1) s WHERE got FOR UPDATE
+----
+id:int4 | got:bool
+2 | t
+
+connection b
+query
+SELECT string_agg(id::text, ',' ORDER BY id) AS free FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x
+----
+free:text
+NULL
+
+statement ok
+COMMIT
+
+# An aliased join
+statement ok
+BEGIN
+
+query
+SELECT k.id FROM ((SELECT * FROM la ORDER BY id) s JOIN lb USING (id)) k WHERE k.id = 1 FOR UPDATE
+----
+id:int4
+1
+
+connection b
+query
+SELECT string_agg(id::text, ',' ORDER BY id) AS free FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x
+----
+free:text
+2,3
+
+statement ok
+COMMIT
+
+# The ON of a join goes to the side it reads
+statement ok
+BEGIN
+
+query
+SELECT s.id, lb.id FROM lb JOIN (SELECT * FROM la ORDER BY id) s ON s.id = 1 ORDER BY 2 FOR UPDATE OF s
+----
+id:int4 | id:int4
+1 | 1
+1 | 2
+
+connection b
+query
+SELECT string_agg(id::text, ',' ORDER BY id) AS free FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x
+----
+free:text
+2,3
+
+statement ok
+COMMIT
+
+# With a condition that reads both sides
+statement ok
+BEGIN
+
+query
+SELECT s.id FROM (SELECT * FROM la ORDER BY id) s JOIN lb ON s.id = lb.id AND s.id < 3 ORDER BY 1 FOR UPDATE OF s
+----
+id:int4
+1
+2
+
+connection b
+query
+SELECT string_agg(id::text, ',' ORDER BY id) AS free FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x
+----
+free:text
+3
+
+statement ok
+COMMIT
+
+# To the side of an outer join that can have no match
+statement ok
+BEGIN
+
+query
+SELECT lb.id, s.id FROM lb LEFT JOIN (SELECT * FROM la FOR UPDATE) s ON s.id = 1 ORDER BY 1
+----
+id:int4 | id:int4
+1 | 1
+2 | 1
+
+connection b
+query
+SELECT string_agg(id::text, ',' ORDER BY id) AS free FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x
+----
+free:text
+2,3
+
+statement ok
+COMMIT
+
+# The same side on the left
+statement ok
+BEGIN
+
+query
+SELECT s.id, lb.id FROM (SELECT * FROM la FOR UPDATE) s RIGHT JOIN lb ON s.id = 1 ORDER BY 2
+----
+id:int4 | id:int4
+1 | 1
+1 | 2
+
+connection b
+query
+SELECT string_agg(id::text, ',' ORDER BY id) AS free FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x
+----
+free:text
+2,3
+
+statement ok
+COMMIT
+
+# Not to the other side, whose rows are all there
+statement ok
+BEGIN
+
+query
+SELECT s.id, lb.id FROM (SELECT * FROM la FOR UPDATE) s LEFT JOIN lb ON s.id = 1 ORDER BY 1, 2
+----
+id:int4 | id:int4
+1 | 1
+1 | 2
+2 | NULL
+3 | NULL
+
+connection b
+query
+SELECT string_agg(id::text, ',' ORDER BY id) AS free FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x
+----
+free:text
+NULL
+
+statement ok
+COMMIT
+
+# To neither side of a full join
+statement ok
+BEGIN
+
+query
+SELECT s.id, lb.id FROM (SELECT * FROM la FOR UPDATE) s FULL JOIN lb ON s.id = lb.id AND s.id = 1 ORDER BY 1, 2
+----
+id:int4 | id:int4
+1 | 1
+2 | NULL
+3 | NULL
+NULL | 2
+
+connection b
+query
+SELECT string_agg(id::text, ',' ORDER BY id) AS free FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x
+----
+free:text
+NULL
+
+statement ok
+COMMIT
+
+statement ok
+DROP VIEW lox, loo, lo
+
+# The subquery has a clause of its own: the stronger one counts
+statement ok
+BEGIN
+
+query
+SELECT * FROM (SELECT * FROM la FOR SHARE) s WHERE id = 1 FOR UPDATE
+----
+id:int4 | x:int4
+1 | 10
+
+connection b
+query
+SELECT 'la' AS t, 'UPDATE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x) AS free UNION ALL SELECT 'la' AS t, 'SHARE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM la FOR SHARE SKIP LOCKED) x) AS free
+----
+t:text | lock:text | free:text
+la | UPDATE | 2,3
+la | SHARE | 2,3
+
+statement ok
+COMMIT
+
+# One with its own clause alone
+statement ok
+BEGIN
+
+query
+SELECT s.id FROM (SELECT * FROM la FOR SHARE) s, lb WHERE s.id = 1 AND lb.id = 1 FOR UPDATE OF lb
+----
+id:int4
+1
+
+connection b
+query
+SELECT 'la' AS t, 'UPDATE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x) AS free UNION ALL SELECT 'la' AS t, 'SHARE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM la FOR SHARE SKIP LOCKED) x) AS free UNION ALL SELECT 'lb' AS t, 'UPDATE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM lb FOR UPDATE SKIP LOCKED) x) AS free UNION ALL SELECT 'lb' AS t, 'SHARE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM lb FOR SHARE SKIP LOCKED) x) AS free
+----
+t:text | lock:text | free:text
+la | UPDATE | 2,3
+la | SHARE | 1,2,3
+lb | UPDATE | 2
+lb | SHARE | 2
+
+statement ok
+COMMIT
+
+# A join in a subquery
+statement ok
+BEGIN
+
+query
+SELECT * FROM (SELECT la.id, y FROM la JOIN lb USING (id)) s WHERE y = 1 FOR UPDATE OF s
+----
+id:int4 | y:int4
+1 | 1
+
+connection b
+query
+SELECT 'la' AS t, 'UPDATE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x) AS free UNION ALL SELECT 'la' AS t, 'SHARE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM la FOR SHARE SKIP LOCKED) x) AS free UNION ALL SELECT 'lb' AS t, 'UPDATE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM lb FOR UPDATE SKIP LOCKED) x) AS free UNION ALL SELECT 'lb' AS t, 'SHARE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM lb FOR SHARE SKIP LOCKED) x) AS free
+----
+t:text | lock:text | free:text
+la | UPDATE | 2,3
+la | SHARE | 2,3
+lb | UPDATE | 2
+lb | SHARE | 2
+
+statement ok
+COMMIT
+
+# A LATERAL subquery
+statement ok
+BEGIN
+
+query
+SELECT la.id FROM la, LATERAL (SELECT * FROM lb WHERE lb.id = la.id) s WHERE la.id = 1 FOR UPDATE OF s
+----
+id:int4
+1
+
+connection b
+query
+SELECT 'la' AS t, 'UPDATE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x) AS free UNION ALL SELECT 'la' AS t, 'SHARE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM la FOR SHARE SKIP LOCKED) x) AS free UNION ALL SELECT 'lb' AS t, 'UPDATE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM lb FOR UPDATE SKIP LOCKED) x) AS free UNION ALL SELECT 'lb' AS t, 'SHARE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM lb FOR SHARE SKIP LOCKED) x) AS free
+----
+t:text | lock:text | free:text
+la | UPDATE | 1,2,3
+la | SHARE | 1,2,3
+lb | UPDATE | 2
+lb | SHARE | 2
+
+statement ok
+COMMIT
+
+# Not the tables of a subquery in an expression, nor those of a WITH query
+statement ok
+BEGIN
+
+query
+SELECT * FROM (WITH w AS (SELECT id FROM lc) SELECT la.id FROM la, w WHERE la.id = w.id AND la.id IN (SELECT id FROM lb)) s ORDER BY id FOR UPDATE
+----
+id:int4
+1
+2
+
+connection b
+query
+SELECT 'la' AS t, 'UPDATE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x) AS free UNION ALL SELECT 'la' AS t, 'SHARE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM la FOR SHARE SKIP LOCKED) x) AS free UNION ALL SELECT 'lb' AS t, 'UPDATE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM lb FOR UPDATE SKIP LOCKED) x) AS free UNION ALL SELECT 'lb' AS t, 'SHARE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM lb FOR SHARE SKIP LOCKED) x) AS free UNION ALL SELECT 'lc' AS t, 'UPDATE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM lc FOR UPDATE SKIP LOCKED) x) AS free UNION ALL SELECT 'lc' AS t, 'SHARE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM lc FOR SHARE SKIP LOCKED) x) AS free
+----
+t:text | lock:text | free:text
+la | UPDATE | 3
+la | SHARE | 3
+lb | UPDATE | 1,2
+lb | SHARE | 1,2
+lc | UPDATE | 1,2
+lc | SHARE | 1,2
+
+statement ok
+COMMIT
+
+# A view
+statement ok
+BEGIN
+
+query
+SELECT * FROM lv WHERE id = 1 FOR UPDATE OF lv
+----
+id:int4 | x:int4
+1 | 10
+
+connection b
+query
+SELECT 'la' AS t, 'UPDATE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x) AS free UNION ALL SELECT 'la' AS t, 'SHARE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM la FOR SHARE SKIP LOCKED) x) AS free
+----
+t:text | lock:text | free:text
+la | UPDATE | 2,3
+la | SHARE | 2,3
+
+statement ok
+COMMIT
+
+# A view on a view, by its alias
+statement ok
+BEGIN
+
+query
+SELECT * FROM lvv w WHERE id = 1 FOR NO KEY UPDATE OF w
+----
+id:int4 | x:int4
+1 | 10
+
+connection b
+query
+SELECT 'la' AS t, 'UPDATE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x) AS free UNION ALL SELECT 'la' AS t, 'SHARE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM la FOR SHARE SKIP LOCKED) x) AS free
+----
+t:text | lock:text | free:text
+la | UPDATE | 2,3
+la | SHARE | 2,3
+
+statement ok
+COMMIT
+
+# VALUES has no rows to lock
+statement ok
+BEGIN
+
+query
+SELECT * FROM (VALUES (1)) s FOR UPDATE OF s
+----
+column1:int4
+1
+
+connection b
+query
+SELECT 'la' AS t, 'UPDATE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x) AS free UNION ALL SELECT 'la' AS t, 'SHARE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM la FOR SHARE SKIP LOCKED) x) AS free
+----
+t:text | lock:text | free:text
+la | UPDATE | 1,2,3
+la | SHARE | 1,2,3
+
+statement ok
+COMMIT
+
+# Two items with one name: the subquery is the first, and the table stays free
+statement ok
+BEGIN
+
+query
+SELECT k.id, t.id FROM ((SELECT * FROM la) t JOIN lb USING (id)) k, lc t WHERE k.id = 1 ORDER BY 2 FOR UPDATE OF t
+----
+id:int4 | id:int4
+1 | 1
+1 | 2
+
+connection b
+query
+SELECT 'la' AS t, 'UPDATE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x) AS free UNION ALL SELECT 'la' AS t, 'SHARE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM la FOR SHARE SKIP LOCKED) x) AS free UNION ALL SELECT 'lb' AS t, 'UPDATE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM lb FOR UPDATE SKIP LOCKED) x) AS free UNION ALL SELECT 'lb' AS t, 'SHARE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM lb FOR SHARE SKIP LOCKED) x) AS free UNION ALL SELECT 'lc' AS t, 'UPDATE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM lc FOR UPDATE SKIP LOCKED) x) AS free UNION ALL SELECT 'lc' AS t, 'SHARE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM lc FOR SHARE SKIP LOCKED) x) AS free
+----
+t:text | lock:text | free:text
+la | UPDATE | 2,3
+la | SHARE | 2,3
+lb | UPDATE | 1,2
+lb | SHARE | 1,2
+lc | UPDATE | 1,2
+lc | SHARE | 1,2
+
+statement ok
+COMMIT
+
+# The table is the first
+statement ok
+BEGIN
+
+query
+SELECT k.id, t.id FROM lc t, ((SELECT * FROM la) t JOIN lb USING (id)) k WHERE k.id = 1 ORDER BY 2 FOR UPDATE OF t
+----
+id:int4 | id:int4
+1 | 1
+1 | 2
+
+connection b
+query
+SELECT 'la' AS t, 'UPDATE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x) AS free UNION ALL SELECT 'la' AS t, 'SHARE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM la FOR SHARE SKIP LOCKED) x) AS free UNION ALL SELECT 'lb' AS t, 'UPDATE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM lb FOR UPDATE SKIP LOCKED) x) AS free UNION ALL SELECT 'lb' AS t, 'SHARE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM lb FOR SHARE SKIP LOCKED) x) AS free UNION ALL SELECT 'lc' AS t, 'UPDATE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM lc FOR UPDATE SKIP LOCKED) x) AS free UNION ALL SELECT 'lc' AS t, 'SHARE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM lc FOR SHARE SKIP LOCKED) x) AS free
+----
+t:text | lock:text | free:text
+la | UPDATE | 1,2,3
+la | SHARE | 1,2,3
+lb | UPDATE | 1,2
+lb | SHARE | 1,2
+lc | UPDATE | NULL
+lc | SHARE | NULL
+
+statement ok
+COMMIT
+
+# A name inside the subquery is not one of the query's
+statement ok
+BEGIN
+
+query
+SELECT la.id FROM la, (SELECT * FROM lb la) s WHERE la.id = 1 AND s.id = 1 FOR UPDATE OF la
+----
+id:int4
+1
+
+connection b
+query
+SELECT 'la' AS t, 'UPDATE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x) AS free UNION ALL SELECT 'la' AS t, 'SHARE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM la FOR SHARE SKIP LOCKED) x) AS free UNION ALL SELECT 'lb' AS t, 'UPDATE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM lb FOR UPDATE SKIP LOCKED) x) AS free UNION ALL SELECT 'lb' AS t, 'SHARE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM lb FOR SHARE SKIP LOCKED) x) AS free
+----
+t:text | lock:text | free:text
+la | UPDATE | 2,3
+la | SHARE | 2,3
+lb | UPDATE | 1,2
+lb | SHARE | 1,2
+
+statement ok
+COMMIT
+
+# Table locks
+
+statement ok
+BEGIN
+
+statement ok
+SELECT 1 FROM la, (SELECT * FROM lb la) s FOR UPDATE OF la
+
+query
+SELECT relation::regclass::text AS name, mode FROM pg_locks WHERE pid = pg_backend_pid() AND relation IN ('la'::regclass, 'lb'::regclass, 'lv'::regclass) ORDER BY 1
+----
+name:text | mode:text
+la | RowShareLock
+lb | AccessShareLock
+
+statement ok
+COMMIT
+
+statement ok
+BEGIN
+
+statement ok
+SELECT 1 FROM lb, (SELECT * FROM lv) s FOR UPDATE OF s
+
+query
+SELECT relation::regclass::text AS name, mode FROM pg_locks WHERE pid = pg_backend_pid() AND relation IN ('la'::regclass, 'lb'::regclass, 'lv'::regclass) ORDER BY 1
+----
+name:text | mode:text
+la | RowShareLock
+lb | AccessShareLock
+lv | RowShareLock
+
+statement ok
+COMMIT
+
+# A clause without OF locks every table, whatever the others name
+statement ok
+BEGIN
+
+query
+SELECT la.id FROM la, lb WHERE la.id = lb.id AND la.id = 1 FOR UPDATE OF la FOR SHARE
+----
+id:int4
+1
+
+connection b
+query
+SELECT 'la' AS t, 'UPDATE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x) AS free UNION ALL SELECT 'la' AS t, 'SHARE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM la FOR SHARE SKIP LOCKED) x) AS free UNION ALL SELECT 'lb' AS t, 'UPDATE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM lb FOR UPDATE SKIP LOCKED) x) AS free UNION ALL SELECT 'lb' AS t, 'SHARE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM lb FOR SHARE SKIP LOCKED) x) AS free
+----
+t:text | lock:text | free:text
+la | UPDATE | 2,3
+la | SHARE | 2,3
+lb | UPDATE | 2
+lb | SHARE | 1,2
+
+statement ok
+COMMIT
+
+# In the other order
+statement ok
+BEGIN
+
+query
+SELECT la.id FROM la, lb WHERE la.id = lb.id AND la.id = 1 FOR SHARE FOR UPDATE OF lb
+----
+id:int4
+1
+
+connection b
+query
+SELECT 'la' AS t, 'UPDATE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x) AS free UNION ALL SELECT 'la' AS t, 'SHARE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM la FOR SHARE SKIP LOCKED) x) AS free UNION ALL SELECT 'lb' AS t, 'UPDATE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM lb FOR UPDATE SKIP LOCKED) x) AS free UNION ALL SELECT 'lb' AS t, 'SHARE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM lb FOR SHARE SKIP LOCKED) x) AS free
+----
+t:text | lock:text | free:text
+la | UPDATE | 2,3
+la | SHARE | 1,2,3
+lb | UPDATE | 2
+lb | SHARE | 2
+
+statement ok
+COMMIT
+
+# Each table has its own strength
+statement ok
+BEGIN
+
+query
+SELECT la.id FROM la, lb WHERE la.id = lb.id AND la.id = 1 FOR SHARE OF la FOR UPDATE OF lb
+----
+id:int4
+1
+
+connection b
+query
+SELECT 'la' AS t, 'UPDATE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x) AS free UNION ALL SELECT 'la' AS t, 'SHARE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM la FOR SHARE SKIP LOCKED) x) AS free UNION ALL SELECT 'lb' AS t, 'UPDATE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM lb FOR UPDATE SKIP LOCKED) x) AS free UNION ALL SELECT 'lb' AS t, 'SHARE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM lb FOR SHARE SKIP LOCKED) x) AS free
+----
+t:text | lock:text | free:text
+la | UPDATE | 2,3
+la | SHARE | 1,2,3
+lb | UPDATE | 2
+lb | SHARE | 2
+
+statement ok
+COMMIT
+
+# Each table has its own wait policy
+
+statement ok
+BEGIN
+
+query
+SELECT id FROM la WHERE id = 1 FOR UPDATE
+----
+id:int4
+1
+
+connection b
+query
+SELECT la.id FROM la, lb WHERE la.id = lb.id ORDER BY 1 FOR UPDATE OF la SKIP LOCKED FOR UPDATE OF lb NOWAIT
+----
+id:int4
+2
+
+connection b
+statement error 55P03 could not obtain lock on row in relation "la"
+SELECT la.id FROM la, lb WHERE la.id = lb.id ORDER BY 1 FOR UPDATE OF lb SKIP LOCKED FOR UPDATE OF la NOWAIT
+
+connection b
+query
+SELECT * FROM lv ORDER BY id FOR UPDATE OF lv SKIP LOCKED
+----
+id:int4 | x:int4
+2 | 20
+
+statement ok
+COMMIT
+
+# What can't be locked
+statement error 0A000 FOR UPDATE cannot be applied to a join
+SELECT 1 FROM (la JOIN lb USING (id)) t, lc t2 FOR UPDATE OF t
+
+statement error 0A000 FOR UPDATE cannot be applied to a join
+SELECT 1 FROM la JOIN lb USING (id) AS j FOR UPDATE OF j
+
+statement error 0A000 FOR UPDATE cannot be applied to a WITH query
+WITH t AS (SELECT 1) SELECT 1 FROM t FOR UPDATE OF t
+
+statement error 0A000 FOR SHARE cannot be applied to a function
+SELECT 1 FROM generate_series(1, 2) t FOR SHARE OF t
+
+statement error 0A000 FOR UPDATE cannot be applied to a function
+SELECT 1 FROM generate_series(1, 2) FOR UPDATE OF generate_series
+
+statement error 0A000 FOR UPDATE cannot be applied to a table function
+SELECT 1 FROM JSON_TABLE(jsonb '1', '$' COLUMNS (i int PATH '$')) t FOR UPDATE OF t
+
+# A table with the same name further on doesn't count
+statement error 0A000 FOR UPDATE cannot be applied to a WITH query
+WITH t AS (SELECT 1 AS id) SELECT 1 FROM (t JOIN la USING (id)) k, lb t FOR UPDATE OF t
+
+statement error 0A000 FOR UPDATE cannot be applied to a function
+SELECT 1 FROM (generate_series(1, 2) t CROSS JOIN la) k, lb t FOR UPDATE OF t
+
+statement error 0A000 FOR UPDATE cannot be applied to a join
+SELECT 1 FROM ((la JOIN lb USING (id)) t CROSS JOIN lc) k, lc t FOR UPDATE OF t
+
+# A clause without OF passes over them
+
+query
+WITH t AS (SELECT 1 AS id) SELECT t.id, g FROM t, generate_series(1, 1) g FOR UPDATE
+----
+id:int4 | g:int4
+1 | 1
+
+# Names that are not there, in the words of their own clause
+statement error 42P01 relation "lv" in FOR UPDATE clause not found in FROM clause
+SELECT 1 FROM lv w FOR UPDATE OF lv
+
+statement error 42P01 relation "la" in FOR UPDATE clause not found in FROM clause
+SELECT 1 FROM (SELECT * FROM la) FOR UPDATE OF la
+
+statement error 42P01 relation "nope" in FOR SHARE clause not found in FROM clause
+SELECT 1 FROM la, lb FOR UPDATE OF la FOR SHARE OF nope
+
+statement error 42601 FOR UPDATE must specify unqualified relation names
+SELECT 1 FROM la FOR UPDATE OF public.la
+
+# Other errors come first
+statement error 42703 column "nope" does not exist
+SELECT nope FROM la FOR UPDATE OF nope
+
+statement error 0A000 FOR UPDATE is not allowed with DISTINCT clause
+SELECT DISTINCT id FROM la FOR UPDATE OF nope
+
+# A subquery whose rows are no table's
+statement error 0A000 FOR UPDATE is not allowed with DISTINCT clause
+SELECT * FROM (SELECT DISTINCT id FROM la) s FOR UPDATE OF s
+
+statement error 0A000 FOR SHARE is not allowed with GROUP BY clause
+SELECT * FROM (SELECT id FROM la GROUP BY id) s FOR SHARE
+
+statement error 0A000 FOR UPDATE is not allowed with aggregate functions
+SELECT * FROM (SELECT count(*) FROM la) s FOR UPDATE
+
+statement error 0A000 FOR UPDATE is not allowed with UNION/INTERSECT/EXCEPT
+SELECT * FROM (SELECT id FROM la UNION SELECT id FROM lb) s FOR UPDATE
+
+statement error 0A000 FOR NO KEY UPDATE is not allowed with window functions
+SELECT * FROM (SELECT row_number() OVER () FROM la) s FOR NO KEY UPDATE
+
+statement error 0A000 FOR KEY SHARE is not allowed with set-returning functions in the target list
+SELECT * FROM (SELECT generate_series(1, 2) FROM la) s FOR KEY SHARE
+
+statement error 0A000 FOR SHARE is not allowed with window functions
+SELECT row_number() OVER () FROM la FOR SHARE
+
+statement error 0A000 FOR UPDATE is not allowed with set-returning functions in the target list
+SELECT generate_series(1, 2) FROM la FOR UPDATE
+
+# A view is checked too, except for a set operation, which locks nothing
+statement ok
+CREATE VIEW lvd AS SELECT DISTINCT id FROM la
+
+statement ok
+CREATE VIEW lvu AS SELECT id FROM la UNION SELECT id FROM lb
+
+statement error 0A000 FOR UPDATE is not allowed with DISTINCT clause
+SELECT * FROM lvd FOR UPDATE
+
+statement ok
+BEGIN
+
+statement ok
+SELECT * FROM lvu FOR UPDATE
+
+connection b
+query
+SELECT 'la' AS t, 'UPDATE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x) AS free UNION ALL SELECT 'la' AS t, 'SHARE' AS lock, (SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM la FOR SHARE SKIP LOCKED) x) AS free
+----
+t:text | lock:text | free:text
+la | UPDATE | 1,2,3
+la | SHARE | 1,2,3
+
+statement ok
+COMMIT
+
+# What a view prints
+statement ok
+CREATE VIEW lp1 AS SELECT k.id FROM ((SELECT * FROM la) t JOIN lb USING (id)) k, lc t FOR UPDATE OF t
+
+statement ok
+CREATE VIEW lp2 AS SELECT la.id FROM la, lb WHERE la.id = lb.id FOR UPDATE OF la FOR SHARE
+
+query
+SELECT pg_get_viewdef('lp1')
+----
+pg_get_viewdef:text
+ SELECT k.id\n   FROM (( SELECT la.id,\n            la.x\n           FROM la) t\n     JOIN lb USING (id)) k,\n    lc t_1\n FOR UPDATE OF t;
+
+query
+SELECT pg_get_viewdef('lp2')
+----
+pg_get_viewdef:text
+ SELECT la.id\n   FROM la,\n    lb\n  WHERE (la.id = lb.id)\n FOR UPDATE OF la\n FOR SHARE OF lb;
+
+statement error 0A000 FOR UPDATE cannot be applied to a WITH query
+CREATE VIEW lp3 AS WITH w AS (SELECT 1) SELECT * FROM w FOR UPDATE OF w
+
+# The UPDATE policies apply to what is locked
+statement ok
+DROP ROLE IF EXISTS conf_lockof_a
+
+statement ok
+CREATE ROLE conf_lockof_a
+
+statement ok
+GRANT ALL ON la, lb, lc TO conf_lockof_a
+
+statement ok
+ALTER TABLE la ENABLE ROW LEVEL SECURITY
+
+statement ok
+CREATE POLICY la_sel ON la FOR SELECT USING (true)
+
+statement ok
+CREATE POLICY la_upd ON la FOR UPDATE USING (id = 2)
+
+statement ok
+ALTER TABLE lb ENABLE ROW LEVEL SECURITY
+
+statement ok
+CREATE POLICY lb_sel ON lb FOR SELECT USING (true)
+
+statement ok
+CREATE POLICY lb_upd ON lb FOR UPDATE USING (id = 1)
+
+statement ok
+ALTER TABLE lc ENABLE ROW LEVEL SECURITY
+
+statement ok
+CREATE POLICY lc_sel ON lc FOR SELECT USING (true)
+
+statement ok
+CREATE POLICY lc_upd ON lc FOR UPDATE USING (id = 1)
+
+statement ok
+SET ROLE conf_lockof_a
+
+query
+SELECT id FROM (SELECT * FROM la) s ORDER BY 1 FOR UPDATE OF s
+----
+id:int4
+2
+
+query
+SELECT la.id, lb.id FROM la, lb ORDER BY 1, 2 FOR UPDATE OF la
+----
+id:int4 | id:int4
+2 | 1
+2 | 2
+
+query
+SELECT la.id, lb.id FROM la, lb ORDER BY 1, 2 FOR UPDATE OF la FOR SHARE
+----
+id:int4 | id:int4
+2 | 1
+
+query
+SELECT k.id, t.id FROM ((SELECT * FROM la) t JOIN lb USING (id)) k, lc t ORDER BY 1, 2 FOR UPDATE OF t
+----
+id:int4 | id:int4
+2 | 1
+2 | 2
+
+statement ok
+RESET ROLE
+
+statement ok
+DROP VIEW lp1, lp2, lvd, lvu, lvv, lv
+
+statement ok
+DROP TABLE la, lb, lc
+
+statement ok
+DROP ROLE conf_lockof_a
