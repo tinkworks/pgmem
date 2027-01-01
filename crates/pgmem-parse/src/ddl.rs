@@ -424,8 +424,7 @@ pub(crate) fn lower_create_view(cv: sq::CreateView) -> SqlResult<CreateView> {
 }
 
 pub(crate) fn lower_create_index(ci: sq::CreateIndex) -> SqlResult<CreateIndex> {
-    let opclasses =
-        ci.columns.iter().map(|c| c.operator_class.as_ref().and_then(|o| o.0.last()).and_then(|p| p.as_ident()).map(ident)).collect();
+    let opclasses = ci.columns.iter().map(|c| c.operator_class.as_ref().map(object_name).transpose()).collect::<SqlResult<Vec<_>>>()?;
     let include = ci.include.iter().map(ident).collect();
     Ok(CreateIndex {
         opclasses,

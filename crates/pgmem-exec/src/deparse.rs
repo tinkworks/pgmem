@@ -483,9 +483,11 @@ pub fn deparse_index(catalog: &Catalog, table: &TableDef, index: &IndexDef) -> S
             if let Some(name) = options.filter(|o| o.shown_collation).and_then(|o| crate::collation::display(catalog, o.collation)) {
                 key.push_str(&format!(" COLLATE {name}"));
             }
-            if let Some(name) = index.opclasses.get(k).and_then(|o| o.shown.as_ref()) {
+            if let Some(class) = index.opclasses.get(k).filter(|o| o.shown.is_some())
+                && let Some(named) = crate::opclass::class_named(catalog, class.oid)
+            {
                 key.push(' ');
-                key.push_str(&quote_ident(name));
+                key.push_str(&named.shown());
             }
             // Only a non-default NULLS order is printed: FIRST for an ascending key, LAST for a
             // descending one.

@@ -1,0 +1,483 @@
+# pg_opclass and pg_opfamily, with the classes of the extensions pgmem has the types of, and the indexes that use them.
+
+query
+SELECT count(*), count(DISTINCT opcfamily), sum(oid::bigint), sum(opcfamily::bigint), sum(opcintype::bigint), sum(opckeytype::bigint) FROM pg_opclass
+----
+count:int8 | count:int8 | sum:numeric | sum:numeric | sum:numeric | sum:numeric
+177 | 146 | 1693833 | 579961 | 215476 | 81528
+
+query
+SELECT count(*), sum(oid::bigint), sum(opfmethod::bigint), min(opfname::text), max(opfname::text) FROM pg_opfamily
+----
+count:int8 | sum:numeric | sum:numeric | min:text | max:text
+146 | 484799 | 277950 | aclitem_ops | xid_ops
+
+query
+SELECT amname, opcname, opfname, opcintype::regtype, opcdefault, opckeytype::regtype, opcnamespace::regnamespace FROM pg_opclass JOIN pg_opfamily f ON f.oid = opcfamily JOIN pg_am a ON a.oid = opcmethod WHERE opcname IN ('int4_ops', 'varchar_ops', 'jsonb_path_ops', 'array_ops') ORDER BY 1, 2
+----
+amname:name | opcname:name | opfname:name | opcintype:regtype | opcdefault:bool | opckeytype:regtype | opcnamespace:regnamespace
+btree | array_ops | array_ops | anyarray | t | - | pg_catalog
+btree | int4_ops | integer_ops | integer | t | - | pg_catalog
+btree | varchar_ops | text_ops | text | f | - | pg_catalog
+gin | array_ops | array_ops | anyarray | t | anyelement | pg_catalog
+gin | jsonb_path_ops | jsonb_path_ops | jsonb | f | integer | pg_catalog
+hash | array_ops | array_ops | anyarray | t | - | pg_catalog
+hash | int4_ops | integer_ops | integer | t | - | pg_catalog
+hash | varchar_ops | text_ops | text | f | - | pg_catalog
+
+statement error 42704 data type integer has no default operator class for access method "gist"
+CREATE TABLE no_class (n int, EXCLUDE USING gist (n WITH =))
+
+statement ok
+CREATE SCHEMA ext
+
+statement ok
+CREATE EXTENSION citext SCHEMA ext
+
+statement ok
+CREATE EXTENSION hstore SCHEMA ext
+
+statement ok
+CREATE EXTENSION pg_trgm SCHEMA ext
+
+statement ok
+CREATE EXTENSION btree_gist SCHEMA ext
+
+statement ok
+CREATE EXTENSION btree_gin SCHEMA ext
+
+statement ok
+CREATE EXTENSION intarray SCHEMA ext
+
+query
+SELECT extname, classid::regclass::text, count(*) FROM pg_depend d JOIN pg_extension e ON e.oid = refobjid WHERE deptype = 'e' AND refclassid = 'pg_extension'::regclass AND classid IN ('pg_opclass'::regclass, 'pg_opfamily'::regclass) GROUP BY 1, 2 ORDER BY 1, 2
+----
+extname:name | classid:text | count:int8
+btree_gin | pg_opclass | 29
+btree_gin | pg_opfamily | 29
+btree_gist | pg_opclass | 26
+btree_gist | pg_opfamily | 26
+citext | pg_opclass | 3
+citext | pg_opfamily | 3
+hstore | pg_opclass | 4
+hstore | pg_opfamily | 4
+intarray | pg_opclass | 3
+intarray | pg_opfamily | 3
+pg_trgm | pg_opclass | 2
+pg_trgm | pg_opfamily | 2
+
+query
+SELECT extname, amname, opcname, opfname, opcintype::regtype, opcdefault, opcnamespace::regnamespace FROM pg_opclass c JOIN pg_opfamily f ON f.oid = opcfamily JOIN pg_am a ON a.oid = opcmethod JOIN pg_depend d ON d.objid = c.oid AND d.classid = 'pg_opclass'::regclass AND deptype = 'e' JOIN pg_extension e ON e.oid = refobjid ORDER BY 1, 2, 3
+----
+extname:name | amname:name | opcname:name | opfname:name | opcintype:regtype | opcdefault:bool | opcnamespace:regnamespace
+btree_gin | gin | bit_ops | bit_ops | bit | t | ext
+btree_gin | gin | bool_ops | bool_ops | boolean | t | ext
+btree_gin | gin | bpchar_ops | bpchar_ops | character | t | ext
+btree_gin | gin | bytea_ops | bytea_ops | bytea | t | ext
+btree_gin | gin | char_ops | char_ops | "char" | t | ext
+btree_gin | gin | cidr_ops | cidr_ops | cidr | t | ext
+btree_gin | gin | date_ops | date_ops | date | t | ext
+btree_gin | gin | enum_ops | enum_ops | anyenum | t | ext
+btree_gin | gin | float4_ops | float4_ops | real | t | ext
+btree_gin | gin | float8_ops | float8_ops | double precision | t | ext
+btree_gin | gin | inet_ops | inet_ops | inet | t | ext
+btree_gin | gin | int2_ops | int2_ops | smallint | t | ext
+btree_gin | gin | int4_ops | int4_ops | integer | t | ext
+btree_gin | gin | int8_ops | int8_ops | bigint | t | ext
+btree_gin | gin | interval_ops | interval_ops | interval | t | ext
+btree_gin | gin | macaddr8_ops | macaddr8_ops | macaddr8 | t | ext
+btree_gin | gin | macaddr_ops | macaddr_ops | macaddr | t | ext
+btree_gin | gin | money_ops | money_ops | money | t | ext
+btree_gin | gin | name_ops | name_ops | name | t | ext
+btree_gin | gin | numeric_ops | numeric_ops | numeric | t | ext
+btree_gin | gin | oid_ops | oid_ops | oid | t | ext
+btree_gin | gin | text_ops | text_ops | text | t | ext
+btree_gin | gin | time_ops | time_ops | time without time zone | t | ext
+btree_gin | gin | timestamp_ops | timestamp_ops | timestamp without time zone | t | ext
+btree_gin | gin | timestamptz_ops | timestamptz_ops | timestamp with time zone | t | ext
+btree_gin | gin | timetz_ops | timetz_ops | time with time zone | t | ext
+btree_gin | gin | uuid_ops | uuid_ops | uuid | t | ext
+btree_gin | gin | varbit_ops | varbit_ops | bit varying | t | ext
+btree_gin | gin | varchar_ops | varchar_ops | character varying | t | ext
+btree_gist | gist | gist_bit_ops | gist_bit_ops | bit | t | ext
+btree_gist | gist | gist_bool_ops | gist_bool_ops | boolean | t | ext
+btree_gist | gist | gist_bpchar_ops | gist_bpchar_ops | character | t | ext
+btree_gist | gist | gist_bytea_ops | gist_bytea_ops | bytea | t | ext
+btree_gist | gist | gist_cash_ops | gist_cash_ops | money | t | ext
+btree_gist | gist | gist_cidr_ops | gist_cidr_ops | cidr | t | ext
+btree_gist | gist | gist_date_ops | gist_date_ops | date | t | ext
+btree_gist | gist | gist_enum_ops | gist_enum_ops | anyenum | t | ext
+btree_gist | gist | gist_float4_ops | gist_float4_ops | real | t | ext
+btree_gist | gist | gist_float8_ops | gist_float8_ops | double precision | t | ext
+btree_gist | gist | gist_inet_ops | gist_inet_ops | inet | t | ext
+btree_gist | gist | gist_int2_ops | gist_int2_ops | smallint | t | ext
+btree_gist | gist | gist_int4_ops | gist_int4_ops | integer | t | ext
+btree_gist | gist | gist_int8_ops | gist_int8_ops | bigint | t | ext
+btree_gist | gist | gist_interval_ops | gist_interval_ops | interval | t | ext
+btree_gist | gist | gist_macaddr8_ops | gist_macaddr8_ops | macaddr8 | t | ext
+btree_gist | gist | gist_macaddr_ops | gist_macaddr_ops | macaddr | t | ext
+btree_gist | gist | gist_numeric_ops | gist_numeric_ops | numeric | t | ext
+btree_gist | gist | gist_oid_ops | gist_oid_ops | oid | t | ext
+btree_gist | gist | gist_text_ops | gist_text_ops | text | t | ext
+btree_gist | gist | gist_time_ops | gist_time_ops | time without time zone | t | ext
+btree_gist | gist | gist_timestamp_ops | gist_timestamp_ops | timestamp without time zone | t | ext
+btree_gist | gist | gist_timestamptz_ops | gist_timestamptz_ops | timestamp with time zone | t | ext
+btree_gist | gist | gist_timetz_ops | gist_timetz_ops | time with time zone | t | ext
+btree_gist | gist | gist_uuid_ops | gist_uuid_ops | uuid | t | ext
+btree_gist | gist | gist_vbit_ops | gist_vbit_ops | bit varying | t | ext
+citext | btree | citext_ops | citext_ops | ext.citext | t | ext
+citext | btree | citext_pattern_ops | citext_pattern_ops | ext.citext | f | ext
+citext | hash | citext_ops | citext_ops | ext.citext | t | ext
+hstore | btree | btree_hstore_ops | btree_hstore_ops | ext.hstore | t | ext
+hstore | gin | gin_hstore_ops | gin_hstore_ops | ext.hstore | t | ext
+hstore | gist | gist_hstore_ops | gist_hstore_ops | ext.hstore | t | ext
+hstore | hash | hash_hstore_ops | hash_hstore_ops | ext.hstore | t | ext
+intarray | gin | gin__int_ops | gin__int_ops | integer[] | f | ext
+intarray | gist | gist__int_ops | gist__int_ops | integer[] | t | ext
+intarray | gist | gist__intbig_ops | gist__intbig_ops | integer[] | f | ext
+pg_trgm | gin | gin_trgm_ops | gin_trgm_ops | text | f | ext
+pg_trgm | gist | gist_trgm_ops | gist_trgm_ops | text | f | ext
+
+query
+SELECT pg_describe_object(classid, objid, 0), pg_describe_object(refclassid, refobjid, 0), deptype FROM pg_depend JOIN pg_opclass c ON c.oid = objid WHERE classid = 'pg_opclass'::regclass AND opcname IN ('citext_ops', 'gin_trgm_ops') ORDER BY 1, 2
+----
+pg_describe_object:text | pg_describe_object:text | deptype:char
+operator class ext.citext_ops for access method btree | extension citext | e
+operator class ext.citext_ops for access method btree | operator family ext.citext_ops for access method btree | a
+operator class ext.citext_ops for access method btree | schema ext | n
+operator class ext.citext_ops for access method btree | type ext.citext | n
+operator class ext.citext_ops for access method hash | extension citext | e
+operator class ext.citext_ops for access method hash | operator family ext.citext_ops for access method hash | a
+operator class ext.citext_ops for access method hash | schema ext | n
+operator class ext.citext_ops for access method hash | type ext.citext | n
+operator class ext.gin_trgm_ops for access method gin | extension pg_trgm | e
+operator class ext.gin_trgm_ops for access method gin | operator family ext.gin_trgm_ops for access method gin | a
+operator class ext.gin_trgm_ops for access method gin | schema ext | n
+
+query
+SELECT i.* FROM pg_opclass c, pg_identify_object('pg_opclass'::regclass, c.oid, 0) i WHERE opcname IN ('gin_trgm_ops', 'int4_ops') ORDER BY identity
+----
+type:text | schema:text | name:text | identity:text
+operator class | ext | gin_trgm_ops | ext.gin_trgm_ops USING gin
+operator class | ext | int4_ops | ext.int4_ops USING gin
+operator class | pg_catalog | int4_ops | pg_catalog.int4_ops USING btree
+operator class | pg_catalog | int4_ops | pg_catalog.int4_ops USING hash
+
+query
+SELECT i.* FROM pg_opfamily f, pg_identify_object_as_address('pg_opfamily'::regclass, f.oid, 0) i WHERE opfname IN ('gin_trgm_ops', 'int4_ops') ORDER BY object_names
+----
+type:text | object_names:_text | object_args:_text
+operator family | {gin,ext,gin_trgm_ops} | {}
+operator family | {gin,ext,int4_ops} | {}
+
+query
+SELECT opcname, pg_opclass_is_visible(c.oid), pg_opfamily_is_visible(opcfamily) FROM pg_opclass c JOIN pg_am a ON a.oid = opcmethod WHERE amname = 'gin' AND opcname IN ('gin_trgm_ops', 'array_ops', 'int4_ops') ORDER BY 1
+----
+opcname:name | pg_opclass_is_visible:bool | pg_opfamily_is_visible:bool
+array_ops | t | t
+gin_trgm_ops | f | f
+int4_ops | f | f
+
+query
+SELECT pg_opclass_is_visible(1), pg_opfamily_is_visible(1)
+----
+pg_opclass_is_visible:bool | pg_opfamily_is_visible:bool
+NULL | NULL
+
+# Names of classes.
+
+statement ok
+CREATE TABLE t (n int, v varchar(9), c ext.citext, h ext.hstore, a int[], x text)
+
+statement error 42704 operator class "nosuch_ops" does not exist for access method "btree"
+CREATE INDEX ON t (v nosuch_ops)
+
+statement error 42704 operator class "pg_catalog.nosuch_ops" does not exist for access method "btree"
+CREATE INDEX ON t (v pg_catalog.nosuch_ops)
+
+statement error 3F000 schema "nosuch" does not exist
+CREATE INDEX ON t (v nosuch.text_ops)
+
+statement error 42704 operator class "gin_trgm_ops" does not exist for access method "gin"
+CREATE INDEX ON t USING gin (v gin_trgm_ops)
+
+statement error 42804 operator class "ext.citext_ops" does not accept data type integer
+CREATE INDEX ON t (n ext.citext_ops)
+
+statement error 42804 operator class "text_pattern_ops" does not accept data type integer
+CREATE INDEX ON t (n text_pattern_ops)
+
+statement ok
+CREATE DOMAIN dn AS int
+
+statement ok
+CREATE TABLE td (d dn)
+
+statement error 42804 operator class "text_ops" does not accept data type dn
+CREATE INDEX ON td (d text_ops)
+
+statement ok
+CREATE INDEX t_v ON t (v pg_catalog.varchar_pattern_ops)
+
+statement ok
+CREATE INDEX t_trgm ON t USING gin (v ext.gin_trgm_ops)
+
+statement ok
+CREATE INDEX t_gin ON t USING gin (n, x ext.gin_trgm_ops)
+
+statement ok
+CREATE INDEX t_c ON t (c)
+
+statement ok
+CREATE INDEX t_cp ON t (c ext.citext_pattern_ops)
+
+statement ok
+CREATE INDEX t_cg ON t USING gist (c)
+
+statement ok
+CREATE INDEX t_ce ON t ((x::ext.citext))
+
+statement ok
+CREATE INDEX t_h ON t USING gist (h)
+
+statement ok
+CREATE INDEX t_a ON t USING gist (a)
+
+statement ok
+CREATE INDEX t_ag ON t USING gin (a)
+
+statement ok
+CREATE INDEX t_ai ON t USING gin (a ext.gin__int_ops)
+
+query
+SELECT indexrelid::regclass, opcname, pg_get_indexdef(indexrelid) FROM pg_index JOIN pg_opclass o ON o.oid = indclass[0] WHERE indrelid = 't'::regclass ORDER BY indexrelid::regclass::text
+----
+indexrelid:regclass | opcname:name | pg_get_indexdef:text
+t_a | gist__int_ops | CREATE INDEX t_a ON public.t USING gist (a)
+t_ag | array_ops | CREATE INDEX t_ag ON public.t USING gin (a)
+t_ai | gin__int_ops | CREATE INDEX t_ai ON public.t USING gin (a ext.gin__int_ops)
+t_c | citext_ops | CREATE INDEX t_c ON public.t USING btree (c)
+t_ce | citext_ops | CREATE INDEX t_ce ON public.t USING btree (((x)::ext.citext))
+t_cg | gist_text_ops | CREATE INDEX t_cg ON public.t USING gist (c)
+t_cp | citext_pattern_ops | CREATE INDEX t_cp ON public.t USING btree (c ext.citext_pattern_ops)
+t_gin | int4_ops | CREATE INDEX t_gin ON public.t USING gin (n, x ext.gin_trgm_ops)
+t_h | gist_hstore_ops | CREATE INDEX t_h ON public.t USING gist (h)
+t_trgm | gin_trgm_ops | CREATE INDEX t_trgm ON public.t USING gin (v ext.gin_trgm_ops)
+t_v | varchar_pattern_ops | CREATE INDEX t_v ON public.t USING btree (v varchar_pattern_ops)
+
+query
+SELECT pg_describe_object(classid, objid, 0), pg_describe_object(refclassid, refobjid, 0), deptype FROM pg_depend WHERE classid = 'pg_class'::regclass AND refclassid = 'pg_opclass'::regclass ORDER BY 1, 2
+----
+pg_describe_object:text | pg_describe_object:text | deptype:char
+index t_a | operator class ext.gist__int_ops for access method gist | n
+index t_ai | operator class ext.gin__int_ops for access method gin | n
+index t_c | operator class ext.citext_ops for access method btree | n
+index t_ce | operator class ext.citext_ops for access method btree | n
+index t_cg | operator class ext.gist_text_ops for access method gist | n
+index t_cp | operator class ext.citext_pattern_ops for access method btree | n
+index t_gin | operator class ext.gin_trgm_ops for access method gin | n
+index t_gin | operator class ext.int4_ops for access method gin | n
+index t_h | operator class ext.gist_hstore_ops for access method gist | n
+index t_trgm | operator class ext.gin_trgm_ops for access method gin | n
+
+statement ok
+SET search_path = ext, public
+
+query
+SELECT indexrelid::regclass, opcname, pg_get_indexdef(indexrelid) FROM pg_index JOIN pg_opclass o ON o.oid = indclass[0] WHERE indrelid = 't'::regclass ORDER BY indexrelid::regclass::text
+----
+indexrelid:regclass | opcname:name | pg_get_indexdef:text
+t_a | gist__int_ops | CREATE INDEX t_a ON public.t USING gist (a)
+t_ag | array_ops | CREATE INDEX t_ag ON public.t USING gin (a)
+t_ai | gin__int_ops | CREATE INDEX t_ai ON public.t USING gin (a gin__int_ops)
+t_c | citext_ops | CREATE INDEX t_c ON public.t USING btree (c)
+t_ce | citext_ops | CREATE INDEX t_ce ON public.t USING btree (((x)::citext))
+t_cg | gist_text_ops | CREATE INDEX t_cg ON public.t USING gist (c)
+t_cp | citext_pattern_ops | CREATE INDEX t_cp ON public.t USING btree (c citext_pattern_ops)
+t_gin | int4_ops | CREATE INDEX t_gin ON public.t USING gin (n, x gin_trgm_ops)
+t_h | gist_hstore_ops | CREATE INDEX t_h ON public.t USING gist (h)
+t_trgm | gin_trgm_ops | CREATE INDEX t_trgm ON public.t USING gin (v gin_trgm_ops)
+t_v | varchar_pattern_ops | CREATE INDEX t_v ON public.t USING btree (v varchar_pattern_ops)
+
+query
+SELECT pg_describe_object(classid, objid, 0), pg_describe_object(refclassid, refobjid, 0), deptype FROM pg_depend WHERE classid = 'pg_class'::regclass AND refclassid = 'pg_opclass'::regclass ORDER BY 1, 2
+----
+pg_describe_object:text | pg_describe_object:text | deptype:char
+index t_a | operator class gist__int_ops for access method gist | n
+index t_ai | operator class gin__int_ops for access method gin | n
+index t_c | operator class citext_ops for access method btree | n
+index t_ce | operator class citext_ops for access method btree | n
+index t_cg | operator class gist_text_ops for access method gist | n
+index t_cp | operator class citext_pattern_ops for access method btree | n
+index t_gin | operator class gin_trgm_ops for access method gin | n
+index t_gin | operator class int4_ops for access method gin | n
+index t_h | operator class gist_hstore_ops for access method gist | n
+index t_trgm | operator class gin_trgm_ops for access method gin | n
+
+statement ok
+RESET search_path
+
+# An extension is not dropped while an index, constraint or range type uses a class of it.
+
+statement ok
+CREATE TABLE ex (n int, r int4range, x text, CONSTRAINT ex_x EXCLUDE USING gist (n WITH =, r WITH &&), CONSTRAINT ex_e EXCLUDE USING gist (lower(x) WITH =) WHERE (n > 0))
+
+statement ok
+CREATE TABLE wo (n int, r int4range, PRIMARY KEY (n, r WITHOUT OVERLAPS))
+
+statement ok
+CREATE TABLE p (n int) PARTITION BY RANGE (n)
+
+statement ok
+CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (9)
+
+statement ok
+CREATE INDEX p_n ON p USING gist (n)
+
+statement ok
+CREATE TYPE cr AS RANGE (subtype = ext.citext)
+
+statement ok
+CREATE TYPE crp AS RANGE (subtype = ext.citext, subtype_opclass = ext.citext_pattern_ops)
+
+query
+SELECT rngtypid::regtype, opcname FROM pg_range JOIN pg_opclass o ON o.oid = rngsubopc WHERE rngtypid::regtype::text LIKE 'cr%' ORDER BY opcname
+----
+rngtypid:regtype | opcname:name
+cr | citext_ops
+crp | citext_pattern_ops
+
+statement error 2BP01 cannot drop extension pg_trgm because other objects depend on it
+DROP EXTENSION pg_trgm
+
+statement error 2BP01 cannot drop extension btree_gin because other objects depend on it
+DROP EXTENSION btree_gin
+
+statement error 2BP01 cannot drop extension btree_gist because other objects depend on it
+DROP EXTENSION btree_gist
+
+statement error 2BP01 cannot drop extension intarray because other objects depend on it
+DROP EXTENSION intarray
+
+statement error 2BP01 cannot drop extension hstore because other objects depend on it
+DROP EXTENSION hstore
+
+statement error 2BP01 cannot drop extension citext because other objects depend on it
+DROP EXTENSION citext
+
+statement ok
+DROP EXTENSION btree_gist CASCADE
+
+query
+SELECT conname FROM pg_constraint WHERE conrelid IN ('ex'::regclass, 'wo'::regclass) ORDER BY 1
+----
+conname:name
+wo_n_not_null
+wo_r_not_null
+
+statement ok
+INSERT INTO ex VALUES (1, '[1,5)', 'a'), (1, '[1,5)', 'A')
+
+statement error 42704 data type integer has no default operator class for access method "gist"
+CREATE INDEX ON t USING gist (n)
+
+statement ok
+DROP EXTENSION pg_trgm CASCADE
+
+statement ok
+DROP INDEX t_a, t_ai
+
+statement ok
+DROP EXTENSION intarray
+
+statement ok
+DROP EXTENSION btree_gin CASCADE
+
+query
+SELECT indexrelid::regclass, opcname, pg_get_indexdef(indexrelid) FROM pg_index JOIN pg_opclass o ON o.oid = indclass[0] WHERE indrelid = 't'::regclass ORDER BY indexrelid::regclass::text
+----
+indexrelid:regclass | opcname:name | pg_get_indexdef:text
+t_ag | array_ops | CREATE INDEX t_ag ON public.t USING gin (a)
+t_c | citext_ops | CREATE INDEX t_c ON public.t USING btree (c)
+t_ce | citext_ops | CREATE INDEX t_ce ON public.t USING btree (((x)::ext.citext))
+t_cp | citext_pattern_ops | CREATE INDEX t_cp ON public.t USING btree (c ext.citext_pattern_ops)
+t_h | gist_hstore_ops | CREATE INDEX t_h ON public.t USING gist (h)
+t_v | varchar_pattern_ops | CREATE INDEX t_v ON public.t USING btree (v varchar_pattern_ops)
+
+statement ok
+DROP EXTENSION citext CASCADE
+
+statement ok
+DROP EXTENSION hstore CASCADE
+
+query
+SELECT indexrelid::regclass FROM pg_index WHERE indrelid = 't'::regclass ORDER BY indexrelid::regclass::text
+----
+indexrelid:regclass
+t_ag
+t_v
+
+query
+SELECT count(*) FROM pg_opclass WHERE opcnamespace <> 'pg_catalog'::regnamespace
+----
+count:int8
+0
+
+# Another type of a column takes its own default class, and has to fit a class that was written.
+
+statement ok
+CREATE EXTENSION citext
+
+statement ok
+CREATE TABLE ty (c citext UNIQUE, n int, w text)
+
+statement ok
+CREATE INDEX ty_n ON ty (n)
+
+statement ok
+CREATE INDEX ty_c ON ty (c)
+
+statement ok
+CREATE INDEX ty_cp ON ty (c citext_pattern_ops)
+
+statement ok
+CREATE INDEX ty_w ON ty (w text_pattern_ops)
+
+statement error 42804 operator class "citext_pattern_ops" does not accept data type text
+ALTER TABLE ty ALTER c TYPE text
+
+statement ok
+DROP INDEX ty_cp
+
+statement error 42804 operator class "text_pattern_ops" does not accept data type integer
+ALTER TABLE ty ALTER w TYPE int USING 1
+
+statement ok
+ALTER TABLE ty ALTER w TYPE varchar(5)
+
+statement ok
+ALTER TABLE ty ALTER n TYPE text
+
+query
+SELECT indexrelid::regclass, opcname, pg_get_indexdef(indexrelid) FROM pg_index JOIN pg_opclass o ON o.oid = indclass[0] WHERE indrelid = 'ty'::regclass ORDER BY indexrelid::regclass::text
+----
+indexrelid:regclass | opcname:name | pg_get_indexdef:text
+ty_c | citext_ops | CREATE INDEX ty_c ON public.ty USING btree (c)
+ty_c_key | citext_ops | CREATE UNIQUE INDEX ty_c_key ON public.ty USING btree (c)
+ty_n | text_ops | CREATE INDEX ty_n ON public.ty USING btree (n)
+ty_w | text_pattern_ops | CREATE INDEX ty_w ON public.ty USING btree (w text_pattern_ops)
+
+statement ok
+ALTER TABLE ty ALTER c TYPE text
+
+query
+SELECT indexrelid::regclass, opcname, pg_get_indexdef(indexrelid) FROM pg_index JOIN pg_opclass o ON o.oid = indclass[0] WHERE indrelid = 'ty'::regclass ORDER BY indexrelid::regclass::text
+----
+indexrelid:regclass | opcname:name | pg_get_indexdef:text
+ty_c | text_ops | CREATE INDEX ty_c ON public.ty USING btree (c)
+ty_c_key | text_ops | CREATE UNIQUE INDEX ty_c_key ON public.ty USING btree (c)
+ty_n | text_ops | CREATE INDEX ty_n ON public.ty USING btree (n)
+ty_w | text_pattern_ops | CREATE INDEX ty_w ON public.ty USING btree (w text_pattern_ops)
+
+statement ok
+DROP EXTENSION citext
