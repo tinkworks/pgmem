@@ -2695,6 +2695,18 @@ pub struct Truncate {
 }
 
 impl Expr {
+    /// Whether this node itself holds a subquery, in any of the forms an expression can have.
+    pub fn is_sublink(&self) -> bool {
+        matches!(
+            self,
+            Expr::Subquery(_)
+                | Expr::Exists { .. }
+                | Expr::InSubquery { .. }
+                | Expr::ArraySubquery(_)
+                | Expr::AnyAll { right: AnyAllRight::Subquery(_), .. }
+        )
+    }
+
     /// Pre-order traversal of this expression and its sub-expressions (not into subqueries).
     pub fn walk(&self, f: &mut dyn FnMut(&Expr)) {
         f(self);
