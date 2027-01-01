@@ -1686,8 +1686,10 @@ impl Binder<'_> {
         ctx: &Ctx,
     ) -> SqlResult<Bound> {
         let Some(cmp) = comparison(op) else { return self.bind_any_all_operator(node, left, op, right, all, ctx) };
-        if let (ir::Expr::Row(items), ir::AnyAllRight::Subquery(q), "=" | "<>" | "!=") = (left, right, op.as_str()) {
-            return self.bind_row_in_subquery(node, items, op, q, all, ctx);
+        if let (ir::AnyAllRight::Subquery(q), "=" | "<>" | "!=") = (right, op.as_str())
+            && self.is_row_constructor(left, ctx)
+        {
+            return self.bind_row_in_subquery(node, left, op, q, all, ctx);
         }
         let ((l, lt), lc) = self.bind_with_collation(left, ctx)?;
         let compared = |l: &Type, r: &Type| {
@@ -2846,8 +2848,8 @@ impl Binder<'_> {
         let misfit = |err: SqlError| err.about(ErrorRef::Subquery(format!("{e:?}")));
         match e {
             ir::Expr::InSubquery { expr, query, negated } => {
-                if let ir::Expr::Row(items) = &**expr {
-                    let (sub, ty) = self.bind_row_in_subquery(e, items, &"=".into(), query, false, ctx)?;
+                if self.is_row_constructor(expr, ctx) {
+                    let (sub, ty) = self.bind_row_in_subquery(e, expr, &"=".into(), query, false, ctx)?;
                     return Ok((if *negated { Expr::Not(Box::new(sub)) } else { sub }, ty));
                 }
                 let (probe, pt) = self.bind_expr(expr, ctx)?;
@@ -3086,12 +3088,36 @@ impl Binder<'_> {
         self.bind_srf_call(&f.name.to_string(), vec![Type::Composite(oid)], targets, funcs::array::expand_array_records, bound, ctx)
     }
 
-    /// `(a, b) op ANY/ALL (SELECT x, y ...)`, where `op` is `=` or `<>`: compares row values against
-    /// the subquery's rows. `IN` is `= ANY`.
+    /// Whether PostgreSQL has a `RowExpr` for `e`, whose fields `transformSubLink` compares with the
+    /// subquery's columns: a row constructor, also under casts to composite types, or the row of a
+    /// subquery or function cast to one (`coerce_record_to_complex`). A cast to a domain hides it.
+    fn is_row_constructor(&self, e: &ir::Expr, ctx: &Ctx) -> bool {
+        let mut inner = e;
+        let mut to = Type::Record;
+        while let ir::Expr::Cast { expr, ty } = inner {
+            to = match (resolve_cast_type(self.catalog, ty), &to) {
+                // From one composite type to another, a function of `CREATE CAST` makes the row.
+                (Ok((Type::Composite(a), _)), Type::Composite(b)) if a != *b => return false,
+                (Ok((t @ (Type::Composite(_) | Type::Record), _)), _) => t,
+                _ => return false,
+            };
+            inner = expr;
+        }
+        match inner {
+            ir::Expr::Row(_) => true,
+            ir::Expr::Column(_) if matches!(e, ir::Expr::Cast { .. }) => {
+                matches!(self.bind_expr(e, ctx), Ok((Expr::Row { whole: None, .. }, _)))
+            }
+            _ => false,
+        }
+    }
+
+    /// `(a, b) op ANY/ALL (SELECT x, y ...)`, where `op` is `=` or `<>`: compares the fields of `row`
+    /// ([`Self::is_row_constructor`]) with the subquery's columns. `IN` is `= ANY`.
     fn bind_row_in_subquery(
         &self,
         node: &ir::Expr,
-        items: &[ir::Expr],
+        row: &ir::Expr,
         op: &ir::OperatorName,
         q: &ir::Query,
         all: bool,
@@ -3100,7 +3126,10 @@ impl Binder<'_> {
         let at_operator = |e: SqlError| super::at_part(e, "operator", node);
         let at_located = |e: SqlError| if is_located(&e) { at_operator(e) } else { e };
         let (bound, correlated, names) = self.bind_nested(q, ctx)?;
-        match bound.columns.len().cmp(&items.len()) {
+        let Expr::Row { fields, types: field_types, .. } = self.bind_expr(row, ctx)?.0 else {
+            return Err(SqlError::internal("not a row constructor"));
+        };
+        match bound.columns.len().cmp(&fields.len()) {
             std::cmp::Ordering::Greater => return Err(at_operator(SqlError::syntax("subquery has too many columns"))),
             std::cmp::Ordering::Less => return Err(at_operator(SqlError::syntax("subquery has too few columns"))),
             std::cmp::Ordering::Equal => {}
@@ -3108,8 +3137,7 @@ impl Binder<'_> {
         let mut probe = Vec::new();
         let mut cols = Vec::new();
         let mut types = Vec::new();
-        for (i, (item, c)) in items.iter().zip(&bound.columns).enumerate() {
-            let (e, t) = self.bind_expr(item, ctx)?;
+        for (i, ((e, t), c)) in fields.into_iter().zip(field_types).zip(&bound.columns).enumerate() {
             let (lt, rt) = self.operand_types(op, &t, &c.ty).map_err(at_located)?;
             let common = funcs::comparison_type(&lt, &rt).ok_or_else(|| at_operator(funcs::no_operator(&op.written(), Some(&t), &c.ty)))?;
             self.note_operator(op, &t, &c.ty);

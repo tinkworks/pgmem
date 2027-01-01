@@ -410,6 +410,21 @@ fn explicit(n: Node, to: &Type, typmod: i32) -> Node {
     }
 }
 
+/// Whether `n` is a `ROW(...)` under casts to one composite type or `record`: one to a domain, or from
+/// one composite type to another, is not part of the row.
+fn under_row_casts(mut n: &Node) -> bool {
+    let mut to = None;
+    while let Node::Coerce { arg, ty, .. } = n {
+        match ty {
+            Type::Composite(oid) if to.is_none_or(|t| t == *oid) => to = Some(*oid),
+            Type::Record => {}
+            _ => return false,
+        }
+        n = arg;
+    }
+    matches!(n, Node::Row(_))
+}
+
 fn implicit(n: Node, to: &Type) -> Node {
     coerce(n, to, -1, false)
 }
@@ -903,7 +918,13 @@ impl Analyzer<'_> {
     }
 
     fn sublink_test(&mut self, left: &ir::Expr, op: &ir::OperatorName, query: &ir::Query, kind: SubLinkKind) -> Node {
-        let l = self.expr(left);
+        let mut l = self.expr(left);
+        // A row cast to a composite type is still a row, whose fields have the casts.
+        if under_row_casts(&l) {
+            while let Node::Coerce { arg, .. } = l {
+                l = *arg;
+            }
+        }
         let q = self.subquery(query);
         // `(a, b) IN (...)` compares column by column.
         if let Node::Row(items) = l {

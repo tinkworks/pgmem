@@ -1,0 +1,156 @@
+# A row constructor under a cast to a composite type is still compared field by field with the
+# columns of a subquery, not as one value (#872).
+
+statement ok
+CREATE TYPE ct AS (p int, q int)
+
+statement ok
+CREATE TYPE c1 AS (p int)
+
+statement ok
+CREATE TYPE tt AS (p varchar(2), q text)
+
+statement ok
+CREATE DOMAIN dct AS ct
+
+statement ok
+CREATE TABLE t (p int, q int)
+
+statement ok
+INSERT INTO t VALUES (1, 2), (1, NULL), (3, 4)
+
+statement error 42601 subquery has too few columns
+SELECT ROW(1, 2)::ct IN (SELECT ROW(1, 2)::ct)
+
+statement error 42601 subquery has too few columns
+SELECT ROW(1, 2)::ct NOT IN (SELECT ROW(1, 2)::ct)
+
+statement error 42601 subquery has too few columns
+SELECT ROW(1, 2)::ct = ANY (SELECT ROW(1, 2)::ct)
+
+statement error 42601 subquery has too few columns
+SELECT ROW(1, 2)::ct <> ALL (SELECT ROW(1, 2)::ct)
+
+statement error 42601 subquery has too many columns
+SELECT ROW(1, 2)::ct IN (SELECT 1, 2, 3)
+
+statement error 42883 operator does not exist: integer = c1
+SELECT ROW(1)::c1 IN (SELECT ROW(1)::c1)
+
+query
+SELECT ROW(1, 2)::ct IN (SELECT 1, 2) AS a, ROW(1, 2)::ct NOT IN (SELECT 1, 2) AS b, CAST(ROW(1, 2) AS ct) = ANY (SELECT 1, 3) AS c, ROW(1, 2)::ct <> ALL (SELECT 1, 3) AS d, ROW(1)::c1 IN (SELECT 1) AS e
+----
+a:bool | b:bool | c:bool | d:bool | e:bool
+t | f | f | t | t
+
+query
+SELECT p, q, ROW(p, q)::ct IN (SELECT 1, 2) AS a, ROW(p, q)::ct <> ALL (SELECT 1, 2) AS b FROM t ORDER BY p, q
+----
+p:int4 | q:int4 | a:bool | b:bool
+1 | 2 | t | f
+1 | NULL | NULL | NULL
+3 | 4 | f | t
+
+# The fields have the types of the composite type
+query
+SELECT ROW('abc', 1)::tt IN (SELECT 'ab', '1') AS a, ROW('abc', 1)::tt IN (SELECT 'abc', '1') AS b
+----
+a:bool | b:bool
+t | f
+
+statement error 42883 operator does not exist: character varying = integer
+SELECT ROW(1, 2)::tt IN (SELECT 1, '2')
+
+statement error 22P02 invalid input syntax for type integer: "a"
+SELECT ROW('a', 2)::ct IN (SELECT 1, 2)
+
+# A second cast to the same type, or one to record, changes nothing
+query
+SELECT ROW(1, 2)::ct::ct IN (SELECT 1, 2) AS a, ROW(1, 2)::ct::record IN (SELECT 1, 2) AS b, ROW(1, 2)::record IN (SELECT 1, 2) AS c
+----
+a:bool | b:bool | c:bool
+t | t | t
+
+statement error 42601 subquery has too few columns
+SELECT ROW(1, 2)::record IN (SELECT ROW(1, 2))
+
+# The row of a subquery that is cast to a composite type is made anew
+query
+SELECT s::ct IN (SELECT 1, 2) AS a FROM (SELECT 1, 2) s
+----
+a:bool
+t
+
+statement error 42601 subquery has too few columns
+SELECT s::ct IN (SELECT ROW(1, 2)::ct) FROM (SELECT 1, 2) s
+
+# A domain, a column and a cast by a function are one value
+query
+SELECT ROW(1, 2)::dct IN (SELECT ROW(1, 2)::ct) AS a, ROW(1, 2)::dct::ct IN (SELECT ROW(1, 2)::ct) AS b, NULL::ct IN (SELECT ROW(1, 2)::ct) AS c
+----
+a:bool | b:bool | c:bool
+t | t | NULL
+
+statement error 42601 subquery has too many columns
+SELECT ROW(1, 2)::dct IN (SELECT 1, 2)
+
+query
+SELECT t IN (SELECT t FROM t) AS a FROM t WHERE q = 2
+----
+a:bool
+t
+
+statement error 42601 subquery has too many columns
+SELECT t::t IN (SELECT 1, 2) FROM t
+
+statement ok
+CREATE FUNCTION ct_tt(ct) RETURNS tt LANGUAGE sql AS 'SELECT ROW($1.p, $1.q)::tt'
+
+statement ok
+CREATE CAST (ct AS tt) WITH FUNCTION ct_tt(ct)
+
+query
+SELECT ROW(1, 2)::ct::tt IN (SELECT ROW('1', '2')::tt)
+----
+?column?:bool
+t
+
+statement error 42601 subquery has too many columns
+SELECT ROW(1, 2)::ct::tt IN (SELECT '1', '2')
+
+# The left side is analyzed before the columns are counted
+statement error 42703 column "nope" does not exist
+SELECT ROW(nope, 2) IN (SELECT 1)
+
+# A view shows the row without the cast
+statement ok
+CREATE VIEW v AS SELECT ROW(p, q)::ct IN (SELECT 1, 2) AS a, ROW('1', q)::tt <> ALL (SELECT '1'::text, '2'::text) AS b FROM t
+
+query
+SELECT pg_get_viewdef('v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT ((p, q) IN ( SELECT 1,\n            2)) AS a,\n    ((('1'::character varying)::text, (q)::text) <> ALL ( SELECT '1'::text AS text,\n            '2'::text AS text)) AS b\n   FROM t;
+
+query
+SELECT * FROM v ORDER BY a, b
+----
+a:bool | b:bool
+f | t
+t | f
+NULL | NULL
+
+statement ok
+CREATE VIEW w AS SELECT ROW(1, 2)::ct::tt IN (SELECT ROW('1', '2')::tt) AS a, ROW(1, 2)::dct IN (SELECT ROW(1, 2)::ct) AS b
+
+query
+SELECT pg_get_viewdef('w'::regclass)
+----
+pg_get_viewdef:text
+ SELECT ((ROW(1, 2)::ct)::tt IN ( SELECT ROW('1'::character varying(2), '2'::text)::tt AS "row")) AS a,\n    ((ROW(1, 2))::dct IN ( SELECT ROW(1, 2)::ct AS "row")) AS b;
+
+query
+SELECT * FROM w
+----
+a:bool | b:bool
+t | t
