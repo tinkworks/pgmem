@@ -253,3 +253,126 @@ fn partitions_left_when_the_plan_starts_follow_the_clock() {
         assert_eq!(text, format!("Append\n  Subplans Removed: 1\n  ->  Seq Scan on {left}\n        Filter: {filter}"));
     }
 }
+
+/// Times are not compared: pgmem shows zeros.
+#[test]
+fn times_are_shown_as_asked() {
+    let (_db, mut c) = setup();
+    c.batch_execute(TABLES).expect("CREATE");
+    c.batch_execute("INSERT INTO pt VALUES (1, 'a'), (2, 'b'), (11, 'c')").expect("INSERT");
+    let query = "SELECT * FROM pt WHERE id < 5 LIMIT 1";
+    let text = plan(&mut c, &format!("EXPLAIN (ANALYZE, COSTS OFF, BUFFERS OFF) {query}"));
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines[0].starts_with("Limit (actual time="), "{text}");
+    assert!(lines[0].ends_with(" rows=1.00 loops=1)"), "{text}");
+    assert!(lines[1].starts_with("  ->  Seq Scan on pt1 pt (actual time="), "{text}");
+    assert!(lines[3].starts_with("Planning Time: ") && lines[4].starts_with("Execution Time: "), "{text}");
+    let text = plan(&mut c, &format!("EXPLAIN (COSTS OFF, SUMMARY) {query}"));
+    assert!(text.contains("\nPlanning Time: ") && !text.contains("Execution Time"), "{text}");
+    let json = plan(&mut c, &format!("EXPLAIN (ANALYZE, COSTS OFF, BUFFERS OFF, FORMAT JSON) {query}"));
+    for part in
+        ["\n      \"Actual Startup Time\": ", "\n    \"Planning Time\": ", "\n    \"Triggers\": [\n    ],\n    \"Execution Time\": "]
+    {
+        assert!(json.contains(part), "{part} in {json}");
+    }
+}
+
+/// (`explain_analyze.slt` has the other formats: pgmem has no type xml for this one's column.)
+#[test]
+fn analyzed_plan_in_xml() {
+    let (_db, mut c) = setup();
+    c.batch_execute(TABLES).expect("CREATE");
+    c.batch_execute("INSERT INTO pt VALUES (1, 'a'), (11, 'b')").expect("INSERT");
+    let sql = "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF, FORMAT XML) SELECT * FROM pt WHERE id = 2";
+    let expected = r#"<explain xmlns="http://www.postgresql.org/2009/explain">
+  <Query>
+    <Plan>
+      <Node-Type>Seq Scan</Node-Type>
+      <Parallel-Aware>false</Parallel-Aware>
+      <Async-Capable>false</Async-Capable>
+      <Relation-Name>pt1</Relation-Name>
+      <Alias>pt</Alias>
+      <Actual-Rows>0.00</Actual-Rows>
+      <Actual-Loops>1</Actual-Loops>
+      <Disabled>false</Disabled>
+      <Filter>(id = 2)</Filter>
+      <Rows-Removed-by-Filter>1</Rows-Removed-by-Filter>
+    </Plan>
+    <Triggers>
+    </Triggers>
+  </Query>
+</explain>"#;
+    assert_eq!(plan(&mut c, sql), expected);
+}
+
+/// The rows are those of the parameters' values, and of the transaction's own changes.
+#[test]
+fn analyze_counts_what_the_statement_sees() {
+    let (_db, mut c) = setup();
+    c.batch_execute(TABLES).expect("CREATE");
+    c.batch_execute("INSERT INTO pt VALUES (1, 'a'), (2, 'b'), (11, 'c')").expect("INSERT");
+    let mut t = c.transaction().expect("BEGIN");
+    t.batch_execute("DELETE FROM pt WHERE id = 1; INSERT INTO pt VALUES (12, 'a'), (13, 'a')").expect("DML");
+    let sql = "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM pt WHERE id < $1 AND v = $2 LIMIT $3";
+    let rows = t.query(sql, &[&15_i32, &"a", &1_i64]).expect(sql);
+    let lines: Vec<String> = rows.iter().map(|r| r.get(0)).collect();
+    let filter = "              Filter: ((id < 15) AND (v = 'a'::text))";
+    let expected = [
+        "Limit (actual rows=1.00 loops=1)",
+        "  ->  Append (actual rows=1.00 loops=1)",
+        "        ->  Seq Scan on pt1 pt_1 (actual rows=0.00 loops=1)",
+        filter,
+        "              Rows Removed by Filter: 1",
+        "        ->  Seq Scan on pt2 pt_2 (actual rows=1.00 loops=1)",
+        filter,
+        "              Rows Removed by Filter: 1",
+    ];
+    assert_eq!(lines, expected);
+}
+
+/// A statement that fails shows its own error, and leaves nothing behind for the next one.
+#[test]
+fn analyze_of_a_failing_statement() {
+    let (_db, mut c) = setup();
+    c.batch_execute(TABLES).expect("CREATE");
+    c.batch_execute("INSERT INTO pt VALUES (1, 'a')").expect("INSERT");
+    let analyze = "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)";
+    for (statement, code) in [
+        ("SELECT * FROM pt WHERE 1 / (id - 1) > 0", "22012"),
+        ("UPDATE pt SET id = 100 WHERE id = 1", "23514"),
+        ("SELECT * FROM pt WHERE id < 5 LIMIT -1", "2201W"),
+    ] {
+        let err = c.simple_query(&format!("{analyze} {statement}")).expect_err(statement);
+        assert_eq!(err.code().map(postgres::error::SqlState::code), Some(code), "{statement}");
+    }
+    let text = plan(&mut c, &format!("{analyze} SELECT * FROM pt WHERE id = 1"));
+    assert_eq!(text, "Seq Scan on pt1 pt (actual rows=1.00 loops=1)\n  Filter: (id = 1)");
+}
+
+/// What ANALYZE shows besides, of a sort or the triggers that ran, pgmem does not know.
+#[test]
+fn analyzed_plans_that_are_not_shown() {
+    let (_db, mut c) = setup();
+    if std::env::var_os("PGMEM_TEST_DSN").is_some() {
+        return;
+    }
+    c.batch_execute(TABLES).expect("CREATE");
+    c.batch_execute(
+        "INSERT INTO pt VALUES (1, 'a'), (2, 'b'), (11, 'c');
+         CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN new; END';
+         CREATE TABLE tr (id int); INSERT INTO tr VALUES (1);
+         CREATE TRIGGER t BEFORE UPDATE ON tr FOR EACH ROW EXECUTE FUNCTION f();
+         CREATE TABLE parent (id int PRIMARY KEY); CREATE TABLE child (id int REFERENCES parent);",
+    )
+    .expect("CREATE");
+    for (statement, rows) in [
+        ("SELECT * FROM pt WHERE id < 5 ORDER BY v", 2),
+        ("SELECT * FROM pt WHERE id < 5 FOR UPDATE SKIP LOCKED", 2),
+        ("UPDATE tr SET id = 2 RETURNING id", 1),
+        ("UPDATE child SET id = 1", 0),
+        ("DELETE FROM parent", 0),
+    ] {
+        let text = plan(&mut c, &format!("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) {statement}"));
+        assert_eq!(text, format!("Result (actual rows={rows}.00 loops=1)"), "{statement}");
+    }
+}
