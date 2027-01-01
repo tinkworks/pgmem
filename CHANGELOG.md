@@ -24,6 +24,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- A deferred exclusion constraint or foreign key that is renamed before the `COMMIT` is still checked (#907), as in PostgreSQL. `ALTER INDEX ... RENAME` and `ALTER TABLE ... RENAME CONSTRAINT` in the transaction switched the check off, and the `COMMIT` stored the rows.
 - `CREATE TABLE` takes `NOT VALID` on a `CHECK`, `FOREIGN KEY` or `NOT NULL` table constraint (#865), as PostgreSQL does: the table has no rows, so the constraint is valid. It was a syntax error. `UNIQUE`, `PRIMARY KEY` and `EXCLUDE` refuse it with `0A000`, and the syntax error of a column constraint is at `VALID`.
 - PL/pgSQL converts the condition of `IF`, `WHILE`, `EXIT WHEN`, `CASE WHEN` and `ASSERT`, and the bounds of an integer `FOR`, as it does an assignment (#832), as in PostgreSQL: `IF 5` was true and fails with `22P02`, and a bound outside `integer` fails with `22003`. A `boolean` assigned to a `name` is `t`, and one assigned to a `json` fails. An `int2vector` or `oidvector` assigned to an array keeps its lower bound 0, and an array assigned to one fails.
 - `RETURN` and `RETURN NEXT` of a row in PL/pgSQL fail with `42804` unless the row has the types of the function's composite type (#832), as in PostgreSQL: `RETURN row(5)` for a type with a `boolean` was converted. An untyped literal counts as `unknown`, so for a `text` write `row(1, 'x'::text)` or `row(1, 'x')::t`. A value that is no row fails too.

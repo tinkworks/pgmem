@@ -356,7 +356,7 @@ impl Checks<'_> {
         if !self.is_deferred(con) {
             return false;
         }
-        let key = triggers::Deferred::Check { table: table.oid, constraint: con.name.clone() };
+        let key = triggers::Deferred::Check { table: table.oid, constraint: con.oid };
         let mut d = self.state.deferred.borrow_mut();
         if !d.contains(&key) {
             d.push(key);
@@ -440,12 +440,12 @@ fn concurrent_update() -> SqlError {
 /// replaces) must exist in the parent. A key the row keeps is not checked again, so an UPDATE
 /// of other columns does not wait for a transaction that changes the parent, as in Postgres;
 /// [`replace_row`] sees to the rows where Postgres does check it.
-/// `only`: the name of the one constraint to check, now even if it is deferred.
+/// `only`: the one constraint to check, now even if it is deferred.
 pub(crate) fn check_foreign_keys(
     table: &TableDef,
     rows: &[(Option<&Row>, &Row)],
     txn: &Txn,
-    only: Option<&str>,
+    only: Option<Oid>,
     ck: Checks,
 ) -> SqlResult<()> {
     if ck.skips_foreign_keys() {
@@ -453,7 +453,7 @@ pub(crate) fn check_foreign_keys(
     }
     for con in &table.constraints {
         let ConstraintKind::ForeignKey { columns, ref_table, ref_columns, match_full, .. } = &con.kind else { continue };
-        if only.is_some_and(|name| con.name != name) {
+        if only.is_some_and(|oid| con.oid != oid) {
             continue;
         }
         let key = |r: &Row| columns.iter().map(|c| r.get(*c).map_or(GroupKey::Null, Value::group_key)).collect::<Vec<_>>();
@@ -536,8 +536,7 @@ pub(crate) fn check_referenced(gone: &triggers::ReferencedKeys, txn: &Txn) -> Sq
     // Only for the error: the partition may be detached and dropped by now.
     let leaf = catalog.table_by_oid(gone.leaf).unwrap_or(table);
     let mut keys = referencing_keys(&catalog, table).into_iter();
-    let Some(ReferencingKey { child, con, owner, declared, .. }) =
-        keys.find(|k| k.child.oid == gone.child && k.con.name == gone.constraint)
+    let Some(ReferencingKey { child, con, owner, declared, .. }) = keys.find(|k| k.child.oid == gone.child && k.con.oid == gone.constraint)
     else {
         return Ok(());
     };
@@ -923,8 +922,7 @@ fn referential_actions_from(
         }
         // Whether a row references them is for the check to find out: one may be inserted before it.
         if action == FkAction::NoAction && ck.is_deferred(&con) {
-            let (constraint, keys) = (con.name.clone(), gone);
-            let event = triggers::ReferencedKeys { child: child.oid, constraint, table: table.oid, leaf: leaf.oid, keys };
+            let event = triggers::ReferencedKeys { child: child.oid, constraint: con.oid, table: table.oid, leaf: leaf.oid, keys: gone };
             ck.state.deferred.borrow_mut().push(triggers::Deferred::Referenced(Arc::new(event)));
             continue;
         }
