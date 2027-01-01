@@ -460,3 +460,67 @@ fn a_syntax_error_before_a_number_with_junk_comes_first() {
         assert_eq!((e.message.as_str(), e.position()), (message, Some(position)), "{sql}");
     }
 }
+
+/// The errors PostgreSQL 18 gives for `NOT VALID` in `CREATE TABLE`, each at the token after `^`.
+#[test]
+fn not_valid_in_create_table_is_refused_where_postgres_does() {
+    let unique = "UNIQUE constraints cannot be marked NOT VALID";
+    for (sql, code, message) in [
+        ("CREATE TABLE t (a int, UNIQUE (a) ^NOT VALID)", "0A000", unique),
+        ("CREATE TABLE t (a int, UNIQUE (a) ^DEFERRABLE NOT VALID)", "0A000", unique),
+        ("CREATE TABLE t (a int, UNIQUE (a) ^NOT VALID WITH (fillfactor = 50))", "0A000", unique),
+        ("CREATE TABLE t (a int, UNIQUE (a) WITH (fillfactor = 50) ^NOT VALID)", "0A000", unique),
+        ("CREATE TABLE t (a int, UNIQUE (a) ^NOT VALID,, b int)", "0A000", unique),
+        ("SELECT 1; CREATE TABLE t (a int, PRIMARY KEY (a) ^NOT VALID)", "0A000", "PRIMARY KEY constraints cannot be marked NOT VALID"),
+        ("CREATE TABLE t (a int, EXCLUDE (a WITH =) ^NOT VALID)", "0A000", "EXCLUDE constraints cannot be marked NOT VALID"),
+        ("CREATE TABLE t (\"é\" int, CHECK (\"é\" > 0) /* ü */ NOT /* x */ VALID, b int,\n UNIQUE (b) ^NOT VALID)", "0A000", unique),
+        ("CREATE TABLE t (a int,^, UNIQUE (a) NOT VALID)", "42601", "syntax error at or near \",\""),
+        ("CREATE TABLE t (a int CHECK (a < 100) NOT ^VALID)", "42601", "syntax error at or near \"VALID\""),
+        ("CREATE TABLE t (a int REFERENCES u NOT ^valid, b int)", "42601", "syntax error at or near \"valid\""),
+        ("CREATE TABLE t (exclude int NOT ^VALID)", "42601", "syntax error at or near \"VALID\""),
+        ("CREATE TABLE t (a int, CHECK (a > 0) NOT VALID ^'é')", "42601", "syntax error at or near \"'é'\""),
+        ("CREATE TABLE t (a int, FOREIGN KEY (a) REFERENCES u NOT VALID ^ON DELETE CASCADE)", "42601", "syntax error at or near \"ON\""),
+        ("CREATE TABLE t (a int, CHECK (a > 0) NOT VALID NOT ^NULL)", "42601", "syntax error at or near \"NULL\""),
+        ("CREATE TABLE t (a int, CHECK (a > 0) NOT VALID ^NOT IN)", "42601", "syntax error at or near \"NOT\""),
+        ("CREATE TABLE t (a int, CHECK (a > 0) NOT VALID NO^)", "42601", "syntax error at or near \")\""),
+        ("CREATE TABLE t (a int, UNIQUE (a) NOT VALID NOT ^NULL)", "42601", "syntax error at or near \"NULL\""),
+        ("CREATE TABLE t (LIKE s ^NOT VALID)", "42601", "syntax error at or near \"NOT\""),
+        ("CREATE TABLE t (a int CHECK (a > 0) NOT ^valid (1))", "42601", "syntax error at or near \"valid\""),
+        ("CREATE TABLE t (a int DEFAULT CASE WHEN NOT valid(1) THEN 1 END NOT ^VALID)", "42601", "syntax error at or near \"VALID\""),
+        ("CREATE TABLE t (a bool[] DEFAULT ARRAY[NOT valid(1)] NOT ^VALID)", "42601", "syntax error at or near \"VALID\""),
+        ("CREATE TABLE t (a int, FOREIGN KEY (a) ^NOT VALID REFERENCES u)", "42601", "syntax error at or near \"NOT\""),
+    ] {
+        let at = sql.chars().position(|c| c == '^').and_then(|p| u32::try_from(p + 1).ok());
+        let e = parse_one(&sql.replace('^', "")).err().unwrap_or_else(|| panic!("{sql}: no error"));
+        assert_eq!((e.code.to_string().as_str(), e.message.as_str(), e.position()), (code, message, at), "{sql}");
+    }
+}
+
+/// In a table constraint `NOT VALID` changes nothing, and a column can be called `valid`.
+#[test]
+fn not_valid_in_create_table_means_nothing() {
+    for sql in [
+        "CREATE TABLE t (a int, CHECK (a > 0) NOT VALID)",
+        "CREATE TABLE t (a int, CHECK (a > 0) NOT VALID NO INHERIT)",
+        "CREATE TABLE t (a int, FOREIGN KEY (a) REFERENCES u NOT VALID NOT VALID)",
+        "CREATE TABLE t (a int, FOREIGN KEY (a) REFERENCES u DEFERRABLE NOT VALID INITIALLY DEFERRED)",
+        "CREATE TEMP TABLE IF NOT EXISTS s.t (a int, NOT NULL a NOT VALID)",
+        "CREATE TABLE t (valid bool, CONSTRAINT valid CHECK (NOT valid) NOT VALID)",
+    ] {
+        let without = sql.replace(" NOT VALID", "");
+        assert_eq!(one(sql), one(&without), "{sql}");
+    }
+}
+
+/// A `DEFAULT` can call a function named `valid` after `NOT`, outside parentheses.
+#[test]
+fn not_valid_in_a_default_is_an_expression() {
+    for sql in [
+        "CREATE TABLE t (a int DEFAULT CASE WHEN NOT valid(1) THEN 1 ELSE 2 END)",
+        "CREATE TABLE t (a bool DEFAULT CASE WHEN true THEN CASE WHEN true THEN true END ELSE NOT valid(1) END NOT NULL)",
+        "CREATE TABLE t (a bool[] DEFAULT ARRAY[NOT valid(1)], CHECK (a IS NOT NULL) NOT VALID)",
+    ] {
+        let renamed = sql.replace("valid(1)", "other(1)");
+        assert_eq!(format!("{:?}", one(sql)).replace("\"valid\"", "\"other\""), format!("{:?}", one(&renamed)), "{sql}");
+    }
+}

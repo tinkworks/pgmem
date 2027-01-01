@@ -21,6 +21,7 @@ mod expr;
 mod extddl;
 mod funcddl;
 mod lexer;
+mod not_valid;
 mod objddl;
 mod policy;
 mod positions;
@@ -170,6 +171,8 @@ fn parse_text(sent: &str, sql: &str, collect: bool) -> SqlResult<Vec<(Statement,
     };
     relopts::precheck(sql)?;
     precheck_column_attrs(original, sql)?;
+    let not_valid = not_valid::blank(sql);
+    let sql = not_valid.as_ref().map_or(sql, |b| b.text.as_str());
     // SQL/JSON query functions are rewritten up front (sqlparser can't parse their clauses).
     let json_rewritten = sqljson::rewrite(sql);
     let sql = json_rewritten.as_deref().unwrap_or(sql);
@@ -198,6 +201,11 @@ fn parse_text(sent: &str, sql: &str, collect: bool) -> SqlResult<Vec<(Statement,
         Some(rewritten) => parse_statements(&rewritten).map(|s| (s, rewritten)).map_err(|_| err),
         None => Err(err),
     });
+    // A refused `NOT VALID` is an error of Postgres' grammar: only a syntax error before the attributes comes first.
+    if let Some(refused) = not_valid.as_ref().and_then(|b| b.refused.clone()) {
+        let earlier = parsed.err().map(|err| map_parser_error(&err, sql, &Positions::new(original, sql), failed_at));
+        return Err(earlier.filter(|e| e.position().is_some_and(|p| p < refused.from)).unwrap_or(refused.error));
+    }
     match parsed {
         Ok((stmts, text)) => {
             POSITIONS.with(|p| *p.borrow_mut() = Positions::new(original, &text));
