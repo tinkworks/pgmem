@@ -19,6 +19,7 @@ mod facts;
 mod node;
 pub(crate) mod pg;
 pub(crate) mod plan_filter;
+pub(crate) mod plan_output;
 mod print;
 mod query;
 mod refute;

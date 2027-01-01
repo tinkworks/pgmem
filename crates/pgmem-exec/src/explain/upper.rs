@@ -16,6 +16,8 @@ pub(super) struct Upper {
     aggregate: bool,
     /// The texts of `Sort Key`; empty when nothing is left to sort by.
     sort: Vec<String>,
+    /// The slots of all columns ORDER BY names.
+    pub(super) sorted: Vec<usize>,
     lock: bool,
     /// The rows LIMIT skips and keeps, where it does something.
     limit: Option<(usize, Option<usize>)>,
@@ -36,16 +38,19 @@ impl Upper {
         }
         let limited = limited(q.limit.as_ref(), false, cx)? | limited(q.offset.as_ref(), true, cx)?;
         let limit = limited.then(|| (rows(q.offset.as_ref(), cx).unwrap_or(0), rows(q.limit.as_ref(), cx)));
-        let sort = if q.order_by.is_empty() { Vec::new() } else { sort_keys(&q.order_by, &s.projection, target, scans)? };
-        Some(Upper { aggregate: aggs.is_some(), sort, lock: !q.locking.is_empty(), limit })
+        let (sort, sorted) =
+            if q.order_by.is_empty() { Default::default() } else { sort_keys(&q.order_by, &s.projection, target, scans, cx)? };
+        Some(Upper { aggregate: aggs.is_some(), sort, sorted, lock: !q.locking.is_empty(), limit })
     }
 
-    pub(super) fn over(self, scan: Plan, cx: &Context) -> Plan {
+    /// `output`: what a node returns with VERBOSE, and whether a node below it computed that.
+    pub(super) fn over(self, scan: Plan, output: &dyn Fn(bool) -> Vec<String>, cx: &Context) -> Plan {
         let mut plan = scan;
         let mut add = |needed: bool, node: Node| {
             if needed {
                 let below = std::mem::replace(&mut plan, Plan::unknown());
-                plan = Plan { node, children: vec![below], actual: None };
+                let computed = !matches!(node, Node::Aggregate);
+                plan = Plan { output: output(computed), ..Plan::over(node, vec![below]) };
             }
         };
         add(self.aggregate, Node::Aggregate);
@@ -105,14 +110,22 @@ fn plain_aggregates(aggs: &[AggCall], scans: &Scans) -> bool {
 
 /// The keys left to sort by: columns only, and only columns and constants in the select list
 /// (PostgreSQL may compute anything else after the sort, in a node of its own).
-fn sort_keys(order_by: &[ir::OrderByExpr], projection: &[ir::SelectItem], target: &Target, scans: &Scans) -> Option<Vec<String>> {
+/// With them, the slots of all columns in `order_by`.
+fn sort_keys(
+    order_by: &[ir::OrderByExpr],
+    projection: &[ir::SelectItem],
+    target: &Target,
+    scans: &Scans,
+    cx: &Context,
+) -> Option<(Vec<String>, Vec<usize>)> {
     let table = &target.table;
     if table.live_columns().any(|(_, c)| c.generated.is_some() && c.generated_kind == GeneratedKind::Virtual) {
         return None;
     }
     let outputs = outputs(projection, target)?;
-    let qualifier = if scans.prefixed? { format!("{}.", quote_ident(&target.alias)) } else { String::new() };
+    let qualifier = if scans.prefixed? || cx.verbose { format!("{}.", quote_ident(&target.alias)) } else { String::new() };
     let mut seen = Vec::new();
+    let mut sorted = Vec::new();
     let mut keys = Vec::new();
     for o in order_by {
         let slot = match &o.expr {
@@ -129,6 +142,7 @@ fn sort_keys(order_by: &[ir::OrderByExpr], projection: &[ir::SelectItem], target
         if o.using.is_some() || column.collation.is_some() || matches!(column.ty, Type::Name | Type::Domain(_)) {
             return None;
         }
+        sorted.push(slot);
         if seen.contains(&slot) || scans.quals.pinned(&column.name)? {
             continue;
         }
@@ -145,7 +159,7 @@ fn sort_keys(order_by: &[ir::OrderByExpr], projection: &[ir::SelectItem], target
         }
         keys.push(key);
     }
-    Some(keys)
+    Some((keys, sorted))
 }
 
 /// Whether an index of the table might return its rows in the order of the column.

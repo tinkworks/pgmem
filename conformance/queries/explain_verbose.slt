@@ -1,0 +1,547 @@
+# EXPLAIN (VERBOSE): the schema of each table, the columns each node returns, and their table's name (#142).
+
+statement ok
+CREATE SCHEMA "Other s"
+
+statement ok
+CREATE TABLE pt (id int, v text, n bigint, "D d" date) PARTITION BY RANGE (id)
+
+statement ok
+CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (0) TO (10)
+
+statement ok
+CREATE TABLE pt2 (n bigint, id int, "D d" date, v text)
+
+statement ok
+ALTER TABLE pt ATTACH PARTITION pt2 FOR VALUES FROM (10) TO (20)
+
+statement ok
+CREATE TABLE "Other s".pt3 PARTITION OF pt FOR VALUES FROM (20) TO (30)
+
+statement ok
+INSERT INTO pt SELECT g, 'v' || g % 3, g FROM generate_series(0, 29) g
+
+statement ok
+CREATE TABLE plain (id int, v text, c varchar)
+
+statement ok
+CREATE TABLE dropped (id int, gone int, v text)
+
+statement ok
+ALTER TABLE dropped DROP COLUMN gone
+
+statement ok
+CREATE TABLE ev (at timestamptz, v int) PARTITION BY RANGE (at)
+
+statement ok
+CREATE TABLE ev1 PARTITION OF ev FOR VALUES FROM ('2000-01-01') TO ('2001-01-01')
+
+statement ok
+CREATE TABLE ev2 PARTITION OF ev FOR VALUES FROM ('2001-01-01') TO ('2999-01-01')
+
+# One partition is left: it has the name of its table, and columns are shown with it
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM pt WHERE id = 1
+----
+QUERY PLAN:text
+Seq Scan on public.pt1 pt
+  Output: pt.id, pt.v, pt.n, pt."D d"
+  Filter: (pt.id = 1)
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT v FROM pt p WHERE p.id = 25
+----
+QUERY PLAN:text
+Seq Scan on "Other s".pt3 p
+  Output: p.v
+  Filter: (p.id = 25)
+
+# Several partitions, each in its schema; the columns are in the order of the select list, not of the partition
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM pt WHERE id > 5
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on public.pt1 pt_1
+        Output: pt_1.id, pt_1.v, pt_1.n, pt_1."D d"
+        Filter: (pt_1.id > 5)
+  ->  Seq Scan on public.pt2 pt_2
+        Output: pt_2.id, pt_2.v, pt_2.n, pt_2."D d"
+        Filter: (pt_2.id > 5)
+  ->  Seq Scan on "Other s".pt3 pt_3
+        Output: pt_3.id, pt_3.v, pt_3.n, pt_3."D d"
+        Filter: (pt_3.id > 5)
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT v, "D d", id, id FROM pt AS "P p" WHERE id > 12
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on public.pt2 "P p_1"
+        Output: "P p_1".v, "P p_1"."D d", "P p_1".id, "P p_1".id
+        Filter: ("P p_1".id > 12)
+  ->  Seq Scan on "Other s".pt3 "P p_2"
+        Output: "P p_2".v, "P p_2"."D d", "P p_2".id, "P p_2".id
+        Filter: ("P p_2".id > 12)
+
+# Expressions and constants
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT id + 1 AS next, upper(v), n IS NULL, 5, 'x', NULL, -5, 1.5, 1 + 2 FROM pt WHERE id > 12
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on public.pt2 pt_1
+        Output: (pt_1.id + 1), upper(pt_1.v), (pt_1.n IS NULL), 5, 'x'::text, NULL::text, '-5'::integer, 1.5, 3
+        Filter: (pt_1.id > 12)
+  ->  Seq Scan on "Other s".pt3 pt_2
+        Output: (pt_2.id + 1), upper(pt_2.v), (pt_2.n IS NULL), 5, 'x'::text, NULL::text, '-5'::integer, 1.5, 3
+        Filter: (pt_2.id > 12)
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT 1 FROM pt WHERE id < 15
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on public.pt1 pt_1
+        Output: 1
+        Filter: (pt_1.id < 15)
+  ->  Seq Scan on public.pt2 pt_2
+        Output: 1
+        Filter: (pt_2.id < 15)
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT FROM pt WHERE id < 15
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on public.pt1 pt_1
+        Filter: (pt_1.id < 15)
+  ->  Seq Scan on public.pt2 pt_2
+        Filter: (pt_2.id < 15)
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT id::bigint, c::text, id + NULL FROM plain
+----
+QUERY PLAN:text
+Seq Scan on public.plain
+  Output: (id)::bigint, (c)::text, NULL::integer
+
+# No partition is left
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT id + 1, v FROM pt WHERE id > 100
+----
+QUERY PLAN:text
+Result
+  Output: (id + 1), v
+  One-Time Filter: false
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ONLY pt
+----
+QUERY PLAN:text
+Result
+  Output: id, v, n, "D d"
+  One-Time Filter: false
+
+# A table by itself: the condition names it, the columns do not
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT v, id FROM plain WHERE id = 1
+----
+QUERY PLAN:text
+Seq Scan on public.plain
+  Output: v, id
+  Filter: (plain.id = 1)
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT p.v || c FROM plain p WHERE id = 1 AND v > 'a'
+----
+QUERY PLAN:text
+Seq Scan on public.plain p
+  Output: (v || (c)::text)
+  Filter: ((p.v > 'a'::text) AND (p.id = 1))
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM pt1 WHERE id = 3
+----
+QUERY PLAN:text
+Seq Scan on public.pt1
+  Output: id, v, n, "D d"
+  Filter: (pt1.id = 3)
+
+# ORDER BY adds its columns; what a node below computed is in parentheses
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT id, 5 FROM pt WHERE id > 12 ORDER BY v DESC, n
+----
+QUERY PLAN:text
+Sort
+  Output: pt.id, 5, pt.v, pt.n
+  Sort Key: pt.v DESC, pt.n
+  ->  Append
+        ->  Seq Scan on public.pt2 pt_1
+              Output: pt_1.id, 5, pt_1.v, pt_1.n
+              Filter: (pt_1.id > 12)
+        ->  Seq Scan on "Other s".pt3 pt_2
+              Output: pt_2.id, 5, pt_2.v, pt_2.n
+              Filter: (pt_2.id > 12)
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT v FROM plain WHERE id = 1 ORDER BY id
+----
+QUERY PLAN:text
+Seq Scan on public.plain
+  Output: v, id
+  Filter: (plain.id = 1)
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT v FROM plain ORDER BY id
+----
+QUERY PLAN:text
+Sort
+  Output: v, id
+  Sort Key: plain.id
+  ->  Seq Scan on public.plain
+        Output: v, id
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT id + 1, now(), 'x' FROM pt WHERE id > 12 LIMIT 2
+----
+QUERY PLAN:text
+Limit
+  Output: ((pt.id + 1)), (now()), 'x'::text
+  ->  Append
+        ->  Seq Scan on public.pt2 pt_1
+              Output: (pt_1.id + 1), now(), 'x'::text
+              Filter: (pt_1.id > 12)
+        ->  Seq Scan on "Other s".pt3 pt_2
+              Output: (pt_2.id + 1), now(), 'x'::text
+              Filter: (pt_2.id > 12)
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT id + 1, v FROM plain WHERE false LIMIT 2
+----
+QUERY PLAN:text
+Limit
+  Output: ((id + 1)), v
+  ->  Result
+        Output: (id + 1), v
+        One-Time Filter: false
+
+# Row locks find the rows by ctid, and by tableoid in a partitioned table
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT id FROM pt WHERE id > 12 ORDER BY v FOR UPDATE
+----
+QUERY PLAN:text
+LockRows
+  Output: pt.id, pt.v, pt.ctid, pt.tableoid
+  ->  Sort
+        Output: pt.id, pt.v, pt.ctid, pt.tableoid
+        Sort Key: pt.v
+        ->  Append
+              ->  Seq Scan on public.pt2 pt_1
+                    Output: pt_1.id, pt_1.v, pt_1.ctid, pt_1.tableoid
+                    Filter: (pt_1.id > 12)
+              ->  Seq Scan on "Other s".pt3 pt_2
+                    Output: pt_2.id, pt_2.v, pt_2.ctid, pt_2.tableoid
+                    Filter: (pt_2.id > 12)
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT id + 1 FROM pt WHERE id = 12 LIMIT 1 FOR SHARE
+----
+QUERY PLAN:text
+Limit
+  Output: ((pt.id + 1)), pt.ctid, pt.tableoid
+  ->  LockRows
+        Output: ((pt.id + 1)), pt.ctid, pt.tableoid
+        ->  Seq Scan on public.pt2 pt
+              Output: (pt.id + 1), pt.ctid, pt.tableoid
+              Filter: (pt.id = 12)
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT id FROM plain FOR UPDATE
+----
+QUERY PLAN:text
+LockRows
+  Output: id, ctid
+  ->  Seq Scan on public.plain
+        Output: id, ctid
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT id FROM pt WHERE id > 100 FOR UPDATE
+----
+QUERY PLAN:text
+LockRows
+  Output: id, ctid, tableoid
+  ->  Result
+        Output: id, ctid, tableoid
+        One-Time Filter: false
+
+# Aggregates: a partition gives the columns they need, a table by itself all it has
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT sum(id + 1) + 1, count(*), max(v), 3 FROM pt WHERE id > 12
+----
+QUERY PLAN:text
+Aggregate
+  Output: (sum((pt.id + 1)) + 1), count(*), max(pt.v), 3
+  ->  Append
+        ->  Seq Scan on public.pt2 pt_1
+              Output: pt_1.id, pt_1.v
+              Filter: (pt_1.id > 12)
+        ->  Seq Scan on "Other s".pt3 pt_2
+              Output: pt_2.id, pt_2.v
+              Filter: (pt_2.id > 12)
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT count(*) FROM pt WHERE id = 1 LIMIT 1
+----
+QUERY PLAN:text
+Limit
+  Output: (count(*))
+  ->  Aggregate
+        Output: count(*)
+        ->  Seq Scan on public.pt1 pt
+              Filter: (pt.id = 1)
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT count(*) FROM plain
+----
+QUERY PLAN:text
+Aggregate
+  Output: count(*)
+  ->  Seq Scan on public.plain
+        Output: id, v, c
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT string_agg(v, ',') FROM dropped
+----
+QUERY PLAN:text
+Aggregate
+  Output: string_agg(v, ','::text)
+  ->  Seq Scan on public.dropped
+        Output: v
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT sum(id) FROM pt WHERE id > 100
+----
+QUERY PLAN:text
+Aggregate
+  Output: sum(id)
+  ->  Result
+        Output: id
+        One-Time Filter: false
+
+# UPDATE: the new values in the order of the columns; RETURNING has the name of the first partition
+query
+EXPLAIN (VERBOSE, COSTS OFF) UPDATE pt SET v = 'x' WHERE id = 12
+----
+QUERY PLAN:text
+Update on public.pt
+  Update on public.pt2 pt_1
+  ->  Seq Scan on public.pt2 pt_1
+        Output: 'x'::text, pt_1.tableoid, pt_1.ctid
+        Filter: (pt_1.id = 12)
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) UPDATE pt SET n = id, v = v || 'a' WHERE id > 12 RETURNING id + 1, v
+----
+QUERY PLAN:text
+Update on public.pt
+  Output: (pt_1.id + 1), pt_1.v
+  Update on public.pt2 pt_1
+  Update on "Other s".pt3 pt_2
+  ->  Append
+        ->  Seq Scan on public.pt2 pt_1
+              Output: (pt_1.v || 'a'::text), pt_1.id, pt_1.tableoid, pt_1.ctid
+              Filter: (pt_1.id > 12)
+        ->  Seq Scan on "Other s".pt3 pt_2
+              Output: (pt_2.v || 'a'::text), pt_2.id, pt_2.tableoid, pt_2.ctid
+              Filter: (pt_2.id > 12)
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) UPDATE pt SET (v, n) = ('x', NULL) WHERE id > 100 RETURNING *
+----
+QUERY PLAN:text
+Update on public.pt
+  Output: id, v, n, "D d"
+  ->  Result
+        Output: 'x'::text, NULL::bigint, ctid
+        One-Time Filter: false
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) UPDATE plain p SET c = v, id = id + 1 WHERE id > 1 RETURNING v, p.id, 7
+----
+QUERY PLAN:text
+Update on public.plain p
+  Output: v, id, 7
+  ->  Seq Scan on public.plain p
+        Output: (id + 1), v, ctid
+        Filter: (p.id > 1)
+
+# DELETE
+query
+EXPLAIN (VERBOSE, COSTS OFF) DELETE FROM pt WHERE id > 12 RETURNING *
+----
+QUERY PLAN:text
+Delete on public.pt
+  Output: pt_1.id, pt_1.v, pt_1.n, pt_1."D d"
+  Delete on public.pt2 pt_1
+  Delete on "Other s".pt3 pt_2
+  ->  Append
+        ->  Seq Scan on public.pt2 pt_1
+              Output: pt_1.tableoid, pt_1.ctid
+              Filter: (pt_1.id > 12)
+        ->  Seq Scan on "Other s".pt3 pt_2
+              Output: pt_2.tableoid, pt_2.ctid
+              Filter: (pt_2.id > 12)
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) DELETE FROM plain WHERE id = 1
+----
+QUERY PLAN:text
+Delete on public.plain
+  ->  Seq Scan on public.plain
+        Output: ctid
+        Filter: (plain.id = 1)
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) DELETE FROM plain WHERE false RETURNING id
+----
+QUERY PLAN:text
+Delete on public.plain
+  Output: id
+  ->  Result
+        Output: ctid
+        One-Time Filter: false
+
+# Partitions left out when the plan starts
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT v + 1 FROM ev WHERE at >= now() - interval '1 day' LIMIT 2
+----
+QUERY PLAN:text
+Limit
+  Output: ((ev.v + 1))
+  ->  Append
+        Subplans Removed: 1
+        ->  Seq Scan on public.ev2 ev_1
+              Output: (ev_1.v + 1)
+              Filter: (ev_1.at >= (now() - '1 day'::interval))
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT v FROM ev WHERE at > timestamptz '2990-01-01' + (now() - now()) ORDER BY at
+----
+QUERY PLAN:text
+Sort
+  Output: ev.v, ev.at
+  Sort Key: ev.at
+  ->  Append
+        Subplans Removed: 1
+        ->  Seq Scan on public.ev2 ev_1
+              Output: ev_1.v, ev_1.at
+              Filter: (ev_1.at > ('2990-01-01 00:00:00+00'::timestamp with time zone + (now() - now())))
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) DELETE FROM ev WHERE at < now() RETURNING v
+----
+QUERY PLAN:text
+Delete on public.ev
+  Output: ev_1.v
+  Delete on public.ev1 ev_1
+  Delete on public.ev2 ev_2
+  ->  Append
+        ->  Seq Scan on public.ev1 ev_1
+              Output: ev_1.tableoid, ev_1.ctid
+              Filter: (ev_1.at < now())
+        ->  Seq Scan on public.ev2 ev_2
+              Output: ev_2.tableoid, ev_2.ctid
+              Filter: (ev_2.at < now())
+
+# With ANALYZE
+query
+EXPLAIN (VERBOSE, ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT id FROM pt WHERE id < 25 LIMIT 11
+----
+QUERY PLAN:text
+Limit (actual rows=11.00 loops=1)
+  Output: pt.id
+  ->  Append (actual rows=11.00 loops=1)
+        ->  Seq Scan on public.pt1 pt_1 (actual rows=10.00 loops=1)
+              Output: pt_1.id
+              Filter: (pt_1.id < 25)
+        ->  Seq Scan on public.pt2 pt_2 (actual rows=1.00 loops=1)
+              Output: pt_2.id
+              Filter: (pt_2.id < 25)
+        ->  Seq Scan on "Other s".pt3 pt_3 (never executed)
+              Output: pt_3.id
+              Filter: (pt_3.id < 25)
+
+query
+EXPLAIN (VERBOSE, ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT count(v) FROM pt WHERE id > 12
+----
+QUERY PLAN:text
+Aggregate (actual rows=1.00 loops=1)
+  Output: count(pt.v)
+  ->  Append (actual rows=17.00 loops=1)
+        ->  Seq Scan on public.pt2 pt_1 (actual rows=7.00 loops=1)
+              Output: pt_1.v
+              Filter: (pt_1.id > 12)
+              Rows Removed by Filter: 3
+        ->  Seq Scan on "Other s".pt3 pt_2 (actual rows=10.00 loops=1)
+              Output: pt_2.v
+              Filter: (pt_2.id > 12)
+
+query
+EXPLAIN (VERBOSE, ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) UPDATE pt SET v = 'x' WHERE id = 12 RETURNING v
+----
+QUERY PLAN:text
+Update on public.pt (actual rows=1.00 loops=1)
+  Output: pt_1.v
+  Update on public.pt2 pt_1
+  ->  Seq Scan on public.pt2 pt_1 (actual rows=1.00 loops=1)
+        Output: 'x'::text, pt_1.tableoid, pt_1.ctid
+        Filter: (pt_1.id = 12)
+        Rows Removed by Filter: 9
+
+# Parameters, as constants and in a generic plan
+statement ok
+PREPARE p (int, text) AS SELECT id + $1, $2 FROM pt WHERE id > $1 LIMIT 1
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) EXECUTE p (12, 'a')
+----
+QUERY PLAN:text
+Limit
+  Output: ((pt.id + 12)), 'a'::text
+  ->  Append
+        ->  Seq Scan on public.pt2 pt_1
+              Output: (pt_1.id + 12), 'a'::text
+              Filter: (pt_1.id > 12)
+        ->  Seq Scan on "Other s".pt3 pt_2
+              Output: (pt_2.id + 12), 'a'::text
+              Filter: (pt_2.id > 12)
+
+statement ok
+SET plan_cache_mode = force_generic_plan
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) EXECUTE p (12, 'a')
+----
+QUERY PLAN:text
+Limit
+  Output: ((pt.id + $1)), ($2)
+  ->  Append
+        Subplans Removed: 1
+        ->  Seq Scan on public.pt2 pt_1
+              Output: (pt_1.id + $1), $2
+              Filter: (pt_1.id > $1)
+        ->  Seq Scan on "Other s".pt3 pt_2
+              Output: (pt_2.id + $1), $2
+              Filter: (pt_2.id > $1)
+
+# The schema of a temporary table
+statement ok
+CREATE TEMP TABLE tt (id int)
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM tt
+----
+QUERY PLAN:text
+Seq Scan on pg_temp.tt
+  Output: id

@@ -116,7 +116,7 @@ fn shown(mut columns: Vec<String>, cols: &[ScopeCol]) -> Vec<String> {
 }
 
 /// `value` as the value of a column of this type (`transformAssignedExpr`).
-fn assigned(value: Node, ty: &Type, typmod: i32) -> Node {
+pub(super) fn assigned(value: Node, ty: &Type, typmod: i32) -> Node {
     if let (Node::Row(items), Type::Composite(oid)) = (&value, ty) {
         let fields = crate::usertypes::composite_fields(*oid);
         let field = |(i, n): (usize, &Node)| fields.get(i).map_or_else(|| n.clone(), |f| assigned(n.clone(), &f.ty, f.typmod));
