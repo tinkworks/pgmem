@@ -1546,7 +1546,10 @@ impl<'a, 'c> Folder<'a, 'c> {
                     return Ok(Expr::null());
                 }
                 let marked = self.stored && matches!(to.element().unwrap_or(&to), Type::Reg(kind) if crate::reg::is_marked(*kind));
-                let fixed = !marked && constant(&expr).is_some_and(|v| crate::catalog_views::cast_immutable(&source_type(v, &to), &to));
+                // Whether a stored expression is immutable depends on it, so no guess at the type will do.
+                let unclear = self.stored && constant(&expr).is_some_and(hides_element_type);
+                let fixed =
+                    !marked && !unclear && constant(&expr).is_some_and(|v| crate::catalog_views::cast_immutable(&source_type(v, &to), &to));
                 self.generic(Expr::Cast { expr, to, typmod, explicit, total }, fixed)?
             }
             Expr::And(items) => self.junction(items, true)?,
@@ -1717,7 +1720,16 @@ impl<'a, 'c> Folder<'a, 'c> {
 /// values do not tell.
 fn source_type(v: &Value, to: &Type) -> Type {
     match v {
-        Value::Array(items) | Value::BoundedArray(_, items) if items.is_empty() => to.clone(),
+        // The output function of an array is not immutable, whatever its elements.
+        Value::Array(items) | Value::BoundedArray(_, items) if items.is_empty() && to.element().is_some() => to.clone(),
         v => v.natural_type(),
+    }
+}
+
+/// Whether `v` is an array without an element that tells its type.
+fn hides_element_type(v: &Value) -> bool {
+    match v {
+        Value::Array(items) | Value::BoundedArray(_, items) => items.iter().all(|v| v.is_null() || hides_element_type(v)),
+        _ => false,
     }
 }

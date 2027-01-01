@@ -190,3 +190,13 @@ create table gf(s text, x boolean generated always as (('"a"'::jsonb #> '{b,0}')
 
 statement error 22012 division by zero
 create table gz(s text, x int generated always as (1 / 0) stored)
+
+# An array without elements that tell its type is printed by array_out too, which is not immutable.
+statement error 42P17 functions in index predicate must be marked IMMUTABLE
+create index f7 on a (id) where '{}'::integer[]::text ~ 'a%'
+
+statement error 42P17 functions in index predicate must be marked IMMUTABLE
+create index f8 on a (id) where '{NULL}'::date[]::text[] = '{a}'
+
+statement ok
+create index f9 on a (id) where '{}'::integer[]::bigint[] = '{1}'
