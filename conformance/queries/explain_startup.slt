@@ -248,6 +248,87 @@ Append
   ->  Seq Scan on nest2 nest_2
         Filter: (at > now())
 
+# A list of one is an =, and a condition on an expression of the key leaves every partition
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ev WHERE at IN (now())
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 2
+  ->  Seq Scan on ev3 ev_1
+        Filter: (at = now())
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ev WHERE at IN (date '2001-05-05')
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 2
+  ->  Seq Scan on ev2 ev_1
+        Filter: (at = '2001-05-05'::date)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ev WHERE at NOT IN (now() - interval '1 day') AND now() IN (at)
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 2
+  ->  Seq Scan on ev3 ev_1
+        Filter: ((now() = at) AND (at <> (now() - '1 day'::interval)))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ev WHERE at IN (now()) OR at < '2000-05-05'
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 1
+  ->  Seq Scan on ev1 ev_1
+        Filter: ((at = now()) OR (at < '2000-05-05 00:00:00-05'::timestamp with time zone))
+  ->  Seq Scan on ev3 ev_2
+        Filter: ((at = now()) OR (at < '2000-05-05 00:00:00-05'::timestamp with time zone))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM dl WHERE d NOT IN (CURRENT_DATE)
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on dl1 dl_1
+        Filter: (d <> CURRENT_DATE)
+  ->  Seq Scan on dl2 dl_2
+        Filter: (d <> CURRENT_DATE)
+  ->  Seq Scan on dl3 dl_3
+        Filter: (d <> CURRENT_DATE)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM dl WHERE d IN (CURRENT_DATE)
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 2
+  ->  Seq Scan on dl3 dl_1
+        Filter: (d = CURRENT_DATE)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM nest WHERE v IN (1) AND at IN (now())
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 1
+  ->  Seq Scan on nest1b nest_1
+        Filter: ((v = 1) AND (at = now()))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ev WHERE at::date = CURRENT_DATE
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on ev1 ev_1
+        Filter: ((at)::date = CURRENT_DATE)
+  ->  Seq Scan on ev2 ev_2
+        Filter: ((at)::date = CURRENT_DATE)
+  ->  Seq Scan on ev3 ev_3
+        Filter: ((at)::date = CURRENT_DATE)
+
 # They prove no contradiction
 query
 EXPLAIN (COSTS OFF) SELECT * FROM ev WHERE at > now() AND at <= now()

@@ -4,6 +4,7 @@
 //! once it runs the plan.
 
 use super::{Context, Target};
+use crate::deparse::plan_filter::{Params, Quals};
 use crate::partition_prune::{self, PruneHint};
 use pgmem_catalog::{Catalog, PartitionKeyPart, PartitionStrategy, TableDef};
 use pgmem_ir::{self as ir, Expr};
@@ -67,16 +68,31 @@ impl Values<'_> {
                 match (self.column(left), self.column(right)) {
                     (Some(c), None) => self.operand(&c, right),
                     (None, Some(c)) => self.operand(&c, left),
-                    _ => Ok(()),
+                    _ => self.other(e),
                 }
             }
+            // `x IN (y)` is `x = y` (`transformAExprIn`).
+            Expr::InList { expr, list, negated } if list.len() == 1 => {
+                let op = if *negated { "<>" } else { "=" };
+                *e = Expr::Binary { op: op.into(), left: expr.clone(), right: Box::new(list.remove(0)) };
+                self.conditions(e)
+            }
             Expr::Between { expr, low, high, .. } => {
-                let Some(c) = self.column(expr) else { return Ok(()) };
+                let Some(c) = self.column(expr) else { return self.other(e) };
                 self.operand(&c, low)?;
                 self.operand(&c, high)
             }
-            _ => Ok(()),
+            _ => self.other(e),
         }
+    }
+
+    /// A condition no value is put in (a row, `now() BETWEEN a AND b`): what PostgreSQL prunes by
+    /// it when the plan starts is not known.
+    fn other(&mut self, e: &Expr) -> SqlResult<()> {
+        let params = Params { types: self.cx.types, values: (!self.cx.generic).then_some(self.cx.values) };
+        let quals = Quals::new(self.catalog, &self.target.table, &self.target.alias, Some(e), params);
+        self.known &= quals.is_some_and(|q| !q.prunes_at_start());
+        Ok(())
     }
 
     /// The name and type of the date or time column `e` is.

@@ -195,6 +195,30 @@ impl Quals {
         matches!(self, Quals::All(quals) if quals.iter().any(|q| mutable(&q.0)))
     }
 
+    /// Whether a condition that is not immutable compares a column itself with a value of no
+    /// column, the only kind PostgreSQL may prune by when the plan starts
+    /// (`match_clause_to_partition_key`).
+    pub(crate) fn prunes_at_start(&self) -> bool {
+        fn found(n: &Node) -> bool {
+            let compares = |a: &Node, b: &Node| is_column(a) && !b.has_vars();
+            match n {
+                Node::Op { left: Some(l), right: r, .. } => (compares(l, r) || compares(r, l)) && mutable(n),
+                Node::ScalarArrayOp { left, right, .. } => compares(left, right) && mutable(n),
+                Node::And(items) | Node::Or(items) => items.iter().any(found),
+                Node::Not(n) => found(n),
+                _ => false,
+            }
+        }
+        fn is_column(n: &Node) -> bool {
+            match n {
+                Node::Var { .. } => true,
+                Node::Coerce { arg, ty, .. } => relabels(&arg.ty(), ty) && is_column(arg),
+                _ => false,
+            }
+        }
+        matches!(self, Quals::All(quals) if quals.iter().any(|q| found(&q.0)))
+    }
+
     /// Whether the constants compared with the column are ones pruning takes: integers that
     /// are values of an integer column's type; for a date or timestamp column, dates and
     /// timestamps (in an array, those of its type, or dates for a timestamp).
