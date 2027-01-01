@@ -36,9 +36,8 @@ impl Outputs {
         if aggregate {
             // `use_physical_tlist`: a table read by itself gives the columns it has, unless one was dropped or
             // has a value for the rows from before it was added (`build_physical_tlist`).
-            let whole = scans.planned == 1
-                && !catalog.is_partitioned(table.oid)
-                && !table.columns.iter().any(|c| c.dropped || !c.missing.is_null());
+            let whole =
+                scans.planned == 1 && !catalog.is_partitioned(table.oid) && !table.columns.iter().any(|c| c.dropped || c.has_missing());
             let scan = if whole { table.live_columns().map(|(_, c)| Output::column(c)).collect() } else { Output::columns_of(&top) };
             return Some(Outputs { scan, top });
         }

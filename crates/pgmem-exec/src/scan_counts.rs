@@ -5,7 +5,7 @@
 //! wherever an index starts with one of the columns.
 
 use crate::catalog_views::toast_oid;
-use pgmem_catalog::{Oid, TableDef};
+use pgmem_catalog::{ColumnDef, Oid, TableDef};
 use pgmem_storage::Txn;
 
 /// Counts `scans` lookups by `columns` that found `rows` rows of `table`, each through an index or,
@@ -51,9 +51,19 @@ pub(crate) fn stored_anew(txn: &mut Txn, table: &TableDef) {
     table.indexes.iter().for_each(|i| txn.new_filenode(i.oid));
 }
 
+/// Table `oid` was copied, so every row has a value for every column (`RelationClearMissing`). `TRUNCATE` makes
+/// new files too, but leaves the missing values.
+pub(crate) fn missing_stored(txn: &mut Txn, oid: Oid) {
+    let Some(table) = txn.catalog().table_by_oid(oid).filter(|t| t.columns.iter().any(ColumnDef::has_missing)) else { return };
+    let mut def = TableDef::clone(table);
+    def.columns.iter_mut().filter(|c| c.has_missing()).for_each(|c| c.missing_stored = true);
+    txn.catalog_mut().replace_table(&def.qualified(), def);
+}
+
 /// `CLUSTER`, `VACUUM FULL` and `REFRESH MATERIALIZED VIEW` copy a table and build its indexes again.
 /// `reads`: the copy is made from the table.
 pub(crate) fn copied(txn: &mut Txn, table: &TableDef, reads: bool) {
     stored_anew(txn, table);
+    missing_stored(txn, table.oid);
     (0..table.indexes.len() + usize::from(reads)).for_each(|_| count_table_scan(txn, table.oid));
 }

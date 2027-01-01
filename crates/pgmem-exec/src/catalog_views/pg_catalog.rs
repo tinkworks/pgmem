@@ -829,7 +829,7 @@ fn att_row_collated(s: &Spec, relid: u32, a: &Att, own_collation: Option<u32>) -
     if let Some(c) = column {
         vals.push(("attstattarget", c.stattarget.map_or(Value::Null, Value::Int2)));
         vals.push(("atthasdef", boolean(!c.dropped && (c.written_default().is_some() || c.generated.is_some()))));
-        vals.push(("atthasmissing", boolean(!c.missing.is_null())));
+        vals.push(("atthasmissing", boolean(c.has_missing())));
         vals.push(("attidentity", ch(model::identity_char(Some(c)))));
         vals.push(("attgenerated", ch(if c.generated.is_some() { c.generated_kind.attgenerated() } else { '\0' })));
     }
