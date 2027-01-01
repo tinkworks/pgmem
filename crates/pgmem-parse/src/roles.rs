@@ -392,6 +392,7 @@ fn config_action(p: &mut Parser) -> Result<ConfigAction, ParserError> {
         }
         return Ok(ConfigAction::Set { name: "role".into(), value: vec![role_name(p)?] });
     }
+    crate::set_value::check(p)?;
     match p.parse_statement()? {
         sqlparser::ast::Statement::Set(set) => match crate::lower_set(set).map_err(|e| ParserError::ParserError(e.message))? {
             Statement::Set { name, value, local: false } => Ok(ConfigAction::Set { name, value }),

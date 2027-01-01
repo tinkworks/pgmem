@@ -1183,3 +1183,92 @@ fn positions_after_a_quantified_operator_and_of_casts() {
         assert_eq!(extended(&mut c, &sent, code), Some(mark_position(sql)), "{sql}");
     }
 }
+
+/// A `SET` value is a word, a string or a number, and a key constraint lists column names: anything else is a
+/// syntax error at the first token that can't follow (#902).
+#[test]
+fn an_expression_as_a_set_value_or_a_key_column_is_a_syntax_error() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE sk (a int, b int)").expect("create");
+    for (sql, token) in [
+        ("SET a.b = 1^::int", "::"),
+        ("SET a.b = ^CAST(1 AS int)", "CAST"),
+        ("SET LOCAL a.b TO 'é'^::text", "::"),
+        ("SET SESSION a.b = x, -1^::int", "::"),
+        ("SET a.b = ^(1)", "("),
+        ("SET a.b = 1 ^+ 2", "+"),
+        ("SET a.b = -^foo", "foo"),
+        ("SET a.b = lower^('X')", "("),
+        ("SET a.b = c^.d", "."),
+        ("SET a.b = date ^'2024-01-01'", "'2024-01-01'"),
+        ("SET a.b = ^NULL", "NULL"),
+        ("SET a.b = ^user", "user"),
+        ("SET a.b = x ^y", "y"),
+        ("SET a.b = x, ^DEFAULT", "DEFAULT"),
+        ("SET a.b = DEFAULT^, x", ","),
+        ("SET timezone = INTERVAL ^'1' HOUR", "'1'"),
+        ("SET TIME ZONE 'UTC'^::text", "::"),
+        ("SET TIME ZONE ^(1)", "("),
+        ("SET TIME ZONE INTERVAL '1' HOUR ^+ 1", "+"),
+        ("SET TIME ZONE INTERVAL ^5", "5"),
+        ("SELECT 1; SET a.b = 1^::int", "::"),
+        ("ALTER ROLE postgres SET a.b = 1^::int", "::"),
+        ("ALTER DATABASE postgres SET a.b TO ^CAST(1 AS int)", "CAST"),
+        ("CREATE TABLE t (a int, UNIQUE (^(a::text)))", "("),
+        ("CREATE TABLE t (a int, UNIQUE (a^::text))", "::"),
+        ("CREATE TABLE t (a int CHECK (a > (1)), b int, CONSTRAINT k UNIQUE NULLS NOT DISTINCT (b, ^(a + 1)))", "("),
+        ("CREATE TABLE t (a int, PRIMARY KEY (\"a\", lower^(a), b))", "("),
+        ("CREATE TABLE t (a int, UNIQUE (^CAST(a AS text)))", "CAST"),
+        ("CREATE TABLE t (a int, UNIQUE (^1))", "1"),
+        ("ALTER TABLE sk ADD UNIQUE (a ^+ 1)", "+"),
+        ("ALTER TABLE sk ADD CONSTRAINT k PRIMARY KEY (b, sk^.a)", "."),
+    ] {
+        let sent = sql.replacen('^', "", 1);
+        let e = expect_code(c.batch_execute(&sent), "42601");
+        assert_eq!(original(&e), Some(mark_position(sql)), "{sql}");
+        assert_eq!(e.as_db_error().expect("db error").message(), format!("syntax error at or near \"{token}\""), "{sql}");
+    }
+    assert_eq!(simple(&mut c, "SET a.b =", "42601"), Some(10));
+}
+
+/// What PostgreSQL does take as a `SET` value, by its value (#902).
+#[test]
+fn set_takes_words_strings_and_numbers() {
+    let (_db, mut c) = setup();
+    for (value, shown) in [
+        ("1", "1"),
+        ("- 5", "-5"),
+        ("+5", "5"),
+        ("-5.50", "-5.50"),
+        ("'x y'", "x y"),
+        ("E'a\\tb'", "a\tb"),
+        ("$$x y$$", "x y"),
+        ("$q$x$$y$q$", "x$$y"),
+        ("U&'\\0041c'", "Ac"),
+        ("Foo", "foo"),
+        ("\"Foo bar\"", "Foo bar"),
+        ("on", "on"),
+        ("TRUE", "true"),
+        ("date", "date"),
+        ("interval", "interval"),
+        ("left", "left"),
+    ] {
+        c.batch_execute(&format!("SET a.b = {value}")).expect(value);
+        let got: String = c.query_one("SELECT current_setting('a.b')", &[]).expect(value).get(0);
+        assert_eq!(got, shown, "{value}");
+    }
+    for zone in [
+        "'UTC'",
+        "UTC",
+        "\"UTC\"",
+        "-3",
+        "+3.5",
+        "LOCAL",
+        "DEFAULT",
+        "INTERVAL '1' HOUR",
+        "INTERVAL '+05:30' HOUR TO MINUTE",
+        "INTERVAL(2) '5'",
+    ] {
+        c.batch_execute(&format!("SET TIME ZONE {zone}")).expect(zone);
+    }
+}
