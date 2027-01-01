@@ -4,7 +4,7 @@
 
 use super::expr::Bound;
 use super::{Binder, Clause, Ctx, at_expr};
-use crate::plan::Expr;
+use crate::plan::{AggCall, Expr};
 use pgmem_catalog::Catalog;
 use pgmem_ir as ir;
 use pgmem_types::{SqlError, SqlResult, Type};
@@ -131,6 +131,8 @@ fn reads_column(e: &Expr, lateral: bool) -> bool {
         // One of a query further out has the columns of that query.
         Expr::AggCall(a) => a.levels_up == 0 && a.exprs().any(|e| reads_column(e, lateral)),
         Expr::Grouping { levels_up: 1.., .. } => false,
+        // PARTITION BY and ORDER BY are in the query's window clause, not in the `WindowFunc`.
+        Expr::WindowCall(w) => w.args.iter().chain(w.agg.iter().flat_map(AggCall::exprs)).any(|e| reads_column(e, lateral)),
         _ => e.children().into_iter().any(|e| reads_column(e, lateral)),
     }
 }
