@@ -226,3 +226,71 @@ fn an_exclusion_constraint_is_checked_after_its_index_is_renamed() {
         c.batch_execute("ALTER TABLE t DROP CONSTRAINT y; INSERT INTO t VALUES (1)").expect("dropped");
     }
 }
+
+/// A referential action's rows are checked against deferrable constraints at the end of the statement,
+/// or when deferred constraints are (#904).
+#[test]
+fn a_referential_action_checks_deferrable_constraints() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE p (id int PRIMARY KEY); INSERT INTO p VALUES (0), (1), (2);
+         CREATE TABLE x (a int REFERENCES p ON DELETE SET NULL, r int4range,
+             CONSTRAINT x_r EXCLUDE USING gist (r WITH &&) WHERE (a IS NULL) DEFERRABLE);
+         INSERT INTO x VALUES (1, '[1,5)'), (2, '[3,9)')",
+    )
+    .expect("setup");
+    let detail = |e: &postgres::Error| e.as_db_error().and_then(|e| e.detail()).map(str::to_owned);
+    // The row changed last is the one refused.
+    let refused = "Key (r)=([3,9)) conflicts with existing key (r)=([1,5)).";
+    let e = expect_code(c.batch_execute("DELETE FROM p WHERE id > 0"), "23P01");
+    assert_eq!(detail(&e).as_deref(), Some(refused));
+    c.batch_execute("BEGIN; SET CONSTRAINTS x_r DEFERRED; DELETE FROM p WHERE id > 0").expect("deferred");
+    let e = expect_code(c.batch_execute("COMMIT"), "23P01");
+    assert_eq!(detail(&e).as_deref(), Some(refused));
+    c.batch_execute(
+        "BEGIN; SET CONSTRAINTS x_r DEFERRED; DELETE FROM p WHERE id > 0;
+         UPDATE x SET r = '[5,9)' WHERE r = '[3,9)'; COMMIT",
+    )
+    .expect("the conflict is gone at COMMIT");
+
+    // A unique constraint fails the statement, not the COMMIT.
+    c.batch_execute(
+        "INSERT INTO p VALUES (1), (2);
+         CREATE TABLE u (a int DEFAULT 0 CONSTRAINT u_a UNIQUE DEFERRABLE REFERENCES p ON DELETE SET DEFAULT);
+         INSERT INTO u VALUES (1), (2)",
+    )
+    .expect("unique");
+    c.batch_execute("BEGIN").expect("BEGIN");
+    expect_code(c.batch_execute("DELETE FROM p WHERE id > 0"), "23505");
+    c.batch_execute("ROLLBACK").expect("ROLLBACK");
+
+    // So does a row that meets one whose key the action keeps.
+    c.batch_execute(
+        "CREATE TABLE k (a int REFERENCES p ON DELETE SET NULL, b int REFERENCES p ON DELETE SET NULL,
+             CONSTRAINT k_a EXCLUDE USING btree ((coalesce(a, 9)) WITH =) DEFERRABLE);
+         DELETE FROM u; INSERT INTO k VALUES (1, NULL), (NULL, 2)",
+    )
+    .expect("kept");
+    expect_code(c.batch_execute("DELETE FROM p WHERE id > 0"), "23P01");
+}
+
+/// A conflict that another part of the statement ends is none (#904).
+#[test]
+fn a_referential_action_checks_deferrable_constraints_after_the_whole_statement() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE p (id int PRIMARY KEY) PARTITION BY RANGE (id);
+         CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10);
+         CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (10) TO (20);
+         CREATE TABLE t (n int, a int REFERENCES p ON DELETE SET NULL, b int REFERENCES p ON DELETE CASCADE, k int,
+             CONSTRAINT x EXCLUDE USING btree (k WITH =) WHERE (a IS NULL) DEFERRABLE);
+         INSERT INTO p VALUES (1), (11); INSERT INTO t VALUES (1, 1, NULL, 1), (2, NULL, 11, 1)",
+    )
+    .expect("setup");
+    let left = "SELECT string_agg(n::text, ',') FROM t";
+    c.batch_execute("DELETE FROM p").expect("the other partition's action deletes the row");
+    assert_eq!(text_value(&mut c, left).as_deref(), Some("1"));
+    c.batch_execute("TRUNCATE t; INSERT INTO p VALUES (1); INSERT INTO t VALUES (1, 1, NULL, 1), (2, NULL, NULL, 1)").expect("rows");
+    c.batch_execute("WITH d AS (DELETE FROM p) DELETE FROM t WHERE n = 2").expect("the outer DELETE deletes the row");
+    assert_eq!(text_value(&mut c, left).as_deref(), Some("1"));
+}

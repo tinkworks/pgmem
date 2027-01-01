@@ -109,8 +109,24 @@ pub(crate) use exclusion::validate as validate_exclusion;
 /// `name` (COMMIT, SET CONSTRAINTS IMMEDIATE), waiting for other transactions as the immediate
 /// checks do.
 pub(crate) fn check_deferred(rules: &RowRules, name: &str, ctx: &EvalCtx) -> SqlResult<()> {
-    unique::check_deferred(rules, name, ctx)?;
-    exclusion::check_deferred(rules, name, ctx)
+    let mut rows = ctx.txn.inserted(rules.table.oid);
+    rows.iter_mut().for_each(|(_, r)| pad(r, &rules.table));
+    check_written(rules, name, &rows.iter().map(|(id, new)| Written { id: *id, old: None, new }).collect::<Vec<_>>(), ctx)
+}
+
+/// A current row version that this transaction stored, and the one it replaced if its keys were
+/// checked: a key that it keeps is not checked again.
+#[derive(Clone, Copy)]
+struct Written<'a> {
+    id: RowId,
+    old: Option<&'a Row>,
+    new: &'a Row,
+}
+
+/// Checks `rows` against unique or exclusion constraint `name`, as [`check_deferred`] does.
+fn check_written(rules: &RowRules, name: &str, rows: &[Written], ctx: &EvalCtx) -> SqlResult<()> {
+    unique::check_written(rules, name, rows, ctx)?;
+    exclusion::check_written(rules, name, rows, ctx)
 }
 
 pub use merge::exec_merge;
@@ -596,7 +612,7 @@ struct Acted {
     depth: usize,
 }
 
-/// An updated row whose foreign keys are checked at the end of the statement.
+/// An updated row whose foreign keys and deferrable constraints are checked at the end of the statement.
 #[derive(Debug)]
 struct Updated {
     table: Arc<TableDef>,
@@ -606,11 +622,9 @@ struct Updated {
     new: Row,
 }
 
-/// Rows with the versions they replace.
-type Versions<'a> = Vec<(Option<&'a Row>, &'a Row)>;
-
-/// The rows that the foreign key actions of a statement updated, whose own foreign keys are checked
-/// once all of the statement is done: another partition or `WITH` query may still change a parent.
+/// The rows that the foreign key actions of a statement updated, whose own foreign keys and deferrable
+/// unique and exclusion constraints are checked once all of the statement is done: another partition or
+/// `WITH` query may still change a parent, or a row with the same key.
 /// Also the rows of the transaction's own that the statement itself updated ([`replace_row`]).
 #[derive(Debug, Default)]
 pub(crate) struct ActedRows {
@@ -619,19 +633,30 @@ pub(crate) struct ActedRows {
 
 impl ActedRows {
     /// Checks the foreign keys of the rows, those of one table together: a BEFORE trigger may have
-    /// changed any column. As in `RI_FKey_check`, a version that is replaced by now is not checked: what
-    /// replaced it sees to the keys of its own.
+    /// changed any column. Then their deferrable constraints, whose triggers PostgreSQL names to fire after
+    /// those of foreign keys. As in `RI_FKey_check` and `unique_key_recheck`, a version that is replaced by
+    /// now is not checked: what replaced it sees to the keys of its own.
     pub(crate) fn check(&self, txn: &Txn, ck: Checks) -> SqlResult<()> {
-        let mut tables: Vec<(&TableDef, Versions)> = Vec::new();
+        let mut tables: Vec<(&Arc<TableDef>, Vec<Written>)> = Vec::new();
         let mut places: BTreeMap<Oid, usize> = BTreeMap::new();
         for u in self.rows.iter().filter(|u| txn.has_current(u.table.oid, u.id)) {
             let place = *places.entry(u.table.oid).or_insert_with(|| {
                 tables.push((&u.table, Vec::new()));
                 tables.len() - 1
             });
-            tables[place].1.push((u.old.as_ref(), &u.new));
+            tables[place].1.push(Written { id: u.id, old: u.old.as_ref(), new: &u.new });
         }
-        tables.iter().try_for_each(|(table, rows)| check_foreign_keys(table, rows, txn, None, ck))
+        for (table, rows) in &tables {
+            check_foreign_keys(table, &rows.iter().map(|r| (r.old, r.new)).collect::<Vec<_>>(), txn, None, ck)?;
+        }
+        for (table, rows) in &tables {
+            if table.constraints.iter().any(|c| c.deferrable && c.is_index_backed()) {
+                let rules = Binder::new(txn.catalog(), &[]).bind_row_rules(table)?;
+                let ctx = EvalCtx::new(txn, &[], ck.env, ck.state);
+                check_deferrable(&rules, &ctx, |name| check_written(&rules, name, rows, &ctx))?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -774,7 +799,8 @@ impl ActionTriggers<'_> {
     }
 
     /// Makes the action's `updates` (id, old row, new row): the old and new versions of those that the
-    /// BEFORE triggers let through. Their foreign keys are left for [`ActedRows::check`].
+    /// BEFORE triggers let through. Their foreign keys and deferrable constraints are left for
+    /// [`ActedRows::check`].
     fn update(&self, txn: &mut Txn, updates: Vec<(RowId, Row, Row)>, rules: &RowRules) -> SqlResult<(Vec<Row>, Vec<Row>)> {
         let (mut old_versions, mut new_versions) = (Vec::new(), Vec::new());
         let mut inserter = Inserter::new(rules, false);
@@ -806,8 +832,7 @@ impl ActionTriggers<'_> {
 }
 
 /// Computes the generated columns of a row that a foreign key's action updates from the stored row `old`,
-/// checks its constraints that are not deferrable and puts it into the indexes. Storage checks the
-/// deferrable unique ones at COMMIT; a deferrable exclusion constraint is not checked.
+/// checks its constraints that are not deferrable and puts it into the indexes.
 fn finish_acted_row(inserter: &mut Inserter, old: (RowId, &Row), row: &mut Row, txn: &Txn, ck: Checks) -> SqlResult<()> {
     let rules = inserter.rules;
     let ctx = EvalCtx::new(txn, &[], ck.env, ck.state);
@@ -1727,7 +1752,8 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
     }
     if at_once {
         txn.settle();
-        check_deferrable(&plan.rules, &EvalCtx::new(txn, params, env, state))?;
+        let ctx = EvalCtx::new(txn, params, env, state);
+        check_deferrable(&plan.rules, &ctx, |name| check_deferred(&plan.rules, name, &ctx))?;
     }
     let count = changes.len() as u64;
     let mut old_versions = Vec::new();
@@ -1773,14 +1799,14 @@ fn store_update(
     Ok(())
 }
 
-/// Checks the deferrable unique and exclusion constraints that are not deferred, over the rows
-/// this transaction has stored; the deferred ones are queued.
-fn check_deferrable(rules: &RowRules, ctx: &EvalCtx) -> SqlResult<()> {
+/// Runs `check` for the name of each deferrable unique and exclusion constraint that is not deferred;
+/// the deferred ones are queued.
+fn check_deferrable(rules: &RowRules, ctx: &EvalCtx, check: impl Fn(&str) -> SqlResult<()>) -> SqlResult<()> {
     let ck = Checks { env: ctx.env, state: ctx.state };
     let names = rules.uniques.iter().map(|u| &u.name).chain(rules.exclusions.iter().map(|x| &x.name));
     for name in names {
         if rules.table.index_constraint(name).is_some_and(|c| c.deferrable && !ck.defer(&rules.table, c)) {
-            check_deferred(rules, name, ctx)?;
+            check(name)?;
         }
     }
     Ok(())

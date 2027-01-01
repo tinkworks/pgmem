@@ -2,7 +2,7 @@
 //! whose keys satisfy every operator. NULL keys never conflict. A conflicting row another
 //! transaction wrote, deleted or replaced without committing is waited for.
 
-use super::{Checks, display, pad};
+use super::{Checks, Written, display, pad};
 use crate::bind::dml::{ExclusionCheck, RowRules};
 use crate::eval::{EvalCtx, eval, eval_pred};
 use crate::plan::Row;
@@ -37,6 +37,10 @@ fn conflicts(x: &ExclusionCheck, a: &[Value], b: &[Value], ctx: &EvalCtx) -> Sql
         }
     }
     Ok(true)
+}
+
+fn same_key(a: &[Value], b: &[Value]) -> bool {
+    a.iter().map(Value::group_key).eq(b.iter().map(Value::group_key))
 }
 
 fn key_text(vals: &[Value]) -> String {
@@ -194,7 +198,7 @@ impl<'a> Exclusions<'a> {
         let Some(k) = keys(x, row, ctx)? else { return Ok(()) };
         let old = old.map(|old| keys(x, old, ctx)).transpose()?.flatten();
         // A key the row keeps was checked when it was written.
-        let kept = old.is_some_and(|old| old.iter().map(Value::group_key).eq(k.iter().map(Value::group_key)));
+        let kept = old.is_some_and(|old| same_key(&old, &k));
         if !kept {
             let id = ctx.txn.claim_excluded(&c.current.con, k.clone());
             let n = c.added.len();
@@ -278,16 +282,26 @@ impl<'a> Exclusions<'a> {
     }
 }
 
-/// Checks the rows this transaction wrote against deferred exclusion constraint `name`
-/// (COMMIT, SET CONSTRAINTS IMMEDIATE), in the latest committed state.
-pub(super) fn check_deferred(rules: &RowRules, name: &str, ctx: &EvalCtx) -> SqlResult<()> {
+/// Checks `rows`, in the order this transaction wrote them, against deferrable exclusion constraint
+/// `name`, in the latest committed state. Of two that conflict the later one is refused, as in
+/// Postgres, where the earlier one met no conflict.
+pub(super) fn check_written(rules: &RowRules, name: &str, rows: &[Written], ctx: &EvalCtx) -> SqlResult<()> {
     let Some(x) = rules.exclusions.iter().find(|x| x.name == name) else { return Ok(()) };
+    let mut keyed = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(k) = keys(x, row.new, ctx)? else { continue };
+        let old = row.old.map(|old| keys(x, old, ctx)).transpose()?.flatten();
+        if !old.is_some_and(|old| same_key(&old, &k)) {
+            keyed.push((row.id, k));
+        }
+    }
     let mut current = Current::new(x, &rules.table);
-    for (id, mut row) in ctx.txn.inserted(rules.table.oid) {
-        pad(&mut row, &rules.table);
-        if let Some(k) = keys(x, &row, ctx)?
-            && let Some((_, old)) = current.conflict(&k, None, |other| other == id, ctx)?
-        {
+    // The row itself, and those after it, which are checked against it.
+    let mut unchecked: HashSet<RowId> = keyed.iter().map(|(id, _)| *id).collect();
+    for (id, k) in keyed {
+        let found = current.conflict(&k, None, |other| unchecked.contains(&other), ctx)?;
+        unchecked.remove(&id);
+        if let Some((_, old)) = found {
             return Err(violation(rules, x, &k, &old));
         }
     }
