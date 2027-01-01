@@ -683,6 +683,21 @@ impl BodyArguments {
 thread_local! {
     /// The function whose body statement is being bound or run, for every binder made for it.
     static BODY_ARGUMENTS: RefCell<Option<Rc<BodyArguments>>> = const { RefCell::new(None) };
+    /// Whether what is being bound is an expression of a PL/pgSQL function.
+    static PLPGSQL_EXPRESSION: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `f`, which binds and runs a statement of a function body; `expression`: it is an expression of a PL/pgSQL
+/// function, whose `ROW(...)` values tell the types of their fields (`BlessTupleDesc`).
+pub(crate) fn in_expression<T>(expression: bool, f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PLPGSQL_EXPRESSION.set(self.0);
+        }
+    }
+    let _restore = Restore(PLPGSQL_EXPRESSION.replace(expression));
+    f()
 }
 
 /// Runs `f`, which binds a statement of a function body, with that function's `arguments`

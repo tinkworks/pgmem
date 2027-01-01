@@ -1,0 +1,1271 @@
+# PL/pgSQL converts a condition, a loop bound, a boolean and an int2vector as an assignment does, and a returned
+# row not at all: it must have the types of the result (#832).
+
+# Conditions
+statement ok
+CREATE FUNCTION if_1() RETURNS text LANGUAGE plpgsql AS $$ BEGIN IF 5 THEN RETURN 'yes'; END IF; RETURN 'no'; END $$
+
+statement error 22P02 invalid input syntax for type boolean: "5"
+SELECT if_1()
+
+statement ok
+CREATE FUNCTION if_2() RETURNS text LANGUAGE plpgsql AS $$ BEGIN IF 1 THEN RETURN 'yes'; END IF; RETURN 'no'; END $$
+
+query
+SELECT if_2()
+----
+if_2:text
+yes
+
+statement ok
+CREATE FUNCTION if_3() RETURNS text LANGUAGE plpgsql AS $$ BEGIN IF 0 THEN RETURN 'yes'; END IF; RETURN 'no'; END $$
+
+query
+SELECT if_3()
+----
+if_3:text
+no
+
+statement ok
+CREATE FUNCTION if_4() RETURNS text LANGUAGE plpgsql AS $$ BEGIN IF 'yes' THEN RETURN 'yes'; END IF; RETURN 'no'; END $$
+
+query
+SELECT if_4()
+----
+if_4:text
+yes
+
+statement ok
+CREATE FUNCTION if_5() RETURNS text LANGUAGE plpgsql AS $$ BEGIN IF 1.5 THEN RETURN 'yes'; END IF; RETURN 'no'; END $$
+
+statement error 22P02 invalid input syntax for type boolean: "1.5"
+SELECT if_5()
+
+statement ok
+CREATE FUNCTION if_6() RETURNS text LANGUAGE plpgsql AS $$ BEGIN IF null::int THEN RETURN 'yes'; END IF; RETURN 'no'; END $$
+
+query
+SELECT if_6()
+----
+if_6:text
+no
+
+statement ok
+CREATE FUNCTION if_7() RETURNS text LANGUAGE plpgsql AS $$ BEGIN IF 'true'::jsonb THEN RETURN 'yes'; END IF; RETURN 'no'; END $$
+
+query
+SELECT if_7()
+----
+if_7:text
+yes
+
+statement ok
+CREATE FUNCTION if_8() RETURNS text LANGUAGE plpgsql AS $$ BEGIN IF '1'::jsonb THEN RETURN 'yes'; END IF; RETURN 'no'; END $$
+
+query
+SELECT if_8()
+----
+if_8:text
+yes
+
+statement ok
+CREATE FUNCTION if_9() RETURNS text LANGUAGE plpgsql AS $$ BEGIN IF B'1' THEN RETURN 'yes'; END IF; RETURN 'no'; END $$
+
+query
+SELECT if_9()
+----
+if_9:text
+yes
+
+statement ok
+CREATE FUNCTION if_10() RETURNS text LANGUAGE plpgsql AS $$ BEGIN IF row(true) THEN RETURN 'yes'; END IF; RETURN 'no'; END $$
+
+statement error 22P02 invalid input syntax for type boolean: "(t)"
+SELECT if_10()
+
+statement ok
+CREATE FUNCTION if_11() RETURNS text LANGUAGE plpgsql AS $$ BEGIN IF array[true] THEN RETURN 'yes'; END IF; RETURN 'no'; END $$
+
+statement error 22P02 invalid input syntax for type boolean: "{t}"
+SELECT if_11()
+
+statement ok
+CREATE FUNCTION cond1() RETURNS text LANGUAGE plpgsql AS $$ BEGIN IF false THEN RETURN 'a'; ELSIF 5 THEN RETURN 'b'; END IF; RETURN 'c'; END $$
+
+statement error 22P02 invalid input syntax for type boolean: "5"
+SELECT cond1()
+
+statement ok
+CREATE FUNCTION cond2() RETURNS text LANGUAGE plpgsql AS $$ BEGIN WHILE 5 LOOP RETURN 'in'; END LOOP; RETURN 'out'; END $$
+
+statement error 22P02 invalid input syntax for type boolean: "5"
+SELECT cond2()
+
+statement ok
+CREATE FUNCTION cond3() RETURNS text LANGUAGE plpgsql AS $$ BEGIN WHILE 1 LOOP RETURN 'in'; END LOOP; RETURN 'out'; END $$
+
+query
+SELECT cond3()
+----
+cond3:text
+in
+
+statement ok
+CREATE FUNCTION cond4() RETURNS text LANGUAGE plpgsql AS $$ BEGIN LOOP EXIT WHEN 5; END LOOP; RETURN 'out'; END $$
+
+statement error 22P02 invalid input syntax for type boolean: "5"
+SELECT cond4()
+
+statement ok
+CREATE FUNCTION cond5() RETURNS text LANGUAGE plpgsql AS $$ BEGIN LOOP EXIT WHEN 1; END LOOP; RETURN 'out'; END $$
+
+query
+SELECT cond5()
+----
+cond5:text
+out
+
+statement ok
+CREATE FUNCTION cond6() RETURNS text LANGUAGE plpgsql AS $$ BEGIN FOR i IN 1..2 LOOP CONTINUE WHEN 5; END LOOP; RETURN 'out'; END $$
+
+statement error 22P02 invalid input syntax for type boolean: "5"
+SELECT cond6()
+
+statement ok
+CREATE FUNCTION cond7() RETURNS text LANGUAGE plpgsql AS $$ BEGIN CASE WHEN 5 THEN RETURN 'a'; ELSE RETURN 'b'; END CASE; END $$
+
+statement error 22P02 invalid input syntax for type boolean: "5"
+SELECT cond7()
+
+statement ok
+CREATE FUNCTION cond8() RETURNS text LANGUAGE plpgsql AS $$ BEGIN ASSERT 5; RETURN 'ok'; END $$
+
+statement error 22P02 invalid input syntax for type boolean: "5"
+SELECT cond8()
+
+statement ok
+CREATE FUNCTION cond9() RETURNS text LANGUAGE plpgsql AS $$ BEGIN ASSERT 1; RETURN 'ok'; END $$
+
+query
+SELECT cond9()
+----
+cond9:text
+ok
+
+statement ok
+CREATE FUNCTION cond10() RETURNS text LANGUAGE plpgsql AS $$ BEGIN ASSERT 0; RETURN 'ok'; END $$
+
+statement error P0004 assertion failed
+SELECT cond10()
+
+# Bounds of an integer FOR loop
+statement ok
+CREATE FUNCTION loop1() RETURNS text LANGUAGE plpgsql AS $$ DECLARE s text := ''; BEGIN FOR i IN true..3 LOOP s := s || i || ','; END LOOP; RETURN s; END $$
+
+statement error 22P02 invalid input syntax for type integer: "t"
+SELECT loop1()
+
+statement ok
+CREATE FUNCTION loop2() RETURNS text LANGUAGE plpgsql AS $$ DECLARE s text := ''; BEGIN FOR i IN 1..true LOOP s := s || i || ','; END LOOP; RETURN s; END $$
+
+statement error 22P02 invalid input syntax for type integer: "t"
+SELECT loop2()
+
+statement ok
+CREATE FUNCTION loop3() RETURNS text LANGUAGE plpgsql AS $$ DECLARE s text := ''; BEGIN FOR i IN 1..3 BY true LOOP s := s || i || ','; END LOOP; RETURN s; END $$
+
+statement error 22P02 invalid input syntax for type integer: "t"
+SELECT loop3()
+
+statement ok
+CREATE FUNCTION loop4() RETURNS text LANGUAGE plpgsql AS $$ DECLARE s text := ''; BEGIN FOR i IN '1'..'3' LOOP s := s || i || ','; END LOOP; RETURN s; END $$
+
+query
+SELECT loop4()
+----
+loop4:text
+1,2,3,
+
+statement ok
+CREATE FUNCTION loop5() RETURNS text LANGUAGE plpgsql AS $$ DECLARE s text := ''; BEGIN FOR i IN 1..3000000000 LOOP s := s || i || ','; END LOOP; RETURN s; END $$
+
+statement error 22003 integer out of range
+SELECT loop5()
+
+statement ok
+CREATE FUNCTION loop6() RETURNS text LANGUAGE plpgsql AS $$ DECLARE s text := ''; BEGIN FOR i IN -3000000000..1 LOOP s := s || i || ','; END LOOP; RETURN s; END $$
+
+statement error 22003 integer out of range
+SELECT loop6()
+
+statement ok
+CREATE FUNCTION loop7() RETURNS text LANGUAGE plpgsql AS $$ DECLARE s text := ''; BEGIN FOR i IN 1..5 BY 3000000000 LOOP s := s || i || ','; END LOOP; RETURN s; END $$
+
+statement error 22003 integer out of range
+SELECT loop7()
+
+statement ok
+CREATE FUNCTION loop8() RETURNS text LANGUAGE plpgsql AS $$ DECLARE s text := ''; BEGIN FOR i IN '1'::jsonb..'2'::jsonb LOOP s := s || i || ','; END LOOP; RETURN s; END $$
+
+query
+SELECT loop8()
+----
+loop8:text
+1,2,
+
+statement ok
+CREATE FUNCTION loop9() RETURNS text LANGUAGE plpgsql AS $$ DECLARE s text := ''; BEGIN FOR i IN '1.5'::jsonb..3 LOOP s := s || i || ','; END LOOP; RETURN s; END $$
+
+statement error 22P02 invalid input syntax for type integer: "1.5"
+SELECT loop9()
+
+statement ok
+CREATE FUNCTION loop10() RETURNS text LANGUAGE plpgsql AS $$ DECLARE s text := ''; BEGIN FOR i IN 'x'..3 LOOP s := s || i || ','; END LOOP; RETURN s; END $$
+
+statement error 22P02 invalid input syntax for type integer: "x"
+SELECT loop10()
+
+statement ok
+CREATE FUNCTION loop11() RETURNS text LANGUAGE plpgsql AS $$ DECLARE s text := ''; BEGIN FOR i IN B'1'..B'11' LOOP s := s || i || ','; END LOOP; RETURN s; END $$
+
+query
+SELECT loop11()
+----
+loop11:text
+1,2,3,4,5,6,7,8,9,10,11,
+
+statement ok
+CREATE FUNCTION loop12() RETURNS text LANGUAGE plpgsql AS $$ DECLARE s text := ''; BEGIN FOR i IN 2147483646..2147483647 LOOP s := s || i || ','; END LOOP; RETURN s; END $$
+
+query
+SELECT loop12()
+----
+loop12:text
+2147483646,2147483647,
+
+statement ok
+CREATE FUNCTION loop13() RETURNS text LANGUAGE plpgsql AS $$ DECLARE s text := ''; BEGIN FOR i IN 1..null LOOP s := s || i || ','; END LOOP; RETURN s; END $$
+
+statement error 22004 upper bound of FOR loop cannot be null
+SELECT loop13()
+
+statement ok
+CREATE FUNCTION loop14() RETURNS text LANGUAGE plpgsql AS $$ DECLARE s text := ''; BEGIN FOR i IN null..1 LOOP s := s || i || ','; END LOOP; RETURN s; END $$
+
+statement error 22004 lower bound of FOR loop cannot be null
+SELECT loop14()
+
+statement ok
+CREATE FUNCTION loop15() RETURNS text LANGUAGE plpgsql AS $$ DECLARE s text := ''; BEGIN FOR i IN 1..3 BY null LOOP s := s || i || ','; END LOOP; RETURN s; END $$
+
+statement error 22004 BY value of FOR loop cannot be null
+SELECT loop15()
+
+statement ok
+CREATE FUNCTION loop16() RETURNS text LANGUAGE plpgsql AS $$ DECLARE s text := ''; BEGIN FOR i IN REVERSE 3..true LOOP s := s || i || ','; END LOOP; RETURN s; END $$
+
+statement error 22P02 invalid input syntax for type integer: "t"
+SELECT loop16()
+
+statement ok
+CREATE FUNCTION loop17() RETURNS text LANGUAGE plpgsql AS $$ DECLARE s text := ''; BEGIN FOR i IN date '2020-01-01'..3 LOOP s := s || i || ','; END LOOP; RETURN s; END $$
+
+statement error 22P02 invalid input syntax for type integer: "2020-01-01"
+SELECT loop17()
+
+# A boolean becomes t as a name and is no json; the string types spell it out
+statement ok
+CREATE DOMAIN dname AS name
+
+statement ok
+CREATE DOMAIN djson AS json
+
+statement ok
+CREATE FUNCTION bool1() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x name; BEGIN x := true; RETURN x::text; END $$
+
+query
+SELECT bool1()
+----
+bool1:text
+t
+
+statement ok
+CREATE FUNCTION bool2() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x name; BEGIN x := false; RETURN x::text; END $$
+
+query
+SELECT bool2()
+----
+bool2:text
+f
+
+statement ok
+CREATE FUNCTION bool3() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x dname; BEGIN x := true; RETURN x::text; END $$
+
+query
+SELECT bool3()
+----
+bool3:text
+t
+
+statement ok
+CREATE FUNCTION bool4() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x json; BEGIN x := true; RETURN x::text; END $$
+
+statement error 22P02 invalid input syntax for type json
+SELECT bool4()
+
+statement ok
+CREATE FUNCTION bool5() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x djson; BEGIN x := true; RETURN x::text; END $$
+
+statement error 22P02 invalid input syntax for type json
+SELECT bool5()
+
+statement ok
+CREATE FUNCTION bool6() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x jsonb; BEGIN x := true; RETURN x::text; END $$
+
+statement error 22P02 invalid input syntax for type json
+SELECT bool6()
+
+statement ok
+CREATE FUNCTION bool7() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x text; BEGIN x := true; RETURN x::text; END $$
+
+query
+SELECT bool7()
+----
+bool7:text
+true
+
+statement ok
+CREATE FUNCTION bool8() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x varchar; BEGIN x := true; RETURN x::text; END $$
+
+query
+SELECT bool8()
+----
+bool8:text
+true
+
+statement ok
+CREATE FUNCTION bool9() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x char(5); BEGIN x := true; RETURN x::text; END $$
+
+query
+SELECT bool9()
+----
+bool9:text
+true
+
+statement ok
+CREATE FUNCTION bool10() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x name[]; BEGIN x := array[true,false]; RETURN x::text; END $$
+
+query
+SELECT bool10()
+----
+bool10:text
+{t,f}
+
+statement ok
+CREATE FUNCTION bool11() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x text[]; BEGIN x := array[true,false]; RETURN x::text; END $$
+
+query
+SELECT bool11()
+----
+bool11:text
+{true,false}
+
+statement ok
+CREATE FUNCTION bool12() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x json[]; BEGIN x := array[true]; RETURN x::text; END $$
+
+statement error 22P02 invalid input syntax for type json
+SELECT bool12()
+
+statement ok
+CREATE FUNCTION return_name() RETURNS name LANGUAGE plpgsql AS $$ BEGIN RETURN true; END $$
+
+query
+SELECT return_name()
+----
+return_name:name
+t
+
+statement ok
+CREATE FUNCTION return_json() RETURNS json LANGUAGE plpgsql AS $$ BEGIN RETURN true; END $$
+
+statement error 22P02 invalid input syntax for type json
+SELECT return_json()
+
+# int2vector and oidvector: an array made from one starts at 0, and an array is no vector
+statement ok
+CREATE FUNCTION vec1() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x int[]; BEGIN x := '1 2'::int2vector; RETURN x::text; END $$
+
+query
+SELECT vec1()
+----
+vec1:text
+[0:1]={1,2}
+
+statement ok
+CREATE FUNCTION vec2() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x int2[]; BEGIN x := '1 2'::int2vector; RETURN x::text; END $$
+
+query
+SELECT vec2()
+----
+vec2:text
+[0:1]={1,2}
+
+statement ok
+CREATE FUNCTION vec3() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x text[]; BEGIN x := '1 2'::int2vector; RETURN x::text; END $$
+
+query
+SELECT vec3()
+----
+vec3:text
+[0:1]={1,2}
+
+statement ok
+CREATE FUNCTION vec4() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x bool[]; BEGIN x := '1 0'::int2vector; RETURN x::text; END $$
+
+query
+SELECT vec4()
+----
+vec4:text
+[0:1]={t,f}
+
+statement ok
+CREATE FUNCTION vec5() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x bool[]; BEGIN x := '5'::int2vector; RETURN x::text; END $$
+
+statement error 22P02 invalid input syntax for type boolean: "5"
+SELECT vec5()
+
+statement ok
+CREATE FUNCTION vec6() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x text; BEGIN x := '1 2'::int2vector; RETURN x::text; END $$
+
+query
+SELECT vec6()
+----
+vec6:text
+1 2
+
+statement ok
+CREATE FUNCTION vec7() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x name; BEGIN x := '1 2'::int2vector; RETURN x::text; END $$
+
+query
+SELECT vec7()
+----
+vec7:text
+1 2
+
+statement ok
+CREATE FUNCTION vec8() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x int; BEGIN x := '1'::int2vector; RETURN x::text; END $$
+
+query
+SELECT vec8()
+----
+vec8:text
+1
+
+statement ok
+CREATE FUNCTION vec9() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x int; BEGIN x := '1 2'::int2vector; RETURN x::text; END $$
+
+statement error 22P02 invalid input syntax for type integer: "1 2"
+SELECT vec9()
+
+statement ok
+CREATE FUNCTION vec10() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x int[]; BEGIN x := ''::int2vector; RETURN x::text; END $$
+
+query
+SELECT vec10()
+----
+vec10:text
+{}
+
+statement ok
+CREATE FUNCTION vec11() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x int2vector; BEGIN x := array[1,2]; RETURN x::text; END $$
+
+statement error 22P02 invalid input syntax for type smallint: "{1,2}"
+SELECT vec11()
+
+statement ok
+CREATE FUNCTION vec12() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x int2vector; BEGIN x := array[1,2]::int2[]; RETURN x::text; END $$
+
+statement error 22P02 invalid input syntax for type smallint: "{1,2}"
+SELECT vec12()
+
+statement ok
+CREATE FUNCTION vec13() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x int2vector; BEGIN x := '{}'::int2[]; RETURN x::text; END $$
+
+statement error 22P02 invalid input syntax for type smallint: "{}"
+SELECT vec13()
+
+statement ok
+CREATE FUNCTION vec14() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x int2vector; BEGIN x := null::int[]; RETURN x::text; END $$
+
+query
+SELECT vec14()
+----
+vec14:text
+NULL
+
+statement ok
+CREATE FUNCTION vec15() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x int2vector; BEGIN x := '1 2'::int2vector; RETURN x::text; END $$
+
+query
+SELECT vec15()
+----
+vec15:text
+1 2
+
+statement ok
+CREATE FUNCTION vec16() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x int2vector; BEGIN x := '1 2'; RETURN x::text; END $$
+
+query
+SELECT vec16()
+----
+vec16:text
+1 2
+
+statement ok
+CREATE FUNCTION vec17() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x int2vector; BEGIN x := 5; RETURN x::text; END $$
+
+query
+SELECT vec17()
+----
+vec17:text
+5
+
+statement ok
+CREATE FUNCTION vec18() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x int2vector; BEGIN x := '1 2'::oidvector; RETURN x::text; END $$
+
+query
+SELECT vec18()
+----
+vec18:text
+1 2
+
+statement ok
+CREATE FUNCTION vec19() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x oidvector; BEGIN x := array[1,2]::oid[]; RETURN x::text; END $$
+
+statement error 22P02 invalid input syntax for type oid: "{1,2}"
+SELECT vec19()
+
+statement ok
+CREATE FUNCTION vec20() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x oidvector; BEGIN x := '1 2'::int2vector; RETURN x::text; END $$
+
+query
+SELECT vec20()
+----
+vec20:text
+1 2
+
+statement ok
+CREATE FUNCTION vec21() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x oid[]; BEGIN x := '1 2'::oidvector; RETURN x::text; END $$
+
+query
+SELECT vec21()
+----
+vec21:text
+[0:1]={1,2}
+
+statement ok
+CREATE FUNCTION vec22() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x text; BEGIN x := '1 2'::oidvector; RETURN x::text; END $$
+
+query
+SELECT vec22()
+----
+vec22:text
+1 2
+
+statement ok
+CREATE TYPE vectors AS (a int[], v int2vector)
+
+statement ok
+CREATE FUNCTION vec_to1() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x int[] := '1 2'::int2vector; BEGIN RETURN x::text; END $$
+
+query
+SELECT vec_to1()
+----
+vec_to1:text
+[0:1]={1,2}
+
+statement ok
+CREATE FUNCTION vec_to2() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x int2vector := array[1,2]; BEGIN RETURN x::text; END $$
+
+statement error 22P02 invalid input syntax for type smallint: "{1,2}"
+SELECT vec_to2()
+
+statement ok
+CREATE FUNCTION vec_to3() RETURNS text LANGUAGE plpgsql AS $$ DECLARE y int2vector := '3 4'; x int[]; BEGIN x := y; RETURN x::text; END $$
+
+query
+SELECT vec_to3()
+----
+vec_to3:text
+[0:1]={3,4}
+
+statement ok
+CREATE FUNCTION vec_to4() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x int[]; BEGIN SELECT '1 2'::int2vector INTO x; RETURN x::text; END $$
+
+query
+SELECT vec_to4()
+----
+vec_to4:text
+[0:1]={1,2}
+
+statement ok
+CREATE FUNCTION vec_to5() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x int[]; BEGIN EXECUTE 'SELECT ''1 2''::int2vector' INTO x; RETURN x::text; END $$
+
+query
+SELECT vec_to5()
+----
+vec_to5:text
+[0:1]={1,2}
+
+statement ok
+CREATE FUNCTION vec_to6() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x int2vector; BEGIN SELECT array[1,2] INTO x; RETURN x::text; END $$
+
+statement error 22P02 invalid input syntax for type smallint: "{1,2}"
+SELECT vec_to6()
+
+statement ok
+CREATE FUNCTION vec_to7() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r record; x int[]; BEGIN SELECT '1 2'::int2vector AS z INTO r; x := r.z; RETURN x::text; END $$
+
+query
+SELECT vec_to7()
+----
+vec_to7:text
+[0:1]={1,2}
+
+statement ok
+CREATE FUNCTION vec_to8() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x vectors; BEGIN x.a := '1 2'::int2vector; RETURN x::text; END $$
+
+query
+SELECT vec_to8()
+----
+vec_to8:text
+("[0:1]={1,2}",)
+
+statement ok
+CREATE FUNCTION vec_to9() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x vectors; BEGIN x.v := array[1,2]; RETURN x::text; END $$
+
+statement error 22P02 invalid input syntax for type smallint: "{1,2}"
+SELECT vec_to9()
+
+statement ok
+CREATE FUNCTION vec_to10() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x vectors; BEGIN x := row('1 2'::int2vector, null); RETURN x::text; END $$
+
+query
+SELECT vec_to10()
+----
+vec_to10:text
+("[0:1]={1,2}",)
+
+statement ok
+CREATE FUNCTION vec_to11() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x vectors; BEGIN x := row(null, array[1,2]); RETURN x::text; END $$
+
+statement error 22P02 invalid input syntax for type smallint: "{1,2}"
+SELECT vec_to11()
+
+statement ok
+CREATE FUNCTION vec_to12() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x vectors; BEGIN SELECT '1 2'::int2vector, '3 4'::int2vector INTO x; RETURN x::text; END $$
+
+query
+SELECT vec_to12()
+----
+vec_to12:text
+("[0:1]={1,2}","3 4")
+
+statement ok
+CREATE FUNCTION return_ints() RETURNS int[] LANGUAGE plpgsql AS $$ BEGIN RETURN '1 2'::int2vector; END $$
+
+query
+SELECT return_ints()
+----
+return_ints:_int4
+[0:1]={1,2}
+
+statement ok
+CREATE FUNCTION return_vector() RETURNS int2vector LANGUAGE plpgsql AS $$ BEGIN RETURN array[1,2]; END $$
+
+statement error 22P02 invalid input syntax for type smallint: "{1,2}"
+SELECT return_vector()
+
+statement ok
+CREATE FUNCTION return_vector_text() RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN '1 2'::int2vector; END $$
+
+query
+SELECT return_vector_text()
+----
+return_vector_text:text
+1 2
+
+statement ok
+CREATE FUNCTION next_ints() RETURNS SETOF int[] LANGUAGE plpgsql AS $$ DECLARE x int2vector := '5 6'; BEGIN RETURN NEXT '1 2'::int2vector; RETURN NEXT x; END $$
+
+query
+SELECT * FROM next_ints()
+----
+next_ints:_int4
+[0:1]={1,2}
+[0:1]={5,6}
+
+statement ok
+CREATE FUNCTION next_vector() RETURNS SETOF int2vector LANGUAGE plpgsql AS $$ BEGIN RETURN NEXT array[1,2]; END $$
+
+statement error 22P02 invalid input syntax for type smallint: "{1,2}"
+SELECT * FROM next_vector()
+
+# RETURN of a row: nothing is converted, and an untyped literal in a ROW(...) is an unknown
+statement ok
+CREATE TYPE cb AS (b boolean)
+
+statement ok
+CREATE TYPE ci AS (b int)
+
+statement ok
+CREATE TYPE ct AS (a int, t text)
+
+statement ok
+CREATE TYPE cv AS (v varchar(5), n numeric(5,2))
+
+statement ok
+CREATE TYPE cn AS (c ct, i int)
+
+statement ok
+CREATE DOMAIN dct AS ct
+
+statement ok
+CREATE TABLE tt (a int, t text)
+
+statement ok
+INSERT INTO tt VALUES (1, 'x')
+
+statement ok
+CREATE TABLE tw (a int, t text, extra int)
+
+statement ok
+INSERT INTO tw VALUES (1, 'x', 2)
+
+statement ok
+CREATE TABLE td (z int, a int, t text)
+
+statement ok
+INSERT INTO td VALUES (9, 1, 'x')
+
+statement ok
+ALTER TABLE td DROP COLUMN z
+
+statement ok
+CREATE TABLE tv (v varchar(5), n numeric(5,2))
+
+statement ok
+INSERT INTO tv VALUES ('ab', 1.5)
+
+statement ok
+CREATE FUNCTION row1() RETURNS cb LANGUAGE plpgsql AS $$ BEGIN RETURN row(5); END $$
+
+statement error 42804 returned record type does not match expected record type
+SELECT row1()
+
+statement ok
+CREATE FUNCTION row2() RETURNS cb LANGUAGE plpgsql AS $$ BEGIN RETURN row(true); END $$
+
+query
+SELECT row2()
+----
+row2:cb
+(t)
+
+statement ok
+CREATE FUNCTION row3() RETURNS cb LANGUAGE plpgsql AS $$ BEGIN RETURN row(null); END $$
+
+statement error 42804 returned record type does not match expected record type
+SELECT row3()
+
+statement ok
+CREATE FUNCTION row4() RETURNS cb LANGUAGE plpgsql AS $$ BEGIN RETURN row(null::boolean); END $$
+
+query
+SELECT row4()
+----
+row4:cb
+()
+
+statement ok
+CREATE FUNCTION row5() RETURNS cb LANGUAGE plpgsql AS $$ BEGIN RETURN row(5)::ci; END $$
+
+statement error 42804 returned record type does not match expected record type
+SELECT row5()
+
+statement ok
+CREATE FUNCTION row6() RETURNS cb LANGUAGE plpgsql AS $$ BEGIN RETURN row(5)::cb; END $$
+
+query
+SELECT row6()
+----
+row6:cb
+(t)
+
+statement ok
+CREATE FUNCTION row7() RETURNS cb LANGUAGE plpgsql AS $$ BEGIN RETURN 5; END $$
+
+statement error 42804 cannot return non-composite value from function returning composite type
+SELECT row7()
+
+statement ok
+CREATE FUNCTION row8() RETURNS cb LANGUAGE plpgsql AS $$ BEGIN RETURN '(t)'; END $$
+
+statement error 42804 cannot return non-composite value from function returning composite type
+SELECT row8()
+
+statement ok
+CREATE FUNCTION row9() RETURNS cb LANGUAGE plpgsql AS $$ BEGIN RETURN null; END $$
+
+query
+SELECT row9()
+----
+row9:cb
+NULL
+
+statement ok
+CREATE FUNCTION row10() RETURNS cb LANGUAGE plpgsql AS $$ BEGIN RETURN row(); END $$
+
+statement error 42804 returned record type does not match expected record type
+SELECT row10()
+
+statement ok
+CREATE FUNCTION row11() RETURNS ct LANGUAGE plpgsql AS $$ BEGIN RETURN row(1,'x'); END $$
+
+statement error 42804 returned record type does not match expected record type
+SELECT row11()
+
+statement ok
+CREATE FUNCTION row12() RETURNS ct LANGUAGE plpgsql AS $$ BEGIN RETURN row(1,'x'::text); END $$
+
+query
+SELECT row12()
+----
+row12:ct
+(1,x)
+
+statement ok
+CREATE FUNCTION row13() RETURNS ct LANGUAGE plpgsql AS $$ BEGIN RETURN row(1,'x'::varchar); END $$
+
+statement error 42804 returned record type does not match expected record type
+SELECT row13()
+
+statement ok
+CREATE FUNCTION row14() RETURNS ct LANGUAGE plpgsql AS $$ BEGIN RETURN row(1::bigint,'x'::text); END $$
+
+statement error 42804 returned record type does not match expected record type
+SELECT row14()
+
+statement ok
+CREATE FUNCTION row15() RETURNS ct LANGUAGE plpgsql AS $$ BEGIN RETURN row(1); END $$
+
+statement error 42804 returned record type does not match expected record type
+SELECT row15()
+
+statement ok
+CREATE FUNCTION row16() RETURNS ct LANGUAGE plpgsql AS $$ BEGIN RETURN row(1,'x'::text,2); END $$
+
+statement error 42804 returned record type does not match expected record type
+SELECT row16()
+
+statement ok
+CREATE FUNCTION row17() RETURNS ct LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT tt FROM tt); END $$
+
+query
+SELECT row17()
+----
+row17:ct
+(1,x)
+
+statement ok
+CREATE FUNCTION row18() RETURNS ct LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT tw FROM tw); END $$
+
+statement error 42804 returned record type does not match expected record type
+SELECT row18()
+
+statement ok
+CREATE FUNCTION row19() RETURNS ct LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT td FROM td); END $$
+
+query
+SELECT row19()
+----
+row19:ct
+(1,x)
+
+statement ok
+CREATE FUNCTION row20() RETURNS td LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT tt FROM tt); END $$
+
+query
+SELECT row20()
+----
+row20:td
+(1,x)
+
+statement ok
+CREATE FUNCTION row21() RETURNS ct LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT row(a, t) FROM tt); END $$
+
+query
+SELECT row21()
+----
+row21:ct
+(1,x)
+
+statement ok
+CREATE FUNCTION row22() RETURNS ct LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT s FROM (SELECT 1, 'x'::text) s); END $$
+
+query
+SELECT row22()
+----
+row22:ct
+(1,x)
+
+statement ok
+CREATE FUNCTION row23() RETURNS ct LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT s FROM (SELECT 1, 2) s); END $$
+
+statement error 42804 returned record type does not match expected record type
+SELECT row23()
+
+statement ok
+CREATE FUNCTION row24() RETURNS ct LANGUAGE plpgsql AS $$ BEGIN RETURN CASE WHEN true THEN row(1,2) END; END $$
+
+statement error 42804 returned record type does not match expected record type
+SELECT row24()
+
+statement ok
+CREATE FUNCTION row25() RETURNS cv LANGUAGE plpgsql AS $$ BEGIN RETURN row('ab'::varchar(5), 1.23::numeric(5,2)); END $$
+
+query
+SELECT row25()
+----
+row25:cv
+(ab,1.23)
+
+statement ok
+CREATE FUNCTION row26() RETURNS cv LANGUAGE plpgsql AS $$ BEGIN RETURN row('ab'::varchar(4), 1.23::numeric(5,2)); END $$
+
+statement error 42804 returned record type does not match expected record type
+SELECT row26()
+
+statement ok
+CREATE FUNCTION row27() RETURNS cv LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT tv FROM tv); END $$
+
+query
+SELECT row27()
+----
+row27:cv
+(ab,1.50)
+
+statement ok
+CREATE FUNCTION row28() RETURNS cn LANGUAGE plpgsql AS $$ BEGIN RETURN row(row(1,'x')::ct, 1); END $$
+
+query
+SELECT row28()
+----
+row28:cn
+("(1,x)",1)
+
+statement ok
+CREATE FUNCTION row29() RETURNS cn LANGUAGE plpgsql AS $$ BEGIN RETURN row(row(1,'x'::text), 1); END $$
+
+statement error 42804 returned record type does not match expected record type
+SELECT row29()
+
+statement ok
+CREATE FUNCTION row30() RETURNS dct LANGUAGE plpgsql AS $$ BEGIN RETURN row(1,'x'::text); END $$
+
+query
+SELECT row30()
+----
+row30:ct
+(1,x)
+
+statement ok
+CREATE FUNCTION row31() RETURNS dct LANGUAGE plpgsql AS $$ BEGIN RETURN row(1,2); END $$
+
+statement error 42804 returned record type does not match expected record type
+SELECT row31()
+
+statement ok
+CREATE FUNCTION row32() RETURNS record LANGUAGE plpgsql AS $$ BEGIN RETURN row(5); END $$
+
+query
+SELECT row32()
+----
+row32:record
+(5)
+
+statement ok
+CREATE FUNCTION row33() RETURNS record LANGUAGE plpgsql AS $$ BEGIN RETURN 5; END $$
+
+statement error 42804 cannot return non-composite value from function returning composite type
+SELECT row33()
+
+statement ok
+CREATE FUNCTION row34() RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN row(1,'x'); END $$
+
+query
+SELECT row34()
+----
+row34:text
+(1,x)
+
+statement ok
+CREATE FUNCTION row35() RETURNS ct LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN SELECT 1, 2 INTO r; RETURN r; END $$
+
+statement error 42804 returned record type does not match expected record type
+SELECT row35()
+
+statement ok
+CREATE FUNCTION row36() RETURNS ct LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN SELECT 1, 'x' INTO r; RETURN r; END $$
+
+query
+SELECT row36()
+----
+row36:ct
+(1,x)
+
+statement ok
+CREATE FUNCTION row37() RETURNS ct LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN SELECT 1, 'x'::varchar INTO r; RETURN r; END $$
+
+statement error 42804 returned record type does not match expected record type
+SELECT row37()
+
+statement ok
+CREATE FUNCTION row38() RETURNS ct LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN RETURN r; END $$
+
+query
+SELECT row38()
+----
+row38:ct
+NULL
+
+statement ok
+CREATE FUNCTION row39() RETURNS ct LANGUAGE plpgsql AS $$ DECLARE r ct; BEGIN RETURN r; END $$
+
+query
+SELECT row39()
+----
+row39:ct
+NULL
+
+statement ok
+CREATE FUNCTION row40() RETURNS ct LANGUAGE plpgsql AS $$ DECLARE r ct; BEGIN r := row(1,2); RETURN r; END $$
+
+query
+SELECT row40()
+----
+row40:ct
+(1,2)
+
+statement ok
+CREATE FUNCTION row41() RETURNS ct LANGUAGE plpgsql AS $$ DECLARE r tt; BEGIN SELECT * INTO r FROM tt; RETURN r; END $$
+
+query
+SELECT row41()
+----
+row41:ct
+(1,x)
+
+statement ok
+CREATE FUNCTION row42() RETURNS ct LANGUAGE plpgsql AS $$ DECLARE r tw; BEGIN SELECT * INTO r FROM tw; RETURN r; END $$
+
+statement error 42804 returned record type does not match expected record type
+SELECT row42()
+
+statement ok
+CREATE FUNCTION row43() RETURNS ct LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN r := row(1,2); RETURN r; END $$
+
+statement error 42804 returned record type does not match expected record type
+SELECT row43()
+
+statement ok
+CREATE FUNCTION row44() RETURNS ct LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN r := row(1,'x'::text); RETURN r; END $$
+
+query
+SELECT row44()
+----
+row44:ct
+(1,x)
+
+statement ok
+CREATE FUNCTION row45() RETURNS ct LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN FOR r IN SELECT * FROM tt LOOP RETURN r; END LOOP; END $$
+
+query
+SELECT row45()
+----
+row45:ct
+(1,x)
+
+statement ok
+CREATE FUNCTION row46() RETURNS cv LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN SELECT * INTO r FROM tv; RETURN r; END $$
+
+query
+SELECT row46()
+----
+row46:cv
+(ab,1.50)
+
+statement ok
+CREATE FUNCTION row47() RETURNS ct LANGUAGE plpgsql AS $$ DECLARE r cn; BEGIN r.c := row(1,'y'); RETURN r.c; END $$
+
+query
+SELECT row47()
+----
+row47:ct
+(1,y)
+
+statement ok
+CREATE FUNCTION row48() RETURNS cb LANGUAGE plpgsql AS $$ DECLARE x int := 5; BEGIN RETURN x; END $$
+
+statement error 42804 cannot return non-composite value from function returning composite type
+SELECT row48()
+
+statement ok
+CREATE FUNCTION row49() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN r := row(1,2); RETURN r.f1 || '-' || r.f2; END $$
+
+query
+SELECT row49()
+----
+row49:text
+1-2
+
+statement ok
+CREATE FUNCTION row50() RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN to_jsonb(row(1,2)); END $$
+
+query
+SELECT row50()
+----
+row50:text
+{"f1": 1, "f2": 2}
+
+statement ok
+CREATE FUNCTION row51() RETURNS cb LANGUAGE plpgsql AS $$ BEGIN BEGIN RETURN row(5); EXCEPTION WHEN others THEN RETURN row(true); END; END $$
+
+statement error 42804 returned record type does not match expected record type
+SELECT row51()
+
+statement ok
+CREATE FUNCTION row52() RETURNS cb LANGUAGE plpgsql AS $$ BEGIN BEGIN RETURN 5; EXCEPTION WHEN others THEN RETURN row(true); END; END $$
+
+query
+SELECT row52()
+----
+row52:cb
+(t)
+
+# The detail names the first column that differs
+statement ok
+CREATE FUNCTION bad1() RETURNS ct LANGUAGE plpgsql AS $$ BEGIN RETURN row(1,2); END $$
+
+statement ok
+CREATE FUNCTION detail1() RETURNS text LANGUAGE plpgsql AS $$ DECLARE d text; BEGIN BEGIN PERFORM bad1(); EXCEPTION WHEN others THEN GET STACKED DIAGNOSTICS d := PG_EXCEPTION_DETAIL; END; RETURN d; END $$
+
+query
+SELECT detail1()
+----
+detail1:text
+Returned type integer does not match expected type text in column "t" (position 2).
+
+statement ok
+CREATE FUNCTION bad2() RETURNS ct LANGUAGE plpgsql AS $$ BEGIN RETURN row(1); END $$
+
+statement ok
+CREATE FUNCTION detail2() RETURNS text LANGUAGE plpgsql AS $$ DECLARE d text; BEGIN BEGIN PERFORM bad2(); EXCEPTION WHEN others THEN GET STACKED DIAGNOSTICS d := PG_EXCEPTION_DETAIL; END; RETURN d; END $$
+
+query
+SELECT detail2()
+----
+detail2:text
+Number of returned columns (1) does not match expected column count (2).
+
+statement ok
+CREATE FUNCTION bad3() RETURNS ct LANGUAGE plpgsql AS $$ BEGIN RETURN row(1,'x'); END $$
+
+statement ok
+CREATE FUNCTION detail3() RETURNS text LANGUAGE plpgsql AS $$ DECLARE d text; BEGIN BEGIN PERFORM bad3(); EXCEPTION WHEN others THEN GET STACKED DIAGNOSTICS d := PG_EXCEPTION_DETAIL; END; RETURN d; END $$
+
+query
+SELECT detail3()
+----
+detail3:text
+Returned type unknown does not match expected type text in column "t" (position 2).
+
+statement ok
+CREATE FUNCTION bad4() RETURNS ct LANGUAGE plpgsql AS $$ BEGIN RETURN row(1,'x'::varchar(3)); END $$
+
+statement ok
+CREATE FUNCTION detail4() RETURNS text LANGUAGE plpgsql AS $$ DECLARE d text; BEGIN BEGIN PERFORM bad4(); EXCEPTION WHEN others THEN GET STACKED DIAGNOSTICS d := PG_EXCEPTION_DETAIL; END; RETURN d; END $$
+
+query
+SELECT detail4()
+----
+detail4:text
+Returned type character varying(3) does not match expected type text in column "t" (position 2).
+
+# RETURN NEXT of a row
+statement ok
+CREATE FUNCTION next1() RETURNS SETOF cb LANGUAGE plpgsql AS $$ BEGIN RETURN NEXT row(5); END $$
+
+statement error 42804 returned record type does not match expected record type
+SELECT * FROM next1()
+
+statement ok
+CREATE FUNCTION next2() RETURNS SETOF cb LANGUAGE plpgsql AS $$ BEGIN RETURN NEXT row(true); END $$
+
+query
+SELECT * FROM next2()
+----
+b:bool
+t
+
+statement ok
+CREATE FUNCTION next3() RETURNS SETOF cb LANGUAGE plpgsql AS $$ BEGIN RETURN NEXT 5; END $$
+
+statement error 42804 cannot return non-composite value from function returning composite type
+SELECT * FROM next3()
+
+statement ok
+CREATE FUNCTION next4() RETURNS SETOF ct LANGUAGE plpgsql AS $$ BEGIN RETURN NEXT row(1); END $$
+
+statement error 42804 returned record type does not match expected record type
+SELECT * FROM next4()
+
+statement ok
+CREATE FUNCTION next5() RETURNS SETOF ct LANGUAGE plpgsql AS $$ BEGIN RETURN NEXT null; RETURN NEXT row(1,'x'::text); END $$
+
+query
+SELECT * FROM next5()
+----
+a:int4 | t:text
+NULL | NULL
+1 | x
+
+statement ok
+CREATE FUNCTION next6() RETURNS SETOF ct LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN SELECT 1, 2 INTO r; RETURN NEXT r; END $$
+
+statement error 42804 wrong record type supplied in RETURN NEXT
+SELECT * FROM next6()
+
+statement ok
+CREATE FUNCTION next7() RETURNS SETOF ct LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN SELECT 1, 'x' INTO r; RETURN NEXT r; END $$
+
+query
+SELECT * FROM next7()
+----
+a:int4 | t:text
+1 | x
+
+statement ok
+CREATE FUNCTION next8() RETURNS SETOF ct LANGUAGE plpgsql AS $$ DECLARE r tw; BEGIN SELECT * INTO r FROM tw; RETURN NEXT r; END $$
+
+statement error 42804 wrong record type supplied in RETURN NEXT
+SELECT * FROM next8()
+
+statement ok
+CREATE FUNCTION next9() RETURNS SETOF ct LANGUAGE plpgsql AS $$ DECLARE r ct; BEGIN RETURN NEXT r; END $$
+
+query
+SELECT * FROM next9()
+----
+a:int4 | t:text
+NULL | NULL

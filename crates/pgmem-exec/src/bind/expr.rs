@@ -957,9 +957,10 @@ impl Binder<'_> {
             ir::Expr::Subscript { .. } => self.bind_subscripts(e, ctx),
             ir::Expr::Row(items) => {
                 let (bound, parts) = self.bind_parts(&self.expand_items(items, ctx)?, ctx)?;
-                self.row_items.replace(parts);
                 let (fields, types): (Vec<Expr>, Vec<Type>) = bound.into_iter().unzip();
-                Ok((Expr::Row { fields, types, type_oid: RECORD_OID, whole: None }, Type::Record))
+                let type_oid = if super::PLPGSQL_EXPRESSION.get() { constructed_row(&types, &parts) } else { RECORD_OID };
+                self.row_items.replace(parts);
+                Ok((Expr::Row { fields, types, type_oid, whole: None }, Type::Record))
             }
             ir::Expr::FieldAccess { expr, field } => {
                 let ((e, t), row) = self.bind_row(expr, ctx)?;
@@ -3305,6 +3306,19 @@ fn field_star(item: &ir::Expr) -> Option<&ir::Expr> {
         ir::Expr::Function(f) if f.name.base() == pgmem_parse::FIELD_STAR_MARKER => f.args.first(),
         _ => None,
     }
+}
+
+/// The shape of the `ROW(...)` of items with these types, as a blessed record.
+fn constructed_row(types: &[Type], parts: &[Described]) -> u32 {
+    let field = |(i, (ty, part)): (usize, (&Type, &Described))| pgmem_types::usertype::Field {
+        id: 0,
+        name: format!("f{}", i + 1),
+        ty: ty.clone(),
+        typmod: part.found().unwrap_or(-1),
+        collation: None,
+        ndims: 0,
+    };
+    pgmem_types::usertype::bless(types.iter().zip(parts).enumerate().map(field).collect())
 }
 
 /// Item `i` of the row constructor or whole row `e` of type `record`.
