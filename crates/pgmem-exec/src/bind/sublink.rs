@@ -115,8 +115,8 @@ pub(crate) fn rewrite_rel(rel: Rel, k: usize, f: &mut Visit) -> SqlResult<Rel> {
         },
         Rel::Distinct { input, on } => Rel::Distinct { input: b(input, k, f)?, on: on.map(|o| exprs(o, k, f)).transpose()? },
         Rel::SetOp { op, all, left, right } => Rel::SetOp { op, all, left: b(left, k, f)?, right: b(right, k, f)? },
-        Rel::LockRows { input, targets, mode, wait, limit, offset, visible } => {
-            Rel::LockRows { input: b(input, k, f)?, targets, mode, wait, limit: opt(limit, k, f)?, offset: opt(offset, k, f)?, visible }
+        Rel::LockRows { input, targets, limit, offset, visible } => {
+            Rel::LockRows { input: b(input, k, f)?, targets, limit: opt(limit, k, f)?, offset: opt(offset, k, f)?, visible }
         }
         Rel::With { ctes, body } => Rel::With {
             ctes: ctes

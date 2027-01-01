@@ -400,11 +400,14 @@ impl Analyzer<'_> {
         s.from.iter().for_each(|t| self.lockable(t, &mut lockable));
         let mut out: Vec<Lock> = Vec::new();
         for clause in &q.locking {
-            for (item, refname) in lockable.iter().zip(names) {
-                let Some(name) = item else { continue };
-                if !clause.of.is_empty() && !clause.of.iter().any(|o| o.base() == name) {
-                    continue;
-                }
+            let items = || lockable.iter().zip(names).filter_map(|(item, refname)| Some((item.as_ref()?, refname)));
+            // A name means the first item it fits.
+            let locked: Vec<&String> = if clause.of.is_empty() {
+                items().map(|(_, refname)| refname).collect()
+            } else {
+                clause.of.iter().filter_map(|o| items().find(|(name, _)| o.base() == *name)).map(|(_, refname)| refname).collect()
+            };
+            for refname in locked {
                 let rank = |s| match s {
                     ir::LockStrength::KeyShare => 0,
                     ir::LockStrength::Share => 1,

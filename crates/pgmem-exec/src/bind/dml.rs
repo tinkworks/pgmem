@@ -1124,7 +1124,7 @@ pub(crate) fn assign_columns(
     slots: &[usize],
     written: Option<(&ir::SetExpr, &[String])>,
 ) -> SqlResult<Rel> {
-    let BoundQuery { rel, columns, untyped } = source;
+    let BoundQuery { rel, columns, untyped, .. } = source;
     let at_output = |e: SqlError, i: usize| match written {
         Some((body, _)) => super::at_output(e, body, i),
         None => e,
