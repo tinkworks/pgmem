@@ -95,7 +95,7 @@ impl TableData {
     }
 }
 
-/// The key of an index lookup: values compared by [`Value::group_key`].
+/// The key of an index lookup: values compared by [`pgmem_types::row_key`].
 type IndexKey = Vec<GroupKey>;
 
 /// What a hash index covers: column slots, and the values rows written before a column was
@@ -105,16 +105,30 @@ type IndexKey = Vec<GroupKey>;
 struct IndexSpec {
     cols: Vec<usize>,
     missing: Vec<GroupKey>,
+    /// The places in `cols` of columns whose trailing spaces do not count (`character(n)`).
+    padded: Vec<usize>,
 }
 
 impl IndexSpec {
     fn new(def: &TableDef, cols: &[usize]) -> IndexSpec {
         let missing = cols.iter().map(|c| def.columns.get(*c).map_or(GroupKey::Null, |col| col.missing.group_key())).collect();
-        IndexSpec { cols: cols.to_vec(), missing }
+        let is_padded = |c: &usize| def.columns.get(*c).is_some_and(|col| col.ty.is_padded());
+        let padded = (0..cols.len()).filter(|i| is_padded(&cols[*i])).collect();
+        IndexSpec { cols: cols.to_vec(), missing, padded }
     }
 
     fn key(&self, row: &Row) -> IndexKey {
-        self.cols.iter().zip(&self.missing).map(|(c, m)| row.get(*c).map_or_else(|| m.clone(), Value::group_key)).collect()
+        let mut key: IndexKey =
+            self.cols.iter().zip(&self.missing).map(|(c, m)| row.get(*c).map_or_else(|| m.clone(), Value::group_key)).collect();
+        for &i in &self.padded {
+            key[i] = std::mem::replace(&mut key[i], GroupKey::Null).without_padding();
+        }
+        key
+    }
+
+    /// The key of rows that hold `values` in the columns.
+    fn key_of(&self, values: &[Value]) -> IndexKey {
+        pgmem_types::row_key(values, &self.padded)
     }
 }
 
@@ -2434,8 +2448,8 @@ impl Txn {
         let new = |id: &RowId| !base.is_some_and(|b| b.rows.contains_key(id)) && !changes.is_some_and(|c| c.deleted.contains(id));
         match key {
             Some(key) => {
-                let key: IndexKey = key.iter().map(Value::group_key).collect();
-                data.lookup(&IndexSpec::new(def, cols), &key)
+                let spec = IndexSpec::new(def, cols);
+                data.lookup(&spec, &spec.key_of(key))
                     .into_iter()
                     .filter(new)
                     .filter_map(|id| data.rows.get(&id).map(|r| (id, r.clone())))
@@ -2862,7 +2876,7 @@ fn scan_with(base: &DbState, changes: &HashMap<Oid, TableChanges>, table: Oid) -
 
 fn lookup_with(base: &DbState, changes: &HashMap<Oid, TableChanges>, def: &TableDef, cols: &[usize], key: &[Value]) -> Vec<(RowId, Row)> {
     let spec = IndexSpec::new(def, cols);
-    let key: IndexKey = key.iter().map(Value::group_key).collect();
+    let key = spec.key_of(key);
     let changes = changes.get(&def.oid);
     let mut out = Vec::new();
     if !changes.is_some_and(|c| c.truncated)
@@ -2918,8 +2932,8 @@ impl CommitTable<'_> {
     /// [`Value::group_key`]), through the committed state's hash index.
     pub fn committed_with_key(&self, cols: &[usize], key: &[Value]) -> Vec<(RowId, &Row)> {
         let Some(data) = self.committed else { return Vec::new() };
-        let key: IndexKey = key.iter().map(Value::group_key).collect();
-        data.lookup(&IndexSpec::new(self.def, cols), &key)
+        let spec = IndexSpec::new(self.def, cols);
+        data.lookup(&spec, &spec.key_of(key))
             .into_iter()
             .filter(|id| !self.changes.deleted.contains(id))
             .filter_map(|id| data.rows.get_key_value(&id).map(|(id, r)| (*id, r)))

@@ -1,0 +1,380 @@
+# Grouping, sorting, NULLIF and unique keys compare a char(n), and an array of it, without its trailing spaces, as its `=` does (#913).
+
+query
+SELECT count(*) FROM (SELECT 'a'::char(3) UNION SELECT 'a'::char(5)) x
+----
+count:int8
+1
+
+query
+SELECT count(*) FROM (SELECT '{a}'::char(3)[] UNION SELECT '{a}'::char(5)[]) x
+----
+count:int8
+1
+
+query
+SELECT (SELECT count(*) FROM (SELECT 'a'::char(3) INTERSECT SELECT 'a'::char(5)) x), (SELECT count(*) FROM (SELECT 'a'::char(3) EXCEPT SELECT 'a'::char(5)) x), (SELECT count(*) FROM (SELECT 'a'::char(3) EXCEPT ALL SELECT 'a'::char(5)) x), (SELECT count(*) FROM (SELECT 'a'::char(3) UNION ALL SELECT 'a'::char(5)) x)
+----
+count:int8 | count:int8 | count:int8 | count:int8
+1 | 0 | 0 | 2
+
+query
+SELECT count(*) FROM (SELECT 'a'::text UNION SELECT 'a  '::text UNION SELECT 'a '::varchar) x
+----
+count:int8
+3
+
+statement ok
+CREATE DOMAIN grouped_code AS bpchar
+
+statement ok
+CREATE TABLE padded (id int, c bpchar, a bpchar[], d grouped_code)
+
+statement ok
+INSERT INTO padded VALUES (1, 'a', '{a}', 'a'), (2, 'a  ', '{"a "}', 'a '), (3, 'b', '{b}', 'b'), (4, 'a ', '{a}', 'a   '), (5, 'b ', '{"b  "}', 'b'), (6, NULL, NULL, NULL)
+
+query
+SELECT (SELECT count(*) FROM (SELECT DISTINCT c FROM padded) x), (SELECT count(*) FROM (SELECT DISTINCT a FROM padded) x), (SELECT count(*) FROM (SELECT DISTINCT d FROM padded) x), (SELECT count(*) FROM (SELECT DISTINCT c::text || '.' FROM padded) x)
+----
+count:int8 | count:int8 | count:int8 | count:int8
+3 | 3 | 3 | 3
+
+query
+SELECT count(*), min(id) FROM padded GROUP BY c ORDER BY min(id)
+----
+count:int8 | min:int4
+3 | 1
+2 | 3
+1 | 6
+
+query
+SELECT count(*), min(id) FROM padded GROUP BY a ORDER BY min(id)
+----
+count:int8 | min:int4
+3 | 1
+2 | 3
+1 | 6
+
+query
+SELECT count(*), min(id) FROM padded GROUP BY d ORDER BY min(id)
+----
+count:int8 | min:int4
+3 | 1
+2 | 3
+1 | 6
+
+query
+SELECT trim(c), count(*) AS n FROM padded GROUP BY 1, c ORDER BY 1
+----
+btrim:text | n:int8
+a | 3
+b | 2
+NULL | 1
+
+query
+SELECT count(*), min(id), grouping(id % 2, c) FROM padded GROUP BY ROLLUP (id % 2, c) ORDER BY 3, 2, 1
+----
+count:int8 | min:int4 | grouping:int4
+1 | 1 | 0
+2 | 2 | 0
+2 | 3 | 0
+1 | 6 | 0
+3 | 1 | 1
+3 | 2 | 1
+6 | 1 | 3
+
+query
+SELECT count(*), min(id), grouping(c, a) FROM padded GROUP BY GROUPING SETS ((c), (a), ()) ORDER BY 3, 2
+----
+count:int8 | min:int4 | grouping:int4
+3 | 1 | 1
+2 | 3 | 1
+1 | 6 | 1
+3 | 1 | 2
+2 | 3 | 2
+1 | 6 | 2
+6 | 1 | 3
+
+query
+SELECT id FROM padded ORDER BY c, id DESC
+----
+id:int4
+4
+2
+1
+5
+3
+6
+
+query
+SELECT id FROM padded ORDER BY a DESC, id
+----
+id:int4
+6
+3
+5
+1
+2
+4
+
+query
+SELECT id FROM padded ORDER BY d NULLS FIRST, id DESC
+----
+id:int4
+6
+4
+2
+1
+5
+3
+
+query
+SELECT id FROM (SELECT id, c FROM padded UNION ALL SELECT 7, 'a     ') x ORDER BY c, id DESC
+----
+id:int4
+7
+4
+2
+1
+5
+3
+6
+
+query
+SELECT id, c FROM (VALUES (2, 'a'::bpchar), (1, 'a  '), (3, E'a\x01')) v(id, c) ORDER BY 2, 1
+----
+id:int4 | c:bpchar
+1 | a  
+2 | a
+3 | a
+
+query
+SELECT id FROM (VALUES (1, 'a'::bpchar), (2, 'b'), (3, 'a ')) v(id, c) ORDER BY c COLLATE unicode, id DESC
+----
+id:int4
+3
+1
+2
+
+query
+SELECT DISTINCT ON (c) id FROM padded ORDER BY c, id
+----
+id:int4
+1
+3
+6
+
+query
+SELECT DISTINCT ON (c) id FROM padded ORDER BY c, id DESC
+----
+id:int4
+4
+5
+6
+
+query
+SELECT count(*) FROM (SELECT DISTINCT ON (a) a FROM padded) x
+----
+count:int8
+3
+
+query
+SELECT count(*), sum(id) FROM (SELECT id FROM padded ORDER BY c FETCH FIRST 1 ROW WITH TIES) x
+----
+count:int8 | sum:int8
+3 | 7
+
+query
+SELECT count(DISTINCT c), count(DISTINCT a), count(DISTINCT d), count(DISTINCT c::text) FROM padded
+----
+count:int8 | count:int8 | count:int8 | count:int8
+2 | 2 | 2 | 2
+
+query
+SELECT array_length(array_agg(DISTINCT c), 1), string_agg(DISTINCT c, ',') FROM padded
+----
+array_length:int4 | string_agg:text
+3 | a,b
+
+query
+SELECT string_agg(id::text, ',' ORDER BY c, id DESC), array_agg(id ORDER BY a DESC, id) FROM padded
+----
+string_agg:text | array_agg:_int4
+4,2,1,5,3,6 | {6,3,5,1,2,4}
+
+query
+SELECT rank('a   '::bpchar) WITHIN GROUP (ORDER BY c), dense_rank('b'::bpchar) WITHIN GROUP (ORDER BY c), percent_rank('b  '::bpchar) WITHIN GROUP (ORDER BY c) FROM padded
+----
+rank:int8 | dense_rank:int8 | percent_rank:float8
+1 | 2 | 0.5
+
+query
+SELECT trim(mode() WITHIN GROUP (ORDER BY c)) FROM (VALUES ('a'::bpchar), ('a '), ('a  '), ('b'), ('b')) v(c)
+----
+btrim:text
+a
+
+query
+SELECT id, rank() OVER (PARTITION BY c ORDER BY id), count(*) OVER (PARTITION BY a), dense_rank() OVER (ORDER BY d), count(*) OVER (ORDER BY c) FROM padded ORDER BY id
+----
+id:int4 | rank:int8 | count:int8 | dense_rank:int8 | count:int8
+1 | 1 | 3 | 1 | 3
+2 | 2 | 3 | 1 | 3
+3 | 1 | 2 | 2 | 5
+4 | 3 | 3 | 1 | 3
+5 | 2 | 2 | 2 | 5
+6 | 1 | 1 | 3 | 6
+
+query
+WITH RECURSIVE r(c) AS (SELECT 'a'::bpchar UNION SELECT (c::text || ' ')::bpchar FROM r) SELECT count(*) FROM r
+----
+count:int8
+1
+
+query
+SELECT NULLIF('a'::char(3), 'a'::char(5)), NULLIF('{a}'::char(3)[], '{a}'::char(5)[]), NULLIF('a'::grouped_code, 'a  '::grouped_code), octet_length(NULLIF('a'::char(3), 'b'::char(5))), NULLIF(NULL::char(3), 'a'::char(3)), NULLIF('a'::char(3), NULL::char(5)), NULLIF('a'::text, 'a '::text)
+----
+nullif:bpchar | nullif:_bpchar | nullif:bpchar | octet_length:int4 | nullif:bpchar | nullif:bpchar | nullif:text
+NULL | NULL | NULL | 3 | NULL | a   | a
+
+query
+SELECT 'b'::bpchar UNION SELECT 'a ' UNION SELECT 'c' UNION SELECT 'a'
+----
+bpchar:bpchar
+c
+b
+a 
+
+query
+SELECT 'b'::text UNION SELECT 'a ' UNION SELECT 'c' UNION SELECT 'a'
+----
+text:text
+c
+b
+a 
+a
+
+query
+SELECT DISTINCT c FROM (VALUES ('b'::bpchar), ('a '), ('c'), ('a'), ('d ')) v(c)
+----
+c:bpchar
+d 
+c
+b
+a 
+
+statement ok
+CREATE TABLE unique_codes (c bpchar UNIQUE, n int)
+
+statement ok
+INSERT INTO unique_codes VALUES ('a', 1)
+
+statement error 23505 duplicate key value violates unique constraint "unique_codes_c_key"
+INSERT INTO unique_codes VALUES ('a ', 2)
+
+statement error 23505 duplicate key value violates unique constraint "unique_codes_c_key"
+INSERT INTO unique_codes VALUES ('b', 2), ('b  ', 3)
+
+statement ok
+INSERT INTO unique_codes VALUES ('a  ', 2) ON CONFLICT DO NOTHING
+
+query
+INSERT INTO unique_codes VALUES ('a  ', 2) ON CONFLICT (c) DO UPDATE SET n = excluded.n RETURNING c, n
+----
+c:bpchar | n:int4
+a | 2
+
+statement ok
+UPDATE unique_codes SET c = 'a    '
+
+query
+SELECT c, n FROM unique_codes
+----
+c:bpchar | n:int4
+a     | 2
+
+statement ok
+CREATE TABLE unique_arrays (a bpchar[] PRIMARY KEY)
+
+statement error 23505 duplicate key value violates unique constraint "unique_arrays_pkey"
+INSERT INTO unique_arrays VALUES ('{a}'), ('{"a "}')
+
+statement ok
+CREATE TABLE unique_expr (c bpchar)
+
+statement ok
+CREATE UNIQUE INDEX unique_expr_case ON unique_expr ((CASE WHEN c > '' THEN c END))
+
+statement ok
+INSERT INTO unique_expr VALUES ('a')
+
+statement error 23505 duplicate key value violates unique constraint "unique_expr_case"
+INSERT INTO unique_expr VALUES ('a ')
+
+statement ok
+CREATE TABLE later_unique (c bpchar)
+
+statement ok
+INSERT INTO later_unique VALUES ('a'), ('a ')
+
+statement error 23505 could not create unique index "later_unique_c"
+CREATE UNIQUE INDEX later_unique_c ON later_unique (c)
+
+statement ok
+CREATE TABLE window_keys (c char(3))
+
+statement ok
+INSERT INTO window_keys VALUES ('a'), ('a'), ('b')
+
+statement error 42803 column "window_keys.c" must appear in the GROUP BY clause or be used in an aggregate function
+SELECT count(*), rank() OVER (PARTITION BY c) FROM window_keys GROUP BY c::text
+
+statement error 42803 column "window_keys.c" must appear in the GROUP BY clause or be used in an aggregate function
+SELECT count(*), rank() OVER (ORDER BY c) FROM window_keys GROUP BY c::text
+
+query
+SELECT c, count(*), rank() OVER (ORDER BY c), count(*) OVER (PARTITION BY c) FROM window_keys GROUP BY c ORDER BY c
+----
+c:bpchar | count:int8 | rank:int8 | count:int8
+a   | 2 | 1 | 1
+b   | 1 | 2 | 1
+
+query
+SELECT count(*), rank() OVER (ORDER BY c::text) FROM window_keys GROUP BY c::text ORDER BY 2
+----
+count:int8 | rank:int8
+2 | 1
+1 | 2
+
+statement ok
+CREATE TABLE padded_parent (k bpchar PRIMARY KEY)
+
+statement ok
+CREATE TABLE padded_child (k bpchar REFERENCES padded_parent ON UPDATE NO ACTION)
+
+statement ok
+INSERT INTO padded_parent VALUES ('a')
+
+statement ok
+INSERT INTO padded_child VALUES ('a')
+
+statement ok
+UPDATE padded_parent SET k = 'a  '
+
+statement error 23503 update or delete on table "padded_parent" violates foreign key constraint "padded_child_k_fkey" on table "padded_child"
+UPDATE padded_parent SET k = 'b'
+
+statement ok
+CREATE TABLE text_parent (k text PRIMARY KEY)
+
+statement ok
+CREATE TABLE text_child (k text REFERENCES text_parent ON UPDATE NO ACTION)
+
+statement ok
+INSERT INTO text_parent VALUES ('a')
+
+statement ok
+INSERT INTO text_child VALUES ('a')
+
+statement error 23503 update or delete on table "text_parent" violates foreign key constraint "text_child_k_fkey" on table "text_child"
+UPDATE text_parent SET k = 'a  '

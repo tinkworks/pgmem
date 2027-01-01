@@ -547,6 +547,7 @@ fn array_subquery(rows: &[Vec<Value>], stacked: bool) -> SqlResult<Value> {
 const BOUND_AWARE: &[&str] = &[
     crate::funcs::array::ELEMENT,
     "__pgmem_collation_key",
+    crate::cast::UNPADDED,
     "array_append",
     "array_cat",
     "array_dims",
@@ -566,7 +567,6 @@ const BOUND_AWARE: &[&str] = &[
     "array_upper",
     "greatest",
     "least",
-    "rtrim",
     "||",
     "=",
     "<>",
