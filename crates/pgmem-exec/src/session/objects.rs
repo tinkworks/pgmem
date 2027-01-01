@@ -771,7 +771,7 @@ impl Session {
 
     fn run_checks(&self, txn: &mut Txn, checks: Vec<Deferred>, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
         for check in checks {
-            let (oid, name) = match check {
+            let (oid, constraint) = match check {
                 Deferred::Check { table, constraint } => (table, constraint),
                 Deferred::Referenced(gone) => {
                     crate::dml::check_referenced(&gone, txn)?;
@@ -781,10 +781,10 @@ impl Session {
             };
             let catalog = txn.catalog().clone();
             let Some(def) = catalog.table_by_oid(oid).cloned() else { continue };
-            let Some(con) = def.constraints.iter().find(|c| c.name == name) else { continue };
+            let Some(con) = def.constraints.iter().find(|c| c.oid == constraint) else { continue };
             if !matches!(con.kind, ConstraintKind::ForeignKey { .. }) {
                 let rules = Binder::new(&catalog, &[]).bind_row_rules(&def)?;
-                crate::dml::check_deferred(&rules, &name, &EvalCtx::new(txn, &[], env, state))?;
+                crate::dml::check_deferred(&rules, &con.name, &EvalCtx::new(txn, &[], env, state))?;
                 continue;
             }
             // The rows this transaction wrote lock their parents, waiting for a transaction
@@ -792,7 +792,7 @@ impl Session {
             let mut rows: Vec<_> = txn.inserted(oid).into_iter().map(|(_, r)| r).collect();
             rows.iter_mut().for_each(|r| crate::dml::pad(r, &def));
             let ck = crate::dml::Checks { env, state };
-            crate::dml::check_foreign_keys(&def, &rows.iter().map(|r| (None, r)).collect::<Vec<_>>(), txn, Some(&name), ck)?;
+            crate::dml::check_foreign_keys(&def, &rows.iter().map(|r| (None, r)).collect::<Vec<_>>(), txn, Some(constraint), ck)?;
         }
         Ok(())
     }
@@ -803,7 +803,7 @@ impl Session {
         // Outside a block it warns, still checks the names, and has no lasting effect.
         let in_block = self.in_block();
         let catalog = self.catalog_snapshot();
-        let mut chosen: Vec<(pgmem_catalog::Oid, pgmem_catalog::Oid, String)> = Vec::new();
+        let mut chosen: Vec<Oid> = Vec::new();
         if names.is_empty() {
             self.constraint_modes.all = Some(deferred);
             self.constraint_modes.by_oid.clear();
@@ -819,11 +819,11 @@ impl Session {
                     }
                     // A partition's foreign key, maybe of another name, follows its parent's.
                     let copies = crate::partition_fk::copies(&catalog, table, oid);
-                    chosen.push((table, oid, name));
-                    chosen.extend(copies.into_iter().map(|(t, c)| (t.oid, c.oid, c.name)));
+                    chosen.push(oid);
+                    chosen.extend(copies.into_iter().map(|(_, c)| c.oid));
                 }
             }
-            for (_, oid, _) in &chosen {
+            for oid in &chosen {
                 self.constraint_modes.by_oid.insert(*oid, deferred);
             }
         }
@@ -844,9 +844,9 @@ impl Session {
             let is_due = |d: &Deferred| {
                 names.is_empty()
                     || match d {
-                        Deferred::Check { table, constraint } => chosen.iter().any(|(t, _, c)| t == table && c == constraint),
-                        Deferred::Referenced(e) => chosen.iter().any(|(t, _, c)| *t == e.child && *c == e.constraint),
-                        Deferred::Trigger(e) => chosen.iter().any(|(_, c, _)| *c == e.constraint),
+                        Deferred::Check { constraint, .. } => chosen.contains(constraint),
+                        Deferred::Referenced(e) => chosen.contains(&e.constraint),
+                        Deferred::Trigger(e) => chosen.contains(&e.constraint),
                     }
             };
             let (due, rest) = std::mem::take(&mut self.pending).into_iter().partition(is_due);
