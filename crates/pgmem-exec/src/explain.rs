@@ -1,9 +1,11 @@
 //! EXPLAIN. pgmem has no planner and no cost model, so it shows a plan only where PostgreSQL's
 //! does not depend on costs: a SELECT, UPDATE or DELETE that scans one table, with the
-//! partitions PostgreSQL's planner keeps (`partition_prune`) under an `Append` and the
-//! conditions it checks (`deparse::plan_filter`). Anything else (joins, sorting, aggregates,
-//! subqueries, a condition on an indexed column, ANALYZE) is a single `Result` node, and the
-//! costs are placeholders.
+//! partitions PostgreSQL's planner keeps (`partition_prune`) under an `Append`, the conditions
+//! it checks (`deparse::plan_filter`), and the ORDER BY, LIMIT, row locks and ungrouped
+//! aggregates above it (`upper`). Anything else (joins, GROUP BY, subqueries, a condition or an
+//! order on an indexed column, ANALYZE) is a single `Result` node, and the costs are placeholders.
+
+mod upper;
 
 use crate::bind::{Binder, Ctx, Level, Scope};
 use crate::deparse::plan_filter::{Params, Quals};
@@ -16,6 +18,7 @@ use pgmem_types::{SqlResult, Type, Value};
 use std::cmp::Ordering;
 use std::fmt::Write;
 use std::sync::Arc;
+use upper::Upper;
 
 /// Longest identifier (`NAMEDATALEN - 1`).
 const MAX_NAME: usize = 63;
@@ -49,16 +52,26 @@ enum Node {
         on: Named,
         targets: Vec<Named>,
     },
+    /// Without GROUP BY.
+    Aggregate,
+    /// `disabled`: under `enable_sort` off.
+    Sort {
+        keys: Vec<String>,
+        disabled: bool,
+    },
+    LockRows,
+    Limit,
 }
 
 /// How EXPLAIN runs: the parameters of the statement, whether it is a generic plan,
-/// `enable_partition_pruning` and `enable_seqscan`.
+/// `enable_partition_pruning`, `enable_seqscan` and `enable_sort`.
 pub(crate) struct Context<'a> {
     pub types: &'a [Type],
     pub values: &'a [Value],
     pub generic: bool,
     pub pruning: bool,
     pub seqscan: bool,
+    pub sort: bool,
 }
 
 impl Plan {
@@ -116,21 +129,29 @@ fn items_have_subquery(items: &[ir::SelectItem]) -> bool {
 
 fn select(catalog: &Catalog, q: &ir::Query, cx: &Context) -> SqlResult<Option<Plan>> {
     let ir::SetExpr::Select(s) = &q.body else { return Ok(None) };
-    let plain = q.with.is_none() && q.order_by.is_empty() && q.limit.is_none() && q.offset.is_none() && q.locking.is_empty();
     let grouped = s.distinct != ir::Distinct::All || s.has_group_by() || s.having.is_some();
     let [ir::TableRef::Table { name, alias, only, sample: None }] = s.from.as_slice() else { return Ok(None) };
-    if !plain || grouped || items_have_subquery(&s.projection) || alias.as_ref().is_some_and(|a| !a.columns.is_empty()) {
+    if q.with.is_some() || grouped || items_have_subquery(&s.projection) || alias.as_ref().is_some_and(|a| !a.columns.is_empty()) {
         return Ok(None);
     }
     let Some(target) = Target::find(catalog, name, alias.as_ref().map(|a| a.name.as_str()), *only) else { return Ok(None) };
-    // Aggregates, window functions and set-returning functions have nodes of their own.
+    // Window functions and set-returning functions have nodes of their own.
     let binder = Binder::new(catalog, cx.types);
     let top = Level::new(Scope::default());
     let mut rel = &binder.bind_query(q, &Ctx::new(&top))?.rel;
+    let mut aggregates = None;
     loop {
         match rel {
-            Rel::Project { input, .. } | Rel::Filter { input, .. } => rel = input,
-            Rel::Aggregate { .. } | Rel::Window { .. } | Rel::ProjectSet { .. } => return Ok(None),
+            Rel::Project { input, .. }
+            | Rel::Filter { input, .. }
+            | Rel::Sort { input, .. }
+            | Rel::Limit { input, .. }
+            | Rel::LockRows { input, .. } => rel = input,
+            Rel::Aggregate { input, aggs, .. } => {
+                aggregates = Some(aggs.as_slice());
+                rel = input;
+            }
+            Rel::Window { .. } | Rel::ProjectSet { .. } => return Ok(None),
             _ => break,
         }
     }
@@ -138,9 +159,10 @@ fn select(catalog: &Catalog, q: &ir::Query, cx: &Context) -> SqlResult<Option<Pl
         .into_iter()
         .find(|h| h.is_for(&target.alias));
     let Some(scans) = target.scans(catalog, s.selection.as_ref(), hint.as_ref(), cx)? else { return Ok(None) };
+    let Some(upper) = Upper::of(q, s, aggregates, &target, &scans, cx) else { return Ok(None) };
     // One partition alone is read under the name of its table.
     let alone = scans.planned <= 1;
-    Ok(Some(scans.plan(&target.alias, !alone, cx)))
+    Ok(Some(upper.over(scans.plan(&target.alias, !alone, cx), cx)))
 }
 
 fn modify(
@@ -184,6 +206,12 @@ struct Scans {
     planned: usize,
     /// Whether partitions were left out after pruning, or are when the plan starts.
     excluded: bool,
+    /// The conditions on the table, and on each table that is read.
+    quals: Quals,
+    read: Vec<(Arc<TableDef>, Quals)>,
+    /// Whether columns are shown with the table's name, as in a plan that names several tables:
+    /// partitions count once the planner opened them. `None` when that is not known.
+    prefixed: Option<bool>,
 }
 
 struct Scan {
@@ -211,6 +239,11 @@ fn numbered_name(alias: &str, n: usize) -> String {
 }
 
 impl Scans {
+    /// No table is left to read.
+    fn none(quals: Quals) -> Scans {
+        Scans { scans: Vec::new(), planned: 0, excluded: false, quals, read: Vec::new(), prefixed: Some(false) }
+    }
+
     fn plan(self, alias: &str, numbered: bool, cx: &Context) -> Plan {
         let removed = self.planned - self.scans.len();
         let scan = |s: Scan| Node::SeqScan { on: s.named(alias, numbered), filter: s.filter, disabled: !cx.seqscan };
@@ -246,16 +279,20 @@ impl Target {
         let Some(quals) = Quals::new(catalog, root, &self.alias, selection, params) else { return Ok(None) };
         if !catalog.is_partitioned(root.oid) {
             if matches!(quals, Quals::Never) {
-                return Ok(Some(Scans { scans: Vec::new(), planned: 0, excluded: false }));
+                return Ok(Some(Scans::none(quals)));
             }
             if !sequential(root, &quals) {
                 return Ok(None);
             }
             let scan = Scan { table: root.name.clone(), number: 1, filter: quals.text(catalog) };
-            return Ok(Some(Scans { scans: vec![scan], planned: 1, excluded: false }));
+            let read = match quals.on(root) {
+                Some(own) => vec![(Arc::clone(root), own)],
+                None => return Ok(None),
+            };
+            return Ok(Some(Scans { scans: vec![scan], planned: 1, excluded: false, quals, read, prefixed: Some(false) }));
         }
         if self.only || matches!(quals, Quals::Never) {
-            return Ok(Some(Scans { scans: Vec::new(), planned: 0, excluded: false }));
+            return Ok(Some(Scans::none(quals)));
         }
         if cx.pruning && !prunable(catalog, root, &quals) {
             return Ok(None);
@@ -300,7 +337,19 @@ impl Target {
             .map(|(i, (leaf, own))| Scan { table: leaf.name.clone(), number: i + 1, filter: own.text(catalog) })
             .collect();
         excluded |= scans.len() < planned.len();
-        Ok(Some(Scans { scans, planned: planned.len(), excluded }))
+        let nested = || catalog.partitions(root.oid).iter().any(|(t, _)| catalog.is_partitioned(t.oid));
+        let prefixed = if excluded || !planned.is_empty() { Some(true) } else { (!nested()).then_some(false) };
+        Ok(Some(Scans { scans, planned: planned.len(), excluded, quals, read: planned, prefixed }))
+    }
+
+    /// The slot of the column a reference names.
+    fn column(&self, parts: &[String]) -> Option<usize> {
+        let name = match parts {
+            [name] => name,
+            [table, name] if *table == self.alias => name,
+            _ => return None,
+        };
+        self.table.live_columns().find(|(_, c)| c.name == *name).map(|(slot, _)| slot)
     }
 }
 
@@ -464,6 +513,16 @@ impl Plan {
                 let _ = write!(head, "{op} on {on}");
                 details.extend(targets.iter().map(|t| format!("{op} on {t}")));
             }
+            Node::Aggregate => head.push_str("Aggregate"),
+            Node::Sort { keys, disabled } => {
+                head.push_str("Sort");
+                if *disabled {
+                    details.push("Disabled: true".to_owned());
+                }
+                details.push(format!("Sort Key: {}", keys.join(", ")));
+            }
+            Node::LockRows => head.push_str("LockRows"),
+            Node::Limit => head.push_str("Limit"),
         }
         if show.costs {
             head.push_str("  (cost=0.00..0.01 rows=1 width=0)");
@@ -480,7 +539,7 @@ impl Plan {
 
     /// The node's properties for the structured formats, in PostgreSQL's order.
     fn properties(&self, relationship: Option<&str>, show: Show) -> Vec<(&'static str, Property)> {
-        use Property::{Groups, Text, Word};
+        use Property::{Groups, Items, Text, Word};
         let word = |s: &str| Word(s.to_owned());
         let text = |s: &str| Text(s.to_owned());
         let kind = match &self.node {
@@ -488,10 +547,17 @@ impl Plan {
             Node::SeqScan { .. } => "Seq Scan",
             Node::Append { .. } => "Append",
             Node::Modify { .. } => "ModifyTable",
+            Node::Aggregate => "Aggregate",
+            Node::Sort { .. } => "Sort",
+            Node::LockRows => "LockRows",
+            Node::Limit => "Limit",
         };
         let mut out = vec![("Node Type", text(kind))];
         if let Node::Modify { op, .. } = &self.node {
             out.push(("Operation", text(op)));
+        }
+        if matches!(self.node, Node::Aggregate) {
+            out.extend([("Strategy", text("Plain")), ("Partial Mode", text("Simple"))]);
         }
         out.extend(relationship.map(|r| ("Parent Relationship", text(r))));
         out.extend([("Parallel Aware", word("false")), ("Async Capable", word("false"))]);
@@ -505,7 +571,7 @@ impl Plan {
         if let Some(n) = show.rows {
             out.extend([("Actual Rows", Word(n.to_string())), ("Actual Loops", word("1"))]);
         }
-        let disabled = matches!(self.node, Node::SeqScan { disabled: true, .. });
+        let disabled = matches!(self.node, Node::SeqScan { disabled: true, .. } | Node::Sort { disabled: true, .. });
         out.push(("Disabled", word(if disabled { "true" } else { "false" })));
         let member = match &self.node {
             Node::Append { .. } => "Member",
@@ -513,7 +579,8 @@ impl Plan {
         };
         match &self.node {
             Node::Result { never: true } => out.push(("One-Time Filter", text("false"))),
-            Node::Result { never: false } => {}
+            Node::Result { never: false } | Node::Aggregate | Node::LockRows | Node::Limit => {}
+            Node::Sort { keys, .. } => out.push(("Sort Key", Items(keys.clone()))),
             Node::SeqScan { filter, .. } => out.extend(filter.iter().map(|f| ("Filter", text(f)))),
             Node::Append { removed } => out.push(("Subplans Removed", Word(removed.to_string()))),
             Node::Modify { targets, .. } if targets.is_empty() => {}
@@ -545,6 +612,8 @@ enum Property {
     Text(String),
     /// A number or boolean.
     Word(String),
+    /// A list of strings.
+    Items(Vec<String>),
     /// A list of groups, and the XML element of each.
     Groups(&'static str, Vec<Properties>),
 }
@@ -581,6 +650,9 @@ fn json(properties: &Properties, indent: usize, out: &mut String) {
         match p {
             Property::Text(s) => out.push_str(&quoted(s)),
             Property::Word(s) => out.push_str(s),
+            Property::Items(items) => {
+                let _ = write!(out, "[{}]", items.iter().map(|s| quoted(s)).collect::<Vec<_>>().join(", "));
+            }
             Property::Groups(_, groups) => {
                 out.push('[');
                 for (i, g) in groups.iter().enumerate() {
@@ -605,6 +677,11 @@ fn yaml(properties: &Properties, indent: usize, inline: bool, out: &mut String) 
         match p {
             Property::Text(s) => out.push_str(&quoted(s)),
             Property::Word(s) => out.push_str(s),
+            Property::Items(items) => {
+                for s in items {
+                    let _ = write!(out, "\n{pad}  - {}", quoted(s));
+                }
+            }
             Property::Groups(_, groups) => {
                 for g in groups {
                     let _ = write!(out, "\n{pad}  - ");
@@ -615,14 +692,25 @@ fn yaml(properties: &Properties, indent: usize, inline: bool, out: &mut String) 
     }
 }
 
+/// `escape_xml`.
+fn escaped(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('\r', "&#x0d;")
+}
+
 fn xml(properties: &Properties, indent: usize, out: &mut String) {
     let pad = " ".repeat(indent);
     for (label, p) in properties {
         let tag = label.replace(' ', "-");
         match p {
             Property::Text(s) | Property::Word(s) => {
-                let s = s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('\r', "&#x0d;");
-                let _ = writeln!(out, "{pad}<{tag}>{s}</{tag}>");
+                let _ = writeln!(out, "{pad}<{tag}>{}</{tag}>", escaped(s));
+            }
+            Property::Items(items) => {
+                let _ = writeln!(out, "{pad}<{tag}>");
+                for s in items {
+                    let _ = writeln!(out, "{pad}  <Item>{}</Item>", escaped(s));
+                }
+                let _ = writeln!(out, "{pad}</{tag}>");
             }
             Property::Groups(element, groups) => {
                 let element = element.replace(' ', "-");

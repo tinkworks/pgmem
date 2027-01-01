@@ -121,3 +121,87 @@ fn bound_parameters_prune() {
     let lines: Vec<String> = rows.iter().map(|r| r.get(0)).collect();
     assert_eq!(lines, ["Seq Scan on pt2 pt", "  Filter: ((id = 12) AND (v = 'a'::text))"]);
 }
+
+/// Conditions, orders and aggregates whose plan PostgreSQL chooses by cost, or computes in a way
+/// pgmem does not show, keep the single `Result` node.
+#[test]
+fn plans_that_depend_on_costs_are_not_shown() {
+    let (_db, mut c) = setup();
+    if std::env::var_os("PGMEM_TEST_DSN").is_some() {
+        return;
+    }
+    c.batch_execute(TABLES).expect("CREATE");
+    c.batch_execute("CREATE TABLE ix (id int PRIMARY KEY, v text, n int); CREATE INDEX ON ix (n)").expect("CREATE");
+    for query in [
+        "SELECT * FROM ix ORDER BY id",
+        "SELECT * FROM ix ORDER BY n DESC, v LIMIT 1",
+        "SELECT count(*) FROM ix",
+        "SELECT max(n) FROM ix WHERE v > 'a'",
+        "SELECT max(v) FROM pt WHERE v = 'a'",
+        "SELECT max(v) FROM pt WHERE id = 1 AND id = 2",
+        "SELECT count(DISTINCT v) FROM pt",
+        "SELECT string_agg(v, ',' ORDER BY v) FROM pt",
+        "SELECT count(*) FROM pt HAVING count(*) > 1",
+        "SELECT v, count(*) FROM pt GROUP BY v",
+        "SELECT DISTINCT v FROM pt",
+        "SELECT v, random() FROM pt ORDER BY v",
+        "SELECT * FROM pt ORDER BY lower(v)",
+        "SELECT * FROM pt LIMIT 1 + 1",
+    ] {
+        assert_eq!(plan(&mut c, &format!("EXPLAIN (COSTS OFF) {query}")), "Result", "{query}");
+    }
+}
+
+#[test]
+fn structured_plans_of_sorted_and_aggregated_rows() {
+    let (_db, mut c) = setup();
+    c.batch_execute(TABLES).expect("CREATE");
+    let json = plan(&mut c, "EXPLAIN (COSTS OFF, FORMAT JSON) SELECT count(*) FROM pt WHERE id = 100");
+    let expected = r#"[
+  {
+    "Plan": {
+      "Node Type": "Aggregate",
+      "Strategy": "Plain",
+      "Partial Mode": "Simple",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Disabled": false,
+      "Plans": [
+        {
+          "Node Type": "Result",
+          "Parent Relationship": "Outer",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Disabled": false,
+          "One-Time Filter": "false"
+        }
+      ]
+    }
+  }
+]"#;
+    assert_eq!(json, expected);
+    let query = "SELECT * FROM pt WHERE id < 5 ORDER BY v, id DESC";
+    let json = plan(&mut c, &format!("EXPLAIN (COSTS OFF, FORMAT JSON) {query}"));
+    assert!(json.contains("\n      \"Sort Key\": [\"pt.v\", \"pt.id DESC\"],\n"), "{json}");
+    let yaml = plan(&mut c, &format!("EXPLAIN (COSTS OFF, FORMAT YAML) {query}"));
+    assert!(yaml.contains("\n    Sort Key: \n      - \"pt.v\"\n      - \"pt.id DESC\"\n    Plans: \n"), "{yaml}");
+    let xml = plan(&mut c, &format!("EXPLAIN (COSTS OFF, FORMAT XML) {query}"));
+    let keys = "\n      <Sort-Key>\n        <Item>pt.v</Item>\n        <Item>pt.id DESC</Item>\n      </Sort-Key>\n";
+    assert!(xml.contains(keys), "{xml}");
+}
+
+/// A bound LIMIT is a constant of the plan too: NULL limits nothing.
+#[test]
+fn bound_limits_are_constants() {
+    let (_db, mut c) = setup();
+    c.batch_execute(TABLES).expect("CREATE");
+    let sql = "EXPLAIN (COSTS OFF) SELECT * FROM pt WHERE id = $1 LIMIT $2";
+    for (limit, expected) in [
+        (Some(3_i64), &["Limit", "  ->  Seq Scan on pt2 pt", "        Filter: (id = 12)"][..]),
+        (None, &["Seq Scan on pt2 pt", "  Filter: (id = 12)"][..]),
+    ] {
+        let rows = c.query(sql, &[&12_i32, &limit]).expect(sql);
+        let lines: Vec<String> = rows.iter().map(|r| r.get(0)).collect();
+        assert_eq!(lines, expected);
+    }
+}

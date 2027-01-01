@@ -13,6 +13,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - `Embedded::refuse_file_access()` (#512): `COPY` to and from a file of the host fails with `42501` for every role, in every database of the server and in forks, and SQL cannot turn it off. `COPY ... TO STDOUT` and `FROM STDIN` keep working. Off by default.
 - Partition pruning works with `timestamp` and `timestamptz` keys (#142), for relation locks, `UPDATE` and `DELETE` and `EXPLAIN`: `WHERE at >= '2024-02-01' AND at < '2024-03-01'` keeps one monthly partition, reading the constants in the session's time zone. `EXPLAIN` still shows a single `Result` node when a `timestamptz` key is compared with `now()`, a `date` or a `timestamp` (PostgreSQL removes those partitions when the plan starts).
 - `EXPLAIN` shows `Disabled: true` under `SET enable_seqscan = off` (#142).
+- `EXPLAIN` shows partition pruning also under `ORDER BY`, `LIMIT`, `FOR UPDATE` and aggregates without `GROUP BY` (#142), with PostgreSQL's `Sort`, `Limit`, `LockRows` and `Aggregate` nodes: `SELECT count(*) FROM pt WHERE id = 1` is an `Aggregate` over `Seq Scan on pt1 pt`. An order that an index could give, `GROUP BY`, `DISTINCT` and `HAVING` still show a single `Result` node.
 - `pg_available_extension_versions`: every version PostgreSQL 18 can install of the extensions it ships, with whether it is installed, trusted and relocatable, and what it requires (#210).
 
 ### Fixed

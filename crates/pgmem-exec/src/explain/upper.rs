@@ -1,0 +1,158 @@
+//! What a SELECT does with the rows of its scan: aggregates without GROUP BY, ORDER BY, row locks
+//! and LIMIT, where PostgreSQL has one way to do it. An index that could give the order or serve
+//! the aggregate leaves the choice to its costs, and GROUP BY and DISTINCT sort or hash by cost:
+//! `None` then.
+
+use super::{Context, Node, Plan, Scans, Target};
+use crate::deparse::quote_ident;
+use crate::plan::{AggCall, AggKind};
+use pgmem_catalog::GeneratedKind;
+use pgmem_ir::{self as ir, Expr, Literal};
+use pgmem_types::{Type, Value};
+use std::fmt::Write;
+
+/// The nodes above the scan, which `Upper::over` puts there from the inside out.
+pub(super) struct Upper {
+    aggregate: bool,
+    /// The texts of `Sort Key`; empty when nothing is left to sort by.
+    sort: Vec<String>,
+    lock: bool,
+    limit: bool,
+}
+
+impl Upper {
+    /// The nodes `q` needs over `scans`; `aggs`: its aggregates, if it has any.
+    pub(super) fn of(
+        q: &ir::Query,
+        s: &ir::Select,
+        aggs: Option<&[AggCall]>,
+        target: &Target,
+        scans: &Scans,
+        cx: &Context,
+    ) -> Option<Upper> {
+        if aggs.is_some_and(|aggs| !q.order_by.is_empty() || !plain_aggregates(aggs, scans)) {
+            return None;
+        }
+        let limit = limited(q.limit.as_ref(), false, cx)? | limited(q.offset.as_ref(), true, cx)?;
+        let sort = if q.order_by.is_empty() { Vec::new() } else { sort_keys(&q.order_by, &s.projection, target, scans)? };
+        Some(Upper { aggregate: aggs.is_some(), sort, lock: !q.locking.is_empty(), limit })
+    }
+
+    pub(super) fn over(self, scan: Plan, cx: &Context) -> Plan {
+        let mut plan = scan;
+        let mut add = |needed: bool, node: Node| {
+            if needed {
+                let below = std::mem::replace(&mut plan, Plan::unknown());
+                plan = Plan { node, children: vec![below] };
+            }
+        };
+        add(self.aggregate, Node::Aggregate);
+        add(!self.sort.is_empty(), Node::Sort { keys: self.sort, disabled: !cx.sort });
+        add(self.lock, Node::LockRows);
+        add(self.limit, Node::Limit);
+        plan
+    }
+}
+
+/// `limit_needed`: a LIMIT of NULL and an OFFSET of 0 or NULL do nothing, unless they are
+/// parameters of a generic plan. `None` for an expression.
+fn limited(count: Option<&Expr>, offset: bool, cx: &Context) -> Option<bool> {
+    match count {
+        None | Some(Expr::Literal(Literal::Null)) => Some(false),
+        Some(Expr::Literal(Literal::Integer(n))) => Some(!offset || n.bytes().any(|b| b != b'0')),
+        Some(Expr::Param(_)) if cx.generic => Some(true),
+        Some(Expr::Param(n)) => match cx.values.get(n.checked_sub(1)?)? {
+            Value::Null => Some(false),
+            Value::Int2(0) | Value::Int4(0) | Value::Int8(0) => Some(!offset),
+            Value::Int2(_) | Value::Int4(_) | Value::Int8(_) => Some(true),
+            _ => None,
+        },
+        Some(_) => None,
+    }
+}
+
+/// Whether the aggregates are computed by one `Aggregate` over the scan: none sorts its input,
+/// and neither `min(k)` from the first row in order (`preprocess_minmax_aggregates`) nor an
+/// index-only scan is another way.
+fn plain_aggregates(aggs: &[AggCall], scans: &Scans) -> bool {
+    // Those with an `aggsortop`.
+    let first = |a: &AggCall| matches!(a.kind, AggKind::Min | AggKind::Max | AggKind::BoolAnd | AggKind::BoolOr | AggKind::User);
+    let index_only = scans.read.iter().any(|(table, quals)| {
+        let included = |slot: &usize| table.columns.get(*slot).is_some_and(|c| quals.mention(&c.name));
+        !table.indexes.is_empty()
+            && (quals.is_empty() || aggs.iter().any(first) || table.indexes.iter().any(|i| i.include.iter().any(included)))
+    });
+    // Rows that a condition makes equal are in order without a sort.
+    let in_order = aggs.iter().all(first) && scans.quals.equates();
+    !index_only && !in_order && aggs.iter().all(|a| !a.distinct && a.order_by.is_empty() && a.levels_up == 0)
+}
+
+/// The keys left to sort by: columns only, and only columns and constants in the select list
+/// (PostgreSQL may compute anything else after the sort, in a node of its own).
+fn sort_keys(order_by: &[ir::OrderByExpr], projection: &[ir::SelectItem], target: &Target, scans: &Scans) -> Option<Vec<String>> {
+    let table = &target.table;
+    if table.live_columns().any(|(_, c)| c.generated.is_some() && c.generated_kind == GeneratedKind::Virtual) {
+        return None;
+    }
+    let outputs = outputs(projection, target)?;
+    let qualifier = if scans.prefixed? { format!("{}.", quote_ident(&target.alias)) } else { String::new() };
+    let mut seen = Vec::new();
+    let mut keys = Vec::new();
+    for o in order_by {
+        let slot = match &o.expr {
+            Expr::Literal(Literal::Integer(n)) => outputs.get(n.parse::<usize>().ok()?.checked_sub(1)?)?.1?,
+            // A name is first one of the select list.
+            Expr::Column(parts) => match outputs.iter().find(|(name, _)| parts.len() == 1 && *name == parts.first().map(String::as_str)) {
+                Some((_, slot)) => (*slot)?,
+                None => target.column(parts)?,
+            },
+            _ => return None,
+        };
+        let column = table.columns.get(slot)?;
+        // A collation other than the database's is part of the key's text.
+        if o.using.is_some() || column.collation.is_some() || matches!(column.ty, Type::Name | Type::Domain(_)) {
+            return None;
+        }
+        if seen.contains(&slot) || scans.quals.pinned(&column.name)? {
+            continue;
+        }
+        seen.push(slot);
+        if keys.is_empty() && scans.read.iter().any(|(t, _)| indexed(t, &column.name)) {
+            return None;
+        }
+        let mut key = format!("{qualifier}{}", quote_ident(&column.name));
+        if o.desc {
+            key.push_str(" DESC");
+        }
+        if let Some(first) = o.nulls_first.filter(|first| *first != o.desc) {
+            let _ = write!(key, " NULLS {}", if first { "FIRST" } else { "LAST" });
+        }
+        keys.push(key);
+    }
+    Some(keys)
+}
+
+/// Whether an index of the table might return its rows in the order of the column.
+fn indexed(table: &pgmem_catalog::TableDef, column: &str) -> bool {
+    let is_column = |slot: &usize| table.columns.get(*slot).is_some_and(|c| c.name == column);
+    table.indexes.iter().any(|i| !i.exprs.is_empty() || i.predicate.is_some() || i.columns.iter().any(is_column))
+}
+
+/// The select list: the name of each column and its slot in the table (none for a constant).
+/// `None` when it has an expression.
+fn outputs<'a>(projection: &'a [ir::SelectItem], target: &'a Target) -> Option<Vec<(Option<&'a str>, Option<usize>)>> {
+    let mut out = Vec::new();
+    for item in projection {
+        match item {
+            ir::SelectItem::Wildcard | ir::SelectItem::QualifiedWildcard(_) => {
+                out.extend(target.table.live_columns().map(|(slot, c)| (Some(c.name.as_str()), Some(slot))));
+            }
+            ir::SelectItem::Expr { expr: Expr::Column(parts), alias } => {
+                out.push((alias.as_ref().or(parts.last()).map(String::as_str), Some(target.column(parts)?)));
+            }
+            ir::SelectItem::Expr { expr: Expr::Literal(_) | Expr::Param(_), alias } => out.push((alias.as_deref(), None)),
+            ir::SelectItem::Expr { .. } | ir::SelectItem::FieldStar(_) => return None,
+        }
+    }
+    Some(out)
+}
