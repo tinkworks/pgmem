@@ -1,67 +1,67 @@
-btree_gin	2742	int2_ops	21	t
-btree_gin	2742	int4_ops	23	t
-btree_gin	2742	int8_ops	20	t
-btree_gin	2742	float4_ops	700	t
-btree_gin	2742	float8_ops	701	t
-btree_gin	2742	money_ops	790	t
-btree_gin	2742	oid_ops	26	t
-btree_gin	2742	timestamp_ops	1114	t
-btree_gin	2742	timestamptz_ops	1184	t
-btree_gin	2742	time_ops	1083	t
-btree_gin	2742	timetz_ops	1266	t
-btree_gin	2742	date_ops	1082	t
-btree_gin	2742	interval_ops	1186	t
-btree_gin	2742	macaddr_ops	829	t
-btree_gin	2742	inet_ops	869	t
-btree_gin	2742	cidr_ops	650	t
-btree_gin	2742	text_ops	25	t
-btree_gin	2742	varchar_ops	1043	t
-btree_gin	2742	char_ops	18	t
-btree_gin	2742	bytea_ops	17	t
-btree_gin	2742	bit_ops	1560	t
-btree_gin	2742	varbit_ops	1562	t
-btree_gin	2742	numeric_ops	1700	t
-btree_gin	2742	macaddr8_ops	774	t
-btree_gin	2742	enum_ops	3500	t
-btree_gin	2742	uuid_ops	2950	t
-btree_gin	2742	name_ops	19	t
-btree_gin	2742	bool_ops	16	t
-btree_gin	2742	bpchar_ops	1042	t
-btree_gist	783	gist_oid_ops	26	t	gbtreekey8
-btree_gist	783	gist_int2_ops	21	t	gbtreekey4
-btree_gist	783	gist_int4_ops	23	t	gbtreekey8
-btree_gist	783	gist_int8_ops	20	t	gbtreekey16
-btree_gist	783	gist_float4_ops	700	t	gbtreekey8
-btree_gist	783	gist_float8_ops	701	t	gbtreekey16
-btree_gist	783	gist_timestamp_ops	1114	t	gbtreekey16
-btree_gist	783	gist_timestamptz_ops	1184	t	gbtreekey16
-btree_gist	783	gist_time_ops	1083	t	gbtreekey16
-btree_gist	783	gist_timetz_ops	1266	t	gbtreekey16
-btree_gist	783	gist_date_ops	1082	t	gbtreekey8
-btree_gist	783	gist_interval_ops	1186	t	gbtreekey32
-btree_gist	783	gist_cash_ops	790	t	gbtreekey16
-btree_gist	783	gist_macaddr_ops	829	t	gbtreekey16
-btree_gist	783	gist_text_ops	25	t	gbtreekey_var
-btree_gist	783	gist_bpchar_ops	1042	t	gbtreekey_var
-btree_gist	783	gist_bytea_ops	17	t	gbtreekey_var
-btree_gist	783	gist_numeric_ops	1700	t	gbtreekey_var
-btree_gist	783	gist_bit_ops	1560	t	gbtreekey_var
-btree_gist	783	gist_vbit_ops	1562	t	gbtreekey_var
-btree_gist	783	gist_inet_ops	869	t	gbtreekey16
-btree_gist	783	gist_cidr_ops	650	t	gbtreekey16
-btree_gist	783	gist_uuid_ops	2950	t	gbtreekey32
-btree_gist	783	gist_macaddr8_ops	774	t	gbtreekey16
-btree_gist	783	gist_enum_ops	3500	t	gbtreekey8
-btree_gist	783	gist_bool_ops	16	t	gbtreekey2
-citext	403	citext_ops	90100	t
-citext	405	citext_ops	90100	t
-citext	403	citext_pattern_ops	90100	f
-hstore	403	btree_hstore_ops	90102	t
-hstore	405	hash_hstore_ops	90102	t
-hstore	783	gist_hstore_ops	90102	t	ghstore
-hstore	2742	gin_hstore_ops	90102	t	text
-intarray	783	gist__int_ops	1007	t
-intarray	783	gist__intbig_ops	1007	f	intbig_gkey
-intarray	2742	gin__int_ops	1007	f	integer
-pg_trgm	783	gist_trgm_ops	25	f	gtrgm
-pg_trgm	2742	gin_trgm_ops	25	f	integer
+btree_gin	2742	int2_ops	21	t		4
+btree_gin	2742	int4_ops	23	t		7
+btree_gin	2742	int8_ops	20	t		10
+btree_gin	2742	float4_ops	700	t		13
+btree_gin	2742	float8_ops	701	t		16
+btree_gin	2742	money_ops	790	t		19
+btree_gin	2742	oid_ops	26	t		22
+btree_gin	2742	timestamp_ops	1114	t		25
+btree_gin	2742	timestamptz_ops	1184	t		28
+btree_gin	2742	time_ops	1083	t		31
+btree_gin	2742	timetz_ops	1266	t		34
+btree_gin	2742	date_ops	1082	t		37
+btree_gin	2742	interval_ops	1186	t		40
+btree_gin	2742	macaddr_ops	829	t		43
+btree_gin	2742	inet_ops	869	t		46
+btree_gin	2742	cidr_ops	650	t		49
+btree_gin	2742	text_ops	25	t		52
+btree_gin	2742	varchar_ops	1043	t		52
+btree_gin	2742	char_ops	18	t		55
+btree_gin	2742	bytea_ops	17	t		58
+btree_gin	2742	bit_ops	1560	t		61
+btree_gin	2742	varbit_ops	1562	t		64
+btree_gin	2742	numeric_ops	1700	t		68
+btree_gin	2742	macaddr8_ops	774	t		71
+btree_gin	2742	enum_ops	3500	t		75
+btree_gin	2742	uuid_ops	2950	t		78
+btree_gin	2742	name_ops	19	t		81
+btree_gin	2742	bool_ops	16	t		84
+btree_gin	2742	bpchar_ops	1042	t		87
+btree_gist	783	gist_oid_ops	26	t	gbtreekey8	21
+btree_gist	783	gist_int2_ops	21	t	gbtreekey4	27
+btree_gist	783	gist_int4_ops	23	t	gbtreekey8	33
+btree_gist	783	gist_int8_ops	20	t	gbtreekey16	39
+btree_gist	783	gist_float4_ops	700	t	gbtreekey8	45
+btree_gist	783	gist_float8_ops	701	t	gbtreekey16	51
+btree_gist	783	gist_timestamp_ops	1114	t	gbtreekey16	60
+btree_gist	783	gist_timestamptz_ops	1184	t	gbtreekey16	60
+btree_gist	783	gist_time_ops	1083	t	gbtreekey16	68
+btree_gist	783	gist_timetz_ops	1266	t	gbtreekey16	68
+btree_gist	783	gist_date_ops	1082	t	gbtreekey8	74
+btree_gist	783	gist_interval_ops	1186	t	gbtreekey32	81
+btree_gist	783	gist_cash_ops	790	t	gbtreekey16	87
+btree_gist	783	gist_macaddr_ops	829	t	gbtreekey16	92
+btree_gist	783	gist_text_ops	25	t	gbtreekey_var	98
+btree_gist	783	gist_bpchar_ops	1042	t	gbtreekey_var	98
+btree_gist	783	gist_bytea_ops	17	t	gbtreekey_var	102
+btree_gist	783	gist_numeric_ops	1700	t	gbtreekey_var	106
+btree_gist	783	gist_bit_ops	1560	t	gbtreekey_var	110
+btree_gist	783	gist_vbit_ops	1562	t	gbtreekey_var	110
+btree_gist	783	gist_inet_ops	869	t	gbtreekey16	114
+btree_gist	783	gist_cidr_ops	650	t	gbtreekey16	114
+btree_gist	783	gist_uuid_ops	2950	t	gbtreekey32	119
+btree_gist	783	gist_macaddr8_ops	774	t	gbtreekey16	124
+btree_gist	783	gist_enum_ops	3500	t	gbtreekey8	129
+btree_gist	783	gist_bool_ops	16	t	gbtreekey2	134
+citext	403	citext_ops	90100	t		15
+citext	405	citext_ops	90100	t		15
+citext	403	citext_pattern_ops	90100	f		46
+hstore	403	btree_hstore_ops	90102	t		44
+hstore	405	hash_hstore_ops	90102	t		45
+hstore	783	gist_hstore_ops	90102	t	ghstore	50
+hstore	2742	gin_hstore_ops	90102	t	text	53
+intarray	783	gist__int_ops	1007	t		36
+intarray	783	gist__intbig_ops	1007	f	intbig_gkey	41
+intarray	2742	gin__int_ops	1007	f	integer	43
+pg_trgm	783	gist_trgm_ops	25	f	gtrgm	17
+pg_trgm	2742	gin_trgm_ops	25	f	integer	20

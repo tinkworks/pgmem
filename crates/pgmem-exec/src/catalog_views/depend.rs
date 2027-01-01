@@ -3,7 +3,7 @@
 //!
 //! Dependencies are derived from the catalog the way Postgres 18 records them when the objects
 //! are created: references to pinned (builtin) objects are not recorded. pgmem models no toast
-//! tables, no internal RI triggers and no extension membership, so their rows are missing.
+//! tables and no internal RI triggers, so their rows are missing.
 
 use super::model::{
     ATTRDEF_CLASS_OID, CLASS_CLASS_OID, CONSTRAINT_CLASS_OID, INFORMATION_SCHEMA_NAMESPACE_OID, Model, NAMESPACE_CLASS_OID, PROC_CLASS_OID,
@@ -15,6 +15,7 @@ use crate::bind::{Binder, Ctx, FunctionItems, Level, Scope, ScopeCol, expr_key, 
 use crate::eval::EvalCtx;
 use crate::funcs::string::quote_ident;
 use crate::opclass::{OPCLASS_CLASS_OID, OPFAMILY_CLASS_OID};
+use crate::operators::{self, OPERATOR_CLASS_OID};
 use crate::plan::Row;
 use crate::rls::POLICY_CLASS_OID;
 use crate::rules::RETURN_RULE;
@@ -85,6 +86,7 @@ struct Refs {
     rels: Vec<Oid>,
     /// (relation, attnum) of the columns referenced.
     cols: Vec<(Oid, i32)>,
+    /// User functions, and the operators of extensions.
     funcs: Vec<Oid>,
     types: Vec<Oid>,
     /// User collations named by COLLATE or a `regcollation` constant.
@@ -1107,7 +1109,8 @@ impl Deps {
             }
         }
         for f in &refs.funcs {
-            push(&mut targets, (Addr(PROC_CLASS_OID, *f, 0), deptype));
+            let class = if operators::is_provided(*f) { OPERATOR_CLASS_OID } else { PROC_CLASS_OID };
+            push(&mut targets, (Addr(class, *f, 0), deptype));
         }
         for t in &refs.types {
             push(&mut targets, (Addr(TYPE_CLASS_OID, *t, 0), deptype));
@@ -1479,7 +1482,7 @@ fn routine_deps(m: &Model, d: &mut Deps) {
 }
 
 /// The objects that belong to an extension depend on it with deptype `e`: those `ALTER EXTENSION
-/// ... ADD` attached, and the types, functions, casts, operator classes and families pgmem provides for an installed
+/// ... ADD` attached, and the types, functions, casts, operators, operator classes and families pgmem provides for an installed
 /// extension.
 fn extension_deps(m: &Model, d: &mut Deps) {
     let catalog = m.catalog;
@@ -1508,6 +1511,17 @@ fn extension_deps(m: &Model, d: &mut Deps) {
         }
         let me = Addr(PROC_CLASS_OID, p.oid, 0);
         d.namespace(me, m.namespace(&e.schema));
+        d.add(me, Addr(EXTENSION_CLASS_OID, e.oid, 0), 'e');
+    }
+    for (e, o) in operators::installed(catalog) {
+        let me = Addr(OPERATOR_CLASS_OID, o.oid, 0);
+        d.namespace(me, m.namespace(&e.schema));
+        let mut types = Vec::new();
+        [o.left, o.right, o.result].into_iter().filter(|t| user_type(*t)).for_each(|t| push(&mut types, t));
+        types.into_iter().for_each(|t| d.add(me, Addr(TYPE_CLASS_OID, t, 0), 'n'));
+        for f in [Some(o.code), operators::own_estimator(o, o.restriction), operators::own_estimator(o, o.join)].into_iter().flatten() {
+            d.add(me, Addr(PROC_CLASS_OID, f, 0), 'n');
+        }
         d.add(me, Addr(EXTENSION_CLASS_OID, e.oid, 0), 'e');
     }
     for c in crate::opclass::classes(catalog) {
@@ -1934,9 +1948,8 @@ impl Walk<'_> {
         // PostgreSQL makes the types and functions of an extension with it.
         let extension = self.edges.of(a).find(|(to, d)| *d == 'e' && to.0 == EXTENSION_CLASS_OID && crate::extensions::is_provided(a.1));
         if let Some((to, _)) = extension {
-            // Its script makes the operator classes last.
-            let class = if a.0 == OPCLASS_CLASS_OID { 0 } else { a.0 };
-            return (Reverse(to.1), Reverse(0), class, a.2, Reverse(a.1));
+            let newest = u32::MAX - crate::extensions::creation_rank(a.1);
+            return (Reverse(to.1), Reverse(0), newest, a.2, Reverse(a.1));
         }
         let part_of = |(to, d): &(Addr, char)| to.0 == CLASS_CLASS_OID && (a.0 != TYPE_CLASS_OID || *d == 'i');
         match self.edges.of(a).filter(|_| made_up).find(part_of) {
@@ -2317,7 +2330,7 @@ fn proc_info(m: &Model, o: Oid) -> Option<ProcInfo> {
     })
 }
 
-pub(super) fn type_text(catalog: &Catalog, o: Oid, qualified: bool) -> String {
+pub(crate) fn type_text(catalog: &Catalog, o: Oid, qualified: bool) -> String {
     type_info(catalog, o).map_or_else(|| "???".to_owned(), |t| if qualified { t.full } else { t.short })
 }
 
@@ -2454,6 +2467,9 @@ fn describe_object(m: &Model, class: Oid, o: Oid, sub: i32) -> Option<String> {
             Some(format!("cast from {} to {}", type_text(catalog, s, false), type_text(catalog, t, false)))
         }
         COLLATION_CLASS_OID => crate::collation::display(catalog, o).map(|n| format!("collation {n}")),
+        OPERATOR_CLASS_OID => {
+            operators::by_oid(catalog, o).map(|o| format!("operator {}", crate::reg::operator_signature(catalog, o, false)))
+        }
         OPCLASS_CLASS_OID => {
             crate::opclass::class_named(catalog, o).map(|n| format!("operator class {} for access method {}", n.shown(), n.method))
         }
@@ -2497,6 +2513,7 @@ fn class_kind(class: Oid) -> Option<&'static str> {
         POLICY_CLASS_OID => "policy",
         CAST_CLASS_OID => "cast",
         COLLATION_CLASS_OID => "collation",
+        OPERATOR_CLASS_OID => "operator",
         OPCLASS_CLASS_OID => "operator class",
         OPFAMILY_CLASS_OID => "operator family",
         EVENT_TRIGGER_CLASS_OID => "event trigger",
@@ -2593,6 +2610,14 @@ fn identify(m: &Model, class: Oid, o: Oid, sub: i32) -> Option<Identity> {
             let (s, t) = cast_info(m, o)?;
             let (s, t) = (type_text(catalog, s, true), type_text(catalog, t, true));
             Some(ident("cast", None, None, format!("({s} AS {t})"), vec![s], vec![t]))
+        }
+        OPERATOR_CLASS_OID => {
+            let o = operators::by_oid(catalog, o)?;
+            let (schema, identity) = (operators::schema(catalog, o).to_owned(), crate::reg::operator_signature(catalog, o, true));
+            let names = vec![schema.clone(), o.name.to_owned()];
+            // The left operand that a prefix operator lacks is left out here.
+            let args = [o.left, o.right].into_iter().filter(|t| *t != 0).map(|t| type_text(catalog, t, true)).collect();
+            Some(ident("operator", Some(quote_ident(&schema)), None, identity, names, args))
         }
         OPCLASS_CLASS_OID => crate::opclass::class_named(catalog, o).map(|n| of_method("operator class", n)),
         OPFAMILY_CLASS_OID => crate::opclass::family_named(catalog, o).map(|n| of_method("operator family", n)),

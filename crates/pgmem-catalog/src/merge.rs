@@ -298,20 +298,34 @@ pub const EXTENSION_PROCS: &str = include_str!("pg_extension_procs.tsv");
 pub const EXTENSION_PROC_OID_BASE: Oid = 90_200;
 
 /// The operator classes of extensions, recorded from PostgreSQL 18 by `scripts/record-catalog.sh`: extension,
-/// access method OID, name, input type OID, whether it is the default, and the type of the stored keys if that
-/// is another one. The family of each has the same name.
+/// access method OID, name, input type OID, whether it is the default, the type of the stored keys if that
+/// is another one, and how many functions of [`EXTENSION_PROCS`] the extension creates before it. The family of each has the same name.
 pub const EXTENSION_OPCLASSES: &str = include_str!("pg_extension_opclasses.tsv");
 
 /// The OID of the first class in [`EXTENSION_OPCLASSES`]; each row has the next one.
-pub const EXTENSION_OPCLASS_OID_BASE: Oid = 90_500;
+pub const EXTENSION_OPCLASS_OID_BASE: Oid = 90_700;
 
 /// The OID of the family of the first class in [`EXTENSION_OPCLASSES`].
-pub const EXTENSION_OPFAMILY_OID_BASE: Oid = 90_600;
+pub const EXTENSION_OPFAMILY_OID_BASE: Oid = 90_800;
+
+/// The operators of extensions, recorded from PostgreSQL 18 by `scripts/record-catalog.sh`: extension, name,
+/// operand type OIDs (the left one empty for a prefix operator), function, result type OID, `m` and `h` if it can
+/// merge and hash, the names of its commutator and negator, its restriction and join estimators, and how many
+/// functions of [`EXTENSION_PROCS`] the extension creates before it.
+pub const EXTENSION_OPERATORS: &str = include_str!("pg_extension_operators.tsv");
+
+/// The OID of the first operator in [`EXTENSION_OPERATORS`]; each row has the next one.
+pub const EXTENSION_OPERATOR_OID_BASE: Oid = 90_900;
 
 /// The OIDs of the operator classes extension `ext` provides.
 fn extension_opclasses(ext: &str) -> impl Iterator<Item = Oid> {
+    oids_of(ext, EXTENSION_OPCLASSES, EXTENSION_OPCLASS_OID_BASE)
+}
+
+/// The OIDs, from `base`, of the lines of `recorded` that start with `ext`.
+fn oids_of(ext: &str, recorded: &'static str, base: Oid) -> impl Iterator<Item = Oid> {
     let of_ext = move |l: &str| l.split_once('\t').is_some_and(|(e, _)| e == ext);
-    EXTENSION_OPCLASSES.lines().zip(EXTENSION_OPCLASS_OID_BASE..).filter(move |(l, _)| of_ext(l)).map(|(_, oid)| oid)
+    recorded.lines().zip(base..).filter(move |(l, _)| of_ext(l)).map(|(_, oid)| oid)
 }
 
 /// The types extensions provide, as (extension, `pg_type.typname`); their array types are
@@ -823,6 +837,8 @@ impl Gone {
                 g.variants.extend(extension_type_refs(&b.name));
                 // Indexes have the OIDs of their classes.
                 g.oids.extend(extension_opclasses(&b.name));
+                // Rules, policies and triggers have those of their operators.
+                g.oids.extend(oids_of(&b.name, EXTENSION_OPERATORS, EXTENSION_OPERATOR_OID_BASE));
             }
         }
         g
@@ -1974,6 +1990,41 @@ mod tests {
             });
             assert_eq!(rebase(&dropped, &base, &other).is_some(), merges, "{oid}");
             assert_eq!(rebase(&other, &base, &dropped).is_some(), merges, "{oid}");
+        }
+    }
+
+    #[test]
+    fn an_extension_goes_only_without_new_rules_that_use_its_operators() {
+        let base = changed(&Catalog::new(), |c| {
+            add_table(c, "public", "t");
+            let (oid, name, schema) = (c.alloc_oid(), "pg_trgm".to_owned(), "public".to_owned());
+            c.put_extension(super::super::ExtensionDef { oid, name, schema, version: "1.6".into(), requires: Vec::new() });
+        });
+        let dropped = changed(&base, |c| {
+            c.drop_extension("pg_trgm");
+        });
+        let operators = (super::EXTENSION_OPERATOR_OID_BASE..).zip(super::EXTENSION_OPERATORS.lines());
+        let of = |ext: &str| operators.clone().find(|(_, l)| l.starts_with(ext)).expect("an operator").0;
+        for (operator, merges) in [(of("pg_trgm"), false), (of("hstore"), true)] {
+            let other = changed(&base, |c| {
+                let (oid, table) = (c.alloc_oid(), c.table("public", "t").expect("the table").oid);
+                let pins = pgmem_types::context::Pins { relations: Vec::new(), functions: vec![(Vec::new(), operator)], casts: None };
+                c.put_rule(crate::RuleDef {
+                    oid,
+                    name: "r".into(),
+                    table,
+                    event: pgmem_ir::RuleEvent::Insert,
+                    instead: true,
+                    enabled: 'O',
+                    condition: None,
+                    actions: Vec::new(),
+                    constants: Vec::new(),
+                    search_path: Vec::new(),
+                    pins: std::sync::Arc::new(pins),
+                });
+            });
+            assert_eq!(rebase(&dropped, &base, &other).is_some(), merges, "{operator}");
+            assert_eq!(rebase(&other, &base, &dropped).is_some(), merges, "{operator}");
         }
     }
 

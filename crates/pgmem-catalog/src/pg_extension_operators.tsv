@@ -1,0 +1,81 @@
+btree_gist	<->	790	790	cash_dist	790		<->				1
+btree_gist	<->	1082	1082	date_dist	23		<->				2
+btree_gist	<->	700	700	float4_dist	700		<->				3
+btree_gist	<->	701	701	float8_dist	701		<->				4
+btree_gist	<->	21	21	int2_dist	21		<->				5
+btree_gist	<->	23	23	int4_dist	23		<->				6
+btree_gist	<->	20	20	int8_dist	20		<->				7
+btree_gist	<->	1186	1186	interval_dist	1186		<->				8
+btree_gist	<->	26	26	oid_dist	26		<->				9
+btree_gist	<->	1083	1083	time_dist	1186		<->				10
+btree_gist	<->	1114	1114	ts_dist	1186		<->				11
+btree_gist	<->	1184	1184	tstz_dist	1186		<->				12
+citext	<>	90100	90100	citext_ne	16		<>	=	neqsel	neqjoinsel	13
+citext	=	90100	90100	citext_eq	16	mh	=	<>	eqsel	eqjoinsel	13
+citext	>	90100	90100	citext_gt	16		<	<=	scalargtsel	scalargtjoinsel	13
+citext	>=	90100	90100	citext_ge	16		<=	<	scalargesel	scalargejoinsel	13
+citext	<	90100	90100	citext_lt	16		>	>=	scalarltsel	scalarltjoinsel	13
+citext	<=	90100	90100	citext_le	16		>=	>	scalarlesel	scalarlejoinsel	13
+citext	!~	90100	90100	texticregexne	16			~	icregexnesel	icregexnejoinsel	23
+citext	~	90100	90100	texticregexeq	16			!~	icregexeqsel	icregexeqjoinsel	23
+citext	!~*	90100	90100	texticregexne	16			~*	icregexnesel	icregexnejoinsel	23
+citext	~*	90100	90100	texticregexeq	16			!~*	icregexeqsel	icregexeqjoinsel	23
+citext	!~~	90100	90100	texticnlike	16			~~	icnlikesel	icnlikejoinsel	23
+citext	~~	90100	90100	texticlike	16			!~~	iclikesel	iclikejoinsel	23
+citext	!~~*	90100	90100	texticnlike	16			~~*	icnlikesel	icnlikejoinsel	23
+citext	~~*	90100	90100	texticlike	16			!~~*	iclikesel	iclikejoinsel	23
+citext	!~	90100	25	texticregexne	16			~	icregexnesel	icregexnejoinsel	27
+citext	~	90100	25	texticregexeq	16			!~	icregexeqsel	icregexeqjoinsel	27
+citext	!~*	90100	25	texticregexne	16			~*	icregexnesel	icregexnejoinsel	27
+citext	~*	90100	25	texticregexeq	16			!~*	icregexeqsel	icregexeqjoinsel	27
+citext	!~~	90100	25	texticnlike	16			~~	icnlikesel	icnlikejoinsel	27
+citext	~~	90100	25	texticlike	16			!~~	iclikesel	iclikejoinsel	27
+citext	!~~*	90100	25	texticnlike	16			~~*	icnlikesel	icnlikejoinsel	27
+citext	~~*	90100	25	texticlike	16			!~~*	iclikesel	iclikejoinsel	27
+citext	~>~	90100	90100	citext_pattern_gt	16		~<~	~<=~	scalargtsel	scalargtjoinsel	45
+citext	~>=~	90100	90100	citext_pattern_ge	16		~<=~	~<~	scalargtsel	scalargtjoinsel	45
+citext	~<~	90100	90100	citext_pattern_lt	16		~>~	~>=~	scalarltsel	scalarltjoinsel	45
+citext	~<=~	90100	90100	citext_pattern_le	16		~>=~	~>~	scalarltsel	scalarltjoinsel	45
+earthdistance	<@>	600	600	geo_distance	701		<@>				4
+hstore	->	90102	25	fetchval	25						6
+hstore	->	90102	1009	slice_array	1009						7
+hstore	?	90102	25	exist	16				matchingsel	matchingjoinsel	10
+hstore	?|	90102	1009	exists_any	16				matchingsel	matchingjoinsel	11
+hstore	?&	90102	1009	exists_all	16				matchingsel	matchingjoinsel	12
+hstore	-	90102	25	delete	90102						17
+hstore	-	90102	1009	delete	90102						17
+hstore	-	90102	90102	delete	90102						17
+hstore	||	90102	90102	hs_concat	90102						18
+hstore	<@	90102	90102	hs_contained	16		@>		matchingsel	matchingjoinsel	20
+hstore	@>	90102	90102	hs_contains	16		<@		matchingsel	matchingjoinsel	20
+hstore	%%		90102	hstore_to_array	1009						30
+hstore	%#		90102	hstore_to_matrix	1009						31
+hstore	#=	2283	90102	populate_record	2283						37
+hstore	<>	90102	90102	hstore_ne	16		<>	=	neqsel	neqjoinsel	44
+hstore	=	90102	90102	hstore_eq	16	mh	=	<>	eqsel	eqjoinsel	44
+hstore	#>#	90102	90102	hstore_gt	16		#<#	#<=#	scalargtsel	scalargtjoinsel	44
+hstore	#>=#	90102	90102	hstore_ge	16		#<=#	#<#	scalargesel	scalargejoinsel	44
+hstore	#<#	90102	90102	hstore_lt	16		#>#	#>=#	scalarltsel	scalarltjoinsel	44
+hstore	#<=#	90102	90102	hstore_le	16		#>=#	#>#	scalarlesel	scalarlejoinsel	44
+intarray	&&	1007	1007	_int_overlap	16		&&		_int_overlap_sel	_int_overlap_joinsel	14
+intarray	<@	1007	1007	_int_contained	16		@>		_int_contained_sel	_int_contained_joinsel	14
+intarray	@>	1007	1007	_int_contains	16		<@		_int_contains_sel	_int_contains_joinsel	14
+intarray	#		1007	icount	23						16
+intarray	#	1007	23	idx	23						22
+intarray	+	1007	23	intarray_push_elem	1007						25
+intarray	+	1007	1007	intarray_push_array	1007		+				26
+intarray	-	1007	23	intarray_del_elem	1007						27
+intarray	|	1007	23	intset_union_elem	1007						28
+intarray	|	1007	1007	_int_union	1007		|				28
+intarray	-	1007	1007	intset_subtract	1007						29
+intarray	&	1007	1007	_int_inter	1007		&				29
+pg_trgm	%	25	25	similarity_op	16		%		matchingsel	matchingjoinsel	5
+pg_trgm	%>	25	25	word_similarity_commutator_op	16		<%		matchingsel	matchingjoinsel	8
+pg_trgm	<%	25	25	word_similarity_op	16		%>		matchingsel	matchingjoinsel	8
+pg_trgm	<->	25	25	similarity_dist	700		<->				9
+pg_trgm	<->>	25	25	word_similarity_dist_commutator_op	700		<<->				11
+pg_trgm	<<->	25	25	word_similarity_dist_op	700		<->>				11
+pg_trgm	%>>	25	25	strict_word_similarity_commutator_op	16		<<%		matchingsel	matchingjoinsel	24
+pg_trgm	<<%	25	25	strict_word_similarity_op	16		%>>		matchingsel	matchingjoinsel	24
+pg_trgm	<->>>	25	25	strict_word_similarity_dist_commutator_op	700		<<<->				26
+pg_trgm	<<<->	25	25	strict_word_similarity_dist_op	700		<->>>				26

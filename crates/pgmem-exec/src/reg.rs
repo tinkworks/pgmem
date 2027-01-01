@@ -2,11 +2,12 @@
 //! `regtypein`, ... and their output functions).
 
 use crate::funcs::string::quote_ident;
+use crate::operators::{self, Operator};
 use pgmem_catalog::{Catalog, PG_CATALOG, PG_CATALOG_NAMESPACE_OID, PUBLIC_NAMESPACE_OID, PathEntry};
 use pgmem_types::context::{RegCatalog, RegNames};
 use pgmem_types::{RegKind, SqlError, SqlResult, Type, Value, code, text};
 use std::any::Any;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Namespaces pgmem knows, with Postgres' fixed OIDs (information_schema's varies per
 /// cluster; any stable value will do).
@@ -20,34 +21,9 @@ const NAMESPACES: &[(&str, u32)] = &[
 /// The session user's OID (the bootstrap superuser).
 const BOOTSTRAP_ROLE_OID: u32 = 10;
 
-/// A row of `pg_operator`. pgmem has no user-defined operators.
-struct Operator {
-    oid: u32,
-    name: &'static str,
-    /// The operand types; 0 for the missing left one of a prefix operator.
-    left: u32,
-    right: u32,
-    /// `oprcode`.
-    function: &'static str,
-}
-
-/// The built-in operators (recorded from PostgreSQL 18).
-fn operators() -> &'static [Operator] {
-    static ROWS: OnceLock<Vec<Operator>> = OnceLock::new();
-    ROWS.get_or_init(|| {
-        let row = |l: &'static str| {
-            let mut f = l.split('\t');
-            let mut next = || f.next().unwrap_or_default();
-            let (oid, name, left, right, function) = (next(), next(), next(), next(), next());
-            let number = |s: &str| s.parse().unwrap_or(0);
-            Operator { oid: number(oid), name, left: number(left), right: number(right), function }
-        };
-        include_str!("catalog_views/pg_operator.tsv").lines().map(row).collect()
-    })
-}
-
+/// The built-in operators called `name`.
 fn operators_named(name: &str) -> impl Iterator<Item = &'static Operator> {
-    operators().iter().filter(move |o| o.name == name)
+    operators::builtin().iter().filter(move |o| o.name == name)
 }
 
 /// The operand types of the built-in operators `name` (left 0: a prefix operator).
@@ -116,11 +92,18 @@ pub(crate) fn written_type(text: &str) -> Option<Type> {
 
 /// The binary operator that runs `function`.
 pub(crate) fn operator_calling(function: &str) -> Option<&'static str> {
-    operators().iter().find(|o| o.function == function && o.left != 0).map(|o| o.name)
+    operators::builtin().iter().find(|o| o.function == function && o.left != 0).map(|o| o.name)
 }
 
-fn operator_by_oid(oid: u32) -> Option<&'static Operator> {
-    operators().iter().find(|o| o.oid == oid)
+/// `format_operator`: `name(left,right)`, with the schema unless the operator is visible or if `qualified`, as
+/// its types then are.
+pub(crate) fn operator_signature(catalog: &Catalog, o: &Operator, qualified: bool) -> String {
+    let ty = |t: u32| if t == 0 { "NONE".to_owned() } else { crate::catalog_views::type_text(catalog, t, qualified) };
+    let signature = format!("{}({},{})", o.name, ty(o.left), ty(o.right));
+    if !qualified && operators::visible(catalog, o) {
+        return signature;
+    }
+    format!("{}.{signature}", quote_ident(operators::schema(catalog, o)))
 }
 
 /// (OID, name) of the built-in text search configurations or dictionaries (recorded from
@@ -291,14 +274,11 @@ pub fn reg_name(kind: RegKind, oid: u32, catalog: &Catalog, user: &str) -> Strin
         RegKind::Role => role_name(catalog, oid, user),
         RegKind::Proc => proc_name(catalog, oid),
         RegKind::Procedure => procedure_name(catalog, oid),
-        RegKind::Oper => operator_by_oid(oid)
-            .map(|o| if operators_named(o.name).count() == 1 { o.name.to_owned() } else { format!("pg_catalog.{}", o.name) }),
-        RegKind::Operator => operator_by_oid(oid).map(|o| {
-            let ty = |t: u32| {
-                if t == 0 { "NONE".to_owned() } else { crate::funcs::catalog::format_type(t, -1, catalog).unwrap_or_else(|| t.to_string()) }
-            };
-            format!("{}({},{})", o.name, ty(o.left), ty(o.right))
+        RegKind::Oper => operators::by_oid(catalog, oid).map(|o| match operators::named(catalog, None, o.name).collect::<Vec<_>>()[..] {
+            [only] if only.oid == oid => o.name.to_owned(),
+            _ => format!("{}.{}", quote_ident(operators::schema(catalog, o)), o.name),
         }),
+        RegKind::Operator => operators::by_oid(catalog, oid).map(|o| operator_signature(catalog, o, false)),
         RegKind::Collation => crate::collation::display(catalog, oid),
         RegKind::Config | RegKind::Dictionary => ts_objects(kind).find(|(o, _)| *o == oid).map(|(_, n)| quote_ident(n)),
     };
@@ -528,11 +508,17 @@ fn no_operator(s: &str) -> SqlError {
     SqlError::new(code::UNDEFINED_FUNCTION, format!("operator does not exist: {s}"))
 }
 
+/// The schema, if any, and name of an operator's written name.
+fn operator_name(parts: Vec<String>) -> SqlResult<(Option<String>, String)> {
+    let mut parts = schema_and_name(parts)?;
+    let name = parts.pop().unwrap_or_default();
+    Ok((parts.pop(), name))
+}
+
 /// `regoperin`: an operator name that must find exactly one operator.
 fn lookup_oper(s: &str, catalog: &Catalog) -> SqlResult<Value> {
-    let parts = parse_qualified(s)?;
-    let name = parts.last().map_or("", String::as_str);
-    let mut found = names_builtin(parts.clone())?.then(|| operators_named(name)).into_iter().flatten();
+    let (schema, name) = operator_name(parse_qualified(s)?)?;
+    let mut found = operators::named(catalog, schema.as_deref(), &name);
     let Some(op) = found.next() else { return Err(no_operator(s)) };
     if found.next().is_some() {
         return Err(SqlError::new(code::AMBIGUOUS_FUNCTION, format!("more than one operator named {s}")));
@@ -551,11 +537,9 @@ fn lookup_operator(s: &str, catalog: &Catalog) -> SqlResult<Value> {
         [l, r] => (*l, *r),
         _ => return Err(SqlError::new("54023", "too many arguments").with_hint("Provide two argument types for operator.")),
     };
-    let name = parts.last().map_or("", String::as_str);
-    let op = names_builtin(parts.clone())?
-        .then(|| operators_named(name).find(|o| o.left == left && o.right == right))
-        .flatten()
-        .ok_or_else(|| no_operator(s))?;
+    let (schema, name) = operator_name(parts)?;
+    let op =
+        operators::named(catalog, schema.as_deref(), &name).find(|o| o.left == left && o.right == right).ok_or_else(|| no_operator(s))?;
     Ok(Value::Reg(RegKind::Operator, op.oid, reg_name(RegKind::Operator, op.oid, catalog, "")))
 }
 

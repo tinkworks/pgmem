@@ -24,6 +24,8 @@ pub struct Opclass {
     pub key_type: u32,
     /// The extension that provides it.
     pub extension: Option<&'static str>,
+    /// How many of the functions in `extension_procs` its extension creates before it.
+    pub after: u32,
 }
 
 /// A row of `pg_opfamily`.
@@ -49,6 +51,7 @@ fn builtin() -> &'static [Opclass] {
                 family: f.next()?.parse().ok()?,
                 key_type: f.next().and_then(|t| t.parse().ok()).unwrap_or(0),
                 extension: None,
+                after: 0,
             })
         };
         include_str!("catalog_views/pg_opclass.tsv").lines().filter_map(row).collect()
@@ -70,6 +73,7 @@ fn provided() -> &'static [Opclass] {
                 intype: f.next()?.parse().ok()?,
                 default: f.next()? == "t",
                 key_type: f.next().and_then(crate::reg::written_type).map_or(0, |t| t.oid()),
+                after: f.next()?.parse().ok()?,
             })
         };
         (0..).zip(EXTENSION_OPCLASSES.lines()).filter_map(row).collect()
@@ -103,9 +107,14 @@ fn by_oid(oid: u32) -> Option<&'static Opclass> {
     builtin().iter().chain(provided()).find(|o| o.oid == oid)
 }
 
+/// The class an extension provides that has the OID `oid`, or whose family has it.
+pub fn provided_as(oid: u32) -> Option<&'static Opclass> {
+    provided().iter().find(|c| c.oid == oid || c.family == oid)
+}
+
 /// Whether `oid` is that of a class or family an extension provides.
 pub fn is_provided(oid: u32) -> bool {
-    provided().iter().any(|c| c.oid == oid || c.family == oid)
+    provided_as(oid).is_some()
 }
 
 /// The operator family of an operator class.

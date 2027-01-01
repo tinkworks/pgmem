@@ -50,6 +50,7 @@ mod keyscan;
 pub mod lock_levels;
 mod object_locks;
 pub mod opclass;
+pub mod operators;
 mod ownership;
 pub mod partition;
 mod partition_fk;
