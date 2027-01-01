@@ -551,11 +551,18 @@ impl<'a> Multi<'a> {
             && self.fold.time_type(items)? == Some(Type::Timestamp))
     }
 
-    /// Whether hash key `i`, a timestamp, is compared with a date (`with`: the value, or the
-    /// elements of an array, which are timestamps when one is): that `=` is in the btree
-    /// operator family only, so it prunes no hash level.
+    /// Whether hash key `i`, a date, is compared with a timestamp, or a timestamp with a date
+    /// (`with`: the value, or the elements of an array, which are timestamps when one is): that
+    /// `=` is in the btree operator family only, so it prunes no hash level.
     fn no_hash_operator(&self, i: usize, with: &[Expr]) -> SqlResult<bool> {
-        if !matches!(self.info, Info::Hash(_)) || self.keys[i].ty.base() != Type::Timestamp {
+        let key = self.keys[i].ty.base();
+        if matches!(self.info, Info::Hash(_))
+            && key == Type::Date
+            && let [one] = with
+        {
+            return Ok(matches!(self.fold.scalar(one)?, Some(Value::Timestamp(_))));
+        }
+        if !matches!(self.info, Info::Hash(_)) || key != Type::Timestamp {
             return Ok(false);
         }
         let mut dates = self.fold.time_type(with)? == Some(Type::Date);

@@ -1,0 +1,599 @@
+# EXPLAIN (COSTS OFF) of partitions PostgreSQL leaves out when the plan starts: by now() and other stable
+# expressions, and by comparisons that depend on the time zone (#142). The bounds are far from any clock.
+
+statement ok
+CREATE TABLE ev (at timestamptz, v int) PARTITION BY RANGE (at)
+
+statement ok
+CREATE TABLE ev1 PARTITION OF ev FOR VALUES FROM ('2000-01-01') TO ('2001-01-01')
+
+statement ok
+CREATE TABLE ev2 PARTITION OF ev FOR VALUES FROM ('2001-01-01') TO ('2002-01-01')
+
+statement ok
+CREATE TABLE ev3 PARTITION OF ev FOR VALUES FROM ('2002-01-01') TO ('2999-01-01')
+
+statement ok
+CREATE TABLE ts (at timestamp, v int) PARTITION BY RANGE (at)
+
+statement ok
+CREATE TABLE ts1 PARTITION OF ts FOR VALUES FROM ('2000-01-01') TO ('2001-01-01')
+
+statement ok
+CREATE TABLE ts2 PARTITION OF ts FOR VALUES FROM ('2001-01-01') TO ('2999-01-01')
+
+statement ok
+CREATE TABLE tsd PARTITION OF ts DEFAULT
+
+statement ok
+CREATE TABLE dt (d date, v int) PARTITION BY RANGE (d)
+
+statement ok
+CREATE TABLE dt1 PARTITION OF dt FOR VALUES FROM ('2000-01-01') TO ('2001-01-01')
+
+statement ok
+CREATE TABLE dt2 PARTITION OF dt FOR VALUES FROM ('2001-01-01') TO ('2999-01-01')
+
+statement ok
+CREATE TABLE dl (d date, v int) PARTITION BY LIST (d)
+
+statement ok
+CREATE TABLE dl1 PARTITION OF dl FOR VALUES IN ('2000-01-01')
+
+statement ok
+CREATE TABLE dl2 PARTITION OF dl FOR VALUES IN ('2001-01-01', NULL)
+
+statement ok
+CREATE TABLE dl3 PARTITION OF dl DEFAULT
+
+statement ok
+CREATE TABLE dh (d date, v int) PARTITION BY HASH (d)
+
+statement ok
+CREATE TABLE dh1 PARTITION OF dh FOR VALUES WITH (MODULUS 2, REMAINDER 0)
+
+statement ok
+CREATE TABLE dh2 PARTITION OF dh FOR VALUES WITH (MODULUS 2, REMAINDER 1)
+
+statement ok
+CREATE TABLE nest (at timestamptz, v int) PARTITION BY LIST (v)
+
+statement ok
+CREATE TABLE nest1 PARTITION OF nest FOR VALUES IN (1) PARTITION BY RANGE (at)
+
+statement ok
+CREATE TABLE nest1a PARTITION OF nest1 FOR VALUES FROM ('2000-01-01') TO ('2001-01-01')
+
+statement ok
+CREATE TABLE nest1b PARTITION OF nest1 FOR VALUES FROM ('2001-01-01') TO ('2999-01-01')
+
+statement ok
+CREATE TABLE nest2 PARTITION OF nest DEFAULT
+
+statement ok
+CREATE TABLE plain (at timestamptz, v int)
+
+statement ok
+SET timezone = 'America/Chicago'
+
+# now() and the like have a value when the plan starts
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ev WHERE at > now()
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 2
+  ->  Seq Scan on ev3 ev_1
+        Filter: (at > now())
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ev WHERE at >= now() - interval '1 day'
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 2
+  ->  Seq Scan on ev3 ev_1
+        Filter: (at >= (now() - '1 day'::interval))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ev WHERE now() < at
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 2
+  ->  Seq Scan on ev3 ev_1
+        Filter: (now() < at)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ev WHERE at >= CURRENT_DATE - 7 AND at < CURRENT_DATE + 1
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 2
+  ->  Seq Scan on ev3 ev_1
+        Filter: ((at >= (CURRENT_DATE - 7)) AND (at < (CURRENT_DATE + 1)))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ev WHERE at BETWEEN CURRENT_TIMESTAMP - interval '1 hour' AND statement_timestamp()
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 2
+  ->  Seq Scan on ev3 ev_1
+        Filter: ((at <= statement_timestamp()) AND (at >= (CURRENT_TIMESTAMP - '01:00:00'::interval)))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ev WHERE at > LOCALTIMESTAMP OR at < '2000-05-05'
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 1
+  ->  Seq Scan on ev1 ev_1
+        Filter: ((at > LOCALTIMESTAMP) OR (at < '2000-05-05 00:00:00-05'::timestamp with time zone))
+  ->  Seq Scan on ev3 ev_2
+        Filter: ((at > LOCALTIMESTAMP) OR (at < '2000-05-05 00:00:00-05'::timestamp with time zone))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ev WHERE at >= date_trunc('month', now()) - interval '1 month'
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 2
+  ->  Seq Scan on ev3 ev_1
+        Filter: (at >= (date_trunc('month'::text, now()) - '1 mon'::interval))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ev WHERE at > (now() AT TIME ZONE 'utc')
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 2
+  ->  Seq Scan on ev3 ev_1
+        Filter: (at > (now() AT TIME ZONE 'utc'::text))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ev WHERE at > now() + interval '5000 years'
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 3
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ev WHERE at > now() AND v = 1
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 2
+  ->  Seq Scan on ev3 ev_1
+        Filter: ((v = 1) AND (at > now()))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ts WHERE at >= now()
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 1
+  ->  Seq Scan on ts2 ts_1
+        Filter: (at >= now())
+  ->  Seq Scan on tsd ts_2
+        Filter: (at >= now())
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ts WHERE at > now()::timestamp
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 1
+  ->  Seq Scan on ts2 ts_1
+        Filter: (at > (now())::timestamp without time zone)
+  ->  Seq Scan on tsd ts_2
+        Filter: (at > (now())::timestamp without time zone)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ts WHERE at < CURRENT_DATE
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on ts1 ts_1
+        Filter: (at < CURRENT_DATE)
+  ->  Seq Scan on ts2 ts_2
+        Filter: (at < CURRENT_DATE)
+  ->  Seq Scan on tsd ts_3
+        Filter: (at < CURRENT_DATE)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM dt WHERE d >= CURRENT_DATE - 30
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 1
+  ->  Seq Scan on dt2 dt_1
+        Filter: (d >= (CURRENT_DATE - 30))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM dt WHERE d > now()
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 1
+  ->  Seq Scan on dt2 dt_1
+        Filter: (d > now())
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM dt WHERE d::date = (now() - interval '3 days')::date
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 1
+  ->  Seq Scan on dt2 dt_1
+        Filter: (d = ((now() - '3 days'::interval))::date)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM nest WHERE v = 1 AND at > now()
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 1
+  ->  Seq Scan on nest1b nest_1
+        Filter: ((v = 1) AND (at > now()))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM nest WHERE at > now()
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 1
+  ->  Seq Scan on nest1b nest_1
+        Filter: (at > now())
+  ->  Seq Scan on nest2 nest_2
+        Filter: (at > now())
+
+# A list of one is an =, and a condition on an expression of the key leaves every partition
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ev WHERE at IN (now())
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 2
+  ->  Seq Scan on ev3 ev_1
+        Filter: (at = now())
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ev WHERE at IN (date '2001-05-05')
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 2
+  ->  Seq Scan on ev2 ev_1
+        Filter: (at = '2001-05-05'::date)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ev WHERE at NOT IN (now() - interval '1 day') AND now() IN (at)
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 2
+  ->  Seq Scan on ev3 ev_1
+        Filter: ((now() = at) AND (at <> (now() - '1 day'::interval)))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ev WHERE at IN (now()) OR at < '2000-05-05'
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 1
+  ->  Seq Scan on ev1 ev_1
+        Filter: ((at = now()) OR (at < '2000-05-05 00:00:00-05'::timestamp with time zone))
+  ->  Seq Scan on ev3 ev_2
+        Filter: ((at = now()) OR (at < '2000-05-05 00:00:00-05'::timestamp with time zone))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM dl WHERE d NOT IN (CURRENT_DATE)
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on dl1 dl_1
+        Filter: (d <> CURRENT_DATE)
+  ->  Seq Scan on dl2 dl_2
+        Filter: (d <> CURRENT_DATE)
+  ->  Seq Scan on dl3 dl_3
+        Filter: (d <> CURRENT_DATE)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM dl WHERE d IN (CURRENT_DATE)
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 2
+  ->  Seq Scan on dl3 dl_1
+        Filter: (d = CURRENT_DATE)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM nest WHERE v IN (1) AND at IN (now())
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 1
+  ->  Seq Scan on nest1b nest_1
+        Filter: ((v = 1) AND (at = now()))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ev WHERE at::date = CURRENT_DATE
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on ev1 ev_1
+        Filter: ((at)::date = CURRENT_DATE)
+  ->  Seq Scan on ev2 ev_2
+        Filter: ((at)::date = CURRENT_DATE)
+  ->  Seq Scan on ev3 ev_3
+        Filter: ((at)::date = CURRENT_DATE)
+
+# They prove no contradiction
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ev WHERE at > now() AND at <= now()
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 2
+  ->  Seq Scan on ev3 ev_1
+        Filter: ((at > now()) AND (at <= now()))
+
+# A comparison that depends on the time zone waits for the start too
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ev WHERE at >= '2001-05-05'::date
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 1
+  ->  Seq Scan on ev2 ev_1
+        Filter: (at >= '2001-05-05'::date)
+  ->  Seq Scan on ev3 ev_2
+        Filter: (at >= '2001-05-05'::date)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ev WHERE at < '2001-01-01'::timestamp
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 1
+  ->  Seq Scan on ev1 ev_1
+        Filter: (at < '2001-01-01 00:00:00'::timestamp without time zone)
+  ->  Seq Scan on ev2 ev_2
+        Filter: (at < '2001-01-01 00:00:00'::timestamp without time zone)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ts WHERE at >= '2001-05-05'::timestamptz
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 1
+  ->  Seq Scan on ts2 ts_1
+        Filter: (at >= '2001-05-05 00:00:00-05'::timestamp with time zone)
+  ->  Seq Scan on tsd ts_2
+        Filter: (at >= '2001-05-05 00:00:00-05'::timestamp with time zone)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM dt WHERE d >= '2001-01-01 01:00+00'::timestamptz
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on dt1 dt_1
+        Filter: (d >= '2000-12-31 19:00:00-06'::timestamp with time zone)
+  ->  Seq Scan on dt2 dt_2
+        Filter: (d >= '2000-12-31 19:00:00-06'::timestamp with time zone)
+
+# A date key and a timestamp do not
+query
+EXPLAIN (COSTS OFF) SELECT * FROM dt WHERE d >= '2001-05-05 01:00'::timestamp
+----
+QUERY PLAN:text
+Seq Scan on dt2 dt
+  Filter: (d >= '2001-05-05 01:00:00'::timestamp without time zone)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM dt WHERE d < '2001-01-01 00:00:01'::timestamp
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on dt1 dt_1
+        Filter: (d < '2001-01-01 00:00:01'::timestamp without time zone)
+  ->  Seq Scan on dt2 dt_2
+        Filter: (d < '2001-01-01 00:00:01'::timestamp without time zone)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM dl WHERE d = '2001-01-01'::timestamp
+----
+QUERY PLAN:text
+Seq Scan on dl2 dl
+  Filter: (d = '2001-01-01 00:00:00'::timestamp without time zone)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM dl WHERE d = '2001-01-01 12:00'::timestamp
+----
+QUERY PLAN:text
+Seq Scan on dl3 dl
+  Filter: (d = '2001-01-01 12:00:00'::timestamp without time zone)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM dl WHERE d < '2000-01-01 12:00'::timestamp
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on dl1 dl_1
+        Filter: (d < '2000-01-01 12:00:00'::timestamp without time zone)
+  ->  Seq Scan on dl3 dl_2
+        Filter: (d < '2000-01-01 12:00:00'::timestamp without time zone)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM dh WHERE d = '2001-01-01'::timestamp
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on dh1 dh_1
+        Filter: (d = '2001-01-01 00:00:00'::timestamp without time zone)
+  ->  Seq Scan on dh2 dh_2
+        Filter: (d = '2001-01-01 00:00:00'::timestamp without time zone)
+
+# Conditions without a value at the start, or on no key, leave every partition
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ev WHERE at > now() OR v = 1
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on ev1 ev_1
+        Filter: ((at > now()) OR (v = 1))
+  ->  Seq Scan on ev2 ev_2
+        Filter: ((at > now()) OR (v = 1))
+  ->  Seq Scan on ev3 ev_3
+        Filter: ((at > now()) OR (v = 1))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ev WHERE at > now() AND at IS NOT NULL
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 2
+  ->  Seq Scan on ev3 ev_1
+        Filter: ((at IS NOT NULL) AND (at > now()))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM plain WHERE at > now() - interval '1 day'
+----
+QUERY PLAN:text
+Seq Scan on plain
+  Filter: (at > (now() - '1 day'::interval))
+
+# Above the scan
+query
+EXPLAIN (COSTS OFF) SELECT count(*) FROM ev WHERE at > now()
+----
+QUERY PLAN:text
+Aggregate
+  ->  Append
+        Subplans Removed: 2
+        ->  Seq Scan on ev3 ev_1
+              Filter: (at > now())
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ev WHERE at > now() ORDER BY v DESC LIMIT 3
+----
+QUERY PLAN:text
+Limit
+  ->  Sort
+        Sort Key: ev.v DESC
+        ->  Append
+              Subplans Removed: 2
+              ->  Seq Scan on ev3 ev_1
+                    Filter: (at > now())
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ts WHERE at = now() ORDER BY at, v
+----
+QUERY PLAN:text
+Sort
+  Sort Key: ts.v
+  ->  Append
+        Subplans Removed: 2
+        ->  Seq Scan on ts2 ts_1
+              Filter: (at = now())
+
+query
+EXPLAIN (COSTS OFF) DELETE FROM ts WHERE at > now()
+----
+QUERY PLAN:text
+Delete on ts
+  Delete on ts2 ts_1
+  Delete on tsd ts_2
+  ->  Append
+        Subplans Removed: 1
+        ->  Seq Scan on ts2 ts_1
+              Filter: (at > now())
+        ->  Seq Scan on tsd ts_2
+              Filter: (at > now())
+
+query
+EXPLAIN (COSTS OFF) UPDATE ev SET v = 1 WHERE at > now()
+----
+QUERY PLAN:text
+Update on ev
+  Update on ev3 ev_1
+  ->  Append
+        Subplans Removed: 2
+        ->  Seq Scan on ev3 ev_1
+              Filter: (at > now())
+
+query
+EXPLAIN (COSTS OFF) DELETE FROM ev WHERE at > now() + interval '5000 years'
+----
+QUERY PLAN:text
+Delete on ev
+  ->  Append
+        Subplans Removed: 3
+
+# Conditions of the same cost keep the order PostgreSQL's sums give them
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ev WHERE (at < statement_timestamp() OR at > now()::timestamp OR v > 3) AND (at >= date_trunc('day', now()) OR at >= now()::date)
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 2
+  ->  Seq Scan on ev3 ev_1
+        Filter: (((at >= date_trunc('day'::text, now())) OR (at >= (now())::date)) AND ((at < statement_timestamp()) OR (at > (now())::timestamp without time zone) OR (v > 3)))
+
+# An error of theirs
+statement error 22008 timestamp out of range
+EXPLAIN (COSTS OFF) SELECT * FROM ev WHERE at > now() - interval '10000 years'
+
+# In a generic plan, with its parameters
+statement ok
+SET plan_cache_mode = force_generic_plan
+
+statement ok
+PREPARE p (interval, int) AS SELECT * FROM ev WHERE at > now() - $1 AND v = $2
+
+statement ok
+PREPARE q (timestamptz) AS SELECT * FROM ev WHERE at > now() AND at < $1
+
+query
+EXPLAIN (COSTS OFF) EXECUTE p('1 day', 3)
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 2
+  ->  Seq Scan on ev3 ev_1
+        Filter: ((v = $2) AND (at > (now() - $1)))
+
+query
+EXPLAIN (COSTS OFF) EXECUTE q('2001-06-01')
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 3
+
+statement ok
+RESET plan_cache_mode
+
+query
+EXPLAIN (COSTS OFF) EXECUTE p('1 day', 3)
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 2
+  ->  Seq Scan on ev3 ev_1
+        Filter: ((v = 3) AND (at > (now() - '1 day'::interval)))
+
+statement ok
+SET enable_partition_pruning = off
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ev WHERE at > now()
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on ev1 ev_1
+        Filter: (at > now())
+  ->  Seq Scan on ev2 ev_2
+        Filter: (at > now())
+  ->  Seq Scan on ev3 ev_3
+        Filter: (at > now())

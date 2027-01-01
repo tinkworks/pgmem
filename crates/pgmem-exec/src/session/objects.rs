@@ -988,15 +988,25 @@ impl Session {
         let _ctx = pgmem_types::context::enter(self.format_context());
         let env = self.env();
         let is = |setting: &str, value: &str| env.setting(setting).is_some_and(|v| v.eq_ignore_ascii_case(value));
+        let Some(txn) = self.txn.as_ref() else { return Ok(None) };
+        let (catalog, _) = self.next_catalog();
+        let state = StatementState::default();
+        let run = |e: &ir::Expr| {
+            let binder = Binder::new(&catalog, types);
+            let (bound, ty) = binder.bind_expr(e, &Ctx::new(&Level::new(Scope::default())))?;
+            let value = crate::eval::eval(&bound, &[], &crate::eval::EvalCtx::new(txn, values, &env, &state))?;
+            Ok((value, ty))
+        };
         let cx = crate::explain::Context {
             types,
             values,
+            run: &run,
             generic: prepared && is("plan_cache_mode", "force_generic_plan"),
             pruning: !is("enable_partition_pruning", "off"),
             seqscan: !is("enable_seqscan", "off"),
             sort: !is("enable_sort", "off"),
         };
-        crate::deparse::guarded(|| Plan::of(&self.next_catalog().0, stmt, &cx))
+        crate::deparse::guarded(|| Plan::of(&catalog, stmt, &cx))
     }
 
     pub(super) fn cluster_refused_in_block(&self, table: &ir::ObjectName, index: Option<&str>) -> bool {
