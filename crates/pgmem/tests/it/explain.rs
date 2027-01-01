@@ -362,15 +362,23 @@ fn analyzed_plans_that_are_not_shown() {
          CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN new; END';
          CREATE TABLE tr (id int); INSERT INTO tr VALUES (1);
          CREATE TRIGGER t BEFORE UPDATE ON tr FOR EACH ROW EXECUTE FUNCTION f();
-         CREATE TABLE parent (id int PRIMARY KEY); CREATE TABLE child (id int REFERENCES parent);",
+         CREATE TABLE parent (id int PRIMARY KEY); CREATE TABLE child (id int REFERENCES parent);
+         CREATE TABLE pk (id int PRIMARY KEY, v text) PARTITION BY RANGE (id);
+         CREATE TABLE pk1 PARTITION OF pk FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (id);
+         CREATE TABLE pk11 PARTITION OF pk1 FOR VALUES FROM (0) TO (5);
+         CREATE TABLE fk (id int REFERENCES pk);
+         INSERT INTO pk VALUES (1, 'x'), (2, 'x');",
     )
     .expect("CREATE");
     for (statement, rows) in [
         ("SELECT * FROM pt WHERE id < 5 ORDER BY v", 2),
         ("SELECT * FROM pt WHERE id < 5 FOR UPDATE SKIP LOCKED", 2),
+        ("SELECT * FROM pt WHERE id = 1 ORDER BY id FETCH FIRST 1 ROW WITH TIES", 1),
         ("UPDATE tr SET id = 2 RETURNING id", 1),
         ("UPDATE child SET id = 1", 0),
         ("DELETE FROM parent", 0),
+        ("UPDATE pk1 SET v = 'y' RETURNING id", 2),
+        ("DELETE FROM pk11 WHERE v = 'y' RETURNING id", 2),
     ] {
         let text = plan(&mut c, &format!("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) {statement}"));
         assert_eq!(text, format!("Result (actual rows={rows}.00 loops=1)"), "{statement}");

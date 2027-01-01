@@ -115,13 +115,14 @@ impl Plan {
 }
 
 /// The name a statement reads its one table by, and its conditions. `None` when something else shows or
-/// counts too: the calls of triggers, foreign keys' included, or rows that SKIP LOCKED passes over.
+/// counts too: the calls of triggers, foreign keys' included, rows that SKIP LOCKED passes over, or those
+/// WITH TIES reads after the last one it was asked for.
 fn reads<'a>(catalog: &Catalog, stmt: &'a Statement) -> Option<(&'a str, Option<&'a Expr>)> {
     let (name, alias, selection) = match stmt {
         Statement::Query(q) => {
             let ir::SetExpr::Select(s) = &q.body else { return None };
             let [ir::TableRef::Table { name, alias, .. }] = s.from.as_slice() else { return None };
-            if q.locking.iter().any(|l| l.skip_locked) {
+            if q.with_ties || q.locking.iter().any(|l| l.skip_locked) {
                 return None;
             }
             return Some((alias.as_ref().map_or(name.base(), |a| &a.name), s.selection.as_ref()));
@@ -132,13 +133,16 @@ fn reads<'a>(catalog: &Catalog, stmt: &'a Statement) -> Option<(&'a str, Option<
     };
     let Ok(Some(Relation::Table(table))) = catalog.find_relation(name) else { return None };
     let foreign_key = |t: &TableDef| t.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::ForeignKey { .. }));
+    let referenced = |t: &TableDef| catalog.tables_referring_to(&t.qualified()).next().is_some();
     let more = |t: &TableDef| {
-        foreign_key(t)
-            || !catalog.table_triggers(t.oid).is_empty()
-            || !catalog.table_rules(t.oid).is_empty()
-            || catalog.tables_referring_to(&t.qualified()).next().is_some()
+        foreign_key(t) || !catalog.table_triggers(t.oid).is_empty() || !catalog.table_rules(t.oid).is_empty() || referenced(t)
     };
-    if more(&table) || catalog.partition_descendants(table.oid).iter().any(|t| more(t)) {
+    // A foreign key that references the partitioned table checks the rows of its partitions.
+    let ancestors = catalog.partition_ancestors(table.oid);
+    if more(&table)
+        || catalog.partition_descendants(table.oid).iter().any(|t| more(t))
+        || ancestors.iter().filter_map(|a| catalog.table_by_oid(*a)).any(|t| referenced(t))
+    {
         return None;
     }
     Some((alias.as_deref().unwrap_or(name.base()), selection.as_ref()))
