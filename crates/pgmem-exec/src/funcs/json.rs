@@ -1374,15 +1374,7 @@ fn record_rows(a: &[Value], ctx: &EvalCtx, set: bool, fname: &str) -> SqlResult<
                 if set { format!("argument of {fname} must be an array of objects") } else { format!("cannot call {fname} on a scalar") },
             ));
         };
-        fields
-            .iter()
-            .enumerate()
-            .map(|(i, f)| match (m.get(&f.name), &base) {
-                // What the base record holds is taken to be valid.
-                (None, Some(b)) => Ok(b.get(i).cloned().unwrap_or(Value::Null)),
-                (v, _) => json_to_field(v.unwrap_or(&J::Null), &f.ty, f.typmod, Some(&f.name), Some(ctx)),
-            })
-            .collect()
+        populate_record(m, &fields, base.as_deref(), Some(ctx))
     };
     if set {
         let J::Array(items) = &doc else {
@@ -1400,15 +1392,39 @@ fn field_text(v: &J) -> String {
     Jsonb::from_value(v.clone()).map_or_else(|_| v.to_string(), |j| j.to_string())
 }
 
+/// `populate_record`: a value for each of `fields`. One that `m` lacks keeps its value of `base`, the record to change,
+/// which is taken to be valid.
+fn populate_record(m: &Map, fields: &[usertype::Field], base: Option<&[Value]>, check: Option<&EvalCtx>) -> SqlResult<Row> {
+    fields
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let old = base.map(|b| b.get(i).unwrap_or(&Value::Null));
+            match (m.get(&f.name), old) {
+                (None, Some(old)) => Ok(old.clone()),
+                (v, _) => json_to_field(v.unwrap_or(&J::Null), &f.ty, f.typmod, Some(&f.name), old, check),
+            }
+        })
+        .collect()
+}
+
 /// `populate_record_field`: a JSON value converted to the type of a column, an attribute (`key`) or an array's
-/// element. A JSON string for an array or a composite type goes through the type's input function. With `check`, a value
-/// that violates a constraint of a domain is an error; without, the caller looks for one (`sqljson::violation`).
-pub(super) fn json_to_field(v: &J, ty: &Type, typmod: i32, key: Option<&str>, check: Option<&EvalCtx>) -> SqlResult<Value> {
+/// element. A JSON string for an array or a composite type goes through the type's input function. `old` is the value to
+/// change: a composite type keeps its attributes that `v` lacks. With `check`, a value that violates a constraint of a
+/// domain is an error; without, the caller looks for one (`sqljson::violation`).
+pub(super) fn json_to_field(
+    v: &J,
+    ty: &Type,
+    typmod: i32,
+    key: Option<&str>,
+    old: Option<&Value>,
+    check: Option<&EvalCtx>,
+) -> SqlResult<Value> {
     Ok(match (v, ty) {
         // `populate_domain`: NULL too has to satisfy the domain.
         (_, Type::Domain(oid)) => {
             let (base, own) = usertype::domain_base(*oid).unwrap_or((Type::Unknown, -1));
-            let v = json_to_field(v, &base, if typmod >= 0 { typmod } else { own }, key, check)?;
+            let v = json_to_field(v, &base, if typmod >= 0 { typmod } else { own }, key, old, check)?;
             if let Some(e) = check.map(|ctx| super::sqljson::domain_violation(ty, &v, ctx)).transpose()?.flatten() {
                 return Err(e);
             }
@@ -1420,8 +1436,11 @@ pub(super) fn json_to_field(v: &J, ty: &Type, typmod: i32, key: Option<&str>, ch
         (J::Array(items), Type::Array(elem)) => json_to_array(items, elem, typmod, key, check)?,
         (J::Object(m), Type::Composite(oid)) => {
             let fields = usertype::lookup(*oid).map(|t| t.fields().to_vec()).unwrap_or_default();
-            let field = |f: &usertype::Field| json_to_field(m.get(&f.name).unwrap_or(&J::Null), &f.ty, f.typmod, Some(&f.name), check);
-            Value::Record(*oid, fields.iter().map(field).collect::<SqlResult<_>>()?)
+            let old = match old {
+                Some(Value::Record(_, vals)) => Some(vals.as_slice()),
+                _ => None,
+            };
+            Value::Record(*oid, populate_record(m, &fields, old, check)?)
         }
         (J::Object(_) | J::Number(_) | J::Bool(_), Type::Array(_)) => return Err(expected_array(key, &[])),
         (J::Array(_) | J::Number(_) | J::Bool(_), Type::Composite(_)) => {
@@ -1461,7 +1480,7 @@ fn json_to_array(items: &[J], elem: &Type, typmod: i32, key: Option<&str>, check
         _ => None,
     });
     let mut sizes = vec![None; inner.count()];
-    let mut element = |v: &J| json_to_field(v, elem, typmod, None, check).map(Value::into_element);
+    let mut element = |v: &J| json_to_field(v, elem, typmod, None, None, check).map(Value::into_element);
     let values = array_dimension(items, &mut sizes, &mut Vec::new(), key, &mut element)?;
     if sizes.len() > MAX_DIMENSIONS {
         return Err(SqlError::new(

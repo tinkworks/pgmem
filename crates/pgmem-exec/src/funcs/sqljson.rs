@@ -184,7 +184,7 @@ impl Target {
             (_, false) => match (self.ty.base(), json) {
                 (Type::Jsonb, _) => return Ok(Value::Jsonb(Jsonb::from_value(json.clone())?)),
                 (base @ Type::Array(_), J::Array(_)) | (base @ Type::Composite(_), J::Object(_)) => {
-                    return super::json::json_to_field(json, &base, self.base_typmod(), None, None);
+                    return super::json::json_to_field(json, &base, self.base_typmod(), None, None, None);
                 }
                 (Type::Array(_), _) => return Err(SqlError::new(code::INVALID_TEXT_REPRESENTATION, "expected JSON array")),
                 (Type::Composite(_), _) => {
