@@ -359,3 +359,68 @@ cin_a_y_check | c | f
 
 statement ok
 DROP TABLE cin_a, cin_p
+
+# ALTER INDEX ... RENAME renames the constraint of the index too: no other constraint of the table
+# can have the name (#908). A relation with the name is found first.
+statement ok
+CREATE TABLE cin_q (id int PRIMARY KEY)
+
+statement ok
+CREATE TABLE cin_r (a int, n int CONSTRAINT cin_r_nn NOT NULL, f int CONSTRAINT cin_r_fk REFERENCES cin_q, u int CONSTRAINT cin_r_uq UNIQUE, CONSTRAINT cin_r_ck CHECK (a > 0), CONSTRAINT cin_r_x EXCLUDE USING btree (a WITH =), CONSTRAINT cin_r_pk PRIMARY KEY (n))
+
+statement ok
+CREATE INDEX cin_r_plain ON cin_r (a)
+
+statement ok
+CREATE TABLE cin_o (a int CONSTRAINT cin_o_ck CHECK (a > 0))
+
+statement error 42710 constraint "cin_r_ck" for relation "cin_r" already exists
+ALTER INDEX cin_r_x RENAME TO cin_r_ck
+
+statement error 42710 constraint "cin_r_ck" for relation "cin_r" already exists
+ALTER INDEX cin_r_pk RENAME TO cin_r_ck
+
+statement error 42710 constraint "cin_r_ck" for relation "cin_r" already exists
+ALTER INDEX cin_r_uq RENAME TO cin_r_ck
+
+statement error 42710 constraint "cin_r_nn" for relation "cin_r" already exists
+ALTER INDEX cin_r_uq RENAME TO cin_r_nn
+
+statement error 42710 constraint "cin_r_fk" for relation "cin_r" already exists
+ALTER INDEX cin_r_uq RENAME TO cin_r_fk
+
+statement error 42P07 relation "cin_r_pk" already exists
+ALTER INDEX cin_r_uq RENAME TO cin_r_pk
+
+statement error 42P07 relation "cin_r_uq" already exists
+ALTER INDEX cin_r_uq RENAME TO cin_r_uq
+
+# Another table's constraint does not matter, nor does any for an index without a constraint.
+statement ok
+ALTER INDEX cin_r_uq RENAME TO cin_o_ck
+
+statement ok
+ALTER INDEX cin_r_plain RENAME TO cin_r_ck
+
+query
+SELECT conname, contype FROM pg_constraint WHERE conrelid = 'cin_r'::regclass ORDER BY 1
+----
+conname:name | contype:char
+cin_o_ck | u
+cin_r_ck | c
+cin_r_fk | f
+cin_r_nn | n
+cin_r_pk | p
+cin_r_x | x
+
+query
+SELECT c.relname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = 'cin_r'::regclass ORDER BY 1
+----
+relname:name
+cin_o_ck
+cin_r_ck
+cin_r_pk
+cin_r_x
+
+statement ok
+DROP TABLE cin_r, cin_q, cin_o
