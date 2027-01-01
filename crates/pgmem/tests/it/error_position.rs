@@ -1152,3 +1152,34 @@ fn named_operator_and_time_zone_positions() {
         assert_eq!(extended(&mut c, &sent, code), Some(mark_position(sql)), "{sql}");
     }
 }
+
+/// What cannot follow `OPERATOR(...) ANY (...)` is where the syntax error is, and a cast that does not exist is at
+/// its `::` or `CAST` (#844).
+#[test]
+fn positions_after_a_quantified_operator_and_of_casts() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE no (a int, b text)").expect("create");
+    for (sql, code) in [
+        ("SELECT 1 OPERATOR(pg_catalog.=) ANY (ARRAY[1])^[1:2]", "42601"),
+        ("SELECT 1 OPERATOR(pg_catalog.=) ANY (ARRAY[1])^[:]", "42601"),
+        ("SELECT 1 OPERATOR(pg_catalog.=) ANY (ARRAY[1])^[(1)]", "42601"),
+        ("SELECT 1 OPERATOR(pg_catalog.=) ANY (ARRAY[1])^.x", "42601"),
+        ("SELECT 1 OPERATOR(pg_catalog.=) ALL (SELECT (1)) ^. x[1]", "42601"),
+        ("SELECT 'é', (ARRAY[1])[1:2], 1 OPERATOR(pg_catalog.=) SOME ((ARRAY[(1)])[1:2])\n ^[1:2]", "42601"),
+        ("SELECT 1 OPERATOR(pg_catalog.=) ANY (ARRAY[1]), 1 OPERATOR(pg_catalog.=) ANY (ARRAY[2])^[1:2]", "42601"),
+        ("SELECT 1 OPERATOR(pg_catalog.=) ANY (ARRAY[1])^::jsonb -> 'a'", "42846"),
+        ("SELECT 1 OPERATOR(pg_catalog.=) ANY (ARRAY[1])::text::int ^:: jsonb", "42846"),
+        ("SELECT a::text, a^::uuid FROM no", "42846"),
+        ("SELECT abs(a::int)^::uuid::text FROM no", "42846"),
+        ("SELECT (CASE WHEN a::int = 1 THEN 1 END)^::uuid FROM no", "42846"),
+        ("SELECT (a::int8 + 1)::int^::uuid FROM no", "42846"),
+        ("SELECT b, ^CAST(a AS uuid) FROM no", "42846"),
+        ("SELECT CAST(a^::uuid AS text) FROM no", "42846"),
+        ("SELECT ROW(1)^::no::text, 1::no", "42846"),
+        ("INSERT INTO no VALUES (1, 'x'), (2^::uuid, 'y')", "42846"),
+    ] {
+        let sent = sql.replacen('^', "", 1);
+        assert_eq!(simple(&mut c, &sent, code), Some(mark_position(sql)), "{sql}");
+        assert_eq!(extended(&mut c, &sent, code), Some(mark_position(sql)), "{sql}");
+    }
+}

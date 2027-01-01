@@ -240,7 +240,12 @@ fn lower_expr_node(e: sq::Expr) -> SqlResult<Expr> {
         E::Prefixed { prefix, value } => {
             Expr::Unary { op: UnaryOp::Named(crate::dialect::prefix_operator(&prefix)), expr: b(lower_expr(*value)?) }
         }
-        E::Cast { expr, data_type, .. } => Expr::Cast { expr: b(lower_expr(*expr)?), ty: lower_type(&data_type)? },
+        E::Cast { expr, data_type, .. } => {
+            let (ty, at) = crate::dialect::cast_type(&data_type);
+            let out = Expr::Cast { expr: b(lower_expr(*expr)?), ty: lower_type(ty)? };
+            crate::note_part("cast", &out, at);
+            out
+        }
         E::AtTimeZone { timestamp, time_zone } => Expr::AtTimeZone { expr: b(lower_expr(*timestamp)?), zone: b(lower_expr(*time_zone)?) },
         E::Extract { field, expr, .. } => {
             let at = crate::word_before("extract", expr.span().start);
@@ -371,7 +376,7 @@ fn lower_expr_node(e: sq::Expr) -> SqlResult<Expr> {
                     }
                 }
                 // Nothing can be selected from `a OPERATOR(pg_catalog.=) ANY (b)`.
-                E::Function(f) if is_quantifier(&f) => return Err(subscripted_comparison(chain.peek())),
+                E::Function(f) if is_quantifier(&f) => return Err(subscripted_comparison(&f, chain.peek())),
                 other => lower_expr(other)?,
             };
             for (i, access) in chain.enumerate() {
@@ -486,15 +491,11 @@ fn lower_value(v: sq::Value) -> SqlResult<Expr> {
     })
 }
 
-/// The syntax error of a subscript or a field, `first`, after `ANY (...)`.
-fn subscripted_comparison(first: Option<&sq::AccessExpr>) -> SqlError {
-    let (token, inner) = match first {
-        Some(sq::AccessExpr::Subscript(sq::Subscript::Index { index })) => ("[", Some(index)),
-        Some(sq::AccessExpr::Subscript(_)) => ("[", None),
-        _ => (".", None),
-    };
+/// The syntax error of a subscript or a field, `first`, after the marker call `f` of an `ANY (...)`.
+fn subscripted_comparison(f: &sq::Function, first: Option<&sq::AccessExpr>) -> SqlError {
+    let token = if matches!(first, Some(sq::AccessExpr::Subscript(_))) { "[" } else { "." };
     let e = SqlError::syntax(format!("syntax error at or near \"{token}\""));
-    let at = inner.and_then(|i| crate::token_before_failing(expr_start(i))).and_then(crate::position_in_parsed);
+    let at = crate::name_start(&f.name).and_then(crate::token_after_call).and_then(crate::position_in_parsed);
     match at {
         Some(at) => e.with_position(at),
         None => e,

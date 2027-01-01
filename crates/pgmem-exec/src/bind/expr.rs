@@ -922,7 +922,7 @@ impl Binder<'_> {
                 Ok((if *negated { Expr::Not(Box::new(call)) } else { call }, Type::Bool))
             }
             ir::Expr::Case { operand, whens, else_result } => self.bind_case(e, operand.as_deref(), whens, else_result.as_deref(), ctx),
-            ir::Expr::Cast { expr, ty } => self.bind_cast(expr, ty, ctx),
+            ir::Expr::Cast { expr, ty } => self.bind_cast(e, expr, ty, ctx),
             ir::Expr::Function(f) => self.bind_function(f, ctx).map_err(|e| {
                 super::about(e, &FUNCTION_ERRORS, || {
                     let name = ErrorRef::Function(f.written_name().to_string());
@@ -1869,7 +1869,9 @@ impl Binder<'_> {
         Ok((Expr::Case { operand: None, whens: out_whens, else_result: else_expr.map(Box::new) }, t))
     }
 
-    fn bind_cast(&self, expr: &ir::Expr, ty: &ir::TypeName, ctx: &Ctx) -> SqlResult<Bound> {
+    /// Binds `node`, the cast of `expr` to `ty`. That there is none is an error at its `::` or `CAST`.
+    fn bind_cast(&self, node: &ir::Expr, expr: &ir::Expr, ty: &ir::TypeName, ctx: &Ctx) -> SqlResult<Bound> {
+        let located = |e: SqlError| if e.code == code::CANNOT_COERCE { super::at_part(e, "cast", node) } else { e };
         let (t, typmod) = resolve_cast_type(self.catalog, ty)?;
         if let ir::Expr::Array(items) = expr
             && items.is_empty()
@@ -1890,9 +1892,9 @@ impl Binder<'_> {
             && cast_context(&et, &t).is_none()
             && !crate::usercast::converts(self.catalog, &et, &t, CoercionContext::Explicit)
         {
-            return Err(SqlError::cannot_coerce(&et.name(), &t.name()));
+            return Err(located(SqlError::cannot_coerce(&et.name(), &t.name())));
         }
-        let out = coerce_inner(self, e, &et, &t, typmod, CoercionContext::Explicit, true)?;
+        let out = coerce_inner(self, e, &et, &t, typmod, CoercionContext::Explicit, true).map_err(located)?;
         // A converted row is not the item's any more, also after a cast back: its fields go by their type.
         self.item_row.borrow_mut().take_if(|row| et != t && ![&et, &t].iter().all(|ty| row.has_type(ty)));
         self.described.set(described.cast(&et, &t, typmod));

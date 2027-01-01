@@ -583,3 +583,17 @@ fn serve_on_a_callers_runtime_nests_as_deep_as_its_threads_allow() {
         too_deep(c, &sum(50_000));
     });
 }
+
+/// Parsing a cast copied its operand (#844): a long one overflowed the stack, before its depth was checked,
+/// and casts with something between them took quadratic time.
+#[test]
+fn regression_a_cast_does_not_copy_its_operand() {
+    let (_db, mut c) = setup();
+    for n in [150_000, 550_000] {
+        too_deep(&mut c, &format!("select ({})::int", chain("1", "+", n)));
+        too_deep(&mut c, &format!("select cast({} as int)", chain("1", "+", n)));
+    }
+    let started = std::time::Instant::now();
+    too_deep(&mut c, &format!("select 'a'{}", "::text collate \"C\"".repeat(12_000)));
+    assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
+}

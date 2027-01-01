@@ -406,6 +406,29 @@ pub(crate) fn token_before_failing(at: sqlparser::tokenizer::Location) -> Option
     })
 }
 
+/// Where the token after the parenthesis that closes the call of the function named at `name` starts, whether
+/// or not references are collected.
+pub(crate) fn token_after_call(name: sqlparser::tokenizer::Location) -> Option<sqlparser::tokenizer::Location> {
+    use sqlparser::tokenizer::Token;
+    if name.line == 0 {
+        return None;
+    }
+    with_tokens(|tokens| {
+        let mut depth = 0usize;
+        for (k, t) in tokens.iter().enumerate().skip(tokens.partition_point(|t| starts_before(t, name)) + 1) {
+            match t.token {
+                Token::LParen => depth += 1,
+                Token::RParen => depth = depth.checked_sub(1)?,
+                _ => {}
+            }
+            if depth == 0 {
+                return tokens.get(k + 1).map(|t| t.span.start);
+            }
+        }
+        None
+    })
+}
+
 /// Where the last `word` (any case, unquoted) before `at` starts.
 pub(crate) fn word_before(word: &str, at: sqlparser::tokenizer::Location) -> Option<sqlparser::tokenizer::Location> {
     use sqlparser::tokenizer::Token;
