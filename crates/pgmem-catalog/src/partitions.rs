@@ -195,7 +195,7 @@ impl Catalog {
                 let index = self.index_parent(table.indexes.iter().find(|i| i.name == con.name)?.oid)?;
                 let parent = self.table_by_oid(self.partition_of(table.oid)?.parent)?;
                 let name = &parent.indexes.iter().find(|i| i.oid == index)?.name;
-                parent.constraints.iter().find(|c| c.name == *name).map(|c| c.oid)
+                parent.index_constraint(name).map(|c| c.oid)
             }
         }
     }
