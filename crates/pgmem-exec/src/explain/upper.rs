@@ -5,7 +5,7 @@
 
 use super::{Context, Node, Plan, Scans, Target};
 use crate::deparse::quote_ident;
-use crate::plan::{AggCall, AggKind};
+use crate::plan::{self, AggCall, AggKind};
 use pgmem_catalog::GeneratedKind;
 use pgmem_ir::{self as ir, Expr, Literal};
 use pgmem_types::{Type, Value};
@@ -103,9 +103,17 @@ fn plain_aggregates(aggs: &[AggCall], scans: &Scans) -> bool {
         !table.indexes.is_empty()
             && (quals.is_empty() || aggs.iter().any(first) || table.indexes.iter().any(|i| i.include.iter().any(included)))
     });
-    // Rows that a condition makes equal are in order without a sort.
-    let in_order = aggs.iter().all(first) && scans.quals.equates();
+    // Rows that a condition makes equal are in order without a sort, and so are those of a constant.
+    let in_order = aggs.iter().all(first) && (scans.quals.equates() || (scans.planned > 0 && aggs.iter().all(of_constant)));
     !index_only && !in_order && aggs.iter().all(|a| !a.distinct && a.order_by.is_empty() && a.levels_up == 0)
+}
+
+/// Whether the aggregate is of values without a column that PostgreSQL may take for constants
+/// (`can_minmax_aggs`): it has no FILTER, and none is a call like `now()` or `random()`.
+/// Another function that is not immutable counts as one, as folding may leave it out.
+fn of_constant(a: &AggCall) -> bool {
+    let mutable = |e: &plan::Expr| matches!(e, plan::Expr::Call { func, args } if args.is_empty() && !crate::funcs::is_immutable(func));
+    a.filter.is_none() && a.args.iter().all(|e| e.is_constant() && !mutable(e))
 }
 
 /// The keys left to sort by: columns only, and only columns and constants in the select list

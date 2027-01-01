@@ -24,6 +24,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- `EXPLAIN` of a `min`, `max`, `bool_and` or `bool_or` of a constant or a parameter (`SELECT max(100) FROM t`) no longer shows an `Aggregate` over the scan (#880): PostgreSQL takes the first row under a `Limit`, which pgmem does not show, so the plan is a single `Result` node.
 - `percentile_cont` and `percentile_disc` with an array of fractions return an array of its dimensions (#883), as in PostgreSQL: `percentile_cont(ARRAY[[0.25, 0.75]])` gave `{NULL}`. With only NULL inputs they return NULL, not an array of NULLs.
 - The syntax error of a slice or a field after `OPERATOR(...) ANY (...)` has a position, and so has a cast that does not exist (#844), at its `::` or `CAST`, as in PostgreSQL: `SELECT 1::uuid` fails with `42846` at character 9.
 - The automatic name of a `CHECK` or foreign key that `ALTER TABLE` adds avoids only the names of constraints (#841), as in PostgreSQL. With an index `t_y_check` that backs no constraint, `ALTER TABLE t ADD CHECK (y > 0)` named the constraint `t_y_check1`; it is `t_y_check`.
