@@ -467,7 +467,7 @@ pub(crate) fn callers(cat: &Catalog, f: &FunctionDef) -> Users {
     let mut found = Users::of(cat, stored_exprs::changes(cat, &Calls { catalog: cat, function: f }));
     found.users.retain(|u| match u {
         FieldUser::Index { table, name, oid } => {
-            cat.index_parent(*oid).is_none() && !cat.table_q(table).is_some_and(|t| t.has_constraint(name))
+            cat.index_parent(*oid).is_none() && !cat.table_q(table).is_some_and(|t| t.index_constraint(name).is_some())
         }
         _ => true,
     });
@@ -492,7 +492,7 @@ pub(crate) fn expression_users<T: Ord>(cat: &Catalog, names: impl Fn(&ir::Expr) 
             out.extend(found.map(|f| (FieldUser::Check { table: table(), name: c.name.clone(), oid: c.oid }, f)));
         }
         // The index of a constraint goes with it.
-        for i in t.indexes.iter().filter(|i| !t.has_constraint(&i.name) && cat.index_parent(i.oid).is_none()) {
+        for i in t.indexes.iter().filter(|i| t.index_constraint(&i.name).is_none() && cat.index_parent(i.oid).is_none()) {
             let found = i.exprs.iter().chain(&i.predicate).filter_map(&names).min();
             out.extend(found.map(|f| (FieldUser::Index { table: table(), name: i.name.clone(), oid: i.oid }, f)));
         }

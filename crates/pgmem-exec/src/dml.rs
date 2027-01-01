@@ -314,7 +314,7 @@ fn unique_violation(table: &TableDef, u: &UniqueCheck, row: &Row, ctx: &EvalCtx)
 /// Whether the index `name` enforces a DEFERRABLE constraint (checked at statement end or
 /// commit rather than row by row).
 fn deferrable(rules: &RowRules, name: &str) -> bool {
-    rules.table.constraints.iter().any(|c| c.name == name && c.deferrable)
+    rules.table.index_constraint(name).is_some_and(|c| c.deferrable)
 }
 
 fn key_equal(a: &[Value], b: &[Value]) -> bool {
@@ -1694,7 +1694,7 @@ fn check_deferrable(rules: &RowRules, ctx: &EvalCtx) -> SqlResult<()> {
     let ck = Checks { env: ctx.env, state: ctx.state };
     let names = rules.uniques.iter().map(|u| &u.name).chain(rules.exclusions.iter().map(|x| &x.name));
     for name in names {
-        if rules.table.constraints.iter().any(|c| c.name == *name && c.deferrable && !ck.defer(&rules.table, c)) {
+        if rules.table.index_constraint(name).is_some_and(|c| c.deferrable && !ck.defer(&rules.table, c)) {
             check_deferred(rules, name, ctx)?;
         }
     }

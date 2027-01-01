@@ -250,6 +250,12 @@ impl Constraint {
             ConstraintKind::Exclude { temporal: None, .. } => 'x',
         }
     }
+
+    /// Whether an index of the same name backs the constraint. A `CHECK` or foreign key can share its
+    /// name with an index that has nothing to do with it.
+    pub fn is_index_backed(&self) -> bool {
+        matches!(self.kind, ConstraintKind::PrimaryKey { .. } | ConstraintKind::Unique { .. } | ConstraintKind::Exclude { .. })
+    }
 }
 
 /// The operator class of one index key.
@@ -429,6 +435,11 @@ impl TableDef {
         self.constraints.iter().any(|c| c.name == name)
     }
 
+    /// The constraint that the index named `index` backs, if any.
+    pub fn index_constraint(&self, index: &str) -> Option<&Constraint> {
+        self.constraints.iter().find(|c| c.name == index && c.is_index_backed())
+    }
+
     /// The unique index a new foreign key referencing `ref_columns` of this table uses: the primary
     /// key's when the REFERENCES names no columns (`primary`), else the oldest plain, non-partial
     /// unique index on that set of columns whose constraint is not deferrable.
@@ -464,7 +475,7 @@ impl TableDef {
     }
 
     fn is_deferrable(&self, index: &IndexDef) -> bool {
-        self.constraints.iter().any(|c| c.name == index.name && c.deferrable)
+        self.index_constraint(&index.name).is_some_and(|c| c.deferrable)
     }
 
     pub fn qualified(&self) -> QualName {

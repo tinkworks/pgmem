@@ -700,7 +700,7 @@ pub(crate) fn constraint_index(table: &TableDef, index: &str) -> SqlResult<usize
         .iter()
         .position(|i| i.name == index)
         .ok_or_else(|| SqlError::new(code::UNDEFINED_OBJECT, format!("index \"{index}\" does not exist")))?;
-    if table.constraints.iter().any(|c| c.name == index) {
+    if table.index_constraint(index).is_some() {
         return Err(SqlError::new(
             code::OBJECT_NOT_IN_PREREQUISITE_STATE,
             format!("index \"{index}\" is already associated with a constraint"),
@@ -813,6 +813,14 @@ pub fn add_constraint(
                 ));
             }
             let name = cname.unwrap_or_else(|| index.clone());
+            // The index's own name isn't compared with the constraints' until `pg_constraint` gets its row.
+            if constraint_names.contains(&name) {
+                return Err(SqlError::new(
+                    code::UNIQUE_VIOLATION,
+                    "duplicate key value violates unique constraint \"pg_constraint_conrelid_contypid_conname_index\"",
+                )
+                .with_detail(format!("Key (conrelid, contypid, conname)=({}, 0, {name}) already exists.", table.oid)));
+            }
             let columns = idx.columns.clone();
             let nulls_not_distinct = idx.nulls_not_distinct;
             if *primary {
@@ -1796,7 +1804,9 @@ pub fn bind_alter_table(
             }
             if let Some(c) = def.constraints.iter_mut().find(|c| &c.name == old) {
                 c.name.clone_from(new);
-                if let Some(i) = def.indexes.iter_mut().find(|i| &i.name == old) {
+                if c.is_index_backed()
+                    && let Some(i) = def.indexes.iter_mut().find(|i| &i.name == old)
+                {
                     i.name.clone_from(new);
                 }
             } else if let Some(c) = def.columns.iter_mut().find(|c| !c.dropped && c.not_null && nn_name(c) == *old) {
@@ -2064,8 +2074,10 @@ pub fn bind_alter_table(
                 }
                 return Err(SqlError::new(code::UNDEFINED_OBJECT, format!("constraint \"{name}\" of relation \"{tname}\" does not exist")));
             }
+            if def.index_constraint(name).is_some() {
+                def.indexes.retain(|i| &i.name != name);
+            }
             def.constraints.retain(|c| &c.name != name);
-            def.indexes.retain(|i| &i.name != name);
             Ok(AlterOutcome::Replace { def: Box::new(def), rename_from: None, sequences: vec![], validate: Validation::None })
         }
     }

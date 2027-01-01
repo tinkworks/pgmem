@@ -1235,7 +1235,7 @@ pub(crate) fn drop_objects(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state:
             (ObjectType::Index, Some(Relation::Index { table, index })) => {
                 let t = txn.catalog().table_q(&table).cloned().ok_or_else(|| SqlError::undefined_table(&table.name))?;
                 crate::partition_index::check_drop(txn.catalog(), &index)?;
-                if t.has_constraint(&index.name) {
+                if t.index_constraint(&index.name).is_some() {
                     let tname = display_name(txn.catalog(), &table);
                     return Err(SqlError::new(
                         code::DEPENDENT_OBJECTS_STILL_EXIST,

@@ -846,7 +846,7 @@ pub(crate) fn clone_indexes(
         );
         taken.push(name.clone());
         links.push((name.clone(), idx.oid));
-        let constraint = parent.constraints.iter().find(|c| c.name == idx.name).cloned();
+        let constraint = parent.index_constraint(&idx.name).cloned();
         if let Some(mut c) = constraint {
             c.name.clone_from(&name);
             c.oid = 0;

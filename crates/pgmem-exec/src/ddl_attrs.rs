@@ -58,7 +58,7 @@ pub(crate) fn apply(
             };
             if let Some(pos) = chosen {
                 let idx = &def.indexes[pos];
-                let deferrable = def.constraints.iter().any(|c| c.name == idx.name && c.deferrable);
+                let deferrable = def.index_constraint(&idx.name).is_some_and(|c| c.deferrable);
                 if !idx.unique {
                     return Err(SqlError::new(
                         code::WRONG_OBJECT_TYPE,
