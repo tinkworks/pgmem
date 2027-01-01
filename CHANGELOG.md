@@ -20,6 +20,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- `pg_get_functiondef`, `pg_get_function_arguments`, `pg_get_function_identity_arguments` and `pg_get_function_result` print a `bit` without a length as `bit` and a `char` or `bpchar` as `character` (#854), as in PostgreSQL. They printed `"bit"` and `bpchar`.
 - `DROP EXTENSION` without `CASCADE` fails with `2BP01`, `index i depends on operator class gin_trgm_ops for access method gin`, when an index, an exclusion constraint, a `WITHOUT OVERLAPS` key or a range type uses an operator class of the extension (#210), as in PostgreSQL. It dropped the extension and left the index. `CASCADE` drops them too.
 - `CREATE INDEX` finds an extension's operator class only in the extension's schema or on the `search_path`, and checks that it exists and takes the column's type (#210): with one of eight extensions installed any name was accepted. A class can be written with its schema, and `pg_get_indexdef` prints the schema when the `search_path` lacks it.
 - An operator class written in `EXCLUDE` is used and shown by `pg_get_constraintdef` (#210). It was ignored: the constraint got the default class.
