@@ -30,6 +30,19 @@ SELECT '{a,b}'::char(3)[] IS DISTINCT FROM '{a,b}'::char(5)[], '{a,b}'::char(3)[
 ?column?:bool | ?column?:bool
 f | f
 
+# The arrays' lower bounds count, as they do for `=`.
+query
+SELECT '[0:1]={a,b}'::char(3)[] IS DISTINCT FROM '{a,b}'::char(3)[], '[0:1]={a,b}'::char(3)[] IS NOT DISTINCT FROM '[0:1]={a,b}'::char(5)[], '[0:1]={a,b}'::char(3)[] = '{a,b}'::char(3)[]
+----
+?column?:bool | ?column?:bool | ?column?:bool
+t | t | f
+
+query
+SELECT ('[0:1]={a,b}'::char(3)[], 1) IN (SELECT '{a,b}'::char(3)[], 1), ('[0:1]={a,b}'::char(3)[], 1) IN (SELECT '[0:1]={a,b}'::char(5)[], 1)
+----
+?column?:bool | ?column?:bool
+f | t
+
 statement ok
 CREATE DOMAIN any_char AS bpchar
 
