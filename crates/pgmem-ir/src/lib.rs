@@ -1824,6 +1824,8 @@ pub enum TableConstraintKind {
     Exclude {
         method: Option<String>,
         elements: Vec<(Expr, String)>,
+        /// The operator class written on each element.
+        opclasses: Vec<Option<ObjectName>>,
         predicate: Option<Expr>,
     },
     /// `[CONSTRAINT name] NOT NULL column [NO INHERIT]` (Postgres 18 table constraint).

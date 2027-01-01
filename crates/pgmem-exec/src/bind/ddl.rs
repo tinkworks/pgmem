@@ -758,14 +758,14 @@ pub fn add_constraint(
         return Err(SqlError::new(code::DUPLICATE_OBJECT, format!("constraint \"{n}\" for relation \"{tname}\" already exists")));
     }
     match kind {
-        ir::TableConstraintKind::Exclude { method, elements, predicate } => {
+        ir::TableConstraintKind::Exclude { method, elements, opclasses, predicate } => {
             let method = method.clone().unwrap_or_else(|| "btree".into());
             add_exclusion(
                 b,
                 table,
                 cname,
                 &method,
-                elements.clone(),
+                (elements.clone(), opclasses),
                 predicate.clone(),
                 None,
                 taken,
@@ -795,7 +795,7 @@ pub fn add_constraint(
                     table.columns[slot].not_null = true;
                 }
             }
-            add_exclusion(b, table, cname, "gist", elements, None, Some(*primary), taken, &used, (timing, reloptions, include))?;
+            add_exclusion(b, table, cname, "gist", (elements, &[]), None, Some(*primary), taken, &used, (timing, reloptions, include))?;
         }
         ir::TableConstraintKind::NotNull(_) => {
             return Err(SqlError::internal("NOT NULL constraints are handled before add_constraint"));
@@ -2096,7 +2096,7 @@ fn add_exclusion(
     table: &mut TableDef,
     cname: Option<String>,
     method: &str,
-    elements: Vec<(ir::Expr, String)>,
+    (elements, written): (Vec<(ir::Expr, String)>, &[Option<ir::ObjectName>]),
     predicate: Option<ir::Expr>,
     temporal: Option<bool>,
     taken: &mut Vec<String>,
@@ -2122,9 +2122,9 @@ fn add_exclusion(
     let level = Level::new(physical_scope(table, &table.name));
     let ctx = Ctx::new(&level).with_clause(Clause::Check);
     let mut opclasses = Vec::new();
-    for (e, op) in &elements {
+    for (i, (e, op)) in elements.iter().enumerate() {
         let (_, ty) = b.bind_expr(e, &ctx)?;
-        opclasses.push(crate::opclass::resolve(b.catalog, method, &ty, None)?);
+        opclasses.push(crate::opclass::resolve(b.catalog, method, &ty, written.get(i).and_then(Option::as_ref))?);
         crate::funcs::resolve_binary(op, &ty, &ty)?;
     }
     if let Some(p) = &predicate {

@@ -186,17 +186,31 @@ pub fn intype_oid(ty: &Type) -> u32 {
     }
 }
 
-/// The input types of classes that take a key of type `ty`, the best first (`IsBinaryCoercible`).
+/// The input types of classes that take a key of type `ty`, the best first. `converts_as_is` has the rest.
 fn accepted_intypes(ty: &Type) -> [u32; 3] {
     let own = ty.base().oid();
     // citext is stored like text and casts to it implicitly.
     [own, intype_oid(ty), if own == CITEXT_OID { Type::Text.oid() } else { own }]
 }
 
+/// Whether `pg_cast` takes a `ty` for a `target` implicitly, without converting it.
+fn converts_as_is(ty: &Type, target: u32) -> bool {
+    use crate::catalog_views::{builtin_cast_function, builtin_implicit_cast};
+    let own = ty.base().oid();
+    builtin_implicit_cast(own, target) && builtin_cast_function(own, target) == Some(0)
+}
+
+/// Whether a class with input type `intype` takes a key of type `ty` (`IsBinaryCoercible`).
+fn accepts(ty: &Type, intype: u32) -> bool {
+    accepted_intypes(ty).contains(&intype) || converts_as_is(ty, intype)
+}
+
 /// The default operator class of `method` (a `pg_am` oid) for a key of type `ty`, wherever it is (`GetDefaultOpClass`).
 pub fn default_for(catalog: &Catalog, method: u32, ty: &Type) -> Option<&'static Opclass> {
-    let of = |intype: u32| classes(catalog).find(|r| r.method == method && r.default && r.intype == intype);
-    accepted_intypes(ty).into_iter().find_map(of)
+    let defaults = || classes(catalog).filter(|r| r.method == method && r.default);
+    let of = |intype: u32| defaults().find(|r| r.intype == intype);
+    // `accepted_intypes` has the preferred type of those with several; for the others (`reg*`) it is the only one.
+    accepted_intypes(ty).into_iter().find_map(of).or_else(|| defaults().find(|r| converts_as_is(ty, r.intype)))
 }
 
 /// What each access method supports: (unique, multicolumn, INCLUDE).
@@ -242,7 +256,7 @@ pub fn resolve(catalog: &Catalog, method: &str, ty: &Type, explicit: Option<&Obj
             format!("operator class \"{written}\" does not exist for access method \"{method}\""),
         ));
     };
-    if !accepted_intypes(ty).contains(&class.intype) {
+    if !accepts(ty, class.intype) {
         return Err(SqlError::new(
             code::DATATYPE_MISMATCH,
             format!("operator class \"{written}\" does not accept data type {}", ty.name()),

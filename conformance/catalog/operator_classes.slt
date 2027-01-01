@@ -481,3 +481,113 @@ ty_w | text_pattern_ops | CREATE INDEX ty_w ON public.ty USING btree (w text_pat
 
 statement ok
 DROP EXTENSION citext
+
+# A class takes each type that is implicitly cast to its input type without conversion.
+
+statement ok
+CREATE EXTENSION btree_gist
+
+statement ok
+CREATE EXTENSION btree_gin
+
+statement ok
+CREATE TABLE bc (c regclass, y regtype, p regproc, x text, v varchar(9), ip inet, n int)
+
+statement ok
+CREATE INDEX bc_c ON bc USING gist (c)
+
+statement ok
+CREATE INDEX bc_cb ON bc (c)
+
+statement ok
+CREATE INDEX bc_cw ON bc (c oid_ops)
+
+statement ok
+CREATE INDEX bc_y ON bc USING gin (y)
+
+statement ok
+CREATE INDEX bc_p ON bc USING gin (p, c)
+
+statement ok
+CREATE INDEX bc_x ON bc USING gin (x varchar_ops)
+
+statement ok
+CREATE INDEX bc_xb ON bc USING gist (x gist_bpchar_ops)
+
+statement ok
+CREATE INDEX bc_v ON bc USING gist (v)
+
+statement ok
+CREATE INDEX bc_n ON bc USING gist (n gist_oid_ops)
+
+statement ok
+ALTER TABLE bc ADD CONSTRAINT bc_ex EXCLUDE USING gist (c WITH =)
+
+statement error 42804 operator class "int4_ops" does not accept data type regclass
+CREATE INDEX ON bc USING gin (c int4_ops)
+
+statement error 42804 operator class "gist_cidr_ops" does not accept data type inet
+CREATE INDEX ON bc USING gist (ip gist_cidr_ops)
+
+# The class written in an exclusion constraint.
+
+statement ok
+ALTER TABLE bc ADD CONSTRAINT bc_ip EXCLUDE USING gist (ip inet_ops WITH &&, n WITH =)
+
+statement ok
+ALTER TABLE bc ADD CONSTRAINT bc_same EXCLUDE USING gist (n public.gist_int4_ops WITH =)
+
+statement error 42704 operator class "nosuch_ops" does not exist for access method "gist"
+ALTER TABLE bc ADD EXCLUDE USING gist (ip nosuch_ops WITH &&)
+
+statement error 42804 operator class "inet_ops" does not accept data type integer
+ALTER TABLE bc ADD EXCLUDE USING gist (n inet_ops WITH =)
+
+query
+SELECT indexrelid::regclass, opcname, pg_get_indexdef(indexrelid) FROM pg_index JOIN pg_opclass o ON o.oid = indclass[0] WHERE indrelid = 'bc'::regclass ORDER BY indexrelid::regclass::text
+----
+indexrelid:regclass | opcname:name | pg_get_indexdef:text
+bc_c | gist_oid_ops | CREATE INDEX bc_c ON public.bc USING gist (c)
+bc_cb | oid_ops | CREATE INDEX bc_cb ON public.bc USING btree (c)
+bc_cw | oid_ops | CREATE INDEX bc_cw ON public.bc USING btree (c)
+bc_ex | gist_oid_ops | CREATE INDEX bc_ex ON public.bc USING gist (c)
+bc_ip | inet_ops | CREATE INDEX bc_ip ON public.bc USING gist (ip inet_ops, n)
+bc_n | gist_oid_ops | CREATE INDEX bc_n ON public.bc USING gist (n gist_oid_ops)
+bc_p | oid_ops | CREATE INDEX bc_p ON public.bc USING gin (p, c)
+bc_same | gist_int4_ops | CREATE INDEX bc_same ON public.bc USING gist (n)
+bc_v | gist_text_ops | CREATE INDEX bc_v ON public.bc USING gist (v)
+bc_x | varchar_ops | CREATE INDEX bc_x ON public.bc USING gin (x varchar_ops)
+bc_xb | gist_bpchar_ops | CREATE INDEX bc_xb ON public.bc USING gist (x gist_bpchar_ops)
+bc_y | oid_ops | CREATE INDEX bc_y ON public.bc USING gin (y)
+
+query
+SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'bc'::regclass ORDER BY 1
+----
+conname:name | pg_get_constraintdef:text
+bc_ex | EXCLUDE USING gist (c WITH =)
+bc_ip | EXCLUDE USING gist (ip inet_ops WITH &&, n WITH =)
+bc_same | EXCLUDE USING gist (n WITH =)
+
+statement ok
+INSERT INTO bc (ip, n, c) VALUES ('10.0.0.0/8', 1, 'pg_class')
+
+statement error 23P01 conflicting key value violates exclusion constraint "bc_ip"
+INSERT INTO bc (ip, n, c) VALUES ('10.1.0.0/16', 1, 'pg_type')
+
+statement ok
+CREATE TABLE ipo (ip inet, EXCLUDE USING gist (ip inet_ops WITH &&))
+
+statement ok
+DROP TABLE bc
+
+statement ok
+DROP EXTENSION btree_gist
+
+query
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'ipo'::regclass
+----
+pg_get_constraintdef:text
+EXCLUDE USING gist (ip inet_ops WITH &&)
+
+statement ok
+DROP EXTENSION btree_gin

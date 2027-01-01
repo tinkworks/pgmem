@@ -235,6 +235,11 @@ fn lower_table_constraint(c: sq::TableConstraint) -> SqlResult<TableConstraint> 
             name: x.name.as_ref().map(ident),
             kind: TableConstraintKind::Exclude {
                 method: x.index_method.as_ref().map(ident),
+                opclasses: x
+                    .elements
+                    .iter()
+                    .map(|e| e.column.operator_class.as_ref().map(object_name).transpose())
+                    .collect::<SqlResult<Vec<_>>>()?,
                 elements: x
                     .elements
                     .into_iter()
