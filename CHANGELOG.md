@@ -20,6 +20,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- `FOR UPDATE` and `FOR SHARE` lock the rows of the tables inside a subquery or view (#836), as in PostgreSQL, with and without `OF`. `FOR UPDATE OF s` failed with `42P01` for a subquery or view `s`, and without `OF` its rows stayed unlocked. `OF` means the first item of that name: for a join, a `WITH` query or a function it fails with `0A000`, `FOR UPDATE cannot be applied to a join`, where it locked a later table of the same name.
+- Several locking clauses are resolved each on its own (#836), as in PostgreSQL: `FOR UPDATE OF a FOR SHARE` locks every other table too, and each table gets its own strength, `NOWAIT` and `SKIP LOCKED`. `FOR UPDATE` on a subquery or view with `DISTINCT`, `GROUP BY`, aggregates or window functions, and on a set-returning select list, fails with `0A000`.
 - `DROP EXTENSION` without `CASCADE` fails with `2BP01`, `index i depends on operator class gin_trgm_ops for access method gin`, when an index, an exclusion constraint, a `WITHOUT OVERLAPS` key or a range type uses an operator class of the extension (#210), as in PostgreSQL. It dropped the extension and left the index. `CASCADE` drops them too.
 - `CREATE INDEX` finds an extension's operator class only in the extension's schema or on the `search_path`, and checks that it exists and takes the column's type (#210): with one of eight extensions installed any name was accepted. A class can be written with its schema, and `pg_get_indexdef` prints the schema when the `search_path` lacks it.
 - An operator class written in `EXCLUDE` is used and shown by `pg_get_constraintdef` (#210). It was ignored: the constraint got the default class.

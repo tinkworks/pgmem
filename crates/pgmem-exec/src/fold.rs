@@ -923,11 +923,11 @@ impl<'a, 'c> Folder<'a, 'c> {
                 let left = self.boxed(left, None)?;
                 Rel::SetOp { op, all, left, right: self.boxed(right, None)? }
             }
-            Rel::LockRows { input, targets, mode, wait, limit, offset, visible } => {
+            Rel::LockRows { input, targets, limit, offset, visible } => {
                 let input = self.boxed(input, None)?;
                 let offset = offset.map(|e| self.whole(e)).transpose()?;
                 let limit = limit.map(|e| self.whole(e)).transpose()?;
-                Rel::LockRows { input, targets, mode, wait, limit, offset, visible }
+                Rel::LockRows { input, targets, limit, offset, visible }
             }
             Rel::CteScan { id } => {
                 if let Some(cte) = self.ctes.get_mut(&id.0) {
