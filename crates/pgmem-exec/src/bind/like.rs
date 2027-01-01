@@ -6,7 +6,7 @@ use super::Binder;
 use crate::catalog_views::{CLASS_CLASS_OID, not_null_constraint_name};
 use pgmem_catalog::{ColumnDef, ConstraintKind, IndexDef, Relation, SequenceDef, TableDef};
 use pgmem_ir as ir;
-use pgmem_types::{SqlError, SqlResult, Value, code};
+use pgmem_types::{SqlError, SqlResult, code};
 
 /// A constraint to add once every column is known: (name, kind, timing).
 pub type PendingConstraint = (Option<String>, ir::TableConstraintKind, ir::ConstraintTiming);
@@ -163,7 +163,7 @@ fn copy_columns(
         if like.compression {
             col.compression = c.compression;
         }
-        col.missing = Value::Null;
+        col.forget_missing();
         out.push(col);
     }
     if like.constraints {

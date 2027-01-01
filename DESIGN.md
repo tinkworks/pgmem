@@ -682,6 +682,8 @@ body.
 - Savepoints snapshot the overlay; sequences are non-transactional, as in Postgres.
 - Tables keep dropped columns' slots and give added columns a "missing" value (Postgres'
   `attisdropped` / `attmissingval`), so ADD/DROP COLUMN don't rewrite rows.
+  Where Postgres stores the table anew and clears `atthasmissing`, `ColumnDef::missing_stored` says so, and
+  the value stays: short rows, also those of older snapshots, still read it.
 
 Serializable snapshot isolation (detecting read/write dependency cycles) is not implemented.
 

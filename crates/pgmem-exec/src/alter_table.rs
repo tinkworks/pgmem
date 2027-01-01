@@ -267,6 +267,8 @@ pub(crate) fn alter_columns(
         }
     }
     let checks = state.row_checks.borrow_mut().take().unwrap_or_default();
+    // Once, after all actions: the rewrite also stores the columns added with a constant default.
+    checks.rewritten_tables().for_each(|t| crate::scan_counts::missing_stored(txn, t));
     checks.finish(txn, env, state)
 }
 
