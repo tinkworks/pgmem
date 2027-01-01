@@ -251,3 +251,32 @@ CREATE VIEW op_own.refused AS SELECT c OPERATOR(s1.=) c FROM stored
 
 statement ok
 RESET ROLE; DROP SCHEMA op_own; REVOKE ALL ON SCHEMA public FROM op_user; REVOKE ALL ON stored, moved FROM op_user; DROP ROLE op_user
+
+# A new type of a column reads the expressions over it again as they print: with the schema of an operator only
+# when that is off the search path.
+statement ok
+CREATE TABLE retyped (a s1.citext CHECK (a OPERATOR(s1.<>) 'no'), b s1.citext, CHECK (a OPERATOR(s1.<>) b)); CREATE INDEX ON retyped ((a OPERATOR(s1.=) 'x')); CREATE INDEX ON retyped (b) WHERE a OPERATOR(s1.~) 'x'
+
+statement ok
+CREATE TABLE retyped_off (a s1.citext, b s1.citext, CHECK (a OPERATOR(s1.<>) b))
+
+statement error 42883 operator does not exist: text s1.<> s1.citext
+ALTER TABLE retyped_off ALTER a TYPE text
+
+statement ok
+SET search_path = public, s1
+
+statement ok
+ALTER TABLE retyped ALTER a TYPE text
+
+statement ok
+INSERT INTO retyped VALUES ('NO', 'x')
+
+statement error 23514 new row for relation "retyped" violates check constraint "retyped_a_check"
+INSERT INTO retyped VALUES ('no', 'x')
+
+statement ok
+ALTER TABLE retyped_off ALTER a TYPE text
+
+statement ok
+RESET search_path

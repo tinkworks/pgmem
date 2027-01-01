@@ -1107,8 +1107,11 @@ fn reread_expressions(catalog: &Catalog, old: &TableDef, def: &mut TableDef, slo
     let new = def.clone();
     let reread = |e: &mut ir::Expr| {
         let prints = |e: &ir::Expr| crate::deparse::deparse_expr(catalog, &new, e).ok();
-        if crate::deparse::columns_read(catalog, old, e).contains(&slot)
-            && let Some(read) = crate::deparse::reread(catalog, old, e)
+        if !crate::deparse::columns_read(catalog, old, e).contains(&slot) {
+            return;
+        }
+        super::operator::look_up_again(catalog, e);
+        if let Some(read) = crate::deparse::reread(catalog, old, e)
             && prints(&read).is_none_or(|text| prints(e) != Some(text))
         {
             *e = read;

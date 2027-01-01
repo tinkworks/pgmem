@@ -109,3 +109,18 @@ pub(crate) fn canonicalize_operator(catalog: &pgmem_catalog::Catalog, op: &mut O
         op.extensions = extensions_with_operator(catalog, schema, op);
     }
 }
+
+/// Takes the schema off the operators in `e`, a stored expression that is read again, of an extension on the
+/// search path: they print without it, so any operator of that name can be found for operands of a new type.
+/// Those of other extensions print with their schema and stay theirs.
+pub(super) fn look_up_again(catalog: &pgmem_catalog::Catalog, e: &mut pgmem_ir::Expr) {
+    let path = catalog.resolved_search_path();
+    e.walk_leaves_mut(&mut |leaf| {
+        if let pgmem_ir::Leaf::Operator(op) = leaf
+            && op.extensions.iter().any(|name| catalog.extension(name).is_some_and(|e| path.contains(&e.schema)))
+        {
+            op.qualifier.clear();
+            op.extensions.clear();
+        }
+    });
+}
