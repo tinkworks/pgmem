@@ -1084,8 +1084,11 @@ impl Exec<'_, '_> {
         let constants = state.cte_constants.take();
         let saved = (state.ctes.take(), state.subqueries.take(), state.moved_rows.take(), state.after.take());
         let outer = state.body.replace(body);
-        let result =
-            crate::transition::with_tables(tables, || crate::bind::in_body(arguments, || self.statement_inner(stmt, types, params)));
+        let result = crate::transition::with_tables(tables, || {
+            crate::bind::in_body(arguments, || {
+                crate::bind::in_expression(body == Body::Expression, || self.statement_inner(stmt, types, params))
+            })
+        });
         let state = self.state();
         state.body.set(outer);
         *state.cte_constants.borrow_mut() = constants;

@@ -854,3 +854,27 @@ fn return_query_says_which_column_does_not_match() {
         assert_eq!(e.as_db_error().and_then(|d| d.detail()), Some(detail), "{function}");
     }
 }
+
+/// A row whose fields have no type modifiers, returned as a composite type that has them: PostgreSQL refuses it.
+/// pgmem can't tell such a field from one whose modifier it doesn't know, and must then apply the type's own.
+#[test]
+fn returned_row_keeps_the_modifiers_of_its_type() {
+    let (db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TYPE cv AS (v varchar(5), n numeric(5,2));
+         CREATE FUNCTION f_row() RETURNS cv LANGUAGE plpgsql AS $$ BEGIN RETURN row('abcdefgh'::varchar, 1.23456::numeric); END $$;
+         CREATE FUNCTION f_var() RETURNS cv LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN r := row('abcdefgh'::varchar, 1.23456::numeric); RETURN r; END $$;
+         CREATE FUNCTION f_next() RETURNS SETOF cv LANGUAGE plpgsql AS $$ BEGIN RETURN NEXT row('abcdefgh'::varchar, 1.23456::numeric); END $$;
+         CREATE FUNCTION f_cast() RETURNS cv LANGUAGE plpgsql AS $$ BEGIN RETURN row('abcdefgh'::varchar, 1.23456::numeric)::cv; END $$",
+    )
+    .expect("setup");
+    for call in ["f_row()", "f_var()", "f_next()"] {
+        let sql = format!("SELECT x::text FROM {call} AS x");
+        if db.is_real_postgres() {
+            expect_code(c.simple_query(&sql), "42804");
+        } else {
+            assert_eq!(rows(&mut c, &sql), [["(abcde,1.23)"]], "{call}");
+        }
+    }
+    assert_eq!(rows(&mut c, "SELECT f_cast()::text"), [["(abcde,1.23)"]]);
+}
