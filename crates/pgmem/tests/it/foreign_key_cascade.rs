@@ -67,3 +67,115 @@ fn fk_on_delete_set_null_only_affects_matching() {
     // Order 12 (customer 2) is nulled; orders 10 and 11 (customer 1) are untouched.
     assert_eq!(order_customer_ids(&mut c), vec![Some(1), Some(1), None]);
 }
+
+/// A table `p` with the keys `ids`, stored in that order, and `t` with the columns `columns`, which reference it.
+fn two_keys(ids: &str, columns: &str, rows: &str) -> (TestDb, Client) {
+    let (db, mut c) = setup();
+    c.batch_execute(&format!(
+        "CREATE TABLE p (id int PRIMARY KEY); INSERT INTO p SELECT unnest(ARRAY[{ids}]);
+         CREATE TABLE t (n int, {columns}); INSERT INTO t VALUES {rows};"
+    ))
+    .expect("setup");
+    (db, c)
+}
+
+fn rows_of_t(c: &mut Client) -> Vec<String> {
+    c.query("SELECT t::text FROM t ORDER BY n", &[]).expect("SELECT").iter().map(|r| r.get(0)).collect()
+}
+
+/// #903: the actions of all foreign keys run for one parent row, then for the next.
+#[test]
+fn actions_run_parent_row_by_parent_row() {
+    let (_db, mut c) =
+        two_keys("1, 2", "a int REFERENCES p ON DELETE SET NULL, b int REFERENCES p ON DELETE CASCADE", "(1, NULL, 1), (1, 2, NULL)");
+    c.batch_execute("CREATE UNIQUE INDEX ON t (n) WHERE a IS NULL").expect("index");
+    assert_eq!(c.execute("DELETE FROM p", &[]).expect("DELETE"), 2);
+    assert_eq!(rows_of_t(&mut c), ["(1,,)"]);
+}
+
+#[test]
+fn a_row_that_an_earlier_parent_row_deletes_blocks_no_later_one() {
+    for (action, code) in [("NO ACTION", "23503"), ("RESTRICT", "23001")] {
+        let columns = format!("a int REFERENCES p ON DELETE {action}, b int REFERENCES p ON DELETE CASCADE");
+        let (_db, mut c) = two_keys("1, 2", &columns, "(1, 2, 1)");
+        assert_eq!(c.execute("DELETE FROM p", &[]).expect("DELETE"), 2);
+        assert!(rows_of_t(&mut c).is_empty());
+        // The other way round, the row is still there when the turn of its key comes.
+        c.batch_execute("INSERT INTO p VALUES (1), (2); INSERT INTO t VALUES (1, 1, 2)").expect("rows");
+        let refused = c.execute("DELETE FROM p", &[]).expect_err("referenced");
+        // PostgreSQL before 18 has 23503 for RESTRICT too.
+        let got = refused.code().map(|c| c.code().to_owned());
+        assert!(got.as_deref() == Some(code) || got.as_deref() == Some("23503"), "{action}: {got:?}");
+    }
+}
+
+#[test]
+fn a_key_that_another_parent_row_takes_over_still_moves_its_rows() {
+    let columns = "a int REFERENCES p ON UPDATE CASCADE, b int REFERENCES p ON UPDATE SET NULL";
+    let (_db, mut c) = two_keys("3, 2, 1", columns, "(1, 1, 2), (2, 2, 3), (3, 3, 1)");
+    c.execute("UPDATE p SET id = id + 1", &[]).expect("UPDATE");
+    assert_eq!(rows_of_t(&mut c), ["(1,2,)", "(2,3,)", "(3,4,)"]);
+}
+
+#[test]
+fn no_action_takes_a_key_that_another_parent_row_has_now() {
+    let (_db, mut c) = two_keys("3, 2, 1", "a int REFERENCES p", "(1, 2)");
+    c.execute("UPDATE p SET id = id + 1", &[]).expect("2 is there again");
+    expect_code(c.execute("UPDATE p SET id = id + 1", &[]), "23503");
+}
+
+#[test]
+fn triggers_of_the_referencing_table_fire_parent_row_by_parent_row() {
+    let columns = "a int REFERENCES p ON DELETE SET NULL, b int REFERENCES p ON DELETE CASCADE";
+    let (_db, mut c) = two_keys("1, 2, 3", columns, "(1, 1, 2), (2, 2, 3), (3, 3, 1), (4, 1, NULL)");
+    c.batch_execute(
+        "CREATE TABLE log (i serial, m text);
+         CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+           INSERT INTO log (m) VALUES (concat_ws(' ', TG_WHEN, TG_OP, CASE WHEN TG_LEVEL = 'ROW' THEN OLD::text END));
+           RETURN CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END; END $$;
+         CREATE TRIGGER bs BEFORE UPDATE OR DELETE ON t FOR EACH STATEMENT EXECUTE FUNCTION f();
+         CREATE TRIGGER br BEFORE UPDATE OR DELETE ON t FOR EACH ROW EXECUTE FUNCTION f();
+         CREATE TRIGGER ar AFTER UPDATE OR DELETE ON t FOR EACH ROW EXECUTE FUNCTION f();
+         CREATE TRIGGER ast AFTER UPDATE OR DELETE ON t FOR EACH STATEMENT EXECUTE FUNCTION f();
+         DELETE FROM p;",
+    )
+    .expect("DELETE");
+    let log: Vec<String> = c.query("SELECT m FROM log ORDER BY i", &[]).expect("log").iter().map(|r| r.get(0)).collect();
+    let expected = [
+        "BEFORE UPDATE",
+        "BEFORE UPDATE (1,1,2)",
+        "BEFORE UPDATE (4,1,)",
+        "BEFORE DELETE",
+        "BEFORE DELETE (3,3,1)",
+        "BEFORE UPDATE (2,2,3)",
+        "BEFORE DELETE (1,,2)",
+        "BEFORE DELETE (2,,3)",
+        "AFTER UPDATE (1,1,2)",
+        "AFTER UPDATE (4,1,)",
+        "AFTER DELETE (3,3,1)",
+        "AFTER UPDATE (2,2,3)",
+        "AFTER DELETE (1,,2)",
+        "AFTER UPDATE",
+        "AFTER DELETE (2,,3)",
+        "AFTER DELETE",
+    ];
+    assert_eq!(log, expected);
+    assert_eq!(rows_of_t(&mut c), ["(4,,)"]);
+}
+
+/// The rows that reference a key are found in the columns' own types, or by comparing them all.
+#[test]
+fn actions_find_rows_whose_key_has_another_type() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE p (c char(5) PRIMARY KEY, ts timestamp UNIQUE, v text UNIQUE, i int UNIQUE, n numeric UNIQUE);
+         INSERT INTO p VALUES ('a', '2024-01-01', 'x', 1, 1.0), ('b', '2024-01-02', 'y', 2, 2);
+         CREATE TABLE t (n int, c3 char(3) REFERENCES p (c) ON DELETE SET NULL, tx text REFERENCES p (c) ON DELETE SET NULL,
+           d date REFERENCES p (ts) ON DELETE SET NULL, v4 char(4) REFERENCES p (v) ON DELETE SET NULL,
+           b bigint REFERENCES p (i) ON DELETE SET NULL, i int REFERENCES p (n) ON DELETE SET NULL ON UPDATE CASCADE);
+         INSERT INTO t VALUES (1, 'a', 'a ', '2024-01-01', 'x', 1, 1), (2, 'b', 'b', '2024-01-02', 'y', 2, 2);
+         DELETE FROM p WHERE i = 1;",
+    )
+    .expect("DELETE");
+    assert_eq!(rows_of_t(&mut c), ["(1,,,,,,)", "(2,\"b  \",b,2024-01-02,\"y   \",2,2)"]);
+}
