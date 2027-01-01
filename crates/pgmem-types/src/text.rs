@@ -65,6 +65,7 @@ pub(crate) fn render(v: &Value, ty: &Type) -> SqlResult<String> {
             items.iter().map(|i| encode(i, &i.natural_type())).collect::<SqlResult<Vec<_>>>()?.join(" ")
         }
         (Value::ArrayElement(array), ty) => render(array, &ty.base())?,
+        (Value::BoundedArray(_, items), _) if crate::binary::no_elements(items) => "{}".to_owned(),
         (Value::BoundedArray(lb, items), ty) => {
             let elem_ty = element_type(v, ty);
             let mut out = array_bounds(lb, items);

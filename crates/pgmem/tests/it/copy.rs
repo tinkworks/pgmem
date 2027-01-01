@@ -659,3 +659,24 @@ fn binary_output_of_stacked_arrays_with_lower_bounds() {
         assert_eq!(data, expected, "{sql}");
     }
 }
+
+/// An empty vector cast to an array has one dimension of length 0 in the binary format, where `{}` has none (#831).
+#[test]
+fn binary_output_of_an_empty_array_with_a_dimension() {
+    let (_srv, mut c) = setup();
+    for (sql, array) in [
+        ("SELECT '{}'::int2[]", &[0i32, 0, 21][..]),
+        ("SELECT ''::int2vector::int2[]", &[1, 0, 21, 0, 0]),
+        ("SELECT ARRAY[''::int2vector::int2[]]", &[2, 0, 21, 1, 1, 0, 0]),
+    ] {
+        let mut data = Vec::new();
+        c.copy_out(&format!("COPY ({sql}) TO STDOUT (FORMAT binary)")).expect("binary out").read_to_end(&mut data).expect("read");
+        let array: Vec<u8> = array.iter().flat_map(|n| n.to_be_bytes()).collect();
+        let mut expected = b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0".to_vec();
+        expected.extend_from_slice(&1i16.to_be_bytes());
+        expected.extend_from_slice(&i32::try_from(array.len()).expect("small").to_be_bytes());
+        expected.extend_from_slice(&array);
+        expected.extend_from_slice(&(-1i16).to_be_bytes());
+        assert_eq!(data, expected, "{sql}");
+    }
+}

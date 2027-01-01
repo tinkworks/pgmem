@@ -7,15 +7,15 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **26548 / 26548 records (100.0%)**.
+pgmem passes **26579 / 26579 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
-| catalog | 976 | 976 | 100.0% |
+| catalog | 994 | 994 | 100.0% |
 | constraints | 675 | 675 | 100.0% |
 | ddl | 13616 | 13616 | 100.0% |
 | dml | 2021 | 2021 | 100.0% |
-| functions | 2049 | 2049 | 100.0% |
+| functions | 2062 | 2062 | 100.0% |
 | queries | 2274 | 2274 | 100.0% |
 | session | 2299 | 2299 | 100.0% |
 | smoke | 7 | 7 | 100.0% |
@@ -34,7 +34,7 @@ pgmem passes **26548 / 26548 records (100.0%)**.
 | catalog/dependencies.slt | 15 | 15 | 100.0% |
 | catalog/identify_object.slt | 25 | 25 | 100.0% |
 | catalog/information_schema.slt | 38 | 38 | 100.0% |
-| catalog/int2vector.slt | 34 | 34 | 100.0% |
+| catalog/int2vector.slt | 52 | 52 | 100.0% |
 | catalog/keywords.slt | 6 | 6 | 100.0% |
 | catalog/orm_reflection.slt | 35 | 35 | 100.0% |
 | catalog/partition_inheritance.slt | 29 | 29 | 100.0% |
@@ -212,7 +212,7 @@ pgmem passes **26548 / 26548 records (100.0%)**.
 | dml/view_defaults.slt | 111 | 111 | 100.0% |
 | dml/view_upsert_hidden.slt | 77 | 77 | 100.0% |
 | dml/writable_cte.slt | 21 | 21 | 100.0% |
-| functions/arrays.slt | 89 | 89 | 100.0% |
+| functions/arrays.slt | 96 | 96 | 100.0% |
 | functions/call_output.slt | 31 | 31 | 100.0% |
 | functions/collation_for.slt | 40 | 40 | 100.0% |
 | functions/conditional_misc.slt | 49 | 49 | 100.0% |
@@ -222,7 +222,7 @@ pgmem passes **26548 / 26548 records (100.0%)**.
 | functions/function_writes_guards.slt | 36 | 36 | 100.0% |
 | functions/inlined_bodies.slt | 104 | 104 | 100.0% |
 | functions/inlined_calls.slt | 124 | 124 | 100.0% |
-| functions/json.slt | 89 | 89 | 100.0% |
+| functions/json.slt | 95 | 95 | 100.0% |
 | functions/jsonpath_datetime.slt | 42 | 42 | 100.0% |
 | functions/math.slt | 62 | 62 | 100.0% |
 | functions/plpgsql_into_no_row.slt | 27 | 27 | 100.0% |
