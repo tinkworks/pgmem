@@ -31,6 +31,7 @@ mod roles;
 mod rules;
 mod schema_elements;
 mod search_cycle;
+mod set_value;
 mod sqljson;
 mod strings;
 mod tokens;
@@ -241,8 +242,9 @@ fn parse_text(sent: &str, sql: &str, collect: bool) -> SqlResult<Vec<(Statement,
         Err(err) => {
             // Fall back to per-statement prefix recognition for the utility statements
             // sqlparser doesn't model; only when every piece is recognized do we accept it.
+            let refused = err.to_string().contains(set_value::EXPECTED);
             let fallback: Option<Vec<Statement>> =
-                split_statements(sql).and_then(|pieces| pieces.into_iter().map(fallback_statement).collect());
+                (!refused).then(|| split_statements(sql).and_then(|pieces| pieces.into_iter().map(fallback_statement).collect())).flatten();
             match fallback {
                 Some(stmts) => Ok(stmts.into_iter().map(|s| (s, SourceRefs::default())).collect()),
                 None => Err(map_parser_error(&err, sql, &Positions::new(original, sql), failed_at)),
@@ -451,6 +453,33 @@ pub(crate) fn word_before(word: &str, at: sqlparser::tokenizer::Location) -> Opt
             .last()
             .map(|t| t.span.start)
     })
+}
+
+/// The syntax error of a key constraint's column list that isn't one of names, at the first token that is no
+/// name, or no comma after one. `at` is in the list.
+pub(crate) fn key_columns_error(at: sqlparser::tokenizer::Location) -> Option<SqlError> {
+    use sqlparser::tokenizer::Token;
+    if at.line == 0 {
+        return None;
+    }
+    let failed = with_tokens(|tokens| {
+        let before = tokens.get(..tokens.partition_point(|t| starts_before(t, at)))?;
+        let list = before
+            .windows(2)
+            .rposition(|w| w[1].token == Token::LParen && ["KEY", "UNIQUE", "DISTINCT"].iter().any(|k| is_keyword(&w[0].token, k)))?;
+        let mut rest = tokens.get(list + 2..)?.iter();
+        loop {
+            let name = rest.next()?;
+            if !matches!(&name.token, Token::Word(w) if w.quote_style.is_some() || !colid_rejected(&w.value)) {
+                return Some(name.span.start);
+            }
+            let after = rest.next()?;
+            if after.token != Token::Comma {
+                return Some(after.span.start);
+            }
+        }
+    })?;
+    Some(syntax_error_at(failed))
 }
 
 /// Runs `f` over the significant tokens (no whitespace or comments, no end of input) of the
@@ -1232,6 +1261,7 @@ fn parse_statements(sql: &str) -> Result<Vec<Parsed>, ParserError> {
             if expecting_delimiter {
                 return p.expected("end of statement", p.peek_token());
             }
+            set_value::check(&mut p)?;
             if let Some(u) = utility::try_parse(&mut p)? {
                 out.push(Parsed::Utility(Box::new(u)));
                 expecting_delimiter = true;
@@ -3308,12 +3338,14 @@ fn explain_format(f: &str) -> pgmem_ir::ExplainFormat {
     }
 }
 
-/// The text form of a SET value: identifiers and strings by value, everything else as written.
+/// The text form of a SET value: identifiers and strings by value, everything else (the interval of
+/// `SET TIME ZONE`, [`set_value::check`] refuses the rest) as written.
 fn set_value(e: &sq::Expr) -> String {
     match e {
         sq::Expr::Identifier(i) => ident(i),
         sq::Expr::Value(v) => match &v.value {
-            sq::Value::SingleQuotedString(s) | sq::Value::EscapedStringLiteral(s) => s.clone(),
+            sq::Value::SingleQuotedString(s) | sq::Value::EscapedStringLiteral(s) | sq::Value::UnicodeStringLiteral(s) => s.clone(),
+            sq::Value::DollarQuotedString(s) => s.value.clone(),
             sq::Value::Number(n, _) => set_number(n, false),
             sq::Value::Boolean(b) => b.to_string(),
             other => other.to_string(),
