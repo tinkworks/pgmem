@@ -264,6 +264,12 @@ fn resolve_more(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
     }
 }
 
+/// The type that the left operand of a LIKE or regex operator is matched as: `bpchar` has operators of its
+/// own (`bpcharlike`, `bpcharregexeq`, ...), which see the padding that a conversion to `text` drops.
+pub fn matched_type(l: &Type) -> Type {
+    if l.base() == Type::Bpchar { Type::Bpchar } else { Type::Text }
+}
+
 /// LIKE / ILIKE / regex / SIMILAR TO operators (`~~` forms are bound as LIKE by the binder).
 pub fn resolve_operator(op: &str, l: &Type, r: &Type) -> SqlResult<Option<Resolved>> {
     let both_text = (is_texty(l) || super::implicit_ok(l, &Type::Text)) && is_texty(r);
