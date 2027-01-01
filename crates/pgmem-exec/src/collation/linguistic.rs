@@ -101,9 +101,7 @@ impl Linguistic {
         if !linguistic || !crate::bind::ddl::collatable(ty) {
             return None;
         }
-        let base = ty.base();
-        let padded = base == Type::Bpchar || base.element().is_some_and(|e| e.base() == Type::Bpchar);
-        Some(Linguistic { oid, padded })
+        Some(Linguistic { oid, padded: crate::cast::is_padded(ty) })
     }
 
     /// `v` as a value that compares in the collation's order; an array element by element.

@@ -105,7 +105,7 @@ pub(crate) struct KeyOrder(Vec<PartOrder>);
 enum PartOrder {
     /// As the values do ([`compare_values`]).
     Plain,
-    /// `character`: trailing spaces do not count (`bpcharcmp`).
+    /// `character` or an array of it: trailing spaces do not count (`bpcharcmp`).
     Unpadded,
     /// By a linguistic collation (`partcollation`).
     Linguistic(Linguistic),
@@ -115,15 +115,15 @@ impl PartOrder {
     fn of(collation: Collation, ty: &Type) -> PartOrder {
         match Linguistic::of(collation, ty) {
             Some(c) => PartOrder::Linguistic(c),
-            None if ty.base() == Type::Bpchar => PartOrder::Unpadded,
+            None if crate::cast::is_padded(ty) => PartOrder::Unpadded,
             None => PartOrder::Plain,
         }
     }
 
     fn key(self, v: &Value) -> Value {
         match (self, v) {
-            (PartOrder::Unpadded, Value::Text(s)) => Value::Text(s.trim_end_matches(' ').to_owned()),
-            (PartOrder::Plain | PartOrder::Unpadded, v) => v.clone(),
+            (PartOrder::Unpadded, v) => crate::cast::bpchar_trim(v.clone()),
+            (PartOrder::Plain, v) => v.clone(),
             (PartOrder::Linguistic(c), v) => c.key(v),
         }
     }

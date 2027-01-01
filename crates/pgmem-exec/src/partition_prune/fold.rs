@@ -38,12 +38,6 @@ fn plain(ty: &Type) -> bool {
     number || temporal(&ty) || matches!(ty, Type::Bool | Type::Text | Type::Varchar | Type::Bpchar | Type::Uuid | Type::Unknown)
 }
 
-/// `character` or an array of it.
-fn padded(ty: &Type) -> bool {
-    let ty = ty.base();
-    ty.element().map_or_else(|| ty.clone(), Type::base) == Type::Bpchar
-}
-
 /// A `character` value as it compares: without its trailing spaces.
 pub(super) fn unpadded(v: Value) -> Value {
     match v {
@@ -211,12 +205,12 @@ impl Fold<'_> {
     /// Whether `e` is a parameter of type `character` or an array of it. Its trailing spaces do not
     /// count in a comparison, which is then not one by the operators of a text or varchar key.
     pub(super) fn padded_param(&self, e: &Expr) -> bool {
-        matches!(e, Expr::Param(n) if n.checked_sub(1).and_then(|i| self.types.get(i)).is_some_and(padded))
+        matches!(e, Expr::Param(n) if n.checked_sub(1).and_then(|i| self.types.get(i)).is_some_and(crate::cast::is_padded))
     }
 
     /// [`Fold::immutable`] for a value that compares as its Rust value does: not a `character`.
     pub(super) fn immutable_value(&self, e: &Expr) -> SqlResult<Option<Value>> {
-        Ok(self.immutable(e)?.filter(|(v, t)| v.is_null() || !padded(t)).map(|(v, _)| v))
+        Ok(self.immutable(e)?.filter(|(v, t)| v.is_null() || !crate::cast::is_padded(t)).map(|(v, _)| v))
     }
 
     /// The text a `character` constant is when it is compared with a text key.
