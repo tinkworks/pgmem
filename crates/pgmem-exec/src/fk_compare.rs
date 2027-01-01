@@ -11,6 +11,7 @@ pub(crate) type ComparedKey = Option<Vec<Value>>;
 /// A foreign key's column and the one it references.
 struct Pair {
     fk: Type,
+    fk_typmod: i32,
     pk: Type,
     pk_typmod: i32,
     /// What both are compared as (`funcs::foreign_key_type`).
@@ -31,7 +32,7 @@ impl KeyTypes {
             let (fk, pk) = (&child.columns[*c], &parent.columns[*rc]);
             // Between two columns of one table, only one of which got a new type.
             let to = crate::funcs::foreign_key_type(&fk.ty, &pk.ty).ok_or_else(|| crate::bind::ddl::incompatible_keys(name, fk, pk))?;
-            Ok(Pair { fk: fk.ty.base(), pk: pk.ty.base(), pk_typmod: pk.typmod, to })
+            Ok(Pair { fk: fk.ty.base(), fk_typmod: fk.typmod, pk: pk.ty.base(), pk_typmod: pk.typmod, to })
         };
         columns.iter().zip(ref_columns).map(pair).collect::<SqlResult<_>>().map(KeyTypes)
     }
@@ -56,6 +57,34 @@ impl KeyTypes {
             cast_value_ctx(c.clone(), &p.pk, p.pk_typmod, true).unwrap_or_else(|_| c.clone())
         };
         self.0.iter().zip(key).zip(compared).map(part).collect()
+    }
+
+    /// The key to look up among the referencing rows for `key` of a referenced row: as values of their
+    /// columns. None when that could miss a row, as several values there may equal one key: then every row
+    /// has to be compared. What it finds may still differ, where the conversion rounds.
+    pub(crate) fn child_probe(&self, key: &[Value]) -> Option<Vec<Value>> {
+        self.0.iter().zip(key).map(|(p, v)| p.child_value(v)).collect()
+    }
+}
+
+impl Pair {
+    fn child_value(&self, v: &Value) -> Option<Value> {
+        let both = |in_it: fn(&Type) -> bool| in_it(&self.fk) && in_it(&self.pk);
+        let same_lookup = self.fk == self.pk && self.fk != Type::Bpchar
+            || both(Type::is_integer)
+            || both(|t| matches!(t, Type::Float4 | Type::Float8))
+            || both(|t| matches!(t, Type::Text | Type::Varchar | Type::Name));
+        if same_lookup {
+            return Some(v.clone());
+        }
+        // Each value of these types equals one key at most, and is what that key converts to.
+        let one_to_one = self.fk.is_integer() && self.pk == Type::Numeric
+            || both(|t| matches!(t, Type::Date | Type::Timestamp))
+            || self.fk == Type::Bpchar && self.fk_typmod >= 0;
+        if !one_to_one {
+            return None;
+        }
+        cast_value_ctx(v.clone(), &self.fk, self.fk_typmod, true).ok()
     }
 }
 
