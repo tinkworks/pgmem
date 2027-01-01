@@ -201,10 +201,10 @@ fn parse_text(sent: &str, sql: &str, collect: bool) -> SqlResult<Vec<(Statement,
         Some(rewritten) => parse_statements(&rewritten).map(|s| (s, rewritten)).map_err(|_| err),
         None => Err(err),
     });
-    // A refused `NOT VALID` is an error of Postgres' grammar: only a syntax error before it comes first.
+    // A refused `NOT VALID` is an error of Postgres' grammar: only a syntax error before the attributes comes first.
     if let Some(refused) = not_valid.as_ref().and_then(|b| b.refused.clone()) {
         let earlier = parsed.err().map(|err| map_parser_error(&err, sql, &Positions::new(original, sql), failed_at));
-        return Err(earlier.filter(|e| e.position() < refused.position() && e.position().is_some()).unwrap_or(refused));
+        return Err(earlier.filter(|e| e.position().is_some_and(|p| p < refused.from)).unwrap_or(refused.error));
     }
     match parsed {
         Ok((stmts, text)) => {

@@ -83,3 +83,28 @@ CREATE TABLE col (c_id int, FOREIGN KEY (c_id) REFERENCES c NOT VALID ON DELETE 
 
 statement error 42601 syntax error at or near "NOT"
 CREATE TABLE col (c_id int, FOREIGN KEY (c_id) NOT VALID REFERENCES c)
+
+# A DEFAULT can call a function named valid after NOT, without parentheses around it.
+statement ok
+CREATE FUNCTION valid(int) RETURNS bool LANGUAGE sql AS 'SELECT $1 > 1'
+
+statement ok
+CREATE TABLE d (id int, a int DEFAULT CASE WHEN NOT valid(1) THEN 1 ELSE 2 END, b bool[] DEFAULT ARRAY[NOT valid(1), NOT valid(2)])
+
+statement ok
+INSERT INTO d VALUES (1)
+
+query
+SELECT * FROM d
+----
+id:int4 | a:int4 | b:_bool
+1 | 1 | {t,f}
+
+statement error 42601 syntax error at or near "NOT"
+CREATE TABLE col (LIKE c NOT VALID)
+
+statement error 42601 syntax error at or near "NULL"
+CREATE TABLE col (qty int, CHECK (qty > 0) NOT VALID NOT NULL)
+
+statement error 42601 syntax error at or near "NULL"
+CREATE TABLE col (qty int, UNIQUE (qty) NOT VALID NOT NULL)

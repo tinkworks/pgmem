@@ -480,6 +480,14 @@ fn not_valid_in_create_table_is_refused_where_postgres_does() {
         ("CREATE TABLE t (exclude int NOT ^VALID)", "42601", "syntax error at or near \"VALID\""),
         ("CREATE TABLE t (a int, CHECK (a > 0) NOT VALID ^'é')", "42601", "syntax error at or near \"'é'\""),
         ("CREATE TABLE t (a int, FOREIGN KEY (a) REFERENCES u NOT VALID ^ON DELETE CASCADE)", "42601", "syntax error at or near \"ON\""),
+        ("CREATE TABLE t (a int, CHECK (a > 0) NOT VALID NOT ^NULL)", "42601", "syntax error at or near \"NULL\""),
+        ("CREATE TABLE t (a int, CHECK (a > 0) NOT VALID ^NOT IN)", "42601", "syntax error at or near \"NOT\""),
+        ("CREATE TABLE t (a int, CHECK (a > 0) NOT VALID NO^)", "42601", "syntax error at or near \")\""),
+        ("CREATE TABLE t (a int, UNIQUE (a) NOT VALID NOT ^NULL)", "42601", "syntax error at or near \"NULL\""),
+        ("CREATE TABLE t (LIKE s ^NOT VALID)", "42601", "syntax error at or near \"NOT\""),
+        ("CREATE TABLE t (a int CHECK (a > 0) NOT ^valid (1))", "42601", "syntax error at or near \"valid\""),
+        ("CREATE TABLE t (a int DEFAULT CASE WHEN NOT valid(1) THEN 1 END NOT ^VALID)", "42601", "syntax error at or near \"VALID\""),
+        ("CREATE TABLE t (a bool[] DEFAULT ARRAY[NOT valid(1)] NOT ^VALID)", "42601", "syntax error at or near \"VALID\""),
         ("CREATE TABLE t (a int, FOREIGN KEY (a) ^NOT VALID REFERENCES u)", "42601", "syntax error at or near \"NOT\""),
     ] {
         let at = sql.chars().position(|c| c == '^').and_then(|p| u32::try_from(p + 1).ok());
@@ -501,5 +509,18 @@ fn not_valid_in_create_table_means_nothing() {
     ] {
         let without = sql.replace(" NOT VALID", "");
         assert_eq!(one(sql), one(&without), "{sql}");
+    }
+}
+
+/// A `DEFAULT` can call a function named `valid` after `NOT`, outside parentheses.
+#[test]
+fn not_valid_in_a_default_is_an_expression() {
+    for sql in [
+        "CREATE TABLE t (a int DEFAULT CASE WHEN NOT valid(1) THEN 1 ELSE 2 END)",
+        "CREATE TABLE t (a bool DEFAULT CASE WHEN true THEN CASE WHEN true THEN true END ELSE NOT valid(1) END NOT NULL)",
+        "CREATE TABLE t (a bool[] DEFAULT ARRAY[NOT valid(1)], CHECK (a IS NOT NULL) NOT VALID)",
+    ] {
+        let renamed = sql.replace("valid(1)", "other(1)");
+        assert_eq!(format!("{:?}", one(sql)).replace("\"valid\"", "\"other\""), format!("{:?}", one(&renamed)), "{sql}");
     }
 }

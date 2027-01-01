@@ -12,7 +12,15 @@ use sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer};
 pub(crate) struct Blanked {
     pub text: String,
     /// PostgreSQL's error for the first one it refuses, if it refuses any.
-    pub refused: Option<SqlError>,
+    pub refused: Option<Refused>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Refused {
+    pub error: SqlError,
+    /// The position where the constraint's attributes start. They are read here, so only a syntax error
+    /// before it comes before `error`.
+    pub from: u32,
 }
 
 /// Blanks out the `NOT VALID`s of the constraints in `sql`'s `CREATE TABLE`s. `None` if there are none.
@@ -39,7 +47,7 @@ pub(crate) fn blank(sql: &str) -> Option<Blanked> {
         usize::try_from(*line).ok()?.checked_add(usize::try_from(at.column).ok()?.checked_sub(1)?)
     };
     let chars: Vec<char> = sql.chars().collect();
-    let refused = found.refused.and_then(|(k, refusal)| {
+    let refused = found.refused.and_then(|(from, k, refusal)| {
         let t = tokens.get(k)?;
         let (start, end) = (offset(t.span.start)?, offset(t.span.end)?);
         let e = match refusal {
@@ -49,7 +57,8 @@ pub(crate) fn blank(sql: &str) -> Option<Blanked> {
             }
             Refusal::Kind(what) => SqlError::feature_not_supported(format!("{what} constraints cannot be marked NOT VALID")),
         };
-        Some(e.with_position(u32::try_from(start).ok()?.checked_add(1)?))
+        let position = |offset: usize| u32::try_from(offset).ok()?.checked_add(1);
+        Some(Refused { error: e.with_position(position(start)?), from: position(offset(tokens.get(from)?.span.start)?)? })
     });
     let mut text = chars;
     for k in found.pairs {
@@ -71,13 +80,13 @@ enum Refusal {
 struct Found {
     /// The `NOT` of each `NOT VALID` to blank out.
     pairs: Vec<usize>,
-    /// The first refusal, and its token.
-    refused: Option<(usize, Refusal)>,
+    /// The first refusal: where the attributes start, the token it is at, and why.
+    refused: Option<(usize, usize, Refusal)>,
 }
 
 impl Found {
-    fn refuse(&mut self, at: usize, refusal: Refusal) {
-        self.refused.get_or_insert((at, refusal));
+    fn refuse(&mut self, from: usize, at: usize, refusal: Refusal) {
+        self.refused.get_or_insert((from, at, refusal));
     }
 }
 
@@ -150,6 +159,13 @@ fn element(tokens: &[TokenWithSpan], start: usize, end: usize, found: &mut Found
         Some("EXCLUDE")
     } else if word(tokens, first, "CHECK") || words(tokens, first, &["FOREIGN", "KEY"]) || words(tokens, first, &["NOT", "NULL"]) {
         None
+    } else if word(tokens, start, "LIKE") {
+        // `LIKE` takes only `INCLUDING` and `EXCLUDING`: PostgreSQL fails at the `NOT`.
+        if let Some(k) = outside_parens(tokens, start + 1, end).into_iter().find(|&k| words(tokens, k, &["NOT", "VALID"])) {
+            found.pairs.push(k);
+            found.refuse(k, k, Refusal::Syntax);
+        }
+        return;
     } else {
         return column(tokens, start, end, found);
     };
@@ -178,10 +194,12 @@ fn element(tokens: &[TokenWithSpan], start: usize, end: usize, found: &mut Found
     if found.pairs.len() == before {
         return;
     }
-    if let Some(what) = refused {
-        found.refuse(attributes, Refusal::Kind(what));
+    if k < end && begins_attribute(tokens, k) {
+        found.refuse(attributes, k + 1, Refusal::Syntax);
+    } else if let Some(what) = refused {
+        found.refuse(attributes, attributes, Refusal::Kind(what));
     } else if k < end {
-        found.refuse(k, Refusal::Syntax);
+        found.refuse(attributes, k, Refusal::Syntax);
     }
 }
 
@@ -189,12 +207,20 @@ fn element(tokens: &[TokenWithSpan], start: usize, end: usize, found: &mut Found
 /// at `VALID`.
 fn column(tokens: &[TokenWithSpan], start: usize, end: usize, found: &mut Found) {
     // After the column's name and type.
+    let mut nested = 0usize;
     for k in outside_parens(tokens, start + 2, end) {
+        // A `DEFAULT` can be a bare `CASE ... END` or `ARRAY[...]`, with any expression inside: there
+        // `NOT valid(1)` calls a function.
+        if tokens[k].token == Token::LBracket || word(tokens, k, "CASE") {
+            nested += 1;
+        } else if tokens[k].token == Token::RBracket || word(tokens, k, "END") {
+            nested = nested.saturating_sub(1);
+        }
         // An expression or a condition goes there.
         let wanted = word(tokens, k - 1, "DEFAULT") || word(tokens, k - 1, "CHECK");
-        if words(tokens, k, &["NOT", "VALID"]) && !wanted {
+        if words(tokens, k, &["NOT", "VALID"]) && !wanted && nested == 0 {
             found.pairs.push(k);
-            found.refuse(k + 1, Refusal::Syntax);
+            found.refuse(k, k + 1, Refusal::Syntax);
             return;
         }
     }
@@ -230,4 +256,11 @@ fn attribute(tokens: &[TokenWithSpan], k: usize) -> Option<usize> {
         &["ENFORCED"],
     ];
     ATTRIBUTES.iter().find(|a| words(tokens, k, a)).map(|a| a.len())
+}
+
+/// Whether `tokens[k]` is the first word of an attribute of two, so that PostgreSQL fails at the next token.
+/// Its lexer makes another token of a `NOT` before `BETWEEN`, `IN`, `LIKE`, `ILIKE` or `SIMILAR`.
+fn begins_attribute(tokens: &[TokenWithSpan], k: usize) -> bool {
+    let operator = ["BETWEEN", "IN", "LIKE", "ILIKE", "SIMILAR"].iter().any(|w| word(tokens, k + 1, w));
+    word(tokens, k, "NO") || word(tokens, k, "INITIALLY") || (word(tokens, k, "NOT") && !operator)
 }
