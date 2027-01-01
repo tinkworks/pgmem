@@ -17,7 +17,7 @@
 //! and skips or updates it, at the stricter levels it fails with 40001.
 
 use super::exclusion::Exclusions;
-use super::{Checks, deferrable, pad, unique_key, unique_violation};
+use super::{Checks, Written, deferrable, pad, unique_key, unique_violation};
 use crate::bind::dml::{ComputedIndex, ExclusionCheck, IndexRule, RowRules, UniqueCheck};
 use crate::eval::{EvalCtx, eval, eval_pred};
 use crate::plan::Row;
@@ -342,23 +342,25 @@ impl<'a> Inserter<'a> {
     }
 }
 
-/// Checks the rows this transaction wrote against deferred unique constraint `name` (COMMIT,
-/// SET CONSTRAINTS IMMEDIATE), in the latest committed state.
-pub(super) fn check_deferred(rules: &RowRules, name: &str, ctx: &EvalCtx) -> SqlResult<()> {
+/// Checks `rows`, which this transaction wrote, against deferrable unique constraint `name`, in the
+/// latest committed state.
+pub(super) fn check_written(rules: &RowRules, name: &str, rows: &[Written], ctx: &EvalCtx) -> SqlResult<()> {
     let table = &rules.table;
     let Some(u) = rules.uniques.iter().find(|u| u.name == name) else { return Ok(()) };
-    for (id, mut row) in ctx.txn.inserted(table.oid) {
-        pad(&mut row, table);
-        if unique_key(u, &row, ctx)?.is_none() {
+    for &Written { id, old, new: row } in rows {
+        let Some(k) = unique_key(u, row, ctx)? else { continue };
+        if let Some(old) = old
+            && unique_key(u, old, ctx)?.as_ref() == Some(&k)
+        {
             continue;
         }
         // A constraint's index has neither expressions nor a predicate. A row that is gone after
         // a wait may have a new version with the key: look again.
         while let Some((other, _)) =
-            ctx.txn.lookup_current(table, &u.columns, &key_values(u, &row)).into_iter().find(|(other, _)| *other != id)
+            ctx.txn.lookup_current(table, &u.columns, &key_values(u, row)).into_iter().find(|(other, _)| *other != id)
         {
             if ctx.txn.row_stays(table.oid, other)? {
-                return Err(unique_violation(table, u, &row, ctx));
+                return Err(unique_violation(table, u, row, ctx));
             }
             ctx.txn.start_over()?;
         }
