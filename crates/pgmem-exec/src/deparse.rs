@@ -111,6 +111,19 @@ pub fn deparse_expr(catalog: &Catalog, table: &TableDef, e: &ir::Expr) -> SqlRes
     })
 }
 
+/// The type and type modifier (`exprTypmod`) of an expression stored on `table`.
+pub(crate) fn expr_type(catalog: &Catalog, table: &TableDef, e: &ir::Expr) -> SqlResult<(Type, i32)> {
+    guarded(|| {
+        let n = table_analyzer(catalog, table).expr(e);
+        Ok((n.ty(), n.typmod()))
+    })
+}
+
+/// The constant `text` of type `ty` without a type label (`get_const_expr` with `showtype` -1).
+pub(crate) fn unlabelled_const(ty: &Type, text: &str) -> String {
+    print::const_text(ty, -1, Some(text), -1)
+}
+
 /// A boolean expression stored on `table` (CHECK constraints, partial-index predicates):
 /// like [`deparse_expr`], with untyped literals resolved as boolean. This is
 /// `information_schema.check_constraints.check_clause`.

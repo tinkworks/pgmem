@@ -254,7 +254,7 @@ pub(super) fn plan_text(catalog: &Catalog, n: &Node, scan: Option<&str>, showimp
 
 /// `get_const_expr`. `showtype` -1: never label; 0: label unless the literal reads back as
 /// the right type; 1: always label.
-fn const_text(ty: &Type, typmod: i32, value: Option<&str>, showtype: i32) -> String {
+pub(super) fn const_text(ty: &Type, typmod: i32, value: Option<&str>, showtype: i32) -> String {
     let label = |s: String| format!("{s}::{}", format_type(ty, typmod));
     let Some(v) = value else {
         return if showtype >= 0 { label("NULL".into()) } else { "NULL".into() };

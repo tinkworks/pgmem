@@ -56,6 +56,12 @@ pub fn coerce_assignment(b: &Binder, e: Expr, from: &Type, to: &Type, typmod: i3
     coerce_inner(b, e, from, to, typmod, CoercionContext::Assignment, false)
 }
 
+/// Assignment coercion of a partition bound to the key part's type `to` with modifier `typmod`
+/// (`transformPartitionBoundValue`).
+pub fn coerce_bound(b: &Binder, e: Expr, from: &Type, to: &Type, typmod: i32) -> SqlResult<Expr> {
+    coerce_inner(b, e, from, to, typmod, CoercionContext::Assignment, false)
+}
+
 /// A `DEFAULT` expression of an SQL/JSON call that returns `to`, or of a `JSON_TABLE` column of that type
 /// (`transformJsonBehavior`). A `jsonb` one is left as it is, marked: its value is read as JSON when a row needs
 /// it. Any other is cast, but into a string or bit string it is assigned: what is too long is an error, which an

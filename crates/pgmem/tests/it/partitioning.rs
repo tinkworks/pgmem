@@ -2309,3 +2309,80 @@ fn update_reports_a_row_that_cannot_move_before_a_later_error() {
         [["m1", "1", "8"], ["m1", "2", "0"], ["m2", "3", "7"]]
     );
 }
+
+/// A bound prints as `get_const_expr` prints a constant without its type: only an `integer`, a `numeric` with a
+/// decimal point and a `boolean` have no quotes, and no negative number. It has the key's type modifier.
+#[test]
+fn bounds_print_as_constants_of_the_key_type() {
+    let (_db, mut c) = setup();
+    c.batch_execute("SET timezone = 'UTC'; CREATE DOMAIN amount AS numeric(6,2)").expect("setup");
+    let bound = "SELECT pg_get_expr(relpartbound, oid) FROM pg_class WHERE relname = 'p1'";
+    for (column, key, values, printed) in [
+        ("smallint", "k", "1, -1", "'1', '-1'"),
+        ("integer", "k", "1, -1", "1, '-1'"),
+        ("bigint", "k", "1, -1, NULL", "'1', '-1', NULL"),
+        ("numeric", "k", "1, 1.5, -1, -1.5, 'NaN'", "'1', 1.5, '-1', '-1.5', 'NaN'"),
+        ("real", "k", "1.5, 2", "'1.5', '2'"),
+        ("double precision", "k", "1, 1.5, 1e30", "'1', '1.5', '1e+30'"),
+        ("oid", "k", "1", "'1'"),
+        ("boolean", "k", "true, false", "true, false"),
+        ("text", "k", "'it''s', 1", "'it''s', '1'"),
+        // With a type modifier. Values it makes equal are one.
+        ("numeric(6,2)", "k", "1, 1.001, 2.345", "1.00, 2.35"),
+        ("amount", "k", "1, 2.345", "'1.00', '2.35'"),
+        ("numeric(6,2)[]", "k", "'{1,2.345}'", "'{1.00,2.35}'"),
+        ("varchar(3)", "k", "'abc  ', 'de'", "'abc', 'de'"),
+        ("char(3)", "k", "'a'", "'a  '"),
+        ("timestamp(0)", "k", "'2024-01-01 00:00:00.6'", "'2024-01-01 00:00:01'"),
+        ("timestamptz(0)", "k", "'2024-01-01 00:00:00.6+00'::timestamptz", "'2024-01-01 00:00:01+00'"),
+        ("interval(0)", "k", "'1.6 s'", "'00:00:02'"),
+        // An expression has the modifier its value has.
+        ("numeric", "(k::numeric(6,2))", "1, 2.345", "1.00, 2.35"),
+        ("numeric(6,2)", "(coalesce(k, k))", "1, 2.345", "1.00, 2.35"),
+        ("numeric(6,2)", "(k + 1)", "1, 2.345", "'1', 2.345"),
+    ] {
+        let what = format!("{column} {key} IN ({values})");
+        c.batch_execute(&format!(
+            "CREATE TABLE p (k {column}) PARTITION BY LIST ({key}); CREATE TABLE p1 PARTITION OF p FOR VALUES IN ({values})"
+        ))
+        .expect(&what);
+        assert_eq!(rows(&mut c, bound), [[format!("FOR VALUES IN ({printed})")]], "{what}");
+        c.batch_execute("DROP TABLE p").expect("drop");
+    }
+    c.batch_execute(
+        "CREATE TABLE p (a bigint, b numeric(6,2)) PARTITION BY RANGE (a, b);
+         CREATE TABLE p1 (a bigint, b numeric(6,2));
+         ALTER TABLE p ATTACH PARTITION p1 FOR VALUES FROM (1, 1) TO (2, MAXVALUE)",
+    )
+    .expect("range");
+    assert_eq!(rows(&mut c, bound), [["FOR VALUES FROM ('1', 1.00) TO ('2', MAXVALUE)"]]);
+    let e = expect_code(c.batch_execute("CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (5, 1) TO (5, 1.001)"), "42P17");
+    assert_eq!(detail(&e).as_deref(), Some("Specified lower bound ('5', 1.00) is greater than or equal to upper bound ('5', 1.00)."));
+}
+
+/// A bound that does not fit the key's type modifier is refused, and one that is rounded takes the rows that are.
+#[test]
+fn bounds_are_assigned_to_the_key_type_modifier() {
+    let (_db, mut c) = setup();
+    for (column, value, code, text) in [
+        ("numeric(3,1)", "1000", "22003", "numeric field overflow"),
+        ("varchar(3)", "'abcd'", "22001", "value too long for type character varying(3)"),
+        ("varchar(3)", "'abcd'::text", "22001", "value too long for type character varying(3)"),
+        ("char(3)", "'abcd'", "22001", "value too long for type character(3)"),
+        ("bit(3)", "B'1'", "22026", "bit string length 1 does not match type bit(3)"),
+    ] {
+        c.batch_execute(&format!("CREATE TABLE p (k {column}) PARTITION BY LIST (k)")).expect(column);
+        let e = expect_code(c.batch_execute(&format!("CREATE TABLE p1 PARTITION OF p FOR VALUES IN ({value})")), code);
+        assert_eq!(message(&e), text, "{column} {value}");
+        c.batch_execute("DROP TABLE p").expect("drop");
+    }
+    c.batch_execute(
+        "CREATE TABLE p (k numeric(6,2)) PARTITION BY LIST (k);
+         CREATE TABLE p1 PARTITION OF p FOR VALUES IN (2.345);
+         INSERT INTO p VALUES (2.345)",
+    )
+    .expect("rounded");
+    assert_eq!(rows(&mut c, "SELECT tableoid::regclass::text, k::text FROM p WHERE k = 2.35"), [["p1", "2.35"]]);
+    let e = expect_code(c.batch_execute("CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2.351)"), "42P17");
+    assert_eq!(message(&e), "partition \"p2\" would overlap partition \"p1\"");
+}
