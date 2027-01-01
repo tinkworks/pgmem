@@ -1,0 +1,80 @@
+# IS [NOT] DISTINCT FROM compares a char(n) without its trailing spaces, as its `=` does (#909).
+
+query
+SELECT 'a'::char(3) IS DISTINCT FROM 'a'::char(5), 'a'::char(3) IS NOT DISTINCT FROM 'a'::char(5), 'a'::char(3) IS DISTINCT FROM 'b'::char(5)
+----
+?column?:bool | ?column?:bool | ?column?:bool
+f | t | t
+
+query
+SELECT row('a'::char(3)) IS NOT DISTINCT FROM row('a'::char(5)), row('a'::char(3), 1) IS DISTINCT FROM row('a'::char(5), 1), row('a'::char(3), 1) IS DISTINCT FROM row('a'::char(5), 2)
+----
+?column?:bool | ?column?:bool | ?column?:bool
+t | f | t
+
+query
+SELECT 'a'::char(3) IS DISTINCT FROM NULL, NULL::char(3) IS DISTINCT FROM NULL::char(5), NULL::char(3) IS DISTINCT FROM 'a'::char(5), row('a'::char(3), NULL) IS NOT DISTINCT FROM row('a'::char(5), NULL)
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+t | f | t | t
+
+query
+SELECT 'a'::char(3) IS DISTINCT FROM 'a  ', 'a'::char(3) IS DISTINCT FROM 'a'::text, 'a'::char(3) IS DISTINCT FROM 'a  '::text, 'a'::text IS DISTINCT FROM 'a  '::text, 'a'::varchar IS DISTINCT FROM 'a  '::varchar
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+f | f | t | t | t
+
+query
+SELECT '{a,b}'::char(3)[] IS DISTINCT FROM '{a,b}'::char(5)[], '{a,b}'::char(3)[] IS NOT DISTINCT FROM '{a,c}'::char(5)[]
+----
+?column?:bool | ?column?:bool
+f | f
+
+# The arrays' lower bounds count, as they do for `=`.
+query
+SELECT '[0:1]={a,b}'::char(3)[] IS DISTINCT FROM '{a,b}'::char(3)[], '[0:1]={a,b}'::char(3)[] IS NOT DISTINCT FROM '[0:1]={a,b}'::char(5)[], '[0:1]={a,b}'::char(3)[] = '{a,b}'::char(3)[]
+----
+?column?:bool | ?column?:bool | ?column?:bool
+t | t | f
+
+query
+SELECT ('[0:1]={a,b}'::char(3)[], 1) IN (SELECT '{a,b}'::char(3)[], 1), ('[0:1]={a,b}'::char(3)[], 1) IN (SELECT '[0:1]={a,b}'::char(5)[], 1)
+----
+?column?:bool | ?column?:bool
+f | t
+
+statement ok
+CREATE DOMAIN any_char AS bpchar
+
+query
+SELECT 'a'::any_char IS DISTINCT FROM 'a  '::any_char, 'a'::any_char IS NOT DISTINCT FROM 'a  '::char(5), row('a'::any_char) IS NOT DISTINCT FROM row('a  '::any_char), 'a'::any_char IS DISTINCT FROM 'b'::any_char
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+f | t | t | t
+
+statement ok
+CREATE TABLE short_codes (id int, code char(3))
+
+statement ok
+CREATE TABLE long_codes (id int, code char(5))
+
+statement ok
+INSERT INTO short_codes VALUES (1, 'a'), (2, 'b'), (3, NULL)
+
+statement ok
+INSERT INTO long_codes VALUES (1, 'a'), (2, 'c'), (3, NULL)
+
+query
+SELECT s.id, s.code IS DISTINCT FROM l.code, (s.id, s.code) IS NOT DISTINCT FROM (l.id, l.code) FROM short_codes s JOIN long_codes l ON s.id = l.id ORDER BY s.id
+----
+id:int4 | ?column?:bool | ?column?:bool
+1 | f | t
+2 | t | f
+3 | f | t
+
+query
+SELECT s.id, l.id FROM short_codes s JOIN long_codes l ON s.code IS NOT DISTINCT FROM l.code ORDER BY s.id, l.id
+----
+id:int4 | id:int4
+1 | 1
+3 | 3

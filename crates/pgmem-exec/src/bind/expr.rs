@@ -1468,14 +1468,14 @@ impl Binder<'_> {
     }
 
     /// `l IS [NOT] DISTINCT FROM r` of two bound operands, each read as the type they are compared as
-    /// unless `untyped` says that it keeps none.
+    /// unless `untyped` says that it keeps none. A `char(n)` is compared without its padding, as by `=`.
     /// `node` is the whole expression.
     fn distinct_operands(&self, node: &ir::Expr, (l, lt): Bound, (r, rt): Bound, untyped: (bool, bool), negated: bool) -> SqlResult<Expr> {
         let t =
             funcs::comparison_type(&lt, &rt).ok_or_else(|| super::at_part(funcs::no_operator("=", Some(&lt), &rt), "operator", node))?;
         self.note_equality(&t);
-        let l = if untyped.0 { l } else { coerce_operand(self, l, &lt, &t)? };
-        let r = if untyped.1 { r } else { coerce_operand(self, r, &rt, &t)? };
+        let l = if untyped.0 { l } else { unpadded(coerce_operand(self, l, &lt, &t)?, &t) };
+        let r = if untyped.1 { r } else { unpadded(coerce_operand(self, r, &rt, &t)?, &t) };
         Ok(Expr::IsDistinct { left: Box::new(l), right: Box::new(r), negated })
     }
 
@@ -3388,7 +3388,7 @@ fn drops_padding(from: &Type, to: &Type) -> bool {
     from.base() == Type::Bpchar && *to != Type::Bpchar && (to.is_string() || *to == Type::CiText)
 }
 
-/// `e` of type `t` as a field that [`ROW_EQ`] compares: it doesn't know the fields' types, so a
+/// `e` of type `t` as [`ROW_EQ`] and [`Expr::IsDistinct`] compare it: they don't know its type, so a
 /// `char(n)`, or an array of it, leaves out the trailing spaces that its `=` ignores.
 fn unpadded(e: Expr, t: &Type) -> Expr {
     if crate::cast::is_padded(t) { Expr::Call { func: funcs::strict("rtrim", crate::cast::bpchar_trim_fn), args: vec![e] } } else { e }
