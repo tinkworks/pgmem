@@ -1,0 +1,85 @@
+# NOT VALID on a table constraint of CREATE TABLE: the new table has no rows, so the constraint is
+# validated and its definition does not say NOT VALID. Keys and EXCLUDE refuse it, and a column
+# constraint has no such attribute.
+
+statement ok
+CREATE TABLE c (id int PRIMARY KEY, qty int, CONSTRAINT qty_max CHECK (qty < 100) NOT VALID)
+
+statement ok
+CREATE TABLE f (id int, c_id int, CONSTRAINT f_c FOREIGN KEY (c_id) REFERENCES c NOT VALID)
+
+statement ok
+CREATE TABLE g (c_id int, CONSTRAINT g_c FOREIGN KEY (c_id) REFERENCES c (id) ON DELETE SET NULL DEFERRABLE NOT VALID INITIALLY DEFERRED)
+
+statement ok
+CREATE TABLE n (a int, b int, CONSTRAINT n_a NOT NULL a NOT VALID, CONSTRAINT n_b CHECK (b > 0) NOT VALID NO INHERIT, CONSTRAINT n_b2 CHECK (b > 1) NO INHERIT NOT VALID)
+
+statement ok
+CREATE TABLE v (valid bool, CONSTRAINT valid CHECK (NOT valid) NOT VALID)
+
+query
+SELECT conname, convalidated, condeferred, pg_get_constraintdef(oid) FROM pg_constraint WHERE conname IN ('qty_max', 'f_c', 'g_c', 'n_a', 'n_b', 'n_b2', 'valid') ORDER BY 1
+----
+conname:name | convalidated:bool | condeferred:bool | pg_get_constraintdef:text
+f_c | t | f | FOREIGN KEY (c_id) REFERENCES c(id)
+g_c | t | t | FOREIGN KEY (c_id) REFERENCES c(id) ON DELETE SET NULL DEFERRABLE INITIALLY DEFERRED
+n_a | t | f | NOT NULL a
+n_b | t | f | CHECK ((b > 0)) NO INHERIT
+n_b2 | t | f | CHECK ((b > 1)) NO INHERIT
+qty_max | t | f | CHECK ((qty < 100))
+valid | t | f | CHECK ((NOT valid))
+
+statement error 23514 new row for relation "c" violates check constraint "qty_max"
+INSERT INTO c VALUES (1, 100)
+
+statement error 23503 insert or update on table "f" violates foreign key constraint "f_c"
+INSERT INTO f VALUES (1, 100)
+
+statement error 23514 new row for relation "v" violates check constraint "valid"
+INSERT INTO v VALUES (true)
+
+statement ok
+CREATE TABLE p (a int, CONSTRAINT p_a CHECK (a < 100) NOT VALID) PARTITION BY RANGE (a)
+
+statement ok
+CREATE TABLE p1 PARTITION OF p (CONSTRAINT p1_a CHECK (a < 50) NOT VALID) FOR VALUES FROM (0) TO (200)
+
+statement ok
+CREATE TABLE i (CONSTRAINT i_qty CHECK (qty < 5) NOT VALID) INHERITS (c)
+
+query
+SELECT conrelid::regclass::text, conname, convalidated, coninhcount, pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'c' AND conrelid IN ('p'::regclass, 'p1'::regclass, 'i'::regclass) ORDER BY 1, 2
+----
+conrelid:text | conname:name | convalidated:bool | coninhcount:int2 | pg_get_constraintdef:text
+i | i_qty | t | 0 | CHECK ((qty < 5))
+i | qty_max | t | 1 | CHECK ((qty < 100))
+p | p_a | t | 0 | CHECK ((a < 100))
+p1 | p1_a | t | 0 | CHECK ((a < 50))
+p1 | p_a | t | 1 | CHECK ((a < 100))
+
+statement error 0A000 UNIQUE constraints cannot be marked NOT VALID
+CREATE TABLE u (id int, UNIQUE (id) NOT VALID)
+
+statement error 0A000 PRIMARY KEY constraints cannot be marked NOT VALID
+CREATE TABLE u (id int, PRIMARY KEY (id) DEFERRABLE NOT VALID)
+
+statement error 0A000 EXCLUDE constraints cannot be marked NOT VALID
+CREATE TABLE u (id int, EXCLUDE USING btree (id WITH =) NOT VALID)
+
+statement error 0A000 UNIQUE constraints cannot be marked NOT VALID
+CREATE TABLE u (id int, UNIQUE (id) NOT VALID WITH (fillfactor = 50))
+
+statement error 42601 syntax error at or near "VALID"
+CREATE TABLE col (qty int CHECK (qty < 100) NOT VALID)
+
+statement error 42601 syntax error at or near "VALID"
+CREATE TABLE col (qty int REFERENCES c NOT VALID)
+
+statement error 42601 syntax error at or near "VALID"
+CREATE TABLE col (qty int NOT VALID)
+
+statement error 42601 syntax error at or near "ON"
+CREATE TABLE col (c_id int, FOREIGN KEY (c_id) REFERENCES c NOT VALID ON DELETE CASCADE)
+
+statement error 42601 syntax error at or near "NOT"
+CREATE TABLE col (c_id int, FOREIGN KEY (c_id) NOT VALID REFERENCES c)
