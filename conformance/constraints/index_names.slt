@@ -1,0 +1,361 @@
+# The automatic name of a CHECK or a foreign key (ChooseConstraintName) avoids the constraints of
+# the schema, not its indexes. A key's name is its index's too, so it avoids both.
+
+statement ok
+CREATE TABLE cin_p (id int PRIMARY KEY)
+
+statement ok
+CREATE TABLE cin_t (x int, y int, z int, u int)
+
+statement ok
+CREATE INDEX cin_t_y_check ON cin_t (y)
+
+statement ok
+CREATE INDEX cin_t_y_fkey ON cin_t (y)
+
+statement ok
+CREATE INDEX cin_t_y_key ON cin_t (y)
+
+statement ok
+CREATE INDEX cin_t_check ON cin_t (x, y)
+
+statement ok
+CREATE INDEX cin_t_a_check ON cin_t (x)
+
+statement ok
+CREATE INDEX cin_t_a_fkey ON cin_t (x)
+
+statement ok
+ALTER TABLE cin_t ADD CHECK (y > 0)
+
+statement ok
+ALTER TABLE cin_t ADD FOREIGN KEY (y) REFERENCES cin_p
+
+statement ok
+ALTER TABLE cin_t ADD UNIQUE (y)
+
+statement ok
+ALTER TABLE cin_t ADD CHECK (x < y)
+
+statement ok
+ALTER TABLE cin_t ADD COLUMN a int CHECK (a > 0) REFERENCES cin_p
+
+# An index that backs a constraint has the constraint's name.
+statement ok
+ALTER TABLE cin_t ADD CONSTRAINT cin_t_z_check UNIQUE (z), ADD CONSTRAINT cin_t_z_fkey UNIQUE (z, x)
+
+statement ok
+ALTER TABLE cin_t ADD CHECK (z > 0), ADD FOREIGN KEY (z) REFERENCES cin_p
+
+# The second one of the same kind avoids the first.
+statement ok
+ALTER TABLE cin_t ADD CHECK (y < 100), ADD FOREIGN KEY (y) REFERENCES cin_p
+
+query
+SELECT conname, contype, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'cin_t'::regclass ORDER BY conname
+----
+conname:name | contype:char | pg_get_constraintdef:text
+cin_t_a_check | c | CHECK ((a > 0))
+cin_t_a_fkey | f | FOREIGN KEY (a) REFERENCES cin_p(id)
+cin_t_check | c | CHECK ((x < y))
+cin_t_y_check | c | CHECK ((y > 0))
+cin_t_y_check1 | c | CHECK ((y < 100))
+cin_t_y_fkey | f | FOREIGN KEY (y) REFERENCES cin_p(id)
+cin_t_y_fkey1 | f | FOREIGN KEY (y) REFERENCES cin_p(id)
+cin_t_y_key1 | u | UNIQUE (y)
+cin_t_z_check | u | UNIQUE (z)
+cin_t_z_check1 | c | CHECK ((z > 0))
+cin_t_z_fkey | u | UNIQUE (z, x)
+cin_t_z_fkey1 | f | FOREIGN KEY (z) REFERENCES cin_p(id)
+
+statement error 23514 new row for relation "cin_t" violates check constraint "cin_t_y_check"
+INSERT INTO cin_t (y) VALUES (-1)
+
+statement ok
+DROP TABLE cin_t
+
+# An index with the name of a CHECK or a foreign key isn't the constraint's: neither follows the other.
+statement ok
+CREATE TABLE cin_u (y int, z int)
+
+statement ok
+CREATE UNIQUE INDEX cin_u_y_check ON cin_u (y)
+
+statement ok
+CREATE UNIQUE INDEX cin_u_z_fkey ON cin_u (z)
+
+statement ok
+ALTER TABLE cin_u ADD CHECK (y > 0), ADD FOREIGN KEY (z) REFERENCES cin_p
+
+statement ok
+ALTER TABLE cin_u DROP CONSTRAINT cin_u_y_check
+
+statement ok
+ALTER TABLE cin_u DROP CONSTRAINT cin_u_z_fkey
+
+query
+SELECT conname, contype FROM pg_constraint WHERE conrelid = 'cin_u'::regclass ORDER BY 1
+----
+conname:name | contype:char
+
+query
+SELECT c.relname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = 'cin_u'::regclass ORDER BY 1
+----
+relname:name
+cin_u_y_check
+cin_u_z_fkey
+
+statement error 23505 duplicate key value violates unique constraint "cin_u_y_check"
+INSERT INTO cin_u (y) VALUES (1), (1)
+
+statement ok
+ALTER TABLE cin_u ADD CHECK (y > 0), ADD FOREIGN KEY (z) REFERENCES cin_p
+
+statement ok
+ALTER TABLE cin_u RENAME CONSTRAINT cin_u_y_check TO cin_u_check2
+
+statement ok
+ALTER TABLE cin_u RENAME CONSTRAINT cin_u_z_fkey TO cin_u_fkey2
+
+query
+SELECT conname, contype FROM pg_constraint WHERE conrelid = 'cin_u'::regclass ORDER BY 1
+----
+conname:name | contype:char
+cin_u_check2 | c
+cin_u_fkey2 | f
+
+query
+SELECT c.relname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = 'cin_u'::regclass ORDER BY 1
+----
+relname:name
+cin_u_y_check
+cin_u_z_fkey
+
+statement ok
+ALTER TABLE cin_u RENAME CONSTRAINT cin_u_check2 TO cin_u_y_check
+
+statement ok
+ALTER TABLE cin_u RENAME CONSTRAINT cin_u_fkey2 TO cin_u_z_fkey
+
+statement ok
+DROP INDEX cin_u_y_check
+
+statement ok
+DROP INDEX cin_u_z_fkey
+
+query
+SELECT conname, contype FROM pg_constraint WHERE conrelid = 'cin_u'::regclass ORDER BY 1
+----
+conname:name | contype:char
+cin_u_y_check | c
+cin_u_z_fkey | f
+
+query
+SELECT c.relname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = 'cin_u'::regclass ORDER BY 1
+----
+relname:name
+
+# A constraint can take such an index over, under another name.
+statement ok
+CREATE UNIQUE INDEX cin_u_y_check ON cin_u (y)
+
+statement error 23505 duplicate key value violates unique constraint "pg_constraint_conrelid_contypid_conname_index"
+ALTER TABLE cin_u ADD UNIQUE USING INDEX cin_u_y_check
+
+statement ok
+ALTER TABLE cin_u ADD CONSTRAINT cin_u_key UNIQUE USING INDEX cin_u_y_check
+
+query
+SELECT conname, contype FROM pg_constraint WHERE conrelid = 'cin_u'::regclass ORDER BY 1
+----
+conname:name | contype:char
+cin_u_key | u
+cin_u_y_check | c
+cin_u_z_fkey | f
+
+query
+SELECT c.relname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = 'cin_u'::regclass ORDER BY 1
+----
+relname:name
+cin_u_key
+
+# Its own constraint still goes with the index.
+statement error 2BP01 cannot drop index cin_u_key because constraint cin_u_key on table cin_u requires it
+DROP INDEX cin_u_key
+
+statement ok
+ALTER TABLE cin_u RENAME CONSTRAINT cin_u_key TO cin_u_key2
+
+query
+SELECT c.relname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = 'cin_u'::regclass ORDER BY 1
+----
+relname:name
+cin_u_key2
+
+statement ok
+ALTER TABLE cin_u DROP CONSTRAINT cin_u_key2
+
+query
+SELECT c.relname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = 'cin_u'::regclass ORDER BY 1
+----
+relname:name
+
+statement ok
+DROP TABLE cin_u
+
+# A deferrable foreign key doesn't make the unique index of its name deferrable.
+statement ok
+CREATE TABLE cin_d (y int NOT NULL)
+
+statement ok
+CREATE UNIQUE INDEX cin_d_y_fkey ON cin_d (y)
+
+statement ok
+ALTER TABLE cin_d ADD FOREIGN KEY (y) REFERENCES cin_p DEFERRABLE INITIALLY DEFERRED
+
+statement ok
+ALTER TABLE cin_d REPLICA IDENTITY USING INDEX cin_d_y_fkey
+
+statement ok
+CREATE TABLE cin_r (y int REFERENCES cin_d (y))
+
+statement ok
+INSERT INTO cin_p VALUES (1), (2)
+
+statement ok
+INSERT INTO cin_d VALUES (1), (2)
+
+statement error 23505 duplicate key value violates unique constraint "cin_d_y_fkey"
+UPDATE cin_d SET y = 3 - y
+
+statement ok
+INSERT INTO cin_d VALUES (1) ON CONFLICT (y) DO NOTHING
+
+statement ok
+BEGIN
+
+statement error 23505 duplicate key value violates unique constraint "cin_d_y_fkey"
+INSERT INTO cin_d VALUES (1)
+
+statement ok
+ROLLBACK
+
+statement ok
+DROP TABLE cin_r, cin_d
+
+# An index depends on a function by itself, whatever constraint has its name.
+statement ok
+CREATE FUNCTION cin_f(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT $1'
+
+statement ok
+CREATE TABLE cin_g (y int)
+
+statement ok
+CREATE INDEX cin_g_y_check ON cin_g (cin_f(y))
+
+statement ok
+ALTER TABLE cin_g ADD CHECK (y > 0)
+
+statement error 2BP01 cannot drop function cin_f(integer) because other objects depend on it
+DROP FUNCTION cin_f(int)
+
+statement ok
+DROP FUNCTION cin_f(int) CASCADE
+
+query
+SELECT conname, contype FROM pg_constraint WHERE conrelid = 'cin_g'::regclass ORDER BY 1
+----
+conname:name | contype:char
+cin_g_y_check | c
+
+query
+SELECT c.relname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = 'cin_g'::regclass ORDER BY 1
+----
+relname:name
+
+statement ok
+DROP TABLE cin_g
+
+# A new partition gets one copy of the constraint and one of the index.
+statement ok
+CREATE TABLE cin_q (y int, z int) PARTITION BY RANGE (y)
+
+statement ok
+CREATE INDEX cin_q_y_check ON cin_q (y)
+
+statement ok
+CREATE INDEX cin_q_z_fkey ON cin_q (z)
+
+statement ok
+ALTER TABLE cin_q ADD CHECK (y > 0), ADD FOREIGN KEY (z) REFERENCES cin_p
+
+statement ok
+CREATE TABLE cin_q1 PARTITION OF cin_q FOR VALUES FROM (0) TO (10)
+
+query
+SELECT conname, contype FROM pg_constraint WHERE conrelid = 'cin_q1'::regclass ORDER BY 1
+----
+conname:name | contype:char
+cin_q_y_check | c
+cin_q_z_fkey | f
+
+query
+SELECT c.relname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = 'cin_q1'::regclass ORDER BY 1
+----
+relname:name
+cin_q1_y_idx
+cin_q1_z_idx
+
+statement ok
+ALTER TABLE cin_q DROP CONSTRAINT cin_q_y_check
+
+statement ok
+ALTER TABLE cin_q DROP CONSTRAINT cin_q_z_fkey
+
+query
+SELECT conname, contype FROM pg_constraint WHERE conrelid = 'cin_q1'::regclass ORDER BY 1
+----
+conname:name | contype:char
+
+query
+SELECT c.relname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = 'cin_q'::regclass ORDER BY 1
+----
+relname:name
+cin_q_y_check
+cin_q_z_fkey
+
+query
+SELECT c.relname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = 'cin_q1'::regclass ORDER BY 1
+----
+relname:name
+cin_q1_y_idx
+cin_q1_z_idx
+
+statement ok
+DROP TABLE cin_q
+
+# A partition's key attached below a plain index has no parent constraint.
+statement ok
+CREATE TABLE cin_a (y int) PARTITION BY RANGE (y)
+
+statement ok
+CREATE UNIQUE INDEX cin_a_y_check ON cin_a (y)
+
+statement ok
+ALTER TABLE cin_a ADD CHECK (y > 0)
+
+statement ok
+CREATE TABLE cin_a1 (y int UNIQUE, CONSTRAINT cin_a_y_check CHECK (y > 0))
+
+statement ok
+ALTER TABLE cin_a ATTACH PARTITION cin_a1 FOR VALUES FROM (0) TO (10)
+
+query
+SELECT conname, contype, conparentid <> 0 AS has_parent FROM pg_constraint WHERE conrelid = 'cin_a1'::regclass ORDER BY 1
+----
+conname:name | contype:char | has_parent:bool
+cin_a1_y_key | u | f
+cin_a_y_check | c | f
+
+statement ok
+DROP TABLE cin_a, cin_p

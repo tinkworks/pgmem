@@ -700,7 +700,7 @@ pub(crate) fn constraint_index(table: &TableDef, index: &str) -> SqlResult<usize
         .iter()
         .position(|i| i.name == index)
         .ok_or_else(|| SqlError::new(code::UNDEFINED_OBJECT, format!("index \"{index}\" does not exist")))?;
-    if table.constraints.iter().any(|c| c.name == index) {
+    if table.index_constraint(index).is_some() {
         return Err(SqlError::new(
             code::OBJECT_NOT_IN_PREREQUISITE_STATE,
             format!("index \"{index}\" is already associated with a constraint"),
@@ -741,10 +741,13 @@ pub fn add_constraint(
     let tname = table.name.clone();
     let schema = table.schema.clone();
     let col_index = |t: &TableDef, n: &str| -> SqlResult<usize> { t.column_index(n).ok_or_else(|| key_column_missing(n)) };
-    let mut used: Vec<String> = taken.clone();
-    used.extend(table.constraints.iter().map(|c| c.name.clone()));
+    // The names a CHECK or a foreign key avoids: an index that backs no constraint isn't among them.
+    let mut constraint_names: Vec<String> = taken.clone();
+    constraint_names.extend(table.constraints.iter().map(|c| c.name.clone()));
+    constraint_names.extend(table.live_columns().filter(|(_, c)| c.not_null).map(|(_, c)| crate::inherit::not_null_name(table, c)));
+    // A key's name is its index's too, so it avoids every index.
+    let mut used = constraint_names.clone();
     used.extend(table.indexes.iter().map(|i| i.name.clone()));
-    used.extend(table.live_columns().filter(|(_, c)| c.not_null).map(|(_, c)| crate::inherit::not_null_name(table, c)));
     // A key constraint's index is a relation: its name clashes with any relation first.
     if let Some(n) = &cname
         && matches!(kind, ir::TableConstraintKind::PrimaryKey(_) | ir::TableConstraintKind::Unique { .. })
@@ -810,6 +813,14 @@ pub fn add_constraint(
                 ));
             }
             let name = cname.unwrap_or_else(|| index.clone());
+            // The index's own name isn't compared with the constraints' until `pg_constraint` gets its row.
+            if constraint_names.contains(&name) {
+                return Err(SqlError::new(
+                    code::UNIQUE_VIOLATION,
+                    "duplicate key value violates unique constraint \"pg_constraint_conrelid_contypid_conname_index\"",
+                )
+                .with_detail(format!("Key (conrelid, contypid, conname)=({}, 0, {name}) already exists.", table.oid)));
+            }
             let columns = idx.columns.clone();
             let nulls_not_distinct = idx.nulls_not_distinct;
             if *primary {
@@ -903,7 +914,7 @@ pub fn add_constraint(
                 [only] => vec![only.as_str()],
                 _ => Vec::new(),
             };
-            let name = cname.unwrap_or_else(|| choose_constraint_name(catalog, table, &only, "check", &used));
+            let name = cname.unwrap_or_else(|| choose_constraint_name(catalog, table, &only, "check", &constraint_names));
             taken.push(name.clone());
             let mut expr = e.clone();
             store_regclass_literals(catalog, &Type::Bool, &mut expr);
@@ -994,7 +1005,7 @@ pub fn add_constraint(
                 ));
             }
             let names: Vec<&str> = columns.iter().map(String::as_str).collect();
-            let name = cname.unwrap_or_else(|| choose_constraint_name(catalog, table, &names, "fkey", &used));
+            let name = cname.unwrap_or_else(|| choose_constraint_name(catalog, table, &names, "fkey", &constraint_names));
             for (l, r) in local.iter().zip(&ref_cols) {
                 let (lt, rt) = (&table.columns[*l].ty, &parent.columns[*r].ty);
                 if !crate::funcs::key_comparable(lt, rt) {
@@ -1793,7 +1804,9 @@ pub fn bind_alter_table(
             }
             if let Some(c) = def.constraints.iter_mut().find(|c| &c.name == old) {
                 c.name.clone_from(new);
-                if let Some(i) = def.indexes.iter_mut().find(|i| &i.name == old) {
+                if c.is_index_backed()
+                    && let Some(i) = def.indexes.iter_mut().find(|i| &i.name == old)
+                {
                     i.name.clone_from(new);
                 }
             } else if let Some(c) = def.columns.iter_mut().find(|c| !c.dropped && c.not_null && nn_name(c) == *old) {
@@ -2061,8 +2074,10 @@ pub fn bind_alter_table(
                 }
                 return Err(SqlError::new(code::UNDEFINED_OBJECT, format!("constraint \"{name}\" of relation \"{tname}\" does not exist")));
             }
+            if def.index_constraint(name).is_some() {
+                def.indexes.retain(|i| &i.name != name);
+            }
             def.constraints.retain(|c| &c.name != name);
-            def.indexes.retain(|i| &i.name != name);
             Ok(AlterOutcome::Replace { def: Box::new(def), rename_from: None, sequences: vec![], validate: Validation::None })
         }
     }
