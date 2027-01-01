@@ -31,6 +31,7 @@ impl Target {
         let known = cx.types.len() == cx.values.len() && !cx.values.iter().any(Value::is_null);
         let mut with =
             Values { catalog, target: self, hashed: self.hashed(catalog), cx, types: cx.types.to_vec(), values: cx.values.to_vec(), known };
+        partition_prune::split_rows(&mut selection);
         with.conditions(&mut selection)?;
         if !with.known {
             return Ok(None);

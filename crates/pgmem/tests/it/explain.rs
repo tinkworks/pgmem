@@ -158,8 +158,8 @@ fn plans_that_depend_on_costs_are_not_shown() {
     }
 }
 
-/// So do conditions by which PostgreSQL prunes when the plan starts and pgmem does not: rows, lists
-/// of several, and comparisons inside another or of a value with two columns.
+/// So do conditions by which PostgreSQL prunes when the plan starts and pgmem does not: lists of
+/// several, and comparisons inside another or of a value with two columns.
 #[test]
 fn plans_pruned_in_unknown_ways_at_the_start_are_not_shown() {
     let (_db, mut c) = setup();
@@ -172,17 +172,9 @@ fn plans_pruned_in_unknown_ways_at_the_start_are_not_shown() {
          CREATE TABLE ev2 PARTITION OF ev FOR VALUES FROM ('2001-01-01') TO ('2999-01-01');",
     )
     .expect("CREATE");
-    for condition in [
-        "(at, v) = (now(), 1)",
-        "(at, v) = (date '2001-05-05', 1)",
-        "(at, v) IN ((now(), 1))",
-        "ROW(at) = ROW(now())",
-        "at > now() OR (at, v) = (now(), 1)",
-        "at IN (now(), now() - interval '1 day')",
-        "at IN (at, now())",
-        "now() BETWEEN at AND '2999-01-01'",
-        "(at > now()) = true",
-    ] {
+    for condition in
+        ["at IN (now(), now() - interval '1 day')", "at IN (at, now())", "now() BETWEEN at AND '2999-01-01'", "(at > now()) = true"]
+    {
         assert_eq!(plan(&mut c, &format!("EXPLAIN (COSTS OFF) SELECT * FROM ev WHERE {condition}")), "Result", "{condition}");
     }
 }
