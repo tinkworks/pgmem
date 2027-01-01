@@ -8,7 +8,6 @@ use super::{Binder, Clause, Ctx, Level, Scope, ScopeCol};
 use crate::plan::{Expr, Rel};
 use crate::rls::{CheckKind, RlsCheck, RlsUser};
 use pgmem_catalog::{Oid, PolicyDef, PolicyExpr, TableDef};
-use pgmem_ir as ir;
 use pgmem_types::{SqlError, SqlResult, Value, code};
 use std::sync::Arc;
 
@@ -38,21 +37,6 @@ pub struct MergePolicies {
     pub updated: Vec<RlsCheck>,
     pub delete_target: Vec<RlsCheck>,
     pub inserted: Vec<RlsCheck>,
-}
-
-/// The FROM items a FOR UPDATE / SHARE clause locks.
-pub(crate) enum LockedItems {
-    All,
-    /// Those named in OF and not bound yet.
-    Named(Vec<String>),
-}
-
-impl LockedItems {
-    /// What the clauses of one query lock together.
-    pub(crate) fn of(locking: &[ir::LockClause]) -> LockedItems {
-        let names: Vec<String> = locking.iter().flat_map(|l| l.of.iter().map(|n| n.base().to_owned())).collect();
-        if names.is_empty() { LockedItems::All } else { LockedItems::Named(names) }
-    }
 }
 
 fn false_const() -> Expr {
@@ -187,49 +171,6 @@ impl Binder<'_> {
             }
         }
         Ok(out)
-    }
-
-    /// Runs `f` (binding a SELECT's FROM) with the relations locked by its FOR UPDATE / SHARE
-    /// clauses (None: no locking clause).
-    pub(crate) fn with_lock_mode<T>(&self, items: Option<LockedItems>, f: impl FnOnce() -> T) -> T {
-        let previous = self.rls_lock.replace(items);
-        let r = f();
-        *self.rls_lock.borrow_mut() = previous;
-        r
-    }
-
-    /// Whether the FROM item named `qualifier` is locked by the locking clause being bound. Asked once for each
-    /// item, in the order of the FROM clause: a name in OF means the first item it fits (`transformLockingClause`),
-    /// and a table inside an aliased join can have the name of another one.
-    pub(crate) fn take_locked(&self, qualifier: &str) -> bool {
-        match self.rls_lock.borrow_mut().as_mut() {
-            None => false,
-            Some(LockedItems::All) => true,
-            Some(LockedItems::Named(names)) => {
-                let before = names.len();
-                names.retain(|n| n != qualifier);
-                names.len() < before
-            }
-        }
-    }
-
-    /// Whether a locking clause applies to the SELECT whose FROM is being bound.
-    pub(crate) fn locks_rows(&self) -> bool {
-        self.rls_lock.borrow().is_some()
-    }
-
-    /// Runs `f` (binding the query of FROM subquery or view `qualifier`) with every relation
-    /// of that query's FROM locked when the locking clause reaches it.
-    pub(crate) fn locking_into<T>(&self, qualifier: &str, f: impl FnOnce() -> T) -> T {
-        self.rls_lock_next.set(self.take_locked(qualifier));
-        let r = f();
-        self.rls_lock_next.set(false);
-        r
-    }
-
-    /// Takes the lock mode [`Binder::locking_into`] passes to the query about to be bound.
-    pub(crate) fn take_lock_next(&self) -> Option<LockedItems> {
-        self.rls_lock_next.replace(false).then_some(LockedItems::All)
     }
 
     /// A scan of `table` (columns `cols`, before any alias) filtered by its SELECT policies,

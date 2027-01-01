@@ -332,6 +332,8 @@ fn dml_and_clause_positions() {
     at(&mut c, "SELECT 6 FROM pt GROUP BY 6, 7", "42P10", Some(27));
     at(&mut c, "SELECT x.* FROM pt", "42P01", Some(8));
     at(&mut c, "SELECT a FROM pt FOR UPDATE OF zz", "42P01", Some(32));
+    at(&mut c, "SELECT a FROM pt FOR UPDATE OF public.pt", "42601", Some(32));
+    at(&mut c, "SELECT 1 FROM generate_series(1, 2) g FOR SHARE OF g", "0A000", Some(52));
     at(&mut c, "SELECT * FROM nofunc(1)", "42883", Some(15));
     at(&mut c, "SELECT * FROM generate_series(1, 2) WHERE nofn(1)", "42883", Some(43));
     at(&mut c, "SELECT t1.a FROM pt t1 JOIN pu t2 ON t1.a = t2.zz", "42703", Some(45));

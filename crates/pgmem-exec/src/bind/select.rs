@@ -3,13 +3,13 @@
 use super::collate::Collation;
 use super::describe::{Computed, Described, Doubt};
 use super::expr::{common_of, contains_agg, contains_window, output_name};
-use super::rls::LockedItems;
+use super::locking::{self, OuterLock, lock_misuse, lock_rows};
 use super::{Binder, Clause, CteBinding, Ctx, Level, Scope, ScopeCol, collate};
 use crate::cast::CoercionContext;
 use crate::catalog_views::FromRelation;
 use crate::collation::{self, Linguistic};
 use crate::partition_prune::PruneHint;
-use crate::plan::{AggCall, CtePlan, Expr, JoinKind, OutCol, Rel, SetOpKind, SortKey, WinCall};
+use crate::plan::{AggCall, CtePlan, Expr, JoinKind, OutCol, Rel, RowLock, SetOpKind, SortKey, WinCall};
 use pgmem_catalog::Relation;
 use pgmem_ir as ir;
 use pgmem_types::{ErrorRef, SqlError, SqlResult, Type, Value, code};
@@ -23,17 +23,25 @@ pub struct BoundQuery {
     /// query of an INSERT ([`Clause::InsertSource`]) and the operands of a set operation
     /// ([`Clause::SetOperand`]) have them.
     pub untyped: Vec<(usize, Expr)>,
+    /// The locks that the query that reads this one takes on the rows of the tables in this one's FROM, for a
+    /// subquery or view that is pulled up: the `tableoid` and `ctid` of each follow the columns.
+    pub(crate) locks: Vec<RowLock>,
 }
 
 impl BoundQuery {
     fn new(rel: Rel, columns: Vec<OutCol>) -> BoundQuery {
-        BoundQuery { rel, columns, untyped: Vec::new() }
+        BoundQuery { rel, columns, untyped: Vec::new(), locks: Vec::new() }
     }
 }
 
 impl Binder<'_> {
     pub fn bind_query(&self, q: &ir::Query, ctx: &Ctx) -> SqlResult<BoundQuery> {
-        let inherited_lock = self.take_lock_next();
+        let outer = self.take_outer_lock();
+        // What encloses the query has no say in the locks of its tables, unless it locks them all.
+        self.with_row_share(None, || self.bind_query_locked(q, outer, ctx))
+    }
+
+    fn bind_query_locked(&self, q: &ir::Query, outer: Option<OuterLock>, ctx: &Ctx) -> SqlResult<BoundQuery> {
         let clause = if keeps_untyped(ctx.clause) { ctx.clause } else { Clause::Other };
         let mut ctx = ctx.fresh(clause);
         let mut cte_plans = Vec::new();
@@ -47,26 +55,20 @@ impl Binder<'_> {
                 ctx.ctes.push(plan.1);
             }
         }
-        if let Some(l) = q.locking.first()
-            && !matches!(q.body, ir::SetExpr::Select(_))
-        {
-            return Err(lock_misuse(l, "UNION/INTERSECT/EXCEPT"));
-        }
-        let mut lock_targets = 0;
         let mut bound = match &q.body {
-            ir::SetExpr::Select(s) => {
-                let (b, n) = self.bind_select_locking(s, &q.order_by, &q.locking, inherited_lock, &ctx)?;
-                lock_targets = n;
-                b
-            }
+            ir::SetExpr::Select(s) => self.bind_select_locking(s, &q.order_by, &q.locking, outer, &ctx)?,
             body => {
-                let mut b = self.bind_set_expr(body, &ctx)?;
+                locking::check_set_operation(&q.locking, outer, body)?;
+                // The tables of a set operation inside a locked view still take ROW SHARE.
+                let mut b = self.with_row_share(outer.map(|_| Vec::new()), || self.bind_set_expr(body, &ctx))?;
                 if !q.order_by.is_empty() {
                     b = self.order_by_outputs(b, &q.order_by, matches!(body, ir::SetExpr::SetOp { .. }), &ctx)?;
                 }
                 b
             }
         };
+        let locks = std::mem::take(&mut bound.locks);
+        let visible = bound.columns.len();
         if q.limit.is_some() || q.offset.is_some() {
             let as_int8 = |e: &ir::Expr, clause: Clause| -> SqlResult<Expr> {
                 let (x, t) = self.bind_expr(e, &ctx.with_clause(clause))?;
@@ -78,9 +80,8 @@ impl Binder<'_> {
             };
             let limit = q.limit.as_ref().map(|l| as_int8(l, Clause::Limit)).transpose()?;
             let offset = q.offset.as_ref().map(|o| as_int8(o, Clause::Offset)).transpose()?;
-            if lock_targets > 0 {
-                bound.rel = lock_rows(bound.rel, &q.locking, lock_targets, bound.columns.len(), limit, offset);
-                lock_targets = 0;
+            if !locks.is_empty() {
+                bound.rel = lock_rows(bound.rel, &locks, visible, limit, offset);
             } else {
                 bound.rel = if q.with_ties {
                     limit_with_ties(bound.rel, limit, offset)
@@ -88,9 +89,11 @@ impl Binder<'_> {
                     Rel::Limit { input: Box::new(bound.rel), limit, offset, ties: None }
                 };
             }
-        }
-        if lock_targets > 0 {
-            bound.rel = lock_rows(bound.rel, &q.locking, lock_targets, bound.columns.len(), None, None);
+        } else if outer.is_some() && self.is_pulled_up(q, &bound.rel) {
+            // Only the rows left by what the enclosing query asks of them are locked.
+            bound.locks = locks;
+        } else if !locks.is_empty() {
+            bound.rel = lock_rows(bound.rel, &locks, visible, None, None);
         }
         if !cte_plans.is_empty() {
             bound.rel = Rel::With { ctes: cte_plans, body: Box::new(bound.rel) };
@@ -324,7 +327,7 @@ impl Binder<'_> {
     }
 
     fn bind_select(&self, s: &ir::Select, order_by: &[ir::OrderByExpr], ctx: &Ctx) -> SqlResult<BoundQuery> {
-        Ok(self.bind_select_locking(s, order_by, &[], None, ctx)?.0)
+        self.bind_select_locking(s, order_by, &[], None, ctx)
     }
 
     /// The GROUP BY items of a query with these select-list expressions and output columns, and `scope`
@@ -445,7 +448,7 @@ impl Binder<'_> {
     fn bind_where(&self, rel: Rel, selection: Option<&ir::Expr>, sctx: &Ctx) -> SqlResult<Rel> {
         let Some(w) = selection else { return Ok(rel) };
         let pred = self.bind_predicate(w, "WHERE", &sctx.with_clause(Clause::Where))?;
-        Ok(Rel::Filter { input: Box::new(rel), pred })
+        Ok(self.filter_before_locking(rel, pred))
     }
 
     /// What restricts the tables of a query's FROM list, whose partitions are locked accordingly.
@@ -457,50 +460,34 @@ impl Binder<'_> {
         PruneHint::for_select(self.catalog, s, order_by, self.bound_params(), &types)
     }
 
-    /// A SELECT, with its FOR UPDATE / SHARE clauses: the rows of each locked table's
-    /// `(tableoid, ctid)` follow the visible columns (their number is returned).
+    /// A SELECT, with its FOR UPDATE / SHARE clauses and the lock that reaches it from an enclosing query: the
+    /// `(tableoid, ctid)` of each locked table ([`BoundQuery::locks`]) follow the visible columns.
     fn bind_select_locking(
         &self,
         s: &ir::Select,
         order_by: &[ir::OrderByExpr],
         locking: &[ir::LockClause],
-        inherited_lock: Option<LockedItems>,
+        outer: Option<OuterLock>,
         ctx: &Ctx,
-    ) -> SqlResult<(BoundQuery, usize)> {
-        // FROM (the tables FOR UPDATE / SHARE applies to take ROW SHARE locks; the locking
-        // clause, or one reaching this query from an enclosing one, adds the UPDATE policies of
-        // the relations it locks).
-        let lock_mode = if locking.is_empty() { inherited_lock } else { Some(LockedItems::of(locking)) };
-        let _marks = self.marking_rows(lock_mode.is_some());
+    ) -> SqlResult<BoundQuery> {
+        // FROM. A table that is locked takes ROW SHARE, and its UPDATE policies apply too.
+        let strength = locking::clause_strength(locking, outer);
+        let _marks = self.marking_rows(strength.is_some());
         let hints = self.prune_hints(s, order_by);
         let mark_item = self.mark_item.take();
         let from = || if mark_item { self.quietly(|| self.bind_from(&s.from, ctx)) } else { self.bind_from(&s.from, ctx) };
-        let bind_from = || self.with_prune(hints, || self.with_lock_mode(lock_mode, from));
-        let (mut rel, mut scope) = if locking.is_empty() {
-            bind_from()?
-        } else {
-            let targets = locking.iter().flat_map(|l| l.of.iter().map(|n| n.base().to_owned())).collect();
-            self.with_row_share(Some(targets), bind_from)?
+        // Names that are not there are reported after what is wrong with the rest of the query.
+        let (locks, unresolved) = match locking::resolve(&s.from, locking, outer, ctx) {
+            Ok(locks) => (locks, None),
+            Err(e) => (locking::FromLocks::default(), Some(e)),
         };
+        let bind_from = || self.with_prune(hints, || self.with_from_locks(locks, from));
+        let (mut rel, mut scope) =
+            if strength.is_none() { bind_from()? } else { self.with_row_share(Some(locking::row_share_names(locking, outer)), bind_from)? };
         if mark_item {
             scope.cols.iter_mut().for_each(|c| c.marked = true);
         }
-        check_no_transition_locked(&s.from, locking, ctx)?;
-        let lock_junk = lock_targets(&scope, locking)?;
-        if let Some(l) = locking.first() {
-            let what = if !matches!(s.distinct, ir::Distinct::All) {
-                Some("DISTINCT clause")
-            } else if s.has_group_by() {
-                Some("GROUP BY clause")
-            } else if s.having.is_some() {
-                Some("HAVING clause")
-            } else {
-                None
-            };
-            if let Some(what) = what {
-                return Err(lock_misuse(l, what));
-            }
-        }
+        let (lock_junk, locks) = locking::lock_targets(&scope);
         if s.grouping_sets.is_some() {
             // Any column may be NULL for a set without it (`PlaceHolderVar`).
             scope.cols.iter_mut().for_each(|c| c.computed = None);
@@ -623,8 +610,23 @@ impl Binder<'_> {
         }
         // An aggregate of this level inside a subquery (`(SELECT sum(t.x))`) groups it too.
         let grouped = s.has_group_by() || !all_aggs.is_empty() || having.is_some() || level.sublink_aggs.get();
-        if grouped && let Some(l) = locking.first() {
-            return Err(lock_misuse(l, "aggregate functions"));
+        if let Some(mode) = strength {
+            // `CheckSelectLocking`.
+            let any = |found: fn(&Expr) -> bool| exprs.iter().chain(order_keys.iter().map(|k| &k.expr)).any(found);
+            let misuse = [
+                (!matches!(s.distinct, ir::Distinct::All), "DISTINCT clause"),
+                (s.has_group_by(), "GROUP BY clause"),
+                (s.having.is_some(), "HAVING clause"),
+                (grouped, "aggregate functions"),
+                (any(contains_window), "window functions"),
+                (any(contains_srf), "set-returning functions in the target list"),
+            ];
+            if let Some((_, what)) = misuse.iter().find(|(wrong, _)| *wrong) {
+                return Err(lock_misuse(mode, what));
+            }
+        }
+        if let Some(e) = unresolved {
+            return Err(e);
         }
         if grouped {
             let keys = GroupKeys::new(group, &exprs, s.grouping_sets.clone());
@@ -695,12 +697,11 @@ impl Binder<'_> {
                 set_col + usize::from(grouping.sets.is_some()),
                 Vec::new(),
             )?;
-            return Ok((BoundQuery { untyped, ..bound }, 0));
+            return Ok(BoundQuery { untyped, ..bound });
         }
         let width = level.scope.width();
-        let targets = lock_junk.len() / 2;
         let bound = self.finish_select(rel, exprs, columns, list_collations, order_keys, distinct_on, &s.distinct, width, lock_junk)?;
-        Ok((BoundQuery { untyped, ..bound }, targets))
+        Ok(BoundQuery { untyped, locks, ..bound })
     }
 
     /// Makes the untyped columns that are sort, group or DISTINCT keys text, as Postgres does
@@ -732,9 +733,6 @@ impl Binder<'_> {
         input_width: usize,
         lock_junk: Vec<Expr>,
     ) -> SqlResult<BoundQuery> {
-        if !lock_junk.is_empty() && exprs.iter().chain(order_keys.iter().map(|k| &k.expr)).any(|e| matches!(e, Expr::WindowCall(_))) {
-            return Err(SqlError::feature_not_supported("FOR UPDATE is not allowed with window functions"));
-        }
         // Window functions over the (possibly aggregated) input.
         let mut wins: Vec<WinCall> = Vec::new();
         exprs.iter().for_each(|e| collect_windows(e, &mut wins));
@@ -866,7 +864,7 @@ impl Binder<'_> {
             }
             _ => {}
         }
-        if exprs.len() > visible || !lock_cols.is_empty() {
+        if exprs.len() > visible + lock_cols.len() {
             let keep = (0..visible).chain(lock_cols.iter().copied()).map(Expr::Col).collect();
             rel = Rel::Project { input: Box::new(rel), exprs: keep };
         }
@@ -909,9 +907,10 @@ impl Binder<'_> {
     /// Binds one FROM item. `left` is the scope of items to its left (visible to LATERAL
     /// items as the immediately enclosing level). Returns whether the item is lateral.
     fn bind_table_ref(&self, item: &ir::TableRef, ctx: &Ctx, left: &Scope) -> SqlResult<(Rel, Scope, bool)> {
+        let lock = self.lock_of(item);
         match item {
             ir::TableRef::Table { name, alias, only, .. } => {
-                let (rel, scope) = self.bind_relation(name, alias.as_ref(), *only, ctx).map_err(|e| {
+                let (rel, scope) = self.bind_relation(name, alias.as_ref(), *only, lock, ctx).map_err(|e| {
                     super::about(e, &[code::UNDEFINED_TABLE, code::WRONG_OBJECT_TYPE], || ErrorRef::Relation(name.0.join(".")))
                 })?;
                 Ok((rel, scope, false))
@@ -920,11 +919,10 @@ impl Binder<'_> {
                 let left_level = Level::new(left.clone());
                 let level = Level::new(Scope::default());
                 let lateral = *lateral && !left.cols.is_empty();
-                let qualifier = alias.as_ref().map_or("", |a| a.name.as_str());
                 let bound = if lateral {
-                    self.locking_into(qualifier, || self.bind_query(query, &ctx.from_item(&[&left_level, &level])))?
+                    self.locking_into(lock, false, || self.bind_query(query, &ctx.from_item(&[&left_level, &level])))?
                 } else {
-                    self.locking_into(qualifier, || self.bind_query(query, &ctx.from_item(&[&level])))
+                    self.locking_into(lock, false, || self.bind_query(query, &ctx.from_item(&[&level])))
                         .map_err(|e| sibling_reference(e, left))?
                 };
                 let alias_name = alias.as_ref().map(|a| a.name.clone());
@@ -942,6 +940,7 @@ impl Binder<'_> {
                 if let Some(a) = alias {
                     apply_column_aliases(&mut cols, &a.columns, &a.name)?;
                 }
+                cols.extend(locking::carried_cols(&bound.locks));
                 Ok((bound.rel, Scope::from_cols(cols), correlated))
             }
             ir::TableRef::Function { call, alias, with_ordinality, columns, .. } => {
@@ -987,9 +986,7 @@ impl Binder<'_> {
                             .collect();
                         apply_column_aliases(&mut cols, &a.columns, &a.name)?;
                         let mut shown = carry_merged(&scope, &mut cols)?;
-                        if self.locks_rows() {
-                            carry_lock_targets(&scope, &mut cols, &mut shown);
-                        }
+                        locking::carry_lock_targets(&scope, &mut cols, &mut shown);
                         let mut exprs: Vec<Expr> = shown.into_iter().map(Expr::Col).collect();
                         // The join's output has no `tableoid`: a virtual column that reads it is computed below.
                         for (n, &i) in scope.star.iter().enumerate() {
@@ -1500,7 +1497,14 @@ impl Binder<'_> {
     }
 
     /// A named relation in FROM: CTE, table, view, or virtual catalog table.
-    fn bind_relation(&self, name: &ir::ObjectName, alias: Option<&ir::TableAlias>, only: bool, ctx: &Ctx) -> SqlResult<(Rel, Scope)> {
+    fn bind_relation(
+        &self,
+        name: &ir::ObjectName,
+        alias: Option<&ir::TableAlias>,
+        only: bool,
+        lock: Option<RowLock>,
+        ctx: &Ctx,
+    ) -> SqlResult<(Rel, Scope)> {
         let qualifier = alias.map_or_else(|| name.base().to_owned(), |a| a.name.clone());
         // Only this relation's partition locks use its hint; a view's query binds its own.
         let hint = self.take_prune(&qualifier);
@@ -1569,12 +1573,14 @@ impl Binder<'_> {
                     c.perm = Some((def.oid, c.attnum));
                     c
                 }));
-                let locked = self.take_locked(&qualifier);
+                if let Some(lock) = lock {
+                    locking::mark_locked(&mut cols, lock);
+                }
                 let scan = self.rls_scan(
                     &def,
                     Rel::Scan { table: def.oid, slots: slots.clone(), missing, system: true, inherit: !only },
                     &cols,
-                    locked,
+                    lock.is_some(),
                 )?;
                 match crate::stored_names::of_item(name, alias.map_or(&[], |a| &a.columns)) {
                     Some(names) => {
@@ -1594,7 +1600,7 @@ impl Binder<'_> {
                 // caller's when the view is `security_invoker`.
                 let run = || {
                     self.as_view_owner(&view, || {
-                        view.context.enter(|| self.locking_into(&qualifier, || self.bind_query(&view.query, &vctx)))
+                        view.context.enter(|| self.locking_into(lock, true, || self.bind_query(&view.query, &vctx)))
                     })
                 };
                 let attributes = self.attributes.take();
@@ -1625,7 +1631,16 @@ impl Binder<'_> {
                     None => alias.map_or(Ok(()), |a| apply_column_aliases(&mut cols, &a.columns, &a.name))?,
                 }
                 mark_aliased(&mut cols, alias);
-                let rel = if barrier { Rel::Barrier { input: Box::new(bound.rel) } } else { bound.rel };
+                let rel = if !barrier {
+                    cols.extend(locking::carried_cols(&bound.locks));
+                    bound.rel
+                } else if bound.locks.is_empty() {
+                    Rel::Barrier { input: Box::new(bound.rel) }
+                } else {
+                    // It is not pulled up: its rows are locked inside.
+                    let locked = lock_rows(bound.rel, &bound.locks, bound.columns.len(), None, None);
+                    Rel::Barrier { input: Box::new(locked) }
+                };
                 Ok((rel, Scope::from_cols(cols)))
             }
             Some(Relation::Sequence(seq)) => {
@@ -1844,6 +1859,12 @@ fn is_group_item(group_by: &[ir::Expr], expr: &ir::Expr, at: usize, name: impl F
     })
 }
 
+fn contains_srf(e: &Expr) -> bool {
+    let mut found = false;
+    e.walk(&mut |x| found |= matches!(x, Expr::SrfCall { .. }));
+    found
+}
+
 fn contains_column(e: &Expr) -> bool {
     let mut found = false;
     e.walk(&mut |x| {
@@ -1999,19 +2020,6 @@ fn carry_merged(scope: &Scope, cols: &mut Vec<ScopeCol>) -> SqlResult<Vec<usize>
         n += 1;
     }
     Ok(shown)
-}
-
-/// Adds to `cols`, the columns an aliased join shows of `scope`, those that tell the rows of the tables inside it
-/// apart, for [`lock_targets`]: a locking clause reaches these tables, though nothing else in the query can name
-/// them. `shown` has the position in `scope` of each column.
-fn carry_lock_targets(scope: &Scope, cols: &mut Vec<ScopeCol>, shown: &mut Vec<usize>) {
-    for (i, c) in scope.cols.iter().enumerate() {
-        if c.system && matches!(c.name.as_str(), "ctid" | "tableoid") {
-            let inside_join = c.lock_name().map(str::to_owned);
-            cols.push(ScopeCol { qualifier: None, dropped: true, inside_join, ..c.clone() });
-            shown.push(i);
-        }
-    }
 }
 
 /// `e` with each column it reads replaced by what `f` makes of it. For an expression without subqueries.
@@ -2642,97 +2650,6 @@ fn in_set(s: &ir::SetExpr, name: &str) -> bool {
         ir::SetExpr::Query(q) => query_references(q, name),
         ir::SetExpr::Dml(_) => false,
     }
-}
-
-/// LockRows over a SELECT whose rows carry `targets` (tableoid, ctid) pairs after `visible`
-/// columns; LIMIT / OFFSET count the rows that were locked (SKIP LOCKED ones do not count).
-fn lock_rows(input: Rel, locking: &[ir::LockClause], targets: usize, visible: usize, limit: Option<Expr>, offset: Option<Expr>) -> Rel {
-    use pgmem_storage::locks::RowLockMode;
-    let strongest = locking.iter().map(|l| l.strength).max_by_key(|s| match s {
-        ir::LockStrength::KeyShare => 0,
-        ir::LockStrength::Share => 1,
-        ir::LockStrength::NoKeyUpdate => 2,
-        ir::LockStrength::Update => 3,
-    });
-    let mode = match strongest {
-        Some(ir::LockStrength::KeyShare) => RowLockMode::KeyShare,
-        Some(ir::LockStrength::Share) => RowLockMode::Share,
-        Some(ir::LockStrength::NoKeyUpdate) => RowLockMode::NoKeyUpdate,
-        _ => RowLockMode::Update,
-    };
-    let wait = if locking.iter().any(|l| l.nowait) {
-        pgmem_storage::LockWait::NoWait
-    } else if locking.iter().any(|l| l.skip_locked) {
-        pgmem_storage::LockWait::SkipLocked
-    } else {
-        pgmem_storage::LockWait::Block
-    };
-    Rel::LockRows {
-        input: Box::new(input),
-        targets: (0..targets).map(|i| (visible + 2 * i, visible + 2 * i + 1)).collect(),
-        mode,
-        wait,
-        limit,
-        offset,
-        visible,
-    }
-}
-
-fn lock_strength_name(l: &ir::LockClause) -> &'static str {
-    match l.strength {
-        ir::LockStrength::Update => "FOR UPDATE",
-        ir::LockStrength::NoKeyUpdate => "FOR NO KEY UPDATE",
-        ir::LockStrength::Share => "FOR SHARE",
-        ir::LockStrength::KeyShare => "FOR KEY SHARE",
-    }
-}
-
-fn lock_misuse(l: &ir::LockClause, what: &str) -> SqlError {
-    SqlError::feature_not_supported(format!("{} is not allowed with {what}", lock_strength_name(l)))
-}
-
-/// Refuses a locking clause that names a transition table; one that names none passes over them.
-fn check_no_transition_locked(from: &[ir::TableRef], locking: &[ir::LockClause], ctx: &Ctx) -> SqlResult<()> {
-    fn table<'a>(t: &'a ir::TableRef, called: &str) -> Option<&'a ir::ObjectName> {
-        match t {
-            ir::TableRef::Table { name, alias, .. } => {
-                (alias.as_ref().map_or_else(|| name.base(), |a| a.name.as_str()) == called).then_some(name)
-            }
-            ir::TableRef::Join { left, right, .. } => table(left, called).or_else(|| table(right, called)),
-            ir::TableRef::Subquery { .. } | ir::TableRef::Function { .. } => None,
-        }
-    }
-    for l in locking {
-        let mut names = l.of.iter().filter_map(|n| from.iter().find_map(|t| table(t, n.base())));
-        if names.any(|n| n.0.len() == 1 && ctx.ctes.iter().rev().find(|c| c.name == n.base()).is_some_and(|c| c.transition)) {
-            return Err(SqlError::feature_not_supported(format!("{} cannot be applied to a named tuplestore", lock_strength_name(l))));
-        }
-    }
-    Ok(())
-}
-
-/// The `tableoid` and `ctid` columns of each table a locking clause applies to (all tables
-/// in FROM, or those named in OF), as pairs. A table inside an aliased join can have the name of
-/// another one: OF means the first (`transformLockingClause`).
-fn lock_targets(scope: &Scope, locking: &[ir::LockClause]) -> SqlResult<Vec<Expr>> {
-    let Some(first) = locking.first() else { return Ok(Vec::new()) };
-    let system = |name: &'static str| scope.cols.iter().enumerate().filter(move |(_, c)| c.system && c.name == name);
-    // Each table has both columns, so the n-th of one kind goes with the n-th of the other.
-    let tables: Vec<(Option<&str>, usize, usize)> =
-        system("tableoid").zip(system("ctid")).map(|((oid, c), (ctid, _))| (c.lock_name(), oid, ctid)).collect();
-    let mut named = Vec::new();
-    for n in locking.iter().flat_map(|l| l.of.iter().map(|n| n.base())) {
-        let Some(i) = tables.iter().position(|(name, ..)| *name == Some(n)) else {
-            return Err(SqlError::new(
-                code::UNDEFINED_TABLE,
-                format!("relation \"{n}\" in {} clause not found in FROM clause", lock_strength_name(first)),
-            )
-            .about(ErrorRef::LockTarget(n.to_owned())));
-        };
-        named.push(i);
-    }
-    let locked = tables.iter().enumerate().filter(|(i, _)| named.is_empty() || named.contains(i));
-    Ok(locked.flat_map(|(_, (_, oid, ctid))| [Expr::Col(*oid), Expr::Col(*ctid)]).collect())
 }
 
 /// A data-modifying WITH query below the statement's own WITH.

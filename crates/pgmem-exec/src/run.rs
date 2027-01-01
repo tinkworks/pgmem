@@ -199,7 +199,7 @@ fn stream(rel: &Rel, ctx: &EvalCtx, sink: &mut dyn FnMut(Row) -> SqlResult<Flow>
             Flow::Done => Ok(Flow::Done),
             Flow::More => stream(right, ctx, sink),
         },
-        Rel::LockRows { input, targets, mode, wait, limit, offset, visible } => {
+        Rel::LockRows { input, targets, limit, offset, visible } => {
             let count = |e: &Option<crate::plan::Expr>| -> SqlResult<Option<usize>> {
                 Ok(match e {
                     Some(e) => eval(e, &[], ctx)?.as_i64().map(|n| usize::try_from(n.max(0)).unwrap_or(usize::MAX)),
@@ -212,11 +212,11 @@ fn stream(rel: &Rel, ctx: &EvalCtx, sink: &mut dyn FnMut(Row) -> SqlResult<Flow>
             }
             let mut full = false;
             let end = stream(input, ctx, &mut |row| {
-                for (t, c) in targets {
-                    let (Some(Value::Oid(table)), Some(Value::Tid(block, item))) = (row.get(*t), row.get(*c)) else { continue };
+                for t in targets {
+                    let (Some(Value::Oid(table)), Some(Value::Tid(block, item))) = (row.get(t.table), row.get(t.row)) else { continue };
                     let name = ctx.txn.catalog().table_by_oid(*table).map(|d| d.name.clone()).unwrap_or_default();
                     let id = (u64::from(*block) << 16) | u64::from(*item);
-                    if !ctx.txn.lock_row(*table, &name, id, *mode, *wait)? {
+                    if !ctx.txn.lock_row(*table, &name, id, t.lock.mode, t.lock.wait)? {
                         return Ok(Flow::More);
                     }
                 }
