@@ -35,11 +35,12 @@ pub(crate) fn types_of(cat: &Catalog, ext: Oid) -> Vec<Type> {
     EXTENSION_TYPES.iter().filter(|(name, ..)| of_ext(name)).filter_map(|(_, _, oid)| Type::from_oid(*oid)).collect()
 }
 
-/// Whether pgmem provides type, function or cast `oid` for an extension. These have fixed OIDs.
+/// Whether pgmem provides type, function, cast, operator class or family `oid` for an extension. These have fixed OIDs.
 pub(crate) fn is_provided(oid: Oid) -> bool {
     EXTENSION_TYPES.iter().any(|(_, _, o)| oid == *o || oid == o + 1)
         || is_extension_proc(oid)
         || extension_casts().iter().any(|c| c.oid == oid)
+        || crate::opclass::is_provided(oid)
 }
 
 /// The OID of the first cast in [`EXTENSION_CASTS`]; each has the next one.

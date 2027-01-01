@@ -202,6 +202,66 @@ fn drop_extension_cascade_notice_lists_dependents() {
     c.batch_execute("DROP TABLE xcn1, xcn2").expect("cleanup");
 }
 
+/// An index, a constraint or a range type that uses an operator class of an extension keeps it, and goes with it under
+/// CASCADE (#210).
+#[test]
+fn an_extension_takes_what_uses_its_operator_classes() {
+    use std::sync::{Arc, Mutex};
+    let (db, mut c) = setup();
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let sink = Arc::clone(&seen);
+    let mut cfg: postgres::Config = db.conninfo().parse().expect("conninfo");
+    cfg.notice_callback(move |n| sink.lock().expect("lock").push(n.detail().unwrap_or(n.message()).to_owned()));
+    let mut c2 = cfg.connect(postgres::NoTls).expect("connect");
+    c.batch_execute(
+        "CREATE EXTENSION btree_gist; CREATE EXTENSION btree_gin; CREATE EXTENSION pg_trgm; CREATE EXTENSION citext;
+         CREATE TABLE xoc (n int, r int4range, x text, CONSTRAINT xoc_x EXCLUDE USING gist (n WITH =, r WITH &&));
+         CREATE TABLE xow (n int, r int4range, PRIMARY KEY (n, r WITHOUT OVERLAPS));
+         CREATE INDEX xoc_n ON xoc USING gist (n);
+         CREATE INDEX xoc_gin ON xoc USING gin (n, x gin_trgm_ops);
+         CREATE INDEX xoc_c ON xoc ((x::citext));
+         CREATE INDEX xoc_cp ON xoc ((x::citext) citext_pattern_ops);
+         CREATE TYPE xor AS RANGE (subtype = citext)",
+    )
+    .expect("setup");
+    for (extension, users) in [
+        ("pg_trgm", &[("index xoc_gin", "gin_trgm_ops", "gin")] as &[_]),
+        ("btree_gin", &[("index xoc_gin", "int4_ops", "gin")]),
+        (
+            "btree_gist",
+            &[
+                ("constraint xoc_x on table xoc", "gist_int4_ops", "gist"),
+                ("constraint xow_pkey on table xow", "gist_int4_ops", "gist"),
+                ("index xoc_n", "gist_int4_ops", "gist"),
+            ],
+        ),
+        (
+            "citext",
+            &[("index xoc_c", "citext_ops", "btree"), ("type xor", "citext_ops", "btree"), ("index xoc_cp", "citext_pattern_ops", "btree")],
+        ),
+    ] {
+        let e = expect_code(c.batch_execute(&format!("DROP EXTENSION {extension}")), "2BP01");
+        let on =
+            |(user, class, method): &(&str, &str, &str)| format!("{user} depends on operator class {class} for access method {method}");
+        let detail = users.iter().map(on).collect::<Vec<_>>().join("\n");
+        assert_eq!(e.as_db_error().and_then(|d| d.detail()), Some(detail.as_str()), "{extension}");
+    }
+    for (extension, notice) in [
+        ("pg_trgm", "drop cascades to index xoc_gin"),
+        (
+            "btree_gist",
+            "drop cascades to constraint xoc_x on table xoc\ndrop cascades to constraint xow_pkey on table xow\ndrop cascades to index xoc_n",
+        ),
+        ("citext", "drop cascades to index xoc_c\ndrop cascades to type xor\ndrop cascades to index xoc_cp"),
+    ] {
+        c2.batch_execute(&format!("DROP EXTENSION {extension} CASCADE")).expect(extension);
+        assert_eq!(seen.lock().expect("lock").drain(..).collect::<Vec<_>>(), [notice], "{extension}");
+    }
+    c.batch_execute("DROP EXTENSION btree_gin").expect("its index went with pg_trgm");
+    assert_eq!(rows(&mut c, "SELECT count(*)::text FROM pg_index WHERE indrelid IN ('xoc'::regclass, 'xow'::regclass)"), [["0"]]);
+    c.batch_execute("INSERT INTO xoc VALUES (1, '[1,5)', 'a'), (1, '[1,5)', 'a')").expect("no constraint is left");
+}
+
 fn extension_row(c: &mut postgres::Client, name: &str) -> Vec<Vec<String>> {
     rows(
         c,

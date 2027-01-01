@@ -65,6 +65,9 @@ const PG_EXTENSION: &str = "oid:oid, extname:name, extowner:oid=10, extnamespace
 const PG_AVAILABLE_EXTENSIONS: &str = "name:name, default_version:text, installed_version:text, comment:text";
 const PG_AVAILABLE_EXTENSION_VERSIONS: &str = "name:name, version:text, installed:bool, superuser:bool, trusted:bool, \
     relocatable:bool, schema:name, requires:name[], comment:text";
+const PG_OPCLASS: &str = "oid:oid, opcmethod:oid, opcname:name, opcnamespace:oid, opcowner:oid=10, opcfamily:oid, opcintype:oid, \
+    opcdefault:bool, opckeytype:oid";
+const PG_OPFAMILY: &str = "oid:oid, opfmethod:oid, opfname:name, opfnamespace:oid, opfowner:oid=10";
 const PG_TABLES: &str = "schemaname:name, tablename:name, tableowner:name, tablespace:name, hasindexes:bool, hasrules:bool=f, \
     hastriggers:bool, rowsecurity:bool=f";
 const PG_VIEWS: &str = "schemaname:name, viewname:name, viewowner:name, definition:text";
@@ -147,6 +150,8 @@ pub static DEFS: &[Def] = &[
     def!("pg_attrdef", 2604, 'r', PG_ATTRDEF, pg_attrdef),
     def!("pg_description", 2609, 'r', PG_DESCRIPTION, pg_description),
     def!("pg_am", 2601, 'r', PG_AM, pg_am),
+    def!("pg_opclass", 2616, 'r', PG_OPCLASS, pg_opclass),
+    def!("pg_opfamily", 2753, 'r', PG_OPFAMILY, pg_opfamily),
     def!("pg_collation", 3456, 'r', PG_COLLATION, pg_collation),
     live!("pg_database", 1262, 'r', PG_DATABASE, pg_database),
     def!("pg_authid", 1260, 'r', PG_AUTHID, pg_authid),
@@ -213,13 +218,57 @@ fn pg_inherits(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     }))
 }
 
+/// Where an operator class or family is and who owns it: with the extension that provides it, if one does.
+fn provided_by(ctx: &EvalCtx, m: &Model, extension: Option<&str>) -> (Value, Value) {
+    let Some(e) = extension.and_then(|e| m.catalog.extension(e)) else { return (oid(PG_CATALOG_NAMESPACE_OID), oid(SUPERUSER_OID)) };
+    (oid(m.namespace(&e.schema)), oid(super::routines::owner_oid(ctx, m.catalog, e.oid)))
+}
+
+fn pg_opclass(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
+    let m = snapshot(ctx);
+    Ok(rows_of(PG_OPCLASS, |s| {
+        let row = |c: &crate::opclass::Opclass| {
+            let (namespace, owner) = provided_by(ctx, &m, c.extension);
+            s.row(vec![
+                ("oid", oid(c.oid)),
+                ("opcmethod", oid(c.method)),
+                ("opcname", name(c.name)),
+                ("opcnamespace", namespace),
+                ("opcowner", owner),
+                ("opcfamily", oid(c.family)),
+                ("opcintype", oid(c.intype)),
+                ("opcdefault", boolean(c.default)),
+                ("opckeytype", oid(c.key_type)),
+            ])
+        };
+        crate::opclass::classes(m.catalog).map(row).collect()
+    }))
+}
+
+fn pg_opfamily(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
+    let m = snapshot(ctx);
+    Ok(rows_of(PG_OPFAMILY, |s| {
+        let row = |f: crate::opclass::Opfamily| {
+            let (namespace, owner) = provided_by(ctx, &m, f.extension);
+            s.row(vec![
+                ("oid", oid(f.oid)),
+                ("opfmethod", oid(f.method)),
+                ("opfname", name(f.name)),
+                ("opfnamespace", namespace),
+                ("opfowner", owner),
+            ])
+        };
+        crate::opclass::families(m.catalog).map(row).collect()
+    }))
+}
+
 /// `pg_index.indclass`: the operator class of each key.
-pub(crate) fn index_opclasses(t: &pgmem_catalog::TableDef, idx: &pgmem_catalog::IndexDef) -> Vec<Oid> {
+pub(crate) fn index_opclasses(catalog: &pgmem_catalog::Catalog, t: &pgmem_catalog::TableDef, idx: &pgmem_catalog::IndexDef) -> Vec<Oid> {
     if idx.opclasses.len() == idx.key_count() {
         return idx.opclasses.iter().map(|o| o.oid).collect();
     }
     let method = crate::opclass::method_oid(&idx.method).unwrap_or(403);
-    let col = |c: &usize| t.columns.get(*c).map_or(0, |col| default_opclass(method, &col.ty));
+    let col = |c: &usize| t.columns.get(*c).map_or(0, |col| default_opclass(catalog, method, &col.ty));
     idx.columns.iter().map(col).chain(idx.exprs.iter().map(|_| 0)).collect()
 }
 
@@ -233,8 +282,8 @@ pub(crate) fn index_collations(t: &pgmem_catalog::TableDef, idx: &pgmem_catalog:
     idx.key_attnums(t).iter().enumerate().map(|(k, a)| idx.key_options.get(k).map_or_else(|| column(a), |o| o.collation)).collect()
 }
 
-fn default_opclass(method: u32, ty: &Type) -> u32 {
-    crate::opclass::default_for(method, ty).map_or(0, |o| o.oid)
+fn default_opclass(catalog: &pgmem_catalog::Catalog, method: u32, ty: &Type) -> u32 {
+    crate::opclass::default_for(catalog, method, ty).map_or(0, |o| o.oid)
 }
 
 fn pg_partitioned_table(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
@@ -266,7 +315,7 @@ fn pg_partitioned_table(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
             let classes: Vec<Value> = crate::partition::key_types(&binder, t, key)
                 .unwrap_or_default()
                 .iter()
-                .map(|ty| Value::Oid(default_opclass(method, ty)))
+                .map(|ty| Value::Oid(default_opclass(m.catalog, method, ty)))
                 .collect();
             let collations: Vec<Value> =
                 key.parts.iter().map(|p| oid(crate::partition::part_collation(&binder, t, p).unwrap_or_default())).collect();
@@ -1050,15 +1099,15 @@ fn pg_range(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     Ok(rows_of(PG_RANGE, |s| {
         pgmem_types::range::RANGES
             .iter()
-            .map(|(sub, r, m, _, _, rname, _)| {
+            .map(|(sub, r, multirange, _, _, rname, _)| {
                 let discrete = matches!(sub, Type::Int4 | Type::Int8 | Type::Date);
                 let canonical = if discrete { format!("{rname}_canonical") } else { "-".to_owned() };
                 s.row(vec![
                     ("rngtypid", oid(*r)),
                     ("rngsubtype", oid(sub.oid())),
-                    ("rngmultitypid", oid(*m)),
+                    ("rngmultitypid", oid(*multirange)),
                     ("rngcollation", oid(0)),
-                    ("rngsubopc", oid(default_opclass(403, sub))),
+                    ("rngsubopc", oid(default_opclass(m.catalog, 403, sub))),
                     ("rngcanonical", regproc(&canonical)),
                     ("rngsubdiff", regproc(&format!("{rname}_subdiff"))),
                 ])
@@ -1231,7 +1280,7 @@ fn pg_index(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
             let options: Vec<Value> = (0..nkey).map(|k| Value::Int2(idx.key_options.get(k).map_or(0, |o| o.indoption()))).collect();
             keys.extend(idx.include.iter().map(|c| int2(c + 1)));
             let n = keys.len();
-            let classes: Vec<Value> = index_opclasses(t, idx).into_iter().map(oid).collect();
+            let classes: Vec<Value> = index_opclasses(m.catalog, t, idx).into_iter().map(oid).collect();
             let exprs = (!idx.exprs.is_empty()).then(|| {
                 idx.true_exprs(t).map(|e| crate::deparse::deparse_expr(m.catalog, t, e).unwrap_or_default()).collect::<Vec<_>>().join(", ")
             });

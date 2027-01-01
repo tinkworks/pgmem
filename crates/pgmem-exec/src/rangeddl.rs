@@ -108,14 +108,12 @@ fn subtype(catalog: &Catalog, name: &ir::TypeName) -> SqlResult<Type> {
 }
 
 /// `findRangeSubOpclass`: the btree operator class of the subtype.
-fn subtype_opclass(sub: &Type, name: Option<&ir::ObjectName>) -> SqlResult<u32> {
+fn subtype_opclass(catalog: &Catalog, sub: &Type, name: Option<&ir::ObjectName>) -> SqlResult<u32> {
     if let Some(n) = name {
-        return Ok(opclass::resolve("btree", sub, Some(n.base()), false)?.oid);
+        return Ok(opclass::resolve(catalog, "btree", sub, Some(n))?.oid);
     }
-    match opclass::default_for(BTREE, sub) {
+    match opclass::default_for(catalog, BTREE, sub) {
         Some(o) => Ok(o.oid),
-        // The extension types' classes are not in pgmem's `pg_opclass`.
-        None if matches!(sub.base(), Type::CiText | Type::HStore) => Ok(0),
         None => Err(SqlError::new(
             code::UNDEFINED_OBJECT,
             format!("data type {} has no default operator class for access method \"btree\"", sub.name()),
@@ -217,7 +215,7 @@ pub(crate) fn create_range(
     }
     let given = Attributes::read(catalog, attributes)?;
     let sub = given.subtype.ok_or_else(|| SqlError::syntax("type attribute \"subtype\" is required"))?;
-    let opclass = subtype_opclass(&sub, given.opclass)?;
+    let opclass = subtype_opclass(catalog, &sub, given.opclass)?;
     let collation = range_collation(catalog, &sub, given.collation)?;
     if given.canonical {
         return Err(SqlError::new(code::INVALID_OBJECT_DEFINITION, "cannot specify a canonical function without a pre-created shell type")

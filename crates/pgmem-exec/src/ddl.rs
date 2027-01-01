@@ -809,7 +809,7 @@ fn rebuild_changed_indexes(txn: &mut Txn, old: &TableDef, new: &TableDef) {
         let ordered_alike = |c: &usize| ty(old, *c) == ty(new, *c) || (string(&ty(old, *c)) && string(&ty(new, *c)));
         let same = |before: &IndexDef| {
             index.columns.iter().all(ordered_alike)
-                && index_opclasses(old, before) == index_opclasses(new, index)
+                && index_opclasses(txn.catalog(), old, before) == index_opclasses(txn.catalog(), new, index)
                 && index_collations(old, before) == index_collations(new, index)
         };
         if old.indexes.iter().find(|i| i.oid == index.oid).is_some_and(|before| !same(before)) {

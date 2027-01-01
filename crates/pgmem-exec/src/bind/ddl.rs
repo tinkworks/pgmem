@@ -758,14 +758,14 @@ pub fn add_constraint(
         return Err(SqlError::new(code::DUPLICATE_OBJECT, format!("constraint \"{n}\" for relation \"{tname}\" already exists")));
     }
     match kind {
-        ir::TableConstraintKind::Exclude { method, elements, predicate } => {
+        ir::TableConstraintKind::Exclude { method, elements, opclasses, predicate } => {
             let method = method.clone().unwrap_or_else(|| "btree".into());
             add_exclusion(
                 b,
                 table,
                 cname,
                 &method,
-                elements.clone(),
+                (elements.clone(), opclasses),
                 predicate.clone(),
                 None,
                 taken,
@@ -795,7 +795,7 @@ pub fn add_constraint(
                     table.columns[slot].not_null = true;
                 }
             }
-            add_exclusion(b, table, cname, "gist", elements, None, Some(*primary), taken, &used, (timing, reloptions, include))?;
+            add_exclusion(b, table, cname, "gist", (elements, &[]), None, Some(*primary), taken, &used, (timing, reloptions, include))?;
         }
         ir::TableConstraintKind::NotNull(_) => {
             return Err(SqlError::internal("NOT NULL constraints are handled before add_constraint"));
@@ -1271,13 +1271,10 @@ pub fn bind_create_index(b: &Binder, ci: &ir::CreateIndex) -> SqlResult<Option<(
             return Err(SqlError::new(code::INVALID_OBJECT_DEFINITION, "functions in index predicate must be marked IMMUTABLE"));
         }
     }
-    let lenient = ["btree_gist", "btree_gin", "pg_trgm", "hstore", "citext", "ltree", "cube", "intarray"]
-        .iter()
-        .any(|e| catalog.extension(e).is_some());
     let opclasses = key_types
         .iter()
         .zip(&ci.opclasses)
-        .map(|(ty, oc)| crate::opclass::resolve(method, ty, oc.as_deref(), lenient))
+        .map(|(ty, oc)| crate::opclass::resolve(catalog, method, ty, oc.as_ref()))
         .collect::<SqlResult<Vec<_>>>()?;
     // Like Postgres, the sort options are checked once the operator classes are known.
     for key in &ci.columns {
@@ -1891,8 +1888,15 @@ pub fn bind_alter_table(
             if !def.has_toast_relation {
                 def.toast_reloptions.clear();
             }
-            update_index_collations(b, &mut def, slot)?;
+            let keys = retyped_keys(b, &def, slot)?;
+            update_index_collations(&mut def, &keys)?;
             check_retyped_keys(b.catalog, &def, slot)?;
+            for RetypedKey { index, key, ty, .. } in &keys {
+                let IndexDef { method, opclasses, .. } = &mut def.indexes[*index];
+                if let Some(class) = opclasses.get_mut(*key) {
+                    *class = crate::opclass::retyped(b.catalog, method, ty, class)?;
+                }
+            }
             // Postgres rebuilds the column's indexes from their definitions, which do not
             // include statistics targets.
             for i in def.indexes.iter_mut().filter(|i| index_uses(i, slot, column)) {
@@ -2092,7 +2096,7 @@ fn add_exclusion(
     table: &mut TableDef,
     cname: Option<String>,
     method: &str,
-    elements: Vec<(ir::Expr, String)>,
+    (elements, written): (Vec<(ir::Expr, String)>, &[Option<ir::ObjectName>]),
     predicate: Option<ir::Expr>,
     temporal: Option<bool>,
     taken: &mut Vec<String>,
@@ -2117,25 +2121,10 @@ fn add_exclusion(
     }
     let level = Level::new(physical_scope(table, &table.name));
     let ctx = Ctx::new(&level).with_clause(Clause::Check);
-    for (e, op) in &elements {
+    let mut opclasses = Vec::new();
+    for (i, (e, op)) in elements.iter().enumerate() {
         let (_, ty) = b.bind_expr(e, &ctx)?;
-        let base = ty.base();
-        // gist has default operator classes for ranges and multiranges (and, with btree_gist,
-        // for the scalar types).
-        let btree_gist = b.catalog.extension("btree_gist").is_some();
-        // json has none for any method; aclitem has one for hash alone.
-        let has_opclass = match method {
-            _ if base == Type::Json || base == Type::AclItem && method != "hash" => false,
-            "gist" | "spgist" => matches!(base, Type::Range(_) | Type::Multirange(_)) || (btree_gist && method == "gist"),
-            _ => true,
-        };
-        if !has_opclass {
-            return Err(SqlError::new(
-                code::UNDEFINED_OBJECT,
-                format!("data type {} has no default operator class for access method \"{method}\"", ty.name()),
-            )
-            .with_hint("You must specify an operator class for the index or define a default operator class for the data type."));
-        }
+        opclasses.push(crate::opclass::resolve(b.catalog, method, &ty, written.get(i).and_then(Option::as_ref))?);
         crate::funcs::resolve_binary(op, &ty, &ty)?;
     }
     if let Some(p) = &predicate {
@@ -2169,7 +2158,7 @@ fn add_exclusion(
         .collect();
     table.indexes.push(IndexDef {
         method: method.to_owned(),
-        opclasses: Vec::new(),
+        opclasses,
         key_options: Vec::new(),
         oid: 0,
         name: name.clone(),
@@ -2358,20 +2347,27 @@ fn split_collate(expr: &ir::Expr) -> (&ir::Expr, Option<&ir::ObjectName>) {
     }
 }
 
-/// After a column's type or collation changed, its indexes are rebuilt by the type change:
-/// keys without an explicit collation follow the column's new collation, and an explicit
-/// collation that now matches it is folded away (Postgres' `transformCollateClause`). A key
-/// that became non-collatable loses any collation.
-fn update_index_collations(b: &Binder, def: &mut TableDef, slot: usize) -> SqlResult<()> {
+/// An index key that reads a column whose type or collation changed.
+struct RetypedKey {
+    /// Where the index is in the table's, and the key in the index.
+    index: usize,
+    key: usize,
+    /// The collation it has when none is written.
+    inherent: u32,
+    ty: Type,
+}
+
+/// The index keys of `def` that read the column in `slot`, as they are now.
+fn retyped_keys(b: &Binder, def: &TableDef, slot: usize) -> SqlResult<Vec<RetypedKey>> {
     let name = def.columns[slot].name.clone();
-    let mut updates: Vec<(usize, usize, u32, Type)> = Vec::new();
+    let mut keys = Vec::new();
     let mut cat: Option<Catalog> = None;
     for (i, idx) in def.indexes.iter().enumerate() {
         if idx.exprs.is_empty() {
             for (k, &c) in idx.columns.iter().enumerate() {
                 if c == slot {
                     let col = &def.columns[slot];
-                    updates.push((i, k, column_collation_oid(&col.ty, col.collation), col.ty.clone()));
+                    keys.push(RetypedKey { index: i, key: k, inherent: column_collation_oid(&col.ty, col.collation), ty: col.ty.clone() });
                 }
             }
             continue;
@@ -2394,14 +2390,23 @@ fn update_index_collations(b: &Binder, def: &mut TableDef, slot: usize) -> SqlRe
                 ty
             };
             let inherent = key_collation(b.catalog, def, &key_ty, key);
-            updates.push((i, k, inherent, key_ty));
+            keys.push(RetypedKey { index: i, key: k, inherent, ty: key_ty });
         }
     }
-    for (i, k, inherent, key_ty) in updates {
-        let Some(options) = def.indexes[i].key_options.get_mut(k) else { continue };
+    Ok(keys)
+}
+
+/// After a column's type or collation changed, its indexes are rebuilt by the type change:
+/// keys without an explicit collation follow the column's new collation, and an explicit
+/// collation that now matches it is folded away (Postgres' `transformCollateClause`). A key
+/// that became non-collatable loses any collation.
+fn update_index_collations(def: &mut TableDef, keys: &[RetypedKey]) -> SqlResult<()> {
+    for RetypedKey { index, key, inherent, ty } in keys {
+        let inherent = *inherent;
+        let Some(options) = def.indexes[*index].key_options.get_mut(*key) else { continue };
         if inherent == 0 {
             if options.shown_collation {
-                return Err(SqlError::datatype_mismatch(format!("collations are not supported by type {}", key_ty.name())));
+                return Err(SqlError::datatype_mismatch(format!("collations are not supported by type {}", ty.name())));
             }
             options.collation = 0;
             options.shown_collation = false;

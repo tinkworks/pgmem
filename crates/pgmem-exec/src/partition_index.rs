@@ -21,13 +21,10 @@ pub(crate) fn slot_by_name(parent: &TableDef, part: &TableDef, slot: usize) -> O
 /// collations, operator families, expressions, predicate, uniqueness, NULLS [NOT] DISTINCT and
 /// exclusion operators (so a plain index never stands in for an exclusion constraint's).
 /// The sort order of the keys may differ.
-fn same_definition(ptable: &TableDef, parent: &IndexDef, ctable: &TableDef, child: &IndexDef) -> bool {
+fn same_definition(catalog: &Catalog, ptable: &TableDef, parent: &IndexDef, ctable: &TableDef, child: &IndexDef) -> bool {
     use crate::catalog_views::{index_collations, index_opclasses};
     let slots = |cols: &[usize]| cols.iter().map(|c| slot_by_name(ptable, ctable, *c)).collect::<Option<Vec<usize>>>();
-    let families = |t: &TableDef, i: &IndexDef| {
-        let shown = |k: usize| i.opclasses.get(k).and_then(|o| o.shown.clone());
-        index_opclasses(t, i).into_iter().enumerate().map(|(k, o)| crate::opclass::family(o).or_else(|| shown(k))).collect::<Vec<_>>()
-    };
+    let families = |t: &TableDef, i: &IndexDef| index_opclasses(catalog, t, i).into_iter().map(crate::opclass::family).collect::<Vec<_>>();
     parent.method == child.method
         && slots(&parent.columns).is_some_and(|c| c == child.columns)
         && slots(&parent.include).is_some_and(|c| c == child.include)
@@ -79,7 +76,7 @@ fn adoptable(catalog: &Catalog, parent: &TableDef, pidx: &IndexDef, part: &Table
         .iter()
         .find(|i| {
             catalog.index_parent(i.oid).is_none()
-                && same_definition(parent, pidx, part, i)
+                && same_definition(catalog, parent, pidx, part, i)
                 && (!needs_constraint || is_constraint_index(part, i))
         })
         .map(|i| i.oid)
@@ -323,7 +320,7 @@ pub(crate) fn attach_index(index: &ir::ObjectName, partition: &ir::ObjectName, t
             format!("Another index is already attached for partition \"{}\".", ctable.name),
         ));
     }
-    if !same_definition(&ptable, &pidx, &ctable, &cidx) {
+    if !same_definition(catalog, &ptable, &pidx, &ctable, &cidx) {
         return Err(attach_error(code::INVALID_OBJECT_DEFINITION, &cidx.name, &pidx.name, "The index definitions do not match.".into()));
     }
     if is_constraint_index(&ptable, &pidx) && !is_constraint_index(&ctable, &cidx) {
@@ -374,7 +371,7 @@ pub(crate) fn plan_partition_indexes<'a>(
                 i.valid
                     && !taken.contains(&i.oid)
                     && catalog.index_parent(i.oid).is_none()
-                    && same_definition(parent, pidx, part, i)
+                    && same_definition(catalog, parent, pidx, part, i)
                     && (!needs_constraint || is_constraint_index(part, i))
             })
             .map(|i| i.oid);
@@ -399,7 +396,7 @@ pub(crate) fn link_new_indexes(catalog: &mut Catalog, parent: Oid, new_parent_in
     let (Some(pt), Some(ct)) = (catalog.table_by_oid(parent).cloned(), catalog.table_by_oid(part).cloned()) else { return };
     let mut fresh: Vec<&IndexDef> = ct.indexes.iter().filter(|i| !before.contains(&i.oid)).collect();
     for pidx in pt.indexes.iter().filter(|i| new_parent_indexes.contains(&i.oid)) {
-        if let Some(pos) = fresh.iter().position(|i| same_definition(&pt, pidx, &ct, i)) {
+        if let Some(pos) = fresh.iter().position(|i| same_definition(catalog, &pt, pidx, &ct, i)) {
             let child = fresh.remove(pos);
             catalog.set_index_parent(child.oid, Some(pidx.oid));
         }

@@ -14,6 +14,7 @@ use crate::bind::ddl::column_collation_oid;
 use crate::bind::{Binder, Ctx, FunctionItems, Level, Scope, ScopeCol, expr_key, function_item_key, output_name};
 use crate::eval::EvalCtx;
 use crate::funcs::string::quote_ident;
+use crate::opclass::{OPCLASS_CLASS_OID, OPFAMILY_CLASS_OID};
 use crate::plan::Row;
 use crate::rls::POLICY_CLASS_OID;
 use crate::rules::RETURN_RULE;
@@ -1143,6 +1144,13 @@ impl Deps {
         }
     }
 
+    /// The operator class of an index or range type; built-in ones are pinned.
+    fn opclass(&mut self, from: Addr, class: Oid) {
+        if crate::opclass::is_provided(class) {
+            self.add(from, Addr(OPCLASS_CLASS_OID, class, 0), 'n');
+        }
+    }
+
     /// The collation of a column, type or index; built-in ones are pinned, imported ones are not.
     fn collation(&mut self, from: Addr, o: Oid) {
         let to = (from, Addr(COLLATION_CLASS_OID, o, 0), 'n');
@@ -1263,6 +1271,9 @@ fn relation_deps(m: &Model, d: &mut Deps) {
             for o in super::index_collations(t, idx) {
                 d.collation(me, o);
             }
+            for o in super::index_opclasses(catalog, t, idx) {
+                d.opclass(me, o);
+            }
             let exprs: Vec<&ir::Expr> = idx.exprs.iter().chain(idx.predicate.iter()).collect();
             let mut refs = table_expr_refs(catalog, t, &exprs);
             // An index enforcing a constraint depends on the constraint, and on what its expressions use.
@@ -1340,8 +1351,9 @@ fn type_deps(m: &Model, d: &mut Deps) {
                     }
                 }
             }
-            TypeDefKind::Range { subtype, subdiff, collation, .. } => {
+            TypeDefKind::Range { subtype, subdiff, collation, opclass, .. } => {
                 d.collation(me, *collation);
+                d.opclass(me, *opclass);
                 let sub = type_oid(catalog, subtype);
                 if user_type(sub) {
                     d.add(me, Addr(TYPE_CLASS_OID, sub, 0), 'n');
@@ -1467,7 +1479,8 @@ fn routine_deps(m: &Model, d: &mut Deps) {
 }
 
 /// The objects that belong to an extension depend on it with deptype `e`: those `ALTER EXTENSION
-/// ... ADD` attached, and the types, functions and casts pgmem provides for an installed extension.
+/// ... ADD` attached, and the types, functions, casts, operator classes and families pgmem provides for an installed
+/// extension.
 fn extension_deps(m: &Model, d: &mut Deps) {
     let catalog = m.catalog;
     for member in catalog.extension_members() {
@@ -1496,6 +1509,18 @@ fn extension_deps(m: &Model, d: &mut Deps) {
         let me = Addr(PROC_CLASS_OID, p.oid, 0);
         d.namespace(me, m.namespace(&e.schema));
         d.add(me, Addr(EXTENSION_CLASS_OID, e.oid, 0), 'e');
+    }
+    for c in crate::opclass::classes(catalog) {
+        let Some(e) = c.extension.and_then(|e| catalog.extension(e)) else { continue };
+        let (me, family) = (Addr(OPCLASS_CLASS_OID, c.oid, 0), Addr(OPFAMILY_CLASS_OID, c.family, 0));
+        for a in [family, me] {
+            d.namespace(a, m.namespace(&e.schema));
+            d.add(a, Addr(EXTENSION_CLASS_OID, e.oid, 0), 'e');
+        }
+        d.add(me, family, 'a');
+        if user_type(c.intype) {
+            d.add(me, Addr(TYPE_CLASS_OID, c.intype, 0), 'n');
+        }
     }
     for c in crate::extensions::extension_casts() {
         let Some(e) = catalog.extension(c.extension) else { continue };
@@ -1909,7 +1934,9 @@ impl Walk<'_> {
         // PostgreSQL makes the types and functions of an extension with it.
         let extension = self.edges.of(a).find(|(to, d)| *d == 'e' && to.0 == EXTENSION_CLASS_OID && crate::extensions::is_provided(a.1));
         if let Some((to, _)) = extension {
-            return (Reverse(to.1), Reverse(0), a.0, a.2, Reverse(a.1));
+            // Its script makes the operator classes last.
+            let class = if a.0 == OPCLASS_CLASS_OID { 0 } else { a.0 };
+            return (Reverse(to.1), Reverse(0), class, a.2, Reverse(a.1));
         }
         let part_of = |(to, d): &(Addr, char)| to.0 == CLASS_CLASS_OID && (a.0 != TYPE_CLASS_OID || *d == 'i');
         match self.edges.of(a).filter(|_| made_up).find(part_of) {
@@ -2427,6 +2454,12 @@ fn describe_object(m: &Model, class: Oid, o: Oid, sub: i32) -> Option<String> {
             Some(format!("cast from {} to {}", type_text(catalog, s, false), type_text(catalog, t, false)))
         }
         COLLATION_CLASS_OID => crate::collation::display(catalog, o).map(|n| format!("collation {n}")),
+        OPCLASS_CLASS_OID => {
+            crate::opclass::class_named(catalog, o).map(|n| format!("operator class {} for access method {}", n.shown(), n.method))
+        }
+        OPFAMILY_CLASS_OID => {
+            crate::opclass::family_named(catalog, o).map(|n| format!("operator family {} for access method {}", n.shown(), n.method))
+        }
         EVENT_TRIGGER_CLASS_OID => catalog.event_trigger_by_oid(o).map(|t| crate::event_triggers::describe(t)),
         STATISTIC_EXT_CLASS_OID => {
             let st = catalog.statistics_by_oid(o)?;
@@ -2464,6 +2497,8 @@ fn class_kind(class: Oid) -> Option<&'static str> {
         POLICY_CLASS_OID => "policy",
         CAST_CLASS_OID => "cast",
         COLLATION_CLASS_OID => "collation",
+        OPCLASS_CLASS_OID => "operator class",
+        OPFAMILY_CLASS_OID => "operator family",
         EVENT_TRIGGER_CLASS_OID => "event trigger",
         STATISTIC_EXT_CLASS_OID => "statistics object",
         _ => return None,
@@ -2477,6 +2512,13 @@ fn ident(kind: &str, schema: Option<String>, name: Option<String>, identity: Str
 /// A named object in a schema (collation, statistics object).
 fn in_schema(kind: &str, schema: String, n: String) -> Identity {
     ident(kind, Some(quote_ident(&schema)), Some(quote_ident(&n)), qualified(&schema, &n), vec![schema, n], vec![])
+}
+
+/// An operator class or family.
+fn of_method(kind: &str, n: crate::opclass::Named) -> Identity {
+    let identity = format!("{} USING {}", n.qualified(), n.method);
+    let (schema, name) = (Some(quote_ident(&n.schema)), Some(quote_ident(n.name)));
+    ident(kind, schema, name, identity, vec![n.method.to_owned(), n.schema, n.name.to_owned()], vec![])
 }
 
 /// A named object outside any schema (schema, language, extension, event trigger).
@@ -2552,6 +2594,8 @@ fn identify(m: &Model, class: Oid, o: Oid, sub: i32) -> Option<Identity> {
             let (s, t) = (type_text(catalog, s, true), type_text(catalog, t, true));
             Some(ident("cast", None, None, format!("({s} AS {t})"), vec![s], vec![t]))
         }
+        OPCLASS_CLASS_OID => crate::opclass::class_named(catalog, o).map(|n| of_method("operator class", n)),
+        OPFAMILY_CLASS_OID => crate::opclass::family_named(catalog, o).map(|n| of_method("operator family", n)),
         COLLATION_CLASS_OID => crate::collation::names(catalog, o).map(|(schema, n)| in_schema("collation", schema, n)),
         EVENT_TRIGGER_CLASS_OID => catalog.event_trigger_by_oid(o).map(|t| global("event trigger", t.name.clone())),
         STATISTIC_EXT_CLASS_OID => {

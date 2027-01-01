@@ -22,7 +22,10 @@ mod extmembers;
 mod inherit;
 mod map;
 mod merge;
-pub use merge::{EXTENSION_PROC_OID_BASE, EXTENSION_PROCS, EXTENSION_TYPE_NAMES};
+pub use merge::{
+    EXTENSION_OPCLASS_OID_BASE, EXTENSION_OPCLASSES, EXTENSION_OPFAMILY_OID_BASE, EXTENSION_PROC_OID_BASE, EXTENSION_PROCS,
+    EXTENSION_TYPE_NAMES,
+};
 mod named;
 mod names;
 mod partitions;
@@ -252,7 +255,7 @@ impl Constraint {
 /// The operator class of one index key.
 #[derive(Clone, Debug, PartialEq)]
 pub struct IndexOpclass {
-    /// `pg_opclass.oid` (0 when the class is not in the built-in table, e.g. an extension's).
+    /// `pg_opclass.oid` (0 when pgmem knows no class for the type).
     pub oid: u32,
     /// The name `pg_get_indexdef` prints: set only when the class is not the type's default.
     pub shown: Option<String>,
