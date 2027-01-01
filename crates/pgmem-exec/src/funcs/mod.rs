@@ -412,9 +412,9 @@ pub fn comparison(op: &str) -> Option<Func> {
 }
 
 /// The comparison implementation for an operator on operands of type `t` (bpchar ignores
-/// trailing spaces).
+/// trailing spaces, also as the base type of a domain).
 pub fn comparison_for(op: &str, t: &Type) -> Option<Func> {
-    if *t == Type::Bpchar { bpchar_comparison(op) } else { comparison(op) }
+    if t.base() == Type::Bpchar { bpchar_comparison(op) } else { comparison(op) }
 }
 
 fn comparable(t: &Type, op: &str) -> bool {
@@ -662,7 +662,7 @@ fn resolve_base_binary(op: &str, l: &Type, r: &Type) -> SqlResult<Resolved> {
         if let Some(t) = comparison_type(l, r)
             && comparable(&t, op)
         {
-            let func = if t == Bpchar { bpchar_comparison(op).unwrap_or(func) } else { func };
+            let func = comparison_for(op, &t).unwrap_or(func);
             let operand = |given: &Type| if *given == Unknown { untyped_operand(&t) } else { t.clone() };
             return res(func, operand(l), operand(r), Bool);
         }
