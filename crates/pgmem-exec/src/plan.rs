@@ -262,6 +262,9 @@ pub enum Expr {
         explicit: bool,
         /// No value of the type converted from can fail to convert (`cast::cast_operand`).
         total: bool,
+        /// The conversion from that type is immutable (`catalog_views::cast_immutable`): an array without elements
+        /// does not tell its type.
+        immutable: bool,
     },
     And(Vec<Expr>),
     Or(Vec<Expr>),
@@ -588,7 +591,9 @@ impl Expr {
             | Expr::AggCall(_)
             | Expr::WindowCall(_)) => e,
             Expr::Call { func, args } => Expr::Call { func, args: vec(args, f)? },
-            Expr::Cast { expr, to, typmod, explicit, total } => Expr::Cast { expr: boxed(expr, f)?, to, typmod, explicit, total },
+            Expr::Cast { expr, to, typmod, explicit, total, immutable } => {
+                Expr::Cast { expr: boxed(expr, f)?, to, typmod, explicit, total, immutable }
+            }
             Expr::And(v) => Expr::And(vec(v, f)?),
             Expr::Or(v) => Expr::Or(vec(v, f)?),
             Expr::Not(e) => Expr::Not(boxed(e, f)?),

@@ -259,7 +259,7 @@ pub fn eval(expr: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
             }
             (func.f)(&vals, ctx)?
         }
-        Expr::Cast { expr, to, typmod, explicit, total } => {
+        Expr::Cast { expr, to, typmod, explicit, total, .. } => {
             let v = eval(expr, row, ctx)?;
             match to {
                 _ if *total => crate::cast::cast_operand(v, to, *typmod, *explicit)?,

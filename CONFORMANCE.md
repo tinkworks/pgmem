@@ -7,13 +7,13 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **28398 / 28398 records (100.0%)**.
+pgmem passes **28405 / 28405 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
 | catalog | 1209 | 1209 | 100.0% |
 | constraints | 842 | 842 | 100.0% |
-| ddl | 13837 | 13837 | 100.0% |
+| ddl | 13844 | 13844 | 100.0% |
 | dml | 2040 | 2040 | 100.0% |
 | functions | 2077 | 2077 | 100.0% |
 | queries | 2597 | 2597 | 100.0% |
@@ -119,7 +119,7 @@ pgmem passes **28398 / 28398 records (100.0%)**.
 | ddl/identity.slt | 38 | 38 | 100.0% |
 | ddl/identity_alter_type.slt | 72 | 72 | 100.0% |
 | ddl/immutable_casts.slt | 56 | 56 | 100.0% |
-| ddl/immutable_expressions.slt | 56 | 56 | 100.0% |
+| ddl/immutable_expressions.slt | 61 | 61 | 100.0% |
 | ddl/imported_collations.slt | 48 | 48 | 100.0% |
 | ddl/index_access_methods.slt | 22 | 22 | 100.0% |
 | ddl/index_deparse.slt | 28 | 28 | 100.0% |
@@ -161,7 +161,7 @@ pgmem passes **28398 / 28398 records (100.0%)**.
 | ddl/sequences.slt | 34 | 34 | 100.0% |
 | ddl/set_expression_checks.slt | 47 | 47 | 100.0% |
 | ddl/set_schema_type_names.slt | 26 | 26 | 100.0% |
-| ddl/star_and_case_columns.slt | 58 | 58 | 100.0% |
+| ddl/star_and_case_columns.slt | 60 | 60 | 100.0% |
 | ddl/statistics.slt | 50 | 50 | 100.0% |
 | ddl/table_rewrites.slt | 454 | 454 | 100.0% |
 | ddl/temp_relations.slt | 74 | 74 | 100.0% |

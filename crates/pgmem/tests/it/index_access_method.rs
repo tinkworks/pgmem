@@ -183,6 +183,7 @@ fn a_mutable_call_that_folding_drops_is_no_obstacle() {
         "false AND at < now()",
         "true OR random() > 0.5",
         "false AND stable_fn(id) = 1",
+        "string_to_array('', ',')::varchar[] = '{a}' AND at < now()",
         &format!("id > 0 AND {DROPPED}"),
         &format!("id > 0 OR NOT ({DROPPED})"),
     ] {
@@ -192,9 +193,14 @@ fn a_mutable_call_that_folding_drops_is_no_obstacle() {
     c.batch_execute("INSERT INTO t VALUES (2, 'y', '2024-01-02'); UPDATE t SET s = 'z' WHERE id = 1").expect("rows");
     assert_eq!(texts(&mut c, "SELECT id::text, s FROM t ORDER BY id").len(), 2);
 
-    for predicate in
-        ["false OR at < now()", "('{\"b\":[1]}'::jsonb #> '{b,0}') <> jsonb_build_array(s, true)", &format!("at < now() AND {DROPPED}")]
-    {
+    for predicate in [
+        "false OR at < now()",
+        "'{}'::int[]::text ~ 'a%'",
+        "'{NULL}'::date[]::text[] = '{a}'",
+        "string_to_array('', ',')::date[] = '{2024-01-01}' AND at < now()",
+        "('{\"b\":[1]}'::jsonb #> '{b,0}') <> jsonb_build_array(s, true)",
+        &format!("at < now() AND {DROPPED}"),
+    ] {
         let e = expect_code(c.batch_execute(&format!("CREATE INDEX ON t (s) WHERE {predicate}")), "42P17");
         assert_eq!(message(&e), "functions in index predicate must be marked IMMUTABLE", "{predicate}");
     }
