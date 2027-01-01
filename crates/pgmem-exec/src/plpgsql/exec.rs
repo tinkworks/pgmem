@@ -124,7 +124,8 @@ pub struct Interp<'x, 'b, 'a> {
     pub returns: Option<&'x pgmem_catalog::FuncReturn>,
     /// The function returns a set (RETURN NEXT / RETURN QUERY accumulate here).
     pub set: Vec<Row>,
-    pub result: Option<Value>,
+    /// The returned value and its type.
+    pub result: Option<(Value, Type)>,
     /// The returned row of a trigger or record function.
     pub result_row: Option<Option<Row>>,
     row_count: i64,
@@ -781,8 +782,8 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
             targets.push(target);
         }
         let r = self.run_sql(text)?;
-        for (t, v) in targets.iter().zip(r.rows.into_iter().next().unwrap_or_default()) {
-            self.assign(t, v)?;
+        for ((t, v), c) in targets.iter().zip(r.rows.into_iter().next().unwrap_or_default()).zip(&r.columns) {
+            self.assign(t, v, &c.ty)?;
         }
         Ok(())
     }
@@ -817,13 +818,18 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
         Ok(self.eval_typed(expr)?.0)
     }
 
+    /// A condition, converted as an assignment to a `boolean` is (`exec_eval_boolean`). NULL is false.
     pub fn eval_bool(&mut self, expr: &str) -> SqlResult<bool> {
-        let v = self.eval(expr)?;
-        match v {
-            Value::Bool(b) => Ok(b),
-            Value::Null => Ok(false),
-            other => crate::cast::cast_value(other, &Type::Bool, -1).map(|v| v.is_true()),
-        }
+        let (v, from) = self.eval_typed(expr)?;
+        Ok(assignment_cast(v, &from, &Type::Bool, -1, None)?.is_true())
+    }
+
+    /// The `what` of an integer FOR loop, converted as an assignment to an `integer` is.
+    fn eval_bound(&mut self, expr: &str, what: &str) -> SqlResult<i64> {
+        let (v, from) = self.eval_typed(expr)?;
+        assignment_cast(v, &from, &Type::Int4, -1, None)?
+            .as_i64()
+            .ok_or_else(|| SqlError::new(code::NULL_VALUE_NOT_ALLOWED, format!("{what} of FOR loop cannot be null")))
     }
 
     /// Installs the types as the function's statements left them. Those of the calling statement serve until
@@ -894,27 +900,30 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
 
     /// Stores a row in variable `i` if it is declared with a row type (`exec_move_row_from_fields`): by
     /// position, each value cast to its field's type, NULL for a missing one, and without the extra ones.
-    /// A failed cast leaves the value as it was. The caller has entered the types.
-    fn store_converted(&mut self, i: usize, row: Row) -> SqlResult<()> {
+    /// `types` are those of the values, where known. A failed cast leaves the value as it was. The caller has
+    /// entered the types.
+    fn store_converted(&mut self, i: usize, row: Row, types: &[Type]) -> SqlResult<()> {
         let Some(ty) = self.declared_row_type(i)? else { return Ok(()) };
         // Without a row there is no value to misread, and a field read after a failure is of the type as it is now.
         if self.vars[i].row_values().is_none() {
             self.set_fields(i, &ty);
         }
         let values = row.into_iter().chain(std::iter::repeat(Value::Null));
-        let row = ty.fields().iter().zip(values).map(|(f, v)| assignment_cast(v, &f.ty, f.typmod, None)).collect::<SqlResult<_>>()?;
+        let types = types.iter().chain(std::iter::repeat(&Type::Unknown));
+        let cast = |(f, (v, from)): (&usertype::Field, _)| assignment_cast(v, from, &f.ty, f.typmod, None);
+        let row = ty.fields().iter().zip(values.zip(types)).map(cast).collect::<SqlResult<_>>()?;
         self.set_fields(i, &ty);
         self.vars[i].value = Value::Record(usertype::RECORD_OID, row);
         Ok(())
     }
 
-    /// Assigns `value` to `target` (`x`, `row.field`), with an assignment cast.
-    fn assign(&mut self, target: &str, value: Value) -> SqlResult<()> {
-        self.assign_from(target, value, None)
+    /// Assigns `value`, of type `from`, to `target` (`x`, `row.field`), with an assignment cast.
+    fn assign(&mut self, target: &str, value: Value, from: &Type) -> SqlResult<()> {
+        self.assign_from(target, value, from, None)
     }
 
     /// [`Self::assign`] of the value of `expr`, for an assignment statement.
-    fn assign_from(&mut self, target: &str, value: Value, expr: Option<&str>) -> SqlResult<()> {
+    fn assign_from(&mut self, target: &str, value: Value, from: &Type, expr: Option<&str>) -> SqlResult<()> {
         let (name, field) = match target.split_once('.') {
             Some((n, f)) => (n.to_owned(), Some(f.to_owned())),
             None => (target.to_owned(), None),
@@ -929,7 +938,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
             self.refresh_fields(i)?;
         }
         if field.is_none() && self.vars[i].declared.is_some() {
-            return self.assign_declared_row(i, value, expr);
+            return self.assign_declared_row(i, value, from, expr);
         }
         let v = &mut self.vars[i];
         match field {
@@ -940,7 +949,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
                     .position(|(n, _)| *n == f)
                     .ok_or_else(|| SqlError::new(code::UNDEFINED_COLUMN, format!("record \"{name}\" has no field \"{f}\"")))?;
                 let typmod = v.row_type.and_then(usertype::lookup).and_then(|t| t.fields().iter().find(|d| d.name == f).map(|d| d.typmod));
-                let value = assignment_cast(value, &fields[pos].1, typmod.unwrap_or(-1), expr)?;
+                let value = assignment_cast(value, from, &fields[pos].1, typmod.unwrap_or(-1), expr)?;
                 let mut vals = v.row_values().cloned().unwrap_or_else(|| vec![Value::Null; fields.len()]);
                 vals.resize(fields.len(), Value::Null);
                 vals[pos] = value;
@@ -966,7 +975,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
                 }
             }
             None => {
-                let value = assignment_cast(value, &v.ty, v.typmod, expr)?;
+                let value = assignment_cast(value, from, &v.ty, v.typmod, expr)?;
                 if v.not_null && value.is_null() {
                     return Err(null_not_allowed(&name));
                 }
@@ -977,24 +986,24 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
     }
 
     /// Assigns a whole row to variable `i`, declared with a row type. The caller has entered the types.
-    fn assign_declared_row(&mut self, i: usize, value: Value, expr: Option<&str>) -> SqlResult<()> {
-        let row = match value {
+    fn assign_declared_row(&mut self, i: usize, value: Value, from: &Type, expr: Option<&str>) -> SqlResult<()> {
+        let (row, types) = match value {
             Value::Null if self.vars[i].not_null => return Err(null_not_allowed(&self.vars[i].name)),
             Value::Null => {
                 self.vars[i].value = Value::Null;
                 return Ok(());
             }
-            Value::Record(_, row) => row,
+            Value::Record(oid, row) => (row, field_types(oid)),
             // `r := '(1,x)'`.
             value => {
                 let Some(ty) = self.declared_row_type(i)? else { return Ok(()) };
-                match assignment_cast(value, &ty.as_type(), -1, expr)? {
-                    Value::Record(_, row) => row,
+                match assignment_cast(value, from, &ty.as_type(), -1, expr)? {
+                    Value::Record(_, row) => (row, field_types(ty.oid)),
                     _ => return Err(SqlError::datatype_mismatch("cannot assign non-composite value to a record variable".to_owned())),
                 }
             }
         };
-        self.store_converted(i, row)
+        self.store_converted(i, row, &types)
     }
 
     /// Assigns a result row to INTO targets: one row variable takes the whole row, scalars
@@ -1011,7 +1020,8 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
             }
             if self.vars[i].declared.is_some() {
                 let _types = self.enter_types()?;
-                return self.store_converted(i, row.unwrap_or_default());
+                let types: Vec<Type> = cols.iter().map(|(_, ty)| ty.clone()).collect();
+                return self.store_converted(i, row.unwrap_or_default(), &types);
             }
             let v = &mut self.vars[i];
             if v.fields.as_deref() != Some(cols) {
@@ -1022,8 +1032,9 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
             return Ok(());
         }
         let row = row.unwrap_or_else(|| vec![Value::Null; targets.len()]);
-        for (t, v) in targets.iter().zip(row.into_iter().chain(std::iter::repeat(Value::Null))) {
-            self.assign(t, v)?;
+        let values = row.into_iter().chain(std::iter::repeat(Value::Null));
+        for ((t, v), from) in targets.iter().zip(values).zip(cols.iter().map(|(_, ty)| ty).chain(std::iter::repeat(&Type::Unknown))) {
+            self.assign(t, v, from)?;
         }
         Ok(())
     }
@@ -1065,7 +1076,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
         var.constant = d.constant;
         var.not_null = d.not_null;
         // The default may read an outer variable of the same name.
-        let default = d.default.as_ref().map(|e| self.eval(e)).transpose()?.unwrap_or(Value::Null);
+        let (default, from) = d.default.as_ref().map(|e| self.eval_typed(e)).transpose()?.unwrap_or((Value::Null, Type::Unknown));
         if var.not_null && default.is_null() {
             return Err(SqlError::new(
                 code::NULL_VALUE_NOT_ALLOWED,
@@ -1076,14 +1087,14 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
         if var.fields.is_some() {
             var.value = if converted { Value::Null } else { default.clone() };
         } else {
-            var.value = assignment_cast(default.clone(), &var.ty, var.typmod, None)?;
+            var.value = assignment_cast(default.clone(), &from, &var.ty, var.typmod, None)?;
         }
         self.vars.push(var);
         if converted {
             let i = self.vars.len() - 1;
             let _types = self.enter_types()?;
             match default {
-                Value::Record(_, row) => self.store_converted(i, row)?,
+                Value::Record(oid, row) => self.store_converted(i, row, &field_types(oid))?,
                 Value::Null => self.refresh_fields(i)?,
                 _ => return Err(SqlError::datatype_mismatch("cannot assign non-composite value to a record variable".to_owned())),
             }
@@ -1213,8 +1224,8 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
         match s {
             Stmt::Null => {}
             Stmt::Assign { target, lead, expr } => {
-                let v = self.eval_after(lead, expr)?.0;
-                self.assign_from(target, v, Some(expr))?;
+                let (v, from) = self.eval_after(lead, expr)?;
+                self.assign_from(target, v, &from, Some(expr))?;
             }
             Stmt::If { branches, otherwise } => {
                 for (cond, body) in branches {
@@ -1266,15 +1277,10 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
                 }
             }
             Stmt::ForInt { label, var, reverse, lo, hi, step, body } => {
-                let int = |v: Value, what: &str| -> SqlResult<i64> {
-                    crate::cast::cast_value(v, &Type::Int8, -1)?
-                        .as_i64()
-                        .ok_or_else(|| SqlError::new(code::NULL_VALUE_NOT_ALLOWED, format!("{what} of FOR loop cannot be null")))
-                };
-                let lo = int(self.eval(lo)?, "lower bound")?;
-                let hi = int(self.eval(hi)?, "upper bound")?;
+                let lo = self.eval_bound(lo, "lower bound")?;
+                let hi = self.eval_bound(hi, "upper bound")?;
                 let step = match step {
-                    Some(s) => int(self.eval(s)?, "BY value")?,
+                    Some(s) => self.eval_bound(s, "BY value")?,
                     None => 1,
                 };
                 if step <= 0 {
@@ -1303,7 +1309,8 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
             }
             Stmt::ForQuery { label, targets, query, body } => return self.for_query(label.as_ref(), targets, query, body),
             Stmt::ForEach { label, var, array, body } => {
-                let arr = self.eval(array)?;
+                let (arr, ty) = self.eval_typed(array)?;
+                let from = ty.base().element().cloned().unwrap_or(Type::Unknown);
                 let items = match arr {
                     Value::Array(items) | Value::BoundedArray(_, items) => {
                         pgmem_types::binary::array_flatten(&items).into_iter().cloned().map(Value::into_item).collect::<Vec<_>>()
@@ -1312,7 +1319,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
                     _ => return Err(SqlError::datatype_mismatch("FOREACH expression must yield an array, not type".to_owned())),
                 };
                 for item in items {
-                    self.assign(var, item)?;
+                    self.assign(var, item, &from)?;
                     if let Some(f) = self.loop_iteration(label.as_ref(), body)? {
                         return Ok(f);
                     }
@@ -1332,18 +1339,20 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
                     Some(name) if self.var(&name.to_lowercase()).is_some_and(|v| v.fields.is_some()) => {
                         let v = self.var(&name.to_lowercase()).cloned().unwrap_or_else(|| Var::scalar("", Type::Unknown, Value::Null));
                         self.result_row = Some(v.row_values().cloned());
-                        // A `record` result keeps the names of the fields.
-                        let record = matches!(self.returns, Some(pgmem_catalog::FuncReturn::Scalar(Type::Record)));
-                        self.result = Some(if record { v.whole_row().1 } else { v.value });
+                        let (ty, row) = v.whole_row();
+                        self.result = Some((row, ty));
                     }
                     Some(e) => {
-                        let v = self.eval(e)?;
+                        let (v, from) = self.eval_typed(e)?;
+                        if let Some(pgmem_catalog::FuncReturn::Scalar(ty)) = self.returns {
+                            check_composite(&v, ty)?;
+                        }
                         self.result_row = Some(match &v {
                             Value::Record(_, vals) => Some(vals.clone()),
                             Value::Null => None,
                             other => Some(vec![other.clone()]),
                         });
-                        self.result = Some(v);
+                        self.result = Some((v, from));
                     }
                     None => {}
                 }
@@ -1355,15 +1364,28 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
                         let v = self.var(&name.to_lowercase());
                         // A variable of a row type that holds no row has NULL fields.
                         let nulls = || vec![Value::Null; v.and_then(|v| v.fields.as_ref()).map_or(0, Vec::len)];
-                        v.and_then(|v| v.row_values().cloned()).unwrap_or_else(nulls)
+                        let row = v.and_then(|v| v.row_values().cloned()).unwrap_or_else(nulls);
+                        if let (Some(v), Some(Type::Composite(to))) = (v, self.set_of()) {
+                            super::returned::row(v.whole_row().1, to, "wrong record type supplied in RETURN NEXT")?;
+                        }
+                        row
                     }
-                    Some(e) => match self.eval(e)? {
-                        Value::Record(_, vals) => vals,
-                        v => match self.returns {
-                            Some(pgmem_catalog::FuncReturn::SetOf(ty)) => vec![returned_value(v, ty)?],
-                            _ => vec![v],
-                        },
-                    },
+                    Some(e) => {
+                        let (v, from) = self.eval_typed(e)?;
+                        let to = self.set_of();
+                        let v = match &to {
+                            Some(to) => {
+                                check_composite(&v, to)?;
+                                returned_value(v, &from, to)?
+                            }
+                            None => v,
+                        };
+                        match (v, to) {
+                            (Value::Record(_, vals), _) => vals,
+                            (Value::Null, Some(Type::Composite(to))) => vec![Value::Null; field_types(to).len()],
+                            (v, _) => vec![v],
+                        }
+                    }
                     // OUT parameters form the row.
                     None => self.vars.iter().filter(|v| v.name.starts_with("out:")).map(|v| v.value.clone()).collect(),
                 };
@@ -1460,7 +1482,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
                             _ => Value::Null,
                         }
                     };
-                    self.assign(var, v)?;
+                    self.assign(var, v, &Type::Unknown)?;
                 }
             }
             Stmt::Block(b) => {
@@ -1471,6 +1493,14 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
             }
         }
         Ok(Flow::Normal)
+    }
+
+    /// The type of the items of the set that the function returns; of a domain, its base type.
+    fn set_of(&self) -> Option<Type> {
+        match self.returns {
+            Some(pgmem_catalog::FuncReturn::SetOf(ty)) => Some(ty.base()),
+            _ => None,
+        }
     }
 
     /// `FOR targets IN query LOOP body END LOOP`.
@@ -1650,10 +1680,22 @@ fn sole_expr(s: &ir::Statement) -> Option<&ir::Expr> {
     }
 }
 
-/// The value a variable or field of type `ty` takes. An assignment statement gives the type to an untyped
+/// The types of the fields of a row whose type is `oid`; none if it doesn't tell.
+fn field_types(oid: u32) -> Vec<Type> {
+    usertype::lookup(oid).map_or_else(Vec::new, |ty| ty.fields().iter().map(|f| f.ty.clone()).collect())
+}
+
+/// The value a variable or field of type `ty` takes from one of type `from` (`unknown`: the value tells). An assignment statement gives the type to an untyped
 /// literal, so the fields of an `interval` say what a bare number counts (`v := '1'`). Any other string is
 /// read as a plain interval, which the fields then cut.
-fn assignment_cast(value: Value, ty: &Type, typmod: i32, expr: Option<&str>) -> SqlResult<Value> {
+fn assignment_cast(value: Value, from: &Type, ty: &Type, typmod: i32, expr: Option<&str>) -> SqlResult<Value> {
+    if value.is_null() {
+        return Ok(value);
+    }
+    let value = match vector_cast(value, &from.base(), &ty.base())? {
+        Vector::Done(value) => return Ok(value),
+        Vector::Convert(value) => value,
+    };
     let value = match (value, expr) {
         (Value::Text(s), Some(expr)) if ty.base() == Type::Interval => match sole_expr(&parse_one(&format!("SELECT {expr}"))?) {
             Some(ir::Expr::Literal(ir::Literal::String(_))) => crate::cast::decode(&s, ty, typmod)?,
@@ -1672,20 +1714,54 @@ fn assignment_cast(value: Value, ty: &Type, typmod: i32, expr: Option<&str>) -> 
     }
 }
 
-/// The value `v` that a function returns, as the scalar type `ty` of its result (`exec_cast_value`). The rows of a
-/// composite type or a `record` stay as they are.
-pub(super) fn returned_value(v: Value, ty: &Type) -> SqlResult<Value> {
+/// What [`vector_cast`] makes of a value.
+enum Vector {
+    /// It is of the target type.
+    Done(Value),
+    /// It still needs the conversion that any other value gets.
+    Convert(Value),
+}
+
+/// Converts from and to `int2vector` and `oidvector`. They are held as arrays, so only the types (base types) tell.
+/// An array takes the elements of one, from subscript 0 on; anything else is converted through text, as
+/// PostgreSQL has no cast of an array to one (`find_coercion_pathway`).
+fn vector_cast(value: Value, from: &Type, to: &Type) -> SqlResult<Vector> {
+    let is_vector = |ty: &Type| matches!(ty, Type::Int2Vector | Type::OidVector);
+    Ok(match (value, to) {
+        // Also arrays of them, whose items are vectors.
+        (value, _) if from == to && (is_vector(to) || to.element().is_some_and(is_vector)) => Vector::Done(value),
+        (Value::Array(items), Type::Array(_)) if is_vector(from) => Vector::Convert(Value::BoundedArray(vec![0], items)),
+        (value @ Value::Array(_), _) if is_vector(from) => Vector::Convert(Value::Text(pgmem_types::text::encode(&value, from)?)),
+        (value @ (Value::Array(_) | Value::BoundedArray(..)), _) if is_vector(to) => Vector::Convert(Value::Text(display(&value)?)),
+        (value, _) => Vector::Convert(value),
+    })
+}
+
+/// The value `v` of type `from` that a function returns, as the type `ty` of its result. A scalar is converted
+/// (`exec_cast_value`); the row of a composite type must have that type's attributes, and that of a `record`
+/// stays as it is.
+pub(super) fn returned_value(v: Value, from: &Type, ty: &Type) -> SqlResult<Value> {
     match ty.base() {
-        Type::Composite(_) | Type::Record => Ok(v),
-        _ => assignment_cast(v, ty, -1, None),
+        Type::Record => Ok(v),
+        Type::Composite(to) => super::returned::row(v, to, "returned record type does not match expected record type"),
+        _ => assignment_cast(v, from, ty, -1, None),
     }
+}
+
+/// Refuses a value that is no row as the result of a function that returns rows of the type `ty`.
+fn check_composite(v: &Value, ty: &Type) -> SqlResult<()> {
+    if matches!(ty.base(), Type::Composite(_) | Type::Record) && !matches!(v, Value::Record(..) | Value::Null) {
+        let message = "cannot return non-composite value from function returning composite type";
+        return Err(SqlError::datatype_mismatch(message.to_owned()));
+    }
+    Ok(())
 }
 
 /// Whether `value` converts to `to` only by a cast that is explicit only (`castcontext` `e`, built in or of the
 /// hstore extension), which an assignment can't use, or is an array of such values. Also yes where PostgreSQL
 /// has no cast but `cast_value_ctx` converts, or fails with another error: `smallint` to `boolean` or `bit`,
 /// `varbit` to an integer, a row to another row type, `jsonb` to a `date`. A `"char"` needs no arm: it is held
-/// as text.
+/// as text. A `boolean` has casts to the string types, which spell it out, but not to `name` or `json`.
 fn explicit_only(value: &Value, to: &Type) -> bool {
     let to = &to.base();
     match (value, to) {
@@ -1696,7 +1772,8 @@ fn explicit_only(value: &Value, to: &Type) -> bool {
         // An element that is itself an array, of a domain over an array.
         (Value::ArrayElement(array), to) => explicit_only(array, to),
         (Value::HStore(_), Type::Json | Type::Jsonb) | (Value::Array(_) | Value::BoundedArray(..), Type::HStore) => true,
-        (Value::Int2(_) | Value::Int4(_) | Value::Int8(_), Type::Bool | Type::Bit) | (Value::Bool(_), Type::Int4) => true,
+        (Value::Int2(_) | Value::Int4(_) | Value::Int8(_), Type::Bool | Type::Bit)
+        | (Value::Bool(_), Type::Int4 | Type::Name | Type::Json) => true,
         (Value::Bit(_), Type::Int4 | Type::Int8) | (Value::Range(_), Type::Multirange(_)) => true,
         // Only `json` and the string types have a cast from `jsonb` that an assignment can use.
         (Value::Jsonb(_), to) => {
