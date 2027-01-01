@@ -699,7 +699,7 @@ fn drop_user(user: &Dependent, txn: &mut Txn, env: &SessionEnv, state: &Statemen
         views::EXTENSION_CLASS_OID => {
             let name = txn.catalog().extensions().find(|e| e.oid == user.oid).map(|e| e.name.clone());
             if let Some(name) = name {
-                crate::extensions::drop_one(&name, true, &[], txn, env, state)?;
+                crate::extensions::drop_cascade(&name, txn, env, state)?;
             }
         }
         _ => {}

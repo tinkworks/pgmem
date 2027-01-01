@@ -17,6 +17,9 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- `CREATE EXTENSION earthdistance` without `cube` fails with `42704`, `required extension "cube" is not installed`, and `CASCADE` installs `cube` too, with a notice (#210), as in PostgreSQL. `earthdistance` then depends on `cube`: `DROP EXTENSION cube` and dropping its schema are refused, or take it along with `CASCADE`. `DROP EXTENSION a, b` drops the two together, so one may depend on the other.
+- `DROP OWNED` fails with `2BP01`, `cannot drop table t because extension hstore requires it`, for a member of an extension that the role does not own (#210), as in PostgreSQL; it dropped the member. It now drops the role's extensions. `pg_extension.extowner` is the role that created the extension, and `DROP ROLE` lists it.
+- The error for an extension that does not exist has no `DETAIL` any more, as in PostgreSQL 18 (#210).
 - `ALTER COLUMN ... TYPE` on a column that a `CHECK` or index expression uses together with `JSON_VALUE` or `JSON_QUERY` keeps their `DEFAULT`s and what they do `ON ERROR` (#850), as in PostgreSQL. It failed with `42703` or `42804` on a text `DEFAULT`, or lost `ERROR ON ERROR` and `DEFAULT ... ON ERROR`.
 - A stored call (in a `CHECK`, default, index or domain) keeps its function when a transaction adds an overload that fits better and another session commits DDL before it does (#767), as in PostgreSQL. It went over to the new overload, and `DROP FUNCTION` no longer saw that the old one was in use. So did a call that one session stored while the other's overload was not committed.
 - Partition pruning evaluates no argument of `coalesce` after a constant that is not NULL (#762), as in PostgreSQL: `WHERE k = coalesce(timestamptz '2024-01-01', to_timestamp(1/0))` failed with `22012`. That constant now prunes a `timestamptz` key too.

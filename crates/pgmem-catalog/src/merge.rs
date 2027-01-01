@@ -963,6 +963,7 @@ impl Refs {
         }
         for (_, e) in changed(&base.extensions, &side.extensions) {
             schemas.insert(e.schema.clone());
+            note!(exprs, e.requires);
         }
         for (_, m) in changed(&base.ext_members, &side.ext_members) {
             note!(exprs, m.ext, m.oid);
@@ -1912,11 +1913,31 @@ mod tests {
     }
 
     #[test]
+    fn an_extension_goes_only_without_a_new_one_that_requires_it() {
+        let with = |cat: &Catalog, name: &str, requires: Vec<crate::Oid>| {
+            changed(cat, |c| {
+                let (oid, name) = (c.alloc_oid(), name.to_owned());
+                c.put_extension(super::super::ExtensionDef { oid, name, schema: "public".into(), version: "1.5".into(), requires });
+            })
+        };
+        let base = with(&Catalog::new(), "cube", Vec::new());
+        let cube = base.extension("cube").expect("the extension").oid;
+        let dropped = changed(&base, |c| {
+            c.drop_extension("cube");
+        });
+        for (requires, merges) in [(vec![cube], false), (Vec::new(), true)] {
+            let other = with(&base, "earthdistance", requires);
+            assert_eq!(rebase(&dropped, &base, &other).is_some(), merges);
+            assert_eq!(rebase(&other, &base, &dropped).is_some(), merges);
+        }
+    }
+
+    #[test]
     fn an_extension_goes_or_moves_only_without_new_users_of_its_members() {
         let base = changed(&Catalog::new(), |c| {
             let oid = c.alloc_oid();
             let (name, schema, version) = ("citext".to_owned(), "public".to_owned(), "1.6".to_owned());
-            c.put_extension(super::super::ExtensionDef { oid, name, schema, version });
+            c.put_extension(super::super::ExtensionDef { oid, name, schema, version, requires: Vec::new() });
         });
         let with_table = |ty: Type, default: Option<&str>| {
             changed(&base, |c| {

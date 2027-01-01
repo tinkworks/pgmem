@@ -1,0 +1,98 @@
+# Extensions that require another one: CREATE EXTENSION ... CASCADE, and what a DROP takes along.
+
+statement error 42704 required extension "cube" is not installed
+CREATE EXTENSION earthdistance
+
+statement error 22023 extension "earthdistance" has no installation script nor update path for version "bogus"
+CREATE EXTENSION earthdistance VERSION 'bogus' CASCADE
+
+statement error 3F000 schema "nope" does not exist
+CREATE EXTENSION earthdistance SCHEMA nope CASCADE
+
+statement error 0A000 extension "no_such_extension" is not available
+CREATE EXTENSION no_such_extension CASCADE
+
+statement ok
+CREATE SCHEMA e1
+
+statement ok
+CREATE EXTENSION earthdistance VERSION '1.1' SCHEMA e1 CASCADE
+
+query
+SELECT extname, extversion, extnamespace::regnamespace FROM pg_extension ORDER BY extname
+----
+extname:name | extversion:text | extnamespace:regnamespace
+cube | 1.5 | e1
+earthdistance | 1.1 | e1
+plpgsql | 1.0 | pg_catalog
+
+query
+SELECT pg_describe_object(classid, objid, 0), pg_describe_object(refclassid, refobjid, 0), deptype FROM pg_depend WHERE classid = 'pg_extension'::regclass ORDER BY 1, 2
+----
+pg_describe_object:text | pg_describe_object:text | deptype:char
+extension cube | schema e1 | n
+extension earthdistance | extension cube | n
+extension earthdistance | schema e1 | n
+
+statement ok
+CREATE EXTENSION IF NOT EXISTS earthdistance CASCADE
+
+statement error 2BP01 cannot drop extension cube because other objects depend on it
+DROP EXTENSION cube
+
+statement error 2BP01 cannot drop desired object(s) because other objects depend on them
+DROP EXTENSION cube, cube
+
+statement error 2BP01 cannot drop schema e1 because other objects depend on it
+DROP SCHEMA e1
+
+statement ok
+DROP EXTENSION cube, earthdistance
+
+statement ok
+CREATE EXTENSION cube
+
+# The one that is there already stays where it is.
+statement ok
+CREATE EXTENSION earthdistance SCHEMA e1 CASCADE
+
+query
+SELECT extname, extnamespace::regnamespace FROM pg_extension ORDER BY extname
+----
+extname:name | extnamespace:regnamespace
+cube | public
+earthdistance | e1
+plpgsql | pg_catalog
+
+statement ok
+CREATE TABLE t (a int)
+
+statement ok
+ALTER EXTENSION earthdistance ADD TABLE t
+
+statement ok
+CREATE VIEW v AS SELECT a FROM t
+
+statement ok
+CREATE EXTENSION citext
+
+statement ok
+CREATE TABLE u (c citext, k int)
+
+statement error 2BP01 cannot drop desired object(s) because other objects depend on them
+DROP EXTENSION cube, citext
+
+statement ok
+DROP EXTENSION cube, citext CASCADE
+
+query
+SELECT extname FROM pg_extension ORDER BY extname
+----
+extname:name
+plpgsql
+
+query
+SELECT relname FROM pg_class WHERE relnamespace = 'public'::regnamespace ORDER BY relname
+----
+relname:name
+u
