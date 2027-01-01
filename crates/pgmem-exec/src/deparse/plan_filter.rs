@@ -23,6 +23,9 @@ const HASHED_ARRAY: usize = 9;
 /// Built-in immutable functions of `procost` 1 that are neither inlined nor simplified.
 const PLAIN_FUNCTIONS: [&str; 6] = ["lower", "upper", "length", "char_length", "abs", "btrim"];
 
+/// Built-in functions without arguments that keep one value while the statement runs.
+const CLOCK_FUNCTIONS: [&str; 3] = ["now", "transaction_timestamp", "statement_timestamp"];
+
 /// The parameters of the statement: their types and, in a custom plan, their values.
 #[derive(Clone, Copy)]
 pub(crate) struct Params<'a> {
@@ -110,7 +113,8 @@ impl Quals {
             None => v,
         };
         let exprs = Exprs { text: &text, ordered: &ordered };
-        let all = Node::And(quals.iter().map(|q| q.0.clone()).collect());
+        // Conditions that are not immutable prove nothing (`contain_mutable_functions`).
+        let all = Node::And(quals.iter().filter(|q| !mutable(&q.0)).map(|q| q.0.clone()).collect());
         let not_null = |c: &ColumnDef| Node::NullTest {
             arg: Box::new(Node::Var { refname: String::new(), name: c.name.clone(), ty: c.ty.clone(), typmod: c.typmod }),
             negated: true,
@@ -186,10 +190,14 @@ impl Quals {
         matches!(self, Quals::All(quals) if quals.iter().any(|q| matches!(q.0, Node::Or(_))))
     }
 
+    /// Whether a condition is not immutable, so that PostgreSQL prunes by it when the plan starts.
+    pub(crate) fn mutable(&self) -> bool {
+        matches!(self, Quals::All(quals) if quals.iter().any(|q| mutable(&q.0)))
+    }
+
     /// Whether the constants compared with the column are ones pruning takes: integers that
-    /// are values of an integer column's type; for a date or timestamp column, values of its
-    /// type (or a date, for a timestamp). PostgreSQL compares the date and time types with
-    /// each other, and prunes by that when it plans, or when the plan starts.
+    /// are values of an integer column's type; for a date or timestamp column, dates and
+    /// timestamps (in an array, those of its type, or dates for a timestamp).
     pub(crate) fn fit(&self, column: &str, ty: &Type) -> bool {
         if matches!(ty, Type::Date | Type::Timestamp | Type::Timestamptz) {
             return matches!(self, Quals::All(quals) if quals.iter().all(|q| same_time_type(&q.0, column, ty)));
@@ -225,12 +233,12 @@ impl Quals {
     }
 }
 
-/// Whether what `n` compares the date or timestamp `column` with is of its type `ty`.
+/// Whether pruning takes what `n` compares the date or timestamp `column`, of type `ty`, with.
 fn same_time_type(n: &Node, column: &str, ty: &Type) -> bool {
     let is_column = |n: &Node| matches!(n, Node::Var { name, .. } if name == column);
     let same = |other: &Type| other == ty || (ty, other) == (&Type::Timestamp, &Type::Date);
     match n {
-        Node::Op { left: Some(l), right: r, .. } => (!is_column(l) || same(&r.ty())) && (!is_column(r) || same(&l.ty())),
+        Node::Op { left: Some(l), right: r, .. } => (!is_column(l) || is_time(&r.ty())) && (!is_column(r) || is_time(&l.ty())),
         Node::ScalarArrayOp { left, right, .. } => !is_column(left) || matches!(right.ty(), Type::Array(e) if same(&e)),
         Node::And(items) | Node::Or(items) => items.iter().all(|n| same_time_type(n, column, ty)),
         Node::Not(n) => same_time_type(n, column, ty),
@@ -365,6 +373,43 @@ fn is_number(ty: &Type) -> bool {
     is_int(ty) || matches!(ty, Type::Numeric | Type::Float4 | Type::Float8)
 }
 
+fn is_time(ty: &Type) -> bool {
+    matches!(ty, Type::Date | Type::Timestamp | Type::Timestamptz)
+}
+
+/// Whether one of two date or time types is a timestamptz and the other is not: converting or
+/// comparing them depends on the time zone.
+fn zoned(a: &Type, b: &Type) -> bool {
+    is_time(a) && is_time(b) && (*a == Type::Timestamptz) != (*b == Type::Timestamptz)
+}
+
+/// `contain_mutable_functions`, for the nodes the planner's steps here let through.
+fn mutable(n: &Node) -> bool {
+    let any = |items: &[Node]| items.iter().any(mutable);
+    match n {
+        Node::SqlValue { .. } => true,
+        Node::Op { left, right, .. } => {
+            let stable = |l: &Node| {
+                let (l, r) = (l.ty(), right.ty());
+                zoned(&l, &r) || (l, r) == (Type::Timestamptz, Type::Interval)
+            };
+            left.as_ref().is_some_and(|l| stable(l) || mutable(l)) || mutable(right)
+        }
+        Node::Distinct { left, right } => zoned(&left.ty(), &right.ty()) || mutable(left) || mutable(right),
+        Node::ScalarArrayOp { left, right, .. } => {
+            matches!(right.ty(), Type::Array(e) if zoned(&left.ty(), &e)) || mutable(left) || mutable(right)
+        }
+        Node::Coerce { arg, ty, .. } => zoned(&arg.ty(), ty) || mutable(arg),
+        Node::Func { name, args, .. } => {
+            let truncates = || name == "date_trunc" && args.iter().any(|a| a.ty() == Type::Timestamptz);
+            CLOCK_FUNCTIONS.contains(&name.as_str()) || truncates() || any(args)
+        }
+        Node::Not(arg) | Node::NullTest { arg, .. } | Node::BoolTest { arg, .. } => mutable(arg),
+        Node::And(items) | Node::Or(items) | Node::Coalesce { args: items, .. } => any(items),
+        _ => false,
+    }
+}
+
 /// Types coerced to each other without a function (`RelabelType`).
 fn relabels(from: &Type, to: &Type) -> bool {
     match (from, to) {
@@ -377,24 +422,64 @@ fn relabels(from: &Type, to: &Type) -> bool {
 fn cast_cost(from: &Type, to: &Type) -> Option<f64> {
     if relabels(from, to) {
         Some(0.0)
-    } else if is_number(from) && is_number(to) || matches!((from, to), (Type::Date, Type::Timestamp)) {
+    } else if is_number(from) && is_number(to) || is_time(from) && is_time(to) {
         Some(1.0)
     } else {
         None
     }
 }
 
-/// `cost_qual_eval`: the calls made to check `n` for a row, in units of `cpu_operator_cost`.
+/// `cpu_operator_cost`.
+const CALL: f64 = 0.0025;
+
+/// `cost_qual_eval`: the cost of checking the condition `n` for a row. Conditions of one cost keep
+/// their order, so the sums are made in PostgreSQL's order, for the same rounding: each condition
+/// of an AND or OR has a sum of its own (`RestrictInfo`).
 fn cost(n: &Node) -> Option<f64> {
-    let sum = |items: &[Node]| items.iter().map(cost).sum::<Option<f64>>();
-    Some(match n {
-        Node::Const { .. } | Node::Var { .. } | Node::Param { .. } => 0.0,
-        Node::Op { left, right, .. } => 1.0 + left.as_ref().map_or(Some(0.0), |l| cost(l))? + cost(right)?,
-        Node::Distinct { left, right } => 1.0 + cost(left)? + cost(right)?,
-        Node::Func { args, .. } => 1.0 + sum(args)?,
-        Node::Coerce { arg, ty, .. } => cast_cost(&arg.ty(), ty)? + cost(arg)?,
-        Node::And(items) | Node::Or(items) | Node::Coalesce { args: items, .. } => sum(items)?,
-        Node::Not(arg) | Node::NullTest { arg, .. } | Node::BoolTest { arg, .. } => cost(arg)?,
+    let mut total = 0.0;
+    match n {
+        Node::And(items) | Node::Or(items) => conditions(items, &mut total)?,
+        n => add_cost(n, &mut total)?,
+    }
+    Some(total)
+}
+
+fn conditions(items: &[Node], total: &mut f64) -> Option<()> {
+    items.iter().try_for_each(|n| match n {
+        Node::And(inner) => conditions(inner, total),
+        n => {
+            *total += cost(n)?;
+            Some(())
+        }
+    })
+}
+
+/// `cost_qual_eval_walker`: a node, then its arguments.
+fn add_cost(n: &Node, total: &mut f64) -> Option<()> {
+    let args: Vec<&Node> = match n {
+        Node::Const { .. } | Node::Var { .. } | Node::Param { .. } => return Some(()),
+        Node::SqlValue { .. } => {
+            *total += CALL;
+            return Some(());
+        }
+        Node::Op { left, right, .. } => {
+            *total += CALL;
+            left.iter().chain([right]).map(|n| &**n).collect()
+        }
+        Node::Distinct { left, right } => {
+            *total += CALL;
+            vec![left, right]
+        }
+        Node::Func { args, .. } => {
+            *total += CALL;
+            args.iter().collect()
+        }
+        Node::Coerce { arg, ty, .. } => {
+            *total += cast_cost(&arg.ty(), ty)? * CALL;
+            vec![arg]
+        }
+        Node::And(items) | Node::Or(items) | Node::Coalesce { args: items, .. } => items.iter().collect(),
+        Node::Not(arg) | Node::NullTest { arg, .. } | Node::BoolTest { arg, .. } => vec![arg],
         Node::ScalarArrayOp { op, any, left, right } => {
             let elements = match &**right {
                 Node::Const { ty, value: Some(v), .. } => match text::decode(v, ty).ok()? {
@@ -405,11 +490,12 @@ fn cost(n: &Node) -> Option<f64> {
                 _ => 10,
             };
             let hashed = elements >= HASHED_ARRAY && matches!(**right, Node::Const { .. }) && op == if *any { "=" } else { "<>" };
-            let calls = if hashed { 2.0 } else { 0.5 * f64::from(u32::try_from(elements).ok()?) };
-            calls + cost(left)?
+            *total += if hashed { CALL + CALL } else { CALL * f64::from(u32::try_from(elements).ok()?) * 0.5 };
+            vec![left]
         }
         _ => return None,
-    })
+    };
+    args.into_iter().try_for_each(|n| add_cost(n, total))
 }
 
 /// Types whose `=` is mergejoinable, and whether one value has one text (`5.0` and `5` are
@@ -429,8 +515,9 @@ struct Class {
     source: Option<Node>,
 }
 
+/// One value for the whole scan (`em_is_const`).
 fn is_constant(n: &Node) -> bool {
-    matches!(n, Node::Const { .. } | Node::Param { .. })
+    !n.has_vars()
 }
 
 struct Planner<'a> {
@@ -564,7 +651,9 @@ impl Planner<'_> {
                     return None;
                 }
                 cast_cost(&arg.ty(), &ty)?;
-                if let Node::Const { ty: from, value, .. } = &arg {
+                if !zoned(&arg.ty(), &ty)
+                    && let Node::Const { ty: from, value, .. } = &arg
+                {
                     let value = match value {
                         Some(v) if !relabels(from, &ty) => {
                             let v = crate::cast::cast_value(text::decode(v, from).ok()?, &ty, -1).ok()?;
@@ -582,6 +671,22 @@ impl Planner<'_> {
             {
                 let args = args.into_iter().map(|a| self.scalar(a)).collect::<Option<Vec<_>>>()?;
                 if args.iter().any(is_null) || !args.iter().any(Node::has_vars) {
+                    return None;
+                }
+                Some(Node::Func { name, schema: None, user: None, args, ty, syntax, variadic: false })
+            }
+            Node::SqlValue { keyword: "CURRENT_TIMESTAMP" | "CURRENT_DATE" | "LOCALTIMESTAMP", precision: None, .. } => Some(n),
+            Node::Func { ref name, schema: None, user: None, ref args, .. }
+                if args.is_empty() && CLOCK_FUNCTIONS.contains(&name.as_str()) =>
+            {
+                Some(n)
+            }
+            Node::Func { name, schema: None, user: None, args, ty, syntax, variadic: false }
+                if args.len() == 2 && matches!(name.as_str(), "date_trunc" | "timezone") && is_time(&args[1].ty()) =>
+            {
+                let args = args.into_iter().map(|a| self.scalar(a)).collect::<Option<Vec<_>>>()?;
+                // Of constants alone, one is folded and another is not.
+                if args[0].ty() != Type::Text || args.iter().any(is_null) || matches!(args[1], Node::Const { .. }) {
                     return None;
                 }
                 Some(Node::Func { name, schema: None, user: None, args, ty, syntax, variadic: false })
@@ -643,7 +748,11 @@ impl Planner<'_> {
         if let (Node::Const { ty: lt, value: Some(l), .. }, Node::Const { ty: rt, value: Some(r), .. }) = (&left, &right) {
             return constant_operator(&op, (lt, l), (rt, r), ty);
         }
-        if !left.has_vars() && !right.has_vars() && self.values.is_some() {
+        if !left.has_vars() && !right.has_vars() && self.values.is_some() && !mutable(&left) && !mutable(&right) {
+            return None;
+        }
+        // Functions in SQL, which the planner inlines: `interval + date` is `date + interval`.
+        if op == "+" && is_time(&right.ty()) {
             return None;
         }
         // `simplify_boolean_equality`.
@@ -677,7 +786,7 @@ impl Planner<'_> {
                 return None;
             }
             let (lt, rt) = (left.ty(), right.ty());
-            if lt != rt && !(is_int(&lt) && is_int(&rt)) {
+            if lt != rt && !(is_int(&lt) && is_int(&rt)) && !(is_time(&lt) && is_time(&rt)) {
                 return None;
             }
             class_type(&lt)?;
@@ -710,8 +819,11 @@ impl Planner<'_> {
         }
         for class in classes {
             let (constants, members): (Vec<_>, Vec<_>) = class.members.into_iter().map(|(_, n)| n).partition(is_constant);
+            let lead = constants.iter().chain(&members).next()?.ty();
             match constants.as_slice() {
                 _ if class.source.is_some() => others.extend(class.source),
+                // Which operators compare the members then is not known here.
+                _ if constants.iter().chain(&members).any(|n| is_time(&n.ty()) && n.ty() != lead) => return None,
                 [] => others.extend(members.windows(2).map(|m| make_op("=", m[0].clone(), m[1].clone()))),
                 [c] => others.extend(members.into_iter().map(|m| make_op("=", m, c.clone()))),
                 // Two constants: a contradiction when they are two values of one type.

@@ -205,3 +205,22 @@ fn bound_limits_are_constants() {
         assert_eq!(lines, expected);
     }
 }
+
+/// What `now()` leaves out when the plan starts follows the server's clock.
+#[test]
+fn partitions_left_when_the_plan_starts_follow_the_clock() {
+    let (db, mut c) = setup();
+    let Some(server) = db.server() else { return };
+    c.batch_execute(
+        "CREATE TABLE ev (at timestamptz) PARTITION BY RANGE (at);
+         CREATE TABLE ev1 PARTITION OF ev FOR VALUES FROM ('2024-01-01') TO ('2024-02-01');
+         CREATE TABLE ev2 PARTITION OF ev FOR VALUES FROM ('2024-02-01') TO ('2024-03-01');",
+    )
+    .expect("CREATE");
+    for (now, left) in [(1_705_312_800, "ev1 ev_1"), (1_707_991_200, "ev2 ev_1")] {
+        server.set_now(Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(now)));
+        let text = plan(&mut c, "EXPLAIN (COSTS OFF) SELECT * FROM ev WHERE at BETWEEN now() AND now() + interval '1 hour'");
+        let filter = "((at >= now()) AND (at <= (now() + '01:00:00'::interval)))";
+        assert_eq!(text, format!("Append\n  Subplans Removed: 1\n  ->  Seq Scan on {left}\n        Filter: {filter}"));
+    }
+}
