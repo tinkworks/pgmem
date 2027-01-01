@@ -220,3 +220,49 @@ INSERT INTO kv (k, v) VALUES ('d', 40) ON CONFLICT (k) DO UPDATE SET (hits) = RO
 ----
 k:text | hits:int4
 d | 8
+
+# ON CONSTRAINT takes no unique index that backs no constraint
+statement ok
+CREATE TABLE arb_p (id int PRIMARY KEY); CREATE TABLE arb (id int CONSTRAINT arb_pk PRIMARY KEY, y int CONSTRAINT arb_nn NOT NULL, r int CONSTRAINT arb_fk REFERENCES arb_p); CREATE UNIQUE INDEX arb_y ON arb (y)
+
+statement error 42704 constraint "arb_y" for table "arb" does not exist
+INSERT INTO arb (id, y) VALUES (1, 1) ON CONFLICT ON CONSTRAINT arb_y DO NOTHING
+
+statement error 42704 constraint "arb_y" for table "arb" does not exist
+INSERT INTO arb (id, y) VALUES (1, 1) ON CONFLICT ON CONSTRAINT arb_y DO UPDATE SET y = 2
+
+# A constraint without an index, also when an index has its name
+statement ok
+ALTER TABLE arb ADD CONSTRAINT arb_y CHECK (y > 0)
+
+statement error 42809 constraint in ON CONFLICT clause has no associated index
+INSERT INTO arb (id, y) VALUES (1, 1) ON CONFLICT ON CONSTRAINT arb_y DO NOTHING
+
+statement error 42809 constraint in ON CONFLICT clause has no associated index
+INSERT INTO arb (id, y) SELECT 1, 1 WHERE false ON CONFLICT ON CONSTRAINT arb_y DO UPDATE SET y = 2
+
+statement error 42809 constraint in ON CONFLICT clause has no associated index
+INSERT INTO arb (id, y) VALUES (1, 1) ON CONFLICT ON CONSTRAINT arb_fk DO NOTHING
+
+statement error 42809 constraint in ON CONFLICT clause has no associated index
+INSERT INTO arb (id, y) VALUES (1, 1) ON CONFLICT ON CONSTRAINT arb_nn DO NOTHING
+
+# The planner looks for the index, after the statement is analyzed
+statement error 42703 column "nope" of relation "arb" does not exist
+INSERT INTO arb (id, y) VALUES (1, 1) ON CONFLICT ON CONSTRAINT arb_y DO UPDATE SET nope = 2
+
+statement ok
+PREPARE arb_ins AS INSERT INTO arb (id, y) VALUES (1, 1) ON CONFLICT ON CONSTRAINT arb_y DO NOTHING
+
+statement error 42809 constraint in ON CONFLICT clause has no associated index
+EXECUTE arb_ins
+
+# The index is an arbiter once a constraint has it
+statement ok
+ALTER TABLE arb DROP CONSTRAINT arb_y; ALTER TABLE arb ADD UNIQUE USING INDEX arb_y
+
+query
+INSERT INTO arb (id, y) VALUES (1, 1), (2, 1) ON CONFLICT ON CONSTRAINT arb_y DO NOTHING RETURNING id, y
+----
+id:int4 | y:int4
+1 | 1
