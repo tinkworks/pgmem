@@ -172,6 +172,25 @@ fn row_in_subquery_with_null_fields() {
     }
 }
 
+/// `= ANY` and `<> ALL` take a row on the left, as `IN` does (#871).
+#[test]
+fn row_any_all_subquery() {
+    let (_db, mut c) = setup();
+    let cases: &[(&str, &[&str])] = &[
+        ("SELECT (1, 2) = ANY (SELECT 1, 2), (1, 2) = ANY (SELECT 1, 3)", &["t|f"]),
+        ("SELECT (1, 2) <> ALL (SELECT 1, 3), (1, 2) <> ALL (SELECT 1, 2)", &["t|f"]),
+        ("SELECT ((1, 2) = ANY (SELECT 1, NULL::int)) IS NULL, ((1, 2) <> ALL (SELECT 1, NULL::int)) IS NULL", &["t|t"]),
+        ("SELECT (1, 2) = ANY (SELECT 2, NULL::int), (1, 2) <> ALL (SELECT 2, NULL::int)", &["f|t"]),
+        ("SELECT (1, 2) = ALL (SELECT * FROM (VALUES (1, 2), (1, 3)) v)", &["f"]),
+        ("SELECT (1, 2) <> ANY (SELECT * FROM (VALUES (1, 2), (1, 3)) v)", &["t"]),
+        ("SELECT (1, 2) = ANY (SELECT 1, 2 WHERE false), (1, 2) <> ALL (SELECT 1, 2 WHERE false)", &["f|t"]),
+        ("SELECT (1, 2) = ALL (SELECT 1, 3 WHERE false), (1, 2) <> ANY (SELECT 1, 3 WHERE false)", &["t|f"]),
+    ];
+    for (sql, want) in cases {
+        assert_eq!(lines(&mut c, sql), *want, "{sql}");
+    }
+}
+
 #[test]
 fn from_clause_correlation_in_update_and_delete() {
     let (_db, mut c) = setup();

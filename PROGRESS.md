@@ -11,11 +11,11 @@ one that closes or finds a gap edits the list below.
 | Metric | Value | How it is checked |
 |---|---|---|
 | pgmem-go parity | **565 / 565** Go tests ported | `scripts/parity.py check` ([PARITY.md](PARITY.md); CI `parity`) |
-| Integration suite | **2125** tests, the same on pgmem and on PostgreSQL 18 (4 benchmarks are ignored) | `cargo nextest run -p pgmem --test it` (CI `rust`); with `PGMEM_TEST_DSN` (CI `postgres-fidelity`) |
+| Integration suite | **2126** tests, the same on pgmem and on PostgreSQL 18 (4 benchmarks are ignored) | `cargo nextest run -p pgmem --test it` (CI `rust`); with `PGMEM_TEST_DSN` (CI `postgres-fidelity`) |
 | Go pgx example suites (sqlc) against the `pgmem` binary | **28** tests | `make examples` (CI `pgx-examples`) |
 | psql | **4** scripts print exactly what they print on PostgreSQL | `clients/psql/compare.sh` (CI `clients`) |
 | Client test functions, run on pgmem and on PostgreSQL | tokio-postgres **6**, sqlx **3**, node-postgres **18**, psycopg 3 **16**, pgjdbc **27** | `clients/` (CI `clients`) |
-| **SQL conformance corpus** | **27513 / 27513** records in 10 areas pass on pgmem; all pass on PostgreSQL 18 | `cargo run -p pgmem-conformance` ([CONFORMANCE.md](CONFORMANCE.md); CI `conformance`, `postgres-fidelity`) |
+| **SQL conformance corpus** | **27536 / 27536** records in 10 areas pass on pgmem; all pass on PostgreSQL 18 | `cargo run -p pgmem-conformance` ([CONFORMANCE.md](CONFORMANCE.md); CI `conformance`, `postgres-fidelity`) |
 
 <!-- /metrics -->
 
