@@ -1,0 +1,59 @@
+# Looking for a char(n) in an array ignores trailing spaces, as its `=` does (#855).
+
+query
+SELECT array_position('{a,b}'::char(3)[], 'b'), array_position('{a,b}'::char(3)[], 'b'::char(5)), array_position('{a,b,b}'::char(3)[], 'b', 3), array_position('{a,b}'::bpchar[], 'b  '), array_position('{a,b}'::char(3)[], ' b')
+----
+array_position:int4 | array_position:int4 | array_position:int4 | array_position:int4 | array_position:int4
+2 | 2 | 3 | 2 | NULL
+
+query
+SELECT array_position('{a,b}'::char(3)[], 'b'::text), array_position('{a,b}'::char(3)[], 'b'::varchar), array_position('{a,b}'::text[], 'b'::char(3)), array_position('{a,"b  "}'::text[], 'b'), array_position('{a,"b  "}'::varchar[], 'b')
+----
+array_position:int4 | array_position:int4 | array_position:int4 | array_position:int4 | array_position:int4
+2 | 2 | 2 | NULL | NULL
+
+query
+SELECT array_positions('{a,b,NULL,b}'::char(3)[], 'b'), array_positions('{a,b,NULL,b}'::char(3)[], NULL), array_positions('[0:1]={a,b}'::char(3)[], 'b'), array_positions('{"",a}'::char(3)[], '')
+----
+array_positions:_int4 | array_positions:_int4 | array_positions:_int4 | array_positions:_int4
+{2,4} | {3} | {1} | {1}
+
+query
+SELECT array_remove('{a,b,NULL,b}'::char(3)[], 'b'), array_remove('{a,NULL}'::char(3)[], NULL), array_remove('{a,"b  "}'::text[], 'b')
+----
+array_remove:_bpchar | array_remove:_bpchar | array_remove:_text
+{"a  ",NULL} | {"a  "} | {a,"b  "}
+
+query
+SELECT array_replace('{a,b,NULL}'::char(3)[], 'b', 'c'), array_replace('{{a,b},{b,c}}'::char(3)[], 'b', 'z'), array_replace('{a,"b  "}'::text[], 'b', 'c')
+----
+array_replace:_bpchar | array_replace:_bpchar | array_replace:_text
+{"a  ",c,NULL} | {{"a  ",z},{z,"c  "}} | {a,"b  "}
+
+query
+SELECT '{a,b}'::char(3)[] @> '{b}'::char(5)[], '{b}'::char(5)[] <@ '{a,b}'::char(3)[], '{a,b}'::char(3)[] && '{b}'::char(5)[], '{a,b}'::char(3)[] @> '{c}'::char(5)[], '{"b  "}'::text[] && '{b}'::text[]
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+t | t | t | f | f
+
+statement ok
+CREATE DOMAIN char_code AS char(3)
+
+statement ok
+CREATE TABLE char_tags (id int, tags char(3)[], codes char_code[], tag char(5))
+
+statement ok
+INSERT INTO char_tags VALUES (1, '{a,b}', '{a,b}', 'b'), (2, '{c}', '{c}', 'b')
+
+query
+SELECT id, array_position(tags, tag), array_position(codes, 'b'), array_positions(codes, 'b'::char_code), array_remove(codes, 'b'), array_replace(codes, 'b', 'd') FROM char_tags ORDER BY id
+----
+id:int4 | array_position:int4 | array_position:int4 | array_positions:_int4 | array_remove:_char_code | array_replace:_char_code
+1 | 2 | 2 | {2} | {"a  "} | {"a  ","d  "}
+2 | NULL | NULL | {} | {"c  "} | {"c  "}
+
+query
+SELECT id FROM char_tags WHERE tags @> ARRAY[tag] ORDER BY id
+----
+id:int4
+1
