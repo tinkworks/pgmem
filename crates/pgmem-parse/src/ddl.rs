@@ -235,6 +235,11 @@ fn lower_table_constraint(c: sq::TableConstraint) -> SqlResult<TableConstraint> 
             name: x.name.as_ref().map(ident),
             kind: TableConstraintKind::Exclude {
                 method: x.index_method.as_ref().map(ident),
+                opclasses: x
+                    .elements
+                    .iter()
+                    .map(|e| e.column.operator_class.as_ref().map(object_name).transpose())
+                    .collect::<SqlResult<Vec<_>>>()?,
                 elements: x
                     .elements
                     .into_iter()
@@ -424,8 +429,7 @@ pub(crate) fn lower_create_view(cv: sq::CreateView) -> SqlResult<CreateView> {
 }
 
 pub(crate) fn lower_create_index(ci: sq::CreateIndex) -> SqlResult<CreateIndex> {
-    let opclasses =
-        ci.columns.iter().map(|c| c.operator_class.as_ref().and_then(|o| o.0.last()).and_then(|p| p.as_ident()).map(ident)).collect();
+    let opclasses = ci.columns.iter().map(|c| c.operator_class.as_ref().map(object_name).transpose()).collect::<SqlResult<Vec<_>>>()?;
     let include = ci.include.iter().map(ident).collect();
     Ok(CreateIndex {
         opclasses,

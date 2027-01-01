@@ -38,9 +38,10 @@ fn same_index(a: &TableConstraint, b: &TableConstraint) -> bool {
         (K::PrimaryKey(a), K::Unique { columns, nulls_not_distinct: false }) => a == columns,
         (K::Unique { .. }, K::Unique { .. }) => a.kind == b.kind,
         (K::Temporal { columns: a, .. }, K::Temporal { primary: false, columns: b }) => a == b,
-        (K::Exclude { method: am, elements: ae, predicate: ap }, K::Exclude { method: bm, elements: be, predicate: bp }) => {
-            am.as_deref().unwrap_or("btree") == bm.as_deref().unwrap_or("btree") && ae == be && ap == bp
-        }
+        (
+            K::Exclude { method: am, elements: ae, opclasses: ao, predicate: ap },
+            K::Exclude { method: bm, elements: be, opclasses: bo, predicate: bp },
+        ) => am.as_deref().unwrap_or("btree") == bm.as_deref().unwrap_or("btree") && ae == be && ao == bo && ap == bp,
         _ => false,
     };
     same_kind && a.include == b.include && timing(a) == timing(b)

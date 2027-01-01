@@ -407,9 +407,14 @@ pub fn deparse_constraint(catalog: &Catalog, table: &TableDef, constraint: &Cons
                     let include = include_clause(table, &constraint.name);
                     return Ok(format!("{} ({}){include}", if *primary { "PRIMARY KEY" } else { "UNIQUE" }, list.join(", ")));
                 }
-                let items = elements.iter().map(|(e, op)| Ok(format!("{} WITH {op}", key(e)?))).collect::<SqlResult<Vec<_>>>()?;
+                let index = table.indexes.iter().find(|i| i.name == constraint.name);
+                let item = |(k, (e, op)): (usize, &(ir::Expr, String))| {
+                    let class = index.and_then(|i| shown_class(catalog, i, k)).map(|c| format!(" {c}")).unwrap_or_default();
+                    Ok(format!("{}{class} WITH {op}", key(e)?))
+                };
+                let items = elements.iter().enumerate().map(item).collect::<SqlResult<Vec<_>>>()?;
                 let mut s = format!("EXCLUDE USING {method} ({}){}", items.join(", "), include_clause(table, &constraint.name));
-                if let Some(i) = table.indexes.iter().find(|i| i.name == constraint.name)
+                if let Some(i) = index
                     && !i.reloptions.is_empty()
                 {
                     s.push_str(&format!(" WITH ({})", crate::reloptions::flatten(&i.reloptions)));
@@ -444,6 +449,12 @@ pub fn deparse_constraint(catalog: &Catalog, table: &TableDef, constraint: &Cons
             }
         })
     })
+}
+
+/// The operator class of key `k` of `index`, when it is not the default one.
+fn shown_class(catalog: &Catalog, index: &IndexDef, k: usize) -> Option<String> {
+    let class = index.opclasses.get(k).filter(|o| o.shown.is_some())?;
+    Some(crate::opclass::class_named(catalog, class.oid)?.shown())
 }
 
 /// One index key as `pg_get_indexdef` prints it: a column by name, a function call as is, any
@@ -483,9 +494,9 @@ pub fn deparse_index(catalog: &Catalog, table: &TableDef, index: &IndexDef) -> S
             if let Some(name) = options.filter(|o| o.shown_collation).and_then(|o| crate::collation::display(catalog, o.collation)) {
                 key.push_str(&format!(" COLLATE {name}"));
             }
-            if let Some(name) = index.opclasses.get(k).and_then(|o| o.shown.as_ref()) {
+            if let Some(class) = shown_class(catalog, index, k) {
                 key.push(' ');
-                key.push_str(&quote_ident(name));
+                key.push_str(&class);
             }
             // Only a non-default NULLS order is printed: FIRST for an ascending key, LAST for a
             // descending one.
