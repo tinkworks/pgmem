@@ -15,7 +15,7 @@ one that closes or finds a gap edits the list below.
 | Go pgx example suites (sqlc) against the `pgmem` binary | **28** tests | `make examples` (CI `pgx-examples`) |
 | psql | **4** scripts print exactly what they print on PostgreSQL | `clients/psql/compare.sh` (CI `clients`) |
 | Client test functions, run on pgmem and on PostgreSQL | tokio-postgres **6**, sqlx **3**, node-postgres **18**, psycopg 3 **16**, pgjdbc **27** | `clients/` (CI `clients`) |
-| **SQL conformance corpus** | **27239 / 27239** records in 10 areas pass on pgmem; all pass on PostgreSQL 18 | `cargo run -p pgmem-conformance` ([CONFORMANCE.md](CONFORMANCE.md); CI `conformance`, `postgres-fidelity`) |
+| **SQL conformance corpus** | **27272 / 27272** records in 10 areas pass on pgmem; all pass on PostgreSQL 18 | `cargo run -p pgmem-conformance` ([CONFORMANCE.md](CONFORMANCE.md); CI `conformance`, `postgres-fidelity`) |
 
 <!-- /metrics -->
 
@@ -276,7 +276,10 @@ Each gap was run against `main` on 2026-12-27, except the list of ICU locales. I
   The catalogs list the members of citext, hstore, pg_trgm, pgcrypto, uuid-ossp, btree_gist, btree_gin,
   intarray and earthdistance, except types that pgmem lacks (`query_int`, the key types of gist indexes such
   as `gtrgm`) and the functions and operators on them; `pg_opclass.opckeytype` is 0 for such a type. pgmem does not
-  run the functions and operators of btree_gist, btree_gin, intarray and earthdistance. Other extensions have no members (*no issue yet*).
+  run the functions and operators of btree_gist, btree_gin, intarray and earthdistance. An operator of intarray
+  that PostgreSQL also has on `anyarray` (`&&`, `@>`, `<@`) is taken for PostgreSQL's in a default, `CHECK`, generated column,
+  index or partition key when intarray is in a schema other than the table's or `public`: `DROP EXTENSION intarray`
+  leaves what uses it. Other extensions have no members (*no issue yet*).
 - **Session user**: whoever logs in is a superuser, also as a role created without SUPERUSER (there is no
   login authentication). `SET SESSION AUTHORIZATION` changes nothing: `session_user`, `current_user` and
   `is_superuser` stay as they were (*no issue yet*).

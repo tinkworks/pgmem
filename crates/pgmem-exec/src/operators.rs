@@ -185,10 +185,18 @@ pub(crate) fn chosen(catalog: &Catalog, from: impl Fn(&ExtensionDef) -> bool, na
 
 /// The operator of an installed extension that `l name r` means in a stored expression, if it means one. Its
 /// name has no schema. An operator that is not on the search path is meant only if PostgreSQL has none of its
-/// own: an expression of a table is read with another path than it was written with.
+/// own: an expression of a table is read with another path than it was written with. Two untyped operands are
+/// `text` where PostgreSQL has an operator for that (`func_select_candidate` prefers it).
 pub(crate) fn meant(catalog: &Catalog, name: &str, l: &Type, r: &Type) -> Option<&'static Operator> {
     // The usual case: no extension is installed.
     catalog.extensions().next()?;
+    let name = if name == "!=" { "<>" } else { name };
+    let text = Type::Text.oid();
+    if (l.base(), r.base()) == (Type::Unknown, Type::Unknown)
+        && builtin().iter().any(|o| o.name == name && o.left == text && o.right == text)
+    {
+        return None;
+    }
     let of = |on_path: bool| chosen(catalog, |e| schema_visible(catalog, &e.schema) == on_path, name, l, r);
     of(true).or_else(|| of(false).filter(|_| !builtin_takes(name, &l.base(), &r.base())))
 }

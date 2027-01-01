@@ -255,7 +255,7 @@ statement ok
 CREATE VIEW v_window AS SELECT row_number() OVER (PARTITION BY a ORDER BY h) AS n FROM t
 
 statement ok
-CREATE VIEW v_builtin AS SELECT x = 'a' AS a, n > 3 AS b, x LIKE 'a' AS c, x || 'b' AS d, n % 2 AS e, a OPERATOR(pg_catalog.=) 'b' AS f FROM t
+CREATE VIEW v_builtin AS SELECT x = 'a' AS a, n > 3 AS b, x LIKE 'a' AS c, x || 'b' AS d, n % 2 AS e, a OPERATOR(pg_catalog.=) 'b' AS f, 'a' || 'b' AS g, 'a' = 'b' AS h, 'a' != 'b' AS i, 'a' < 'b' AS j, 'a' LIKE 'b' AS k, 'a' ~ 'b' AS l, 'a' IN ('b', 'c') AS m, nullif('a', 'b') AS n FROM t
 
 statement ok
 CREATE VIEW v_named AS SELECT x OPERATOR(ext.%) 'a' AS a FROM t
@@ -429,3 +429,135 @@ SELECT count(*) FROM pg_operator WHERE oprnamespace = 'ext'::regnamespace
 count:int8
 0
 
+# Two untyped operands are text, unless only the extension has an operator on text.
+
+statement ok
+CREATE EXTENSION hstore SCHEMA ext
+
+statement ok
+CREATE EXTENSION citext SCHEMA ext
+
+statement ok
+CREATE EXTENSION pg_trgm SCHEMA ext
+
+statement ok
+CREATE EXTENSION intarray SCHEMA ext
+
+statement ok
+CREATE TABLE ut (x text DEFAULT 'foo' || 'bar')
+
+statement ok
+CREATE VIEW ut_text AS SELECT 'x' || ' ' || x AS s, 'a' BETWEEN 'b' AND 'c' AS b FROM ut
+
+statement ok
+CREATE VIEW ut_trgm AS SELECT 'a' % 'b' AS a
+
+statement ok
+CREATE VIEW ut_named AS SELECT 'a' OPERATOR(ext.=) 'b' AS a
+
+# DISTINCT in an aggregate sorts its arguments.
+
+statement ok
+CREATE TABLE da (a citext, h hstore, i int[])
+
+statement ok
+CREATE VIEW da_count AS SELECT count(DISTINCT a) AS x FROM da
+
+statement ok
+CREATE VIEW da_max AS SELECT max(DISTINCT a) AS x FROM da
+
+statement ok
+CREATE VIEW da_text AS SELECT string_agg(DISTINCT a, ',') AS x FROM da
+
+statement ok
+CREATE VIEW da_desc AS SELECT array_agg(DISTINCT a ORDER BY a DESC) AS x FROM da
+
+statement ok
+CREATE VIEW da_two AS SELECT jsonb_object_agg(DISTINCT a, h) AS x FROM da
+
+statement ok
+CREATE AGGREGATE da_agg(citext) (sfunc = array_append, stype = citext[], initcond = '{}')
+
+statement ok
+CREATE VIEW da_user AS SELECT da_agg(DISTINCT a) AS x FROM da
+
+# A call of a user's function is not one of the extension's function of that name.
+
+statement ok
+CREATE FUNCTION sort(int[]) RETURNS int[] LANGUAGE sql IMMUTABLE AS 'SELECT $1'
+
+statement ok
+CREATE VIEW fn_written AS SELECT public.sort(i) AS x FROM da
+
+statement ok
+CREATE VIEW fn_path AS SELECT sort(i) AS x FROM da
+
+statement ok
+SET search_path = public
+
+statement ok
+CREATE VIEW fn_off AS SELECT sort(i) AS x FROM da
+
+statement ok
+CREATE VIEW fn_ext AS SELECT ext.replace(a, 'b', 'c') AS x, ext.max(a) AS y FROM da GROUP BY 1
+
+statement ok
+SET search_path = public, ext
+
+query
+SELECT pg_describe_object(classid, objid, 0) COLLATE "C" AS object, pg_describe_object(refclassid, refobjid, 0) COLLATE "C" AS uses, deptype FROM pg_depend WHERE refclassid IN ('pg_operator'::regclass, 'pg_proc'::regclass) AND classid IN ('pg_rewrite'::regclass, 'pg_attrdef'::regclass) AND pg_describe_object(classid, objid, 0) NOT LIKE '%information\_schema%' ORDER BY 1, 2, 3
+----
+object:text | uses:text | deptype:char
+rule _RETURN on view da_count | operator <(citext,citext) | n
+rule _RETURN on view da_count | operator =(citext,citext) | n
+rule _RETURN on view da_desc | operator =(citext,citext) | n
+rule _RETURN on view da_desc | operator >(citext,citext) | n
+rule _RETURN on view da_max | function max(citext) | n
+rule _RETURN on view da_max | operator <(citext,citext) | n
+rule _RETURN on view da_max | operator =(citext,citext) | n
+rule _RETURN on view da_two | operator #<#(hstore,hstore) | n
+rule _RETURN on view da_two | operator <(citext,citext) | n
+rule _RETURN on view da_two | operator =(citext,citext) | n
+rule _RETURN on view da_two | operator =(hstore,hstore) | n
+rule _RETURN on view da_user | function da_agg(citext) | n
+rule _RETURN on view da_user | operator <(citext,citext) | n
+rule _RETURN on view da_user | operator =(citext,citext) | n
+rule _RETURN on view fn_ext | function max(citext) | n
+rule _RETURN on view fn_ext | function replace(citext,citext,citext) | n
+rule _RETURN on view fn_off | function sort(integer[]) | n
+rule _RETURN on view fn_path | function sort(integer[]) | n
+rule _RETURN on view fn_written | function sort(integer[]) | n
+rule _RETURN on view ut_named | operator =(citext,citext) | n
+rule _RETURN on view ut_trgm | operator %(text,text) | n
+
+statement ok
+DROP EXTENSION intarray
+
+statement error 2BP01 cannot drop extension pg_trgm because other objects depend on it
+DROP EXTENSION pg_trgm
+
+statement ok
+DROP VIEW da_two
+
+statement ok
+DROP TABLE da CASCADE
+
+statement ok
+DROP EXTENSION hstore
+
+statement ok
+DROP VIEW ut_named
+
+statement ok
+DROP AGGREGATE da_agg(citext)
+
+statement ok
+DROP EXTENSION citext
+
+query
+SELECT relname FROM pg_class WHERE relname LIKE 'ut%' ORDER BY 1
+----
+relname:name
+ut
+ut_text
+ut_trgm

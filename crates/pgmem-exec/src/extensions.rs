@@ -382,12 +382,14 @@ fn extension_function(cat: &Catalog, name: &str, args: &[Type]) -> Option<pgmem_
     overloads().find_map(|p| cat.extension(p.extension).cloned())
 }
 
-/// The function of an installed extension that a call `name(args)` means, if it means one. One that is not on the
-/// search path is meant only if PostgreSQL has none of that name: an expression of a table is read with another
-/// path than it was written with.
-pub(crate) fn function_meant(cat: &Catalog, name: &str, args: &[Type]) -> Option<&'static ExtensionProc> {
+/// The function of an installed extension that a call `name(args)` means, if it means one. A name with a schema
+/// means only that schema's. Without one, a function that is not on the search path is meant only if PostgreSQL has
+/// none of that name and no user's function takes the call: an expression of a table is read with another path than
+/// it was written with.
+pub(crate) fn function_meant(cat: &Catalog, call: &pgmem_ir::ObjectName, args: &[Type]) -> Option<&'static ExtensionProc> {
+    let (written, name) = (call.schema(), call.base());
     let shared = || crate::catalog_views::builtin_procs().iter().any(|p| p.name == name);
-    if cat.extensions().next().is_none() || !args.iter().any(names_extension_type) && shared() {
+    if cat.extensions().next().is_none() || written.is_none() && !args.iter().any(names_extension_type) && shared() {
         return None;
     }
     // Untyped arguments are first taken to be of the type of the others.
@@ -399,14 +401,16 @@ pub(crate) fn function_meant(cat: &Catalog, name: &str, args: &[Type]) -> Option
         // A polymorphic one.
         None => true,
     };
-    let args: Vec<Type> = args.iter().map(Type::base).collect();
-    let fits = |p: &ExtensionProc| p.args.len() == args.len() && p.args.iter().zip(&args).all(|(to, from)| takes(*to, from));
-    let found: Vec<(&ExtensionProc, String)> = installed_procs(cat, name).filter(|(p, _)| fits(p)).collect();
+    let users = || matches!(crate::functions::resolve(name, &cat.find_functions(call), args, false, false), Ok(Some(_)));
+    let bases: Vec<Type> = args.iter().map(Type::base).collect();
+    let fits = |p: &ExtensionProc| p.args.len() == bases.len() && p.args.iter().zip(&bases).all(|(to, from)| takes(*to, from));
+    let in_schema = |schema: &str| written.is_none_or(|w| w == schema);
+    let found: Vec<(&ExtensionProc, String)> = installed_procs(cat, name).filter(|(p, s)| in_schema(s) && fits(p)).collect();
     let rank = |(p, schema): &&(&ExtensionProc, String)| {
-        (schema_visible(cat, schema), p.args.iter().zip(&args).filter(|(to, from)| exact(**to, from)).count(), std::cmp::Reverse(p.oid))
+        (schema_visible(cat, schema), p.args.iter().zip(&bases).filter(|(to, from)| exact(**to, from)).count(), std::cmp::Reverse(p.oid))
     };
     let (best, schema) = found.iter().max_by_key(rank)?;
-    (schema_visible(cat, schema) || !shared()).then_some(*best)
+    (written.is_some() || schema_visible(cat, schema) || !shared() && !users()).then_some(*best)
 }
 
 /// Whether the extension installed in `schema` provides function `name` for these arguments, so

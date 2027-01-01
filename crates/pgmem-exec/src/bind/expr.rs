@@ -1985,6 +1985,7 @@ impl Binder<'_> {
                 if let [schema, name] = f.name.0.as_slice()
                     && crate::extensions::function_in_schema(self.catalog, schema, name, &types)
                 {
+                    self.note_extension_call(&f.name, &types);
                     let mut unqualified = f.clone();
                     unqualified.name = ir::ObjectName(vec![name.clone()]);
                     return self.bind_function(&unqualified, ctx);
@@ -2177,9 +2178,9 @@ impl Binder<'_> {
         {
             return Ok(b);
         }
-        self.note_extension_call(&f.name, &types);
-        if let Some((outs, targets, f)) = select_list_srf(name, &types)? {
-            return self.bind_srf_call(name, outs, targets, f, bound, ctx);
+        if let Some((outs, targets, srf)) = select_list_srf(name, &types)? {
+            self.note_extension_call(&f.name, &types);
+            return self.bind_srf_call(name, outs, targets, srf, bound, ctx);
         }
         // They return the very type named (`char(4)`), not the one a function lookup sees (`text`).
         let builtin = if sql_json { funcs::sqljson::resolve(name, &types) } else { resolve_function(name, &types) };
@@ -2190,6 +2191,8 @@ impl Binder<'_> {
                 None => builtin?.ok_or_else(|| funcs::no_function(name, &types))?,
             },
         };
+        // Not before it is known that the call is not of a user's function.
+        self.note_extension_call(&f.name, &types);
         let mut bound = bound;
         // The sequence functions take a regclass, which pgmem resolves again in the function itself.
         if matches!(name, "nextval" | "currval" | "setval")
@@ -2454,6 +2457,7 @@ impl Binder<'_> {
             }
         }
         self.note_untyped_args(f, &bound, &targets);
+        self.note_distinct(f, &targets);
         let mut args = bound
             .into_iter()
             .zip(&targets)
@@ -2534,6 +2538,7 @@ impl Binder<'_> {
             return Err(wrong(format!("{shown}(*) must be used to call a parameterless aggregate function")));
         }
         self.note_function(&f.name, call.def.oid);
+        self.note_distinct(f, &call.targets);
         let mut args = bound
             .into_iter()
             .zip(&call.targets)

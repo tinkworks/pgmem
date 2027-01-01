@@ -66,7 +66,7 @@ impl Binder<'_> {
     pub(super) fn note_extension_call(&self, name: &pgmem_ir::ObjectName, args: &[Type]) {
         if self.is_noting()
             && name.schema() != Some(PG_CATALOG)
-            && let Some(p) = crate::extensions::function_meant(self.catalog, name.base(), args)
+            && let Some(p) = crate::extensions::function_meant(self.catalog, name, args)
         {
             self.note_unnamed_function(p.oid);
         }
@@ -81,6 +81,15 @@ impl Binder<'_> {
     pub(super) fn note_sorting(&self, ty: &Type, desc: bool) {
         if self.is_noting() {
             operators::sorting(self.catalog, ty, desc).for_each(|o| self.note_unnamed_function(o.oid));
+        }
+    }
+
+    /// Notes the operators that `DISTINCT` in the aggregate call `f` tells its arguments apart with, which are of
+    /// these types once converted. Those that are also sorted by have the operators of `ORDER BY`.
+    pub(super) fn note_distinct(&self, f: &pgmem_ir::FunctionCall, types: &[Type]) {
+        if f.distinct {
+            let unsorted = f.args.iter().zip(types).filter(|(arg, _)| !f.order_by.iter().any(|o| o.expr == **arg));
+            unsorted.for_each(|(_, ty)| self.note_sorting(ty, false));
         }
     }
 
