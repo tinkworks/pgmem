@@ -11,10 +11,12 @@
 //! group count) and its robin-hood insertion and iteration order. Inputs it cannot estimate
 //! (table scans, filters, joins, ...) and types it does not hash keep first-seen order.
 
+use crate::cast::bpchar_trim;
 use crate::eval::EvalCtx;
 use crate::plan::{Expr, Rel, Row, SetOpKind};
 use crate::run::{compare_sort, run};
-use pgmem_types::{GroupKey, Numeric, SqlResult, Type, Value};
+use pgmem_types::{GroupKey, Numeric, SqlResult, Type, Value, row_key};
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
@@ -166,9 +168,9 @@ fn hash_datum(v: &Value) -> Option<u32> {
         Value::Float4(f) => hash_float8(f64::from(*f)),
         Value::Float8(f) => hash_float8(*f),
         Value::Numeric(n) => hash_numeric(n),
-        // `hashtext` under a deterministic collation hashes the bytes. A `character(n)` value
-        // (also a `Text`) hashes without its trailing blanks, so those are left unordered.
-        Value::Text(s) if !s.ends_with(' ') => hash_bytes(s.as_bytes()),
+        // `hashtext` under a deterministic collation hashes the bytes. (`hashbpchar` leaves out the
+        // trailing blanks, which a `character(n)` has lost in `compared`.)
+        Value::Text(s) => hash_bytes(s.as_bytes()),
         Value::Bytea(b) => hash_bytes(b),
         Value::Uuid(u) => hash_bytes(u),
         _ => return None,
@@ -318,17 +320,22 @@ impl SimpleHash {
     }
 }
 
-fn key(r: &[Value]) -> Vec<GroupKey> {
-    r.iter().map(Value::group_key).collect()
+/// `row` as it is compared: without the trailing spaces of the columns `padded`.
+fn compared<'r>(row: &'r Row, padded: &[usize]) -> Cow<'r, Row> {
+    if padded.is_empty() {
+        return Cow::Borrowed(row);
+    }
+    let value = |(i, v): (usize, &Value)| if padded.contains(&i) { bpchar_trim(v.clone()) } else { v.clone() };
+    Cow::Owned(row.iter().enumerate().map(value).collect())
 }
 
 /// Groups `rows` through a table sized for `ngroups` groups: each group's first row index
 /// and row count, in the table's iteration order. `None` when a value cannot be hashed.
-fn hash_groups(rows: &[Row], ngroups: usize) -> Option<Vec<(usize, usize)>> {
+fn hash_groups(rows: &[Row], ngroups: usize, padded: &[usize]) -> Option<Vec<(usize, usize)>> {
     let mut table = SimpleHash::new(ngroups);
     let mut groups: Vec<(usize, usize)> = Vec::new();
     for (i, r) in rows.iter().enumerate() {
-        let idx = table.insert(hash_row(r)?, key(r));
+        let idx = table.insert(hash_row(&compared(r, padded))?, row_key(r, padded));
         if idx == groups.len() {
             groups.push((i, 0));
         }
@@ -591,7 +598,7 @@ fn est(rel: &Rel) -> Option<Est> {
             let (cheapest, sort) = choose(hashed, sorted);
             Some(Est { rows: g, groups: g, cheapest, sorted, strategy: Some(strategy_of(sort, g, false)) })
         }
-        Rel::SetOp { op, all, left, right } => {
+        Rel::SetOp { op, all, left, right, .. } => {
             let (mut l, mut r) = (est(left)?, est(right)?);
             let swap = *op == SetOpKind::Intersect && l.groups > r.groups;
             if swap {
@@ -617,7 +624,7 @@ fn est(rel: &Rel) -> Option<Est> {
             Some(Est { rows: out, groups: out, cheapest, sorted, strategy: Some(strategy_of(sort, g, swap)) })
         }
         Rel::Barrier { input } => est(input),
-        Rel::Distinct { input, on: None } => distinct_est(input),
+        Rel::Distinct { input, on: None, .. } => distinct_est(input),
         other => leaf_est(other),
     }
 }
@@ -626,11 +633,11 @@ fn est(rel: &Rel) -> Option<Est> {
 // Execution.
 
 /// Distinct rows of `rows` with their counts, in first-seen order.
-fn first_seen(rows: Vec<Row>) -> Vec<(Row, usize)> {
+fn first_seen(rows: Vec<Row>, padded: &[usize]) -> Vec<(Row, usize)> {
     let mut index: HashMap<Vec<GroupKey>, usize> = HashMap::new();
     let mut out: Vec<(Row, usize)> = Vec::new();
     for r in rows {
-        match index.entry(key(&r)) {
+        match index.entry(row_key(&r, padded)) {
             std::collections::hash_map::Entry::Occupied(e) => out[*e.get()].1 += 1,
             std::collections::hash_map::Entry::Vacant(e) => {
                 e.insert(out.len());
@@ -642,10 +649,10 @@ fn first_seen(rows: Vec<Row>) -> Vec<(Row, usize)> {
 }
 
 /// `groups` in sort order: ascending, NULLs last, column by column.
-fn sort_groups(groups: &mut [(Row, usize)]) -> bool {
+fn sort_groups(groups: &mut [(Row, usize)], padded: &[usize]) -> bool {
     let mut ok = true;
     groups.sort_by(|(a, _), (b, _)| {
-        for (x, y) in a.iter().zip(b) {
+        for (x, y) in compared(a, padded).iter().zip(compared(b, padded).iter()) {
             match compare_sort(x, y, false, false) {
                 Ok(Ordering::Equal) => {}
                 Ok(o) => return o,
@@ -658,32 +665,32 @@ fn sort_groups(groups: &mut [(Row, usize)]) -> bool {
 }
 
 /// Distinct rows of `rows` with their counts, in the order the strategy emits them.
-fn grouped(rows: Vec<Row>, strategy: Option<Strategy>) -> Vec<(Row, usize)> {
+fn grouped(rows: Vec<Row>, strategy: Option<Strategy>, padded: &[usize]) -> Vec<(Row, usize)> {
     match strategy {
         Some(Strategy::Hash { groups, .. }) => {
-            if let Some(order) = hash_groups(&rows, groups) {
+            if let Some(order) = hash_groups(&rows, groups, padded) {
                 return order.into_iter().map(|(i, n)| (rows[i].clone(), n)).collect();
             }
-            first_seen(rows)
+            first_seen(rows, padded)
         }
         Some(Strategy::Sort) => {
-            let unsorted = first_seen(rows);
+            let unsorted = first_seen(rows, padded);
             let mut sorted = unsorted.clone();
-            if sort_groups(&mut sorted) { sorted } else { unsorted }
+            if sort_groups(&mut sorted, padded) { sorted } else { unsorted }
         }
-        None => first_seen(rows),
+        None => first_seen(rows, padded),
     }
 }
 
 /// SELECT DISTINCT (no ON) of `rows`, read from `input`: in Postgres' order where known.
-pub fn distinct(input: &Rel, rows: Vec<Row>) -> Vec<Row> {
+pub fn distinct(input: &Rel, rows: Vec<Row>, padded: &[usize]) -> Vec<Row> {
     let strategy = distinct_est(input).and_then(|e| e.strategy);
-    grouped(rows, strategy).into_iter().map(|(r, _)| r).collect()
+    grouped(rows, strategy, padded).into_iter().map(|(r, _)| r).collect()
 }
 
 /// UNION / INTERSECT / EXCEPT (`rel` is a `Rel::SetOp`).
 pub fn set_op(rel: &Rel, ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
-    let Rel::SetOp { op, all, left, right } = rel else { return run(rel, ctx) };
+    let Rel::SetOp { op, all, left, right, padded } = rel else { return run(rel, ctx) };
     let strategy = est(rel).and_then(|e| e.strategy);
     if *op == SetOpKind::Union {
         let mut children = Vec::new();
@@ -695,7 +702,7 @@ pub fn set_op(rel: &Rel, ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
         if *all {
             return Ok(rows);
         }
-        return Ok(grouped(rows, strategy).into_iter().map(|(r, _)| r).collect());
+        return Ok(grouped(rows, strategy, padded).into_iter().map(|(r, _)| r).collect());
     }
     let (mut l, mut r) = (run(left, ctx)?, run(right, ctx)?);
     if let Some(Strategy::Hash { swap: true, .. }) = strategy {
@@ -703,11 +710,11 @@ pub fn set_op(rel: &Rel, ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     }
     let mut right_counts: HashMap<Vec<GroupKey>, usize> = HashMap::new();
     for row in &r {
-        *right_counts.entry(key(row)).or_default() += 1;
+        *right_counts.entry(row_key(row, padded)).or_default() += 1;
     }
     let mut out = Vec::new();
-    for (row, nl) in grouped(l, strategy) {
-        let nr = right_counts.get(&key(&row)).copied().unwrap_or(0);
+    for (row, nl) in grouped(l, strategy, padded) {
+        let nr = right_counts.get(&row_key(&row, padded)).copied().unwrap_or(0);
         let copies = match (op, all) {
             (SetOpKind::Intersect, true) => nl.min(nr),
             (SetOpKind::Intersect, false) => usize::from(nr > 0),
@@ -755,7 +762,7 @@ mod tests {
     fn hash_table_iterates_like_simplehash() {
         // SELECT 1 UNION SELECT 2 ... UNION SELECT 5 → 1, 3, 5, 4, 2 in Postgres 18.
         let rows: Vec<Row> = (1..=5).map(|i| vec![Value::Int4(i)]).collect();
-        let order: Vec<usize> = hash_groups(&rows, 5).expect("hashable").into_iter().map(|(i, _)| i).collect();
+        let order: Vec<usize> = hash_groups(&rows, 5, &[]).expect("hashable").into_iter().map(|(i, _)| i).collect();
         assert_eq!(order, vec![0, 2, 4, 3, 1]);
     }
 }

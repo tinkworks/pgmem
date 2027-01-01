@@ -2,14 +2,13 @@
 
 use super::collate::Collation;
 use super::describe::{Computed, Described, Doubt};
-use super::expr::{common_of, contains_agg, contains_window, output_name};
+use super::expr::{common_of, contains_agg, contains_window, output_name, sort_key, unpadded};
 use super::locking::{self, OuterLock, lock_misuse, lock_rows};
 use super::{Binder, Clause, CteBinding, Ctx, Level, Scope, ScopeCol, collate};
 use crate::cast::CoercionContext;
 use crate::catalog_views::FromRelation;
-use crate::collation::{self, Linguistic};
 use crate::partition_prune::PruneHint;
-use crate::plan::{AggCall, CtePlan, Expr, JoinKind, OutCol, Rel, RowLock, SetOpKind, SortKey, WinCall};
+use crate::plan::{AggCall, CtePlan, Expr, JoinKind, OutCol, Rel, RowLock, SetOpKind, SortKey, WinCall, padded_columns};
 use pgmem_catalog::Relation;
 use pgmem_ir as ir;
 use pgmem_types::{ErrorRef, SqlError, SqlResult, Type, Value, code};
@@ -162,7 +161,11 @@ impl Binder<'_> {
                 &step.columns.iter().map(|c| c.ty.clone()).collect::<Vec<_>>(),
                 &columns.iter().map(|c| c.1.clone()).collect::<Vec<_>>(),
             )?;
-            return Ok((CtePlan { id, plan: base.rel, materialized: cte.materialized, recursive: Some((step_rel, *all)) }, binding));
+            let padded = padded_columns(columns.iter().map(|c| &c.1));
+            return Ok((
+                CtePlan { id, plan: base.rel, materialized: cte.materialized, recursive: Some((step_rel, *all)), padded },
+                binding,
+            ));
         }
         if let ir::SetExpr::Dml(_) = cte.query.body {
             return Err(dml_not_top_level());
@@ -172,7 +175,7 @@ impl Binder<'_> {
         let mut columns: Vec<(String, Type)> = bound.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect();
         rename_columns(&mut columns, &cte.columns, &cte.name)?;
         let binding = CteBinding::new(&cte.name, id, columns, &bound.columns);
-        Ok((CtePlan { id, plan: bound.rel, materialized: cte.materialized, recursive: None }, binding))
+        Ok((CtePlan { id, plan: bound.rel, materialized: cte.materialized, recursive: None, padded: Vec::new() }, binding))
     }
 
     /// Binds a set-expression operand (SELECT, VALUES, nested set op, parenthesized query).
@@ -224,7 +227,8 @@ impl Binder<'_> {
                     ir::SetOperator::Intersect => SetOpKind::Intersect,
                     ir::SetOperator::Except => SetOpKind::Except,
                 };
-                Ok(BoundQuery::new(Rel::SetOp { op: kind, all: *all, left: Box::new(lrel), right: Box::new(rrel) }, columns))
+                let padded = padded_columns(&types);
+                Ok(BoundQuery::new(Rel::SetOp { op: kind, all: *all, left: Box::new(lrel), right: Box::new(rrel), padded }, columns))
             }
         }
     }
@@ -308,7 +312,7 @@ impl Binder<'_> {
                 Some(n) if n >= 1 && n <= b.columns.len() => {
                     let c = &b.columns[n - 1];
                     self.note_sorting(&c.ty, o.desc);
-                    collation::keyed(Expr::Col(n - 1), Linguistic::of(collate::of_out_col(c), &c.ty))
+                    sort_key(Expr::Col(n - 1), collate::of_out_col(c), &c.ty)
                 }
                 Some(n) => {
                     return Err(super::at_expr_in_clause(
@@ -343,12 +347,12 @@ impl Binder<'_> {
         columns: &[OutCol],
         scope: &Scope,
         sctx: &Ctx,
-    ) -> SqlResult<Vec<(Expr, Option<usize>)>> {
+    ) -> SqlResult<Vec<GroupItem>> {
         let gctx = sctx.with_clause(Clause::GroupBy);
         let mut group = Vec::new();
         for g in group_by {
-            let (e, output) = match ordinal(g) {
-                Some(n) if n >= 1 && n <= exprs.len() => (exprs[n - 1].clone(), Some(n - 1)),
+            let (e, ty, output) = match ordinal(g) {
+                Some(n) if n >= 1 && n <= exprs.len() => (exprs[n - 1].clone(), columns[n - 1].ty.clone(), Some(n - 1)),
                 Some(n) => {
                     return Err(super::at_expr_in_clause(
                         SqlError::new(code::INVALID_COLUMN_REFERENCE, format!("GROUP BY position {n} is not in select list")),
@@ -361,12 +365,12 @@ impl Binder<'_> {
                     .filter(|n| !scope.cols.iter().any(|c| c.name == *n))
                     .and_then(|n| columns.iter().position(|c| c.name == n)) =>
                 {
-                    (exprs[i].clone(), Some(i))
+                    (exprs[i].clone(), columns[i].ty.clone(), Some(i))
                 }
                 None => {
                     let (e, ty) = self.bind_expr(g, &gctx)?;
                     self.note_sorting(&ty, false);
-                    (e, None)
+                    (e, ty, None)
                 }
             };
             output.iter().for_each(|i| self.note_sorting(&columns[*i].ty, false));
@@ -377,7 +381,7 @@ impl Binder<'_> {
             if contains_window(&e) {
                 return Err(SqlError::new(code::WINDOWING_ERROR, "window functions are not allowed in GROUP BY"));
             }
-            group.push((e, output));
+            group.push(GroupItem { expr: e, padded: ty.is_padded(), output });
         }
         Ok(group)
     }
@@ -442,18 +446,18 @@ impl Binder<'_> {
                 Some(n) if n >= 1 && n <= exprs.len() => Some(n - 1),
                 _ => bare_name(i).and_then(|n| columns.iter().position(|c| c.name == n)),
             };
-            let (expr, collation) = match output {
+            let (expr, ty, collation) = match output {
                 Some(p) => {
                     self.note_sorting(&columns[p].ty, false);
-                    (exprs[p].clone(), collate::of_out_col(&columns[p]))
+                    (exprs[p].clone(), columns[p].ty.clone(), collate::of_out_col(&columns[p]))
                 }
                 None => {
                     let ((e, ty), collation) = self.bind_with_collation(i, octx)?;
                     self.note_sorting(&ty, false);
-                    (e, collation)
+                    (e, ty, collation)
                 }
             };
-            on.push(OnKey { expr, collation, output });
+            on.push(OnKey { expr, ty, collation, output });
         }
         Ok(Some(on))
     }
@@ -606,7 +610,7 @@ impl Binder<'_> {
         let untyped = if keeps_untyped(ctx.clause) {
             self.text_keys(&exprs, &mut columns, |i| {
                 matches!(s.distinct, ir::Distinct::Distinct)
-                    || group.iter().any(|(e, output)| output.map_or(*e == exprs[i], |o| o == i))
+                    || group.iter().any(|g| g.output.map_or(g.expr == exprs[i], |o| o == i))
                     || order_keys.iter().any(|k| k.output == Some(i))
                     || distinct_on.iter().flatten().any(|k| k.output == Some(i))
             })?
@@ -673,6 +677,7 @@ impl Binder<'_> {
             rel = Rel::Aggregate {
                 input: Box::new(rel),
                 group: grouping.group.clone(),
+                padded: keys.padded,
                 aggs: grouping.aggs.clone(),
                 sets: grouping.sets.clone(),
             };
@@ -814,9 +819,9 @@ impl Binder<'_> {
         };
         // Sort keys refer to projected columns; expressions not in the list become junk.
         let mut keys = Vec::new();
-        let mut order_collations = Vec::new();
+        let mut order_types = Vec::new();
         for OrderKey { expr: e, ty, collation, output, desc, nulls_first, written } in order_keys {
-            order_collations.push(Linguistic::of(collation, &ty));
+            order_types.push((collation, ty));
             let pos = match output.or_else(|| find(&exprs, &collations, &e, collation)) {
                 Some(p) => p,
                 None => {
@@ -834,10 +839,11 @@ impl Binder<'_> {
             };
             keys.push(SortKey { expr: Expr::Col(pos), desc, nulls_first });
         }
+        let on_types: Vec<Type> = distinct_on.iter().flatten().map(|k| k.ty.clone()).collect();
         let distinct_cols = distinct_on.map(|items| {
             items
                 .into_iter()
-                .map(|OnKey { expr: e, collation, output }| {
+                .map(|OnKey { expr: e, collation, output, .. }| {
                     let pos = match output.or_else(|| find(&exprs, &collations, &e, collation)) {
                         Some(p) => p,
                         None => {
@@ -862,21 +868,23 @@ impl Binder<'_> {
             })
             .collect();
         rel = Rel::Project { input: Box::new(rel), exprs: exprs.clone() };
-        for (k, order) in keys.iter_mut().zip(order_collations) {
-            if let Some(order) = order {
-                k.expr = order.wrap(k.expr.clone());
-            }
+        for (k, (collation, ty)) in keys.iter_mut().zip(order_types) {
+            k.expr = sort_key(k.expr.clone(), collation, &ty);
         }
         if !keys.is_empty() {
             rel = Rel::Sort { input: Box::new(rel), keys };
         }
         match (distinct, distinct_cols) {
-            (_, Some(on)) => rel = Rel::Distinct { input: Box::new(rel), on: Some(on) },
+            (_, Some(on)) => {
+                let on = on.into_iter().zip(&on_types).map(|(e, t)| unpadded(e, t)).collect();
+                rel = Rel::Distinct { input: Box::new(rel), on: Some(on), padded: Vec::new() };
+            }
             (ir::Distinct::Distinct, None) => {
                 rel = if exprs.len() > visible {
-                    Rel::Distinct { input: Box::new(rel), on: Some((0..visible).map(Expr::Col).collect()) }
+                    let on = columns.iter().enumerate().map(|(i, c)| unpadded(Expr::Col(i), &c.ty)).collect();
+                    Rel::Distinct { input: Box::new(rel), on: Some(on), padded: Vec::new() }
                 } else {
-                    Rel::Distinct { input: Box::new(rel), on: None }
+                    Rel::Distinct { input: Box::new(rel), on: None, padded: padded_columns(columns.iter().map(|c| &c.ty)) }
                 };
             }
             _ => {}
@@ -1761,6 +1769,7 @@ impl OrderKey<'_> {
 /// A DISTINCT ON item, bound.
 struct OnKey {
     expr: Expr,
+    ty: Type,
     collation: Collation,
     /// The output column it names, as in [`OrderKey`].
     output: Option<usize>,
@@ -2221,10 +2230,21 @@ const AGG_MARK: usize = usize::MAX / 2;
 /// Likewise the grouping-set index column, read by a subquery's GROUPING().
 const SET_MARK: usize = usize::MAX - 1;
 
+/// An item of GROUP BY.
+struct GroupItem {
+    expr: Expr,
+    /// Of a type that is compared without trailing spaces.
+    padded: bool,
+    /// The output column it names.
+    output: Option<usize>,
+}
+
 /// The keys of a grouped query. As in Postgres, a GROUP BY item is an entry of the target list:
 /// the output column it names, else the first equal one, else one of its own.
 struct GroupKeys {
     exprs: Vec<Expr>,
+    /// The places in `exprs` of the keys compared without trailing spaces.
+    padded: Vec<usize>,
     /// For each output column, the key that is that column.
     own: Vec<Option<usize>>,
     sets: Option<Vec<Vec<usize>>>,
@@ -2233,13 +2253,13 @@ struct GroupKeys {
 impl GroupKeys {
     /// `items` are the GROUP BY items with the output column each names, `list` the select list,
     /// and `sets` holds positions in `items`.
-    fn new(items: Vec<(Expr, Option<usize>)>, list: &[Expr], sets: Option<Vec<Vec<usize>>>) -> Self {
-        let mut keys = GroupKeys { exprs: Vec::new(), own: vec![None; list.len()], sets: None };
+    fn new(items: Vec<GroupItem>, list: &[Expr], sets: Option<Vec<Vec<usize>>>) -> Self {
+        let mut keys = GroupKeys { exprs: Vec::new(), padded: Vec::new(), own: vec![None; list.len()], sets: None };
         // Keys that are no output column.
         let mut unlisted: Vec<usize> = Vec::new();
         let mut key_of = Vec::with_capacity(items.len());
         let one_set = sets.as_ref().is_none_or(|s| s.len() == 1);
-        for (e, named) in items {
+        for GroupItem { expr: e, padded, output: named } in items {
             let output = named.or_else(|| list.iter().position(|x| *x == e));
             let equal = keys.exprs.iter().position(|x| *x == e);
             let known = match output {
@@ -2252,7 +2272,9 @@ impl GroupKeys {
                 // Equal keys share their subqueries, which run once.
                 let e = equal.map_or(e, |k| keys.exprs[k].clone());
                 keys.exprs.push(e);
-                keys.exprs.len() - 1
+                let key = keys.exprs.len() - 1;
+                keys.padded.extend(padded.then_some(key));
+                key
             });
             match output {
                 Some(i) => keys.own[i] = Some(key),

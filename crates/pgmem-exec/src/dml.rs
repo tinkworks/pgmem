@@ -17,7 +17,7 @@ use crate::session::SessionEnv;
 use pgmem_catalog::{ConstraintKind, FkAction, Oid, TableDef};
 use pgmem_storage::locks::RowLockMode;
 use pgmem_storage::{Isolation, LockWait, RowId, Txn};
-use pgmem_types::{GroupKey, SqlError, SqlResult, Value, code, text};
+use pgmem_types::{GroupKey, SqlError, SqlResult, Value, code, row_key, text};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -285,7 +285,7 @@ fn unique_key(u: &UniqueCheck, row: &Row, ctx: &EvalCtx) -> SqlResult<Option<Vec
     if !u.nulls_not_distinct && vals.iter().any(Value::is_null) {
         return Ok(None);
     }
-    Ok(Some(vals.iter().map(Value::group_key).collect()))
+    Ok(Some(row_key(&vals, &u.padded)))
 }
 
 fn unique_violation(table: &TableDef, u: &UniqueCheck, row: &Row, ctx: &EvalCtx) -> SqlError {

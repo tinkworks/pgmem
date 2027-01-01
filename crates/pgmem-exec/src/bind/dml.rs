@@ -21,6 +21,8 @@ pub struct UniqueCheck {
     pub labels: Vec<String>,
     /// Expression keys (bound against the physical row), used instead of `columns` when set.
     pub exprs: Vec<Expr>,
+    /// The keys that are equal whatever their trailing spaces ([`crate::plan::padded_columns`]).
+    pub padded: Vec<usize>,
     pub predicate: Option<Expr>,
     pub nulls_not_distinct: bool,
 }
@@ -550,7 +552,13 @@ impl Binder<'_> {
                 indexes.extend(exclusion);
                 continue;
             }
-            let exprs = idx.exprs.iter().map(|e| Ok(crate::fold::stored(self.bind_expr(e, &row_ctx)?.0))).collect::<SqlResult<Vec<_>>>()?;
+            let bound = idx.exprs.iter().map(|e| self.bind_expr(e, &row_ctx)).collect::<SqlResult<Vec<_>>>()?;
+            let padded = if bound.is_empty() {
+                crate::plan::padded_columns(idx.columns.iter().map(|c| &table.columns[*c].ty))
+            } else {
+                crate::plan::padded_columns(bound.iter().map(|(_, t)| t))
+            };
+            let exprs: Vec<Expr> = bound.into_iter().map(|(e, _)| crate::fold::stored(e)).collect();
             let predicate = idx.predicate.as_ref().map(|p| self.bind_predicate(p, "WHERE", &row_ctx)).transpose()?.map(crate::fold::stored);
             if !idx.unique {
                 let indexed = match &indexed {
@@ -573,6 +581,7 @@ impl Binder<'_> {
                     })
                     .collect::<SqlResult<Vec<_>>>()?,
                 exprs,
+                padded,
                 predicate,
                 nulls_not_distinct: idx.nulls_not_distinct,
             });

@@ -97,9 +97,10 @@ pub(crate) fn rewrite_rel(rel: Rel, k: usize, f: &mut Visit) -> SqlResult<Rel> {
             left_width,
             right_width,
         },
-        Rel::Aggregate { input, group, aggs, sets } => Rel::Aggregate {
+        Rel::Aggregate { input, group, padded, aggs, sets } => Rel::Aggregate {
             input: b(input, k, f)?,
             group: exprs(group, k, f)?,
+            padded,
             aggs: aggs.into_iter().map(|a| rewrite_agg(a, k, f)).collect::<SqlResult<_>>()?,
             sets,
         },
@@ -113,8 +114,10 @@ pub(crate) fn rewrite_rel(rel: Rel, k: usize, f: &mut Visit) -> SqlResult<Rel> {
             offset: opt(offset, k, f)?,
             ties: ties.map(|t| keys(t, k, f)).transpose()?,
         },
-        Rel::Distinct { input, on } => Rel::Distinct { input: b(input, k, f)?, on: on.map(|o| exprs(o, k, f)).transpose()? },
-        Rel::SetOp { op, all, left, right } => Rel::SetOp { op, all, left: b(left, k, f)?, right: b(right, k, f)? },
+        Rel::Distinct { input, on, padded } => {
+            Rel::Distinct { input: b(input, k, f)?, on: on.map(|o| exprs(o, k, f)).transpose()?, padded }
+        }
+        Rel::SetOp { op, all, left, right, padded } => Rel::SetOp { op, all, left: b(left, k, f)?, right: b(right, k, f)?, padded },
         Rel::LockRows { input, targets, limit, offset, visible } => {
             Rel::LockRows { input: b(input, k, f)?, targets, limit: opt(limit, k, f)?, offset: opt(offset, k, f)?, visible }
         }
@@ -125,6 +128,7 @@ pub(crate) fn rewrite_rel(rel: Rel, k: usize, f: &mut Visit) -> SqlResult<Rel> {
                     Ok(CtePlan {
                         id: c.id,
                         materialized: c.materialized,
+                        padded: c.padded,
                         plan: rewrite_rel(c.plan, k, f)?,
                         recursive: c.recursive.map(|(r, all)| Ok::<_, pgmem_types::SqlError>((rewrite_rel(r, k, f)?, all))).transpose()?,
                     })
@@ -355,7 +359,7 @@ fn exists_simplifiable(rel: &Rel, keeps: fn(&Expr) -> bool) -> bool {
             };
             positive && exists_simplifiable(input, keeps)
         }
-        Rel::Distinct { input, on } => on.iter().flatten().all(|e| !keeps(e)) && exists_simplifiable(input, keeps),
+        Rel::Distinct { input, on, .. } => on.iter().flatten().all(|e| !keeps(e)) && exists_simplifiable(input, keeps),
         Rel::Sort { input, keys } => keys.iter().all(|k| !keeps(&k.expr)) && exists_simplifiable(input, keeps),
         Rel::Project { input, exprs } => {
             exprs.iter().all(|e| !keeps(e))

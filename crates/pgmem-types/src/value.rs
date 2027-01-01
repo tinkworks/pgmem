@@ -262,6 +262,13 @@ impl Value {
     }
 }
 
+/// The key of each value of `row`, without the trailing spaces of those at the positions `padded`,
+/// whose type is one that [`crate::Type::is_padded`].
+pub fn row_key(row: &[Value], padded: &[usize]) -> Vec<GroupKey> {
+    let key = |(i, v): (usize, &Value)| if padded.contains(&i) { v.group_key().without_padding() } else { v.group_key() };
+    row.iter().enumerate().map(key).collect()
+}
+
 fn range_key(r: &crate::range::Range) -> GroupKey {
     let bound = |b: &Option<Value>| b.as_ref().map_or(GroupKey::Null, Value::group_key);
     GroupKey::Array(vec![
@@ -285,6 +292,21 @@ pub enum GroupKey {
     Bytes(Vec<u8>),
     Uuid([u8; 16]),
     Array(Vec<GroupKey>),
+}
+
+impl GroupKey {
+    /// The key of a `character(n)`, or of an array of them, which are equal whatever their padding.
+    #[must_use]
+    pub fn without_padding(self) -> GroupKey {
+        match self {
+            GroupKey::Text(mut s) => {
+                s.truncate(s.trim_end_matches(' ').len());
+                GroupKey::Text(s)
+            }
+            GroupKey::Array(items) => GroupKey::Array(items.into_iter().map(GroupKey::without_padding).collect()),
+            other => other,
+        }
+    }
 }
 
 /// Total order over two non-null values of compatible types, following Postgres' btree
@@ -470,6 +492,17 @@ mod tests {
     #[test]
     fn mismatched_types_error() {
         assert!(compare_values(&Value::Text("a".into()), &Value::Int4(1)).is_err());
+    }
+
+    #[test]
+    fn padding_counts_only_where_it_is_not_named() {
+        let text = |s: &str| Value::Text(s.into());
+        let (short, long) = ([text("a"), text("a")], [text("a  "), text("a  ")]);
+        assert_eq!(row_key(&short, &[0, 1]), row_key(&long, &[0, 1]));
+        assert_ne!(row_key(&short, &[0]), row_key(&long, &[0]));
+        let bounded = |s: &str| [Value::BoundedArray(vec![0], vec![text(s), Value::Null])];
+        assert_eq!(row_key(&bounded("a"), &[0]), row_key(&bounded("a "), &[0]));
+        assert_ne!(row_key(&bounded("a"), &[0]), row_key(&bounded(" a"), &[0]));
     }
 
     #[test]

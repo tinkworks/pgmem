@@ -34,7 +34,7 @@ pub use datetime::Interval;
 pub use error::{ErrorFields, ErrorRef, InternalQuery, SourceRefs, SqlError, SqlResult, code, node_hash, node_key};
 pub use json::Jsonb;
 pub use numeric::Numeric;
-pub use value::{GroupKey, Value, compare_values, float_cmp};
+pub use value::{GroupKey, Value, compare_values, float_cmp, row_key};
 
 use std::fmt;
 
@@ -698,6 +698,13 @@ impl Type {
             Type::OidVector => Some(&Type::Oid),
             _ => None,
         }
+    }
+
+    /// Whether values of the type compare without their trailing spaces: `character` or an array of it,
+    /// also through a domain.
+    pub fn is_padded(&self) -> bool {
+        let t = self.base();
+        t == Type::Bpchar || t.element().is_some_and(|e| e.base() == Type::Bpchar)
     }
 
     /// The `pg_type.typcategory` letter, used by implicit-coercion and operator resolution.

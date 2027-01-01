@@ -6,7 +6,7 @@ use crate::eval::{EvalCtx, eval, eval_pred};
 use crate::join::{Cond, conds, holds, run_where};
 use crate::plan::{Expr, Rel, Row, SetOpKind, SortKey};
 use crate::window::run_window;
-use pgmem_types::{GroupKey, SqlError, SqlResult, Value, code, compare_values};
+use pgmem_types::{GroupKey, SqlError, SqlResult, Value, code, compare_values, row_key};
 use std::cmp::Ordering;
 use std::rc::Rc;
 
@@ -70,8 +70,10 @@ pub fn run(rel: &Rel, ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
             rows.iter().map(project).collect()
         }
         Rel::Join { .. } => run_where(rel, Vec::new(), ctx),
-        Rel::Aggregate { input, group, aggs, sets: None } => run_aggregate(&run(input, ctx)?, group, aggs, ctx),
-        Rel::Aggregate { input, group, aggs, sets: Some(sets) } => crate::agg::run_grouping_sets(&run(input, ctx)?, group, sets, aggs, ctx),
+        Rel::Aggregate { input, group, padded, aggs, sets: None } => run_aggregate(&run(input, ctx)?, group, padded, aggs, ctx),
+        Rel::Aggregate { input, group, padded, aggs, sets: Some(sets) } => {
+            crate::agg::run_grouping_sets(&run(input, ctx)?, group, padded, sets, aggs, ctx)
+        }
         Rel::Window { input, calls, .. } => run_window(run(input, ctx)?, calls, ctx),
         Rel::Sort { input, keys } => {
             let mut rows = run(input, ctx)?;
@@ -86,8 +88,8 @@ pub fn run(rel: &Rel, ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
             })?;
             Ok(out)
         }
-        Rel::Distinct { input, on: None } => Ok(crate::hashorder::distinct(input, run(input, ctx)?)),
-        Rel::Distinct { input, on: Some(exprs) } => {
+        Rel::Distinct { input, on: None, padded } => Ok(crate::hashorder::distinct(input, run(input, ctx)?, padded)),
+        Rel::Distinct { input, on: Some(exprs), .. } => {
             let rows = run(input, ctx)?;
             let mut seen = std::collections::HashSet::new();
             let mut out = Vec::new();
@@ -188,14 +190,14 @@ fn stream(rel: &Rel, ctx: &EvalCtx, sink: &mut dyn FnMut(Row) -> SqlResult<Flow>
             Ok(Flow::More)
         }),
         Rel::Limit { input, limit, offset, ties } => stream_limit(input, limit.as_ref(), offset.as_ref(), ties.as_deref(), ctx, sink),
-        Rel::Distinct { input, on: Some(exprs) } => {
+        Rel::Distinct { input, on: Some(exprs), .. } => {
             let mut seen = std::collections::HashSet::new();
             stream(input, ctx, &mut |r| {
                 let key = exprs.iter().map(|e| eval(e, &r, ctx).map(|v| v.group_key())).collect::<SqlResult<Vec<GroupKey>>>()?;
                 if seen.insert(key) { sink(r) } else { Ok(Flow::More) }
             })
         }
-        Rel::SetOp { op: SetOpKind::Union, all: true, left, right } => match stream(left, ctx, sink)? {
+        Rel::SetOp { op: SetOpKind::Union, all: true, left, right, .. } => match stream(left, ctx, sink)? {
             Flow::Done => Ok(Flow::Done),
             Flow::More => stream(right, ctx, sink),
         },
@@ -348,16 +350,16 @@ fn project_set(row: &Row, srfs: &[(crate::plan::Srf, Vec<Expr>, usize)], ctx: &E
 pub(crate) fn materialize_cte(cte: &crate::plan::CtePlan, ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     match &cte.recursive {
         None => run(&cte.plan, ctx),
-        Some((step, union_all)) => run_recursive(cte.id.0, &cte.plan, step, *union_all, ctx),
+        Some((step, union_all)) => run_recursive(cte, step, *union_all, ctx),
     }
 }
 
-fn run_recursive(id: usize, base: &Rel, step: &Rel, union_all: bool, ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
+fn run_recursive(cte: &crate::plan::CtePlan, step: &Rel, union_all: bool, ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let mut seen = std::collections::HashSet::new();
     let mut all_rows = Vec::new();
     let mut working = Vec::new();
-    for r in run(base, ctx)? {
-        if union_all || seen.insert(r.iter().map(Value::group_key).collect::<Vec<_>>()) {
+    for r in run(&cte.plan, ctx)? {
+        if union_all || seen.insert(row_key(&r, &cte.padded)) {
             all_rows.push(r.clone());
             working.push(r);
         }
@@ -368,9 +370,9 @@ fn run_recursive(id: usize, base: &Rel, step: &Rel, union_all: bool, ctx: &EvalC
         if iterations > 1_000_000 {
             return Err(SqlError::new(code::QUERY_CANCELED, "recursive query did not terminate"));
         }
-        ctx.state.ctes.borrow_mut().insert(id, Rc::new(std::mem::take(&mut working)));
+        ctx.state.ctes.borrow_mut().insert(cte.id.0, Rc::new(std::mem::take(&mut working)));
         for r in run(step, ctx)? {
-            if union_all || seen.insert(r.iter().map(Value::group_key).collect::<Vec<_>>()) {
+            if union_all || seen.insert(row_key(&r, &cte.padded)) {
                 all_rows.push(r.clone());
                 working.push(r);
             }
