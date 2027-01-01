@@ -1808,11 +1808,10 @@ pub fn bind_alter_table(
         ir::AlterTableAction::RenameConstraint { old, new } => {
             let nn_name =
                 |c: &ColumnDef| c.not_null_name.clone().unwrap_or_else(|| crate::catalog_views::not_null_constraint_name(&tname, &c.name));
-            let exists = |n: &str| def.has_constraint(n) || def.live_columns().any(|(_, c)| c.not_null && nn_name(c) == n);
-            if !exists(old) {
+            if !def.constraint_name_is_used(old) {
                 return Err(SqlError::new(code::UNDEFINED_OBJECT, format!("constraint \"{old}\" for table \"{tname}\" does not exist")));
             }
-            if exists(new) {
+            if def.constraint_name_is_used(new) {
                 return Err(SqlError::new(code::DUPLICATE_OBJECT, format!("constraint \"{new}\" for relation \"{tname}\" already exists")));
             }
             if let Some(c) = def.constraints.iter_mut().find(|c| &c.name == old) {

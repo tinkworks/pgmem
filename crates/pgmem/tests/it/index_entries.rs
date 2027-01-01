@@ -227,6 +227,29 @@ fn an_exclusion_constraint_is_checked_after_its_index_is_renamed() {
     }
 }
 
+/// `ALTER INDEX ... RENAME` refuses the name of another constraint of the table when the index has
+/// a constraint, which would get the name too (#908).
+#[test]
+fn a_constraints_index_does_not_take_the_name_of_another_constraint() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE t (a int, n int CONSTRAINT nn NOT NULL, u int CONSTRAINT uq UNIQUE, CONSTRAINT ck CHECK (a > 0),
+             CONSTRAINT x EXCLUDE USING btree (a WITH =), CONSTRAINT pk PRIMARY KEY (n));
+         CREATE INDEX plain ON t (a)",
+    )
+    .expect("setup");
+    for (index, name) in [("x", "ck"), ("pk", "ck"), ("uq", "ck"), ("uq", "nn")] {
+        let sql = format!("ALTER INDEX {index} RENAME TO {name}");
+        let e = c.batch_execute(&sql).expect_err(&sql);
+        assert_eq!(message(&e), format!("constraint \"{name}\" for relation \"t\" already exists"), "{sql}");
+        expect_code(Err::<(), _>(e), "42710");
+    }
+    expect_code(c.batch_execute("ALTER INDEX uq RENAME TO pk"), "42P07");
+    c.batch_execute("ALTER INDEX plain RENAME TO ck").expect("no constraint to rename");
+    let names = "SELECT string_agg(conname, ' ' ORDER BY conname) FROM pg_constraint WHERE conrelid = 't'::regclass";
+    assert_eq!(text_value(&mut c, names).as_deref(), Some("ck nn pk uq x"));
+}
+
 /// A referential action's rows are checked against deferrable constraints at the end of the statement,
 /// or when deferred constraints are (#904).
 #[test]

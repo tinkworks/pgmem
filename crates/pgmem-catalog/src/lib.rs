@@ -451,6 +451,11 @@ impl TableDef {
         self.constraints.iter().any(|c| c.name == name)
     }
 
+    /// Whether a constraint of the table has this name, NOT NULL included (`ConstraintNameIsUsed`).
+    pub fn constraint_name_is_used(&self, name: &str) -> bool {
+        self.has_constraint(name) || self.live_columns().any(|(_, c)| c.not_null && self.not_null_name(c) == name)
+    }
+
     /// The constraint that the index named `index` backs, if any.
     pub fn index_constraint(&self, index: &str) -> Option<&Constraint> {
         self.constraints.iter().find(|c| c.name == index && c.is_index_backed())
