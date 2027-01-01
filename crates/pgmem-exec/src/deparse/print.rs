@@ -76,6 +76,8 @@ pub(super) struct Printer<'a> {
     function: Option<FunctionNames<'a>>,
     /// Whether each query being printed, outermost first, has range-table entries.
     relations: Vec<bool>,
+    /// The name every column prints with, in place of its table's: that of a partition in a plan.
+    scan: Option<&'a str>,
 }
 
 /// What a function's parameters print as.
@@ -242,6 +244,14 @@ pub(super) fn expr_text(catalog: &Catalog, n: &Node) -> String {
     p.buf
 }
 
+/// Prints an expression of a plan, its columns with the name `scan`, if any. `showimplicit`: with
+/// an implicit coercion at the top level.
+pub(super) fn plan_text(catalog: &Catalog, n: &Node, scan: Option<&str>, showimplicit: bool) -> String {
+    let mut p = Printer { scan, ..Printer::new(scan.is_some(), catalog, None) };
+    p.expr(n, showimplicit);
+    p.buf
+}
+
 /// `get_const_expr`. `showtype` -1: never label; 0: label unless the literal reads back as
 /// the right type; 1: always label.
 fn const_text(ty: &Type, typmod: i32, value: Option<&str>, showtype: i32) -> String {
@@ -288,6 +298,7 @@ impl<'a> Printer<'a> {
             lines: true,
             function: None,
             relations: Vec::new(),
+            scan: None,
         }
     }
 
@@ -467,6 +478,7 @@ impl<'a> Printer<'a> {
             Node::Var { refname, .. } if refname == super::DOMAIN_VALUE_REF => self.push("VALUE"),
             Node::Var { refname, name, .. } if name == super::WHOLE_ROW => self.push(&format!("{}.*", quote_ident(refname))),
             Node::Var { refname, name, .. } => {
+                let refname = self.scan.unwrap_or(refname);
                 if self.varprefix && !refname.is_empty() {
                     self.push(&quote_ident(refname));
                     self.push(".");

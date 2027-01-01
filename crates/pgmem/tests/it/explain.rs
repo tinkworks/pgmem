@@ -384,3 +384,88 @@ fn analyzed_plans_that_are_not_shown() {
         assert_eq!(text, format!("Result (actual rows={rows}.00 loops=1)"), "{statement}");
     }
 }
+
+/// VERBOSE in the structured formats: the schema of each table and the columns each node returns.
+#[test]
+fn json_plan_of_a_verbose_delete() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA app;
+        CREATE TABLE app.pt (id int, v text) PARTITION BY RANGE (id);
+        CREATE TABLE app.pt1 PARTITION OF app.pt FOR VALUES FROM (0) TO (10);
+        CREATE TABLE app.pt2 PARTITION OF app.pt FOR VALUES FROM (10) TO (20);",
+    )
+    .expect("CREATE");
+    let json = plan(&mut c, "EXPLAIN (VERBOSE, COSTS OFF, FORMAT JSON) DELETE FROM app.pt WHERE id = 1 RETURNING v, id + 1");
+    let expected = r#"[
+  {
+    "Plan": {
+      "Node Type": "ModifyTable",
+      "Operation": "Delete",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Relation Name": "pt",
+      "Schema": "app",
+      "Alias": "pt",
+      "Disabled": false,
+      "Output": ["pt_1.v", "(pt_1.id + 1)"],
+      "Target Tables": [
+        {
+          "Relation Name": "pt1",
+          "Schema": "app",
+          "Alias": "pt_1"
+        }
+      ],
+      "Plans": [
+        {
+          "Node Type": "Seq Scan",
+          "Parent Relationship": "Outer",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Relation Name": "pt1",
+          "Schema": "app",
+          "Alias": "pt_1",
+          "Disabled": false,
+          "Output": ["pt_1.tableoid", "pt_1.ctid"],
+          "Filter": "(pt_1.id = 1)"
+        }
+      ]
+    }
+  }
+]"#;
+    assert_eq!(json, expected);
+}
+
+/// A bound parameter in the select list is a constant of the plan, too.
+#[test]
+fn verbose_shows_bound_parameters() {
+    let (_db, mut c) = setup();
+    c.batch_execute(TABLES).expect("CREATE");
+    let sql = "EXPLAIN (VERBOSE, COSTS OFF) SELECT id + $1, $2::text FROM pt WHERE id = $1";
+    let rows = c.query(sql, &[&12_i32, &"a"]).expect(sql);
+    let lines: Vec<String> = rows.iter().map(|r| r.get(0)).collect();
+    assert_eq!(lines, ["Seq Scan on public.pt2 pt", "  Output: (pt.id + 12), 'a'::text", "  Filter: (pt.id = 12)"]);
+}
+
+/// What a node returns is shown only where pgmem knows how PostgreSQL's planner leaves it.
+#[test]
+fn verbose_keeps_result_for_lists_it_does_not_know() {
+    let (_db, mut c) = setup();
+    if std::env::var_os("PGMEM_TEST_DSN").is_some() {
+        return;
+    }
+    c.batch_execute(TABLES).expect("CREATE");
+    c.batch_execute("CREATE TABLE gen (id int, twice int GENERATED ALWAYS AS (id * 2) VIRTUAL)").expect("CREATE");
+    for query in [
+        "SELECT pt FROM pt",
+        "SELECT ctid FROM pt",
+        "SELECT random() FROM pt",
+        "SELECT * FROM gen",
+        "SELECT count(*) FILTER (WHERE id > 1) FROM pt",
+        "UPDATE pt SET v = DEFAULT",
+        "UPDATE pt SET v = 'x' RETURNING old.v",
+        "DELETE FROM pt RETURNING WITH (OLD AS o) o.id",
+    ] {
+        assert_eq!(plan(&mut c, &format!("EXPLAIN (VERBOSE, COSTS OFF) {query}")), "Result", "{query}");
+    }
+}
