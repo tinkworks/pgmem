@@ -1086,11 +1086,25 @@ impl Session {
         // A partitioned table has no rows to vacuum.
         let stored = targets.iter().filter(|t| vacuum && !catalog.is_partitioned(t.oid));
         if full {
-            let mut txn = self.db.begin(pgmem_storage::Isolation::ReadCommitted);
-            txn.set_now(now);
-            txn.begin_statement()?;
-            stored.for_each(|t| crate::scan_counts::copied(&mut txn, t, true));
-            txn.commit()?;
+            let limits = self.wait_limits();
+            // Each table in a transaction of its own (`vacuum_rel`).
+            for t in stored {
+                let mut txn = self.db.begin(pgmem_storage::Isolation::ReadCommitted);
+                txn.set_backend_pid(self.backend_pid);
+                txn.set_now(now);
+                txn.set_wait_limits(limits);
+                txn.begin_statement()?;
+                // The definition changes: another transaction may be changing it too.
+                let changes = t.columns.iter().any(pgmem_catalog::ColumnDef::has_missing);
+                if changes {
+                    txn.lock_relation(t.oid, crate::lock_levels::ACCESS_EXCLUSIVE)?;
+                    txn.begin_statement()?;
+                }
+                // It may have been dropped meanwhile.
+                let Some(t) = txn.catalog().table_by_oid(t.oid).cloned() else { continue };
+                crate::scan_counts::copied(&mut txn, &t, true);
+                txn.commit()?;
+            }
         } else {
             stored.for_each(|t| self.db.stats().vacuumed(t.oid, now));
         }

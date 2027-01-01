@@ -1,0 +1,934 @@
+# When pg_attribute.atthasmissing goes back to false (#900): a table stored anew has the value in every row.
+# TRUNCATE and changes of definition alone leave it. EXPLAIN (VERBOSE) shows which columns the scan returns.
+
+# Changes that store the table anew
+statement ok
+CREATE TABLE a (id int, v text, s varchar(5))
+
+statement ok
+INSERT INTO a VALUES (1, 'x', 'q')
+
+statement ok
+ALTER TABLE a ADD COLUMN d int DEFAULT 5
+
+statement ok
+ALTER TABLE a ALTER COLUMN id TYPE bigint
+
+statement ok
+INSERT INTO a (id, d) VALUES (2, 7)
+
+query
+SELECT attname, atthasmissing FROM pg_attribute WHERE attrelid = 'a'::regclass AND attnum > 0 ORDER BY attnum
+----
+attname:name | atthasmissing:bool
+id | f
+v | f
+s | f
+d | f
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT count(v) FROM a
+----
+QUERY PLAN:text
+Aggregate
+  Output: count(v)
+  ->  Seq Scan on public.a
+        Output: id, v, s, d
+
+query
+SELECT * FROM a ORDER BY id
+----
+id:int8 | v:text | s:varchar | d:int4
+1 | x | q | 5
+2 | NULL | NULL | 7
+
+query
+SELECT id FROM a WHERE d = 5
+----
+id:int8
+1
+
+statement ok
+DROP TABLE a
+
+statement ok
+CREATE TABLE a (id int, v text, s varchar(5))
+
+statement ok
+INSERT INTO a VALUES (1, 'x', 'q')
+
+statement ok
+ALTER TABLE a ADD COLUMN d int DEFAULT 5
+
+statement ok
+ALTER TABLE a ALTER COLUMN d TYPE bigint
+
+statement ok
+INSERT INTO a (id, d) VALUES (2, 7)
+
+query
+SELECT attname, atthasmissing FROM pg_attribute WHERE attrelid = 'a'::regclass AND attnum > 0 ORDER BY attnum
+----
+attname:name | atthasmissing:bool
+id | f
+v | f
+s | f
+d | f
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT count(v) FROM a
+----
+QUERY PLAN:text
+Aggregate
+  Output: count(v)
+  ->  Seq Scan on public.a
+        Output: id, v, s, d
+
+query
+SELECT * FROM a ORDER BY id
+----
+id:int4 | v:text | s:varchar | d:int8
+1 | x | q | 5
+2 | NULL | NULL | 7
+
+query
+SELECT id FROM a WHERE d = 5
+----
+id:int4
+1
+
+statement ok
+DROP TABLE a
+
+statement ok
+CREATE TABLE a (id int, v text, s varchar(5))
+
+statement ok
+INSERT INTO a VALUES (1, 'x', 'q')
+
+statement ok
+ALTER TABLE a ADD COLUMN d int DEFAULT 5
+
+statement ok
+VACUUM FULL a
+
+statement ok
+INSERT INTO a (id, d) VALUES (2, 7)
+
+query
+SELECT attname, atthasmissing FROM pg_attribute WHERE attrelid = 'a'::regclass AND attnum > 0 ORDER BY attnum
+----
+attname:name | atthasmissing:bool
+id | f
+v | f
+s | f
+d | f
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT count(v) FROM a
+----
+QUERY PLAN:text
+Aggregate
+  Output: count(v)
+  ->  Seq Scan on public.a
+        Output: id, v, s, d
+
+query
+SELECT * FROM a ORDER BY id
+----
+id:int4 | v:text | s:varchar | d:int4
+1 | x | q | 5
+2 | NULL | NULL | 7
+
+query
+SELECT id FROM a WHERE d = 5
+----
+id:int4
+1
+
+statement ok
+DROP TABLE a
+
+statement ok
+CREATE TABLE a (id int, v text, s varchar(5))
+
+statement ok
+INSERT INTO a VALUES (1, 'x', 'q')
+
+statement ok
+ALTER TABLE a ADD COLUMN d int DEFAULT 5
+
+statement ok
+CREATE INDEX a_id ON a (id)
+
+statement ok
+CLUSTER a USING a_id
+
+statement ok
+DROP INDEX a_id
+
+statement ok
+INSERT INTO a (id, d) VALUES (2, 7)
+
+query
+SELECT attname, atthasmissing FROM pg_attribute WHERE attrelid = 'a'::regclass AND attnum > 0 ORDER BY attnum
+----
+attname:name | atthasmissing:bool
+id | f
+v | f
+s | f
+d | f
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT count(v) FROM a
+----
+QUERY PLAN:text
+Aggregate
+  Output: count(v)
+  ->  Seq Scan on public.a
+        Output: id, v, s, d
+
+query
+SELECT * FROM a ORDER BY id
+----
+id:int4 | v:text | s:varchar | d:int4
+1 | x | q | 5
+2 | NULL | NULL | 7
+
+query
+SELECT id FROM a WHERE d = 5
+----
+id:int4
+1
+
+statement ok
+DROP TABLE a
+
+statement ok
+CREATE TABLE a (id int, v text, s varchar(5))
+
+statement ok
+INSERT INTO a VALUES (1, 'x', 'q')
+
+statement ok
+ALTER TABLE a ADD COLUMN d int DEFAULT 5
+
+statement ok
+ALTER TABLE a SET UNLOGGED
+
+statement ok
+INSERT INTO a (id, d) VALUES (2, 7)
+
+query
+SELECT attname, atthasmissing FROM pg_attribute WHERE attrelid = 'a'::regclass AND attnum > 0 ORDER BY attnum
+----
+attname:name | atthasmissing:bool
+id | f
+v | f
+s | f
+d | f
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT count(v) FROM a
+----
+QUERY PLAN:text
+Aggregate
+  Output: count(v)
+  ->  Seq Scan on public.a
+        Output: id, v, s, d
+
+query
+SELECT * FROM a ORDER BY id
+----
+id:int4 | v:text | s:varchar | d:int4
+1 | x | q | 5
+2 | NULL | NULL | 7
+
+query
+SELECT id FROM a WHERE d = 5
+----
+id:int4
+1
+
+statement ok
+DROP TABLE a
+
+statement ok
+CREATE TABLE a (id int, v text, s varchar(5))
+
+statement ok
+INSERT INTO a VALUES (1, 'x', 'q')
+
+statement ok
+ALTER TABLE a ADD COLUMN d int DEFAULT 5
+
+statement ok
+ALTER TABLE a ADD COLUMN r float8 DEFAULT 0 * random()
+
+statement ok
+INSERT INTO a (id, d) VALUES (2, 7)
+
+query
+SELECT attname, atthasmissing FROM pg_attribute WHERE attrelid = 'a'::regclass AND attnum > 0 ORDER BY attnum
+----
+attname:name | atthasmissing:bool
+id | f
+v | f
+s | f
+d | f
+r | f
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT count(v) FROM a
+----
+QUERY PLAN:text
+Aggregate
+  Output: count(v)
+  ->  Seq Scan on public.a
+        Output: id, v, s, d, r
+
+query
+SELECT * FROM a ORDER BY id
+----
+id:int4 | v:text | s:varchar | d:int4 | r:float8
+1 | x | q | 5 | 0
+2 | NULL | NULL | 7 | 0
+
+query
+SELECT id FROM a WHERE d = 5
+----
+id:int4
+1
+
+statement ok
+DROP TABLE a
+
+statement ok
+CREATE TABLE a (id int, v text, s varchar(5))
+
+statement ok
+INSERT INTO a VALUES (1, 'x', 'q')
+
+statement ok
+ALTER TABLE a ADD COLUMN d int DEFAULT 5
+
+statement ok
+ALTER TABLE a ADD COLUMN g int GENERATED ALWAYS AS (id + 1) STORED
+
+statement ok
+INSERT INTO a (id, d) VALUES (2, 7)
+
+query
+SELECT attname, atthasmissing FROM pg_attribute WHERE attrelid = 'a'::regclass AND attnum > 0 ORDER BY attnum
+----
+attname:name | atthasmissing:bool
+id | f
+v | f
+s | f
+d | f
+g | f
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT count(v) FROM a
+----
+QUERY PLAN:text
+Aggregate
+  Output: count(v)
+  ->  Seq Scan on public.a
+        Output: id, v, s, d, g
+
+query
+SELECT * FROM a ORDER BY id
+----
+id:int4 | v:text | s:varchar | d:int4 | g:int4
+1 | x | q | 5 | 2
+2 | NULL | NULL | 7 | 3
+
+query
+SELECT id FROM a WHERE d = 5
+----
+id:int4
+1
+
+statement ok
+DROP TABLE a
+
+# The rewrite also stores a column that the same statement adds
+statement ok
+CREATE TABLE a (id int, v text, s varchar(5))
+
+statement ok
+INSERT INTO a VALUES (1, 'x', 'q')
+
+statement ok
+ALTER TABLE a ADD COLUMN d int DEFAULT 5
+
+statement ok
+ALTER TABLE a ALTER COLUMN id TYPE bigint, ADD COLUMN e int DEFAULT 6
+
+statement ok
+INSERT INTO a (id, d) VALUES (2, 7)
+
+query
+SELECT attname, atthasmissing FROM pg_attribute WHERE attrelid = 'a'::regclass AND attnum > 0 ORDER BY attnum
+----
+attname:name | atthasmissing:bool
+id | f
+v | f
+s | f
+d | f
+e | f
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT count(v) FROM a
+----
+QUERY PLAN:text
+Aggregate
+  Output: count(v)
+  ->  Seq Scan on public.a
+        Output: id, v, s, d, e
+
+query
+SELECT * FROM a ORDER BY id
+----
+id:int8 | v:text | s:varchar | d:int4 | e:int4
+1 | x | q | 5 | 6
+2 | NULL | NULL | 7 | 6
+
+query
+SELECT id FROM a WHERE d = 5
+----
+id:int8
+1
+
+statement ok
+DROP TABLE a
+
+statement ok
+CREATE TABLE a (id int, v text, s varchar(5))
+
+statement ok
+INSERT INTO a VALUES (1, 'x', 'q')
+
+statement ok
+ALTER TABLE a ADD COLUMN d int DEFAULT 5
+
+statement ok
+ALTER TABLE a ADD COLUMN e int DEFAULT 6, ADD COLUMN r float8 DEFAULT 0 * random()
+
+statement ok
+INSERT INTO a (id, d) VALUES (2, 7)
+
+query
+SELECT attname, atthasmissing FROM pg_attribute WHERE attrelid = 'a'::regclass AND attnum > 0 ORDER BY attnum
+----
+attname:name | atthasmissing:bool
+id | f
+v | f
+s | f
+d | f
+e | f
+r | f
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT count(v) FROM a
+----
+QUERY PLAN:text
+Aggregate
+  Output: count(v)
+  ->  Seq Scan on public.a
+        Output: id, v, s, d, e, r
+
+query
+SELECT * FROM a ORDER BY id
+----
+id:int4 | v:text | s:varchar | d:int4 | e:int4 | r:float8
+1 | x | q | 5 | 6 | 0
+2 | NULL | NULL | 7 | 6 | 0
+
+query
+SELECT id FROM a WHERE d = 5
+----
+id:int4
+1
+
+statement ok
+DROP TABLE a
+
+# A column added after the rewrite
+statement ok
+CREATE TABLE a (id int, v text, s varchar(5))
+
+statement ok
+INSERT INTO a VALUES (1, 'x', 'q')
+
+statement ok
+ALTER TABLE a ADD COLUMN d int DEFAULT 5
+
+statement ok
+VACUUM FULL a
+
+statement ok
+ALTER TABLE a ADD COLUMN e int DEFAULT 6
+
+statement ok
+INSERT INTO a (id, d) VALUES (2, 7)
+
+query
+SELECT attname, atthasmissing FROM pg_attribute WHERE attrelid = 'a'::regclass AND attnum > 0 ORDER BY attnum
+----
+attname:name | atthasmissing:bool
+id | f
+v | f
+s | f
+d | f
+e | t
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT count(v) FROM a
+----
+QUERY PLAN:text
+Aggregate
+  Output: count(v)
+  ->  Seq Scan on public.a
+        Output: v
+
+query
+SELECT * FROM a ORDER BY id
+----
+id:int4 | v:text | s:varchar | d:int4 | e:int4
+1 | x | q | 5 | 6
+2 | NULL | NULL | 7 | 6
+
+query
+SELECT id FROM a WHERE d = 5
+----
+id:int4
+1
+
+statement ok
+DROP TABLE a
+
+# Changes that do not
+statement ok
+CREATE TABLE a (id int, v text, s varchar(5))
+
+statement ok
+INSERT INTO a VALUES (1, 'x', 'q')
+
+statement ok
+ALTER TABLE a ADD COLUMN d int DEFAULT 5
+
+statement ok
+TRUNCATE a
+
+statement ok
+INSERT INTO a (id, d) VALUES (2, 7)
+
+query
+SELECT attname, atthasmissing FROM pg_attribute WHERE attrelid = 'a'::regclass AND attnum > 0 ORDER BY attnum
+----
+attname:name | atthasmissing:bool
+id | f
+v | f
+s | f
+d | t
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT count(v) FROM a
+----
+QUERY PLAN:text
+Aggregate
+  Output: count(v)
+  ->  Seq Scan on public.a
+        Output: v
+
+query
+SELECT * FROM a ORDER BY id
+----
+id:int4 | v:text | s:varchar | d:int4
+2 | NULL | NULL | 7
+
+query
+SELECT id FROM a WHERE d = 5
+----
+id:int4
+
+statement ok
+DROP TABLE a
+
+statement ok
+CREATE TABLE a (id int, v text, s varchar(5))
+
+statement ok
+INSERT INTO a VALUES (1, 'x', 'q')
+
+statement ok
+ALTER TABLE a ADD COLUMN d int DEFAULT 5
+
+statement ok
+VACUUM a
+
+statement ok
+INSERT INTO a (id, d) VALUES (2, 7)
+
+query
+SELECT attname, atthasmissing FROM pg_attribute WHERE attrelid = 'a'::regclass AND attnum > 0 ORDER BY attnum
+----
+attname:name | atthasmissing:bool
+id | f
+v | f
+s | f
+d | t
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT count(v) FROM a
+----
+QUERY PLAN:text
+Aggregate
+  Output: count(v)
+  ->  Seq Scan on public.a
+        Output: v
+
+query
+SELECT * FROM a ORDER BY id
+----
+id:int4 | v:text | s:varchar | d:int4
+1 | x | q | 5
+2 | NULL | NULL | 7
+
+query
+SELECT id FROM a WHERE d = 5
+----
+id:int4
+1
+
+statement ok
+DROP TABLE a
+
+statement ok
+CREATE TABLE a (id int, v text, s varchar(5))
+
+statement ok
+INSERT INTO a VALUES (1, 'x', 'q')
+
+statement ok
+ALTER TABLE a ADD COLUMN d int DEFAULT 5
+
+statement ok
+REINDEX TABLE a
+
+statement ok
+INSERT INTO a (id, d) VALUES (2, 7)
+
+query
+SELECT attname, atthasmissing FROM pg_attribute WHERE attrelid = 'a'::regclass AND attnum > 0 ORDER BY attnum
+----
+attname:name | atthasmissing:bool
+id | f
+v | f
+s | f
+d | t
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT count(v) FROM a
+----
+QUERY PLAN:text
+Aggregate
+  Output: count(v)
+  ->  Seq Scan on public.a
+        Output: v
+
+query
+SELECT * FROM a ORDER BY id
+----
+id:int4 | v:text | s:varchar | d:int4
+1 | x | q | 5
+2 | NULL | NULL | 7
+
+query
+SELECT id FROM a WHERE d = 5
+----
+id:int4
+1
+
+statement ok
+DROP TABLE a
+
+statement ok
+CREATE TABLE a (id int, v text, s varchar(5))
+
+statement ok
+INSERT INTO a VALUES (1, 'x', 'q')
+
+statement ok
+ALTER TABLE a ADD COLUMN d int DEFAULT 5
+
+statement ok
+ALTER TABLE a ALTER COLUMN d TYPE oid
+
+statement ok
+INSERT INTO a (id, d) VALUES (2, 7)
+
+query
+SELECT attname, atthasmissing FROM pg_attribute WHERE attrelid = 'a'::regclass AND attnum > 0 ORDER BY attnum
+----
+attname:name | atthasmissing:bool
+id | f
+v | f
+s | f
+d | t
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT count(v) FROM a
+----
+QUERY PLAN:text
+Aggregate
+  Output: count(v)
+  ->  Seq Scan on public.a
+        Output: v
+
+query
+SELECT * FROM a ORDER BY id
+----
+id:int4 | v:text | s:varchar | d:oid
+1 | x | q | 5
+2 | NULL | NULL | 7
+
+query
+SELECT id FROM a WHERE d = 5
+----
+id:int4
+1
+
+statement ok
+DROP TABLE a
+
+statement ok
+CREATE TABLE a (id int, v text, s varchar(5))
+
+statement ok
+INSERT INTO a VALUES (1, 'x', 'q')
+
+statement ok
+ALTER TABLE a ADD COLUMN d int DEFAULT 5
+
+statement ok
+ALTER TABLE a ALTER COLUMN s TYPE text
+
+statement ok
+INSERT INTO a (id, d) VALUES (2, 7)
+
+query
+SELECT attname, atthasmissing FROM pg_attribute WHERE attrelid = 'a'::regclass AND attnum > 0 ORDER BY attnum
+----
+attname:name | atthasmissing:bool
+id | f
+v | f
+s | f
+d | t
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT count(v) FROM a
+----
+QUERY PLAN:text
+Aggregate
+  Output: count(v)
+  ->  Seq Scan on public.a
+        Output: v
+
+query
+SELECT * FROM a ORDER BY id
+----
+id:int4 | v:text | s:text | d:int4
+1 | x | q | 5
+2 | NULL | NULL | 7
+
+query
+SELECT id FROM a WHERE d = 5
+----
+id:int4
+1
+
+statement ok
+DROP TABLE a
+
+statement ok
+CREATE TABLE a (id int, v text, s varchar(5))
+
+statement ok
+INSERT INTO a VALUES (1, 'x', 'q')
+
+statement ok
+ALTER TABLE a ADD COLUMN d int DEFAULT 5
+
+statement ok
+ALTER TABLE a SET LOGGED
+
+statement ok
+INSERT INTO a (id, d) VALUES (2, 7)
+
+query
+SELECT attname, atthasmissing FROM pg_attribute WHERE attrelid = 'a'::regclass AND attnum > 0 ORDER BY attnum
+----
+attname:name | atthasmissing:bool
+id | f
+v | f
+s | f
+d | t
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT count(v) FROM a
+----
+QUERY PLAN:text
+Aggregate
+  Output: count(v)
+  ->  Seq Scan on public.a
+        Output: v
+
+query
+SELECT * FROM a ORDER BY id
+----
+id:int4 | v:text | s:varchar | d:int4
+1 | x | q | 5
+2 | NULL | NULL | 7
+
+query
+SELECT id FROM a WHERE d = 5
+----
+id:int4
+1
+
+statement ok
+DROP TABLE a
+
+# The partitions of a partitioned table
+statement ok
+CREATE TABLE pa (id int PRIMARY KEY) PARTITION BY RANGE (id)
+
+statement ok
+CREATE TABLE pa1 PARTITION OF pa FOR VALUES FROM (0) TO (10)
+
+statement ok
+CREATE TABLE pa2 PARTITION OF pa FOR VALUES FROM (10) TO (20)
+
+statement ok
+INSERT INTO pa VALUES (1), (11)
+
+statement ok
+ALTER TABLE pa ADD COLUMN d int DEFAULT 5
+
+statement ok
+VACUUM FULL pa1
+
+query
+SELECT attrelid::regclass::text, attname, atthasmissing FROM pg_attribute WHERE attrelid::regclass::text LIKE 'pa%' AND attname IN ('d', 'e') ORDER BY 1, 2
+----
+attrelid:text | attname:name | atthasmissing:bool
+pa | d | f
+pa1 | d | f
+pa2 | d | t
+
+statement ok
+VACUUM FULL pa
+
+query
+SELECT attrelid::regclass::text, attname, atthasmissing FROM pg_attribute WHERE attrelid::regclass::text LIKE 'pa%' AND attname IN ('d', 'e') ORDER BY 1, 2
+----
+attrelid:text | attname:name | atthasmissing:bool
+pa | d | f
+pa1 | d | f
+pa2 | d | f
+
+statement ok
+ALTER TABLE pa ADD COLUMN e int DEFAULT 6
+
+query
+SELECT attrelid::regclass::text, attname, atthasmissing FROM pg_attribute WHERE attrelid::regclass::text LIKE 'pa%' AND attname IN ('d', 'e') ORDER BY 1, 2
+----
+attrelid:text | attname:name | atthasmissing:bool
+pa | d | f
+pa | e | f
+pa1 | d | f
+pa1 | e | t
+pa2 | d | f
+pa2 | e | t
+
+statement ok
+CLUSTER pa USING pa_pkey
+
+query
+SELECT attrelid::regclass::text, attname, atthasmissing FROM pg_attribute WHERE attrelid::regclass::text LIKE 'pa%' AND attname IN ('d', 'e') ORDER BY 1, 2
+----
+attrelid:text | attname:name | atthasmissing:bool
+pa | d | f
+pa | e | f
+pa1 | d | f
+pa1 | e | f
+pa2 | d | f
+pa2 | e | f
+
+query
+SELECT * FROM pa ORDER BY id
+----
+id:int4 | d:int4 | e:int4
+1 | 5 | 6
+11 | 5 | 6
+
+statement ok
+DROP TABLE pa
+
+# A rewrite that is rolled back
+statement ok
+CREATE TABLE b (id int PRIMARY KEY)
+
+statement ok
+INSERT INTO b VALUES (1)
+
+statement ok
+ALTER TABLE b ADD COLUMN d int DEFAULT 5
+
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT s
+
+statement ok
+CLUSTER b USING b_pkey
+
+query
+SELECT atthasmissing, (SELECT count(*) FROM b WHERE d = 5) FROM pg_attribute WHERE attrelid = 'b'::regclass AND attname = 'd'
+----
+atthasmissing:bool | count:int8
+f | 1
+
+statement ok
+ROLLBACK TO s
+
+query
+SELECT atthasmissing, (SELECT count(*) FROM b WHERE d = 5) FROM pg_attribute WHERE attrelid = 'b'::regclass AND attname = 'd'
+----
+atthasmissing:bool | count:int8
+t | 1
+
+statement ok
+ALTER TABLE b SET UNLOGGED
+
+query
+SELECT atthasmissing, (SELECT count(*) FROM b WHERE d = 5) FROM pg_attribute WHERE attrelid = 'b'::regclass AND attname = 'd'
+----
+atthasmissing:bool | count:int8
+f | 1
+
+statement ok
+ROLLBACK
+
+query
+SELECT atthasmissing, (SELECT count(*) FROM b WHERE d = 5) FROM pg_attribute WHERE attrelid = 'b'::regclass AND attname = 'd'
+----
+atthasmissing:bool | count:int8
+t | 1
+
+statement ok
+DROP TABLE b

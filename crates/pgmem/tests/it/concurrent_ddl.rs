@@ -6,7 +6,7 @@
 //! regression fails the test instead of hanging it.
 
 use crate::row_lock_waits::spawn_simple as spawn;
-use crate::support::{TestDb, expect_code, setup};
+use crate::support::{TestDb, expect_code, setup, text_value};
 use postgres::Client;
 use std::time::Duration;
 
@@ -4630,4 +4630,41 @@ fn a_function_renamed_to_an_overload_leaves_stored_calls_alone_next_to_other_ddl
         assert_eq!(calls(&mut b), pairs(&[("other", "g(bigint)"), ("t", "g(bigint)")]), "{alter}");
         b.batch_execute("INSERT INTO t VALUES (1); INSERT INTO other VALUES (1)").expect(alter);
     }
+}
+
+/// Whether column `d` of `t` has a missing value, and its default.
+const MISSING: &str = "SELECT concat_ws(' ', atthasmissing, pg_get_expr(adbin, adrelid)) FROM pg_attribute
+    JOIN pg_attrdef ON adrelid = attrelid AND adnum = attnum WHERE attrelid = 't'::regclass AND attname = 'd'";
+
+/// #900: a copied table has no missing values, but the rows of an older snapshot still read them.
+#[test]
+fn an_older_snapshot_reads_a_column_added_before_the_table_was_copied() {
+    for copy in ["VACUUM FULL t", "CLUSTER t USING t_pkey"] {
+        let (db, mut a) = setup();
+        let mut b = db.connect();
+        a.batch_execute("CREATE TABLE t (id int PRIMARY KEY); INSERT INTO t VALUES (1)").expect("setup");
+        b.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1 FROM pg_class").expect("snapshot");
+        a.batch_execute("ALTER TABLE t ADD COLUMN d int DEFAULT 5").expect("add");
+        a.batch_execute(copy).expect(copy);
+        assert_eq!(text_value(&mut a, MISSING).as_deref(), Some("f 5"), "{copy}");
+        for c in [&mut a, &mut b] {
+            assert_eq!(text_value(c, "SELECT d FROM t").as_deref(), Some("5"), "{copy}");
+            assert_eq!(text_value(c, "SELECT id FROM t WHERE d = 5").as_deref(), Some("1"), "{copy}");
+        }
+        b.batch_execute("COMMIT").expect("COMMIT");
+    }
+}
+
+/// #900: VACUUM FULL changes the definition of a table with missing values, so it waits for who else does.
+#[test]
+fn vacuum_full_waits_for_a_change_of_the_definition() {
+    let (db, mut a) = setup();
+    a.batch_execute("CREATE TABLE t (id int); INSERT INTO t VALUES (1); ALTER TABLE t ADD COLUMN d int DEFAULT 5").expect("setup");
+    a.batch_execute("BEGIN; ALTER TABLE t ALTER d SET DEFAULT 6").expect("holder");
+    let waiter = spawn(db.connect(), "VACUUM FULL t");
+    waiter.assert_waiting(&db);
+    a.batch_execute("COMMIT").expect("COMMIT");
+    assert_eq!(waiter.outcome(), Ok(vec![]));
+    assert_eq!(text_value(&mut a, MISSING).as_deref(), Some("f 6"));
+    assert_eq!(text_value(&mut a, "SELECT d FROM t").as_deref(), Some("5"));
 }

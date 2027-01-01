@@ -159,7 +159,7 @@ fn add_parent_column(
         if col.identity.take().is_some() {
             col.default = None;
         }
-        col.missing = Value::Null;
+        col.forget_missing();
         col.stattarget = None;
         col.not_null = inheritable_nn;
         col.not_null_no_inherit = false;

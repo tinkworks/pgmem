@@ -918,7 +918,7 @@ pub(crate) fn create_partition(
             .live_columns()
             .map(|(_, c)| {
                 let mut c = c.clone();
-                c.missing = Value::Null;
+                c.forget_missing();
                 c.ndims = 0;
                 if c.not_null {
                     c.not_null_name =

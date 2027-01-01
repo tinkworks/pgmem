@@ -67,6 +67,11 @@ impl RowChecks {
         self.table(table).rewritten = true;
     }
 
+    /// The tables that PostgreSQL rewrites.
+    pub(crate) fn rewritten_tables(&self) -> impl Iterator<Item = Oid> {
+        self.0.iter().filter(|t| t.rewritten).map(|t| t.table)
+    }
+
     pub(crate) fn unfilled(&mut self, table: Oid, slot: usize) {
         self.table(table).unfilled.insert(slot);
     }
