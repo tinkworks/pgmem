@@ -353,6 +353,8 @@ Each gap was run against `main` on 2026-12-27, except the list of ICU locales. I
 - **EXPLAIN** shows the plan of a statement on one table, with its partitions pruned (also by `now()` and the like) and the
   `ORDER BY`, `LIMIT`, row locks and ungrouped aggregates above it, where it does not depend on costs, and a
   single `Result` node otherwise: pgmem has no planner (*no issue yet*).
+  `ANALYZE` adds the rows of each node, but for sorts, `WITH TIES`, `SKIP LOCKED`, and changes to tables with
+  triggers, rules or foreign keys.
 
 Smaller differences are in the [open issues](https://github.com/tinkworks/pgmem/issues).
 
