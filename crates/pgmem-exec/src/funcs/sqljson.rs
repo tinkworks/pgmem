@@ -184,7 +184,7 @@ impl Target {
             (_, false) => match (self.ty.base(), json) {
                 (Type::Jsonb, _) => return Ok(Value::Jsonb(Jsonb::from_value(json.clone())?)),
                 (base @ Type::Array(_), J::Array(_)) | (base @ Type::Composite(_), J::Object(_)) => {
-                    return super::json::json_to_field(json, &base, self.base_typmod());
+                    return super::json::json_to_field(json, &base, self.base_typmod(), None, None);
                 }
                 (Type::Array(_), _) => return Err(SqlError::new(code::INVALID_TEXT_REPRESENTATION, "expected JSON array")),
                 (Type::Composite(_), _) => {
@@ -225,13 +225,14 @@ impl Target {
 
     /// The constraint that `v` violates, of the type's domain or of one inside it ([`violation`]).
     fn violation(&self, v: &Value, ctx: &EvalCtx) -> SqlResult<Option<SqlError>> {
-        if has_checked_domain(ctx.txn.catalog(), &self.ty) { violation(&self.ty, v, ctx) } else { Ok(None) }
+        checked_violation(&self.ty, v, ctx)
     }
 
     /// The result `v` of a call: what does not fit the type goes to ON ERROR.
     fn finish(&self, v: SqlResult<Value>, on_error: &Behavior, ctx: &EvalCtx) -> SqlResult<Value> {
         let v = match v {
             Ok(v) => v,
+            Err(e) if super::json::is_uncaught(&e) => return Err(e),
             Err(e) => return on_error.apply(self, e, ctx),
         };
         match self.violation(&v, ctx)? {
@@ -251,6 +252,25 @@ fn has_checked_domain(catalog: &Catalog, ty: &Type) -> bool {
     }
 }
 
+/// [`violation`], for a type that may hold no domain with constraints.
+pub(super) fn checked_violation(ty: &Type, v: &Value, ctx: &EvalCtx) -> SqlResult<Option<SqlError>> {
+    if has_checked_domain(ctx.txn.catalog(), ty) { violation(ty, v, ctx) } else { Ok(None) }
+}
+
+/// The constraint of the domain `ty`, or of a domain it is over, that `v` violates; the parts of `v` are not checked.
+pub(super) fn domain_violation(ty: &Type, v: &Value, ctx: &EvalCtx) -> SqlResult<Option<SqlError>> {
+    let catalog = ctx.txn.catalog();
+    if !domain_has_constraints(catalog, ty) {
+        return Ok(None);
+    }
+    let checked = coerce_assignment(&Binder::new(catalog, &[]), Expr::Const(v.clone()), &ty.base(), ty, -1, "")?;
+    match crate::eval::eval(&checked, &[], ctx) {
+        Ok(_) => Ok(None),
+        Err(e) if matches!(e.code, code::CHECK_VIOLATION | code::NOT_NULL_VIOLATION) => Ok(Some(e)),
+        Err(e) => Err(e),
+    }
+}
+
 /// The first constraint of a domain in `ty` that the value `v` violates, the parts of a value before the value, as
 /// `populate_domain` and `domain_in` find it. An error a CHECK expression itself raises is `Err`: ON ERROR does not
 /// catch it.
@@ -259,19 +279,10 @@ fn violation(ty: &Type, v: &Value, ctx: &EvalCtx) -> SqlResult<Option<SqlError>>
     match (ty, v) {
         (_, Value::ArrayElement(v)) => violation(ty, v, ctx),
         (Type::Domain(_), _) => {
-            let base = ty.base();
-            if let Some(e) = violation(&base, v, ctx)? {
+            if let Some(e) = violation(&ty.base(), v, ctx)? {
                 return Ok(Some(e));
             }
-            if !domain_has_constraints(catalog, ty) {
-                return Ok(None);
-            }
-            let checked = coerce_assignment(&Binder::new(catalog, &[]), Expr::Const(v.clone()), &base, ty, -1, "")?;
-            match crate::eval::eval(&checked, &[], ctx) {
-                Ok(_) => Ok(None),
-                Err(e) if matches!(e.code, code::CHECK_VIOLATION | code::NOT_NULL_VIOLATION) => Ok(Some(e)),
-                Err(e) => Err(e),
-            }
+            domain_violation(ty, v, ctx)
         }
         (Type::Array(elem), Value::Array(items) | Value::BoundedArray(_, items)) if has_checked_domain(catalog, elem) => {
             // Inner dimensions are nested arrays of the same type.
@@ -316,7 +327,8 @@ impl Behavior<'_> {
                 let Some(DefaultExpr { expr, row }) = self.default else { return Err(SqlError::internal("DEFAULT without an expression")) };
                 let v = match crate::eval::eval(expr, row, ctx)?.unbounded() {
                     Value::Jsonb(j) if is_json_default(expr) => {
-                        target.populate(j.as_value(), self.omit_quotes).map_err(|e| self.unfit("DEFAULT", e))?
+                        let fit = |e| if super::json::is_uncaught(&e) { e } else { self.unfit("DEFAULT", e) };
+                        target.populate(j.as_value(), self.omit_quotes).map_err(fit)?
                     }
                     v => v,
                 };

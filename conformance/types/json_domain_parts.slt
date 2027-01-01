@@ -1,0 +1,443 @@
+# JSON read into an array or a composite type, as `populate_record_field` does: a part of a domain is read as the
+# domain's base type, and then checked; an array of arrays has as many dimensions.
+
+statement ok
+CREATE DOMAIN jf_d AS jsonb
+
+statement ok
+CREATE DOMAIN jf_dj AS json
+
+statement ok
+CREATE DOMAIN jf_da AS int[]
+
+statement ok
+CREATE DOMAIN jf_dd AS jf_da CHECK (cardinality(VALUE) < 3)
+
+statement ok
+CREATE DOMAIN jf_dv AS varchar(2)[]
+
+statement ok
+CREATE DOMAIN jf_pos AS int CHECK (VALUE > 0)
+
+statement ok
+CREATE DOMAIN jf_nn AS int NOT NULL
+
+statement ok
+CREATE DOMAIN jf_dobj AS jsonb CHECK (jsonb_typeof(VALUE) = 'object')
+
+statement ok
+CREATE TYPE jf_p AS (a int, b text)
+
+statement ok
+CREATE DOMAIN jf_dp AS jf_p CHECK ((VALUE).a > 0)
+
+statement ok
+CREATE TYPE jf_c AS (x jf_d)
+
+statement ok
+CREATE TYPE jf_cj AS (x jf_dj)
+
+statement ok
+CREATE TYPE jf_ca AS (x jf_da, y jf_dd, z jf_dv)
+
+statement ok
+CREATE TYPE jf_cp AS (x jf_dp)
+
+statement ok
+CREATE TYPE jf_cpos AS (x jf_pos)
+
+statement ok
+CREATE TYPE jf_cn AS (x jf_nn, y int)
+
+statement ok
+CREATE TYPE jf_co AS (x jf_dobj)
+
+statement ok
+CREATE TYPE jf_cc AS (q jf_cpos)
+
+statement ok
+CREATE TYPE jf_carr AS (x int[], y jf_p)
+
+statement ok
+CREATE TYPE jf_s AS (x text, y varchar(3), z int)
+
+query
+SELECT JSON_QUERY('{"x": {"k": 1}}', '$' RETURNING jf_c)
+----
+json_query:jf_c
+("{""k"": 1}")
+
+query
+SELECT JSON_QUERY('{"x": "t"}', '$' RETURNING jf_c)
+----
+json_query:jf_c
+("""t""")
+
+query
+SELECT JSON_QUERY('{"x": [1,"a"]}', '$' RETURNING jf_c), JSON_QUERY('{"x": null}', '$' RETURNING jf_c)
+----
+json_query:jf_c | json_query:jf_c
+("[1, ""a""]") | ()
+
+query
+SELECT JSON_QUERY('[{"k": 1}, "t", null]', '$' RETURNING jf_d[])
+----
+json_query:_jf_d
+{"{\"k\": 1}","\"t\"",NULL}
+
+query
+SELECT JSON_QUERY('{"x": [1,2], "y": [3], "z": ["ab"]}', '$' RETURNING jf_ca)
+----
+json_query:jf_ca
+("{1,2}",{3},{ab})
+
+statement error 23514 value for domain jf_dd violates check constraint "jf_dd_check"
+SELECT JSON_QUERY('{"y": [3,4,5]}', '$' RETURNING jf_ca ERROR ON ERROR)
+
+statement error 22001 value too long for type character varying(2)
+SELECT JSON_QUERY('{"z": ["abc"]}', '$' RETURNING jf_ca ERROR ON ERROR)
+
+query
+SELECT JSON_QUERY('{"x": {"a": 1, "b": "z"}}', '$' RETURNING jf_cp)
+----
+json_query:jf_cp
+("(1,z)")
+
+statement error 23514 value for domain jf_dp violates check constraint "jf_dp_check"
+SELECT JSON_QUERY('{"x": {"a": -1, "b": "z"}}', '$' RETURNING jf_cp ERROR ON ERROR)
+
+query
+SELECT * FROM JSON_TABLE('[{"c": {"x": {"k": 1}}}]', '$[*]' COLUMNS (c jf_c))
+----
+c:jf_c
+("{""k"": 1}")
+
+query
+SELECT * FROM jsonb_populate_record(NULL::jf_c, '{"x": "t"}')
+----
+x:jsonb
+"t"
+
+query
+SELECT * FROM json_populate_record(NULL::jf_cj, '{"x": "t"}')
+----
+x:json
+"t"
+
+query
+SELECT * FROM jsonb_populate_record(NULL::jf_ca, '{"x": [1,2], "y": [3], "z": ["ab"]}')
+----
+x:_int4 | y:_int4 | z:_varchar
+{1,2} | {3} | {ab}
+
+statement error 23514 value for domain jf_dd violates check constraint "jf_dd_check"
+SELECT * FROM jsonb_populate_record(NULL::jf_ca, '{"y": [1,2,3]}')
+
+query
+SELECT * FROM jsonb_populate_record(NULL::jf_ca, '{"x": "{1,2}"}')
+----
+x:_int4 | y:_int4 | z:_varchar
+{1,2} | NULL | NULL
+
+query
+SELECT * FROM jsonb_populate_record(NULL::jf_cp, '{"x": {"a": 1, "b": "z"}}')
+----
+x:jf_p
+(1,z)
+
+statement error 23514 value for domain jf_dp violates check constraint "jf_dp_check"
+SELECT * FROM jsonb_populate_record(NULL::jf_cp, '{"x": {"a": -1, "b": "z"}}')
+
+query
+SELECT * FROM jsonb_populate_record(NULL::jf_cp, '{"x": "(1,z)"}')
+----
+x:jf_p
+(1,z)
+
+statement error 23514 value for domain jf_pos violates check constraint "jf_pos_check"
+SELECT * FROM jsonb_populate_record(NULL::jf_cpos, '{"x": -1}')
+
+statement error 23514 value for domain jf_pos violates check constraint "jf_pos_check"
+SELECT * FROM jsonb_populate_record(NULL::jf_cpos, '{"x": "-1"}')
+
+statement error 23514 value for domain jf_pos violates check constraint "jf_pos_check"
+SELECT * FROM jsonb_populate_record(NULL::jf_cc, '{"q": {"x": -1}}')
+
+statement error 23502 domain jf_nn does not allow null values
+SELECT * FROM jsonb_populate_record(NULL::jf_cn, '{"x": null}')
+
+statement error 23502 domain jf_nn does not allow null values
+SELECT * FROM jsonb_populate_record(NULL::jf_cn, '{"y": 1}')
+
+statement error 23502 domain jf_nn does not allow null values
+SELECT * FROM jsonb_populate_record(NULL::jf_cn, '{}')
+
+query
+SELECT * FROM jsonb_populate_record(NULL::jf_cn, NULL)
+----
+x:int4 | y:int4
+NULL | NULL
+
+query
+SELECT * FROM jsonb_populate_record(ROW(1,2)::jf_cn, '{"y": 5}')
+----
+x:int4 | y:int4
+1 | 5
+
+query
+SELECT * FROM jsonb_populate_record(NULL::jf_co, '{"x": {"k": 1}}')
+----
+x:jsonb
+{"k": 1}
+
+statement error 23514 value for domain jf_dobj violates check constraint "jf_dobj_check"
+SELECT * FROM jsonb_populate_record(NULL::jf_co, '{"x": 1}')
+
+query
+SELECT * FROM jsonb_to_record('{"x": {"k": 1}, "y": [1,2], "z": {"a": 2}}') AS t(x jf_d, y jf_da, z jf_dp)
+----
+x:jsonb | y:_int4 | z:jf_p
+{"k": 1} | {1,2} | (2,)
+
+statement error 23514 value for domain jf_pos violates check constraint "jf_pos_check"
+SELECT * FROM jsonb_to_record('{"x": -1}') AS t(x jf_pos)
+
+statement error 23502 domain jf_nn does not allow null values
+SELECT * FROM jsonb_to_record('{}') AS t(x jf_nn)
+
+query
+SELECT * FROM json_to_recordset('[{"x": "t", "y": [1,2]}, {"x": [1]}]') AS t(x jf_d, y jf_dd)
+----
+x:jsonb | y:_int4
+"t" | {1,2}
+[1] | NULL
+
+statement error 23514 value for domain jf_pos violates check constraint "jf_pos_check"
+SELECT * FROM json_to_recordset('[{"x": [1,-2]}]') AS t(x jf_pos[])
+
+query
+SELECT * FROM jsonb_populate_recordset(NULL::jf_c, '[{"x": "t"}, {"x": {"k": 1}}]')
+----
+x:jsonb
+"t"
+{"k": 1}
+
+query
+SELECT JSON_QUERY('[[1,2],[3,4]]', '$' RETURNING int[])
+----
+json_query:_int4
+{{1,2},{3,4}}
+
+statement error 22P02 malformed JSON array
+SELECT JSON_QUERY('[[1,2],[3]]', '$' RETURNING int[] ERROR ON ERROR)
+
+statement error 22P02 expected JSON array
+SELECT JSON_QUERY('[[1,2],3]', '$' RETURNING int[] ERROR ON ERROR)
+
+statement error 22P02 invalid input syntax for type integer: "[2]"
+SELECT JSON_QUERY('[1,[2]]', '$' RETURNING int[] ERROR ON ERROR)
+
+query
+SELECT JSON_QUERY('[[],[]]', '$' RETURNING int[] ERROR ON ERROR)
+----
+json_query:_int4
+{}
+
+statement error 22P02 malformed JSON array
+SELECT JSON_QUERY('[[],[1]]', '$' RETURNING int[] ERROR ON ERROR)
+
+statement error 22P02 malformed JSON array
+SELECT JSON_QUERY('[[1],[]]', '$' RETURNING int[] ERROR ON ERROR)
+
+statement error 22P02 expected JSON array
+SELECT JSON_QUERY('[[1],null]', '$' RETURNING int[] ERROR ON ERROR)
+
+statement error 22P02 invalid input syntax for type integer: "[1]"
+SELECT JSON_QUERY('[null,[1]]', '$' RETURNING int[] ERROR ON ERROR)
+
+statement error 22P02 expected JSON array
+SELECT JSON_QUERY('[[1],{"a":1}]', '$' RETURNING int[] ERROR ON ERROR)
+
+statement error 22P02 invalid input syntax for type integer: "{"a": 1}"
+SELECT JSON_QUERY('[{"a":1},[1]]', '$' RETURNING int[] ERROR ON ERROR)
+
+query
+SELECT JSON_QUERY('[[[1,2]],[[3,null]]]', '$' RETURNING int[] ERROR ON ERROR)
+----
+json_query:_int4
+{{{1,2}},{{3,NULL}}}
+
+statement error 54000 number of array dimensions (7) exceeds the maximum allowed (6)
+SELECT JSON_QUERY('[[[[[[[1]]]]]]]', '$' RETURNING int[] ERROR ON ERROR)
+
+query
+SELECT JSON_QUERY('[[1,2],[3,4]]', '$' RETURNING jsonb[] ERROR ON ERROR)
+----
+json_query:_jsonb
+{{1,2},{3,4}}
+
+statement error 22P02 expected JSON array
+SELECT JSON_QUERY('[[1,2],[3,4]]', '$' RETURNING jf_da[] ERROR ON ERROR)
+
+statement error 22P02 expected JSON array
+SELECT JSON_QUERY('[[[1,2]],[[3,4]]]', '$' RETURNING jf_da[] ERROR ON ERROR)
+
+query
+SELECT JSON_QUERY('[["a","b"],["c","dd"]]', '$' RETURNING text[] ERROR ON ERROR)
+----
+json_query:_text
+{{a,b},{c,dd}}
+
+query
+SELECT JSON_QUERY('[[{"a":1}],[{"a":2}]]', '$' RETURNING jf_p[] ERROR ON ERROR)
+----
+json_query:_jf_p
+{{"(1,)"},{"(2,)"}}
+
+query
+SELECT JSON_QUERY('[]', '$' RETURNING int[] ERROR ON ERROR)
+----
+json_query:_int4
+{}
+
+query
+SELECT array_dims(JSON_QUERY('[[1,2],[3,4]]', '$' RETURNING int[]))
+----
+array_dims:text
+[1:2][1:2]
+
+query
+SELECT * FROM json_populate_record(NULL::jf_carr, '{"x": [[1,2],[3,4]]}')
+----
+x:_int4 | y:jf_p
+{{1,2},{3,4}} | NULL
+
+statement error 22P02 malformed JSON array
+SELECT * FROM json_populate_record(NULL::jf_carr, '{"x": [[1,2],[3]]}')
+
+statement error 22P02 expected JSON array
+SELECT * FROM json_populate_record(NULL::jf_carr, '{"x": [[1,2],3]}')
+
+statement error 22P02 invalid input syntax for type integer: "[2]"
+SELECT * FROM json_populate_record(NULL::jf_carr, '{"x": [1,[2]]}')
+
+statement error 22P02 expected JSON array
+SELECT * FROM json_populate_record(NULL::jf_carr, '{"x": [[1],{"a":1}]}')
+
+statement error 22P02 expected JSON array
+SELECT * FROM json_populate_record(NULL::jf_carr, '{"x": [[[1]],[2]]}')
+
+statement error 22P02 malformed JSON array
+SELECT * FROM json_populate_record(NULL::jf_carr, '{"x": [[],[1]]}')
+
+statement error 22P02 expected JSON array
+SELECT * FROM json_populate_record(NULL::jf_carr, '{"x": 1}')
+
+statement error 22P02 malformed array literal: "a"
+SELECT * FROM json_populate_record(NULL::jf_carr, '{"x": "a"}')
+
+statement error 22P02 expected JSON array
+SELECT * FROM json_populate_record(NULL::jf_carr, '{"x": {"a":1}}')
+
+query
+SELECT * FROM json_populate_record(NULL::jf_carr, '{"x": "{1,2}"}')
+----
+x:_int4 | y:jf_p
+{1,2} | NULL
+
+statement error 22023 cannot call populate_composite on an array
+SELECT * FROM json_populate_record(NULL::jf_carr, '{"y": [1]}')
+
+statement error 22023 cannot call populate_composite on a scalar
+SELECT * FROM json_populate_record(NULL::jf_carr, '{"y": 1}')
+
+query
+SELECT * FROM json_populate_record(NULL::jf_carr, '{"y": "(1,x)"}')
+----
+x:_int4 | y:jf_p
+NULL | (1,x)
+
+statement error 22001 value too long for type character varying(3)
+SELECT * FROM jsonb_populate_record(NULL::jf_s, '{"y": [1,2]}')
+
+statement error 22P02 invalid input syntax for type integer: "[1, 2]"
+SELECT * FROM jsonb_populate_record(NULL::jf_s, '{"z": [1,2]}')
+
+statement error 22P02 invalid input syntax for type integer: "{"a": 1}"
+SELECT * FROM jsonb_populate_record(NULL::jf_s, '{"z": {"a": 1}}')
+
+statement error 22P02 invalid input syntax for type integer: "[1]"
+SELECT JSON_QUERY('{"z": [1]}', '$' RETURNING jf_s ERROR ON ERROR)
+
+statement error 22P02 invalid input syntax for type integer: "{"a": 1}"
+SELECT * FROM json_to_record('{"x": {"a": 1}}') AS t(x jf_pos)
+
+statement error 22P02 expected JSON array
+SELECT JSON_QUERY('{"x":1}', '$' RETURNING jf_ca ERROR ON ERROR)
+
+statement error 54000 number of array dimensions (7) exceeds the maximum allowed (6)
+SELECT JSON_QUERY('[[[[[[[1]]]]]]]', '$' RETURNING int[])
+
+statement error 22P02 invalid input syntax for type integer: "a"
+SELECT JSON_QUERY('[[[[[[["a"]]]]]]]', '$' RETURNING int[] ERROR ON ERROR)
+
+statement error 54000 number of array dimensions (7) exceeds the maximum allowed (6)
+SELECT JSON_QUERY('[[[[[[[]]]]]]]', '$' RETURNING int[] ERROR ON ERROR)
+
+query
+SELECT JSON_QUERY('{"y": 1}', '$' RETURNING jf_carr), JSON_QUERY('{"y": [1]}', '$' RETURNING jf_carr), JSON_QUERY('{"x": 1}', '$' RETURNING jf_carr), JSON_QUERY('[[1],2]', '$' RETURNING int[]), JSON_QUERY('[[1],[2,3]]', '$' RETURNING int[])
+----
+json_query:jf_carr | json_query:jf_carr | json_query:jf_carr | json_query:_int4 | json_query:_int4
+NULL | NULL | NULL | NULL | NULL
+
+statement error 23502 domain jf_nn does not allow null values
+SELECT JSON_QUERY('{"y": -1, "x": null}', '$' RETURNING jf_cn ERROR ON ERROR)
+
+statement error 23514 value for domain jf_pos violates check constraint "jf_pos_check"
+SELECT JSON_QUERY('{"q": {"x": -1}}', '$' RETURNING jf_cc), JSON_QUERY('{"q": {"x": -1}}', '$' RETURNING jf_cc ERROR ON ERROR)
+
+statement error 22P02 invalid input syntax for type integer: "a"
+SELECT * FROM json_populate_record(NULL::jf_carr, '{"x": [[["a"]],[2]]}')
+
+statement error 23514 value for domain jf_pos violates check constraint "jf_pos_check"
+SELECT * FROM jsonb_to_record('{"x": "{1,-2}"}') AS t(x jf_pos[])
+
+statement error 23514 value for domain jf_pos violates check constraint "jf_pos_check"
+SELECT * FROM jsonb_to_record('{"x": "(-1)"}') AS t(x jf_cpos)
+
+statement error 23514 value for domain jf_pos violates check constraint "jf_pos_check"
+SELECT * FROM jsonb_to_record('{"x": -1, "y": "a"}') AS t(x jf_pos, y int)
+
+statement error 22P02 invalid input syntax for type integer: "a"
+SELECT * FROM jsonb_to_record('{"q": {"x": -1, "y": "a"}}') AS t(q jf_cn)
+
+statement error 23502 domain jf_nn does not allow null values
+SELECT * FROM jsonb_to_record('{"q": {"y": "a"}}') AS t(q jf_cn)
+
+statement error 23514 value for domain jf_pos violates check constraint "jf_pos_check"
+SELECT * FROM jsonb_to_record('{"q": [[1],[-1,2]]}') AS t(q jf_pos[])
+
+statement error 23502 domain jf_nn does not allow null values
+SELECT * FROM jsonb_populate_recordset(NULL::jf_cn, '[{"x": 1}, {"y": 2}]')
+
+query
+SELECT * FROM jsonb_populate_recordset(ROW(4,5)::jf_cn, '[{"x": 1}, {"y": 2}]')
+----
+x:int4 | y:int4
+1 | 5
+4 | 2
+
+query
+SELECT * FROM jsonb_to_record(NULL) AS t(x jf_nn)
+----
+x:int4
+NULL
+
+statement error 23502 domain jf_nn does not allow null values
+SELECT * FROM jsonb_populate_record(ROW(1,2)::jf_cn, '{"x": null}')
+
+query
+SELECT * FROM jsonb_to_record('{"x": "k"}') AS t(x jf_d, y jf_dj)
+----
+x:jsonb | y:json
+"k" | NULL

@@ -152,6 +152,32 @@ fn json_records() {
     );
 }
 
+/// The corpus records neither an error's detail nor its hint.
+#[test]
+fn json_that_fills_no_array_says_where() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE DOMAIN ints AS int[]; CREATE TYPE holder AS (x int[], y ints)").expect("types");
+    let dimensions = Some("Multidimensional arrays must have sub-arrays with matching dimensions.");
+    for (doc, detail, hint) in [
+        (r#"{"x": 1}"#, None, Some(r#"See the value of key "x"."#)),
+        (r#"{"y": {"a": 1}}"#, None, Some(r#"See the value of key "y"."#)),
+        (r#"{"x": [[1, 2], 3]}"#, None, Some(r#"See the array element [1] of key "x"."#)),
+        (r#"{"y": [[[1]], [2]]}"#, None, Some(r#"See the array element [1][0] of key "y"."#)),
+        (r#"{"x": [[1, 2], [3]]}"#, dimensions, None),
+    ] {
+        for call in [
+            format!("SELECT * FROM jsonb_populate_record(NULL::holder, '{doc}')"),
+            format!("SELECT JSON_QUERY('{doc}', '$' RETURNING holder ERROR ON ERROR)"),
+        ] {
+            let e = c.simple_query(&call).expect_err(&call);
+            let e = e.as_db_error().expect(&call);
+            assert_eq!((e.code().code(), e.detail(), e.hint()), ("22P02", detail, hint), "{call}");
+        }
+    }
+    let e = c.simple_query("SELECT JSON_QUERY('[[1], 2]', '$' RETURNING int[] ERROR ON ERROR)").expect_err("not an array");
+    assert_eq!(e.as_db_error().and_then(|e| e.hint()), Some("See the array element [1]."));
+}
+
 /// The corpus does not record an error's detail.
 #[test]
 fn a_jsonb_default_that_does_not_fit_says_why() {
