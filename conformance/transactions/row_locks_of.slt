@@ -155,6 +155,409 @@ la | SHARE | 3
 statement ok
 COMMIT
 
+statement ok
+CREATE VIEW lo AS SELECT * FROM la ORDER BY id
+
+statement ok
+CREATE VIEW loo AS SELECT * FROM lo
+
+statement ok
+CREATE VIEW lox AS SELECT * FROM lo ORDER BY x
+
+# A condition on a column that a volatile function computes stays above the locks: every row is locked
+statement ok
+BEGIN
+
+query
+SELECT * FROM (SELECT id, pg_try_advisory_xact_lock(id) AND id = 2 AS got FROM la FOR UPDATE SKIP LOCKED) s WHERE got
+----
+id:int4 | got:bool
+2 | t
+
+connection b
+query
+SELECT string_agg(id::text, ',' ORDER BY id) AS free FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x
+----
+free:text
+NULL
+
+statement ok
+COMMIT
+
+# The same with the clause outside
+statement ok
+BEGIN
+
+query
+SELECT * FROM (SELECT id, pg_try_advisory_xact_lock(id) AND id = 2 AS got FROM la) s WHERE got FOR UPDATE SKIP LOCKED
+----
+id:int4 | got:bool
+2 | t
+
+connection b
+query
+SELECT string_agg(id::text, ',' ORDER BY id) AS free FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x
+----
+free:text
+NULL
+
+statement ok
+COMMIT
+
+# Sorted by a column that is not in the select list
+statement ok
+BEGIN
+
+query
+SELECT * FROM (SELECT id, pg_try_advisory_xact_lock(id) AND id = 2 AS got FROM la ORDER BY x FOR UPDATE) s WHERE got
+----
+id:int4 | got:bool
+2 | t
+
+connection b
+query
+SELECT string_agg(id::text, ',' ORDER BY id) AS free FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x
+----
+free:text
+NULL
+
+statement ok
+COMMIT
+
+# A condition on another column is asked before, whichever comes first
+statement ok
+BEGIN
+
+query
+SELECT * FROM (SELECT id, pg_try_advisory_xact_lock(id) AS got FROM la ORDER BY x FOR UPDATE) s WHERE id < 3 AND got
+----
+id:int4 | got:bool
+1 | t
+2 | t
+
+connection b
+query
+SELECT string_agg(id::text, ',' ORDER BY id) AS free FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x
+----
+free:text
+3
+
+statement ok
+COMMIT
+
+# A view over one that is not pulled up
+statement ok
+BEGIN
+
+query
+SELECT * FROM loo WHERE id = 1 FOR UPDATE
+----
+id:int4 | x:int4
+1 | 10
+
+connection b
+query
+SELECT string_agg(id::text, ',' ORDER BY id) AS free FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x
+----
+free:text
+2,3
+
+statement ok
+COMMIT
+
+# It computes the column
+statement ok
+BEGIN
+
+query
+SELECT * FROM (SELECT id + 1 AS n FROM lo) s WHERE n = 2 FOR UPDATE
+----
+n:int4
+2
+
+connection b
+query
+SELECT string_agg(id::text, ',' ORDER BY id) AS free FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x
+----
+free:text
+2,3
+
+statement ok
+COMMIT
+
+# It sorts too
+statement ok
+BEGIN
+
+query
+SELECT * FROM lox WHERE id = 1 FOR UPDATE
+----
+id:int4 | x:int4
+1 | 10
+
+connection b
+query
+SELECT string_agg(id::text, ',' ORDER BY id) AS free FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x
+----
+free:text
+2,3
+
+statement ok
+COMMIT
+
+# It computes another column with a volatile function
+statement ok
+BEGIN
+
+query
+SELECT * FROM (SELECT id, pg_try_advisory_xact_lock(id) AS got FROM lo) s WHERE got AND id = 1 FOR UPDATE
+----
+id:int4 | got:bool
+1 | t
+
+connection b
+query
+SELECT string_agg(id::text, ',' ORDER BY id) AS free FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x
+----
+free:text
+2,3
+
+statement ok
+COMMIT
+
+# It computes this one with a volatile function
+statement ok
+BEGIN
+
+query
+SELECT * FROM (SELECT id, pg_try_advisory_xact_lock(id) AND id = 2 AS got FROM lo) s WHERE got FOR UPDATE
+----
+id:int4 | got:bool
+2 | t
+
+connection b
+query
+SELECT string_agg(id::text, ',' ORDER BY id) AS free FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x
+----
+free:text
+NULL
+
+statement ok
+COMMIT
+
+# It computes the column with a subquery
+statement ok
+BEGIN
+
+query
+SELECT * FROM (SELECT (SELECT max(y) FROM lb WHERE lb.id = lo.id) AS o, id FROM lo) s WHERE o = 1 FOR UPDATE
+----
+o:int4 | id:int4
+1 | 1
+
+connection b
+query
+SELECT string_agg(id::text, ',' ORDER BY id) AS free FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x
+----
+free:text
+NULL
+
+statement ok
+COMMIT
+
+# A subquery that locks rows of its own, and one in its FROM that does too
+statement ok
+BEGIN
+
+query
+SELECT * FROM (SELECT q.id, lb.y FROM (SELECT * FROM la ORDER BY id) q, lb WHERE q.id = lb.id ORDER BY lb.y) s WHERE id = 1 FOR UPDATE
+----
+id:int4 | y:int4
+1 | 1
+
+connection b
+query
+SELECT string_agg(id::text, ',' ORDER BY id) AS free FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x
+----
+free:text
+2,3
+
+statement ok
+COMMIT
+
+# The one in its FROM computes the column with a volatile function
+statement ok
+BEGIN
+
+query
+SELECT * FROM (SELECT q.id, got FROM (SELECT id, pg_try_advisory_xact_lock(id) AND id = 2 AS got FROM la) q JOIN lb USING (id) ORDER BY 1) s WHERE got FOR UPDATE
+----
+id:int4 | got:bool
+2 | t
+
+connection b
+query
+SELECT string_agg(id::text, ',' ORDER BY id) AS free FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x
+----
+free:text
+NULL
+
+statement ok
+COMMIT
+
+# An aliased join
+statement ok
+BEGIN
+
+query
+SELECT k.id FROM ((SELECT * FROM la ORDER BY id) s JOIN lb USING (id)) k WHERE k.id = 1 FOR UPDATE
+----
+id:int4
+1
+
+connection b
+query
+SELECT string_agg(id::text, ',' ORDER BY id) AS free FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x
+----
+free:text
+2,3
+
+statement ok
+COMMIT
+
+# The ON of a join goes to the side it reads
+statement ok
+BEGIN
+
+query
+SELECT s.id, lb.id FROM lb JOIN (SELECT * FROM la ORDER BY id) s ON s.id = 1 ORDER BY 2 FOR UPDATE OF s
+----
+id:int4 | id:int4
+1 | 1
+1 | 2
+
+connection b
+query
+SELECT string_agg(id::text, ',' ORDER BY id) AS free FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x
+----
+free:text
+2,3
+
+statement ok
+COMMIT
+
+# With a condition that reads both sides
+statement ok
+BEGIN
+
+query
+SELECT s.id FROM (SELECT * FROM la ORDER BY id) s JOIN lb ON s.id = lb.id AND s.id < 3 ORDER BY 1 FOR UPDATE OF s
+----
+id:int4
+1
+2
+
+connection b
+query
+SELECT string_agg(id::text, ',' ORDER BY id) AS free FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x
+----
+free:text
+3
+
+statement ok
+COMMIT
+
+# To the side of an outer join that can have no match
+statement ok
+BEGIN
+
+query
+SELECT lb.id, s.id FROM lb LEFT JOIN (SELECT * FROM la FOR UPDATE) s ON s.id = 1 ORDER BY 1
+----
+id:int4 | id:int4
+1 | 1
+2 | 1
+
+connection b
+query
+SELECT string_agg(id::text, ',' ORDER BY id) AS free FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x
+----
+free:text
+2,3
+
+statement ok
+COMMIT
+
+# The same side on the left
+statement ok
+BEGIN
+
+query
+SELECT s.id, lb.id FROM (SELECT * FROM la FOR UPDATE) s RIGHT JOIN lb ON s.id = 1 ORDER BY 2
+----
+id:int4 | id:int4
+1 | 1
+1 | 2
+
+connection b
+query
+SELECT string_agg(id::text, ',' ORDER BY id) AS free FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x
+----
+free:text
+2,3
+
+statement ok
+COMMIT
+
+# Not to the other side, whose rows are all there
+statement ok
+BEGIN
+
+query
+SELECT s.id, lb.id FROM (SELECT * FROM la FOR UPDATE) s LEFT JOIN lb ON s.id = 1 ORDER BY 1, 2
+----
+id:int4 | id:int4
+1 | 1
+1 | 2
+2 | NULL
+3 | NULL
+
+connection b
+query
+SELECT string_agg(id::text, ',' ORDER BY id) AS free FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x
+----
+free:text
+NULL
+
+statement ok
+COMMIT
+
+# To neither side of a full join
+statement ok
+BEGIN
+
+query
+SELECT s.id, lb.id FROM (SELECT * FROM la FOR UPDATE) s FULL JOIN lb ON s.id = lb.id AND s.id = 1 ORDER BY 1, 2
+----
+id:int4 | id:int4
+1 | 1
+2 | NULL
+3 | NULL
+NULL | 2
+
+connection b
+query
+SELECT string_agg(id::text, ',' ORDER BY id) AS free FROM (SELECT id FROM la FOR UPDATE SKIP LOCKED) x
+----
+free:text
+NULL
+
+statement ok
+COMMIT
+
+statement ok
+DROP VIEW lox, loo, lo
+
 # The subquery has a clause of its own: the stronger one counts
 statement ok
 BEGIN

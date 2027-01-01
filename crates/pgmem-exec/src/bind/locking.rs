@@ -254,26 +254,106 @@ impl Binder<'_> {
         if !reaches_lock(&rel) {
             return Rel::Filter { input: Box::new(rel), pred };
         }
+        match self.push_conjuncts(pred, |c| self.push(&mut rel, c)) {
+            Some(pred) => Rel::Filter { input: Box::new(rel), pred },
+            None => rel,
+        }
+    }
+
+    /// The condition of a join, without what it asks of the rows of one subquery that locks them itself: that is
+    /// asked before it does ([`Binder::filter_before_locking`]). Only a side whose rows the join drops when they have
+    /// no match can be filtered.
+    pub(super) fn join_before_locking(&self, kind: JoinKind, left: &mut Rel, right: &mut Rel, left_width: usize, on: Expr) -> Option<Expr> {
+        let in_left = matches!(kind, JoinKind::Inner | JoinKind::Right) && reaches_lock(left);
+        let in_right = matches!(kind, JoinKind::Inner | JoinKind::Left) && reaches_lock(right);
+        if !in_left && !in_right {
+            return Some(on);
+        }
+        self.push_conjuncts(on, |c| self.push_to_side((in_left, left), (in_right, right), left_width, c))
+    }
+
+    /// What is left of `pred` when the conjuncts that `push` takes are gone.
+    fn push_conjuncts(&self, pred: Expr, mut push: impl FnMut(&Expr) -> bool) -> Option<Expr> {
         let conjuncts = match pred {
             Expr::And(v) => v,
             e => vec![e],
         };
-        let mut rest: Vec<Expr> = conjuncts.into_iter().filter(|c| !(self.can_push(c) && push(&mut rel, c))).collect();
-        match rest.len() {
-            0 => rel,
-            1 => Rel::Filter { input: Box::new(rel), pred: rest.remove(0) },
-            _ => Rel::Filter { input: Box::new(rel), pred: Expr::And(rest) },
+        let mut rest: Vec<Expr> = conjuncts.into_iter().filter(|c| !(reads_columns(c) && self.can_push(c) && push(c))).collect();
+        if rest.len() > 1 { Some(Expr::And(rest)) } else { rest.pop() }
+    }
+
+    /// Whether `e` has nothing that depends on where or how often it runs.
+    fn can_push(&self, e: &Expr) -> bool {
+        let mut fixed = false;
+        e.walk(&mut |x| fixed |= matches!(x, Expr::Outer { .. } | Expr::Subquery { .. }));
+        !fixed && !crate::fold::calls_any_volatile(self.catalog, e)
+    }
+
+    /// Filters the rows a subquery in `rel` locks by `pred`, if it reads only those.
+    fn push(&self, rel: &mut Rel, pred: &Expr) -> bool {
+        match rel {
+            Rel::LockRows { input, limit: None, offset: None, .. } => {
+                if self.reads_volatile(input, pred) {
+                    return false;
+                }
+                // A subquery in its FROM may lock rows before it does.
+                if !(reaches_lock(input) && self.push(input, pred)) {
+                    let below = std::mem::replace(&mut **input, Rel::Values { rows: Vec::new() });
+                    **input = Rel::Filter { input: Box::new(below), pred: pred.clone() };
+                }
+                true
+            }
+            Rel::Filter { input, .. } | Rel::Sort { input, .. } => self.push(input, pred),
+            Rel::Project { input, exprs } => below_project(pred, exprs).is_some_and(|p| self.can_push(&p) && self.push(input, &p)),
+            Rel::Join { kind, left, right, left_width, .. } => {
+                let in_left = matches!(kind, JoinKind::Inner | JoinKind::Left);
+                let in_right = matches!(kind, JoinKind::Inner | JoinKind::Right);
+                self.push_to_side((in_left, left), (in_right, right), *left_width, pred)
+            }
+            _ => false,
         }
     }
 
-    /// Whether `e` reads columns of its row and nothing that depends on where or how often it runs.
-    fn can_push(&self, e: &Expr) -> bool {
-        let (mut reads, mut fixed) = (false, false);
-        e.walk(&mut |x| {
-            reads |= matches!(x, Expr::Col(_));
-            fixed |= matches!(x, Expr::Outer { .. } | Expr::Subquery { .. });
-        });
-        reads && !fixed && !crate::fold::calls_any_volatile(self.catalog, e)
+    /// [`Binder::push`] to the side of a join that `pred` reads, if that side may be filtered.
+    fn push_to_side(&self, left: (bool, &mut Rel), right: (bool, &mut Rel), left_width: usize, pred: &Expr) -> bool {
+        let (mut in_left, mut in_right) = left_and_right(pred, left_width);
+        in_left &= left.0;
+        in_right &= right.0;
+        if in_left {
+            return self.push(left.1, pred);
+        }
+        let shifted = |e: &Expr| {
+            e.clone().transform(&mut |x| {
+                Ok(match x {
+                    Expr::Col(i) => Expr::Col(i - left_width),
+                    other => other,
+                })
+            })
+        };
+        in_right && shifted(pred).is_ok_and(|p| self.push(right.1, &p))
+    }
+
+    /// Whether `pred`, on the output of the query `rel`, reads a column that a volatile function computes in its
+    /// select list (`check_output_expressions`): below its locks it would run another time, for other rows.
+    fn reads_volatile(&self, rel: &Rel, pred: &Expr) -> bool {
+        match rel {
+            // A filter here is a condition that came before `pred`.
+            Rel::Sort { input, .. } | Rel::Filter { input, .. } => self.reads_volatile(input, pred),
+            // Drops the sort keys that are not in the select list.
+            Rel::Project { input, exprs } if matches!(**input, Rel::Sort { .. }) => {
+                below_project(pred, exprs).is_none_or(|p| self.reads_volatile(input, &p))
+            }
+            Rel::Project { exprs, .. } => {
+                let mut volatile = false;
+                pred.walk(&mut |x| {
+                    if let Expr::Col(i) = x {
+                        volatile = volatile || exprs.get(*i).is_none_or(|e| crate::fold::calls_any_volatile(self.catalog, e));
+                    }
+                });
+                volatile
+            }
+            _ => true,
+        }
     }
 }
 
@@ -281,43 +361,57 @@ impl Binder<'_> {
 fn reaches_lock(rel: &Rel) -> bool {
     match rel {
         Rel::LockRows { limit, offset, .. } => limit.is_none() && offset.is_none(),
-        Rel::Filter { input, .. } => reaches_lock(input),
+        Rel::Filter { input, .. } | Rel::Sort { input, .. } | Rel::Project { input, .. } => reaches_lock(input),
         Rel::Join { left, right, .. } => reaches_lock(left) || reaches_lock(right),
         _ => false,
     }
 }
 
-/// Filters the rows a subquery in `rel` locks by `pred`, if it reads only those.
-fn push(rel: &mut Rel, pred: &Expr) -> bool {
-    match rel {
-        Rel::LockRows { input, limit: None, offset: None, .. } => {
-            let below = std::mem::replace(&mut **input, Rel::Values { rows: Vec::new() });
-            **input = Rel::Filter { input: Box::new(below), pred: pred.clone() };
-            true
+fn reads_columns(e: &Expr) -> bool {
+    let mut reads = false;
+    e.walk(&mut |x| reads |= matches!(x, Expr::Col(_)));
+    reads
+}
+
+/// Whether `e`, on the rows of a join, reads columns of the left side alone, and of the right side alone.
+fn left_and_right(e: &Expr, left_width: usize) -> (bool, bool) {
+    let (mut left, mut right) = (true, true);
+    e.walk(&mut |x| {
+        if let Expr::Col(i) = x {
+            left &= *i < left_width;
+            right &= *i >= left_width;
         }
-        Rel::Filter { input, .. } => push(input, pred),
-        Rel::Join { kind, left, right, left_width, .. } => {
-            let (mut in_left, mut in_right) = (true, true);
-            pred.walk(&mut |x| {
-                if let Expr::Col(i) = x {
-                    in_left &= i < left_width;
-                    in_right &= i >= left_width;
-                }
-            });
-            if in_left && matches!(kind, JoinKind::Inner | JoinKind::Left) {
-                return push(left, pred);
-            }
-            if in_right && matches!(kind, JoinKind::Inner | JoinKind::Right) {
-                let shifted = pred.clone().transform(&mut |x| {
-                    Ok(match x {
-                        Expr::Col(i) => Expr::Col(i - *left_width),
-                        other => other,
-                    })
-                });
-                return shifted.is_ok_and(|p| push(right, &p));
-            }
-            false
-        }
-        _ => false,
+    });
+    (left, right)
+}
+
+/// The largest condition that is moved below a select list. Each of a stack of subqueries such as `SELECT a + a AS a`
+/// doubles it.
+const MAX_PUSHED_NODES: usize = 10_000;
+
+/// `pred`, on the output of a select list, as a condition on the rows that the list is computed from.
+fn below_project(pred: &Expr, exprs: &[Expr]) -> Option<Expr> {
+    let nodes = |e: &Expr| {
+        let mut n = 0_usize;
+        e.walk(&mut |_| n += 1);
+        n
+    };
+    let (mut size, mut known) = (0_usize, true);
+    pred.walk(&mut |x| {
+        size = size.saturating_add(match x {
+            Expr::Col(i) => exprs.get(*i).map_or(0, nodes),
+            _ => 1,
+        });
+        known &= !matches!(x, Expr::Col(i) if *i >= exprs.len());
+    });
+    if !known || size > MAX_PUSHED_NODES {
+        return None;
     }
+    let below = pred.clone().transform(&mut |x| {
+        Ok(match x {
+            Expr::Col(i) => exprs.get(i).cloned().unwrap_or(Expr::Col(i)),
+            other => other,
+        })
+    });
+    below.ok()
 }

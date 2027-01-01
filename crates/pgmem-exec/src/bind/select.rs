@@ -1013,8 +1013,8 @@ impl Binder<'_> {
         ctx: &Ctx,
         left: &Scope,
     ) -> SqlResult<(Rel, Scope)> {
-        let (lrel, lscope, _) = self.bind_table_ref(l, ctx, left)?;
-        let (rrel, rscope, lateral) = self.bind_table_ref(r, ctx, &lscope)?;
+        let (mut lrel, lscope, _) = self.bind_table_ref(l, ctx, left)?;
+        let (mut rrel, rscope, lateral) = self.bind_table_ref(r, ctx, &lscope)?;
         check_duplicate_aliases(&lscope, &rscope)?;
         let kind = match kind {
             ir::JoinKind::Inner | ir::JoinKind::Cross => JoinKind::Inner,
@@ -1077,6 +1077,7 @@ impl Binder<'_> {
                 None
             }
         };
+        let on = on.and_then(|on| self.join_before_locking(kind, &mut lrel, &mut rrel, lw, on));
         let mut rel = Rel::Join { kind, left: Box::new(lrel), right: Box::new(rrel), on, lateral, left_width: lw, right_width: rw };
         if let Some(exprs) = self.merge_using(&mut scope, lw, kind, &using, &pairs, using_alias)? {
             rel = Rel::Project { input: Box::new(rel), exprs };
