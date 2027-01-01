@@ -3369,9 +3369,9 @@ fn drops_padding(from: &Type, to: &Type) -> bool {
 }
 
 /// `e` of type `t` as a field that [`ROW_EQ`] compares: it doesn't know the fields' types, so a
-/// `char(n)` leaves out the trailing spaces that its `=` ignores.
+/// `char(n)`, or an array of it, leaves out the trailing spaces that its `=` ignores.
 fn unpadded(e: Expr, t: &Type) -> Expr {
-    if t.base() == Type::Bpchar { Expr::Call { func: funcs::strict("rtrim", crate::cast::bpchar_trim_fn), args: vec![e] } } else { e }
+    if crate::cast::is_padded(t) { Expr::Call { func: funcs::strict("rtrim", crate::cast::bpchar_trim_fn), args: vec![e] } } else { e }
 }
 
 /// Wraps a single-column plan in a cast when its column type differs from `to`.

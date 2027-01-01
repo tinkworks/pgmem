@@ -1,0 +1,180 @@
+# Comparing whole char(n)[] arrays ignores the trailing spaces of their elements, as the elements' = and < do (#890).
+
+query
+SELECT '{a}'::char(3)[] = '{a}'::char(5)[], '{a}'::char(3)[] <> '{a}'::char(5)[], '{a}'::char(3)[] = '{b}'::char(5)[]
+----
+?column?:bool | ?column?:bool | ?column?:bool
+t | f | f
+
+query
+SELECT '{a}'::char(3)[] < '{a}'::char(5)[], '{a}'::char(3)[] <= '{a}'::char(5)[], '{a}'::char(5)[] > '{a}'::char(3)[], '{a}'::char(3)[] >= '{a}'::char(5)[], '{"a  ",b}'::bpchar[] < '{a,c}'::bpchar[]
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+f | t | f | t | t
+
+query
+SELECT '{{a,b},{c,NULL}}'::char(3)[] = '{{a,b},{c,NULL}}'::char(5)[], '{a,b}'::char(3)[] = '{{a,b}}'::char(5)[], '{a}'::char(3)[] = '[0:0]={a}'::char(5)[], '[0:0]={a}'::char(3)[] = '[0:0]={a}'::char(5)[]
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+t | f | f | t
+
+query
+SELECT '{" a"}'::char(3)[] = '{a}'::char(3)[], '{"a  "}'::text[] = '{a}'::text[], '{"a  "}'::varchar[] = '{a}'::varchar[]
+----
+?column?:bool | ?column?:bool | ?column?:bool
+f | f | f
+
+query
+SELECT '{a}'::char(3)[] IN ('{a}'::char(5)[], '{b}'::char(5)[]), '{a}'::char(3)[] NOT IN ('{a}'::char(5)[], '{b}'), '{a}'::char(3)[] BETWEEN '{a}'::char(5)[] AND '{a}'::char(5)[], CASE '{a}'::char(3)[] WHEN '{a}'::char(5)[] THEN 1 ELSE 2 END
+----
+?column?:bool | ?column?:bool | ?column?:bool | case:int4
+t | f | t | 1
+
+query
+SELECT '{a}'::char(3)[] IN (SELECT '{a}'::char(5)[]), '{a}'::char(3)[] <> ALL (SELECT '{a}'::char(5)[]), ('{a}'::char(3)[], 1) IN (SELECT '{a}'::char(5)[], 1), ('{a}'::char(3)[], 1) = ('{a}'::char(5)[], 1), ('{a}'::char(3)[], 1) < ('{a}'::char(5)[], 2)
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+t | f | t | t | t
+
+statement ok
+CREATE DOMAIN padded_code AS bpchar
+
+statement ok
+CREATE DOMAIN padded_codes AS bpchar[]
+
+query
+SELECT '{a}'::padded_code[] = '{"a  "}'::padded_code[], '{a}'::padded_codes = '{"a  "}'::padded_codes, '{a}'::padded_codes = '{"a  "}'::bpchar[]
+----
+?column?:bool | ?column?:bool | ?column?:bool
+t | t | t
+
+statement ok
+CREATE TABLE tagged (id int, tags char(3)[], wide char(5)[], CHECK (tags <> '{x}'))
+
+statement ok
+INSERT INTO tagged VALUES (1, '{a}', '{a}'), (2, '{b,c}', '{b,c}'), (3, '{d}', '{a}')
+
+statement error 23514 new row for relation "tagged" violates check constraint "tagged_tags_check"
+INSERT INTO tagged VALUES (4, '{x}', '{x}')
+
+query
+SELECT id, tags = wide, tags = '{a}', tags > wide FROM tagged ORDER BY id
+----
+id:int4 | ?column?:bool | ?column?:bool | ?column?:bool
+1 | t | t | f
+2 | t | f | f
+3 | f | f | t
+
+query
+SELECT l.id, r.id FROM tagged l JOIN tagged r ON l.tags = r.wide ORDER BY l.id, r.id
+----
+id:int4 | id:int4
+1 | 1
+1 | 3
+2 | 2
+
+query
+SELECT l.id, r.id FROM tagged l LEFT JOIN (SELECT id, wide AS tags FROM tagged) r USING (tags) ORDER BY l.id, r.id
+----
+id:int4 | id:int4
+1 | 1
+1 | 3
+2 | 2
+3 | NULL
+
+query
+SELECT tags, count(*) FROM (SELECT tags FROM tagged UNION ALL SELECT tags FROM tagged) t GROUP BY tags ORDER BY tags
+----
+tags:_bpchar | count:int8
+{"a  "} | 2
+{"b  ","c  "} | 2
+{"d  "} | 2
+
+query
+SELECT DISTINCT wide FROM tagged ORDER BY wide
+----
+wide:_bpchar
+{"a    "}
+{"b    ","c    "}
+
+statement ok
+CREATE TABLE by_codes (id int, codes bpchar[]) PARTITION BY LIST (codes)
+
+statement ok
+CREATE TABLE by_codes_a PARTITION OF by_codes FOR VALUES IN ('{a}')
+
+statement ok
+CREATE TABLE by_codes_b PARTITION OF by_codes FOR VALUES IN ('{"b  "}')
+
+statement error 42P17 partition "by_codes_a2" would overlap partition "by_codes_a"
+CREATE TABLE by_codes_a2 PARTITION OF by_codes FOR VALUES IN ('{"a  "}')
+
+statement ok
+CREATE TABLE by_codes_rest PARTITION OF by_codes DEFAULT
+
+statement ok
+INSERT INTO by_codes VALUES (1, '{a}'), (2, '{"a  "}'), (3, '{b}'), (4, '{c}')
+
+query
+SELECT tableoid::regclass, id FROM by_codes ORDER BY id
+----
+tableoid:regclass | id:int4
+by_codes_a | 1
+by_codes_a | 2
+by_codes_b | 3
+by_codes_rest | 4
+
+query
+SELECT id FROM by_codes WHERE codes = '{"a "}' ORDER BY id
+----
+id:int4
+1
+2
+
+query
+SELECT id FROM by_codes WHERE codes IN ('{"a "}', '{b}') ORDER BY id
+----
+id:int4
+1
+2
+3
+
+query
+SELECT id FROM by_codes WHERE codes <> '{"a "}' ORDER BY id
+----
+id:int4
+3
+4
+
+statement ok
+CREATE TABLE ranged_codes (id int, codes bpchar[]) PARTITION BY RANGE (codes)
+
+statement ok
+CREATE TABLE ranged_codes_low PARTITION OF ranged_codes FOR VALUES FROM (MINVALUE) TO ('{"b "}')
+
+statement ok
+CREATE TABLE ranged_codes_high PARTITION OF ranged_codes FOR VALUES FROM ('{"b "}') TO (MAXVALUE)
+
+statement ok
+INSERT INTO ranged_codes VALUES (1, '{a}'), (2, '{b}'), (3, '{"b  "}')
+
+query
+SELECT tableoid::regclass, id FROM ranged_codes ORDER BY id
+----
+tableoid:regclass | id:int4
+ranged_codes_low | 1
+ranged_codes_high | 2
+ranged_codes_high | 3
+
+query
+SELECT id FROM ranged_codes WHERE codes >= '{"b  "}' ORDER BY id
+----
+id:int4
+2
+3
+
+query
+SELECT id FROM ranged_codes WHERE codes < '{"b  "}' ORDER BY id
+----
+id:int4
+1

@@ -412,9 +412,9 @@ pub fn comparison(op: &str) -> Option<Func> {
 }
 
 /// The comparison implementation for an operator on operands of type `t` (bpchar ignores
-/// trailing spaces, also as the base type of a domain).
+/// trailing spaces, also as the base type of a domain or of an array's elements).
 pub fn comparison_for(op: &str, t: &Type) -> Option<Func> {
-    if t.base() == Type::Bpchar { bpchar_comparison(op) } else { comparison(op) }
+    if crate::cast::is_padded(t) { bpchar_comparison(op) } else { comparison(op) }
 }
 
 fn comparable(t: &Type, op: &str) -> bool {
@@ -424,11 +424,12 @@ fn comparable(t: &Type, op: &str) -> bool {
     !matches!(t, Type::Unknown | Type::Json) && (t != Type::AclItem || op == "=")
 }
 
-/// bpchar comparisons ignore trailing spaces (`bpchareq`, `bpcharlt`, ...).
+/// bpchar comparisons ignore trailing spaces (`bpchareq`, `bpcharlt`, ...), and `array_cmp` those of
+/// each element.
 fn bpchar_cmp(a: &[Value]) -> SqlResult<Ordering> {
     match (&a[0], &a[1]) {
         (Value::Text(x), Value::Text(y)) => Ok(x.trim_end_matches(' ').cmp(y.trim_end_matches(' '))),
-        _ => cmp_args(a),
+        (x, y) => compare_values(&crate::cast::bpchar_trim(x.clone()), &crate::cast::bpchar_trim(y.clone())),
     }
 }
 
