@@ -535,3 +535,38 @@ percentile_cont:_float8 | percentile_disc:_int4 | percentile_cont:_float8
 
 statement error 22003 percentile value 1.5 is not between 0 and 1
 SELECT percentile_cont('[0:0]={1.5}'::float8[]) WITHIN GROUP (ORDER BY x) FROM generate_series(1, 11) x
+
+# The result has the dimensions of the array of fractions (#883).
+query
+SELECT percentile_cont(ARRAY[[0.25, 0.75]]) WITHIN GROUP (ORDER BY x), percentile_cont('[0:0][2:3]={{0.25,0.75}}'::float8[]) WITHIN GROUP (ORDER BY x), percentile_disc(ARRAY[[0, 1], [NULL, 0.5]]) WITHIN GROUP (ORDER BY x) FROM generate_series(1, 11) x
+----
+percentile_cont:_float8 | percentile_cont:_float8 | percentile_disc:_int4
+{{3.5,8.5}} | [0:0][2:3]={{3.5,8.5}} | {{1,11},{NULL,6}}
+
+query
+SELECT percentile_cont(ARRAY[[0.5, 1], [NULL, 0]]) WITHIN GROUP (ORDER BY x) FROM (VALUES (interval '1 day'), (interval '3 days')) t(x)
+----
+percentile_cont:_interval
+{{"2 days","3 days"},{NULL,"1 day"}}
+
+statement ok
+CREATE DOMAIN percentile_pair AS int[]
+
+query
+SELECT percentile_disc(ARRAY[0, 1]) WITHIN GROUP (ORDER BY x)::text AS a, percentile_disc(ARRAY[[0, 1], [NULL, 0.5]]) WITHIN GROUP (ORDER BY x)::text AS b FROM (VALUES ('{1,2}'::percentile_pair), ('{3,4}'::percentile_pair)) t(x)
+----
+a:text | b:text
+{"{1,2}","{3,4}"} | {{"{1,2}","{3,4}"},{NULL,"{1,2}"}}
+
+statement error 22003 percentile value 7 is not between 0 and 1
+SELECT percentile_cont(ARRAY[[0.5, 1], [NULL, 7]]) WITHIN GROUP (ORDER BY x) FROM generate_series(1, 11) x
+
+# Without an input that isn't NULL the result is NULL, and only a single fraction is checked.
+query
+SELECT percentile_cont(ARRAY[0.25, 0.75]) WITHIN GROUP (ORDER BY x), percentile_disc(ARRAY[[0.25, 0.75]]) WITHIN GROUP (ORDER BY x), percentile_disc('[0:0]={0.5}'::float8[]) WITHIN GROUP (ORDER BY x), percentile_disc('{}'::float8[]) WITHIN GROUP (ORDER BY x), percentile_cont(ARRAY[1.5]) WITHIN GROUP (ORDER BY x) FROM (VALUES (NULL::float8)) t(x)
+----
+percentile_cont:_float8 | percentile_disc:_float8 | percentile_disc:_float8 | percentile_disc:_float8 | percentile_cont:_float8
+NULL | NULL | NULL | NULL | NULL
+
+statement error 22003 percentile value 1.5 is not between 0 and 1
+SELECT percentile_cont(1.5) WITHIN GROUP (ORDER BY x) FROM (VALUES (NULL::float8)) t(x)

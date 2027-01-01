@@ -613,13 +613,25 @@ fn ordered_finish(call: &AggCall, values: &[Value], direct: Option<&Value>) -> S
     };
     match direct {
         None | Some(Value::Null) => Ok(Value::Null),
-        Some(Value::Array(ps)) => Ok(Value::Array(ps.iter().map(one).collect::<SqlResult<Vec<_>>>()?)),
-        // The result has the bounds of the array of fractions.
-        Some(Value::BoundedArray(lower, ps)) => {
-            Ok(Value::array_with_bounds(lower.clone(), ps.iter().map(one).collect::<SqlResult<Vec<_>>>()?))
-        }
+        // Without inputs the fractions of an array are not checked, unlike a single one.
+        Some(Value::Array(_) | Value::BoundedArray(..)) if values.is_empty() => Ok(Value::Null),
+        // The result has the dimensions and the bounds of the array of fractions.
+        Some(Value::Array(ps)) => Ok(Value::Array(each_fraction(ps, &one)?)),
+        Some(Value::BoundedArray(lower, ps)) => Ok(Value::array_with_bounds(lower.clone(), each_fraction(ps, &one)?)),
         Some(p) => one(p),
     }
+}
+
+/// The percentile `one` of each fraction of an array, in the array's dimensions.
+fn each_fraction(fractions: &[Value], one: &impl Fn(&Value) -> SqlResult<Value>) -> SqlResult<Vec<Value>> {
+    fractions
+        .iter()
+        .map(|p| match p {
+            // An inner dimension.
+            Value::Array(inner) => Ok(Value::Array(each_fraction(inner, one)?)),
+            p => one(p).map(Value::into_element),
+        })
+        .collect()
 }
 
 /// Evaluates an aggregate call's inputs over a set of rows and folds them.
