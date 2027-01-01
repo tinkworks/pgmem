@@ -68,6 +68,8 @@ const PG_AVAILABLE_EXTENSION_VERSIONS: &str = "name:name, version:text, installe
 const PG_OPCLASS: &str = "oid:oid, opcmethod:oid, opcname:name, opcnamespace:oid, opcowner:oid=10, opcfamily:oid, opcintype:oid, \
     opcdefault:bool, opckeytype:oid";
 const PG_OPFAMILY: &str = "oid:oid, opfmethod:oid, opfname:name, opfnamespace:oid, opfowner:oid=10";
+const PG_OPERATOR: &str = "oid:oid, oprname:name, oprnamespace:oid, oprowner:oid=10, oprkind:\"char\", oprcanmerge:bool, oprcanhash:bool, \
+    oprleft:oid, oprright:oid, oprresult:oid, oprcom:oid, oprnegate:oid, oprcode:regproc, oprrest:regproc, oprjoin:regproc";
 const PG_TABLES: &str = "schemaname:name, tablename:name, tableowner:name, tablespace:name, hasindexes:bool, hasrules:bool=f, \
     hastriggers:bool, rowsecurity:bool=f";
 const PG_VIEWS: &str = "schemaname:name, viewname:name, viewowner:name, definition:text";
@@ -150,6 +152,7 @@ pub static DEFS: &[Def] = &[
     def!("pg_attrdef", 2604, 'r', PG_ATTRDEF, pg_attrdef),
     def!("pg_description", 2609, 'r', PG_DESCRIPTION, pg_description),
     def!("pg_am", 2601, 'r', PG_AM, pg_am),
+    def!("pg_operator", 2617, 'r', PG_OPERATOR, pg_operator),
     def!("pg_opclass", 2616, 'r', PG_OPCLASS, pg_opclass),
     def!("pg_opfamily", 2753, 'r', PG_OPFAMILY, pg_opfamily),
     def!("pg_collation", 3456, 'r', PG_COLLATION, pg_collation),
@@ -218,10 +221,44 @@ fn pg_inherits(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     }))
 }
 
-/// Where an operator class or family is and who owns it: with the extension that provides it, if one does.
+/// Where an operator, operator class or family is and who owns it: with the extension that provides it, if one does.
 fn provided_by(ctx: &EvalCtx, m: &Model, extension: Option<&str>) -> (Value, Value) {
     let Some(e) = extension.and_then(|e| m.catalog.extension(e)) else { return (oid(PG_CATALOG_NAMESPACE_OID), oid(SUPERUSER_OID)) };
     (oid(m.namespace(&e.schema)), oid(super::routines::owner_oid(ctx, m.catalog, e.oid)))
+}
+
+fn pg_operator(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
+    let m = snapshot(ctx);
+    // Many operators have the same functions.
+    let names = std::cell::RefCell::new(HashMap::new());
+    let function = |o: u32| {
+        let mut names = names.borrow_mut();
+        let shown = || crate::reg::reg_name(RegKind::Proc, o, m.catalog, &ctx.env.user);
+        Value::Reg(RegKind::Proc, o, names.entry(o).or_insert_with(shown).clone())
+    };
+    Ok(rows_of(PG_OPERATOR, |s| {
+        let row = |o: &crate::operators::Operator| {
+            let (namespace, owner) = provided_by(ctx, &m, o.extension);
+            s.row(vec![
+                ("oid", oid(o.oid)),
+                ("oprname", name(o.name)),
+                ("oprnamespace", namespace),
+                ("oprowner", owner),
+                ("oprkind", ch(if o.left == 0 { 'l' } else { 'b' })),
+                ("oprcanmerge", boolean(o.merges)),
+                ("oprcanhash", boolean(o.hashes)),
+                ("oprleft", oid(o.left)),
+                ("oprright", oid(o.right)),
+                ("oprresult", oid(o.result)),
+                ("oprcom", oid(o.commutator)),
+                ("oprnegate", oid(o.negator)),
+                ("oprcode", function(o.code)),
+                ("oprrest", function(crate::operators::estimator(o, o.restriction))),
+                ("oprjoin", function(crate::operators::estimator(o, o.join))),
+            ])
+        };
+        crate::operators::operators(m.catalog).map(row).collect()
+    }))
 }
 
 fn pg_opclass(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {

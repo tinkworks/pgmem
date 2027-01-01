@@ -205,6 +205,9 @@ impl Binder<'_> {
                     }
                     types.push(t);
                 }
+                if !(*all && *op == ir::SetOperator::Union) {
+                    types.iter().for_each(|t| self.note_sorting(t, false));
+                }
                 let lrel = coerce_columns(self, l.rel, &l.untyped, &l.columns.iter().map(|c| c.ty.clone()).collect::<Vec<_>>(), &types)?;
                 let rrel = coerce_columns(self, r.rel, &r.untyped, &r.columns.iter().map(|c| c.ty.clone()).collect::<Vec<_>>(), &types)?;
                 let column = |((l, r), t): ((&OutCol, &OutCol), &Type)| {
@@ -304,6 +307,7 @@ impl Binder<'_> {
             let expr = match ordinal(&o.expr) {
                 Some(n) if n >= 1 && n <= b.columns.len() => {
                     let c = &b.columns[n - 1];
+                    self.note_sorting(&c.ty, o.desc);
                     collation::keyed(Expr::Col(n - 1), Linguistic::of(collate::of_out_col(c), &c.ty))
                 }
                 Some(n) => {
@@ -319,7 +323,7 @@ impl Binder<'_> {
                         .with_hint("Add the expression/function to every SELECT, or move the UNION into a FROM clause.");
                     return Err(super::at_expr_in_clause(e, "ORDER BY", &o.expr));
                 }
-                None => self.bind_sort_expr(&o.expr, &octx)?,
+                None => self.bind_sort_expr(o, &octx)?,
             };
             keys.push(SortKey { expr, desc: o.desc, nulls_first: o.nulls_first.unwrap_or(o.desc) });
         }
@@ -359,8 +363,13 @@ impl Binder<'_> {
                 {
                     (exprs[i].clone(), Some(i))
                 }
-                None => (self.bind_expr(g, &gctx)?.0, None),
+                None => {
+                    let (e, ty) = self.bind_expr(g, &gctx)?;
+                    self.note_sorting(&ty, false);
+                    (e, None)
+                }
             };
+            output.iter().for_each(|i| self.note_sorting(&columns[*i].ty, false));
             // An enclosing query's aggregate is a constant here.
             if contains_agg(&e) && !only_outer_aggs(&e) {
                 return Err(SqlError::new(code::GROUPING_ERROR, "aggregate functions are not allowed in GROUP BY"));
@@ -414,6 +423,7 @@ impl Binder<'_> {
                 OrderTarget::Output(i) => (exprs[i].clone(), columns[i].ty.clone(), collate::of_out_col(&columns[i]), Some(i)),
                 OrderTarget::Expr(e, t, collation) => (e, t, collation, None),
             };
+            self.note_sorting(&ty, o.desc);
             let nulls_first = o.nulls_first.unwrap_or(o.desc);
             order_keys.push(OrderKey { expr, ty, collation, output, desc: o.desc, nulls_first, written: &o.expr });
         }
@@ -433,9 +443,13 @@ impl Binder<'_> {
                 _ => bare_name(i).and_then(|n| columns.iter().position(|c| c.name == n)),
             };
             let (expr, collation) = match output {
-                Some(p) => (exprs[p].clone(), collate::of_out_col(&columns[p])),
+                Some(p) => {
+                    self.note_sorting(&columns[p].ty, false);
+                    (exprs[p].clone(), collate::of_out_col(&columns[p]))
+                }
                 None => {
-                    let ((e, _), collation) = self.bind_with_collation(i, octx)?;
+                    let ((e, ty), collation) = self.bind_with_collation(i, octx)?;
+                    self.note_sorting(&ty, false);
                     (e, collation)
                 }
             };
@@ -585,6 +599,9 @@ impl Binder<'_> {
         let octx = sctx.with_clause(Clause::OrderBy);
         let mut order_keys = self.bind_order_by(order_by, &exprs, &columns, &octx)?;
         let mut distinct_on = self.bind_distinct_on(&s.distinct, &exprs, &columns, &octx)?;
+        if matches!(s.distinct, ir::Distinct::Distinct) {
+            columns.iter().for_each(|c| self.note_sorting(&c.ty, false));
+        }
         share_repeats(&exprs, &list_collations, &mut order_keys, distinct_on.as_deref_mut());
         let untyped = if keeps_untyped(ctx.clause) {
             self.text_keys(&exprs, &mut columns, |i| {
@@ -1188,6 +1205,7 @@ impl Binder<'_> {
             && !crate::functions::precedes_text_search(name, &self.catalog.find_functions(&call.name), &types, call.variadic)
             && let Some((outs, targets, f)) = crate::funcs::array::resolve_srf(name, &types)?
         {
+            self.note_extension_call(&call.name, &types);
             let names: Vec<String> = match crate::funcs::array::srf_column_names(crate::funcs::array::srf_record_name(name, &types)) {
                 Some(cols) => cols.iter().map(|c| (*c).to_owned()).collect(),
                 None if outs.len() == 1 => vec![name.to_owned()],

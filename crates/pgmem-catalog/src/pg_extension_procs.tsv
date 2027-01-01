@@ -1,177 +1,471 @@
-citext	citext	f	i	s	true	false	false	12	1	0	90100	1042				rtrim1	
-citext	citext	f	i	s	true	false	false	12	1	0	90100	16				booltext	
-citext	citext	f	i	s	true	false	false	12	1	0	90100	869				network_show	
-citext	citext_cmp	f	i	s	true	false	false	13	1	0	23	90100 90100				citext_cmp	$libdir/citext
+btree_gin	gin_btree_consistent	f	i	u	true	false	false	13	1	0	16	2281 21 2283 23 2281 2281				gin_btree_consistent	$libdir/btree_gin
+btree_gin	gin_extract_value_int2	f	i	u	true	false	false	13	1	0	2281	21 2281				gin_extract_value_int2	$libdir/btree_gin
+btree_gin	gin_compare_prefix_int2	f	i	u	true	false	false	13	1	0	23	21 21 21 2281				gin_compare_prefix_int2	$libdir/btree_gin
+btree_gin	gin_extract_query_int2	f	i	u	true	false	false	13	1	0	2281	21 2281 21 2281 2281				gin_extract_query_int2	$libdir/btree_gin
+btree_gin	gin_extract_value_int4	f	i	u	true	false	false	13	1	0	2281	23 2281				gin_extract_value_int4	$libdir/btree_gin
+btree_gin	gin_compare_prefix_int4	f	i	u	true	false	false	13	1	0	23	23 23 21 2281				gin_compare_prefix_int4	$libdir/btree_gin
+btree_gin	gin_extract_query_int4	f	i	u	true	false	false	13	1	0	2281	23 2281 21 2281 2281				gin_extract_query_int4	$libdir/btree_gin
+btree_gin	gin_extract_value_int8	f	i	u	true	false	false	13	1	0	2281	20 2281				gin_extract_value_int8	$libdir/btree_gin
+btree_gin	gin_compare_prefix_int8	f	i	u	true	false	false	13	1	0	23	20 20 21 2281				gin_compare_prefix_int8	$libdir/btree_gin
+btree_gin	gin_extract_query_int8	f	i	u	true	false	false	13	1	0	2281	20 2281 21 2281 2281				gin_extract_query_int8	$libdir/btree_gin
+btree_gin	gin_extract_value_float4	f	i	u	true	false	false	13	1	0	2281	700 2281				gin_extract_value_float4	$libdir/btree_gin
+btree_gin	gin_compare_prefix_float4	f	i	u	true	false	false	13	1	0	23	700 700 21 2281				gin_compare_prefix_float4	$libdir/btree_gin
+btree_gin	gin_extract_query_float4	f	i	u	true	false	false	13	1	0	2281	700 2281 21 2281 2281				gin_extract_query_float4	$libdir/btree_gin
+btree_gin	gin_extract_value_float8	f	i	u	true	false	false	13	1	0	2281	701 2281				gin_extract_value_float8	$libdir/btree_gin
+btree_gin	gin_compare_prefix_float8	f	i	u	true	false	false	13	1	0	23	701 701 21 2281				gin_compare_prefix_float8	$libdir/btree_gin
+btree_gin	gin_extract_query_float8	f	i	u	true	false	false	13	1	0	2281	701 2281 21 2281 2281				gin_extract_query_float8	$libdir/btree_gin
+btree_gin	gin_extract_value_money	f	i	u	true	false	false	13	1	0	2281	790 2281				gin_extract_value_money	$libdir/btree_gin
+btree_gin	gin_compare_prefix_money	f	i	u	true	false	false	13	1	0	23	790 790 21 2281				gin_compare_prefix_money	$libdir/btree_gin
+btree_gin	gin_extract_query_money	f	i	u	true	false	false	13	1	0	2281	790 2281 21 2281 2281				gin_extract_query_money	$libdir/btree_gin
+btree_gin	gin_extract_value_oid	f	i	u	true	false	false	13	1	0	2281	26 2281				gin_extract_value_oid	$libdir/btree_gin
+btree_gin	gin_compare_prefix_oid	f	i	u	true	false	false	13	1	0	23	26 26 21 2281				gin_compare_prefix_oid	$libdir/btree_gin
+btree_gin	gin_extract_query_oid	f	i	u	true	false	false	13	1	0	2281	26 2281 21 2281 2281				gin_extract_query_oid	$libdir/btree_gin
+btree_gin	gin_extract_value_timestamp	f	i	u	true	false	false	13	1	0	2281	1114 2281				gin_extract_value_timestamp	$libdir/btree_gin
+btree_gin	gin_compare_prefix_timestamp	f	i	u	true	false	false	13	1	0	23	1114 1114 21 2281				gin_compare_prefix_timestamp	$libdir/btree_gin
+btree_gin	gin_extract_query_timestamp	f	i	u	true	false	false	13	1	0	2281	1114 2281 21 2281 2281				gin_extract_query_timestamp	$libdir/btree_gin
+btree_gin	gin_extract_value_timestamptz	f	i	u	true	false	false	13	1	0	2281	1184 2281				gin_extract_value_timestamptz	$libdir/btree_gin
+btree_gin	gin_compare_prefix_timestamptz	f	i	u	true	false	false	13	1	0	23	1184 1184 21 2281				gin_compare_prefix_timestamptz	$libdir/btree_gin
+btree_gin	gin_extract_query_timestamptz	f	i	u	true	false	false	13	1	0	2281	1184 2281 21 2281 2281				gin_extract_query_timestamptz	$libdir/btree_gin
+btree_gin	gin_extract_value_time	f	i	u	true	false	false	13	1	0	2281	1083 2281				gin_extract_value_time	$libdir/btree_gin
+btree_gin	gin_compare_prefix_time	f	i	u	true	false	false	13	1	0	23	1083 1083 21 2281				gin_compare_prefix_time	$libdir/btree_gin
+btree_gin	gin_extract_query_time	f	i	u	true	false	false	13	1	0	2281	1083 2281 21 2281 2281				gin_extract_query_time	$libdir/btree_gin
+btree_gin	gin_extract_value_timetz	f	i	u	true	false	false	13	1	0	2281	1266 2281				gin_extract_value_timetz	$libdir/btree_gin
+btree_gin	gin_compare_prefix_timetz	f	i	u	true	false	false	13	1	0	23	1266 1266 21 2281				gin_compare_prefix_timetz	$libdir/btree_gin
+btree_gin	gin_extract_query_timetz	f	i	u	true	false	false	13	1	0	2281	1266 2281 21 2281 2281				gin_extract_query_timetz	$libdir/btree_gin
+btree_gin	gin_extract_value_date	f	i	u	true	false	false	13	1	0	2281	1082 2281				gin_extract_value_date	$libdir/btree_gin
+btree_gin	gin_compare_prefix_date	f	i	u	true	false	false	13	1	0	23	1082 1082 21 2281				gin_compare_prefix_date	$libdir/btree_gin
+btree_gin	gin_extract_query_date	f	i	u	true	false	false	13	1	0	2281	1082 2281 21 2281 2281				gin_extract_query_date	$libdir/btree_gin
+btree_gin	gin_extract_value_interval	f	i	u	true	false	false	13	1	0	2281	1186 2281				gin_extract_value_interval	$libdir/btree_gin
+btree_gin	gin_compare_prefix_interval	f	i	u	true	false	false	13	1	0	23	1186 1186 21 2281				gin_compare_prefix_interval	$libdir/btree_gin
+btree_gin	gin_extract_query_interval	f	i	u	true	false	false	13	1	0	2281	1186 2281 21 2281 2281				gin_extract_query_interval	$libdir/btree_gin
+btree_gin	gin_extract_value_macaddr	f	i	u	true	false	false	13	1	0	2281	829 2281				gin_extract_value_macaddr	$libdir/btree_gin
+btree_gin	gin_compare_prefix_macaddr	f	i	u	true	false	false	13	1	0	23	829 829 21 2281				gin_compare_prefix_macaddr	$libdir/btree_gin
+btree_gin	gin_extract_query_macaddr	f	i	u	true	false	false	13	1	0	2281	829 2281 21 2281 2281				gin_extract_query_macaddr	$libdir/btree_gin
+btree_gin	gin_extract_value_inet	f	i	u	true	false	false	13	1	0	2281	869 2281				gin_extract_value_inet	$libdir/btree_gin
+btree_gin	gin_compare_prefix_inet	f	i	u	true	false	false	13	1	0	23	869 869 21 2281				gin_compare_prefix_inet	$libdir/btree_gin
+btree_gin	gin_extract_query_inet	f	i	u	true	false	false	13	1	0	2281	869 2281 21 2281 2281				gin_extract_query_inet	$libdir/btree_gin
+btree_gin	gin_extract_value_cidr	f	i	u	true	false	false	13	1	0	2281	650 2281				gin_extract_value_cidr	$libdir/btree_gin
+btree_gin	gin_compare_prefix_cidr	f	i	u	true	false	false	13	1	0	23	650 650 21 2281				gin_compare_prefix_cidr	$libdir/btree_gin
+btree_gin	gin_extract_query_cidr	f	i	u	true	false	false	13	1	0	2281	650 2281 21 2281 2281				gin_extract_query_cidr	$libdir/btree_gin
+btree_gin	gin_extract_value_text	f	i	u	true	false	false	13	1	0	2281	25 2281				gin_extract_value_text	$libdir/btree_gin
+btree_gin	gin_compare_prefix_text	f	i	u	true	false	false	13	1	0	23	25 25 21 2281				gin_compare_prefix_text	$libdir/btree_gin
+btree_gin	gin_extract_query_text	f	i	u	true	false	false	13	1	0	2281	25 2281 21 2281 2281				gin_extract_query_text	$libdir/btree_gin
+btree_gin	gin_extract_value_char	f	i	u	true	false	false	13	1	0	2281	18 2281				gin_extract_value_char	$libdir/btree_gin
+btree_gin	gin_compare_prefix_char	f	i	u	true	false	false	13	1	0	23	18 18 21 2281				gin_compare_prefix_char	$libdir/btree_gin
+btree_gin	gin_extract_query_char	f	i	u	true	false	false	13	1	0	2281	18 2281 21 2281 2281				gin_extract_query_char	$libdir/btree_gin
+btree_gin	gin_extract_value_bytea	f	i	u	true	false	false	13	1	0	2281	17 2281				gin_extract_value_bytea	$libdir/btree_gin
+btree_gin	gin_compare_prefix_bytea	f	i	u	true	false	false	13	1	0	23	17 17 21 2281				gin_compare_prefix_bytea	$libdir/btree_gin
+btree_gin	gin_extract_query_bytea	f	i	u	true	false	false	13	1	0	2281	17 2281 21 2281 2281				gin_extract_query_bytea	$libdir/btree_gin
+btree_gin	gin_extract_value_bit	f	i	u	true	false	false	13	1	0	2281	1560 2281				gin_extract_value_bit	$libdir/btree_gin
+btree_gin	gin_compare_prefix_bit	f	i	u	true	false	false	13	1	0	23	1560 1560 21 2281				gin_compare_prefix_bit	$libdir/btree_gin
+btree_gin	gin_extract_query_bit	f	i	u	true	false	false	13	1	0	2281	1560 2281 21 2281 2281				gin_extract_query_bit	$libdir/btree_gin
+btree_gin	gin_extract_value_varbit	f	i	u	true	false	false	13	1	0	2281	1562 2281				gin_extract_value_varbit	$libdir/btree_gin
+btree_gin	gin_compare_prefix_varbit	f	i	u	true	false	false	13	1	0	23	1562 1562 21 2281				gin_compare_prefix_varbit	$libdir/btree_gin
+btree_gin	gin_extract_query_varbit	f	i	u	true	false	false	13	1	0	2281	1562 2281 21 2281 2281				gin_extract_query_varbit	$libdir/btree_gin
+btree_gin	gin_extract_value_numeric	f	i	u	true	false	false	13	1	0	2281	1700 2281				gin_extract_value_numeric	$libdir/btree_gin
+btree_gin	gin_compare_prefix_numeric	f	i	u	true	false	false	13	1	0	23	1700 1700 21 2281				gin_compare_prefix_numeric	$libdir/btree_gin
+btree_gin	gin_extract_query_numeric	f	i	u	true	false	false	13	1	0	2281	1700 2281 21 2281 2281				gin_extract_query_numeric	$libdir/btree_gin
+btree_gin	gin_numeric_cmp	f	i	u	true	false	false	13	1	0	23	1700 1700				gin_numeric_cmp	$libdir/btree_gin
+btree_gin	gin_extract_value_macaddr8	f	i	u	true	false	false	13	1	0	2281	774 2281				gin_extract_value_macaddr8	$libdir/btree_gin
+btree_gin	gin_compare_prefix_macaddr8	f	i	u	true	false	false	13	1	0	23	774 774 21 2281				gin_compare_prefix_macaddr8	$libdir/btree_gin
+btree_gin	gin_extract_query_macaddr8	f	i	u	true	false	false	13	1	0	2281	774 2281 21 2281 2281				gin_extract_query_macaddr8	$libdir/btree_gin
+btree_gin	gin_extract_value_anyenum	f	i	u	true	false	false	13	1	0	2281	3500 2281				gin_extract_value_anyenum	$libdir/btree_gin
+btree_gin	gin_compare_prefix_anyenum	f	i	u	true	false	false	13	1	0	23	3500 3500 21 2281				gin_compare_prefix_anyenum	$libdir/btree_gin
+btree_gin	gin_extract_query_anyenum	f	i	u	true	false	false	13	1	0	2281	3500 2281 21 2281 2281				gin_extract_query_anyenum	$libdir/btree_gin
+btree_gin	gin_enum_cmp	f	i	u	true	false	false	13	1	0	23	3500 3500				gin_enum_cmp	$libdir/btree_gin
+btree_gin	gin_extract_value_uuid	f	i	u	true	false	false	13	1	0	2281	2950 2281				gin_extract_value_uuid	$libdir/btree_gin
+btree_gin	gin_compare_prefix_uuid	f	i	u	true	false	false	13	1	0	23	2950 2950 21 2281				gin_compare_prefix_uuid	$libdir/btree_gin
+btree_gin	gin_extract_query_uuid	f	i	u	true	false	false	13	1	0	2281	2950 2281 21 2281 2281				gin_extract_query_uuid	$libdir/btree_gin
+btree_gin	gin_extract_value_name	f	i	u	true	false	false	13	1	0	2281	19 2281				gin_extract_value_name	$libdir/btree_gin
+btree_gin	gin_compare_prefix_name	f	i	u	true	false	false	13	1	0	23	19 19 21 2281				gin_compare_prefix_name	$libdir/btree_gin
+btree_gin	gin_extract_query_name	f	i	u	true	false	false	13	1	0	2281	19 2281 21 2281 2281				gin_extract_query_name	$libdir/btree_gin
+btree_gin	gin_extract_value_bool	f	i	u	true	false	false	13	1	0	2281	16 2281				gin_extract_value_bool	$libdir/btree_gin
+btree_gin	gin_compare_prefix_bool	f	i	u	true	false	false	13	1	0	23	16 16 21 2281				gin_compare_prefix_bool	$libdir/btree_gin
+btree_gin	gin_extract_query_bool	f	i	u	true	false	false	13	1	0	2281	16 2281 21 2281 2281				gin_extract_query_bool	$libdir/btree_gin
+btree_gin	gin_extract_value_bpchar	f	i	u	true	false	false	13	1	0	2281	1042 2281				gin_extract_value_bpchar	$libdir/btree_gin
+btree_gin	gin_compare_prefix_bpchar	f	i	u	true	false	false	13	1	0	23	1042 1042 21 2281				gin_compare_prefix_bpchar	$libdir/btree_gin
+btree_gin	gin_extract_query_bpchar	f	i	u	true	false	false	13	1	0	2281	1042 2281 21 2281 2281				gin_extract_query_bpchar	$libdir/btree_gin
+btree_gist	cash_dist	f	i	s	true	false	false	13	1	0	790	790 790				cash_dist	$libdir/btree_gist
+btree_gist	date_dist	f	i	s	true	false	false	13	1	0	23	1082 1082				date_dist	$libdir/btree_gist
+btree_gist	float4_dist	f	i	s	true	false	false	13	1	0	700	700 700				float4_dist	$libdir/btree_gist
+btree_gist	float8_dist	f	i	s	true	false	false	13	1	0	701	701 701				float8_dist	$libdir/btree_gist
+btree_gist	int2_dist	f	i	s	true	false	false	13	1	0	21	21 21				int2_dist	$libdir/btree_gist
+btree_gist	int4_dist	f	i	s	true	false	false	13	1	0	23	23 23				int4_dist	$libdir/btree_gist
+btree_gist	int8_dist	f	i	s	true	false	false	13	1	0	20	20 20				int8_dist	$libdir/btree_gist
+btree_gist	interval_dist	f	i	s	true	false	false	13	1	0	1186	1186 1186				interval_dist	$libdir/btree_gist
+btree_gist	oid_dist	f	i	s	true	false	false	13	1	0	26	26 26				oid_dist	$libdir/btree_gist
+btree_gist	time_dist	f	i	s	true	false	false	13	1	0	1186	1083 1083				time_dist	$libdir/btree_gist
+btree_gist	ts_dist	f	i	s	true	false	false	13	1	0	1186	1114 1114				ts_dist	$libdir/btree_gist
+btree_gist	tstz_dist	f	i	s	true	false	false	13	1	0	1186	1184 1184				tstz_dist	$libdir/btree_gist
+btree_gist	gbt_oid_consistent	f	i	s	true	false	false	13	1	0	16	2281 26 21 26 2281				gbt_oid_consistent	$libdir/btree_gist
+btree_gist	gbt_oid_distance	f	i	s	true	false	false	13	1	0	701	2281 26 21 26 2281				gbt_oid_distance	$libdir/btree_gist
+btree_gist	gbt_oid_fetch	f	i	s	true	false	false	13	1	0	2281	2281				gbt_oid_fetch	$libdir/btree_gist
+btree_gist	gbt_oid_compress	f	i	s	true	false	false	13	1	0	2281	2281				gbt_oid_compress	$libdir/btree_gist
+btree_gist	gbt_decompress	f	i	s	true	false	false	13	1	0	2281	2281				gbt_decompress	$libdir/btree_gist
+btree_gist	gbt_var_decompress	f	i	s	true	false	false	13	1	0	2281	2281				gbt_var_decompress	$libdir/btree_gist
+btree_gist	gbt_var_fetch	f	i	s	true	false	false	13	1	0	2281	2281				gbt_var_fetch	$libdir/btree_gist
+btree_gist	gbt_oid_penalty	f	i	s	true	false	false	13	1	0	2281	2281 2281 2281				gbt_oid_penalty	$libdir/btree_gist
+btree_gist	gbt_oid_picksplit	f	i	s	true	false	false	13	1	0	2281	2281 2281				gbt_oid_picksplit	$libdir/btree_gist
+btree_gist	gbt_int2_consistent	f	i	s	true	false	false	13	1	0	16	2281 21 21 26 2281				gbt_int2_consistent	$libdir/btree_gist
+btree_gist	gbt_int2_distance	f	i	s	true	false	false	13	1	0	701	2281 21 21 26 2281				gbt_int2_distance	$libdir/btree_gist
+btree_gist	gbt_int2_compress	f	i	s	true	false	false	13	1	0	2281	2281				gbt_int2_compress	$libdir/btree_gist
+btree_gist	gbt_int2_fetch	f	i	s	true	false	false	13	1	0	2281	2281				gbt_int2_fetch	$libdir/btree_gist
+btree_gist	gbt_int2_penalty	f	i	s	true	false	false	13	1	0	2281	2281 2281 2281				gbt_int2_penalty	$libdir/btree_gist
+btree_gist	gbt_int2_picksplit	f	i	s	true	false	false	13	1	0	2281	2281 2281				gbt_int2_picksplit	$libdir/btree_gist
+btree_gist	gbt_int4_consistent	f	i	s	true	false	false	13	1	0	16	2281 23 21 26 2281				gbt_int4_consistent	$libdir/btree_gist
+btree_gist	gbt_int4_distance	f	i	s	true	false	false	13	1	0	701	2281 23 21 26 2281				gbt_int4_distance	$libdir/btree_gist
+btree_gist	gbt_int4_compress	f	i	s	true	false	false	13	1	0	2281	2281				gbt_int4_compress	$libdir/btree_gist
+btree_gist	gbt_int4_fetch	f	i	s	true	false	false	13	1	0	2281	2281				gbt_int4_fetch	$libdir/btree_gist
+btree_gist	gbt_int4_penalty	f	i	s	true	false	false	13	1	0	2281	2281 2281 2281				gbt_int4_penalty	$libdir/btree_gist
+btree_gist	gbt_int4_picksplit	f	i	s	true	false	false	13	1	0	2281	2281 2281				gbt_int4_picksplit	$libdir/btree_gist
+btree_gist	gbt_int8_consistent	f	i	s	true	false	false	13	1	0	16	2281 20 21 26 2281				gbt_int8_consistent	$libdir/btree_gist
+btree_gist	gbt_int8_distance	f	i	s	true	false	false	13	1	0	701	2281 20 21 26 2281				gbt_int8_distance	$libdir/btree_gist
+btree_gist	gbt_int8_compress	f	i	s	true	false	false	13	1	0	2281	2281				gbt_int8_compress	$libdir/btree_gist
+btree_gist	gbt_int8_fetch	f	i	s	true	false	false	13	1	0	2281	2281				gbt_int8_fetch	$libdir/btree_gist
+btree_gist	gbt_int8_penalty	f	i	s	true	false	false	13	1	0	2281	2281 2281 2281				gbt_int8_penalty	$libdir/btree_gist
+btree_gist	gbt_int8_picksplit	f	i	s	true	false	false	13	1	0	2281	2281 2281				gbt_int8_picksplit	$libdir/btree_gist
+btree_gist	gbt_float4_consistent	f	i	s	true	false	false	13	1	0	16	2281 700 21 26 2281				gbt_float4_consistent	$libdir/btree_gist
+btree_gist	gbt_float4_distance	f	i	s	true	false	false	13	1	0	701	2281 700 21 26 2281				gbt_float4_distance	$libdir/btree_gist
+btree_gist	gbt_float4_compress	f	i	s	true	false	false	13	1	0	2281	2281				gbt_float4_compress	$libdir/btree_gist
+btree_gist	gbt_float4_fetch	f	i	s	true	false	false	13	1	0	2281	2281				gbt_float4_fetch	$libdir/btree_gist
+btree_gist	gbt_float4_penalty	f	i	s	true	false	false	13	1	0	2281	2281 2281 2281				gbt_float4_penalty	$libdir/btree_gist
+btree_gist	gbt_float4_picksplit	f	i	s	true	false	false	13	1	0	2281	2281 2281				gbt_float4_picksplit	$libdir/btree_gist
+btree_gist	gbt_float8_consistent	f	i	s	true	false	false	13	1	0	16	2281 701 21 26 2281				gbt_float8_consistent	$libdir/btree_gist
+btree_gist	gbt_float8_distance	f	i	s	true	false	false	13	1	0	701	2281 701 21 26 2281				gbt_float8_distance	$libdir/btree_gist
+btree_gist	gbt_float8_compress	f	i	s	true	false	false	13	1	0	2281	2281				gbt_float8_compress	$libdir/btree_gist
+btree_gist	gbt_float8_fetch	f	i	s	true	false	false	13	1	0	2281	2281				gbt_float8_fetch	$libdir/btree_gist
+btree_gist	gbt_float8_penalty	f	i	s	true	false	false	13	1	0	2281	2281 2281 2281				gbt_float8_penalty	$libdir/btree_gist
+btree_gist	gbt_float8_picksplit	f	i	s	true	false	false	13	1	0	2281	2281 2281				gbt_float8_picksplit	$libdir/btree_gist
+btree_gist	gbt_ts_consistent	f	i	s	true	false	false	13	1	0	16	2281 1114 21 26 2281				gbt_ts_consistent	$libdir/btree_gist
+btree_gist	gbt_ts_distance	f	i	s	true	false	false	13	1	0	701	2281 1114 21 26 2281				gbt_ts_distance	$libdir/btree_gist
+btree_gist	gbt_tstz_consistent	f	i	s	true	false	false	13	1	0	16	2281 1184 21 26 2281				gbt_tstz_consistent	$libdir/btree_gist
+btree_gist	gbt_tstz_distance	f	i	s	true	false	false	13	1	0	701	2281 1184 21 26 2281				gbt_tstz_distance	$libdir/btree_gist
+btree_gist	gbt_ts_compress	f	i	s	true	false	false	13	1	0	2281	2281				gbt_ts_compress	$libdir/btree_gist
+btree_gist	gbt_tstz_compress	f	i	s	true	false	false	13	1	0	2281	2281				gbt_tstz_compress	$libdir/btree_gist
+btree_gist	gbt_ts_fetch	f	i	s	true	false	false	13	1	0	2281	2281				gbt_ts_fetch	$libdir/btree_gist
+btree_gist	gbt_ts_penalty	f	i	s	true	false	false	13	1	0	2281	2281 2281 2281				gbt_ts_penalty	$libdir/btree_gist
+btree_gist	gbt_ts_picksplit	f	i	s	true	false	false	13	1	0	2281	2281 2281				gbt_ts_picksplit	$libdir/btree_gist
+btree_gist	gbt_time_consistent	f	i	s	true	false	false	13	1	0	16	2281 1083 21 26 2281				gbt_time_consistent	$libdir/btree_gist
+btree_gist	gbt_time_distance	f	i	s	true	false	false	13	1	0	701	2281 1083 21 26 2281				gbt_time_distance	$libdir/btree_gist
+btree_gist	gbt_timetz_consistent	f	i	s	true	false	false	13	1	0	16	2281 1266 21 26 2281				gbt_timetz_consistent	$libdir/btree_gist
+btree_gist	gbt_time_compress	f	i	s	true	false	false	13	1	0	2281	2281				gbt_time_compress	$libdir/btree_gist
+btree_gist	gbt_timetz_compress	f	i	s	true	false	false	13	1	0	2281	2281				gbt_timetz_compress	$libdir/btree_gist
+btree_gist	gbt_time_fetch	f	i	s	true	false	false	13	1	0	2281	2281				gbt_time_fetch	$libdir/btree_gist
+btree_gist	gbt_time_penalty	f	i	s	true	false	false	13	1	0	2281	2281 2281 2281				gbt_time_penalty	$libdir/btree_gist
+btree_gist	gbt_time_picksplit	f	i	s	true	false	false	13	1	0	2281	2281 2281				gbt_time_picksplit	$libdir/btree_gist
+btree_gist	gbt_date_consistent	f	i	s	true	false	false	13	1	0	16	2281 1082 21 26 2281				gbt_date_consistent	$libdir/btree_gist
+btree_gist	gbt_date_distance	f	i	s	true	false	false	13	1	0	701	2281 1082 21 26 2281				gbt_date_distance	$libdir/btree_gist
+btree_gist	gbt_date_compress	f	i	s	true	false	false	13	1	0	2281	2281				gbt_date_compress	$libdir/btree_gist
+btree_gist	gbt_date_fetch	f	i	s	true	false	false	13	1	0	2281	2281				gbt_date_fetch	$libdir/btree_gist
+btree_gist	gbt_date_penalty	f	i	s	true	false	false	13	1	0	2281	2281 2281 2281				gbt_date_penalty	$libdir/btree_gist
+btree_gist	gbt_date_picksplit	f	i	s	true	false	false	13	1	0	2281	2281 2281				gbt_date_picksplit	$libdir/btree_gist
+btree_gist	gbt_intv_consistent	f	i	s	true	false	false	13	1	0	16	2281 1186 21 26 2281				gbt_intv_consistent	$libdir/btree_gist
+btree_gist	gbt_intv_distance	f	i	s	true	false	false	13	1	0	701	2281 1186 21 26 2281				gbt_intv_distance	$libdir/btree_gist
+btree_gist	gbt_intv_compress	f	i	s	true	false	false	13	1	0	2281	2281				gbt_intv_compress	$libdir/btree_gist
+btree_gist	gbt_intv_decompress	f	i	s	true	false	false	13	1	0	2281	2281				gbt_intv_decompress	$libdir/btree_gist
+btree_gist	gbt_intv_fetch	f	i	s	true	false	false	13	1	0	2281	2281				gbt_intv_fetch	$libdir/btree_gist
+btree_gist	gbt_intv_penalty	f	i	s	true	false	false	13	1	0	2281	2281 2281 2281				gbt_intv_penalty	$libdir/btree_gist
+btree_gist	gbt_intv_picksplit	f	i	s	true	false	false	13	1	0	2281	2281 2281				gbt_intv_picksplit	$libdir/btree_gist
+btree_gist	gbt_cash_consistent	f	i	s	true	false	false	13	1	0	16	2281 790 21 26 2281				gbt_cash_consistent	$libdir/btree_gist
+btree_gist	gbt_cash_distance	f	i	s	true	false	false	13	1	0	701	2281 790 21 26 2281				gbt_cash_distance	$libdir/btree_gist
+btree_gist	gbt_cash_compress	f	i	s	true	false	false	13	1	0	2281	2281				gbt_cash_compress	$libdir/btree_gist
+btree_gist	gbt_cash_fetch	f	i	s	true	false	false	13	1	0	2281	2281				gbt_cash_fetch	$libdir/btree_gist
+btree_gist	gbt_cash_penalty	f	i	s	true	false	false	13	1	0	2281	2281 2281 2281				gbt_cash_penalty	$libdir/btree_gist
+btree_gist	gbt_cash_picksplit	f	i	s	true	false	false	13	1	0	2281	2281 2281				gbt_cash_picksplit	$libdir/btree_gist
+btree_gist	gbt_macad_consistent	f	i	s	true	false	false	13	1	0	16	2281 829 21 26 2281				gbt_macad_consistent	$libdir/btree_gist
+btree_gist	gbt_macad_compress	f	i	s	true	false	false	13	1	0	2281	2281				gbt_macad_compress	$libdir/btree_gist
+btree_gist	gbt_macad_fetch	f	i	s	true	false	false	13	1	0	2281	2281				gbt_macad_fetch	$libdir/btree_gist
+btree_gist	gbt_macad_penalty	f	i	s	true	false	false	13	1	0	2281	2281 2281 2281				gbt_macad_penalty	$libdir/btree_gist
+btree_gist	gbt_macad_picksplit	f	i	s	true	false	false	13	1	0	2281	2281 2281				gbt_macad_picksplit	$libdir/btree_gist
+btree_gist	gbt_text_consistent	f	i	s	true	false	false	13	1	0	16	2281 25 21 26 2281				gbt_text_consistent	$libdir/btree_gist
+btree_gist	gbt_bpchar_consistent	f	i	s	true	false	false	13	1	0	16	2281 1042 21 26 2281				gbt_bpchar_consistent	$libdir/btree_gist
+btree_gist	gbt_text_compress	f	i	s	true	false	false	13	1	0	2281	2281				gbt_text_compress	$libdir/btree_gist
+btree_gist	gbt_bpchar_compress	f	i	s	true	false	false	13	1	0	2281	2281				gbt_bpchar_compress	$libdir/btree_gist
+btree_gist	gbt_text_penalty	f	i	s	true	false	false	13	1	0	2281	2281 2281 2281				gbt_text_penalty	$libdir/btree_gist
+btree_gist	gbt_text_picksplit	f	i	s	true	false	false	13	1	0	2281	2281 2281				gbt_text_picksplit	$libdir/btree_gist
+btree_gist	gbt_bytea_consistent	f	i	s	true	false	false	13	1	0	16	2281 17 21 26 2281				gbt_bytea_consistent	$libdir/btree_gist
+btree_gist	gbt_bytea_compress	f	i	s	true	false	false	13	1	0	2281	2281				gbt_bytea_compress	$libdir/btree_gist
+btree_gist	gbt_bytea_penalty	f	i	s	true	false	false	13	1	0	2281	2281 2281 2281				gbt_bytea_penalty	$libdir/btree_gist
+btree_gist	gbt_bytea_picksplit	f	i	s	true	false	false	13	1	0	2281	2281 2281				gbt_bytea_picksplit	$libdir/btree_gist
+btree_gist	gbt_numeric_consistent	f	i	s	true	false	false	13	1	0	16	2281 1700 21 26 2281				gbt_numeric_consistent	$libdir/btree_gist
+btree_gist	gbt_numeric_compress	f	i	s	true	false	false	13	1	0	2281	2281				gbt_numeric_compress	$libdir/btree_gist
+btree_gist	gbt_numeric_penalty	f	i	s	true	false	false	13	1	0	2281	2281 2281 2281				gbt_numeric_penalty	$libdir/btree_gist
+btree_gist	gbt_numeric_picksplit	f	i	s	true	false	false	13	1	0	2281	2281 2281				gbt_numeric_picksplit	$libdir/btree_gist
+btree_gist	gbt_bit_consistent	f	i	s	true	false	false	13	1	0	16	2281 1560 21 26 2281				gbt_bit_consistent	$libdir/btree_gist
+btree_gist	gbt_bit_compress	f	i	s	true	false	false	13	1	0	2281	2281				gbt_bit_compress	$libdir/btree_gist
+btree_gist	gbt_bit_penalty	f	i	s	true	false	false	13	1	0	2281	2281 2281 2281				gbt_bit_penalty	$libdir/btree_gist
+btree_gist	gbt_bit_picksplit	f	i	s	true	false	false	13	1	0	2281	2281 2281				gbt_bit_picksplit	$libdir/btree_gist
+btree_gist	gbt_inet_consistent	f	i	s	true	false	false	13	1	0	16	2281 869 21 26 2281				gbt_inet_consistent	$libdir/btree_gist
+btree_gist	gbt_inet_compress	f	i	s	true	false	false	13	1	0	2281	2281				gbt_inet_compress	$libdir/btree_gist
+btree_gist	gbt_inet_penalty	f	i	s	true	false	false	13	1	0	2281	2281 2281 2281				gbt_inet_penalty	$libdir/btree_gist
+btree_gist	gbt_inet_picksplit	f	i	s	true	false	false	13	1	0	2281	2281 2281				gbt_inet_picksplit	$libdir/btree_gist
+btree_gist	gbt_uuid_consistent	f	i	s	true	false	false	13	1	0	16	2281 2950 21 26 2281				gbt_uuid_consistent	$libdir/btree_gist
+btree_gist	gbt_uuid_fetch	f	i	s	true	false	false	13	1	0	2281	2281				gbt_uuid_fetch	$libdir/btree_gist
+btree_gist	gbt_uuid_compress	f	i	s	true	false	false	13	1	0	2281	2281				gbt_uuid_compress	$libdir/btree_gist
+btree_gist	gbt_uuid_penalty	f	i	s	true	false	false	13	1	0	2281	2281 2281 2281				gbt_uuid_penalty	$libdir/btree_gist
+btree_gist	gbt_uuid_picksplit	f	i	s	true	false	false	13	1	0	2281	2281 2281				gbt_uuid_picksplit	$libdir/btree_gist
+btree_gist	gbt_macad8_consistent	f	i	s	true	false	false	13	1	0	16	2281 774 21 26 2281				gbt_macad8_consistent	$libdir/btree_gist
+btree_gist	gbt_macad8_compress	f	i	s	true	false	false	13	1	0	2281	2281				gbt_macad8_compress	$libdir/btree_gist
+btree_gist	gbt_macad8_fetch	f	i	s	true	false	false	13	1	0	2281	2281				gbt_macad8_fetch	$libdir/btree_gist
+btree_gist	gbt_macad8_penalty	f	i	s	true	false	false	13	1	0	2281	2281 2281 2281				gbt_macad8_penalty	$libdir/btree_gist
+btree_gist	gbt_macad8_picksplit	f	i	s	true	false	false	13	1	0	2281	2281 2281				gbt_macad8_picksplit	$libdir/btree_gist
+btree_gist	gbt_enum_consistent	f	i	s	true	false	false	13	1	0	16	2281 3500 21 26 2281				gbt_enum_consistent	$libdir/btree_gist
+btree_gist	gbt_enum_compress	f	i	s	true	false	false	13	1	0	2281	2281				gbt_enum_compress	$libdir/btree_gist
+btree_gist	gbt_enum_fetch	f	i	s	true	false	false	13	1	0	2281	2281				gbt_enum_fetch	$libdir/btree_gist
+btree_gist	gbt_enum_penalty	f	i	s	true	false	false	13	1	0	2281	2281 2281 2281				gbt_enum_penalty	$libdir/btree_gist
+btree_gist	gbt_enum_picksplit	f	i	s	true	false	false	13	1	0	2281	2281 2281				gbt_enum_picksplit	$libdir/btree_gist
+btree_gist	gbt_bool_consistent	f	i	u	true	false	false	13	1	0	16	2281 16 21 26 2281				gbt_bool_consistent	$libdir/btree_gist
+btree_gist	gbt_bool_compress	f	i	u	true	false	false	13	1	0	2281	2281				gbt_bool_compress	$libdir/btree_gist
+btree_gist	gbt_bool_fetch	f	i	u	true	false	false	13	1	0	2281	2281				gbt_bool_fetch	$libdir/btree_gist
+btree_gist	gbt_bool_penalty	f	i	u	true	false	false	13	1	0	2281	2281 2281 2281				gbt_bool_penalty	$libdir/btree_gist
+btree_gist	gbt_bool_picksplit	f	i	u	true	false	false	13	1	0	2281	2281 2281				gbt_bool_picksplit	$libdir/btree_gist
+btree_gist	gbt_bit_sortsupport	f	i	s	true	false	false	13	1	0	2278	2281				gbt_bit_sortsupport	$libdir/btree_gist
+btree_gist	gbt_varbit_sortsupport	f	i	s	true	false	false	13	1	0	2278	2281				gbt_varbit_sortsupport	$libdir/btree_gist
+btree_gist	gbt_bool_sortsupport	f	i	s	true	false	false	13	1	0	2278	2281				gbt_bool_sortsupport	$libdir/btree_gist
+btree_gist	gbt_bytea_sortsupport	f	i	s	true	false	false	13	1	0	2278	2281				gbt_bytea_sortsupport	$libdir/btree_gist
+btree_gist	gbt_cash_sortsupport	f	i	s	true	false	false	13	1	0	2278	2281				gbt_cash_sortsupport	$libdir/btree_gist
+btree_gist	gbt_date_sortsupport	f	i	s	true	false	false	13	1	0	2278	2281				gbt_date_sortsupport	$libdir/btree_gist
+btree_gist	gbt_enum_sortsupport	f	i	s	true	false	false	13	1	0	2278	2281				gbt_enum_sortsupport	$libdir/btree_gist
+btree_gist	gbt_float4_sortsupport	f	i	s	true	false	false	13	1	0	2278	2281				gbt_float4_sortsupport	$libdir/btree_gist
+btree_gist	gbt_float8_sortsupport	f	i	s	true	false	false	13	1	0	2278	2281				gbt_float8_sortsupport	$libdir/btree_gist
+btree_gist	gbt_inet_sortsupport	f	i	s	true	false	false	13	1	0	2278	2281				gbt_inet_sortsupport	$libdir/btree_gist
+btree_gist	gbt_int2_sortsupport	f	i	s	true	false	false	13	1	0	2278	2281				gbt_int2_sortsupport	$libdir/btree_gist
+btree_gist	gbt_int4_sortsupport	f	i	s	true	false	false	13	1	0	2278	2281				gbt_int4_sortsupport	$libdir/btree_gist
+btree_gist	gbt_int8_sortsupport	f	i	s	true	false	false	13	1	0	2278	2281				gbt_int8_sortsupport	$libdir/btree_gist
+btree_gist	gbt_intv_sortsupport	f	i	s	true	false	false	13	1	0	2278	2281				gbt_intv_sortsupport	$libdir/btree_gist
+btree_gist	gbt_macaddr_sortsupport	f	i	s	true	false	false	13	1	0	2278	2281				gbt_macaddr_sortsupport	$libdir/btree_gist
+btree_gist	gbt_macad8_sortsupport	f	i	s	true	false	false	13	1	0	2278	2281				gbt_macad8_sortsupport	$libdir/btree_gist
+btree_gist	gbt_numeric_sortsupport	f	i	s	true	false	false	13	1	0	2278	2281				gbt_numeric_sortsupport	$libdir/btree_gist
+btree_gist	gbt_oid_sortsupport	f	i	s	true	false	false	13	1	0	2278	2281				gbt_oid_sortsupport	$libdir/btree_gist
+btree_gist	gbt_text_sortsupport	f	i	s	true	false	false	13	1	0	2278	2281				gbt_text_sortsupport	$libdir/btree_gist
+btree_gist	gbt_bpchar_sortsupport	f	i	s	true	false	false	13	1	0	2278	2281				gbt_bpchar_sortsupport	$libdir/btree_gist
+btree_gist	gbt_time_sortsupport	f	i	s	true	false	false	13	1	0	2278	2281				gbt_time_sortsupport	$libdir/btree_gist
+btree_gist	gbt_ts_sortsupport	f	i	s	true	false	false	13	1	0	2278	2281				gbt_ts_sortsupport	$libdir/btree_gist
+btree_gist	gbt_uuid_sortsupport	f	i	s	true	false	false	13	1	0	2278	2281				gbt_uuid_sortsupport	$libdir/btree_gist
+btree_gist	gist_translate_cmptype_btree	f	i	s	true	false	false	13	1	0	21	23				gist_translate_cmptype_btree	$libdir/btree_gist
+citext	citextin	f	i	s	true	false	false	12	1	0	90100	2275				textin
+citext	citextout	f	i	s	true	false	false	12	1	0	2275	90100				textout
+citext	citextrecv	f	s	s	true	false	false	12	1	0	90100	2281				textrecv
+citext	citextsend	f	s	s	true	false	false	12	1	0	17	90100				textsend
+citext	citext	f	i	s	true	false	false	12	1	0	90100	1042				rtrim1
+citext	citext	f	i	s	true	false	false	12	1	0	90100	16				booltext
+citext	citext	f	i	s	true	false	false	12	1	0	90100	869				network_show
 citext	citext_eq	f	i	s	true	false	false	13	1	0	16	90100 90100				citext_eq	$libdir/citext
-citext	citext_ge	f	i	s	true	false	false	13	1	0	16	90100 90100				citext_ge	$libdir/citext
-citext	citext_gt	f	i	s	true	false	false	13	1	0	16	90100 90100				citext_gt	$libdir/citext
-citext	citext_hash	f	i	s	true	false	false	13	1	0	23	90100				citext_hash	$libdir/citext
-citext	citext_hash_extended	f	i	s	true	false	false	13	1	0	20	90100 20				citext_hash_extended	$libdir/citext
-citext	citext_larger	f	i	s	true	false	false	13	1	0	90100	90100 90100				citext_larger	$libdir/citext
-citext	citext_le	f	i	s	true	false	false	13	1	0	16	90100 90100				citext_le	$libdir/citext
-citext	citext_lt	f	i	s	true	false	false	13	1	0	16	90100 90100				citext_lt	$libdir/citext
 citext	citext_ne	f	i	s	true	false	false	13	1	0	16	90100 90100				citext_ne	$libdir/citext
-citext	citext_pattern_cmp	f	i	s	true	false	false	13	1	0	23	90100 90100				citext_pattern_cmp	$libdir/citext
-citext	citext_pattern_ge	f	i	s	true	false	false	13	1	0	16	90100 90100				citext_pattern_ge	$libdir/citext
-citext	citext_pattern_gt	f	i	s	true	false	false	13	1	0	16	90100 90100				citext_pattern_gt	$libdir/citext
-citext	citext_pattern_le	f	i	s	true	false	false	13	1	0	16	90100 90100				citext_pattern_le	$libdir/citext
-citext	citext_pattern_lt	f	i	s	true	false	false	13	1	0	16	90100 90100				citext_pattern_lt	$libdir/citext
+citext	citext_lt	f	i	s	true	false	false	13	1	0	16	90100 90100				citext_lt	$libdir/citext
+citext	citext_le	f	i	s	true	false	false	13	1	0	16	90100 90100				citext_le	$libdir/citext
+citext	citext_gt	f	i	s	true	false	false	13	1	0	16	90100 90100				citext_gt	$libdir/citext
+citext	citext_ge	f	i	s	true	false	false	13	1	0	16	90100 90100				citext_ge	$libdir/citext
+citext	citext_cmp	f	i	s	true	false	false	13	1	0	23	90100 90100				citext_cmp	$libdir/citext
+citext	citext_hash	f	i	s	true	false	false	13	1	0	23	90100				citext_hash	$libdir/citext
 citext	citext_smaller	f	i	s	true	false	false	13	1	0	90100	90100 90100				citext_smaller	$libdir/citext
-citext	citextin	f	i	s	true	false	false	12	1	0	90100	2275				textin	
-citext	citextout	f	i	s	true	false	false	12	1	0	2275	90100				textout	
-citext	citextrecv	f	s	s	true	false	false	12	1	0	90100	2281				textrecv	
-citext	citextsend	f	s	s	true	false	false	12	1	0	17	90100				textsend	
-citext	max	a	i	s	false	false	false	12	1	0	90100	90100				aggregate_dummy	
-citext	min	a	i	s	false	false	false	12	1	0	90100	90100				aggregate_dummy	
-citext	regexp_match	f	i	s	true	false	false	14	100	0	1009	90100 90100			string pattern		
-citext	regexp_match	f	i	s	true	false	false	14	100	0	1009	90100 90100 25			string pattern flags		
-citext	regexp_matches	f	i	s	true	false	true	14	100	1	1009	90100 90100			string pattern		
-citext	regexp_matches	f	i	s	true	false	true	14	100	10	1009	90100 90100 25			string pattern flags		
-citext	regexp_replace	f	i	s	true	false	false	14	100	0	25	90100 90100 25			string pattern replacement		
-citext	regexp_replace	f	i	s	true	false	false	14	100	0	25	90100 90100 25 25			string pattern replacement flags		
-citext	regexp_split_to_array	f	i	s	true	false	false	14	100	0	1009	90100 90100			string pattern		
-citext	regexp_split_to_array	f	i	s	true	false	false	14	100	0	1009	90100 90100 25			string pattern flags		
-citext	regexp_split_to_table	f	i	s	true	false	true	14	100	1000	25	90100 90100			string pattern		
-citext	regexp_split_to_table	f	i	s	true	false	true	14	100	1000	25	90100 90100 25			string pattern flags		
-citext	replace	f	i	s	true	false	false	14	100	0	25	90100 90100 90100					
-citext	split_part	f	i	s	true	false	false	14	100	0	25	90100 90100 23					
-citext	strpos	f	i	s	true	false	false	14	100	0	23	90100 90100					
-citext	texticlike	f	i	s	true	false	false	12	1	0	16	90100 25				texticlike	
-citext	texticlike	f	i	s	true	false	false	12	1	0	16	90100 90100				texticlike	
-citext	texticnlike	f	i	s	true	false	false	12	1	0	16	90100 25				texticnlike	
-citext	texticnlike	f	i	s	true	false	false	12	1	0	16	90100 90100				texticnlike	
-citext	texticregexeq	f	i	s	true	false	false	12	1	0	16	90100 25				texticregexeq	
-citext	texticregexeq	f	i	s	true	false	false	12	1	0	16	90100 90100				texticregexeq	
-citext	texticregexne	f	i	s	true	false	false	12	1	0	16	90100 25				texticregexne	
-citext	texticregexne	f	i	s	true	false	false	12	1	0	16	90100 90100				texticregexne	
-citext	translate	f	i	s	true	false	false	14	100	0	25	90100 90100 25					
-hstore	akeys	f	i	s	true	false	false	13	1	0	1009	90102				hstore_akeys	$libdir/hstore
-hstore	avals	f	i	s	true	false	false	13	1	0	1009	90102				hstore_avals	$libdir/hstore
-hstore	defined	f	i	s	true	false	false	13	1	0	16	90102 25				hstore_defined	$libdir/hstore
-hstore	delete	f	i	s	true	false	false	13	1	0	90102	90102 1009				hstore_delete_array	$libdir/hstore
-hstore	delete	f	i	s	true	false	false	13	1	0	90102	90102 25				hstore_delete	$libdir/hstore
-hstore	delete	f	i	s	true	false	false	13	1	0	90102	90102 90102				hstore_delete_hstore	$libdir/hstore
-hstore	each	f	i	s	true	false	true	13	1	1000	2249	90102	90102 25 25	ioo	hs key value	hstore_each	$libdir/hstore
-hstore	exist	f	i	s	true	false	false	13	1	0	16	90102 25				hstore_exists	$libdir/hstore
-hstore	exists_all	f	i	s	true	false	false	13	1	0	16	90102 1009				hstore_exists_all	$libdir/hstore
-hstore	exists_any	f	i	s	true	false	false	13	1	0	16	90102 1009				hstore_exists_any	$libdir/hstore
-hstore	fetchval	f	i	s	true	false	false	13	1	0	25	90102 25				hstore_fetchval	$libdir/hstore
-hstore	ghstore_compress	f	i	s	true	false	false	13	1	0	2281	2281				ghstore_compress	$libdir/hstore
-hstore	ghstore_consistent	f	i	s	true	false	false	13	1	0	16	2281 90102 21 26 2281				ghstore_consistent	$libdir/hstore
-hstore	ghstore_decompress	f	i	s	true	false	false	13	1	0	2281	2281				ghstore_decompress	$libdir/hstore
-hstore	ghstore_options	f	i	s	false	false	false	13	1	0	2278	2281				ghstore_options	$libdir/hstore
-hstore	ghstore_penalty	f	i	s	true	false	false	13	1	0	2281	2281 2281 2281				ghstore_penalty	$libdir/hstore
-hstore	ghstore_picksplit	f	i	s	true	false	false	13	1	0	2281	2281 2281				ghstore_picksplit	$libdir/hstore
-hstore	gin_consistent_hstore	f	i	s	true	false	false	13	1	0	16	2281 21 90102 23 2281 2281				gin_consistent_hstore	$libdir/hstore
-hstore	gin_extract_hstore	f	i	s	true	false	false	13	1	0	2281	90102 2281				gin_extract_hstore	$libdir/hstore
-hstore	gin_extract_hstore_query	f	i	s	true	false	false	13	1	0	2281	90102 2281 21 2281 2281				gin_extract_hstore_query	$libdir/hstore
-hstore	hs_concat	f	i	s	true	false	false	13	1	0	90102	90102 90102				hstore_concat	$libdir/hstore
-hstore	hs_contained	f	i	s	true	false	false	13	1	0	16	90102 90102				hstore_contained	$libdir/hstore
-hstore	hs_contains	f	i	s	true	false	false	13	1	0	16	90102 90102				hstore_contains	$libdir/hstore
-hstore	hstore	f	i	s	true	false	false	13	1	0	90102	1009				hstore_from_array	$libdir/hstore
-hstore	hstore	f	i	s	false	false	false	13	1	0	90102	1009 1009				hstore_from_arrays	$libdir/hstore
-hstore	hstore	f	i	s	false	false	false	13	1	0	90102	2249				hstore_from_record	$libdir/hstore
-hstore	hstore	f	i	s	false	false	false	13	1	0	90102	25 25				hstore_from_text	$libdir/hstore
-hstore	hstore_cmp	f	i	s	true	false	false	13	1	0	23	90102 90102				hstore_cmp	$libdir/hstore
-hstore	hstore_eq	f	i	s	true	false	false	13	1	0	16	90102 90102				hstore_eq	$libdir/hstore
-hstore	hstore_ge	f	i	s	true	false	false	13	1	0	16	90102 90102				hstore_ge	$libdir/hstore
-hstore	hstore_gt	f	i	s	true	false	false	13	1	0	16	90102 90102				hstore_gt	$libdir/hstore
-hstore	hstore_hash	f	i	s	true	false	false	13	1	0	23	90102				hstore_hash	$libdir/hstore
-hstore	hstore_hash_extended	f	i	s	true	false	false	13	1	0	20	90102 20				hstore_hash_extended	$libdir/hstore
+citext	citext_larger	f	i	s	true	false	false	13	1	0	90100	90100 90100				citext_larger	$libdir/citext
+citext	min	a	i	s	false	false	false	12	1	0	90100	90100				aggregate_dummy
+citext	max	a	i	s	false	false	false	12	1	0	90100	90100				aggregate_dummy
+citext	texticlike	f	i	s	true	false	false	12	1	0	16	90100 90100				texticlike
+citext	texticnlike	f	i	s	true	false	false	12	1	0	16	90100 90100				texticnlike
+citext	texticregexeq	f	i	s	true	false	false	12	1	0	16	90100 90100				texticregexeq
+citext	texticregexne	f	i	s	true	false	false	12	1	0	16	90100 90100				texticregexne
+citext	texticlike	f	i	s	true	false	false	12	1	0	16	90100 25				texticlike
+citext	texticnlike	f	i	s	true	false	false	12	1	0	16	90100 25				texticnlike
+citext	texticregexeq	f	i	s	true	false	false	12	1	0	16	90100 25				texticregexeq
+citext	texticregexne	f	i	s	true	false	false	12	1	0	16	90100 25				texticregexne
+citext	regexp_match	f	i	s	true	false	false	14	100	0	1009	90100 90100			string pattern
+citext	regexp_match	f	i	s	true	false	false	14	100	0	1009	90100 90100 25			string pattern flags
+citext	regexp_matches	f	i	s	true	false	true	14	100	1	1009	90100 90100			string pattern
+citext	regexp_matches	f	i	s	true	false	true	14	100	10	1009	90100 90100 25			string pattern flags
+citext	regexp_replace	f	i	s	true	false	false	14	100	0	25	90100 90100 25			string pattern replacement
+citext	regexp_replace	f	i	s	true	false	false	14	100	0	25	90100 90100 25 25			string pattern replacement flags
+citext	regexp_split_to_array	f	i	s	true	false	false	14	100	0	1009	90100 90100			string pattern
+citext	regexp_split_to_array	f	i	s	true	false	false	14	100	0	1009	90100 90100 25			string pattern flags
+citext	regexp_split_to_table	f	i	s	true	false	true	14	100	1000	25	90100 90100			string pattern
+citext	regexp_split_to_table	f	i	s	true	false	true	14	100	1000	25	90100 90100 25			string pattern flags
+citext	strpos	f	i	s	true	false	false	14	100	0	23	90100 90100
+citext	replace	f	i	s	true	false	false	14	100	0	25	90100 90100 90100
+citext	split_part	f	i	s	true	false	false	14	100	0	25	90100 90100 23
+citext	translate	f	i	s	true	false	false	14	100	0	25	90100 90100 25
+citext	citext_pattern_lt	f	i	s	true	false	false	13	1	0	16	90100 90100				citext_pattern_lt	$libdir/citext
+citext	citext_pattern_le	f	i	s	true	false	false	13	1	0	16	90100 90100				citext_pattern_le	$libdir/citext
+citext	citext_pattern_gt	f	i	s	true	false	false	13	1	0	16	90100 90100				citext_pattern_gt	$libdir/citext
+citext	citext_pattern_ge	f	i	s	true	false	false	13	1	0	16	90100 90100				citext_pattern_ge	$libdir/citext
+citext	citext_pattern_cmp	f	i	s	true	false	false	13	1	0	23	90100 90100				citext_pattern_cmp	$libdir/citext
+citext	citext_hash_extended	f	i	s	true	false	false	13	1	0	20	90100 20				citext_hash_extended	$libdir/citext
+earthdistance	earth	f	i	s	false	false	false	14	100	0	701
+earthdistance	sec_to_gc	f	i	s	true	false	false	14	100	0	701	701
+earthdistance	gc_to_sec	f	i	s	true	false	false	14	100	0	701	701
+earthdistance	geo_distance	f	i	s	true	false	false	13	1	0	701	600 600				geo_distance	$libdir/earthdistance
 hstore	hstore_in	f	i	s	true	false	false	13	1	0	90102	2275				hstore_in	$libdir/hstore
-hstore	hstore_le	f	i	s	true	false	false	13	1	0	16	90102 90102				hstore_le	$libdir/hstore
-hstore	hstore_lt	f	i	s	true	false	false	13	1	0	16	90102 90102				hstore_lt	$libdir/hstore
-hstore	hstore_ne	f	i	s	true	false	false	13	1	0	16	90102 90102				hstore_ne	$libdir/hstore
 hstore	hstore_out	f	i	s	true	false	false	13	1	0	2275	90102				hstore_out	$libdir/hstore
 hstore	hstore_recv	f	i	s	true	false	false	13	1	0	90102	2281				hstore_recv	$libdir/hstore
 hstore	hstore_send	f	i	s	true	false	false	13	1	0	17	90102				hstore_send	$libdir/hstore
-hstore	hstore_subscript_handler	f	i	s	true	false	false	13	1	0	2281	2281				hstore_subscript_handler	$libdir/hstore
-hstore	hstore_to_array	f	i	s	true	false	false	13	1	0	1009	90102				hstore_to_array	$libdir/hstore
+hstore	hstore_version_diag	f	i	s	true	false	false	13	1	0	23	90102				hstore_version_diag	$libdir/hstore
+hstore	fetchval	f	i	s	true	false	false	13	1	0	25	90102 25				hstore_fetchval	$libdir/hstore
+hstore	slice_array	f	i	s	true	false	false	13	1	0	1009	90102 1009				hstore_slice_to_array	$libdir/hstore
+hstore	slice	f	i	s	true	false	false	13	1	0	90102	90102 1009				hstore_slice_to_hstore	$libdir/hstore
+hstore	isexists	f	i	s	true	false	false	13	1	0	16	90102 25				hstore_exists	$libdir/hstore
+hstore	exist	f	i	s	true	false	false	13	1	0	16	90102 25				hstore_exists	$libdir/hstore
+hstore	exists_any	f	i	s	true	false	false	13	1	0	16	90102 1009				hstore_exists_any	$libdir/hstore
+hstore	exists_all	f	i	s	true	false	false	13	1	0	16	90102 1009				hstore_exists_all	$libdir/hstore
+hstore	isdefined	f	i	s	true	false	false	13	1	0	16	90102 25				hstore_defined	$libdir/hstore
+hstore	defined	f	i	s	true	false	false	13	1	0	16	90102 25				hstore_defined	$libdir/hstore
+hstore	delete	f	i	s	true	false	false	13	1	0	90102	90102 25				hstore_delete	$libdir/hstore
+hstore	delete	f	i	s	true	false	false	13	1	0	90102	90102 1009				hstore_delete_array	$libdir/hstore
+hstore	delete	f	i	s	true	false	false	13	1	0	90102	90102 90102				hstore_delete_hstore	$libdir/hstore
+hstore	hs_concat	f	i	s	true	false	false	13	1	0	90102	90102 90102				hstore_concat	$libdir/hstore
+hstore	hs_contains	f	i	s	true	false	false	13	1	0	16	90102 90102				hstore_contains	$libdir/hstore
+hstore	hs_contained	f	i	s	true	false	false	13	1	0	16	90102 90102				hstore_contained	$libdir/hstore
+hstore	tconvert	f	i	s	false	false	false	13	1	0	90102	25 25				hstore_from_text	$libdir/hstore
+hstore	hstore	f	i	s	false	false	false	13	1	0	90102	25 25				hstore_from_text	$libdir/hstore
+hstore	hstore	f	i	s	false	false	false	13	1	0	90102	1009 1009				hstore_from_arrays	$libdir/hstore
+hstore	hstore	f	i	s	true	false	false	13	1	0	90102	1009				hstore_from_array	$libdir/hstore
 hstore	hstore_to_json	f	i	s	true	false	false	13	1	0	114	90102				hstore_to_json	$libdir/hstore
 hstore	hstore_to_json_loose	f	i	s	true	false	false	13	1	0	114	90102				hstore_to_json_loose	$libdir/hstore
 hstore	hstore_to_jsonb	f	i	s	true	false	false	13	1	0	3802	90102				hstore_to_jsonb	$libdir/hstore
 hstore	hstore_to_jsonb_loose	f	i	s	true	false	false	13	1	0	3802	90102				hstore_to_jsonb_loose	$libdir/hstore
+hstore	hstore	f	i	s	false	false	false	13	1	0	90102	2249				hstore_from_record	$libdir/hstore
+hstore	hstore_to_array	f	i	s	true	false	false	13	1	0	1009	90102				hstore_to_array	$libdir/hstore
 hstore	hstore_to_matrix	f	i	s	true	false	false	13	1	0	1009	90102				hstore_to_matrix	$libdir/hstore
-hstore	hstore_version_diag	f	i	s	true	false	false	13	1	0	23	90102				hstore_version_diag	$libdir/hstore
-hstore	isdefined	f	i	s	true	false	false	13	1	0	16	90102 25				hstore_defined	$libdir/hstore
-hstore	isexists	f	i	s	true	false	false	13	1	0	16	90102 25				hstore_exists	$libdir/hstore
-hstore	populate_record	f	i	s	false	false	false	13	1	0	2283	2283 90102				hstore_populate_record	$libdir/hstore
+hstore	akeys	f	i	s	true	false	false	13	1	0	1009	90102				hstore_akeys	$libdir/hstore
+hstore	avals	f	i	s	true	false	false	13	1	0	1009	90102				hstore_avals	$libdir/hstore
 hstore	skeys	f	i	s	true	false	true	13	1	1000	25	90102				hstore_skeys	$libdir/hstore
-hstore	slice	f	i	s	true	false	false	13	1	0	90102	90102 1009				hstore_slice_to_hstore	$libdir/hstore
-hstore	slice_array	f	i	s	true	false	false	13	1	0	1009	90102 1009				hstore_slice_to_array	$libdir/hstore
 hstore	svals	f	i	s	true	false	true	13	1	1000	25	90102				hstore_svals	$libdir/hstore
-hstore	tconvert	f	i	s	false	false	false	13	1	0	90102	25 25				hstore_from_text	$libdir/hstore
-pg_trgm	gin_extract_query_trgm	f	i	s	true	false	false	13	1	0	2281	25 2281 21 2281 2281 2281 2281				gin_extract_query_trgm	$libdir/pg_trgm
-pg_trgm	gin_extract_value_trgm	f	i	s	true	false	false	13	1	0	2281	25 2281				gin_extract_value_trgm	$libdir/pg_trgm
-pg_trgm	gin_trgm_consistent	f	i	s	true	false	false	13	1	0	16	2281 21 25 23 2281 2281 2281 2281				gin_trgm_consistent	$libdir/pg_trgm
-pg_trgm	gin_trgm_triconsistent	f	i	s	true	false	false	13	1	0	18	2281 21 25 23 2281 2281 2281				gin_trgm_triconsistent	$libdir/pg_trgm
-pg_trgm	gtrgm_compress	f	i	s	true	false	false	13	1	0	2281	2281				gtrgm_compress	$libdir/pg_trgm
-pg_trgm	gtrgm_consistent	f	i	s	true	false	false	13	1	0	16	2281 25 21 26 2281				gtrgm_consistent	$libdir/pg_trgm
-pg_trgm	gtrgm_decompress	f	i	s	true	false	false	13	1	0	2281	2281				gtrgm_decompress	$libdir/pg_trgm
-pg_trgm	gtrgm_distance	f	i	s	true	false	false	13	1	0	701	2281 25 21 26 2281				gtrgm_distance	$libdir/pg_trgm
-pg_trgm	gtrgm_options	f	i	s	false	false	false	13	1	0	2278	2281				gtrgm_options	$libdir/pg_trgm
-pg_trgm	gtrgm_penalty	f	i	s	true	false	false	13	1	0	2281	2281 2281 2281				gtrgm_penalty	$libdir/pg_trgm
-pg_trgm	gtrgm_picksplit	f	i	s	true	false	false	13	1	0	2281	2281 2281				gtrgm_picksplit	$libdir/pg_trgm
+hstore	each	f	i	s	true	false	true	13	1	1000	2249	90102	90102 25 25	ioo	hs key value	hstore_each	$libdir/hstore
+hstore	populate_record	f	i	s	false	false	false	13	1	0	2283	2283 90102				hstore_populate_record	$libdir/hstore
+hstore	hstore_eq	f	i	s	true	false	false	13	1	0	16	90102 90102				hstore_eq	$libdir/hstore
+hstore	hstore_ne	f	i	s	true	false	false	13	1	0	16	90102 90102				hstore_ne	$libdir/hstore
+hstore	hstore_gt	f	i	s	true	false	false	13	1	0	16	90102 90102				hstore_gt	$libdir/hstore
+hstore	hstore_ge	f	i	s	true	false	false	13	1	0	16	90102 90102				hstore_ge	$libdir/hstore
+hstore	hstore_lt	f	i	s	true	false	false	13	1	0	16	90102 90102				hstore_lt	$libdir/hstore
+hstore	hstore_le	f	i	s	true	false	false	13	1	0	16	90102 90102				hstore_le	$libdir/hstore
+hstore	hstore_cmp	f	i	s	true	false	false	13	1	0	23	90102 90102				hstore_cmp	$libdir/hstore
+hstore	hstore_hash	f	i	s	true	false	false	13	1	0	23	90102				hstore_hash	$libdir/hstore
+hstore	ghstore_compress	f	i	s	true	false	false	13	1	0	2281	2281				ghstore_compress	$libdir/hstore
+hstore	ghstore_decompress	f	i	s	true	false	false	13	1	0	2281	2281				ghstore_decompress	$libdir/hstore
+hstore	ghstore_penalty	f	i	s	true	false	false	13	1	0	2281	2281 2281 2281				ghstore_penalty	$libdir/hstore
+hstore	ghstore_picksplit	f	i	s	true	false	false	13	1	0	2281	2281 2281				ghstore_picksplit	$libdir/hstore
+hstore	ghstore_consistent	f	i	s	true	false	false	13	1	0	16	2281 90102 21 26 2281				ghstore_consistent	$libdir/hstore
+hstore	gin_extract_hstore	f	i	s	true	false	false	13	1	0	2281	90102 2281				gin_extract_hstore	$libdir/hstore
+hstore	gin_extract_hstore_query	f	i	s	true	false	false	13	1	0	2281	90102 2281 21 2281 2281				gin_extract_hstore_query	$libdir/hstore
+hstore	gin_consistent_hstore	f	i	s	true	false	false	13	1	0	16	2281 21 90102 23 2281 2281				gin_consistent_hstore	$libdir/hstore
+hstore	hstore_hash_extended	f	i	s	true	false	false	13	1	0	20	90102 20				hstore_hash_extended	$libdir/hstore
+hstore	ghstore_options	f	i	s	false	false	false	13	1	0	2278	2281				ghstore_options	$libdir/hstore
+hstore	hstore_subscript_handler	f	i	s	true	false	false	13	1	0	2281	2281				hstore_subscript_handler	$libdir/hstore
+intarray	_int_matchsel	f	s	s	true	false	false	13	1	0	701	2281 26 2281 23				_int_matchsel	$libdir/_int
+intarray	_int_contains	f	i	s	true	false	false	13	1	0	16	1007 1007				_int_contains	$libdir/_int
+intarray	_int_contained	f	i	s	true	false	false	13	1	0	16	1007 1007				_int_contained	$libdir/_int
+intarray	_int_overlap	f	i	s	true	false	false	13	1	0	16	1007 1007				_int_overlap	$libdir/_int
+intarray	_int_same	f	i	s	true	false	false	13	1	0	16	1007 1007				_int_same	$libdir/_int
+intarray	_int_different	f	i	s	true	false	false	13	1	0	16	1007 1007				_int_different	$libdir/_int
+intarray	_int_union	f	i	s	true	false	false	13	1	0	1007	1007 1007				_int_union	$libdir/_int
+intarray	_int_inter	f	i	s	true	false	false	13	1	0	1007	1007 1007				_int_inter	$libdir/_int
+intarray	_int_overlap_sel	f	s	s	true	false	false	13	1	0	701	2281 26 2281 23				_int_overlap_sel	$libdir/_int
+intarray	_int_contains_sel	f	s	s	true	false	false	13	1	0	701	2281 26 2281 23				_int_contains_sel	$libdir/_int
+intarray	_int_contained_sel	f	s	s	true	false	false	13	1	0	701	2281 26 2281 23				_int_contained_sel	$libdir/_int
+intarray	_int_overlap_joinsel	f	s	s	true	false	false	13	1	0	701	2281 26 2281 21 2281				_int_overlap_joinsel	$libdir/_int
+intarray	_int_contains_joinsel	f	s	s	true	false	false	13	1	0	701	2281 26 2281 21 2281				_int_contains_joinsel	$libdir/_int
+intarray	_int_contained_joinsel	f	s	s	true	false	false	13	1	0	701	2281 26 2281 21 2281				_int_contained_joinsel	$libdir/_int
+intarray	intset	f	i	s	true	false	false	13	1	0	1007	23				intset	$libdir/_int
+intarray	icount	f	i	s	true	false	false	13	1	0	23	1007				icount	$libdir/_int
+intarray	sort	f	i	s	true	false	false	13	1	0	1007	1007 25				sort	$libdir/_int
+intarray	sort	f	i	s	true	false	false	13	1	0	1007	1007				sort	$libdir/_int
+intarray	sort_asc	f	i	s	true	false	false	13	1	0	1007	1007				sort_asc	$libdir/_int
+intarray	sort_desc	f	i	s	true	false	false	13	1	0	1007	1007				sort_desc	$libdir/_int
+intarray	uniq	f	i	s	true	false	false	13	1	0	1007	1007				uniq	$libdir/_int
+intarray	idx	f	i	s	true	false	false	13	1	0	23	1007 23				idx	$libdir/_int
+intarray	subarray	f	i	s	true	false	false	13	1	0	1007	1007 23 23				subarray	$libdir/_int
+intarray	subarray	f	i	s	true	false	false	13	1	0	1007	1007 23				subarray	$libdir/_int
+intarray	intarray_push_elem	f	i	s	true	false	false	13	1	0	1007	1007 23				intarray_push_elem	$libdir/_int
+intarray	intarray_push_array	f	i	s	true	false	false	13	1	0	1007	1007 1007				intarray_push_array	$libdir/_int
+intarray	intarray_del_elem	f	i	s	true	false	false	13	1	0	1007	1007 23				intarray_del_elem	$libdir/_int
+intarray	intset_union_elem	f	i	s	true	false	false	13	1	0	1007	1007 23				intset_union_elem	$libdir/_int
+intarray	intset_subtract	f	i	s	true	false	false	13	1	0	1007	1007 1007				intset_subtract	$libdir/_int
+intarray	g_int_consistent	f	i	s	true	false	false	13	1	0	16	2281 1007 21 26 2281				g_int_consistent	$libdir/_int
+intarray	g_int_compress	f	i	s	true	false	false	13	1	0	2281	2281				g_int_compress	$libdir/_int
+intarray	g_int_decompress	f	i	s	true	false	false	13	1	0	2281	2281				g_int_decompress	$libdir/_int
+intarray	g_int_penalty	f	i	s	true	false	false	13	1	0	2281	2281 2281 2281				g_int_penalty	$libdir/_int
+intarray	g_int_picksplit	f	i	s	true	false	false	13	1	0	2281	2281 2281				g_int_picksplit	$libdir/_int
+intarray	g_int_union	f	i	s	true	false	false	13	1	0	1007	2281 2281				g_int_union	$libdir/_int
+intarray	g_int_same	f	i	s	true	false	false	13	1	0	2281	1007 1007 2281				g_int_same	$libdir/_int
+intarray	g_intbig_consistent	f	i	s	true	false	false	13	1	0	16	2281 1007 21 26 2281				g_intbig_consistent	$libdir/_int
+intarray	g_intbig_compress	f	i	s	true	false	false	13	1	0	2281	2281				g_intbig_compress	$libdir/_int
+intarray	g_intbig_decompress	f	i	s	true	false	false	13	1	0	2281	2281				g_intbig_decompress	$libdir/_int
+intarray	g_intbig_penalty	f	i	s	true	false	false	13	1	0	2281	2281 2281 2281				g_intbig_penalty	$libdir/_int
+intarray	g_intbig_picksplit	f	i	s	true	false	false	13	1	0	2281	2281 2281				g_intbig_picksplit	$libdir/_int
+intarray	ginint4_queryextract	f	i	s	true	false	false	13	1	0	2281	1007 2281 21 2281 2281 2281 2281				ginint4_queryextract	$libdir/_int
+intarray	ginint4_consistent	f	i	s	true	false	false	13	1	0	16	2281 21 1007 23 2281 2281 2281 2281				ginint4_consistent	$libdir/_int
+intarray	g_int_options	f	i	s	false	false	false	13	1	0	2278	2281				g_int_options	$libdir/_int
+intarray	g_intbig_options	f	i	s	false	false	false	13	1	0	2278	2281				g_intbig_options	$libdir/_int
 pg_trgm	set_limit	f	v	u	true	false	false	13	1	0	700	700				set_limit	$libdir/pg_trgm
 pg_trgm	show_limit	f	s	s	true	false	false	13	1	0	700					show_limit	$libdir/pg_trgm
 pg_trgm	show_trgm	f	i	s	true	false	false	13	1	0	1009	25				show_trgm	$libdir/pg_trgm
 pg_trgm	similarity	f	i	s	true	false	false	13	1	0	700	25 25				similarity	$libdir/pg_trgm
-pg_trgm	similarity_dist	f	i	s	true	false	false	13	1	0	700	25 25				similarity_dist	$libdir/pg_trgm
 pg_trgm	similarity_op	f	s	s	true	false	false	13	1	0	16	25 25				similarity_op	$libdir/pg_trgm
-pg_trgm	strict_word_similarity	f	i	s	true	false	false	13	1	0	700	25 25				strict_word_similarity	$libdir/pg_trgm
-pg_trgm	strict_word_similarity_commutator_op	f	s	s	true	false	false	13	1	0	16	25 25				strict_word_similarity_commutator_op	$libdir/pg_trgm
-pg_trgm	strict_word_similarity_dist_commutator_op	f	i	s	true	false	false	13	1	0	700	25 25				strict_word_similarity_dist_commutator_op	$libdir/pg_trgm
-pg_trgm	strict_word_similarity_dist_op	f	i	s	true	false	false	13	1	0	700	25 25				strict_word_similarity_dist_op	$libdir/pg_trgm
-pg_trgm	strict_word_similarity_op	f	s	s	true	false	false	13	1	0	16	25 25				strict_word_similarity_op	$libdir/pg_trgm
 pg_trgm	word_similarity	f	i	s	true	false	false	13	1	0	700	25 25				word_similarity	$libdir/pg_trgm
-pg_trgm	word_similarity_commutator_op	f	s	s	true	false	false	13	1	0	16	25 25				word_similarity_commutator_op	$libdir/pg_trgm
-pg_trgm	word_similarity_dist_commutator_op	f	i	s	true	false	false	13	1	0	700	25 25				word_similarity_dist_commutator_op	$libdir/pg_trgm
-pg_trgm	word_similarity_dist_op	f	i	s	true	false	false	13	1	0	700	25 25				word_similarity_dist_op	$libdir/pg_trgm
 pg_trgm	word_similarity_op	f	s	s	true	false	false	13	1	0	16	25 25				word_similarity_op	$libdir/pg_trgm
-pgcrypto	armor	f	i	s	true	false	false	13	1	0	25	17				pg_armor	$libdir/pgcrypto
-pgcrypto	armor	f	i	s	true	false	false	13	1	0	25	17 1009 1009				pg_armor	$libdir/pgcrypto
-pgcrypto	crypt	f	i	s	true	false	false	13	1	0	25	25 25				pg_crypt	$libdir/pgcrypto
-pgcrypto	dearmor	f	i	s	true	false	false	13	1	0	17	25				pg_dearmor	$libdir/pgcrypto
-pgcrypto	decrypt	f	i	s	true	false	false	13	1	0	17	17 17 25				pg_decrypt	$libdir/pgcrypto
-pgcrypto	decrypt_iv	f	i	s	true	false	false	13	1	0	17	17 17 17 25				pg_decrypt_iv	$libdir/pgcrypto
-pgcrypto	digest	f	i	s	true	false	false	13	1	0	17	17 25				pg_digest	$libdir/pgcrypto
+pg_trgm	word_similarity_commutator_op	f	s	s	true	false	false	13	1	0	16	25 25				word_similarity_commutator_op	$libdir/pg_trgm
+pg_trgm	similarity_dist	f	i	s	true	false	false	13	1	0	700	25 25				similarity_dist	$libdir/pg_trgm
+pg_trgm	word_similarity_dist_op	f	i	s	true	false	false	13	1	0	700	25 25				word_similarity_dist_op	$libdir/pg_trgm
+pg_trgm	word_similarity_dist_commutator_op	f	i	s	true	false	false	13	1	0	700	25 25				word_similarity_dist_commutator_op	$libdir/pg_trgm
+pg_trgm	gtrgm_consistent	f	i	s	true	false	false	13	1	0	16	2281 25 21 26 2281				gtrgm_consistent	$libdir/pg_trgm
+pg_trgm	gtrgm_distance	f	i	s	true	false	false	13	1	0	701	2281 25 21 26 2281				gtrgm_distance	$libdir/pg_trgm
+pg_trgm	gtrgm_compress	f	i	s	true	false	false	13	1	0	2281	2281				gtrgm_compress	$libdir/pg_trgm
+pg_trgm	gtrgm_decompress	f	i	s	true	false	false	13	1	0	2281	2281				gtrgm_decompress	$libdir/pg_trgm
+pg_trgm	gtrgm_penalty	f	i	s	true	false	false	13	1	0	2281	2281 2281 2281				gtrgm_penalty	$libdir/pg_trgm
+pg_trgm	gtrgm_picksplit	f	i	s	true	false	false	13	1	0	2281	2281 2281				gtrgm_picksplit	$libdir/pg_trgm
+pg_trgm	gin_extract_value_trgm	f	i	s	true	false	false	13	1	0	2281	25 2281				gin_extract_value_trgm	$libdir/pg_trgm
+pg_trgm	gin_extract_query_trgm	f	i	s	true	false	false	13	1	0	2281	25 2281 21 2281 2281 2281 2281				gin_extract_query_trgm	$libdir/pg_trgm
+pg_trgm	gin_trgm_consistent	f	i	s	true	false	false	13	1	0	16	2281 21 25 23 2281 2281 2281 2281				gin_trgm_consistent	$libdir/pg_trgm
+pg_trgm	gin_trgm_triconsistent	f	i	s	true	false	false	13	1	0	18	2281 21 25 23 2281 2281 2281				gin_trgm_triconsistent	$libdir/pg_trgm
+pg_trgm	strict_word_similarity	f	i	s	true	false	false	13	1	0	700	25 25				strict_word_similarity	$libdir/pg_trgm
+pg_trgm	strict_word_similarity_op	f	s	s	true	false	false	13	1	0	16	25 25				strict_word_similarity_op	$libdir/pg_trgm
+pg_trgm	strict_word_similarity_commutator_op	f	s	s	true	false	false	13	1	0	16	25 25				strict_word_similarity_commutator_op	$libdir/pg_trgm
+pg_trgm	strict_word_similarity_dist_op	f	i	s	true	false	false	13	1	0	700	25 25				strict_word_similarity_dist_op	$libdir/pg_trgm
+pg_trgm	strict_word_similarity_dist_commutator_op	f	i	s	true	false	false	13	1	0	700	25 25				strict_word_similarity_dist_commutator_op	$libdir/pg_trgm
+pg_trgm	gtrgm_options	f	i	s	false	false	false	13	1	0	2278	2281				gtrgm_options	$libdir/pg_trgm
 pgcrypto	digest	f	i	s	true	false	false	13	1	0	17	25 25				pg_digest	$libdir/pgcrypto
-pgcrypto	encrypt	f	i	s	true	false	false	13	1	0	17	17 17 25				pg_encrypt	$libdir/pgcrypto
-pgcrypto	encrypt_iv	f	i	s	true	false	false	13	1	0	17	17 17 17 25				pg_encrypt_iv	$libdir/pgcrypto
-pgcrypto	fips_mode	f	v	s	true	false	false	13	1	0	16					pg_check_fipsmode	$libdir/pgcrypto
-pgcrypto	gen_random_bytes	f	v	s	true	false	false	13	1	0	17	23				pg_random_bytes	$libdir/pgcrypto
-pgcrypto	gen_random_uuid	f	v	s	false	false	false	13	1	0	2950					pg_random_uuid	$libdir/pgcrypto
+pgcrypto	digest	f	i	s	true	false	false	13	1	0	17	17 25				pg_digest	$libdir/pgcrypto
+pgcrypto	hmac	f	i	s	true	false	false	13	1	0	17	25 25 25				pg_hmac	$libdir/pgcrypto
+pgcrypto	hmac	f	i	s	true	false	false	13	1	0	17	17 17 25				pg_hmac	$libdir/pgcrypto
+pgcrypto	crypt	f	i	s	true	false	false	13	1	0	25	25 25				pg_crypt	$libdir/pgcrypto
 pgcrypto	gen_salt	f	v	s	true	false	false	13	1	0	25	25				pg_gen_salt	$libdir/pgcrypto
 pgcrypto	gen_salt	f	v	s	true	false	false	13	1	0	25	25 23				pg_gen_salt_rounds	$libdir/pgcrypto
-pgcrypto	hmac	f	i	s	true	false	false	13	1	0	17	17 17 25				pg_hmac	$libdir/pgcrypto
-pgcrypto	hmac	f	i	s	true	false	false	13	1	0	17	25 25 25				pg_hmac	$libdir/pgcrypto
-pgcrypto	pgp_armor_headers	f	i	s	true	false	true	13	1	1000	2249	25	25 25 25	ioo	 key value	pgp_armor_headers	$libdir/pgcrypto
-pgcrypto	pgp_key_id	f	i	s	true	false	false	13	1	0	25	17				pgp_key_id_w	$libdir/pgcrypto
-pgcrypto	pgp_pub_decrypt	f	i	s	true	false	false	13	1	0	25	17 17				pgp_pub_decrypt_text	$libdir/pgcrypto
-pgcrypto	pgp_pub_decrypt	f	i	s	true	false	false	13	1	0	25	17 17 25				pgp_pub_decrypt_text	$libdir/pgcrypto
-pgcrypto	pgp_pub_decrypt	f	i	s	true	false	false	13	1	0	25	17 17 25 25				pgp_pub_decrypt_text	$libdir/pgcrypto
-pgcrypto	pgp_pub_decrypt_bytea	f	i	s	true	false	false	13	1	0	17	17 17				pgp_pub_decrypt_bytea	$libdir/pgcrypto
-pgcrypto	pgp_pub_decrypt_bytea	f	i	s	true	false	false	13	1	0	17	17 17 25				pgp_pub_decrypt_bytea	$libdir/pgcrypto
-pgcrypto	pgp_pub_decrypt_bytea	f	i	s	true	false	false	13	1	0	17	17 17 25 25				pgp_pub_decrypt_bytea	$libdir/pgcrypto
-pgcrypto	pgp_pub_encrypt	f	v	s	true	false	false	13	1	0	17	25 17				pgp_pub_encrypt_text	$libdir/pgcrypto
-pgcrypto	pgp_pub_encrypt	f	v	s	true	false	false	13	1	0	17	25 17 25				pgp_pub_encrypt_text	$libdir/pgcrypto
-pgcrypto	pgp_pub_encrypt_bytea	f	v	s	true	false	false	13	1	0	17	17 17				pgp_pub_encrypt_bytea	$libdir/pgcrypto
-pgcrypto	pgp_pub_encrypt_bytea	f	v	s	true	false	false	13	1	0	17	17 17 25				pgp_pub_encrypt_bytea	$libdir/pgcrypto
-pgcrypto	pgp_sym_decrypt	f	i	s	true	false	false	13	1	0	25	17 25				pgp_sym_decrypt_text	$libdir/pgcrypto
-pgcrypto	pgp_sym_decrypt	f	i	s	true	false	false	13	1	0	25	17 25 25				pgp_sym_decrypt_text	$libdir/pgcrypto
-pgcrypto	pgp_sym_decrypt_bytea	f	i	s	true	false	false	13	1	0	17	17 25				pgp_sym_decrypt_bytea	$libdir/pgcrypto
-pgcrypto	pgp_sym_decrypt_bytea	f	i	s	true	false	false	13	1	0	17	17 25 25				pgp_sym_decrypt_bytea	$libdir/pgcrypto
+pgcrypto	encrypt	f	i	s	true	false	false	13	1	0	17	17 17 25				pg_encrypt	$libdir/pgcrypto
+pgcrypto	decrypt	f	i	s	true	false	false	13	1	0	17	17 17 25				pg_decrypt	$libdir/pgcrypto
+pgcrypto	encrypt_iv	f	i	s	true	false	false	13	1	0	17	17 17 17 25				pg_encrypt_iv	$libdir/pgcrypto
+pgcrypto	decrypt_iv	f	i	s	true	false	false	13	1	0	17	17 17 17 25				pg_decrypt_iv	$libdir/pgcrypto
+pgcrypto	gen_random_bytes	f	v	s	true	false	false	13	1	0	17	23				pg_random_bytes	$libdir/pgcrypto
+pgcrypto	gen_random_uuid	f	v	s	false	false	false	13	1	0	2950					pg_random_uuid	$libdir/pgcrypto
 pgcrypto	pgp_sym_encrypt	f	v	s	true	false	false	13	1	0	17	25 25				pgp_sym_encrypt_text	$libdir/pgcrypto
-pgcrypto	pgp_sym_encrypt	f	v	s	true	false	false	13	1	0	17	25 25 25				pgp_sym_encrypt_text	$libdir/pgcrypto
 pgcrypto	pgp_sym_encrypt_bytea	f	v	s	true	false	false	13	1	0	17	17 25				pgp_sym_encrypt_bytea	$libdir/pgcrypto
+pgcrypto	pgp_sym_encrypt	f	v	s	true	false	false	13	1	0	17	25 25 25				pgp_sym_encrypt_text	$libdir/pgcrypto
 pgcrypto	pgp_sym_encrypt_bytea	f	v	s	true	false	false	13	1	0	17	17 25 25				pgp_sym_encrypt_bytea	$libdir/pgcrypto
+pgcrypto	pgp_sym_decrypt	f	i	s	true	false	false	13	1	0	25	17 25				pgp_sym_decrypt_text	$libdir/pgcrypto
+pgcrypto	pgp_sym_decrypt_bytea	f	i	s	true	false	false	13	1	0	17	17 25				pgp_sym_decrypt_bytea	$libdir/pgcrypto
+pgcrypto	pgp_sym_decrypt	f	i	s	true	false	false	13	1	0	25	17 25 25				pgp_sym_decrypt_text	$libdir/pgcrypto
+pgcrypto	pgp_sym_decrypt_bytea	f	i	s	true	false	false	13	1	0	17	17 25 25				pgp_sym_decrypt_bytea	$libdir/pgcrypto
+pgcrypto	pgp_pub_encrypt	f	v	s	true	false	false	13	1	0	17	25 17				pgp_pub_encrypt_text	$libdir/pgcrypto
+pgcrypto	pgp_pub_encrypt_bytea	f	v	s	true	false	false	13	1	0	17	17 17				pgp_pub_encrypt_bytea	$libdir/pgcrypto
+pgcrypto	pgp_pub_encrypt	f	v	s	true	false	false	13	1	0	17	25 17 25				pgp_pub_encrypt_text	$libdir/pgcrypto
+pgcrypto	pgp_pub_encrypt_bytea	f	v	s	true	false	false	13	1	0	17	17 17 25				pgp_pub_encrypt_bytea	$libdir/pgcrypto
+pgcrypto	pgp_pub_decrypt	f	i	s	true	false	false	13	1	0	25	17 17				pgp_pub_decrypt_text	$libdir/pgcrypto
+pgcrypto	pgp_pub_decrypt_bytea	f	i	s	true	false	false	13	1	0	17	17 17				pgp_pub_decrypt_bytea	$libdir/pgcrypto
+pgcrypto	pgp_pub_decrypt	f	i	s	true	false	false	13	1	0	25	17 17 25				pgp_pub_decrypt_text	$libdir/pgcrypto
+pgcrypto	pgp_pub_decrypt_bytea	f	i	s	true	false	false	13	1	0	17	17 17 25				pgp_pub_decrypt_bytea	$libdir/pgcrypto
+pgcrypto	pgp_pub_decrypt	f	i	s	true	false	false	13	1	0	25	17 17 25 25				pgp_pub_decrypt_text	$libdir/pgcrypto
+pgcrypto	pgp_pub_decrypt_bytea	f	i	s	true	false	false	13	1	0	17	17 17 25 25				pgp_pub_decrypt_bytea	$libdir/pgcrypto
+pgcrypto	pgp_key_id	f	i	s	true	false	false	13	1	0	25	17				pgp_key_id_w	$libdir/pgcrypto
+pgcrypto	armor	f	i	s	true	false	false	13	1	0	25	17				pg_armor	$libdir/pgcrypto
+pgcrypto	armor	f	i	s	true	false	false	13	1	0	25	17 1009 1009				pg_armor	$libdir/pgcrypto
+pgcrypto	dearmor	f	i	s	true	false	false	13	1	0	17	25				pg_dearmor	$libdir/pgcrypto
+pgcrypto	pgp_armor_headers	f	i	s	true	false	true	13	1	1000	2249	25	25 25 25	ioo	 key value	pgp_armor_headers	$libdir/pgcrypto
+pgcrypto	fips_mode	f	v	s	true	false	false	13	1	0	16					pg_check_fipsmode	$libdir/pgcrypto
+uuid-ossp	uuid_nil	f	i	s	true	false	false	13	1	0	2950					uuid_nil	$libdir/uuid-ossp
+uuid-ossp	uuid_ns_dns	f	i	s	true	false	false	13	1	0	2950					uuid_ns_dns	$libdir/uuid-ossp
+uuid-ossp	uuid_ns_url	f	i	s	true	false	false	13	1	0	2950					uuid_ns_url	$libdir/uuid-ossp
+uuid-ossp	uuid_ns_oid	f	i	s	true	false	false	13	1	0	2950					uuid_ns_oid	$libdir/uuid-ossp
+uuid-ossp	uuid_ns_x500	f	i	s	true	false	false	13	1	0	2950					uuid_ns_x500	$libdir/uuid-ossp
 uuid-ossp	uuid_generate_v1	f	v	s	true	false	false	13	1	0	2950					uuid_generate_v1	$libdir/uuid-ossp
 uuid-ossp	uuid_generate_v1mc	f	v	s	true	false	false	13	1	0	2950					uuid_generate_v1mc	$libdir/uuid-ossp
 uuid-ossp	uuid_generate_v3	f	i	s	true	false	false	13	1	0	2950	2950 25			namespace name	uuid_generate_v3	$libdir/uuid-ossp
 uuid-ossp	uuid_generate_v4	f	v	s	true	false	false	13	1	0	2950					uuid_generate_v4	$libdir/uuid-ossp
 uuid-ossp	uuid_generate_v5	f	i	s	true	false	false	13	1	0	2950	2950 25			namespace name	uuid_generate_v5	$libdir/uuid-ossp
-uuid-ossp	uuid_nil	f	i	s	true	false	false	13	1	0	2950					uuid_nil	$libdir/uuid-ossp
-uuid-ossp	uuid_ns_dns	f	i	s	true	false	false	13	1	0	2950					uuid_ns_dns	$libdir/uuid-ossp
-uuid-ossp	uuid_ns_oid	f	i	s	true	false	false	13	1	0	2950					uuid_ns_oid	$libdir/uuid-ossp
-uuid-ossp	uuid_ns_url	f	i	s	true	false	false	13	1	0	2950					uuid_ns_url	$libdir/uuid-ossp
-uuid-ossp	uuid_ns_x500	f	i	s	true	false	false	13	1	0	2950					uuid_ns_x500	$libdir/uuid-ossp

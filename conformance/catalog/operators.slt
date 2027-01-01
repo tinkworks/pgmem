@@ -1,0 +1,563 @@
+# pg_operator, with the operators of the extensions pgmem has the types of, and what depends on those.
+
+query
+SELECT count(*), sum(oid::bigint), sum(oprleft::bigint), sum(oprright::bigint), sum(oprresult::bigint), sum(oprcom::bigint), sum(oprnegate::bigint), sum(oprcode::oid::bigint), sum(oprrest::oid::bigint), sum(oprjoin::oid::bigint) FROM pg_operator
+----
+count:int8 | sum:numeric | sum:numeric | sum:numeric | sum:numeric | sum:numeric | sum:numeric | sum:numeric | sum:numeric | sum:numeric
+799 | 1387666 | 913198 | 884957 | 253910 | 945675 | 641539 | 1357365 | 446367 | 317796
+
+query
+SELECT oprkind, oprcanmerge, oprcanhash, count(*) FROM pg_operator GROUP BY 1, 2, 3 ORDER BY 1, 2, 3
+----
+oprkind:char | oprcanmerge:bool | oprcanhash:bool | count:int8
+b | f | f | 700
+b | f | t | 3
+b | t | f | 12
+b | t | t | 43
+l | f | f | 41
+
+query
+SELECT oprname, oprnamespace::regnamespace, oprkind, oprcanmerge, oprcanhash, oprleft::regtype, oprright::regtype, oprresult::regtype, oprcom::regoperator, oprnegate::regoperator, oprcode, oprrest, oprjoin FROM pg_operator WHERE oid IN ('=(int4,int4)'::regoperator, '!!(none,tsquery)'::regoperator, '@>(anyarray,anyarray)'::regoperator, '||(text,anynonarray)'::regoperator) ORDER BY oid
+----
+oprname:name | oprnamespace:regnamespace | oprkind:char | oprcanmerge:bool | oprcanhash:bool | oprleft:regtype | oprright:regtype | oprresult:regtype | oprcom:regoperator | oprnegate:regoperator | oprcode:regproc | oprrest:regproc | oprjoin:regproc
+= | pg_catalog | b | t | t | integer | integer | boolean | =(integer,integer) | <>(integer,integer) | int4eq | eqsel | eqjoinsel
+@> | pg_catalog | b | f | f | anyarray | anyarray | boolean | <@(anyarray,anyarray) | 0 | arraycontains | arraycontsel | arraycontjoinsel
+|| | pg_catalog | b | f | f | text | anynonarray | text | 0 | 0 | textanycat | - | -
+!! | pg_catalog | l | f | f | - | tsquery | tsquery | 0 | 0 | tsquery_not | - | -
+
+statement ok
+CREATE SCHEMA ext
+
+statement ok
+CREATE EXTENSION citext SCHEMA ext
+
+statement ok
+CREATE EXTENSION hstore SCHEMA ext
+
+statement ok
+CREATE EXTENSION pg_trgm SCHEMA ext
+
+statement ok
+CREATE EXTENSION btree_gist SCHEMA ext
+
+statement ok
+CREATE EXTENSION intarray SCHEMA ext
+
+statement ok
+SET search_path = public, ext
+
+query
+SELECT oid::regoperator::text COLLATE "C" AS operator, oprkind, oprcanmerge, oprcanhash, oprresult::regtype, oprcom::regoperator::text AS commutator, oprnegate::regoperator::text AS negator, oprcode::text, oprrest::text, oprjoin::text FROM pg_operator WHERE oprnamespace = 'ext'::regnamespace AND oprleft::regtype::text <> 'query_int' AND oprright::regtype::text <> 'query_int' ORDER BY 1
+----
+operator:text | oprkind:char | oprcanmerge:bool | oprcanhash:bool | oprresult:regtype | commutator:text | negator:text | oprcode:text | oprrest:text | oprjoin:text
+!~(citext,citext) | b | f | f | boolean | 0 | ~(citext,citext) | ext.texticregexne | icregexnesel | icregexnejoinsel
+!~(citext,text) | b | f | f | boolean | 0 | ~(citext,text) | ext.texticregexne | icregexnesel | icregexnejoinsel
+!~*(citext,citext) | b | f | f | boolean | 0 | ~*(citext,citext) | ext.texticregexne | icregexnesel | icregexnejoinsel
+!~*(citext,text) | b | f | f | boolean | 0 | ~*(citext,text) | ext.texticregexne | icregexnesel | icregexnejoinsel
+!~~(citext,citext) | b | f | f | boolean | 0 | ~~(citext,citext) | ext.texticnlike | icnlikesel | icnlikejoinsel
+!~~(citext,text) | b | f | f | boolean | 0 | ~~(citext,text) | ext.texticnlike | icnlikesel | icnlikejoinsel
+!~~*(citext,citext) | b | f | f | boolean | 0 | ~~*(citext,citext) | ext.texticnlike | icnlikesel | icnlikejoinsel
+!~~*(citext,text) | b | f | f | boolean | 0 | ~~*(citext,text) | ext.texticnlike | icnlikesel | icnlikejoinsel
+#(NONE,integer[]) | l | f | f | integer | 0 | 0 | icount | - | -
+#(integer[],integer) | b | f | f | integer | 0 | 0 | idx | - | -
+#<#(hstore,hstore) | b | f | f | boolean | #>#(hstore,hstore) | #>=#(hstore,hstore) | hstore_lt | scalarltsel | scalarltjoinsel
+#<=#(hstore,hstore) | b | f | f | boolean | #>=#(hstore,hstore) | #>#(hstore,hstore) | hstore_le | scalarlesel | scalarlejoinsel
+#=(anyelement,hstore) | b | f | f | anyelement | 0 | 0 | populate_record | - | -
+#>#(hstore,hstore) | b | f | f | boolean | #<#(hstore,hstore) | #<=#(hstore,hstore) | hstore_gt | scalargtsel | scalargtjoinsel
+#>=#(hstore,hstore) | b | f | f | boolean | #<=#(hstore,hstore) | #<#(hstore,hstore) | hstore_ge | scalargesel | scalargejoinsel
+%#(NONE,hstore) | l | f | f | text[] | 0 | 0 | hstore_to_matrix | - | -
+%%(NONE,hstore) | l | f | f | text[] | 0 | 0 | hstore_to_array | - | -
+%(text,text) | b | f | f | boolean | %(text,text) | 0 | similarity_op | matchingsel | matchingjoinsel
+%>(text,text) | b | f | f | boolean | <%(text,text) | 0 | word_similarity_commutator_op | matchingsel | matchingjoinsel
+%>>(text,text) | b | f | f | boolean | <<%(text,text) | 0 | strict_word_similarity_commutator_op | matchingsel | matchingjoinsel
+&&(integer[],integer[]) | b | f | f | boolean | &&(integer[],integer[]) | 0 | _int_overlap | _int_overlap_sel | _int_overlap_joinsel
+&(integer[],integer[]) | b | f | f | integer[] | &(integer[],integer[]) | 0 | _int_inter | - | -
++(integer[],integer) | b | f | f | integer[] | 0 | 0 | intarray_push_elem | - | -
++(integer[],integer[]) | b | f | f | integer[] | +(integer[],integer[]) | 0 | intarray_push_array | - | -
+-(hstore,hstore) | b | f | f | hstore | 0 | 0 | ext.delete | - | -
+-(hstore,text) | b | f | f | hstore | 0 | 0 | ext.delete | - | -
+-(hstore,text[]) | b | f | f | hstore | 0 | 0 | ext.delete | - | -
+-(integer[],integer) | b | f | f | integer[] | 0 | 0 | intarray_del_elem | - | -
+-(integer[],integer[]) | b | f | f | integer[] | 0 | 0 | intset_subtract | - | -
+->(hstore,text) | b | f | f | text | 0 | 0 | fetchval | - | -
+->(hstore,text[]) | b | f | f | text[] | 0 | 0 | slice_array | - | -
+<%(text,text) | b | f | f | boolean | %>(text,text) | 0 | word_similarity_op | matchingsel | matchingjoinsel
+<(citext,citext) | b | f | f | boolean | >(citext,citext) | >=(citext,citext) | citext_lt | scalarltsel | scalarltjoinsel
+<->(bigint,bigint) | b | f | f | bigint | <->(bigint,bigint) | 0 | int8_dist | - | -
+<->(date,date) | b | f | f | integer | <->(date,date) | 0 | date_dist | - | -
+<->(double precision,double precision) | b | f | f | double precision | <->(double precision,double precision) | 0 | float8_dist | - | -
+<->(integer,integer) | b | f | f | integer | <->(integer,integer) | 0 | int4_dist | - | -
+<->(interval,interval) | b | f | f | interval | <->(interval,interval) | 0 | interval_dist | - | -
+<->(money,money) | b | f | f | money | <->(money,money) | 0 | cash_dist | - | -
+<->(oid,oid) | b | f | f | oid | <->(oid,oid) | 0 | oid_dist | - | -
+<->(real,real) | b | f | f | real | <->(real,real) | 0 | float4_dist | - | -
+<->(smallint,smallint) | b | f | f | smallint | <->(smallint,smallint) | 0 | int2_dist | - | -
+<->(text,text) | b | f | f | real | <->(text,text) | 0 | similarity_dist | - | -
+<->(time without time zone,time without time zone) | b | f | f | interval | <->(time without time zone,time without time zone) | 0 | time_dist | - | -
+<->(timestamp with time zone,timestamp with time zone) | b | f | f | interval | <->(timestamp with time zone,timestamp with time zone) | 0 | tstz_dist | - | -
+<->(timestamp without time zone,timestamp without time zone) | b | f | f | interval | <->(timestamp without time zone,timestamp without time zone) | 0 | ts_dist | - | -
+<->>(text,text) | b | f | f | real | <<->(text,text) | 0 | word_similarity_dist_commutator_op | - | -
+<->>>(text,text) | b | f | f | real | <<<->(text,text) | 0 | strict_word_similarity_dist_commutator_op | - | -
+<<%(text,text) | b | f | f | boolean | %>>(text,text) | 0 | strict_word_similarity_op | matchingsel | matchingjoinsel
+<<->(text,text) | b | f | f | real | <->>(text,text) | 0 | word_similarity_dist_op | - | -
+<<<->(text,text) | b | f | f | real | <->>>(text,text) | 0 | strict_word_similarity_dist_op | - | -
+<=(citext,citext) | b | f | f | boolean | >=(citext,citext) | >(citext,citext) | citext_le | scalarlesel | scalarlejoinsel
+<>(citext,citext) | b | f | f | boolean | <>(citext,citext) | =(citext,citext) | citext_ne | neqsel | neqjoinsel
+<>(hstore,hstore) | b | f | f | boolean | <>(hstore,hstore) | =(hstore,hstore) | hstore_ne | neqsel | neqjoinsel
+<@(hstore,hstore) | b | f | f | boolean | @>(hstore,hstore) | 0 | hs_contained | matchingsel | matchingjoinsel
+<@(integer[],integer[]) | b | f | f | boolean | @>(integer[],integer[]) | 0 | _int_contained | _int_contained_sel | _int_contained_joinsel
+=(citext,citext) | b | t | t | boolean | =(citext,citext) | <>(citext,citext) | citext_eq | eqsel | eqjoinsel
+=(hstore,hstore) | b | t | t | boolean | =(hstore,hstore) | <>(hstore,hstore) | hstore_eq | eqsel | eqjoinsel
+>(citext,citext) | b | f | f | boolean | <(citext,citext) | <=(citext,citext) | citext_gt | scalargtsel | scalargtjoinsel
+>=(citext,citext) | b | f | f | boolean | <=(citext,citext) | <(citext,citext) | citext_ge | scalargesel | scalargejoinsel
+?&(hstore,text[]) | b | f | f | boolean | 0 | 0 | exists_all | matchingsel | matchingjoinsel
+?(hstore,text) | b | f | f | boolean | 0 | 0 | exist | matchingsel | matchingjoinsel
+?|(hstore,text[]) | b | f | f | boolean | 0 | 0 | exists_any | matchingsel | matchingjoinsel
+@>(hstore,hstore) | b | f | f | boolean | <@(hstore,hstore) | 0 | hs_contains | matchingsel | matchingjoinsel
+@>(integer[],integer[]) | b | f | f | boolean | <@(integer[],integer[]) | 0 | _int_contains | _int_contains_sel | _int_contains_joinsel
+|(integer[],integer) | b | f | f | integer[] | 0 | 0 | intset_union_elem | - | -
+|(integer[],integer[]) | b | f | f | integer[] | |(integer[],integer[]) | 0 | _int_union | - | -
+||(hstore,hstore) | b | f | f | hstore | 0 | 0 | hs_concat | - | -
+~(citext,citext) | b | f | f | boolean | 0 | !~(citext,citext) | ext.texticregexeq | icregexeqsel | icregexeqjoinsel
+~(citext,text) | b | f | f | boolean | 0 | !~(citext,text) | ext.texticregexeq | icregexeqsel | icregexeqjoinsel
+~*(citext,citext) | b | f | f | boolean | 0 | !~*(citext,citext) | ext.texticregexeq | icregexeqsel | icregexeqjoinsel
+~*(citext,text) | b | f | f | boolean | 0 | !~*(citext,text) | ext.texticregexeq | icregexeqsel | icregexeqjoinsel
+~<=~(citext,citext) | b | f | f | boolean | ~>=~(citext,citext) | ~>~(citext,citext) | citext_pattern_le | scalarltsel | scalarltjoinsel
+~<~(citext,citext) | b | f | f | boolean | ~>~(citext,citext) | ~>=~(citext,citext) | citext_pattern_lt | scalarltsel | scalarltjoinsel
+~>=~(citext,citext) | b | f | f | boolean | ~<=~(citext,citext) | ~<~(citext,citext) | citext_pattern_ge | scalargtsel | scalargtjoinsel
+~>~(citext,citext) | b | f | f | boolean | ~<~(citext,citext) | ~<=~(citext,citext) | citext_pattern_gt | scalargtsel | scalargtjoinsel
+~~(citext,citext) | b | f | f | boolean | 0 | !~~(citext,citext) | ext.texticlike | iclikesel | iclikejoinsel
+~~(citext,text) | b | f | f | boolean | 0 | !~~(citext,text) | ext.texticlike | iclikesel | iclikejoinsel
+~~*(citext,citext) | b | f | f | boolean | 0 | !~~*(citext,citext) | ext.texticlike | iclikesel | iclikejoinsel
+~~*(citext,text) | b | f | f | boolean | 0 | !~~*(citext,text) | ext.texticlike | iclikesel | iclikejoinsel
+
+query
+SELECT extname, count(*) FROM pg_depend d JOIN pg_extension e ON e.oid = refobjid JOIN pg_operator o ON o.oid = objid AND classid = 'pg_operator'::regclass WHERE deptype = 'e' AND oprleft::regtype::text <> 'query_int' AND oprright::regtype::text <> 'query_int' GROUP BY 1 ORDER BY 1
+----
+extname:name | count:int8
+btree_gist | 12
+citext | 26
+hstore | 20
+intarray | 12
+pg_trgm | 10
+
+query
+SELECT pg_describe_object(refclassid, refobjid, 0), deptype FROM pg_depend WHERE classid = 'pg_operator'::regclass AND objid IN ('=(citext,citext)'::regoperator, '%%(none,hstore)'::regoperator) ORDER BY 1, 2
+----
+pg_describe_object:text | deptype:char
+extension citext | e
+extension hstore | e
+function citext_eq(citext,citext) | n
+function hstore_to_array(hstore) | n
+schema ext | n
+schema ext | n
+type citext | n
+type hstore | n
+
+query
+SELECT extname, count(*) FROM pg_depend d JOIN pg_extension e ON e.oid = refobjid JOIN pg_proc p ON p.oid = objid AND classid = 'pg_proc'::regclass WHERE deptype = 'e' AND extname <> 'plpgsql' AND p.oid::regprocedure::text !~ 'gbtreekey|gtrgm|ghstore|query_int|intbig_gkey' AND prorettype::regtype::text !~ 'gbtreekey|gtrgm|ghstore|query_int|intbig_gkey' GROUP BY 1 ORDER BY 1
+----
+extname:name | count:int8
+btree_gist | 158
+citext | 47
+hstore | 50
+intarray | 45
+pg_trgm | 20
+
+query
+SELECT i.* FROM pg_operator o, pg_identify_object('pg_operator'::regclass, o.oid, 0) i WHERE o.oid IN ('%(text,text)'::regoperator, '%%(none,hstore)'::regoperator, '-(none,int4)'::regoperator) ORDER BY identity COLLATE "C"
+----
+type:text | schema:text | name:text | identity:text
+operator | ext | NULL | ext.%%(NONE,ext.hstore)
+operator | ext | NULL | ext.%(pg_catalog.text,pg_catalog.text)
+operator | pg_catalog | NULL | pg_catalog.-(NONE,integer)
+
+query
+SELECT i.* FROM pg_operator o, pg_identify_object_as_address('pg_operator'::regclass, o.oid, 0) i WHERE o.oid IN ('%(text,text)'::regoperator, '%%(none,hstore)'::regoperator, '-(none,int4)'::regoperator) ORDER BY object_names::text COLLATE "C"
+----
+type:text | object_names:_text | object_args:_text
+operator | {ext,%%} | {ext.hstore}
+operator | {ext,%} | {pg_catalog.text,pg_catalog.text}
+operator | {pg_catalog,-} | {integer}
+
+query
+SELECT '%>'::regoper, 'ext.%>'::regoper, 'ext.%(text,text)'::regoperator, to_regoperator('pg_catalog.%(text,text)'), to_regoper('<->')
+----
+regoper:regoper | regoper:regoper | regoperator:regoperator | to_regoperator:regoperator | to_regoper:regoper
+%> | %> | %(text,text) | NULL | NULL
+
+statement ok
+SET search_path = public
+
+query
+SELECT 'ext.%>'::regoper, 'ext.%(text,text)'::regoperator, to_regoperator('%(text,text)'), pg_operator_is_visible('ext.%>'::regoper), pg_operator_is_visible('=(int4,int4)'::regoperator), pg_operator_is_visible(1)
+----
+regoper:regoper | regoperator:regoperator | to_regoperator:regoperator | pg_operator_is_visible:bool | pg_operator_is_visible:bool | pg_operator_is_visible:bool
+ext.%> | ext.%(text,text) | NULL | f | t | NULL
+
+statement error 42883 operator does not exist: %(text,text)
+SELECT '%(text,text)'::regoperator
+
+statement error 42725 more than one operator named <->
+SELECT '<->'::regoper
+
+statement error 42883 operator does not exist: nosuch.%(text,text)
+SELECT 'nosuch.%(text,text)'::regoperator
+
+statement ok
+SET search_path = public, ext
+
+# What is stored depends on the operators and functions of an extension that it uses.
+
+statement ok
+CREATE TABLE t (a citext, h hstore, x text, i int[], n int)
+
+statement ok
+CREATE VIEW v_trgm AS SELECT x % 'a' AS a, x <-> 'b' AS b, similarity(x, 'c') AS c FROM t
+
+statement ok
+CREATE VIEW v_array AS SELECT i && '{1}' AS a, i = '{1}' AS b FROM t
+
+statement ok
+CREATE VIEW v_equal AS SELECT a = 'x' AS a, a <> 'y' AS b, a IN ('a', 'b') AS c, a NOT IN ('a', 'b') AS d FROM t
+
+statement ok
+CREATE VIEW v_match AS SELECT a LIKE 'a' AS a, a SIMILAR TO 'b' AS b, a NOT ILIKE 'c' AS c, a ~ 'd' AS d, a LIKE 'e' ESCAPE 'f' AS e FROM t
+
+statement ok
+CREATE VIEW v_other AS SELECT nullif(a, 'x') AS a, h IS DISTINCT FROM 'a=>1' AS b, a < ANY (ARRAY['a', 'b']::citext[]) AS c FROM t
+
+statement ok
+CREATE VIEW v_sub AS SELECT a IN (SELECT a FROM t) AS a, (h, 1) IN (SELECT h, 1 FROM t) AS b, CASE a WHEN 'x' THEN 1 END AS c FROM t
+
+statement ok
+CREATE VIEW v_order AS SELECT x FROM t ORDER BY a DESC, h
+
+statement ok
+CREATE VIEW v_group AS SELECT a, max(a) AS m FROM t GROUP BY a
+
+statement ok
+CREATE VIEW v_distinct AS SELECT DISTINCT h FROM t
+
+statement ok
+CREATE VIEW v_on AS SELECT DISTINCT ON (a) a, x FROM t
+
+statement ok
+CREATE VIEW v_union AS SELECT a FROM t UNION SELECT a FROM t
+
+statement ok
+CREATE VIEW v_all AS SELECT a FROM t UNION ALL SELECT a FROM t
+
+statement ok
+CREATE VIEW v_join AS SELECT 1 AS one FROM t JOIN t u USING (a)
+
+statement ok
+CREATE VIEW v_window AS SELECT row_number() OVER (PARTITION BY a ORDER BY h) AS n FROM t
+
+statement ok
+CREATE VIEW v_builtin AS SELECT x = 'a' AS a, n > 3 AS b, x LIKE 'a' AS c, x || 'b' AS d, n % 2 AS e, a OPERATOR(pg_catalog.=) 'b' AS f, 'a' || 'b' AS g, 'a' = 'b' AS h, 'a' != 'b' AS i, 'a' < 'b' AS j, 'a' LIKE 'b' AS k, 'a' ~ 'b' AS l, 'a' IN ('b', 'c') AS m, nullif('a', 'b') AS n FROM t
+
+statement ok
+CREATE VIEW v_named AS SELECT x OPERATOR(ext.%) 'a' AS a FROM t
+
+statement ok
+CREATE VIEW v_hstore AS SELECT h -> 'x' AS a, h ? 'y' AS b, akeys(h) AS c, hstore('a', 'b') AS d FROM t
+
+statement ok
+CREATE VIEW v_citext AS SELECT replace(a, 'b', 'c') AS a, regexp_match(a, 'd') AS b, lower(a) AS c FROM t
+
+statement ok
+CREATE MATERIALIZED VIEW mv AS SELECT x %> 'a' AS a FROM t
+
+statement ok
+CREATE TABLE c (x text, d bool DEFAULT ('a'::text % 'b'), g real GENERATED ALWAYS AS (x <-> 'c') STORED, CONSTRAINT ck CHECK (x % 'd' OR similarity(x, 'e') > 0))
+
+statement ok
+CREATE INDEX ix ON c ((x <-> 'a'))
+
+statement ok
+CREATE TABLE p (x text) PARTITION BY LIST ((x <-> 'a'))
+
+statement ok
+CREATE DOMAIN dm AS text CHECK (VALUE % 'd')
+
+statement ok
+CREATE FUNCTION f_body(text) RETURNS bool LANGUAGE sql BEGIN ATOMIC SELECT $1 % 'x'; END
+
+statement ok
+CREATE FUNCTION f_arg(b real DEFAULT similarity('a', 'b')) RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement ok
+CREATE POLICY pol ON c USING (x % 'p')
+
+statement ok
+CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'
+
+statement ok
+CREATE TRIGGER tg BEFORE INSERT ON c FOR EACH ROW WHEN (NEW.x % 'w') EXECUTE FUNCTION tf()
+
+statement ok
+CREATE RULE r AS ON INSERT TO c WHERE NEW.x % 'r' DO ALSO SELECT NEW.x <-> 'z'
+
+statement ok
+CREATE STATISTICS st ON (x % 's'), (x <-> 't') FROM c
+
+query
+SELECT pg_describe_object(classid, objid, 0) COLLATE "C" AS object, pg_describe_object(refclassid, refobjid, 0) COLLATE "C" AS uses, deptype FROM pg_depend WHERE refclassid IN ('pg_operator'::regclass, 'pg_proc'::regclass) AND (classid IN ('pg_rewrite'::regclass, 'pg_constraint'::regclass, 'pg_attrdef'::regclass, 'pg_class'::regclass, 'pg_policy'::regclass, 'pg_statistic_ext'::regclass) OR classid = 'pg_trigger'::regclass AND refclassid = 'pg_operator'::regclass OR classid = 'pg_proc'::regclass AND objid::regproc::text LIKE 'f\_%') AND pg_describe_object(classid, objid, 0) NOT LIKE '%information\_schema%' ORDER BY 1, 2, 3
+----
+object:text | uses:text | deptype:char
+constraint ck on table c | function similarity(text,text) | n
+constraint ck on table c | operator %(text,text) | n
+constraint dm_check | operator %(text,text) | n
+default value for column d of table c | operator %(text,text) | n
+default value for column g of table c | operator <->(text,text) | n
+function f_arg(real) | function similarity(text,text) | n
+function f_body(text) | operator %(text,text) | n
+index ix | operator <->(text,text) | n
+policy pol on table c | operator %(text,text) | n
+rule _RETURN on materialized view mv | operator %>(text,text) | n
+rule _RETURN on view v_array | operator &&(integer[],integer[]) | n
+rule _RETURN on view v_citext | function regexp_match(citext,citext) | n
+rule _RETURN on view v_citext | function replace(citext,citext,citext) | n
+rule _RETURN on view v_distinct | operator #<#(hstore,hstore) | n
+rule _RETURN on view v_distinct | operator =(hstore,hstore) | n
+rule _RETURN on view v_equal | operator <>(citext,citext) | n
+rule _RETURN on view v_equal | operator =(citext,citext) | n
+rule _RETURN on view v_group | function max(citext) | n
+rule _RETURN on view v_group | operator <(citext,citext) | n
+rule _RETURN on view v_group | operator =(citext,citext) | n
+rule _RETURN on view v_hstore | function akeys(hstore) | n
+rule _RETURN on view v_hstore | function hstore(text,text) | n
+rule _RETURN on view v_hstore | operator ->(hstore,text) | n
+rule _RETURN on view v_hstore | operator ?(hstore,text) | n
+rule _RETURN on view v_join | operator =(citext,citext) | n
+rule _RETURN on view v_match | operator !~~*(citext,citext) | n
+rule _RETURN on view v_match | operator ~(citext,citext) | n
+rule _RETURN on view v_match | operator ~(citext,text) | n
+rule _RETURN on view v_match | operator ~~(citext,citext) | n
+rule _RETURN on view v_match | operator ~~(citext,text) | n
+rule _RETURN on view v_named | operator %(text,text) | n
+rule _RETURN on view v_on | operator <(citext,citext) | n
+rule _RETURN on view v_on | operator =(citext,citext) | n
+rule _RETURN on view v_order | operator #<#(hstore,hstore) | n
+rule _RETURN on view v_order | operator =(citext,citext) | n
+rule _RETURN on view v_order | operator =(hstore,hstore) | n
+rule _RETURN on view v_order | operator >(citext,citext) | n
+rule _RETURN on view v_other | operator <(citext,citext) | n
+rule _RETURN on view v_other | operator =(citext,citext) | n
+rule _RETURN on view v_other | operator =(hstore,hstore) | n
+rule _RETURN on view v_sub | operator =(citext,citext) | n
+rule _RETURN on view v_sub | operator =(hstore,hstore) | n
+rule _RETURN on view v_trgm | function similarity(text,text) | n
+rule _RETURN on view v_trgm | operator %(text,text) | n
+rule _RETURN on view v_trgm | operator <->(text,text) | n
+rule _RETURN on view v_union | operator <(citext,citext) | n
+rule _RETURN on view v_union | operator =(citext,citext) | n
+rule _RETURN on view v_window | operator #<#(hstore,hstore) | n
+rule _RETURN on view v_window | operator <(citext,citext) | n
+rule _RETURN on view v_window | operator =(citext,citext) | n
+rule _RETURN on view v_window | operator =(hstore,hstore) | n
+rule r on table c | operator %(text,text) | n
+rule r on table c | operator <->(text,text) | n
+statistics object st | operator %(text,text) | n
+statistics object st | operator <->(text,text) | n
+table p | operator <->(text,text) | n
+trigger tg on table c | operator %(text,text) | n
+
+statement error 2BP01 cannot drop extension pg_trgm because other objects depend on it
+DROP EXTENSION pg_trgm
+
+statement error 2BP01 cannot drop extension intarray because other objects depend on it
+DROP EXTENSION intarray
+
+statement error 2BP01 cannot drop extension citext because other objects depend on it
+DROP EXTENSION citext
+
+statement error 2BP01 cannot drop extension hstore because other objects depend on it
+DROP EXTENSION hstore
+
+statement ok
+DROP EXTENSION btree_gist
+
+statement ok
+DROP EXTENSION intarray CASCADE
+
+statement ok
+DROP EXTENSION pg_trgm CASCADE
+
+query
+SELECT relname, relkind FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind IN ('v', 'm', 'i', 'r', 'p') ORDER BY 1
+----
+relname:name | relkind:char
+c | r
+t | r
+v_all | v
+v_builtin | v
+v_citext | v
+v_distinct | v
+v_equal | v
+v_group | v
+v_hstore | v
+v_join | v
+v_match | v
+v_on | v
+v_order | v
+v_other | v
+v_sub | v
+v_union | v
+v_window | v
+
+query
+SELECT (SELECT count(*) FROM pg_policy) AS policies, (SELECT count(*) FROM pg_trigger) AS triggers, (SELECT count(*) FROM pg_statistic_ext) AS statistics, (SELECT count(*) FROM pg_rewrite WHERE rulename = 'r') AS rules, (SELECT count(*) FROM pg_constraint WHERE conname IN ('ck', 'dm_check')) AS checks, (SELECT string_agg(attname, ',') FROM pg_attribute WHERE attrelid = 'c'::regclass AND attnum > 0 AND NOT attisdropped) AS columns
+----
+policies:int8 | triggers:int8 | statistics:int8 | rules:int8 | checks:int8 | columns:text
+0 | 0 | 0 | 0 | 0 | x,d
+
+statement ok
+DROP EXTENSION citext, hstore CASCADE
+
+query
+SELECT relname, relkind FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind IN ('v', 'm', 'i', 'r', 'p') ORDER BY 1
+----
+relname:name | relkind:char
+c | r
+t | r
+
+query
+SELECT count(*) FROM pg_operator WHERE oprnamespace = 'ext'::regnamespace
+----
+count:int8
+0
+
+# Two untyped operands are text, unless only the extension has an operator on text.
+
+statement ok
+CREATE EXTENSION hstore SCHEMA ext
+
+statement ok
+CREATE EXTENSION citext SCHEMA ext
+
+statement ok
+CREATE EXTENSION pg_trgm SCHEMA ext
+
+statement ok
+CREATE EXTENSION intarray SCHEMA ext
+
+statement ok
+CREATE TABLE ut (x text DEFAULT 'foo' || 'bar')
+
+statement ok
+CREATE VIEW ut_text AS SELECT 'x' || ' ' || x AS s, 'a' BETWEEN 'b' AND 'c' AS b FROM ut
+
+statement ok
+CREATE VIEW ut_trgm AS SELECT 'a' % 'b' AS a
+
+statement ok
+CREATE VIEW ut_named AS SELECT 'a' OPERATOR(ext.=) 'b' AS a
+
+# DISTINCT in an aggregate sorts its arguments.
+
+statement ok
+CREATE TABLE da (a citext, h hstore, i int[])
+
+statement ok
+CREATE VIEW da_count AS SELECT count(DISTINCT a) AS x FROM da
+
+statement ok
+CREATE VIEW da_max AS SELECT max(DISTINCT a) AS x FROM da
+
+statement ok
+CREATE VIEW da_text AS SELECT string_agg(DISTINCT a, ',') AS x FROM da
+
+statement ok
+CREATE VIEW da_desc AS SELECT array_agg(DISTINCT a ORDER BY a DESC) AS x FROM da
+
+statement ok
+CREATE VIEW da_two AS SELECT jsonb_object_agg(DISTINCT a, h) AS x FROM da
+
+statement ok
+CREATE AGGREGATE da_agg(citext) (sfunc = array_append, stype = citext[], initcond = '{}')
+
+statement ok
+CREATE VIEW da_user AS SELECT da_agg(DISTINCT a) AS x FROM da
+
+# A call of a user's function is not one of the extension's function of that name.
+
+statement ok
+CREATE FUNCTION sort(int[]) RETURNS int[] LANGUAGE sql IMMUTABLE AS 'SELECT $1'
+
+statement ok
+CREATE VIEW fn_written AS SELECT public.sort(i) AS x FROM da
+
+statement ok
+CREATE VIEW fn_path AS SELECT sort(i) AS x FROM da
+
+statement ok
+SET search_path = public
+
+statement ok
+CREATE VIEW fn_off AS SELECT sort(i) AS x FROM da
+
+statement ok
+CREATE VIEW fn_ext AS SELECT ext.replace(a, 'b', 'c') AS x, ext.max(a) AS y FROM da GROUP BY 1
+
+statement ok
+SET search_path = public, ext
+
+query
+SELECT pg_describe_object(classid, objid, 0) COLLATE "C" AS object, pg_describe_object(refclassid, refobjid, 0) COLLATE "C" AS uses, deptype FROM pg_depend WHERE refclassid IN ('pg_operator'::regclass, 'pg_proc'::regclass) AND classid IN ('pg_rewrite'::regclass, 'pg_attrdef'::regclass) AND pg_describe_object(classid, objid, 0) NOT LIKE '%information\_schema%' ORDER BY 1, 2, 3
+----
+object:text | uses:text | deptype:char
+rule _RETURN on view da_count | operator <(citext,citext) | n
+rule _RETURN on view da_count | operator =(citext,citext) | n
+rule _RETURN on view da_desc | operator =(citext,citext) | n
+rule _RETURN on view da_desc | operator >(citext,citext) | n
+rule _RETURN on view da_max | function max(citext) | n
+rule _RETURN on view da_max | operator <(citext,citext) | n
+rule _RETURN on view da_max | operator =(citext,citext) | n
+rule _RETURN on view da_two | operator #<#(hstore,hstore) | n
+rule _RETURN on view da_two | operator <(citext,citext) | n
+rule _RETURN on view da_two | operator =(citext,citext) | n
+rule _RETURN on view da_two | operator =(hstore,hstore) | n
+rule _RETURN on view da_user | function da_agg(citext) | n
+rule _RETURN on view da_user | operator <(citext,citext) | n
+rule _RETURN on view da_user | operator =(citext,citext) | n
+rule _RETURN on view fn_ext | function max(citext) | n
+rule _RETURN on view fn_ext | function replace(citext,citext,citext) | n
+rule _RETURN on view fn_off | function sort(integer[]) | n
+rule _RETURN on view fn_path | function sort(integer[]) | n
+rule _RETURN on view fn_written | function sort(integer[]) | n
+rule _RETURN on view ut_named | operator =(citext,citext) | n
+rule _RETURN on view ut_trgm | operator %(text,text) | n
+
+statement ok
+DROP EXTENSION intarray
+
+statement error 2BP01 cannot drop extension pg_trgm because other objects depend on it
+DROP EXTENSION pg_trgm
+
+statement ok
+DROP VIEW da_two
+
+statement ok
+DROP TABLE da CASCADE
+
+statement ok
+DROP EXTENSION hstore
+
+statement ok
+DROP VIEW ut_named
+
+statement ok
+DROP AGGREGATE da_agg(citext)
+
+statement ok
+DROP EXTENSION citext
+
+query
+SELECT relname FROM pg_class WHERE relname LIKE 'ut%' ORDER BY 1
+----
+relname:name
+ut
+ut_text
+ut_trgm
