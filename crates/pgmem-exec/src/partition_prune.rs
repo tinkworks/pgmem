@@ -11,7 +11,7 @@
 //! `NOT IN`, `op ANY / ALL (array)`, `BETWEEN`, `IS [NOT] NULL`, `AND`, `OR` and `NOT`, with
 //! constants and with parameters, whose values bound for this execution count as constants,
 //! as in a custom plan. Hash levels and range keys of several columns follow the planner's
-//! steps for them (`multi`). The binder has the values only when the statement runs with
+//! steps for them (`multi`). Comparisons of rows are split into their fields first (`rows`). The binder has the values only when the statement runs with
 //! them in a custom plan (a generic plan locks every partition: PostgreSQL 18
 //! `AcquireExecutorLocks`).
 //!
@@ -27,7 +27,10 @@ mod casts;
 mod fold;
 mod joins;
 mod multi;
+mod rows;
 mod steps;
+
+pub(crate) use rows::split_rows;
 
 use crate::partition::KeyOrder;
 use pgmem_catalog::{Catalog, ColumnDef, PartitionKey, PartitionKeyPart, TableDef};
