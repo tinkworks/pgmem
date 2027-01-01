@@ -240,9 +240,10 @@ fn lower_expr_node(e: sq::Expr) -> SqlResult<Expr> {
         E::Prefixed { prefix, value } => {
             Expr::Unary { op: UnaryOp::Named(crate::dialect::prefix_operator(&prefix)), expr: b(lower_expr(*value)?) }
         }
-        E::Cast { expr, data_type, format, .. } => {
-            let out = Expr::Cast { expr: b(lower_expr(*expr)?), ty: lower_type(&data_type)? };
-            crate::note_part("cast", &out, crate::dialect::cast_location(format.as_ref()));
+        E::Cast { expr, data_type, .. } => {
+            let (ty, at) = crate::dialect::cast_type(&data_type);
+            let out = Expr::Cast { expr: b(lower_expr(*expr)?), ty: lower_type(ty)? };
+            crate::note_part("cast", &out, at);
             out
         }
         E::AtTimeZone { timestamp, time_zone } => Expr::AtTimeZone { expr: b(lower_expr(*timestamp)?), zone: b(lower_expr(*time_zone)?) },

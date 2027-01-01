@@ -9,19 +9,19 @@
 //!   when what follows does not parse, which turned its recursion limit into a syntax error.
 //! - `OPERATOR(schema.op)` can also stand before its only operand, and binds like a generic operator,
 //!   whatever its name.
-//! - A cast keeps where its `::` or `CAST` is (see [`cast_location`]).
+//! - A cast keeps where its `::` or `CAST` is (see [`cast_type`]).
 //! - `CREATE` and `GRANT` are reserved words, an alias only after `AS`: after a view's query they start
 //!   the next element of a `CREATE SCHEMA`.
 
 use sqlparser::ast::{
-    BinaryOperator, CastFormat, CastKind, ColumnOption, DataType, Expr, GranteesType, Ident, ObjectNamePart, Statement, UnaryOperator,
-    Value, ValueWithSpan,
+    BinaryOperator, CastKind, ColumnDef, ColumnOption, DataType, Expr, GranteesType, Ident, ObjectNamePart, Statement, UnaryOperator,
 };
 use sqlparser::dialect::{Dialect, PostgreSqlDialect, Precedence};
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::{Location, Span, Token};
 use std::any::TypeId;
+use std::cell::Cell;
 use std::iter::Peekable;
 use std::str::Chars;
 
@@ -52,29 +52,27 @@ pub(crate) fn prefix_operator(prefix: &Ident) -> pgmem_ir::OperatorName {
     pgmem_ir::OperatorName::qualified(prefix.value.split(PART_SEPARATOR).map(str::to_owned).collect())
 }
 
-/// Where the `::` or the `CAST` of a cast is, from the `format` of an expression of [`PgDialect`].
-pub(crate) fn cast_location(format: Option<&CastFormat>) -> Option<Location> {
-    match format {
-        Some(CastFormat::Value(v)) => Some(v.span.start),
-        _ => None,
+/// `ty` with `at`, where the `::` or `CAST` of a cast to it is: sqlparser's tree has no place for that, and
+/// PostgreSQL no type like this one. [`cast_type`] reads it.
+fn located_type(ty: DataType, at: Span) -> DataType {
+    let name = Ident { value: String::new(), quote_style: None, span: at };
+    DataType::Nested(vec![ColumnDef { name, data_type: ty, options: Vec::new() }])
+}
+
+/// The type a cast of [`PgDialect`] is to, and where its `::` or `CAST` is.
+pub(crate) fn cast_type(ty: &DataType) -> (&DataType, Option<Location>) {
+    match ty {
+        DataType::Nested(columns) => match columns.as_slice() {
+            [c] if c.name.value.is_empty() => (&c.data_type, Some(c.name.span.start)),
+            _ => (ty, None),
+        },
+        _ => (ty, None),
     }
 }
 
-/// What [`cast_location`] reads: PostgreSQL has no `FORMAT` in a cast, and sqlparser's tree no place for the
-/// operator.
-fn located_cast(at: Span) -> Option<CastFormat> {
-    Some(CastFormat::Value(ValueWithSpan { value: Value::Null, span: at }))
-}
-
-/// `e` with the casts `::type::type...` that come next, all at once: [`Dialect::parse_infix`] only lends the
-/// operand, and copying it for each of them takes quadratic time.
-fn parse_casts(parser: &mut Parser, mut e: Expr) -> Result<Expr, ParserError> {
-    while parser.peek_token_ref().token == Token::DoubleColon {
-        let format = located_cast(parser.peek_token_ref().span);
-        parser.advance_token();
-        e = Expr::Cast { kind: CastKind::DoubleColon, expr: Box::new(e), data_type: parser.parse_data_type()?, format };
-    }
-    Ok(e)
+thread_local! {
+    /// Whether the type after a `::` is being parsed by [`PgDialect::parse_data_type`], which that calls again.
+    static IN_CAST: Cell<bool> = const { Cell::new(false) };
 }
 
 /// The parts of the name in `OPERATOR(schema.op)`, when that comes next, and how many tokens it has.
@@ -156,8 +154,8 @@ impl Dialect for PgDialect {
                 let at = parser.peek_token_ref().span;
                 parser.advance_token();
                 return Some(parser.parse_cast_expr(CastKind::Cast).map(|mut e| {
-                    if let Expr::Cast { format, .. } = &mut e {
-                        *format = located_cast(at);
+                    if let Expr::Cast { data_type, .. } = &mut e {
+                        *data_type = located_type(std::mem::replace(data_type, DataType::Unspecified), at);
                     }
                     e
                 }));
@@ -175,9 +173,6 @@ impl Dialect for PgDialect {
         {
             let next = next.clone();
             return Some(parser.expected("no second comparison", next));
-        }
-        if next.token == Token::DoubleColon {
-            return Some(parse_casts(parser, expr.clone()));
         }
         BASE.parse_infix(parser, expr, precedence)
     }
@@ -230,7 +225,16 @@ impl Dialect for PgDialect {
     }
 
     fn parse_data_type(&self, parser: &mut Parser) -> Option<Result<DataType, ParserError>> {
-        BASE.parse_data_type(parser)
+        // Not in `parse_infix`, which only lends the operand: a copy of it can overflow the stack.
+        let before = parser.get_current_token();
+        if IN_CAST.take() || before.token != Token::DoubleColon {
+            return BASE.parse_data_type(parser);
+        }
+        let at = before.span;
+        IN_CAST.set(true);
+        let ty = parser.parse_data_type();
+        IN_CAST.set(false);
+        Some(ty.map(|ty| located_type(ty, at)))
     }
 
     fn parse_column_option(&self, parser: &mut Parser) -> Result<Option<Result<Option<ColumnOption>, ParserError>>, ParserError> {
