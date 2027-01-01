@@ -3406,9 +3406,14 @@ fn drops_padding(from: &Type, to: &Type) -> bool {
 
 /// `e` of type `t` as [`ROW_EQ`] and [`Expr::IsDistinct`] compare it, or as a key that rows are grouped or
 /// sorted by: none of them knows its type, so a `char(n)`, or an array of it, leaves out the trailing spaces
-/// that its `=` ignores.
+/// that its `=` ignores. The function has a name of its own: under that of the cast to `text`, a window key `c`
+/// would be taken for the key of `GROUP BY c::text`.
 pub(super) fn unpadded(e: Expr, t: &Type) -> Expr {
-    if crate::cast::is_padded(t) { Expr::Call { func: funcs::strict("rtrim", crate::cast::bpchar_trim_fn), args: vec![e] } } else { e }
+    if !crate::cast::is_padded(t) {
+        return e;
+    }
+    let func = crate::plan::Func { name: crate::cast::UNPADDED, f: crate::cast::bpchar_trim_fn, strict: true, immutable: Some(true) };
+    Expr::Call { func, args: vec![e] }
 }
 
 /// `e` of type `t` as a value that sorts as `t` does in `collation`.

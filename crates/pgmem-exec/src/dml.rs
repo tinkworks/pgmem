@@ -1099,11 +1099,16 @@ impl<'a> Action<'a> {
     }
 }
 
-/// Whether a stored row of `table` has `key` in `columns`.
+/// Whether a stored row of `table` has `key` in `columns`. The padding of a `char(n)` does not count.
 fn holds_key(txn: &Txn, table: &TableDef, columns: &[usize], key: &[Value]) -> bool {
+    let unpadded = |key: Vec<Value>| -> Vec<Value> {
+        let part = |(c, v): (&usize, Value)| if table.columns[*c].ty.is_padded() { crate::cast::bpchar_trim(v) } else { v };
+        columns.iter().zip(key).map(part).collect()
+    };
+    let wanted = unpadded(key.to_vec());
     txn.lookup_current(table, columns, key).into_iter().any(|(_, mut r)| {
         pad(&mut r, table);
-        key_equal(key, &key_values(&r, columns))
+        key_equal(&wanted, &unpadded(key_values(&r, columns)))
     })
 }
 

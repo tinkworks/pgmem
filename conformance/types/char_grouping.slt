@@ -319,3 +319,62 @@ INSERT INTO later_unique VALUES ('a'), ('a ')
 
 statement error 23505 could not create unique index "later_unique_c"
 CREATE UNIQUE INDEX later_unique_c ON later_unique (c)
+
+statement ok
+CREATE TABLE window_keys (c char(3))
+
+statement ok
+INSERT INTO window_keys VALUES ('a'), ('a'), ('b')
+
+statement error 42803 column "window_keys.c" must appear in the GROUP BY clause or be used in an aggregate function
+SELECT count(*), rank() OVER (PARTITION BY c) FROM window_keys GROUP BY c::text
+
+statement error 42803 column "window_keys.c" must appear in the GROUP BY clause or be used in an aggregate function
+SELECT count(*), rank() OVER (ORDER BY c) FROM window_keys GROUP BY c::text
+
+query
+SELECT c, count(*), rank() OVER (ORDER BY c), count(*) OVER (PARTITION BY c) FROM window_keys GROUP BY c ORDER BY c
+----
+c:bpchar | count:int8 | rank:int8 | count:int8
+a   | 2 | 1 | 1
+b   | 1 | 2 | 1
+
+query
+SELECT count(*), rank() OVER (ORDER BY c::text) FROM window_keys GROUP BY c::text ORDER BY 2
+----
+count:int8 | rank:int8
+2 | 1
+1 | 2
+
+statement ok
+CREATE TABLE padded_parent (k bpchar PRIMARY KEY)
+
+statement ok
+CREATE TABLE padded_child (k bpchar REFERENCES padded_parent ON UPDATE NO ACTION)
+
+statement ok
+INSERT INTO padded_parent VALUES ('a')
+
+statement ok
+INSERT INTO padded_child VALUES ('a')
+
+statement ok
+UPDATE padded_parent SET k = 'a  '
+
+statement error 23503 update or delete on table "padded_parent" violates foreign key constraint "padded_child_k_fkey" on table "padded_child"
+UPDATE padded_parent SET k = 'b'
+
+statement ok
+CREATE TABLE text_parent (k text PRIMARY KEY)
+
+statement ok
+CREATE TABLE text_child (k text REFERENCES text_parent ON UPDATE NO ACTION)
+
+statement ok
+INSERT INTO text_parent VALUES ('a')
+
+statement ok
+INSERT INTO text_child VALUES ('a')
+
+statement error 23503 update or delete on table "text_parent" violates foreign key constraint "text_child_k_fkey" on table "text_child"
+UPDATE text_parent SET k = 'a  '

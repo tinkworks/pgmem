@@ -286,6 +286,9 @@ pub fn bpchar_trim(v: Value) -> Value {
     }
 }
 
+/// The name of [`bpchar_trim_fn`] where it makes a value to compare, not one of type `text`.
+pub(crate) const UNPADDED: &str = "__pgmem_unpadded";
+
 pub fn bpchar_trim_fn(a: &[Value], _: &crate::eval::EvalCtx) -> SqlResult<Value> {
     Ok(bpchar_trim(a[0].clone()))
 }
