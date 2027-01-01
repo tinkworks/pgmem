@@ -249,3 +249,36 @@ fn serializable_write_skew_fails_the_second_commit() {
     a.batch_execute("UPDATE oncall SET on_duty = false WHERE doctor = 'alice'; COMMIT").expect("a");
     b.batch_execute("UPDATE oncall SET on_duty = false WHERE doctor = 'bob'; COMMIT").expect("b");
 }
+
+/// The deferred check goes with the constraint, not with the name it had when the check was queued (#907).
+#[test]
+fn a_deferred_check_survives_a_rename_of_its_constraint() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE t (a int, CONSTRAINT x EXCLUDE USING btree (a WITH =) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TABLE parent (id int PRIMARY KEY);
+         CREATE TABLE child (pid int CONSTRAINT x_fk REFERENCES parent DEFERRABLE INITIALLY DEFERRED);
+         INSERT INTO parent VALUES (1); INSERT INTO child VALUES (1)",
+    )
+    .expect("setup");
+    let index = ("ALTER INDEX x RENAME TO y", "23P01", "conflicting key value violates exclusion constraint \"y\"");
+    let exclusion = ("ALTER TABLE t RENAME CONSTRAINT x TO y", index.1, index.2);
+    let rename_key = "ALTER TABLE child RENAME CONSTRAINT x_fk TO y";
+    let child = (rename_key, "23503", "insert or update on table \"child\" violates foreign key constraint \"y\"");
+    let parent = (rename_key, "23503", "update or delete on table \"parent\" violates foreign key constraint \"y\" on table \"child\"");
+    for (write, undo, (rename, code, error)) in [
+        ("INSERT INTO t VALUES (1), (1)", "DELETE FROM t", index),
+        ("INSERT INTO t VALUES (1), (1)", "DELETE FROM t", exclusion),
+        ("INSERT INTO child VALUES (2)", "INSERT INTO parent VALUES (2)", child),
+        ("DELETE FROM parent", "INSERT INTO parent VALUES (1)", parent),
+    ] {
+        for check in ["COMMIT", "SET CONSTRAINTS ALL IMMEDIATE", "SET CONSTRAINTS y IMMEDIATE"] {
+            c.batch_execute(&format!("BEGIN; {write}; {rename}")).expect("renamed");
+            let e = expect_code(c.batch_execute(check), code);
+            assert_eq!(message(&e), error, "{write}; {rename}; {check}");
+            c.batch_execute("ROLLBACK").expect("rolled back");
+        }
+        // A violation that is gone by then is none.
+        c.batch_execute(&format!("BEGIN; {write}; {rename}; {undo}; SET CONSTRAINTS y IMMEDIATE; ROLLBACK")).expect("no violation");
+    }
+}

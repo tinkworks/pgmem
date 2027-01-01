@@ -620,8 +620,9 @@ fn call_trigger(f: &FunctionDef, call: &TriggerCall, exec: &mut Exec) -> SqlResu
 /// What a statement put off to the commit, or to SET CONSTRAINTS ... IMMEDIATE.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Deferred {
-    /// The check of a deferred constraint over the rows the transaction wrote to its table.
-    Check { table: Oid, constraint: String },
+    /// The check of a deferred constraint over the rows the transaction wrote to its table. By OID:
+    /// the constraint may be renamed before the check.
+    Check { table: Oid, constraint: Oid },
     /// The check of a deferred foreign key after a statement on the table it references.
     Referenced(Arc<ReferencedKeys>),
     /// A deferred constraint trigger, for one row.
@@ -632,9 +633,9 @@ pub enum Deferred {
 /// (`RI_FKey_noaction_del`, `RI_FKey_noaction_upd`).
 #[derive(Debug, PartialEq)]
 pub struct ReferencedKeys {
-    /// The referencing table, and the foreign key's name there.
+    /// The referencing table, and the foreign key there.
     pub child: Oid,
-    pub constraint: String,
+    pub constraint: Oid,
     /// The referenced table, and the partition of it that the rows were in, or itself.
     pub table: Oid,
     pub leaf: Oid,
