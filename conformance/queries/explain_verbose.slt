@@ -31,6 +31,18 @@ statement ok
 ALTER TABLE dropped DROP COLUMN gone
 
 statement ok
+CREATE TABLE added (id int, v text)
+
+statement ok
+ALTER TABLE added ADD COLUMN d int DEFAULT 5
+
+statement ok
+CREATE TABLE added_null (id int, v text)
+
+statement ok
+ALTER TABLE added_null ADD COLUMN d int
+
+statement ok
 CREATE TABLE ev (at timestamptz, v int) PARTITION BY RANGE (at)
 
 statement ok
@@ -318,6 +330,32 @@ Aggregate
   Output: string_agg(v, ','::text)
   ->  Seq Scan on public.dropped
         Output: v
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT count(*) FROM added
+----
+QUERY PLAN:text
+Aggregate
+  Output: count(*)
+  ->  Seq Scan on public.added
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT count(v) FROM added
+----
+QUERY PLAN:text
+Aggregate
+  Output: count(v)
+  ->  Seq Scan on public.added
+        Output: v
+
+query
+EXPLAIN (VERBOSE, COSTS OFF) SELECT count(v) FROM added_null
+----
+QUERY PLAN:text
+Aggregate
+  Output: count(v)
+  ->  Seq Scan on public.added_null
+        Output: id, v, d
 
 query
 EXPLAIN (VERBOSE, COSTS OFF) SELECT sum(id) FROM pt WHERE id > 100
