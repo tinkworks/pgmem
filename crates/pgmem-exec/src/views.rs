@@ -349,7 +349,9 @@ fn collect_expr(e: &ir::Expr, ctes: &[String], out: &mut Refs) {
     let mut queries: Vec<ir::Query> = Vec::new();
     e.walk(&mut |x| match x {
         ir::Expr::Subquery(q) | ir::Expr::ArraySubquery(q) => queries.push((**q).clone()),
-        ir::Expr::Exists { query, .. } | ir::Expr::InSubquery { query, .. } => queries.push((**query).clone()),
+        ir::Expr::Exists { query, .. }
+        | ir::Expr::InSubquery { query, .. }
+        | ir::Expr::AnyAll { right: ir::AnyAllRight::Subquery(query), .. } => queries.push((**query).clone()),
         ir::Expr::FieldAccess { expr, field } => {
             if let ir::Expr::Column(parts) = &**expr {
                 out.fields.extend(parts.last().map(|c| (c.clone(), field.clone())));

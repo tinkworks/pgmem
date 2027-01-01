@@ -1641,12 +1641,7 @@ pub(crate) fn bind_new_type(
     if let Some(u) = using {
         let mut subquery: Option<String> = None;
         u.walk(&mut |node| {
-            if subquery.is_none()
-                && (matches!(
-                    node,
-                    ir::Expr::Subquery(_) | ir::Expr::Exists { .. } | ir::Expr::InSubquery { .. } | ir::Expr::ArraySubquery(_)
-                ) || matches!(node, ir::Expr::AnyAll { right: ir::AnyAllRight::Subquery(_), .. }))
-            {
+            if subquery.is_none() && node.is_sublink() {
                 subquery = Some(format!("{node:?}"));
             }
         });
