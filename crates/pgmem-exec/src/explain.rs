@@ -1,10 +1,12 @@
 //! EXPLAIN. pgmem has no planner and no cost model, so it shows a plan only where PostgreSQL's
 //! does not depend on costs: a SELECT, UPDATE or DELETE that scans one table, with the
-//! partitions PostgreSQL's planner keeps (`partition_prune`) under an `Append`, the conditions
+//! partitions PostgreSQL's planner keeps (`partition_prune`) under an `Append`, less those it
+//! leaves out when the plan starts (`startup`), the conditions
 //! it checks (`deparse::plan_filter`), and the ORDER BY, LIMIT, row locks and ungrouped
 //! aggregates above it (`upper`). Anything else (joins, GROUP BY, subqueries, a condition or an
 //! order on an indexed column, ANALYZE) is a single `Result` node, and the costs are placeholders.
 
+mod startup;
 mod upper;
 
 use crate::bind::{Binder, Ctx, Level, Scope};
@@ -63,12 +65,16 @@ enum Node {
     Limit,
 }
 
-/// How EXPLAIN runs: the parameters of the statement, whether it is a generic plan,
-/// `enable_partition_pruning`, `enable_seqscan` and `enable_sort`.
+/// The value of an expression of no columns, with its type.
+pub(crate) type Run<'a> = &'a dyn Fn(&Expr) -> SqlResult<(Value, Type)>;
+
+/// How EXPLAIN runs: the parameters of the statement, whether it is a generic plan, what
+/// evaluates `now()` and the like, `enable_partition_pruning`, `enable_seqscan` and `enable_sort`.
 pub(crate) struct Context<'a> {
     pub types: &'a [Type],
     pub values: &'a [Value],
     pub generic: bool,
+    pub run: Run<'a>,
     pub pruning: bool,
     pub seqscan: bool,
     pub sort: bool,
@@ -195,6 +201,7 @@ impl<'a> Context<'a> {
 /// The table a statement reads or changes.
 struct Target {
     table: Arc<TableDef>,
+    name: ir::ObjectName,
     alias: String,
     only: bool,
 }
@@ -269,7 +276,7 @@ impl Target {
         if children || catalog.row_security(table.oid).0 {
             return None;
         }
-        Some(Target { table, alias: alias.unwrap_or(name.base()).to_owned(), only })
+        Some(Target { table, name: name.clone(), alias: alias.unwrap_or(name.base()).to_owned(), only })
     }
 
     /// The scans that check `selection`; `None` when PostgreSQL's are not known.
@@ -320,9 +327,16 @@ impl Target {
             }
             planned.push((leaf, own));
         }
-        // A generic plan leaves partitions out when it starts, by the parameters' values.
+        // A plan leaves partitions out when it starts, by the values of `now()` and the like
+        // and by a generic plan's parameters.
         let mut started = None;
-        if cx.generic && cx.pruning && planned.len() > 1 && !cx.values.is_empty() {
+        if cx.pruning && planned.len() > 1 && quals.mutable() {
+            if quals.array_param() {
+                return Ok(None);
+            }
+            let Some(open) = self.started(catalog, selection, cx)? else { return Ok(None) };
+            started = Some(open);
+        } else if cx.generic && cx.pruning && planned.len() > 1 && !cx.values.is_empty() {
             if cx.values.iter().any(Value::is_null) {
                 return Ok(None);
             }

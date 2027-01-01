@@ -152,6 +152,35 @@ fn plans_that_depend_on_costs_are_not_shown() {
     }
 }
 
+/// So do conditions by which PostgreSQL prunes when the plan starts and pgmem does not: rows, lists
+/// of several, and comparisons inside another or of a value with two columns.
+#[test]
+fn plans_pruned_in_unknown_ways_at_the_start_are_not_shown() {
+    let (_db, mut c) = setup();
+    if std::env::var_os("PGMEM_TEST_DSN").is_some() {
+        return;
+    }
+    c.batch_execute(
+        "CREATE TABLE ev (at timestamptz, v int) PARTITION BY RANGE (at);
+         CREATE TABLE ev1 PARTITION OF ev FOR VALUES FROM ('2000-01-01') TO ('2001-01-01');
+         CREATE TABLE ev2 PARTITION OF ev FOR VALUES FROM ('2001-01-01') TO ('2999-01-01');",
+    )
+    .expect("CREATE");
+    for condition in [
+        "(at, v) = (now(), 1)",
+        "(at, v) = (date '2001-05-05', 1)",
+        "(at, v) IN ((now(), 1))",
+        "ROW(at) = ROW(now())",
+        "at > now() OR (at, v) = (now(), 1)",
+        "at IN (now(), now() - interval '1 day')",
+        "at IN (at, now())",
+        "now() BETWEEN at AND '2999-01-01'",
+        "(at > now()) = true",
+    ] {
+        assert_eq!(plan(&mut c, &format!("EXPLAIN (COSTS OFF) SELECT * FROM ev WHERE {condition}")), "Result", "{condition}");
+    }
+}
+
 #[test]
 fn structured_plans_of_sorted_and_aggregated_rows() {
     let (_db, mut c) = setup();
@@ -203,5 +232,24 @@ fn bound_limits_are_constants() {
         let rows = c.query(sql, &[&12_i32, &limit]).expect(sql);
         let lines: Vec<String> = rows.iter().map(|r| r.get(0)).collect();
         assert_eq!(lines, expected);
+    }
+}
+
+/// What `now()` leaves out when the plan starts follows the server's clock.
+#[test]
+fn partitions_left_when_the_plan_starts_follow_the_clock() {
+    let (db, mut c) = setup();
+    let Some(server) = db.server() else { return };
+    c.batch_execute(
+        "CREATE TABLE ev (at timestamptz) PARTITION BY RANGE (at);
+         CREATE TABLE ev1 PARTITION OF ev FOR VALUES FROM ('2024-01-01') TO ('2024-02-01');
+         CREATE TABLE ev2 PARTITION OF ev FOR VALUES FROM ('2024-02-01') TO ('2024-03-01');",
+    )
+    .expect("CREATE");
+    for (now, left) in [(1_705_312_800, "ev1 ev_1"), (1_707_991_200, "ev2 ev_1")] {
+        server.set_now(Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(now)));
+        let text = plan(&mut c, "EXPLAIN (COSTS OFF) SELECT * FROM ev WHERE at BETWEEN now() AND now() + interval '1 hour'");
+        let filter = "((at >= now()) AND (at <= (now() + '01:00:00'::interval)))";
+        assert_eq!(text, format!("Append\n  Subplans Removed: 1\n  ->  Seq Scan on {left}\n        Filter: {filter}"));
     }
 }

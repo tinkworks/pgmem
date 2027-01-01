@@ -243,3 +243,15 @@ SELECT v FROM c WHERE k = 'a'::text AND k = 'a'::text
 SELECT v FROM c WHERE k = 'a'::text AND k = 'a'
 SELECT v FROM i WHERE k = 8 + 0 AND k = 9
 SELECT v FROM i WHERE k = 1::smallint AND k = 1
+-- A date key and a timestamp, which is not in a list or an array
+SELECT v FROM dt WHERE k = timestamp '2024-01-01'
+SELECT v FROM dt WHERE k = timestamp '2024-01-01 12:00'
+SELECT v FROM dt WHERE k >= timestamp '2024-12-31 12:00'
+SELECT v FROM dt WHERE k < timestamp '2025-01-01 00:00:01'
+SELECT v FROM dt WHERE timestamp '2025-01-01' <= k
+SELECT v FROM dt WHERE k BETWEEN timestamp '2024-02-01' AND date '2024-03-01'
+SELECT v FROM dt WHERE k >= $1::timestamp | 2025-01-01 10:00
+SELECT v FROM dt WHERE k >= timestamptz '2025-01-01 12:00+00'
+SELECT v FROM dt WHERE k > now()
+UPDATE dt SET v = 9 WHERE k = timestamp '2025-01-01' RETURNING v
+DELETE FROM dt WHERE k >= timestamp '2024-06-01' AND k < timestamp '2024-07-01 01:00'

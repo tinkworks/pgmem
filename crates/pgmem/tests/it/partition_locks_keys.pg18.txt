@@ -237,3 +237,14 @@ SELECT v FROM c WHERE k = 'a'::text AND k = 'a'::text	rows 1	c1,c2,cd
 SELECT v FROM c WHERE k = 'a'::text AND k = 'a'	rows 1	c1
 SELECT v FROM i WHERE k = 8 + 0 AND k = 9	rows 0	-
 SELECT v FROM i WHERE k = 1::smallint AND k = 1	rows 1	i1
+SELECT v FROM dt WHERE k = timestamp '2024-01-01'	rows 1	dt1
+SELECT v FROM dt WHERE k = timestamp '2024-01-01 12:00'	rows 0	dt1
+SELECT v FROM dt WHERE k >= timestamp '2024-12-31 12:00'	rows 1	dt1,dt2,dtd
+SELECT v FROM dt WHERE k < timestamp '2025-01-01 00:00:01'	rows 2	dt1,dt2,dtd
+SELECT v FROM dt WHERE timestamp '2025-01-01' <= k	rows 1	dt2,dtd
+SELECT v FROM dt WHERE k BETWEEN timestamp '2024-02-01' AND date '2024-03-01'	rows 0	dt1
+SELECT v FROM dt WHERE k >= $1::timestamp | 2025-01-01 10:00	rows 0	dt2,dtd
+SELECT v FROM dt WHERE k >= timestamptz '2025-01-01 12:00+00'	rows 0	dt1,dt2,dtd
+SELECT v FROM dt WHERE k > now()	rows 0	dt1,dt2,dtd
+UPDATE dt SET v = 9 WHERE k = timestamp '2025-01-01' RETURNING v	rows 1	dt2
+DELETE FROM dt WHERE k >= timestamp '2024-06-01' AND k < timestamp '2024-07-01 01:00'	rows 0	dt1
