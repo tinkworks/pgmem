@@ -95,9 +95,8 @@ struct Hit {
     default: bool,
 }
 
-/// A value a comparison is made with: known (of the key's type, or a timestamp for a date key
-/// compared with a list or an array of them), NULL, or not known before the
-/// statement runs.
+/// A value a comparison is made with: known (of the key's type, or a timestamp for a date key),
+/// NULL, or not known before the statement runs.
 pub(super) enum Operand {
     Value(Value),
     Null,
@@ -641,6 +640,8 @@ impl Fold<'_> {
             return Ok(text.map_or(Operand::Unknown, Operand::Value));
         }
         Ok(match self.scalar(e)? {
+            // A date is compared with a timestamp as its midnight ([`cmp`]).
+            Some(v @ Value::Timestamp(_)) if key == Type::Date => Operand::Value(v),
             Some(v) => Self::typed(col, v),
             None if key == Type::Text => self.padded_as_text(e)?.map_or(Operand::Unknown, Operand::Value),
             None => Operand::Unknown,
