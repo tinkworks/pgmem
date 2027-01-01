@@ -130,3 +130,44 @@ proname:name | nspname:name
 r2 | other
 r2 | public
 r3 | other
+
+# A signature prints bit and character without a length; a cast prints "bit" and bpchar (#854).
+statement ok
+CREATE FUNCTION sig_bit(b bit, bs bit[], v varbit, d bit DEFAULT '1') RETURNS bit LANGUAGE sql AS 'select b'
+
+statement ok
+CREATE FUNCTION sig_char(c char, b bpchar, cs char[], i "char", d char DEFAULT 'x') RETURNS bpchar LANGUAGE sql AS 'select c'
+
+statement ok
+CREATE FUNCTION sig_set(INOUT b bit, INOUT c char) RETURNS SETOF record LANGUAGE sql AS 'select b, c'
+
+statement ok
+CREATE FUNCTION sig_setof(VARIADIC b bit[]) RETURNS SETOF char[] LANGUAGE sql AS 'select null::char[]'
+
+statement ok
+CREATE FUNCTION sig_table() RETURNS TABLE(b bit, c char, bs bit[]) LANGUAGE sql AS 'select null::bit, null::char, null::bit[]'
+
+statement ok
+CREATE PROCEDURE sig_proc(b bit, c char) LANGUAGE sql AS 'select 1'
+
+query
+SELECT proname, pg_get_function_arguments(oid), pg_get_function_identity_arguments(oid), pg_get_function_result(oid) FROM pg_proc WHERE proname LIKE 'sig\_%' ORDER BY proname
+----
+proname:name | pg_get_function_arguments:text | pg_get_function_identity_arguments:text | pg_get_function_result:text
+sig_bit | b bit, bs bit[], v bit varying, d bit DEFAULT '1'::"bit" | b bit, bs bit[], v bit varying, d bit | bit
+sig_char | c character, b character, cs character[], i "char", d character DEFAULT 'x'::bpchar | c character, b character, cs character[], i "char", d character | character
+sig_proc | IN b bit, IN c character | IN b bit, IN c character | NULL
+sig_set | INOUT b bit, INOUT c character | INOUT b bit, INOUT c character | SETOF record
+sig_setof | VARIADIC b bit[] | VARIADIC b bit[] | SETOF character[]
+sig_table | (empty) | (empty) | TABLE(b bit, c character, bs bit[])
+
+query
+SELECT replace(pg_get_functiondef(oid), E'\n', '~') FROM pg_proc WHERE proname LIKE 'sig\_%' ORDER BY proname
+----
+replace:text
+CREATE OR REPLACE FUNCTION public.sig_bit(b bit, bs bit[], v bit varying, d bit DEFAULT '1'::"bit")~ RETURNS bit~ LANGUAGE sql~AS $function$select b$function$~
+CREATE OR REPLACE FUNCTION public.sig_char(c character, b character, cs character[], i "char", d character DEFAULT 'x'::bpchar)~ RETURNS character~ LANGUAGE sql~AS $function$select c$function$~
+CREATE OR REPLACE PROCEDURE public.sig_proc(IN b bit, IN c character)~ LANGUAGE sql~AS $procedure$select 1$procedure$~
+CREATE OR REPLACE FUNCTION public.sig_set(INOUT b bit, INOUT c character)~ RETURNS SETOF record~ LANGUAGE sql~AS $function$select b, c$function$~
+CREATE OR REPLACE FUNCTION public.sig_setof(VARIADIC b bit[])~ RETURNS SETOF character[]~ LANGUAGE sql~AS $function$select null::char[]$function$~
+CREATE OR REPLACE FUNCTION public.sig_table()~ RETURNS TABLE(b bit, c character, bs bit[])~ LANGUAGE sql~AS $function$select null::bit, null::char, null::bit[]$function$~
