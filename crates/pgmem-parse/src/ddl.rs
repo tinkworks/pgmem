@@ -38,7 +38,7 @@ fn index_column_names(cols: &[sq::IndexColumn]) -> SqlResult<Vec<String>> {
                 }
                 Ok(ident(i))
             }
-            other => Err(unsupported(&format!("expression `{other}` in a key constraint"))),
+            other => Err(crate::key_columns_error(other.span().start).unwrap_or_else(|| unsupported("an expression in a key constraint"))),
         })
         .collect()
 }
