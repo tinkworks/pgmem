@@ -1,7 +1,7 @@
 //! How the two sides of a foreign key compare (`ri_triggers.c`, `ri_CompareWithCast`): their columns may have
 //! different types, such as `date` and `timestamp`, or `char(n)` and `text`.
 
-use crate::cast::{bpchar_trim, cast_operand, cast_value_ctx};
+use crate::cast::{bpchar_trim, cast_operand, cast_value_ctx, is_padded};
 use pgmem_catalog::TableDef;
 use pgmem_types::{SqlResult, Type, Value};
 
@@ -94,8 +94,9 @@ fn compared(v: Value, from: &Type, to: &Type) -> SqlResult<Option<Value>> {
     if v.is_null() {
         return Ok(None);
     }
-    // The padding of a `char(n)` does not count, nor do spaces at the end of a text that is compared as one.
-    let v = if *from == Type::Bpchar || *to == Type::Bpchar { bpchar_trim(v) } else { v };
+    // The padding of a `char(n)` or of an array's elements does not count, nor do spaces at the end of a text that
+    // is compared as one.
+    let v = if is_padded(from) || is_padded(to) { bpchar_trim(v) } else { v };
     if from == to {
         return Ok(Some(v));
     }
