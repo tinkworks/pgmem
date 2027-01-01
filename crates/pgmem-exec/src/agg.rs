@@ -614,6 +614,10 @@ fn ordered_finish(call: &AggCall, values: &[Value], direct: Option<&Value>) -> S
     match direct {
         None | Some(Value::Null) => Ok(Value::Null),
         Some(Value::Array(ps)) => Ok(Value::Array(ps.iter().map(one).collect::<SqlResult<Vec<_>>>()?)),
+        // The result has the bounds of the array of fractions.
+        Some(Value::BoundedArray(lower, ps)) => {
+            Ok(Value::array_with_bounds(lower.clone(), ps.iter().map(one).collect::<SqlResult<Vec<_>>>()?))
+        }
         Some(p) => one(p),
     }
 }

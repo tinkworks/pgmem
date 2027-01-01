@@ -539,3 +539,40 @@ x:xid | z:cid
 
 statement error 22P02 invalid input syntax for type xid: "a"
 SELECT * FROM json_to_record('{"x": "a"}') AS t(x xid)
+
+# Arrays with lower bounds inside records and aggregates are arrays, without their bounds (#831).
+query
+SELECT json_agg(''::int2vector::int2[]), jsonb_agg(''::int2vector::int2[]), json_agg(ARRAY[''::int2vector::int2[]]), jsonb_agg(ARRAY[''::int2vector::int2[]])
+----
+json_agg:json | jsonb_agg:jsonb | json_agg:json | jsonb_agg:jsonb
+[[]] | [[]] | [[]] | [[]]
+
+query
+SELECT json_agg('[0:1]={1,2}'::int[]), jsonb_agg('[0:1]={1,2}'::int[] || 3), json_agg('[0:0][2:3]={{1,2}}'::int[]), jsonb_agg('[0:0][2:3]={{1,2}}'::int[])
+----
+json_agg:json | jsonb_agg:jsonb | json_agg:json | jsonb_agg:jsonb
+[[1,2]] | [[1, 2, 3]] | [[[1,2]]] | [[[1, 2]]]
+
+query
+SELECT json_agg(a) FROM (VALUES ('[0:1]={1,2}'::int[]), ('[0:0]={3}'), ('{4}')) t(a)
+----
+json_agg:json
+[[1,2], \n [3], \n [4]]
+
+query
+SELECT json_object_agg('k', '[0:1]={1,2}'::int[]), jsonb_object_agg('k', '[0:1]={1,2}'::int[]), json_object_agg('k', ''::int2vector::int2[]), jsonb_object_agg('k', ''::int2vector::int2[])
+----
+json_object_agg:json | jsonb_object_agg:jsonb | json_object_agg:json | jsonb_object_agg:jsonb
+{ "k" : [1,2] } | {"k": [1, 2]} | { "k" : [] } | {"k": []}
+
+query
+SELECT row_to_json(t), row_to_json(t, true), to_jsonb(t), json_agg(t), jsonb_agg(t) FROM (SELECT proargtypes::oid[] AS a, '[0:1]={1,2}'::int[] AS b FROM pg_proc WHERE proname = 'now') t GROUP BY t.a, t.b, t.*
+----
+row_to_json:json | row_to_json:json | to_jsonb:jsonb | json_agg:json | jsonb_agg:jsonb
+{"a":[],"b":[1,2]} | {"a":[],\n "b":[1,2]} | {"a": [], "b": [1, 2]} | [{"a":[],"b":[1,2]}] | [{"a": [], "b": [1, 2]}]
+
+query
+SELECT json_build_array(ROW('[0:1]={1,2}'::int[])), jsonb_build_object('r', ROW(''::int2vector::int2[])), array_to_json(ARRAY[ROW('[0:1]={1,2}'::int[])])
+----
+json_build_array:json | jsonb_build_object:jsonb | array_to_json:json
+[{"f1":[1,2]}] | {"r": {"f1": []}} | [{"f1":[1,2]}]
