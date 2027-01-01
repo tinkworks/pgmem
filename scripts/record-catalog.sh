@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Records the builtin rows of pg_proc, pg_aggregate, pg_operator, pg_type, pg_attribute and pg_collation
+# Records the builtin rows of pg_proc, pg_aggregate, pg_operator, pg_opclass, pg_opfamily, pg_type, pg_attribute
+# and pg_collation
 # from a fresh PostgreSQL 18 cluster into crates/pgmem-exec/src/catalog_views/*.tsv. Its arguments are psql's:
 #
 #   scripts/record-catalog.sh -h 127.0.0.1 -U postgres
@@ -45,6 +46,11 @@ record pg_operator.tsv "
   SELECT o.oid, oprname, oprleft, oprright, proname
   FROM pg_operator o JOIN pg_proc p ON p.oid = oprcode WHERE o.oid < 16384 ORDER BY o.oid"
 
+record pg_opclass.tsv "
+  SELECT oid, opcmethod, opcname, opcintype, opcdefault, opcfamily, nullif(opckeytype, 0) FROM pg_opclass WHERE oid < 16384 ORDER BY oid"
+
+record pg_opfamily.tsv "SELECT oid, opfmethod, opfname FROM pg_opfamily WHERE oid < 16384 ORDER BY oid"
+
 # Row types and their arrays are made from system_rowtypes.tsv.
 record pg_type.tsv "
   SELECT t.oid, typname, typlen, typbyval, typtype, typcategory, typispreferred, typelem, typarray, typinput, typoutput,
@@ -84,6 +90,18 @@ record pg_extension_objects.tsv "BEGIN; SET LOCAL client_min_messages = warning;
     WHERE NOT EXISTS (SELECT FROM pg_type t WHERE t.oid IN (oprleft, oprright) AND t.oid >= 16384 AND typname NOT IN ('citext', 'hstore', '_hstore'))
   ORDER BY 1, 2, 3, 4, 5;
   ROLLBACK"
+# The operator classes of those extensions for the access methods and input types pgmem has: extension,
+# access method, name (also that of the family each has to itself), input type, default and key type.
+# citext and hstore have pgmem's fixed OIDs; the key type is a name, as pgmem lacks those of the gist classes.
+record ../../../pgmem-catalog/src/pg_extension_opclasses.tsv "BEGIN; SET LOCAL client_min_messages = warning; CREATE SCHEMA ext; SET LOCAL search_path = ext, pg_catalog; $extensions
+  SELECT extname, opcmethod, opcname, CASE typname WHEN 'citext' THEN 90100 WHEN 'hstore' THEN 90102 ELSE opcintype END, opcdefault,
+    nullif(opckeytype, 0)::regtype
+  FROM pg_depend d JOIN pg_extension e ON e.oid = refobjid JOIN pg_opclass c ON c.oid = objid JOIN pg_type t ON t.oid = opcintype
+  WHERE classid = 'pg_opclass'::regclass AND refclassid = 'pg_extension'::regclass AND deptype = 'e' AND opcmethod < 16384
+    AND (opcintype < 16384 OR typname IN ('citext', 'hstore'))
+  ORDER BY extname COLLATE \"C\", c.oid;
+  ROLLBACK"
+
 # The collations initdb imports from libc and ICU. An ICU one's locale is its name without -x-icu.
 record pg_collation.tsv "
   SELECT oid, collname, collcollate, collversion FROM pg_collation WHERE oid BETWEEN 12000 AND 16383 ORDER BY oid"

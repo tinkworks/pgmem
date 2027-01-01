@@ -297,6 +297,23 @@ pub const EXTENSION_PROCS: &str = include_str!("pg_extension_procs.tsv");
 /// with such an OID is the extension's own, redefined by `CREATE OR REPLACE FUNCTION`.
 pub const EXTENSION_PROC_OID_BASE: Oid = 90_200;
 
+/// The operator classes of extensions, recorded from PostgreSQL 18 by `scripts/record-catalog.sh`: extension,
+/// access method OID, name, input type OID, whether it is the default, and the type of the stored keys if that
+/// is another one. The family of each has the same name.
+pub const EXTENSION_OPCLASSES: &str = include_str!("pg_extension_opclasses.tsv");
+
+/// The OID of the first class in [`EXTENSION_OPCLASSES`]; each row has the next one.
+pub const EXTENSION_OPCLASS_OID_BASE: Oid = 90_500;
+
+/// The OID of the family of the first class in [`EXTENSION_OPCLASSES`].
+pub const EXTENSION_OPFAMILY_OID_BASE: Oid = 90_600;
+
+/// The OIDs of the operator classes extension `ext` provides.
+fn extension_opclasses(ext: &str) -> impl Iterator<Item = Oid> {
+    let of_ext = move |l: &str| l.split_once('\t').is_some_and(|(e, _)| e == ext);
+    EXTENSION_OPCLASSES.lines().zip(EXTENSION_OPCLASS_OID_BASE..).filter(move |(l, _)| of_ext(l)).map(|(_, oid)| oid)
+}
+
 /// The types extensions provide, as (extension, `pg_type.typname`); their array types are
 /// `_typname`.
 pub const EXTENSION_TYPE_NAMES: &[(&str, &str)] = &[("citext", "citext"), ("hstore", "hstore")];
@@ -804,6 +821,8 @@ impl Gone {
             }
             if still.is_none() {
                 g.variants.extend(extension_type_refs(&b.name));
+                // Indexes have the OIDs of their classes.
+                g.oids.extend(extension_opclasses(&b.name));
             }
         }
         g
@@ -1929,6 +1948,32 @@ mod tests {
             let other = with(&base, "earthdistance", requires);
             assert_eq!(rebase(&dropped, &base, &other).is_some(), merges);
             assert_eq!(rebase(&other, &base, &dropped).is_some(), merges);
+        }
+    }
+
+    #[test]
+    fn an_extension_goes_only_without_new_indexes_that_use_its_operator_classes() {
+        let base = changed(&Catalog::new(), |c| {
+            add_table(c, "public", "t");
+            let (oid, name, schema) = (c.alloc_oid(), "btree_gin".to_owned(), "public".to_owned());
+            c.put_extension(super::super::ExtensionDef { oid, name, schema, version: "1.3".into(), requires: Vec::new() });
+        });
+        let dropped = changed(&base, |c| {
+            c.drop_extension("btree_gin");
+        });
+        let class = super::extension_opclasses("btree_gin").next().expect("a class");
+        // 1978 is btree's int4_ops.
+        for (oid, merges) in [(class, false), (1978, true)] {
+            let other = changed(&base, |c| {
+                let name = QualName::new("public", "t");
+                let mut t = (**c.table_q(&name).expect("the table")).clone();
+                let mut index = btree(c.alloc_oid(), "t_i");
+                index.opclasses = vec![crate::IndexOpclass { oid, shown: None }];
+                t.indexes.push(index);
+                c.replace_table(&name, t);
+            });
+            assert_eq!(rebase(&dropped, &base, &other).is_some(), merges, "{oid}");
+            assert_eq!(rebase(&other, &base, &dropped).is_some(), merges, "{oid}");
         }
     }
 

@@ -888,6 +888,18 @@ fn collation_is_visible(a: &[Value], c: &EvalCtx) -> SqlResult<Value> {
     Ok(crate::collation::visible(c.txn.catalog(), o).map_or(Value::Null, Value::Bool))
 }
 
+/// `pg_opclass_is_visible`: NULL when no operator class has the OID.
+fn opclass_is_visible(a: &[Value], c: &EvalCtx) -> SqlResult<Value> {
+    let Some(o) = oid_arg(&a[0]) else { return Ok(Value::Null) };
+    Ok(crate::opclass::class_named(c.txn.catalog(), o).map_or(Value::Null, |n| Value::Bool(n.visible)))
+}
+
+/// `pg_opfamily_is_visible`: NULL when no operator family has the OID.
+fn opfamily_is_visible(a: &[Value], c: &EvalCtx) -> SqlResult<Value> {
+    let Some(o) = oid_arg(&a[0]) else { return Ok(Value::Null) };
+    Ok(crate::opclass::family_named(c.txn.catalog(), o).map_or(Value::Null, |n| Value::Bool(n.visible)))
+}
+
 fn collation_actual_version(a: &[Value], c: &EvalCtx) -> SqlResult<Value> {
     let Some(o) = oid_arg(&a[0]) else { return Ok(Value::Null) };
     Ok(crate::collation::actual_version_by_oid(c.txn.catalog(), o)?.map_or(Value::Null, Value::Text))
@@ -940,6 +952,8 @@ fn collation_function(name: &str, n: usize) -> SqlResult<Option<Resolved>> {
     use Type::{Bool, Int4, Oid, Text};
     match name {
         "pg_collation_is_visible" if n == 1 => resolved(strict("pg_collation_is_visible", collation_is_visible), vec![Oid], Bool),
+        "pg_opclass_is_visible" if n == 1 => resolved(strict("pg_opclass_is_visible", opclass_is_visible), vec![Oid], Bool),
+        "pg_opfamily_is_visible" if n == 1 => resolved(strict("pg_opfamily_is_visible", opfamily_is_visible), vec![Oid], Bool),
         "pg_collation_actual_version" if n == 1 => {
             resolved(strict("pg_collation_actual_version", collation_actual_version), vec![Oid], Text)
         }

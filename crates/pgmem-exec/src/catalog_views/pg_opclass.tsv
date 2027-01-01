@@ -1,177 +1,177 @@
-10000	403	array_ops	2277	t
-10002	403	bit_ops	1560	t
-10003	403	bool_ops	16	t
-10004	403	bpchar_ops	1042	t
-4219	403	bpchar_pattern_ops	1042	f
-10006	403	bytea_ops	17	t
-10007	403	char_ops	18	t
-10009	403	cidr_ops	869	f
-3122	403	date_ops	1082	t
-10069	403	enum_ops	3500	t
-10012	403	float4_ops	700	t
-3123	403	float8_ops	701	t
-10015	403	inet_ops	869	t
-1979	403	int2_ops	21	t
-1978	403	int4_ops	23	t
-3124	403	int8_ops	20	t
-10022	403	interval_ops	1186	t
-10088	403	jsonb_ops	3802	t
-10026	403	macaddr8_ops	774	t
-10024	403	macaddr_ops	829	t
-10047	403	money_ops	790	t
-10080	403	multirange_ops	4537	t
-10028	403	name_ops	19	t
-3125	403	numeric_ops	1700	t
-1981	403	oid_ops	26	t
-10032	403	oidvector_ops	30	t
-10067	403	pg_lsn_ops	3220	t
-10076	403	range_ops	3831	t
-10036	403	record_image_ops	2249	f
-10034	403	record_ops	2249	t
-3126	403	text_ops	25	t
-4217	403	text_pattern_ops	25	f
-10050	403	tid_ops	27	t
-10038	403	time_ops	1083	t
-3128	403	timestamp_ops	1114	t
-3127	403	timestamptz_ops	1184	t
-10041	403	timetz_ops	1266	t
-10074	403	tsquery_ops	3615	t
-10071	403	tsvector_ops	3614	t
-10065	403	uuid_ops	2950	t
-10043	403	varbit_ops	1562	t
-10044	403	varchar_ops	25	f
-4218	403	varchar_pattern_ops	25	f
-10053	403	xid8_ops	5069	t
-10059	405	aclitem_ops	1033	t
-10001	405	array_ops	2277	t
-10048	405	bool_ops	16	t
-10005	405	bpchar_ops	1042	t
-10058	405	bpchar_pattern_ops	1042	f
-10049	405	bytea_ops	17	t
-10008	405	char_ops	18	t
-10054	405	cid_ops	29	t
-10010	405	cidr_ops	869	f
-10011	405	date_ops	1082	t
-10070	405	enum_ops	3500	t
-10013	405	float4_ops	700	t
-10014	405	float8_ops	701	t
-10016	405	inet_ops	869	t
-10019	405	int2_ops	21	t
-10020	405	int4_ops	23	t
-10021	405	int8_ops	20	t
-10023	405	interval_ops	1186	t
-10089	405	jsonb_ops	3802	t
-10027	405	macaddr8_ops	774	t
-10025	405	macaddr_ops	829	t
-10081	405	multirange_ops	4537	t
-10029	405	name_ops	19	t
-10030	405	numeric_ops	1700	t
-10031	405	oid_ops	26	t
-10033	405	oidvector_ops	30	t
-10068	405	pg_lsn_ops	3220	t
-10077	405	range_ops	3831	t
-10035	405	record_ops	2249	t
-10037	405	text_ops	25	t
-10056	405	text_pattern_ops	25	f
-10055	405	tid_ops	27	t
-10039	405	time_ops	1083	t
-10046	405	timestamp_ops	1114	t
-10040	405	timestamptz_ops	1184	t
-10042	405	timetz_ops	1266	t
-10066	405	uuid_ops	2950	t
-10045	405	varchar_ops	25	f
-10057	405	varchar_pattern_ops	25	f
-10052	405	xid8_ops	5069	t
-10051	405	xid_ops	28	t
-10060	783	box_ops	603	t
-10063	783	circle_ops	718	t
-10017	783	inet_ops	869	f
-10082	783	multirange_ops	4537	t
-10061	783	point_ops	600	t
-10062	783	poly_ops	604	t
-10078	783	range_ops	3831	t
-10075	783	tsquery_ops	3615	t
-10072	783	tsvector_ops	3614	t
-10064	2742	array_ops	2277	t
-10090	2742	jsonb_ops	3802	t
-10091	2742	jsonb_path_ops	3802	f
-10073	2742	tsvector_ops	3614	t
-10151	3580	bit_minmax_ops	1560	t
-10163	3580	box_inclusion_ops	603	t
-10132	3580	bpchar_bloom_ops	1042	f
-10131	3580	bpchar_minmax_ops	1042	t
-10093	3580	bytea_bloom_ops	17	f
-10092	3580	bytea_minmax_ops	17	t
-10095	3580	char_bloom_ops	18	f
-10094	3580	char_minmax_ops	18	t
-10138	3580	date_bloom_ops	1082	f
-10137	3580	date_minmax_multi_ops	1082	f
-10136	3580	date_minmax_ops	1082	t
-10117	3580	float4_bloom_ops	700	f
-10116	3580	float4_minmax_multi_ops	700	f
-10115	3580	float4_minmax_ops	700	t
-10120	3580	float8_bloom_ops	701	f
-10119	3580	float8_minmax_multi_ops	701	f
-10118	3580	float8_minmax_ops	701	t
-10129	3580	inet_bloom_ops	869	f
-10130	3580	inet_inclusion_ops	869	t
-10128	3580	inet_minmax_multi_ops	869	f
-10127	3580	inet_minmax_ops	869	f
-10103	3580	int2_bloom_ops	21	f
-10102	3580	int2_minmax_multi_ops	21	f
-10101	3580	int2_minmax_ops	21	t
-10106	3580	int4_bloom_ops	23	f
-10105	3580	int4_minmax_multi_ops	23	f
-10104	3580	int4_minmax_ops	23	t
-10100	3580	int8_bloom_ops	20	f
-10099	3580	int8_minmax_multi_ops	20	f
-10098	3580	int8_minmax_ops	20	t
-10147	3580	interval_bloom_ops	1186	f
-10146	3580	interval_minmax_multi_ops	1186	f
-10145	3580	interval_minmax_ops	1186	t
-10126	3580	macaddr8_bloom_ops	774	f
-10125	3580	macaddr8_minmax_multi_ops	774	f
-10124	3580	macaddr8_minmax_ops	774	t
-10123	3580	macaddr_bloom_ops	829	f
-10122	3580	macaddr_minmax_multi_ops	829	f
-10121	3580	macaddr_minmax_ops	829	t
-10097	3580	name_bloom_ops	19	f
-10096	3580	name_minmax_ops	19	t
-10155	3580	numeric_bloom_ops	1700	f
-10154	3580	numeric_minmax_multi_ops	1700	f
-10153	3580	numeric_minmax_ops	1700	t
-10111	3580	oid_bloom_ops	26	f
-10110	3580	oid_minmax_multi_ops	26	f
-10109	3580	oid_minmax_ops	26	t
-10162	3580	pg_lsn_bloom_ops	3220	f
-10161	3580	pg_lsn_minmax_multi_ops	3220	f
-10160	3580	pg_lsn_minmax_ops	3220	t
-10159	3580	range_inclusion_ops	3831	t
-10108	3580	text_bloom_ops	25	f
-10107	3580	text_minmax_ops	25	t
-10113	3580	tid_bloom_ops	27	f
-10114	3580	tid_minmax_multi_ops	27	f
-10112	3580	tid_minmax_ops	27	t
-10135	3580	time_bloom_ops	1083	f
-10134	3580	time_minmax_multi_ops	1083	f
-10133	3580	time_minmax_ops	1083	t
-10141	3580	timestamp_bloom_ops	1114	f
-10140	3580	timestamp_minmax_multi_ops	1114	f
-10139	3580	timestamp_minmax_ops	1114	t
-10144	3580	timestamptz_bloom_ops	1184	f
-10143	3580	timestamptz_minmax_multi_ops	1184	f
-10142	3580	timestamptz_minmax_ops	1184	t
-10150	3580	timetz_bloom_ops	1266	f
-10149	3580	timetz_minmax_multi_ops	1266	f
-10148	3580	timetz_minmax_ops	1266	t
-10158	3580	uuid_bloom_ops	2950	f
-10157	3580	uuid_minmax_multi_ops	2950	f
-10156	3580	uuid_minmax_ops	2950	t
-10152	3580	varbit_minmax_ops	1562	t
-10083	4000	box_ops	603	t
-10018	4000	inet_ops	869	t
-10085	4000	kd_point_ops	600	f
-10087	4000	poly_ops	604	t
-10084	4000	quad_point_ops	600	t
-10079	4000	range_ops	3831	t
-10086	4000	text_ops	25	t
+1978	403	int4_ops	23	t	1976
+1979	403	int2_ops	21	t	1976
+1981	403	oid_ops	26	t	1989
+3122	403	date_ops	1082	t	434
+3123	403	float8_ops	701	t	1970
+3124	403	int8_ops	20	t	1976
+3125	403	numeric_ops	1700	t	1988
+3126	403	text_ops	25	t	1994
+3127	403	timestamptz_ops	1184	t	434
+3128	403	timestamp_ops	1114	t	434
+4217	403	text_pattern_ops	25	f	2095
+4218	403	varchar_pattern_ops	25	f	2095
+4219	403	bpchar_pattern_ops	1042	f	2097
+10000	403	array_ops	2277	t	397
+10001	405	array_ops	2277	t	627
+10002	403	bit_ops	1560	t	423
+10003	403	bool_ops	16	t	424
+10004	403	bpchar_ops	1042	t	426
+10005	405	bpchar_ops	1042	t	427
+10006	403	bytea_ops	17	t	428
+10007	403	char_ops	18	t	429
+10008	405	char_ops	18	t	431
+10009	403	cidr_ops	869	f	1974
+10010	405	cidr_ops	869	f	1975
+10011	405	date_ops	1082	t	435
+10012	403	float4_ops	700	t	1970
+10013	405	float4_ops	700	t	1971
+10014	405	float8_ops	701	t	1971
+10015	403	inet_ops	869	t	1974
+10016	405	inet_ops	869	t	1975
+10017	783	inet_ops	869	f	3550
+10018	4000	inet_ops	869	t	3794
+10019	405	int2_ops	21	t	1977
+10020	405	int4_ops	23	t	1977
+10021	405	int8_ops	20	t	1977
+10022	403	interval_ops	1186	t	1982
+10023	405	interval_ops	1186	t	1983
+10024	403	macaddr_ops	829	t	1984
+10025	405	macaddr_ops	829	t	1985
+10026	403	macaddr8_ops	774	t	3371
+10027	405	macaddr8_ops	774	t	3372
+10028	403	name_ops	19	t	1994	2275
+10029	405	name_ops	19	t	1995
+10030	405	numeric_ops	1700	t	1998
+10031	405	oid_ops	26	t	1990
+10032	403	oidvector_ops	30	t	1991
+10033	405	oidvector_ops	30	t	1992
+10034	403	record_ops	2249	t	2994
+10035	405	record_ops	2249	t	6194
+10036	403	record_image_ops	2249	f	3194
+10037	405	text_ops	25	t	1995
+10038	403	time_ops	1083	t	1996
+10039	405	time_ops	1083	t	1997
+10040	405	timestamptz_ops	1184	t	1999
+10041	403	timetz_ops	1266	t	2000
+10042	405	timetz_ops	1266	t	2001
+10043	403	varbit_ops	1562	t	2002
+10044	403	varchar_ops	25	f	1994
+10045	405	varchar_ops	25	f	1995
+10046	405	timestamp_ops	1114	t	2040
+10047	403	money_ops	790	t	2099
+10048	405	bool_ops	16	t	2222
+10049	405	bytea_ops	17	t	2223
+10050	403	tid_ops	27	t	2789
+10051	405	xid_ops	28	t	2225
+10052	405	xid8_ops	5069	t	5032
+10053	403	xid8_ops	5069	t	5067
+10054	405	cid_ops	29	t	2226
+10055	405	tid_ops	27	t	2227
+10056	405	text_pattern_ops	25	f	2229
+10057	405	varchar_pattern_ops	25	f	2229
+10058	405	bpchar_pattern_ops	1042	f	2231
+10059	405	aclitem_ops	1033	t	2235
+10060	783	box_ops	603	t	2593
+10061	783	point_ops	600	t	1029	603
+10062	783	poly_ops	604	t	2594	603
+10063	783	circle_ops	718	t	2595	603
+10064	2742	array_ops	2277	t	2745	2283
+10065	403	uuid_ops	2950	t	2968
+10066	405	uuid_ops	2950	t	2969
+10067	403	pg_lsn_ops	3220	t	3253
+10068	405	pg_lsn_ops	3220	t	3254
+10069	403	enum_ops	3500	t	3522
+10070	405	enum_ops	3500	t	3523
+10071	403	tsvector_ops	3614	t	3626
+10072	783	tsvector_ops	3614	t	3655	3642
+10073	2742	tsvector_ops	3614	t	3659	25
+10074	403	tsquery_ops	3615	t	3683
+10075	783	tsquery_ops	3615	t	3702	20
+10076	403	range_ops	3831	t	3901
+10077	405	range_ops	3831	t	3903
+10078	783	range_ops	3831	t	3919
+10079	4000	range_ops	3831	t	3474
+10080	403	multirange_ops	4537	t	4199
+10081	405	multirange_ops	4537	t	4225
+10082	783	multirange_ops	4537	t	6158	3831
+10083	4000	box_ops	603	t	5000
+10084	4000	quad_point_ops	600	t	4015
+10085	4000	kd_point_ops	600	f	4016
+10086	4000	text_ops	25	t	4017
+10087	4000	poly_ops	604	t	5008	603
+10088	403	jsonb_ops	3802	t	4033
+10089	405	jsonb_ops	3802	t	4034
+10090	2742	jsonb_ops	3802	t	4036	25
+10091	2742	jsonb_path_ops	3802	f	4037	23
+10092	3580	bytea_minmax_ops	17	t	4064	17
+10093	3580	bytea_bloom_ops	17	f	4578	17
+10094	3580	char_minmax_ops	18	t	4062	18
+10095	3580	char_bloom_ops	18	f	4577	18
+10096	3580	name_minmax_ops	19	t	4065	19
+10097	3580	name_bloom_ops	19	f	4579	19
+10098	3580	int8_minmax_ops	20	t	4054	20
+10099	3580	int8_minmax_multi_ops	20	f	4602	20
+10100	3580	int8_bloom_ops	20	f	4572	20
+10101	3580	int2_minmax_ops	21	t	4054	21
+10102	3580	int2_minmax_multi_ops	21	f	4602	21
+10103	3580	int2_bloom_ops	21	f	4572	21
+10104	3580	int4_minmax_ops	23	t	4054	23
+10105	3580	int4_minmax_multi_ops	23	f	4602	23
+10106	3580	int4_bloom_ops	23	f	4572	23
+10107	3580	text_minmax_ops	25	t	4056	25
+10108	3580	text_bloom_ops	25	f	4573	25
+10109	3580	oid_minmax_ops	26	t	4068	26
+10110	3580	oid_minmax_multi_ops	26	f	4606	26
+10111	3580	oid_bloom_ops	26	f	4580	26
+10112	3580	tid_minmax_ops	27	t	4069	27
+10113	3580	tid_bloom_ops	27	f	4581	27
+10114	3580	tid_minmax_multi_ops	27	f	4607	27
+10115	3580	float4_minmax_ops	700	t	4070	700
+10116	3580	float4_minmax_multi_ops	700	f	4608	700
+10117	3580	float4_bloom_ops	700	f	4582	700
+10118	3580	float8_minmax_ops	701	t	4070	701
+10119	3580	float8_minmax_multi_ops	701	f	4608	701
+10120	3580	float8_bloom_ops	701	f	4582	701
+10121	3580	macaddr_minmax_ops	829	t	4074	829
+10122	3580	macaddr_minmax_multi_ops	829	f	4609	829
+10123	3580	macaddr_bloom_ops	829	f	4583	829
+10124	3580	macaddr8_minmax_ops	774	t	4109	774
+10125	3580	macaddr8_minmax_multi_ops	774	f	4610	774
+10126	3580	macaddr8_bloom_ops	774	f	4584	774
+10127	3580	inet_minmax_ops	869	f	4075	869
+10128	3580	inet_minmax_multi_ops	869	f	4611	869
+10129	3580	inet_bloom_ops	869	f	4585	869
+10130	3580	inet_inclusion_ops	869	t	4102	869
+10131	3580	bpchar_minmax_ops	1042	t	4076	1042
+10132	3580	bpchar_bloom_ops	1042	f	4586	1042
+10133	3580	time_minmax_ops	1083	t	4077	1083
+10134	3580	time_minmax_multi_ops	1083	f	4612	1083
+10135	3580	time_bloom_ops	1083	f	4587	1083
+10136	3580	date_minmax_ops	1082	t	4059	1082
+10137	3580	date_minmax_multi_ops	1082	f	4605	1082
+10138	3580	date_bloom_ops	1082	f	4576	1082
+10139	3580	timestamp_minmax_ops	1114	t	4059	1114
+10140	3580	timestamp_minmax_multi_ops	1114	f	4605	1114
+10141	3580	timestamp_bloom_ops	1114	f	4576	1114
+10142	3580	timestamptz_minmax_ops	1184	t	4059	1184
+10143	3580	timestamptz_minmax_multi_ops	1184	f	4605	1184
+10144	3580	timestamptz_bloom_ops	1184	f	4576	1184
+10145	3580	interval_minmax_ops	1186	t	4078	1186
+10146	3580	interval_minmax_multi_ops	1186	f	4613	1186
+10147	3580	interval_bloom_ops	1186	f	4588	1186
+10148	3580	timetz_minmax_ops	1266	t	4058	1266
+10149	3580	timetz_minmax_multi_ops	1266	f	4604	1266
+10150	3580	timetz_bloom_ops	1266	f	4575	1266
+10151	3580	bit_minmax_ops	1560	t	4079	1560
+10152	3580	varbit_minmax_ops	1562	t	4080	1562
+10153	3580	numeric_minmax_ops	1700	t	4055	1700
+10154	3580	numeric_minmax_multi_ops	1700	f	4603	1700
+10155	3580	numeric_bloom_ops	1700	f	4574	1700
+10156	3580	uuid_minmax_ops	2950	t	4081	2950
+10157	3580	uuid_minmax_multi_ops	2950	f	4614	2950
+10158	3580	uuid_bloom_ops	2950	f	4589	2950
+10159	3580	range_inclusion_ops	3831	t	4103	3831
+10160	3580	pg_lsn_minmax_ops	3220	t	4082	3220
+10161	3580	pg_lsn_minmax_multi_ops	3220	f	4615	3220
+10162	3580	pg_lsn_bloom_ops	3220	f	4590	3220
+10163	3580	box_inclusion_ops	603	t	4104	603
