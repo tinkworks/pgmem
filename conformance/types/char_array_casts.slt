@@ -1,0 +1,134 @@
+# The cast of a char(n)[] to an array of another string type drops the padding of the elements, as that of a char(n) does (#933).
+
+query
+SELECT '{a}'::char(3)[]::text[], '{a}'::char(3)[]::varchar[], '{a}'::char(3)[]::varchar(2)[], '{a}'::char(3)[]::name[], ('{a}'::char(3)[]::text[])[1] = 'a'
+----
+text:_text | varchar:_varchar | varchar:_varchar | name:_name | ?column?:bool
+{a} | {a} | {a} | {a} | t
+
+query
+SELECT '{a}'::char(3)[]::bpchar[], '{a}'::char(3)[]::char(5)[], '{a}'::char(3)[]::text, '{"",a}'::char(3)[]::"char"[], '{" a b "}'::char(6)[]::text[], '{"a  "}'::text[]::varchar[]
+----
+bpchar:_bpchar | bpchar:_bpchar | text:text | char:_char | text:_text | varchar:_varchar
+{"a  "} | {"a    "} | {"a  "} | {" ",a} | {" a b"} | {"a  "}
+
+query
+SELECT '[2:3]={a,NULL}'::char(3)[]::text[], '[0:1][2:2]={{a},{b}}'::char(3)[]::varchar[], NULL::char(3)[]::text[], '{}'::char(3)[]::text[]
+----
+text:_text | varchar:_varchar | text:_text | text:_text
+[2:3]={a,NULL} | [0:1][2:2]={{a},{b}} | NULL | {}
+
+statement ok
+CREATE TABLE padded_tags (id int, tags char(3)[])
+
+statement ok
+INSERT INTO padded_tags VALUES (1, '{a,b}'), (2, '[2:3]={a,NULL}'), (3, '{{a,b},{c,NULL}}'), (4, NULL)
+
+query
+SELECT id, tags, tags::text[], tags::varchar[], tags::varchar(2)[], tags::name[], tags::bpchar[], tags::"char"[] FROM padded_tags ORDER BY id
+----
+id:int4 | tags:_bpchar | tags:_text | tags:_varchar | tags:_varchar | tags:_name | tags:_bpchar | tags:_char
+1 | {"a  ","b  "} | {a,b} | {a,b} | {a,b} | {a,b} | {"a  ","b  "} | {a,b}
+2 | [2:3]={"a  ",NULL} | [2:3]={a,NULL} | [2:3]={a,NULL} | [2:3]={a,NULL} | [2:3]={a,NULL} | [2:3]={"a  ",NULL} | [2:3]={a,NULL}
+3 | {{"a  ","b  "},{"c  ",NULL}} | {{a,b},{c,NULL}} | {{a,b},{c,NULL}} | {{a,b},{c,NULL}} | {{a,b},{c,NULL}} | {{"a  ","b  "},{"c  ",NULL}} | {{a,b},{c,NULL}}
+4 | NULL | NULL | NULL | NULL | NULL | NULL | NULL
+
+query
+SELECT id, tags::text[] = '{a,b}'::text[], (tags::text[])[2] = 'a', array_lower(tags::text[], 1) FROM padded_tags ORDER BY id
+----
+id:int4 | ?column?:bool | ?column?:bool | array_lower:int4
+1 | t | f | 1
+2 | f | t | 2
+3 | f | NULL | 1
+4 | NULL | NULL | NULL
+
+query
+SELECT id, 'a' = ANY (tags::text[]), 'a'::text = ANY (tags), 'b'::text <> ALL (tags) FROM padded_tags ORDER BY id
+----
+id:int4 | ?column?:bool | ?column?:bool | ?column?:bool
+1 | t | t | f
+2 | t | t | NULL
+3 | t | t | f
+4 | NULL | NULL | NULL
+
+query rowsort
+SELECT '{z}'::text[] UNION ALL SELECT tags FROM padded_tags
+----
+text:_text
+{z}
+{a,b}
+[2:3]={a,NULL}
+{{a,b},{c,NULL}}
+NULL
+
+query rowsort
+SELECT tags::text[] FROM padded_tags UNION SELECT '{a,b}'::text[]
+----
+tags:_text
+NULL
+{a,b}
+[2:3]={a,NULL}
+{{a,b},{c,NULL}}
+
+statement ok
+CREATE TABLE plain_tags (id int, t text[], v varchar(1)[])
+
+statement ok
+INSERT INTO plain_tags SELECT id, tags, tags FROM padded_tags
+
+query
+SELECT * FROM plain_tags ORDER BY id
+----
+id:int4 | t:_text | v:_varchar
+1 | {a,b} | {a,b}
+2 | [2:3]={a,NULL} | [2:3]={a,NULL}
+3 | {{a,b},{c,NULL}} | {{a,b},{c,NULL}}
+4 | NULL | NULL
+
+statement ok
+CREATE DOMAIN padded_word AS char(3)
+
+statement ok
+CREATE DOMAIN padded_words AS char(3)[]
+
+statement ok
+CREATE DOMAIN plain_word AS text CHECK (VALUE <> 'a  ')
+
+statement ok
+CREATE DOMAIN plain_words AS text[]
+
+statement ok
+CREATE DOMAIN any_word AS bpchar
+
+query
+SELECT '{a}'::padded_word[]::text[], '{a}'::padded_words::text[], '{a}'::char(3)[]::plain_word[], '{a}'::char(3)[]::plain_words, '{a}'::char(3)[]::any_word[]
+----
+text:_text | text:_text | plain_word:_plain_word | plain_words:_text | any_word:_any_word
+{a} | {a} | {a} | {a} | {"a  "}
+
+statement ok
+CREATE TABLE padded_generated (c char(3)[], t text[] GENERATED ALWAYS AS (c::text[]) STORED, CONSTRAINT no_q CHECK (c::text[] <> '{q}'))
+
+query
+INSERT INTO padded_generated VALUES ('[0:0]={a}') RETURNING *
+----
+c:_bpchar | t:_text
+[0:0]={"a  "} | [0:0]={a}
+
+statement error 23514 new row for relation "padded_generated" violates check constraint "no_q"
+INSERT INTO padded_generated VALUES ('{q}')
+
+statement ok
+CREATE UNIQUE INDEX padded_generated_key ON padded_generated ((c::varchar[]))
+
+statement error 23505 duplicate key value violates unique constraint "padded_generated_key"
+INSERT INTO padded_generated VALUES ('[0:0]={a}')
+
+statement ok
+CREATE EXTENSION citext
+
+query
+SELECT '{A}'::char(3)[]::citext[], '{A}'::char(3)[]::citext[] = '{a}'::citext[]
+----
+citext:_citext | ?column?:bool
+{A} | t
