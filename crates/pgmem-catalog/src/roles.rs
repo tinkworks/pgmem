@@ -186,6 +186,8 @@ pub struct ExtensionDef {
     pub name: String,
     pub schema: String,
     pub version: String,
+    /// The extensions it requires.
+    pub requires: Vec<Oid>,
 }
 
 impl Catalog {
@@ -202,7 +204,9 @@ impl Catalog {
     }
 
     pub fn drop_extension(&mut self, name: &str) -> Option<ExtensionDef> {
-        self.extensions.remove(name)
+        let def = self.extensions.remove(name)?;
+        self.set_owner(def.oid, None);
+        Some(def)
     }
 
     pub fn roles(&self) -> impl Iterator<Item = &Arc<RoleDef>> {
