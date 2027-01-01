@@ -316,10 +316,7 @@ impl Session {
         check_force(o, Some(t), &names)?;
         if let Some(w) = &c.where_clause {
             let mut sub = false;
-            w.walk(&mut |e| {
-                sub |=
-                    matches!(e, ir::Expr::Subquery(_) | ir::Expr::Exists { .. } | ir::Expr::InSubquery { .. } | ir::Expr::ArraySubquery(_))
-            });
+            w.walk(&mut |e| sub |= e.is_sublink());
             if sub {
                 return Err(SqlError::feature_not_supported("cannot use subquery in COPY FROM WHERE condition"));
             }

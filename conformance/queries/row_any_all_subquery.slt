@@ -126,3 +126,54 @@ SELECT pg_get_viewdef('v')
 ----
 pg_get_viewdef:text
  SELECT ((a, b) IN ( SELECT r.a,\n            r.b\n           FROM r)) AS x,\n    ((a, b) <> ALL ( SELECT r.a,\n            r.b\n           FROM r)) AS y,\n    ((a, b) = ALL ( SELECT r.a,\n            r.b\n           FROM r)) AS z\n   FROM l;
+
+# The places that refuse a subquery refuse this form of it too, with a row and with a single column
+statement error 0A000 cannot use subquery in check constraint
+CREATE TABLE bad (a int, b int, CHECK ((a, b) = ANY (SELECT 1, 2)))
+
+statement error 0A000 cannot use subquery in check constraint
+CREATE TABLE bad (a int, CHECK (a <> ALL (SELECT 1)))
+
+statement error 0A000 cannot use subquery in DEFAULT expression
+CREATE TABLE bad (a bool DEFAULT ((1, 2) = ANY (SELECT 1, 2)))
+
+statement error 0A000 cannot use subquery in DEFAULT expression
+CREATE TABLE bad (a bool DEFAULT (1 <> ALL (SELECT 1)))
+
+statement error 0A000 cannot use subquery in check constraint
+CREATE DOMAIN bad AS int CHECK ((VALUE, 1) = ANY (SELECT 1, 1))
+
+statement error 0A000 cannot use subquery in COPY FROM WHERE condition
+COPY r FROM STDIN WHERE (a, b) = ANY (SELECT 1, 'x')
+
+statement error 0A000 cannot use subquery in COPY FROM WHERE condition
+COPY r FROM STDIN WHERE a <> ALL (SELECT 1)
+
+# An array after ANY is not a subquery
+statement ok
+CREATE TABLE good (a int DEFAULT 1, CHECK (a = ANY (ARRAY[1, 2])))
+
+# LOCK TABLE on a view reaches the tables that only such a subquery reads
+statement ok
+CREATE TABLE s (a int, b text)
+
+statement ok
+CREATE VIEW w AS SELECT id FROM l WHERE (a, b) = ANY (SELECT a, b FROM r) AND a <> ALL (SELECT a FROM s)
+
+statement ok
+BEGIN
+
+statement ok
+LOCK TABLE w IN SHARE MODE
+
+query
+SELECT relation::regclass::text AS relation, mode FROM pg_locks WHERE pid = pg_backend_pid() AND locktype = 'relation' AND mode = 'ShareLock' ORDER BY relation::regclass::text COLLATE "C"
+----
+relation:text | mode:text
+l | ShareLock
+r | ShareLock
+s | ShareLock
+w | ShareLock
+
+statement ok
+ROLLBACK

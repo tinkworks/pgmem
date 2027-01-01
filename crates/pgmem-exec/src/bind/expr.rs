@@ -826,7 +826,7 @@ impl Binder<'_> {
 
     fn bind_node(&self, e: &ir::Expr, ctx: &Ctx) -> SqlResult<Bound> {
         pgmem_types::stack::check()?;
-        if matches!(e, ir::Expr::Subquery(_) | ir::Expr::Exists { .. } | ir::Expr::InSubquery { .. } | ir::Expr::ArraySubquery(_)) {
+        if e.is_sublink() {
             let place = match ctx.clause {
                 Clause::Check | Clause::DomainCheck => Some("check constraint"),
                 Clause::Default => Some("DEFAULT expression"),

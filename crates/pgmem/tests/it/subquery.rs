@@ -191,6 +191,25 @@ fn row_any_all_subquery() {
     }
 }
 
+/// The places that refuse a subquery refuse `ANY`/`ALL (SELECT ...)` too (#871).
+#[test]
+fn any_all_subquery_is_refused_where_subqueries_are() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE src (a int, b int)").expect("setup");
+    for (sql, place) in [
+        ("CREATE TABLE bad (a int, b int, CHECK ((a, b) = ANY (SELECT 1, 2)))", "check constraint"),
+        ("CREATE TABLE bad (a int, CHECK (a <> ALL (SELECT 1)))", "check constraint"),
+        ("CREATE TABLE bad (a bool DEFAULT ((1, 2) = ANY (SELECT 1, 2)))", "DEFAULT expression"),
+        ("CREATE TABLE bad (a bool DEFAULT (1 <> ALL (SELECT 1)))", "DEFAULT expression"),
+        ("COPY src FROM STDIN WHERE (a, b) = ANY (SELECT 1, 2)", "COPY FROM WHERE condition"),
+        ("COPY src FROM STDIN WHERE a <> ALL (SELECT 1)", "COPY FROM WHERE condition"),
+    ] {
+        let e = c.batch_execute(sql).expect_err(sql);
+        assert_eq!(crate::support::message(&e), format!("cannot use subquery in {place}"), "{sql}");
+        assert_eq!(crate::support::sqlstate(&e), "0A000", "{sql}");
+    }
+}
+
 #[test]
 fn from_clause_correlation_in_update_and_delete() {
     let (_db, mut c) = setup();
