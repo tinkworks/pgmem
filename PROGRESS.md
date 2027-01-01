@@ -11,11 +11,11 @@ one that closes or finds a gap edits the list below.
 | Metric | Value | How it is checked |
 |---|---|---|
 | pgmem-go parity | **565 / 565** Go tests ported | `scripts/parity.py check` ([PARITY.md](PARITY.md); CI `parity`) |
-| Integration suite | **2106** tests, the same on pgmem and on PostgreSQL 18 (4 benchmarks are ignored) | `cargo nextest run -p pgmem --test it` (CI `rust`); with `PGMEM_TEST_DSN` (CI `postgres-fidelity`) |
+| Integration suite | **2109** tests, the same on pgmem and on PostgreSQL 18 (4 benchmarks are ignored) | `cargo nextest run -p pgmem --test it` (CI `rust`); with `PGMEM_TEST_DSN` (CI `postgres-fidelity`) |
 | Go pgx example suites (sqlc) against the `pgmem` binary | **28** tests | `make examples` (CI `pgx-examples`) |
 | psql | **4** scripts print exactly what they print on PostgreSQL | `clients/psql/compare.sh` (CI `clients`) |
 | Client test functions, run on pgmem and on PostgreSQL | tokio-postgres **6**, sqlx **3**, node-postgres **18**, psycopg 3 **16**, pgjdbc **27** | `clients/` (CI `clients`) |
-| **SQL conformance corpus** | **26473 / 26473** records in 10 areas pass on pgmem; all pass on PostgreSQL 18 | `cargo run -p pgmem-conformance` ([CONFORMANCE.md](CONFORMANCE.md); CI `conformance`, `postgres-fidelity`) |
+| **SQL conformance corpus** | **26548 / 26548** records in 10 areas pass on pgmem; all pass on PostgreSQL 18 | `cargo run -p pgmem-conformance` ([CONFORMANCE.md](CONFORMANCE.md); CI `conformance`, `postgres-fidelity`) |
 
 <!-- /metrics -->
 
@@ -273,8 +273,7 @@ Each gap was run against `main` on 2026-12-27, except the list of ICU locales. I
 *no issue yet*.
 
 - **Extensions**: their functions and types are available whether or not the extension is installed,
-  and the catalogs list only the types, functions and casts of citext, hstore, pg_trgm, pgcrypto and
-  uuid-ossp as members, not operators, operator classes or what other extensions create (#210).
+  and `CREATE EXTENSION` creates no member objects (`pg_proc` has no rows for them) (#210).
 - **Session user**: whoever logs in is a superuser, also as a role created without SUPERUSER (there is no
   login authentication). `SET SESSION AUTHORIZATION` changes nothing: `session_user`, `current_user` and
   `is_superuser` stay as they were (*no issue yet*).
@@ -345,8 +344,9 @@ Each gap was run against `main` on 2026-12-27, except the list of ICU locales. I
   for them as one; PostgreSQL waits for one after the other, each with its own limit (#478).
 - **Cursors** are materialized at DECLARE: volatile functions run then, not at FETCH. A `FOR UPDATE` cursor
   takes no table lock at DECLARE, and its first FETCH locks every row, not the fetched one (*no issue yet*).
-- **EXPLAIN** shows the plan of a statement on one table, with its partitions pruned, where it does not depend
-  on costs, and a single `Result` node otherwise: pgmem has no planner (#142).
+- **EXPLAIN** shows the plan of a statement on one table, with its partitions pruned and the `ORDER BY`, `LIMIT`,
+  row locks and ungrouped aggregates above it, where it does not depend on costs, and a single `Result` node
+  otherwise: pgmem has no planner (#142).
 
 Smaller differences are in the [open issues](https://github.com/tinkworks/pgmem/issues).
 

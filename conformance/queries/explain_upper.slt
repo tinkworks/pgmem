@@ -1,0 +1,411 @@
+# EXPLAIN (COSTS OFF) of what a SELECT does with the rows of its scan: ORDER BY, LIMIT, row locks and
+# aggregates without GROUP BY (#142). pgmem shows a plan only where PostgreSQL's does not depend on costs.
+
+statement ok
+CREATE TABLE pt (id int, v text, n int) PARTITION BY RANGE (id)
+
+statement ok
+CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (0) TO (10)
+
+statement ok
+CREATE TABLE pt2 PARTITION OF pt FOR VALUES FROM (10) TO (20)
+
+statement ok
+CREATE TABLE pt3 PARTITION OF pt FOR VALUES FROM (20) TO (30)
+
+statement ok
+CREATE TABLE s (k int, r text, n int NOT NULL, vc varchar(5)) PARTITION BY LIST (r)
+
+statement ok
+CREATE TABLE sa PARTITION OF s FOR VALUES IN ('a') PARTITION BY RANGE (k)
+
+statement ok
+CREATE TABLE sa1 PARTITION OF sa FOR VALUES FROM (0) TO (10)
+
+statement ok
+CREATE TABLE sb PARTITION OF s FOR VALUES IN ('b')
+
+statement ok
+CREATE TABLE plain (id int, v text, n int)
+
+statement ok
+CREATE TABLE ix (id int PRIMARY KEY, v text, n int)
+
+# LIMIT and OFFSET, unless they do nothing
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt WHERE id = 1 LIMIT 1
+----
+QUERY PLAN:text
+Limit
+  ->  Seq Scan on pt1 pt
+        Filter: (id = 1)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt WHERE id < 15 LIMIT 1 OFFSET 2
+----
+QUERY PLAN:text
+Limit
+  ->  Append
+        ->  Seq Scan on pt1 pt_1
+              Filter: (id < 15)
+        ->  Seq Scan on pt2 pt_2
+              Filter: (id < 15)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt LIMIT 0
+----
+QUERY PLAN:text
+Limit
+  ->  Append
+        ->  Seq Scan on pt1 pt_1
+        ->  Seq Scan on pt2 pt_2
+        ->  Seq Scan on pt3 pt_3
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt LIMIT NULL
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on pt1 pt_1
+  ->  Seq Scan on pt2 pt_2
+  ->  Seq Scan on pt3 pt_3
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt LIMIT ALL OFFSET 0
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on pt1 pt_1
+  ->  Seq Scan on pt2 pt_2
+  ->  Seq Scan on pt3 pt_3
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt OFFSET 1
+----
+QUERY PLAN:text
+Limit
+  ->  Append
+        ->  Seq Scan on pt1 pt_1
+        ->  Seq Scan on pt2 pt_2
+        ->  Seq Scan on pt3 pt_3
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt WHERE id = 100 LIMIT 1
+----
+QUERY PLAN:text
+Limit
+  ->  Result
+        One-Time Filter: false
+
+# ORDER BY names the table once its partitions are in the plan
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt WHERE id = 1 ORDER BY v
+----
+QUERY PLAN:text
+Sort
+  Sort Key: pt.v
+  ->  Seq Scan on pt1 pt
+        Filter: (id = 1)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt WHERE id < 15 ORDER BY v DESC, n NULLS FIRST, id DESC NULLS LAST
+----
+QUERY PLAN:text
+Sort
+  Sort Key: pt.v DESC, pt.n NULLS FIRST, pt.id DESC NULLS LAST
+  ->  Append
+        ->  Seq Scan on pt1 pt_1
+              Filter: (id < 15)
+        ->  Seq Scan on pt2 pt_2
+              Filter: (id < 15)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt ORDER BY id LIMIT 3
+----
+QUERY PLAN:text
+Limit
+  ->  Sort
+        Sort Key: pt.id
+        ->  Append
+              ->  Seq Scan on pt1 pt_1
+              ->  Seq Scan on pt2 pt_2
+              ->  Seq Scan on pt3 pt_3
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt x ORDER BY x.v, v DESC FETCH FIRST 2 ROWS WITH TIES
+----
+QUERY PLAN:text
+Limit
+  ->  Sort
+        Sort Key: x.v
+        ->  Append
+              ->  Seq Scan on pt1 x_1
+              ->  Seq Scan on pt2 x_2
+              ->  Seq Scan on pt3 x_3
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt WHERE id = 100 ORDER BY v
+----
+QUERY PLAN:text
+Sort
+  Sort Key: v
+  ->  Result
+        One-Time Filter: false
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM plain ORDER BY v, n DESC LIMIT 3
+----
+QUERY PLAN:text
+Limit
+  ->  Sort
+        Sort Key: v, n DESC
+        ->  Seq Scan on plain
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ONLY pt ORDER BY v
+----
+QUERY PLAN:text
+Sort
+  Sort Key: v
+  ->  Result
+        One-Time Filter: false
+
+# A name is first one of the select list
+query
+EXPLAIN (COSTS OFF) SELECT n AS v, v AS x FROM pt ORDER BY v
+----
+QUERY PLAN:text
+Sort
+  Sort Key: pt.n
+  ->  Append
+        ->  Seq Scan on pt1 pt_1
+        ->  Seq Scan on pt2 pt_2
+        ->  Seq Scan on pt3 pt_3
+
+query
+EXPLAIN (COSTS OFF) SELECT n, v FROM pt ORDER BY 2, 1 DESC
+----
+QUERY PLAN:text
+Sort
+  Sort Key: pt.v, pt.n DESC
+  ->  Append
+        ->  Seq Scan on pt1 pt_1
+        ->  Seq Scan on pt2 pt_2
+        ->  Seq Scan on pt3 pt_3
+
+# A column with one value is not sorted by
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt WHERE id = 1 ORDER BY id
+----
+QUERY PLAN:text
+Seq Scan on pt1 pt
+  Filter: (id = 1)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt WHERE id = 1 ORDER BY id, v
+----
+QUERY PLAN:text
+Sort
+  Sort Key: pt.v
+  ->  Seq Scan on pt1 pt
+        Filter: (id = 1)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt WHERE id = 1 AND n IN (5) ORDER BY n DESC, v
+----
+QUERY PLAN:text
+Sort
+  Sort Key: pt.v
+  ->  Seq Scan on pt1 pt
+        Filter: ((id = 1) AND (n = 5))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt WHERE id = n AND n = 3 ORDER BY id, n, v
+----
+QUERY PLAN:text
+Sort
+  Sort Key: pt.v
+  ->  Seq Scan on pt1 pt
+        Filter: ((id = 3) AND (n = 3))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM s WHERE vc = 'q' ORDER BY vc
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on sa1 s_1
+        Filter: ((vc)::text = 'q'::text)
+  ->  Seq Scan on sb s_2
+        Filter: ((vc)::text = 'q'::text)
+
+# Another column first than the one of the index
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ix ORDER BY v, id
+----
+QUERY PLAN:text
+Sort
+  Sort Key: v, id
+  ->  Seq Scan on ix
+
+# Row locks
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt WHERE id = 1 FOR UPDATE
+----
+QUERY PLAN:text
+LockRows
+  ->  Seq Scan on pt1 pt
+        Filter: (id = 1)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt WHERE id < 15 ORDER BY v LIMIT 2 FOR SHARE SKIP LOCKED
+----
+QUERY PLAN:text
+Limit
+  ->  LockRows
+        ->  Sort
+              Sort Key: pt.v
+              ->  Append
+                    ->  Seq Scan on pt1 pt_1
+                          Filter: (id < 15)
+                    ->  Seq Scan on pt2 pt_2
+                          Filter: (id < 15)
+
+# Aggregates without GROUP BY
+query
+EXPLAIN (COSTS OFF) SELECT count(*) FROM pt WHERE id = 1
+----
+QUERY PLAN:text
+Aggregate
+  ->  Seq Scan on pt1 pt
+        Filter: (id = 1)
+
+query
+EXPLAIN (COSTS OFF) SELECT count(*), max(n) + 1 FROM pt WHERE id < 15 LIMIT 1
+----
+QUERY PLAN:text
+Limit
+  ->  Aggregate
+        ->  Append
+              ->  Seq Scan on pt1 pt_1
+                    Filter: (id < 15)
+              ->  Seq Scan on pt2 pt_2
+                    Filter: (id < 15)
+
+query
+EXPLAIN (COSTS OFF) SELECT count(*) FILTER (WHERE n > 1), sum(n) FROM pt WHERE id = 100
+----
+QUERY PLAN:text
+Aggregate
+  ->  Result
+        One-Time Filter: false
+
+query
+EXPLAIN (COSTS OFF) SELECT max(n) FROM plain
+----
+QUERY PLAN:text
+Aggregate
+  ->  Seq Scan on plain
+
+query
+EXPLAIN (COSTS OFF) SELECT count(*), max(n) FROM plain WHERE n = 3
+----
+QUERY PLAN:text
+Aggregate
+  ->  Seq Scan on plain
+        Filter: (n = 3)
+
+query
+EXPLAIN (COSTS OFF) SELECT count(*) FROM ix WHERE n = 3
+----
+QUERY PLAN:text
+Aggregate
+  ->  Seq Scan on ix
+        Filter: (n = 3)
+
+# enable_partition_pruning and enable_sort
+statement ok
+SET enable_partition_pruning = off
+
+query
+EXPLAIN (COSTS OFF) SELECT count(*) FROM pt WHERE id = 1
+----
+QUERY PLAN:text
+Aggregate
+  ->  Append
+        ->  Seq Scan on pt1 pt_1
+              Filter: (id = 1)
+        ->  Seq Scan on pt2 pt_2
+              Filter: (id = 1)
+        ->  Seq Scan on pt3 pt_3
+              Filter: (id = 1)
+
+statement ok
+RESET enable_partition_pruning
+
+statement ok
+SET enable_sort = off
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt WHERE id = 1 ORDER BY v LIMIT 1
+----
+QUERY PLAN:text
+Limit
+  ->  Sort
+        Disabled: true
+        Sort Key: pt.v
+        ->  Seq Scan on pt1 pt
+              Filter: (id = 1)
+
+statement ok
+RESET enable_sort
+
+# A LIMIT that is a parameter
+statement ok
+PREPARE page(int, int) AS SELECT * FROM pt WHERE id = $1 ORDER BY id, v LIMIT $2
+
+query
+EXPLAIN (COSTS OFF) EXECUTE page(1, 2)
+----
+QUERY PLAN:text
+Limit
+  ->  Sort
+        Sort Key: pt.v
+        ->  Seq Scan on pt1 pt
+              Filter: (id = 1)
+
+query
+EXPLAIN (COSTS OFF) EXECUTE page(1, NULL)
+----
+QUERY PLAN:text
+Sort
+  Sort Key: pt.v
+  ->  Seq Scan on pt1 pt
+        Filter: (id = 1)
+
+statement ok
+SET plan_cache_mode = force_generic_plan
+
+query
+EXPLAIN (COSTS OFF) EXECUTE page(1, 2)
+----
+QUERY PLAN:text
+Limit
+  ->  Sort
+        Sort Key: pt.v
+        ->  Append
+              Subplans Removed: 2
+              ->  Seq Scan on pt1 pt_1
+                    Filter: (id = $1)
+
+query
+EXPLAIN (COSTS OFF) EXECUTE page(100, 1)
+----
+QUERY PLAN:text
+Limit
+  ->  Sort
+        Sort Key: pt.v
+        ->  Append
+              Subplans Removed: 3
+
+statement ok
+RESET plan_cache_mode
