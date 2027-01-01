@@ -781,7 +781,8 @@ impl<'a> Binder<'a> {
         self.call_sites.borrow().iter().find(|(site, _)| *site == at).map(|(_, oid)| *oid)
     }
 
-    /// The user functions used outside views: called by name, run by a cast or named by a constant.
+    /// The user functions used outside views: called by name, run by a cast or named by a constant. With them are
+    /// the operators of extensions ([`crate::operators::is_provided`]).
     pub(crate) fn functions_called(&self) -> Vec<Oid> {
         let named = self.function_names.borrow();
         named.iter().map(|(_, oid)| *oid).chain(self.unnamed_functions.borrow().iter().copied()).collect()
@@ -804,7 +805,13 @@ impl<'a> Binder<'a> {
         }
     }
 
-    /// Notes a user function that a cast runs or a `regproc` or `regprocedure` constant names.
+    /// Whether what is bound is noted: it is not when it comes from a view, or is bound a second time.
+    pub(crate) fn is_noting(&self) -> bool {
+        self.quiet.get() == 0
+    }
+
+    /// Notes a user function that a cast runs or a `regproc` or `regprocedure` constant names, or an operator of
+    /// an extension.
     pub(crate) fn note_unnamed_function(&self, oid: Oid) {
         if self.quiet.get() == 0 {
             self.unnamed_functions.borrow_mut().push(oid);

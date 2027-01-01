@@ -29,7 +29,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 pub use builtin::{BuiltinProc, builtin_proc, builtin_procs};
-pub(crate) use depend::reads_column;
 pub(crate) use depend::{
     COLLATION_CLASS_OID, Dependencies, Dependent, EVENT_TRIGGER_CLASS_OID, EXTENSION_CLASS_OID, REWRITE_CLASS_OID, TYPE_CLASS_OID,
     default_column, dependents_of, dependents_of_attribute,
@@ -40,6 +39,7 @@ pub(crate) use depend::{
     matview_reads_column, policy_reads_column, relations_of_body, rowtype_relation, rule_objects, rule_reads_column,
     trigger_when_relations, trigger_when_users, type_name_text, view_reads_column,
 };
+pub(crate) use depend::{reads_column, type_text};
 pub(crate) use model::attrdef_oid;
 pub use model::rowtype_oid as rowtype_oid_of;
 pub use model::{

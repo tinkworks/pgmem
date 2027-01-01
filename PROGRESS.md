@@ -11,11 +11,11 @@ one that closes or finds a gap edits the list below.
 | Metric | Value | How it is checked |
 |---|---|---|
 | pgmem-go parity | **565 / 565** Go tests ported | `scripts/parity.py check` ([PARITY.md](PARITY.md); CI `parity`) |
-| Integration suite | **2121** tests, the same on pgmem and on PostgreSQL 18 (4 benchmarks are ignored) | `cargo nextest run -p pgmem --test it` (CI `rust`); with `PGMEM_TEST_DSN` (CI `postgres-fidelity`) |
+| Integration suite | **2122** tests, the same on pgmem and on PostgreSQL 18 (4 benchmarks are ignored) | `cargo nextest run -p pgmem --test it` (CI `rust`); with `PGMEM_TEST_DSN` (CI `postgres-fidelity`) |
 | Go pgx example suites (sqlc) against the `pgmem` binary | **28** tests | `make examples` (CI `pgx-examples`) |
 | psql | **4** scripts print exactly what they print on PostgreSQL | `clients/psql/compare.sh` (CI `clients`) |
 | Client test functions, run on pgmem and on PostgreSQL | tokio-postgres **6**, sqlx **3**, node-postgres **18**, psycopg 3 **16**, pgjdbc **27** | `clients/` (CI `clients`) |
-| **SQL conformance corpus** | **27322 / 27322** records in 10 areas pass on pgmem; all pass on PostgreSQL 18 | `cargo run -p pgmem-conformance` ([CONFORMANCE.md](CONFORMANCE.md); CI `conformance`, `postgres-fidelity`) |
+| **SQL conformance corpus** | **27443 / 27443** records in 10 areas pass on pgmem; all pass on PostgreSQL 18 | `cargo run -p pgmem-conformance` ([CONFORMANCE.md](CONFORMANCE.md); CI `conformance`, `postgres-fidelity`) |
 
 <!-- /metrics -->
 
@@ -272,11 +272,14 @@ one that closes or finds a gap edits the list below.
 Each gap was run against `main` on 2026-12-27, except the list of ICU locales. It cites the open issue that tracks it, or says
 *no issue yet*.
 
-- **Extensions**: their functions and types are available whether or not the extension is installed,
-  and the catalogs list only the types, functions and casts of citext, hstore, pg_trgm, pgcrypto and
-  uuid-ossp and the operator classes of citext, hstore, pg_trgm, btree_gist, btree_gin and intarray as
-  members. There is no `pg_operator`, and `pg_opclass.opckeytype` is 0 where PostgreSQL has a type only
-  for the keys of a gist index, such as `gtrgm` (#210).
+- **Extensions**: their functions and types are available whether or not the extension is installed.
+  The catalogs list the members of citext, hstore, pg_trgm, pgcrypto, uuid-ossp, btree_gist, btree_gin,
+  intarray and earthdistance, except types that pgmem lacks (`query_int`, the key types of gist indexes such
+  as `gtrgm`) and the functions and operators on them; `pg_opclass.opckeytype` is 0 for such a type. pgmem does not
+  run the functions and operators of btree_gist, btree_gin, intarray and earthdistance. An operator of intarray
+  that PostgreSQL also has on `anyarray` (`&&`, `@>`, `<@`) is taken for PostgreSQL's in a default, `CHECK`, generated column,
+  index or partition key when intarray is in a schema other than the table's or `public`: `DROP EXTENSION intarray`
+  leaves what uses it. Other extensions have no members (*no issue yet*).
 - **Session user**: whoever logs in is a superuser, also as a role created without SUPERUSER (there is no
   login authentication). `SET SESSION AUTHORIZATION` changes nothing: `session_user`, `current_user` and
   `is_superuser` stay as they were (*no issue yet*).

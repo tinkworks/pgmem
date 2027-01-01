@@ -1,0 +1,75 @@
+# ALTER COLUMN TYPE of a virtual generated column. Nothing is rewritten for it, so PostgreSQL checks
+# who uses the row type while it prepares the statement, each table in turn, and never casts the old type.
+
+statement ok
+CREATE TABLE avt_p (n int, v int GENERATED ALWAYS AS (n * 2) VIRTUAL, g int GENERATED ALWAYS AS (n * 2) STORED)
+
+statement ok
+CREATE TABLE avt_m () INHERITS (avt_p)
+
+statement ok
+CREATE TABLE avt_q (n int, v int GENERATED ALWAYS AS (n * 2) VIRTUAL, g int GENERATED ALWAYS AS (n * 2) STORED)
+
+statement ok
+CREATE TABLE avt_x () INHERITS (avt_m, avt_q)
+
+# The row type of a table before the one with the outside parent is in use.
+statement ok
+CREATE TABLE avt_um (r avt_m)
+
+statement error 0A000 cannot alter table "avt_m" because column "avt_um.r" uses its row type
+ALTER TABLE avt_p ALTER COLUMN v TYPE bigint
+
+# The row type of the altered table is in use.
+statement ok
+CREATE TABLE avt_up (r avt_p)
+
+statement error 0A000 cannot alter table "avt_p" because column "avt_up.r" uses its row type
+ALTER TABLE avt_p ALTER COLUMN v TYPE bigint
+
+# Errors in the action itself come first.
+statement error 42804 collations are not supported by type bigint
+ALTER TABLE avt_p ALTER COLUMN v TYPE bigint COLLATE "C"
+
+# Other columns are checked later, as their table is rewritten.
+statement error 42P16 cannot alter inherited column "n" of relation "avt_x"
+ALTER TABLE avt_p ALTER COLUMN n TYPE bigint
+
+statement error 42P16 cannot alter inherited column "g" of relation "avt_x"
+ALTER TABLE avt_p ALTER COLUMN g TYPE bigint
+
+# The row type of the table with the outside parent is checked after its parents.
+statement ok
+DROP TABLE avt_um, avt_up
+
+statement ok
+CREATE TABLE avt_ux (r avt_x)
+
+statement error 42P16 cannot alter inherited column "v" of relation "avt_x"
+ALTER TABLE avt_p ALTER COLUMN v TYPE bigint
+
+statement ok
+DROP TABLE avt_ux, avt_x, avt_m, avt_q, avt_p
+
+# The type of the expression counts, not the old type of the column.
+statement ok
+CREATE TABLE avt_c (n int, v text GENERATED ALWAYS AS (n * 2) VIRTUAL, s text GENERATED ALWAYS AS (n * 2) STORED)
+
+statement ok
+INSERT INTO avt_c (n) VALUES (1), (21)
+
+statement ok
+ALTER TABLE avt_c ALTER COLUMN v TYPE int
+
+query
+SELECT n, v, pg_typeof(v) FROM avt_c ORDER BY n
+----
+n:int4 | v:int4 | pg_typeof:regtype
+1 | 2 | integer
+21 | 42 | integer
+
+statement error 42804 column "s" cannot be cast automatically to type integer
+ALTER TABLE avt_c ALTER COLUMN s TYPE int
+
+statement ok
+DROP TABLE avt_c

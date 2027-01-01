@@ -43,7 +43,8 @@ record pg_aggregate.tsv "
   FROM pg_aggregate WHERE aggfnoid::oid < 16384 ORDER BY aggfnoid::oid"
 
 record pg_operator.tsv "
-  SELECT o.oid, oprname, oprleft, oprright, proname
+  SELECT o.oid, oprname, oprleft, oprright, proname, oprcode::oid, oprresult, concat(CASE WHEN oprcanmerge THEN 'm' END, CASE WHEN oprcanhash THEN 'h' END),
+    nullif(oprcom, 0), nullif(oprnegate, 0), nullif(oprrest::text, '-'), nullif(oprjoin::text, '-')
   FROM pg_operator o JOIN pg_proc p ON p.oid = oprcode WHERE o.oid < 16384 ORDER BY o.oid"
 
 record pg_opclass.tsv "
@@ -67,7 +68,7 @@ record pg_attribute.tsv "
 
 # What the extensions PostgreSQL ships provide, for bodies that use what pgmem lacks of them: one
 # line for each extension and kind with the names (functions SQL can call, types, relations, text
-# search dictionaries), and one for each operator on types pgmem has with its operand types.
+# search dictionaries).
 extensions=$(psql -XAtq "${args[@]}" -c "
   SELECT string_agg(format('CREATE EXTENSION IF NOT EXISTS %I CASCADE;', name), ' ' ORDER BY name) FROM pg_available_extensions")
 record pg_extension_objects.tsv "BEGIN; SET LOCAL client_min_messages = warning; CREATE SCHEMA ext; SET LOCAL search_path = ext, pg_catalog; $extensions
@@ -83,22 +84,52 @@ record pg_extension_objects.tsv "BEGIN; SET LOCAL client_min_messages = warning;
       WHERE typrelid = 0 AND typcategory <> 'A'
     UNION SELECT extname, 'relation', relname FROM member JOIN pg_class c ON c.oid = objid AND classid = 'pg_class'::regclass
     UNION SELECT extname, 'dictionary', dictname FROM member JOIN pg_ts_dict t ON t.oid = objid AND classid = 'pg_ts_dict'::regclass)
-  SELECT extname, kind, string_agg(name, ' ' ORDER BY name COLLATE \"C\"), NULL, NULL FROM named GROUP BY 1, 2
-  UNION ALL
-  SELECT extname, 'operator', oprname, format_type(nullif(oprleft, 0), NULL), format_type(oprright, NULL)
-    FROM member JOIN pg_operator o ON o.oid = objid AND classid = 'pg_operator'::regclass
-    WHERE NOT EXISTS (SELECT FROM pg_type t WHERE t.oid IN (oprleft, oprright) AND t.oid >= 16384 AND typname NOT IN ('citext', 'hstore', '_hstore'))
-  ORDER BY 1, 2, 3, 4, 5;
+  SELECT extname, kind, string_agg(name, ' ' ORDER BY name COLLATE \"C\") FROM named GROUP BY 1, 2 ORDER BY 1, 2;
+  ROLLBACK"
+
+# The types of extensions that pgmem has, with its fixed OIDs for them. A function or an operator with another
+# type of an extension is not recorded.
+types="type(oid, pgmem) AS (
+    SELECT oid, CASE typname WHEN 'citext' THEN 90100 WHEN '_citext' THEN 90101 WHEN 'hstore' THEN 90102 WHEN '_hstore' THEN 90103 ELSE oid END
+    FROM pg_type WHERE oid < 16384 OR typname IN ('citext', '_citext', 'hstore', '_hstore')),
+  member AS (SELECT extname, classid, objid FROM pg_depend d JOIN pg_extension e ON e.oid = refobjid
+             WHERE refclassid = 'pg_extension'::regclass AND deptype = 'e'),
+  function AS (
+    SELECT extname, p.* FROM member JOIN pg_proc p ON p.oid = objid AND classid = 'pg_proc'::regclass
+    WHERE extname IN ('btree_gin', 'btree_gist', 'citext', 'earthdistance', 'hstore', 'intarray', 'pg_trgm', 'pgcrypto', 'uuid-ossp')
+      AND proargtypes::oid[] || proallargtypes || prorettype <@ ARRAY(SELECT oid FROM type))"
+# The functions of the extensions pgmem has something of, in the order their scripts create them. extensions.rs
+# says what each field is.
+record ../../../pgmem-catalog/src/pg_extension_procs.tsv "BEGIN; SET LOCAL client_min_messages = warning; CREATE SCHEMA ext; SET LOCAL search_path = ext, pg_catalog; $extensions
+  WITH $types
+  SELECT extname, proname, prokind, provolatile, proparallel, proisstrict::text, proleakproof::text, proretset::text, prolang, procost, prorows,
+    (SELECT pgmem FROM type WHERE oid = prorettype),
+    (SELECT string_agg(pgmem::text, ' ' ORDER BY o) FROM unnest(proargtypes::oid[]) WITH ORDINALITY a(t, o) JOIN type ON oid = t),
+    (SELECT string_agg(pgmem::text, ' ' ORDER BY o) FROM unnest(proallargtypes) WITH ORDINALITY a(t, o) JOIN type ON oid = t),
+    array_to_string(proargmodes, ''), array_to_string(proargnames, ' '), prosrc, probin
+  FROM function ORDER BY extname COLLATE \"C\", oid;
+  ROLLBACK"
+# The operators of the extensions PostgreSQL ships. extensions.rs says what each field is.
+record ../../../pgmem-catalog/src/pg_extension_operators.tsv "BEGIN; SET LOCAL client_min_messages = warning; CREATE SCHEMA ext; SET LOCAL search_path = ext, pg_catalog; $extensions
+  WITH $types
+  SELECT extname, oprname, l.pgmem, r.pgmem, proname, result.pgmem, concat(CASE WHEN oprcanmerge THEN 'm' END, CASE WHEN oprcanhash THEN 'h' END),
+    (SELECT oprname FROM pg_operator c WHERE c.oid = o.oprcom), (SELECT oprname FROM pg_operator n WHERE n.oid = o.oprnegate),
+    nullif(oprrest::text, '-'), nullif(oprjoin::text, '-'),
+    (SELECT count(*) FROM function f WHERE f.extname = member.extname AND f.oid < o.oid)
+  FROM member JOIN pg_operator o ON o.oid = objid AND classid = 'pg_operator'::regclass JOIN pg_proc p ON p.oid = oprcode
+    LEFT JOIN type l ON l.oid = oprleft JOIN type r ON r.oid = oprright JOIN type result ON result.oid = oprresult
+  WHERE oprleft = 0 OR l.oid IS NOT NULL
+  ORDER BY extname COLLATE \"C\", o.oid;
   ROLLBACK"
 # The operator classes of those extensions for the access methods and input types pgmem has: extension,
-# access method, name (also that of the family each has to itself), input type, default and key type.
-# citext and hstore have pgmem's fixed OIDs; the key type is a name, as pgmem lacks those of the gist classes.
+# access method, name (also that of the family each has to itself), input type, default, key type and how many
+# of the functions above the extension creates before it. The key type is a name, as pgmem lacks those of the gist classes.
 record ../../../pgmem-catalog/src/pg_extension_opclasses.tsv "BEGIN; SET LOCAL client_min_messages = warning; CREATE SCHEMA ext; SET LOCAL search_path = ext, pg_catalog; $extensions
-  SELECT extname, opcmethod, opcname, CASE typname WHEN 'citext' THEN 90100 WHEN 'hstore' THEN 90102 ELSE opcintype END, opcdefault,
-    nullif(opckeytype, 0)::regtype
-  FROM pg_depend d JOIN pg_extension e ON e.oid = refobjid JOIN pg_opclass c ON c.oid = objid JOIN pg_type t ON t.oid = opcintype
-  WHERE classid = 'pg_opclass'::regclass AND refclassid = 'pg_extension'::regclass AND deptype = 'e' AND opcmethod < 16384
-    AND (opcintype < 16384 OR typname IN ('citext', 'hstore'))
+  WITH $types
+  SELECT extname, opcmethod, opcname, pgmem, opcdefault, nullif(opckeytype, 0)::regtype,
+    (SELECT count(*) FROM function f WHERE f.extname = member.extname AND f.oid < c.oid)
+  FROM member JOIN pg_opclass c ON c.oid = objid AND classid = 'pg_opclass'::regclass JOIN type t ON t.oid = opcintype
+  WHERE opcmethod < 16384
   ORDER BY extname COLLATE \"C\", c.oid;
   ROLLBACK"
 
