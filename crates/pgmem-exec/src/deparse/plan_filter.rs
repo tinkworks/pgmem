@@ -7,7 +7,7 @@
 //! then shows no plan rather than one PostgreSQL would not print.
 
 use super::node::{Analyzer, Level, Node, Rte, ScopeCol, make_op};
-use super::print::expr_text;
+use super::print::{expr_text, plan_text};
 use super::refute::{Exprs, refutes};
 use crate::bind::collate::Collation;
 use crate::collation::Linguistic;
@@ -34,6 +34,7 @@ pub(crate) struct Params<'a> {
 }
 
 /// The simplified WHERE clause.
+#[derive(Clone)]
 pub(crate) enum Quals {
     /// No row satisfies it (`One-Time Filter: false`).
     Never,
@@ -45,29 +46,34 @@ pub(crate) enum Quals {
 #[derive(Clone)]
 pub(crate) struct Qual(Node);
 
+/// The analysis of expressions on `table` read as `qualifier`.
+pub(super) fn analyzer<'a>(catalog: &'a Catalog, table: &TableDef, qualifier: &str, params: Params) -> Analyzer<'a> {
+    let cols: Vec<ScopeCol> = table.live_columns().map(|(_, c)| ScopeCol::new(&c.name, c.ty.clone(), c.typmod)).collect();
+    let rte = Rte {
+        qualifier: qualifier.to_owned(),
+        refname: qualifier.to_owned(),
+        cols,
+        row_type: super::table_row_type(table),
+        is_value: false,
+    };
+    Analyzer {
+        catalog,
+        levels: vec![Level { rtes: vec![rte], names: vec![qualifier.to_owned()], ..Level::default() }],
+        display_path: None,
+        function_path: None,
+        root: None,
+        function_items: OnceCell::new(),
+        param_types: params.types.to_vec(),
+        arguments: None,
+        keep_unknown: None,
+    }
+}
+
 impl Quals {
     /// The simplified `selection` on `table` read as `qualifier`.
     pub(crate) fn new(catalog: &Catalog, table: &TableDef, qualifier: &str, selection: Option<&ir::Expr>, params: Params) -> Option<Quals> {
         let Some(selection) = selection else { return Some(Quals::All(Vec::new())) };
-        let cols: Vec<ScopeCol> = table.live_columns().map(|(_, c)| ScopeCol::new(&c.name, c.ty.clone(), c.typmod)).collect();
-        let rte = Rte {
-            qualifier: qualifier.to_owned(),
-            refname: qualifier.to_owned(),
-            cols,
-            row_type: super::table_row_type(table),
-            is_value: false,
-        };
-        let mut analyzer = Analyzer {
-            catalog,
-            levels: vec![Level { rtes: vec![rte], names: vec![qualifier.to_owned()], ..Level::default() }],
-            display_path: None,
-            function_path: None,
-            root: None,
-            function_items: OnceCell::new(),
-            param_types: params.types.to_vec(),
-            arguments: None,
-            keep_unknown: None,
-        };
+        let mut analyzer = analyzer(catalog, table, qualifier, params);
         let planner = Planner { catalog, values: params.values };
         let clause = planner.canonical(planner.clause(analyzer.boolean(selection), false)?);
         let quals = match clause {
@@ -125,14 +131,15 @@ impl Quals {
         Some(if excluded { Quals::Never } else { own })
     }
 
-    /// The text of `Filter`; `None` without conditions.
-    pub(crate) fn text(&self, catalog: &Catalog) -> Option<String> {
+    /// The text of `Filter`, its columns with the name `scan`, if any; `None` without conditions.
+    pub(crate) fn text(&self, catalog: &Catalog, scan: Option<&str>) -> Option<String> {
+        let text = |n: &Node| plan_text(catalog, n, scan, false);
         match self {
             Quals::Never => None,
             Quals::All(quals) => match quals.as_slice() {
                 [] => None,
-                [Qual(n)] => Some(expr_text(catalog, n)),
-                many => Some(expr_text(catalog, &Node::And(many.iter().map(|q| q.0.clone()).collect()))),
+                [Qual(n)] => Some(text(n)),
+                many => Some(text(&Node::And(many.iter().map(|q| q.0.clone()).collect()))),
             },
         }
     }
@@ -544,9 +551,9 @@ fn is_constant(n: &Node) -> bool {
     !n.has_vars()
 }
 
-struct Planner<'a> {
-    catalog: &'a Catalog,
-    values: Option<&'a [Value]>,
+pub(super) struct Planner<'a> {
+    pub catalog: &'a Catalog,
+    pub values: Option<&'a [Value]>,
 }
 
 impl Planner<'_> {
@@ -655,7 +662,7 @@ impl Planner<'_> {
     }
 
     /// An expression below the ANDs and ORs with its constants folded.
-    fn scalar(&self, n: Node) -> Option<Node> {
+    pub fn scalar(&self, n: Node) -> Option<Node> {
         let boxed = |n: Box<Node>| self.scalar(*n).map(Box::new);
         match n {
             Node::Const { ref ty, .. } => (*ty != Type::Unknown).then_some(n),
@@ -720,6 +727,7 @@ impl Planner<'_> {
                 let (last, first) = args.split_last()?;
                 (!first.is_empty() && !is_null(last) && !first.iter().any(is_constant)).then_some(Node::Coalesce { args, ty })
             }
+            Node::Agg(a) => super::plan_output::aggregate(self, *a),
             // Not planned, like the null test of a composite value below.
             Node::NullTest { whole: true, .. } => None,
             Node::NullTest { arg, negated, whole: false } => {
