@@ -376,14 +376,9 @@ fn dropped_object(cat: &Catalog, kind: ObjectType, name: &ir::ObjectName) -> Opt
     }
 }
 
-/// DROP EXTENSION removes the extension's member objects with it.
-pub(crate) fn drop_members(
-    members: Vec<ExtMember>,
-    cascade: bool,
-    txn: &mut Txn,
-    env: &SessionEnv,
-    state: &StatementState,
-) -> SqlResult<()> {
+/// DROP EXTENSION removes the extension's member objects with it. What still depends on one is a member of
+/// another extension that goes in the same statement, so it goes too.
+pub(crate) fn drop_members(members: Vec<ExtMember>, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
     // Views before tables, then sequences, routines, types and schemas.
     let order = |m: &ExtMember| -> u8 {
         match (m.class, txn.catalog().relation_by_oid(m.oid)) {
@@ -399,12 +394,12 @@ pub(crate) fn drop_members(
     let mut members: Vec<(u8, ExtMember)> = members.into_iter().map(|m| (order(&m), m)).collect();
     members.sort_by_key(|(r, _)| *r);
     for (_, m) in members {
-        drop_member(&m, cascade, txn, env, state)?;
+        drop_member(&m, txn, env, state)?;
     }
     Ok(())
 }
 
-fn drop_member(m: &ExtMember, cascade: bool, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
+fn drop_member(m: &ExtMember, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
     let cat = txn.catalog();
     let (object_type, name) = match m.class {
         ExtMemberClass::Relation => {
@@ -437,7 +432,7 @@ fn drop_member(m: &ExtMember, cascade: bool, txn: &mut Txn, env: &SessionEnv, st
         object_type,
         names: vec![name],
         if_exists: true,
-        cascade,
+        cascade: true,
         concurrently: false,
         arrays: Vec::new(),
     }));

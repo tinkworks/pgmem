@@ -96,3 +96,74 @@ SELECT relname FROM pg_class WHERE relnamespace = 'public'::regnamespace ORDER B
 ----
 relname:name
 u
+
+# A member of one depends on a member of the other: they go together, in either order.
+statement ok
+CREATE EXTENSION citext
+
+statement ok
+CREATE EXTENSION hstore
+
+statement ok
+CREATE TABLE m (a int PRIMARY KEY)
+
+statement ok
+CREATE VIEW mv AS SELECT a FROM m
+
+statement ok
+CREATE TABLE mf (a int REFERENCES m)
+
+statement ok
+ALTER EXTENSION citext ADD TABLE m
+
+statement ok
+ALTER EXTENSION hstore ADD VIEW mv
+
+statement ok
+ALTER EXTENSION hstore ADD TABLE mf
+
+statement ok
+DROP EXTENSION hstore, citext
+
+statement ok
+CREATE EXTENSION citext
+
+statement ok
+CREATE EXTENSION hstore
+
+statement ok
+CREATE TABLE m (a int PRIMARY KEY)
+
+statement ok
+CREATE VIEW mv AS SELECT a FROM m
+
+statement ok
+CREATE TABLE mf (a int REFERENCES m)
+
+statement ok
+ALTER EXTENSION citext ADD TABLE m
+
+statement ok
+ALTER EXTENSION hstore ADD VIEW mv
+
+statement ok
+ALTER EXTENSION hstore ADD TABLE mf
+
+# Something outside the two still needs CASCADE.
+statement ok
+CREATE VIEW outside AS SELECT a FROM mv
+
+statement error 2BP01 cannot drop desired object(s) because other objects depend on them
+DROP EXTENSION citext, hstore
+
+statement ok
+DROP VIEW outside
+
+statement ok
+DROP EXTENSION citext, hstore
+
+query
+SELECT relname FROM pg_class WHERE relnamespace = 'public'::regnamespace ORDER BY relname
+----
+relname:name
+u

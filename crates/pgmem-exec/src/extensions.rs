@@ -526,15 +526,15 @@ fn drop_together(named: &[Oid], cascade: bool, txn: &mut Txn, env: &SessionEnv, 
     }
     crate::typeddl::with_extension(*first, || crate::collation::drop_with_users(&[], &users, txn, env, state))?;
     for e in extensions {
-        crate::typeddl::with_extension(e.oid, || drop_alone(e, &cat, cascade, txn, env, state))?;
+        crate::typeddl::with_extension(e.oid, || drop_alone(e, &cat, txn, env, state))?;
     }
     Ok(users.into_iter().map(|u| u.label).collect())
 }
 
 /// Drops an extension of `cat` that nothing uses any more, with its members.
-fn drop_alone(e: &ExtensionDef, cat: &Catalog, cascade: bool, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
+fn drop_alone(e: &ExtensionDef, cat: &Catalog, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
     let notices = state.notices.borrow().len();
-    crate::ext_alter::drop_members(cat.members_of_extension(e.oid), cascade, txn, env, state)?;
+    crate::ext_alter::drop_members(cat.members_of_extension(e.oid), txn, env, state)?;
     state.notices.borrow_mut().truncate(notices);
     // Functions marked DEPENDS ON EXTENSION go with it (no CASCADE needed). What depends on them is
     // among the users.
