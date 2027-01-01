@@ -177,3 +177,10 @@ w | ShareLock
 
 statement ok
 ROLLBACK
+
+# char(n) fields are compared without their padding
+query
+SELECT ('a'::char(3), 1) = ANY (SELECT 'a'::char(5), 1), ('a'::char(3), 1) <> ALL (SELECT 'a'::char(5), 1), ('a'::char(3), 1) = ALL (SELECT 'a'::char(5), 1), ('a'::char(3), 1) <> ANY (SELECT 'a'::char(5), 1)
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+t | f | t | f
