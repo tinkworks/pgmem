@@ -531,7 +531,8 @@ body.
   `now()` and other stable expressions, once more with their values, as Postgres does when the plan starts
   (`explain/startup.rs`); locks keep to the planner's pruning, as in Postgres. `EXPLAIN ANALYZE` works out
   what Postgres' executor would count from the plan and the rows of the statement's snapshot
-  (`explain/analyze.rs`), as pgmem runs the statement its own way. A `date` key is pruned by a
+  (`explain/analyze.rs`), as pgmem runs the statement its own way. `EXPLAIN VERBOSE` adds the target
+  list of each node (`explain/verbose.rs`, `deparse/plan_output.rs`). A `date` key is pruned by a
   timestamp, as its midnight. An expression key is pruned like a column where the
   conditions have the expression as the key does, but for casts of a varchar to text
   (`partition_prune::Keys`), unless a function or

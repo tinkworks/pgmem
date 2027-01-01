@@ -937,32 +937,31 @@ impl Session {
                 // (Its errors are the statement's to report.)
                 stmt => (false, self.describe_lenient(&self.next_catalog().0, stmt, param_types).ok().map(|d| d.param_types)),
             };
-            self.analyzing = Some(Analyzing { prepared, types, plan: None });
+            self.analyzing = Some(Analyzing { prepared, verbose: e.verbose, types, plan: None });
             let result = self.run_in_txn(&e.statement, param_types, params);
             let plan = self.analyzing.take().and_then(|a| a.plan);
             let rows = result?.rows.len();
-            Some(plan.filter(|_| !e.verbose).and_then(|p| p.returned(rows)).unwrap_or_else(|| Plan::unknown_with(rows)))
+            Some(plan.and_then(|p| p.returned(rows)).unwrap_or_else(|| Plan::unknown_with(rows)))
         } else {
             // Even without ANALYZE, EXPLAIN starts an executor and takes the first snapshot.
             if let Some(txn) = self.txn.as_mut() {
                 txn.begin_statement()?;
             }
-            let plan = match &e.statement {
+            match &e.statement {
                 Statement::Execute { name, args } => {
                     let (p, values) = self.prepared_with(name, args)?;
                     // Only the plan is made: what runs next is not a generic plan because of it.
                     let generic = std::mem::take(&mut self.generic_plan)
                         || self.env().setting("plan_cache_mode").is_some_and(|m| m.eq_ignore_ascii_case("force_generic_plan"));
                     self.check_plan(&p.stmt, &p.param_types, if generic { &[] } else { &values })?;
-                    self.plan_of(&p.stmt, &p.param_types, &values, true)?
+                    self.plan_of(&p.stmt, &p.param_types, &values, (true, e.verbose))?
                 }
                 stmt => {
                     let types = self.describe_lenient(&self.next_catalog().0, stmt, param_types)?.param_types;
                     self.check_plan(stmt, &types, params)?;
-                    self.plan_of(stmt, &types, params, false)?
+                    self.plan_of(stmt, &types, params, (false, e.verbose))?
                 }
-            };
-            plan.filter(|_| !e.verbose)
+            }
         };
         let plan = plan.unwrap_or_else(Plan::unknown);
         let ty = if e.format == ir::ExplainFormat::Json { Type::Json } else { Type::Text };
@@ -996,10 +995,10 @@ impl Session {
     }
 
     /// The plan of a statement run with `values`; `prepared`: it may be a generic plan.
-    fn plan_of(&self, stmt: &Statement, types: &[Type], values: &[Value], prepared: bool) -> SqlResult<Option<Plan>> {
+    fn plan_of(&self, stmt: &Statement, types: &[Type], values: &[Value], (prepared, verbose): (bool, bool)) -> SqlResult<Option<Plan>> {
         let _ctx = pgmem_types::context::enter(self.format_context());
         let Some(txn) = self.txn.as_ref() else { return Ok(None) };
-        plan_in(&self.next_catalog().0, (txn, &self.env()), stmt, (types, values), prepared)
+        plan_in(&self.next_catalog().0, (txn, &self.env()), stmt, (types, values), (prepared, verbose))
     }
 
     pub(super) fn cluster_refused_in_block(&self, table: &ir::ObjectName, index: Option<&str>) -> bool {
@@ -1212,6 +1211,7 @@ fn constraints_named(catalog: &pgmem_catalog::Catalog, name: &ir::ObjectName) ->
 pub(super) struct Analyzing {
     /// Whether that is an EXECUTE, whose plan may be a generic one.
     prepared: bool,
+    verbose: bool,
     /// The types of the parameters, where they are not the prepared statement's.
     types: Option<Vec<Type>>,
     /// The plan, with what its nodes do, where it is known.
@@ -1223,7 +1223,7 @@ impl Analyzing {
     /// statement's to report.
     pub(super) fn plan(&mut self, catalog: &Catalog, (txn, env): (&Txn, &SessionEnv), stmt: &Statement, types: &[Type], values: &[Value]) {
         let types = self.types.as_deref().unwrap_or(types);
-        let plan = plan_in(catalog, (txn, env), stmt, (types, values), self.prepared).ok().flatten();
+        let plan = plan_in(catalog, (txn, env), stmt, (types, values), (self.prepared, self.verbose)).ok().flatten();
         let state = StatementState::default();
         self.plan = plan.and_then(|p| p.measured(catalog, stmt, types, &EvalCtx::new(txn, values, env, &state)).ok().flatten());
     }
@@ -1235,7 +1235,7 @@ fn plan_in(
     (txn, env): (&Txn, &SessionEnv),
     stmt: &Statement,
     (types, values): (&[Type], &[Value]),
-    prepared: bool,
+    (prepared, verbose): (bool, bool),
 ) -> SqlResult<Option<Plan>> {
     let is = |setting: &str, value: &str| env.setting(setting).is_some_and(|v| v.eq_ignore_ascii_case(value));
     let state = StatementState::default();
@@ -1253,6 +1253,7 @@ fn plan_in(
         pruning: !is("enable_partition_pruning", "off"),
         seqscan: !is("enable_seqscan", "off"),
         sort: !is("enable_sort", "off"),
+        verbose,
     };
     crate::deparse::guarded(|| Plan::of(catalog, stmt, &cx))
 }

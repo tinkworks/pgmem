@@ -3,16 +3,19 @@
 //! partitions PostgreSQL's planner keeps (`partition_prune`) under an `Append`, less those it
 //! leaves out when the plan starts (`startup`), the conditions
 //! it checks (`deparse::plan_filter`), and the ORDER BY, LIMIT, row locks and ungrouped
-//! aggregates above it (`upper`), and with ANALYZE the rows of each node (`analyze`). Anything else
+//! aggregates above it (`upper`), with ANALYZE the rows of each node (`analyze`), and with VERBOSE what
+//! each returns (`verbose`). Anything else
 //! (joins, GROUP BY, subqueries, a condition or an order on an indexed column) is a single `Result`
 //! node, and the costs and times are placeholders.
 
 mod analyze;
 mod startup;
 mod upper;
+mod verbose;
 
 use crate::bind::{Binder, Ctx, Level, Scope};
 use crate::deparse::plan_filter::{Params, Quals};
+use crate::deparse::plan_output::Output;
 use crate::deparse::quote_ident;
 use crate::partition_prune::{self, PruneHint};
 use crate::plan::Rel;
@@ -24,6 +27,7 @@ use std::cmp::Ordering;
 use std::fmt::Write;
 use std::sync::Arc;
 use upper::Upper;
+use verbose::Outputs;
 
 /// Longest identifier (`NAMEDATALEN - 1`).
 const MAX_NAME: usize = 63;
@@ -33,10 +37,14 @@ pub(crate) struct Plan {
     children: Vec<Plan>,
     /// What it did (ANALYZE).
     actual: Option<Actual>,
+    /// The columns it returns (VERBOSE).
+    output: Vec<String>,
 }
 
 /// A table as a plan names it.
 struct Named {
+    /// With VERBOSE.
+    schema: Option<String>,
     table: String,
     alias: String,
 }
@@ -78,7 +86,8 @@ enum Node {
 pub(crate) type Run<'a> = &'a dyn Fn(&Expr) -> SqlResult<(Value, Type)>;
 
 /// How EXPLAIN runs: the parameters of the statement, whether it is a generic plan, what
-/// evaluates `now()` and the like, `enable_partition_pruning`, `enable_seqscan` and `enable_sort`.
+/// evaluates `now()` and the like, `enable_partition_pruning`, `enable_seqscan` and `enable_sort`, and
+/// the option VERBOSE.
 pub(crate) struct Context<'a> {
     pub types: &'a [Type],
     pub values: &'a [Value],
@@ -87,11 +96,16 @@ pub(crate) struct Context<'a> {
     pub pruning: bool,
     pub seqscan: bool,
     pub sort: bool,
+    pub verbose: bool,
 }
 
 impl Plan {
     fn leaf(node: Node) -> Plan {
-        Plan { node, children: Vec::new(), actual: None }
+        Plan::over(node, Vec::new())
+    }
+
+    fn over(node: Node, children: Vec<Plan>) -> Plan {
+        Plan { node, children, actual: None, output: Vec::new() }
     }
 
     /// The node standing for a plan pgmem does not know.
@@ -107,13 +121,13 @@ impl Plan {
                 if u.assignments.iter().any(|a| has_subquery(&a.value)) || items_have_subquery(&u.returning) {
                     return Ok(None);
                 }
-                modify(catalog, "Update", (&u.table, u.alias.as_deref(), u.only), u.selection.as_ref(), !u.returning.is_empty(), cx)
+                modify(catalog, "Update", (&u.table, u.alias.as_deref(), u.only), u.selection.as_ref(), (&u.assignments, &u.returning), cx)
             }
             Statement::Delete(d) if d.with.is_none() && d.using.is_empty() => {
                 if items_have_subquery(&d.returning) {
                     return Ok(None);
                 }
-                modify(catalog, "Delete", (&d.table, d.alias.as_deref(), d.only), d.selection.as_ref(), !d.returning.is_empty(), cx)
+                modify(catalog, "Delete", (&d.table, d.alias.as_deref(), d.only), d.selection.as_ref(), (&[], &d.returning), cx)
             }
             _ => Ok(None),
         }
@@ -175,9 +189,19 @@ fn select(catalog: &Catalog, q: &ir::Query, cx: &Context) -> SqlResult<Option<Pl
         .find(|h| h.is_for(&target.alias));
     let Some(scans) = target.scans(catalog, s.selection.as_ref(), hint.as_ref(), cx)? else { return Ok(None) };
     let Some(upper) = Upper::of(q, s, aggregates, &target, &scans, cx) else { return Ok(None) };
+    let outputs = if cx.verbose {
+        let Some(outputs) = Outputs::of_select(catalog, q, s, (aggregates.is_some(), &upper.sorted), (&target, &scans), cx) else {
+            return Ok(None);
+        };
+        outputs
+    } else {
+        Outputs::default()
+    };
+    let Some(prefixed) = scans.prefixed.or((!cx.verbose).then_some(false)) else { return Ok(None) };
+    let output = |below: bool| verbose::texts(catalog, &outputs.top, prefixed.then_some(target.alias.as_str()), below);
     // One partition alone is read under the name of its table.
     let alone = scans.planned <= 1;
-    Ok(Some(upper.over(scans.plan(&target.alias, !alone, cx), cx)))
+    Ok(Some(upper.over(scans.plan(catalog, &target.alias, !alone, &outputs.scan, cx), &output, cx)))
 }
 
 fn modify(
@@ -185,7 +209,7 @@ fn modify(
     op: &'static str,
     (name, alias, only): (&ir::ObjectName, Option<&str>, bool),
     selection: Option<&Expr>,
-    returning: bool,
+    (set, returning): (&[ir::Assignment], &[ir::SelectItem]),
     cx: &Context,
 ) -> SqlResult<Option<Plan>> {
     let Some(target) = Target::find(catalog, name, alias, only) else { return Ok(None) };
@@ -193,23 +217,36 @@ fn modify(
     let Some(mut scans) = target.scans(catalog, selection, hint.as_ref(), cx)? else { return Ok(None) };
     // The columns of RETURNING are named by the first partition of the plan, which takes a number also
     // when it is left out (`ExplainPreScanNode`).
-    if returning && scans.first_removed {
+    if !returning.is_empty() && scans.first_removed {
         scans.scans.iter_mut().for_each(|s| s.number += 1);
     }
     // Below a second level PostgreSQL goes on listing some of those as targets.
     if (scans.excluded || scans.planned == 0) && catalog.partitions(target.table.oid).iter().any(|(t, _)| catalog.is_partitioned(t.oid)) {
         return Ok(None);
     }
+    let outputs = if cx.verbose {
+        let Some(outputs) = Outputs::of_change(catalog, set, returning, (&target, &scans), cx) else { return Ok(None) };
+        outputs
+    } else {
+        Outputs::default()
+    };
     let partitioned = catalog.is_partitioned(target.table.oid);
-    let targets = if partitioned { scans.scans.iter().map(|s| s.named(&target.alias, true)).collect() } else { Vec::new() };
-    let on = Named { table: target.table.name.clone(), alias: target.alias.clone() };
-    Ok(Some(Plan { node: Node::Modify { op, on, targets }, children: vec![scans.plan(&target.alias, partitioned, cx)], actual: None }))
+    let targets = if partitioned { scans.scans.iter().map(|s| s.named(&target.alias, true, cx)).collect() } else { Vec::new() };
+    let on = Named::of(&target.table, target.alias.clone(), cx);
+    let first = (partitioned && scans.planned > 0).then(|| numbered_name(&target.alias, 1));
+    let output = verbose::texts(catalog, &outputs.top, first.as_deref(), false);
+    let scan = scans.plan(catalog, &target.alias, partitioned, &outputs.scan, cx);
+    Ok(Some(Plan { output, ..Plan::over(Node::Modify { op, on, targets }, vec![scan]) }))
 }
 
 impl<'a> Context<'a> {
     /// The parameters' values the planner sees: none in a generic plan.
     fn plan_values(&self) -> &'a [Value] {
         if self.generic { &[] } else { self.values }
+    }
+
+    fn params(&self) -> Params<'a> {
+        Params { types: self.types, values: (!self.generic).then_some(self.values) }
     }
 }
 
@@ -242,13 +279,20 @@ struct Scan {
     table: Arc<TableDef>,
     /// Its place among those shown, from 1.
     number: usize,
-    filter: Option<String>,
+    quals: Quals,
 }
 
 impl Scan {
-    fn named(&self, alias: &str, numbered: bool) -> Named {
-        let alias = if numbered { numbered_name(alias, self.number) } else { alias.to_owned() };
-        Named { table: self.table.name.clone(), alias }
+    fn named(&self, alias: &str, numbered: bool, cx: &Context) -> Named {
+        Named::of(&self.table, if numbered { numbered_name(alias, self.number) } else { alias.to_owned() }, cx)
+    }
+}
+
+impl Named {
+    fn of(table: &TableDef, alias: String, cx: &Context) -> Named {
+        // `get_namespace_name_or_temp`
+        let schema = || if table.schema.starts_with("pg_temp_") { "pg_temp".to_owned() } else { table.schema.clone() };
+        Named { schema: cx.verbose.then(schema), table: table.name.clone(), alias }
     }
 }
 
@@ -268,14 +312,21 @@ impl Scans {
         Scans { scans: Vec::new(), planned: 0, first_removed: false, excluded: false, quals, read: Vec::new(), prefixed: Some(false) }
     }
 
-    fn plan(self, alias: &str, numbered: bool, cx: &Context) -> Plan {
+    /// `output`: what each scan returns, with VERBOSE.
+    fn plan(self, catalog: &Catalog, alias: &str, numbered: bool, output: &[Output], cx: &Context) -> Plan {
         let removed = self.planned - self.scans.len();
-        let scan = |s: Scan| Node::SeqScan { on: s.named(alias, numbered), table: s.table, filter: s.filter, disabled: !cx.seqscan };
-        let mut scans: Vec<Plan> = self.scans.into_iter().map(|s| Plan::leaf(scan(s))).collect();
+        let prefixed = self.prefixed == Some(true);
+        let output = |alias: &str| verbose::texts(catalog, output, prefixed.then_some(alias), false);
+        let scan = |s: Scan| {
+            let on = s.named(alias, numbered, cx);
+            let filter = s.quals.text(catalog, cx.verbose.then_some(on.alias.as_str()));
+            Plan { output: output(&on.alias), ..Plan::leaf(Node::SeqScan { on, table: s.table, filter, disabled: !cx.seqscan }) }
+        };
+        let mut scans: Vec<Plan> = self.scans.into_iter().map(scan).collect();
         match self.planned {
-            0 => Plan::leaf(Node::Result { never: true }),
+            0 => Plan { output: output(alias), ..Plan::leaf(Node::Result { never: true }) },
             1 if removed == 0 => scans.remove(0),
-            _ => Plan { node: Node::Append { removed }, children: scans, actual: None },
+            _ => Plan::over(Node::Append { removed }, scans),
         }
     }
 }
@@ -299,8 +350,7 @@ impl Target {
     /// The scans that check `selection`; `None` when PostgreSQL's are not known.
     fn scans(&self, catalog: &Catalog, selection: Option<&Expr>, hint: Option<&PruneHint>, cx: &Context) -> SqlResult<Option<Scans>> {
         let root = &self.table;
-        let params = Params { types: cx.types, values: (!cx.generic).then_some(cx.values) };
-        let Some(quals) = Quals::new(catalog, root, &self.alias, selection, params) else { return Ok(None) };
+        let Some(quals) = Quals::new(catalog, root, &self.alias, selection, cx.params()) else { return Ok(None) };
         if !catalog.is_partitioned(root.oid) {
             if matches!(quals, Quals::Never) {
                 return Ok(Some(Scans::none(quals)));
@@ -308,7 +358,7 @@ impl Target {
             if !sequential(root, &quals) {
                 return Ok(None);
             }
-            let scan = Scan { table: Arc::clone(root), number: 1, filter: quals.text(catalog) };
+            let scan = Scan { table: Arc::clone(root), number: 1, quals: quals.clone() };
             let read = match quals.on(root) {
                 Some(own) => vec![(Arc::clone(root), own)],
                 None => return Ok(None),
@@ -373,7 +423,7 @@ impl Target {
             .iter()
             .filter(|(leaf, _)| open(&started, leaf))
             .enumerate()
-            .map(|(i, (leaf, own))| Scan { table: Arc::clone(leaf), number: i + 1, filter: own.text(catalog) })
+            .map(|(i, (leaf, own))| Scan { table: Arc::clone(leaf), number: i + 1, quals: own.clone() })
             .collect();
         excluded |= scans.len() < planned.len();
         let first_removed = planned.first().is_some_and(|(leaf, _)| !open(&started, leaf));
@@ -548,9 +598,11 @@ impl Plan {
         let mut head = if depth == 0 { String::new() } else { format!("{}->  ", " ".repeat(6 * depth - 4)) };
         let detail = " ".repeat(6 * depth + 2);
         let mut details = Vec::new();
+        let output = (!self.output.is_empty()).then(|| format!("Output: {}", self.output.join(", ")));
         match &self.node {
             Node::Result { never } => {
                 head.push_str("Result");
+                details.extend(output);
                 if *never {
                     details.push("One-Time Filter: false".to_owned());
                 }
@@ -560,6 +612,7 @@ impl Plan {
                 if *disabled {
                     details.push("Disabled: true".to_owned());
                 }
+                details.extend(output);
                 details.extend(filter.iter().map(|f| format!("Filter: {f}")));
             }
             Node::Append { removed } => {
@@ -570,18 +623,29 @@ impl Plan {
             }
             Node::Modify { op, on, targets } => {
                 let _ = write!(head, "{op} on {on}");
+                details.extend(output);
                 details.extend(targets.iter().map(|t| format!("{op} on {t}")));
             }
-            Node::Aggregate => head.push_str("Aggregate"),
+            Node::Aggregate => {
+                head.push_str("Aggregate");
+                details.extend(output);
+            }
             Node::Sort { keys, disabled } => {
                 head.push_str("Sort");
                 if *disabled {
                     details.push("Disabled: true".to_owned());
                 }
+                details.extend(output);
                 details.push(format!("Sort Key: {}", keys.join(", ")));
             }
-            Node::LockRows => head.push_str("LockRows"),
-            Node::Limit { .. } => head.push_str("Limit"),
+            Node::LockRows => {
+                head.push_str("LockRows");
+                details.extend(output);
+            }
+            Node::Limit { .. } => {
+                head.push_str("Limit");
+                details.extend(output);
+            }
         }
         if show.costs {
             head.push_str("  (cost=0.00..0.01 rows=1 width=0)");
@@ -628,7 +692,10 @@ impl Plan {
         }
         out.extend(relationship.map(|r| ("Parent Relationship", text(r))));
         out.extend([("Parallel Aware", word("false")), ("Async Capable", word("false"))]);
-        let named = |n: &Named| [("Relation Name", text(&n.table)), ("Alias", text(&n.alias))];
+        let named = |n: &Named| {
+            let schema = n.schema.as_deref().map(|s| ("Schema", text(s)));
+            [Some(("Relation Name", text(&n.table))), schema, Some(("Alias", text(&n.alias)))].into_iter().flatten()
+        };
         if let Node::SeqScan { on, .. } | Node::Modify { on, .. } = &self.node {
             out.extend(named(on));
         }
@@ -644,6 +711,9 @@ impl Plan {
         }
         let disabled = matches!(self.node, Node::SeqScan { disabled: true, .. } | Node::Sort { disabled: true, .. });
         out.push(("Disabled", word(if disabled { "true" } else { "false" })));
+        if !self.output.is_empty() {
+            out.push(("Output", Items(self.output.clone())));
+        }
         let member = match &self.node {
             Node::Append { .. } => "Member",
             _ => "Outer",
@@ -659,7 +729,7 @@ impl Plan {
             Node::Append { removed } => out.push(("Subplans Removed", Word(removed.to_string()))),
             Node::Modify { targets, .. } if targets.is_empty() => {}
             Node::Modify { targets, .. } => {
-                out.push(("Target Tables", Groups("Target Table", targets.iter().map(|t| named(t).into()).collect())));
+                out.push(("Target Tables", Groups("Target Table", targets.iter().map(|t| named(t).collect()).collect())));
             }
         }
         if !self.children.is_empty() || matches!(self.node, Node::Append { .. }) {
@@ -671,6 +741,9 @@ impl Plan {
 
 impl std::fmt::Display for Named {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(schema) = &self.schema {
+            write!(f, "{}.", quote_ident(schema))?;
+        }
         f.write_str(&quote_ident(&self.table))?;
         if self.alias != self.table {
             write!(f, " {}", quote_ident(&self.alias))?;
