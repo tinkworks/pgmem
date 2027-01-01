@@ -3,7 +3,6 @@
 //! `pg_get_function_arguments` / `pg_get_function_result` / `pg_get_triggerdef` text.
 
 use super::{BuiltinProc, Spec, boolean, ch, int2, int4, name, oid, snapshot, txt};
-use crate::deparse::pg::format_type;
 use crate::eval::EvalCtx;
 use crate::plan::Row;
 use pgmem_catalog::{ArgMode, Catalog, FuncReturn, FunctionDef, TriggerDef, TriggerTiming};
@@ -46,10 +45,12 @@ fn ret_type_oid(f: &FunctionDef) -> u32 {
     }
 }
 
+/// A type in a signature: `format_type_be`, which prints `bit` and `character` where a cast
+/// without a length prints `"bit"` and `bpchar` (`format_type_with_typemod`).
 fn type_text(t: &Type) -> String {
     match t {
         Type::Unknown => "trigger".to_owned(),
-        other => format_type(other, -1),
+        other => other.name(),
     }
 }
 
