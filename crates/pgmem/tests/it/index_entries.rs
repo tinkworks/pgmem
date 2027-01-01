@@ -206,3 +206,23 @@ fn an_exclusion_constraint_is_checked_in_the_order_of_creation() {
     // ON CONFLICT DO NOTHING looks for conflicts before it computes an entry.
     c.batch_execute("INSERT INTO t VALUES (1, 0, 1) ON CONFLICT DO NOTHING").expect("skipped");
 }
+
+/// `ALTER INDEX ... RENAME` renames the exclusion constraint too, which still refuses rows (#896).
+#[test]
+fn an_exclusion_constraint_is_checked_after_its_index_is_renamed() {
+    let (_db, mut c) = setup();
+    for deferrable in ["", "DEFERRABLE"] {
+        c.batch_execute(&format!(
+            "DROP TABLE IF EXISTS t; CREATE TABLE t (a int, CONSTRAINT x EXCLUDE USING btree (a WITH =) {deferrable});
+             ALTER INDEX x RENAME TO y"
+        ))
+        .expect("renamed");
+        expect_code(c.batch_execute("INSERT INTO t VALUES (1), (1)"), "23P01");
+        c.batch_execute("INSERT INTO t VALUES (1), (2)").expect("no conflict");
+        expect_code(c.batch_execute("UPDATE t SET a = 1 WHERE a = 2"), "23P01");
+        let name = "SELECT conname::text FROM pg_constraint WHERE conrelid = 't'::regclass AND contype = 'x'";
+        assert_eq!(text_value(&mut c, name).as_deref(), Some("y"));
+        expect_code(c.batch_execute("DROP INDEX y"), "2BP01");
+        c.batch_execute("ALTER TABLE t DROP CONSTRAINT y; INSERT INTO t VALUES (1)").expect("dropped");
+    }
+}

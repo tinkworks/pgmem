@@ -595,6 +595,12 @@ impl Binder<'_> {
             let predicate = predicate.as_ref().map(|p| self.bind_predicate(p, "WHERE", &row_ctx)).transpose()?;
             exclusions.push(ExclusionCheck { name: con.name.clone(), keys, ops, predicate, columns });
         }
+        // One without an index of its name is enforced all the same, after the others.
+        for i in 0..exclusions.len() {
+            if !indexes.iter().any(|x| matches!(x, IndexRule::Exclusion(at) if *at == i)) {
+                indexes.push(IndexRule::Exclusion(i));
+            }
+        }
         Ok(RowRules { table: Arc::clone(table), defaults, generated, checks, uniques, computed, exclusions, indexes })
     }
 

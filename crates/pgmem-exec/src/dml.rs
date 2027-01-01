@@ -772,7 +772,8 @@ impl ActionTriggers<'_> {
 }
 
 /// Computes the generated columns of a row that a foreign key's action updates from the stored row `old`,
-/// checks its constraints and puts it into the indexes. The deferrable ones are left for COMMIT.
+/// checks its constraints that are not deferrable and puts it into the indexes. Storage checks the
+/// deferrable unique ones at COMMIT; a deferrable exclusion constraint is not checked.
 fn finish_acted_row(inserter: &mut Inserter, old: (RowId, &Row), row: &mut Row, txn: &Txn, ck: Checks) -> SqlResult<()> {
     let rules = inserter.rules;
     let ctx = EvalCtx::new(txn, &[], ck.env, ck.state);
