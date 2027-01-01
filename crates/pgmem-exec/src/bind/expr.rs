@@ -972,7 +972,9 @@ impl Binder<'_> {
             ir::Expr::Row(items) => {
                 let (bound, parts) = self.bind_parts(&self.expand_items(items, ctx)?, ctx)?;
                 let (fields, types): (Vec<Expr>, Vec<Type>) = bound.into_iter().unzip();
-                let type_oid = if super::PLPGSQL_EXPRESSION.get() { constructed_row(&types, &parts) } else { RECORD_OID };
+                // A comparison of the row ignores the padding of its `char(n)` fields, which only the shape tells.
+                let shaped = super::PLPGSQL_EXPRESSION.get() || types.iter().any(Type::is_padded);
+                let type_oid = if shaped { constructed_row(&types, &parts) } else { RECORD_OID };
                 self.row_items.replace(parts);
                 Ok((Expr::Row { fields, types, type_oid, whole: None }, Type::Record))
             }
