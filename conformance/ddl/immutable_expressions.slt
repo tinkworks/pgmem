@@ -165,3 +165,28 @@ create index c2 on a (id) where id < 0 and 1 / 0 = 1
 
 statement ok
 create index c3 on a ((case when false then 1 / 0 else id end)) where id < 0
+
+# A call that is gone once the constants are folded does not count, also in one arm of an AND or OR.
+statement ok
+create index f1 on a (id) where ('"a"'::jsonb #> '{b,0}') <> jsonb_build_array(y, true)
+
+statement ok
+create index f2 on a (id) where to_char('2024-02-29'::timestamp, 'Day') = ('1.50'::jsonb ->> 'a')
+
+statement ok
+create index f3 on a (id) where id > 0 and ('"a"'::jsonb #> '{b,0}') <> jsonb_build_array(y, true)
+
+statement ok
+create index f4 on a ((coalesce(1, random()::integer))) where true or random() > 0.5
+
+statement error 42P17 functions in index predicate must be marked IMMUTABLE
+create index f5 on a (id) where false or ts < now()
+
+statement error 42P17 functions in index predicate must be marked IMMUTABLE
+create index f6 on a (id) where ('{"b": [1]}'::jsonb #> '{b,0}') <> jsonb_build_array(y, true)
+
+statement ok
+create table gf(s text, x boolean generated always as (('"a"'::jsonb #> '{b,0}') <> jsonb_build_array(s, true)) stored)
+
+statement error 22012 division by zero
+create table gz(s text, x int generated always as (1 / 0) stored)

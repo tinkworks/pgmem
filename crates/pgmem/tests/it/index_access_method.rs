@@ -166,6 +166,44 @@ fn index_functions_must_be_immutable() {
     assert_eq!(message(&e), "functions in index predicate must be marked IMMUTABLE");
 }
 
+/// PostgreSQL looks for functions that are not immutable once it has folded the constants (#926).
+#[test]
+fn a_mutable_call_that_folding_drops_is_no_obstacle() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE t (id int, s text, at timestamptz);
+         INSERT INTO t VALUES (1, 'x', '2024-01-01');
+         CREATE FUNCTION stable_fn(x int) RETURNS int STABLE LANGUAGE plpgsql AS $$ BEGIN RETURN x; END; $$",
+    )
+    .expect("setup");
+    const DROPPED: &str = r#"('"a"'::jsonb #> '{b,0}') <> jsonb_build_array(s, true)"#;
+    for predicate in [
+        DROPPED,
+        "to_char('2024-02-29'::timestamp, 'Day') = ('1.50'::jsonb ->> 'a')",
+        "false AND at < now()",
+        "true OR random() > 0.5",
+        "false AND stable_fn(id) = 1",
+        &format!("id > 0 AND {DROPPED}"),
+        &format!("id > 0 OR NOT ({DROPPED})"),
+    ] {
+        c.batch_execute(&format!("CREATE INDEX ON t (s) WHERE {predicate}")).unwrap_or_else(|e| panic!("{predicate}: {e}"));
+    }
+    c.batch_execute(&format!("CREATE INDEX ON t (({DROPPED})); CREATE INDEX ON t ((coalesce(1, random()::int)))")).expect("keys");
+    c.batch_execute("INSERT INTO t VALUES (2, 'y', '2024-01-02'); UPDATE t SET s = 'z' WHERE id = 1").expect("rows");
+    assert_eq!(texts(&mut c, "SELECT id::text, s FROM t ORDER BY id").len(), 2);
+
+    for predicate in
+        ["false OR at < now()", "('{\"b\":[1]}'::jsonb #> '{b,0}') <> jsonb_build_array(s, true)", &format!("at < now() AND {DROPPED}")]
+    {
+        let e = expect_code(c.batch_execute(&format!("CREATE INDEX ON t (s) WHERE {predicate}")), "42P17");
+        assert_eq!(message(&e), "functions in index predicate must be marked IMMUTABLE", "{predicate}");
+    }
+
+    c.batch_execute(&format!("CREATE TABLE g (s text, b boolean GENERATED ALWAYS AS ({DROPPED}) STORED); INSERT INTO g VALUES ('x')"))
+        .expect("generated column");
+    expect_code(c.batch_execute("CREATE TABLE h (a int, b int GENERATED ALWAYS AS (1 / 0) STORED)"), "22012");
+}
+
 #[test]
 fn user_function_volatility_in_index_expressions() {
     let (_db, mut c) = setup();
