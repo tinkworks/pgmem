@@ -791,6 +791,22 @@ SELECT JSON_VALUE('{}', '$.a' DEFAULT s || 'a' ON EMPTY) FROM jdeft
 statement error 42804 DEFAULT expression must not contain column references
 SELECT JSON_VALUE('{}', '$.a' DEFAULT max(x) + 1 ON EMPTY) FROM jdeft
 
+# Of a window function, the arguments and the FILTER count, not what its window is over.
+statement error 42804 DEFAULT expression must not contain column references
+SELECT JSON_VALUE('{}', '$.a' DEFAULT sum(x) OVER () + 1 ON EMPTY) FROM jdeft
+
+statement error 42804 DEFAULT expression must not contain column references
+SELECT JSON_VALUE('{}', '$.a' DEFAULT count(*) FILTER (WHERE x > 0) OVER () + 1 ON EMPTY) FROM jdeft
+
+statement error 42804 DEFAULT expression must not contain column references
+SELECT JSON_QUERY('{}', '$.a' DEFAULT to_jsonb(count(*) FILTER (WHERE x > 0) OVER ()) ON EMPTY) FROM jdeft
+
+query
+SELECT JSON_VALUE('{}', '$.a' DEFAULT count(*) OVER (PARTITION BY x ORDER BY s) + 1 ON EMPTY) FROM jdeft
+----
+json_value:text
+2
+
 statement error 42804 DEFAULT expression must not return a set
 SELECT JSON_VALUE('{}', '$.a' DEFAULT generate_series(1, 2) ON EMPTY)
 
