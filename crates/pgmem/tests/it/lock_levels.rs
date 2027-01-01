@@ -163,6 +163,40 @@ fn a_partition_the_where_clause_can_reach_is_still_locked() {
     }
 }
 
+/// The `=` and `<>` of two rows are compared field by field (#886), also in `IN` and `NOT IN`.
+#[test]
+fn rows_of_constants_prune_by_their_fields() {
+    for query in [
+        "SELECT v FROM t WHERE (k, v) = (2, 20)",
+        "SELECT v FROM t WHERE (20, 2) = (v, k)",
+        "SELECT v FROM t WHERE (k, v) IN ((2, 20))",
+        "SELECT v FROM t WHERE (k, v) IN ((2, 20), (2, 21))",
+        "SELECT v FROM t WHERE (k, k) <> (1, 1)",
+        "SELECT v FROM t WHERE (k, k) NOT IN ((1, 1), (3, 3))",
+        "SELECT v FROM t WHERE NOT (k, v) <> (2, 20)",
+        "SELECT v FROM t WHERE ROW(k) > ROW(1)",
+        "SELECT x.v FROM t x JOIN t y ON (x.k, y.k) = (2, x.k)",
+        "DELETE FROM t WHERE (k, v) = (2, 20) RETURNING v",
+        "UPDATE t SET v = 7 WHERE (k, v) = (2, 20) RETURNING v",
+    ] {
+        run_pair_pruned("TRUNCATE t1", query);
+    }
+}
+
+/// Rows of several fields are ordered as wholes, and a row that is a field is compared as one value:
+/// PostgreSQL prunes by neither.
+#[test]
+fn rows_compared_as_wholes_prune_nothing() {
+    for query in [
+        "SELECT v FROM t WHERE (k, v) > (1, 99)",
+        "SELECT v FROM t WHERE (k, v) <> (1, 99)",
+        "SELECT v FROM t WHERE ((k, v), 1) = ((2, 20), 1)",
+        "SELECT v FROM t WHERE (k, v) IN ((1, 10), (2, 20))",
+    ] {
+        run_pair_waits(partitioned, "TRUNCATE t1", query);
+    }
+}
+
 /// An UPDATE of the key moves rows to the partition of the new value, which it locks then.
 #[test]
 fn updating_the_key_waits_for_the_partition_the_row_moves_to() {

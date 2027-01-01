@@ -51,6 +51,51 @@ fn a_long_and_or_chain_is_evaluated_as_postgres_keeps_it_flat() {
     assert_eq!(text_value(&mut c, &format!("select count(*) from generate_series(1, 3) x where {or_chain}")), Some("0".into()));
 }
 
+/// Conditions on a partitioned table that are `n` long, in a list of rows and written out.
+fn prune_by_long_lists(c: &mut postgres::Client, n: usize) {
+    for sql in [
+        "create table by_a (a int, b int) partition by list (a)",
+        "create table by_a_1 partition of by_a for values in (1)",
+        "create table by_a_2 partition of by_a for values in (2)",
+        "create table by_both (a int, b int) partition by range (a, b)",
+        "create table by_both_1 partition of by_both for values from (1, 0) to (1, 5)",
+        "create table by_both_2 partition of by_both for values from (2, 0) to (2, 5)",
+        "insert into by_a values (1, 1), (2, 2)",
+        "insert into by_both values (1, 1), (2, 2)",
+    ] {
+        c.batch_execute(sql).expect(sql);
+    }
+    let list = |item: &dyn Fn(usize) -> String, by: &str| (0..n).map(item).collect::<Vec<_>>().join(by);
+    let rows = list(&|i| format!("(1, {i})"), ", ");
+    for (condition, sum) in [
+        (format!("(a, b) in ({rows})"), "1"),
+        (format!("(a, b) not in ({rows})"), "2"),
+        (list(&|i| format!("a = {}", i + 2), " or "), "2"),
+        (list(&|i| format!("a <> {}", i + 10), " and "), "3"),
+    ] {
+        for table in ["by_a", "by_both"] {
+            let sql = format!("select sum(b) from {table} where {condition}");
+            assert_eq!(text_value(c, &sql).as_deref(), Some(sum), "{table}: {}", &condition[..30]);
+        }
+    }
+    assert_eq!(c.execute(&format!("delete from by_a where (a, b) in ({rows})"), &[]).expect("delete"), 1);
+}
+
+#[test]
+fn a_long_list_of_conditions_on_a_partitioned_table_is_pruned() {
+    let (_db, mut c) = setup();
+    prune_by_long_lists(&mut c, 3_000);
+}
+
+/// Pruning made a tree as deep as the list is long (#886), which takes quadratic time and can overflow
+/// the stack. On pgmem only: PostgreSQL nests a list of rows itself, and 10,000 are a 54001 there.
+#[test]
+fn regression_pruning_by_a_far_longer_list_does_not_nest_as_deep() {
+    let db = crate::support::TestDb::pgmem();
+    let mut c = db.connect();
+    prune_by_long_lists(&mut c, 20_000);
+}
+
 #[test]
 fn regression_a_far_longer_chain_is_a_stack_depth_error_not_a_crash() {
     let (_db, mut c) = setup();
