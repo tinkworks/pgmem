@@ -807,6 +807,20 @@ fn alter_each(
         let b = Binder::new(txn.catalog(), &[]);
         b.set_ddl_role(env);
         crate::bind::bind_new_type(&b, table, column, ty, collation.as_ref(), using.as_ref())?;
+        // Who uses the row type is checked when a table is rewritten, except for a virtual column,
+        // which never is: PostgreSQL then checks each table as it prepares it, parents first.
+        let is_virtual = table.column_index(column).is_some_and(|slot| {
+            let c = &table.columns[slot];
+            c.generated.is_some() && c.generated_kind == pgmem_ir::GeneratedKind::Virtual
+        });
+        if is_virtual {
+            for t in &tables {
+                if t.oid != table.oid {
+                    check_outside_parent(txn.catalog(), t, &tree, action)?;
+                }
+                crate::rowtype_deps::check_alter(txn.catalog(), t, action)?;
+            }
+        }
         return Err(outside);
     }
     if rename {
