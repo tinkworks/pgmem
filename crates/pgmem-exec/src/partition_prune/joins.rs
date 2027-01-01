@@ -234,13 +234,64 @@ fn conjuncts(e: &Expr, neg: bool, out: &mut Vec<Expr>) {
 }
 
 /// A WHERE or ON condition as the planner has it before it distributes it
-/// (`preprocess_expression` with `EXPRKIND_QUAL`): in a custom plan a parameter bound to NULL
-/// is a NULL constant; `eval_const_expressions` pushes `NOT` in (`negate_clause`), with
+/// (`preprocess_expression` with `EXPRKIND_QUAL`): comparisons of rows are split into their fields
+/// ([`super::split_rows`]) and constants folded ([`with_constants`]); in a custom plan a parameter
+/// bound to NULL is a NULL constant; `eval_const_expressions` pushes `NOT` in (`negate_clause`), with
 /// `BETWEEN` the two comparisons the parser makes of it; and `canonicalize_qual`
 /// (`find_duplicate_ors`) drops a NULL or false argument of an OR and makes an AND with one
-/// false, through the AND/OR tree from the top (in a qual NULL is as good as false).
+/// false, through the AND/OR tree from the top (in a qual NULL is as good as false), and takes the
+/// conditions that every argument of an OR has out of it ([`shared_out`]).
 fn qual(e: &Expr, fold: Fold) -> Expr {
-    canonical(&negated(e, false, fold))
+    let mut e = e.clone();
+    super::split_rows(&mut e);
+    shared_out(canonical(&negated(&with_constants(&e, fold), false, fold)))
+}
+
+/// `process_duplicate_ors`, from the innermost AND and OR out: `(a = 1 AND b = 2) OR (a = 3 AND b = 2)`
+/// is `b = 2 AND (a = 1 OR a = 3)`, by which a key `(a, b)` is pruned less. An OR with arithmetic
+/// stays, for `steps` to fold all of it for its errors.
+fn shared_out(e: Expr) -> Expr {
+    fn list(e: Expr, and: bool, out: &mut Vec<Expr>) {
+        match e {
+            Expr::And(a, b) if and => {
+                list(*a, and, out);
+                list(*b, and, out);
+            }
+            Expr::Or(a, b) if !and => {
+                list(*a, and, out);
+                list(*b, and, out);
+            }
+            e => out.push(e),
+        }
+    }
+    let and = |a: Expr, b: Expr| Expr::And(Box::new(a), Box::new(b));
+    let or = |a: Expr, b: Expr| Expr::Or(Box::new(a), Box::new(b));
+    let (a, b) = match e {
+        Expr::And(a, b) => return and(shared_out(*a), shared_out(*b)),
+        Expr::Or(a, b) if !arithmetic(&a) && !arithmetic(&b) => (*a, *b),
+        e => return e,
+    };
+    let mut arms = Vec::new();
+    list(or(a, b), false, &mut arms);
+    let mut arms: Vec<Vec<Expr>> = arms
+        .into_iter()
+        .map(|arm| {
+            let mut conditions = Vec::new();
+            list(shared_out(arm), true, &mut conditions);
+            conditions
+        })
+        .collect();
+    let mut shared: Vec<Expr> = Vec::new();
+    for c in arms.iter().min_by_key(|a| a.len()).into_iter().flatten() {
+        if !shared.contains(c) && arms.iter().all(|a| a.contains(c)) {
+            shared.push(c.clone());
+        }
+    }
+    arms.iter_mut().for_each(|arm| arm.retain(|c| !shared.contains(c)));
+    // An argument that is no more than what they share makes the rest of the OR redundant.
+    let rest: Option<Vec<Expr>> = arms.into_iter().map(|arm| arm.into_iter().reduce(and)).collect();
+    let rest = rest.and_then(|arms| arms.into_iter().reduce(or));
+    shared.into_iter().chain(rest).reduce(and).unwrap_or(Expr::Literal(Literal::Bool(true)))
 }
 
 /// `e` with the parts that fold to NULL, true or false as that literal: such a condition restricts
@@ -567,7 +618,7 @@ impl<'a> Planner<'a> {
                 let (l, r) = (self.build(left)?, self.build(right)?);
                 let mut on = Vec::new();
                 if let ir::JoinConstraint::On(e) = constraint {
-                    conjuncts(&qual(&with_constants(e, self.fold), self.fold), false, &mut on);
+                    conjuncts(&qual(e, self.fold), false, &mut on);
                 }
                 let using = match constraint {
                     ir::JoinConstraint::Using(cols) => cols.clone(),
@@ -1437,7 +1488,7 @@ pub(super) fn for_from(
     }
     let mut where_ = Vec::new();
     if let Some(w) = selection {
-        conjuncts(&qual(&with_constants(w, p.fold), fold), false, &mut where_);
+        conjuncts(&qual(w, fold), false, &mut where_);
     }
     let above: BTreeSet<usize> = {
         let scope: Vec<&Node> = nodes.iter().collect();

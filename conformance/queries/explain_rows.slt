@@ -1,0 +1,283 @@
+# The = and <> of two rows are compared field by field, and prune like the fields alone
+statement ok
+CREATE TABLE p (d date, v int) PARTITION BY RANGE (d)
+
+statement ok
+CREATE TABLE p1 PARTITION OF p FOR VALUES FROM ('2000-01-01') TO ('2001-01-01')
+
+statement ok
+CREATE TABLE p2 PARTITION OF p FOR VALUES FROM ('2001-01-01') TO ('2002-01-01')
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM p WHERE (d, v) = ('2001-05-05'::date, 1)
+----
+QUERY PLAN:text
+Seq Scan on p2 p
+  Filter: ((d = '2001-05-05'::date) AND (v = 1))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM p WHERE ('2001-05-05', 1) = (d, v)
+----
+QUERY PLAN:text
+Seq Scan on p2 p
+  Filter: (('2001-05-05'::date = d) AND (1 = v))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM p WHERE (d, v) = (NULL, 1)
+----
+QUERY PLAN:text
+Result
+  One-Time Filter: false
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM p WHERE NOT (d, v) <> ('2001-05-05', 1)
+----
+QUERY PLAN:text
+Seq Scan on p2 p
+  Filter: ((d = '2001-05-05'::date) AND (v = 1))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM p WHERE ROW(d) < ROW('2000-05-05')
+----
+QUERY PLAN:text
+Seq Scan on p1 p
+  Filter: (d < '2000-05-05'::date)
+
+query
+EXPLAIN (COSTS OFF) UPDATE p SET v = 2 WHERE (d, v) = ('2001-05-05', 1)
+----
+QUERY PLAN:text
+Update on p
+  Update on p2 p_1
+  ->  Seq Scan on p2 p_1
+        Filter: ((d = '2001-05-05'::date) AND (v = 1))
+
+query
+EXPLAIN (COSTS OFF) DELETE FROM p WHERE (d, v) = ('2001-05-05', 1)
+----
+QUERY PLAN:text
+Delete on p
+  Delete on p2 p_1
+  ->  Seq Scan on p2 p_1
+        Filter: ((d = '2001-05-05'::date) AND (v = 1))
+
+# IN compares with one row after the other
+query
+EXPLAIN (COSTS OFF) SELECT * FROM p WHERE (d, v) IN (('2001-05-05', 1))
+----
+QUERY PLAN:text
+Seq Scan on p2 p
+  Filter: ((d = '2001-05-05'::date) AND (v = 1))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM p WHERE (d, v) IN (('2001-05-05', 1), ('2001-06-06', 2))
+----
+QUERY PLAN:text
+Seq Scan on p2 p
+  Filter: (((d = '2001-05-05'::date) AND (v = 1)) OR ((d = '2001-06-06'::date) AND (v = 2)))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM p WHERE (d, v) IN (('2000-05-05', 1), ('2001-06-06', 2))
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on p1 p_1
+        Filter: (((d = '2000-05-05'::date) AND (v = 1)) OR ((d = '2001-06-06'::date) AND (v = 2)))
+  ->  Seq Scan on p2 p_2
+        Filter: (((d = '2000-05-05'::date) AND (v = 1)) OR ((d = '2001-06-06'::date) AND (v = 2)))
+
+statement ok
+CREATE TABLE l (k int, v int) PARTITION BY LIST (k)
+
+statement ok
+CREATE TABLE l1 PARTITION OF l FOR VALUES IN (1)
+
+statement ok
+CREATE TABLE l2 PARTITION OF l FOR VALUES IN (2)
+
+statement ok
+CREATE TABLE l3 PARTITION OF l FOR VALUES IN (3)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM l WHERE (k, k) <> (1, 1)
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on l2 l_1
+        Filter: (k <> 1)
+  ->  Seq Scan on l3 l_2
+        Filter: (k <> 1)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM l WHERE (k, v) <> (1, 1)
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on l1 l_1
+        Filter: ((k <> 1) OR (v <> 1))
+  ->  Seq Scan on l2 l_2
+        Filter: ((k <> 1) OR (v <> 1))
+  ->  Seq Scan on l3 l_3
+        Filter: ((k <> 1) OR (v <> 1))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM l WHERE (k, k) NOT IN ((1, 1), (2, 2))
+----
+QUERY PLAN:text
+Seq Scan on l3 l
+  Filter: ((k <> 1) AND (k <> 2))
+
+# A key of several columns. A condition every row of the list has is taken out of the OR first, and the
+# key's other column alone prunes less
+statement ok
+CREATE TABLE m (a int, b int) PARTITION BY RANGE (a, b)
+
+statement ok
+CREATE TABLE m1 PARTITION OF m FOR VALUES FROM (1, 1) TO (1, 5)
+
+statement ok
+CREATE TABLE m2 PARTITION OF m FOR VALUES FROM (1, 5) TO (1, 9)
+
+statement ok
+CREATE TABLE m3 PARTITION OF m FOR VALUES FROM (2, 1) TO (2, 9)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM m WHERE (a, b) = (1, 6)
+----
+QUERY PLAN:text
+Seq Scan on m2 m
+  Filter: ((a = 1) AND (b = 6))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM m WHERE (a, b) IN ((1, 2), (2, 3))
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on m1 m_1
+        Filter: (((a = 1) AND (b = 2)) OR ((a = 2) AND (b = 3)))
+  ->  Seq Scan on m3 m_2
+        Filter: (((a = 1) AND (b = 2)) OR ((a = 2) AND (b = 3)))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM m WHERE (a, b) IN ((1, 2), (2, 2))
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on m1 m_1
+        Filter: ((b = 2) AND ((a = 1) OR (a = 2)))
+  ->  Seq Scan on m2 m_2
+        Filter: ((b = 2) AND ((a = 1) OR (a = 2)))
+  ->  Seq Scan on m3 m_3
+        Filter: ((b = 2) AND ((a = 1) OR (a = 2)))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM m WHERE (a = 1 AND b = 2) OR (a = 2 AND b = 2)
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on m1 m_1
+        Filter: ((b = 2) AND ((a = 1) OR (a = 2)))
+  ->  Seq Scan on m2 m_2
+        Filter: ((b = 2) AND ((a = 1) OR (a = 2)))
+  ->  Seq Scan on m3 m_3
+        Filter: ((b = 2) AND ((a = 1) OR (a = 2)))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM m WHERE (a = 1 AND b = 2) OR a = 1
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on m1 m_1
+        Filter: (a = 1)
+  ->  Seq Scan on m2 m_2
+        Filter: (a = 1)
+
+statement ok
+CREATE TABLE h (a int, b int) PARTITION BY HASH (a, b)
+
+statement ok
+CREATE TABLE h0 PARTITION OF h FOR VALUES WITH (MODULUS 2, REMAINDER 0)
+
+statement ok
+CREATE TABLE h1 PARTITION OF h FOR VALUES WITH (MODULUS 2, REMAINDER 1)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM h WHERE (a, b) = (1, 2)
+----
+QUERY PLAN:text
+Seq Scan on h1 h
+  Filter: ((a = 1) AND (b = 2))
+
+# A value known when the plan starts
+statement ok
+CREATE TABLE ts (at timestamptz, v int) PARTITION BY RANGE (at)
+
+statement ok
+CREATE TABLE ts1 PARTITION OF ts FOR VALUES FROM ('2000-01-01') TO ('2001-01-01')
+
+statement ok
+CREATE TABLE ts2 PARTITION OF ts FOR VALUES FROM ('2001-01-01') TO ('2200-01-01')
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ts WHERE (at, v) = (now(), 1)
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 1
+  ->  Seq Scan on ts2 ts_1
+        Filter: ((v = 1) AND (at = now()))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ts WHERE (at, v) = (date '2001-05-05', 1)
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 1
+  ->  Seq Scan on ts2 ts_1
+        Filter: ((at = '2001-05-05'::date) AND (v = 1))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ts WHERE (at, v) IN ((now(), 1))
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 1
+  ->  Seq Scan on ts2 ts_1
+        Filter: ((v = 1) AND (at = now()))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ts WHERE (at, v) IN ((now(), 1), (now(), 2))
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 1
+  ->  Seq Scan on ts2 ts_1
+        Filter: (((v = 1) OR (v = 2)) AND (at = now()))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ts WHERE ROW(at) = ROW(now())
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 1
+  ->  Seq Scan on ts2 ts_1
+        Filter: (at = now())
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ts WHERE at > now() OR (at, v) = (now(), 1)
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 1
+  ->  Seq Scan on ts2 ts_1
+        Filter: ((at > now()) OR ((at = now()) AND (v = 1)))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ts WHERE (at, v) <> (now(), 1)
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on ts1 ts_1
+        Filter: ((at <> now()) OR (v <> 1))
+  ->  Seq Scan on ts2 ts_2
+        Filter: ((at <> now()) OR (v <> 1))
