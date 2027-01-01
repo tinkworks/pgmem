@@ -3187,6 +3187,7 @@ pub(crate) fn lower_statement(stmt: sq::Statement) -> SqlResult<Statement> {
             if_not_exists: e.if_not_exists,
             schema: e.schema.as_ref().map(ident),
             version: e.version.as_ref().map(ident),
+            cascade: e.cascade,
         },
         S::DropExtension(d) => Statement::DropExtension {
             names: d.names.iter().map(ident).collect(),

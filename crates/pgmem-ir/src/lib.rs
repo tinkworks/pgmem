@@ -381,6 +381,8 @@ pub enum Statement {
         if_not_exists: bool,
         schema: Option<String>,
         version: Option<String>,
+        /// Installs the extensions it requires too.
+        cascade: bool,
     },
     DropExtension {
         names: Vec<String>,

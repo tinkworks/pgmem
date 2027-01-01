@@ -688,6 +688,9 @@ fn object_description(catalog: &Catalog, oid: Oid) -> Option<String> {
     if catalog.collation_by_oid(oid).is_some() {
         return crate::collation::display(catalog, oid).map(|n| format!("collation {n}"));
     }
+    if let Some(e) = catalog.extensions().find(|e| e.oid == oid) {
+        return Some(format!("extension {}", e.name));
+    }
     let ty = pgmem_types::Type::from_oid(oid)?;
     Some(format!("type {}", crate::catalog_views::type_name_text(catalog, &ty, false)))
 }
@@ -1359,6 +1362,8 @@ fn owned_objects(cat: &Catalog, roles: &[String]) -> Vec<(Oid, Oid)> {
             crate::statistics::STATISTIC_EXT_CLASS_OID
         } else if cat.event_trigger_by_oid(oid).is_some() {
             views::EVENT_TRIGGER_CLASS_OID
+        } else if cat.extensions().any(|e| e.oid == oid) {
+            views::EXTENSION_CLASS_OID
         } else {
             views::PROC_CLASS_OID
         }
@@ -1397,6 +1402,9 @@ pub(crate) fn drop_owned(
     let catalog = txn.catalog().clone();
     let owned = owned_objects(&catalog, &roles);
     let dependencies = crate::catalog_views::Dependencies::new(&catalog, env);
+    if let Some(((class, oid), ext)) = dependencies.kept_by_extension(&owned) {
+        return Err(crate::ext_alter::required(&dependencies.describe(class, oid), &catalog, ext));
+    }
     let users = if owned.is_empty() { Vec::new() } else { dependencies.of_objects(&owned) };
     if let Some((class, oid)) = owned.first().filter(|_| !users.is_empty() && !cascade) {
         // The error names the object only when there is no other to drop.
@@ -1404,6 +1412,10 @@ pub(crate) fn drop_owned(
         return Err(crate::functions::still_used_by(&dependencies.describe(*class, *oid), count, &users));
     }
     let cascaded: Vec<String> = users.iter().map(|u| u.label.clone()).collect();
+    // Before the schemas they are in.
+    for e in catalog.extensions().filter(|e| owned.contains(&(crate::catalog_views::EXTENSION_CLASS_OID, e.oid))) {
+        crate::extensions::drop_cascade(&e.name, txn, env, state)?;
+    }
     let schemas: Vec<&str> = catalog.schemas().filter(|s| roles.contains(&s.owner)).map(|s| s.name.as_str()).collect();
     crate::ddl::drop_schemas_with(&schemas, users, txn, env, state)?;
     for r in &roles {

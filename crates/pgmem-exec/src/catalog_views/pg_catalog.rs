@@ -1766,6 +1766,7 @@ fn pg_extension(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
             rows.push(s.row(vec![
                 ("oid", oid(e.oid)),
                 ("extname", name(&e.name)),
+                ("extowner", oid(super::routines::owner_oid(ctx, m.catalog, e.oid))),
                 ("extnamespace", oid(m.namespace(&e.schema))),
                 ("extversion", txt(e.version.clone())),
                 ("extrelocatable", boolean(crate::ext_alter::relocatable(&e.name))),

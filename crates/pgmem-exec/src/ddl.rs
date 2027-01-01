@@ -261,8 +261,8 @@ fn run_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &SessionEnv, s
         Statement::AlterRelOptions { object, name, if_exists, reset, options } => {
             crate::reloptions::alter_relation(*object, name, *if_exists, *reset, options, txn)
         }
-        Statement::CreateExtension { name, if_not_exists, schema, version } => {
-            crate::extensions::create_extension(name, *if_not_exists, schema.as_deref(), version.as_deref(), txn)
+        Statement::CreateExtension { name, if_not_exists, schema, version, cascade } => {
+            crate::extensions::create_extension(name, *if_not_exists, schema.as_deref(), version.as_deref(), *cascade, txn)
         }
         Statement::DropExtension { names, if_exists, cascade } => {
             crate::extensions::drop_extension(names, *if_exists, *cascade, txn, env, state)

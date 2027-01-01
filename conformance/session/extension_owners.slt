@@ -1,0 +1,98 @@
+# The owner of an extension, and DROP OWNED of extensions and their members.
+
+statement ok
+CREATE ROLE ext_owner SUPERUSER
+
+statement ok
+SET ROLE ext_owner
+
+statement ok
+CREATE EXTENSION earthdistance CASCADE
+
+statement ok
+CREATE EXTENSION hstore
+
+statement ok
+CREATE TABLE member (a int)
+
+statement ok
+CREATE TABLE own (h hstore, k int)
+
+statement ok
+RESET ROLE
+
+query
+SELECT extname, extowner::regrole FROM pg_extension WHERE extname <> 'plpgsql' ORDER BY extname
+----
+extname:name | extowner:regrole
+cube | ext_owner
+earthdistance | ext_owner
+hstore | ext_owner
+
+statement error 2BP01 role "ext_owner" cannot be dropped because some objects depend on it
+DROP ROLE ext_owner
+
+statement ok
+ALTER EXTENSION hstore ADD TABLE member
+
+statement ok
+CREATE TABLE other (h hstore, k int)
+
+statement error 2BP01 cannot drop desired object(s) because other objects depend on them
+DROP OWNED BY ext_owner
+
+statement ok
+DROP OWNED BY ext_owner CASCADE
+
+query
+SELECT extname FROM pg_extension ORDER BY extname
+----
+extname:name
+plpgsql
+
+query
+SELECT relname, attname FROM pg_class c JOIN pg_attribute a ON attrelid = c.oid WHERE relnamespace = 'public'::regnamespace AND attnum > 0 AND NOT attisdropped ORDER BY 1, 2
+----
+relname:name | attname:name
+other | k
+
+# A member of an extension that the role does not own.
+statement ok
+CREATE EXTENSION citext
+
+statement ok
+CREATE TABLE t (a int)
+
+statement ok
+ALTER TABLE t OWNER TO ext_owner
+
+statement ok
+ALTER EXTENSION citext ADD TABLE t
+
+statement error 2BP01 cannot drop table t because extension citext requires it
+DROP OWNED BY ext_owner
+
+statement error 2BP01 cannot drop table t because extension citext requires it
+DROP OWNED BY ext_owner CASCADE
+
+# With the schema it is in, the extension goes.
+statement ok
+CREATE SCHEMA late AUTHORIZATION ext_owner
+
+statement ok
+ALTER TABLE t SET SCHEMA late
+
+statement error 2BP01 cannot drop desired object(s) because other objects depend on them
+DROP OWNED BY ext_owner
+
+statement ok
+DROP OWNED BY ext_owner CASCADE
+
+query
+SELECT extname FROM pg_extension ORDER BY extname
+----
+extname:name
+plpgsql
+
+statement ok
+DROP ROLE ext_owner

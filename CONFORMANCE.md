@@ -7,7 +7,7 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **26497 / 26497 records (100.0%)**.
+pgmem passes **26579 / 26579 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
@@ -15,9 +15,9 @@ pgmem passes **26497 / 26497 records (100.0%)**.
 | constraints | 675 | 675 | 100.0% |
 | ddl | 13616 | 13616 | 100.0% |
 | dml | 2021 | 2021 | 100.0% |
-| functions | 2054 | 2054 | 100.0% |
+| functions | 2062 | 2062 | 100.0% |
 | queries | 2274 | 2274 | 100.0% |
-| session | 2225 | 2225 | 100.0% |
+| session | 2299 | 2299 | 100.0% |
 | smoke | 7 | 7 | 100.0% |
 | transactions | 656 | 656 | 100.0% |
 | types | 1975 | 1975 | 100.0% |
@@ -212,7 +212,7 @@ pgmem passes **26497 / 26497 records (100.0%)**.
 | dml/view_defaults.slt | 111 | 111 | 100.0% |
 | dml/view_upsert_hidden.slt | 77 | 77 | 100.0% |
 | dml/writable_cte.slt | 21 | 21 | 100.0% |
-| functions/arrays.slt | 94 | 94 | 100.0% |
+| functions/arrays.slt | 96 | 96 | 100.0% |
 | functions/call_output.slt | 31 | 31 | 100.0% |
 | functions/collation_for.slt | 40 | 40 | 100.0% |
 | functions/conditional_misc.slt | 49 | 49 | 100.0% |
@@ -222,7 +222,7 @@ pgmem passes **26497 / 26497 records (100.0%)**.
 | functions/function_writes_guards.slt | 36 | 36 | 100.0% |
 | functions/inlined_bodies.slt | 104 | 104 | 100.0% |
 | functions/inlined_calls.slt | 124 | 124 | 100.0% |
-| functions/json.slt | 89 | 89 | 100.0% |
+| functions/json.slt | 95 | 95 | 100.0% |
 | functions/jsonpath_datetime.slt | 42 | 42 | 100.0% |
 | functions/math.slt | 62 | 62 | 100.0% |
 | functions/plpgsql_into_no_row.slt | 27 | 27 | 100.0% |
@@ -292,6 +292,8 @@ pgmem passes **26497 / 26497 records (100.0%)**.
 | session/dml_privileges.slt | 53 | 53 | 100.0% |
 | session/enum_booleans.slt | 60 | 60 | 100.0% |
 | session/extension_drops.slt | 25 | 25 | 100.0% |
+| session/extension_owners.slt | 27 | 27 | 100.0% |
+| session/extension_requires.slt | 47 | 47 | 100.0% |
 | session/extension_versions.slt | 13 | 13 | 100.0% |
 | session/extensions.slt | 46 | 46 | 100.0% |
 | session/grant_options.slt | 79 | 79 | 100.0% |
