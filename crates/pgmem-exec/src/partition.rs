@@ -277,7 +277,7 @@ fn value_text(v: &Value, ty: &Type) -> String {
         return "NULL".into();
     }
     let text = pgmem_types::encode(v, ty, Format::Text).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-    crate::deparse::unlabelled_const(ty, &text)
+    crate::deparse::unlabeled_const(ty, &text)
 }
 
 fn datum_text(d: &RangeDatum, ty: &Type) -> String {

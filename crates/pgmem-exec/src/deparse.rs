@@ -120,7 +120,7 @@ pub(crate) fn expr_type(catalog: &Catalog, table: &TableDef, e: &ir::Expr) -> Sq
 }
 
 /// The constant `text` of type `ty` without a type label (`get_const_expr` with `showtype` -1).
-pub(crate) fn unlabelled_const(ty: &Type, text: &str) -> String {
+pub(crate) fn unlabeled_const(ty: &Type, text: &str) -> String {
     print::const_text(ty, -1, Some(text), -1)
 }
 
