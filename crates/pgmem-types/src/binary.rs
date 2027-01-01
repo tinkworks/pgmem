@@ -293,6 +293,15 @@ pub fn array_dims(items: &[Value]) -> Vec<usize> {
     dims
 }
 
+/// Whether an array of these items has no elements: no items, or only inner dimensions without any.
+pub fn no_elements(items: &[Value]) -> bool {
+    match items.first() {
+        None => true,
+        Some(Value::Array(inner)) => no_elements(inner),
+        Some(_) => false,
+    }
+}
+
 /// The elements of a nested array in storage (row-major) order.
 pub fn array_flatten(items: &[Value]) -> Vec<&Value> {
     let mut out = Vec::new();
@@ -305,13 +314,14 @@ pub fn array_flatten(items: &[Value]) -> Vec<&Value> {
     out
 }
 
-/// `array_send`: dimensions and lower bounds, then the elements in row-major order.
+/// `array_send`: dimensions and lower bounds, then the elements in row-major order. An array without
+/// elements has dimensions only if it has lower bounds ([`Value::BoundedArray`]).
 fn encode_array(items: &[Value], elem: &Type, lower: &[i32]) -> SqlResult<Vec<u8>> {
     let mut out = Vec::new();
     let flat = array_flatten(items);
     let has_null = flat.iter().any(|v| v.is_null());
     let elem_oid = i32::try_from(elem.oid()).map_err(|_| SqlError::internal("element oid overflow"))?;
-    if flat.is_empty() {
+    if flat.is_empty() && lower.is_empty() {
         put_i32(&mut out, 0);
         put_i32(&mut out, 0);
         put_i32(&mut out, elem_oid);
