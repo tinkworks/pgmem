@@ -1,8 +1,8 @@
 //! The commit-time re-check of unique indexes on expressions or with a predicate (#317).
 //!
 //! An INSERT waits for a concurrent inserter of the same key (`unique`, #318) and fails
-//! at the statement. This is the backstop for writers that claim no key (referential actions,
-//! deferrable constraints): storage re-checks plain-column unique indexes at COMMIT against
+//! at the statement. This is the backstop for writers that claim no key (deferrable
+//! constraints): storage re-checks plain-column unique indexes at COMMIT against
 //! the latest committed rows; it cannot evaluate expressions or predicates, so it calls this
 //! for every table a committing transaction inserted into. The later committer fails with 23505.
 

@@ -10,6 +10,7 @@ use crate::system_domains::domain_def;
 use pgmem_catalog::{ColumnDef, ConstraintKind, Identity, IndexDef, TableDef};
 use pgmem_ir as ir;
 use pgmem_types::{ErrorRef, SqlError, SqlResult, Type, code};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// A unique index to enforce, with its key expressions bound against the physical row.
@@ -46,21 +47,48 @@ pub struct RowRules {
     pub generated: Vec<Option<Expr>>,
     pub checks: Vec<(String, Expr)>,
     pub uniques: Vec<UniqueCheck>,
-    /// The other indexes with expressions or a predicate, in the order of their creation.
+    /// The other indexes with expressions or a predicate.
     pub computed: Vec<ComputedIndex>,
     pub exclusions: Vec<ExclusionCheck>,
+    /// All of these in the order of their indexes' creation, in which a row goes into them.
+    pub indexes: Vec<IndexRule>,
+}
+
+/// An index that a row goes into, by its place in the list of [`RowRules`] that has it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexRule {
+    Unique(usize),
+    Computed(usize),
+    Exclusion(usize),
 }
 
 /// An index that enforces nothing. Storing a row still computes its entry, which can fail.
 #[derive(Clone, Debug)]
 pub struct ComputedIndex {
-    /// How many of [`RowRules::uniques`] are older: a row goes into the indexes in the order of their creation.
-    pub after_uniques: usize,
     pub exprs: Vec<Expr>,
     pub predicate: Option<Expr>,
     /// The columns an UPDATE must change to get an entry here. If it changes no indexed column of the table,
     /// Postgres adds none (`heap_update`: HOT), and if only BRIN indexes have the changed ones, only to those.
-    pub entered_by: Vec<usize>,
+    pub entered_by: Arc<[usize]>,
+}
+
+/// The columns that the indexes of a table use, in keys, expressions, predicates and `INCLUDE`.
+struct IndexedColumns {
+    all: Arc<[usize]>,
+    /// Those that an index other than BRIN uses.
+    lasting: Arc<[usize]>,
+}
+
+impl IndexedColumns {
+    /// [`ComputedIndex::entered_by`] of `index`.
+    fn entering(&self, index: &IndexDef) -> Arc<[usize]> {
+        Arc::clone(if summarizing(index) { &self.all } else { &self.lasting })
+    }
+}
+
+/// Whether `index` has entries for blocks of rows, not for each row (`amsummarizing`).
+fn summarizing(index: &IndexDef) -> bool {
+    index.method == "brin"
 }
 
 #[derive(Clone, Debug)]
@@ -510,24 +538,31 @@ impl Binder<'_> {
         checks.sort_by(|(a, _), (b, _)| a.cmp(b));
         let mut uniques = Vec::new();
         let mut computed = Vec::new();
+        let mut indexes = Vec::new();
+        let excluding: Vec<&str> =
+            table.constraints.iter().filter(|c| matches!(c.kind, ConstraintKind::Exclude { .. })).map(|c| c.name.as_str()).collect();
+        let mut indexed = None;
         // An index that is not ready is not maintained, so it enforces nothing.
         for idx in table.indexes.iter().filter(|i| i.ready) {
             // An exclusion constraint computes the entries of its own index.
-            let excludes = || table.constraints.iter().any(|c| c.name == idx.name && matches!(c.kind, ConstraintKind::Exclude { .. }));
-            if !idx.unique && (idx.exprs.is_empty() && idx.predicate.is_none() || excludes()) {
+            let exclusion = excluding.iter().position(|name| *name == idx.name).map(IndexRule::Exclusion);
+            if !idx.unique && (idx.exprs.is_empty() && idx.predicate.is_none() || exclusion.is_some()) {
+                indexes.extend(exclusion);
                 continue;
             }
             let exprs = idx.exprs.iter().map(|e| Ok(crate::fold::stored(self.bind_expr(e, &row_ctx)?.0))).collect::<SqlResult<Vec<_>>>()?;
             let predicate = idx.predicate.as_ref().map(|p| self.bind_predicate(p, "WHERE", &row_ctx)).transpose()?.map(crate::fold::stored);
             if !idx.unique {
-                computed.push(ComputedIndex {
-                    after_uniques: uniques.len(),
-                    exprs,
-                    predicate,
-                    entered_by: self.entered_by(table, idx, &row_ctx)?,
-                });
+                let indexed = match &indexed {
+                    Some(found) => found,
+                    None => indexed.insert(self.indexed_columns(table, &row_ctx)?),
+                };
+                indexes.push(IndexRule::Computed(computed.len()));
+                computed.push(ComputedIndex { exprs, predicate, entered_by: indexed.entering(idx) });
                 continue;
             }
+            indexes.push(IndexRule::Unique(uniques.len()));
+            indexes.extend(exclusion);
             uniques.push(UniqueCheck {
                 name: idx.name.clone(),
                 columns: idx.columns.clone(),
@@ -560,14 +595,20 @@ impl Binder<'_> {
             let predicate = predicate.as_ref().map(|p| self.bind_predicate(p, "WHERE", &row_ctx)).transpose()?;
             exclusions.push(ExclusionCheck { name: con.name.clone(), keys, ops, predicate, columns });
         }
-        Ok(RowRules { table: Arc::clone(table), defaults, generated, checks, uniques, computed, exclusions })
+        // One without an index of its name is enforced all the same, after the others.
+        for i in 0..exclusions.len() {
+            if !indexes.iter().any(|x| matches!(x, IndexRule::Exclusion(at) if *at == i)) {
+                indexes.push(IndexRule::Exclusion(i));
+            }
+        }
+        Ok(RowRules { table: Arc::clone(table), defaults, generated, checks, uniques, computed, exclusions, indexes })
     }
 
-    /// [`ComputedIndex::entered_by`] of `index`.
-    fn entered_by(&self, table: &TableDef, index: &pgmem_catalog::IndexDef, row_ctx: &Ctx) -> SqlResult<Vec<usize>> {
-        let summarizing = |i: &pgmem_catalog::IndexDef| i.method == "brin";
-        let mut slots = std::collections::BTreeSet::new();
-        for i in table.indexes.iter().filter(|i| summarizing(index) || !summarizing(i)) {
+    /// The columns that the indexes of `table` use.
+    fn indexed_columns(&self, table: &TableDef, row_ctx: &Ctx) -> SqlResult<IndexedColumns> {
+        let (mut all, mut lasting) = (BTreeSet::new(), BTreeSet::new());
+        for i in &table.indexes {
+            let mut slots = BTreeSet::new();
             slots.extend(i.columns.iter().chain(&i.include));
             // As they are stored: folding could drop a column.
             let keys = i.exprs.iter().map(|e| Ok(self.bind_expr(e, row_ctx)?.0));
@@ -578,8 +619,12 @@ impl Binder<'_> {
                     }
                 });
             }
+            if !summarizing(i) {
+                lasting.extend(&slots);
+            }
+            all.extend(slots);
         }
-        Ok(slots.into_iter().collect())
+        Ok(IndexedColumns { all: all.into_iter().collect(), lasting: lasting.into_iter().collect() })
     }
 
     /// The default of a column without its own DEFAULT whose type is a domain: the domain's, else NULL
