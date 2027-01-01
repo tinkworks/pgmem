@@ -105,9 +105,9 @@ pub enum InsertRows {
 pub struct OnConflictPlan {
     /// The arbiter unique indexes (`None` with DO NOTHING means "any unique violation").
     pub arbiters: Option<Vec<UniqueCheck>>,
-    /// No unique index matches the columns: an error once the statement is planned
+    /// The error when no index fits the clause, raised once the statement is planned
     /// ([`InsertPlan::check_arbiter`]).
-    pub unmatched: bool,
+    pub unmatched: Option<SqlError>,
     pub update: Option<DoUpdatePlan>,
 }
 
@@ -144,15 +144,12 @@ pub struct InsertPlan {
 }
 
 impl InsertPlan {
-    /// Fails when ON CONFLICT names columns no unique index has. The planner looks for the index
-    /// (`infer_arbiter_indexes`), after it has folded the statement's constants.
+    /// Fails when ON CONFLICT names columns no unique index has, or a constraint without an index. The
+    /// planner looks for the index (`infer_arbiter_indexes`), after it has folded the statement's constants.
     pub fn check_arbiter(&self) -> SqlResult<()> {
-        match &self.on_conflict {
-            Some(oc) if oc.unmatched => Err(SqlError::new(
-                code::INVALID_COLUMN_REFERENCE,
-                "there is no unique or exclusion constraint matching the ON CONFLICT specification",
-            )),
-            _ => Ok(()),
+        match self.on_conflict.as_ref().and_then(|oc| oc.unmatched.as_ref()) {
+            Some(e) => Err(e.clone()),
+            None => Ok(()),
         }
     }
 }
@@ -845,8 +842,28 @@ pub(crate) fn undefined_constraint(name: &str, relation: &str) -> SqlError {
     SqlError::new(code::UNDEFINED_OBJECT, format!("constraint \"{name}\" for table \"{relation}\" does not exist"))
 }
 
+/// The error when no index of the table fits `target`.
+fn no_arbiter(target: &ir::ConflictTarget) -> SqlError {
+    match target {
+        ir::ConflictTarget::Constraint(_) => {
+            SqlError::new(code::WRONG_OBJECT_TYPE, "constraint in ON CONFLICT clause has no associated index")
+        }
+        ir::ConflictTarget::None | ir::ConflictTarget::Columns { .. } => SqlError::new(
+            code::INVALID_COLUMN_REFERENCE,
+            "there is no unique or exclusion constraint matching the ON CONFLICT specification",
+        ),
+    }
+}
+
+/// Whether `name` is a constraint of `table` that no index backs: a `CHECK`, foreign key or `NOT NULL`.
+fn is_constraint_without_index(table: &TableDef, name: &str) -> bool {
+    table.constraints.iter().any(|c| c.name == name && !c.is_index_backed())
+        || table.live_columns().any(|(_, c)| c.not_null && table.not_null_name(c) == name)
+}
+
 /// Finds the unique indexes matching an ON CONFLICT column list (order-insensitive), as
-/// Postgres' `infer_arbiter_indexes` does.
+/// Postgres' `infer_arbiter_indexes` does, or that of the constraint it names. None fits when the
+/// list is empty ([`no_arbiter`]).
 fn arbiters_for(
     b: &Binder,
     ins: &ir::Insert,
@@ -931,7 +948,15 @@ fn arbiters_for(
         ir::ConflictTarget::Constraint(name) => {
             // A view has no constraints: its table's are not looked at.
             let (relation, uniques) = via.map_or((&table.name, rules.uniques.as_slice()), |(vt, _)| (&vt.view.name, &[]));
-            let arbiter = uniques.iter().find(|u| &u.name == name).cloned().ok_or_else(|| undefined_constraint(name, relation))?;
+            // An index alone is no constraint. For a partition, `leaf_conflict` has found the index
+            // below that of the partitioned table's constraint.
+            let named = |u: &&UniqueCheck| u.name == *name && (table.index_constraint(name).is_some() || b.partition_root(table).is_some());
+            let Some(arbiter) = uniques.iter().find(named).cloned() else {
+                return match via {
+                    None if is_constraint_without_index(table, name) => Ok(Some(Vec::new())),
+                    _ => Err(undefined_constraint(name, relation)),
+                };
+            };
             // Naming the constraint reads its columns, as listing them does.
             for c in &arbiter.columns {
                 b.note_target_use(table.oid, i16::try_from(c + 1).unwrap_or(i16::MAX), 'r');
@@ -1271,7 +1296,7 @@ fn bind_on_conflict(
                     Some(DoUpdatePlan { assignments: assigns, filter, policies, view_filters: Vec::new() })
                 }
             };
-            let unmatched = arbiters.as_ref().is_some_and(Vec::is_empty);
+            let unmatched = arbiters.as_ref().is_some_and(Vec::is_empty).then(|| no_arbiter(&oc.target));
             Some(OnConflictPlan { arbiters, unmatched, update })
         }
     })

@@ -7,14 +7,14 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **28355 / 28355 records (100.0%)**.
+pgmem passes **28374 / 28374 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
 | catalog | 1209 | 1209 | 100.0% |
 | constraints | 826 | 826 | 100.0% |
 | ddl | 13829 | 13829 | 100.0% |
-| dml | 2021 | 2021 | 100.0% |
+| dml | 2040 | 2040 | 100.0% |
 | functions | 2077 | 2077 | 100.0% |
 | queries | 2597 | 2597 | 100.0% |
 | session | 2299 | 2299 | 100.0% |
@@ -198,10 +198,10 @@ pgmem passes **28355 / 28355 records (100.0%)**.
 | dml/merge_view_check_after_unique.slt | 41 | 41 | 100.0% |
 | dml/merge_view_constants.slt | 72 | 72 | 100.0% |
 | dml/merge_views.slt | 78 | 78 | 100.0% |
-| dml/on_conflict.slt | 46 | 46 | 100.0% |
+| dml/on_conflict.slt | 59 | 59 | 100.0% |
 | dml/orm_patterns.slt | 29 | 29 | 100.0% |
 | dml/partition_leaf_layout.slt | 25 | 25 | 100.0% |
-| dml/partition_on_conflict.slt | 15 | 15 | 100.0% |
+| dml/partition_on_conflict.slt | 21 | 21 | 100.0% |
 | dml/partition_on_conflict_move.slt | 28 | 28 | 100.0% |
 | dml/partition_only.slt | 33 | 33 | 100.0% |
 | dml/partition_row_movement.slt | 42 | 42 | 100.0% |
