@@ -509,11 +509,11 @@ pub fn eval(expr: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
 }
 
 /// `ARRAY[...]` of arrays, which become its inner dimensions (`ExecEvalArrayExpr`): all of one shape
-/// (lengths and lower bounds), or all NULL or empty, which makes the empty array.
+/// (lengths and lower bounds), or all NULL or without dimensions, which makes the empty array.
 pub(crate) fn stack_arrays(vals: Vec<Value>) -> SqlResult<Value> {
     let empty = |v: &Value| match v {
         Value::Null => true,
-        Value::Array(a) | Value::BoundedArray(_, a) => a.is_empty(),
+        Value::Array(a) => a.is_empty(),
         _ => false,
     };
     let empties = vals.iter().filter(|v| empty(v)).count();
@@ -548,18 +548,25 @@ const BOUND_AWARE: &[&str] = &[
     crate::funcs::array::ELEMENT,
     "__pgmem_collation_key",
     "array_append",
+    "array_cat",
     "array_dims",
     "array_eq",
     "array_fill",
+    "array_length",
     "array_lower",
+    "array_ndims",
     "array_position",
     "array_positions",
     "array_prepend",
     "array_remove",
     "array_replace",
+    "array_reverse",
+    "array_shuffle",
+    "array_sort",
     "array_upper",
     "greatest",
     "least",
+    "||",
     "=",
     "<>",
     "<",

@@ -77,6 +77,9 @@ fn measure(v: &Value, ty: &Type) -> SqlResult<Size> {
         Value::Array(items) if !matches!(ty, Type::Int2Vector | Type::OidVector) => {
             array_size(measure_items(items, &crate::text::element_type(v, ty))?)
         }
+        Value::BoundedArray(_, items) if crate::binary::no_elements(items) => {
+            array_size(measure_items(&[], &crate::text::element_type(v, ty))?)
+        }
         Value::BoundedArray(lb, items) => {
             let mut size = measure_items(items, &crate::text::element_type(v, ty))?;
             size.len += crate::text::array_bounds(lb, items).len() as u64;
@@ -192,10 +195,7 @@ mod tests {
                 1 => Value::Int4(7),
                 2 | 3 => Value::Text(TEXTS[usize::try_from(pick(seed, 12)).expect("small")].to_owned()),
                 4 => Value::Array(items(seed)),
-                5 => {
-                    let items = items(seed);
-                    if items.is_empty() { Value::Array(items) } else { Value::BoundedArray(vec![3], items) }
-                }
+                5 => Value::BoundedArray(vec![3], items(seed)),
                 _ => row(items(seed)),
             }
         }

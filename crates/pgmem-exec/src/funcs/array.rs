@@ -22,15 +22,25 @@ fn lower_bound(v: &Value, k: usize) -> i64 {
     }
 }
 
-/// The dimensions of an array value (`[]` when empty).
+/// The dimensions of an array value: none for `{}`, one of length 0 for an empty vector cast to an array.
 fn dims(v: &Value) -> Vec<usize> {
-    let it = items(v);
-    if it.is_empty() { Vec::new() } else { pgmem_types::binary::array_dims(it) }
+    match v {
+        Value::Array(it) if it.is_empty() => Vec::new(),
+        v => pgmem_types::binary::array_dims(items(v)),
+    }
 }
 
 /// The lower bound and the length of each dimension of an array value.
 fn bounds(v: &Value) -> Vec<(i64, i64)> {
     dims(v).into_iter().enumerate().map(|(k, n)| (lower_bound(v, k), i64::try_from(n).unwrap_or(i64::MAX))).collect()
+}
+
+/// The array of `items` that a function made from the array `v`, with the lower bounds of `v`.
+fn with_bounds_of(v: &Value, items: Vec<Value>) -> Value {
+    match v {
+        Value::BoundedArray(lower, _) => Value::BoundedArray(lower.clone(), items),
+        _ => Value::Array(items),
+    }
 }
 
 /// [`bounds`] of an `int2vector` or `oidvector`, whose value doesn't say that it counts from 0. Unlike an
@@ -589,18 +599,19 @@ fn array_append(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     one_dimensional(&a[0])?;
     let mut v = items(&a[0]).to_vec();
     v.push(a[1].clone().into_element());
-    Ok(Value::Array(v))
+    Ok(with_bounds_of(&a[0], v))
 }
 
 fn array_prepend(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     one_dimensional(&a[1])?;
     let mut v = vec![a[0].clone().into_element()];
     v.extend_from_slice(items(&a[1]));
-    Ok(Value::Array(v))
+    Ok(with_bounds_of(&a[1], v))
 }
 
 /// `array_cat` / `||`: arrays of equal rank join along the first dimension; an array of one
-/// rank less becomes a new element of the other. Inner dimensions must match.
+/// rank less becomes a new element of the other, whose lower bounds the result has. Inner dimensions
+/// must match, lower bounds too.
 fn array_cat(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     let (x, y) = (&a[0], &a[1]);
     match (x, y) {
@@ -608,7 +619,7 @@ fn array_cat(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
         (Value::Null, other) | (other, Value::Null) => return Ok(other.clone()),
         _ => {}
     }
-    let (dx, dy) = (dims(x), dims(y));
+    let (dx, dy) = (bounds(x), bounds(y));
     if dx.is_empty() {
         return Ok(y.clone());
     }
@@ -619,23 +630,23 @@ fn array_cat(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
         if dx[1..] != dy[1..] {
             return Err(incompatible().with_detail("Arrays with differing element dimensions are not compatible for concatenation."));
         }
-        return Ok(Value::Array([items(x), items(y)].concat()));
+        return Ok(with_bounds_of(x, [items(x), items(y)].concat()));
     }
     if dx.len() == dy.len() + 1 {
         if dx[1..] != dy[..] {
             return Err(incompatible().with_detail("Arrays with differing dimensions are not compatible for concatenation."));
         }
         let mut v = items(x).to_vec();
-        v.push(y.clone());
-        return Ok(Value::Array(v));
+        v.push(Value::Array(items(y).to_vec()));
+        return Ok(with_bounds_of(x, v));
     }
     if dy.len() == dx.len() + 1 {
         if dy[1..] != dx[..] {
             return Err(incompatible().with_detail("Arrays with differing dimensions are not compatible for concatenation."));
         }
-        let mut v = vec![x.clone()];
+        let mut v = vec![Value::Array(items(x).to_vec())];
         v.extend_from_slice(items(y));
-        return Ok(Value::Array(v));
+        return Ok(with_bounds_of(y, v));
     }
     Err(incompatible().with_detail(format!("Arrays of {} and {} dimensions are not compatible for concatenation.", dx.len(), dy.len())))
 }
@@ -693,7 +704,7 @@ fn shuffled(mut v: Vec<Value>) -> SqlResult<Vec<Value>> {
 }
 
 fn array_shuffle(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    Ok(Value::Array(shuffled(items(&a[0]).to_vec())?))
+    Ok(with_bounds_of(&a[0], shuffled(items(&a[0]).to_vec())?))
 }
 
 fn array_sample(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
@@ -711,23 +722,25 @@ fn array_sample(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
 fn array_reverse(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     let mut v = items(&a[0]).to_vec();
     v.reverse();
-    Ok(Value::Array(v))
+    Ok(with_bounds_of(&a[0], v))
 }
 
 /// `array_sort(a [, descending [, nulls_first]])` (Postgres 18), on the first dimension.
 fn array_sort(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    sort_items(items(&a[0]).iter().map(|v| (v.clone(), v.clone())).collect(), &a[1..])
+    let sorted = sort_items(items(&a[0]).iter().map(|v| (v.clone(), v.clone())).collect(), &a[1..])?;
+    Ok(with_bounds_of(&a[0], sorted))
 }
 
 /// `array_sort` in the order of the collation in the first two arguments.
 pub(crate) fn array_sort_collated(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     let Some(([oid, padded, array], flags)) = a.split_first_chunk() else { return Ok(Value::Null) };
     let Some(order) = Linguistic::from_args(&[oid.clone(), padded.clone()]) else { return Ok(Value::Null) };
-    sort_items(items(array).iter().map(|v| (v.clone(), order.key(v))).collect(), flags)
+    let sorted = sort_items(items(array).iter().map(|v| (v.clone(), order.key(v))).collect(), flags)?;
+    Ok(with_bounds_of(array, sorted))
 }
 
 /// Sorts elements paired with their keys; `flags` are `descending` and `nulls_first`.
-fn sort_items(mut v: Vec<(Value, Value)>, flags: &[Value]) -> SqlResult<Value> {
+fn sort_items(mut v: Vec<(Value, Value)>, flags: &[Value]) -> SqlResult<Vec<Value>> {
     let desc = flags.first().and_then(Value::as_bool) == Some(true);
     let nulls_first = flags.get(1).and_then(Value::as_bool).unwrap_or(desc);
     let mut err = None;
@@ -758,7 +771,7 @@ fn sort_items(mut v: Vec<(Value, Value)>, flags: &[Value]) -> SqlResult<Value> {
     if let Some(e) = err {
         return Err(e);
     }
-    Ok(Value::Array(v.into_iter().map(|(v, _)| v).collect()))
+    Ok(v.into_iter().map(|(v, _)| v).collect())
 }
 
 fn same(x: &Value, y: &Value) -> bool {
@@ -770,8 +783,8 @@ fn same(x: &Value, y: &Value) -> bool {
 }
 
 fn array_remove(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    if a[0].is_null() {
-        return Ok(Value::Null);
+    if a[0].is_null() || items(&a[0]).is_empty() {
+        return Ok(a[0].clone());
     }
     if is_multi(&a[0]) {
         return Err(SqlError::feature_not_supported("removing elements from multidimensional arrays is not supported"));
@@ -798,10 +811,7 @@ fn array_replace(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
             .collect()
     }
     let replaced = replace(items(&a[0]), &a[1], &a[2].clone().into_element());
-    Ok(match &a[0] {
-        Value::BoundedArray(lower, _) => Value::array_with_bounds(lower.clone(), replaced),
-        _ => Value::Array(replaced),
-    })
+    Ok(with_bounds_of(&a[0], replaced))
 }
 
 fn searching_multi(v: &Value) -> SqlResult<()> {

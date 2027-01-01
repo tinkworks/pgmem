@@ -500,3 +500,28 @@ NULL | NULL | NULL
 
 statement error 0A000 searching for elements in multidimensional arrays is not supported
 SELECT array_position('{{1,2}}'::int[], 1, NULL)
+
+# The result has the lower bounds of its operand; of two arrays, those of the first or of the one with more dimensions (#831).
+query
+SELECT '[0:1]={1,2}'::int[] || 3, 0 || '[0:1]={1,2}'::int[], array_append('[5:5]={1}'::int[], NULL), array_prepend(0, '[5:5]={1}'::int[])
+----
+?column?:_int4 | ?column?:_int4 | array_append:_int4 | array_prepend:_int4
+[0:2]={1,2,3} | [0:2]={0,1,2} | [5:6]={1,NULL} | [5:6]={0,1}
+
+query
+SELECT '[0:1]={1,2}'::int[] || '[5:5]={3}', '[2:2][1:2]={{1,2}}'::int[] || '{3,4}', '{3,4}'::int[] || '[2:2][1:2]={{1,2}}', '{}'::int[] || '[5:5]={3}', array_cat('[0:1]={1,2}'::int[], '{7}')
+----
+?column?:_int4 | ?column?:_int4 | ?column?:_int4 | ?column?:_int4 | array_cat:_int4
+[0:2]={1,2,3} | [2:3][1:2]={{1,2},{3,4}} | [2:3][1:2]={{3,4},{1,2}} | [5:5]={3} | [0:2]={1,2,7}
+
+query
+SELECT array_reverse('[2:3][4:4]={{1},{2}}'::int[]), array_sort('[0:2]={2,1,3}'::int[]), array_sort('[0:1]={b,a}'::text[] COLLATE "C"), array_dims(array_shuffle('[0:2]={2,1,3}'::int[]))
+----
+array_reverse:_int4 | array_sort:_int4 | array_sort:_text | array_dims:text
+[2:3][4:4]={{2},{1}} | [0:2]={1,2,3} | [0:1]={a,b} | [0:2]
+
+statement error 2202E cannot concatenate incompatible arrays
+SELECT '{{1,2}}'::int[] || '[0:1]={3,4}'::int[]
+
+statement error 2202E cannot concatenate incompatible arrays
+SELECT '{{1,2}}'::int[] || '[1:1][0:1]={{3,4}}'::int[]
