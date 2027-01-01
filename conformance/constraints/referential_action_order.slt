@@ -1,0 +1,134 @@
+# Referential actions run parent row by parent row, each across the foreign keys that reference it (#903).
+
+# The row that is left keeps its unique key only because the other is deleted first
+statement ok
+CREATE TABLE p (id int PRIMARY KEY); CREATE TABLE t (a int REFERENCES p ON DELETE SET NULL, b int REFERENCES p ON DELETE CASCADE, k int); CREATE UNIQUE INDEX ON t (k) WHERE a IS NULL; INSERT INTO p VALUES (1), (2); INSERT INTO t VALUES (NULL, 1, 1), (2, NULL, 1)
+
+statement ok
+DELETE FROM p
+
+query
+SELECT * FROM t
+----
+a:int4 | b:int4 | k:int4
+NULL | NULL | 1
+
+# NO ACTION and RESTRICT look for rows when the turn of their parent row comes
+statement ok
+CREATE TABLE na (a int REFERENCES p, b int REFERENCES p ON DELETE CASCADE); INSERT INTO p VALUES (1), (2); INSERT INTO na VALUES (2, 1)
+
+statement ok
+DELETE FROM p
+
+statement ok
+INSERT INTO p VALUES (1), (2); INSERT INTO na VALUES (1, 2)
+
+statement error 23503 update or delete on table "p" violates foreign key constraint "na_a_fkey" on table "na"
+DELETE FROM p
+
+statement ok
+DROP TABLE na; DELETE FROM p; CREATE TABLE re (a int REFERENCES p ON DELETE RESTRICT, b int REFERENCES p ON DELETE CASCADE); INSERT INTO p VALUES (1), (2); INSERT INTO re VALUES (2, 1)
+
+statement ok
+DELETE FROM p
+
+statement ok
+INSERT INTO p VALUES (1), (2); INSERT INTO re VALUES (1, 2)
+
+statement error 23001 update or delete on table "p" violates RESTRICT setting of foreign key constraint "re_a_fkey" on table "re"
+DELETE FROM p
+
+# A key that another row takes over in the same UPDATE
+statement ok
+CREATE TABLE q (id int PRIMARY KEY); CREATE TABLE u (n int, a int REFERENCES q ON UPDATE CASCADE, b int REFERENCES q ON UPDATE SET NULL); INSERT INTO q VALUES (3), (2), (1); INSERT INTO u VALUES (1, 1, 2), (2, 2, 3), (3, 3, 1)
+
+statement ok
+UPDATE q SET id = id + 1
+
+query
+SELECT * FROM u ORDER BY n
+----
+n:int4 | a:int4 | b:int4
+1 | 2 | NULL
+2 | 3 | NULL
+3 | 4 | NULL
+
+statement ok
+CREATE TABLE qn (id int PRIMARY KEY); CREATE TABLE un (a int REFERENCES qn); INSERT INTO qn VALUES (3), (2), (1); INSERT INTO un VALUES (2)
+
+statement ok
+UPDATE qn SET id = id + 1
+
+statement error 23503 update or delete on table "qn" violates foreign key constraint "un_a_fkey" on table "un"
+UPDATE qn SET id = id + 1
+
+statement ok
+CREATE TABLE qr (id int PRIMARY KEY); CREATE TABLE ur (a int REFERENCES qr ON UPDATE RESTRICT); INSERT INTO qr VALUES (3), (2), (1); INSERT INTO ur VALUES (2)
+
+statement error 23001 update or delete on table "qr" violates RESTRICT setting of foreign key constraint "ur_a_fkey" on table "ur"
+UPDATE qr SET id = id + 1
+
+# An equal key that is written differently is passed on
+statement ok
+CREATE TABLE num (id numeric PRIMARY KEY); CREATE TABLE numr (a numeric REFERENCES num ON UPDATE CASCADE); INSERT INTO num VALUES (1); INSERT INTO numr VALUES (1); UPDATE num SET id = 1.0
+
+query
+SELECT * FROM numr
+----
+a:numeric
+1.0
+
+# SET DEFAULT to a key whose turn comes later, or was before
+statement ok
+CREATE TABLE d (id int PRIMARY KEY); CREATE TABLE dr (n int, a int DEFAULT 3 REFERENCES d ON DELETE SET DEFAULT, b int REFERENCES d ON DELETE CASCADE); INSERT INTO d VALUES (1), (2), (3); INSERT INTO dr VALUES (1, 1, 2), (2, 2, 3)
+
+statement error 23503 update or delete on table "d" violates foreign key constraint "dr_a_fkey" on table "dr"
+DELETE FROM d
+
+query
+SELECT * FROM dr
+----
+n:int4 | a:int4 | b:int4
+1 | 1 | 2
+2 | 2 | 3
+
+# The triggers of the referencing table: BEFORE STATEMENT once for each kind of action, before its first row;
+# AFTER STATEMENT after the last
+statement ok
+CREATE TABLE g (id int PRIMARY KEY); CREATE TABLE h (n int, a int REFERENCES g ON DELETE SET NULL, b int REFERENCES g ON DELETE CASCADE); CREATE TABLE log (i serial, m text); INSERT INTO g VALUES (1), (2), (3); INSERT INTO h VALUES (1, 1, 2), (2, 2, 3), (3, 3, 1), (4, 1, NULL)
+
+statement ok
+CREATE FUNCTION note() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log (m) VALUES (concat_ws(' ', TG_WHEN, TG_LEVEL, TG_OP, CASE WHEN TG_LEVEL = 'ROW' THEN OLD::text END)); RETURN CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END; END $$
+
+statement ok
+CREATE TRIGGER bs BEFORE UPDATE OR DELETE ON h FOR EACH STATEMENT EXECUTE FUNCTION note(); CREATE TRIGGER br BEFORE UPDATE OR DELETE ON h FOR EACH ROW EXECUTE FUNCTION note(); CREATE TRIGGER ar AFTER UPDATE OR DELETE ON h FOR EACH ROW EXECUTE FUNCTION note(); CREATE TRIGGER ast AFTER UPDATE OR DELETE ON h FOR EACH STATEMENT EXECUTE FUNCTION note()
+
+statement ok
+DELETE FROM g
+
+query
+SELECT m FROM log ORDER BY i
+----
+m:text
+BEFORE STATEMENT UPDATE
+BEFORE ROW UPDATE (1,1,2)
+BEFORE ROW UPDATE (4,1,)
+BEFORE STATEMENT DELETE
+BEFORE ROW DELETE (3,3,1)
+BEFORE ROW UPDATE (2,2,3)
+BEFORE ROW DELETE (1,,2)
+BEFORE ROW DELETE (2,,3)
+AFTER ROW UPDATE (1,1,2)
+AFTER ROW UPDATE (4,1,)
+AFTER ROW DELETE (3,3,1)
+AFTER ROW UPDATE (2,2,3)
+AFTER ROW DELETE (1,,2)
+AFTER STATEMENT UPDATE
+AFTER ROW DELETE (2,,3)
+AFTER STATEMENT DELETE
+
+query
+SELECT * FROM h
+----
+n:int4 | a:int4 | b:int4
+4 | NULL | NULL

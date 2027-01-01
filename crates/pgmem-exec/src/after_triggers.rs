@@ -90,6 +90,8 @@ pub struct AfterQueue {
     /// The tables whose BEFORE STATEMENT triggers fired: they do once, whatever parts of the
     /// statement change the table.
     before_done: Vec<(Oid, Event)>,
+    /// The tables with AFTER STATEMENT triggers in `events`.
+    after_queued: Vec<(Oid, Event)>,
     /// While the leaves of a partitioned table or inheritance parent are changed: the table the
     /// statement names, whose transition tables get their rows.
     root: Option<Arc<TableDef>>,
@@ -157,16 +159,21 @@ pub(crate) fn queue_statement(state: &StatementState, triggers: TriggerList, tab
     let queue = after.get_or_insert_default();
     // A foreign key action on the table comes later, though it is queued already.
     let mut last = true;
-    for e in &mut queue.events {
-        if matches!(e.change, Change::Statement) && e.table.oid == table.oid && e.event == event && !e.triggers.is_empty() {
-            if e.depth > by.depth {
-                last = false;
-            } else {
-                e.triggers = Rc::default();
-            }
+    let queued = queue.after_queued.contains(&(table.oid, event));
+    // There is one at most, and near the end: an action comes here for each row it is for.
+    let prior =
+        |e: &&mut Queued| matches!(e.change, Change::Statement) && e.table.oid == table.oid && e.event == event && !e.triggers.is_empty();
+    if queued && let Some(e) = queue.events.iter_mut().rev().find(prior) {
+        if e.depth > by.depth {
+            last = false;
+        } else {
+            e.triggers = Rc::default();
         }
     }
     if last && !triggers.is_empty() {
+        if !queued {
+            queue.after_queued.push((table.oid, event));
+        }
         let (depth, role) = (by.depth, by.role.clone());
         queue.events.push(Queued {
             triggers: Rc::new(triggers),
