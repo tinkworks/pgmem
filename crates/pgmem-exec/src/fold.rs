@@ -484,6 +484,7 @@ fn unread_aggregate() -> AggCall {
         kind: AggKind::Count,
         args: Vec::new(),
         distinct: false,
+        padded: Vec::new(),
         filter: None,
         order_by: Vec::new(),
         arg_ty: Type::Int8,
@@ -869,7 +870,7 @@ impl<'a, 'c> Folder<'a, 'c> {
                 Rel::ProjectSet { input: self.boxed(input, below)?, width, srfs }
             }
             Rel::Barrier { input } => Rel::Barrier { input: self.boxed(input, live)? },
-            Rel::Aggregate { input, mut group, aggs, sets } => {
+            Rel::Aggregate { input, mut group, padded, aggs, sets } => {
                 let constants = self.constants(&input, None);
                 self.fold_over(&mut group, &constants)?;
                 let aggs = aggs.into_iter().enumerate();
@@ -884,7 +885,7 @@ impl<'a, 'c> Folder<'a, 'c> {
                     .collect::<SqlResult<Vec<_>>>()?;
                 let parts = aggs.iter().flat_map(AggCall::exprs);
                 let below = columns_of(group.iter().chain(parts));
-                Rel::Aggregate { input: self.boxed(input, below)?, group, aggs, sets }
+                Rel::Aggregate { input: self.boxed(input, below)?, group, padded, aggs, sets }
             }
             Rel::Window { input, width, calls } => {
                 let constants = self.constants(&input, None);
@@ -914,14 +915,14 @@ impl<'a, 'c> Folder<'a, 'c> {
                 let limit = limit.map(|e| self.whole(e)).transpose()?;
                 Rel::Limit { input, limit, offset, ties }
             }
-            Rel::Distinct { input, on } => {
+            Rel::Distinct { input, on, padded } => {
                 // DISTINCT ON reads only its own columns.
                 let below = on.as_ref().and_then(|on| union(live, columns_of(on)));
-                Rel::Distinct { input: self.boxed(input, below)?, on }
+                Rel::Distinct { input: self.boxed(input, below)?, on, padded }
             }
-            Rel::SetOp { op, all, left, right } => {
+            Rel::SetOp { op, all, left, right, padded } => {
                 let left = self.boxed(left, None)?;
-                Rel::SetOp { op, all, left, right: self.boxed(right, None)? }
+                Rel::SetOp { op, all, left, right: self.boxed(right, None)?, padded }
             }
             Rel::LockRows { input, targets, limit, offset, visible } => {
                 let input = self.boxed(input, None)?;

@@ -726,6 +726,13 @@ fn sleep_for(secs: f64, ctx: &EvalCtx) -> SqlResult<Value> {
     Ok(Value::Text(String::new()))
 }
 
+/// NULLIF of two `character(n)` values, or arrays of them: equal whatever their trailing spaces.
+pub(crate) fn nullif_padded(args: &[Value], _: &EvalCtx) -> SqlResult<Value> {
+    let [a, b] = args else { return Ok(Value::Null) };
+    let key = |v: &Value| v.group_key().without_padding();
+    Ok(if key(a) == key(b) { Value::Null } else { a.clone() })
+}
+
 /// GREATEST in the order of the collation in the first two arguments, ignoring NULLs.
 pub(crate) fn greatest_collated(args: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     best_collated(args, std::cmp::Ordering::Greater)

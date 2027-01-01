@@ -781,7 +781,7 @@ fn scan_index_keys(
         if !u.nulls_not_distinct && vals.iter().any(Value::is_null) {
             continue;
         }
-        let key: Vec<GroupKey> = vals.iter().map(Value::group_key).collect();
+        let key = pgmem_types::row_key(&vals, &u.padded);
         if enforce_unique && !seen.insert(key) && duplicate.is_none() {
             let cols: Vec<String> =
                 if u.exprs.is_empty() { u.columns.iter().map(|c| def.columns[*c].name.clone()).collect() } else { u.labels.clone() };

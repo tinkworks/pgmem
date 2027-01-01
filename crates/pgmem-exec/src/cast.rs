@@ -270,11 +270,9 @@ fn float_to_int(f: f64, to: &Type) -> SqlResult<Value> {
     make_int(r as i64, to)
 }
 
-/// Whether values of type `t` compare without their trailing spaces: `character` or an array of it,
-/// also through a domain.
+/// [`Type::is_padded`].
 pub fn is_padded(t: &Type) -> bool {
-    let t = t.base();
-    t == Type::Bpchar || t.element().is_some_and(|e| e.base() == Type::Bpchar)
+    t.is_padded()
 }
 
 /// Strips a bpchar value's padding (Postgres' `rtrim1`, used by bpchar → text); in an array, each element's.
@@ -287,6 +285,9 @@ pub fn bpchar_trim(v: Value) -> Value {
         other => other,
     }
 }
+
+/// The name of [`bpchar_trim_fn`] where it makes a value to compare, not one of type `text`.
+pub(crate) const UNPADDED: &str = "__pgmem_unpadded";
 
 pub fn bpchar_trim_fn(a: &[Value], _: &crate::eval::EvalCtx) -> SqlResult<Value> {
     Ok(bpchar_trim(a[0].clone()))

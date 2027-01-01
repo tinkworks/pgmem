@@ -17,7 +17,7 @@ use crate::session::SessionEnv;
 use pgmem_catalog::{ConstraintKind, FkAction, Oid, TableDef};
 use pgmem_storage::locks::RowLockMode;
 use pgmem_storage::{Isolation, LockWait, RowId, Txn};
-use pgmem_types::{GroupKey, SqlError, SqlResult, Value, code, text};
+use pgmem_types::{GroupKey, SqlError, SqlResult, Value, code, row_key, text};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -285,7 +285,7 @@ fn unique_key(u: &UniqueCheck, row: &Row, ctx: &EvalCtx) -> SqlResult<Option<Vec
     if !u.nulls_not_distinct && vals.iter().any(Value::is_null) {
         return Ok(None);
     }
-    Ok(Some(vals.iter().map(Value::group_key).collect()))
+    Ok(Some(row_key(&vals, &u.padded)))
 }
 
 fn unique_violation(table: &TableDef, u: &UniqueCheck, row: &Row, ctx: &EvalCtx) -> SqlError {
@@ -1099,11 +1099,16 @@ impl<'a> Action<'a> {
     }
 }
 
-/// Whether a stored row of `table` has `key` in `columns`.
+/// Whether a stored row of `table` has `key` in `columns`. The padding of a `char(n)` does not count.
 fn holds_key(txn: &Txn, table: &TableDef, columns: &[usize], key: &[Value]) -> bool {
+    let unpadded = |key: Vec<Value>| -> Vec<Value> {
+        let part = |(c, v): (&usize, Value)| if table.columns[*c].ty.is_padded() { crate::cast::bpchar_trim(v) } else { v };
+        columns.iter().zip(key).map(part).collect()
+    };
+    let wanted = unpadded(key.to_vec());
     txn.lookup_current(table, columns, key).into_iter().any(|(_, mut r)| {
         pad(&mut r, table);
-        key_equal(key, &key_values(&r, columns))
+        key_equal(&wanted, &unpadded(key_values(&r, columns)))
     })
 }
 
