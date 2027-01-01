@@ -104,7 +104,7 @@ fn plain_aggregates(aggs: &[AggCall], scans: &Scans) -> bool {
             && (quals.is_empty() || aggs.iter().any(first) || table.indexes.iter().any(|i| i.include.iter().any(included)))
     });
     // Rows that a condition makes equal are in order without a sort, and so are those of a constant.
-    let in_order = aggs.iter().all(first) && (scans.quals.equates() || (scans.planned > 0 && aggs.iter().all(of_constant)));
+    let in_order = aggs.iter().all(first) && (scans.quals.equates() || aggs.iter().all(of_constant));
     !index_only && !in_order && aggs.iter().all(|a| !a.distinct && a.order_by.is_empty() && a.levels_up == 0)
 }
 

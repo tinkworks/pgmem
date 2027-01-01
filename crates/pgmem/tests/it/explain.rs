@@ -143,6 +143,8 @@ fn plans_that_depend_on_costs_are_not_shown() {
         "SELECT min(1 + 2), max('a'::text) FROM pt WHERE id < 5",
         "SELECT bool_and(true), bool_or(false) FROM pt",
         "SELECT max(pi()) FROM pt",
+        "SELECT max(100) FROM pt WHERE id > 100",
+        "SELECT max(100) FROM pt WHERE false",
         "SELECT count(DISTINCT v) FROM pt",
         "SELECT string_agg(v, ',' ORDER BY v) FROM pt",
         "SELECT count(*) FROM pt HAVING count(*) > 1",
@@ -200,19 +202,21 @@ fn aggregates_of_bound_parameters_are_not_shown() {
 }
 
 /// PostgreSQL reads every row for a `max` of a constant when another aggregate needs them, with a
-/// FILTER, for a value that is not immutable, and when no partition is left.
+/// FILTER, and for a value that is not immutable, also when no partition is left.
 #[test]
 fn aggregates_of_constants_over_every_row() {
     let (_db, mut c) = setup();
     c.batch_execute(TABLES).expect("CREATE");
     let scan = "Aggregate\n  ->  Seq Scan on pt1 pt\n        Filter: (id < 5)";
+    let empty = "Aggregate\n  ->  Result\n        One-Time Filter: false";
     for (query, expected) in [
         ("SELECT max(100), max(v) FROM pt WHERE id < 5", scan),
         ("SELECT max(100), count(*) FROM pt WHERE id < 5", scan),
         ("SELECT max(100) FILTER (WHERE v > 'a') FROM pt WHERE id < 5", scan),
         ("SELECT max(now()) FROM pt WHERE id < 5", scan),
         ("SELECT max(random()) FROM pt WHERE id < 5", scan),
-        ("SELECT max(100) FROM pt WHERE id > 100", "Aggregate\n  ->  Result\n        One-Time Filter: false"),
+        ("SELECT max(100), max(v) FROM pt WHERE id > 100", empty),
+        ("SELECT max(now()) FROM pt WHERE id > 100", empty),
     ] {
         assert_eq!(plan(&mut c, &format!("EXPLAIN (COSTS OFF) {query}")), expected, "{query}");
     }
