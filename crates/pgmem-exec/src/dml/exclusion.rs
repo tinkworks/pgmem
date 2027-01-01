@@ -177,27 +177,34 @@ impl<'a> Exclusions<'a> {
         Exclusions { rules, each: rules.exclusions.iter().map(checked).collect(), placed: false }
     }
 
-    /// Claims `row`, which replaces `old` for an update, and checks it in the constraints that
-    /// are not deferrable; `replaced` are the rows the statement has replaced or deleted.
-    pub fn add(&mut self, old: Option<&Row>, row: &Row, replaced: &HashSet<RowId>, ctx: &EvalCtx) -> SqlResult<()> {
-        let placed = std::mem::take(&mut self.placed);
-        for c in self.each.iter_mut().filter(|c| c.deferrable || !placed) {
-            let x = c.current.x;
-            let Some(k) = keys(x, row, ctx)? else { continue };
-            let old = old.map(|old| keys(x, old, ctx)).transpose()?.flatten();
-            // A key the row keeps was checked when it was written.
-            let kept = old.is_some_and(|old| old.iter().map(Value::group_key).eq(k.iter().map(Value::group_key)));
-            if !kept {
-                let id = ctx.txn.claim_excluded(&c.current.con, k.clone());
-                let n = c.added.len();
-                if !c.deferrable
-                    && let Some((_, other)) = c.conflict(&k, Some(id), n, replaced, ctx)?
-                {
-                    return Err(violation(self.rules, x, &k, &other));
-                }
-            }
-            c.added.push((k, kept));
+    /// Whether [`Exclusions::claim`] claimed the next row; the one after it is not.
+    pub fn take_placed(&mut self) -> bool {
+        std::mem::take(&mut self.placed)
+    }
+
+    /// Claims `row`, which replaces `old` for an update, in constraint `i` of the rules, and checks
+    /// it there unless the constraint is deferrable; `placed` is what [`Exclusions::take_placed`] said
+    /// of the row, `replaced` are the rows the statement has replaced or deleted.
+    pub fn add(&mut self, i: usize, placed: bool, old: Option<&Row>, row: &Row, replaced: &HashSet<RowId>, ctx: &EvalCtx) -> SqlResult<()> {
+        let c = &mut self.each[i];
+        if placed && !c.deferrable {
+            return Ok(());
         }
+        let x = c.current.x;
+        let Some(k) = keys(x, row, ctx)? else { return Ok(()) };
+        let old = old.map(|old| keys(x, old, ctx)).transpose()?.flatten();
+        // A key the row keeps was checked when it was written.
+        let kept = old.is_some_and(|old| old.iter().map(Value::group_key).eq(k.iter().map(Value::group_key)));
+        if !kept {
+            let id = ctx.txn.claim_excluded(&c.current.con, k.clone());
+            let n = c.added.len();
+            if !c.deferrable
+                && let Some((_, other)) = c.conflict(&k, Some(id), n, replaced, ctx)?
+            {
+                return Err(violation(self.rules, x, &k, &other));
+            }
+        }
+        c.added.push((k, kept));
         Ok(())
     }
 

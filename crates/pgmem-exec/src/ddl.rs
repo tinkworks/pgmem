@@ -631,9 +631,7 @@ fn rename_index(name: &ir::ObjectName, new_name: &str, if_exists: bool, txn: &mu
     for i in def.indexes.iter_mut().filter(|i| i.name == old) {
         new_name.clone_into(&mut i.name);
     }
-    for c in def.constraints.iter_mut().filter(|c| {
-        c.name == old && matches!(c.kind, pgmem_catalog::ConstraintKind::PrimaryKey { .. } | pgmem_catalog::ConstraintKind::Unique { .. })
-    }) {
+    for c in def.constraints.iter_mut().filter(|c| c.name == old && c.is_index_backed()) {
         new_name.clone_into(&mut c.name);
     }
     txn.catalog_mut().replace_table(&table, def);
