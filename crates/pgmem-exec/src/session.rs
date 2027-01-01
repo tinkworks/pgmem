@@ -318,6 +318,8 @@ pub struct Session {
     /// The statement about to run plans a generic plan (`choose_plan`): it locks every
     /// partition its parameters could reach.
     generic_plan: bool,
+    /// Set while EXPLAIN ANALYZE runs its statement.
+    analyzing: Option<objects::Analyzing>,
     cursors: BTreeMap<String, crate::portal::Cursor>,
     /// Open extended-protocol portals (listed in `pg_cursors` like SQL cursors).
     protocol_portals: BTreeMap<String, crate::portal::CursorInfo>,
@@ -455,6 +457,7 @@ impl Session {
             temp_schema: Some(format!("pg_temp_{backend_pid}")),
             prepared: BTreeMap::new(),
             generic_plan: false,
+            analyzing: None,
             cursors: BTreeMap::new(),
             protocol_portals: BTreeMap::new(),
             listening: objects::Channels::new(),
@@ -1222,6 +1225,9 @@ impl Session {
         crate::roles::check_statement(stmt, &catalog, &env, param_types)?;
         // Waiting for a lock a concurrent DDL holds restarts the statement on what it committed.
         crate::ddl_claims::lock_before(stmt, &catalog, txn, &env)?;
+        if let Some(analyzing) = &mut self.analyzing {
+            analyzing.plan(&catalog, (txn, &env), stmt, param_types, params);
+        }
         let result = crate::detail_privileges::as_viewer(&catalog, &env, stmt, || {
             crate::statement::exec_statement(stmt, &binder, &ctx, txn, params, &env, state)
         });

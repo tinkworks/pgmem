@@ -9,7 +9,7 @@ use crate::explain::{Plan, Show};
 use crate::plan::OutCol;
 use crate::portal::{Cursor, CursorInfo, PreparedStatement};
 use crate::triggers::{Deferred, DeferredEvent};
-use pgmem_catalog::{ConstraintKind, Oid};
+use pgmem_catalog::{Catalog, ConstraintKind, Oid};
 use pgmem_ir::{self as ir, Statement};
 use pgmem_storage::Txn;
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
@@ -928,16 +928,26 @@ impl Session {
     /// EXPLAIN: the statement is analyzed (and run, with ANALYZE) and its plan shown, where
     /// it is known (`explain`).
     pub(super) fn explain(&mut self, e: &ir::Explain, param_types: &[Type], params: &[Value]) -> SqlResult<QueryResult> {
-        let mut plan = None;
-        let rows = if e.analyze {
-            let r = self.run_in_txn(&e.statement, param_types, params)?;
-            Some(r.rows.len())
+        if e.timing == Some(true) && !e.analyze {
+            return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, "EXPLAIN option TIMING requires ANALYZE"));
+        }
+        let plan = if e.analyze {
+            let (prepared, types) = match &e.statement {
+                Statement::Execute { .. } => (true, None),
+                // (Its errors are the statement's to report.)
+                stmt => (false, self.describe_lenient(&self.next_catalog().0, stmt, param_types).ok().map(|d| d.param_types)),
+            };
+            self.analyzing = Some(Analyzing { prepared, types, plan: None });
+            let result = self.run_in_txn(&e.statement, param_types, params);
+            let plan = self.analyzing.take().and_then(|a| a.plan);
+            let rows = result?.rows.len();
+            Some(plan.filter(|_| !e.verbose).and_then(|p| p.returned(rows)).unwrap_or_else(|| Plan::unknown_with(rows)))
         } else {
             // Even without ANALYZE, EXPLAIN starts an executor and takes the first snapshot.
             if let Some(txn) = self.txn.as_mut() {
                 txn.begin_statement()?;
             }
-            plan = match &e.statement {
+            let plan = match &e.statement {
                 Statement::Execute { name, args } => {
                     let (p, values) = self.prepared_with(name, args)?;
                     // Only the plan is made: what runs next is not a generic plan because of it.
@@ -952,12 +962,14 @@ impl Session {
                     self.plan_of(stmt, &types, params, false)?
                 }
             };
-            None
+            plan.filter(|_| !e.verbose)
         };
-        let plan = plan.filter(|_| !e.verbose).unwrap_or_else(Plan::unknown);
+        let plan = plan.unwrap_or_else(Plan::unknown);
         let ty = if e.format == ir::ExplainFormat::Json { Type::Json } else { Type::Text };
         let value = |s: String| if ty == Type::Json { Value::Json(s) } else { Value::Text(s) };
-        let lines = plan.render(e.format, Show { costs: e.costs, rows });
+        let show =
+            Show { costs: e.costs, timing: e.timing.unwrap_or(e.analyze), summary: e.summary.unwrap_or(e.analyze), analyze: e.analyze };
+        let lines = plan.render(e.format, show);
         Ok(QueryResult {
             columns: vec![OutCol::new("QUERY PLAN", ty.clone())],
             returns_rows: true,
@@ -986,27 +998,8 @@ impl Session {
     /// The plan of a statement run with `values`; `prepared`: it may be a generic plan.
     fn plan_of(&self, stmt: &Statement, types: &[Type], values: &[Value], prepared: bool) -> SqlResult<Option<Plan>> {
         let _ctx = pgmem_types::context::enter(self.format_context());
-        let env = self.env();
-        let is = |setting: &str, value: &str| env.setting(setting).is_some_and(|v| v.eq_ignore_ascii_case(value));
         let Some(txn) = self.txn.as_ref() else { return Ok(None) };
-        let (catalog, _) = self.next_catalog();
-        let state = StatementState::default();
-        let run = |e: &ir::Expr| {
-            let binder = Binder::new(&catalog, types);
-            let (bound, ty) = binder.bind_expr(e, &Ctx::new(&Level::new(Scope::default())))?;
-            let value = crate::eval::eval(&bound, &[], &crate::eval::EvalCtx::new(txn, values, &env, &state))?;
-            Ok((value, ty))
-        };
-        let cx = crate::explain::Context {
-            types,
-            values,
-            run: &run,
-            generic: prepared && is("plan_cache_mode", "force_generic_plan"),
-            pruning: !is("enable_partition_pruning", "off"),
-            seqscan: !is("enable_seqscan", "off"),
-            sort: !is("enable_sort", "off"),
-        };
-        crate::deparse::guarded(|| Plan::of(&catalog, stmt, &cx))
+        plan_in(&self.next_catalog().0, (txn, &self.env()), stmt, (types, values), prepared)
     }
 
     pub(super) fn cluster_refused_in_block(&self, table: &ir::ObjectName, index: Option<&str>) -> bool {
@@ -1213,4 +1206,53 @@ fn constraints_named(catalog: &pgmem_catalog::Catalog, name: &ir::ObjectName) ->
         return Err(SqlError::new(code::UNDEFINED_OBJECT, format!("constraint \"{base}\" does not exist")));
     }
     Ok(found)
+}
+
+/// What EXPLAIN ANALYZE needs of the statement it runs.
+pub(super) struct Analyzing {
+    /// Whether that is an EXECUTE, whose plan may be a generic one.
+    prepared: bool,
+    /// The types of the parameters, where they are not the prepared statement's.
+    types: Option<Vec<Type>>,
+    /// The plan, with what its nodes do, where it is known.
+    plan: Option<Plan>,
+}
+
+impl Analyzing {
+    /// Works out the plan of `stmt`, which is about to run on the snapshot of `txn`. An error is the
+    /// statement's to report.
+    pub(super) fn plan(&mut self, catalog: &Catalog, (txn, env): (&Txn, &SessionEnv), stmt: &Statement, types: &[Type], values: &[Value]) {
+        let types = self.types.as_deref().unwrap_or(types);
+        let plan = plan_in(catalog, (txn, env), stmt, (types, values), self.prepared).ok().flatten();
+        let state = StatementState::default();
+        self.plan = plan.and_then(|p| p.measured(catalog, stmt, types, &EvalCtx::new(txn, values, env, &state)).ok().flatten());
+    }
+}
+
+/// The plan of `stmt` run with `values` of these `types` in `txn`.
+fn plan_in(
+    catalog: &Catalog,
+    (txn, env): (&Txn, &SessionEnv),
+    stmt: &Statement,
+    (types, values): (&[Type], &[Value]),
+    prepared: bool,
+) -> SqlResult<Option<Plan>> {
+    let is = |setting: &str, value: &str| env.setting(setting).is_some_and(|v| v.eq_ignore_ascii_case(value));
+    let state = StatementState::default();
+    let run = |e: &ir::Expr| {
+        let binder = Binder::new(catalog, types);
+        let (bound, ty) = binder.bind_expr(e, &Ctx::new(&Level::new(Scope::default())))?;
+        let value = crate::eval::eval(&bound, &[], &EvalCtx::new(txn, values, env, &state))?;
+        Ok((value, ty))
+    };
+    let cx = crate::explain::Context {
+        types,
+        values,
+        run: &run,
+        generic: prepared && is("plan_cache_mode", "force_generic_plan"),
+        pruning: !is("enable_partition_pruning", "off"),
+        seqscan: !is("enable_seqscan", "off"),
+        sort: !is("enable_sort", "off"),
+    };
+    crate::deparse::guarded(|| Plan::of(catalog, stmt, &cx))
 }
