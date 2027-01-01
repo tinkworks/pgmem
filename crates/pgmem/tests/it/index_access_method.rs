@@ -183,6 +183,7 @@ fn a_mutable_call_that_folding_drops_is_no_obstacle() {
         "false AND at < now()",
         "true OR random() > 0.5",
         "false AND stable_fn(id) = 1",
+        "string_to_array('', ',')::varchar[] = '{a}' AND at < now()",
         &format!("id > 0 AND {DROPPED}"),
         &format!("id > 0 OR NOT ({DROPPED})"),
     ] {
@@ -196,6 +197,7 @@ fn a_mutable_call_that_folding_drops_is_no_obstacle() {
         "false OR at < now()",
         "'{}'::int[]::text ~ 'a%'",
         "'{NULL}'::date[]::text[] = '{a}'",
+        "string_to_array('', ',')::date[] = '{2024-01-01}' AND at < now()",
         "('{\"b\":[1]}'::jsonb #> '{b,0}') <> jsonb_build_array(s, true)",
         &format!("at < now() AND {DROPPED}"),
     ] {

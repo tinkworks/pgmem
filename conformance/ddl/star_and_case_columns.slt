@@ -284,3 +284,14 @@ SELECT n1.*, n4.* FROM n1, n4
 ----
 a:varchar | b:varchar | b:varchar | a:varchar
 abcdefgh | xyz | nb | na
+
+# An empty array that a call gives tells no type, but the cast of it is folded if it is immutable.
+statement ok
+create table empty_arrays as select coalesce(string_to_array('', ',')::varchar(5)[], v) as x, coalesce(string_to_array('', ',')::date[]::text[]::varchar(5)[], v) as y from (select null::varchar(10)[] as v limit 1) s
+
+query
+select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'empty_arrays'::regclass and attnum > 0 order by attnum
+----
+attname:name | format_type:text
+x | character varying(5)[]
+y | character varying[]

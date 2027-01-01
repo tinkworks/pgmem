@@ -1540,17 +1540,17 @@ impl<'a, 'c> Folder<'a, 'c> {
                 let fixed = args.iter().all(|a| constant(a).is_some()) && self.is_immutable(&func, &args);
                 self.generic(Expr::Call { func, args }, fixed)?
             }
-            Expr::Cast { expr, to, typmod, explicit, total } => {
+            Expr::Cast { expr, to, typmod, explicit, total, immutable } => {
                 let expr = self.simple(*expr)?;
                 if is_null(&expr) {
                     return Ok(Expr::null());
                 }
                 let marked = self.stored && matches!(to.element().unwrap_or(&to), Type::Reg(kind) if crate::reg::is_marked(*kind));
-                // Whether a stored expression is immutable depends on it, so no guess at the type will do.
-                let unclear = self.stored && constant(&expr).is_some_and(hides_element_type);
-                let fixed =
-                    !marked && !unclear && constant(&expr).is_some_and(|v| crate::catalog_views::cast_immutable(&source_type(v, &to), &to));
-                self.generic(Expr::Cast { expr, to, typmod, explicit, total }, fixed)?
+                let fixed = !marked
+                    && constant(&expr).is_some_and(|v| {
+                        if hides_element_type(v) { immutable } else { crate::catalog_views::cast_immutable(&v.natural_type(), &to) }
+                    });
+                self.generic(Expr::Cast { expr, to, typmod, explicit, total, immutable }, fixed)?
             }
             Expr::And(items) => self.junction(items, true)?,
             Expr::Or(items) => self.junction(items, false)?,
@@ -1713,16 +1713,6 @@ impl<'a, 'c> Folder<'a, 'c> {
             return Ok(otherwise.map_or_else(Expr::null, |e| *e));
         }
         Ok(Expr::Case { operand, whens: kept, else_result: otherwise })
-    }
-}
-
-/// The type a constant is converted from: that of the value, but for the arrays and strings whose
-/// values do not tell.
-fn source_type(v: &Value, to: &Type) -> Type {
-    match v {
-        // The output function of an array is not immutable, whatever its elements.
-        Value::Array(items) | Value::BoundedArray(_, items) if items.is_empty() && to.element().is_some() => to.clone(),
-        v => v.natural_type(),
     }
 }
 

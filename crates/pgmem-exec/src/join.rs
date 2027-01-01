@@ -90,8 +90,9 @@ fn pure(e: &Expr, ctx: &EvalCtx) -> Option<Expr> {
     Some(match e {
         Expr::Const(_) | Expr::Col(_) | Expr::Outer { .. } => e.clone(),
         Expr::Param(i) => Expr::Const(ctx.params.get(*i)?.clone()),
-        Expr::Cast { expr, to, typmod, explicit, total } => {
-            let e = Expr::Cast { expr: one(expr)?, to: to.clone(), typmod: *typmod, explicit: *explicit, total: *total };
+        Expr::Cast { expr, to, typmod, explicit, total, immutable } => {
+            let e =
+                Expr::Cast { expr: one(expr)?, to: to.clone(), typmod: *typmod, explicit: *explicit, total: *total, immutable: *immutable };
             match &e {
                 // `'pg_class'::regclass` may fail; if it does, it fails where the query has it.
                 Expr::Cast { expr, .. } if matches!(**expr, Expr::Const(_)) && plain(to) => Expr::Const(eval(&e, &[], ctx).ok()?),

@@ -36,7 +36,8 @@ fn coerce_operand(b: &Binder, e: Expr, from: &Type, t: &Type) -> SqlResult<Expr>
         return Ok(e);
     }
     if is_operand_cast(from, t) && !matches!(e, Expr::Const(Value::Null)) {
-        return Ok(Expr::Cast { expr: Box::new(e), to: t.base(), typmod: -1, explicit: true, total: true });
+        let immutable = crate::catalog_views::cast_immutable(from, t);
+        return Ok(Expr::Cast { expr: Box::new(e), to: t.base(), typmod: -1, explicit: true, total: true, immutable });
     }
     coerce(b, e, from, t, CoercionContext::Implicit)
 }
@@ -197,7 +198,7 @@ fn coerce_inner(b: &Binder, mut e: Expr, from: &Type, to: &Type, typmod: i32, co
         // A function with a second argument gets the length or precision; after any other conversion it
         // is applied to the result (`coerce_type_typmod`).
         if typmod >= 0 && (cast.function.is_none() || cast.function_args < 2) {
-            e = Expr::Cast { expr: Box::new(e), to: to.clone(), typmod, explicit, total: false };
+            e = Expr::Cast { expr: Box::new(e), to: to.clone(), typmod, explicit, total: false, immutable: true };
         }
         return Ok(e);
     }
@@ -241,12 +242,17 @@ fn coerce_inner(b: &Binder, mut e: Expr, from: &Type, to: &Type, typmod: i32, co
             check_reg_constant(b, &s, to)?;
             e = Expr::Const(Value::Text(s));
         }
-        return Ok(Expr::Cast { expr: Box::new(e), to: to.clone(), typmod: -1, explicit: true, total: false });
+        let immutable = crate::catalog_views::cast_immutable(from, to);
+        return Ok(Expr::Cast { expr: Box::new(e), to: to.clone(), typmod: -1, explicit: true, total: false, immutable });
     }
     match (&e, from) {
         (Expr::Param(i), Type::Unknown) => {
             deduce_param(b, *i, to)?;
-            return Ok(if typmod >= 0 { Expr::Cast { expr: Box::new(e), to: to.clone(), typmod, explicit, total: false } } else { e });
+            return Ok(if typmod >= 0 {
+                Expr::Cast { expr: Box::new(e), to: to.clone(), typmod, explicit, total: false, immutable: true }
+            } else {
+                e
+            });
         }
         (Expr::Const(Value::Text(s)), Type::Unknown) => {
             // Postgres points at the literal when its input function fails.
@@ -265,21 +271,22 @@ fn coerce_inner(b: &Binder, mut e: Expr, from: &Type, to: &Type, typmod: i32, co
     if *from != Type::Unknown && cast_context(from, to).is_none_or(|c| c > context) {
         return Err(SqlError::cannot_coerce(&from.name(), &to.name()));
     }
+    let immutable = crate::catalog_views::cast_immutable(from, to);
     // One that reads a setting (a date's text) is made when the statement runs.
     if let Expr::Const(v) = e {
-        if from == to || from.oid() == 0 || crate::catalog_views::cast_immutable(from, to) {
+        if from == to || from.oid() == 0 || immutable {
             return Ok(convert_const(v, to, typmod, explicit));
         }
         e = Expr::Const(v);
     }
     let total = typmod < 0 && crate::cast::is_total(from, to);
-    Ok(Expr::Cast { expr: Box::new(e), to: to.clone(), typmod, explicit, total })
+    Ok(Expr::Cast { expr: Box::new(e), to: to.clone(), typmod, explicit, total, immutable })
 }
 
 /// `e`, of type `ty` with a length or precision, without that (`applyRelabelType`): the same value, but not
 /// the same expression.
 pub(super) fn without_typmod(e: Expr, ty: &Type) -> Expr {
-    Expr::Cast { expr: Box::new(e), to: ty.clone(), typmod: -1, explicit: true, total: true }
+    Expr::Cast { expr: Box::new(e), to: ty.clone(), typmod: -1, explicit: true, total: true, immutable: true }
 }
 
 /// System column `name` in a CHECK constraint or generation expression over a table's row, which has none of them.
@@ -319,14 +326,14 @@ fn merged_column(e: Expr, ty: &Type, ctx: &Ctx) -> Expr {
 fn convert_const(v: Value, to: &Type, typmod: i32, explicit: bool) -> Expr {
     match cast_value_ctx(v.clone(), to, typmod, explicit) {
         Ok(v) => Expr::Const(v),
-        Err(_) => Expr::Cast { expr: Box::new(Expr::Const(v)), to: to.clone(), typmod, explicit, total: false },
+        Err(_) => Expr::Cast { expr: Box::new(Expr::Const(v)), to: to.clone(), typmod, explicit, total: false, immutable: true },
     }
 }
 
 /// `e` with the conversions of constants that wait for the statement to run made now.
 pub(super) fn convert_constants(e: Expr) -> SqlResult<Expr> {
     e.transform(&mut |x| match x {
-        Expr::Cast { expr, to, typmod, explicit, total } if !resolved_at_run_time(&to) && matches!(*expr, Expr::Const(_)) => {
+        Expr::Cast { expr, to, typmod, explicit, total, .. } if !resolved_at_run_time(&to) && matches!(*expr, Expr::Const(_)) => {
             let Expr::Const(v) = *expr else { return Ok(Expr::null()) };
             let cast = if total { cast_operand } else { cast_value_ctx };
             Ok(Expr::Const(cast(v, &to, typmod, explicit)?))
@@ -351,8 +358,8 @@ fn apply_user_cast(e: Expr, cast: &pgmem_catalog::CastDef, to: &Type, typmod: i3
             Expr::Call { func: funcs::lenient(USER_FUNCTION, crate::functions::call_scalar), args }
         }
         None if cast.method == 'i' => {
-            let text = Expr::Cast { expr: Box::new(e), to: Type::Text, typmod: -1, explicit: true, total: false };
-            Expr::Cast { expr: Box::new(text), to: to.clone(), typmod: -1, explicit: true, total: false }
+            let text = Expr::Cast { expr: Box::new(e), to: Type::Text, typmod: -1, explicit: true, total: false, immutable: false };
+            Expr::Cast { expr: Box::new(text), to: to.clone(), typmod: -1, explicit: true, total: false, immutable: false }
         }
         None => e,
     }
@@ -419,7 +426,7 @@ impl Binder<'_> {
         }
         let Expr::Row { fields: items, types, .. } = e else {
             // A record computed at run time is converted when the statement runs.
-            return Ok(Expr::Cast { expr: Box::new(e), to: target, typmod: -1, explicit: true, total: false });
+            return Ok(Expr::Cast { expr: Box::new(e), to: target, typmod: -1, explicit: true, total: false, immutable: false });
         };
         if items.len() < fields.len() {
             return Err(cannot().with_detail("Input has too few columns."));
@@ -822,6 +829,7 @@ impl Binder<'_> {
                 typmod: -1,
                 explicit: true,
                 total: false,
+                immutable: false,
             };
             return Ok((e, t));
         }
@@ -3169,7 +3177,8 @@ impl Binder<'_> {
                 Expr::Col(i)
             } else {
                 let total = is_operand_cast(&c.ty, &common);
-                Expr::Cast { expr: Box::new(Expr::Col(i)), to: common.clone(), typmod: -1, explicit: true, total }
+                let immutable = crate::catalog_views::cast_immutable(&c.ty, &common);
+                Expr::Cast { expr: Box::new(Expr::Col(i)), to: common.clone(), typmod: -1, explicit: true, total, immutable }
             };
             cols.push(unpadded(col, &common));
             types.push(common);
@@ -3430,9 +3439,10 @@ fn cast_plan_column(plan: crate::plan::Rel, from: &Type, to: &Type) -> crate::pl
         return plan;
     }
     let total = is_operand_cast(from, to);
+    let immutable = crate::catalog_views::cast_immutable(from, to);
     crate::plan::Rel::Project {
         input: Box::new(plan),
-        exprs: vec![Expr::Cast { expr: Box::new(Expr::Col(0)), to: to.clone(), typmod: -1, explicit: true, total }],
+        exprs: vec![Expr::Cast { expr: Box::new(Expr::Col(0)), to: to.clone(), typmod: -1, explicit: true, total, immutable }],
     }
 }
 
