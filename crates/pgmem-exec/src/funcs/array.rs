@@ -3,7 +3,7 @@
 use super::{Resolved, no_function, no_operator, resolved, strict};
 use crate::collation::Linguistic;
 use crate::eval::EvalCtx;
-use crate::plan::{Expr, Func, Row, SrfFn};
+use crate::plan::{Expr, Func, Row, ScalarFn, SrfFn};
 use pgmem_types::datetime::add_interval;
 use pgmem_types::{Numeric, SqlError, SqlResult, Type, Value, code, compare_values};
 
@@ -240,12 +240,12 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
         }
         "array_remove" if n == 2 => {
             let a = arr_type(&args[0]).ok_or_else(err)?;
-            let f = if compares_padded(&elem_of(&a)) { array_remove::<true> } else { array_remove::<false> };
+            let f = by_padding(&elem_of(&a), array_remove::<false>, array_remove::<true>);
             resolved(super::lenient("array_remove", f), vec![a.clone(), elem_of(&a)], a)
         }
         "array_replace" if n == 3 => {
             let a = arr_type(&args[0]).ok_or_else(err)?;
-            let f = if compares_padded(&elem_of(&a)) { array_replace::<true> } else { array_replace::<false> };
+            let f = by_padding(&elem_of(&a), array_replace::<false>, array_replace::<true>);
             resolved(super::lenient("array_replace", f), vec![a.clone(), elem_of(&a), elem_of(&a)], a)
         }
         "array_position" if n == 2 || n == 3 => {
@@ -253,12 +253,12 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
             if n == 3 {
                 t.push(Type::Int4);
             }
-            let f = if compares_padded(&t[1]) { array_position::<true> } else { array_position::<false> };
+            let f = by_padding(&t[1], array_position::<false>, array_position::<true>);
             resolved(super::lenient("array_position", f), t, Type::Int4)
         }
         "array_positions" if n == 2 => {
             let t = compatible_search(&args[0], &args[1], err)?;
-            let f = if compares_padded(&t[1]) { array_positions::<true> } else { array_positions::<false> };
+            let f = by_padding(&t[1], array_positions::<false>, array_positions::<true>);
             resolved(super::lenient("array_positions", f), t, Type::array_of(Type::Int4))
         }
         "array_to_string" if n == 2 || n == 3 => {
@@ -778,12 +778,13 @@ fn sort_items(mut v: Vec<(Value, Value)>, flags: &[Value]) -> SqlResult<Vec<Valu
     Ok(v.into_iter().map(|(v, _)| v).collect())
 }
 
-/// Whether elements of type `elem` are `character`, whose equality ignores trailing spaces (`bpchareq`).
-fn compares_padded(elem: &Type) -> bool {
-    elem.base() == Type::Bpchar
+/// The form of a function for elements of type `elem`: `padded` for `character`, whose equality ignores
+/// trailing spaces (`bpchareq`), else `plain`.
+fn by_padding(elem: &Type, plain: ScalarFn, padded: ScalarFn) -> ScalarFn {
+    if elem.base() == Type::Bpchar { padded } else { plain }
 }
 
-/// Whether two elements are equal, NULL to NULL. `PADDED`: they are of a type that [`compares_padded`].
+/// Whether two elements are equal, NULL to NULL. `PADDED`: they are `character` ([`by_padding`]).
 fn same<const PADDED: bool>(x: &Value, y: &Value) -> bool {
     match (x, y) {
         (Value::Text(x), Value::Text(y)) if PADDED => x.trim_end_matches(' ') == y.trim_end_matches(' '),
@@ -960,13 +961,11 @@ pub fn resolve_operator(op: &str, l: &Type, r: &Type) -> SqlResult<Option<Resolv
         "@>" if *l == Type::array_of(Type::AclItem) && matches!(r, Type::AclItem | Type::Unknown) => crate::acl::contains(),
         "@>" | "<@" | "&&" => {
             let t = super::common_type(l, r).filter(|t| matches!(t, Type::Array(_))).ok_or_else(|| no_operator(op, Some(l), r))?;
-            let f = match (op, compares_padded(&elem_of(&t))) {
-                ("@>", false) => strict("@>", op_contains::<false>),
-                ("@>", true) => strict("@>", op_contains::<true>),
-                ("<@", false) => strict("<@", op_contained::<false>),
-                ("<@", true) => strict("<@", op_contained::<true>),
-                (_, false) => strict("&&", op_overlap::<false>),
-                (_, true) => strict("&&", op_overlap::<true>),
+            let elem = elem_of(&t);
+            let f = match op {
+                "@>" => strict("@>", by_padding(&elem, op_contains::<false>, op_contains::<true>)),
+                "<@" => strict("<@", by_padding(&elem, op_contained::<false>, op_contained::<true>)),
+                _ => strict("&&", by_padding(&elem, op_overlap::<false>, op_overlap::<true>)),
             };
             resolved(f, vec![t.clone(), t], Type::Bool)
         }
