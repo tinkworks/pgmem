@@ -29,6 +29,7 @@ pub(super) use removal::Uses;
 
 use super::PruneHint;
 use super::casts::{Casts, type_name};
+use super::rows::joined;
 use super::steps::Fold;
 use pgmem_catalog::{Catalog, Relation, TableDef};
 use pgmem_ir::{self as ir, Expr, Literal};
@@ -249,7 +250,9 @@ fn qual(e: &Expr, fold: Fold) -> Expr {
 
 /// `process_duplicate_ors`, from the innermost AND and OR out: `(a = 1 AND b = 2) OR (a = 3 AND b = 2)`
 /// is `b = 2 AND (a = 1 OR a = 3)`, by which a key `(a, b)` is pruned less. An OR with arithmetic
-/// stays, for `steps` to fold all of it for its errors.
+/// stays, for `steps` to fold all of it for its errors. PostgreSQL has folded it by now, so it also takes
+/// out a condition written in two ways: of `(a, b) IN ((1, 1 + 1), (2, 2))` it keeps the partitions
+/// of `b = 2`, where pgmem leaves out those of other values of `a`.
 fn shared_out(e: Expr) -> Expr {
     fn list(e: Expr, and: bool, out: &mut Vec<Expr>) {
         match e {
@@ -264,15 +267,13 @@ fn shared_out(e: Expr) -> Expr {
             e => out.push(e),
         }
     }
-    let and = |a: Expr, b: Expr| Expr::And(Box::new(a), Box::new(b));
-    let or = |a: Expr, b: Expr| Expr::Or(Box::new(a), Box::new(b));
-    let (a, b) = match e {
-        Expr::And(a, b) => return and(shared_out(*a), shared_out(*b)),
-        Expr::Or(a, b) if !arithmetic(&a) && !arithmetic(&b) => (*a, *b),
+    let e = match e {
+        Expr::And(a, b) => return Expr::And(Box::new(shared_out(*a)), Box::new(shared_out(*b))),
+        Expr::Or(..) if !arithmetic(&e) => e,
         e => return e,
     };
     let mut arms = Vec::new();
-    list(or(a, b), false, &mut arms);
+    list(e, false, &mut arms);
     let mut arms: Vec<Vec<Expr>> = arms
         .into_iter()
         .map(|arm| {
@@ -289,9 +290,9 @@ fn shared_out(e: Expr) -> Expr {
     }
     arms.iter_mut().for_each(|arm| arm.retain(|c| !shared.contains(c)));
     // An argument that is no more than what they share makes the rest of the OR redundant.
-    let rest: Option<Vec<Expr>> = arms.into_iter().map(|arm| arm.into_iter().reduce(and)).collect();
-    let rest = rest.and_then(|arms| arms.into_iter().reduce(or));
-    shared.into_iter().chain(rest).reduce(and).unwrap_or(Expr::Literal(Literal::Bool(true)))
+    let rest: Option<Vec<Expr>> = arms.into_iter().map(|arm| joined(arm, true)).collect();
+    shared.extend(rest.and_then(|arms| joined(arms, false)));
+    joined(shared, true).unwrap_or(Expr::Literal(Literal::Bool(true)))
 }
 
 /// `e` with the parts that fold to NULL, true or false as that literal: such a condition restricts
@@ -1435,7 +1436,7 @@ impl<'a> Planner<'a> {
                     quals.push(Expr::Literal(Literal::Bool(false)));
                 }
             }
-            if let Some(selection) = quals.into_iter().reduce(|a, b| Expr::And(Box::new(a), Box::new(b))) {
+            if let Some(selection) = joined(quals, true) {
                 out.extend(PruneHint::new(&leaf.qualifier, &selection));
             }
         }

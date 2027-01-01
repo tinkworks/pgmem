@@ -48,9 +48,20 @@ fn record(row: &Expr) -> Expr {
     Expr::Cast { expr: Box::new(row.clone()), ty: type_name(&Type::Record) }
 }
 
-fn joined(conditions: Vec<Expr>, and: bool) -> Option<Expr> {
-    conditions.into_iter().reduce(|a, b| {
-        let (a, b) = (Box::new(a), Box::new(b));
-        if and { Expr::And(a, b) } else { Expr::Or(a, b) }
-    })
+/// The AND (`and`) or OR of `conditions`, None without any: as deep as the logarithm of their number,
+/// as the parser lowers a long run of them, since what reads the tree recurses once per level.
+pub(super) fn joined(mut conditions: Vec<Expr>, and: bool) -> Option<Expr> {
+    while conditions.len() > 1 {
+        let mut next = Vec::with_capacity(conditions.len().div_ceil(2));
+        let mut rest = conditions.into_iter();
+        while let Some(a) = rest.next() {
+            next.push(match rest.next() {
+                Some(b) if and => Expr::And(Box::new(a), Box::new(b)),
+                Some(b) => Expr::Or(Box::new(a), Box::new(b)),
+                None => a,
+            });
+        }
+        conditions = next;
+    }
+    conditions.pop()
 }
