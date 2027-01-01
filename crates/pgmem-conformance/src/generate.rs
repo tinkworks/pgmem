@@ -154,13 +154,16 @@ pub struct Generator {
     risk: bool,
     /// Whether the case runs inside one transaction.
     in_transaction: bool,
+    /// Whether a statement may have left an old version of a row. `CREATE INDEX` computes its
+    /// expressions for those too, as long as some snapshot on the server may still see them.
+    old_rows: bool,
     /// Names new columns, constraints, indexes and views.
     named: usize,
 }
 
 impl Generator {
     pub fn new(rng: Rng) -> Generator {
-        Generator { rng, probes: Vec::new(), risk: false, in_transaction: false, named: 0 }
+        Generator { rng, probes: Vec::new(), risk: false, in_transaction: false, old_rows: false, named: 0 }
     }
 
     /// Decides whether the case runs inside one transaction. Call it first.
@@ -310,7 +313,10 @@ impl Generator {
             0..55 => self.select(&usable),
             55..82 => {
                 self.probes.push(Statement::new(format!("SELECT * FROM {}", table.name)));
-                self.dml(table, &usable)
+                let change = self.dml(table, &usable);
+                // Referential actions only follow one of these.
+                self.old_rows |= ["UPDATE ", "DELETE ", "MERGE "].iter().any(|verb| change.sql.contains(verb));
+                change
             }
             _ => {
                 let sql = self.ddl(table, &usable);
@@ -723,7 +729,7 @@ impl Generator {
                 format!("ALTER TABLE {name} RENAME COLUMN {column} TO {new}")
             }
             9..12 => {
-                self.risk &= !self.in_transaction;
+                self.risk &= !self.in_transaction && !self.old_rows;
                 let index = self.name("idx");
                 let unique = self.rng.pick(&["", "", "UNIQUE "]);
                 let key = if self.rng.chance(35) { format!("({})", self.expr(ty, &scope, 1)) } else { column };
@@ -1042,6 +1048,28 @@ mod tests {
         assert_eq!(statements(1, 5), statements(1, 5));
         assert_ne!(statements(1, 5), statements(1, 6));
         assert_ne!(statements(1, 5), statements(2, 5));
+    }
+
+    /// PostgreSQL's answer would depend on the other snapshots of the server (#926).
+    #[test]
+    fn an_index_after_a_change_of_rows_has_no_expression_that_can_fail() {
+        let relations = relations();
+        let (mut before, mut after) = (0, 0);
+        for case in 0..3000 {
+            let mut g = Generator::new(Rng::for_case(1, case));
+            g.setup();
+            let mut changed = false;
+            for _ in 0..20 {
+                let sql = g.statement(&relations).sql;
+                changed |= ["UPDATE ", "DELETE ", "MERGE "].iter().any(|verb| sql.contains(verb));
+                // Only `risky` writes these.
+                if sql.contains("INDEX") && ["split_part(", "chr(", "sqrt(", " + 2147483647)"].iter().any(|call| sql.contains(call)) {
+                    *(if changed { &mut after } else { &mut before }) += 1;
+                }
+            }
+        }
+        assert!(before > 0, "no index has an expression that can fail");
+        assert_eq!(after, 0);
     }
 
     #[test]

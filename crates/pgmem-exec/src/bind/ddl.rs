@@ -575,7 +575,27 @@ const NOT_IMMUTABLE: &[&str] = &[
     "get_current_ts_config",
 ];
 
-/// Whether an expression over the columns of `table`, bound in `ctx` as `bound`, is not immutable.
+/// Whether an expression over the columns of `table`, bound in `ctx` as `bound`, is not immutable
+/// once planned (`contain_mutable_functions_after_planning`), or the error of a constant in it. A
+/// call that folding drops does not count: of the whole expression, or of an arm of its `AND`, `OR`
+/// and `NOT`.
+fn is_mutable_once_planned(b: &Binder, table: &TableDef, expr: &ir::Expr, bound: &crate::plan::Expr, ctx: &Ctx) -> SqlResult<bool> {
+    if matches!(crate::fold::check_stored(bound)?, crate::plan::Expr::Const(_)) || !is_not_immutable(b, table, expr, bound, ctx) {
+        return Ok(false);
+    }
+    let arm = |e: &ir::Expr| {
+        let (bound, _) = b.quietly(|| b.bind_expr(e, ctx))?;
+        is_mutable_once_planned(b, table, e, &bound, ctx)
+    };
+    match expr {
+        ir::Expr::And(left, right) | ir::Expr::Or(left, right) => Ok(arm(left)? || arm(right)?),
+        ir::Expr::Not(e) => arm(e),
+        _ => Ok(true),
+    }
+}
+
+/// Whether an expression over the columns of `table`, bound in `ctx` as `bound`, is not immutable
+/// as it is written.
 fn is_not_immutable(b: &Binder, table: &TableDef, expr: &ir::Expr, bound: &crate::plan::Expr, ctx: &Ctx) -> bool {
     crate::deparse::calls_mutable_builtin(b.catalog, table, expr)
         || expr_calls_non_immutable_builtin(expr)
@@ -657,7 +677,7 @@ pub(crate) fn check_generated(b: &Binder, table: &TableDef, slot: usize) -> SqlR
             .with_detail("A generated column cannot reference another generated column."));
         }
     }
-    if is_not_immutable(b, table, g, &bound, &ctx) {
+    if is_mutable_once_planned(b, table, g, &bound, &ctx)? {
         return Err(SqlError::new(code::INVALID_OBJECT_DEFINITION, "generation expression is not immutable"));
     }
     Ok(())
@@ -1235,8 +1255,7 @@ pub fn bind_create_index(b: &Binder, ci: &ir::CreateIndex) -> SqlResult<Option<(
                 let level = Level::new(physical_scope(&table, &table.name));
                 let ctx = Ctx::new(&level).with_clause(Clause::IndexKey);
                 let (bound, ty) = b.bind_expr(e, &ctx)?;
-                crate::fold::check_stored(&bound)?;
-                immutable &= !is_not_immutable(b, &table, e, &bound, &ctx);
+                immutable &= !is_mutable_once_planned(b, &table, e, &bound, &ctx)?;
                 exprs.push(e.clone());
                 names.push(super::like::index_key_name(e));
                 ty
@@ -1277,8 +1296,7 @@ pub fn bind_create_index(b: &Binder, ci: &ir::CreateIndex) -> SqlResult<Option<(
         let level = Level::new(physical_scope(&table, &table.name));
         let ctx = Ctx::new(&level).with_clause(Clause::IndexPredicate);
         let (bound, _) = b.bind_expr(p, &ctx)?;
-        crate::fold::check_stored(&bound)?;
-        if is_not_immutable(b, &table, p, &bound, &ctx) {
+        if is_mutable_once_planned(b, &table, p, &bound, &ctx)? {
             return Err(SqlError::new(code::INVALID_OBJECT_DEFINITION, "functions in index predicate must be marked IMMUTABLE"));
         }
     }
