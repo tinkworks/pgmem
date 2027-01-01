@@ -1006,23 +1006,31 @@ pub struct TypeName {
     /// The schema of a qualified type name (`app.mood`, `pg_catalog.int4`).
     pub schema: Option<String>,
     pub schema_added: SchemaAdded,
+    /// Set for the cast that a field of a row has in a stored query because the row was cast to a composite
+    /// type: the type modifier of that type's field (-1: none). PostgreSQL adds the cast itself
+    /// (`COERCE_IMPLICIT_CAST`), so it prints only where such casts do.
+    pub of_field: Option<i32>,
 }
 
 impl std::fmt::Debug for TypeName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let TypeName { name, modifiers, array_dims, schema, schema_added } = self;
-        f.debug_struct("TypeName")
+        let TypeName { name, modifiers, array_dims, schema, schema_added, of_field } = self;
+        let mut shown = f.debug_struct("TypeName");
+        shown
             .field("name", name)
             .field("modifiers", modifiers)
             .field("array_dims", array_dims)
-            .field("schema", if schema_added.0 { &None::<String> } else { schema })
-            .finish()
+            .field("schema", if schema_added.0 { &None::<String> } else { schema });
+        if let Some(typmod) = of_field {
+            shown.field("of_field", typmod);
+        }
+        shown.finish()
     }
 }
 
 impl TypeName {
     pub fn simple(name: impl Into<String>) -> TypeName {
-        TypeName { name: name.into(), modifiers: Vec::new(), array_dims: 0, schema: None, schema_added: SchemaAdded(false) }
+        TypeName { name: name.into(), modifiers: Vec::new(), array_dims: 0, schema: None, schema_added: SchemaAdded(false), of_field: None }
     }
 
     /// `pg_attribute.attndims` of a column declared with this type.
@@ -1119,6 +1127,8 @@ pub enum Leaf<'a> {
     ColumnName(&'a mut String),
     /// The items of a `ROW(...)` cast to a type, before their leaves.
     Row(&'a mut TypeName, &'a mut Vec<Expr>),
+    /// What is compared with the columns of a subquery (`row` in `row IN (SELECT ...)`), before its leaves.
+    Compared(&'a mut Expr),
     /// A SET target below a column (`c.x` in `SET c.x = 1`), before the leaves of its value. The
     /// fields after a subscript are strings among those ([`STORE_FUNCTION`]).
     SetTarget(&'a mut Vec<String>),
@@ -2964,12 +2974,16 @@ impl Expr {
                 list.iter_mut().for_each(|e| e.walk_leaves_mut(f));
             }
             Expr::InSubquery { expr, query, .. } => {
+                f(Leaf::Compared(expr));
                 expr.walk_leaves_mut(f);
                 query.walk_leaves_mut(f);
             }
             Expr::Exists { query, .. } | Expr::Subquery(query) | Expr::ArraySubquery(query) => query.walk_leaves_mut(f),
             Expr::AnyAll { left, op, right, .. } => {
                 f(Leaf::Operator(op));
+                if let AnyAllRight::Subquery(_) = right {
+                    f(Leaf::Compared(left));
+                }
                 left.walk_leaves_mut(f);
                 match right {
                     AnyAllRight::Array(a) => a.walk_leaves_mut(f),

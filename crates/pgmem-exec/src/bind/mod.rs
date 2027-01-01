@@ -497,7 +497,8 @@ impl<'l> Ctx<'l> {
 }
 
 /// The scope columns of the function items of a query, by the address of their call in it, and the
-/// fields each `(expr).*` stands for, by the address of the expression.
+/// fields each `(expr).*` stands for, by the address of the expression. Also, by that of a row cast to a composite
+/// type and compared with a subquery, the casts of its fields: see [`Binder::note_compared_row`].
 pub type FunctionItems = std::collections::HashMap<usize, Vec<ScopeCol>>;
 
 /// The key of `call` in [`FunctionItems`].
@@ -1307,7 +1308,8 @@ pub fn resolve_type_name(catalog: &Catalog, t: &pgmem_ir::TypeName) -> SqlResult
 pub fn resolve_cast_type(catalog: &Catalog, t: &pgmem_ir::TypeName) -> SqlResult<(Type, i32)> {
     let builtin = matches!(t.schema.as_deref(), None | Some("pg_catalog")) && t.name == "record" && t.modifiers.is_empty();
     if !builtin {
-        return resolve_type_name(catalog, t);
+        let (ty, typmod) = resolve_type_name(catalog, t)?;
+        return Ok((ty, t.of_field.unwrap_or(typmod)));
     }
     Ok((if t.array_dims > 0 { Type::array_of(Type::Record) } else { Type::Record }, -1))
 }

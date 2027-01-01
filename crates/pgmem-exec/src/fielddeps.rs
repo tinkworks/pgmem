@@ -3,7 +3,8 @@
 //! along with it, and `RENAME ATTRIBUTE` keeps them reading it.
 
 use crate::bind::{
-    AttributeUses, Binder, Clause, Ctx, FunctionItems, Level, Scope, expr_key, function_item_key, name_key, output_name, resolve_type_name,
+    AttributeUses, Binder, Clause, Ctx, FunctionItems, Level, Scope, ScopeCol, expr_key, function_item_key, name_key, output_name,
+    resolve_type_name,
 };
 use crate::column_drop::Node;
 use crate::eval::StatementState;
@@ -874,13 +875,14 @@ pub(crate) fn fit_values(txn: &mut Txn, ty: Oid, change: FieldChange) -> SqlResu
 
 /// Replaces every `(expr).*` in the select lists of `q`, a view's query being stored, with the
 /// fields it stands for now, and notes what the columns of functions with a composite result are called, as Postgres does.
+/// A row compared with a subquery loses its casts to a composite type ([`split_compared`]).
 pub(crate) fn expand_stars(catalog: &Catalog, q: &mut ir::Query) {
-    expand_stars_in(q, |q| Binder::new(catalog, &[]).function_items(q));
+    expand_stars_in(catalog, q, |q| Binder::new(catalog, &[]).function_items(q));
 }
 
 /// [`expand_stars`] in the query of a `CREATE TABLE AS`, which may read the transition tables of a trigger function.
 pub(crate) fn expand_statement_stars(catalog: &Catalog, q: &mut ir::Query) {
-    expand_stars_in(q, |q| {
+    expand_stars_in(catalog, q, |q| {
         let b = Binder::new(catalog, &[]);
         b.function_items_in(q, &b.statement_ctx(&Level::new(Scope::default())))
     });
@@ -888,7 +890,7 @@ pub(crate) fn expand_statement_stars(catalog: &Catalog, q: &mut ir::Query) {
 
 /// [`expand_stars`] in the subqueries of `e`, a policy's expression on a table with the columns of `scope`.
 pub(crate) fn expand_policy_stars(catalog: &Catalog, scope: &Scope, e: &mut ir::Expr) {
-    expand_stars_in(e, |e| {
+    expand_stars_in(catalog, e, |e| {
         let b = Binder::new(catalog, &[]);
         *b.function_items.borrow_mut() = Some(FunctionItems::new());
         let level = Level::new(scope.clone());
@@ -900,7 +902,7 @@ pub(crate) fn expand_policy_stars(catalog: &Catalog, scope: &Scope, e: &mut ir::
 
 /// [`expand_stars`] in the actions of a rule on `table`, and in their RETURNING lists.
 pub(crate) fn expand_rule_stars(catalog: &Catalog, table: &TableDef, body: &mut RuleBody) {
-    expand_stars_in(body, |body| {
+    expand_stars_in(catalog, body, |body| {
         let keys = crate::rules::action_keys(&mut body.actions);
         let b = Binder::new(catalog, &[]);
         *b.function_items.borrow_mut() = Some(FunctionItems::new());
@@ -912,7 +914,7 @@ pub(crate) fn expand_rule_stars(catalog: &Catalog, table: &TableDef, body: &mut 
 
 /// [`expand_stars`] in statement `s` of a SQL-standard function body, whose parameters have the types `params`.
 pub(crate) fn expand_body_stars(catalog: &Catalog, s: &mut ir::Statement, params: &[Type]) {
-    expand_stars_in(s, |s| {
+    expand_stars_in(catalog, s, |s| {
         let b = Binder::new(catalog, params);
         *b.function_items.borrow_mut() = Some(FunctionItems::new());
         // The statement was analyzed before.
@@ -921,12 +923,45 @@ pub(crate) fn expand_body_stars(catalog: &Catalog, s: &mut ir::Statement, params
     });
 }
 
-fn expand_stars_in<S: Stored>(stored: &mut S, fields: impl FnOnce(&mut S) -> FunctionItems) {
+/// Replaces `row`, which is cast to a composite type and compared with a subquery, with its `fields` under the casts
+/// that they get from it: the stored query does not mention the type, as in PostgreSQL (`transformSubLink` keeps
+/// the fields only). Two columns of a FROM item that share a name cannot be told apart, nor one
+/// called `*` from the row: the row stays.
+fn split_compared(catalog: &Catalog, row: &mut ir::Expr, fields: &[ScopeCol]) {
+    let cast = |field: &ScopeCol| match field.ty {
+        Type::Unknown => Some(None),
+        _ => crate::usertypes::type_name_of(catalog, &field.ty).map(|ty| Some(ir::TypeName { of_field: Some(field.typmod), ..ty })),
+    };
+    let Some(casts) = fields.iter().map(cast).collect::<Option<Vec<_>>>() else { return };
+    let names: BTreeSet<&str> = fields.iter().map(|f| f.name.as_str()).collect();
+    let named = names.len() == fields.len() && !names.contains("*");
+    let mut inner = &mut *row;
+    while let ir::Expr::Cast { expr, .. } = inner {
+        inner = expr;
+    }
+    let items = match inner {
+        // Moved, not copied: what the binder noted in them is known by its address.
+        ir::Expr::Row(items) if items.len() == fields.len() => std::mem::take(items),
+        ir::Expr::Column(parts) if named => {
+            parts.retain(|p| p != "*");
+            fields.iter().map(|f| ir::Expr::Column(parts.iter().chain([&f.name]).cloned().collect())).collect()
+        }
+        _ => return,
+    };
+    let field = |(item, ty): (ir::Expr, Option<ir::TypeName>)| match ty {
+        Some(ty) => ir::Expr::Cast { expr: Box::new(item), ty },
+        None => item,
+    };
+    *row = ir::Expr::Row(items.into_iter().zip(casts).map(field).collect());
+}
+
+fn expand_stars_in<S: Stored>(catalog: &Catalog, stored: &mut S, fields: impl FnOnce(&mut S) -> FunctionItems) {
     let mut holds = false;
     stored.leaves(&mut |leaf| {
         holds |= match leaf {
             Leaf::Projection(items) => items.iter().any(|i| matches!(i, SelectItem::FieldStar(_))),
             Leaf::FromFunction(..) => true,
+            Leaf::Compared(row) => matches!(row, ir::Expr::Cast { .. }),
             _ => false,
         }
     });
@@ -938,6 +973,14 @@ fn expand_stars_in<S: Stored>(stored: &mut S, fields: impl FnOnce(&mut S) -> Fun
     stored.leaves(&mut |leaf| {
         if let Leaf::FromFunction(call, _, columns) = leaf {
             *columns = fields.get(&function_item_key(call)).and_then(|cols| crate::stored_names::of_function(cols));
+        }
+    });
+    stored.leaves(&mut |leaf| {
+        if let Leaf::Compared(row) = leaf
+            && matches!(row, ir::Expr::Cast { .. })
+            && let Some(fields) = fields.get(&expr_key(row))
+        {
+            split_compared(catalog, row, fields);
         }
     });
     stored.leaves(&mut |leaf| {
