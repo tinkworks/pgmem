@@ -3,7 +3,7 @@
 use super::{Resolved, no_function, no_operator, resolved, strict};
 use crate::collation::Linguistic;
 use crate::eval::EvalCtx;
-use crate::plan::{Expr, Func, Row, SrfFn};
+use crate::plan::{Expr, Func, Row, ScalarFn, SrfFn};
 use pgmem_types::datetime::add_interval;
 use pgmem_types::{Numeric, SqlError, SqlResult, Type, Value, code, compare_values};
 
@@ -240,22 +240,26 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
         }
         "array_remove" if n == 2 => {
             let a = arr_type(&args[0]).ok_or_else(err)?;
-            resolved(super::lenient("array_remove", array_remove), vec![a.clone(), elem_of(&a)], a)
+            let f = by_padding(&elem_of(&a), array_remove::<false>, array_remove::<true>);
+            resolved(super::lenient("array_remove", f), vec![a.clone(), elem_of(&a)], a)
         }
         "array_replace" if n == 3 => {
             let a = arr_type(&args[0]).ok_or_else(err)?;
-            resolved(super::lenient("array_replace", array_replace), vec![a.clone(), elem_of(&a), elem_of(&a)], a)
+            let f = by_padding(&elem_of(&a), array_replace::<false>, array_replace::<true>);
+            resolved(super::lenient("array_replace", f), vec![a.clone(), elem_of(&a), elem_of(&a)], a)
         }
         "array_position" if n == 2 || n == 3 => {
             let mut t = compatible_search(&args[0], &args[1], err)?;
             if n == 3 {
                 t.push(Type::Int4);
             }
-            resolved(super::lenient("array_position", array_position), t, Type::Int4)
+            let f = by_padding(&t[1], array_position::<false>, array_position::<true>);
+            resolved(super::lenient("array_position", f), t, Type::Int4)
         }
         "array_positions" if n == 2 => {
             let t = compatible_search(&args[0], &args[1], err)?;
-            resolved(super::lenient("array_positions", array_positions), t, Type::array_of(Type::Int4))
+            let f = by_padding(&t[1], array_positions::<false>, array_positions::<true>);
+            resolved(super::lenient("array_positions", f), t, Type::array_of(Type::Int4))
         }
         "array_to_string" if n == 2 || n == 3 => {
             let a = arr_type(&args[0]).ok_or_else(err)?;
@@ -774,43 +778,53 @@ fn sort_items(mut v: Vec<(Value, Value)>, flags: &[Value]) -> SqlResult<Vec<Valu
     Ok(v.into_iter().map(|(v, _)| v).collect())
 }
 
-fn same(x: &Value, y: &Value) -> bool {
-    match (x.is_null(), y.is_null()) {
-        (true, true) => true,
-        (false, false) => compare_values(x, y).is_ok_and(|o| o.is_eq()),
-        _ => false,
+/// The form of a function for elements of type `elem`: `padded` for `character`, whose equality ignores
+/// trailing spaces (`bpchareq`), else `plain`.
+fn by_padding(elem: &Type, plain: ScalarFn, padded: ScalarFn) -> ScalarFn {
+    if elem.base() == Type::Bpchar { padded } else { plain }
+}
+
+/// Whether two elements are equal, NULL to NULL. `PADDED`: they are `character` ([`by_padding`]).
+fn same<const PADDED: bool>(x: &Value, y: &Value) -> bool {
+    match (x, y) {
+        (Value::Text(x), Value::Text(y)) if PADDED => x.trim_end_matches(' ') == y.trim_end_matches(' '),
+        _ => match (x.is_null(), y.is_null()) {
+            (true, true) => true,
+            (false, false) => compare_values(x, y).is_ok_and(|o| o.is_eq()),
+            _ => false,
+        },
     }
 }
 
-fn array_remove(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
+fn array_remove<const PADDED: bool>(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     if a[0].is_null() || items(&a[0]).is_empty() {
         return Ok(a[0].clone());
     }
     if is_multi(&a[0]) {
         return Err(SqlError::feature_not_supported("removing elements from multidimensional arrays is not supported"));
     }
-    let kept = items(&a[0]).iter().filter(|v| !same(v, &a[1])).cloned().collect();
+    let kept = items(&a[0]).iter().filter(|v| !same::<PADDED>(v, &a[1])).cloned().collect();
     Ok(match &a[0] {
         Value::BoundedArray(lower, _) => Value::array_with_bounds(lower.clone(), kept),
         _ => Value::Array(kept),
     })
 }
 
-fn array_replace(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
+fn array_replace<const PADDED: bool>(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     if a[0].is_null() {
         return Ok(Value::Null);
     }
-    fn replace(items: &[Value], from: &Value, to: &Value) -> Vec<Value> {
+    fn replace<const PADDED: bool>(items: &[Value], from: &Value, to: &Value) -> Vec<Value> {
         items
             .iter()
             .map(|v| match v {
-                Value::Array(inner) => Value::Array(replace(inner, from, to)),
-                v if same(v, from) => to.clone(),
+                Value::Array(inner) => Value::Array(replace::<PADDED>(inner, from, to)),
+                v if same::<PADDED>(v, from) => to.clone(),
                 v => v.clone(),
             })
             .collect()
     }
-    let replaced = replace(items(&a[0]), &a[1], &a[2].clone().into_element());
+    let replaced = replace::<PADDED>(items(&a[0]), &a[1], &a[2].clone().into_element());
     Ok(with_bounds_of(&a[0], replaced))
 }
 
@@ -821,7 +835,7 @@ fn searching_multi(v: &Value) -> SqlResult<()> {
     Ok(())
 }
 
-fn array_position(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
+fn array_position<const PADDED: bool>(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     if a[0].is_null() {
         return Ok(Value::Null);
     }
@@ -835,15 +849,15 @@ fn array_position(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
         Some(Value::Null) => return Err(SqlError::new(code::NULL_VALUE_NOT_ALLOWED, "initial position must not be null")),
         Some(v) => v.as_i64().unwrap_or(i64::MIN),
     };
-    Ok(subscripted(&a[0]).find(|(i, v)| *i >= start && same(v, &a[1])).map_or(Value::Null, |(i, _)| subscript(i)))
+    Ok(subscripted(&a[0]).find(|(i, v)| *i >= start && same::<PADDED>(v, &a[1])).map_or(Value::Null, |(i, _)| subscript(i)))
 }
 
-fn array_positions(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
+fn array_positions<const PADDED: bool>(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     if a[0].is_null() {
         return Ok(Value::Null);
     }
     searching_multi(&a[0])?;
-    Ok(Value::Array(subscripted(&a[0]).filter(|(_, v)| same(v, &a[1])).map(|(i, _)| subscript(i)).collect()))
+    Ok(Value::Array(subscripted(&a[0]).filter(|(_, v)| same::<PADDED>(v, &a[1])).map(|(i, _)| subscript(i)).collect()))
 }
 
 /// The items of the first dimension with their subscripts, which count from its lower bound.
@@ -921,21 +935,21 @@ fn string_to_table(a: &[Value], ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     }
 }
 
-fn contains(hay: &[Value], needles: &[Value]) -> bool {
-    needles.iter().all(|n| !n.is_null() && hay.iter().any(|h| !h.is_null() && same(h, n)))
+fn contains<const PADDED: bool>(hay: &[Value], needles: &[Value]) -> bool {
+    needles.iter().all(|n| !n.is_null() && hay.iter().any(|h| !h.is_null() && same::<PADDED>(h, n)))
 }
 
-fn op_contains(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    Ok(Value::Bool(contains(&flat(&a[0]), &flat(&a[1]))))
+fn op_contains<const PADDED: bool>(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
+    Ok(Value::Bool(contains::<PADDED>(&flat(&a[0]), &flat(&a[1]))))
 }
 
-fn op_contained(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    Ok(Value::Bool(contains(&flat(&a[1]), &flat(&a[0]))))
+fn op_contained<const PADDED: bool>(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
+    Ok(Value::Bool(contains::<PADDED>(&flat(&a[1]), &flat(&a[0]))))
 }
 
-fn op_overlap(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
+fn op_overlap<const PADDED: bool>(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     let r = flat(&a[1]);
-    Ok(Value::Bool(flat(&a[0]).iter().any(|x| !x.is_null() && r.iter().any(|y| same(x, y)))))
+    Ok(Value::Bool(flat(&a[0]).iter().any(|x| !x.is_null() && r.iter().any(|y| same::<PADDED>(x, y)))))
 }
 
 pub fn resolve_operator(op: &str, l: &Type, r: &Type) -> SqlResult<Option<Resolved>> {
@@ -947,10 +961,11 @@ pub fn resolve_operator(op: &str, l: &Type, r: &Type) -> SqlResult<Option<Resolv
         "@>" if *l == Type::array_of(Type::AclItem) && matches!(r, Type::AclItem | Type::Unknown) => crate::acl::contains(),
         "@>" | "<@" | "&&" => {
             let t = super::common_type(l, r).filter(|t| matches!(t, Type::Array(_))).ok_or_else(|| no_operator(op, Some(l), r))?;
+            let elem = elem_of(&t);
             let f = match op {
-                "@>" => strict("@>", op_contains),
-                "<@" => strict("<@", op_contained),
-                _ => strict("&&", op_overlap),
+                "@>" => strict("@>", by_padding(&elem, op_contains::<false>, op_contains::<true>)),
+                "<@" => strict("<@", by_padding(&elem, op_contained::<false>, op_contained::<true>)),
+                _ => strict("&&", by_padding(&elem, op_overlap::<false>, op_overlap::<true>)),
             };
             resolved(f, vec![t.clone(), t], Type::Bool)
         }
