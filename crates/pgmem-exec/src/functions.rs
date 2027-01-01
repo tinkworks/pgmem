@@ -1571,7 +1571,30 @@ fn run_sql(def: &FunctionDef, args: &[Value], planned: bool, exec: &mut Exec) ->
             last.rows.iter().map(|row| casts.iter().map(|e| crate::eval::eval(e, row, &ctx)).collect()).collect()
         })?;
     }
+    if let Some(shape) = returned_shape(def, &last.columns) {
+        last.rows.truncate(1);
+        last.rows = last.rows.into_iter().map(|row| vec![Value::Record(shape, row)]).collect();
+    }
     Ok((last.rows, whole))
+}
+
+/// The type of the record that the SQL function `def`, declared `RETURNS record` without output arguments, makes of
+/// the `columns` of its final statement, if the padding of a `char(n)` among them is not to count in a comparison.
+fn returned_shape(def: &FunctionDef, columns: &[crate::plan::OutCol]) -> Option<u32> {
+    let declared = matches!(def.ret, FuncReturn::Scalar(Type::Record));
+    let outs = def.args.iter().any(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut));
+    if !declared || outs || !columns.iter().any(|c| c.ty.is_padded()) {
+        return None;
+    }
+    let field = |c: &crate::plan::OutCol| usertype::Field {
+        id: 0,
+        name: c.name.clone(),
+        ty: c.ty.clone(),
+        typmod: c.typmod,
+        collation: None,
+        ndims: 0,
+    };
+    Some(usertype::bless(columns.iter().map(field).collect()))
 }
 
 fn column_types(columns: &[crate::plan::OutCol]) -> Vec<Type> {
