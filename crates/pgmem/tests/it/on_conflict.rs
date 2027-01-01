@@ -266,3 +266,32 @@ fn on_conflict_infers_an_index_whose_predicate_is_always_true() {
         expect_code(c.batch_execute("INSERT INTO h VALUES (1, 1) ON CONFLICT (k) DO NOTHING"), "42P10");
     }
 }
+
+/// `ON CONSTRAINT` takes a constraint with an index, not an index alone (#896).
+#[test]
+fn on_constraint_takes_no_index_without_a_constraint() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE p (id int PRIMARY KEY);
+         CREATE TABLE t (id int PRIMARY KEY, y int CONSTRAINT y_set NOT NULL, r int CONSTRAINT r_fk REFERENCES p);
+         CREATE UNIQUE INDEX x ON t (y);",
+    )
+    .expect("setup");
+    let fails = |c: &mut Client, name: &str, code: &str, message: &str| {
+        for action in ["DO NOTHING", "DO UPDATE SET y = 2"] {
+            let sql = format!("INSERT INTO t (id, y) VALUES (1, 1) ON CONFLICT ON CONSTRAINT {name} {action}");
+            let err = c.batch_execute(&sql).expect_err(&sql);
+            let err = err.as_db_error().expect("db error");
+            assert_eq!((err.code().code(), err.message()), (code, message), "{sql}");
+        }
+    };
+    fails(&mut c, "x", "42704", "constraint \"x\" for table \"t\" does not exist");
+    // The CHECK is the constraint of that name.
+    c.batch_execute("ALTER TABLE t ADD CONSTRAINT x CHECK (y > 0)").expect("check");
+    for name in ["x", "r_fk", "y_set"] {
+        fails(&mut c, name, "42809", "constraint in ON CONFLICT clause has no associated index");
+    }
+    c.batch_execute("ALTER TABLE t DROP CONSTRAINT x; ALTER TABLE t ADD UNIQUE USING INDEX x").expect("unique");
+    let insert = "INSERT INTO t (id, y) VALUES (1, 1), (2, 1) ON CONFLICT ON CONSTRAINT x DO NOTHING";
+    assert_eq!(c.execute(insert, &[]).expect("arbiter"), 1);
+}
