@@ -719,6 +719,8 @@ pub struct AggCall {
     pub kind: AggKind,
     pub args: Vec<Expr>,
     pub distinct: bool,
+    /// The arguments whose trailing spaces DISTINCT ignores ([`padded_columns`]).
+    pub padded: Vec<usize>,
     pub filter: Option<Expr>,
     pub order_by: Vec<SortKey>,
     /// Input (argument) type and result type.
@@ -840,6 +842,12 @@ pub struct SortKey {
     pub nulls_first: bool,
 }
 
+/// The places of the types whose values are equal whatever their trailing spaces: a row's values do not
+/// know their types, so a plan that finds equal rows holds these.
+pub(crate) fn padded_columns<'t>(types: impl IntoIterator<Item = &'t Type>) -> Vec<usize> {
+    types.into_iter().enumerate().filter(|(_, t)| t.is_padded()).map(|(i, _)| i).collect()
+}
+
 /// How FOR UPDATE / SHARE locks the rows of a table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RowLock {
@@ -937,6 +945,8 @@ pub enum Rel {
     Aggregate {
         input: Box<Rel>,
         group: Vec<Expr>,
+        /// The keys of `group` that are compared without trailing spaces ([`padded_columns`]).
+        padded: Vec<usize>,
         aggs: Vec<AggCall>,
         /// GROUPING SETS: the group keys each set groups by (the others are NULL).
         sets: Option<Vec<Vec<usize>>>,
@@ -962,12 +972,16 @@ pub enum Rel {
     Distinct {
         input: Box<Rel>,
         on: Option<Vec<Expr>>,
+        /// Without `on`: the columns compared without trailing spaces ([`padded_columns`]).
+        padded: Vec<usize>,
     },
     SetOp {
         op: SetOpKind,
         all: bool,
         left: Box<Rel>,
         right: Box<Rel>,
+        /// The columns compared without trailing spaces ([`padded_columns`]).
+        padded: Vec<usize>,
     },
     /// Rows of a CTE materialized earlier in the statement (or the working table of a
     /// recursive CTE while it iterates).
@@ -1010,7 +1024,7 @@ impl Rel {
             Rel::Limit { input, limit, offset, ties } => {
                 (vec![input], limit.iter().chain(offset).chain(ties.iter().flat_map(|k| keys(k))).collect())
             }
-            Rel::Distinct { input, on } => (vec![input], on.iter().flatten().collect()),
+            Rel::Distinct { input, on, .. } => (vec![input], on.iter().flatten().collect()),
             Rel::SetOp { left, right, .. } => (vec![left, right], Vec::new()),
             Rel::LockRows { input, limit, offset, .. } => (vec![input], limit.iter().chain(offset).collect()),
             Rel::With { ctes, body } => {
@@ -1030,4 +1044,6 @@ pub struct CtePlan {
     /// For `WITH RECURSIVE`: the recursive term (reading `CteScan { id }` as the working
     /// table) and whether it is UNION ALL.
     pub recursive: Option<(Rel, bool)>,
+    /// The columns whose trailing spaces a recursive UNION ignores ([`padded_columns`]).
+    pub padded: Vec<usize>,
 }

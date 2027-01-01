@@ -81,6 +81,24 @@ fn concurrent_inserts_respect_an_expression_unique_index() {
     assert_eq!(count(&mut c, "SELECT count(*) FROM u"), 1);
 }
 
+/// Keys of `bpchar` that differ only in their trailing spaces are one key (#913).
+#[test]
+fn concurrent_inserts_of_a_padded_key_keep_one_row() {
+    for index in ["ON u (k)", "ON u (k) WHERE k IS NOT NULL", "ON u ((CASE WHEN k > '' THEN k END))"] {
+        let (db, mut c) = setup();
+        c.batch_execute(&format!("CREATE TABLE u (k bpchar); CREATE UNIQUE INDEX u_padded {index}")).expect("setup");
+        let outcomes = race_with(&db, |c, i, start| {
+            c.batch_execute("BEGIN").expect("BEGIN");
+            start.wait();
+            let outcome = c.batch_execute(&format!("INSERT INTO u VALUES ('a{}')", " ".repeat(i)));
+            c.batch_execute("COMMIT").expect("COMMIT");
+            outcome
+        });
+        assert_one_winner(&outcomes, "u_padded");
+        assert_eq!(count(&mut c, "SELECT count(*) FROM u"), 1, "{index}");
+    }
+}
+
 #[test]
 fn expression_unique_keys_follow_committed_row_versions() {
     let (_db, mut c) = setup();

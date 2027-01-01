@@ -4,7 +4,7 @@ use crate::collation::Linguistic;
 use crate::eval::{EvalCtx, eval, eval_pred};
 use crate::plan::{AggCall, AggKind, Expr, Row, SortKey};
 use crate::run::sort_rows;
-use pgmem_types::{GroupKey, Interval, Jsonb, Numeric, SqlError, SqlResult, Type, Value, code, compare_values};
+use pgmem_types::{GroupKey, Interval, Jsonb, Numeric, SqlError, SqlResult, Type, Value, code, compare_values, row_key};
 use std::collections::HashMap;
 
 /// Running state of one aggregate.
@@ -565,9 +565,16 @@ fn ordered_finish(call: &AggCall, values: &[Value], direct: Option<&Value>) -> S
     if call.kind == AggKind::Mode {
         let mut best: Option<(&Value, usize)> = None;
         let mut i = 0;
+        let padded = call.arg_ty.is_padded();
+        let same = |a: &Value, b: &Value| -> SqlResult<bool> {
+            if padded {
+                return Ok(a.group_key().without_padding() == b.group_key().without_padding());
+            }
+            Ok(compare_values(a, b)?.is_eq())
+        };
         while i < values.len() {
             let mut j = i + 1;
-            while j < values.len() && compare_values(&values[i], &values[j])?.is_eq() {
+            while j < values.len() && same(&values[i], &values[j])? {
                 j += 1;
             }
             if best.is_none_or(|(_, n)| j - i > n) {
@@ -695,7 +702,7 @@ pub fn aggregate_rows(call: &AggCall, rows: &[&Row], sorted_by: &[SortKey], ctx:
         let mut seen = std::collections::HashSet::new();
         inputs.retain(|args| {
             // DISTINCT ignores NULL inputs for strict aggregates like count(DISTINCT x).
-            seen.insert(args.iter().map(Value::group_key).collect::<Vec<GroupKey>>())
+            seen.insert(row_key(args, &call.padded))
         });
         if !matches!(call.kind, AggKind::ArrayAgg | AggKind::JsonbAgg | AggKind::JsonAgg | AggKind::User) {
             inputs.retain(|a| a.first().is_some_and(|v| !v.is_null()));
@@ -711,13 +718,13 @@ pub fn aggregate_rows(call: &AggCall, rows: &[&Row], sorted_by: &[SortKey], ctx:
 }
 
 /// GROUP BY: groups appear in first-seen order. With no grouping keys there is exactly one
-/// output row, even for empty input.
-pub fn run_aggregate(rows: &[Row], group: &[Expr], aggs: &[AggCall], ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
+/// output row, even for empty input. `padded`: the keys compared without trailing spaces.
+pub fn run_aggregate(rows: &[Row], group: &[Expr], padded: &[usize], aggs: &[AggCall], ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let mut order: Vec<(Vec<Value>, Vec<&Row>)> = Vec::new();
     let mut index: HashMap<Vec<GroupKey>, usize> = HashMap::new();
     for row in rows {
         let keys = group.iter().map(|g| eval(g, row, ctx)).collect::<SqlResult<Vec<_>>>()?;
-        let gk: Vec<GroupKey> = keys.iter().map(Value::group_key).collect();
+        let gk = row_key(&keys, padded);
         match index.get(&gk) {
             Some(i) => order[*i].1.push(row),
             None => {
@@ -757,11 +764,19 @@ pub fn run_aggregate(rows: &[Row], group: &[Expr], aggs: &[AggCall], ctx: &EvalC
 
 /// GROUP BY GROUPING SETS: one aggregation per set, the keys outside the set NULL, each row
 /// followed by its set's index (for `GROUPING()`).
-pub fn run_grouping_sets(rows: &[Row], group: &[Expr], sets: &[Vec<usize>], aggs: &[AggCall], ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
+pub fn run_grouping_sets(
+    rows: &[Row],
+    group: &[Expr],
+    padded: &[usize],
+    sets: &[Vec<usize>],
+    aggs: &[AggCall],
+    ctx: &EvalCtx,
+) -> SqlResult<Vec<Row>> {
     let mut out = Vec::new();
     for (si, set) in sets.iter().enumerate() {
         let keys: Vec<Expr> = set.iter().map(|&i| group[i].clone()).collect();
-        for r in run_aggregate(rows, &keys, aggs, ctx)? {
+        let padded: Vec<usize> = (0..set.len()).filter(|k| padded.contains(&set[*k])).collect();
+        for r in run_aggregate(rows, &keys, &padded, aggs, ctx)? {
             let mut full = vec![Value::Null; group.len()];
             for (pos, &i) in set.iter().enumerate() {
                 full[i] = r[pos].clone();
