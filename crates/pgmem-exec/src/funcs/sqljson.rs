@@ -86,6 +86,28 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
     }
 }
 
+/// The argument types and the result type of a `JSON_VALUE` or `JSON_QUERY` as the parser writes it, with a `DEFAULT`
+/// after each code, which is what a stored expression holds ([`resolve`] has the layout the binder makes of it). An
+/// untyped `DEFAULT` is of the `RETURNING` type. Any other keeps its type: the binder reads a `jsonb` one as JSON, and
+/// a boolean one has rules of its own, which a cast would skip.
+pub fn written_signature(name: &str, args: &[Type]) -> Option<(Vec<Type>, Type)> {
+    let clauses = match (name, args.len()) {
+        ("__pgmem_json_value", 8) => 4,
+        ("__pgmem_json_query", 10) => 6,
+        _ => return None,
+    };
+    let returning = &args[3];
+    let default = |t: &Type| if *t == Type::Unknown { returning.clone() } else { t.clone() };
+    let mut types = vec![context_type(&args[0]), Type::JsonPath, Type::Jsonb, returning.clone()];
+    if clauses == 6 {
+        types.extend([Type::Int4, Type::Bool]);
+    }
+    for clause in args[clauses..].chunks(2) {
+        types.extend([Type::Int4, default(&clause[1])]);
+    }
+    Some((types, returning.clone()))
+}
+
 /// Takes the `DEFAULT` expressions, which follow the codes of ON EMPTY and ON ERROR, off the arguments the parser wrote:
 /// what [`Expr::JsonDefaults`] holds once converted, or None when neither clause has one.
 pub fn take_defaults(args: &mut Vec<(Expr, Type)>) -> Option<[(Expr, Type); 2]> {

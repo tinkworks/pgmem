@@ -1246,6 +1246,9 @@ fn user_function(name: &str, args: Vec<Node>, call: &crate::functions::UserCall,
 
 /// Argument coercion targets and result type of a plain function call.
 fn function_signature(name: &str, types: &[Type]) -> (Vec<Type>, Type) {
+    if let Some(sig) = crate::funcs::sqljson::written_signature(name, types) {
+        return sig;
+    }
     // A domain over an array is no array itself: `anyarray` parameters take its base type,
     // `"any"` and `anyelement` the domain.
     let unwrapped = |(i, t): (usize, &Type)| match t.base() {

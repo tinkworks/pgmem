@@ -1,0 +1,109 @@
+# ALTER COLUMN TYPE makes the CHECK constraints and index expressions over the column again from what they
+# print as: a JSON_VALUE or JSON_QUERY in them keeps its DEFAULTs and what it does on an error.
+
+statement ok
+create table v (id int, n numeric, j jsonb,
+  constraint c1 check (n > 0 and json_value(j, '$.a' default 'none' on empty) <> 'bad'),
+  constraint c2 check (n > 0 and json_value(j, '$.b' returning int default 7 on empty default '-1' on error) >= 0),
+  constraint c3 check (n > 0 and json_value(j, '$.c' returning int error on error) is distinct from 5),
+  constraint c4 check (n > 0 and json_value(j, '$.d' default '"q"'::jsonb on empty) <> '"q"'),
+  constraint c5 check (n > 0 and json_value(j, '$.e' returning varchar(4) default 'no' on empty default 'oops' on error) <> 'oops'),
+  constraint c6 check (n > 0 and json_value(j, '$.f' returning text default true on empty) <> 'true'))
+
+statement ok
+create table q (id int, n numeric, j jsonb,
+  constraint c1 check (n > 0 and json_query(j, '$.a' default '[1]' on empty) <> '[2]'),
+  constraint c2 check (n > 0 and json_query(j, '$.b[*]' with wrapper default '[1]' on empty default '[2]' on error) <> '[2]'),
+  constraint c3 check (n > 0 and json_query(j, 'strict $.c' returning text omit quotes empty array on empty default 'oops' on error) <> 'oops'),
+  constraint c4 check (n > 0 and json_query(j, '$.d[*]' error on error) is distinct from '5'))
+
+statement ok
+create unique index vi on v ((n + 1), json_value(j, '$.i' default 'none' on empty default 'bad' on error))
+
+statement ok
+create unique index qi on q ((n + 1), json_query(j, '$.i' returning text default '[0]' on empty)) where n > 0 and json_value(j, '$.p' returning bool default 'true' on empty)
+
+statement ok
+insert into v values (1, 1, '{}')
+
+statement ok
+insert into q values (1, 1, '{"c": 1}')
+
+statement ok
+alter table v alter n type int
+
+statement ok
+alter table q alter n type int
+
+statement ok
+insert into v values (2, 2, '{"a": "x", "b": 1, "c": 1, "d": "x", "e": "x", "f": "x"}')
+
+statement ok
+insert into v values (3, 3, '{}')
+
+statement error 23514 new row for relation "v" violates check constraint "c1"
+insert into v values (4, 4, '{"a": "bad"}')
+
+statement error 23514 new row for relation "v" violates check constraint "c2"
+insert into v values (4, 4, '{"b": "x"}')
+
+statement error 23514 new row for relation "v" violates check constraint "c2"
+insert into v values (4, 4, '{"b": -5}')
+
+statement error 22P02 invalid input syntax for type integer: "x"
+insert into v values (4, 4, '{"c": "x"}')
+
+statement error 23514 new row for relation "v" violates check constraint "c4"
+insert into v values (4, 4, '{"d": "\"q\""}')
+
+statement error 23514 new row for relation "v" violates check constraint "c5"
+insert into v values (4, 4, '{"e": [1]}')
+
+statement error 23514 new row for relation "v" violates check constraint "c6"
+insert into v values (4, 4, '{"f": "true"}')
+
+statement error 23505 duplicate key value violates unique constraint "vi"
+insert into v values (4, 1, '{}')
+
+statement error 23505 duplicate key value violates unique constraint "vi"
+insert into v values (4, 1, '{"i": "none"}')
+
+statement ok
+insert into v values (4, 1, '{"i": [1]}')
+
+statement error 23505 duplicate key value violates unique constraint "vi"
+insert into v values (5, 1, '{"i": "bad"}')
+
+statement ok
+insert into q values (2, 2, '{"a": 1, "b": [3, 4], "c": "x", "d": [1]}')
+
+statement error 23514 new row for relation "q" violates check constraint "c1"
+insert into q values (3, 3, '{"a": [2], "c": 1}')
+
+statement error 23514 new row for relation "q" violates check constraint "c3"
+insert into q values (3, 3, '{}')
+
+statement error 23514 new row for relation "q" violates check constraint "c2"
+insert into q values (3, 3, '{"b": [2], "c": 1}')
+
+statement error 22034 JSON path expression in JSON_QUERY must return single item when no wrapper is requested
+insert into q values (3, 3, '{"c": 1, "d": [1, 2]}')
+
+statement error 23505 duplicate key value violates unique constraint "qi"
+insert into q values (3, 1, '{"c": 1, "i": [0]}')
+
+statement ok
+insert into q values (3, 1, '{"c": 1, "i": [0], "p": false}')
+
+query rowsort
+select 'v', id, n, j from v union all select 'q', id, n, j from q
+----
+?column?:text | id:int4 | n:int4 | j:jsonb
+v | 1 | 1 | {}
+v | 2 | 2 | {"a": "x", "b": 1, "c": 1, "d": "x", "e": "x", "f": "x"}
+v | 3 | 3 | {}
+v | 4 | 1 | {"i": [1]}
+q | 1 | 1 | {"c": 1}
+q | 2 | 2 | {"a": 1, "b": [3, 4], "c": "x", "d": [1]}
+q | 3 | 1 | {"c": 1, "i": [0], "p": false}
+
