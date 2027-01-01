@@ -132,3 +132,77 @@ fn an_index_expression_does_not_depend_on_the_search_path() {
     c.batch_execute("INSERT INTO public.t VALUES (1)").expect("insert");
     expect_code(c.batch_execute("INSERT INTO public.t VALUES (0)"), "22012");
 }
+
+/// So do the rows that a referential action changes (#864), whether the statement is a transaction of its own or not.
+#[test]
+fn a_referential_action_reports_the_oldest_failing_index() {
+    let (_db, mut c) = setup();
+    // The action gives the row (1, 1, 0) the key of the first row, and an entry that divides by zero.
+    let table = "DROP TABLE IF EXISTS t, p; CREATE TABLE p (id int PRIMARY KEY); INSERT INTO p VALUES (1);
+         CREATE TABLE t (a int REFERENCES p ON DELETE SET NULL, k int, b int); INSERT INTO t VALUES (NULL, 1, 1), (1, 1, 0)";
+    let computed = "CREATE INDEX ON t ((10 / coalesce(a, b)))";
+    let enforced = [
+        ("CREATE UNIQUE INDEX one ON t (k) WHERE a IS NULL", "23505"),
+        ("CREATE UNIQUE INDEX one ON t (k, coalesce(a, 0))", "23505"),
+        ("ALTER TABLE t ADD CONSTRAINT one UNIQUE NULLS NOT DISTINCT (a, k)", "23505"),
+        ("ALTER TABLE t ADD CONSTRAINT one EXCLUDE USING btree (k WITH =) WHERE (a IS NULL)", "23P01"),
+    ];
+    for (index, code) in enforced {
+        for (first, second, expected) in [(index, computed, code), (computed, index, "22012"), (index, "", code)] {
+            c.batch_execute(&format!("{table}; {first}; {second}")).expect(index);
+            expect_code(c.batch_execute("DELETE FROM p"), expected);
+            c.batch_execute("BEGIN").expect("BEGIN");
+            expect_code(c.batch_execute("DELETE FROM p"), expected);
+            c.batch_execute("ROLLBACK").expect("ROLLBACK");
+        }
+    }
+}
+
+/// An action meets the rows it changed before, and what a BEFORE trigger left of them.
+#[test]
+fn a_referential_action_checks_the_keys_of_each_row() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE p (id int PRIMARY KEY); INSERT INTO p VALUES (1), (2);
+         CREATE TABLE t (a int REFERENCES p ON UPDATE CASCADE ON DELETE SET NULL, k int);
+         CREATE UNIQUE INDEX one ON t (k, (a IS NULL)); INSERT INTO t VALUES (1, 1), (2, 2), (NULL, 3)",
+    )
+    .expect("setup");
+    c.batch_execute("UPDATE p SET id = id + 10; BEGIN; DELETE FROM p; ROLLBACK").expect("the keys differ");
+    c.batch_execute("DROP INDEX one; UPDATE t SET k = 1 WHERE k = 2; CREATE UNIQUE INDEX one ON t (k) WHERE a IS NULL").expect("index");
+    expect_code(c.batch_execute("DELETE FROM p"), "23505");
+    // The trigger deletes the row that the action has given the key before.
+    c.batch_execute(
+        "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS
+             'BEGIN DELETE FROM t WHERE a IS NULL AND k = NEW.k; RETURN NEW; END';
+         CREATE TRIGGER b BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION f(); DELETE FROM p",
+    )
+    .expect("the key is free");
+    assert_eq!(text_value(&mut c, "SELECT string_agg(k::text, ',' ORDER BY k) FROM t").as_deref(), Some("1,3"));
+}
+
+/// An exclusion constraint has its place among the indexes too (#864).
+#[test]
+fn an_exclusion_constraint_is_checked_in_the_order_of_creation() {
+    let (_db, mut c) = setup();
+    let exclude = "ALTER TABLE t ADD CONSTRAINT x EXCLUDE USING btree (a WITH =)";
+    let others = [("CREATE INDEX ON t ((10 / b))", "22012"), ("CREATE UNIQUE INDEX ON t (c)", "23505")];
+    for (other, code) in others {
+        for (first, second, expected) in [(exclude, other, "23P01"), (other, exclude, code)] {
+            c.batch_execute(&format!(
+                "DROP TABLE IF EXISTS t; CREATE TABLE t (a int, b int, c int); {first}; {second};
+                 INSERT INTO t VALUES (1, 1, 1), (2, 2, 2)"
+            ))
+            .expect(other);
+            for sql in [
+                "INSERT INTO t VALUES (1, 0, 1)",
+                "UPDATE t SET a = 1, b = 0, c = 1 WHERE a = 2",
+                "MERGE INTO t USING (VALUES (1)) s (v) ON false WHEN NOT MATCHED THEN INSERT VALUES (1, 0, 1)",
+            ] {
+                expect_code(c.batch_execute(sql), expected);
+            }
+        }
+    }
+    // ON CONFLICT DO NOTHING looks for conflicts before it computes an entry.
+    c.batch_execute("INSERT INTO t VALUES (1, 0, 1) ON CONFLICT DO NOTHING").expect("skipped");
+}

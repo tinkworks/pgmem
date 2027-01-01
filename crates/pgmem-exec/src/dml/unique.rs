@@ -18,7 +18,7 @@
 
 use super::exclusion::Exclusions;
 use super::{Checks, deferrable, pad, unique_key, unique_violation};
-use crate::bind::dml::{ComputedIndex, ExclusionCheck, RowRules, UniqueCheck};
+use crate::bind::dml::{ComputedIndex, ExclusionCheck, IndexRule, RowRules, UniqueCheck};
 use crate::eval::{EvalCtx, eval, eval_pred};
 use crate::plan::Row;
 use pgmem_catalog::TableDef;
@@ -108,14 +108,12 @@ fn key_values(u: &UniqueCheck, row: &Row) -> Vec<Value> {
     u.columns.iter().map(|c| row.get(*c).cloned().unwrap_or(Value::Null)).collect()
 }
 
-/// The indexes that enforce nothing in which storing `row`, which replaces `old` for an update, makes an entry.
-pub(super) fn entries_due<'a>(rules: &'a RowRules, old: Option<&'a Row>, row: &'a Row) -> impl Iterator<Item = &'a ComputedIndex> {
-    let entered = move |c: &&ComputedIndex| old.is_none_or(|old| c.entered_by.iter().any(|s| old.get(*s) != row.get(*s)));
-    rules.computed.iter().filter(entered)
-}
-
-/// Computes the entry of `row` in `index` and drops it: only its errors matter.
-pub(super) fn compute_entry(index: &ComputedIndex, row: &Row, ctx: &EvalCtx) -> SqlResult<()> {
+/// Computes the entry that `row`, which replaces `old` for an update, gets in `index`, if any, and drops it:
+/// only its errors matter.
+fn compute_entry(index: &ComputedIndex, old: Option<&Row>, row: &Row, ctx: &EvalCtx) -> SqlResult<()> {
+    if old.is_some_and(|old| index.entered_by.iter().all(|s| old.get(*s) == row.get(*s))) {
+        return Ok(());
+    }
     if let Some(p) = &index.predicate
         && !eval_pred(p, row, ctx)?
     {
@@ -138,7 +136,7 @@ fn holding(u: &UniqueCheck, k: &[GroupKey], rows: Vec<(RowId, Row)>, table: &Tab
 
 /// A statement's new row versions going into the unique indexes of its table, in order.
 pub(super) struct Inserter<'a> {
-    rules: &'a RowRules,
+    pub rules: &'a RowRules,
     pub stored: Stored<'a>,
     /// The rows come from INSERT ... ON CONFLICT.
     on_conflict: bool,
@@ -175,55 +173,63 @@ impl<'a> Inserter<'a> {
     }
 
     /// Checks and claims the keys of `row`, which replaces the stored row `old` for an update,
-    /// in the indexes checked at once, and in the exclusion constraints. Rows not added yet
-    /// still hold their old keys, so `SET pos = pos + 1` fails on the transient duplicate as in
-    /// Postgres. The entries of the other indexes are computed in between, for their errors.
+    /// in the indexes checked at once and in the exclusion constraints, and computes the entries of
+    /// the other indexes for their errors, all in the order of the indexes' creation. Rows not added
+    /// yet still hold their old keys, so `SET pos = pos + 1` fails on the transient duplicate as in
+    /// Postgres.
     pub fn add(&mut self, old: Option<(RowId, &Row)>, row: &Row, ctx: &EvalCtx) -> SqlResult<()> {
         if let Some((id, _)) = old {
             self.remove(id, ctx);
         }
-        let table = &self.rules.table;
+        let old = old.map(|(_, old)| old);
+        let rules = self.rules;
         let placed = std::mem::take(&mut self.placed);
-        let mut computed = entries_due(self.rules, old.map(|(_, old)| old), row).peekable();
-        for (i, u) in self.rules.uniques.iter().enumerate() {
-            while let Some(c) = computed.next_if(|c| c.after_uniques <= i) {
-                compute_entry(c, row, ctx)?;
-            }
-            if deferrable(self.rules, &u.name) {
-                continue;
-            }
-            let Some(k) = unique_key(u, row, ctx)? else { continue };
-            // A key the row keeps is protected by its row lock.
-            let kept = match old {
-                Some((_, old)) => unique_key(u, old, ctx)?.as_ref() == Some(&k),
-                None => false,
-            };
-            let id: Arc<KeyId> = Arc::new((table.oid, Arc::clone(&self.names[i]), k));
-            if !self.added.insert(Arc::clone(&id)) {
-                return Err(unique_violation(table, u, row, ctx));
-            }
-            if kept || placed.contains(&id) {
-                continue;
-            }
-            if self.stored.taken(u, &id.2, row, &self.replaced, ctx)? {
-                return Err(unique_violation(table, u, row, ctx));
-            }
-            loop {
-                let held = ctx.txn.claim_key(&id)? == Claimed::Held;
-                if self.stored.newer(u, &id.2, row, ctx)?.is_none() {
-                    break;
-                }
-                if !held {
-                    ctx.txn.unclaim(&Claim::Key(Arc::clone(&id)));
-                }
-                if self.stored.taken_since(u, &id.2, row, ctx)? {
-                    return Err(self.newer_conflict(u, row, ctx));
-                }
-                ctx.txn.start_over()?;
+        let excluded = self.exclusions.take_placed();
+        for index in &rules.indexes {
+            match *index {
+                IndexRule::Unique(i) => self.add_key(i, &placed, old, row, ctx)?,
+                IndexRule::Computed(i) => compute_entry(&rules.computed[i], old, row, ctx)?,
+                IndexRule::Exclusion(i) => self.exclusions.add(i, excluded, old, row, &self.replaced, ctx)?,
             }
         }
-        computed.try_for_each(|c| compute_entry(c, row, ctx))?;
-        self.exclusions.add(old.map(|(_, old)| old), row, &self.replaced, ctx)
+        Ok(())
+    }
+
+    /// [`Inserter::add`] for unique index `i` of the rules; `placed` are the keys claimed for the row before.
+    fn add_key(&mut self, i: usize, placed: &[Arc<KeyId>], old: Option<&Row>, row: &Row, ctx: &EvalCtx) -> SqlResult<()> {
+        let (table, u) = (&self.rules.table, &self.rules.uniques[i]);
+        if deferrable(self.rules, &u.name) {
+            return Ok(());
+        }
+        let Some(k) = unique_key(u, row, ctx)? else { return Ok(()) };
+        // A key the row keeps is protected by its row lock.
+        let kept = match old {
+            Some(old) => unique_key(u, old, ctx)?.as_ref() == Some(&k),
+            None => false,
+        };
+        let id: Arc<KeyId> = Arc::new((table.oid, Arc::clone(&self.names[i]), k));
+        if !self.added.insert(Arc::clone(&id)) {
+            return Err(unique_violation(table, u, row, ctx));
+        }
+        if kept || placed.contains(&id) {
+            return Ok(());
+        }
+        if self.stored.taken(u, &id.2, row, &self.replaced, ctx)? {
+            return Err(unique_violation(table, u, row, ctx));
+        }
+        loop {
+            let held = ctx.txn.claim_key(&id)? == Claimed::Held;
+            if self.stored.newer(u, &id.2, row, ctx)?.is_none() {
+                return Ok(());
+            }
+            if !held {
+                ctx.txn.unclaim(&Claim::Key(Arc::clone(&id)));
+            }
+            if self.stored.taken_since(u, &id.2, row, ctx)? {
+                return Err(self.newer_conflict(u, row, ctx));
+            }
+            ctx.txn.start_over()?;
+        }
     }
 
     /// Whether exclusion constraint `x`, which is not deferrable, refuses `row`. Claims nothing.
