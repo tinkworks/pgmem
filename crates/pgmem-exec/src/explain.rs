@@ -3,9 +3,11 @@
 //! partitions PostgreSQL's planner keeps (`partition_prune`) under an `Append`, less those it
 //! leaves out when the plan starts (`startup`), the conditions
 //! it checks (`deparse::plan_filter`), and the ORDER BY, LIMIT, row locks and ungrouped
-//! aggregates above it (`upper`). Anything else (joins, GROUP BY, subqueries, a condition or an
-//! order on an indexed column, ANALYZE) is a single `Result` node, and the costs are placeholders.
+//! aggregates above it (`upper`), and with ANALYZE the rows of each node (`analyze`). Anything else
+//! (joins, GROUP BY, subqueries, a condition or an order on an indexed column) is a single `Result`
+//! node, and the costs and times are placeholders.
 
+mod analyze;
 mod startup;
 mod upper;
 
@@ -14,6 +16,7 @@ use crate::deparse::plan_filter::{Params, Quals};
 use crate::deparse::quote_ident;
 use crate::partition_prune::{self, PruneHint};
 use crate::plan::Rel;
+use analyze::Actual;
 use pgmem_catalog::{Catalog, GeneratedKind, PartitionBound, PartitionKeyPart, Relation, TableDef};
 use pgmem_ir::{self as ir, ExplainFormat, Expr, Statement};
 use pgmem_types::{SqlResult, Type, Value};
@@ -28,6 +31,8 @@ const MAX_NAME: usize = 63;
 pub(crate) struct Plan {
     node: Node,
     children: Vec<Plan>,
+    /// What it did (ANALYZE).
+    actual: Option<Actual>,
 }
 
 /// A table as a plan names it.
@@ -42,6 +47,7 @@ enum Node {
     },
     /// `disabled`: under `enable_seqscan` off, which PostgreSQL shows when it scans all the same.
     SeqScan {
+        table: Arc<TableDef>,
         on: Named,
         filter: Option<String>,
         disabled: bool,
@@ -62,7 +68,10 @@ enum Node {
         disabled: bool,
     },
     LockRows,
-    Limit,
+    Limit {
+        offset: usize,
+        count: Option<usize>,
+    },
 }
 
 /// The value of an expression of no columns, with its type.
@@ -82,7 +91,7 @@ pub(crate) struct Context<'a> {
 
 impl Plan {
     fn leaf(node: Node) -> Plan {
-        Plan { node, children: Vec::new() }
+        Plan { node, children: Vec::new(), actual: None }
     }
 
     /// The node standing for a plan pgmem does not know.
@@ -98,13 +107,13 @@ impl Plan {
                 if u.assignments.iter().any(|a| has_subquery(&a.value)) || items_have_subquery(&u.returning) {
                     return Ok(None);
                 }
-                modify(catalog, "Update", (&u.table, u.alias.as_deref(), u.only), u.selection.as_ref(), cx)
+                modify(catalog, "Update", (&u.table, u.alias.as_deref(), u.only), u.selection.as_ref(), !u.returning.is_empty(), cx)
             }
             Statement::Delete(d) if d.with.is_none() && d.using.is_empty() => {
                 if items_have_subquery(&d.returning) {
                     return Ok(None);
                 }
-                modify(catalog, "Delete", (&d.table, d.alias.as_deref(), d.only), d.selection.as_ref(), cx)
+                modify(catalog, "Delete", (&d.table, d.alias.as_deref(), d.only), d.selection.as_ref(), !d.returning.is_empty(), cx)
             }
             _ => Ok(None),
         }
@@ -176,11 +185,17 @@ fn modify(
     op: &'static str,
     (name, alias, only): (&ir::ObjectName, Option<&str>, bool),
     selection: Option<&Expr>,
+    returning: bool,
     cx: &Context,
 ) -> SqlResult<Option<Plan>> {
     let Some(target) = Target::find(catalog, name, alias, only) else { return Ok(None) };
     let (hint, _) = partition_prune::dml_hints(catalog, name, alias, &[], selection, cx.plan_values(), cx.types);
-    let Some(scans) = target.scans(catalog, selection, hint.as_ref(), cx)? else { return Ok(None) };
+    let Some(mut scans) = target.scans(catalog, selection, hint.as_ref(), cx)? else { return Ok(None) };
+    // The columns of RETURNING are named by the first partition of the plan, which takes a number also
+    // when it is left out (`ExplainPreScanNode`).
+    if returning && scans.first_removed {
+        scans.scans.iter_mut().for_each(|s| s.number += 1);
+    }
     // Below a second level PostgreSQL goes on listing some of those as targets.
     if (scans.excluded || scans.planned == 0) && catalog.partitions(target.table.oid).iter().any(|(t, _)| catalog.is_partitioned(t.oid)) {
         return Ok(None);
@@ -188,7 +203,7 @@ fn modify(
     let partitioned = catalog.is_partitioned(target.table.oid);
     let targets = if partitioned { scans.scans.iter().map(|s| s.named(&target.alias, true)).collect() } else { Vec::new() };
     let on = Named { table: target.table.name.clone(), alias: target.alias.clone() };
-    Ok(Some(Plan { node: Node::Modify { op, on, targets }, children: vec![scans.plan(&target.alias, partitioned, cx)] }))
+    Ok(Some(Plan { node: Node::Modify { op, on, targets }, children: vec![scans.plan(&target.alias, partitioned, cx)], actual: None }))
 }
 
 impl<'a> Context<'a> {
@@ -211,6 +226,8 @@ struct Scans {
     scans: Vec<Scan>,
     /// How many the plan has, with those left out when it starts.
     planned: usize,
+    /// Whether the first of them is left out when it starts.
+    first_removed: bool,
     /// Whether partitions were left out after pruning, or are when the plan starts.
     excluded: bool,
     /// The conditions on the table, and on each table that is read.
@@ -222,7 +239,7 @@ struct Scans {
 }
 
 struct Scan {
-    table: String,
+    table: Arc<TableDef>,
     /// Its place among those shown, from 1.
     number: usize,
     filter: Option<String>,
@@ -231,7 +248,7 @@ struct Scan {
 impl Scan {
     fn named(&self, alias: &str, numbered: bool) -> Named {
         let alias = if numbered { numbered_name(alias, self.number) } else { alias.to_owned() };
-        Named { table: self.table.clone(), alias }
+        Named { table: self.table.name.clone(), alias }
     }
 }
 
@@ -248,17 +265,17 @@ fn numbered_name(alias: &str, n: usize) -> String {
 impl Scans {
     /// No table is left to read.
     fn none(quals: Quals) -> Scans {
-        Scans { scans: Vec::new(), planned: 0, excluded: false, quals, read: Vec::new(), prefixed: Some(false) }
+        Scans { scans: Vec::new(), planned: 0, first_removed: false, excluded: false, quals, read: Vec::new(), prefixed: Some(false) }
     }
 
     fn plan(self, alias: &str, numbered: bool, cx: &Context) -> Plan {
         let removed = self.planned - self.scans.len();
-        let scan = |s: Scan| Node::SeqScan { on: s.named(alias, numbered), filter: s.filter, disabled: !cx.seqscan };
+        let scan = |s: Scan| Node::SeqScan { on: s.named(alias, numbered), table: s.table, filter: s.filter, disabled: !cx.seqscan };
         let mut scans: Vec<Plan> = self.scans.into_iter().map(|s| Plan::leaf(scan(s))).collect();
         match self.planned {
             0 => Plan::leaf(Node::Result { never: true }),
             1 if removed == 0 => scans.remove(0),
-            _ => Plan { node: Node::Append { removed }, children: scans },
+            _ => Plan { node: Node::Append { removed }, children: scans, actual: None },
         }
     }
 }
@@ -291,12 +308,20 @@ impl Target {
             if !sequential(root, &quals) {
                 return Ok(None);
             }
-            let scan = Scan { table: root.name.clone(), number: 1, filter: quals.text(catalog) };
+            let scan = Scan { table: Arc::clone(root), number: 1, filter: quals.text(catalog) };
             let read = match quals.on(root) {
                 Some(own) => vec![(Arc::clone(root), own)],
                 None => return Ok(None),
             };
-            return Ok(Some(Scans { scans: vec![scan], planned: 1, excluded: false, quals, read, prefixed: Some(false) }));
+            return Ok(Some(Scans {
+                scans: vec![scan],
+                planned: 1,
+                first_removed: false,
+                excluded: false,
+                quals,
+                read,
+                prefixed: Some(false),
+            }));
         }
         if self.only || matches!(quals, Quals::Never) {
             return Ok(Some(Scans::none(quals)));
@@ -348,12 +373,13 @@ impl Target {
             .iter()
             .filter(|(leaf, _)| open(&started, leaf))
             .enumerate()
-            .map(|(i, (leaf, own))| Scan { table: leaf.name.clone(), number: i + 1, filter: own.text(catalog) })
+            .map(|(i, (leaf, own))| Scan { table: Arc::clone(leaf), number: i + 1, filter: own.text(catalog) })
             .collect();
         excluded |= scans.len() < planned.len();
+        let first_removed = planned.first().is_some_and(|(leaf, _)| !open(&started, leaf));
         let nested = || catalog.partitions(root.oid).iter().any(|(t, _)| catalog.is_partitioned(t.oid));
         let prefixed = if excluded || !planned.is_empty() { Some(true) } else { (!nested()).then_some(false) };
-        Ok(Some(Scans { scans, planned: planned.len(), excluded, quals, read: planned, prefixed }))
+        Ok(Some(Scans { scans, planned: planned.len(), first_removed, excluded, quals, read: planned, prefixed }))
     }
 
     /// The slot of the column a reference names.
@@ -462,8 +488,9 @@ fn bound_order(order: &crate::partition::KeyOrder, a: &PartitionBound, b: &Parti
 #[derive(Clone, Copy)]
 pub(crate) struct Show {
     pub costs: bool,
-    /// Rows the statement returned (ANALYZE).
-    pub rows: Option<usize>,
+    pub timing: bool,
+    pub summary: bool,
+    pub analyze: bool,
 }
 
 impl Plan {
@@ -473,30 +500,48 @@ impl Plan {
             ExplainFormat::Text => {
                 let mut lines = Vec::new();
                 self.text(0, show, &mut lines);
-                if show.rows.is_some() {
+                if show.summary {
                     lines.push("Planning Time: 0.000 ms".to_owned());
-                    lines.push("Execution Time: 0.000 ms".to_owned());
+                    if show.analyze {
+                        lines.push("Execution Time: 0.000 ms".to_owned());
+                    }
                 }
                 lines
             }
             ExplainFormat::Json => {
-                let mut out = "[\n  {\n    \"Plan\": {\n".to_owned();
-                json(&self.properties(None, show), 6, &mut out);
-                out.push_str("\n    }\n  }\n]");
+                let mut out = "[\n  {\n".to_owned();
+                json(&self.query(show), 4, &mut out);
+                out.push_str("\n  }\n]");
                 vec![out]
             }
             ExplainFormat::Yaml => {
-                let mut out = "- Plan: ".to_owned();
-                yaml(&self.properties(None, show), 4, false, &mut out);
+                let mut out = "- ".to_owned();
+                yaml(&self.query(show), 2, true, &mut out);
                 vec![out]
             }
             ExplainFormat::Xml => {
-                let mut out = "<explain xmlns=\"http://www.postgresql.org/2009/explain\">\n  <Query>\n    <Plan>\n".to_owned();
-                xml(&self.properties(None, show), 6, &mut out);
-                out.push_str("    </Plan>\n  </Query>\n</explain>");
+                let mut out = "<explain xmlns=\"http://www.postgresql.org/2009/explain\">\n  <Query>\n".to_owned();
+                xml(&self.query(show), 4, &mut out);
+                out.push_str("  </Query>\n</explain>");
                 vec![out]
             }
         }
+    }
+
+    /// The properties of the statement for the structured formats.
+    fn query(&self, show: Show) -> Properties {
+        let mut out = vec![("Plan", Property::Group(self.properties(None, show)))];
+        let time = || Property::Word("0.000".to_owned());
+        if show.summary {
+            out.push(("Planning Time", time()));
+        }
+        if show.analyze {
+            out.push(("Triggers", Property::Groups("Trigger", Vec::new())));
+        }
+        if show.summary && show.analyze {
+            out.push(("Execution Time", time()));
+        }
+        out
     }
 
     fn text(&self, depth: usize, show: Show, lines: &mut Vec<String>) {
@@ -510,7 +555,7 @@ impl Plan {
                     details.push("One-Time Filter: false".to_owned());
                 }
             }
-            Node::SeqScan { on, filter, disabled } => {
+            Node::SeqScan { on, filter, disabled, .. } => {
                 let _ = write!(head, "Seq Scan on {on}");
                 if *disabled {
                     details.push("Disabled: true".to_owned());
@@ -536,13 +581,21 @@ impl Plan {
                 details.push(format!("Sort Key: {}", keys.join(", ")));
             }
             Node::LockRows => head.push_str("LockRows"),
-            Node::Limit => head.push_str("Limit"),
+            Node::Limit { .. } => head.push_str("Limit"),
         }
         if show.costs {
             head.push_str("  (cost=0.00..0.01 rows=1 width=0)");
         }
-        if let Some(n) = show.rows {
-            let _ = write!(head, " (actual time=0.000..0.000 rows={n} loops=1)");
+        match self.actual {
+            Some(Actual { executed: true, rows, removed }) => {
+                let time = if show.timing { "time=0.000..0.000 " } else { "" };
+                let _ = write!(head, " (actual {time}rows={rows}.00 loops=1)");
+                if removed > 0 {
+                    details.push(format!("Rows Removed by Filter: {removed}"));
+                }
+            }
+            Some(_) => head.push_str(" (never executed)"),
+            None => {}
         }
         lines.push(head);
         lines.extend(details.into_iter().map(|d| format!("{detail}{d}")));
@@ -564,7 +617,7 @@ impl Plan {
             Node::Aggregate => "Aggregate",
             Node::Sort { .. } => "Sort",
             Node::LockRows => "LockRows",
-            Node::Limit => "Limit",
+            Node::Limit { .. } => "Limit",
         };
         let mut out = vec![("Node Type", text(kind))];
         if let Node::Modify { op, .. } = &self.node {
@@ -582,8 +635,12 @@ impl Plan {
         if show.costs {
             out.extend([("Startup Cost", word("0.00")), ("Total Cost", word("0.01")), ("Plan Rows", word("1")), ("Plan Width", word("0"))]);
         }
-        if let Some(n) = show.rows {
-            out.extend([("Actual Rows", Word(n.to_string())), ("Actual Loops", word("1"))]);
+        if let Some(a) = self.actual {
+            if show.timing {
+                out.extend([("Actual Startup Time", word("0.000")), ("Actual Total Time", word("0.000"))]);
+            }
+            let (rows, loops) = if a.executed { (format!("{}.00", a.rows), "1") } else { ("0".to_owned(), "0") };
+            out.extend([("Actual Rows", Word(rows)), ("Actual Loops", word(loops))]);
         }
         let disabled = matches!(self.node, Node::SeqScan { disabled: true, .. } | Node::Sort { disabled: true, .. });
         out.push(("Disabled", word(if disabled { "true" } else { "false" })));
@@ -593,9 +650,12 @@ impl Plan {
         };
         match &self.node {
             Node::Result { never: true } => out.push(("One-Time Filter", text("false"))),
-            Node::Result { never: false } | Node::Aggregate | Node::LockRows | Node::Limit => {}
+            Node::Result { never: false } | Node::Aggregate | Node::LockRows | Node::Limit { .. } => {}
             Node::Sort { keys, .. } => out.push(("Sort Key", Items(keys.clone()))),
-            Node::SeqScan { filter, .. } => out.extend(filter.iter().map(|f| ("Filter", text(f)))),
+            Node::SeqScan { filter, .. } => {
+                let removed = self.actual.map(|a| ("Rows Removed by Filter", Word(a.removed.to_string())));
+                out.extend(filter.iter().flat_map(|f| [Some(("Filter", text(f))), removed.clone()]).flatten());
+            }
             Node::Append { removed } => out.push(("Subplans Removed", Word(removed.to_string()))),
             Node::Modify { targets, .. } if targets.is_empty() => {}
             Node::Modify { targets, .. } => {
@@ -621,11 +681,14 @@ impl std::fmt::Display for Named {
 
 type Properties = Vec<(&'static str, Property)>;
 
+#[derive(Clone)]
 enum Property {
     /// A string, quoted.
     Text(String),
     /// A number or boolean.
     Word(String),
+    /// The properties of one.
+    Group(Properties),
     /// A list of strings.
     Items(Vec<String>),
     /// A list of groups, and the XML element of each.
@@ -664,6 +727,11 @@ fn json(properties: &Properties, indent: usize, out: &mut String) {
         match p {
             Property::Text(s) => out.push_str(&quoted(s)),
             Property::Word(s) => out.push_str(s),
+            Property::Group(g) => {
+                out.push_str("{\n");
+                json(g, indent + 2, out);
+                let _ = write!(out, "\n{pad}}}");
+            }
             Property::Items(items) => {
                 let _ = write!(out, "[{}]", items.iter().map(|s| quoted(s)).collect::<Vec<_>>().join(", "));
             }
@@ -691,6 +759,7 @@ fn yaml(properties: &Properties, indent: usize, inline: bool, out: &mut String) 
         match p {
             Property::Text(s) => out.push_str(&quoted(s)),
             Property::Word(s) => out.push_str(s),
+            Property::Group(g) => yaml(g, indent + 2, false, out),
             Property::Items(items) => {
                 for s in items {
                     let _ = write!(out, "\n{pad}  - {}", quoted(s));
@@ -718,6 +787,11 @@ fn xml(properties: &Properties, indent: usize, out: &mut String) {
         match p {
             Property::Text(s) | Property::Word(s) => {
                 let _ = writeln!(out, "{pad}<{tag}>{}</{tag}>", escaped(s));
+            }
+            Property::Group(g) => {
+                let _ = writeln!(out, "{pad}<{tag}>");
+                xml(g, indent + 2, out);
+                let _ = writeln!(out, "{pad}</{tag}>");
             }
             Property::Items(items) => {
                 let _ = writeln!(out, "{pad}<{tag}>");

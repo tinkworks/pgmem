@@ -3122,6 +3122,8 @@ pub(crate) fn lower_statement(stmt: sq::Statement) -> SqlResult<Statement> {
                 analyze,
                 verbose,
                 costs: true,
+                timing: None,
+                summary: None,
                 format: pgmem_ir::ExplainFormat::Text,
             };
             if let Some(f) = format {
@@ -3134,6 +3136,8 @@ pub(crate) fn lower_statement(stmt: sq::Statement) -> SqlResult<Statement> {
                     "analyze" => explain.analyze = option_bool(&name, &arg)?,
                     "verbose" => explain.verbose = option_bool(&name, &arg)?,
                     "costs" => explain.costs = option_bool(&name, &arg)?,
+                    "timing" => explain.timing = Some(option_bool(&name, &arg)?),
+                    "summary" => explain.summary = Some(option_bool(&name, &arg)?),
                     "format" => explain.format = explain_format(&arg),
                     _ => {}
                 }

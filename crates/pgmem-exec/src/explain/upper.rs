@@ -17,7 +17,8 @@ pub(super) struct Upper {
     /// The texts of `Sort Key`; empty when nothing is left to sort by.
     sort: Vec<String>,
     lock: bool,
-    limit: bool,
+    /// The rows LIMIT skips and keeps, where it does something.
+    limit: Option<(usize, Option<usize>)>,
 }
 
 impl Upper {
@@ -33,7 +34,8 @@ impl Upper {
         if aggs.is_some_and(|aggs| !q.order_by.is_empty() || !plain_aggregates(aggs, scans)) {
             return None;
         }
-        let limit = limited(q.limit.as_ref(), false, cx)? | limited(q.offset.as_ref(), true, cx)?;
+        let limited = limited(q.limit.as_ref(), false, cx)? | limited(q.offset.as_ref(), true, cx)?;
+        let limit = limited.then(|| (rows(q.offset.as_ref(), cx).unwrap_or(0), rows(q.limit.as_ref(), cx)));
         let sort = if q.order_by.is_empty() { Vec::new() } else { sort_keys(&q.order_by, &s.projection, target, scans)? };
         Some(Upper { aggregate: aggs.is_some(), sort, lock: !q.locking.is_empty(), limit })
     }
@@ -43,13 +45,14 @@ impl Upper {
         let mut add = |needed: bool, node: Node| {
             if needed {
                 let below = std::mem::replace(&mut plan, Plan::unknown());
-                plan = Plan { node, children: vec![below] };
+                plan = Plan { node, children: vec![below], actual: None };
             }
         };
         add(self.aggregate, Node::Aggregate);
         add(!self.sort.is_empty(), Node::Sort { keys: self.sort, disabled: !cx.sort });
         add(self.lock, Node::LockRows);
-        add(self.limit, Node::Limit);
+        let (offset, count) = self.limit.unwrap_or_default();
+        add(self.limit.is_some(), Node::Limit { offset, count });
         plan
     }
 }
@@ -68,6 +71,19 @@ fn limited(count: Option<&Expr>, offset: bool, cx: &Context) -> Option<bool> {
             _ => None,
         },
         Some(_) => None,
+    }
+}
+
+/// The number of rows a LIMIT or OFFSET that `limited` knows stands for; `None` for NULL.
+fn rows(count: Option<&Expr>, cx: &Context) -> Option<usize> {
+    match count? {
+        Expr::Literal(Literal::Integer(n)) => Some(n.parse().unwrap_or(usize::MAX)),
+        Expr::Param(n) => {
+            let n = cx.values.get(n.checked_sub(1)?)?.as_i64()?;
+            // (The statement fails on a negative one.)
+            Some(usize::try_from(n).unwrap_or(0))
+        }
+        _ => None,
     }
 }
 
