@@ -566,6 +566,7 @@ const BOUND_AWARE: &[&str] = &[
     "array_upper",
     "greatest",
     "least",
+    "rtrim",
     "||",
     "=",
     "<>",
