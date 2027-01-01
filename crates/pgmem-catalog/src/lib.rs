@@ -107,6 +107,10 @@ pub struct ColumnDef {
     /// Value rows created before this column was added read back as (Postgres'
     /// `attmissingval`): NULL, or the ADD COLUMN ... DEFAULT constant.
     pub missing: Value,
+    /// The table was stored anew since (`VACUUM FULL`, a changed column type), so Postgres has the value in
+    /// every row and none missing. Here rows can still be shorter, also those of older snapshots, and read
+    /// `missing`.
+    pub missing_stored: bool,
     /// The collation's OID when `COLLATE` names another than the type's default.
     pub collation: Option<Oid>,
     /// `SET STATISTICS n` (`attstattarget`); None is the default (NULL in Postgres 17+).
@@ -121,6 +125,17 @@ pub struct ColumnDef {
 }
 
 impl ColumnDef {
+    /// Whether rows may lack the column and read another value than NULL (`atthasmissing`).
+    pub fn has_missing(&self) -> bool {
+        !self.missing.is_null() && !self.missing_stored
+    }
+
+    /// For a copy of the column in a new table, which has no rows from before it.
+    pub fn forget_missing(&mut self) {
+        self.missing = Value::Null;
+        self.missing_stored = false;
+    }
+
     /// The default `pg_attrdef` holds: not the sequence of an identity column.
     pub fn written_default(&self) -> Option<&Expr> {
         if self.identity.is_some() { self.own_default.as_ref() } else { self.default.as_ref() }
@@ -148,6 +163,7 @@ impl ColumnDef {
             identity: None,
             dropped: false,
             missing: Value::Null,
+            missing_stored: false,
             collation: None,
             stattarget: None,
             storage: None,
