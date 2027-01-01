@@ -1,0 +1,437 @@
+# EXPLAIN ANALYZE: the rows of each node, the partitions the statement never got to, and the TIMING and SUMMARY
+# options (#142). BUFFERS is off: pgmem has no buffers to count.
+
+statement ok
+CREATE TABLE pt (id int, v text) PARTITION BY RANGE (id)
+
+statement ok
+CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (0) TO (10)
+
+statement ok
+CREATE TABLE pt2 PARTITION OF pt FOR VALUES FROM (10) TO (20)
+
+statement ok
+CREATE TABLE pt3 PARTITION OF pt FOR VALUES FROM (20) TO (30)
+
+statement ok
+CREATE TABLE plain (id int, v text)
+
+statement ok
+INSERT INTO pt SELECT g, 'v' || g % 3 FROM generate_series(0, 29) g
+
+statement ok
+INSERT INTO plain SELECT g, 'v' || g % 3 FROM generate_series(0, 9) g
+
+statement ok
+CREATE TABLE ev (at timestamptz, v int) PARTITION BY RANGE (at)
+
+statement ok
+CREATE TABLE ev1 PARTITION OF ev FOR VALUES FROM ('2000-01-01') TO ('2001-01-01')
+
+statement ok
+CREATE TABLE ev2 PARTITION OF ev FOR VALUES FROM ('2001-01-01') TO ('2002-01-01')
+
+statement ok
+CREATE TABLE ev3 PARTITION OF ev FOR VALUES FROM ('2002-01-01') TO ('2999-01-01')
+
+statement ok
+INSERT INTO ev VALUES ('2000-05-05', 1), ('2001-05-05', 2), ('2900-05-05', 3), ('2900-06-06', NULL)
+
+# The partition that is left, and the rows its filter leaves out
+query
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM pt WHERE id = 1
+----
+QUERY PLAN:text
+Seq Scan on pt1 pt (actual rows=1.00 loops=1)
+  Filter: (id = 1)
+  Rows Removed by Filter: 9
+
+query
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM pt
+----
+QUERY PLAN:text
+Append (actual rows=30.00 loops=1)
+  ->  Seq Scan on pt1 pt_1 (actual rows=10.00 loops=1)
+  ->  Seq Scan on pt2 pt_2 (actual rows=10.00 loops=1)
+  ->  Seq Scan on pt3 pt_3 (actual rows=10.00 loops=1)
+
+query
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM pt WHERE id < 15 AND v = 'v1'
+----
+QUERY PLAN:text
+Append (actual rows=5.00 loops=1)
+  ->  Seq Scan on pt1 pt_1 (actual rows=3.00 loops=1)
+        Filter: ((id < 15) AND (v = 'v1'::text))
+        Rows Removed by Filter: 7
+  ->  Seq Scan on pt2 pt_2 (actual rows=2.00 loops=1)
+        Filter: ((id < 15) AND (v = 'v1'::text))
+        Rows Removed by Filter: 8
+
+query
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM pt WHERE id > 100
+----
+QUERY PLAN:text
+Result (actual rows=0.00 loops=1)
+  One-Time Filter: false
+
+query
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM plain x WHERE id > 3
+----
+QUERY PLAN:text
+Seq Scan on plain x (actual rows=6.00 loops=1)
+  Filter: (id > 3)
+  Rows Removed by Filter: 4
+
+# LIMIT stops the scans: the partitions after it are never executed
+query
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM pt WHERE id < 25 LIMIT 3
+----
+QUERY PLAN:text
+Limit (actual rows=3.00 loops=1)
+  ->  Append (actual rows=3.00 loops=1)
+        ->  Seq Scan on pt1 pt_1 (actual rows=3.00 loops=1)
+              Filter: (id < 25)
+        ->  Seq Scan on pt2 pt_2 (never executed)
+              Filter: (id < 25)
+        ->  Seq Scan on pt3 pt_3 (never executed)
+              Filter: (id < 25)
+
+query
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM pt WHERE id < 25 LIMIT 10
+----
+QUERY PLAN:text
+Limit (actual rows=10.00 loops=1)
+  ->  Append (actual rows=10.00 loops=1)
+        ->  Seq Scan on pt1 pt_1 (actual rows=10.00 loops=1)
+              Filter: (id < 25)
+        ->  Seq Scan on pt2 pt_2 (never executed)
+              Filter: (id < 25)
+        ->  Seq Scan on pt3 pt_3 (never executed)
+              Filter: (id < 25)
+
+query
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM pt WHERE id < 25 LIMIT 11
+----
+QUERY PLAN:text
+Limit (actual rows=11.00 loops=1)
+  ->  Append (actual rows=11.00 loops=1)
+        ->  Seq Scan on pt1 pt_1 (actual rows=10.00 loops=1)
+              Filter: (id < 25)
+        ->  Seq Scan on pt2 pt_2 (actual rows=1.00 loops=1)
+              Filter: (id < 25)
+        ->  Seq Scan on pt3 pt_3 (never executed)
+              Filter: (id < 25)
+
+query
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM pt WHERE id < 25 AND v = 'v1' LIMIT 2 OFFSET 2
+----
+QUERY PLAN:text
+Limit (actual rows=2.00 loops=1)
+  ->  Append (actual rows=4.00 loops=1)
+        ->  Seq Scan on pt1 pt_1 (actual rows=3.00 loops=1)
+              Filter: ((id < 25) AND (v = 'v1'::text))
+              Rows Removed by Filter: 7
+        ->  Seq Scan on pt2 pt_2 (actual rows=1.00 loops=1)
+              Filter: ((id < 25) AND (v = 'v1'::text))
+        ->  Seq Scan on pt3 pt_3 (never executed)
+              Filter: ((id < 25) AND (v = 'v1'::text))
+
+query
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM pt WHERE id < 15 OFFSET 100
+----
+QUERY PLAN:text
+Limit (actual rows=0.00 loops=1)
+  ->  Append (actual rows=15.00 loops=1)
+        ->  Seq Scan on pt1 pt_1 (actual rows=10.00 loops=1)
+              Filter: (id < 15)
+        ->  Seq Scan on pt2 pt_2 (actual rows=5.00 loops=1)
+              Filter: (id < 15)
+              Rows Removed by Filter: 5
+
+query
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM pt WHERE id < 15 LIMIT 0 OFFSET 3
+----
+QUERY PLAN:text
+Limit (actual rows=0.00 loops=1)
+  ->  Append (never executed)
+        ->  Seq Scan on pt1 pt_1 (never executed)
+              Filter: (id < 15)
+        ->  Seq Scan on pt2 pt_2 (never executed)
+              Filter: (id < 15)
+
+query
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM pt WHERE id > 100 LIMIT 0
+----
+QUERY PLAN:text
+Limit (actual rows=0.00 loops=1)
+  ->  Result (never executed)
+        One-Time Filter: false
+
+query
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM plain WHERE id > 3 LIMIT 2
+----
+QUERY PLAN:text
+Limit (actual rows=2.00 loops=1)
+  ->  Seq Scan on plain (actual rows=2.00 loops=1)
+        Filter: (id > 3)
+        Rows Removed by Filter: 4
+
+# Above the scan
+query
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT count(*) FROM pt WHERE id < 15
+----
+QUERY PLAN:text
+Aggregate (actual rows=1.00 loops=1)
+  ->  Append (actual rows=15.00 loops=1)
+        ->  Seq Scan on pt1 pt_1 (actual rows=10.00 loops=1)
+              Filter: (id < 15)
+        ->  Seq Scan on pt2 pt_2 (actual rows=5.00 loops=1)
+              Filter: (id < 15)
+              Rows Removed by Filter: 5
+
+query
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT count(*) FROM pt WHERE id < 15 LIMIT 0
+----
+QUERY PLAN:text
+Limit (actual rows=0.00 loops=1)
+  ->  Aggregate (never executed)
+        ->  Append (never executed)
+              ->  Seq Scan on pt1 pt_1 (never executed)
+                    Filter: (id < 15)
+              ->  Seq Scan on pt2 pt_2 (never executed)
+                    Filter: (id < 15)
+
+query
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT max(id) FROM pt WHERE id > 100
+----
+QUERY PLAN:text
+Aggregate (actual rows=1.00 loops=1)
+  ->  Result (actual rows=0.00 loops=1)
+        One-Time Filter: false
+
+query
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM pt WHERE id < 5 LIMIT 2 FOR UPDATE
+----
+QUERY PLAN:text
+Limit (actual rows=2.00 loops=1)
+  ->  LockRows (actual rows=2.00 loops=1)
+        ->  Seq Scan on pt1 pt (actual rows=2.00 loops=1)
+              Filter: (id < 5)
+
+# Partitions left out when the plan starts
+query
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM ev WHERE at > now()
+----
+QUERY PLAN:text
+Append (actual rows=2.00 loops=1)
+  Subplans Removed: 2
+  ->  Seq Scan on ev3 ev_1 (actual rows=2.00 loops=1)
+        Filter: (at > now())
+
+query
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM ev WHERE at < now() LIMIT 1
+----
+QUERY PLAN:text
+Limit (actual rows=1.00 loops=1)
+  ->  Append (actual rows=1.00 loops=1)
+        ->  Seq Scan on ev1 ev_1 (actual rows=1.00 loops=1)
+              Filter: (at < now())
+        ->  Seq Scan on ev2 ev_2 (never executed)
+              Filter: (at < now())
+        ->  Seq Scan on ev3 ev_3 (never executed)
+              Filter: (at < now())
+
+query
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM ev WHERE at > now() + interval '2000 years'
+----
+QUERY PLAN:text
+Append (actual rows=0.00 loops=1)
+  Subplans Removed: 3
+
+statement ok
+PREPARE one(int) AS SELECT * FROM pt WHERE id = $1
+
+query
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) EXECUTE one(13)
+----
+QUERY PLAN:text
+Seq Scan on pt2 pt (actual rows=1.00 loops=1)
+  Filter: (id = 13)
+  Rows Removed by Filter: 9
+
+statement ok
+SET plan_cache_mode = force_generic_plan
+
+query
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) EXECUTE one(13)
+----
+QUERY PLAN:text
+Append (actual rows=1.00 loops=1)
+  Subplans Removed: 2
+  ->  Seq Scan on pt2 pt_1 (actual rows=1.00 loops=1)
+        Filter: (id = $1)
+        Rows Removed by Filter: 9
+
+query
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) EXECUTE one(1000)
+----
+QUERY PLAN:text
+Append (actual rows=0.00 loops=1)
+  Subplans Removed: 3
+
+statement ok
+RESET plan_cache_mode
+
+statement ok
+SET enable_partition_pruning = off
+
+query
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM pt WHERE id = 1
+----
+QUERY PLAN:text
+Append (actual rows=1.00 loops=1)
+  ->  Seq Scan on pt1 pt_1 (actual rows=1.00 loops=1)
+        Filter: (id = 1)
+        Rows Removed by Filter: 9
+  ->  Seq Scan on pt2 pt_2 (actual rows=0.00 loops=1)
+        Filter: (id = 1)
+        Rows Removed by Filter: 10
+  ->  Seq Scan on pt3 pt_3 (actual rows=0.00 loops=1)
+        Filter: (id = 1)
+        Rows Removed by Filter: 10
+
+statement ok
+RESET enable_partition_pruning
+
+statement ok
+BEGIN
+
+# The statement runs; its node returns the rows of RETURNING
+query
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) UPDATE pt SET v = 'x' WHERE id < 15
+----
+QUERY PLAN:text
+Update on pt (actual rows=0.00 loops=1)
+  Update on pt1 pt_1
+  Update on pt2 pt_2
+  ->  Append (actual rows=15.00 loops=1)
+        ->  Seq Scan on pt1 pt_1 (actual rows=10.00 loops=1)
+              Filter: (id < 15)
+        ->  Seq Scan on pt2 pt_2 (actual rows=5.00 loops=1)
+              Filter: (id < 15)
+              Rows Removed by Filter: 5
+
+query
+SELECT count(*) FROM pt WHERE v = 'x'
+----
+count:int8
+15
+
+query
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) UPDATE pt SET id = id + 10 WHERE id IN (3, 4) RETURNING id
+----
+QUERY PLAN:text
+Update on pt (actual rows=2.00 loops=1)
+  Update on pt1 pt_1
+  ->  Seq Scan on pt1 pt_1 (actual rows=2.00 loops=1)
+        Filter: (id = ANY ('{3,4}'::integer[]))
+        Rows Removed by Filter: 8
+
+query
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) DELETE FROM pt WHERE id = 13 RETURNING *
+----
+QUERY PLAN:text
+Delete on pt (actual rows=2.00 loops=1)
+  Delete on pt2 pt_1
+  ->  Seq Scan on pt2 pt_1 (actual rows=2.00 loops=1)
+        Filter: (id = 13)
+        Rows Removed by Filter: 10
+
+query
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) DELETE FROM plain WHERE v = 'v0'
+----
+QUERY PLAN:text
+Delete on plain (actual rows=0.00 loops=1)
+  ->  Seq Scan on plain (actual rows=4.00 loops=1)
+        Filter: (v = 'v0'::text)
+        Rows Removed by Filter: 6
+
+query
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) UPDATE pt SET v = 'y' WHERE id > 100 RETURNING *
+----
+QUERY PLAN:text
+Update on pt (actual rows=0.00 loops=1)
+  ->  Result (actual rows=0.00 loops=1)
+        One-Time Filter: false
+
+statement ok
+ROLLBACK
+
+# RETURNING names its columns by the first partition of the plan, also when that is left out as it starts
+query
+EXPLAIN (COSTS OFF) DELETE FROM ev WHERE at > now() RETURNING v
+----
+QUERY PLAN:text
+Delete on ev
+  Delete on ev3 ev_2
+  ->  Append
+        Subplans Removed: 2
+        ->  Seq Scan on ev3 ev_2
+              Filter: (at > now())
+
+query
+EXPLAIN (COSTS OFF) UPDATE ev SET v = 0 WHERE at > date '2001-03-03' RETURNING *
+----
+QUERY PLAN:text
+Update on ev
+  Update on ev2 ev_2
+  Update on ev3 ev_3
+  ->  Append
+        Subplans Removed: 1
+        ->  Seq Scan on ev2 ev_2
+              Filter: (at > '2001-03-03'::date)
+        ->  Seq Scan on ev3 ev_3
+              Filter: (at > '2001-03-03'::date)
+
+query
+EXPLAIN (COSTS OFF) DELETE FROM ev WHERE at > now()
+----
+QUERY PLAN:text
+Delete on ev
+  Delete on ev3 ev_1
+  ->  Append
+        Subplans Removed: 2
+        ->  Seq Scan on ev3 ev_1
+              Filter: (at > now())
+
+# The structured formats
+query
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF, FORMAT JSON) SELECT * FROM pt WHERE id < 15 LIMIT 1
+----
+QUERY PLAN:json
+[\n  {\n    "Plan": {\n      "Node Type": "Limit",\n      "Parallel Aware": false,\n      "Async Capable": false,\n      "Actual Rows": 1.00,\n      "Actual Loops": 1,\n      "Disabled": false,\n      "Plans": [\n        {\n          "Node Type": "Append",\n          "Parent Relationship": "Outer",\n          "Parallel Aware": false,\n          "Async Capable": false,\n          "Actual Rows": 1.00,\n          "Actual Loops": 1,\n          "Disabled": false,\n          "Subplans Removed": 0,\n          "Plans": [\n            {\n              "Node Type": "Seq Scan",\n              "Parent Relationship": "Member",\n              "Parallel Aware": false,\n              "Async Capable": false,\n              "Relation Name": "pt1",\n              "Alias": "pt_1",\n              "Actual Rows": 1.00,\n              "Actual Loops": 1,\n              "Disabled": false,\n              "Filter": "(id < 15)",\n              "Rows Removed by Filter": 0\n            },\n            {\n              "Node Type": "Seq Scan",\n              "Parent Relationship": "Member",\n              "Parallel Aware": false,\n              "Async Capable": false,\n              "Relation Name": "pt2",\n              "Alias": "pt_2",\n              "Actual Rows": 0,\n              "Actual Loops": 0,\n              "Disabled": false,\n              "Filter": "(id < 15)",\n              "Rows Removed by Filter": 0\n            }\n          ]\n        }\n      ]\n    },\n    "Triggers": [\n    ]\n  }\n]
+
+query
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF, FORMAT YAML) SELECT * FROM pt WHERE id < 15 LIMIT 1
+----
+QUERY PLAN:text
+- Plan: \n    Node Type: "Limit"\n    Parallel Aware: false\n    Async Capable: false\n    Actual Rows: 1.00\n    Actual Loops: 1\n    Disabled: false\n    Plans: \n      - Node Type: "Append"\n        Parent Relationship: "Outer"\n        Parallel Aware: false\n        Async Capable: false\n        Actual Rows: 1.00\n        Actual Loops: 1\n        Disabled: false\n        Subplans Removed: 0\n        Plans: \n          - Node Type: "Seq Scan"\n            Parent Relationship: "Member"\n            Parallel Aware: false\n            Async Capable: false\n            Relation Name: "pt1"\n            Alias: "pt_1"\n            Actual Rows: 1.00\n            Actual Loops: 1\n            Disabled: false\n            Filter: "(id < 15)"\n            Rows Removed by Filter: 0\n          - Node Type: "Seq Scan"\n            Parent Relationship: "Member"\n            Parallel Aware: false\n            Async Capable: false\n            Relation Name: "pt2"\n            Alias: "pt_2"\n            Actual Rows: 0\n            Actual Loops: 0\n            Disabled: false\n            Filter: "(id < 15)"\n            Rows Removed by Filter: 0\n  Triggers: 
+
+query
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF, FORMAT JSON) DELETE FROM pt WHERE id = 1000
+----
+QUERY PLAN:json
+[\n  {\n    "Plan": {\n      "Node Type": "ModifyTable",\n      "Operation": "Delete",\n      "Parallel Aware": false,\n      "Async Capable": false,\n      "Relation Name": "pt",\n      "Alias": "pt",\n      "Actual Rows": 0.00,\n      "Actual Loops": 1,\n      "Disabled": false,\n      "Plans": [\n        {\n          "Node Type": "Result",\n          "Parent Relationship": "Outer",\n          "Parallel Aware": false,\n          "Async Capable": false,\n          "Actual Rows": 0.00,\n          "Actual Loops": 1,\n          "Disabled": false,\n          "One-Time Filter": "false"\n        }\n      ]\n    },\n    "Triggers": [\n    ]\n  }\n]
+
+# Without ANALYZE
+query
+EXPLAIN (ANALYZE OFF, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT * FROM plain
+----
+QUERY PLAN:text
+Seq Scan on plain
+
+statement error 22023 EXPLAIN option TIMING requires ANALYZE
+EXPLAIN (TIMING) SELECT * FROM plain
+
+statement error 42601 timing requires a Boolean value
+EXPLAIN (TIMING maybe) SELECT * FROM plain

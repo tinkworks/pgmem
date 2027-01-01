@@ -99,6 +99,11 @@ impl<'a> Scan<'a> {
         self.output(stored)
     }
 
+    /// The rows of the table itself, not noted as read.
+    pub(crate) fn peek(&self, ctx: &EvalCtx) -> Vec<Row> {
+        self.output(ctx.txn.scan(self.table).into_iter().map(|(id, r)| (self.table, id, r)).collect())
+    }
+
     /// The scan's output rows for stored rows: the scanned columns, then the system columns.
     fn output(&self, stored: Vec<Stored>) -> Vec<Row> {
         #[cfg(test)]

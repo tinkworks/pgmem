@@ -616,6 +616,9 @@ pub struct Explain {
     pub verbose: bool,
     /// `COSTS`, on by default.
     pub costs: bool,
+    /// `TIMING` and `SUMMARY`, by default on with ANALYZE.
+    pub timing: Option<bool>,
+    pub summary: Option<bool>,
     pub format: ExplainFormat,
 }
 

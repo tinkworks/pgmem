@@ -529,7 +529,9 @@ body.
   `timestamptz` values only: its comparison with a date or timestamp depends on the time zone, which
   Postgres' planner does not fold either. `EXPLAIN` prunes by those, and by
   `now()` and other stable expressions, once more with their values, as Postgres does when the plan starts
-  (`explain/startup.rs`); locks keep to the planner's pruning, as in Postgres. A `date` key is pruned by a
+  (`explain/startup.rs`); locks keep to the planner's pruning, as in Postgres. `EXPLAIN ANALYZE` works out
+  what Postgres' executor would count from the plan and the rows of the statement's snapshot
+  (`explain/analyze.rs`), as pgmem runs the statement its own way. A `date` key is pruned by a
   timestamp, as its midnight. An expression key is pruned like a column where the
   conditions have the expression as the key does, but for casts of a varchar to text
   (`partition_prune::Keys`), unless a function or
