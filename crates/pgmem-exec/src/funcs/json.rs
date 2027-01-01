@@ -8,6 +8,7 @@
 use super::{Resolved, lenient, no_function, no_operator, resolved, strict};
 use crate::eval::EvalCtx;
 use crate::plan::Row;
+use pgmem_types::binary::no_elements;
 use pgmem_types::datetime::{format_date, format_time, format_timestamp, format_timestamptz, format_timetz};
 use pgmem_types::json::write_json_string;
 use pgmem_types::jsonpath::{Evaluator, Item, PathError};
@@ -75,7 +76,9 @@ pub fn to_json_value(v: &Value) -> SqlResult<J> {
         Value::Text(s) => J::String(s.clone()),
         Value::Json(s) => pgmem_types::json::parse_json(s)?,
         Value::Jsonb(j) => j.as_value().clone(),
-        Value::Array(items) => J::Array(items.iter().map(to_json_value).collect::<SqlResult<Vec<_>>>()?),
+        // Empty inner dimensions are not shown: `[]`, as for an array without dimensions.
+        Value::BoundedArray(_, items) if no_elements(items) => J::Array(Vec::new()),
+        Value::Array(items) | Value::BoundedArray(_, items) => J::Array(items.iter().map(to_json_value).collect::<SqlResult<Vec<_>>>()?),
         Value::ArrayElement(array) => to_json_value(&array.as_ref().clone().unbounded())?,
         Value::Record(oid, fields) => {
             let names = field_names(*oid, fields.len());
@@ -115,7 +118,8 @@ pub fn write_datum(out: &mut String, v: &Value, pretty: bool) -> SqlResult<()> {
         Value::Json(s) => out.push_str(s),
         Value::Jsonb(j) => out.push_str(&j.to_string()),
         Value::ArrayElement(array) => write_datum(out, &array.as_ref().clone().unbounded(), pretty)?,
-        Value::Array(items) => {
+        Value::BoundedArray(_, items) if no_elements(items) => out.push_str("[]"),
+        Value::Array(items) | Value::BoundedArray(_, items) => {
             out.push('[');
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
@@ -547,7 +551,7 @@ pub fn json_agg_text(items: &[Value]) -> SqlResult<String> {
     for (i, v) in items.iter().enumerate() {
         if i > 0 {
             out.push_str(", ");
-            if matches!(v, Value::Array(_) | Value::Record(..)) {
+            if matches!(v, Value::Array(_) | Value::BoundedArray(..) | Value::Record(..)) {
                 out.push_str("\n ");
             }
         }

@@ -365,7 +365,8 @@ fn range_agg_finish(kind: AggKind, items: &[Value]) -> SqlResult<Value> {
 pub(crate) fn check_stackable(items: &[Value], v: &Value) -> SqlResult<()> {
     match v {
         Value::Null => Err(SqlError::new(code::NULL_VALUE_NOT_ALLOWED, "cannot accumulate null arrays")),
-        Value::Array(a) | Value::BoundedArray(_, a) if a.is_empty() => {
+        // Only the first array is checked for this: a later one has other dimensions than the first.
+        Value::Array(a) if a.is_empty() && items.is_empty() => {
             Err(SqlError::new(code::ARRAY_SUBSCRIPT_ERROR, "cannot accumulate empty arrays"))
         }
         _ => match items.first() {
@@ -392,7 +393,11 @@ pub(crate) fn shape(v: &Value) -> Vec<(usize, i32)> {
 pub(crate) fn array_of_items(items: Vec<Value>) -> Value {
     let Some(Value::BoundedArray(inner, _)) = items.first() else { return Value::Array(items) };
     let lower = std::iter::once(1).chain(inner.iter().copied()).collect();
-    Value::array_with_bounds(lower, items.into_iter().map(Value::unbounded).collect())
+    let dimension = |item| match item {
+        Value::BoundedArray(_, items) => Value::Array(items),
+        item => item,
+    };
+    Value::BoundedArray(lower, items.into_iter().map(dimension).collect())
 }
 
 /// `array_agg` / `json[b]_agg` input: checks for array inputs, then collects the value.
@@ -609,6 +614,10 @@ fn ordered_finish(call: &AggCall, values: &[Value], direct: Option<&Value>) -> S
     match direct {
         None | Some(Value::Null) => Ok(Value::Null),
         Some(Value::Array(ps)) => Ok(Value::Array(ps.iter().map(one).collect::<SqlResult<Vec<_>>>()?)),
+        // The result has the bounds of the array of fractions.
+        Some(Value::BoundedArray(lower, ps)) => {
+            Ok(Value::array_with_bounds(lower.clone(), ps.iter().map(one).collect::<SqlResult<Vec<_>>>()?))
+        }
         Some(p) => one(p),
     }
 }

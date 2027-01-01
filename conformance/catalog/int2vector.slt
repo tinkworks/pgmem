@@ -178,3 +178,95 @@ SELECT pg_get_viewdef('v_bounds'::regclass)
 ----
 pg_get_viewdef:text
  SELECT array_lower(indkey, 1) AS l,\n    array_upper(indclass, 1) AS u,\n    array_dims(indkey) AS d\n   FROM pg_index;
+
+# An empty vector cast to an array keeps its one dimension, where '{}' has none (#831). So does a cast that leaves the elements as they are; one that converts them gives '{}'.
+query
+SELECT array_lower(''::int2vector::int2[], 1), array_upper(''::int2vector::int2[], 1), array_dims(''::int2vector::int2[]), array_length(''::int2vector::int2[], 1), array_ndims(''::int2vector::int2[]), cardinality(''::int2vector::int2[]), ''::int2vector::int2[]::text
+----
+array_lower:int4 | array_upper:int4 | array_dims:text | array_length:int4 | array_ndims:int4 | cardinality:int4 | text:text
+0 | -1 | [0:-1] | 0 | 1 | 0 | {}
+
+query
+SELECT array_lower(''::oidvector::oid[], 1), array_upper(''::oidvector::oid[], 1), array_dims(''::oidvector::oid[]), array_length(''::oidvector::oid[], 1), array_ndims(''::oidvector::oid[]), cardinality(''::oidvector::oid[]), ''::oidvector::oid[]::text
+----
+array_lower:int4 | array_upper:int4 | array_dims:text | array_length:int4 | array_ndims:int4 | cardinality:int4 | text:text
+0 | -1 | [0:-1] | 0 | 1 | 0 | {}
+
+query
+SELECT array_dims(''::oidvector::oid[]::regtype[]), array_dims(''::oidvector::regclass[]), array_dims(''::oidvector::oid[]::int8[]), array_dims(''::int2vector::int2[]::int4[]), array_dims(''::int2vector::text[]), array_dims(''::int2vector::int2[]::text::int2[])
+----
+array_dims:text | array_dims:text | array_dims:text | array_dims:text | array_dims:text | array_dims:text
+[0:-1] | [0:-1] | NULL | NULL | NULL | NULL
+
+query
+SELECT ''::int2vector::int2[] = '{}', ''::int2vector::int2[] > '{}', ''::int2vector::int2[] < '{1}', ''::int2vector::int2[] = ''::int2vector::int2[], ''::oidvector::oid[] IS DISTINCT FROM '{}'
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+f | t | t | t | t
+
+query
+SELECT array_dims(x) FROM (VALUES ('{}'::int2[]), (''::int2vector::int2[]), ('{1}'), (''::int2vector::int2[])) t(x) GROUP BY x ORDER BY x
+----
+array_dims:text
+NULL
+[0:-1]
+[1:1]
+
+statement ok
+CREATE TABLE vec_arr (id int, a int2[], o oid[])
+
+statement ok
+INSERT INTO vec_arr VALUES (1, ''::int2vector::int2[], ''::oidvector::oid[]), (2, '{}', '{}')
+
+query
+SELECT id, a, array_dims(a), array_length(o, 1), to_jsonb(a) FROM vec_arr ORDER BY id
+----
+id:int4 | a:_int2 | array_dims:text | array_length:int4 | to_jsonb:jsonb
+1 | {} | [0:-1] | 0 | []
+2 | {} | NULL | NULL | []
+
+query
+SELECT proname, array_dims(proargtypes::oid[]), proargtypes::oid[] = '{}' FROM pg_proc WHERE proname = 'now'
+----
+proname:name | array_dims:text | ?column?:bool
+now | [0:-1] | f
+
+query
+SELECT array_dims(''::int2vector::int2[] || '{}'), array_dims('{}'::int2[] || ''::int2vector::int2[]), array_dims(''::int2vector::int2[] || '{1}'::int2[]), array_dims('{1}'::int2[] || ''::int2vector::int2[]), array_dims(array_append(''::int2vector::int2[], 1::int2)), array_dims(array_prepend(1::int2, ''::int2vector::int2[]))
+----
+array_dims:text | array_dims:text | array_dims:text | array_dims:text | array_dims:text | array_dims:text
+[0:-1] | [0:-1] | [0:0] | [1:1] | [0:0] | [0:0]
+
+query
+SELECT array_dims(array_remove(''::int2vector::int2[], 1::int2)), array_dims(array_replace(''::int2vector::int2[], 1::int2, 2::int2)), array_dims(array_reverse(''::int2vector::int2[])), array_dims(array_shuffle(''::int2vector::int2[])), array_dims(array_sort(''::int2vector::int2[])), array_dims(trim_array(''::int2vector::int2[], 0)), array_dims((''::int2vector::int2[])[0:1])
+----
+array_dims:text | array_dims:text | array_dims:text | array_dims:text | array_dims:text | array_dims:text | array_dims:text
+[0:-1] | [0:-1] | [0:-1] | [0:-1] | [0:-1] | NULL | NULL
+
+query
+SELECT ARRAY[''::int2vector::int2[]], array_dims(ARRAY[''::int2vector::int2[], ''::int2vector::int2[]]), cardinality(ARRAY[''::int2vector::int2[]]), to_jsonb(ARRAY[''::int2vector::int2[]])
+----
+array:_int2 | array_dims:text | cardinality:int4 | to_jsonb:jsonb
+{} | [1:2][0:-1] | 0 | []
+
+query
+SELECT array_agg(a), array_dims(array_agg(a)) FROM vec_arr WHERE id = 1
+----
+array_agg:_int2 | array_dims:text
+{} | [1:1][0:-1]
+
+statement error 2202E multidimensional arrays must have array expressions with matching dimensions
+SELECT ARRAY[''::int2vector::int2[], '{}'::int2[]]
+
+statement error 2202E cannot accumulate arrays of different dimensionality
+SELECT array_agg(a) FROM vec_arr
+
+statement error 2202E cannot concatenate incompatible arrays
+SELECT ''::int2vector::int2[] || '{{1,2}}'::int2[]
+
+# Only the first array is refused for being empty.
+statement error 2202E cannot accumulate arrays of different dimensionality
+SELECT array_agg(x) FROM (VALUES ('{1}'::int[]), ('{}')) t(x)
+
+statement error 2202E cannot accumulate empty arrays
+SELECT array_agg(x) FROM (VALUES ('{}'::int[]), ('{1}')) t(x)

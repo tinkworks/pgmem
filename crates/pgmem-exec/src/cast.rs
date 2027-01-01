@@ -155,7 +155,7 @@ pub fn cast_operand(v: Value, to: &Type, typmod: i32, explicit: bool) -> SqlResu
     match (v, to) {
         (Value::Timestamp(t), Type::Timestamptz) => Ok(Value::Timestamptz(zone::from_local(t))),
         (Value::BoundedArray(lb, items), Type::Array(_)) => match cast_operand(Value::Array(items), to, typmod, explicit)? {
-            Value::Array(items) => Ok(Value::array_with_bounds(lb, items)),
+            Value::Array(items) => Ok(rebound(lb, items, to)),
             other => Ok(other),
         },
         (Value::Array(items), Type::Array(elem)) => {
@@ -182,6 +182,16 @@ pub fn decode(s: &str, to: &Type, typmod: i32) -> SqlResult<Value> {
     text::decode_typmod(s, to, if *to == Type::Interval { typmod } else { -1 })
 }
 
+/// The array of type `to` that a cast made from one with these lower bounds. One without elements loses its
+/// dimensions when a function converts the elements (`array_map`), and keeps them when they stay as they
+/// are. The value doesn't say what it was cast from, so the new type decides: arrays without elements that
+/// have dimensions come from an `int2vector` or `oidvector`, whose elements stay as they are only as these.
+/// The one exception is `oid[]` to `int4[]`, which loses them here and not in PostgreSQL.
+fn rebound(lower: Vec<i32>, items: Vec<Value>, to: &Type) -> Value {
+    let unconverted = to.element().is_some_and(|e| matches!(e.base(), Type::Int2 | Type::Oid | Type::Reg(_)));
+    if unconverted { Value::BoundedArray(lower, items) } else { Value::array_with_bounds(lower, items) }
+}
+
 pub fn cast_value_ctx(v: Value, to: &Type, typmod: i32, explicit: bool) -> SqlResult<Value> {
     if v.is_null() {
         return Ok(Value::Null);
@@ -196,7 +206,7 @@ pub fn cast_value_ctx(v: Value, to: &Type, typmod: i32, explicit: bool) -> SqlRe
         let lb = lb.clone();
         let out = cast_value_ctx(Value::Array(items.clone()), to, typmod, explicit)?;
         return Ok(match out {
-            Value::Array(items) => Value::array_with_bounds(lb, items),
+            Value::Array(items) => rebound(lb, items, to),
             other => other,
         });
     }
@@ -278,10 +288,11 @@ pub fn vector_text_fn(a: &[Value], _: &crate::eval::EvalCtx) -> SqlResult<Value>
     Ok(Value::Text(items.iter().map(|i| text::encode(i, &i.natural_type())).collect::<SqlResult<Vec<_>>>()?.join(" ")))
 }
 
-/// `int2vector` / `oidvector` → array: the same elements with lower bound 0.
+/// `int2vector` / `oidvector` → array: the same elements with lower bound 0, in one dimension also when
+/// there are none.
 pub fn vector_array_fn(a: &[Value], _: &crate::eval::EvalCtx) -> SqlResult<Value> {
     Ok(match a[0].clone().unbounded() {
-        Value::Array(items) => Value::array_with_bounds(vec![0], items),
+        Value::Array(items) => Value::BoundedArray(vec![0], items),
         other => other,
     })
 }

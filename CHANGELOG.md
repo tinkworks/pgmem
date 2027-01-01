@@ -19,6 +19,9 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- An empty `int2vector` or `oidvector` cast to an array keeps its one dimension (#831), as in PostgreSQL: `array_dims(''::int2vector::int2[])` is `[0:-1]`, `array_length` is 0, and the array is not equal to `'{}'`. It had none. Its text is still `{}`. `array_agg` takes such arrays, which it refused, and reports an empty array after one that isn't as `cannot accumulate arrays of different dimensionality`.
+- `||`, `array_append`, `array_prepend`, `array_cat`, `array_reverse`, `array_shuffle` and `array_sort` keep the lower bounds of their array (#831), as in PostgreSQL: `'[0:1]={1,2}'::int[] || 3` is `[0:2]={1,2,3}`. The result counted from 1. Concatenating arrays whose inner dimensions have different lower bounds fails with `2202E`.
+- An array with lower bounds inside a record or a JSON aggregate is a JSON array (#831), as in PostgreSQL: `json_agg('[0:1]={1,2}'::int[])` is `[[1,2]]`. It was written as the string `"[0:1]={1,2}"`. `percentile_cont` and `percentile_disc` take such an array of fractions, for which they returned NULL.
 - `CREATE EXTENSION earthdistance` without `cube` fails with `42704`, `required extension "cube" is not installed`, and `CASCADE` installs `cube` too, with a notice (#210), as in PostgreSQL. `earthdistance` then depends on `cube`: `DROP EXTENSION cube` and dropping its schema are refused, or take it along with `CASCADE`. `DROP EXTENSION a, b` drops the two together, so one may depend on the other.
 - `DROP OWNED` fails with `2BP01`, `cannot drop table t because extension hstore requires it`, for a member of an extension that the role does not own (#210), as in PostgreSQL; it dropped the member. It now drops the role's extensions. `pg_extension.extowner` is the role that created the extension, and `DROP ROLE` lists it.
 - The error for an extension that does not exist has no `DETAIL` any more, as in PostgreSQL 18 (#210).

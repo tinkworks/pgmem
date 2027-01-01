@@ -43,7 +43,8 @@ pub enum Value {
     Array(Vec<Value>),
     /// An array with a lower bound other than 1 in some dimension (`'[2:4]={1,2,3}'`): the
     /// lower bound of each dimension, then the elements as in `Array`. Functions that ignore
-    /// bounds see it as a plain `Array`.
+    /// bounds see it as a plain `Array`. Without elements it still has its dimensions, as an empty
+    /// `int2vector` cast to `int2[]` does (`[0:-1]`); an `Array` without items has none.
     BoundedArray(Vec<i32>, Vec<Value>),
     /// An array that is one element of the array it is in, whose element type is a domain over an
     /// array (or `int2vector`, `oidvector`): `{"{1,2}"}`, where a plain `Array` would be an inner
@@ -80,14 +81,23 @@ impl Value {
         matches!(self, Value::Null)
     }
 
-    /// An array with the given lower bounds: `BoundedArray` unless every bound is 1.
+    /// An array with the given lower bounds: `BoundedArray` unless every bound is 1. Without elements
+    /// it is the array that has no dimensions (`construct_empty_array`).
     pub fn array_with_bounds(lower: Vec<i32>, items: Vec<Value>) -> Value {
-        if lower.iter().all(|b| *b == 1) || items.is_empty() { Value::Array(items) } else { Value::BoundedArray(lower, items) }
+        if crate::binary::no_elements(&items) {
+            Value::Array(Vec::new())
+        } else if lower.iter().all(|b| *b == 1) {
+            Value::Array(items)
+        } else {
+            Value::BoundedArray(lower, items)
+        }
     }
 
-    /// A bounded array as a plain one (the bounds dropped); other values unchanged.
+    /// A bounded array as a plain one (the bounds dropped, and without elements the dimensions too);
+    /// other values unchanged.
     pub fn unbounded(self) -> Value {
         match self {
+            Value::BoundedArray(_, items) if crate::binary::no_elements(&items) => Value::Array(Vec::new()),
             Value::BoundedArray(_, items) => Value::Array(items),
             other => other,
         }
@@ -347,11 +357,11 @@ pub fn compare_values(a: &Value, b: &Value) -> SqlResult<Ordering> {
             let (lx, ly) = (bounds(a), bounds(b));
             let n = lx.len().max(ly.len());
             let pad = |l: Vec<i32>| (0..n).map(|i| l.get(i).copied().unwrap_or(1)).collect::<Vec<_>>();
-            let shape = |items: &[Value]| {
-                let dims = crate::binary::array_dims(items);
+            let shape = |v: &Value, items: &[Value]| {
+                let dims = if matches!(v, Array(_)) && items.is_empty() { Vec::new() } else { crate::binary::array_dims(items) };
                 (dims.len(), dims)
             };
-            shape(x).cmp(&shape(y)).then_with(|| pad(lx).cmp(&pad(ly)))
+            shape(a, x).cmp(&shape(b, y)).then_with(|| pad(lx).cmp(&pad(ly)))
         }
         _ => {
             return Err(SqlError::new(crate::code::UNDEFINED_FUNCTION, format!("operator does not exist: {} = {}", a.kind(), b.kind())));
@@ -479,5 +489,19 @@ mod tests {
         assert_eq!(compare_values(&one, &one.clone().into_element()).ok(), Some(Ordering::Equal));
         assert_eq!(one.clone().into_element().into_item(), one);
         assert_eq!(Value::Null.into_element(), Value::Null);
+    }
+
+    #[test]
+    fn an_empty_array_with_a_dimension_is_not_the_one_without() {
+        let (none, one) = (Value::Array(Vec::new()), Value::BoundedArray(vec![0], Vec::new()));
+        assert_eq!(compare_values(&one, &none).ok(), Some(Ordering::Greater));
+        assert_eq!(compare_values(&one, &one).ok(), Some(Ordering::Equal));
+        assert_eq!(compare_values(&one, &Value::Array(vec![Value::Int4(1)])).ok(), Some(Ordering::Less));
+        assert_ne!(one.group_key(), none.group_key());
+        let stacked = Value::BoundedArray(vec![1, 0], vec![none.clone()]);
+        for v in [one, stacked] {
+            assert_eq!(crate::text::encode(&v, &crate::Type::array_of(crate::Type::Int4)).ok().as_deref(), Some("{}"));
+            assert_eq!(v.unbounded(), none);
+        }
     }
 }
