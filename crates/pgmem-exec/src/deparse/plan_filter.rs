@@ -138,6 +138,49 @@ impl Quals {
         matches!(self, Quals::All(quals) if quals.iter().any(|q| mentions(&q.0, column)))
     }
 
+    /// Whether there is no condition.
+    pub(crate) fn is_empty(&self) -> bool {
+        matches!(self, Quals::All(quals) if quals.is_empty())
+    }
+
+    /// Whether the conditions leave the column one value, by `column = constant`: sorting by it
+    /// does nothing (`pathkey_is_redundant`). `None` when it is not known, as with another column
+    /// it is equal to, which may stand for it.
+    pub(crate) fn pinned(&self, column: &str) -> Option<bool> {
+        let Quals::All(quals) = self else { return None };
+        fn is_column(n: &Node, column: &str) -> bool {
+            match n {
+                Node::Var { name, .. } => name == column,
+                Node::Coerce { arg, ty, .. } => relabels(&arg.ty(), ty) && is_column(arg, column),
+                _ => false,
+            }
+        }
+        let mut pinned = false;
+        for q in quals {
+            let Node::Op { op, left: Some(left), right, .. } = &q.0 else { continue };
+            let other = match (is_column(left, column), is_column(right, column)) {
+                _ if op != "=" => continue,
+                (false, false) => continue,
+                (true, _) => right,
+                (_, true) => left,
+            };
+            if !is_constant(other) {
+                return None;
+            }
+            pinned = true;
+        }
+        Some(pinned)
+    }
+
+    /// Whether a condition is an `=`, or was one before the conditions were found to contradict
+    /// each other, which is not known any more.
+    pub(crate) fn equates(&self) -> bool {
+        match self {
+            Quals::Never => true,
+            Quals::All(quals) => quals.iter().any(|q| matches!(&q.0, Node::Op { op, .. } if op == "=")),
+        }
+    }
+
     /// Whether a condition is an OR.
     pub(crate) fn alternatives(&self) -> bool {
         matches!(self, Quals::All(quals) if quals.iter().any(|q| matches!(q.0, Node::Or(_))))
