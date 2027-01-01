@@ -7,7 +7,7 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **27222 / 27222 records (100.0%)**.
+pgmem passes **27230 / 27230 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
@@ -15,7 +15,7 @@ pgmem passes **27222 / 27222 records (100.0%)**.
 | constraints | 675 | 675 | 100.0% |
 | ddl | 13616 | 13616 | 100.0% |
 | dml | 2021 | 2021 | 100.0% |
-| functions | 2062 | 2062 | 100.0% |
+| functions | 2070 | 2070 | 100.0% |
 | queries | 2414 | 2414 | 100.0% |
 | session | 2299 | 2299 | 100.0% |
 | smoke | 7 | 7 | 100.0% |
@@ -218,7 +218,7 @@ pgmem passes **27222 / 27222 records (100.0%)**.
 | functions/collation_for.slt | 40 | 40 | 100.0% |
 | functions/conditional_misc.slt | 49 | 49 | 100.0% |
 | functions/datetime.slt | 139 | 139 | 100.0% |
-| functions/function_attributes.slt | 34 | 34 | 100.0% |
+| functions/function_attributes.slt | 42 | 42 | 100.0% |
 | functions/function_writes.slt | 19 | 19 | 100.0% |
 | functions/function_writes_guards.slt | 36 | 36 | 100.0% |
 | functions/inlined_bodies.slt | 104 | 104 | 100.0% |

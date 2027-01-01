@@ -15,7 +15,7 @@ one that closes or finds a gap edits the list below.
 | Go pgx example suites (sqlc) against the `pgmem` binary | **28** tests | `make examples` (CI `pgx-examples`) |
 | psql | **4** scripts print exactly what they print on PostgreSQL | `clients/psql/compare.sh` (CI `clients`) |
 | Client test functions, run on pgmem and on PostgreSQL | tokio-postgres **6**, sqlx **3**, node-postgres **18**, psycopg 3 **16**, pgjdbc **27** | `clients/` (CI `clients`) |
-| **SQL conformance corpus** | **27222 / 27222** records in 10 areas pass on pgmem; all pass on PostgreSQL 18 | `cargo run -p pgmem-conformance` ([CONFORMANCE.md](CONFORMANCE.md); CI `conformance`, `postgres-fidelity`) |
+| **SQL conformance corpus** | **27230 / 27230** records in 10 areas pass on pgmem; all pass on PostgreSQL 18 | `cargo run -p pgmem-conformance` ([CONFORMANCE.md](CONFORMANCE.md); CI `conformance`, `postgres-fidelity`) |
 
 <!-- /metrics -->
 
@@ -349,8 +349,7 @@ Each gap was run against `main` on 2026-12-27, except the list of ICU locales. I
   takes no table lock at DECLARE, and its first FETCH locks every row, not the fetched one (*no issue yet*).
 - **EXPLAIN** shows the plan of a statement on one table, with its partitions pruned (also by `now()` and the like) and the
   `ORDER BY`, `LIMIT`, row locks and ungrouped aggregates above it, where it does not depend on costs, and a
-  single `Result` node otherwise: pgmem has no planner (#142). `ANALYZE` adds the rows of each node, but for sorts and
-  for changes to tables with triggers or foreign keys.
+  single `Result` node otherwise: pgmem has no planner (#142).
 
 Smaller differences are in the [open issues](https://github.com/tinkworks/pgmem/issues).
 
