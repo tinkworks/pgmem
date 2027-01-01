@@ -741,10 +741,13 @@ pub fn add_constraint(
     let tname = table.name.clone();
     let schema = table.schema.clone();
     let col_index = |t: &TableDef, n: &str| -> SqlResult<usize> { t.column_index(n).ok_or_else(|| key_column_missing(n)) };
-    let mut used: Vec<String> = taken.clone();
-    used.extend(table.constraints.iter().map(|c| c.name.clone()));
+    // The names a CHECK or a foreign key avoids: an index that backs no constraint isn't among them.
+    let mut constraint_names: Vec<String> = taken.clone();
+    constraint_names.extend(table.constraints.iter().map(|c| c.name.clone()));
+    constraint_names.extend(table.live_columns().filter(|(_, c)| c.not_null).map(|(_, c)| crate::inherit::not_null_name(table, c)));
+    // A key's name is its index's too, so it avoids every index.
+    let mut used = constraint_names.clone();
     used.extend(table.indexes.iter().map(|i| i.name.clone()));
-    used.extend(table.live_columns().filter(|(_, c)| c.not_null).map(|(_, c)| crate::inherit::not_null_name(table, c)));
     // A key constraint's index is a relation: its name clashes with any relation first.
     if let Some(n) = &cname
         && matches!(kind, ir::TableConstraintKind::PrimaryKey(_) | ir::TableConstraintKind::Unique { .. })
@@ -903,7 +906,7 @@ pub fn add_constraint(
                 [only] => vec![only.as_str()],
                 _ => Vec::new(),
             };
-            let name = cname.unwrap_or_else(|| choose_constraint_name(catalog, table, &only, "check", &used));
+            let name = cname.unwrap_or_else(|| choose_constraint_name(catalog, table, &only, "check", &constraint_names));
             taken.push(name.clone());
             let mut expr = e.clone();
             store_regclass_literals(catalog, &Type::Bool, &mut expr);
@@ -994,7 +997,7 @@ pub fn add_constraint(
                 ));
             }
             let names: Vec<&str> = columns.iter().map(String::as_str).collect();
-            let name = cname.unwrap_or_else(|| choose_constraint_name(catalog, table, &names, "fkey", &used));
+            let name = cname.unwrap_or_else(|| choose_constraint_name(catalog, table, &names, "fkey", &constraint_names));
             for (l, r) in local.iter().zip(&ref_cols) {
                 let (lt, rt) = (&table.columns[*l].ty, &parent.columns[*r].ty);
                 if !crate::funcs::key_comparable(lt, rt) {

@@ -1,0 +1,75 @@
+# The automatic name of a CHECK or a foreign key (ChooseConstraintName) avoids the constraints of
+# the schema, not its indexes. A key's name is its index's too, so it avoids both.
+
+statement ok
+CREATE TABLE cin_p (id int PRIMARY KEY)
+
+statement ok
+CREATE TABLE cin_t (x int, y int, z int, u int)
+
+statement ok
+CREATE INDEX cin_t_y_check ON cin_t (y)
+
+statement ok
+CREATE INDEX cin_t_y_fkey ON cin_t (y)
+
+statement ok
+CREATE INDEX cin_t_y_key ON cin_t (y)
+
+statement ok
+CREATE INDEX cin_t_check ON cin_t (x, y)
+
+statement ok
+CREATE INDEX cin_t_a_check ON cin_t (x)
+
+statement ok
+CREATE INDEX cin_t_a_fkey ON cin_t (x)
+
+statement ok
+ALTER TABLE cin_t ADD CHECK (y > 0)
+
+statement ok
+ALTER TABLE cin_t ADD FOREIGN KEY (y) REFERENCES cin_p
+
+statement ok
+ALTER TABLE cin_t ADD UNIQUE (y)
+
+statement ok
+ALTER TABLE cin_t ADD CHECK (x < y)
+
+statement ok
+ALTER TABLE cin_t ADD COLUMN a int CHECK (a > 0) REFERENCES cin_p
+
+# An index that backs a constraint has the constraint's name.
+statement ok
+ALTER TABLE cin_t ADD CONSTRAINT cin_t_z_check UNIQUE (z), ADD CONSTRAINT cin_t_z_fkey UNIQUE (z, x)
+
+statement ok
+ALTER TABLE cin_t ADD CHECK (z > 0), ADD FOREIGN KEY (z) REFERENCES cin_p
+
+# The second one of the same kind avoids the first.
+statement ok
+ALTER TABLE cin_t ADD CHECK (y < 100), ADD FOREIGN KEY (y) REFERENCES cin_p
+
+query
+SELECT conname, contype, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'cin_t'::regclass ORDER BY conname
+----
+conname:name | contype:char | pg_get_constraintdef:text
+cin_t_a_check | c | CHECK ((a > 0))
+cin_t_a_fkey | f | FOREIGN KEY (a) REFERENCES cin_p(id)
+cin_t_check | c | CHECK ((x < y))
+cin_t_y_check | c | CHECK ((y > 0))
+cin_t_y_check1 | c | CHECK ((y < 100))
+cin_t_y_fkey | f | FOREIGN KEY (y) REFERENCES cin_p(id)
+cin_t_y_fkey1 | f | FOREIGN KEY (y) REFERENCES cin_p(id)
+cin_t_y_key1 | u | UNIQUE (y)
+cin_t_z_check | u | UNIQUE (z)
+cin_t_z_check1 | c | CHECK ((z > 0))
+cin_t_z_fkey | u | UNIQUE (z, x)
+cin_t_z_fkey1 | f | FOREIGN KEY (z) REFERENCES cin_p(id)
+
+statement error 23514 new row for relation "cin_t" violates check constraint "cin_t_y_check"
+INSERT INTO cin_t (y) VALUES (-1)
+
+statement ok
+DROP TABLE cin_t, cin_p
