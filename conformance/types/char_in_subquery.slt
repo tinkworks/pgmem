@@ -1,0 +1,76 @@
+# IN, ANY and ALL with a subquery compare a char(n) without its trailing spaces, as its `=` does (#870).
+
+query
+SELECT 'a'::char(3) IN (SELECT 'a'::char(5)), 'a'::char(3) NOT IN (SELECT 'a'::char(5)), 'a'::char(3) IN (SELECT 'b'::char(5))
+----
+?column?:bool | ?column?:bool | ?column?:bool
+t | f | f
+
+query
+SELECT ('a'::char(3), 1) IN (SELECT 'a'::char(5), 1), ('a'::char(3), 1) NOT IN (SELECT 'a'::char(5), 1), ('a'::char(3), 1) IN (SELECT 'a'::char(5), 2), ('a'::char(3), NULL) IN (SELECT 'a'::char(5), 1)
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+t | f | f | NULL
+
+query
+SELECT 'a'::char(3) = ANY (SELECT 'a'::char(5)), 'a'::char(3) = ALL (SELECT 'a'::char(5)), 'a'::char(3) <> ANY (SELECT 'a'::char(5))
+----
+?column?:bool | ?column?:bool | ?column?:bool
+t | t | f
+
+query
+SELECT 'a'::char(3) <> ALL (SELECT 'a'::char(5)), 'a'::char(3) <> ALL (SELECT 'b'::char(5))
+----
+?column?:bool | ?column?:bool
+f | t
+
+query
+SELECT 'a'::char(5) > ANY (SELECT 'a'::char(3)), 'a'::char(5) <= ALL (SELECT 'a'::char(3)), 'a'::char(3) < ANY (SELECT 'a'::char(5)), 'a'::char(3) >= ALL (SELECT 'a'::char(5))
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+f | t | f | t
+
+query
+SELECT 'a  '::text IN (SELECT 'a'::char(5)), 'a'::char(3) IN (SELECT 'a'::text), 'a'::char(3) IN (SELECT 'a  '::text), ('a'::char(3), 1) IN (SELECT 'a  '::text, 1), 'a  '::text IN (SELECT 'a'::text)
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+f | t | f | f | f
+
+statement ok
+CREATE DOMAIN any_char AS bpchar
+
+query
+SELECT 'a'::any_char IN (SELECT 'a  '::any_char), 'a'::any_char = ANY (SELECT 'a  '::any_char), ('a'::any_char, 1) IN (SELECT 'a  '::any_char, 1), 'a'::any_char IN ('a  '::any_char, 'b'::any_char), 'a'::any_char = 'a  '::any_char
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+t | t | t | t | t
+
+statement ok
+CREATE TABLE short_codes (id int, code char(3))
+
+statement ok
+CREATE TABLE long_codes (id int, code char(5))
+
+statement ok
+INSERT INTO short_codes VALUES (1, 'a'), (2, 'b'), (3, NULL)
+
+statement ok
+INSERT INTO long_codes VALUES (1, 'a'), (3, 'c')
+
+query
+SELECT id FROM short_codes WHERE code IN (SELECT code FROM long_codes) ORDER BY id
+----
+id:int4
+1
+
+query
+SELECT id FROM short_codes WHERE code NOT IN (SELECT code FROM long_codes) ORDER BY id
+----
+id:int4
+2
+
+query
+SELECT id FROM short_codes s WHERE (code, id) IN (SELECT code, id FROM long_codes l WHERE l.id = s.id) ORDER BY id
+----
+id:int4
+1

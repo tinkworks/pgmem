@@ -1732,6 +1732,7 @@ impl Binder<'_> {
             ir::AnyAllRight::Subquery(q) => {
                 let Sublink { plan, ty: ct, correlated, names } = self.bind_compared_column(node, q, ctx)?;
                 let t = compared(&lt, &ct)?;
+                let cmp = funcs::comparison_for(op, &t).unwrap_or(cmp);
                 let order = Linguistic::of(lc.merge(self.collation.get()), &t).filter(|_| orders(op));
                 let l = collation::keyed(coerce_operand(self, l, &lt, &t)?, order);
                 let mut plan = cast_plan_column(plan, &ct, &t);
@@ -2852,11 +2853,12 @@ impl Binder<'_> {
                 self.note_equality(&t);
                 let probe = coerce_operand(self, probe, &pt, &t)?;
                 let plan = cast_plan_column(plan, &ct, &t);
+                let cmp = funcs::comparison_for("=", &t).unwrap_or(EQ);
                 let sub = Expr::Subquery {
                     id: self.fresh_id(),
                     names,
                     plan: Box::new(plan),
-                    kind: SubqueryKind::Quantified { probe: Box::new(probe), cmp: EQ, all: false },
+                    kind: SubqueryKind::Quantified { probe: Box::new(probe), cmp, all: false },
                     correlated,
                 };
                 Ok((if *negated { Expr::Not(Box::new(sub)) } else { sub }, Type::Bool))
@@ -3096,13 +3098,14 @@ impl Binder<'_> {
             let (e, t) = self.bind_expr(item, ctx)?;
             let common = funcs::comparison_type(&t, &c.ty).ok_or_else(|| at_operator(funcs::no_operator("=", Some(&t), &c.ty)))?;
             self.note_equality(&common);
-            probe.push(coerce_operand(self, e, &t, &common)?);
-            cols.push(if c.ty == common {
+            probe.push(unpadded(coerce_operand(self, e, &t, &common)?, &common));
+            let col = if c.ty == common {
                 Expr::Col(i)
             } else {
                 let total = is_operand_cast(&c.ty, &common);
                 Expr::Cast { expr: Box::new(Expr::Col(i)), to: common.clone(), typmod: -1, explicit: true, total }
-            });
+            };
+            cols.push(unpadded(col, &common));
             types.push(common);
         }
         let plan = crate::plan::Rel::Project {
@@ -3318,6 +3321,12 @@ fn orders(op: &str) -> bool {
 /// the padding, which only [`coerce`] of a single value does, not the cast of an array or of a plan's column.
 fn drops_padding(from: &Type, to: &Type) -> bool {
     from.base() == Type::Bpchar && *to != Type::Bpchar && (to.is_string() || *to == Type::CiText)
+}
+
+/// `e` of type `t` as a field that [`ROW_EQ`] compares: it doesn't know the fields' types, so a
+/// `char(n)` leaves out the trailing spaces that its `=` ignores.
+fn unpadded(e: Expr, t: &Type) -> Expr {
+    if t.base() == Type::Bpchar { Expr::Call { func: funcs::strict("rtrim", crate::cast::bpchar_trim_fn), args: vec![e] } } else { e }
 }
 
 /// Wraps a single-column plan in a cast when its column type differs from `to`.
