@@ -3,6 +3,7 @@
 //! pg_trgm, hstore and btree_gist, which are available whether or not they are installed.
 
 use crate::eval::StatementState;
+use crate::operators;
 use crate::session::{Notice, QueryResult, SessionEnv};
 use pgmem_catalog::{ArgMode, Catalog, EXTENSION_PROC_OID_BASE, ExtensionDef, FuncArg, FuncReturn, FunctionDef, Oid};
 use pgmem_ir as ir;
@@ -35,12 +36,30 @@ pub(crate) fn types_of(cat: &Catalog, ext: Oid) -> Vec<Type> {
     EXTENSION_TYPES.iter().filter(|(name, ..)| of_ext(name)).filter_map(|(_, _, oid)| Type::from_oid(*oid)).collect()
 }
 
-/// Whether pgmem provides type, function, cast, operator class or family `oid` for an extension. These have fixed OIDs.
+/// Whether pgmem provides type, function, cast, operator, operator class or family `oid` for an extension. These have fixed OIDs.
 pub(crate) fn is_provided(oid: Oid) -> bool {
     EXTENSION_TYPES.iter().any(|(_, _, o)| oid == *o || oid == o + 1)
         || is_extension_proc(oid)
         || extension_casts().iter().any(|c| c.oid == oid)
+        || operators::is_provided(oid)
         || crate::opclass::is_provided(oid)
+}
+
+/// How late its extension creates the provided object `oid`, compared with the others of that extension.
+pub(crate) fn creation_rank(oid: Oid) -> u32 {
+    if let Some(c) = crate::opclass::provided_as(oid) {
+        return 4 * c.after + 2;
+    }
+    // hstore's last script gives the type a function, so the type goes when that does.
+    if oid == HSTORE_OID || oid == HSTORE_OID + 1 {
+        return u32::MAX;
+    }
+    if let Some(o) = operators::provided_by_oid(oid) {
+        return 4 * o.after;
+    }
+    let Some(p) = extension_procs().iter().find(|p| p.oid == oid) else { return 0 };
+    let before = extension_procs().iter().filter(|q| q.extension == p.extension && q.oid < oid).count();
+    4 * u32::try_from(before).unwrap_or(0) + 3
 }
 
 /// The OID of the first cast in [`EXTENSION_CASTS`]; each has the next one.
@@ -109,12 +128,11 @@ pub(crate) fn type_by_oid(cat: &Catalog, oid: u32) -> Option<(&'static str, Stri
     })
 }
 
-/// The functions of pgcrypto, uuid-ossp, citext, pg_trgm and hstore as recorded from Postgres 18
-/// (`pg_proc` rows with a `pg_depend` deptype `e` row on the extension): extension, name, kind,
-/// volatility, parallel safety, strict, leakproof, returns-set, language OID, cost, rows,
-/// return type OID, argument type OIDs, all-argument type OIDs, argument modes, argument names,
-/// source, library. The functions of the gist support types (`ghstore`, `gtrgm`) are left out,
-/// as are btree_gist's. The citext and hstore types carry pgmem's fixed OIDs.
+/// The functions of the extensions pgmem has something of, as `scripts/record-catalog.sh` records them from
+/// Postgres 18 in the order they are created: extension, name, kind, volatility, parallel safety, strict, leakproof,
+/// returns-set, language OID, cost, rows, return type OID, argument type OIDs, all-argument type OIDs,
+/// argument modes, argument names, source, library. Those with a type pgmem lacks (`gtrgm`, `query_int`) are
+/// left out. The citext and hstore types carry pgmem's fixed OIDs. pgmem does not run all of them.
 const EXTENSION_PROCS: &str = pgmem_catalog::EXTENSION_PROCS;
 
 /// One function an extension provides, as its `pg_proc` row reports it.
@@ -207,12 +225,10 @@ pub(crate) fn provides(catalog: &Catalog, kind: &str, name: &str) -> bool {
 /// Whether an installed extension, one in `schema` if given, provides an operator `name` for operands of
 /// these types.
 pub(crate) fn provides_operator(catalog: &Catalog, schema: Option<&str>, name: &str, left: Option<&Type>, right: &Type) -> bool {
-    let takes = |to: &str, from: &Type| crate::reg::written_type(to).is_some_and(|to| crate::reg::takes(&to, from));
-    provided(catalog, "operator").filter(|(e, _)| schema.is_none_or(|s| s == e.schema)).any(|(_, line)| {
-        let mut fields = line.split('\t');
-        let (Some(n), Some(l), Some(r)) = (fields.next(), fields.next(), fields.next()) else { return false };
-        n == name && takes(r, right) && left.map_or(l.is_empty(), |left| takes(l, left))
-    })
+    let takes = |to: u32, from: &Type| Type::from_oid(to).is_some_and(|to| crate::reg::takes(&to, from));
+    operators::installed(catalog)
+        .filter(|(e, o)| o.name == name && schema.is_none_or(|s| s == e.schema))
+        .any(|(_, o)| takes(o.right, right) && left.map_or(o.left == 0, |left| takes(o.left, left)))
 }
 
 /// The operand types of the operators `op` that the installed extensions chosen by `from` provide.
@@ -221,13 +237,9 @@ fn operators_of<'a>(
     op: &'a str,
     from: impl Fn(&ExtensionDef) -> bool + 'a,
 ) -> impl Iterator<Item = (&'a ExtensionDef, Option<Type>, Type)> + 'a {
-    provided(catalog, "operator").filter(move |(e, _)| from(e)).filter_map(move |(e, line)| {
-        let mut fields = line.split('\t');
-        let (name, left, right) = (fields.next()?, fields.next()?, fields.next()?);
-        let written = crate::reg::written_type;
-        (name == op).then_some(())?;
-        Some((e, if left.is_empty() { None } else { Some(written(left)?) }, written(right)?))
-    })
+    operators::installed(catalog)
+        .filter(move |(e, o)| o.name == op && from(e))
+        .filter_map(|(e, o)| Some((e, if o.left == 0 { None } else { Some(Type::from_oid(o.left)?) }, Type::from_oid(o.right)?)))
 }
 
 /// The names of the extensions installed in `schema` that provide an operator `op`.
@@ -268,10 +280,10 @@ pub(crate) fn extension_procs() -> &'static [ExtensionProc] {
             .lines()
             .enumerate()
             .filter_map(|(i, l)| {
-                let f: Vec<&'static str> = l.split('\t').collect();
-                let [ext, name, kind, vol, par, strict, leak, set, lang, cost, rows, ret, args, all, modes, names, src, bin] = f[..] else {
-                    return None;
-                };
+                let mut f = l.split('\t');
+                // Empty fields at the end are left out.
+                let fields: [&'static str; 18] = std::array::from_fn(|_| f.next().unwrap_or_default());
+                let [ext, name, kind, vol, par, strict, leak, set, lang, cost, rows, ret, args, all, modes, names, src, bin] = fields;
                 Some(ExtensionProc {
                     oid: EXTENSION_PROC_OID_BASE + u32::try_from(i).ok()?,
                     extension: ext,
@@ -368,6 +380,37 @@ fn extension_function(cat: &Catalog, name: &str, args: &[Type]) -> Option<pgmem_
         return None;
     }
     overloads().find_map(|p| cat.extension(p.extension).cloned())
+}
+
+/// The function of an installed extension that a call `name(args)` means, if it means one. A name with a schema
+/// means only that schema's. Without one, a function that is not on the search path is meant only if PostgreSQL has
+/// none of that name and no user's function takes the call: an expression of a table is read with another path than
+/// it was written with.
+pub(crate) fn function_meant(cat: &Catalog, call: &pgmem_ir::ObjectName, args: &[Type]) -> Option<&'static ExtensionProc> {
+    let (written, name) = (call.schema(), call.base());
+    let shared = || crate::catalog_views::builtin_procs().iter().any(|p| p.name == name);
+    if cat.extensions().next().is_none() || written.is_none() && !args.iter().any(names_extension_type) && shared() {
+        return None;
+    }
+    // Untyped arguments are first taken to be of the type of the others.
+    let known = args.iter().map(Type::base).find(|t| *t != Type::Unknown);
+    let exact = |to: u32, from: &Type| if *from == Type::Unknown { known.as_ref() } else { Some(from) }.is_some_and(|t| t.oid() == to);
+    let takes = |to: u32, from: &Type| match Type::from_oid(to) {
+        _ if *from == Type::Unknown || exact(to, from) => true,
+        Some(to) => crate::reg::takes(&to, from),
+        // A polymorphic one.
+        None => true,
+    };
+    let users = || matches!(crate::functions::resolve(name, &cat.find_functions(call), args, false, false), Ok(Some(_)));
+    let bases: Vec<Type> = args.iter().map(Type::base).collect();
+    let fits = |p: &ExtensionProc| p.args.len() == bases.len() && p.args.iter().zip(&bases).all(|(to, from)| takes(*to, from));
+    let in_schema = |schema: &str| written.is_none_or(|w| w == schema);
+    let found: Vec<(&ExtensionProc, String)> = installed_procs(cat, name).filter(|(p, s)| in_schema(s) && fits(p)).collect();
+    let rank = |(p, schema): &&(&ExtensionProc, String)| {
+        (schema_visible(cat, schema), p.args.iter().zip(&bases).filter(|(to, from)| exact(**to, from)).count(), std::cmp::Reverse(p.oid))
+    };
+    let (best, schema) = found.iter().max_by_key(rank)?;
+    (written.is_some() || schema_visible(cat, schema) || !shared() && !users()).then_some(*best)
 }
 
 /// Whether the extension installed in `schema` provides function `name` for these arguments, so

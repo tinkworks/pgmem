@@ -5,7 +5,8 @@
 use super::Binder;
 use crate::extensions::{extensions_with_operator, operator_from};
 use crate::funcs::{self, Resolved, trgm};
-use pgmem_catalog::PG_CATALOG;
+use crate::operators;
+use pgmem_catalog::{ExtensionDef, PG_CATALOG};
 use pgmem_ir::{OperatorName, UnaryOp};
 use pgmem_types::{SqlError, SqlResult, Type, code};
 
@@ -47,8 +48,59 @@ impl Binder<'_> {
         }
     }
 
-    /// [`funcs::resolve_binary`] of an operator that may name its schema.
+    /// Notes the operator of an extension that `l op r` uses, if it is one: what is stored depends on it.
+    pub(super) fn note_operator(&self, op: &OperatorName, l: &Type, r: &Type) {
+        if !self.is_noting() {
+            return;
+        }
+        let chosen = |from: &dyn Fn(&ExtensionDef) -> bool| operators::chosen(self.catalog, from, op, l, r);
+        let used = match op.qualifier.last() {
+            _ if !op.extensions.is_empty() => chosen(&|e| op.extensions.contains(&e.name)),
+            Some(schema) => chosen(&|e| e.schema == *schema),
+            None => operators::meant(self.catalog, op, l, r),
+        };
+        used.into_iter().for_each(|o| self.note_unnamed_function(o.oid));
+    }
+
+    /// Notes the function of an extension that a call of `name` with arguments of these types is of, if it is one.
+    pub(super) fn note_extension_call(&self, name: &pgmem_ir::ObjectName, args: &[Type]) {
+        if self.is_noting()
+            && name.schema() != Some(PG_CATALOG)
+            && let Some(p) = crate::extensions::function_meant(self.catalog, name, args)
+        {
+            self.note_unnamed_function(p.oid);
+        }
+    }
+
+    /// Notes the `=` that values of type `ty` are compared with.
+    pub(super) fn note_equality(&self, ty: &Type) {
+        self.note_operator(&"=".into(), ty, ty);
+    }
+
+    /// Notes the operators that values of type `ty` are sorted or grouped with.
+    pub(super) fn note_sorting(&self, ty: &Type, desc: bool) {
+        if self.is_noting() {
+            operators::sorting(self.catalog, ty, desc).for_each(|o| self.note_unnamed_function(o.oid));
+        }
+    }
+
+    /// Notes the operators that `DISTINCT` in the aggregate call `f` tells its arguments apart with, which are of
+    /// these types once converted. Those that are also sorted by have the operators of `ORDER BY`.
+    pub(super) fn note_distinct(&self, f: &pgmem_ir::FunctionCall, types: &[Type]) {
+        if f.distinct {
+            let unsorted = f.args.iter().zip(types).filter(|(arg, _)| !f.order_by.iter().any(|o| o.expr == **arg));
+            unsorted.for_each(|(_, ty)| self.note_sorting(ty, false));
+        }
+    }
+
+    /// [`funcs::resolve_binary`] of an operator that may name its schema. Notes it.
     pub(super) fn resolve_operator(&self, op: &OperatorName, l: &Type, r: &Type) -> SqlResult<Resolved> {
+        let resolved = self.find_operator(op, l, r)?;
+        self.note_operator(op, l, r);
+        Ok(resolved)
+    }
+
+    fn find_operator(&self, op: &OperatorName, l: &Type, r: &Type) -> SqlResult<Resolved> {
         if op.qualifier.is_empty() {
             return funcs::resolve_binary(op, l, r);
         }

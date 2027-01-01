@@ -262,6 +262,64 @@ fn an_extension_takes_what_uses_its_operator_classes() {
     c.batch_execute("INSERT INTO xoc VALUES (1, '[1,5)', 'a'), (1, '[1,5)', 'a')").expect("no constraint is left");
 }
 
+/// The error's DETAIL and the notice of CASCADE name the operators and functions, in PostgreSQL's order.
+#[test]
+fn an_extension_takes_what_uses_its_operators() {
+    use std::sync::{Arc, Mutex};
+    let (db, mut c) = setup();
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let sink = Arc::clone(&seen);
+    let mut cfg: postgres::Config = db.conninfo().parse().expect("conninfo");
+    cfg.notice_callback(move |n| sink.lock().expect("lock").push(n.detail().unwrap_or(n.message()).to_owned()));
+    let mut c2 = cfg.connect(postgres::NoTls).expect("connect");
+    c.batch_execute(
+        "CREATE EXTENSION pg_trgm; CREATE EXTENSION citext; CREATE EXTENSION intarray;
+         CREATE TABLE xop (a citext, x text, i int[], CONSTRAINT xop_c CHECK (x % 'c'));
+         CREATE VIEW xop_f AS SELECT similarity(x, 'a') AS s FROM xop;
+         CREATE VIEW xop_w AS SELECT word_similarity(x, 'a') AS s, x % 'b' AS b FROM xop;
+         CREATE INDEX xop_i ON xop ((x <-> 'i'));
+         CREATE INDEX xop_g ON xop USING gin (x gin_trgm_ops);
+         CREATE VIEW xop_o AS SELECT x FROM xop ORDER BY a;
+         CREATE VIEW xop_e AS SELECT a = 'e' AS e FROM xop;
+         CREATE VIEW xop_r AS SELECT replace(a, 'b', 'c') AS r FROM xop;
+         CREATE VIEW xop_a AS SELECT i && '{1}' AS a FROM xop;
+         CREATE VIEW xop_n AS SELECT x = 'a' AS e, 5 % 3 AS m, x LIKE 'b' AS l FROM xop",
+    )
+    .expect("setup");
+    for (extension, users) in [
+        (
+            "pg_trgm",
+            &[
+                ("view xop_f", "function similarity(text,text)"),
+                ("constraint xop_c on table xop", "operator %(text,text)"),
+                ("view xop_w", "function word_similarity(text,text)"),
+                ("index xop_i", "operator <->(text,text)"),
+                ("index xop_g", "operator class gin_trgm_ops for access method gin"),
+            ] as &[_],
+        ),
+        ("intarray", &[("view xop_a", "operator &&(integer[],integer[])")]),
+        (
+            "citext",
+            &[
+                ("column a of table xop", "type citext"),
+                ("view xop_e", "operator =(citext,citext)"),
+                ("view xop_o", "operator <(citext,citext)"),
+                ("view xop_r", "function replace(citext,citext,citext)"),
+            ],
+        ),
+    ] {
+        let e = expect_code(c.batch_execute(&format!("DROP EXTENSION {extension}")), "2BP01");
+        let detail = users.iter().map(|(user, on)| format!("{user} depends on {on}")).collect::<Vec<_>>().join("\n");
+        assert_eq!(e.as_db_error().and_then(|d| d.detail()), Some(detail.as_str()), "{extension}");
+        c2.batch_execute(&format!("BEGIN; DROP EXTENSION {extension} CASCADE; ROLLBACK")).expect(extension);
+        let notice = users.iter().map(|(user, _)| format!("drop cascades to {user}")).collect::<Vec<_>>().join("\n");
+        assert_eq!(seen.lock().expect("lock").drain(..).collect::<Vec<_>>(), [notice], "{extension}");
+    }
+    c.batch_execute("DROP EXTENSION pg_trgm, intarray, citext CASCADE").expect("drop");
+    let left = rows(&mut c, "SELECT relname::text FROM pg_class WHERE relname LIKE 'xop%' ORDER BY 1");
+    assert_eq!(left, [["xop"], ["xop_n"]]);
+}
+
 fn extension_row(c: &mut postgres::Client, name: &str) -> Vec<Vec<String>> {
     rows(
         c,

@@ -1466,6 +1466,7 @@ impl Binder<'_> {
     fn distinct_operands(&self, node: &ir::Expr, (l, lt): Bound, (r, rt): Bound, untyped: (bool, bool), negated: bool) -> SqlResult<Expr> {
         let t =
             funcs::comparison_type(&lt, &rt).ok_or_else(|| super::at_part(funcs::no_operator("=", Some(&lt), &rt), "operator", node))?;
+        self.note_equality(&t);
         let l = if untyped.0 { l } else { coerce_operand(self, l, &lt, &t)? };
         let r = if untyped.1 { r } else { coerce_operand(self, r, &rt, &t)? };
         Ok(Expr::IsDistinct { left: Box::new(l), right: Box::new(r), negated })
@@ -1656,6 +1657,7 @@ impl Binder<'_> {
             Type::Composite(row) if matches!(elements.base(), Type::Composite(common) if common != row) => Type::Record,
             _ => elements.clone(),
         };
+        self.note_operator(&if negated { "<>" } else { "=" }.into(), &t, &t);
         let single = items.len() == 1;
         let probe = if single || *pt == Type::Unknown || is_operand_cast(pt, &t) {
             coerce_operand(self, probe, pt, &t)?
@@ -1688,6 +1690,7 @@ impl Binder<'_> {
         let compared = |l: &Type, r: &Type| {
             let at = |err| if is_located(&err) { super::at_part(err, "operator", node) } else { err };
             let (lt, rt) = self.operand_types(op, l, r).map_err(at)?;
+            self.note_operator(op, l, r);
             funcs::comparison_type(&lt, &rt).ok_or_else(|| at(funcs::no_operator(&op.written(), Some(l), r)))
         };
         match right {
@@ -1798,6 +1801,7 @@ impl Binder<'_> {
             let right = if through.is_some() { &Type::Text } else { &pt };
             return Err(super::at_part(funcs::no_operator(opname, Some(&et), right), "operator", node));
         }
+        self.note_operator(&opname.into(), &et, if through.is_some() { &Type::Text } else { &pt });
         let mut args = vec![
             coerce(self, e, &et, &funcs::string::matched_type(&et), CoercionContext::Implicit)?,
             coerce(self, p, &pt, &Type::Text, CoercionContext::Implicit)?,
@@ -1981,6 +1985,7 @@ impl Binder<'_> {
                 if let [schema, name] = f.name.0.as_slice()
                     && crate::extensions::function_in_schema(self.catalog, schema, name, &types)
                 {
+                    self.note_extension_call(&f.name, &types);
                     let mut unqualified = f.clone();
                     unqualified.name = ir::ObjectName(vec![name.clone()]);
                     return self.bind_function(&unqualified, ctx);
@@ -2122,6 +2127,7 @@ impl Binder<'_> {
             "nullif" => {
                 let [(a, at), (b, bt)] = <[Bound; 2]>::try_from(bound).map_err(|_| funcs::no_function(name, &[]))?;
                 let t = funcs::comparison_type(&at, &bt).ok_or_else(|| funcs::no_operator("=", Some(&at), &bt))?;
+                self.note_equality(&t);
                 if t == Type::Record {
                     // The result keeps the first row's own type.
                     self.described.set(Described::default());
@@ -2172,8 +2178,9 @@ impl Binder<'_> {
         {
             return Ok(b);
         }
-        if let Some((outs, targets, f)) = select_list_srf(name, &types)? {
-            return self.bind_srf_call(name, outs, targets, f, bound, ctx);
+        if let Some((outs, targets, srf)) = select_list_srf(name, &types)? {
+            self.note_extension_call(&f.name, &types);
+            return self.bind_srf_call(name, outs, targets, srf, bound, ctx);
         }
         // They return the very type named (`char(4)`), not the one a function lookup sees (`text`).
         let builtin = if sql_json { funcs::sqljson::resolve(name, &types) } else { resolve_function(name, &types) };
@@ -2184,6 +2191,8 @@ impl Binder<'_> {
                 None => builtin?.ok_or_else(|| funcs::no_function(name, &types))?,
             },
         };
+        // Not before it is known that the call is not of a user's function.
+        self.note_extension_call(&f.name, &types);
         let mut bound = bound;
         // The sequence functions take a regclass, which pgmem resolves again in the function itself.
         if matches!(name, "nextval" | "currval" | "setval")
@@ -2413,6 +2422,7 @@ impl Binder<'_> {
             ));
         }
         let bound = self.bind_agg_args(f, ctx)?;
+        self.note_extension_call(&f.name, &bound.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>());
         let collation = self.collation.get();
         let types: Vec<Type> = bound.iter().map(|(_, t)| t.clone()).collect();
         let expected_args = match kind {
@@ -2447,6 +2457,7 @@ impl Binder<'_> {
             }
         }
         self.note_untyped_args(f, &bound, &targets);
+        self.note_distinct(f, &targets);
         let mut args = bound
             .into_iter()
             .zip(&targets)
@@ -2479,7 +2490,7 @@ impl Binder<'_> {
             .order_by
             .iter()
             .map(|o| {
-                let expr = self.apart(|| self.bind_sort_expr(&o.expr, &inner))?;
+                let expr = self.apart(|| self.bind_sort_expr(o, &inner))?;
                 Ok(SortKey { expr, desc: o.desc, nulls_first: o.nulls_first.unwrap_or(o.desc) })
             })
             .collect::<SqlResult<Vec<_>>>()?;
@@ -2527,6 +2538,7 @@ impl Binder<'_> {
             return Err(wrong(format!("{shown}(*) must be used to call a parameterless aggregate function")));
         }
         self.note_function(&f.name, call.def.oid);
+        self.note_distinct(f, &call.targets);
         let mut args = bound
             .into_iter()
             .zip(&call.targets)
@@ -2565,8 +2577,9 @@ impl Binder<'_> {
     }
 
     /// An expression to sort by, as a value in the order of its collation.
-    pub(super) fn bind_sort_expr(&self, e: &ir::Expr, ctx: &Ctx) -> SqlResult<Expr> {
-        let ((e, t), collation) = self.bind_with_collation(e, ctx)?;
+    pub(super) fn bind_sort_expr(&self, o: &ir::OrderByExpr, ctx: &Ctx) -> SqlResult<Expr> {
+        let ((e, t), collation) = self.bind_with_collation(&o.expr, ctx)?;
+        self.note_sorting(&t, o.desc);
         Ok(collation::keyed(e, Linguistic::of(collation, &t)))
     }
 
@@ -2712,14 +2725,18 @@ impl Binder<'_> {
                 (args, ty)
             }
         };
-        let partition_by =
-            self.apart(|| spec.partition_by.iter().map(|p| Ok(self.bind_expr(p, &inner)?.0)).collect::<SqlResult<Vec<_>>>())?;
+        let partition = |p| {
+            let (e, t) = self.bind_expr(p, &inner)?;
+            self.note_sorting(&t, false);
+            Ok(e)
+        };
+        let partition_by = self.apart(|| spec.partition_by.iter().map(partition).collect::<SqlResult<Vec<_>>>())?;
         let order_by = spec
             .order_by
             .iter()
             .map(|o| {
                 Ok(SortKey {
-                    expr: self.apart(|| self.bind_sort_expr(&o.expr, &inner))?,
+                    expr: self.apart(|| self.bind_sort_expr(o, &inner))?,
                     desc: o.desc,
                     nulls_first: o.nulls_first.unwrap_or(o.desc),
                 })
@@ -2830,6 +2847,7 @@ impl Binder<'_> {
                 let Sublink { plan, ty: ct, correlated, names } = self.bind_compared_column(e, query, ctx)?;
                 let t = funcs::comparison_type(&pt, &ct)
                     .ok_or_else(|| super::at_part(funcs::no_operator("=", Some(&pt), &ct), "operator", e))?;
+                self.note_equality(&t);
                 let probe = coerce_operand(self, probe, &pt, &t)?;
                 let plan = cast_plan_column(plan, &ct, &t);
                 let sub = Expr::Subquery {
@@ -3075,6 +3093,7 @@ impl Binder<'_> {
         for (i, (item, c)) in items.iter().zip(&bound.columns).enumerate() {
             let (e, t) = self.bind_expr(item, ctx)?;
             let common = funcs::comparison_type(&t, &c.ty).ok_or_else(|| at_operator(funcs::no_operator("=", Some(&t), &c.ty)))?;
+            self.note_equality(&common);
             probe.push(coerce_operand(self, e, &t, &common)?);
             cols.push(if c.ty == common {
                 Expr::Col(i)
