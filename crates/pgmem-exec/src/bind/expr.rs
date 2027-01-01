@@ -826,7 +826,7 @@ impl Binder<'_> {
 
     fn bind_node(&self, e: &ir::Expr, ctx: &Ctx) -> SqlResult<Bound> {
         pgmem_types::stack::check()?;
-        if matches!(e, ir::Expr::Subquery(_) | ir::Expr::Exists { .. } | ir::Expr::InSubquery { .. } | ir::Expr::ArraySubquery(_)) {
+        if e.is_sublink() {
             let place = match ctx.clause {
                 Clause::Check | Clause::DomainCheck => Some("check constraint"),
                 Clause::Default => Some("DEFAULT expression"),
@@ -1686,6 +1686,9 @@ impl Binder<'_> {
         ctx: &Ctx,
     ) -> SqlResult<Bound> {
         let Some(cmp) = comparison(op) else { return self.bind_any_all_operator(node, left, op, right, all, ctx) };
+        if let (ir::Expr::Row(items), ir::AnyAllRight::Subquery(q), "=" | "<>" | "!=") = (left, right, op.as_str()) {
+            return self.bind_row_in_subquery(node, items, op, q, all, ctx);
+        }
         let ((l, lt), lc) = self.bind_with_collation(left, ctx)?;
         let compared = |l: &Type, r: &Type| {
             let at = |err| if is_located(&err) { super::at_part(err, "operator", node) } else { err };
@@ -2844,7 +2847,8 @@ impl Binder<'_> {
         match e {
             ir::Expr::InSubquery { expr, query, negated } => {
                 if let ir::Expr::Row(items) = &**expr {
-                    return self.bind_row_in_subquery(e, items, query, *negated, ctx);
+                    let (sub, ty) = self.bind_row_in_subquery(e, items, &"=".into(), query, false, ctx)?;
+                    return Ok((if *negated { Expr::Not(Box::new(sub)) } else { sub }, ty));
                 }
                 let (probe, pt) = self.bind_expr(expr, ctx)?;
                 let Sublink { plan, ty: ct, correlated, names } = self.bind_compared_column(e, query, ctx)?;
@@ -3082,9 +3086,19 @@ impl Binder<'_> {
         self.bind_srf_call(&f.name.to_string(), vec![Type::Composite(oid)], targets, funcs::array::expand_array_records, bound, ctx)
     }
 
-    /// `(a, b) IN (SELECT x, y ...)`: compares row values against the subquery's rows.
-    fn bind_row_in_subquery(&self, node: &ir::Expr, items: &[ir::Expr], q: &ir::Query, negated: bool, ctx: &Ctx) -> SqlResult<Bound> {
+    /// `(a, b) op ANY/ALL (SELECT x, y ...)`, where `op` is `=` or `<>`: compares row values against
+    /// the subquery's rows. `IN` is `= ANY`.
+    fn bind_row_in_subquery(
+        &self,
+        node: &ir::Expr,
+        items: &[ir::Expr],
+        op: &ir::OperatorName,
+        q: &ir::Query,
+        all: bool,
+        ctx: &Ctx,
+    ) -> SqlResult<Bound> {
         let at_operator = |e: SqlError| super::at_part(e, "operator", node);
+        let at_located = |e: SqlError| if is_located(&e) { at_operator(e) } else { e };
         let (bound, correlated, names) = self.bind_nested(q, ctx)?;
         match bound.columns.len().cmp(&items.len()) {
             std::cmp::Ordering::Greater => return Err(at_operator(SqlError::syntax("subquery has too many columns"))),
@@ -3096,8 +3110,9 @@ impl Binder<'_> {
         let mut types = Vec::new();
         for (i, (item, c)) in items.iter().zip(&bound.columns).enumerate() {
             let (e, t) = self.bind_expr(item, ctx)?;
-            let common = funcs::comparison_type(&t, &c.ty).ok_or_else(|| at_operator(funcs::no_operator("=", Some(&t), &c.ty)))?;
-            self.note_equality(&common);
+            let (lt, rt) = self.operand_types(op, &t, &c.ty).map_err(at_located)?;
+            let common = funcs::comparison_type(&lt, &rt).ok_or_else(|| at_operator(funcs::no_operator(&op.written(), Some(&t), &c.ty)))?;
+            self.note_operator(op, &t, &c.ty);
             probe.push(unpadded(coerce_operand(self, e, &t, &common)?, &common));
             let col = if c.ty == common {
                 Expr::Col(i)
@@ -3112,6 +3127,8 @@ impl Binder<'_> {
             input: Box::new(bound.rel),
             exprs: vec![Expr::Row { fields: cols, types: types.clone(), type_oid: RECORD_OID, whole: None }],
         };
+        // `<> ALL` is the negation of `= ANY`, and `<> ANY` of `= ALL`, also where a comparison is NULL.
+        let negated = op.as_str() != "=";
         let sub = Expr::Subquery {
             id: self.fresh_id(),
             names,
@@ -3119,7 +3136,7 @@ impl Binder<'_> {
             kind: SubqueryKind::Quantified {
                 probe: Box::new(Expr::Row { fields: probe, types, type_oid: RECORD_OID, whole: None }),
                 cmp: ROW_EQ,
-                all: false,
+                all: all != negated,
             },
             correlated,
         };

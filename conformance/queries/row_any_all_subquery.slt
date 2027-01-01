@@ -1,0 +1,186 @@
+# `(a, b) = ANY (SELECT ...)`, `<> ALL`, `= ALL` and `<> ANY` compare field by field with three-valued
+# logic, as `IN` does (row_in_subquery_nulls.slt).
+
+statement ok
+CREATE TABLE l (id int, a int, b text)
+
+statement ok
+INSERT INTO l VALUES (1, 1, 'x'), (2, 1, NULL), (3, NULL, 'x'), (4, NULL, NULL), (5, 2, 'y'), (6, 3, NULL)
+
+statement ok
+CREATE TABLE r (a int, b text)
+
+statement ok
+INSERT INTO r VALUES (1, 'x'), (2, NULL)
+
+query
+SELECT (1, 2) = ANY (SELECT 1, 2), (1, 2) = ANY (SELECT 1, 3), (1, 2) = SOME (SELECT 1, 2)
+----
+?column?:bool | ?column?:bool | ?column?:bool
+t | f | t
+
+query
+SELECT (1, 2) <> ALL (SELECT 1, 3), (1, 2) <> ALL (SELECT 1, 2), (1, 2) != ALL (SELECT 1, 2)
+----
+?column?:bool | ?column?:bool | ?column?:bool
+t | f | f
+
+query
+SELECT (1, 2) = ANY (SELECT 1, NULL::int), (1, 2) <> ALL (SELECT 1, NULL::int)
+----
+?column?:bool | ?column?:bool
+NULL | NULL
+
+query
+SELECT (1, 2) = ANY (SELECT 2, NULL::int), (1, 2) <> ALL (SELECT 2, NULL::int)
+----
+?column?:bool | ?column?:bool
+f | t
+
+query
+SELECT (1, 2) <> ALL (SELECT * FROM (VALUES (1, 3), (NULL, 2)) v), (1, 2) <> ALL (SELECT * FROM (VALUES (1, 2), (NULL, 2)) v)
+----
+?column?:bool | ?column?:bool
+NULL | f
+
+query
+SELECT id, (a, b) = ANY (SELECT a, b FROM r), (a, b) <> ALL (SELECT a, b FROM r) FROM l ORDER BY id
+----
+id:int4 | ?column?:bool | ?column?:bool
+1 | t | f
+2 | NULL | NULL
+3 | NULL | NULL
+4 | NULL | NULL
+5 | NULL | NULL
+6 | f | t
+
+query
+SELECT id, (a, b) = ALL (SELECT a, b FROM r), (a, b) <> ANY (SELECT a, b FROM r) FROM l ORDER BY id
+----
+id:int4 | ?column?:bool | ?column?:bool
+1 | f | t
+2 | f | t
+3 | NULL | NULL
+4 | NULL | NULL
+5 | f | t
+6 | f | t
+
+query
+SELECT id, (a, b) = ALL (SELECT r.a, l.b FROM r WHERE r.a = 1), (a, b) <> ANY (SELECT r.a, l.b FROM r WHERE r.a = 1) FROM l ORDER BY id
+----
+id:int4 | ?column?:bool | ?column?:bool
+1 | t | f
+2 | NULL | NULL
+3 | NULL | NULL
+4 | NULL | NULL
+5 | f | t
+6 | f | t
+
+query
+SELECT (1, NULL::int) = ANY (SELECT 1, 2 WHERE false), (1, NULL::int) <> ALL (SELECT 1, 2 WHERE false), (1, NULL::int) = ALL (SELECT 1, 2 WHERE false), (1, NULL::int) <> ANY (SELECT 1, 2 WHERE false)
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+f | t | t | f
+
+query
+SELECT id FROM l WHERE (a, b) = ANY (SELECT a, b FROM r) ORDER BY id
+----
+id:int4
+1
+
+query
+SELECT id FROM l WHERE (a, b) <> ALL (SELECT a, b FROM r) ORDER BY id
+----
+id:int4
+6
+
+query
+SELECT ROW(1) = ANY (SELECT 1), ROW(1) <> ALL (SELECT 2)
+----
+?column?:bool | ?column?:bool
+t | t
+
+query
+SELECT (1, 2) OPERATOR(pg_catalog.=) ANY (SELECT 1, 2), (1, 2) OPERATOR(pg_catalog.<>) ALL (SELECT 1, 2)
+----
+?column?:bool | ?column?:bool
+t | f
+
+statement error 42601 subquery has too few columns
+SELECT (1, 2) = ANY (SELECT 1)
+
+statement error 42601 subquery has too many columns
+SELECT (1, 2) <> ALL (SELECT 1, 2, 3)
+
+statement error 42883 operator does not exist: integer <> text
+SELECT (1, 2) <> ALL (SELECT 1, 'x'::text)
+
+statement error 42883 operator does not exist: integer public.= integer
+SELECT (1, 2) OPERATOR(public.=) ANY (SELECT 1, 2)
+
+statement ok
+CREATE VIEW v AS SELECT (a, b) = ANY (SELECT a, b FROM r) AS x, (a, b) <> ALL (SELECT a, b FROM r) AS y, (a, b) = ALL (SELECT a, b FROM r) AS z FROM l
+
+query
+SELECT pg_get_viewdef('v')
+----
+pg_get_viewdef:text
+ SELECT ((a, b) IN ( SELECT r.a,\n            r.b\n           FROM r)) AS x,\n    ((a, b) <> ALL ( SELECT r.a,\n            r.b\n           FROM r)) AS y,\n    ((a, b) = ALL ( SELECT r.a,\n            r.b\n           FROM r)) AS z\n   FROM l;
+
+# The places that refuse a subquery refuse this form of it too, with a row and with a single column
+statement error 0A000 cannot use subquery in check constraint
+CREATE TABLE bad (a int, b int, CHECK ((a, b) = ANY (SELECT 1, 2)))
+
+statement error 0A000 cannot use subquery in check constraint
+CREATE TABLE bad (a int, CHECK (a <> ALL (SELECT 1)))
+
+statement error 0A000 cannot use subquery in DEFAULT expression
+CREATE TABLE bad (a bool DEFAULT ((1, 2) = ANY (SELECT 1, 2)))
+
+statement error 0A000 cannot use subquery in DEFAULT expression
+CREATE TABLE bad (a bool DEFAULT (1 <> ALL (SELECT 1)))
+
+statement error 0A000 cannot use subquery in check constraint
+CREATE DOMAIN bad AS int CHECK ((VALUE, 1) = ANY (SELECT 1, 1))
+
+statement error 0A000 cannot use subquery in COPY FROM WHERE condition
+COPY r FROM STDIN WHERE (a, b) = ANY (SELECT 1, 'x')
+
+statement error 0A000 cannot use subquery in COPY FROM WHERE condition
+COPY r FROM STDIN WHERE a <> ALL (SELECT 1)
+
+# An array after ANY is not a subquery
+statement ok
+CREATE TABLE good (a int DEFAULT 1, CHECK (a = ANY (ARRAY[1, 2])))
+
+# LOCK TABLE on a view reaches the tables that only such a subquery reads
+statement ok
+CREATE TABLE s (a int, b text)
+
+statement ok
+CREATE VIEW w AS SELECT id FROM l WHERE (a, b) = ANY (SELECT a, b FROM r) AND a <> ALL (SELECT a FROM s)
+
+statement ok
+BEGIN
+
+statement ok
+LOCK TABLE w IN SHARE MODE
+
+query
+SELECT relation::regclass::text AS relation, mode FROM pg_locks WHERE pid = pg_backend_pid() AND locktype = 'relation' AND mode = 'ShareLock' ORDER BY relation::regclass::text COLLATE "C"
+----
+relation:text | mode:text
+l | ShareLock
+r | ShareLock
+s | ShareLock
+w | ShareLock
+
+statement ok
+ROLLBACK
+
+# char(n) fields are compared without their padding
+query
+SELECT ('a'::char(3), 1) = ANY (SELECT 'a'::char(5), 1), ('a'::char(3), 1) <> ALL (SELECT 'a'::char(5), 1), ('a'::char(3), 1) = ALL (SELECT 'a'::char(5), 1), ('a'::char(3), 1) <> ANY (SELECT 'a'::char(5), 1)
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+t | f | t | f
