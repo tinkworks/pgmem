@@ -1,0 +1,178 @@
+# The trailing spaces of the elements of a char(n)[] do not count in a foreign key, nor do those of a bpchar (#914).
+
+statement ok
+CREATE TABLE p (k bpchar[] PRIMARY KEY); INSERT INTO p VALUES ('{"a  "}'), ('{b,NULL}'), ('[0:0]={d}'), ('{{e,"f "}}')
+
+statement ok
+CREATE TABLE c (k bpchar[] REFERENCES p)
+
+statement ok
+INSERT INTO c VALUES ('{a}'), ('{"a "}'), ('{"a     "}'), ('{"b ",NULL}'), ('[0:0]={"d "}'), ('{{"e ",f}}')
+
+statement error 23503 insert or update on table "c" violates foreign key constraint "c_k_fkey"
+INSERT INTO c VALUES ('{" a"}')
+
+statement error 23503 insert or update on table "c" violates foreign key constraint "c_k_fkey"
+INSERT INTO c VALUES ('{d}')
+
+statement error 23503 insert or update on table "c" violates foreign key constraint "c_k_fkey"
+INSERT INTO c VALUES ('{a,""}')
+
+statement error 23503 update or delete on table "p" violates foreign key constraint "c_k_fkey" on table "c"
+DELETE FROM p WHERE k = '{a}'
+
+statement error 23503 update or delete on table "p" violates foreign key constraint "c_k_fkey" on table "c"
+UPDATE p SET k = '{x}' WHERE k = '{a}'
+
+statement ok
+UPDATE p SET k = '{"a "}' WHERE k = '{a}'
+
+query rowsort
+SELECT k FROM c
+----
+k:_bpchar
+{a}
+{"a "}
+{"a     "}
+{"b ",NULL}
+[0:0]={"d "}
+{{"e ",f}}
+
+# A key that another row takes over with other padding, now and at COMMIT
+
+statement ok
+CREATE TABLE p2 (k bpchar[] PRIMARY KEY, s bpchar UNIQUE); INSERT INTO p2 VALUES ('{"a  "}', 'a  ')
+
+statement ok
+CREATE TABLE c2 (k bpchar[] REFERENCES p2 DEFERRABLE INITIALLY DEFERRED, s bpchar REFERENCES p2 (s) DEFERRABLE INITIALLY DEFERRED); INSERT INTO c2 VALUES ('{a}', 'a')
+
+statement ok
+BEGIN; DELETE FROM p2; INSERT INTO p2 VALUES ('{"a "}', 'a '); COMMIT
+
+statement error 23503 update or delete on table "p2" violates foreign key constraint "c2_k_fkey" on table "c2"
+BEGIN; DELETE FROM p2; INSERT INTO p2 VALUES ('{b}', 'a'); COMMIT
+
+statement ok
+ROLLBACK
+
+statement error 23503 update or delete on table "p2" violates foreign key constraint "c2_s_fkey" on table "c2"
+BEGIN; DELETE FROM p2; INSERT INTO p2 VALUES ('{a}', 'b'); COMMIT
+
+statement ok
+ROLLBACK
+
+query
+SELECT * FROM p2, c2
+----
+k:_bpchar | s:bpchar | k:_bpchar | s:bpchar
+{"a "} | a  | {a} | a
+
+# An array column with a length that references one without
+
+statement ok
+CREATE TABLE c3 (k char(5)[] REFERENCES p); INSERT INTO c3 VALUES ('{a}'), ('{b,NULL}')
+
+statement error 23503 insert or update on table "c3" violates foreign key constraint "c3_k_fkey"
+INSERT INTO c3 VALUES ('{x}')
+
+# A foreign key that is added to rows, and one over several columns
+
+statement ok
+CREATE TABLE c5 (n int, k bpchar[]); INSERT INTO c5 VALUES (1, '{"a   "}')
+
+statement ok
+ALTER TABLE c5 ADD CONSTRAINT c5_fk FOREIGN KEY (k) REFERENCES p
+
+statement ok
+INSERT INTO c5 VALUES (1, '{"b  ",NULL}'); ALTER TABLE c5 DROP CONSTRAINT c5_fk; INSERT INTO c5 VALUES (1, '{zz}')
+
+statement error 23503 insert or update on table "c5" violates foreign key constraint "c5_fk"
+ALTER TABLE c5 ADD CONSTRAINT c5_fk FOREIGN KEY (k) REFERENCES p
+
+statement ok
+CREATE TABLE p6 (n int, k bpchar[], PRIMARY KEY (k, n)); INSERT INTO p6 VALUES (1, '{"a  "}')
+
+statement ok
+CREATE TABLE c6 (n int, k bpchar[], FOREIGN KEY (n, k) REFERENCES p6 (n, k)); INSERT INTO c6 VALUES (1, '{a}')
+
+statement error 23503 insert or update on table "c6" violates foreign key constraint "c6_n_k_fkey"
+INSERT INTO c6 VALUES (2, '{a}')
+
+# Domains
+
+statement ok
+CREATE DOMAIN code AS bpchar; CREATE DOMAIN codes AS bpchar[]
+
+statement ok
+CREATE TABLE p7 (k codes PRIMARY KEY, l code[] UNIQUE); INSERT INTO p7 VALUES ('{"a  "}', '{"a  "}')
+
+statement ok
+CREATE TABLE c7 (k codes REFERENCES p7, l code[] REFERENCES p7 (l)); INSERT INTO c7 VALUES ('{a}', '{a}')
+
+statement error 23503 insert or update on table "c7" violates foreign key constraint "c7_k_fkey"
+INSERT INTO c7 VALUES ('{b}', '{a}')
+
+statement error 23503 insert or update on table "c7" violates foreign key constraint "c7_l_fkey"
+INSERT INTO c7 VALUES ('{a}', '{b}')
+
+statement error 23503 update or delete on table "p7" violates foreign key constraint "c7_k_fkey" on table "c7"
+DELETE FROM p7
+
+# A partitioned table on either side
+
+statement ok
+CREATE TABLE p8 (k bpchar[] PRIMARY KEY) PARTITION BY LIST (k); CREATE TABLE p8_a PARTITION OF p8 FOR VALUES IN ('{a}'); CREATE TABLE p8_rest PARTITION OF p8 DEFAULT; INSERT INTO p8 VALUES ('{"a  "}'), ('{"b  "}')
+
+statement ok
+CREATE TABLE c8 (k bpchar[] REFERENCES p8) PARTITION BY LIST (k); CREATE TABLE c8_a PARTITION OF c8 FOR VALUES IN ('{"a "}'); CREATE TABLE c8_rest PARTITION OF c8 DEFAULT; INSERT INTO c8 VALUES ('{a}'), ('{b}')
+
+statement error 23503 insert or update on table "c8_rest" violates foreign key constraint "c8_k_fkey"
+INSERT INTO c8 VALUES ('{c}')
+
+statement error 23503 update or delete on table "p8_rest" violates foreign key constraint "c8_k_fkey_2" on table "c8"
+DELETE FROM p8 WHERE k = '{b}'
+
+# A bpchar column without a length
+
+statement ok
+CREATE TABLE s1 (k bpchar PRIMARY KEY); INSERT INTO s1 VALUES ('a  '), ('b'), ('cd   ')
+
+statement ok
+CREATE TABLE s2 (k bpchar REFERENCES s1 ON UPDATE CASCADE ON DELETE CASCADE); INSERT INTO s2 VALUES ('a'), ('a '), ('a     '), ('b  ')
+
+statement ok
+CREATE TABLE s3 (k char(4) REFERENCES s1); INSERT INTO s3 VALUES ('cd')
+
+statement ok
+CREATE TABLE s4 (k text REFERENCES s1); INSERT INTO s4 VALUES ('cd'), ('cd  ')
+
+statement error 23503 insert or update on table "s2" violates foreign key constraint "s2_k_fkey"
+INSERT INTO s2 VALUES (' a')
+
+statement error 23503 update or delete on table "s1" violates foreign key constraint "s3_k_fkey" on table "s3"
+DELETE FROM s1 WHERE k = 'cd'
+
+statement ok
+UPDATE s1 SET k = 'x ' WHERE k = 'a'
+
+statement ok
+DELETE FROM s1 WHERE k = 'b'
+
+query rowsort
+SELECT k, octet_length(k) FROM s2
+----
+k:bpchar | octet_length:int4
+x  | 2
+x  | 2
+x  | 2
+
+# text[] counts them
+
+statement ok
+CREATE TABLE t1 (k text[] PRIMARY KEY); INSERT INTO t1 VALUES ('{"a  "}')
+
+statement ok
+CREATE TABLE t2 (k text[] REFERENCES t1)
+
+statement error 23503 insert or update on table "t2" violates foreign key constraint "t2_k_fkey"
+INSERT INTO t2 VALUES ('{a}')

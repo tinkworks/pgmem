@@ -581,11 +581,14 @@ pub(crate) fn check_referenced(gone: &triggers::ReferencedKeys, txn: &Txn) -> Sq
         for part in &parts {
             for (_, r) in scan(part) {
                 let r = if part.oid == table.oid { r } else { crate::partition::remap(&r, part, table) };
-                present.push(key_values(&r, ref_columns));
+                present.push(unpadded(table, ref_columns, key_values(&r, ref_columns)));
             }
         }
         let mut at_present: BTreeMap<usize, bool> = BTreeMap::new();
-        let has_parent = |at: usize| present.iter().any(|p| key_equal(&gone.keys[at], p));
+        let has_parent = |at: usize| {
+            let key = unpadded(table, ref_columns, gone.keys[at].clone());
+            present.iter().any(|p| key_equal(&key, p))
+        };
         Ok(found.into_iter().find(|(at, _)| !*at_present.entry(*at).or_insert_with(|| has_parent(*at))))
     };
     count_lookups(txn, table, ref_columns, gone.keys.len(), 0);
@@ -1124,16 +1127,19 @@ impl<'a> Action<'a> {
     }
 }
 
-/// Whether a stored row of `table` has `key` in `columns`. The padding of a `char(n)` does not count.
+/// `key` of `columns` of `table` without the padding of a `char(n)` or of an array's elements, which does not count
+/// when two keys of one table are compared.
+fn unpadded(table: &TableDef, columns: &[usize], key: Vec<Value>) -> Vec<Value> {
+    let part = |(c, v): (&usize, Value)| if table.columns[*c].ty.is_padded() { crate::cast::bpchar_trim(v) } else { v };
+    columns.iter().zip(key).map(part).collect()
+}
+
+/// Whether a stored row of `table` has `key` in `columns`.
 fn holds_key(txn: &Txn, table: &TableDef, columns: &[usize], key: &[Value]) -> bool {
-    let unpadded = |key: Vec<Value>| -> Vec<Value> {
-        let part = |(c, v): (&usize, Value)| if table.columns[*c].ty.is_padded() { crate::cast::bpchar_trim(v) } else { v };
-        columns.iter().zip(key).map(part).collect()
-    };
-    let wanted = unpadded(key.to_vec());
+    let wanted = unpadded(table, columns, key.to_vec());
     txn.lookup_current(table, columns, key).into_iter().any(|(_, mut r)| {
         pad(&mut r, table);
-        key_equal(&wanted, &unpadded(key_values(&r, columns)))
+        key_equal(&wanted, &unpadded(table, columns, key_values(&r, columns)))
     })
 }
 

@@ -24,6 +24,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- Foreign keys between `bpchar[]` columns ignore the trailing spaces of the elements (#914), as in PostgreSQL: a row with `'{a}'` may reference `'{"a  "}'`. It was refused with `23503`, and the referenced row could be deleted. A deferred foreign key on `bpchar` or `bpchar[]` no longer fails at `COMMIT` when the referenced key was replaced by one that differs only in those spaces.
 - `ALTER INDEX ... RENAME` of the index of a constraint fails with `42710` when another constraint of the table has the name (#908), as in PostgreSQL. It was accepted, and the table had two constraints of that name.
 - A row that a foreign key's `SET NULL`, `SET DEFAULT` or `CASCADE` changes is checked against the `DEFERRABLE` exclusion and unique constraints of its table at the end of the statement, or when deferred ones are (#904), as in PostgreSQL. A row that broke an exclusion constraint was stored, and one that broke a unique constraint failed only at `COMMIT`. When two rows of a transaction break a deferred exclusion constraint, the error's detail names the later one as the new key.
 - `CREATE INDEX` and generated columns accept a function that is not `IMMUTABLE` where folding the constants drops its call (#926), as in PostgreSQL: `WHERE ('{}'::jsonb -> 'a') <> jsonb_build_array(s)`, `WHERE false AND at < now()`, `coalesce(1, random())`. They failed with `42P17`. A generated column with a constant that fails, as in `1 / 0`, is refused when it is defined.
