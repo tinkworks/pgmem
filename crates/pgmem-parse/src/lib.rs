@@ -2693,6 +2693,13 @@ fn map_parser_error(err: &ParserError, sql: &str, positions: &Positions, failed_
     {
         return SqlError::syntax(format!("syntax error at or near \"{word}\""));
     }
+    // Before the checks for single words, which `SET` refuses as values. sqlparser goes on past some errors
+    // (`SELECT a, FROM t; SET a.b = (1)`): one before the value comes first.
+    if let Some(refused) = set_value::error(&text, sql, positions) {
+        return grammar_error(sql, error_location(&text), positions)
+            .filter(|e| e.position().zip(refused.position()).is_some_and(|(earlier, value)| earlier < value))
+            .unwrap_or(refused);
+    }
     // `CHECK (...) DEFERRABLE` as a column constraint.
     if (text.contains("found: DEFERRABLE") || text.contains("found: INITIALLY")) && !text.contains("Expected: EXECUTE") {
         let what = if text.contains("found: DEFERRABLE") { "DEFERRABLE" } else { "INITIALLY" };
@@ -2709,9 +2716,6 @@ fn map_parser_error(err: &ParserError, sql: &str, positions: &Positions, failed_
         };
     }
     if let Some(e) = grammar_error(sql, error_location(&text), positions) {
-        return e;
-    }
-    if let Some(e) = set_value::error(&text, sql, positions) {
         return e;
     }
     let found = text.split("found: ").nth(1).map(|rest| rest.split(" at Line:").next().unwrap_or(rest).trim().to_owned());

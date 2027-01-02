@@ -1286,6 +1286,38 @@ fn set_time_zone_refuses_keywords_and_other_interval_units() {
     }
 }
 
+/// The words other syntax errors look for are refused as `SET` values at the word itself, unless an earlier
+/// statement has an error (#966).
+#[test]
+fn set_refuses_the_words_of_other_clauses_at_the_word() {
+    let (_db, mut c) = setup();
+    for (sql, token) in [
+        ("SET TIME ZONE ^DEFERRABLE", "DEFERRABLE"),
+        ("SET TIME ZONE ^INITIALLY", "INITIALLY"),
+        ("SET TIME ZONE ^initially", "initially"),
+        ("SET TIME ZONE ^order", "order"),
+        ("SET TIME ZONE ^group", "group"),
+        ("SET TIME ZONE ^ORDER BY", "ORDER"),
+        ("SET LOCAL TIME ZONE ^order;", "order"),
+        ("SET a.b = ^DEFERRABLE", "DEFERRABLE"),
+        ("SET a.b = ^INITIALLY", "INITIALLY"),
+        ("SET a.b = ^order", "order"),
+        ("SET a.b TO 'é', ^GROUP", "GROUP"),
+        ("SELECT 1; SET a.b = ^order", "order"),
+        ("ALTER ROLE postgres SET a.b = ^DEFERRABLE", "DEFERRABLE"),
+        ("SELECT 1 + ^FROM t; SET a.b = (1)", "FROM"),
+        ("SELECT a, ^FROM t; SET a.b = order", "FROM"),
+        ("SELECT a, ^FROM t; SET TIME ZONE DEFERRABLE", "FROM"),
+    ] {
+        let sent = sql.replacen('^', "", 1);
+        let e = expect_code(c.batch_execute(&sent), "42601");
+        assert_eq!(original(&e), Some(mark_position(sql)), "{sql}");
+        assert_eq!(e.as_db_error().expect("db error").message(), format!("syntax error at or near \"{token}\""), "{sql}");
+    }
+    let e = expect_code(c.batch_execute("SET a.b = "), "42601");
+    assert_eq!(e.as_db_error().expect("db error").message(), "syntax error at end of input");
+}
+
 /// What PostgreSQL does take as a `SET` value, by its value (#902).
 #[test]
 fn set_takes_words_strings_and_numbers() {
