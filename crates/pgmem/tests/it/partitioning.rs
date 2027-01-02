@@ -2386,3 +2386,52 @@ fn bounds_are_assigned_to_the_key_type_modifier() {
     let e = expect_code(c.batch_execute("CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2.351)"), "42P17");
     assert_eq!(message(&e), "partition \"p2\" would overlap partition \"p1\"");
 }
+
+/// A bound that no assignment cast converts to the type of the key (`transformPartitionBoundValue`, #922): the
+/// error names the key part and points at the value.
+#[test]
+fn a_bound_of_another_type_than_the_key() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        r#"CREATE TABLE p (k numeric) PARTITION BY LIST (k);
+           CREATE TABLE quoted ("My k" boolean) PARTITION BY LIST ("My k");
+           CREATE TABLE r (a int, b date, t text) PARTITION BY RANGE (a, b, length(t), (a + 1));
+           CREATE TABLE collated (k text[]) PARTITION BY LIST (k COLLATE "C");
+           CREATE DOMAIN d AS int;
+           CREATE TABLE domains (k d) PARTITION BY LIST (k);
+           CREATE TABLE other (k numeric);"#,
+    )
+    .expect("setup");
+    let mut fails = |sql: &str, value: &str, ty: &str, column: &str| {
+        let e = expect_code(c.batch_execute(sql), "42804");
+        let e = e.as_db_error().expect("db error");
+        assert_eq!(e.message(), format!("specified value cannot be cast to type {ty} for column \"{column}\""), "{sql}");
+        let at = sql.find(value).map(|i| postgres::error::ErrorPosition::Original(u32::try_from(i + 1).expect("short")));
+        assert_eq!(e.position(), at.as_ref(), "{sql}");
+    };
+    fails("CREATE TABLE x PARTITION OF p FOR VALUES IN (1.5::text)", "1.5", "numeric", "k");
+    fails("CREATE TABLE x PARTITION OF p FOR VALUES IN (1, 2, true)", "true", "numeric", "k");
+    fails("CREATE TABLE x PARTITION OF p FOR VALUES IN (NULL::text)", "NULL", "numeric", "k");
+    fails("ALTER TABLE p ATTACH PARTITION other FOR VALUES IN (1.5::text)", "1.5", "numeric", "k");
+    // Only an explicit cast makes a boolean of an integer.
+    fails("CREATE TABLE x PARTITION OF quoted FOR VALUES IN (1)", "1", "boolean", "My k");
+    fails("CREATE TABLE x PARTITION OF collated FOR VALUES IN (7)", "7", "text[]", "k");
+    fails("CREATE TABLE x PARTITION OF domains FOR VALUES IN ('1'::text)", "'1'", "d", "k");
+    let range = |from: &str| format!("CREATE TABLE x PARTITION OF r FOR VALUES FROM ({from}) TO (9, '2030-01-01', 9, 9)");
+    fails(&range("true, '2020-01-01', 1, 1"), "true", "integer", "a");
+    fails(&range("1, 77, 1, 1"), "77", "date", "b");
+    fails(&range("1, '2020-01-01', true, 1"), "true", "integer", "length(t)");
+    fails(&range("1, '2020-01-01', 1, true"), "true", "integer", "(a + 1)");
+}
+
+#[test]
+fn a_bound_converted_by_a_users_assignment_cast() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE p (k numeric) PARTITION BY LIST (k)").expect("create");
+    let create = "CREATE TABLE p1 PARTITION OF p FOR VALUES IN ('1.5'::text)";
+    c.batch_execute("CREATE CAST (text AS numeric) WITH INOUT").expect("explicit cast");
+    expect_code(c.batch_execute(create), "42804");
+    c.batch_execute("DROP CAST (text AS numeric); CREATE CAST (text AS numeric) WITH INOUT AS ASSIGNMENT").expect("assignment cast");
+    c.batch_execute(create).expect("a user's assignment cast converts the bound");
+    c.batch_execute("INSERT INTO p1 VALUES (1.5)").expect("the value of the bound");
+}
