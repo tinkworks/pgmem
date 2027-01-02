@@ -352,8 +352,8 @@ pub fn eval(expr: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
                 best = Some(match best {
                     None => v,
                     Some(b) => {
-                        let ord = pgmem_types::compare_values(&v, &b)?;
-                        if (*greatest && ord.is_gt()) || (!*greatest && ord.is_lt()) { v } else { b }
+                        let ord = pgmem_types::compare_values(&b, &v)?;
+                        if (*greatest && ord.is_lt()) || (!*greatest && ord.is_gt()) { v } else { b }
                     }
                 });
             }

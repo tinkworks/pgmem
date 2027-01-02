@@ -179,6 +179,93 @@ src:int4 | dst:int4 | looped:text
 2 | 3 | N
 1 | 2 | N
 
+# An untyped literal has the column's type in the path; any other expression keeps its own (#951).
+statement ok
+CREATE TABLE tedges (src text, dst text)
+
+statement ok
+INSERT INTO tedges VALUES ('a', 'b'), ('b', 'a')
+
+query
+WITH RECURSIVE g(node) AS (SELECT 'a' UNION ALL SELECT e.dst FROM tedges e JOIN g ON e.src = g.node) CYCLE node SET is_cycle USING path SELECT node, is_cycle, path FROM g
+----
+node:text | is_cycle:bool | path:_record
+a | f | {(a)}
+b | f | {(a),(b)}
+a | t | {(a),(b),(a)}
+
+query
+WITH RECURSIVE g(node) AS (SELECT ('a') UNION ALL SELECT e.dst FROM tedges e JOIN g ON e.src = g.node) SEARCH DEPTH FIRST BY node SET ord CYCLE node SET is_cycle USING path SELECT node, is_cycle, path FROM g ORDER BY ord
+----
+node:text | is_cycle:bool | path:_record
+a | f | {(a)}
+b | f | {(a),(b)}
+a | t | {(a),(b),(a)}
+
+query
+WITH RECURSIVE g(node) AS (SELECT null UNION ALL SELECT e.dst FROM tedges e JOIN g ON e.src = 'a' WHERE g.node IS NULL) CYCLE node SET is_cycle USING path SELECT node, is_cycle, path FROM g
+----
+node:text | is_cycle:bool | path:_record
+NULL | f | {()}
+b | f | {(),(b)}
+
+query
+WITH RECURSIVE g(node, kind) AS (SELECT 1, 'x' UNION ALL SELECT e.dst, 'x' FROM edges e JOIN g ON e.src = g.node) CYCLE node, kind SET is_cycle USING path SELECT node, kind, is_cycle, path::text FROM g ORDER BY path::text
+----
+node:int4 | kind:text | is_cycle:bool | path:text
+1 | x | t | {"(1,x)","(2,x)","(3,x)","(1,x)"}
+5 | x | f | {"(1,x)","(2,x)","(3,x)","(4,x)","(5,x)"}
+4 | x | f | {"(1,x)","(2,x)","(3,x)","(4,x)"}
+3 | x | f | {"(1,x)","(2,x)","(3,x)"}
+2 | x | f | {"(1,x)","(2,x)"}
+1 | x | f | {"(1,x)"}
+
+query
+WITH RECURSIVE g(node, kind) AS (SELECT 1, 'x'::varchar UNION ALL SELECT e.dst, 'x' FROM edges e JOIN g ON e.src = g.node) CYCLE node, kind SET is_cycle USING path SELECT node, kind, is_cycle, path::text FROM g ORDER BY path::text
+----
+node:int4 | kind:varchar | is_cycle:bool | path:text
+1 | x | t | {"(1,x)","(2,x)","(3,x)","(1,x)"}
+5 | x | f | {"(1,x)","(2,x)","(3,x)","(4,x)","(5,x)"}
+4 | x | f | {"(1,x)","(2,x)","(3,x)","(4,x)"}
+3 | x | f | {"(1,x)","(2,x)","(3,x)"}
+2 | x | f | {"(1,x)","(2,x)"}
+1 | x | f | {"(1,x)"}
+
+query
+WITH RECURSIVE g(node, n) AS (SELECT 1, 2::bigint UNION ALL SELECT e.dst, null FROM edges e JOIN g ON e.src = g.node) CYCLE node, n SET is_cycle USING path SELECT node, n, is_cycle, path::text FROM g ORDER BY path::text
+----
+node:int4 | n:int8 | is_cycle:bool | path:text
+2 | NULL | t | {"(1,2)","(2,)","(3,)","(1,)","(2,)"}
+1 | NULL | f | {"(1,2)","(2,)","(3,)","(1,)"}
+5 | NULL | f | {"(1,2)","(2,)","(3,)","(4,)","(5,)"}
+4 | NULL | f | {"(1,2)","(2,)","(3,)","(4,)"}
+3 | NULL | f | {"(1,2)","(2,)","(3,)"}
+2 | NULL | f | {"(1,2)","(2,)"}
+1 | 2 | f | {"(1,2)"}
+
+# The self-reference renames the columns
+query
+WITH RECURSIVE g(n, k) AS (SELECT 1, 7 UNION ALL SELECT x.a % 2 + 1, '7' FROM g x(a, b)) CYCLE n, k SET is_cycle USING path SELECT n, k, is_cycle, path::text FROM g
+----
+n:int4 | k:int4 | is_cycle:bool | path:text
+1 | 7 | f | {"(1,7)"}
+2 | 7 | f | {"(1,7)","(2,7)"}
+1 | 7 | t | {"(1,7)","(2,7)","(1,7)"}
+
+query
+WITH RECURSIVE g(n, k) AS (SELECT 1, 7 UNION ALL SELECT x.a % 2 + 1, '7' FROM g x(a)) CYCLE n, k SET is_cycle USING path SELECT n, k, is_cycle, path::text FROM g
+----
+n:int4 | k:int4 | is_cycle:bool | path:text
+1 | 7 | f | {"(1,7)"}
+2 | 7 | f | {"(1,7)","(2,7)"}
+1 | 7 | t | {"(1,7)","(2,7)","(1,7)"}
+
+statement error 42804 cannot compare dissimilar column types integer and bigint at record column 1
+WITH RECURSIVE g(node) AS (SELECT 1::bigint UNION ALL SELECT e.dst FROM edges e JOIN g ON e.src = g.node) CYCLE node SET is_cycle USING path SELECT node, is_cycle FROM g
+
+statement error 42804 cannot compare dissimilar column types text and character varying at record column 1
+WITH RECURSIVE g(node) AS (SELECT 'a'::varchar UNION ALL SELECT e.dst FROM tedges e JOIN g ON e.src = g.node) CYCLE node SET is_cycle USING path SELECT node, is_cycle FROM g
+
 # Recursive errors
 statement error 42P19 recursive reference to query "n" must not appear within its non-recursive term
 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n UNION ALL SELECT i FROM n) SELECT * FROM n

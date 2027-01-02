@@ -123,8 +123,8 @@ impl Accumulator {
                     let replace = match best {
                         None => true,
                         Some((_, b)) => {
-                            let o = compare_values(&key, b)?;
-                            if call.kind == AggKind::Max { o.is_gt() } else { o.is_lt() }
+                            let o = compare_values(b, &key)?;
+                            if call.kind == AggKind::Max { o.is_lt() } else { o.is_gt() }
                         }
                     };
                     if replace {

@@ -880,7 +880,8 @@ impl Analyzer<'_> {
         let mut result: Option<Node> = None;
         let t = pg::common_type(&std::iter::once(lexpr.ty()).chain(nonvars.iter().map(|n| n.ty())).collect::<Vec<_>>());
         // Rows are compared one by one, field by field, and arrays, which no array has as elements.
-        let rest = if nonvars.len() > 1 && !matches!(t.base(), Type::Record | Type::Array(_)) {
+        let record = lexpr.ty() == Type::Record || nonvars.iter().any(|n| n.ty() == Type::Record);
+        let rest = if nonvars.len() > 1 && !record && !matches!(t.base(), Type::Record | Type::Array(_)) {
             let (vars, nonvars): (Vec<Node>, Vec<Node>) = items.into_iter().partition(Node::has_vars);
             let elems = nonvars.into_iter().map(|n| implicit(n, &t)).collect();
             let array = Node::Array { elems, ty: Type::array_of(t) };

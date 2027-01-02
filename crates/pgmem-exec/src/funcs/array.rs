@@ -784,16 +784,17 @@ fn by_padding(elem: &Type, plain: ScalarFn, padded: ScalarFn) -> ScalarFn {
     if elem.base() == Type::Bpchar { padded } else { plain }
 }
 
-/// Whether two elements are equal, NULL to NULL. `PADDED`: they are `character` ([`by_padding`]).
-fn same<const PADDED: bool>(x: &Value, y: &Value) -> bool {
-    match (x, y) {
+/// Whether two elements are equal, NULL to NULL. `PADDED`: they are `character` ([`by_padding`]). Fails for
+/// records that do not compare.
+fn same<const PADDED: bool>(x: &Value, y: &Value) -> SqlResult<bool> {
+    Ok(match (x, y) {
         (Value::Text(x), Value::Text(y)) if PADDED => x.trim_end_matches(' ') == y.trim_end_matches(' '),
         _ => match (x.is_null(), y.is_null()) {
             (true, true) => true,
-            (false, false) => compare_values(x, y).is_ok_and(|o| o.is_eq()),
+            (false, false) => compare_values(x, y)?.is_eq(),
             _ => false,
         },
-    }
+    })
 }
 
 fn array_remove<const PADDED: bool>(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
@@ -803,7 +804,12 @@ fn array_remove<const PADDED: bool>(a: &[Value], _: &EvalCtx) -> SqlResult<Value
     if is_multi(&a[0]) {
         return Err(SqlError::feature_not_supported("removing elements from multidimensional arrays is not supported"));
     }
-    let kept = items(&a[0]).iter().filter(|v| !same::<PADDED>(v, &a[1])).cloned().collect();
+    let mut kept = Vec::new();
+    for v in items(&a[0]) {
+        if !same::<PADDED>(v, &a[1])? {
+            kept.push(v.clone());
+        }
+    }
     Ok(match &a[0] {
         Value::BoundedArray(lower, _) => Value::array_with_bounds(lower.clone(), kept),
         _ => Value::Array(kept),
@@ -814,17 +820,19 @@ fn array_replace<const PADDED: bool>(a: &[Value], _: &EvalCtx) -> SqlResult<Valu
     if a[0].is_null() {
         return Ok(Value::Null);
     }
-    fn replace<const PADDED: bool>(items: &[Value], from: &Value, to: &Value) -> Vec<Value> {
+    fn replace<const PADDED: bool>(items: &[Value], from: &Value, to: &Value) -> SqlResult<Vec<Value>> {
         items
             .iter()
-            .map(|v| match v {
-                Value::Array(inner) => Value::Array(replace::<PADDED>(inner, from, to)),
-                v if same::<PADDED>(v, from) => to.clone(),
-                v => v.clone(),
+            .map(|v| {
+                Ok(match v {
+                    Value::Array(inner) => Value::Array(replace::<PADDED>(inner, from, to)?),
+                    v if same::<PADDED>(v, from)? => to.clone(),
+                    v => v.clone(),
+                })
             })
             .collect()
     }
-    let replaced = replace::<PADDED>(items(&a[0]), &a[1], &a[2].clone().into_element());
+    let replaced = replace::<PADDED>(items(&a[0]), &a[1], &a[2].clone().into_element())?;
     Ok(with_bounds_of(&a[0], replaced))
 }
 
@@ -849,7 +857,12 @@ fn array_position<const PADDED: bool>(a: &[Value], _: &EvalCtx) -> SqlResult<Val
         Some(Value::Null) => return Err(SqlError::new(code::NULL_VALUE_NOT_ALLOWED, "initial position must not be null")),
         Some(v) => v.as_i64().unwrap_or(i64::MIN),
     };
-    Ok(subscripted(&a[0]).find(|(i, v)| *i >= start && same::<PADDED>(v, &a[1])).map_or(Value::Null, |(i, _)| subscript(i)))
+    for (i, v) in subscripted(&a[0]).filter(|(i, _)| *i >= start) {
+        if same::<PADDED>(&a[1], v)? {
+            return Ok(subscript(i));
+        }
+    }
+    Ok(Value::Null)
 }
 
 fn array_positions<const PADDED: bool>(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
@@ -857,7 +870,13 @@ fn array_positions<const PADDED: bool>(a: &[Value], _: &EvalCtx) -> SqlResult<Va
         return Ok(Value::Null);
     }
     searching_multi(&a[0])?;
-    Ok(Value::Array(subscripted(&a[0]).filter(|(_, v)| same::<PADDED>(v, &a[1])).map(|(i, _)| subscript(i)).collect()))
+    let mut found = Vec::new();
+    for (i, v) in subscripted(&a[0]) {
+        if same::<PADDED>(&a[1], v)? {
+            found.push(subscript(i));
+        }
+    }
+    Ok(Value::Array(found))
 }
 
 /// The items of the first dimension with their subscripts, which count from its lower bound.
@@ -932,21 +951,41 @@ fn string_to_table(a: &[Value], ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     }
 }
 
-fn contains<const PADDED: bool>(hay: &[Value], needles: &[Value]) -> bool {
-    needles.iter().all(|n| !n.is_null() && hay.iter().any(|h| !h.is_null() && same::<PADDED>(h, n)))
+fn contains<const PADDED: bool>(hay: &[Value], needles: &[Value]) -> SqlResult<bool> {
+    for n in needles {
+        if n.is_null() || !holds::<PADDED>(hay, n)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether `v`, which is not NULL, equals one of `items`.
+fn holds<const PADDED: bool>(items: &[Value], v: &Value) -> SqlResult<bool> {
+    for item in items {
+        if same::<PADDED>(v, item)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn op_contains<const PADDED: bool>(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    Ok(Value::Bool(contains::<PADDED>(&flat(&a[0]), &flat(&a[1]))))
+    Ok(Value::Bool(contains::<PADDED>(&flat(&a[0]), &flat(&a[1]))?))
 }
 
 fn op_contained<const PADDED: bool>(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    Ok(Value::Bool(contains::<PADDED>(&flat(&a[1]), &flat(&a[0]))))
+    Ok(Value::Bool(contains::<PADDED>(&flat(&a[1]), &flat(&a[0]))?))
 }
 
 fn op_overlap<const PADDED: bool>(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     let r = flat(&a[1]);
-    Ok(Value::Bool(flat(&a[0]).iter().any(|x| !x.is_null() && r.iter().any(|y| same::<PADDED>(x, y)))))
+    for x in flat(&a[0]).iter().filter(|x| !x.is_null()) {
+        if holds::<PADDED>(&r, x)? {
+            return Ok(Value::Bool(true));
+        }
+    }
+    Ok(Value::Bool(false))
 }
 
 pub fn resolve_operator(op: &str, l: &Type, r: &Type) -> SqlResult<Option<Resolved>> {

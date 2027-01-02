@@ -7,7 +7,7 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **28736 / 28736 records (100.0%)**.
+pgmem passes **28840 / 28840 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
@@ -16,11 +16,11 @@ pgmem passes **28736 / 28736 records (100.0%)**.
 | ddl | 13844 | 13844 | 100.0% |
 | dml | 2054 | 2054 | 100.0% |
 | functions | 2077 | 2077 | 100.0% |
-| queries | 2681 | 2681 | 100.0% |
+| queries | 2693 | 2693 | 100.0% |
 | session | 2299 | 2299 | 100.0% |
 | smoke | 7 | 7 | 100.0% |
 | transactions | 895 | 895 | 100.0% |
-| types | 2745 | 2745 | 100.0% |
+| types | 2837 | 2837 | 100.0% |
 
 ## By file
 
@@ -257,7 +257,7 @@ pgmem passes **28736 / 28736 records (100.0%)**.
 | queries/collation_order.slt | 203 | 203 | 100.0% |
 | queries/constant_folding.slt | 176 | 176 | 100.0% |
 | queries/correlated_subqueries.slt | 45 | 45 | 100.0% |
-| queries/cte.slt | 36 | 36 | 100.0% |
+| queries/cte.slt | 48 | 48 | 100.0% |
 | queries/errors.slt | 60 | 60 | 100.0% |
 | queries/exists_first_row.slt | 64 | 64 | 100.0% |
 | queries/explain_analyze.slt | 58 | 58 | 100.0% |
@@ -382,6 +382,7 @@ pgmem passes **28736 / 28736 records (100.0%)**.
 | types/plpgsql_conversions.slt | 334 | 334 | 100.0% |
 | types/plpgsql_explicit_casts.slt | 189 | 189 | 100.0% |
 | types/ranges.slt | 98 | 98 | 100.0% |
+| types/record_dissimilar_fields.slt | 92 | 92 | 100.0% |
 | types/row_type_arrays.slt | 26 | 26 | 100.0% |
 | types/text.slt | 29 | 29 | 100.0% |
 | types/text_search.slt | 51 | 51 | 100.0% |
