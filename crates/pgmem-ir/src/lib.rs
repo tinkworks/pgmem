@@ -1041,6 +1041,34 @@ impl TypeName {
     }
 }
 
+/// The collation of an [`Expr::Collate`]. Reads as its name; `Debug`, which error positions are found by,
+/// is that of the name as written.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CollationName {
+    pub name: ObjectName,
+    pub schema_added: SchemaAdded,
+}
+
+impl From<ObjectName> for CollationName {
+    fn from(name: ObjectName) -> CollationName {
+        CollationName { name, schema_added: SchemaAdded(false) }
+    }
+}
+
+impl std::fmt::Debug for CollationName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.schema_added.0 { ObjectName::simple(self.name.base()).fmt(f) } else { self.name.fmt(f) }
+    }
+}
+
+impl std::ops::Deref for CollationName {
+    type Target = ObjectName;
+
+    fn deref(&self) -> &ObjectName {
+        &self.name
+    }
+}
+
 /// An operator by its Postgres name, with the schema it was written with: `OPERATOR(pg_catalog.+)`.
 /// Reads as the bare name; `Debug`, which error positions are found by, has the schema. Two are equal
 /// however they were written, as `a OPERATOR(pg_catalog.+) 1` is the expression `a + 1`.
@@ -1136,8 +1164,8 @@ pub enum Leaf<'a> {
     SetTarget(&'a mut Vec<String>),
     /// The select list of a [`Select`] or a RETURNING list, before the leaves of its items.
     Projection(&'a mut Vec<SelectItem>),
-    /// The collation of an [`Expr::Collate`].
-    Collation(&'a mut ObjectName),
+    /// The collation of an [`Expr::Collate`], and whether its schema was added to the name.
+    Collation(&'a mut ObjectName, &'a mut SchemaAdded),
     /// An operator that `OPERATOR(...)` can name.
     Operator(&'a mut OperatorName),
     /// A relation in FROM: a WITH query when it is a bare name one in scope has (see [`Leaf::Cte`]).
@@ -1267,8 +1295,8 @@ pub enum Expr {
     /// `expr COLLATE "C"` (collations are accepted and ignored: pgmem compares bytewise).
     Collate {
         expr: Box<Expr>,
-        /// As written; in a stored expression, qualified when it is a user collation.
-        collation: ObjectName,
+        /// In a stored expression, qualified when it is a user collation.
+        collation: CollationName,
     },
     /// `expr AT TIME ZONE zone`.
     AtTimeZone {
@@ -2939,7 +2967,7 @@ impl Expr {
                 expr.walk_leaves_mut(f);
             }
             Expr::Collate { expr, collation } => {
-                f(Leaf::Collation(collation));
+                f(Leaf::Collation(&mut collation.name, &mut collation.schema_added));
                 expr.walk_leaves_mut(f);
             }
             Expr::Unary { op, expr } => {

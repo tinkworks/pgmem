@@ -734,7 +734,7 @@ impl Analyzer<'_> {
             ir::Expr::Collate { expr, collation } => {
                 let arg = self.expr(expr);
                 let arg = if arg.ty() == Type::Unknown { coerce(arg, &Type::Text, -1, false) } else { arg };
-                Node::Collate { arg: Box::new(arg), collation: collation.clone() }
+                Node::Collate { arg: Box::new(arg), collation: collation.name.clone() }
             }
             ir::Expr::AtTimeZone { expr, zone } => {
                 let ts = self.expr(expr);

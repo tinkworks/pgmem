@@ -80,7 +80,7 @@ impl Names<'_> {
             Leaf::Relation(name) | Leaf::Target(name) if self.relations => name.relation_oid(),
             Leaf::String(s) if self.relations => s.parse().ok(),
             Leaf::String(s) => crate::reg::stored_oid(s),
-            Leaf::Collation(name) => crate::collation::find(self.catalog, name).ok().flatten(),
+            Leaf::Collation(name, _) => crate::collation::find(self.catalog, name).ok().flatten(),
             _ => None,
         };
         oid.is_some_and(|o| self.objects.contains(&o))

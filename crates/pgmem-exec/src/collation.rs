@@ -83,10 +83,11 @@ pub(crate) fn display_name(cat: &Catalog, name: &ir::ObjectName) -> String {
 
 /// Qualifies a user collation's name, so that a stored expression keeps meaning it whatever the
 /// search path.
-pub(crate) fn canonicalize_name(name: &mut ir::ObjectName, cat: &Catalog) {
+pub(crate) fn canonicalize_name(name: &mut ir::ObjectName, added: &mut ir::SchemaAdded, cat: &Catalog) {
     if let Ok(Some(oid)) = find(cat, name)
         && let Some(c) = cat.collation_by_oid(oid)
     {
+        added.0 |= name.0.len() == 1;
         *name = ir::ObjectName(vec![c.schema.clone(), c.name.clone()]);
     }
 }
