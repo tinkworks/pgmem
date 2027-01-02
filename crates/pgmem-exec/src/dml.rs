@@ -109,11 +109,11 @@ pub(crate) use exclusion::validate as validate_exclusion;
 
 /// Checks the rows this transaction wrote against deferred unique or exclusion constraint
 /// `name` (COMMIT, SET CONSTRAINTS IMMEDIATE), waiting for other transactions as the immediate
-/// checks do.
-pub(crate) fn check_deferred(rules: &RowRules, name: &str, ctx: &EvalCtx) -> SqlResult<()> {
+/// checks do. `stored` is what the statements noted of the rows ([`triggers::Deferred::Check`]).
+pub(crate) fn check_deferred(rules: &RowRules, name: &str, stored: &[triggers::Stored], ctx: &EvalCtx) -> SqlResult<()> {
     let mut rows = ctx.txn.inserted(rules.table.oid);
     rows.iter_mut().for_each(|(_, r)| pad(r, &rules.table));
-    check_written(rules, name, &rows.iter().map(|(id, new)| Written { id: *id, old: None, new }).collect::<Vec<_>>(), ctx)
+    check_written(rules, name, &rows.iter().map(|(id, new)| Written { id: *id, old: None, new }).collect::<Vec<_>>(), stored, ctx)
 }
 
 /// A current row version that this transaction stored, and the one it replaced if its keys were
@@ -126,9 +126,9 @@ struct Written<'a> {
 }
 
 /// Checks `rows` against unique or exclusion constraint `name`, as [`check_deferred`] does.
-fn check_written(rules: &RowRules, name: &str, rows: &[Written], ctx: &EvalCtx) -> SqlResult<()> {
+fn check_written(rules: &RowRules, name: &str, rows: &[Written], stored: &[triggers::Stored], ctx: &EvalCtx) -> SqlResult<()> {
     unique::check_written(rules, name, rows, ctx)?;
-    exclusion::check_written(rules, name, rows, ctx)
+    exclusion::check_written(rules, name, rows, stored, ctx)
 }
 
 pub use merge::exec_merge;
@@ -374,11 +374,8 @@ impl Checks<'_> {
         if !self.is_deferred(con) {
             return false;
         }
-        let key = triggers::Deferred::Check { table: table.oid, constraint: con.oid };
-        let mut d = self.state.deferred.borrow_mut();
-        if !d.contains(&key) {
-            d.push(key);
-        }
+        let stored = self.state.stored.borrow_mut().extract_if(.., |(c, _)| *c == con.oid).map(|(_, s)| s).collect();
+        triggers::queue_check(&mut self.state.deferred.borrow_mut(), table.oid, con.oid, Arc::new(stored));
         true
     }
 }
@@ -658,7 +655,7 @@ impl ActedRows {
             if table.constraints.iter().any(|c| c.deferrable && c.is_index_backed()) {
                 let rules = Binder::new(txn.catalog(), &[]).bind_row_rules(table)?;
                 let ctx = EvalCtx::new(txn, &[], ck.env, ck.state);
-                check_deferrable(&rules, &ctx, |name| check_written(&rules, name, rows, &ctx))?;
+                check_deferrable(&rules, &ctx, |name| check_written(&rules, name, rows, &[], &ctx))?;
             }
         }
         Ok(())
@@ -823,10 +820,11 @@ impl ActionTriggers<'_> {
                 // The triggers may have changed rows that the inserter has read or added.
                 inserter = Inserter::sharing(rules, false, Rc::clone(kept));
             }
-            finish_acted_row(&mut inserter, (id, &old), &mut new, txn, self.ck)?;
+            let new_id = txn.reserve_row_id();
+            finish_acted_row(&mut inserter, (id, &old), (new_id, &mut new), txn, self.ck)?;
             let replaced = (!txn.wrote_version(self.child.oid, id)).then(|| old.clone());
-            let id = txn.update(self.child.oid, id, new.clone());
-            let updated = Updated { table: Arc::clone(self.child), id, old: replaced, new: new.clone() };
+            txn.update_as(self.child.oid, id, new_id, new.clone());
+            let updated = Updated { table: Arc::clone(self.child), id: new_id, old: replaced, new: new.clone() };
             after_triggers::acted_rows(self.ck.state, |acted| acted.rows.push(updated));
             old_versions.push(old);
             new_versions.push(new);
@@ -846,13 +844,13 @@ impl ActionTriggers<'_> {
 
 /// Computes the generated columns of a row that a foreign key's action updates from the stored row `old`,
 /// checks its constraints that are not deferrable and puts it into the indexes.
-fn finish_acted_row(inserter: &mut Inserter, old: (RowId, &Row), row: &mut Row, txn: &Txn, ck: Checks) -> SqlResult<()> {
+fn finish_acted_row(inserter: &mut Inserter, old: (RowId, &Row), (id, row): (RowId, &mut Row), txn: &Txn, ck: Checks) -> SqlResult<()> {
     let rules = inserter.rules;
     let ctx = EvalCtx::new(txn, &[], ck.env, ck.state);
     apply_generated(rules, row, &ctx)?;
     check_not_null(&rules.table, row)?;
     check_checks(rules, row, &ctx)?;
-    inserter.add(Some(old), row, &ctx)
+    inserter.add(Some(old), (id, row), &ctx)
 }
 
 /// The foreign keys that reference `table`, in the order PostgreSQL fires the triggers they have on
@@ -1375,8 +1373,9 @@ fn insert(
     }
     // Phase 1: compute rows (reads only).
     enum Effect {
-        Insert(Row),
-        Update(RowId, Row, Row),
+        Insert(RowId, Row),
+        /// The ids of both versions, and the versions.
+        Update((RowId, RowId), Row, Row),
     }
     let mut effects: Vec<Effect> = Vec::new();
     let mut returning_rows = Vec::new();
@@ -1485,7 +1484,8 @@ fn insert(
                         crate::rls::check_row(&up.policies.updated, &new_row, &ctx)?;
                         check_not_null(&table, &new_row)?;
                         check_checks(&plan.rules, &new_row, &ctx)?;
-                        inserter.add(Some((id, &existing_row)), &new_row, &ctx)?;
+                        let new_id = ctx.txn.reserve_row_id();
+                        inserter.add(Some((id, &existing_row)), (new_id, &new_row), &ctx)?;
                         // After the unique indexes, as in Postgres' ExecUpdateEpilogue.
                         check_view_options(&table, &plan.view_checks, &new_row, &ctx)?;
                         updated.insert(id, new_row.clone());
@@ -1498,7 +1498,7 @@ fn insert(
                             let r = target_returning_row(&table, plan.returning_root.as_ref(), &current, versions.0, versions.1);
                             returning_rows.push(plan.returning.iter().map(|e| eval(e, &r, &ctx)).collect::<SqlResult<Vec<_>>>()?);
                         }
-                        effects.push(Effect::Update(id, existing_row, new_row));
+                        effects.push(Effect::Update((id, new_id), existing_row, new_row));
                         return Ok(());
                     }
                 }
@@ -1510,7 +1510,8 @@ fn insert(
                 return Ok(());
             }
             at.set(Stage::Index(n));
-            inserter.add(None, &row, &ctx)?;
+            let new_id = ctx.txn.reserve_row_id();
+            inserter.add(None, (new_id, &row), &ctx)?;
             // After the unique indexes and before RETURNING, as in Postgres' ExecInsert.
             check_view_options(&table, &plan.view_checks, &row, &ctx)?;
             if !plan.returning.is_empty() {
@@ -1521,7 +1522,7 @@ fn insert(
                 returning_rows.push(plan.returning.iter().map(|e| eval(e, &r, &ctx)).collect::<SqlResult<Vec<_>>>()?);
             }
             pending.push(row.clone());
-            effects.push(Effect::Insert(row));
+            effects.push(Effect::Insert(new_id, row));
             Ok(())
         };
         if copying {
@@ -1534,7 +1535,7 @@ fn insert(
         let new_rows: Vec<&Row> = effects
             .iter()
             .map(|e| match e {
-                Effect::Insert(new) | Effect::Update(_, _, new) => new,
+                Effect::Insert(_, new) | Effect::Update(_, _, new) => new,
             })
             .collect();
         inserter.finish(&new_rows, &ctx)?;
@@ -1549,16 +1550,16 @@ fn insert(
     let mut updated_new: Vec<Row> = Vec::new();
     for e in effects {
         match e {
-            Effect::Insert(row) => {
+            Effect::Insert(id, row) => {
                 changed_rows.push((None, row.clone()));
                 inserted_rows.push(row.clone());
-                txn.insert(table.oid, row);
+                txn.insert_as(table.oid, id, row);
             }
-            Effect::Update(id, old, new) => {
+            Effect::Update(ids, old, new) => {
                 changed_rows.push((Some(old.clone()), new.clone()));
                 updated_new.push(new.clone());
                 old_versions.push(old);
-                replace_row(txn, &table, (id, txn.reserve_row_id()), new, state);
+                replace_row(txn, &table, ids, new, state);
             }
         }
         count += 1;
@@ -1672,7 +1673,8 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
     // step with them.
     let at_once = moving && state.moved_rows.borrow().as_ref().is_some_and(|m| m.at_once);
     trig.statement(TriggerTiming::Before, &table, Event::Update, txn, env, state)?;
-    let mut changes: Vec<(RowId, Row, Row)> = Vec::new();
+    // The ids of both versions of each row, and the versions.
+    let mut changes: Vec<((RowId, RowId), Row, Row)> = Vec::new();
     let mut returning_rows = Vec::new();
     {
         let ctx = EvalCtx::new(txn, params, env, state);
@@ -1748,8 +1750,9 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
             crate::rls::check_row(&plan.rls_checks, &new_row, &ctx)?;
             check_not_null(&table, &new_row)?;
             check_checks(&plan.rules, &new_row, &ctx)?;
+            let new_id = ctx.txn.reserve_row_id();
             if at_once {
-                ctx.txn.with_statement_side(|txn| store_update(&plan.rules, (id, &old), &new_row, txn, params, env, state))?;
+                ctx.txn.with_statement_side(|txn| store_update(&plan.rules, (id, &old), (new_id, &new_row), txn, params, env, state))?;
             } else {
                 // Row by row, as Postgres updates them: a row is locked, given up in its old version
                 // and checked in its new one before the next is looked at.
@@ -1759,7 +1762,7 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
                     // Postgres skips a TM_SelfModified row.
                     continue;
                 }
-                inserter.add(Some((id, &old)), &new_row, &ctx)?;
+                inserter.add(Some((id, &old)), (new_id, &new_row), &ctx)?;
             }
             // After the unique indexes, as in Postgres' ExecUpdateEpilogue.
             check_view_options(&table, &plan.view_checks, &new_row, &ctx)?;
@@ -1771,7 +1774,7 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
                 let out_row = target_returning_row(&table, plan.returning_root.as_ref(), &out_row, versions.0, versions.1);
                 returning_rows.push(plan.returning.iter().map(|e| eval(e, &out_row, &ctx)).collect::<SqlResult<Vec<_>>>()?);
             }
-            changes.push((id, old, new_row));
+            changes.push(((id, new_id), old, new_row));
         }
         if let Some(e) = filter_error {
             return Err(e);
@@ -1783,16 +1786,16 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
     if at_once {
         txn.settle();
         let ctx = EvalCtx::new(txn, params, env, state);
-        check_deferrable(&plan.rules, &ctx, |name| check_deferred(&plan.rules, name, &ctx))?;
+        check_deferrable(&plan.rules, &ctx, |name| check_deferred(&plan.rules, name, &[], &ctx))?;
     }
     let count = changes.len() as u64;
     let mut old_versions = Vec::new();
     let mut new_versions = Vec::new();
-    for (id, old, new) in changes {
+    for (ids, old, new) in changes {
         old_versions.push(old);
         new_versions.push(new.clone());
         if !at_once {
-            replace_row(txn, &table, (id, txn.reserve_row_id()), new, state);
+            replace_row(txn, &table, ids, new, state);
         }
     }
     let ck = Checks { env, state };
@@ -1810,7 +1813,7 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
 fn store_update(
     rules: &RowRules,
     (id, old): (RowId, &Row),
-    new: &Row,
+    (new_id, new): (RowId, &Row),
     txn: &mut Txn,
     params: &[Value],
     env: &SessionEnv,
@@ -1823,9 +1826,9 @@ fn store_update(
         if !ctx.txn.lock_row(table.oid, &table.name, id, update_lock_mode(rules, old, new), LockWait::Block)? {
             return Err(modified_by_trigger("updated"));
         }
-        Inserter::new(rules, false).add(Some((id, old)), new, &ctx)?;
+        Inserter::new(rules, false).add(Some((id, old)), (new_id, new), &ctx)?;
     }
-    replace_row(txn, table, (id, txn.reserve_row_id()), new.clone(), state);
+    replace_row(txn, table, (id, new_id), new.clone(), state);
     Ok(())
 }
 

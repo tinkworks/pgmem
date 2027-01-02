@@ -12,7 +12,7 @@ use crate::plpgsql::TriggerCall;
 use crate::session::{Notice, QueryResult, SessionEnv};
 use pgmem_catalog::{Catalog, FuncReturn, FunctionDef, Oid, Relation, TableDef, TriggerDef, TriggerTiming};
 use pgmem_ir as ir;
-use pgmem_storage::Txn;
+use pgmem_storage::{RowId, Txn};
 use pgmem_types::{ErrorRef, SqlError, SqlResult, Type, Value, code};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -622,11 +622,35 @@ fn call_trigger(f: &FunctionDef, call: &TriggerCall, exec: &mut Exec) -> SqlResu
 pub enum Deferred {
     /// The check of a deferred constraint over the rows the transaction wrote to its table. By OID:
     /// the constraint may be renamed before the check.
-    Check { table: Oid, constraint: Oid },
+    Check { table: Oid, constraint: Oid, stored: Arc<Vec<Stored>> },
     /// The check of a deferred foreign key after a statement on the table it references.
     Referenced(Arc<ReferencedKeys>),
     /// A deferred constraint trigger, for one row.
     Trigger(Arc<DeferredEvent>),
+}
+
+/// A row version stored under an exclusion constraint that was deferred then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stored {
+    /// It met a conflict, so its check is due (`unique_key_recheck`).
+    Conflicting(RowId),
+    /// It replaced version `from` and got no index entries of its own (`heap_update`: HOT): it has the
+    /// place of that one in the index, and the check due for it.
+    InPlace { from: RowId, id: RowId },
+}
+
+/// Adds the check of `constraint` to `queue`, or `stored` to the one that is there: one check covers all
+/// the rows of its table.
+pub(crate) fn queue_check(queue: &mut Vec<Deferred>, table: Oid, constraint: Oid, stored: Arc<Vec<Stored>>) {
+    let queued = queue.iter_mut().find_map(|d| match d {
+        Deferred::Check { constraint: c, stored, .. } if *c == constraint => Some(stored),
+        _ => None,
+    });
+    match queued {
+        Some(_) if stored.is_empty() => {}
+        Some(before) => Arc::make_mut(before).extend_from_slice(&stored),
+        None => queue.push(Deferred::Check { table, constraint, stored }),
+    }
 }
 
 /// Keys that a statement took from the table a deferred foreign key references

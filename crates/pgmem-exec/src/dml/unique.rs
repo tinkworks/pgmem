@@ -175,11 +175,12 @@ impl<'a> Inserter<'a> {
     /// in the indexes checked at once and in the exclusion constraints, and computes the entries of
     /// the other indexes for their errors, all in the order of the indexes' creation. Rows not added
     /// yet still hold their old keys, so `SET pos = pos + 1` fails on the transient duplicate as in
-    /// Postgres.
-    pub fn add(&mut self, old: Option<(RowId, &Row)>, row: &Row, ctx: &EvalCtx) -> SqlResult<()> {
-        if let Some((id, _)) = old {
-            self.remove(id, ctx);
+    /// Postgres. The statement stores `row` as `id`.
+    pub fn add(&mut self, old: Option<(RowId, &Row)>, (id, row): (RowId, &Row), ctx: &EvalCtx) -> SqlResult<()> {
+        if let Some((replaced, _)) = old {
+            self.remove(replaced, ctx);
         }
+        let versions = (old, (id, row));
         let old = old.map(|(_, old)| old);
         let rules = self.rules;
         let placed = std::mem::take(&mut self.placed);
@@ -188,7 +189,7 @@ impl<'a> Inserter<'a> {
             match *index {
                 IndexRule::Unique(i) => self.add_key(i, &placed, old, row, ctx)?,
                 IndexRule::Computed(i) => compute_entry(&rules.computed[i], old, row, ctx)?,
-                IndexRule::Exclusion(i) => self.exclusions.add(i, excluded, old, row, &self.replaced, ctx)?,
+                IndexRule::Exclusion(i) => self.exclusions.add(i, excluded, versions, &self.replaced, ctx)?,
             }
         }
         Ok(())

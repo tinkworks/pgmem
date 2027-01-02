@@ -63,10 +63,11 @@ impl RowsByKey {
             let read = self.read.borrow();
             (read.state.as_ref().is_none_or(|s| s.version_of(table.oid) != state.version_of(table.oid)), read.from)
         };
-        // Before the rows are read. What functions wrote is not among them until it is settled, so it is
-        // still to come.
+        // Before the rows are read. An id above the transaction's last row may be reserved for a version that
+        // is not stored yet, such as the one being checked. What functions wrote is not among the rows until
+        // it is settled, so it is still to come.
         let next = match (txn.has_side(), again) {
-            (false, _) => txn.database().next_row_id(),
+            (false, _) => txn.last_inserted(table.oid).map_or(0, |last| last + 1),
             (true, true) => 0,
             (true, false) => from,
         };

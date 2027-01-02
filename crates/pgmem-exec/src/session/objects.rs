@@ -771,8 +771,8 @@ impl Session {
 
     fn run_checks(&self, txn: &mut Txn, checks: Vec<Deferred>, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
         for check in checks {
-            let (oid, constraint) = match check {
-                Deferred::Check { table, constraint } => (table, constraint),
+            let (oid, constraint, stored) = match check {
+                Deferred::Check { table, constraint, stored } => (table, constraint, stored),
                 Deferred::Referenced(gone) => {
                     crate::dml::check_referenced(&gone, txn)?;
                     continue;
@@ -784,7 +784,7 @@ impl Session {
             let Some(con) = def.constraints.iter().find(|c| c.oid == constraint) else { continue };
             if !matches!(con.kind, ConstraintKind::ForeignKey { .. }) {
                 let rules = Binder::new(&catalog, &[]).bind_row_rules(&def)?;
-                crate::dml::check_deferred(&rules, &con.name, &EvalCtx::new(txn, &[], env, state))?;
+                crate::dml::check_deferred(&rules, &con.name, &stored, &EvalCtx::new(txn, &[], env, state))?;
                 continue;
             }
             // The rows this transaction wrote lock their parents, waiting for a transaction
