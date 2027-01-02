@@ -199,7 +199,7 @@ jobs:
             *) echo "::warning title=nagz::exit $code: it couldn't check everything; this step's log says what" ;;
           esac
       - run: cargo shear
-      - uses: tinkworks/ci-verdict@3c6f32a70abcfc4a90c3b0daf202e3baa210d459 # v0.4.3
+      - uses: tinkworks/ci-verdict@3e4dd8fd63238231b60cc9783d2bfa1ca71d59ba # v0.5.1
       - run: ci-verdict workflows
       # ci-verdict.toml, and mek's copy of its paths. A pull request's log says whether it needs `rust`.
       - if: github.event_name == 'pull_request'
@@ -455,7 +455,7 @@ jobs:
       contents: read
       actions: read
     steps:
-      - uses: tinkworks/ci-verdict@3c6f32a70abcfc4a90c3b0daf202e3baa210d459 # v0.4.3
+      - uses: tinkworks/ci-verdict@3e4dd8fd63238231b60cc9783d2bfa1ca71d59ba # v0.5.1
       - run: ci-verdict gate
         env:
           NEEDS: ${{ toJSON(needs) }}
@@ -467,4 +467,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
       # On a red main: the merges since the last green run, and the command that reruns each failed test alone.
       - if: failure() && github.event_name == 'push'
-        uses: tinkworks/ci-verdict/red-main@3c6f32a70abcfc4a90c3b0daf202e3baa210d459 # v0.4.3
+        uses: tinkworks/ci-verdict/red-main@3e4dd8fd63238231b60cc9783d2bfa1ca71d59ba # v0.5.1
