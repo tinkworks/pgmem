@@ -67,3 +67,51 @@ SELECT commas('x,y'), commas(''''), commas('q'), commas('p')
 ----
 commas:text | commas:text | commas:text | commas:text
 match | match | match | else
+
+# next to a varchar the padding and the spaces don't count, as in =
+statement ok
+CREATE FUNCTION as_varchar(c char(3), v varchar) RETURNS text LANGUAGE plpgsql AS $$ DECLARE s char(3) := c; BEGIN CASE s WHEN v THEN RETURN 'match'; ELSE RETURN 'else'; END CASE; END $$
+
+query
+SELECT as_varchar('a', 'a'), as_varchar('a', 'a '), as_varchar('a', ' a')
+----
+as_varchar:text | as_varchar:text | as_varchar:text
+match | match | else
+
+query
+SELECT 'a'::char(3) IN ('a '::varchar), 'a'::char(3) NOT IN ('a '::varchar), 'a '::varchar IN ('a'::char(3)), 'a '::varchar NOT IN ('a'::char(3))
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+t | f | t | f
+
+query
+SELECT 'a'::char(3) = 'a '::varchar, 'a '::varchar <> 'a'::char(3), 'a'::char(3) < 'a '::varchar, 'a'::char(3) IS DISTINCT FROM 'a '::varchar, nullif('a '::varchar, 'a'::char(3)) IS NULL, 'a'::char(3) = 'a '::text
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+t | f | f | f | t | f
+
+# in a join, a subquery and a row
+statement ok
+CREATE TABLE padded_c (c char(3)); CREATE TABLE spaced_v (v varchar); INSERT INTO padded_c VALUES ('a'), ('b'); INSERT INTO spaced_v VALUES ('a '), ('c')
+
+query
+SELECT count(*) FROM padded_c JOIN spaced_v ON c = v
+----
+count:int8
+1
+
+query
+SELECT count(*) FILTER (WHERE c IN (SELECT v FROM spaced_v)), count(*) FILTER (WHERE (c, 1) IN (SELECT v, 1 FROM spaced_v)), count(*) FILTER (WHERE (c, 1) = ('a '::varchar, 1)), count(*) FILTER (WHERE c = ANY (ARRAY['a '::varchar])) FROM padded_c
+----
+count:int8 | count:int8 | count:int8 | count:int8
+1 | 1 | 1 | 1
+
+# a view shows the types compared
+statement ok
+CREATE VIEW compared AS SELECT c FROM padded_c, spaced_v WHERE c = v AND v IN ('a'::char(3)) AND c <> 'x'::varchar AND c < 'z'::text
+
+query
+SELECT pg_get_viewdef('compared')
+----
+pg_get_viewdef:text
+ SELECT padded_c.c\n   FROM padded_c,\n    spaced_v\n  WHERE ((padded_c.c = (spaced_v.v)::bpchar) AND ((spaced_v.v)::bpchar = 'a'::character(3)) AND (padded_c.c <> ('x'::character varying)::bpchar) AND ((padded_c.c)::text < 'z'::text));
