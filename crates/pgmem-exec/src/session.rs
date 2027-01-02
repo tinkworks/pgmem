@@ -1280,8 +1280,11 @@ impl Session {
         }
         for d in state.deferred.take() {
             // One check covers all the rows of its table; each event is its own.
-            if !matches!(d, Deferred::Check { .. }) || !self.pending.contains(&d) {
-                self.pending.push(d);
+            match d {
+                Deferred::Check { table, constraint, stored } => {
+                    crate::triggers::queue_check(&mut self.pending, table, constraint, stored);
+                }
+                event => self.pending.push(event),
             }
         }
         let pending = state.settings.take();

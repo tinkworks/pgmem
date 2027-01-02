@@ -282,3 +282,65 @@ fn a_deferred_check_survives_a_rename_of_its_constraint() {
         c.batch_execute(&format!("BEGIN; {write}; {rename}; {undo}; SET CONSTRAINTS y IMMEDIATE; ROLLBACK")).expect("no violation");
     }
 }
+
+/// The check of a deferred exclusion constraint refuses the first row version that met a conflict when it was
+/// stored, whichever was stored last (#940).
+#[test]
+fn a_deferred_exclusion_constraint_refuses_the_row_that_met_the_conflict() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE g (n int, r int4range, CONSTRAINT gx EXCLUDE USING gist (r WITH &&) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TABLE keyed (LIKE g); CREATE UNIQUE INDEX ON keyed (n);
+         ALTER TABLE keyed ADD CONSTRAINT kx EXCLUDE USING gist (r WITH &&) DEFERRABLE INITIALLY DEFERRED;
+         CREATE TABLE p (id int PRIMARY KEY); INSERT INTO p VALUES (1);
+         CREATE TABLE child (n int REFERENCES p ON DELETE SET NULL, r int4range,
+             CONSTRAINT cx EXCLUDE USING gist (r WITH &&) DEFERRABLE INITIALLY DEFERRED);
+         INSERT INTO g VALUES (1, '[1,5)'), (6, '[30,35)'), (7, '[40,45)');
+         INSERT INTO keyed VALUES (1, '[1,5)'); INSERT INTO child VALUES (1, '[1,5)')",
+    )
+    .expect("setup");
+    for (sql, new, old) in [
+        // The older row is updated afterwards, in another column or in the key.
+        ("INSERT INTO g VALUES (2, '[3,9)'); UPDATE g SET n = 10 WHERE n = 1", "[3,9)", "[1,5)"),
+        ("INSERT INTO g VALUES (2, '[11,15)'); INSERT INTO g VALUES (3, '[13,19)'); UPDATE g SET n = 20 WHERE n = 2", "[13,19)", "[11,15)"),
+        ("INSERT INTO g VALUES (2, '[3,9)'); UPDATE g SET r = '[4,6)' WHERE n = 1", "[3,9)", "[4,6)"),
+        ("INSERT INTO keyed VALUES (2, '[3,9)'); INSERT INTO keyed VALUES (1) ON CONFLICT (n) DO UPDATE SET n = 10", "[3,9)", "[1,5)"),
+        ("INSERT INTO g VALUES (2, '[3,9)'); MERGE INTO g USING p ON n = id WHEN MATCHED THEN UPDATE SET n = 10", "[3,9)", "[1,5)"),
+        ("INSERT INTO child VALUES (NULL, '[3,9)'); DELETE FROM p", "[3,9)", "[1,5)"),
+        // So is the newer one: it keeps its turn, unless it got new index entries.
+        ("INSERT INTO g VALUES (2, '[3,9)'), (3, '[4,10)'); UPDATE g SET n = 20 WHERE n = 2", "[3,9)", "[1,5)"),
+        ("INSERT INTO keyed VALUES (2, '[3,9)'), (3, '[4,10)'); UPDATE keyed SET n = 20 WHERE n = 2", "[4,10)", "[1,5)"),
+        // A row updated in place is still the first that the index has.
+        ("INSERT INTO g VALUES (2, '[3,9)'), (3, '[4,10)'); UPDATE g SET n = 10 WHERE n = 1", "[3,9)", "[1,5)"),
+        // The first row to meet a conflict is gone, or meets none any more.
+        (
+            "INSERT INTO g VALUES (2, '[3,9)'), (3, '[4,10)'); DELETE FROM g WHERE n = 2; INSERT INTO g VALUES (4, '[3,9)')",
+            "[4,10)",
+            "[1,5)",
+        ),
+        // Each row meets the other's old version.
+        ("UPDATE g SET r = CASE n WHEN 6 THEN '[41,46)'::int4range ELSE '[44,50)' END WHERE n > 5", "[41,46)", "[44,50)"),
+        // SET CONSTRAINTS IMMEDIATE has done the checks due before it, unless it is rolled back.
+        (
+            "INSERT INTO g VALUES (2, '[3,9)'); UPDATE g SET r = '[20,21)' WHERE n = 1; SET CONSTRAINTS gx IMMEDIATE;
+             SET CONSTRAINTS gx DEFERRED; INSERT INTO g VALUES (3, '[4,7)'); UPDATE g SET n = 20 WHERE n = 2",
+            "[4,7)",
+            "[3,9)",
+        ),
+        (
+            "INSERT INTO g VALUES (2, '[3,9)'); SAVEPOINT s; UPDATE g SET r = '[20,21)' WHERE n = 1; SET CONSTRAINTS gx IMMEDIATE;
+             ROLLBACK TO s; UPDATE g SET n = 10 WHERE n = 1",
+            "[3,9)",
+            "[1,5)",
+        ),
+    ] {
+        for check in ["COMMIT", "SET CONSTRAINTS ALL IMMEDIATE"] {
+            c.batch_execute(&format!("BEGIN; {sql}")).expect(sql);
+            let e = expect_code(c.batch_execute(check), "23P01");
+            let detail = format!("Key (r)=({new}) conflicts with existing key (r)=({old}).");
+            assert_eq!(e.as_db_error().and_then(|e| e.detail()), Some(detail.as_str()), "{sql}; {check}");
+            c.batch_execute("ROLLBACK").expect("rolled back");
+        }
+    }
+    c.batch_execute("BEGIN; INSERT INTO g VALUES (2, '[3,9)'); DELETE FROM g WHERE n = 1; COMMIT").expect("the conflict is gone");
+}

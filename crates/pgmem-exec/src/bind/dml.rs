@@ -54,6 +54,9 @@ pub struct RowRules {
     pub exclusions: Vec<ExclusionCheck>,
     /// All of these in the order of their indexes' creation, in which a row goes into them.
     pub indexes: Vec<IndexRule>,
+    /// The columns an UPDATE must change for the new version to get an entry in the indexes of `exclusions`
+    /// (see [`ComputedIndex::entered_by`]). Empty without any.
+    pub excluded_by: Arc<[usize]>,
 }
 
 /// An index that a row goes into, by its place in the list of [`RowRules`] that has it.
@@ -607,7 +610,12 @@ impl Binder<'_> {
                 indexes.push(IndexRule::Exclusion(i));
             }
         }
-        Ok(RowRules { table: Arc::clone(table), defaults, generated, checks, uniques, computed, exclusions, indexes })
+        let excluded_by = match indexed {
+            _ if exclusions.is_empty() => Arc::default(),
+            Some(found) => found.lasting,
+            None => self.indexed_columns(table, &row_ctx)?.lasting,
+        };
+        Ok(RowRules { table: Arc::clone(table), defaults, generated, checks, uniques, computed, exclusions, indexes, excluded_by })
     }
 
     /// The columns that the indexes of `table` use.
