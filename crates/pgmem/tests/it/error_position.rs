@@ -1231,6 +1231,61 @@ fn an_expression_as_a_set_value_or_a_key_column_is_a_syntax_error() {
     assert_eq!(simple(&mut c, "SET a.b =", "42601"), Some(10));
 }
 
+/// The word of `SET TIME ZONE` is no keyword, and its interval has the units of an offset; a refused string is
+/// named as it is written (#938).
+#[test]
+fn set_time_zone_refuses_keywords_and_other_interval_units() {
+    const UNITS: &str = "time zone interval must be HOUR or HOUR TO MINUTE";
+    let (_db, mut c) = setup();
+    for (sql, token) in [
+        ("SET TIME ZONE INTERVAL '1' ^DAY", None),
+        ("SET LOCAL TIME ZONE INTERVAL '1' ^MONTH", None),
+        ("SET TIME ZONE INTERVAL '1' ^YEAR TO MONTH", None),
+        ("SET TIME ZONE INTERVAL '1' ^DAY TO HOUR", None),
+        ("SET TIME ZONE INTERVAL '1' ^HOUR TO SECOND", None),
+        ("SET TIME ZONE INTERVAL '1' ^MINUTE TO SECOND(3)", None),
+        ("SET TIME ZONE INTERVAL 'é' ^second", None),
+        ("SET TIME ZONE INTERVAL '1' ^DAY x", None),
+        ("SET TIME ZONE INTERVAL '1' ^MONTH TO DAY", None),
+        ("SELECT 1; SET TIME ZONE INTERVAL '1' ^DAY", None),
+        ("ALTER ROLE postgres SET TIME ZONE INTERVAL '1' ^DAY", None),
+        ("SET TIME ZONE INTERVAL '1' ^TO HOUR", Some("TO")),
+        ("SET TIME ZONE INTERVAL '1' HOUR TO ^DAY", Some("DAY")),
+        ("SET TIME ZONE INTERVAL '1' DAY TO ^YEAR", Some("YEAR")),
+        ("SET TIME ZONE INTERVAL '1' HOUR TO^;", Some(";")),
+        ("SET TIME ZONE INTERVAL '1' HOUR ^HOUR", Some("HOUR")),
+        ("SET TIME ZONE INTERVAL '1' ^\"hour\"", Some("\"hour\"")),
+        ("SET TIME ZONE INTERVAL '1' SECOND(^-1)", Some("-")),
+        ("SET TIME ZONE INTERVAL(3) '1' ^HOUR", Some("HOUR")),
+        ("SET TIME ZONE INTERVAL(^1.5) '1'", Some("1.5")),
+        ("SET TIME ZONE ^left", Some("left")),
+        ("SET TIME ZONE ^on", Some("on")),
+        ("SET TIME ZONE ^TRUE", Some("TRUE")),
+        ("SET TIME ZONE ^off", Some("off")),
+        ("SET TIME ZONE ^int", Some("int")),
+        ("ALTER ROLE postgres SET TIME ZONE ^left", Some("left")),
+        ("SET TIME ZONE ^n'UTC'", Some("n")),
+        ("SET TIME ZONE ^b'101'", Some("b'101'")),
+        ("SET a.b = ^b'101'", Some("b'101'")),
+        ("SET a.b = ^B'101'", Some("B'101'")),
+        ("SET a.b = ^x'1f'", Some("x'1f'")),
+        ("SET a.b = N^'abc'", Some("'abc'")),
+        ("SET a.b = 'é',\n n^'a''b'", Some("'a''b'")),
+        ("SET a.b = 'x' ^N'abc'", Some("N")),
+        ("ALTER ROLE postgres SET a.b = N^'abc'", Some("'abc'")),
+    ] {
+        let sent = sql.replacen('^', "", 1);
+        let e = expect_code(c.batch_execute(&sent), "42601");
+        assert_eq!(original(&e), Some(mark_position(sql)), "{sql}");
+        let message = token.map_or_else(|| UNITS.to_owned(), |t| format!("syntax error at or near \"{t}\""));
+        assert_eq!(e.as_db_error().expect("db error").message(), message, "{sql}");
+    }
+    assert_eq!(simple(&mut c, "SET TIME ZONE INTERVAL '1' HOUR TO", "42601"), Some(35));
+    for word in ["left", "interval"] {
+        expect_code(c.batch_execute(&format!("SET TIME ZONE \"{word}\"")), "22023");
+    }
+}
+
 /// What PostgreSQL does take as a `SET` value, by its value (#902).
 #[test]
 fn set_takes_words_strings_and_numbers() {
@@ -1266,6 +1321,7 @@ fn set_takes_words_strings_and_numbers() {
         "LOCAL",
         "DEFAULT",
         "INTERVAL '1' HOUR",
+        "INTERVAL '90' MINUTE",
         "INTERVAL '+05:30' HOUR TO MINUTE",
         "INTERVAL(2) '5'",
     ] {

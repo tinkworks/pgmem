@@ -3,7 +3,7 @@
 //! into the query string the client sent.
 
 use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer};
+use sqlparser::tokenizer::{Location, Span, Token, TokenWithSpan, Tokenizer};
 use std::collections::HashMap;
 
 /// Where the tokens of the text sqlparser parsed sit in the query string as sent.
@@ -115,6 +115,17 @@ pub(crate) fn line_starts(sql: &str) -> Vec<u32> {
         }
     }
     starts
+}
+
+/// The text of `sql` at `span`, a token's.
+pub(crate) fn written(sql: &str, span: Span) -> Option<String> {
+    let lines = line_starts(sql);
+    let offset = |at: Location| {
+        let line = lines.get(usize::try_from(at.line).ok()?.checked_sub(1)?)?;
+        usize::try_from(*line).ok()?.checked_add(usize::try_from(at.column).ok()?.checked_sub(1)?)
+    };
+    let (start, end) = (offset(span.start)?, offset(span.end)?);
+    Some(sql.chars().skip(start).take(end.checked_sub(start)?).collect())
 }
 
 /// A significant (non-whitespace, non-EOF) token and where it starts, as a 0-based character
