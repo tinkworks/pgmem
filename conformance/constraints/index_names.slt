@@ -424,3 +424,123 @@ cin_r_x
 
 statement ok
 DROP TABLE cin_r, cin_q, cin_o
+
+# RENAME CONSTRAINT and ALTER INDEX ... RENAME see the constraint of a constraint trigger, and a
+# constraint with an index cannot have the name of a relation, which is found first (#942).
+statement ok
+CREATE FUNCTION cin_f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$
+
+statement ok
+CREATE TABLE cin_o (a int); CREATE SEQUENCE cin_sq; CREATE VIEW cin_vw AS SELECT 1 AS x; CREATE TYPE cin_ty AS (a int); CREATE TYPE cin_en AS ENUM ('a')
+
+statement ok
+CREATE TABLE cin_t (a int, n int CONSTRAINT cin_t_nn NOT NULL, u int CONSTRAINT cin_t_uq UNIQUE, CONSTRAINT cin_t_ck CHECK (a > 0), CONSTRAINT cin_t_pk PRIMARY KEY (n)); CREATE INDEX cin_t_plain ON cin_t (a)
+
+statement ok
+CREATE CONSTRAINT TRIGGER cin_ct AFTER INSERT ON cin_t FOR EACH ROW EXECUTE FUNCTION cin_f(); CREATE TRIGGER cin_tg AFTER INSERT ON cin_t FOR EACH ROW EXECUTE FUNCTION cin_f()
+
+statement error 42710 constraint "cin_ct" for relation "cin_t" already exists
+ALTER INDEX cin_t_uq RENAME TO cin_ct
+
+statement error 42710 constraint "cin_ct" for relation "cin_t" already exists
+ALTER TABLE cin_t RENAME CONSTRAINT cin_t_uq TO cin_ct
+
+statement error 42710 constraint "cin_ct" for relation "cin_t" already exists
+ALTER TABLE cin_t RENAME CONSTRAINT cin_t_ck TO cin_ct
+
+statement error 42710 constraint "cin_ct" for relation "cin_t" already exists
+ALTER TABLE cin_t RENAME CONSTRAINT cin_t_nn TO cin_ct
+
+statement error 42P07 relation "cin_o" already exists
+ALTER TABLE cin_t RENAME CONSTRAINT cin_t_uq TO cin_o
+
+statement error 42P07 relation "cin_sq" already exists
+ALTER TABLE cin_t RENAME CONSTRAINT cin_t_uq TO cin_sq
+
+statement error 42P07 relation "cin_vw" already exists
+ALTER TABLE cin_t RENAME CONSTRAINT cin_t_uq TO cin_vw
+
+statement error 42P07 relation "cin_ty" already exists
+ALTER TABLE cin_t RENAME CONSTRAINT cin_t_uq TO cin_ty
+
+statement error 42P07 relation "cin_t" already exists
+ALTER TABLE cin_t RENAME CONSTRAINT cin_t_uq TO cin_t
+
+statement error 42P07 relation "cin_t_plain" already exists
+ALTER TABLE cin_t RENAME CONSTRAINT cin_t_uq TO cin_t_plain
+
+statement error 42P07 relation "cin_t_pk" already exists
+ALTER TABLE cin_t RENAME CONSTRAINT cin_t_uq TO cin_t_pk
+
+statement error 42P07 relation "cin_t_uq" already exists
+ALTER TABLE cin_t RENAME CONSTRAINT cin_t_uq TO cin_t_uq
+
+statement error 42710 constraint "cin_t_ck" for relation "cin_t" already exists
+ALTER TABLE cin_t RENAME CONSTRAINT cin_t_uq TO cin_t_ck
+
+statement error 42P07 relation "cin_ty" already exists
+ALTER INDEX cin_t_uq RENAME TO cin_ty
+
+statement error 42704 constraint "nope" for table "cin_t" does not exist
+ALTER TABLE cin_t RENAME CONSTRAINT nope TO cin_o
+
+# A renamed trigger's constraint keeps its name.
+statement ok
+ALTER TRIGGER cin_ct ON cin_t RENAME TO cin_ct2
+
+statement error 42710 constraint "cin_ct" for relation "cin_t" already exists
+ALTER TABLE cin_t RENAME CONSTRAINT cin_t_uq TO cin_ct
+
+# A name that is free: a relation's for a constraint without an index, a type's without a relation, a plain trigger's.
+statement ok
+ALTER TABLE cin_t RENAME CONSTRAINT cin_t_ck TO cin_o
+
+statement ok
+ALTER TABLE cin_t RENAME CONSTRAINT cin_t_uq TO cin_en
+
+statement ok
+ALTER TABLE cin_t RENAME CONSTRAINT cin_en TO cin_ct2
+
+statement ok
+ALTER TABLE cin_t RENAME CONSTRAINT cin_ct2 TO cin_tg
+
+# An index without a constraint may have the trigger's name, which a constraint then cannot for both reasons.
+statement ok
+ALTER INDEX cin_t_plain RENAME TO cin_ct
+
+statement error 42P07 relation "cin_ct" already exists
+ALTER TABLE cin_t RENAME CONSTRAINT cin_tg TO cin_ct
+
+query
+SELECT conname, contype FROM pg_constraint WHERE conrelid = 'cin_t'::regclass ORDER BY 1
+----
+conname:name | contype:char
+cin_ct | t
+cin_o | c
+cin_t_nn | n
+cin_t_pk | p
+cin_tg | u
+
+query
+SELECT c.relname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = 'cin_t'::regclass ORDER BY 1
+----
+relname:name
+cin_ct
+cin_t_pk
+cin_tg
+
+# A partition has its own copy of the trigger's constraint.
+statement ok
+CREATE TABLE cin_p (a int CONSTRAINT cin_p_uq UNIQUE) PARTITION BY LIST (a); CREATE TABLE cin_p1 PARTITION OF cin_p FOR VALUES IN (1); CREATE CONSTRAINT TRIGGER cin_pct AFTER INSERT ON cin_p FOR EACH ROW EXECUTE FUNCTION cin_f()
+
+statement error 42710 constraint "cin_pct" for relation "cin_p" already exists
+ALTER TABLE cin_p RENAME CONSTRAINT cin_p_uq TO cin_pct
+
+statement error 42710 constraint "cin_pct" for relation "cin_p1" already exists
+ALTER TABLE cin_p1 RENAME CONSTRAINT cin_p1_a_key TO cin_pct
+
+statement error 42P07 relation "cin_p1" already exists
+ALTER TABLE cin_p RENAME CONSTRAINT cin_p_uq TO cin_p1
+
+statement ok
+DROP TABLE cin_p, cin_t, cin_o; DROP SEQUENCE cin_sq; DROP VIEW cin_vw; DROP TYPE cin_ty, cin_en; DROP FUNCTION cin_f
