@@ -202,7 +202,14 @@ fn aggregates_of_calls_that_folding_may_drop_are_not_shown() {
     }
     c.batch_execute(TABLES).expect("CREATE");
     c.batch_execute("CREATE FUNCTION one(float8) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1'").expect("CREATE");
-    for arg in ["CASE WHEN false THEN now() END", "coalesce(1, random())", "random() * NULL", "random() * nullif(1, 1)", "one(random())"] {
+    for arg in [
+        "CASE WHEN false THEN now() END",
+        "CASE random() WHEN NULL THEN 1 END",
+        "coalesce(1, random())",
+        "random() * NULL",
+        "random() * nullif(1, 1)",
+        "one(random())",
+    ] {
         assert_eq!(plan(&mut c, &format!("EXPLAIN (COSTS OFF) SELECT max({arg}) FROM pt")), "Result", "{arg}");
     }
 }
@@ -226,6 +233,10 @@ fn aggregates_of_constants_over_every_row() {
         ("SELECT max(-(random() * 10)::int) FROM pt WHERE id < 5", scan),
         ("SELECT bool_and(NOT random() > 2) FROM pt WHERE id < 5", scan),
         ("SELECT max(greatest(random(), 0.5)) FROM pt WHERE id < 5", scan),
+        ("SELECT max(coalesce(random(), 0)) FROM pt WHERE id < 5", scan),
+        ("SELECT max(coalesce(random() * 10, 0) + 1) FROM pt WHERE id < 5", scan),
+        ("SELECT max(CASE WHEN random() > 0.5 THEN 1 END) FROM pt WHERE id < 5", scan),
+        ("SELECT max(CASE random() WHEN 0.5 THEN 1 ELSE 2 END) FROM pt WHERE id < 5", scan),
         ("SELECT max(ROW(1, 2)) FROM pt WHERE id < 5", scan),
         ("SELECT max(100), max(v) FROM pt WHERE id > 100", empty),
         ("SELECT max(now()) FROM pt WHERE id > 100", empty),
