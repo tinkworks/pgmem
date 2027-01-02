@@ -120,6 +120,12 @@ jobs:
         with:
           path: ${{ steps.setup.outputs.deps-path }}
           key: ${{ steps.setup.outputs.deps-key }}
+      # The oldest Rust we promise (`rust-version`). repo-rules compares the version here with the promise. Last, so that main's
+      # saved toolchain is only the pinned one.
+      - if: ${{ !inputs.test }}
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo +1.100.1 check --locked --workspace --target-dir "$RUNNER_TEMP/oldest"
 
   # No compiling: dependencies, written rules, Cargo.lock, unused dependencies, workflows, shell, spelling.
   policy:
