@@ -1651,7 +1651,10 @@ impl Binder<'_> {
         let row = |t: &Type| matches!(t.base(), Type::Composite(_) | Type::Record | Type::Unknown);
         let common = match types.as_slice() {
             // One item is a plain comparison.
-            [probe, item] if matches!(probe.base(), Type::Reg(_)) || Type::Float4 == probe.base() || Type::Float4 == item.base() => {
+            [probe, item]
+                if matches!(probe.base(), Type::Reg(_))
+                    || [probe, item].iter().any(|t| matches!(t.base(), Type::Float4 | Type::Bpchar)) =>
+            {
                 funcs::comparison_type(probe, item).ok_or(())
             }
             // Rows of a table and of its parent are compared as they are.

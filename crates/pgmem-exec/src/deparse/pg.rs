@@ -80,6 +80,8 @@ fn comparison_args(l: &Type, r: &Type) -> (Type, Type) {
         (Type::Time, Type::TimeTz) | (Type::TimeTz, Type::Time) => same(Type::TimeTz),
         // name = text and text = name are cross-type operators.
         (Type::Name, Type::Text) | (Type::Text, Type::Name) => (l.clone(), r.clone()),
+        // No operator takes a varchar, so the one of bpchar fits better than that of text.
+        (Type::Bpchar, Type::Varchar) | (Type::Varchar, Type::Bpchar) => same(Type::Bpchar),
         _ if l.is_string() && r.is_string() => same(Type::Text),
         (Type::Array(a), Type::Array(b)) => {
             let (x, y) = comparison_args(a, b);

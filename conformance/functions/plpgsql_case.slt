@@ -1,0 +1,117 @@
+# A simple CASE statement compares its subject with the WHEN values by the = of their types (#967).
+
+statement ok
+CREATE FUNCTION padded(c char(3)) RETURNS text LANGUAGE plpgsql AS $$ DECLARE v char(3) := c; BEGIN CASE v WHEN 'b', 'c' THEN RETURN 'b or c'; WHEN 'a' THEN RETURN 'a'; END CASE; END $$
+
+query
+SELECT padded('a'), padded('b'), padded('c  ')
+----
+padded:text | padded:text | padded:text
+a | b or c | b or c
+
+# no WHEN matches
+statement error 20000 case not found
+SELECT padded('d')
+
+# the padding doesn't count next to a text either, whose own spaces do
+statement ok
+CREATE FUNCTION as_text(c char(3), t text) RETURNS text LANGUAGE plpgsql AS $$ DECLARE v char(3) := c; BEGIN CASE v WHEN t THEN RETURN 'match'; ELSE RETURN 'else'; END CASE; END $$
+
+query
+SELECT as_text('a', 'a'), as_text('a', 'a '), as_text('a', NULL), as_text(NULL, 'a')
+----
+as_text:text | as_text:text | as_text:text | as_text:text
+match | else | else | else
+
+# nor for IN with one item
+query
+SELECT 'a'::char(3) IN ('a'::text), 'a'::char(3) IN ('a '::text), 'a'::char(3) NOT IN ('a '::text), 'a '::text IN ('a'::char(3))
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+t | f | t | f
+
+# an untyped WHEN is read as the type of the subject
+statement ok
+CREATE FUNCTION typed(d date, i interval) RETURNS text LANGUAGE plpgsql AS $$ BEGIN CASE d WHEN '2024-1-1' THEN CASE i WHEN '24 hours' THEN RETURN 'both'; ELSE RETURN 'date'; END CASE; ELSE RETURN 'none'; END CASE; END $$
+
+query
+SELECT typed('2024-01-01', '1 day'), typed('2024-01-01', '2 days'), typed('2024-01-02', '1 day')
+----
+typed:text | typed:text | typed:text
+both | date | none
+
+# numbers of different types
+statement ok
+CREATE FUNCTION num(n int) RETURNS text LANGUAGE plpgsql AS $$ BEGIN CASE n WHEN 1.0 THEN RETURN 'one'; WHEN n THEN RETURN 'itself'; ELSE RETURN 'null'; END CASE; END $$
+
+query
+SELECT num(1), num(2), num(NULL)
+----
+num:text | num:text | num:text
+one | itself | null
+
+# a WHEN that is no value of the subject's type
+statement error 22P02 invalid input syntax for type integer: "x"
+DO $$ BEGIN CASE 1 WHEN 'x' THEN NULL; ELSE NULL; END CASE; END $$
+
+# a WHEN of a type without an operator
+statement error 42883 operator does not exist: integer = text
+DO $$ BEGIN CASE 1 WHEN 'x'::text THEN NULL; ELSE NULL; END CASE; END $$
+
+# commas in a list, in quotes and in brackets
+statement ok
+CREATE FUNCTION commas(t text) RETURNS text LANGUAGE plpgsql AS $$ BEGIN CASE t WHEN 'x,y', $q$'$q$, (ARRAY['p', 'q'])[2] THEN RETURN 'match'; ELSE RETURN 'else'; END CASE; END $$
+
+query
+SELECT commas('x,y'), commas(''''), commas('q'), commas('p')
+----
+commas:text | commas:text | commas:text | commas:text
+match | match | match | else
+
+# next to a varchar the padding and the spaces don't count, as in =
+statement ok
+CREATE FUNCTION as_varchar(c char(3), v varchar) RETURNS text LANGUAGE plpgsql AS $$ DECLARE s char(3) := c; BEGIN CASE s WHEN v THEN RETURN 'match'; ELSE RETURN 'else'; END CASE; END $$
+
+query
+SELECT as_varchar('a', 'a'), as_varchar('a', 'a '), as_varchar('a', ' a')
+----
+as_varchar:text | as_varchar:text | as_varchar:text
+match | match | else
+
+query
+SELECT 'a'::char(3) IN ('a '::varchar), 'a'::char(3) NOT IN ('a '::varchar), 'a '::varchar IN ('a'::char(3)), 'a '::varchar NOT IN ('a'::char(3))
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+t | f | t | f
+
+query
+SELECT 'a'::char(3) = 'a '::varchar, 'a '::varchar <> 'a'::char(3), 'a'::char(3) < 'a '::varchar, 'a'::char(3) IS DISTINCT FROM 'a '::varchar, nullif('a '::varchar, 'a'::char(3)) IS NULL, 'a'::char(3) = 'a '::text
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+t | f | f | f | t | f
+
+# in a join, a subquery and a row
+statement ok
+CREATE TABLE padded_c (c char(3)); CREATE TABLE spaced_v (v varchar); INSERT INTO padded_c VALUES ('a'), ('b'); INSERT INTO spaced_v VALUES ('a '), ('c')
+
+query
+SELECT count(*) FROM padded_c JOIN spaced_v ON c = v
+----
+count:int8
+1
+
+query
+SELECT count(*) FILTER (WHERE c IN (SELECT v FROM spaced_v)), count(*) FILTER (WHERE (c, 1) IN (SELECT v, 1 FROM spaced_v)), count(*) FILTER (WHERE (c, 1) = ('a '::varchar, 1)), count(*) FILTER (WHERE c = ANY (ARRAY['a '::varchar])) FROM padded_c
+----
+count:int8 | count:int8 | count:int8 | count:int8
+1 | 1 | 1 | 1
+
+# a view shows the types compared
+statement ok
+CREATE VIEW compared AS SELECT c FROM padded_c, spaced_v WHERE c = v AND v IN ('a'::char(3)) AND c <> 'x'::varchar AND c < 'z'::text
+
+query
+SELECT pg_get_viewdef('compared')
+----
+pg_get_viewdef:text
+ SELECT padded_c.c\n   FROM padded_c,\n    spaced_v\n  WHERE ((padded_c.c = (spaced_v.v)::bpchar) AND ((spaced_v.v)::bpchar = 'a'::character(3)) AND (padded_c.c <> ('x'::character varying)::bpchar) AND ((padded_c.c)::text < 'z'::text));
