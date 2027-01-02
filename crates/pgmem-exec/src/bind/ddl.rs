@@ -1811,9 +1811,11 @@ pub fn bind_alter_table(
             if !def.constraint_name_is_used(old) {
                 return Err(SqlError::new(code::UNDEFINED_OBJECT, format!("constraint \"{old}\" for table \"{tname}\" does not exist")));
             }
-            if def.constraint_name_is_used(new) {
-                return Err(SqlError::new(code::DUPLICATE_OBJECT, format!("constraint \"{new}\" for relation \"{tname}\" already exists")));
+            // The constraint's index gets the name first: a relation with it is found before a constraint.
+            if def.index_constraint(old).is_some() {
+                b.catalog.ensure_relation_name_free(&def.schema, new)?;
             }
+            b.catalog.ensure_constraint_name_free(&def, new)?;
             if let Some(c) = def.constraints.iter_mut().find(|c| &c.name == old) {
                 c.name.clone_from(new);
                 if c.is_index_backed()
