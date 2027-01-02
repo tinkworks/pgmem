@@ -348,9 +348,7 @@ pub(crate) fn rename_view(
         }),
         None => Err(SqlError::undefined_table(&name.to_string())),
         Some(Relation::View(v)) if !materialized => {
-            if txn.catalog().relation(&v.schema, new_name).is_some() {
-                return Err(SqlError::new(code::DUPLICATE_TABLE, format!("relation \"{new_name}\" already exists")));
-            }
+            txn.catalog().ensure_relation_name_free(&v.schema, new_name)?;
             txn.catalog().ensure_type_name_free(&v.schema, new_name)?;
             let mut def = (*v).clone();
             def.name = new_name.to_owned();
@@ -361,9 +359,7 @@ pub(crate) fn rename_view(
             Ok(tag(what))
         }
         Some(Relation::Table(t)) if materialized && t.matview.is_some() => {
-            if txn.catalog().relation(&t.schema, new_name).is_some() {
-                return Err(SqlError::new(code::DUPLICATE_TABLE, format!("relation \"{new_name}\" already exists")));
-            }
+            txn.catalog().ensure_relation_name_free(&t.schema, new_name)?;
             txn.catalog().ensure_type_name_free(&t.schema, new_name)?;
             let old = t.qualified();
             let mut def = (*t).clone();

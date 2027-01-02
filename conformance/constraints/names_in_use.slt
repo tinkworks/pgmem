@@ -1,0 +1,279 @@
+# The names ADD CONSTRAINT, CREATE INDEX and RENAME find in use (#971): that of a constraint trigger's constraint, and that of a composite type, which has a pg_class entry.
+statement ok
+CREATE FUNCTION niu_f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$; CREATE TABLE niu_o (a int PRIMARY KEY)
+
+statement ok
+CREATE TABLE niu_t (a int, b int, r int4range, n int CONSTRAINT niu_nn NOT NULL); CREATE UNIQUE INDEX niu_ui ON niu_t (a); CREATE CONSTRAINT TRIGGER niu_ct AFTER INSERT ON niu_t FOR EACH ROW EXECUTE FUNCTION niu_f()
+
+# ADD CONSTRAINT with the name of a constraint trigger's constraint.
+statement error 42710 constraint "niu_ct" for relation "niu_t" already exists
+ALTER TABLE niu_t ADD CONSTRAINT niu_ct CHECK (a > 0)
+
+statement error 42710 constraint "niu_ct" for relation "niu_t" already exists
+ALTER TABLE niu_t ADD CONSTRAINT niu_ct CHECK (a > 0) NOT VALID
+
+statement error 42710 constraint "niu_ct" for relation "niu_t" already exists
+ALTER TABLE niu_t ADD CONSTRAINT niu_ct FOREIGN KEY (a) REFERENCES niu_o
+
+statement error 42710 constraint "niu_ct" for relation "niu_t" already exists
+ALTER TABLE niu_t ADD CONSTRAINT niu_ct UNIQUE (a)
+
+statement error 42710 constraint "niu_ct" for relation "niu_t" already exists
+ALTER TABLE niu_t ADD CONSTRAINT niu_ct PRIMARY KEY (a)
+
+statement error 42710 constraint "niu_ct" for relation "niu_t" already exists
+ALTER TABLE niu_t ADD CONSTRAINT niu_ct EXCLUDE USING btree (a WITH =)
+
+statement error 42710 constraint "niu_ct" for relation "niu_t" already exists
+ALTER TABLE niu_t ADD CONSTRAINT niu_ct EXCLUDE USING gist (r WITH &&)
+
+statement error 42710 constraint "niu_ct" for relation "niu_t" already exists
+ALTER TABLE niu_t ADD CONSTRAINT niu_ct NOT NULL b
+
+statement error 55000 cannot create not-null constraint "niu_ct" on column "n" of table "niu_t"
+ALTER TABLE niu_t ADD CONSTRAINT niu_ct NOT NULL n
+
+statement error 23505 duplicate key value violates unique constraint "pg_constraint_conrelid_contypid_conname_index"
+ALTER TABLE niu_t ADD CONSTRAINT niu_ct UNIQUE USING INDEX niu_ui
+
+statement error 23505 duplicate key value violates unique constraint "pg_constraint_conrelid_contypid_conname_index"
+ALTER TABLE niu_t ADD CONSTRAINT niu_nn UNIQUE USING INDEX niu_ui
+
+statement error 42710 constraint "niu_ct" for relation "niu_t" already exists
+ALTER TABLE niu_t ADD COLUMN c int CONSTRAINT niu_ct CHECK (c > 0)
+
+statement error 42710 constraint "niu_ct" for relation "niu_t" already exists
+ALTER TABLE niu_t ADD COLUMN c int CONSTRAINT niu_ct NOT NULL
+
+statement error 42710 constraint "niu_ct" for relation "niu_t" already exists
+ALTER TABLE niu_t ADD COLUMN c int CONSTRAINT niu_ct UNIQUE
+
+statement error 42710 constraint "niu_ct" for relation "niu_t" already exists
+ALTER TABLE niu_t ADD COLUMN c int CONSTRAINT niu_ct REFERENCES niu_o
+
+query
+SELECT conname, contype FROM pg_constraint WHERE conrelid = 'niu_t'::regclass ORDER BY 1, 2
+----
+conname:name | contype:char
+niu_ct | t
+niu_nn | n
+
+# An index may have the name, and is then found before the constraint.
+statement ok
+CREATE INDEX niu_ct ON niu_t (b)
+
+statement error 42P07 relation "niu_ct" already exists
+ALTER TABLE niu_t ADD CONSTRAINT niu_ct UNIQUE (b)
+
+statement ok
+DROP INDEX niu_ct
+
+# RENAME CONSTRAINT finds it, and leaves the trigger's name.
+statement error 42710 constraint "niu_nn" for relation "niu_t" already exists
+ALTER TABLE niu_t RENAME CONSTRAINT niu_ct TO niu_nn
+
+statement error 42710 constraint "niu_ct" for relation "niu_t" already exists
+ALTER TABLE niu_t RENAME CONSTRAINT niu_ct TO niu_ct
+
+statement ok
+ALTER TABLE niu_t RENAME CONSTRAINT niu_ct TO niu_o
+
+statement error 42704 constraint "niu_ct" for table "niu_t" does not exist
+ALTER TABLE niu_t RENAME CONSTRAINT niu_ct TO niu_x
+
+statement error 42704 constraint "niu_ct" does not exist
+SET CONSTRAINTS niu_ct IMMEDIATE
+
+statement ok
+SET CONSTRAINTS niu_o IMMEDIATE
+
+statement error 42710 constraint "niu_o" for relation "niu_t" already exists
+ALTER TABLE niu_t ADD CONSTRAINT niu_o CHECK (a > 0)
+
+statement ok
+ALTER TABLE niu_t ADD CONSTRAINT niu_ct CHECK (a > 0)
+
+query
+SELECT g.tgname, c.conname, c.contype FROM pg_constraint c LEFT JOIN pg_trigger g ON g.tgconstraint = c.oid WHERE c.conrelid = 'niu_t'::regclass ORDER BY 2
+----
+tgname:name | conname:name | contype:char
+NULL | niu_ct | c
+NULL | niu_nn | n
+niu_ct | niu_o | t
+
+statement ok
+DROP TRIGGER niu_ct ON niu_t
+
+query
+SELECT conname, contype FROM pg_constraint WHERE conrelid = 'niu_t'::regclass ORDER BY 1, 2
+----
+conname:name | contype:char
+niu_ct | c
+niu_nn | n
+
+# A constraint without a name avoids those of constraint triggers.
+statement ok
+CREATE CONSTRAINT TRIGGER niu_t_b_check AFTER INSERT ON niu_t FOR EACH ROW EXECUTE FUNCTION niu_f(); CREATE CONSTRAINT TRIGGER niu_t_b_key AFTER INSERT ON niu_t FOR EACH ROW EXECUTE FUNCTION niu_f(); CREATE CONSTRAINT TRIGGER niu_t_b_fkey AFTER INSERT ON niu_t FOR EACH ROW EXECUTE FUNCTION niu_f(); CREATE CONSTRAINT TRIGGER niu_t_b_not_null AFTER INSERT ON niu_t FOR EACH ROW EXECUTE FUNCTION niu_f()
+
+statement ok
+ALTER TABLE niu_t ADD CHECK (b > 0), ADD UNIQUE (b), ADD FOREIGN KEY (b) REFERENCES niu_o, ADD NOT NULL b
+
+query
+SELECT conname, contype FROM pg_constraint WHERE conrelid = 'niu_t'::regclass ORDER BY 1, 2
+----
+conname:name | contype:char
+niu_ct | c
+niu_nn | n
+niu_t_b_check | t
+niu_t_b_check1 | c
+niu_t_b_fkey | t
+niu_t_b_fkey1 | f
+niu_t_b_key | t
+niu_t_b_key1 | u
+niu_t_b_not_null | t
+niu_t_b_not_null1 | n
+
+# The error names the child table whose trigger has the name.
+statement ok
+CREATE TABLE niu_ip (a int); CREATE TABLE niu_ic () INHERITS (niu_ip); CREATE CONSTRAINT TRIGGER niu_ict AFTER INSERT ON niu_ic FOR EACH ROW EXECUTE FUNCTION niu_f()
+
+statement error 42710 constraint "niu_ict" for relation "niu_ic" already exists
+ALTER TABLE niu_ip ADD CONSTRAINT niu_ict CHECK (a > 0)
+
+statement error 42710 constraint "niu_ict" for relation "niu_ic" already exists
+ALTER TABLE niu_ip ADD CONSTRAINT niu_ict NOT NULL a
+
+# Partitions have their own constraint, which a rename on the parent leaves. A new one is named like the trigger.
+statement ok
+CREATE TABLE niu_p (a int, b int) PARTITION BY LIST (a); CREATE TABLE niu_p1 PARTITION OF niu_p FOR VALUES IN (1); CREATE CONSTRAINT TRIGGER niu_pct AFTER INSERT ON niu_p FOR EACH ROW EXECUTE FUNCTION niu_f()
+
+statement error 42710 constraint "niu_pct" for relation "niu_p" already exists
+ALTER TABLE niu_p ADD CONSTRAINT niu_pct CHECK (a > 0)
+
+statement error 42710 constraint "niu_pct" for relation "niu_p1" already exists
+ALTER TABLE niu_p1 ADD CONSTRAINT niu_pct CHECK (a > 0)
+
+statement ok
+ALTER TABLE niu_p RENAME CONSTRAINT niu_pct TO niu_pct2
+
+statement error 42710 constraint "niu_pct" for relation "niu_p1" already exists
+ALTER TABLE niu_p ADD CONSTRAINT niu_pct CHECK (a > 0)
+
+statement ok
+CREATE TABLE niu_p2 PARTITION OF niu_p FOR VALUES IN (2)
+
+query
+SELECT conrelid::regclass::text, conname, contype FROM pg_constraint WHERE conrelid IN ('niu_p'::regclass, 'niu_p1'::regclass, 'niu_p2'::regclass) ORDER BY 1, 2
+----
+conrelid:text | conname:name | contype:char
+niu_p | niu_pct2 | t
+niu_p1 | niu_pct | t
+niu_p2 | niu_pct | t
+
+statement ok
+ALTER TABLE niu_p1 RENAME CONSTRAINT niu_pct TO niu_pct1
+
+statement ok
+ALTER TABLE niu_p2 RENAME CONSTRAINT niu_pct TO niu_pct1
+
+statement ok
+ALTER TABLE niu_p ADD CONSTRAINT niu_pct CHECK (a > 0)
+
+statement ok
+DROP TABLE niu_p, niu_ip, niu_ic, niu_t, niu_o; DROP FUNCTION niu_f
+
+# A composite type's name is a relation's. Those of other types are not.
+statement ok
+CREATE TYPE niu_ty AS (a int); CREATE TYPE niu_en AS ENUM ('a'); CREATE SEQUENCE niu_s; CREATE VIEW niu_v AS SELECT 1 AS a; CREATE MATERIALIZED VIEW niu_mv AS SELECT 1 AS a; CREATE TABLE niu_k (a int, b int); CREATE UNIQUE INDEX niu_k_ui ON niu_k (a)
+
+statement error 42P07 relation "niu_ty" already exists
+CREATE INDEX niu_ty ON niu_k (a)
+
+statement ok
+CREATE INDEX IF NOT EXISTS niu_ty ON niu_k (a)
+
+statement error 42P07 relation "niu_ty" already exists
+CREATE INDEX CONCURRENTLY niu_ty ON niu_k (a)
+
+statement error 42P07 relation "niu_ty" already exists
+ALTER TABLE niu_k ADD CONSTRAINT niu_ty UNIQUE (a)
+
+statement error 42P07 relation "niu_ty" already exists
+ALTER TABLE niu_k ADD CONSTRAINT niu_ty PRIMARY KEY (a)
+
+statement error 42P07 relation "niu_ty" already exists
+ALTER TABLE niu_k ADD CONSTRAINT niu_ty EXCLUDE USING btree (a WITH =)
+
+statement error 42P07 relation "niu_ty" already exists
+ALTER TABLE niu_k ADD CONSTRAINT niu_ty UNIQUE USING INDEX niu_k_ui
+
+statement error 42P07 relation "niu_v" already exists
+ALTER TABLE niu_k ADD CONSTRAINT niu_v UNIQUE USING INDEX niu_k_ui
+
+statement error 42P07 relation "niu_ty" already exists
+ALTER TABLE niu_k ADD COLUMN c int CONSTRAINT niu_ty UNIQUE
+
+statement error 42P07 relation "niu_ty" already exists
+ALTER SEQUENCE niu_s RENAME TO niu_ty
+
+statement error 42P07 relation "niu_ty" already exists
+ALTER TABLE niu_s RENAME TO niu_ty
+
+statement error 42P07 relation "niu_ty" already exists
+ALTER TABLE niu_k RENAME TO niu_ty
+
+statement error 42P07 relation "niu_ty" already exists
+ALTER VIEW niu_v RENAME TO niu_ty
+
+statement error 42P07 relation "niu_ty" already exists
+ALTER MATERIALIZED VIEW niu_mv RENAME TO niu_ty
+
+statement error 42P07 relation "niu_ty" already exists
+ALTER INDEX niu_k_ui RENAME TO niu_ty
+
+statement error 42710 type "niu_en" already exists
+ALTER TABLE niu_k RENAME TO niu_en
+
+statement error 42710 type "niu_en" already exists
+ALTER VIEW niu_v RENAME TO niu_en
+
+statement ok
+ALTER TABLE niu_k ADD CONSTRAINT niu_ty CHECK (a > 0)
+
+statement ok
+ALTER SEQUENCE niu_s RENAME TO niu_en
+
+query
+SELECT c.relname, c.relkind FROM pg_class c WHERE c.relname LIKE 'niu\_%' ORDER BY 1
+----
+relname:name | relkind:char
+niu_en | S
+niu_k | r
+niu_k_ui | i
+niu_mv | m
+niu_ty | c
+niu_v | v
+
+# An index or a sequence without a name avoids it.
+statement ok
+CREATE TYPE niu_k_b_idx AS (a int); CREATE TYPE niu_k_b_key AS (a int); CREATE TYPE niu_k_pkey AS (a int); CREATE TYPE niu_q_id_seq AS (a int)
+
+statement ok
+CREATE INDEX ON niu_k (b); ALTER TABLE niu_k ADD UNIQUE (b); ALTER TABLE niu_k ADD PRIMARY KEY (a); CREATE TABLE niu_q (id serial)
+
+query
+SELECT c.relname, c.relkind FROM pg_class c WHERE c.relname ~ '^niu_[kq]_' ORDER BY 1
+----
+relname:name | relkind:char
+niu_k_b_idx | c
+niu_k_b_idx1 | i
+niu_k_b_key | c
+niu_k_b_key1 | i
+niu_k_pkey | c
+niu_k_pkey1 | i
+niu_k_ui | i
+niu_q_id_seq | c
+niu_q_id_seq1 | S
+
+statement ok
+DROP TABLE niu_q, niu_k; DROP MATERIALIZED VIEW niu_mv; DROP VIEW niu_v; DROP SEQUENCE niu_en; DROP TYPE niu_ty, niu_en, niu_k_b_idx, niu_k_b_key, niu_k_pkey, niu_q_id_seq

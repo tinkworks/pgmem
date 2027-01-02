@@ -62,9 +62,7 @@ pub(crate) fn alter_sequence(
 
 /// `ALTER {SEQUENCE | TABLE} seq RENAME TO new`. What draws from it holds its OID.
 pub(crate) fn rename_sequence(txn: &mut Txn, seq: &SequenceDef, new: &str) -> SqlResult<()> {
-    if txn.catalog().relation(&seq.schema, new).is_some() {
-        return Err(SqlError::new(code::DUPLICATE_TABLE, format!("relation \"{new}\" already exists")));
-    }
+    txn.catalog().ensure_relation_name_free(&seq.schema, new)?;
     let def = SequenceDef { name: new.to_owned(), ..seq.clone() };
     txn.catalog_mut().replace_sequence(&QualName::new(&seq.schema, &seq.name), def);
     Ok(())
