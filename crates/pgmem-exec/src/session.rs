@@ -1932,8 +1932,7 @@ impl Session {
 }
 
 /// The value `TimeZone` takes from `SET TIME ZONE ...`: an IANA name (canonical spelling), a
-/// POSIX-style spec, a number of hours east, an `INTERVAL '...' HOUR TO MINUTE`, or LOCAL /
-/// DEFAULT.
+/// POSIX-style spec, a number of hours east, an `INTERVAL '...'`, or LOCAL / DEFAULT.
 fn timezone_setting(value: &str) -> SqlResult<String> {
     use pgmem_types::zone::Zone;
     let invalid = || SqlError::new(code::INVALID_PARAMETER_VALUE, format!("invalid value for parameter \"TimeZone\": \"{value}\""));
@@ -1941,16 +1940,19 @@ fn timezone_setting(value: &str) -> SqlResult<String> {
     if v.eq_ignore_ascii_case("local") || v.eq_ignore_ascii_case("default") {
         return Ok("UTC".to_owned());
     }
-    if v.len() > 9 && v[..9].eq_ignore_ascii_case("interval ") {
-        let literal = v[9..].split('\'').nth(1).ok_or_else(invalid)?;
-        let iv = pgmem_types::datetime::parse_interval(literal).map_err(|_| invalid())?;
-        if iv.months != 0 || iv.days != 0 {
-            return Err(SqlError::new(
-                code::INVALID_PARAMETER_VALUE,
-                String::from("invalid interval value for time zone: day not allowed"),
-            ));
+    if let Some((_, rest)) = v.split_at_checked(8).filter(|(word, _)| word.eq_ignore_ascii_case("interval")) {
+        // The parser has applied the unit: nothing follows the string.
+        let literal = rest.trim_start().strip_prefix('\'').and_then(|r| r.split_once('\'')).filter(|(_, after)| after.is_empty());
+        let iv = pgmem_types::datetime::parse_interval(literal.ok_or_else(invalid)?.0)?;
+        if iv.months != 0 {
+            return Err(invalid().with_detail("Cannot specify months in time zone interval."));
         }
-        let secs = i32::try_from(iv.micros / 1_000_000).map_err(|_| invalid())?;
+        if iv.days != 0 {
+            return Err(invalid().with_detail("Cannot specify days in time zone interval."));
+        }
+        // PostgreSQL's zones are less than a week from UTC.
+        let secs = i32::try_from(iv.micros / 1_000_000).ok().filter(|s| s.abs() < 7 * 24 * 3600);
+        let secs = secs.ok_or_else(|| invalid().with_detail("UTC timezone offset is out of range."))?;
         return Ok(Zone::fixed(secs).name);
     }
     if let Ok(hours) = v.parse::<f64>() {
