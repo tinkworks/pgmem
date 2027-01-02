@@ -120,6 +120,13 @@ fn projection_expr(items: &[SelectItem], i: usize) -> SqlResult<Expr> {
     }
 }
 
+/// Whether `e` has no type of its own, so that the column of the query it is in gives it one: `text` in the first
+/// term, in the other what the column is there. Any other expression keeps its type in the rows of the path, also
+/// one that differs from the column's.
+fn is_untyped(e: &Expr) -> bool {
+    matches!(e, Expr::Literal(Literal::String(_) | Literal::Null))
+}
+
 fn output_names(columns: &[String], items: &[SelectItem]) -> Vec<String> {
     if !columns.is_empty() {
         return columns.to_vec();
@@ -158,8 +165,17 @@ pub(crate) fn apply(cte: &mut Cte) -> SqlResult<()> {
                 .iter()
                 .position(|n| n == c)
                 .ok_or_else(|| SqlError::new(code::UNDEFINED_COLUMN, format!("{kind} column \"{c}\" not in WITH query column list")))?;
-            lv.push(projection_expr(&l.projection, i)?);
-            rv.push(projection_expr(&r.projection, i)?);
+            lv.push(match projection_expr(&l.projection, i)? {
+                e if is_untyped(&e) => Expr::Cast { expr: Box::new(e), ty: TypeName::simple("text") },
+                e => e,
+            });
+            rv.push(match projection_expr(&r.projection, i)? {
+                e if is_untyped(&e) => {
+                    let always = (Expr::Literal(Literal::Bool(true)), e);
+                    Expr::Case { operand: None, whens: vec![always], else_result: Some(Box::new(column(&q, c))) }
+                }
+                e => e,
+            });
         }
         Ok((Expr::Row(lv), Expr::Row(rv)))
     };
