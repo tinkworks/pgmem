@@ -824,6 +824,17 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
         Ok(assignment_cast(v, &from, &Type::Bool, -1, None)?.is_true())
     }
 
+    /// Whether the subject of a simple CASE equals one of the values of `WHEN a, b`, by the `=` of their
+    /// types: the subject is a variable of its type for the length of the comparison, as in Postgres.
+    fn case_matches(&mut self, subject: &Value, ty: &Type, whens: &str) -> SqlResult<bool> {
+        let name = format!("__Case__Variable_{}__", self.vars.len());
+        let condition = format!("\"{name}\" IN ({whens})");
+        self.vars.push(Var::scalar(&name, ty.clone(), subject.clone()));
+        let hit = self.eval_bool(&condition);
+        self.vars.pop();
+        hit
+    }
+
     /// The `what` of an integer FOR loop, converted as an assignment to an `integer` is.
     fn eval_bound(&mut self, expr: &str, what: &str) -> SqlResult<i64> {
         let (v, from) = self.eval_typed(expr)?;
@@ -1239,18 +1250,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
                 let subject = subject.as_ref().map(|e| self.eval_typed(e)).transpose()?;
                 for (e, body) in whens {
                     let hit = match &subject {
-                        Some((v, _)) => {
-                            // `WHEN a, b`: any of the listed values.
-                            let mut hit = false;
-                            for part in split_top_level(e) {
-                                let w = self.eval(&part)?;
-                                if !w.is_null() && !v.is_null() && pgmem_types::compare_values(v, &w)?.is_eq() {
-                                    hit = true;
-                                    break;
-                                }
-                            }
-                            hit
-                        }
+                        Some((v, ty)) => self.case_matches(v, ty, e)?,
                         None => self.eval_bool(e)?,
                     };
                     if hit {
@@ -1791,29 +1791,6 @@ fn null_not_allowed(name: &str) -> SqlError {
 
 fn ir_name(s: &str) -> pgmem_ir::ObjectName {
     pgmem_ir::ObjectName(s.split('.').map(|p| p.trim_matches('"').to_owned()).collect())
-}
-
-/// `WHEN a, b, c` of a simple CASE: the comma-separated expressions.
-fn split_top_level(e: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut depth = 0i32;
-    let mut cur = String::new();
-    let mut quote = false;
-    for c in e.chars() {
-        match c {
-            '\'' => quote = !quote,
-            '(' if !quote => depth += 1,
-            ')' if !quote => depth -= 1,
-            ',' if !quote && depth == 0 => {
-                out.push(std::mem::take(&mut cur));
-                continue;
-            }
-            _ => {}
-        }
-        cur.push(c);
-    }
-    out.push(cur);
-    out
 }
 
 #[cfg(test)]
