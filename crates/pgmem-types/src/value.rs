@@ -263,6 +263,36 @@ impl Value {
     }
 }
 
+impl Value {
+    /// Whether both are stored alike (`datum_image_eq`): floats by their bits, so `-0` is not `0`, and a
+    /// NaN is itself.
+    pub fn same_image(&self, other: &Value) -> bool {
+        let all = |a: &[Value], b: &[Value]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.same_image(b));
+        let bound = |a: &Option<Value>, b: &Option<Value>| match (a, b) {
+            (Some(a), Some(b)) => a.same_image(b),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        let range = |a: &crate::range::Range, b: &crate::range::Range| {
+            (a.ty, a.empty, a.lower_inc, a.upper_inc) == (b.ty, b.empty, b.lower_inc, b.upper_inc)
+                && bound(&a.lower, &b.lower)
+                && bound(&a.upper, &b.upper)
+        };
+        match (self, other) {
+            (Value::Float4(a), Value::Float4(b)) => a.to_bits() == b.to_bits(),
+            (Value::Float8(a), Value::Float8(b)) => a.to_bits() == b.to_bits(),
+            (Value::Array(a), Value::Array(b)) => all(a, b),
+            (Value::BoundedArray(at, a), Value::BoundedArray(bt, b)) => at == bt && all(a, b),
+            (Value::ArrayElement(a), Value::ArrayElement(b)) => a.same_image(b),
+            (Value::Record(at, a), Value::Record(bt, b)) => at == bt && all(a, b),
+            (Value::Range(a), Value::Range(b)) => range(a, b),
+            (Value::Multirange(at, a), Value::Multirange(bt, b)) => {
+                at == bt && a.len() == b.len() && a.iter().zip(b).all(|(a, b)| range(a, b))
+            }
+            _ => self == other,
+        }
+    }
+}
+
 /// The key of each value of `row`, without the trailing spaces of those at the positions `padded`,
 /// whose type is one that [`crate::Type::is_padded`].
 pub fn row_key(row: &[Value], padded: &[usize]) -> Vec<GroupKey> {
@@ -567,6 +597,30 @@ mod tests {
     fn group_keys_unify_integer_widths() {
         assert_eq!(Value::Int4(7).group_key(), Value::Int8(7).group_key());
         assert_eq!(Value::Float8(0.0).group_key(), Value::Float8(-0.0).group_key());
+    }
+
+    #[test]
+    fn images_tell_floats_apart_by_their_bits() {
+        let range = |lower: f64| {
+            let (lower, upper) = (Some(Value::Float8(lower)), None);
+            crate::range::Range { empty: false, lower, upper, lower_inc: true, upper_inc: false, ty: 1 }
+        };
+        let holders: [fn(Value) -> Value; 5] = [
+            |v| v,
+            |v| Value::Array(vec![Value::Null, v]),
+            |v| Value::BoundedArray(vec![0], vec![v]),
+            |v| Value::Array(vec![Value::Array(vec![v]).into_element()]),
+            |v| Value::Record(2249, vec![v]),
+        ];
+        for hold in holders {
+            let (zero, minus, nan) = (hold(Value::Float8(0.0)), hold(Value::Float8(-0.0)), hold(Value::Float8(f64::NAN)));
+            assert!(zero.same_image(&zero) && minus.same_image(&minus) && nan.same_image(&nan));
+            assert!(!zero.same_image(&minus), "{zero:?}");
+        }
+        assert!(!Value::Float4(0.0).same_image(&Value::Float4(-0.0)));
+        assert!(!Value::Range(Box::new(range(0.0))).same_image(&Value::Range(Box::new(range(-0.0)))));
+        assert!(!Value::Multirange(2, vec![range(0.0)]).same_image(&Value::Multirange(2, vec![range(-0.0)])));
+        assert!(!Value::Int4(1).same_image(&Value::Int8(1)));
     }
 
     #[test]

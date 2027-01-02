@@ -24,6 +24,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- `UPDATE` of a referenced `real` or `double precision` key from `0` to `-0` runs the foreign key's action (#927), as in PostgreSQL, which compares the stored values: `ON UPDATE CASCADE` passes `-0` on, `SET NULL` sets NULL and `RESTRICT` fails with `23001`. Nothing happened. An `UPDATE` or `DELETE` of many parent rows no longer reads the whole referencing table for each of them where a `text` column references a `char(n)`, or where the action changes the key of a unique index on an expression.
 - Casting a `char(n)[]` to an array of another string type (`text[]`, `varchar[]`, `name[]`, `citext[]`) drops the padding of the elements (#933), as in PostgreSQL and as the cast of a single `char(n)` does: `'{a}'::char(3)[]::text[]` is `{a}`. It was `{"a  "}`, also where the conversion is implicit, as in an `INSERT` into a `text[]` column or the argument of a function.
 - Foreign keys between `bpchar[]` columns ignore the trailing spaces of the elements (#914), as in PostgreSQL: a row with `'{a}'` may reference `'{"a  "}'`. It was refused with `23503`, and the referenced row could be deleted. A deferred foreign key on `bpchar` or `bpchar[]` no longer fails at `COMMIT` when the referenced key was replaced by one that differs only in those spaces.
 - `ALTER INDEX ... RENAME` of the index of a constraint fails with `42710` when another constraint of the table has the name (#908), as in PostgreSQL. It was accepted, and the table had two constraints of that name.

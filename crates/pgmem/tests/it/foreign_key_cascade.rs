@@ -179,3 +179,81 @@ fn actions_find_rows_whose_key_has_another_type() {
     .expect("DELETE");
     assert_eq!(rows_of_t(&mut c), ["(1,,,,,,)", "(2,\"b  \",b,2024-01-02,\"y   \",2,2)"]);
 }
+
+/// `-0` equals `0` but is another value, so the actions run (#927).
+#[test]
+fn a_key_that_becomes_minus_zero_runs_the_actions() {
+    let setup_with = |action: &str| {
+        let (db, mut c) = setup();
+        let sql = format!(
+            "CREATE TABLE p (id float8 PRIMARY KEY); INSERT INTO p VALUES (0);
+             CREATE TABLE t (n int, a float8 REFERENCES p ON UPDATE {action}); INSERT INTO t VALUES (1, 0);"
+        );
+        c.batch_execute(&sql).expect("setup");
+        (db, c)
+    };
+    let update = "UPDATE p SET id = '-0'::float8";
+    for (action, expected) in [("CASCADE", "(1,-0)"), ("SET NULL", "(1,)"), ("NO ACTION", "(1,0)")] {
+        let (_db, mut c) = setup_with(action);
+        c.batch_execute("UPDATE p SET id = 0").expect("the same key");
+        assert_eq!(rows_of_t(&mut c), ["(1,0)"], "{action}");
+        c.batch_execute(update).expect(action);
+        assert_eq!(rows_of_t(&mut c), [expected], "{action}");
+    }
+    let (_db, mut c) = setup_with("RESTRICT");
+    c.batch_execute("UPDATE p SET id = 0").expect("the same key");
+    expect_code(c.batch_execute(update), "23001");
+}
+
+/// A `text` that references a `char(n)` is found by comparing the rows, also those that an earlier parent
+/// row's action or a trigger wrote (#927).
+#[test]
+fn actions_find_rows_that_the_statement_wrote_by_a_key_of_another_type() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE p (id char(3) PRIMARY KEY); INSERT INTO p VALUES ('c'), ('b'), ('a');
+         CREATE TABLE t (n int, a text REFERENCES p ON UPDATE CASCADE);
+         INSERT INTO t VALUES (1, 'a'), (2, 'b '), (3, 'c'), (4, NULL);
+         UPDATE p SET id = chr(ascii(id) + 1);",
+    )
+    .expect("UPDATE");
+    assert_eq!(rows_of_t(&mut c), ["(1,b)", "(2,c)", "(3,d)", "(4,)"]);
+
+    // The row a trigger adds for a parent row whose turn is still to come, and one it takes away.
+    c.batch_execute(
+        "CREATE TABLE q (id char(3) PRIMARY KEY); INSERT INTO q VALUES ('a'), ('b'), ('c');
+         CREATE TABLE u (n int, a text REFERENCES q ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED);
+         INSERT INTO u VALUES (1, 'a'), (2, 'c');
+         CREATE TABLE log (i serial, n int);
+         CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+           INSERT INTO log (n) VALUES (OLD.n);
+           IF OLD.n = 1 THEN UPDATE u SET a = NULL WHERE n = 2; UPDATE u SET a = 'c ', n = 3 WHERE n = 2; END IF;
+           RETURN OLD; END $$;
+         CREATE TRIGGER br BEFORE DELETE ON u FOR EACH ROW EXECUTE FUNCTION f();
+         DELETE FROM q;",
+    )
+    .expect("DELETE");
+    let log: Vec<i32> = c.query("SELECT n FROM log ORDER BY i", &[]).expect("log").iter().map(|r| r.get(0)).collect();
+    assert_eq!(log, [1, 3]);
+}
+
+/// The key of a unique expression index is checked against the rows as the earlier parent rows' actions
+/// left them (#927).
+#[test]
+fn actions_check_a_unique_expression_index_against_the_rows_written_before() {
+    let on_update = |ids: &str| {
+        let (db, mut c) = two_keys(ids, "a int REFERENCES p ON UPDATE CASCADE", "(1, 1), (2, 2), (3, 3)");
+        c.batch_execute("CREATE UNIQUE INDEX ON t ((a * 10))").expect("index");
+        (db, c)
+    };
+    let (_db, mut c) = on_update("3, 2, 1");
+    c.batch_execute("UPDATE p SET id = id + 1").expect("each key is free by then");
+    assert_eq!(rows_of_t(&mut c), ["(1,2)", "(2,3)", "(3,4)"]);
+
+    // Two parent rows whose rows get one key, by way of a default.
+    let (_db, mut c) = two_keys("1, 2, 3", "a int DEFAULT 3 REFERENCES p ON DELETE SET DEFAULT", "(1, 1), (2, 2)");
+    c.batch_execute("CREATE UNIQUE INDEX ON t ((a * 10))").expect("index");
+    expect_code(c.batch_execute("DELETE FROM p WHERE id < 3"), "23505");
+    c.batch_execute("DELETE FROM p WHERE id = 1").expect("one row");
+    assert_eq!(rows_of_t(&mut c), ["(1,3)", "(2,2)"]);
+}

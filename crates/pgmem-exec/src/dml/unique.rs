@@ -17,6 +17,7 @@
 //! and skips or updates it, at the stricter levels it fails with 40001.
 
 use super::exclusion::Exclusions;
+use super::kept_keys::{KeptKeys, KeyOf, RowsByKey};
 use super::{Checks, Written, deferrable, pad, unique_key, unique_violation};
 use crate::bind::dml::{ComputedIndex, ExclusionCheck, IndexRule, RowRules, UniqueCheck};
 use crate::eval::{EvalCtx, eval, eval_pred};
@@ -25,26 +26,25 @@ use pgmem_catalog::TableDef;
 use pgmem_storage::locks::{Claimed, KeyId};
 use pgmem_storage::{Claim, Isolation, RowId};
 use pgmem_types::{GroupKey, SqlError, SqlResult, Value, code};
-use std::cell::{OnceCell, RefCell};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
-
-/// Places in [`Stored::rows`] by key.
-type ByKey = HashMap<Vec<GroupKey>, Vec<usize>>;
 
 /// The rows a table held when the statement started, found by unique key: through the storage
 /// hash indexes, so one row costs O(1) in the size of the table (#218), or for an expression
-/// index through a map built on first use.
+/// index through a map read on first use.
 pub(super) struct Stored<'a> {
     pub table: &'a TableDef,
-    /// Every row (padded), read when an expression index needs them.
-    rows: OnceCell<Vec<(RowId, Row)>>,
-    by_expr: RefCell<HashMap<String, ByKey>>,
+    /// The rows by the keys of the expression indexes, which other [`Stored`]s of the statement may share.
+    kept: Rc<KeptKeys>,
+    /// The maps of `kept` that were brought up to date for this one.
+    read: RefCell<HashMap<String, Rc<RowsByKey>>>,
 }
 
 impl<'a> Stored<'a> {
-    fn new(table: &'a TableDef) -> Stored<'a> {
-        Stored { table, rows: OnceCell::new(), by_expr: RefCell::default() }
+    fn new(table: &'a TableDef, kept: Rc<KeptKeys>) -> Stored<'a> {
+        Stored { table, kept, read: RefCell::default() }
     }
 
     /// The rows whose key in `u` is `k`, in heap order; `row` is a row with that key.
@@ -52,23 +52,17 @@ impl<'a> Stored<'a> {
         if u.exprs.is_empty() {
             return holding(u, k, ctx.txn.lookup_latest(self.table, &u.columns, &key_values(u, row)), self.table, ctx);
         }
-        let rows = self.rows.get_or_init(|| {
-            let mut rows = ctx.txn.scan_latest(self.table.oid);
-            rows.iter_mut().for_each(|(_, r)| pad(r, self.table));
-            rows
-        });
-        if !self.by_expr.borrow().contains_key(&u.name) {
-            let mut map = ByKey::new();
-            for (i, (_, r)) in rows.iter().enumerate() {
-                if let Some(k) = unique_key(u, r, ctx)? {
-                    map.entry(k).or_default().push(i);
-                }
+        let read = self.read.borrow().get(&u.name).cloned();
+        let by_key = match read {
+            Some(by_key) => by_key,
+            None => {
+                let by_key = self.kept.of(KeyOf::Index(self.table.oid, u.name.clone()));
+                by_key.refresh(self.table, ctx.txn, |r| unique_key(u, r, ctx))?;
+                self.read.borrow_mut().insert(u.name.clone(), Rc::clone(&by_key));
+                by_key
             }
-            self.by_expr.borrow_mut().insert(u.name.clone(), map);
-        }
-        let maps = self.by_expr.borrow();
-        let found = maps.get(&u.name).and_then(|m| m.get(k));
-        Ok(found.into_iter().flatten().filter_map(|i| rows.get(*i).cloned()).collect())
+        };
+        Ok(by_key.rows(self.table, ctx.txn, k))
     }
 
     /// Whether a stored row not among `replaced` holds the key and stays.
@@ -153,7 +147,12 @@ pub(super) struct Inserter<'a> {
 
 impl<'a> Inserter<'a> {
     pub fn new(rules: &'a RowRules, on_conflict: bool) -> Inserter<'a> {
-        let stored = Stored::new(&rules.table);
+        Inserter::sharing(rules, on_conflict, Rc::default())
+    }
+
+    /// [`Inserter::new`] for one of several that a statement makes for the table: they share `kept`.
+    pub fn sharing(rules: &'a RowRules, on_conflict: bool, kept: Rc<KeptKeys>) -> Inserter<'a> {
+        let stored = Stored::new(&rules.table, kept);
         Inserter {
             rules,
             stored,

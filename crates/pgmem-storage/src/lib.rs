@@ -1602,14 +1602,17 @@ impl Txn {
 
     /// Fetches one visible row.
     pub fn get(&self, table: Oid, id: RowId) -> Option<Row> {
-        let changes = self.read_changes().get(&table);
-        if let Some(r) = changes.and_then(|c| c.inserted.get(&id)) {
-            return Some(r.clone());
-        }
-        if changes.is_some_and(|c| c.truncated || c.deleted.contains(&id)) {
-            return None;
-        }
-        self.base.tables.get(&table).and_then(|d| d.rows.get(&id).cloned())
+        get_with(&self.base, self.read_changes(), table, id)
+    }
+
+    /// The row version `id` if [`Txn::scan_latest`] has it.
+    pub fn get_latest(&self, table: Oid, id: RowId) -> Option<Row> {
+        get_with(&self.base, &self.changes, table, id)
+    }
+
+    /// The row version `id` if [`Txn::scan_current`] has it.
+    pub fn get_current(&self, table: Oid, id: RowId) -> Option<Row> {
+        get_with(&self.db.current(), &self.changes, table, id)
     }
 
     /// The id of a row that [`Txn::insert_as`] or [`Txn::update_as`] stores later, for a statement
@@ -2363,6 +2366,11 @@ impl Txn {
         self.db.current().tables.get(&table).map_or(0, |d| d.version)
     }
 
+    /// [`Txn::committed_version`] of the committed rows this transaction's snapshot shows.
+    pub fn latest_version(&self, table: Oid) -> u64 {
+        self.base.tables.get(&table).map_or(0, |d| d.version)
+    }
+
     /// The rows of `table` in the latest committed state with this transaction's changes,
     /// whatever its isolation level.
     pub fn scan_current(&self, table: Oid) -> Vec<(RowId, Row)> {
@@ -2421,6 +2429,11 @@ impl Txn {
     /// The rows of `table` this transaction wrote.
     pub fn inserted(&self, table: Oid) -> Vec<(RowId, Row)> {
         self.changes.get(&table).map(|c| c.inserted.iter().map(|(id, r)| (*id, r.clone())).collect()).unwrap_or_default()
+    }
+
+    /// [`Txn::inserted`], only the rows whose id is at least `from`.
+    pub fn inserted_from(&self, table: Oid, from: RowId) -> Vec<(RowId, Row)> {
+        self.changes.get(&table).map(|c| c.inserted.range(from..).map(|(id, r)| (*id, r.clone())).collect()).unwrap_or_default()
     }
 
     /// The latest committed catalog, which this transaction's snapshot may not show yet.
@@ -2872,6 +2885,17 @@ fn scan_with(base: &DbState, changes: &HashMap<Oid, TableChanges>, table: Oid) -
         }
     }
     out
+}
+
+fn get_with(base: &DbState, changes: &HashMap<Oid, TableChanges>, table: Oid, id: RowId) -> Option<Row> {
+    let changes = changes.get(&table);
+    if let Some(r) = changes.and_then(|c| c.inserted.get(&id)) {
+        return Some(r.clone());
+    }
+    if changes.is_some_and(|c| c.truncated || c.deleted.contains(&id)) {
+        return None;
+    }
+    base.tables.get(&table).and_then(|d| d.rows.get(&id).cloned())
 }
 
 fn lookup_with(base: &DbState, changes: &HashMap<Oid, TableChanges>, def: &TableDef, cols: &[usize], key: &[Value]) -> Vec<(RowId, Row)> {
