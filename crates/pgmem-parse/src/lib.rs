@@ -242,7 +242,7 @@ fn parse_text(sent: &str, sql: &str, collect: bool) -> SqlResult<Vec<(Statement,
         Err(err) => {
             // Fall back to per-statement prefix recognition for the utility statements
             // sqlparser doesn't model; only when every piece is recognized do we accept it.
-            let refused = err.to_string().contains(set_value::EXPECTED);
+            let refused = set_value::refused(&err.to_string());
             let fallback: Option<Vec<Statement>> =
                 (!refused).then(|| split_statements(sql).and_then(|pieces| pieces.into_iter().map(fallback_statement).collect())).flatten();
             match fallback {
@@ -1777,6 +1777,9 @@ fn cte_name_before(tokens: &[sqlparser::tokenizer::Token], sig: &[usize], k: usi
     }
 }
 
+/// PostgreSQL 18's keyword list (word, catcode, barelabel, catdesc, baredesc), recorded from the server.
+pub const KEYWORDS: &str = include_str!("pg_keywords.tsv");
+
 /// PostgreSQL keywords that cannot be a `STORAGE` / `COMPRESSION` column option value
 /// (`ColId` excludes reserved and type_func_name keywords; `DEFAULT` is the one special
 /// reserved word the grammar accepts).
@@ -2706,6 +2709,9 @@ fn map_parser_error(err: &ParserError, sql: &str, positions: &Positions, failed_
         };
     }
     if let Some(e) = grammar_error(sql, error_location(&text), positions) {
+        return e;
+    }
+    if let Some(e) = set_value::error(&text, sql, positions) {
         return e;
     }
     let found = text.split("found: ").nth(1).map(|rest| rest.split(" at Line:").next().unwrap_or(rest).trim().to_owned());
