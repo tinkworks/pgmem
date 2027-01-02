@@ -2,7 +2,7 @@
 
 use crate::bind::ddl::{AlterOutcome, CreateTablePlan, Validation};
 use crate::bind::{self, Binder, Clause, Ctx, Level, Scope};
-use crate::cast::cast_value_ctx;
+use crate::cast::assign_value;
 use crate::catalog_views::Dependent;
 use crate::eval::{EvalCtx, StatementState, eval, eval_pred};
 use crate::fk_compare::KeyTypes;
@@ -945,23 +945,24 @@ fn apply_validation(
                 stored_anew(txn, old);
             }
             let not_null = column.not_null && column.not_null_validated;
-            let (using_expr, default_expr, generated_expr) = {
+            let (using_expr, source_type, default_expr, generated_expr) = {
                 let level = Level::new(bind::dml::physical_scope(old, &old.name));
                 let ctx = Ctx::new(&level).with_clause(if column.generated.is_some() { Clause::Check } else { Clause::Other });
                 let u = using.as_ref().map(|u| b.bind_expr(u, &ctx)).transpose()?;
                 // A user's cast to the new type is part of the expression.
-                let u = match u {
+                let (u, source_type) = match u {
                     Some((e, from)) if crate::usercast::converts(&catalog, &from, &column.ty, crate::cast::CoercionContext::Assignment) => {
-                        Some(bind::coerce_assignment(&b, e, &from, &column.ty, column.typmod, &column.name)?)
+                        (Some(bind::coerce_assignment(&b, e, &from, &column.ty, column.typmod, &column.name)?), column.ty.clone())
                     }
-                    u => u.map(|(e, _)| e),
+                    Some((e, from)) => (Some(e), from),
+                    None => (None, old.columns.get(slot).map_or(Type::Unknown, |c| c.ty.clone())),
                 };
                 let rules_def = Arc::new(def.clone());
                 let mut cat2 = snapshot.clone();
                 cat2.replace_table(&def.qualified(), def.clone());
                 let b2 = Binder::new(&cat2, &[]);
                 let rules = b2.bind_row_rules(&rules_def)?;
-                (u, rules.defaults[slot].clone(), rules.generated[slot].clone())
+                (u, source_type, rules.defaults[slot].clone(), rules.generated[slot].clone())
             };
             // PostgreSQL reads a stored `integer` as an `oid`; here that is another value, so the rows are replaced.
             let other_values =
@@ -1026,7 +1027,7 @@ fn apply_validation(
                             Some(e) => eval(e, row, &ctx)?,
                             None => row[slot].clone(),
                         };
-                        cast_value_ctx(src, &column.ty, column.typmod, false).map_err(|e| {
+                        assign_value(src, &source_type, &column.ty, column.typmod).map_err(|e| {
                             if e.code == code::CANNOT_COERCE {
                                 SqlError::datatype_mismatch(format!(
                                     "column \"{}\" cannot be cast automatically to type {}",

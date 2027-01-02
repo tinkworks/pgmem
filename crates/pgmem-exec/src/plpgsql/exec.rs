@@ -1708,7 +1708,7 @@ fn assignment_cast(value: Value, from: &Type, ty: &Type, typmod: i32, expr: Opti
     if explicit_only(&value, ty) {
         return through_text(&value);
     }
-    match crate::cast::cast_value_ctx(value.clone(), ty, typmod, false) {
+    match crate::cast::assign_value(value.clone(), from, ty, typmod) {
         Err(e) if e.code == code::CANNOT_COERCE => through_text(&value),
         converted => converted,
     }
