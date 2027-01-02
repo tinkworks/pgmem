@@ -649,7 +649,7 @@ impl<'a> Analyzer<'a> {
                 constants.extend(crate::reg::stored_oid(value));
             }
             ir::Expr::Literal(ir::Literal::String(s)) => constants.extend(crate::reg::stored_oid(s)),
-            ir::Expr::Collate { collation, .. } => collations.push(collation.clone()),
+            ir::Expr::Collate { collation, .. } => collations.push(collation.name.clone()),
             _ => {}
         });
         // `(t).c` of a FROM item is `t.c`, unless a cast converts the row: then it is the field of the type.

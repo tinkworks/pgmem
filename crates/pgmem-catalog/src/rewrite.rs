@@ -45,7 +45,7 @@ impl Catalog {
     /// Collations named by `COLLATE`.
     pub fn rewrite_collation_refs(&mut self, renamed: &[Renamed]) {
         self.rewrite_names(&mut |leaf| {
-            if let Leaf::Collation(name) = leaf
+            if let Leaf::Collation(name, _) = leaf
                 && let Some((_, new)) = renamed.iter().find(|(old, _)| name.schema() == Some(&old.schema) && name.base() == old.name)
             {
                 *name = ObjectName(vec![new.schema.clone(), new.name.clone()]);
@@ -58,7 +58,9 @@ impl Catalog {
     pub fn rewrite_schema_refs(&mut self, old: &str, new: &str) {
         self.rewrite_names(&mut |leaf| match leaf {
             Leaf::Type(ty) if ty.schema.as_deref() == Some(old) => ty.schema = Some(new.to_owned()),
-            Leaf::Collation(name) | Leaf::Relation(name) | Leaf::Target(name) | Leaf::Function(name, ..) if name.schema() == Some(old) => {
+            Leaf::Collation(name, _) | Leaf::Relation(name) | Leaf::Target(name) | Leaf::Function(name, ..)
+                if name.schema() == Some(old) =>
+            {
                 new.clone_into(&mut name.0[0]);
             }
             _ => {}

@@ -2432,6 +2432,9 @@ fn a_bound_of_another_type_among_equal_values() {
     c.batch_execute(
         r#"CREATE TABLE r (a int, b date) PARTITION BY RANGE (a, b);
            CREATE TABLE other (a int, b date);
+           CREATE COLLATION mine FROM "C";
+           CREATE TABLE collated (a text COLLATE mine, n int, b date) PARTITION BY RANGE (a, n, b);
+           CREATE TABLE plain (a text COLLATE mine, n int, b date);
            CREATE TABLE cases (k int) PARTITION BY RANGE ((CASE WHEN k > 0 THEN 1 END));
            CREATE TABLE nested (k int) PARTITION BY LIST ((CASE WHEN k > 0 THEN CASE k WHEN 1 THEN 2 END ELSE 3 END));"#,
     )
@@ -2460,6 +2463,15 @@ fn a_bound_of_another_type_among_equal_values() {
         fails(&format!("CREATE TABLE x PARTITION OF r FOR VALUES {bound}"), "date", "b");
         fails(&format!("CREATE TABLE x PARTITION OF r (a DEFAULT 1) FOR VALUES {bound}"), "date", "b");
         fails(&format!("ALTER TABLE r ATTACH PARTITION other FOR VALUES {bound}"), "date", "b");
+    }
+    // A user collation in another value of the bound.
+    for bound in [
+        "FROM ('a' COLLATE mine, 1, ^1) TO ('b', 1, '2030-01-01')",
+        "FROM ('a', 1, '2020-01-01') TO ('b' COLLATE mine, 1, ^1)",
+        "FROM ('a' COLLATE public.mine, 1, ^1) TO ('b' COLLATE mine, 1, '2030-01-01')",
+    ] {
+        fails(&format!("CREATE TABLE x PARTITION OF collated FOR VALUES {bound}"), "date", "b");
+        fails(&format!("ALTER TABLE collated ATTACH PARTITION plain FOR VALUES {bound}"), "date", "b");
     }
     let case = "CASE WHEN (k > 0) THEN 1 ELSE NULL::integer END";
     fails("CREATE TABLE x PARTITION OF cases FOR VALUES FROM (^true) TO (1)", "integer", case);

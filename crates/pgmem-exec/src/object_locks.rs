@@ -442,7 +442,7 @@ impl Uses {
                     self.ty(catalog, &ty);
                 }
             }
-            ir::Leaf::Collation(name) => self.oids(crate::collation::find(catalog, name).ok().flatten()),
+            ir::Leaf::Collation(name, _) => self.oids(crate::collation::find(catalog, name).ok().flatten()),
             ir::Leaf::String(s) => match crate::reg::stored_oid(s) {
                 Some(oid) => self.oids(locked(catalog, oid)),
                 None => self.relations.extend(s.parse().ok().filter(|oid| catalog.relation_by_oid(*oid).is_some())),

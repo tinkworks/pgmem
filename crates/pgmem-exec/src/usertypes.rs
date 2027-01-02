@@ -239,7 +239,7 @@ pub(crate) fn canonicalize_type_names(stmt: &mut pgmem_ir::Statement, catalog: &
 fn canonicalize_leaf(leaf: pgmem_ir::Leaf, catalog: &Catalog) {
     match leaf {
         pgmem_ir::Leaf::Type(ty) => canonicalize_type_name(ty, catalog),
-        pgmem_ir::Leaf::Collation(name) => crate::collation::canonicalize_name(name, catalog),
+        pgmem_ir::Leaf::Collation(name, added) => crate::collation::canonicalize_name(name, added, catalog),
         pgmem_ir::Leaf::Operator(op) => crate::bind::operator::canonicalize_operator(catalog, op),
         _ => {}
     }
