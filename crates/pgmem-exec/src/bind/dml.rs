@@ -10,6 +10,7 @@ use crate::system_domains::domain_def;
 use pgmem_catalog::{Catalog, ColumnDef, ConstraintKind, Identity, IndexDef, TableDef};
 use pgmem_ir as ir;
 use pgmem_types::{ErrorRef, SqlError, SqlResult, Type, code};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -979,7 +980,10 @@ fn arbiters_for(
 /// `ins` with each `(expr).*` in its `VALUES` written out as the fields of that value, if there is any.
 pub(crate) fn expand_insert(b: &Binder, ins: &ir::Insert, ctx: &Ctx) -> SqlResult<Option<ir::Insert>> {
     let ir::InsertSource::Values(rows) = &ins.source else { return Ok(None) };
-    let Some(rows) = b.expand_rows(rows, ctx)? else { return Ok(None) };
+    if !rows.iter().flatten().any(|e| super::expr::field_star(e).is_some()) {
+        return Ok(None);
+    }
+    let rows = b.expand_rows(rows, ctx)?.into_iter().map(|r| r.into_iter().map(Cow::into_owned).collect()).collect();
     Ok(Some(ir::Insert { source: ir::InsertSource::Values(rows), ..ins.clone() }))
 }
 
@@ -1007,9 +1011,10 @@ pub fn bind_insert(b: &Binder, ins: &ir::Insert, outer: &Ctx) -> SqlResult<Inser
 /// [`bind_insert`] into the partition `leaf` alone, for an INSERT into a view of its partitioned table that
 /// has the rows ready: they, and the list of their columns, are the partition's.
 pub(crate) fn bind_insert_on(b: &Binder, ins: &ir::Insert, outer: &Ctx, leaf: Option<&TableDef>) -> SqlResult<InsertPlan> {
-    if let Some(ins) = expand_insert(b, ins, outer)? {
-        return bind_insert_on(b, &ins, outer, leaf);
-    }
+    let rows = match &ins.source {
+        ir::InsertSource::Values(rows) => b.expand_rows(rows, outer)?,
+        ir::InsertSource::Query(_) | ir::InsertSource::DefaultValues => Vec::new(),
+    };
     crate::transition::check_target(&ins.table)?;
     if let Some(mut vt) = view_target(b, &ins.table, "insert")? {
         vt.write_to(leaf);
@@ -1020,10 +1025,10 @@ pub(crate) fn bind_insert_on(b: &Binder, ins: &ir::Insert, outer: &Ctx, leaf: Op
         base.columns = match &ins.source {
             _ if leaf.is_some() => ins.columns.clone(),
             _ if !ins.columns.is_empty() => vt.insert_columns(b, &ins.columns)?,
-            ir::InsertSource::Values(rows) => {
+            ir::InsertSource::Values(_) => {
                 let width = rows.first().map_or(0, Vec::len);
                 let shown = vt.u.columns.len();
-                let at = |e: SqlError| if width > shown { super::at_value(e, rows, 0, shown) } else { e };
+                let at = |e: SqlError| if width > shown { super::at_value(e, &rows, 0, shown) } else { e };
                 vt.leading_columns(b, width).map_err(at)?
             }
             // A query's width is known once it is bound; DEFAULT VALUES names no column.
@@ -1047,7 +1052,7 @@ pub(crate) fn bind_insert_on(b: &Binder, ins: &ir::Insert, outer: &Ctx, leaf: Op
                 vt.assign_to_base(b, assignments)?;
             }
         }
-        let mut bound = vt.bind_through(b, &ins.table, "insert", || bind_table_insert(b, &base, outer, Some((&vt, ins))))?;
+        let mut bound = vt.bind_through(b, &ins.table, "insert", || bind_table_insert(b, &base, &rows, outer, Some((&vt, ins))))?;
         // The rows for a partition have their defaults.
         if leaf.is_none() {
             let levels = vt.levels(b, &bound.plan.rules.table)?;
@@ -1059,11 +1064,18 @@ pub(crate) fn bind_insert_on(b: &Binder, ins: &ir::Insert, outer: &Ctx, leaf: Op
         }
         return Ok(bound.plan);
     }
-    bind_table_insert(b, ins, outer, None)
+    bind_table_insert(b, ins, &rows, outer, None)
 }
 
-/// An INSERT into a table, `via` the view that the statement as it was written names.
-fn bind_table_insert(b: &Binder, ins: &ir::Insert, outer: &Ctx, via: Option<(&ViewTarget, &ir::Insert)>) -> SqlResult<InsertPlan> {
+/// An INSERT into a table, `via` the view that the statement as it was written names. `rows` are those of its
+/// `VALUES`, from [`Binder::expand_rows`].
+fn bind_table_insert(
+    b: &Binder,
+    ins: &ir::Insert,
+    rows: &[Vec<Cow<ir::Expr>>],
+    outer: &Ctx,
+    via: Option<(&ViewTarget, &ir::Insert)>,
+) -> SqlResult<InsertPlan> {
     let table = lookup_table(b, &ins.table)?;
     b.lock(table.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
     let qualifier = ins.alias.clone().unwrap_or_else(|| ins.table.base().to_owned());
@@ -1072,7 +1084,7 @@ fn bind_table_insert(b: &Binder, ins: &ir::Insert, outer: &Ctx, via: Option<(&Vi
     let mut columns: Vec<usize> = if ins.columns.is_empty() {
         // Without a column list, the source fills the leading columns (the rest get defaults).
         let n = match &ins.source {
-            ir::InsertSource::Values(rows) => rows.first().map_or(usize::MAX, Vec::len),
+            ir::InsertSource::Values(_) => rows.first().map_or(usize::MAX, Vec::len),
             _ => usize::MAX,
         };
         table.live_columns().map(|(i, _)| i).take(n).collect()
@@ -1101,7 +1113,7 @@ fn bind_table_insert(b: &Binder, ins: &ir::Insert, outer: &Ctx, via: Option<(&Vi
     };
     let rows = match &ins.source {
         ir::InsertSource::DefaultValues => InsertRows::DefaultValues,
-        ir::InsertSource::Values(rows) => {
+        ir::InsertSource::Values(_) => {
             let mut out = Vec::with_capacity(rows.len());
             for (n, row) in rows.iter().enumerate() {
                 if n > 0 && row.len() != rows[0].len() {
@@ -1117,7 +1129,7 @@ fn bind_table_insert(b: &Binder, ins: &ir::Insert, outer: &Ctx, via: Option<(&Vi
                 // The whole row is bound before a column gives a parameter its type.
                 let source = row
                     .iter()
-                    .map(|e| if matches!(e, ir::Expr::Default) { Ok(None) } else { b.bind_expr(e, &vctx).map(Some) })
+                    .map(|e| if matches!(**e, ir::Expr::Default) { Ok(None) } else { b.bind_expr(e, &vctx).map(Some) })
                     .collect::<SqlResult<Vec<_>>>()?;
                 let mut bound = Vec::with_capacity(row.len());
                 for ((e, source), &slot) in row.iter().zip(source).zip(&columns) {
@@ -1127,14 +1139,14 @@ fn bind_table_insert(b: &Binder, ins: &ir::Insert, outer: &Ctx, via: Option<(&Vi
                         continue;
                     };
                     let cast = coerce_assignment(b, x, &t, &col.ty, col.typmod, &col.name);
-                    bound.push(Some(cast.map_err(|err| match e {
+                    bound.push(Some(cast.map_err(|err| match &**e {
                         ir::Expr::Param(p) if err.code == code::AMBIGUOUS_PARAMETER => {
                             let before = rows[..n].iter().flatten().chain(&row[..bound.len()]);
                             super::at_param(err, p - 1, before.filter(|x| *x == e).count())
                         }
                         _ => match err.subject() {
                             // The literal itself, which other rows may repeat.
-                            Some(ErrorRef::Literal(_)) if matches!(e, ir::Expr::Literal(_)) => {
+                            Some(ErrorRef::Literal(_)) if matches!(**e, ir::Expr::Literal(_)) => {
                                 super::at_value(err.without_position(), rows, n, bound.len())
                             }
                             None if err.code == code::DATATYPE_MISMATCH => super::at_value(err, rows, n, bound.len()),
