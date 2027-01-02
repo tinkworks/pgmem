@@ -7,7 +7,7 @@ use super::{Binder, Clause, Ctx, Level, Purpose, Scope, ScopeCol, coerce_assignm
 use crate::plan::{Expr, OutCol, Rel, StoreStep, SubscriptPart};
 use crate::stored_names;
 use crate::system_domains::domain_def;
-use pgmem_catalog::{ColumnDef, ConstraintKind, Identity, IndexDef, TableDef};
+use pgmem_catalog::{Catalog, ColumnDef, ConstraintKind, Identity, IndexDef, TableDef};
 use pgmem_ir as ir;
 use pgmem_types::{ErrorRef, SqlError, SqlResult, Type, code};
 use std::collections::BTreeSet;
@@ -855,10 +855,12 @@ fn no_arbiter(target: &ir::ConflictTarget) -> SqlError {
     }
 }
 
-/// Whether `name` is a constraint of `table` that no index backs: a `CHECK`, foreign key or `NOT NULL`.
-fn is_constraint_without_index(table: &TableDef, name: &str) -> bool {
+/// Whether `name` is a constraint of `table` that no index backs: a `CHECK`, foreign key, `NOT NULL`
+/// or that of a constraint trigger.
+fn is_constraint_without_index(catalog: &Catalog, table: &TableDef, name: &str) -> bool {
     table.constraints.iter().any(|c| c.name == name && !c.is_index_backed())
         || table.live_columns().any(|(_, c)| c.not_null && table.not_null_name(c) == name)
+        || catalog.triggers().any(|t| t.table == table.oid && t.constraint != 0 && t.constraint_name == name)
 }
 
 /// Finds the unique indexes matching an ON CONFLICT column list (order-insensitive), as
@@ -953,7 +955,7 @@ fn arbiters_for(
             let named = |u: &&UniqueCheck| u.name == *name && (table.index_constraint(name).is_some() || b.partition_root(table).is_some());
             let Some(arbiter) = uniques.iter().find(named).cloned() else {
                 return match via {
-                    None if is_constraint_without_index(table, name) => Ok(Some(Vec::new())),
+                    None if is_constraint_without_index(b.catalog, table, name) => Ok(Some(Vec::new())),
                     _ => Err(undefined_constraint(name, relation)),
                 };
             };
