@@ -181,6 +181,13 @@ pub struct DbState {
     filenodes: HashMap<Oid, Oid>,
 }
 
+impl DbState {
+    /// A number that moves when a commit changes the rows of `table`.
+    pub fn version_of(&self, table: Oid) -> u64 {
+        self.tables.get(&table).map_or(0, |d| d.version)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Isolation {
     #[default]
@@ -1602,14 +1609,22 @@ impl Txn {
 
     /// Fetches one visible row.
     pub fn get(&self, table: Oid, id: RowId) -> Option<Row> {
-        let changes = self.read_changes().get(&table);
-        if let Some(r) = changes.and_then(|c| c.inserted.get(&id)) {
-            return Some(r.clone());
-        }
-        if changes.is_some_and(|c| c.truncated || c.deleted.contains(&id)) {
-            return None;
-        }
-        self.base.tables.get(&table).and_then(|d| d.rows.get(&id).cloned())
+        get_with(&self.base, self.read_changes(), table, id)
+    }
+
+    /// The committed state that [`Txn::scan_latest`] reads from.
+    pub fn snapshot_state(&self) -> Arc<DbState> {
+        Arc::clone(&self.base)
+    }
+
+    /// The rows of `table` in the committed state `state` with every change this transaction made so far.
+    pub fn scan_in(&self, state: &DbState, table: Oid) -> Vec<(RowId, Row)> {
+        scan_with(state, &self.changes, table)
+    }
+
+    /// The row version `id` if [`Txn::scan_in`] has it.
+    pub fn get_in(&self, state: &DbState, table: Oid, id: RowId) -> Option<Row> {
+        get_with(state, &self.changes, table, id)
     }
 
     /// The id of a row that [`Txn::insert_as`] or [`Txn::update_as`] stores later, for a statement
@@ -2360,7 +2375,7 @@ impl Txn {
     /// A number that moves when a commit changes the rows of `table`, but not when it only
     /// changes other tables.
     pub fn committed_version(&self, table: Oid) -> u64 {
-        self.db.current().tables.get(&table).map_or(0, |d| d.version)
+        self.db.current().version_of(table)
     }
 
     /// The rows of `table` in the latest committed state with this transaction's changes,
@@ -2421,6 +2436,11 @@ impl Txn {
     /// The rows of `table` this transaction wrote.
     pub fn inserted(&self, table: Oid) -> Vec<(RowId, Row)> {
         self.changes.get(&table).map(|c| c.inserted.iter().map(|(id, r)| (*id, r.clone())).collect()).unwrap_or_default()
+    }
+
+    /// [`Txn::inserted`], only the rows whose id is at least `from`.
+    pub fn inserted_from(&self, table: Oid, from: RowId) -> Vec<(RowId, Row)> {
+        self.changes.get(&table).map(|c| c.inserted.range(from..).map(|(id, r)| (*id, r.clone())).collect()).unwrap_or_default()
     }
 
     /// The latest committed catalog, which this transaction's snapshot may not show yet.
@@ -2872,6 +2892,17 @@ fn scan_with(base: &DbState, changes: &HashMap<Oid, TableChanges>, table: Oid) -
         }
     }
     out
+}
+
+fn get_with(base: &DbState, changes: &HashMap<Oid, TableChanges>, table: Oid, id: RowId) -> Option<Row> {
+    let changes = changes.get(&table);
+    if let Some(r) = changes.and_then(|c| c.inserted.get(&id)) {
+        return Some(r.clone());
+    }
+    if changes.is_some_and(|c| c.truncated || c.deleted.contains(&id)) {
+        return None;
+    }
+    base.tables.get(&table).and_then(|d| d.rows.get(&id).cloned())
 }
 
 fn lookup_with(base: &DbState, changes: &HashMap<Oid, TableChanges>, def: &TableDef, cols: &[usize], key: &[Value]) -> Vec<(RowId, Row)> {
