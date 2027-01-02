@@ -1,0 +1,165 @@
+# SET TIME ZONE INTERVAL '...' [unit]: the unit says what a number without one counts, and cuts
+# off what is smaller (#965).
+
+statement ok
+SET TIME ZONE INTERVAL '1' HOUR
+
+query
+SHOW TIME ZONE
+----
+TimeZone:text
+<+01>-01
+
+query
+SELECT '2024-06-01 12:00:00+00'::timestamptz, '2024-06-01 12:00:00'::timestamptz AT TIME ZONE 'UTC'
+----
+timestamptz:timestamptz | timezone:timestamp
+2024-06-01 13:00:00+01 | 2024-06-01 11:00:00
+
+statement ok
+SET TIME ZONE INTERVAL '90' MINUTE
+
+query
+SHOW TIME ZONE
+----
+TimeZone:text
+<+01:30>-01:30
+
+query
+SELECT '2024-06-01 12:00:00+00'::timestamptz
+----
+timestamptz:timestamptz
+2024-06-01 13:30:00+01:30
+
+statement ok
+SET TIME ZONE INTERVAL '-3' HOUR
+
+query
+SHOW TIME ZONE
+----
+TimeZone:text
+<-03>+03
+
+statement ok
+SET TIME ZONE INTERVAL '1' HOUR TO MINUTE
+
+query
+SHOW TIME ZONE
+----
+TimeZone:text
+<+00:01>-00:01
+
+statement ok
+SET TIME ZONE INTERVAL '5:30:20' HOUR TO MINUTE
+
+query
+SHOW TIME ZONE
+----
+TimeZone:text
+<+05:30>-05:30
+
+statement ok
+SET TIME ZONE INTERVAL '5:30' HOUR
+
+query
+SHOW TIME ZONE
+----
+TimeZone:text
+<+05>-05
+
+statement ok
+SET TIME ZONE INTERVAL $$1.5$$ HOUR
+
+query
+SHOW TIME ZONE
+----
+TimeZone:text
+<+01>-01
+
+# Without a unit, seconds.
+statement ok
+SET TIME ZONE INTERVAL '3600'
+
+query
+SHOW TIME ZONE
+----
+TimeZone:text
+<+01>-01
+
+statement ok
+SET TIME ZONE INTERVAL '167' HOUR
+
+query
+SHOW TIME ZONE
+----
+TimeZone:text
+<+167>-167
+
+# Refused: the zone stays.
+statement error 22023 invalid value for parameter "TimeZone": "INTERVAL '168:00:00'"
+SET TIME ZONE INTERVAL '168' HOUR
+
+statement error 22023 invalid value for parameter "TimeZone": "INTERVAL '1 day 02:00:00'"
+SET TIME ZONE INTERVAL '1 2' HOUR
+
+statement error 22023 invalid value for parameter "TimeZone": "INTERVAL '1 mon'"
+SET TIME ZONE INTERVAL '1 month' HOUR
+
+statement error 22007 invalid input syntax for type interval: "x"
+SET TIME ZONE INTERVAL 'x' HOUR
+
+query
+SHOW TIME ZONE
+----
+TimeZone:text
+<+167>-167
+
+# As a string, only the form the setting is stored in.
+statement error 22023 invalid value for parameter "TimeZone": "INTERVAL '1' HOUR"
+SET timezone = 'INTERVAL ''1'' HOUR'
+
+statement ok
+SET timezone = 'interval''2:00'''
+
+query
+SHOW TIME ZONE
+----
+TimeZone:text
+<+02>-02
+
+statement ok
+BEGIN
+
+statement ok
+SET LOCAL TIME ZONE INTERVAL '1' HOUR
+
+query
+SHOW TIME ZONE
+----
+TimeZone:text
+<+01>-01
+
+statement ok
+COMMIT
+
+query
+SHOW TIME ZONE
+----
+TimeZone:text
+<+02>-02
+
+# What a role stores has no unit.
+statement ok
+CREATE ROLE slt_tzi
+
+statement ok
+ALTER ROLE slt_tzi SET TIME ZONE INTERVAL '90' MINUTE
+
+query
+SELECT setconfig FROM pg_db_role_setting WHERE setrole = 'slt_tzi'::regrole
+----
+setconfig:_text
+{"TimeZone=INTERVAL '01:30:00'"}
+
+statement ok
+DROP ROLE slt_tzi

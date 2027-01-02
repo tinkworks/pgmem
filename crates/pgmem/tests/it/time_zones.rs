@@ -25,6 +25,35 @@ fn set_time_zone_forms() {
     );
 }
 
+/// The unit says what a number without one counts, and cuts off what is smaller (#965).
+#[test]
+fn set_time_zone_interval_reads_its_unit() {
+    let (_db, mut c) = setup();
+    for (value, zone, noon) in [
+        ("'1' HOUR", "<+01>-01", "2024-01-01 13:00:00+01"),
+        ("'90' MINUTE", "<+01:30>-01:30", "2024-01-01 13:30:00+01:30"),
+        ("'-3' HOUR", "<-03>+03", "2024-01-01 09:00:00-03"),
+        ("'5' HOUR TO MINUTE", "<+00:05>-00:05", "2024-01-01 12:05:00+00:05"),
+        ("'5:30' HOUR", "<+05>-05", "2024-01-01 17:00:00+05"),
+        ("'3600'", "<+01>-01", "2024-01-01 13:00:00+01"),
+    ] {
+        c.batch_execute(&format!("SET TIME ZONE INTERVAL {value}")).expect(value);
+        assert_eq!(one(&mut c, "SHOW TimeZone"), zone, "{value}");
+        assert_eq!(one(&mut c, "SELECT timestamptz '2024-01-01 12:00:00+00'"), noon, "{value}");
+    }
+    for (value, detail) in [
+        ("'1 day' HOUR", "Cannot specify days in time zone interval."),
+        ("'1 month' HOUR", "Cannot specify months in time zone interval."),
+        ("'168' HOUR", "UTC timezone offset is out of range."),
+    ] {
+        let e = expect_code(c.batch_execute(&format!("SET TIME ZONE INTERVAL {value}")), "22023");
+        assert_eq!(e.as_db_error().and_then(|d| d.detail()), Some(detail), "{value}");
+    }
+    expect_code(c.batch_execute("SET TIME ZONE INTERVAL 'x' HOUR"), "22007");
+    // A character across the end of where the word `interval` would be.
+    expect_code(c.batch_execute("SET timezone = 'éééééé'"), "22023");
+}
+
 #[test]
 fn output_and_casts_use_the_session_zone() {
     let (_db, mut c) = setup();
