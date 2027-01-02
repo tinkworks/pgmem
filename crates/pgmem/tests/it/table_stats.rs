@@ -1,7 +1,7 @@
 //! `pg_stat_xact_user_tables` and `pg_stat_user_tables` between sessions (#503). What each statement
 //! counts is in `conformance/ddl/table_rewrites.slt` and `conformance/catalog/table_statistics.slt`.
 
-use crate::row_lock_waits::spawn;
+use crate::row_lock_waits::{spawn, wait_until_blocked};
 use crate::support::{RawConn, setup, texts};
 use postgres::Client;
 
@@ -134,13 +134,50 @@ fn cluster_skips_tables_without_maintain() {
          SET ROLE ts_ann",
     );
     assert!(r.errors.is_empty(), "{:?}", r.errors);
+    let mut copied = || {
+        let sql = "SELECT concat_ws(' ', relname, relfilenode <> node) FROM pg_class JOIN file ON rel = oid ORDER BY relname";
+        texts(&mut c, sql).into_iter().flatten().flatten().collect::<Vec<String>>()
+    };
     let r = raw.query("CLUSTER");
+    let some = copied();
+    let member = raw.query("RESET ROLE; GRANT pg_maintain TO ts_ann; SET ROLE ts_ann");
+    let all = raw.query("CLUSTER");
+    let one = raw.query("CLUSTER a");
+    let every = copied();
     // A role is global on a server, so it goes before anything can fail.
     let cleanup = raw.query("RESET ROLE; DROP OWNED BY ts_ann; DROP ROLE ts_ann");
     assert!(cleanup.errors.is_empty(), "{:?}", cleanup.errors);
     assert_eq!(r.tags, ["CLUSTER"], "{:?}", r.errors);
     assert_eq!(r.notices, ["permission denied to cluster \"a\", skipping it"]);
-    let rows = texts(&mut c, "SELECT concat_ws(' ', relname, relfilenode <> node) FROM pg_class JOIN file ON rel = oid ORDER BY relname");
-    let rows: Vec<String> = rows.into_iter().flatten().flatten().collect();
-    assert_eq!(rows, ["a f", "b t"]);
+    assert_eq!(some, ["a f", "b t"]);
+    assert!(member.errors.is_empty() && all.errors.is_empty(), "{:?} {:?}", member.errors, all.errors);
+    assert!(all.notices.is_empty() && one.errors.is_empty(), "{:?} {:?}", all.notices, one.errors);
+    assert_eq!(every, ["a t", "b t"]);
+}
+
+/// #929: CLUSTER checks the privilege again once it has the lock, and warns then too.
+#[test]
+fn cluster_warns_of_a_privilege_revoked_while_it_waits() {
+    let (db, mut a) = setup();
+    let mut raw = RawConn::connect(&db, &mut a);
+    a.batch_execute(
+        "CREATE ROLE ts_eve;
+         CREATE TABLE a (i int PRIMARY KEY);
+         ALTER TABLE a CLUSTER ON a_pkey;
+         GRANT MAINTAIN ON a TO ts_eve",
+    )
+    .expect("setup");
+    let other = "SELECT pid FROM pg_stat_activity
+        WHERE datname = current_database() AND backend_type = 'client backend' AND pid <> pg_backend_pid()";
+    let pid: i32 = a.query_one(other, &[]).expect("pid").get(0);
+    a.batch_execute("BEGIN; SELECT FROM a; REVOKE MAINTAIN ON a FROM ts_eve").expect("holder");
+    assert!(raw.query("SET ROLE ts_eve").errors.is_empty());
+    raw.send(Some(b'Q'), b"CLUSTER\0");
+    wait_until_blocked(&db, pid);
+    a.batch_execute("COMMIT").expect("COMMIT");
+    let r = raw.reply();
+    let cleanup = raw.query("RESET ROLE; DROP OWNED BY ts_eve; DROP ROLE ts_eve");
+    assert!(cleanup.errors.is_empty(), "{:?}", cleanup.errors);
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    assert_eq!(r.notices, ["permission denied to cluster \"a\", skipping it"]);
 }

@@ -1065,9 +1065,11 @@ impl Session {
         let _ctx = pgmem_types::context::enter(self.format_context());
         let catalog = self.catalog_snapshot();
         let mut targets: Vec<std::sync::Arc<pgmem_catalog::TableDef>> = Vec::new();
+        let mut named = BTreeSet::new();
         for name in tables {
             if let Some(pgmem_catalog::Relation::Table(t)) = catalog.find_relation(name)? {
                 let partitions = catalog.partition_descendants(t.oid);
+                named.insert(t.oid);
                 targets.push(t);
                 targets.extend(partitions);
             }
@@ -1079,8 +1081,7 @@ impl Session {
         let env = self.env();
         let role = crate::roles::current_role(&env);
         let mut notices = Vec::new();
-        let maintains_all = catalog.roles_of(&role).iter().any(|r| r == "pg_maintain");
-        if !maintains_all && !crate::roles::owns_database(&catalog, &env, &env.database) {
+        if !crate::roles::owns_database(&catalog, &env, &env.database) {
             targets.retain(|t| {
                 let permitted = crate::roles::has_privilege(&catalog, &env, &role, &pgmem_catalog::GrantObject::Relation(t.oid), 'm');
                 if !permitted {
@@ -1092,20 +1093,23 @@ impl Session {
             });
         }
         let now = self.clock.now_micros();
-        // A partitioned table has no rows to vacuum.
-        let stored = targets.iter().filter(|t| vacuum && !catalog.is_partitioned(t.oid));
-        if full {
-            for t in stored {
-                if !self.copy_when_free(t, skip_locked, |_, _| true)? {
-                    let message = format!("skipping vacuum of \"{}\" --- lock not available", t.name);
-                    notices.push(Notice { severity: "WARNING", code: code::LOCK_NOT_AVAILABLE, message });
+        for t in &targets {
+            // A partitioned table has no rows to vacuum.
+            if vacuum && !catalog.is_partitioned(t.oid) {
+                if !full {
+                    self.db.stats().vacuumed(t.oid, now);
+                } else if !self.copy_when_free(t, skip_locked, |_, _| true)? {
+                    // Not analyzed either. Only a table the statement names gets a warning (`vacuum_open_relation`).
+                    if named.contains(&t.oid) {
+                        let message = format!("skipping vacuum of \"{}\" --- lock not available", t.name);
+                        notices.push(Notice { severity: "WARNING", code: code::LOCK_NOT_AVAILABLE, message });
+                    }
+                    continue;
                 }
             }
-        } else {
-            stored.for_each(|t| self.db.stats().vacuumed(t.oid, now));
-        }
-        for t in targets.iter().filter(|_| analyze) {
-            self.db.stats().analyzed(t.oid, now);
+            if analyze {
+                self.db.stats().analyzed(t.oid, now);
+            }
         }
         Ok(notices)
     }
@@ -1117,18 +1121,21 @@ impl Session {
         let catalog = self.catalog_snapshot();
         let env = self.env();
         let role = crate::roles::current_role(&env);
-        let permitted = |catalog: &Catalog, t: &pgmem_catalog::TableDef| {
-            crate::roles::has_privilege(catalog, &env, &role, &pgmem_catalog::GrantObject::Relation(t.oid), 'm')
-        };
         let marked = |t: &pgmem_catalog::TableDef| t.indexes.iter().any(|i| i.clustered);
         let mut notices = Vec::new();
+        // `cluster_is_permitted_for_relation`
+        let mut permitted = |catalog: &Catalog, t: &pgmem_catalog::TableDef| {
+            let permitted = crate::roles::has_privilege(catalog, &env, &role, &pgmem_catalog::GrantObject::Relation(t.oid), 'm');
+            if !permitted {
+                let message = format!("permission denied to cluster \"{}\", skipping it", t.name);
+                notices.push(Notice { severity: "WARNING", code: code::WARNING, message });
+            }
+            permitted
+        };
         for t in catalog.tables().filter(|t| marked(t)) {
             if permitted(&catalog, t) {
                 // Checked again under the lock.
-                self.copy_when_free(t, false, |catalog, t| marked(t) && permitted(catalog, t))?;
-            } else {
-                let message = format!("permission denied to cluster \"{}\", skipping it", t.name);
-                notices.push(Notice { severity: "WARNING", code: code::WARNING, message });
+                self.copy_when_free(t, false, |catalog, t| permitted(catalog, t) && marked(t))?;
             }
         }
         Ok(notices)

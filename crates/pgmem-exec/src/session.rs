@@ -887,7 +887,11 @@ impl Session {
         self.publish_activity(BackendState::Active, Some(self.clock.now_micros()));
         let result = self.execute_statement(stmt, param_types, params);
         self.generic_plan = false;
-        self.pipeline_ran |= self.pipeline && result.is_ok() && !leaves_pipeline_unused(stmt);
+        if self.pipeline && result.is_ok() {
+            // COMMIT and ROLLBACK end the transaction of a pipeline even where no block is open.
+            let ended = matches!(stmt, Statement::Transaction(TransactionStmt::Commit { .. } | TransactionStmt::Rollback { .. }));
+            self.pipeline_ran = !ended && (self.pipeline_ran || !leaves_pipeline_unused(stmt));
+        }
         // A batch or pipeline stays active until its implicit transaction ends, and a COPY FROM
         // STDIN until its data is there.
         let copies = result.as_ref().is_ok_and(|r| r.copy_in.is_some());

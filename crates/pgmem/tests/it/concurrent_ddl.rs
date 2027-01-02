@@ -4701,6 +4701,27 @@ fn vacuum_full_skip_locked_leaves_out_a_table_in_use() {
     assert_eq!(text_value(&mut a, MISSING).as_deref(), Some("f 5"));
 }
 
+/// #929: a table left out by SKIP_LOCKED is not analyzed either, and one the statement does not name has no warning.
+#[test]
+fn vacuum_full_skip_locked_does_not_analyze_a_table_it_leaves_out() {
+    const ANALYZED: &str = "SELECT string_agg(relname || ' ' || analyze_count, ', ' ORDER BY relname) FROM pg_stat_user_tables";
+    let (db, mut a) = setup();
+    a.batch_execute(
+        "CREATE TABLE p (i int) PARTITION BY LIST (i); CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1);
+         CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2); CREATE TABLE t (i int)",
+    )
+    .expect("setup");
+    let mut raw = RawConn::connect(&db, &mut a);
+    a.batch_execute("BEGIN; SELECT FROM t; SELECT FROM p1").expect("holder");
+    let named = raw.query("VACUUM (FULL, ANALYZE, SKIP_LOCKED) t, p");
+    let all = raw.query("VACUUM (FULL, ANALYZE, SKIP_LOCKED)");
+    a.batch_execute("COMMIT").expect("COMMIT");
+    assert!(named.errors.is_empty() && all.errors.is_empty(), "{:?} {:?}", named.errors, all.errors);
+    assert_eq!(named.notices, ["skipping vacuum of \"t\" --- lock not available"]);
+    assert!(all.notices.is_empty(), "{:?}", all.notices);
+    assert_eq!(text_value(&mut a, ANALYZED).as_deref(), Some("p 2, p1 0, p2 2, t 0"));
+}
+
 /// #929: CLUSTER without a table copies each table that was clustered before, once nobody uses it.
 #[test]
 fn cluster_without_a_table_copies_the_clustered_ones() {

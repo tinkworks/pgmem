@@ -263,10 +263,22 @@ fn vacuum_is_refused_in_a_pipeline_that_ran_a_statement() {
     assert_eq!(r.error_messages, ["VACUUM cannot run inside a transaction block"]);
     raw.simple_query("ROLLBACK");
     // First in its transaction it runs: at the start, after an empty query or a COMMIT, and after Sync.
-    for sqls in [&["VACUUM FULL t", "SELECT 1"][..], &["", "VACUUM FULL t"], &["BEGIN", "SELECT 1", "COMMIT", "CLUSTER"], &["VACUUM t"]] {
+    // A COMMIT or ROLLBACK without a block ends the transaction too.
+    for sqls in [
+        &["VACUUM FULL t", "SELECT 1"][..],
+        &["", "VACUUM FULL t"],
+        &["BEGIN", "SELECT 1", "COMMIT", "CLUSTER"],
+        &["COMMIT", "VACUUM t"],
+        &["ROLLBACK", "VACUUM FULL t"],
+        &["SET work_mem = '8MB'", "COMMIT", "VACUUM t"],
+        &["SELECT 1", "ROLLBACK", "CLUSTER"],
+        &["VACUUM t"],
+    ] {
         let r = raw.pipeline(sqls);
         assert!(r.errors.is_empty(), "{sqls:?}: {:?}", r.error_messages);
     }
+    let r = raw.pipeline(&["COMMIT", "SELECT 1", "VACUUM t"]);
+    assert_eq!(r.error_messages, ["VACUUM cannot run inside a transaction block"]);
     assert!(raw.pipeline(&["SELECT 1"]).errors.is_empty());
     assert!(raw.query("VACUUM FULL t").errors.is_empty());
 }

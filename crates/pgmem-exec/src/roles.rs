@@ -353,6 +353,8 @@ pub fn has_privilege(catalog: &Catalog, env: &SessionEnv, role: &str, object: &G
     match object {
         // A table-level privilege covers every column.
         GrantObject::Column(rel, _) => held(&GrantObject::Relation(*rel)) || held(object),
+        // `pg_class_aclmask_ext`: a member of pg_maintain may maintain every relation.
+        GrantObject::Relation(_) if p == 'm' && roles.iter().any(|r| r == "pg_maintain") => true,
         _ => held(object),
     }
 }
