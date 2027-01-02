@@ -358,3 +358,105 @@ DROP TYPE cn3
 
 statement error 2BP01 cannot drop type ct3 because other objects depend on it
 DROP TYPE ct3
+
+# The row's item (expr).* stands for the fields of the value, each of which gets its cast
+statement ok
+CREATE TYPE one AS (a int)
+
+statement ok
+CREATE TYPE two AS (a int, "B" text)
+
+statement ok
+CREATE TYPE big AS (a bigint)
+
+statement ok
+CREATE TYPE big2 AS (a bigint, b varchar(3))
+
+statement ok
+CREATE TYPE big4 AS (a bigint, b text, c bigint, d bigint)
+
+statement ok
+CREATE TABLE stars (n int, u one, v two)
+
+statement ok
+INSERT INTO stars VALUES (7, ROW(1), ROW(1, 'x')), (8, ROW(2), ROW(2, 'yyyyy')), (9, NULL, NULL)
+
+statement ok
+CREATE VIEW e1 AS SELECT n, ROW((u).*)::big IN (SELECT 1) AS a, ROW((v).*)::big2 IN (SELECT 1, 'x') AS b, ROW((v).*, n, (u).*)::big4 = ANY (SELECT 2, 'yyyyy', 8, 2) AS c, ROW((u).*)::one <> ALL (SELECT 1) AS d FROM stars
+
+query
+SELECT * FROM e1 ORDER BY n
+----
+n:int4 | a:bool | b:bool | c:bool | d:bool
+7 | t | t | f | f
+8 | f | f | t | t
+9 | NULL | NULL | f | NULL
+
+query
+SELECT pg_get_viewdef('e1'::regclass)
+----
+pg_get_viewdef:text
+ SELECT n,\n    (((u).a)::bigint IN ( SELECT 1)) AS a,\n    ((((v).a)::bigint, ((v)."B")::text) IN ( SELECT 1,\n            'x'::text)) AS b,\n    ((((v).a)::bigint, (v)."B", (n)::bigint, ((u).a)::bigint) IN ( SELECT 2,\n            'yyyyy'::text,\n            8,\n            2)) AS c,\n    ((u).a <> ALL ( SELECT 1)) AS d\n   FROM stars;
+
+# also where the value has such rows and stars in it
+statement ok
+CREATE VIEW e2 AS SELECT n, ROW((SELECT v FROM (SELECT (v).*) s WHERE ROW((u).*)::big IN (SELECT 1)).*)::big2 IN (SELECT 1, 'x') AS a, ROW((CASE WHEN ROW((u).*)::big IN (SELECT 1) THEN v END).*)::big2 IN (SELECT 1, 'x') AS b FROM stars
+
+query
+SELECT * FROM e2 ORDER BY n
+----
+n:int4 | a:bool | b:bool
+7 | t | t
+8 | NULL | NULL
+9 | NULL | NULL
+
+query
+SELECT pg_get_viewdef('e2'::regclass)
+----
+pg_get_viewdef:text
+ SELECT n,\n    ((((( SELECT stars.v\n           FROM ( SELECT (stars.v).a AS a,\n                    (stars.v)."B" AS "B") s\n          WHERE (((stars.u).a)::bigint IN ( SELECT 1)))).a)::bigint, ((( SELECT stars.v\n           FROM ( SELECT (stars.v).a AS a,\n                    (stars.v)."B" AS "B") s\n          WHERE (((stars.u).a)::bigint IN ( SELECT 1))))."B")::text) IN ( SELECT 1,\n            'x'::text)) AS a,\n    ((((\n        CASE\n            WHEN (((u).a)::bigint IN ( SELECT 1)) THEN v\n            ELSE NULL::two\n        END).a)::bigint, ((\n        CASE\n            WHEN (((u).a)::bigint IN ( SELECT 1)) THEN v\n            ELSE NULL::two\n        END)."B")::text) IN ( SELECT 1,\n            'x'::text)) AS b\n   FROM stars;
+
+statement ok
+CREATE RULE e3 AS ON UPDATE TO stars WHERE ROW((old.u).*)::big IN (SELECT 1) DO ALSO DELETE FROM stars WHERE ROW((new.v).*)::big2 IN (SELECT 1, 'x') AND ROW((u).*)::big IN (SELECT 2)
+
+query
+SELECT pg_get_ruledef(oid) FROM pg_rewrite WHERE rulename = 'e3'
+----
+pg_get_ruledef:text
+CREATE RULE e3 AS\n    ON UPDATE TO public.stars\n   WHERE (((old.u).a)::bigint IN ( SELECT 1)) DO  DELETE FROM stars\n  WHERE (((((new.v).a)::bigint, ((new.v)."B")::text) IN ( SELECT 1,\n            'x'::text)) AND (((stars.u).a)::bigint IN ( SELECT 2)));
+
+statement ok
+CREATE FUNCTION e4() RETURNS SETOF boolean BEGIN ATOMIC SELECT ROW((u).*)::big IN (SELECT 1) FROM stars; END
+
+statement ok
+DROP TYPE big
+
+statement ok
+DROP TYPE big2
+
+statement ok
+DROP TYPE big4
+
+query
+SELECT * FROM e1 ORDER BY n
+----
+n:int4 | a:bool | b:bool | c:bool | d:bool
+7 | t | t | f | f
+8 | f | f | t | t
+9 | NULL | NULL | f | NULL
+
+query
+SELECT * FROM e4() AS a ORDER BY a
+----
+a:bool
+f
+t
+NULL
+
+query
+SELECT a, b FROM e2 ORDER BY n
+----
+a:bool | b:bool
+t | t
+NULL | NULL
+NULL | NULL

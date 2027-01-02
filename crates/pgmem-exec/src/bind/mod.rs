@@ -1519,8 +1519,8 @@ pub(crate) fn window_misuse(clause: Clause) -> SqlError {
     SqlError::new(code::WINDOWING_ERROR, format!("window functions are not allowed in {}", clause.name()))
 }
 
-pub(crate) use expr::uncast;
 pub use expr::{coerce, coerce_assignment, coerce_bound, output_name};
+pub(crate) use expr::{field_star, uncast};
 
 #[allow(dead_code)]
 fn unused(_: &Expr) {}

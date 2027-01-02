@@ -1114,8 +1114,13 @@ impl Binder<'_> {
                 continue;
             };
             let (e, t) = self.bind_expr(whole, ctx)?;
+            let fields = expand_fields(self, e, &t)?;
+            if let Some(notes) = self.function_items.borrow_mut().as_mut() {
+                let cols = fields.iter().map(|(_, name, ty)| super::ScopeCol::new(None, name.clone(), ty.clone()));
+                notes.insert(super::expr_key(whole), cols.collect());
+            }
             let field = |(_, field, _)| ir::Expr::FieldAccess { expr: Box::new(whole.clone()), field };
-            out.extend(expand_fields(self, e, &t)?.into_iter().map(field));
+            out.extend(fields.into_iter().map(field));
         }
         Ok(out.into())
     }
@@ -3373,7 +3378,7 @@ pub fn select_field(e: Expr, t: &Type, field: &str) -> SqlResult<Bound> {
 }
 
 /// The value whose fields the item `(expr).*` of a `ROW` or `VALUES` list stands for.
-fn field_star(item: &ir::Expr) -> Option<&ir::Expr> {
+pub(crate) fn field_star(item: &ir::Expr) -> Option<&ir::Expr> {
     match item {
         ir::Expr::Function(f) if f.name.base() == pgmem_parse::FIELD_STAR_MARKER => f.args.first(),
         _ => None,

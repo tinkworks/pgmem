@@ -3,8 +3,8 @@
 //! along with it, and `RENAME ATTRIBUTE` keeps them reading it.
 
 use crate::bind::{
-    AttributeUses, Binder, Clause, Ctx, FunctionItems, Level, Scope, ScopeCol, expr_key, function_item_key, name_key, output_name,
-    resolve_type_name,
+    AttributeUses, Binder, Clause, Ctx, FunctionItems, Level, Scope, ScopeCol, expr_key, field_star, function_item_key, name_key,
+    output_name, resolve_type_name,
 };
 use crate::column_drop::Node;
 use crate::eval::StatementState;
@@ -926,8 +926,8 @@ pub(crate) fn expand_body_stars(catalog: &Catalog, s: &mut ir::Statement, params
 /// Replaces `row`, which is cast to a composite type and compared with a subquery, with its `fields` under the casts
 /// that they get from it: the stored query does not mention the type, as in PostgreSQL (`transformSubLink` keeps
 /// the fields only). Two columns of a FROM item that share a name cannot be told apart, nor one
-/// called `*` from the row: the row stays.
-fn split_compared(catalog: &Catalog, row: &mut ir::Expr, fields: &[ScopeCol]) {
+/// called `*` from the row: the row stays. An item `(expr).*` is replaced with the fields it stands for, from `notes`.
+fn split_compared(catalog: &Catalog, row: &mut ir::Expr, fields: &[ScopeCol], notes: &FunctionItems) {
     let cast = |field: &ScopeCol| match field.ty {
         Type::Unknown => Some(None),
         _ => crate::usertypes::type_name_of(catalog, &field.ty).map(|ty| Some(ir::TypeName { of_field: Some(field.typmod), ..ty })),
@@ -940,8 +940,10 @@ fn split_compared(catalog: &Catalog, row: &mut ir::Expr, fields: &[ScopeCol]) {
         inner = expr;
     }
     let items = match inner {
-        // Moved, not copied: what the binder noted in them is known by its address.
-        ir::Expr::Row(items) if items.len() == fields.len() => std::mem::take(items),
+        ir::Expr::Row(items) => {
+            let Some(items) = expand_items(catalog, items, fields.len(), notes) else { return };
+            items
+        }
         ir::Expr::Column(parts) if named => {
             parts.retain(|p| p != "*");
             fields.iter().map(|f| ir::Expr::Column(parts.iter().chain([&f.name]).cloned().collect())).collect()
@@ -953,6 +955,34 @@ fn split_compared(catalog: &Catalog, row: &mut ir::Expr, fields: &[ScopeCol]) {
         None => item,
     };
     *row = ir::Expr::Row(items.into_iter().zip(casts).map(field).collect());
+}
+
+/// Takes `items`, those of a row of `len` fields, with each `(expr).*` among them written out. None, and `items` as they
+/// were, when the binder did not note what one stands for.
+fn expand_items(catalog: &Catalog, items: &mut Vec<ir::Expr>, len: usize, notes: &FunctionItems) -> Option<Vec<ir::Expr>> {
+    // The names of the fields of each item that is a star.
+    let star = |item: &ir::Expr| match field_star(item) {
+        Some(whole) => notes.get(&expr_key(whole)).map(|cols| Some(cols.iter().map(|c| c.name.clone()).collect::<Vec<_>>())),
+        None => Some(None),
+    };
+    let stars = items.iter().map(star).collect::<Option<Vec<_>>>()?;
+    if stars.iter().map(|s| s.as_ref().map_or(1, Vec::len)).sum::<usize>() != len {
+        return None;
+    }
+    let mut out = Vec::with_capacity(len);
+    for (mut item, names) in std::mem::take(items).into_iter().zip(stars) {
+        match (&mut item, names) {
+            (ir::Expr::Function(f), Some(names)) => {
+                // Before it is copied: what the binder noted in it is known by its address.
+                f.args.iter_mut().for_each(|whole| replace_stars(catalog, whole, notes));
+                let whole = f.args.first()?;
+                out.extend(names.into_iter().map(|field| ir::Expr::FieldAccess { expr: Box::new(whole.clone()), field }));
+            }
+            // Moved, not copied, for the same reason.
+            _ => out.push(item),
+        }
+    }
+    Some(out)
 }
 
 fn expand_stars_in<S: Stored>(catalog: &Catalog, stored: &mut S, fields: impl FnOnce(&mut S) -> FunctionItems) {
@@ -969,6 +999,11 @@ fn expand_stars_in<S: Stored>(catalog: &Catalog, stored: &mut S, fields: impl Fn
         return;
     }
     let fields = fields(stored);
+    replace_stars(catalog, stored, &fields);
+}
+
+/// The part of [`expand_stars_in`] that changes `stored`, of which the binder noted `fields`.
+fn replace_stars<S: Stored>(catalog: &Catalog, stored: &mut S, fields: &FunctionItems) {
     // Before any star is replaced: the expression of one can have such a function too.
     stored.leaves(&mut |leaf| {
         if let Leaf::FromFunction(call, _, columns) = leaf {
@@ -978,9 +1013,9 @@ fn expand_stars_in<S: Stored>(catalog: &Catalog, stored: &mut S, fields: impl Fn
     stored.leaves(&mut |leaf| {
         if let Leaf::Compared(row) = leaf
             && matches!(row, ir::Expr::Cast { .. })
-            && let Some(fields) = fields.get(&expr_key(row))
+            && let Some(cols) = fields.get(&expr_key(row))
         {
-            split_compared(catalog, row, fields);
+            split_compared(catalog, row, cols, fields);
         }
     });
     stored.leaves(&mut |leaf| {
