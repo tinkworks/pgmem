@@ -1470,6 +1470,11 @@ pub(crate) fn output_expr(body: &pgmem_ir::SetExpr, column: usize) -> Option<&pg
     }
 }
 
+/// `e` about value `n` (from 0, those of `FROM` before those of `TO`) of the partition bound `bound`.
+pub(crate) fn at_bound_value(e: SqlError, bound: &pgmem_ir::PartitionBoundSpec, n: usize) -> SqlError {
+    at_part(e, "bound value", &(pgmem_types::node_hash(bound), n))
+}
+
 /// `e` about expression `column` of row `row` of the VALUES list `rows`.
 pub(crate) fn at_value(e: SqlError, rows: &[Vec<std::borrow::Cow<pgmem_ir::Expr>>], row: usize, column: usize) -> SqlError {
     at_part(e, "value", &(pgmem_types::node_hash(&rows), row, column))

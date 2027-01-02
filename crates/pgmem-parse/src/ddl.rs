@@ -536,7 +536,18 @@ fn range_datum(v: sq::PartitionBoundValue) -> SqlResult<pgmem_ir::RangeBoundSpec
 
 fn partition_bound(b: sq::ForValues) -> SqlResult<pgmem_ir::PartitionBoundSpec> {
     use pgmem_ir::PartitionBoundSpec as B;
-    Ok(match b {
+    let starts: Vec<_> = match &b {
+        sq::ForValues::In(values) if crate::collecting() => values.iter().map(|e| Some(crate::expr::expr_start(e))).collect(),
+        sq::ForValues::From { from, to } if crate::collecting() => {
+            let start = |v: &sq::PartitionBoundValue| match v {
+                sq::PartitionBoundValue::Expr(e) => Some(crate::expr::expr_start(e)),
+                sq::PartitionBoundValue::MinValue | sq::PartitionBoundValue::MaxValue => None,
+            };
+            from.iter().chain(to).map(start).collect()
+        }
+        _ => Vec::new(),
+    };
+    let bound = match b {
         sq::ForValues::Default => B::Default,
         sq::ForValues::In(values) => B::In(values.into_iter().map(lower_expr).collect::<SqlResult<Vec<_>>>()?),
         sq::ForValues::From { from, to } => B::Range {
@@ -544,7 +555,14 @@ fn partition_bound(b: sq::ForValues) -> SqlResult<pgmem_ir::PartitionBoundSpec> 
             to: to.into_iter().map(range_datum).collect::<SqlResult<Vec<_>>>()?,
         },
         sq::ForValues::With { modulus, remainder } => B::Hash { modulus, remainder },
-    })
+    };
+    if !starts.is_empty() {
+        let hash = pgmem_types::node_hash(&bound);
+        for (n, at) in starts.into_iter().enumerate() {
+            crate::note_part("bound value", &(hash, n), at);
+        }
+    }
+    Ok(bound)
 }
 
 pub(crate) fn lower_alter_table(at: sq::AlterTable) -> SqlResult<AlterTable> {

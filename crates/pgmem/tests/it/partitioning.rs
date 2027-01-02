@@ -2424,6 +2424,61 @@ fn a_bound_of_another_type_than_the_key() {
     fails(&range("1, '2020-01-01', 1, true"), "true", "integer", "(a + 1)");
 }
 
+/// The error points at the value itself, not at an equal one before it in the statement, and names a key that is
+/// an expression on one line (#954).
+#[test]
+fn a_bound_of_another_type_among_equal_values() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        r#"CREATE TABLE r (a int, b date) PARTITION BY RANGE (a, b);
+           CREATE TABLE other (a int, b date);
+           CREATE COLLATION mine FROM "C";
+           CREATE TABLE collated (a text COLLATE mine, n int, b date) PARTITION BY RANGE (a, n, b);
+           CREATE TABLE plain (a text COLLATE mine, n int, b date);
+           CREATE TABLE cases (k int) PARTITION BY RANGE ((CASE WHEN k > 0 THEN 1 END));
+           CREATE TABLE nested (k int) PARTITION BY LIST ((CASE WHEN k > 0 THEN CASE k WHEN 1 THEN 2 END ELSE 3 END));"#,
+    )
+    .expect("setup");
+    // `^` marks the value the error points at.
+    let mut fails = |marked: &str, ty: &str, column: &str| {
+        let at = marked.find('^').expect("a mark") + 1;
+        let sql = marked.replace('^', "");
+        let e = expect_code(c.batch_execute(&sql), "42804");
+        let e = e.as_db_error().expect("db error");
+        assert_eq!(e.message(), format!("specified value cannot be cast to type {ty} for column \"{column}\""), "{sql}");
+        let at = postgres::error::ErrorPosition::Original(u32::try_from(at).expect("short"));
+        assert_eq!(e.position(), Some(&at), "{sql}");
+    };
+    for bound in [
+        "FROM (1, ^1) TO (9, '2030-01-01')",
+        "FROM (1, '2020-01-01') TO (1, ^1)",
+        "FROM (1, MINVALUE) TO (1, ^1)",
+        "FROM (1+1, ^1) TO (9, '2030-01-01')",
+        "FROM (1, (^1)) TO (9, '2030-01-01')",
+        "FROM (1, ^1+1) TO (9, '2030-01-01')",
+        "FROM (1, ^-1) TO (9, '2030-01-01')",
+        "FROM (abs(1), ^abs(1)) TO (9, '2030-01-01')",
+        "FROM (1, ^1::int) TO (9, '2030-01-01')",
+    ] {
+        fails(&format!("CREATE TABLE x PARTITION OF r FOR VALUES {bound}"), "date", "b");
+        fails(&format!("CREATE TABLE x PARTITION OF r (a DEFAULT 1) FOR VALUES {bound}"), "date", "b");
+        fails(&format!("ALTER TABLE r ATTACH PARTITION other FOR VALUES {bound}"), "date", "b");
+    }
+    // A user collation in another value of the bound.
+    for bound in [
+        "FROM ('a' COLLATE mine, 1, ^1) TO ('b', 1, '2030-01-01')",
+        "FROM ('a', 1, '2020-01-01') TO ('b' COLLATE mine, 1, ^1)",
+        "FROM ('a' COLLATE public.mine, 1, ^1) TO ('b' COLLATE mine, 1, '2030-01-01')",
+    ] {
+        fails(&format!("CREATE TABLE x PARTITION OF collated FOR VALUES {bound}"), "date", "b");
+        fails(&format!("ALTER TABLE collated ATTACH PARTITION plain FOR VALUES {bound}"), "date", "b");
+    }
+    let case = "CASE WHEN (k > 0) THEN 1 ELSE NULL::integer END";
+    fails("CREATE TABLE x PARTITION OF cases FOR VALUES FROM (^true) TO (1)", "integer", case);
+    let case = "CASE WHEN (k > 0) THEN CASE k WHEN 1 THEN 2 ELSE NULL::integer END ELSE 3 END";
+    fails("CREATE TABLE x PARTITION OF nested FOR VALUES IN (1, ^true)", "integer", case);
+}
+
 #[test]
 fn a_bound_converted_by_a_users_assignment_cast() {
     let (_db, mut c) = setup();

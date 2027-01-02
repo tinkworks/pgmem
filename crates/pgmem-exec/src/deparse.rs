@@ -111,6 +111,18 @@ pub fn deparse_expr(catalog: &Catalog, table: &TableDef, e: &ir::Expr) -> SqlRes
     })
 }
 
+/// The same text without line breaks, never in pretty mode (`deparse_expression`, for an error's message).
+pub(crate) fn deparse_expr_on_one_line(catalog: &Catalog, table: &TableDef, e: &ir::Expr) -> SqlResult<String> {
+    guarded(|| {
+        let n = table_analyzer(catalog, table).expr(e);
+        Ok(with_pretty(false, || {
+            let mut p = Printer::new(false, catalog, None).on_one_line();
+            p.expr(&n, false);
+            p.buf
+        }))
+    })
+}
+
 /// The type and type modifier (`exprTypmod`) of an expression stored on `table`.
 pub(crate) fn expr_type(catalog: &Catalog, table: &TableDef, e: &ir::Expr) -> SqlResult<(Type, i32)> {
     guarded(|| {
