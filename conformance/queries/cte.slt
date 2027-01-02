@@ -243,6 +243,23 @@ node:int4 | n:int8 | is_cycle:bool | path:text
 2 | NULL | f | {"(1,2)","(2,)"}
 1 | 2 | f | {"(1,2)"}
 
+# The self-reference renames the columns
+query
+WITH RECURSIVE g(n, k) AS (SELECT 1, 7 UNION ALL SELECT x.a % 2 + 1, '7' FROM g x(a, b)) CYCLE n, k SET is_cycle USING path SELECT n, k, is_cycle, path::text FROM g
+----
+n:int4 | k:int4 | is_cycle:bool | path:text
+1 | 7 | f | {"(1,7)"}
+2 | 7 | f | {"(1,7)","(2,7)"}
+1 | 7 | t | {"(1,7)","(2,7)","(1,7)"}
+
+query
+WITH RECURSIVE g(n, k) AS (SELECT 1, 7 UNION ALL SELECT x.a % 2 + 1, '7' FROM g x(a)) CYCLE n, k SET is_cycle USING path SELECT n, k, is_cycle, path::text FROM g
+----
+n:int4 | k:int4 | is_cycle:bool | path:text
+1 | 7 | f | {"(1,7)"}
+2 | 7 | f | {"(1,7)","(2,7)"}
+1 | 7 | t | {"(1,7)","(2,7)","(1,7)"}
+
 statement error 42804 cannot compare dissimilar column types integer and bigint at record column 1
 WITH RECURSIVE g(node) AS (SELECT 1::bigint UNION ALL SELECT e.dst FROM edges e JOIN g ON e.src = g.node) CYCLE node SET is_cycle USING path SELECT node, is_cycle FROM g
 

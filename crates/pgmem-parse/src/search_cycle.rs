@@ -99,12 +99,12 @@ fn literal(text: Option<&str>, fallback: bool) -> SqlResult<Expr> {
     lower_expr(e)
 }
 
-/// Where the recursive term reads the CTE: its alias (or name).
-fn self_reference(from: &[TableRef], name: &str) -> Option<String> {
-    fn find(t: &TableRef, name: &str) -> Option<String> {
+/// Where the recursive term reads the CTE: its alias (or name), and the names the alias gives its columns.
+fn self_reference(from: &[TableRef], name: &str) -> Option<(String, Vec<String>)> {
+    fn find(t: &TableRef, name: &str) -> Option<(String, Vec<String>)> {
         match t {
             TableRef::Table { name: n, alias, .. } if n.0.len() == 1 && n.base() == name => {
-                Some(alias.as_ref().map_or_else(|| name.to_owned(), |a| a.name.clone()))
+                Some(alias.as_ref().map_or_else(|| (name.to_owned(), Vec::new()), |a| (a.name.clone(), a.columns.clone())))
             }
             TableRef::Join { left, right, .. } => find(left, name).or_else(|| find(right, name)),
             _ => None,
@@ -156,7 +156,7 @@ pub(crate) fn apply(cte: &mut Cte) -> SqlResult<()> {
         return Err(SqlError::feature_not_supported("with a SEARCH or CYCLE clause, both sides of the UNION must be a SELECT"));
     };
     let names = output_names(&columns, &l.projection);
-    let q = self_reference(&r.from, &name).ok_or_else(|| SqlError::syntax("SEARCH / CYCLE needs a recursive reference"))?;
+    let (q, renamed) = self_reference(&r.from, &name).ok_or_else(|| SqlError::syntax("SEARCH / CYCLE needs a recursive reference"))?;
     let rows = |cols: &[String], kind: &str| -> SqlResult<(Expr, Expr)> {
         let mut lv = Vec::new();
         let mut rv = Vec::new();
@@ -172,7 +172,7 @@ pub(crate) fn apply(cte: &mut Cte) -> SqlResult<()> {
             rv.push(match projection_expr(&r.projection, i)? {
                 e if is_untyped(&e) => {
                     let always = (Expr::Literal(Literal::Bool(true)), e);
-                    Expr::Case { operand: None, whens: vec![always], else_result: Some(Box::new(column(&q, c))) }
+                    Expr::Case { operand: None, whens: vec![always], else_result: Some(Box::new(column(&q, renamed.get(i).unwrap_or(c)))) }
                 }
                 e => e,
             });
