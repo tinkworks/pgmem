@@ -193,6 +193,20 @@ fn aggregates_of_bound_parameters_are_not_shown() {
     assert_eq!(lines, ["Result"]);
 }
 
+/// So is an argument whose call that is not immutable folding drops, or may drop.
+#[test]
+fn aggregates_of_calls_that_folding_may_drop_are_not_shown() {
+    let (_db, mut c) = setup();
+    if std::env::var_os("PGMEM_TEST_DSN").is_some() {
+        return;
+    }
+    c.batch_execute(TABLES).expect("CREATE");
+    c.batch_execute("CREATE FUNCTION one(float8) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1'").expect("CREATE");
+    for arg in ["CASE WHEN false THEN now() END", "coalesce(1, random())", "random() * NULL", "random() * nullif(1, 1)", "one(random())"] {
+        assert_eq!(plan(&mut c, &format!("EXPLAIN (COSTS OFF) SELECT max({arg}) FROM pt")), "Result", "{arg}");
+    }
+}
+
 /// PostgreSQL reads every row for a `max` of a constant when another aggregate needs them, with a
 /// FILTER, and for a value that is not immutable, also when no partition is left.
 #[test]
@@ -207,6 +221,12 @@ fn aggregates_of_constants_over_every_row() {
         ("SELECT max(100) FILTER (WHERE v > 'a') FROM pt WHERE id < 5", scan),
         ("SELECT max(now()) FROM pt WHERE id < 5", scan),
         ("SELECT max(random()) FROM pt WHERE id < 5", scan),
+        ("SELECT max(random() * 10) FROM pt WHERE id < 5", scan),
+        ("SELECT max(now() - interval '1 day') FROM pt WHERE id < 5", scan),
+        ("SELECT max(-(random() * 10)::int) FROM pt WHERE id < 5", scan),
+        ("SELECT bool_and(NOT random() > 2) FROM pt WHERE id < 5", scan),
+        ("SELECT max(greatest(random(), 0.5)) FROM pt WHERE id < 5", scan),
+        ("SELECT max(ROW(1, 2)) FROM pt WHERE id < 5", scan),
         ("SELECT max(100), max(v) FROM pt WHERE id > 100", empty),
         ("SELECT max(now()) FROM pt WHERE id > 100", empty),
     ] {
