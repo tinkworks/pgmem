@@ -209,7 +209,7 @@ jobs:
       - run: python3 scripts/test_changelog_cut.py
       - run: actionlint
       - run: zizmor --offline --quiet --min-severity medium .github/workflows
-      - run: shellcheck scripts/*.sh
+      - run: shellcheck scripts/*.sh clients/psql/*.sh
       - run: typos
 
   pgx-examples:
