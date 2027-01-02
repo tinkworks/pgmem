@@ -254,7 +254,7 @@ fn vacuum_is_refused_in_a_pipeline_that_ran_a_statement() {
             let r = raw.pipeline(&[before, sql]);
             assert_eq!(r.tags.len(), 1, "{before}; {sql}: {:?}", r.tags);
             assert_eq!(r.errors, ["25001"], "{before}; {sql}");
-            assert_eq!(r.error_messages, [format!("{command} cannot be executed within a pipeline")], "{before}; {sql}");
+            assert_eq!(r.error_messages, [format!("{command} cannot run inside a transaction block")], "{before}; {sql}");
             assert_eq!(r.status, b'I');
         }
     }

@@ -1015,12 +1015,10 @@ impl Session {
         in_block_ok: bool,
         (full, analyze, skip_locked): (bool, bool, bool),
     ) -> SqlResult<QueryResult> {
-        if !in_block_ok && self.in_block() {
+        // After its first statement a pipeline is an implicit transaction block (PostgreSQL 18; 16 has a message of
+        // its own for it). The command would wait for the locks of that transaction.
+        if !in_block_ok && (self.in_block() || (self.pipeline && self.pipeline_ran)) {
             return Err(SqlError::new(code::ACTIVE_SQL_TRANSACTION, format!("{tag_name} cannot run inside a transaction block")));
-        }
-        // It would wait for the locks of the pipeline's own transaction.
-        if !in_block_ok && self.pipeline && self.pipeline_ran {
-            return Err(SqlError::new(code::ACTIVE_SQL_TRANSACTION, format!("{tag_name} cannot be executed within a pipeline")));
         }
         self.check_relations(tables)?;
         // ANALYZE in a transaction block holds SHARE UPDATE EXCLUSIVE on each table and reads
