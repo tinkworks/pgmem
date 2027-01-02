@@ -703,7 +703,7 @@ impl Binder<'_> {
             };
             exprs = exprs.into_iter().map(&fix).collect::<SqlResult<Vec<_>>>()?;
             order_keys = order_keys.into_iter().map(|k| k.try_map(fix)).collect::<SqlResult<Vec<_>>>()?;
-            let having = having.map(&fix).transpose()?;
+            let having = having.map(fix).transpose()?;
             let distinct_rw = distinct_rw.map(|d| d.into_iter().map(|k| k.try_map(fix)).collect::<SqlResult<Vec<_>>>()).transpose()?;
             if let Some(h) = having {
                 rel = Rel::Filter { input: Box::new(rel), pred: h };

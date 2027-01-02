@@ -65,6 +65,9 @@ mvn -B -f clients/jdbc/pom.xml test                  # pgjdbc (JDK 17+; PGMEM_BI
 PGMEM_TEST_DSN="host=127.0.0.1 port=5432 user=postgres" cargo nextest run -p pgmem --test it
 ```
 
+The workspace is built with the Rust in `rust-toolchain.toml` and promises an older one, `rust-version`. CI compiles it with
+that one too (`cargo +1.100.1 check`): use nothing newer.
+
 After any change: `cargo c && cargo lint && cargo t`.
 
 Only the crates the change touches (`cargo binstall one-unit@0.2.0`, or

@@ -1295,36 +1295,6 @@ fn regexp_split(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     Ok(Value::Array(out))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn like_semantics() {
-        assert!(like_match("hello", "h%o", Some('\\')).expect("like"));
-        assert!(like_match("hello", "h_llo", Some('\\')).expect("like"));
-        assert!(!like_match("hello", "h_lo", Some('\\')).expect("like"));
-        assert!(like_match("50%", "50\\%", Some('\\')).expect("like"));
-        assert!(!like_match("500", "50\\%", Some('\\')).expect("like"));
-        assert!(like_match("", "%", Some('\\')).expect("like"));
-        assert!(like_match("abcabc", "%bc", Some('\\')).expect("like"));
-    }
-
-    #[test]
-    fn quoting() {
-        assert_eq!(quote_ident("my table"), "\"my table\"");
-        assert_eq!(quote_ident("users"), "users");
-        assert_eq!(quote_ident("select"), "\"select\"");
-        assert_eq!(quote_literal("a'b"), "'a''b'");
-    }
-
-    #[test]
-    fn replacement_syntax() {
-        assert_eq!(replacement(r"[\1]"), "[${1}]");
-        assert_eq!(replacement(r"\&!"), "${0}!");
-    }
-}
-
 // ---------------------------------------------------------------------------------------------
 // bytea byte/bit access and encoding conversion
 // ---------------------------------------------------------------------------------------------
@@ -1449,4 +1419,34 @@ fn convert(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     let to = encoding(s(&a[2]), "destination")?;
     let text = decode_from(bytes_of(&a[0]), from)?;
     Ok(Value::Bytea(encode_to(&text, to)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn like_semantics() {
+        assert!(like_match("hello", "h%o", Some('\\')).expect("like"));
+        assert!(like_match("hello", "h_llo", Some('\\')).expect("like"));
+        assert!(!like_match("hello", "h_lo", Some('\\')).expect("like"));
+        assert!(like_match("50%", "50\\%", Some('\\')).expect("like"));
+        assert!(!like_match("500", "50\\%", Some('\\')).expect("like"));
+        assert!(like_match("", "%", Some('\\')).expect("like"));
+        assert!(like_match("abcabc", "%bc", Some('\\')).expect("like"));
+    }
+
+    #[test]
+    fn quoting() {
+        assert_eq!(quote_ident("my table"), "\"my table\"");
+        assert_eq!(quote_ident("users"), "users");
+        assert_eq!(quote_ident("select"), "\"select\"");
+        assert_eq!(quote_literal("a'b"), "'a''b'");
+    }
+
+    #[test]
+    fn replacement_syntax() {
+        assert_eq!(replacement(r"[\1]"), "[${1}]");
+        assert_eq!(replacement(r"\&!"), "${0}!");
+    }
 }
