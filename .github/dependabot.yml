@@ -15,10 +15,7 @@ updates:
       interval: weekly
     cooldown:
       default-days: 7
-    ignore:
-      # Rule: libraries stay on the Rust that Rune pins; already on 1.100, hold there until Rune moves past it.
-      - dependency-name: "rust-toolchain"
-        versions: [">=1.101"]
+    # Rule: the toolchain moves, and the promise (`rust-version`) stays at 1.100 until Rune, which pins 1.99.1, moves past it.
   - package-ecosystem: github-actions
     directory: /
     schedule:
