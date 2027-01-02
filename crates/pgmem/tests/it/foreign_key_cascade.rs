@@ -260,6 +260,26 @@ fn actions_check_a_unique_expression_index_against_the_rows_written_before() {
     let (_db, mut c) = two_keys("1, 2, 3", "a int DEFAULT 3 REFERENCES p ON DELETE SET DEFAULT", "(1, 1), (2, 2)");
     c.batch_execute("CREATE UNIQUE INDEX ON t ((a * 10))").expect("index");
     expect_code(c.batch_execute("DELETE FROM p WHERE id < 3"), "23505");
+    // The DELETE itself fails, not the COMMIT.
+    c.batch_execute("BEGIN").expect("BEGIN");
+    expect_code(c.batch_execute("DELETE FROM p WHERE id < 3"), "23505");
+    c.batch_execute("ROLLBACK").expect("ROLLBACK");
     c.batch_execute("DELETE FROM p WHERE id = 1").expect("one row");
     assert_eq!(rows_of_t(&mut c), ["(1,3)", "(2,2)"]);
+}
+
+/// A row trigger makes the action look the keys up again for each row: it finds the row written just before.
+#[test]
+fn an_action_with_a_row_trigger_checks_a_unique_expression_index_row_by_row() {
+    let (_db, mut c) = two_keys("1, 2, 3", "a int DEFAULT 3 REFERENCES p ON DELETE SET DEFAULT", "(1, 1), (2, 1)");
+    c.batch_execute(
+        "CREATE UNIQUE INDEX ON t ((a * 10 + CASE a WHEN 3 THEN 0 ELSE n END));
+         CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
+         CREATE TRIGGER keep BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION keep();
+         BEGIN",
+    )
+    .expect("setup");
+    expect_code(c.batch_execute("DELETE FROM p WHERE id = 1"), "23505");
+    c.batch_execute("ROLLBACK").expect("ROLLBACK");
+    assert_eq!(rows_of_t(&mut c), ["(1,1)", "(2,1)"]);
 }

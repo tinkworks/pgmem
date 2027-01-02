@@ -576,15 +576,15 @@ impl<'a> Merger<'a, '_> {
     fn write(&mut self, effect: Effect) -> SqlResult<()> {
         let (ctx, target) = (self.ctx, &self.plan.rules.table);
         match &effect {
-            Effect::Insert { to, new, .. } => self.add(*to, None, leaf_row(ctx.txn, target, *to, new))?,
-            Effect::Update { of, id, old, new, .. } => {
+            Effect::Insert { to, new_id, new } => self.add(*to, None, (*new_id, leaf_row(ctx.txn, target, *to, new)))?,
+            Effect::Update { of, id, new_id, old, new } => {
                 self.lock(*of, *id, update_lock_mode(self.rules(*of)?, old, new))?;
-                self.add(*of, Some((*id, old)), new.clone())?;
+                self.add(*of, Some((*id, old)), (*new_id, new.clone()))?;
             }
             Effect::Delete(from, id, _) => self.remove(*from, *id)?,
-            Effect::Move { from, id, to, new, .. } => {
+            Effect::Move { from, id, to, new_id, new, .. } => {
                 self.remove(*from, *id)?;
-                self.add(*to, None, leaf_row(ctx.txn, target, *to, new))?;
+                self.add(*to, None, (*new_id, leaf_row(ctx.txn, target, *to, new)))?;
             }
         }
         self.effects.push(effect);
@@ -608,10 +608,10 @@ impl<'a> Merger<'a, '_> {
         Ok(())
     }
 
-    fn add(&mut self, leaf: Oid, old: Option<(RowId, &Row)>, new: Row) -> SqlResult<()> {
+    fn add(&mut self, leaf: Oid, old: Option<(RowId, &Row)>, (id, new): (RowId, Row)) -> SqlResult<()> {
         let ctx = self.ctx;
         let (inserter, rows) = self.inserter(leaf)?;
-        inserter.add(old, &new, ctx)?;
+        inserter.add(old, (id, &new), ctx)?;
         rows.push(new);
         Ok(())
     }

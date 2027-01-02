@@ -6,11 +6,12 @@ use super::{Checks, Written, display, pad};
 use crate::bind::dml::{ExclusionCheck, RowRules};
 use crate::eval::{EvalCtx, eval, eval_pred};
 use crate::plan::Row;
+use crate::triggers::Stored;
 use pgmem_catalog::TableDef;
 use pgmem_storage::locks::ConstraintId;
 use pgmem_storage::{Claim, Isolation, RowId};
 use pgmem_types::{SqlError, SqlResult, Value, code};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// The row's key values, or None when the predicate excludes it or a key is NULL.
 fn keys(x: &ExclusionCheck, row: &Row, ctx: &EvalCtx) -> SqlResult<Option<Vec<Value>>> {
@@ -73,11 +74,13 @@ struct Current<'a> {
     con: ConstraintId,
     /// The keys, with the table's version they were read at.
     keys: Option<(u64, Vec<Keyed>)>,
+    /// The versions whose place in the index these have ([`Stored::InPlace`]).
+    places: HashMap<RowId, RowId>,
 }
 
 impl<'a> Current<'a> {
     fn new(x: &'a ExclusionCheck, table: &'a TableDef) -> Current<'a> {
-        Current { x, table, con: (table.oid, x.name.clone()), keys: None }
+        Current { x, table, con: (table.oid, x.name.clone()), keys: None, places: HashMap::new() }
     }
 
     /// Reads the keys unless they were read since the table last changed. Whether it did.
@@ -92,6 +95,9 @@ impl<'a> Current<'a> {
             if let Some(k) = keys(self.x, &row, ctx)? {
                 keyed.push((id, k));
             }
+        }
+        if !self.places.is_empty() {
+            keyed.sort_by_key(|(id, _)| *self.places.get(id).unwrap_or(id));
         }
         self.keys = Some((version, keyed));
         Ok(true)
@@ -144,6 +150,24 @@ struct Checked<'a> {
 }
 
 impl Checked<'_> {
+    /// Whether `k` conflicts with a row stored before it, also one that another transaction has not committed:
+    /// waits for none (`CEOUC_NOWAIT`).
+    fn meets(&mut self, k: &[Value], replaced: &HashSet<RowId>, ctx: &EvalCtx) -> SqlResult<bool> {
+        for (earlier, _) in &self.added {
+            if conflicts(self.current.x, k, earlier, ctx)? {
+                return Ok(true);
+            }
+        }
+        // As in `Current::conflict`: a row not listed any more is among the ones read next.
+        for other in ctx.txn.excluded_by_others(&self.current.con) {
+            if conflicts(self.current.x, k, &other.key, ctx)? {
+                return Ok(true);
+            }
+        }
+        self.current.read(ctx)?;
+        Ok(self.current.first(k, |id| replaced.contains(&id), ctx)?.is_some())
+    }
+
     /// A key that conflicts with `k` among the statement's first `n` new rows or the current
     /// ones (then with the row's id), waiting as [`Current::conflict`] does.
     fn conflict(
@@ -186,24 +210,41 @@ impl<'a> Exclusions<'a> {
         std::mem::take(&mut self.placed)
     }
 
-    /// Claims `row`, which replaces `old` for an update, in constraint `i` of the rules, and checks
-    /// it there unless the constraint is deferrable; `placed` is what [`Exclusions::take_placed`] said
+    /// Claims `row`, which the statement stores as `id` and which replaces `old` for an update, in
+    /// constraint `i` of the rules, and checks it there unless the constraint is deferrable; of a deferred
+    /// one it notes whether the row conflicts now. `placed` is what [`Exclusions::take_placed`] said
     /// of the row, `replaced` are the rows the statement has replaced or deleted.
-    pub fn add(&mut self, i: usize, placed: bool, old: Option<&Row>, row: &Row, replaced: &HashSet<RowId>, ctx: &EvalCtx) -> SqlResult<()> {
+    pub fn add(
+        &mut self,
+        i: usize,
+        placed: bool,
+        (old, (id, row)): (Option<(RowId, &Row)>, (RowId, &Row)),
+        replaced: &HashSet<RowId>,
+        ctx: &EvalCtx,
+    ) -> SqlResult<()> {
         let c = &mut self.each[i];
         if placed && !c.deferrable {
             return Ok(());
         }
         let x = c.current.x;
         let Some(k) = keys(x, row, ctx)? else { return Ok(()) };
-        let old = old.map(|old| keys(x, old, ctx)).transpose()?.flatten();
+        let constraint = self.rules.table.constraints.iter().find(|con| con.name == x.name);
+        if let Some(con) = constraint.filter(|con| ctx.env.constraint_modes.deferred(con)) {
+            let in_place = old.filter(|(_, old)| self.rules.excluded_by.iter().all(|s| old.get(*s) == row.get(*s)));
+            let stored = match in_place {
+                Some((from, _)) => Some(Stored::InPlace { from, id }),
+                None => c.meets(&k, replaced, ctx)?.then_some(Stored::Conflicting(id)),
+            };
+            ctx.state.stored.borrow_mut().extend(stored.map(|s| (con.oid, s)));
+        }
+        let old = old.map(|(_, old)| keys(x, old, ctx)).transpose()?.flatten();
         // A key the row keeps was checked when it was written.
         let kept = old.is_some_and(|old| same_key(&old, &k));
         if !kept {
-            let id = ctx.txn.claim_excluded(&c.current.con, k.clone());
+            let claim = ctx.txn.claim_excluded(&c.current.con, k.clone());
             let n = c.added.len();
             if !c.deferrable
-                && let Some((_, other)) = c.conflict(&k, Some(id), n, replaced, ctx)?
+                && let Some((_, other)) = c.conflict(&k, Some(claim), n, replaced, ctx)?
             {
                 return Err(violation(self.rules, x, &k, &other));
             }
@@ -283,9 +324,10 @@ impl<'a> Exclusions<'a> {
 }
 
 /// Checks `rows`, in the order this transaction wrote them, against deferrable exclusion constraint
-/// `name`, in the latest committed state. Of two that conflict the later one is refused, as in
-/// Postgres, where the earlier one met no conflict.
-pub(super) fn check_written(rules: &RowRules, name: &str, rows: &[Written], ctx: &EvalCtx) -> SqlResult<()> {
+/// `name`, in the latest committed state. As in Postgres, those that `stored` says met a conflict come
+/// first, in the order they met it, and may be refused for any row. Of two others that conflict the later
+/// one is refused: the earlier one met no conflict.
+pub(super) fn check_written(rules: &RowRules, name: &str, rows: &[Written], stored: &[Stored], ctx: &EvalCtx) -> SqlResult<()> {
     let Some(x) = rules.exclusions.iter().find(|x| x.name == name) else { return Ok(()) };
     let mut keyed = Vec::with_capacity(rows.len());
     for row in rows {
@@ -296,6 +338,27 @@ pub(super) fn check_written(rules: &RowRules, name: &str, rows: &[Written], ctx:
         }
     }
     let mut current = Current::new(x, &rules.table);
+    // When the check of each row version was due.
+    let mut due: HashMap<RowId, usize> = HashMap::new();
+    for (n, s) in stored.iter().enumerate() {
+        match s {
+            Stored::Conflicting(id) => {
+                due.insert(*id, n);
+            }
+            Stored::InPlace { from, id } => {
+                due.extend(due.get(from).copied().map(|n| (*id, n)));
+                let place = *current.places.get(from).unwrap_or(from);
+                current.places.insert(*id, place);
+            }
+        }
+    }
+    let (mut met, keyed): (Vec<Keyed>, Vec<Keyed>) = keyed.into_iter().partition(|(id, _)| due.contains_key(id));
+    met.sort_by_key(|(id, _)| due.get(id));
+    for (id, k) in met {
+        if let Some((_, old)) = current.conflict(&k, None, |other| other == id, ctx)? {
+            return Err(violation(rules, x, &k, &old));
+        }
+    }
     // The row itself, and those after it, which are checked against it.
     let mut unchecked: HashSet<RowId> = keyed.iter().map(|(id, _)| *id).collect();
     for (id, k) in keyed {
