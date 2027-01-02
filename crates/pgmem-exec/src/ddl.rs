@@ -410,6 +410,15 @@ pub(crate) fn alter_table_action(
         crate::rules::set_enabled(&table, name, *mode, txn)?;
         return Ok(current.clone());
     }
+    if let ir::AlterTableAction::RenameConstraint { old, new } = action {
+        let trigger = txn.catalog().constraint_triggers(table.oid).find(|t| t.constraint_name == *old).cloned();
+        if let Some(trigger) = trigger {
+            // The trigger keeps its name, and its clones on partitions keep their constraints' names.
+            txn.catalog().ensure_constraint_name_free(&table, new)?;
+            txn.catalog_mut().put_trigger(pgmem_catalog::TriggerDef { constraint_name: new.clone(), ..(*trigger).clone() });
+            return Ok(current.clone());
+        }
+    }
     // Generated columns reading a dropped column go with it. `column_drop` has refused the drop or
     // dropped the other dependents.
     if let ir::AlterTableAction::DropColumn { name, .. } = action {

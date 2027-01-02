@@ -288,6 +288,70 @@ fn a_renamed_constraint_takes_no_name_of_a_constraint_trigger_or_relation() {
     assert_eq!(text_value(&mut c, names).as_deref(), Some("ct nn o pk plain"));
 }
 
+/// ADD CONSTRAINT refuses the name of a constraint trigger's constraint, which RENAME CONSTRAINT
+/// renames without the trigger; a partition added later names its own after the trigger (#971).
+#[test]
+fn a_constraint_triggers_constraint_is_found_by_name() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+         CREATE TABLE o (a int PRIMARY KEY);
+         CREATE TABLE t (a int, b int) PARTITION BY LIST (a);
+         CREATE TABLE t1 PARTITION OF t FOR VALUES IN (1);
+         CREATE CONSTRAINT TRIGGER ct AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()",
+    )
+    .expect("setup");
+    let refused = |c: &mut Client, sql: &str, table: &str| {
+        let e = c.batch_execute(sql).expect_err(sql);
+        assert_eq!(message(&e), format!("constraint \"ct\" for relation \"{table}\" already exists"), "{sql}");
+        expect_code(Err::<(), _>(e), "42710");
+    };
+    for what in ["CHECK (a > 0)", "UNIQUE (a)", "PRIMARY KEY (a)", "FOREIGN KEY (a) REFERENCES o", "NOT NULL b"] {
+        refused(&mut c, &format!("ALTER TABLE t ADD CONSTRAINT ct {what}"), "t");
+    }
+    refused(&mut c, "ALTER TABLE t ADD COLUMN c int CONSTRAINT ct NOT NULL", "t");
+    c.batch_execute("ALTER TABLE t RENAME CONSTRAINT ct TO x").expect("rename");
+    refused(&mut c, "ALTER TABLE t ADD CONSTRAINT ct CHECK (a > 0)", "t1");
+    c.batch_execute("CREATE TABLE t2 PARTITION OF t FOR VALUES IN (2)").expect("partition");
+    let names = "SELECT string_agg(conrelid::regclass || ' ' || tgname || ' ' || conname, ', ' ORDER BY conrelid::regclass::text)
+                 FROM pg_constraint JOIN pg_trigger ON tgconstraint = pg_constraint.oid WHERE contype = 't'";
+    assert_eq!(text_value(&mut c, names).as_deref(), Some("t ct x, t1 ct ct, t2 ct ct"));
+}
+
+/// A composite type's name is taken for an index, and for a relation that is renamed (#971).
+#[test]
+fn a_composite_types_name_is_a_relations() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TYPE ty AS (a int);
+         CREATE SEQUENCE s;
+         CREATE VIEW v AS SELECT 1 AS a;
+         CREATE MATERIALIZED VIEW mv AS SELECT 1 AS a;
+         CREATE TABLE t (a int);
+         CREATE UNIQUE INDEX ui ON t (a)",
+    )
+    .expect("setup");
+    for sql in [
+        "CREATE INDEX ty ON t (a)",
+        "ALTER TABLE t ADD CONSTRAINT ty UNIQUE (a)",
+        "ALTER TABLE t ADD CONSTRAINT ty PRIMARY KEY (a)",
+        "ALTER TABLE t ADD CONSTRAINT ty EXCLUDE USING btree (a WITH =)",
+        "ALTER TABLE t ADD CONSTRAINT ty UNIQUE USING INDEX ui",
+        "ALTER SEQUENCE s RENAME TO ty",
+        "ALTER TABLE t RENAME TO ty",
+        "ALTER VIEW v RENAME TO ty",
+        "ALTER MATERIALIZED VIEW mv RENAME TO ty",
+    ] {
+        let e = c.batch_execute(sql).expect_err(sql);
+        assert_eq!(message(&e), "relation \"ty\" already exists", "{sql}");
+        expect_code(Err::<(), _>(e), "42P07");
+    }
+    c.batch_execute("CREATE INDEX IF NOT EXISTS ty ON t (a)").expect("skipped");
+    c.batch_execute("CREATE TYPE t_a_idx AS (a int); CREATE INDEX ON t (a)").expect("a name of its own");
+    let names = "SELECT string_agg(indexrelid::regclass::text, ' ' ORDER BY indexrelid::regclass::text) FROM pg_index WHERE indrelid = 't'::regclass";
+    assert_eq!(text_value(&mut c, names).as_deref(), Some("t_a_idx1 ui"));
+}
+
 /// A referential action's rows are checked against deferrable constraints at the end of the statement,
 /// or when deferred constraints are (#904).
 #[test]

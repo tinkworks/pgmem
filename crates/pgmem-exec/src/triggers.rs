@@ -328,9 +328,11 @@ fn install(txn: &mut Txn, mut def: TriggerDef, rel_name: &str, or_replace: bool,
         Some(t) => t.oid,
         None => txn.catalog_mut().alloc_oid(),
     };
-    // A clone is a constraint trigger of its own, with a `pg_constraint` row of its own.
+    // A clone is a constraint trigger of its own, with a `pg_constraint` row of its own, named like
+    // the trigger also when the constraint cloned was renamed.
     if in_partition && def.constraint != 0 {
         def.constraint = txn.catalog_mut().alloc_oid();
+        def.constraint_name.clone_from(&def.name);
     }
     let oid = def.oid;
     let (table, row) = (def.table, def.for_each_row);

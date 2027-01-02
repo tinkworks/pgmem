@@ -765,20 +765,22 @@ pub fn add_constraint(
     let mut constraint_names: Vec<String> = taken.clone();
     constraint_names.extend(table.constraints.iter().map(|c| c.name.clone()));
     constraint_names.extend(table.live_columns().filter(|(_, c)| c.not_null).map(|(_, c)| crate::inherit::not_null_name(table, c)));
+    constraint_names.extend(catalog.constraint_triggers(table.oid).map(|t| t.constraint_name.clone()));
     // A key's name is its index's too, so it avoids every index.
     let mut used = constraint_names.clone();
     used.extend(table.indexes.iter().map(|i| i.name.clone()));
     // A key constraint's index is a relation: its name clashes with any relation first.
     if let Some(n) = &cname
         && matches!(kind, ir::TableConstraintKind::PrimaryKey(_) | ir::TableConstraintKind::Unique { .. })
-        && (table.indexes.iter().any(|i| &i.name == n) || catalog.relation(&schema, n).is_some())
+        && (table.indexes.iter().any(|i| &i.name == n) || catalog.relation_name_is_used(&schema, n))
     {
         return Err(SqlError::new(code::DUPLICATE_TABLE, format!("relation \"{n}\" already exists")));
     }
+    // `USING INDEX` has its own checks, below.
     if let Some(n) = &cname
-        && (table.has_constraint(n) || table.live_columns().any(|(_, c)| c.not_null && crate::inherit::not_null_name(table, c) == *n))
+        && !matches!(kind, ir::TableConstraintKind::UsingIndex { .. })
     {
-        return Err(SqlError::new(code::DUPLICATE_OBJECT, format!("constraint \"{n}\" for relation \"{tname}\" already exists")));
+        catalog.ensure_constraint_name_free(table, n)?;
     }
     match kind {
         ir::TableConstraintKind::Exclude { method, elements, opclasses, predicate } => {
@@ -833,6 +835,10 @@ pub fn add_constraint(
                 ));
             }
             let name = cname.unwrap_or_else(|| index.clone());
+            // The index is renamed first.
+            if name != *index {
+                catalog.ensure_relation_name_free(&schema, &name)?;
+            }
             // The index's own name isn't compared with the constraints' until `pg_constraint` gets its row.
             if constraint_names.contains(&name) {
                 return Err(SqlError::new(
@@ -1317,7 +1323,7 @@ pub fn bind_create_index(b: &Binder, ci: &ir::CreateIndex) -> SqlResult<Option<(
     let reloptions = crate::reloptions::create(crate::reloptions::Target::Index(Some(method)), &ci.reloptions)?;
     let name = match &ci.name {
         Some(n) => {
-            if catalog.relation(&table.schema, n).is_some() {
+            if catalog.relation_name_is_used(&table.schema, n) {
                 if ci.if_not_exists {
                     return Ok(None);
                 }
@@ -1484,6 +1490,7 @@ fn add_column_action(
             let mut collisions = column_extra.iter().filter(|n| *n != name).cloned().collect::<Vec<_>>();
             collisions.extend(def.constraints.iter().map(|c| c.name.clone()));
             collisions.extend(def.live_columns().filter(|(_, c)| c.not_null).map(|(_, c)| crate::inherit::not_null_name(&def, c)));
+            collisions.extend(b.catalog.constraint_triggers(def.oid).map(|t| t.constraint_name.clone()));
             if collisions.contains(name) {
                 return Err(SqlError::new(
                     code::DUPLICATE_OBJECT,
@@ -1829,9 +1836,7 @@ pub fn bind_alter_table(
             Ok(AlterOutcome::Replace { def: Box::new(def), rename_from: None, sequences: vec![], validate: Validation::None })
         }
         ir::AlterTableAction::RenameTable { new } => {
-            if b.catalog.relation(&table.schema, new).is_some() {
-                return Err(SqlError::new(code::DUPLICATE_TABLE, format!("relation \"{new}\" already exists")));
-            }
+            b.catalog.ensure_relation_name_free(&table.schema, new)?;
             b.catalog.ensure_type_name_free(&table.schema, new)?;
             def.name = new.clone();
             Ok(AlterOutcome::Replace {
@@ -1962,14 +1967,8 @@ pub fn bind_alter_table(
                         validate: Validation::None,
                     });
                 }
-                if let Some(new_name) = &con.name
-                    && (def.has_constraint(new_name)
-                        || def.live_columns().any(|(_, c)| c.not_null && crate::inherit::not_null_name(&def, c) == *new_name))
-                {
-                    return Err(SqlError::new(
-                        code::DUPLICATE_OBJECT,
-                        format!("constraint \"{new_name}\" for relation \"{tname}\" already exists"),
-                    ));
+                if let Some(new_name) = &con.name {
+                    b.catalog.ensure_constraint_name_free(&def, new_name)?;
                 }
                 let auto_name = if con.name.is_some() {
                     None
@@ -2172,7 +2171,7 @@ fn add_exclusion(
     let name = cname.unwrap_or_else(|| {
         choose_name(b.catalog, &table.schema, &all_used, &tname, if temporal == Some(true) { &[] } else { &refs }, suffix)
     });
-    if table.indexes.iter().any(|i| i.name == name) || b.catalog.relation(&table.schema, &name).is_some() {
+    if table.indexes.iter().any(|i| i.name == name) || b.catalog.relation_name_is_used(&table.schema, &name) {
         return Err(SqlError::new(code::DUPLICATE_TABLE, format!("relation \"{name}\" already exists")));
     }
     let index_reloptions = crate::reloptions::create(crate::reloptions::Target::Index(Some(method)), reloptions)?;

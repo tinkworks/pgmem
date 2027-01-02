@@ -1622,7 +1622,11 @@ impl Catalog {
     /// Whether a table or domain in `schema` has a constraint of this name, NOT NULL included.
     pub fn has_constraint_named(&self, schema: &str, name: &str) -> bool {
         let by = By::Constraint(name.to_owned());
-        self.tables.in_schema(by.clone(), schema).next().is_some() || self.types.in_schema(by, schema).next().is_some()
+        self.tables.in_schema(by.clone(), schema).next().is_some()
+            || self.types.in_schema(by, schema).next().is_some()
+            || self.triggers().any(|t| {
+                t.constraint != 0 && t.constraint_name == name && self.tables.by_oid(t.table).is_some_and(|table| table.schema == schema)
+            })
     }
 
     /// The tables with a foreign key to the table `name`.
@@ -1669,11 +1673,14 @@ impl Catalog {
             .or_else(|| self.index_by_oid(oid).map(|(t, i)| Relation::Index { table: t.qualified(), index: Box::new(i) }))
     }
 
+    /// Whether `schema` has a `pg_class` entry of this name: a relation's or a composite type's.
+    pub fn relation_name_is_used(&self, schema: &str, name: &str) -> bool {
+        self.relation(schema, name).is_some() || self.composite_relation(schema, name).is_some()
+    }
+
     /// Fails with `42P07` when a relation in `schema` has this name.
     pub fn ensure_relation_name_free(&self, schema: &str, name: &str) -> SqlResult<()> {
-        // A composite type has a pg_class entry, so it takes a relation name too.
-        let composite = self.types.get(&QualName::new(schema, name)).is_some_and(|t| matches!(t.kind, TypeDefKind::Composite { .. }));
-        if self.relation(schema, name).is_some() || composite {
+        if self.relation_name_is_used(schema, name) {
             return Err(SqlError::new(code::DUPLICATE_TABLE, format!("relation \"{name}\" already exists")));
         }
         Ok(())
@@ -1773,10 +1780,15 @@ impl Catalog {
         self.triggers.values()
     }
 
+    /// The constraint triggers of table `oid`: each has a constraint, whose name can differ from its own.
+    pub fn constraint_triggers(&self, oid: Oid) -> impl Iterator<Item = &Arc<TriggerDef>> {
+        self.triggers().filter(move |t| t.table == oid && t.constraint != 0)
+    }
+
     /// Fails with `42710` when a constraint of `table` has this name, be it a constraint trigger's
     /// (`ConstraintNameIsUsed`).
     pub fn ensure_constraint_name_free(&self, table: &TableDef, name: &str) -> SqlResult<()> {
-        let of_trigger = || self.triggers().any(|t| t.table == table.oid && t.constraint != 0 && t.constraint_name == name);
+        let of_trigger = || self.constraint_triggers(table.oid).any(|t| t.constraint_name == name);
         if table.constraint_name_is_used(name) || of_trigger() {
             return Err(SqlError::new(
                 code::DUPLICATE_OBJECT,
@@ -2067,7 +2079,7 @@ impl Catalog {
     /// already claimed by the statement being analyzed.
     pub fn choose_relation_name(&self, schema: &str, name1: &str, columns: &[&str], label: &str, taken: &[String]) -> String {
         choose_object_name(name1, columns, label, |n| {
-            self.relation(schema, n).is_none()
+            !self.relation_name_is_used(schema, n)
                 && !taken.iter().any(|t| t == n)
                 && (self.names_in_flight.is_empty() || !self.names_in_flight.contains(&QualName::new(schema, n)))
         })
