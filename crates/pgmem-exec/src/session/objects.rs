@@ -1064,25 +1064,24 @@ impl Session {
     ) -> SqlResult<Vec<Notice>> {
         let _ctx = pgmem_types::context::enter(self.format_context());
         let catalog = self.catalog_snapshot();
-        let mut targets: Vec<std::sync::Arc<pgmem_catalog::TableDef>> = Vec::new();
-        let mut named = BTreeSet::new();
+        // Each with whether the statement names it: a partition can be there twice, by its name and for its parent.
+        let mut targets: Vec<(std::sync::Arc<pgmem_catalog::TableDef>, bool)> = Vec::new();
         for name in tables {
             if let Some(pgmem_catalog::Relation::Table(t)) = catalog.find_relation(name)? {
                 let partitions = catalog.partition_descendants(t.oid);
-                named.insert(t.oid);
-                targets.push(t);
-                targets.extend(partitions);
+                targets.push((t, true));
+                targets.extend(partitions.into_iter().map(|p| (p, false)));
             }
         }
         if tables.is_empty() {
-            targets.extend(catalog.tables().cloned());
+            targets.extend(catalog.tables().cloned().map(|t| (t, false)));
         }
         // `vacuum_is_permitted_for_relation`: each partition is checked for itself.
         let env = self.env();
         let role = crate::roles::current_role(&env);
         let mut notices = Vec::new();
         if !crate::roles::owns_database(&catalog, &env, &env.database) {
-            targets.retain(|t| {
+            targets.retain(|(t, _)| {
                 let permitted = crate::roles::has_privilege(&catalog, &env, &role, &pgmem_catalog::GrantObject::Relation(t.oid), 'm');
                 if !permitted {
                     let command = if vacuum { "vacuum" } else { "analyze" };
@@ -1093,14 +1092,14 @@ impl Session {
             });
         }
         let now = self.clock.now_micros();
-        for t in &targets {
+        for (t, named) in &targets {
             // A partitioned table has no rows to vacuum.
             if vacuum && !catalog.is_partitioned(t.oid) {
                 if !full {
                     self.db.stats().vacuumed(t.oid, now);
                 } else if !self.copy_when_free(t, skip_locked, |_, _| true)? {
-                    // Not analyzed either. Only a table the statement names gets a warning (`vacuum_open_relation`).
-                    if named.contains(&t.oid) {
+                    // Not analyzed either. Only an entry the statement names gets a warning (`vacuum_open_relation`).
+                    if *named {
                         let message = format!("skipping vacuum of \"{}\" --- lock not available", t.name);
                         notices.push(Notice { severity: "WARNING", code: code::LOCK_NOT_AVAILABLE, message });
                     }
