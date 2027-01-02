@@ -907,12 +907,9 @@ fn pg_listening_channels(_: &[Value], ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     Ok(ctx.env.objects.listening.iter().map(|c| vec![Value::Text(c.clone())]).collect())
 }
 
-/// PostgreSQL 18's keyword list (word, catcode, barelabel, catdesc, baredesc), recorded from the server.
-pub(super) const KEYWORDS: &str = include_str!("../catalog_views/pg_keywords.tsv");
-
 /// `pg_get_keywords()`: PostgreSQL 18's keyword list (recorded from the server), in its order.
 fn pg_get_keywords(_: &[Value], _: &EvalCtx) -> SqlResult<Vec<Row>> {
-    Ok(KEYWORDS
+    Ok(pgmem_parse::KEYWORDS
         .lines()
         .filter(|l| !l.is_empty())
         .map(|l| {

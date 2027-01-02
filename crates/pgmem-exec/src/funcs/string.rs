@@ -833,7 +833,7 @@ fn is_quoted_keyword(word: &str) -> bool {
     static QUOTED: std::sync::OnceLock<std::collections::HashSet<&'static str>> = std::sync::OnceLock::new();
     QUOTED
         .get_or_init(|| {
-            super::array::KEYWORDS
+            pgmem_parse::KEYWORDS
                 .lines()
                 .filter_map(|l| {
                     let mut f = l.split('\t');

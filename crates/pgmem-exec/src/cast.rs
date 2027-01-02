@@ -280,6 +280,23 @@ pub fn bpchar_trim(v: Value) -> Value {
     v.without_padding()
 }
 
+/// Whether the conversion of `from` to `to` drops the padding of a `char(n)` (`rtrim1`): it is one, and `to`
+/// another string type, or they are arrays of such types. Not to `"char"`, which takes the first character,
+/// also a space. [`cast_value_ctx`] can't tell, as it knows only the value.
+pub(crate) fn drops_padding(from: &Type, to: &Type) -> bool {
+    match (from.base(), to.base()) {
+        (Type::Bpchar, to) => matches!(to, Type::Text | Type::Varchar | Type::Name | Type::CiText),
+        (Type::Array(from), Type::Array(to)) => from.base() == Type::Bpchar && drops_padding(&from, &to),
+        _ => false,
+    }
+}
+
+/// [`cast_value_ctx`] of a value of type `from`, as an assignment converts it.
+pub(crate) fn assign_value(v: Value, from: &Type, to: &Type, typmod: i32) -> SqlResult<Value> {
+    let v = if drops_padding(from, to) { bpchar_trim(v) } else { v };
+    cast_value_ctx(v, to, typmod, false)
+}
+
 /// The name of [`bpchar_trim_fn`] where it makes a value to compare, not one of type `text`.
 pub(crate) const UNPADDED: &str = "__pgmem_unpadded";
 

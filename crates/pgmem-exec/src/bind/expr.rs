@@ -225,13 +225,9 @@ fn coerce_inner(b: &Binder, mut e: Expr, from: &Type, to: &Type, typmod: i32, co
         return Ok(e);
     }
     // bpchar → another string type drops the padding (`rtrim1`), as Postgres' cast does; between arrays,
-    // each element's. The cast to "char" of an element takes the first character, also a space.
-    let unpadded = match (from, to) {
-        (Type::Bpchar, _) if string && *to != Type::Bpchar => Some(Type::Text),
-        (Type::Array(a), Type::Array(z)) if z.base() != Type::Char && drops_padding(a, &z.base()) => Some(Type::array_of(Type::Text)),
-        _ => None,
-    };
-    if let Some(unpadded) = unpadded {
+    // each element's.
+    if crate::cast::drops_padding(from, to) {
+        let unpadded = if from.element().is_some() { Type::array_of(Type::Text) } else { Type::Text };
         let trimmed = match e {
             Expr::Const(v) => Expr::Const(crate::cast::bpchar_trim(v)),
             other => Expr::Call { func: crate::funcs::strict("rtrim", crate::cast::bpchar_trim_fn), args: vec![other] },
@@ -3038,7 +3034,7 @@ impl Binder<'_> {
                 let res = resolve(&lt, &ct)?;
                 check(&res)?;
                 let l = coerce(self, l, &lt, &res.args[0], CoercionContext::Implicit)?;
-                let plan = if drops_padding(&ct, &res.args[1]) {
+                let plan = if crate::cast::drops_padding(&ct, &res.args[1]) {
                     let pattern = coerce(self, Expr::Col(0), &ct, &res.args[1], CoercionContext::Implicit)?;
                     crate::plan::Rel::Project { input: Box::new(plan), exprs: vec![pattern] }
                 } else {
@@ -3457,12 +3453,6 @@ fn field_of(e: Expr, idx: usize) -> Expr {
 /// Whether the operator orders its operands (`=` and `<>` do not depend on a collation).
 fn orders(op: &str) -> bool {
     matches!(op, "<" | "<=" | ">" | ">=")
-}
-
-/// Whether `from` is `char(n)`, or a domain over it, and `to` another string type: the conversion then drops
-/// the padding, which only [`coerce`] does, not the cast of a plan's column.
-fn drops_padding(from: &Type, to: &Type) -> bool {
-    from.base() == Type::Bpchar && *to != Type::Bpchar && (to.is_string() || *to == Type::CiText)
 }
 
 /// `e` of type `t` as [`ROW_EQ`] and [`Expr::IsDistinct`] compare it, or as a key that rows are grouped or
