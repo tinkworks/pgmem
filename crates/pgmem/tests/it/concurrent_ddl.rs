@@ -4715,10 +4715,16 @@ fn vacuum_full_skip_locked_does_not_analyze_a_table_it_leaves_out() {
     a.batch_execute("BEGIN; SELECT FROM t; SELECT FROM p1").expect("holder");
     let named = raw.query("VACUUM (FULL, ANALYZE, SKIP_LOCKED) t, p");
     let all = raw.query("VACUUM (FULL, ANALYZE, SKIP_LOCKED)");
+    // #961: named with its parent, the partition is there twice, and only the entry with its name has a warning.
+    let twice = ["p, p1", "p1, p"].map(|tables| raw.query(&format!("VACUUM (FULL, SKIP_LOCKED) {tables}")));
     a.batch_execute("COMMIT").expect("COMMIT");
     assert!(named.errors.is_empty() && all.errors.is_empty(), "{:?} {:?}", named.errors, all.errors);
     assert_eq!(named.notices, ["skipping vacuum of \"t\" --- lock not available"]);
     assert!(all.notices.is_empty(), "{:?}", all.notices);
+    for r in twice {
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(r.notices, ["skipping vacuum of \"p1\" --- lock not available"]);
+    }
     assert_eq!(text_value(&mut a, ANALYZED).as_deref(), Some("p 2, p1 0, p2 2, t 0"));
 }
 
