@@ -1866,9 +1866,13 @@ fn skip_self_modified<T>(targets: Vec<T>, keep: &[bool], returning: &mut Vec<Vec
 }
 
 /// The row lock an UPDATE takes: FOR UPDATE when a unique key changes, else FOR NO KEY
-/// UPDATE (as Postgres' UPDATE).
+/// UPDATE (as Postgres' UPDATE). Keys are compared as stored: `-0` is another key than `0`.
 fn update_lock_mode(rules: &RowRules, old: &Row, new: &Row) -> RowLockMode {
-    let key_changed = rules.uniques.iter().any(|u| u.columns.iter().any(|c| old.get(*c) != new.get(*c)));
+    let same = |c: &usize| match (old.get(*c), new.get(*c)) {
+        (Some(old), Some(new)) => old.same_image(new),
+        (old, new) => old.is_none() && new.is_none(),
+    };
+    let key_changed = rules.uniques.iter().any(|u| !u.columns.iter().all(same));
     if key_changed { RowLockMode::Update } else { RowLockMode::NoKeyUpdate }
 }
 

@@ -192,17 +192,23 @@ fn a_key_that_becomes_minus_zero_runs_the_actions() {
         c.batch_execute(&sql).expect("setup");
         (db, c)
     };
-    let update = "UPDATE p SET id = '-0'::float8";
-    for (action, expected) in [("CASCADE", "(1,-0)"), ("SET NULL", "(1,)"), ("NO ACTION", "(1,0)")] {
-        let (_db, mut c) = setup_with(action);
+    let updates = [
+        "UPDATE p SET id = '-0'::float8",
+        "MERGE INTO p USING (VALUES (1)) s (x) ON p.id = 0 WHEN MATCHED THEN UPDATE SET id = '-0'::float8",
+        "INSERT INTO p VALUES (0) ON CONFLICT (id) DO UPDATE SET id = '-0'::float8",
+    ];
+    for update in updates {
+        for (action, expected) in [("CASCADE", "(1,-0)"), ("SET NULL", "(1,)"), ("NO ACTION", "(1,0)")] {
+            let (_db, mut c) = setup_with(action);
+            c.batch_execute("UPDATE p SET id = 0").expect("the same key");
+            assert_eq!(rows_of_t(&mut c), ["(1,0)"], "{action}");
+            c.batch_execute(update).expect(action);
+            assert_eq!(rows_of_t(&mut c), [expected], "{action}: {update}");
+        }
+        let (_db, mut c) = setup_with("RESTRICT");
         c.batch_execute("UPDATE p SET id = 0").expect("the same key");
-        assert_eq!(rows_of_t(&mut c), ["(1,0)"], "{action}");
-        c.batch_execute(update).expect(action);
-        assert_eq!(rows_of_t(&mut c), [expected], "{action}");
+        expect_code(c.batch_execute(update), "23001");
     }
-    let (_db, mut c) = setup_with("RESTRICT");
-    c.batch_execute("UPDATE p SET id = 0").expect("the same key");
-    expect_code(c.batch_execute(update), "23001");
 }
 
 /// A `text` that references a `char(n)` is found by comparing the rows, also those that an earlier parent

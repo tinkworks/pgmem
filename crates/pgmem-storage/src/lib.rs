@@ -181,6 +181,13 @@ pub struct DbState {
     filenodes: HashMap<Oid, Oid>,
 }
 
+impl DbState {
+    /// A number that moves when a commit changes the rows of `table`.
+    pub fn version_of(&self, table: Oid) -> u64 {
+        self.tables.get(&table).map_or(0, |d| d.version)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Isolation {
     #[default]
@@ -1605,14 +1612,19 @@ impl Txn {
         get_with(&self.base, self.read_changes(), table, id)
     }
 
-    /// The row version `id` if [`Txn::scan_latest`] has it.
-    pub fn get_latest(&self, table: Oid, id: RowId) -> Option<Row> {
-        get_with(&self.base, &self.changes, table, id)
+    /// The committed state that [`Txn::scan_latest`] reads from.
+    pub fn snapshot_state(&self) -> Arc<DbState> {
+        Arc::clone(&self.base)
     }
 
-    /// The row version `id` if [`Txn::scan_current`] has it.
-    pub fn get_current(&self, table: Oid, id: RowId) -> Option<Row> {
-        get_with(&self.db.current(), &self.changes, table, id)
+    /// The rows of `table` in the committed state `state` with every change this transaction made so far.
+    pub fn scan_in(&self, state: &DbState, table: Oid) -> Vec<(RowId, Row)> {
+        scan_with(state, &self.changes, table)
+    }
+
+    /// The row version `id` if [`Txn::scan_in`] has it.
+    pub fn get_in(&self, state: &DbState, table: Oid, id: RowId) -> Option<Row> {
+        get_with(state, &self.changes, table, id)
     }
 
     /// The id of a row that [`Txn::insert_as`] or [`Txn::update_as`] stores later, for a statement
@@ -2363,12 +2375,7 @@ impl Txn {
     /// A number that moves when a commit changes the rows of `table`, but not when it only
     /// changes other tables.
     pub fn committed_version(&self, table: Oid) -> u64 {
-        self.db.current().tables.get(&table).map_or(0, |d| d.version)
-    }
-
-    /// [`Txn::committed_version`] of the committed rows this transaction's snapshot shows.
-    pub fn latest_version(&self, table: Oid) -> u64 {
-        self.base.tables.get(&table).map_or(0, |d| d.version)
+        self.db.current().version_of(table)
     }
 
     /// The rows of `table` in the latest committed state with this transaction's changes,
