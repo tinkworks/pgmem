@@ -266,3 +266,37 @@ INSERT INTO arb (id, y) VALUES (1, 1), (2, 1) ON CONFLICT ON CONSTRAINT arb_y DO
 ----
 id:int4 | y:int4
 1 | 1
+
+# The constraint of a constraint trigger has no index, also when an index has its name. It keeps its name when the trigger is renamed
+statement ok
+CREATE FUNCTION arb_f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$; CREATE TABLE arb_t (id int, y int); CREATE TABLE arb_u (id int); CREATE UNIQUE INDEX arb_ix ON arb_t (y); CREATE CONSTRAINT TRIGGER arb_ct AFTER INSERT ON arb_t FOR EACH ROW EXECUTE FUNCTION arb_f(); CREATE CONSTRAINT TRIGGER arb_ix AFTER INSERT ON arb_t FOR EACH ROW EXECUTE FUNCTION arb_f(); CREATE TRIGGER arb_plain AFTER INSERT ON arb_t FOR EACH ROW EXECUTE FUNCTION arb_f()
+
+statement error 42809 constraint in ON CONFLICT clause has no associated index
+INSERT INTO arb_t VALUES (1, 1) ON CONFLICT ON CONSTRAINT arb_ct DO NOTHING
+
+statement error 42809 constraint in ON CONFLICT clause has no associated index
+INSERT INTO arb_t VALUES (1, 1) ON CONFLICT ON CONSTRAINT arb_ct DO UPDATE SET y = 2
+
+statement error 42809 constraint in ON CONFLICT clause has no associated index
+INSERT INTO arb_t VALUES (1, 1) ON CONFLICT ON CONSTRAINT arb_ix DO NOTHING
+
+statement error 42704 constraint "arb_plain" for table "arb_t" does not exist
+INSERT INTO arb_t VALUES (1, 1) ON CONFLICT ON CONSTRAINT arb_plain DO NOTHING
+
+statement error 42704 constraint "arb_ct" for table "arb_u" does not exist
+INSERT INTO arb_u VALUES (1) ON CONFLICT ON CONSTRAINT arb_ct DO NOTHING
+
+statement ok
+PREPARE arb_t_ins AS INSERT INTO arb_t VALUES (1, 1) ON CONFLICT ON CONSTRAINT arb_ct DO NOTHING
+
+statement error 42809 constraint in ON CONFLICT clause has no associated index
+EXECUTE arb_t_ins
+
+statement ok
+ALTER TRIGGER arb_ct ON arb_t RENAME TO arb_ct2
+
+statement error 42809 constraint in ON CONFLICT clause has no associated index
+INSERT INTO arb_t VALUES (1, 1) ON CONFLICT ON CONSTRAINT arb_ct DO NOTHING
+
+statement error 42704 constraint "arb_ct2" for table "arb_t" does not exist
+INSERT INTO arb_t VALUES (1, 1) ON CONFLICT ON CONSTRAINT arb_ct2 DO NOTHING

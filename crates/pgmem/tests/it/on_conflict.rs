@@ -295,3 +295,25 @@ fn on_constraint_takes_no_index_without_a_constraint() {
     let insert = "INSERT INTO t (id, y) VALUES (1, 1), (2, 1) ON CONFLICT ON CONSTRAINT x DO NOTHING";
     assert_eq!(c.execute(insert, &[]).expect("arbiter"), 1);
 }
+
+/// The constraint of a constraint trigger has no index (#935).
+#[test]
+fn on_constraint_finds_the_constraint_of_a_trigger() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE t (id int PRIMARY KEY);
+         CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+         CREATE CONSTRAINT TRIGGER ct AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+         CREATE TRIGGER plain AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();",
+    )
+    .expect("setup");
+    for (name, code, message) in [
+        ("ct", "42809", "constraint in ON CONFLICT clause has no associated index"),
+        ("plain", "42704", "constraint \"plain\" for table \"t\" does not exist"),
+    ] {
+        let sql = format!("INSERT INTO t VALUES (1) ON CONFLICT ON CONSTRAINT {name} DO NOTHING");
+        let err = c.batch_execute(&sql).expect_err(&sql);
+        let err = err.as_db_error().expect("db error");
+        assert_eq!((err.code().code(), err.message()), (code, message), "{sql}");
+    }
+}
