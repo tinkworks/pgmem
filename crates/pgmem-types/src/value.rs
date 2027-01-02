@@ -404,13 +404,17 @@ pub fn compare_values(a: &Value, b: &Value) -> SqlResult<Ordering> {
         (TsQuery(x), TsQuery(y)) => x.total_cmp(y),
         (Multirange(_, x), Multirange(_, y)) => crate::range::compare_multi(x, y)?,
         // Composite values compare field by field; two NULL fields are equal and NULL sorts
-        // above non-NULL (btree record_cmp semantics).
+        // above non-NULL (btree record_cmp semantics). What a field decides, those after it and
+        // the number of fields do not change, whatever they are.
         (Record(t, x), Record(u, y)) => {
-            if x.len() != y.len() {
-                return Err(SqlError::new(crate::code::DATATYPE_MISMATCH, "cannot compare record types with different numbers of columns"));
-            }
             let padded = padded_fields(&[(*t, x), (*u, y)]);
+            let dissimilar = dissimilar_field(*t, *u);
             for (i, (l, r)) in x.iter().zip(y.iter()).enumerate() {
+                if let Some((at, error)) = &dissimilar
+                    && *at == i
+                {
+                    return Err(error.clone());
+                }
                 let o = if padded.contains(&i) {
                     compare_values(&l.clone().without_padding(), &r.clone().without_padding())?
                 } else {
@@ -419,6 +423,9 @@ pub fn compare_values(a: &Value, b: &Value) -> SqlResult<Ordering> {
                 if o != Ordering::Equal {
                     return Ok(o);
                 }
+            }
+            if x.len() != y.len() {
+                return Err(SqlError::new(crate::code::DATATYPE_MISMATCH, "cannot compare record types with different numbers of columns"));
             }
             Ordering::Equal
         }
@@ -446,6 +453,31 @@ pub fn compare_values(a: &Value, b: &Value) -> SqlResult<Ordering> {
         }
     };
     Ok(ord)
+}
+
+/// The first place where the fields of two row types have different types, and the error that comparing
+/// them gives. None when there is none, or when either is an anonymous row without a shape.
+fn dissimilar_field(t: u32, u: u32) -> Option<(usize, SqlError)> {
+    if t == u {
+        return None;
+    }
+    let (t, u) = (crate::usertype::lookup(t)?, crate::usertype::lookup(u)?);
+    let mut pairs = t.fields().iter().zip(u.fields()).enumerate();
+    let (i, (l, r)) = pairs.find(|(_, (l, r))| !same_type(&l.ty, &r.ty))?;
+    let message = format!("cannot compare dissimilar column types {} and {} at record column {}", l.ty.name(), r.ty.name(), i + 1);
+    Some((i, SqlError::new(crate::code::DATATYPE_MISMATCH, message)))
+}
+
+/// Whether the types are one in PostgreSQL, where an anonymous row is a `record` whatever its shape.
+fn same_type(l: &Type, r: &Type) -> bool {
+    let record = |t: &Type| match t {
+        Type::Composite(oid) => crate::usertype::is_blessed(*oid),
+        other => *other == Type::Record,
+    };
+    match (l, r) {
+        (Type::Array(l), Type::Array(r)) => same_type(l, r),
+        _ => l == r || (record(l) && record(r)),
+    }
 }
 
 /// The elements in storage order, whatever the dimensions; then their number.

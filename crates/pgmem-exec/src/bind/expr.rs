@@ -978,9 +978,9 @@ impl Binder<'_> {
             ir::Expr::Row(items) => {
                 let (bound, parts) = self.bind_parts(&self.expand_items(items, ctx)?, ctx)?;
                 let (fields, types): (Vec<Expr>, Vec<Type>) = bound.into_iter().unzip();
-                // A comparison of the row ignores the padding of its `char(n)` fields, which only the shape tells.
-                let shaped = super::PLPGSQL_EXPRESSION.get() || types.iter().any(Type::is_padded);
-                let type_oid = if shaped { constructed_row(&types, &parts) } else { RECORD_OID };
+                // A comparison of the row refuses a field of another type and ignores the padding of its
+                // `char(n)` fields, which only the shape tells.
+                let type_oid = constructed_row(&types, &parts);
                 self.row_items.replace(parts);
                 Ok((Expr::Row { fields, types, type_oid, whole: None }, Type::Record))
             }
@@ -1653,6 +1653,7 @@ impl Binder<'_> {
     fn bind_in_items(&self, node: &ir::Expr, probe: Expr, pt: &Type, items: Vec<Bound>, negated: bool) -> SqlResult<Expr> {
         let mut types = vec![pt.clone()];
         types.extend(items.iter().map(|(_, t)| t.clone()));
+        let row = |t: &Type| matches!(t.base(), Type::Composite(_) | Type::Record | Type::Unknown);
         let common = match types.as_slice() {
             // One item is a plain comparison.
             [probe, item] if matches!(probe.base(), Type::Reg(_)) || Type::Float4 == probe.base() || Type::Float4 == item.base() => {
@@ -1664,9 +1665,10 @@ impl Binder<'_> {
             {
                 Ok(Type::Record)
             }
+            // So is a row of a composite type next to a `record`, which have no type in common.
+            _ if types.iter().all(row) && types.iter().any(|t| t.base() == Type::Record) => Ok(Type::Record),
             _ => common_of(&types, "IN").or_else(|_| {
                 // Rows of different types are each compared with the probe, as records.
-                let row = |t: &Type| matches!(t.base(), Type::Composite(_) | Type::Record | Type::Unknown);
                 if types.iter().all(row) { Ok(Type::Record) } else { Err(()) }
             }),
         };
@@ -1961,7 +1963,7 @@ impl Binder<'_> {
         let mut notes = self.function_items.borrow_mut();
         let Some(notes) = notes.as_mut() else { return };
         // A cast to `record` alone names no type.
-        if !matches!(row, ir::Expr::Cast { .. }) || oid == RECORD_OID {
+        if !matches!(row, ir::Expr::Cast { .. }) || oid == RECORD_OID || pgmem_types::usertype::is_blessed(oid) {
             return;
         }
         let Some(mut fields) = notes.get(&super::expr_key(uncast(row))).cloned() else { return };

@@ -1,0 +1,376 @@
+# Records compare field by field: two fields of different types are an error, unless a field before them
+# decides (#951).
+
+statement ok
+CREATE TYPE ct AS (a int, b int8)
+
+statement ok
+CREATE DOMAIN di AS int
+
+statement ok
+CREATE TABLE tt (id int, c ct)
+
+statement ok
+INSERT INTO tt VALUES (1, row(1, 2))
+
+statement error 42804 cannot compare dissimilar column types integer and bigint at record column 1
+SELECT x = y FROM (SELECT row(1::int4) x, row(1::int8) y) s
+
+statement error 42804 cannot compare dissimilar column types integer and bigint at record column 1
+SELECT x = y FROM (SELECT row(1::int4) x, row(2::int8) y) s
+
+statement error 42804 cannot compare dissimilar column types integer and bigint at record column 1
+SELECT x <> y FROM (SELECT row(1::int4) x, row(1::int8) y) s
+
+statement error 42804 cannot compare dissimilar column types integer and bigint at record column 1
+SELECT x < y FROM (SELECT row(1::int4) x, row(1::int8) y) s
+
+statement error 42804 cannot compare dissimilar column types bigint and integer at record column 1
+SELECT x >= y FROM (SELECT row(1::int8) x, row(1::int4) y) s
+
+statement error 42804 cannot compare dissimilar column types integer and bigint at record column 1
+SELECT x IS DISTINCT FROM y FROM (SELECT row(1::int4) x, row(1::int8) y) s
+
+statement error 42804 cannot compare dissimilar column types integer and bigint at record column 1
+SELECT x IS NOT DISTINCT FROM y FROM (SELECT row(1::int4) x, row(1::int8) y) s
+
+statement error 42804 cannot compare dissimilar column types integer and bigint at record column 1
+SELECT x = y FROM (SELECT row(null::int4) x, row(null::int8) y) s
+
+statement error 42804 cannot compare dissimilar column types character varying and text at record column 1
+SELECT x = y FROM (SELECT row('a'::varchar) x, row('a'::text) y) s
+
+statement error 42804 cannot compare dissimilar column types unknown and text at record column 1
+SELECT x = y FROM (SELECT row('a') x, row('a'::text) y) s
+
+statement error 42804 cannot compare dissimilar column types unknown and integer at record column 1
+SELECT x = y FROM (SELECT row(null) x, row(1) y) s
+
+statement error 42804 cannot compare dissimilar column types di and integer at record column 1
+SELECT x = y FROM (SELECT row(1::di) x, row(1) y) s
+
+statement error 42804 cannot compare dissimilar column types integer[] and bigint[] at record column 1
+SELECT x = y FROM (SELECT row(ARRAY[1]) x, row(ARRAY[1::int8]) y) s
+
+# The modifier is no part of the type.
+
+query
+SELECT x = y FROM (SELECT row('a'::varchar(3)) x, row('a'::varchar(4)) y) s
+----
+?column?:bool
+t
+
+# A field before decides.
+
+query
+SELECT x = y, x < y, x IS DISTINCT FROM y FROM (SELECT row(1, 1::int4) x, row(2, 1::int8) y) s
+----
+?column?:bool | ?column?:bool | ?column?:bool
+f | t | t
+
+statement error 42804 cannot compare dissimilar column types integer and bigint at record column 2
+SELECT x = y FROM (SELECT row(1, 1::int4) x, row(1, 1::int8) y) s
+
+# So it is with the number of fields.
+
+query
+SELECT x = y, x < y FROM (SELECT row(1) x, row(2, 2) y) s
+----
+?column?:bool | ?column?:bool
+f | t
+
+statement error 42804 cannot compare record types with different numbers of columns
+SELECT x = y FROM (SELECT row(1) x, row(1, 2) y) s
+
+statement error 42804 cannot compare record types with different numbers of columns
+SELECT x < y FROM (SELECT row(1) x, row(1, 2) y) s
+
+statement error 42804 cannot compare dissimilar column types integer and bigint at record column 1
+SELECT x = y FROM (SELECT row(1) x, row(1::int8, 2) y) s
+
+# Rows in rows.
+
+statement error 42804 cannot compare dissimilar column types integer and bigint at record column 1
+SELECT x = y FROM (SELECT row(row(1)) x, row(row(1::int8)) y) s
+
+statement error 42804 cannot compare dissimilar column types integer and bigint at record column 2
+SELECT x < y FROM (SELECT row(0, row(1, 2)) x, row(0, row(1, 2::int8)) y) s
+
+statement error 42804 cannot compare dissimilar column types record and integer at record column 1
+SELECT x = y FROM (SELECT row(row(1)) x, row(1) y) s
+
+query
+SELECT x = y FROM (SELECT row(row(1), 2) x, row(row(1), 2) y) s
+----
+?column?:bool
+t
+
+statement error 42804 cannot compare dissimilar column types integer and bigint at record column 1
+SELECT row(x) = row(y) FROM (SELECT row(1) x, row(1::int8) y) s
+
+statement error 42804 cannot compare dissimilar column types integer and bigint at record column 1
+SELECT ARRAY[x] = ARRAY[y] FROM (SELECT row(1) x, row(1::int8) y) s
+
+# The rows of subqueries.
+
+statement error 42804 cannot compare dissimilar column types integer and bigint at record column 1
+SELECT t = u FROM (SELECT 1 a) t, (SELECT 1::int8 b) u
+
+query
+SELECT t = u FROM (SELECT 1 a) t, (SELECT 1 b) u
+----
+?column?:bool
+t
+
+statement error 42804 cannot compare dissimilar column types integer and bigint at record column 1
+SELECT x IN (SELECT row(1::int8)) FROM (SELECT row(1) x) s
+
+query
+SELECT row(1, 1) IN (SELECT 1::int8, 1)
+----
+?column?:bool
+t
+
+statement error 42804 cannot compare dissimilar column types integer and bigint at record column 1
+SELECT row(row(1), 1) IN (SELECT row(1::int8), 1)
+
+# Other expressions that compare.
+
+statement error 42804 cannot compare dissimilar column types integer and bigint at record column 1
+SELECT nullif(x, y) FROM (SELECT row(1) x, row(1::int8) y) s
+
+statement error 42804 cannot compare dissimilar column types integer and bigint at record column 1
+SELECT greatest(x, y) FROM (SELECT row(1) x, row(1::int8) y) s
+
+statement error 42804 cannot compare dissimilar column types integer and bigint at record column 1
+SELECT least(x, y) FROM (SELECT row(1) x, row(1::int8) y) s
+
+statement error 42804 cannot compare dissimilar column types integer and bigint at record column 1
+SELECT max(x) FROM (VALUES (row(1)), (row(1::int8))) v(x)
+
+query
+SELECT min(x), max(x) FROM (VALUES (row(1)), (row(3)), (row(2))) v(x)
+----
+min:record | max:record
+(1) | (3)
+
+statement error 42804 cannot compare dissimilar column types integer and bigint at record column 1
+SELECT CASE x WHEN y THEN 1 END FROM (SELECT row(1) x, row(1::int8) y) s
+
+statement error 42804 cannot compare dissimilar column types integer and bigint at record column 1
+SELECT x = ANY (ARRAY[y]) FROM (SELECT row(1) x, row(1::int8) y) s
+
+# A composite type and a record compare as records: no field is converted.
+
+statement error 42804 cannot compare dissimilar column types bigint and integer at record column 2
+SELECT c = row(1, 2) FROM tt
+
+statement error 42804 cannot compare dissimilar column types integer and bigint at record column 2
+SELECT row(1, 2) = c FROM tt
+
+query
+SELECT c = row(1, 2::int8), c < row(1, 3::int8), c IS DISTINCT FROM row(1, 2::int8) FROM tt
+----
+?column?:bool | ?column?:bool | ?column?:bool
+t | t | f
+
+statement error 42804 cannot compare dissimilar column types bigint and integer at record column 2
+SELECT c IS DISTINCT FROM row(1, 2) FROM tt
+
+query
+SELECT c < row(0, 2) FROM tt
+----
+?column?:bool
+f
+
+query
+SELECT c = row(1, 2)::ct FROM tt
+----
+?column?:bool
+t
+
+statement error 42804 cannot compare dissimilar column types bigint and integer at record column 2
+SELECT c IN (row(1, 2)) FROM tt
+
+statement error 42804 cannot compare dissimilar column types bigint and integer at record column 2
+SELECT c IN (row(3, 4::int8), row(1, 2)) FROM tt
+
+query
+SELECT c NOT IN (row(3, 4::int8), row(4, 2)) FROM tt
+----
+?column?:bool
+t
+
+query
+SELECT c IN (row(1, 2)::ct, row(1, 2)) FROM tt
+----
+?column?:bool
+t
+
+query
+SELECT c IN (row(1, 2::int8), row(3, 4::int8)) FROM tt
+----
+?column?:bool
+t
+
+statement error 42804 cannot compare dissimilar column types bigint and integer at record column 2
+SELECT c = ANY (ARRAY[row(1, 2)]) FROM tt
+
+statement error 42804 cannot compare dissimilar column types bigint and integer at record column 2
+SELECT c IN (SELECT row(1, 2)) FROM tt
+
+query
+SELECT c IN (SELECT row(1, 2::int8)) FROM tt
+----
+?column?:bool
+t
+
+statement error 42804 cannot compare dissimilar column types bigint and integer at record column 2
+SELECT c = (SELECT row(1, 2)) FROM tt
+
+statement error 42804 cannot compare dissimilar column types bigint and integer at record column 2
+SELECT c BETWEEN row(1, 2) AND row(1, 3) FROM tt
+
+query
+SELECT c BETWEEN row(1, 2::int8) AND row(1, 3::int8) FROM tt
+----
+?column?:bool
+t
+
+statement error 42804 cannot compare dissimilar column types bigint and integer at record column 2
+SELECT nullif(c, row(1, 2)) FROM tt
+
+query
+SELECT CASE c WHEN row(1, 2::int8) THEN 1 END FROM tt
+----
+case:int4
+1
+
+query
+SELECT tt = row(1, c) FROM tt
+----
+?column?:bool
+t
+
+statement error 42804 cannot compare dissimilar column types ct and record at record column 2
+SELECT tt = row(1, row(1, 2)) FROM tt
+
+statement error 42804 cannot compare record types with different numbers of columns
+SELECT c = row(1) FROM tt
+
+statement error 42804 cannot compare record types with different numbers of columns
+SELECT c = row(1, 2::int8, 3) FROM tt
+
+statement error 42804 cannot compare dissimilar column types bigint and integer at record column 2
+SELECT row(c) = row(row(1, 2)) FROM tt
+
+query
+SELECT count(*) FROM tt a JOIN tt b ON a.c = row(b.id, 2::int8)
+----
+count:int8
+1
+
+# The records that functions return have the types of their columns.
+statement ok
+CREATE FUNCTION outs(OUT a int, OUT b int8) LANGUAGE sql AS 'SELECT 1, 2::int8'
+
+statement ok
+CREATE FUNCTION plain() RETURNS record LANGUAGE sql AS 'SELECT 1 AS x, 2::int8 AS y'
+
+statement ok
+CREATE FUNCTION constructed() RETURNS record LANGUAGE sql AS 'SELECT row(1, 2)'
+
+statement ok
+CREATE FUNCTION plouts(OUT a int, OUT b int8) LANGUAGE plpgsql AS 'BEGIN a := 1; b := 2; END'
+
+query
+SELECT outs() = row(1, 2::int8), row_to_json(outs())
+----
+?column?:bool | row_to_json:json
+t | {"a":1,"b":2}
+
+statement error 42804 cannot compare dissimilar column types bigint and integer at record column 2
+SELECT outs() = row(1, 2)
+
+query
+SELECT plain() = row(1, 2::int8), row_to_json(plain())
+----
+?column?:bool | row_to_json:json
+t | {"x":1,"y":2}
+
+statement error 42804 cannot compare dissimilar column types bigint and integer at record column 2
+SELECT plain() = row(1, 2)
+
+query
+SELECT constructed() = row(1, 2), row_to_json(constructed())
+----
+?column?:bool | row_to_json:json
+t | {"f1":1,"f2":2}
+
+statement error 42804 cannot compare dissimilar column types integer and bigint at record column 2
+SELECT constructed() = row(1, 2::int8)
+
+query
+SELECT plouts() = row(1, 2::int8), row_to_json(plouts())
+----
+?column?:bool | row_to_json:json
+t | {"a":1,"b":2}
+
+statement error 42804 cannot compare dissimilar column types bigint and integer at record column 2
+SELECT plouts() = row(1, 2)
+
+# The array functions and operators that look for an element.
+statement error 42804 cannot compare dissimilar column types bigint and integer at record column 1
+SELECT array_position(ARRAY[row(1)], row(1::int8))
+
+statement error 42804 cannot compare dissimilar column types bigint and integer at record column 1
+SELECT array_positions(ARRAY[row(1)], row(1::int8))
+
+statement error 42804 cannot compare dissimilar column types integer and bigint at record column 1
+SELECT array_remove(ARRAY[row(1)], row(1::int8))
+
+statement error 42804 cannot compare dissimilar column types integer and bigint at record column 1
+SELECT array_replace(ARRAY[row(1)], row(1::int8), row(2))
+
+statement error 42804 cannot compare dissimilar column types bigint and integer at record column 1
+SELECT ARRAY[row(1)] @> ARRAY[row(1::int8)]
+
+statement error 42804 cannot compare dissimilar column types integer and bigint at record column 1
+SELECT ARRAY[row(1)] <@ ARRAY[row(1::int8)]
+
+statement error 42804 cannot compare dissimilar column types integer and bigint at record column 1
+SELECT ARRAY[row(1)] && ARRAY[row(1::int8)]
+
+query
+SELECT array_position(ARRAY[row(1), row(2)], row(2)), array_positions(ARRAY[row(1), row(2), row(1)], row(1))
+----
+array_position:int4 | array_positions:_int4
+2 | {1,3}
+
+query
+SELECT array_remove(ARRAY[row(1), row(2)], row(1)), array_replace(ARRAY[row(1), row(2)], row(1), row(3))
+----
+array_remove:_record | array_replace:_record
+{(2)} | {(3),(2)}
+
+query
+SELECT ARRAY[row(1), row(2)] @> ARRAY[row(2)], ARRAY[row(1)] <@ ARRAY[row(2), row(1)], ARRAY[row(1)] && ARRAY[row(2)]
+----
+?column?:bool | ?column?:bool | ?column?:bool
+t | t | f
+
+query
+SELECT ARRAY[1, null] @> ARRAY[null::int], ARRAY[null::int] && ARRAY[null::int], ARRAY[null, 1] @> ARRAY[1]
+----
+?column?:bool | ?column?:bool | ?column?:bool
+f | f | t
+
+# A list with a record is no array: each item is compared by itself.
+statement ok
+CREATE VIEW v AS SELECT c IN (row(1, 2::int8), row(3, 4::int8)) AS m FROM tt
+
+query
+SELECT pg_get_viewdef('v')
+----
+pg_get_viewdef:text
+ SELECT ((c = ROW(1, (2)::bigint)) OR (c = ROW(3, (4)::bigint))) AS m\n   FROM tt;

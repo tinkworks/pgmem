@@ -1085,11 +1085,8 @@ impl Exec<'_, '_> {
         let constants = state.cte_constants.take();
         let saved = (state.ctes.take(), state.subqueries.take(), state.moved_rows.take(), state.after.take());
         let outer = state.body.replace(body);
-        let result = crate::transition::with_tables(tables, || {
-            crate::bind::in_body(arguments, || {
-                crate::bind::in_expression(body == Body::Expression, || self.statement_inner(stmt, types, params))
-            })
-        });
+        let result =
+            crate::transition::with_tables(tables, || crate::bind::in_body(arguments, || self.statement_inner(stmt, types, params)));
         let state = self.state();
         state.body.set(outer);
         *state.cte_constants.borrow_mut() = constants;
@@ -1579,11 +1576,12 @@ fn run_sql(def: &FunctionDef, args: &[Value], planned: bool, exec: &mut Exec) ->
 }
 
 /// The type of the record that the SQL function `def`, declared `RETURNS record` without output arguments, makes of
-/// the `columns` of its final statement, if the padding of a `char(n)` among them is not to count in a comparison.
+/// the `columns` of its final statement. None if the only one is a row, which is the record itself.
 fn returned_shape(def: &FunctionDef, columns: &[crate::plan::OutCol]) -> Option<u32> {
     let declared = matches!(def.ret, FuncReturn::Scalar(Type::Record));
     let outs = def.args.iter().any(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut));
-    if !declared || outs || !columns.iter().any(|c| c.ty.is_padded()) {
+    let itself = matches!(columns, [c] if matches!(c.ty.base(), Type::Record | Type::Composite(_)));
+    if !declared || outs || itself {
         return None;
     }
     let field = |c: &crate::plan::OutCol| usertype::Field {
@@ -1772,10 +1770,9 @@ fn run_function_in(def: &FunctionDef, args: &[Value], planned: bool, exec: &mut 
     })
 }
 
-/// The type of the record made of the output arguments `outs`: one that has their types if the padding of a
-/// `char(n)` among them is not to count in a comparison.
+/// The type of the record made of the output arguments `outs`, which has their types.
 fn out_shape(outs: &[&FuncArg]) -> u32 {
-    if !outs.iter().any(|a| a.ty.is_padded()) {
+    if outs.is_empty() {
         return RECORD_OID;
     }
     let field = |(i, a): (usize, &&FuncArg)| usertype::Field {

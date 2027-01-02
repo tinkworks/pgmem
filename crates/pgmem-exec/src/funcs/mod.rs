@@ -325,15 +325,16 @@ pub fn foreign_key_type(fk: &Type, pk: &Type) -> Option<Type> {
 
 /// The type the operands of a comparison operator are compared as. A `reg*` type has no
 /// comparison operators, so it is compared as an `oid`: an untyped literal opposite it is one too
-/// (`r = 'name'` fails, `r = 'name'::regclass` does not). Rows of two different composite types are
-/// compared as records, though they have no common type.
+/// (`r = 'name'` fails, `r = 'name'::regclass` does not). Rows of two different composite types, and
+/// one and a `record`, are compared as records, which converts no field.
 pub fn comparison_type(l: &Type, r: &Type) -> Option<Type> {
     let (lb, rb) = (l.base(), r.base());
     let oid = |t: &Type| matches!(t, Type::Oid | Type::Reg(_) | Type::Unknown) || t.is_integer();
     if (matches!(lb, Type::Reg(_)) || matches!(rb, Type::Reg(_))) && oid(&lb) && oid(&rb) {
         return Some(Type::Oid);
     }
-    if lb != rb && matches!((&lb, &rb), (Type::Composite(_), Type::Composite(_))) {
+    let row = |t: &Type| matches!(t, Type::Composite(_) | Type::Record);
+    if lb != rb && row(&lb) && row(&rb) {
         return Some(Type::Record);
     }
     common_type(l, r)
