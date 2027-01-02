@@ -622,13 +622,11 @@ fn rename_index(name: &ir::ObjectName, new_name: &str, if_exists: bool, txn: &mu
             Some(r) => Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is not an index", r.name()))),
         };
     };
-    if txn.catalog().relation(&table.schema, new_name).is_some() {
-        return Err(SqlError::new(code::DUPLICATE_TABLE, format!("relation \"{new_name}\" already exists")));
-    }
+    txn.catalog().ensure_relation_name_free(&table.schema, new_name)?;
     let old = name.base();
     let Some(t) = txn.catalog().table_q(&table).cloned() else { return Err(SqlError::undefined_table(&table.name)) };
-    if t.index_constraint(old).is_some() && t.constraint_name_is_used(new_name) {
-        return Err(SqlError::new(code::DUPLICATE_OBJECT, format!("constraint \"{new_name}\" for relation \"{}\" already exists", t.name)));
+    if t.index_constraint(old).is_some() {
+        txn.catalog().ensure_constraint_name_free(&t, new_name)?;
     }
     let mut def = (*t).clone();
     for i in def.indexes.iter_mut().filter(|i| i.name == old) {

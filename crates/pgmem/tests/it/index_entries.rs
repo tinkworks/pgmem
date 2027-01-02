@@ -250,6 +250,44 @@ fn a_constraints_index_does_not_take_the_name_of_another_constraint() {
     assert_eq!(text_value(&mut c, names).as_deref(), Some("ck nn pk uq x"));
 }
 
+/// Renaming a constraint, or the index of one, refuses the name of a constraint trigger of the table
+/// and, when it has an index, that of a relation (#942).
+#[test]
+fn a_renamed_constraint_takes_no_name_of_a_constraint_trigger_or_relation() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+         CREATE TABLE o (a int);
+         CREATE TYPE ty AS (a int);
+         CREATE TABLE t (a int, n int CONSTRAINT nn NOT NULL, u int CONSTRAINT uq UNIQUE, CONSTRAINT ck CHECK (a > 0),
+             CONSTRAINT pk PRIMARY KEY (n));
+         CREATE CONSTRAINT TRIGGER ct AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+         CREATE TRIGGER plain AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()",
+    )
+    .expect("setup");
+    for sql in [
+        "ALTER INDEX uq RENAME TO ct",
+        "ALTER TABLE t RENAME CONSTRAINT uq TO ct",
+        "ALTER TABLE t RENAME CONSTRAINT ck TO ct",
+        "ALTER TABLE t RENAME CONSTRAINT nn TO ct",
+    ] {
+        let e = c.batch_execute(sql).expect_err(sql);
+        assert_eq!(message(&e), "constraint \"ct\" for relation \"t\" already exists", "{sql}");
+        expect_code(Err::<(), _>(e), "42710");
+    }
+    for name in ["o", "ty", "t", "pk", "uq"] {
+        for sql in [format!("ALTER TABLE t RENAME CONSTRAINT uq TO {name}"), format!("ALTER INDEX uq RENAME TO {name}")] {
+            let e = c.batch_execute(&sql).expect_err(&sql);
+            assert_eq!(message(&e), format!("relation \"{name}\" already exists"), "{sql}");
+            expect_code(Err::<(), _>(e), "42P07");
+        }
+    }
+    c.batch_execute("ALTER TABLE t RENAME CONSTRAINT ck TO o").expect("a check has no index");
+    c.batch_execute("ALTER TABLE t RENAME CONSTRAINT uq TO plain").expect("a plain trigger has no constraint");
+    let names = "SELECT string_agg(conname, ' ' ORDER BY conname) FROM pg_constraint WHERE conrelid = 't'::regclass";
+    assert_eq!(text_value(&mut c, names).as_deref(), Some("ct nn o pk plain"));
+}
+
 /// A referential action's rows are checked against deferrable constraints at the end of the statement,
 /// or when deferred constraints are (#904).
 #[test]

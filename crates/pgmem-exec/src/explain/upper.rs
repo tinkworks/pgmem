@@ -117,9 +117,10 @@ fn of_constant(a: &AggCall) -> bool {
 }
 
 /// Whether `e` has a call like `now()` or `random()` that folding cannot drop. One that it may drop, as in an
-/// arm of a CASE or next to what may be NULL, does not count, nor does another function that is not immutable.
+/// arm of a CASE, in AND or OR, or next to what may be NULL, does not count, nor does another function that is
+/// not immutable.
 fn stays_mutable(e: &plan::Expr) -> bool {
-    use plan::Expr::{Array, Call, Cast, IsNull, MinMax, Not};
+    use plan::Expr::{Array, Call, Case, Cast, Coalesce, IsNull, MinMax, Not};
     match e {
         Call { func, args } if args.is_empty() => !crate::funcs::is_immutable(func),
         // (A user's function may be replaced by a body that does not read the argument.)
@@ -128,6 +129,9 @@ fn stays_mutable(e: &plan::Expr) -> bool {
         }
         Cast { expr, .. } | Not(expr) | IsNull { expr, .. } => stays_mutable(expr),
         Array { items: args, .. } | MinMax { args, .. } => args.iter().any(stays_mutable),
+        // What is evaluated first stays unless it is a constant; it may make folding drop the rest.
+        Coalesce(args) => args.first().is_some_and(stays_mutable),
+        Case { operand: None, whens, .. } => whens.first().is_some_and(|(condition, _)| stays_mutable(condition)),
         _ => false,
     }
 }
