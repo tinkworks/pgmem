@@ -4,6 +4,7 @@
 //! `None` then.
 
 use super::{Context, Node, Plan, Scans, Target};
+use crate::bind::expr::USER_FUNCTION;
 use crate::deparse::quote_ident;
 use crate::plan::{self, AggCall, AggKind};
 use pgmem_catalog::GeneratedKind;
@@ -109,11 +110,35 @@ fn plain_aggregates(aggs: &[AggCall], scans: &Scans) -> bool {
 }
 
 /// Whether the aggregate is of values without a column that PostgreSQL may take for constants
-/// (`can_minmax_aggs`): it has no FILTER, and none is a call like `now()` or `random()`.
-/// Another function that is not immutable counts as one, as folding may leave it out.
+/// (`can_minmax_aggs`): it has no FILTER, and none is a row or calls a function like `now()` or `random()`.
 fn of_constant(a: &AggCall) -> bool {
-    let mutable = |e: &plan::Expr| matches!(e, plan::Expr::Call { func, args } if args.is_empty() && !crate::funcs::is_immutable(func));
-    a.filter.is_none() && a.args.iter().all(|e| e.is_constant() && !mutable(e))
+    let row = matches!(a.arg_ty.base(), Type::Record | Type::Composite(_));
+    a.filter.is_none() && !row && a.args.iter().all(|e| e.is_constant() && !stays_mutable(e))
+}
+
+/// Whether `e` has a call like `now()` or `random()` that folding cannot drop. One that it may drop, as in an
+/// arm of a CASE or next to what may be NULL, does not count, nor does another function that is not immutable.
+fn stays_mutable(e: &plan::Expr) -> bool {
+    use plan::Expr::{Array, Call, Cast, IsNull, MinMax, Not};
+    match e {
+        Call { func, args } if args.is_empty() => !crate::funcs::is_immutable(func),
+        // (A user's function may be replaced by a body that does not read the argument.)
+        Call { func, args } => {
+            func.name != USER_FUNCTION && args.iter().any(stays_mutable) && args.iter().all(|a| never_null(a) || stays_mutable(a))
+        }
+        Cast { expr, .. } | Not(expr) | IsNull { expr, .. } => stays_mutable(expr),
+        Array { items: args, .. } | MinMax { args, .. } => args.iter().any(stays_mutable),
+        _ => false,
+    }
+}
+
+/// Whether `e` is a constant as written, and not NULL.
+fn never_null(e: &plan::Expr) -> bool {
+    match e {
+        plan::Expr::Const(v) => !v.is_null(),
+        plan::Expr::Cast { expr, .. } => never_null(expr),
+        _ => false,
+    }
 }
 
 /// The keys left to sort by: columns only, and only columns and constants in the select list
