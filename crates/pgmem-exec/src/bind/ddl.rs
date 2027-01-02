@@ -1420,7 +1420,7 @@ pub enum Validation {
     /// ALTER COLUMN TYPE: convert this slot.
     ConvertColumn {
         slot: usize,
-        using: Option<ir::Expr>,
+        using: Option<Box<ir::Expr>>,
     },
 }
 
@@ -1567,7 +1567,7 @@ fn add_column_action(
         add_constraint(b, &mut def, con.name, &con.kind, true, &mut taken, (con.timing, &con.reloptions, &con.include))?;
     }
     let validate = if needs_rewrite {
-        Validation::ConvertColumn { slot, using: generated.map(|(expr, _)| expr) }
+        Validation::ConvertColumn { slot, using: generated.map(|(expr, _)| Box::new(expr)) }
     } else if def.columns[slot].not_null && def.columns[slot].missing.is_null() {
         Validation::NotNull(slot)
     } else {
@@ -1779,7 +1779,7 @@ pub fn bind_alter_table(
             let validate = if def.columns[slot].generated_kind == pgmem_ir::GeneratedKind::Virtual && !def.columns[slot].not_null {
                 Validation::None
             } else {
-                Validation::ConvertColumn { slot, using: Some(expr.clone()) }
+                Validation::ConvertColumn { slot, using: Some(Box::new(expr.clone())) }
             };
             Ok(AlterOutcome::Replace { def: Box::new(def), rename_from: None, sequences: vec![], validate })
         }
@@ -1930,7 +1930,7 @@ pub fn bind_alter_table(
             let validate = if def.columns[slot].generated_kind == pgmem_ir::GeneratedKind::Virtual {
                 Validation::None
             } else {
-                Validation::ConvertColumn { slot, using: using.clone() }
+                Validation::ConvertColumn { slot, using: using.clone().map(Box::new) }
             };
             Ok(AlterOutcome::Replace { def: Box::new(def), rename_from: None, sequences: vec![], validate })
         }

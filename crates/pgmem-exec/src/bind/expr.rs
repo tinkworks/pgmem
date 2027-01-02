@@ -1120,8 +1120,13 @@ impl Binder<'_> {
                 continue;
             };
             let (e, t) = self.bind_expr(whole, ctx)?;
+            let fields = expand_fields(self, e, &t)?;
+            if let Some(notes) = self.function_items.borrow_mut().as_mut() {
+                let cols = fields.iter().map(|(_, name, ty)| super::ScopeCol::new(None, name.clone(), ty.clone()));
+                notes.insert(super::expr_key(whole), cols.collect());
+            }
             let field = |(_, field, _)| ir::Expr::FieldAccess { expr: Box::new(whole.clone()), field };
-            out.extend(expand_fields(self, e, &t)?.into_iter().map(field));
+            out.extend(fields.into_iter().map(field));
         }
         Ok(out.into())
     }
@@ -1909,17 +1914,19 @@ impl Binder<'_> {
         if let ir::Expr::Array(items) = expr
             && items.is_empty()
             && matches!(t, Type::Array(_))
+            && ty.of_field.is_none()
         {
             self.described.set(Described::computed(typmod));
             self.json_default.set(false);
             return Ok((Expr::Const(Value::Array(Vec::new())), t));
         }
         let ((e, et), described) = match (expr, t.base()) {
-            (ir::Expr::Array(items), Type::Array(element)) => {
+            (ir::Expr::Array(items), Type::Array(element)) if ty.of_field.is_none() => {
                 (self.bind_array_of(items, &element, typmod, ctx)?, Described::computed(typmod))
             }
             _ => (self.bind_expr(expr, ctx)?, self.described.get()),
         };
+        self.note_row_fields(expr, &e, &et);
         let json_default = !matches!(expr, ir::Expr::Array(_)) && self.json_default.get();
         if et != Type::Unknown
             && cast_context(&et, &t).is_none()
@@ -1934,6 +1941,43 @@ impl Binder<'_> {
         self.note_json_default_cast(json_default, (&et, described.typmod), (&t, typmod));
         // A cast always produces the target type even when no conversion was needed.
         Ok((if typmod < 0 { merged_column(out, &t, ctx) } else { out }, t))
+    }
+
+    /// Notes the names and types of the fields of `e`, which is cast and bound as `row` of type `ty`, for
+    /// [`Self::note_compared_row`]. The row of a table has a type of its own, and is no row constructor.
+    fn note_row_fields(&self, e: &ir::Expr, row: &Expr, ty: &Type) {
+        if let Some(notes) = self.function_items.borrow_mut().as_mut()
+            && *ty == Type::Record
+            && matches!(e, ir::Expr::Row(_) | ir::Expr::Column(_))
+            && let Expr::Row { types, type_oid, .. } = row
+        {
+            let named = crate::usertypes::composite_fields(*type_oid);
+            let name = |i: usize| named.get(i).map(|f| f.name.clone()).unwrap_or_default();
+            let fields = types.iter().enumerate().map(|(i, ty)| super::ScopeCol::new(None, name(i), ty.clone()));
+            notes.insert(super::expr_key(e), fields.collect());
+        }
+    }
+
+    /// Notes what a stored query has in place of `row`, which was bound to a row of the type `oid` and is compared
+    /// field by field: its fields, each with its name in a FROM item's row and the type it is cast to (`Unknown`: it
+    /// has the type).
+    fn note_compared_row(&self, row: &ir::Expr, oid: u32) {
+        let mut notes = self.function_items.borrow_mut();
+        let Some(notes) = notes.as_mut() else { return };
+        // A cast to `record` alone names no type.
+        if !matches!(row, ir::Expr::Cast { .. }) || oid == RECORD_OID {
+            return;
+        }
+        let Some(mut fields) = notes.get(&super::expr_key(uncast(row))).cloned() else { return };
+        let to = crate::usertypes::composite_fields(oid);
+        if fields.len() != to.len() {
+            return;
+        }
+        for (field, to) in fields.iter_mut().zip(to) {
+            field.ty = if field.ty == to.ty && to.typmod < 0 { Type::Unknown } else { to.ty };
+            field.typmod = to.typmod;
+        }
+        notes.insert(super::expr_key(row), fields);
     }
 
     /// Binds `items`, the parts of a node, with what they are described as.
@@ -3164,9 +3208,10 @@ impl Binder<'_> {
         let at_operator = |e: SqlError| super::at_part(e, "operator", node);
         let at_located = |e: SqlError| if is_located(&e) { at_operator(e) } else { e };
         let (bound, correlated, names) = self.bind_nested(q, ctx)?;
-        let Expr::Row { fields, types: field_types, .. } = self.bind_expr(row, ctx)?.0 else {
+        let Expr::Row { fields, types: field_types, type_oid, .. } = self.bind_expr(row, ctx)?.0 else {
             return Err(SqlError::internal("not a row constructor"));
         };
+        self.note_compared_row(row, type_oid);
         match bound.columns.len().cmp(&fields.len()) {
             std::cmp::Ordering::Greater => return Err(at_operator(SqlError::syntax("subquery has too many columns"))),
             std::cmp::Ordering::Less => return Err(at_operator(SqlError::syntax("subquery has too few columns"))),
@@ -3339,7 +3384,7 @@ pub fn select_field(e: Expr, t: &Type, field: &str) -> SqlResult<Bound> {
 }
 
 /// The value whose fields the item `(expr).*` of a `ROW` or `VALUES` list stands for.
-fn field_star(item: &ir::Expr) -> Option<&ir::Expr> {
+pub(crate) fn field_star(item: &ir::Expr) -> Option<&ir::Expr> {
     match item {
         ir::Expr::Function(f) if f.name.base() == pgmem_parse::FIELD_STAR_MARKER => f.args.first(),
         _ => None,

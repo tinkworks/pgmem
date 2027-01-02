@@ -939,7 +939,7 @@ fn apply_validation(
             catalog.replace_table(&old.qualified(), old.clone());
             let b = Binder::new(&catalog, &[]);
             let new_slot = slot >= old.columns.len();
-            let rewrites = rewrites_table(snapshot, old, &column, slot, using.as_ref(), env);
+            let rewrites = rewrites_table(snapshot, old, &column, slot, using.as_deref(), env);
             if rewrites {
                 checks.rewritten(def.oid);
                 stored_anew(txn, old);
