@@ -35,6 +35,9 @@ pub struct StatementState {
     /// The deferred constraint checks and constraint triggers this statement put off to the
     /// commit or SET CONSTRAINTS ... IMMEDIATE.
     pub deferred: RefCell<Vec<crate::triggers::Deferred>>,
+    /// The row versions stored under deferred exclusion constraints, by the constraint's OID, until the
+    /// check is put off.
+    pub stored: RefCell<Vec<(pgmem_catalog::Oid, crate::triggers::Stored)>>,
     /// Notices raised while the statement ran (PL/pgSQL `RAISE NOTICE`, ...).
     pub notices: RefCell<Vec<crate::session::Notice>>,
     /// While a CASCADE drops a dependent column or constraint (`ddl::drop_dependent`): one that is

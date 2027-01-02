@@ -2443,6 +2443,11 @@ impl Txn {
         self.changes.get(&table).map(|c| c.inserted.range(from..).map(|(id, r)| (*id, r.clone())).collect()).unwrap_or_default()
     }
 
+    /// The highest id among the rows of [`Txn::inserted`].
+    pub fn last_inserted(&self, table: Oid) -> Option<RowId> {
+        self.changes.get(&table)?.inserted.keys().next_back().copied()
+    }
+
     /// The latest committed catalog, which this transaction's snapshot may not show yet.
     pub fn committed_catalog(&self) -> Arc<Catalog> {
         Arc::clone(&self.db.current().catalog)
