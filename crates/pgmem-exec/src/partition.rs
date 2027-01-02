@@ -250,7 +250,7 @@ fn key_part_text(catalog: &Catalog, table: &TableDef, part: &PartitionKeyPart, p
 }
 
 /// A key part as the error about a bound's type names it (`transformPartitionBound`): a column by its name,
-/// without quotes. `k COLLATE name` is the column `k`.
+/// without quotes, an expression on one line. `k COLLATE name` is the column `k`.
 fn key_part_name(catalog: &Catalog, table: &TableDef, part: &PartitionKeyPart) -> String {
     let mut expr = match part {
         PartitionKeyPart::Column(slot) => return table.columns[*slot].name.clone(),
@@ -261,7 +261,7 @@ fn key_part_name(catalog: &Catalog, table: &TableDef, part: &PartitionKeyPart) -
     }
     match expr {
         ir::Expr::Column(names) if let Some(name) = names.last() => name.clone(),
-        expr => key_part_text(catalog, table, &PartitionKeyPart::Expr(expr.clone()), false),
+        expr => crate::deparse::deparse_expr_on_one_line(catalog, table, expr).unwrap_or_default(),
     }
 }
 
@@ -275,16 +275,18 @@ pub fn key_definition(catalog: &Catalog, table: &TableDef) -> Option<String> {
 // ---------------------------------------------------------------------------------------------
 // Bounds
 
-/// What the values of a bound are assigned to: the parts of the key of `parent`, with their types and modifiers.
+/// What the values of the bound `spec` are assigned to: the parts of the key of `parent`, with their types and
+/// modifiers.
 struct BoundKey<'a> {
+    spec: &'a ir::PartitionBoundSpec,
     parent: &'a TableDef,
     parts: &'a [PartitionKeyPart],
     types: &'a [(Type, i32)],
 }
 
 /// A partition bound constant: bound without columns in scope, assigned to the type and modifier of the
-/// key's part `i`.
-fn bound_value(b: &Binder, e: &ir::Expr, key: &BoundKey, i: usize, ectx: &EvalCtx) -> SqlResult<Value> {
+/// key's part `i`. `n` is its place in the bound (see [`crate::bind::at_bound_value`]).
+fn bound_value(b: &Binder, e: &ir::Expr, key: &BoundKey, i: usize, n: usize, ectx: &EvalCtx) -> SqlResult<Value> {
     let (ty, typmod) = &key.types[i];
     let (bound, from) = top_ctx(|ctx| b.bind_expr(e, ctx)).map_err(|err| {
         if err.code == code::UNDEFINED_COLUMN {
@@ -296,7 +298,7 @@ fn bound_value(b: &Binder, e: &ir::Expr, key: &BoundKey, i: usize, ectx: &EvalCt
     if !crate::bind::assignable(b, &from, ty) {
         let column = key_part_name(b.catalog, key.parent, &key.parts[i]);
         let err = SqlError::datatype_mismatch(format!("specified value cannot be cast to type {} for column \"{column}\"", ty.name()));
-        return Err(crate::bind::at_expr(err, e));
+        return Err(crate::bind::at_bound_value(err, key.spec, n));
     }
     let coerced = crate::bind::coerce_bound(b, bound, &from, ty, *typmod)?;
     eval(&coerced, &[], ectx)
@@ -352,7 +354,15 @@ fn strategy_word(s: PartitionStrategy) -> &'static str {
     }
 }
 
-fn range_side(b: &Binder, items: &[ir::RangeBoundSpec], key: &BoundKey, which: &str, ectx: &EvalCtx) -> SqlResult<Vec<RangeDatum>> {
+/// `FROM` or `TO` (`which`) of a range bound; `first` is the place of its first value in the bound.
+fn range_side(
+    b: &Binder,
+    items: &[ir::RangeBoundSpec],
+    key: &BoundKey,
+    which: &str,
+    first: usize,
+    ectx: &EvalCtx,
+) -> SqlResult<Vec<RangeDatum>> {
     if items.len() != key.types.len() {
         return Err(bad_bound(format!("{which} must specify exactly one value per partitioning column")));
     }
@@ -362,7 +372,7 @@ fn range_side(b: &Binder, items: &[ir::RangeBoundSpec], key: &BoundKey, which: &
             ir::RangeBoundSpec::MinValue => RangeDatum::MinValue,
             ir::RangeBoundSpec::MaxValue => RangeDatum::MaxValue,
             ir::RangeBoundSpec::Expr(e) => {
-                let v = bound_value(b, e, key, i, ectx)?;
+                let v = bound_value(b, e, key, i, first + i, ectx)?;
                 if v.is_null() {
                     return Err(bad_bound("cannot specify NULL in range bound"));
                 }
@@ -435,7 +445,7 @@ pub(crate) fn bind_bound(
     let types = key_types(b, parent, key)?;
     let typmods = key_typmods(b.catalog, parent, key, &types);
     let types: Vec<(Type, i32)> = types.into_iter().zip(typmods).collect();
-    let bound_key = BoundKey { parent, parts: &key.parts, types: &types };
+    let bound_key = BoundKey { spec, parent, parts: &key.parts, types: &types };
     let wrong = || bad_bound(format!("invalid bound specification for a {} partition", strategy_word(key.strategy)));
     Ok(match spec {
         ir::PartitionBoundSpec::Default if key.strategy == PartitionStrategy::Hash => {
@@ -448,8 +458,8 @@ pub(crate) fn bind_bound(
             }
             let order = KeyOrder::of(b, parent, key)?;
             let mut out: Vec<Value> = Vec::new();
-            for e in values {
-                let v = bound_value(b, e, &bound_key, 0, ectx)?;
+            for (n, e) in values.iter().enumerate() {
+                let v = bound_value(b, e, &bound_key, 0, n, ectx)?;
                 if !out.iter().any(|x| same_value(&order.value(0, x), &order.value(0, &v))) {
                     out.push(v);
                 }
@@ -460,8 +470,9 @@ pub(crate) fn bind_bound(
             if key.strategy != PartitionStrategy::Range {
                 return Err(wrong());
             }
-            let from = range_side(b, from, &bound_key, "FROM", ectx)?;
-            let to = range_side(b, to, &bound_key, "TO", ectx)?;
+            let places = from.len();
+            let from = range_side(b, from, &bound_key, "FROM", 0, ectx)?;
+            let to = range_side(b, to, &bound_key, "TO", places, ectx)?;
             if KeyOrder::of(b, parent, key)?.cmp_bounds(&from, &to) != Ordering::Less {
                 let side =
                     |ds: &[RangeDatum]| ds.iter().enumerate().map(|(i, d)| datum_text(d, &types[i].0)).collect::<Vec<_>>().join(", ");
