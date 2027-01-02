@@ -40,7 +40,8 @@ mod utility;
 
 pub use body::position_of_piece;
 use pgmem_ir::{ObjectName, ObjectType, Statement, TransactionStmt};
-use pgmem_types::{ErrorRef, SourceRefs, SqlError, SqlResult, code};
+use pgmem_types::datetime::{IntervalRange, format_interval};
+use pgmem_types::{ErrorRef, SourceRefs, SqlError, SqlResult, Type, Value, code};
 use positions::Positions;
 use sqlparser::ast as sq;
 use sqlparser::dialect::PostgreSqlDialect;
@@ -3344,8 +3345,8 @@ fn explain_format(f: &str) -> pgmem_ir::ExplainFormat {
     }
 }
 
-/// The text form of a SET value: identifiers and strings by value, everything else (the interval of
-/// `SET TIME ZONE`, [`set_value::check`] refuses the rest) as written.
+/// The text form of a SET value: identifiers and strings by value, the interval of `SET TIME ZONE` by
+/// [`set_interval`], everything else ([`set_value::check`] refuses it) as written.
 fn set_value(e: &sq::Expr) -> String {
     match e {
         sq::Expr::Identifier(i) => ident(i),
@@ -3360,7 +3361,24 @@ fn set_value(e: &sq::Expr) -> String {
             sq::Expr::Value(sq::ValueWithSpan { value: sq::Value::Number(n, _), .. }) => set_number(n, *op == sq::UnaryOperator::Minus),
             _ => e.to_string(),
         },
+        sq::Expr::Interval(iv) => set_interval(iv),
         other => other.to_string(),
+    }
+}
+
+/// The interval of `SET TIME ZONE INTERVAL '1' HOUR`, as the setting holds it (`flatten_set_variable_args`): read with
+/// its unit, and printed without (`INTERVAL '01:00:00'`). One that can't be read stays as written, to fail when it is set.
+fn set_interval(iv: &sq::Interval) -> String {
+    let literal = set_value(&iv.value);
+    let fields = iv.leading_field.as_ref().and_then(|first| {
+        let first = expr::datetime_field(first);
+        let last = iv.last_field.as_ref().map_or_else(|| first.clone(), expr::datetime_field);
+        IntervalRange::between(&first, &last)
+    });
+    let typmod = fields.map_or(-1, |f| f.typmod(IntervalRange::FULL_PRECISION));
+    match pgmem_types::typmod::input(&literal, &Type::Interval, typmod) {
+        Ok(Value::Interval(iv)) => format!("INTERVAL '{}'", format_interval(&iv)),
+        _ => format!("INTERVAL '{literal}'"),
     }
 }
 
