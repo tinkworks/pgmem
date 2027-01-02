@@ -42,11 +42,15 @@ fn coerce_operand(b: &Binder, e: Expr, from: &Type, t: &Type) -> SqlResult<Expr>
     coerce(b, e, from, t, CoercionContext::Implicit)
 }
 
+/// Whether an assignment cast, builtin or a user's, converts `from` to `to`.
+pub fn assignable(b: &Binder, from: &Type, to: &Type) -> bool {
+    cast_context(from, to).is_some_and(|c| c <= CoercionContext::Assignment)
+        || crate::usercast::converts(b.catalog, from, to, CoercionContext::Assignment)
+}
+
 /// Assignment coercion into a column of type `to` with modifier `typmod` (INSERT / UPDATE).
 pub fn coerce_assignment(b: &Binder, e: Expr, from: &Type, to: &Type, typmod: i32, column: &str) -> SqlResult<Expr> {
-    if cast_context(from, to).is_none_or(|c| c > CoercionContext::Assignment)
-        && !crate::usercast::converts(b.catalog, from, to, CoercionContext::Assignment)
-    {
+    if !assignable(b, from, to) {
         return Err(SqlError::datatype_mismatch(format!(
             "column \"{column}\" is of type {} but expression is of type {}",
             to.name(),
@@ -58,7 +62,7 @@ pub fn coerce_assignment(b: &Binder, e: Expr, from: &Type, to: &Type, typmod: i3
 }
 
 /// Assignment coercion of a partition bound to the key part's type `to` with modifier `typmod`
-/// (`transformPartitionBoundValue`).
+/// (`transformPartitionBoundValue`), which is [`assignable`] from `from`.
 pub fn coerce_bound(b: &Binder, e: Expr, from: &Type, to: &Type, typmod: i32) -> SqlResult<Expr> {
     coerce_inner(b, e, from, to, typmod, CoercionContext::Assignment, false)
 }
