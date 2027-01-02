@@ -451,7 +451,8 @@ impl TableDef {
         self.constraints.iter().any(|c| c.name == name)
     }
 
-    /// Whether a constraint of the table has this name, NOT NULL included (`ConstraintNameIsUsed`).
+    /// Whether a constraint of the table has this name, NOT NULL included. Those of its constraint
+    /// triggers are the catalog's ([`Catalog::ensure_constraint_name_free`]).
     pub fn constraint_name_is_used(&self, name: &str) -> bool {
         self.has_constraint(name) || self.live_columns().any(|(_, c)| c.not_null && self.not_null_name(c) == name)
     }
@@ -1668,7 +1669,8 @@ impl Catalog {
             .or_else(|| self.index_by_oid(oid).map(|(t, i)| Relation::Index { table: t.qualified(), index: Box::new(i) }))
     }
 
-    fn ensure_free(&self, schema: &str, name: &str) -> SqlResult<()> {
+    /// Fails with `42P07` when a relation in `schema` has this name.
+    pub fn ensure_relation_name_free(&self, schema: &str, name: &str) -> SqlResult<()> {
         // A composite type has a pg_class entry, so it takes a relation name too.
         let composite = self.types.get(&QualName::new(schema, name)).is_some_and(|t| matches!(t.kind, TypeDefKind::Composite { .. }));
         if self.relation(schema, name).is_some() || composite {
@@ -1769,6 +1771,19 @@ impl Catalog {
 
     pub fn triggers(&self) -> impl Iterator<Item = &Arc<TriggerDef>> {
         self.triggers.values()
+    }
+
+    /// Fails with `42710` when a constraint of `table` has this name, be it a constraint trigger's
+    /// (`ConstraintNameIsUsed`).
+    pub fn ensure_constraint_name_free(&self, table: &TableDef, name: &str) -> SqlResult<()> {
+        let of_trigger = || self.triggers().any(|t| t.table == table.oid && t.constraint != 0 && t.constraint_name == name);
+        if table.constraint_name_is_used(name) || of_trigger() {
+            return Err(SqlError::new(
+                code::DUPLICATE_OBJECT,
+                format!("constraint \"{name}\" for relation \"{}\" already exists", table.name),
+            ));
+        }
+        Ok(())
     }
 
     /// Triggers of table `oid`, in firing order (by name, as Postgres fires them).
@@ -1943,10 +1958,10 @@ impl Catalog {
     }
 
     pub fn create_table(&mut self, def: TableDef) -> SqlResult<()> {
-        self.ensure_free(&def.schema, &def.name)?;
+        self.ensure_relation_name_free(&def.schema, &def.name)?;
         self.ensure_rowtype_free(&def.schema, &def.name)?;
         for idx in &def.indexes {
-            self.ensure_free(&def.schema, &idx.name)?;
+            self.ensure_relation_name_free(&def.schema, &idx.name)?;
         }
         self.move_array_type_name(&def.schema, &def.name);
         self.name_array_type(def.oid, &def.schema, &def.name);
@@ -2003,7 +2018,7 @@ impl Catalog {
             self.views.insert(key, Arc::new(def));
             return Ok(());
         }
-        self.ensure_free(&def.schema, &def.name)?;
+        self.ensure_relation_name_free(&def.schema, &def.name)?;
         self.ensure_rowtype_free(&def.schema, &def.name)?;
         self.move_array_type_name(&def.schema, &def.name);
         self.name_array_type(def.oid, &def.schema, &def.name);
@@ -2032,7 +2047,7 @@ impl Catalog {
     }
 
     pub fn create_sequence(&mut self, def: SequenceDef) -> SqlResult<()> {
-        self.ensure_free(&def.schema, &def.name)?;
+        self.ensure_relation_name_free(&def.schema, &def.name)?;
         self.sequences.insert(QualName::new(&def.schema, &def.name), Arc::new(def));
         Ok(())
     }
