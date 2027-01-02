@@ -1332,6 +1332,7 @@ fn lower_type_name(dt: &sq::DataType) -> SqlResult<TypeName> {
                 array_dims: 0,
                 schema: n.schema().map(str::to_owned),
                 schema_added: pgmem_ir::SchemaAdded(false),
+                of_field: None,
             }
         }
         D::Array(elem) => {

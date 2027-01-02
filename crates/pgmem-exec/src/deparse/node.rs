@@ -934,7 +934,9 @@ impl Analyzer<'_> {
                 let (lt, _, _) = pg::resolve_binary(op, &lt, &ct);
                 implicit(n, &lt)
             };
-            let test = Node::Row(items.into_iter().enumerate().map(compared).collect());
+            let mut items: Vec<Node> = items.into_iter().enumerate().map(compared).collect();
+            // One field is compared as a single value.
+            let test = if items.len() == 1 { items.remove(0) } else { Node::Row(items) };
             let op = if op == "!=" { "<>" } else { op.as_str() }.to_owned();
             return Node::SubLink { kind, test: Some(Box::new(test)), op, query: Box::new(q), ty: Type::Bool };
         }
@@ -972,6 +974,27 @@ impl Analyzer<'_> {
         Node::Case { arg: arg.map(Box::new), whens, default: Box::new(default), ty }
     }
 
+    /// `n`, which is cast to `to`, with the row of a FROM item that has no type of its own as a row constructor of
+    /// the item's columns where a composite type is made of it (`coerce_record_to_complex`).
+    fn row_items(&self, n: Node, to: &Type) -> Node {
+        let Type::Composite(oid) = to.base() else { return n };
+        let items = match n {
+            Node::Var { refname, name, ty: Type::Record, .. } if name == super::WHOLE_ROW => {
+                let rte = self.levels.iter().rev().find_map(|l| l.rtes.iter().find(|r| r.refname == refname));
+                let Some(rte) = rte else { return Node::Var { refname, name, ty: Type::Record, typmod: -1 } };
+                rte.cols.iter().map(|c| c.var(&rte.refname)).collect()
+            }
+            Node::Row(items) => items,
+            n => return n,
+        };
+        let mut types = crate::usertypes::composite_fields(oid).into_iter().map(|f| f.ty);
+        let item = |n: Node| match types.next() {
+            Some(ty) => self.row_items(n, &ty),
+            None => n,
+        };
+        Node::Row(items.into_iter().map(item).collect())
+    }
+
     fn cast(&mut self, expr: &ir::Expr, ty: &ir::TypeName) -> Node {
         let Ok((t, typmod)) = resolve_cast_type(self.catalog, ty) else {
             let inner = self.expr(expr);
@@ -984,10 +1007,11 @@ impl Analyzer<'_> {
             _ => (t.clone(), typmod),
         };
         let arg = match (expr, base.element()) {
-            (ir::Expr::Array(items), Some(elem)) => self.array_of(items, &base, elem, base_typmod),
+            (ir::Expr::Array(items), Some(elem)) if ty.of_field.is_none() => self.array_of(items, &base, elem, base_typmod),
             _ => self.expr(expr),
         };
-        explicit(arg, &t, typmod)
+        let arg = self.row_items(arg, &t);
+        if ty.of_field.is_some() { coerce(arg, &t, typmod, false) } else { explicit(arg, &t, typmod) }
     }
 
     /// `ARRAY[...]` cast to the array type `ty`: its elements, also those of the arrays in it, are

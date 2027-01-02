@@ -175,8 +175,8 @@ fn move_note<T>(notes: &RefCell<Option<HashMap<usize, T>>>, from: &usize, to: &u
     }
 }
 
-/// The keys of the field names, `(expr).*` items and functions in FROM of a rule's actions, in an order that putting in
-/// parameters for the rule's rows ([`policy_refs::row_params`]) keeps.
+/// The keys of the field names, `(expr).*` items, rows compared with subqueries and functions in FROM of a rule's
+/// actions, in an order that putting in parameters for the rule's rows ([`policy_refs::row_params`]) keeps.
 pub(crate) fn action_keys(actions: &mut [ir::Statement]) -> Vec<usize> {
     let mut keys = Vec::new();
     for action in actions {
@@ -184,6 +184,12 @@ pub(crate) fn action_keys(actions: &mut [ir::Statement]) -> Vec<usize> {
             ir::Leaf::Field(name) | ir::Leaf::String(name) => keys.push(bind::name_key(name)),
             ir::Leaf::SetTarget(path) => keys.extend(path.iter().map(|name| bind::name_key(name))),
             ir::Leaf::FromFunction(call, ..) => keys.push(bind::function_item_key(call)),
+            ir::Leaf::Compared(row) => {
+                keys.push(bind::expr_key(row));
+                if let ir::Expr::Row(items) = bind::uncast(row) {
+                    keys.extend(items.iter().filter_map(bind::field_star).map(bind::expr_key));
+                }
+            }
             ir::Leaf::Projection(items) => keys.extend(items.iter().filter_map(|i| match i {
                 ir::SelectItem::FieldStar(e) => Some(bind::expr_key(e)),
                 _ => None,
