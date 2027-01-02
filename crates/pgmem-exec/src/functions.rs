@@ -1613,8 +1613,8 @@ fn is_whole(def: &FunctionDef, catalog: &Catalog, columns: &[Type]) -> bool {
 }
 
 /// The conversions of a result row of the SQL function `def`, whose final statement returns `columns`, where a user's
-/// cast or that of a row to its parent's makes one of them (`coerce_fn_result_column`); `source` is the
-/// expression of a column. `None`: no such cast does.
+/// cast, that of a row to its parent's or one that drops the padding of a `char(n)` makes one of them
+/// (`coerce_fn_result_column`); `source` is the expression of a column. `None`: no such cast does.
 fn result_casts(def: &FunctionDef, catalog: &Catalog, columns: &[Type], source: impl Fn(usize) -> Expr) -> SqlResult<Option<Vec<Expr>>> {
     let targets: Vec<Type> = match (&def.ret, single_result(&def.ret)) {
         // A procedure's row is always its output arguments, also when it has only one.
@@ -1631,8 +1631,11 @@ fn result_casts(def: &FunctionDef, catalog: &Catalog, columns: &[Type], source: 
         _ => return Ok(None),
     };
     let context = CoercionContext::Assignment;
-    let cast =
-        |from: &Type, to: &Type| crate::cast::converts_row(&from.base(), to) || crate::usercast::converts(catalog, from, to, context);
+    let cast = |from: &Type, to: &Type| {
+        crate::cast::converts_row(&from.base(), to)
+            || crate::cast::drops_padding(from, to)
+            || crate::usercast::converts(catalog, from, to, context)
+    };
     if targets.len() != columns.len() || !columns.iter().zip(&targets).any(|(from, to)| cast(from, to)) {
         return Ok(None);
     }

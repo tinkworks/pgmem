@@ -1,0 +1,257 @@
+# A char(n) that ALTER TABLE, PL/pgSQL or the result of an SQL function converts to another string type loses its padding, as in a cast (#947).
+
+statement ok
+CREATE DOMAIN padded_word AS char(3)
+
+statement ok
+CREATE DOMAIN plain_word AS text CHECK (VALUE <> 'a  ')
+
+statement ok
+CREATE EXTENSION citext
+
+statement ok
+CREATE TABLE altered (id int, c char(3), v char(3), w char(3), n char(3), i char(3), p padded_word, d char(3), b char(3), a char(3)[], va char(3)[], da char(3)[], ca char(3)[])
+
+statement ok
+INSERT INTO altered VALUES (1, 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', '{a,NULL}', '[2:3]={a,b}', '{{a},{b}}', '{"",a}'), (2, '', '', '', '', '', '', '', '', '{}', '{}', '{}', '{}')
+
+statement ok
+INSERT INTO altered (id) VALUES (3)
+
+statement ok
+ALTER TABLE altered ALTER c TYPE text, ALTER v TYPE varchar, ALTER w TYPE varchar(1), ALTER n TYPE name, ALTER i TYPE citext, ALTER p TYPE text, ALTER d TYPE plain_word, ALTER b TYPE char(5), ALTER a TYPE text[], ALTER va TYPE varchar(1)[], ALTER da TYPE plain_word[], ALTER ca TYPE "char"[]
+
+query
+SELECT * FROM altered ORDER BY id
+----
+id:int4 | c:text | v:varchar | w:varchar | n:name | i:citext | p:text | d:text | b:bpchar | a:_text | va:_varchar | da:_plain_word | ca:_char
+1 | a | a | a | a | a | a | a | a     | {a,NULL} | [2:3]={a,b} | {{a},{b}} | {" ",a}
+2 | (empty) | (empty) | (empty) | (empty) | (empty) | (empty) | (empty) |       | {} | {} | {} | {}
+3 | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL
+
+query
+SELECT id, c = 'a', length(v), length(w), n = 'a', i = 'A', length(p), length(d), octet_length(b), a = '{a,NULL}', va = '[2:3]={a,b}' FROM altered ORDER BY id
+----
+id:int4 | ?column?:bool | length:int4 | length:int4 | ?column?:bool | ?column?:bool | length:int4 | length:int4 | octet_length:int4 | ?column?:bool | ?column?:bool
+1 | t | 1 | 1 | t | t | 1 | 1 | 5 | t | t
+2 | f | 0 | 0 | f | f | 0 | 0 | 5 | f | f
+3 | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL
+
+statement ok
+CREATE TABLE altered_using (id int, c char(3), t text, a char(3)[], k text)
+
+statement ok
+INSERT INTO altered_using VALUES (1, 'a', 'b  ', '{a}', 'k')
+
+statement ok
+ALTER TABLE altered_using ALTER c TYPE text USING c, ALTER t TYPE varchar USING t, ALTER a TYPE text[] USING a || 'b'::char(3), ALTER k TYPE text USING c
+
+query
+SELECT c, length(c), t, length(t), a, k, length(k) FROM altered_using
+----
+c:text | length:int4 | t:varchar | length:int4 | a:_text | k:text | length:int4
+a | 1 | b   | 3 | {a,b} | a | 1
+
+statement ok
+CREATE TABLE altered_key (c char(3) PRIMARY KEY)
+
+statement ok
+INSERT INTO altered_key VALUES ('a')
+
+statement ok
+ALTER TABLE altered_key ALTER c TYPE text
+
+statement error 23505 duplicate key value violates unique constraint "altered_key_pkey"
+INSERT INTO altered_key VALUES ('a')
+
+query
+SELECT c, length(c) FROM altered_key WHERE c = 'a'
+----
+c:text | length:int4
+a | 1
+
+statement ok
+CREATE FUNCTION assigned(OUT t text, OUT v varchar, OUT w varchar(1), OUT d plain_word, OUT b char(5), OUT a text[], OUT ca "char"[]) LANGUAGE plpgsql AS $$
+DECLARE c char(3) := 'a'; cs char(3)[] := '{a,NULL}'; short varchar(1) := c; dflt text := c;
+BEGIN
+  t := c; v := c; w := short; d := c; b := c; a := cs; ca := '{""}'::char(3)[];
+  IF dflt <> 'a' THEN RAISE EXCEPTION 'padded default'; END IF;
+END $$
+
+query
+SELECT t = 'a', length(v), length(w), length(d), octet_length(b), a, ca FROM assigned()
+----
+?column?:bool | length:int4 | length:int4 | length:int4 | octet_length:int4 | a:_text | ca:_char
+t | 1 | 1 | 1 | 3 | {a,NULL} | {" "}
+
+statement ok
+CREATE TYPE word_pair AS (t text, a varchar[])
+
+statement ok
+CREATE FUNCTION assigned_row(OUT t text, OUT a varchar[], OUT s text, OUT f text) LANGUAGE plpgsql AS $$
+DECLARE p word_pair; c text;
+BEGIN
+  SELECT 'a'::char(3), '{a}'::char(3)[] INTO p;
+  t := p.t; a := p.a;
+  SELECT 'a'::char(3) INTO s;
+  p.t := 'b'::char(3);
+  f := p.t;
+END $$
+
+query
+SELECT t, length(t), a, s, length(s), f, length(f) FROM assigned_row()
+----
+t:text | length:int4 | a:_varchar | s:text | length:int4 | f:text | length:int4
+a | 1 | {a} | a | 1 | b | 1
+
+statement ok
+CREATE FUNCTION returned() RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN 'a'::char(3); END $$
+
+statement ok
+CREATE FUNCTION returned_array() RETURNS text[] LANGUAGE plpgsql AS $$ BEGIN RETURN '{a}'::char(3)[]; END $$
+
+statement ok
+CREATE FUNCTION returned_next() RETURNS SETOF varchar LANGUAGE plpgsql AS $$ BEGIN RETURN NEXT 'a'::char(3); RETURN NEXT 'b  '::text; END $$
+
+query
+SELECT returned() = 'a', length(returned()), returned_array(), returned_array() = '{a}'
+----
+?column?:bool | length:int4 | returned_array:_text | ?column?:bool
+t | 1 | {a} | t
+
+query
+SELECT r, length(r) FROM returned_next() r
+----
+r:varchar | length:int4
+a | 1
+b   | 3
+
+statement ok
+CREATE FUNCTION sql_text() RETURNS text LANGUAGE sql AS $$ SELECT 'a'::char(3) $$
+
+statement ok
+CREATE FUNCTION sql_volatile(c char(3)) RETURNS varchar LANGUAGE sql VOLATILE AS $$ SELECT 1; SELECT c::char(3) $$
+
+statement ok
+CREATE FUNCTION sql_array() RETURNS text[] LANGUAGE sql AS $$ SELECT '{a,NULL}'::char(3)[] $$
+
+statement ok
+CREATE FUNCTION sql_domain() RETURNS plain_word LANGUAGE sql AS $$ SELECT 'a'::char(3) $$
+
+statement ok
+CREATE FUNCTION sql_padded() RETURNS bpchar LANGUAGE sql AS $$ SELECT 'a'::char(3) $$
+
+statement ok
+CREATE FUNCTION sql_body() RETURNS text LANGUAGE sql RETURN 'a'::char(3)
+
+query
+SELECT sql_text() = 'a', length(sql_volatile('a')), sql_array(), sql_array() = '{a,NULL}', length(sql_domain()), octet_length(sql_padded()), length(sql_body())
+----
+?column?:bool | length:int4 | sql_array:_text | ?column?:bool | length:int4 | octet_length:int4 | length:int4
+t | 1 | {a,NULL} | t | 1 | 3 | 1
+
+statement ok
+CREATE FUNCTION sql_set() RETURNS SETOF text LANGUAGE sql AS $$ SELECT x::char(3) FROM (VALUES ('a'), ('b')) v(x) ORDER BY x $$
+
+statement ok
+CREATE FUNCTION sql_table() RETURNS TABLE (n int, t text, a text[], b bpchar) LANGUAGE sql AS $$ SELECT 1, 'a'::char(3), '{a}'::char(3)[], 'a'::char(3) $$
+
+statement ok
+CREATE FUNCTION sql_out(OUT t text, OUT v varchar) LANGUAGE sql AS $$ SELECT 'a'::char(3), 'b'::char(3) $$
+
+statement ok
+CREATE FUNCTION sql_row() RETURNS word_pair LANGUAGE sql AS $$ SELECT 'a'::char(3), '{a}'::char(3)[] $$
+
+statement ok
+CREATE PROCEDURE sql_procedure(INOUT t text) LANGUAGE sql AS $$ SELECT 'a'::char(3) $$
+
+query
+SELECT s, length(s) FROM sql_set() s
+----
+s:text | length:int4
+a | 1
+b | 1
+
+query
+SELECT n, t, length(t), a, octet_length(b) FROM sql_table()
+----
+n:int4 | t:text | length:int4 | a:_text | octet_length:int4
+1 | a | 1 | {a} | 3
+
+query
+SELECT t, length(t), v, length(v), sql_out() FROM sql_out()
+----
+t:text | length:int4 | v:varchar | length:int4 | sql_out:record
+a | 1 | b | 1 | (a,b)
+
+query
+SELECT t, length(t), a, sql_row() FROM sql_row()
+----
+t:text | length:int4 | a:_varchar | sql_row:word_pair
+a | 1 | {a} | (a,{a})
+
+query
+CALL sql_procedure('x')
+----
+t:text
+a
+
+statement ok
+CREATE TABLE parted (k int, c char(3), a char(3)[]) PARTITION BY LIST (k)
+
+statement ok
+CREATE TABLE parted_1 PARTITION OF parted FOR VALUES IN (1)
+
+statement ok
+INSERT INTO parted VALUES (1, 'a', '{a}')
+
+statement ok
+ALTER TABLE parted ALTER c TYPE text, ALTER a TYPE citext[]
+
+query
+SELECT c, length(c), a FROM parted_1
+----
+c:text | length:int4 | a:_citext
+a | 1 | {a}
+
+statement ok
+CREATE TABLE refused (c char(3))
+
+statement ok
+INSERT INTO refused VALUES ('abc')
+
+statement error 22001 value too long for type character varying(2)
+ALTER TABLE refused ALTER c TYPE varchar(2)
+
+statement ok
+CREATE TABLE first_char (c char(2), d char(2))
+
+statement ok
+INSERT INTO first_char VALUES ('', 'ab')
+
+query
+SELECT c::"char" = ' ', ascii(c::"char"), d::"char", ' '::char(2)::"char" = ' ' FROM first_char
+----
+?column?:bool | ascii:int4 | d:char | ?column?:bool
+t | 32 | a | t
+
+statement ok
+ALTER TABLE first_char ALTER c TYPE "char", ALTER d TYPE "char"
+
+query
+SELECT c = ' ', d FROM first_char
+----
+?column?:bool | d:char
+t | a
+
+statement ok
+CREATE FUNCTION sql_first() RETURNS "char" LANGUAGE sql AS $$ SELECT ''::char(2) $$
+
+statement ok
+CREATE FUNCTION plpgsql_first() RETURNS "char" LANGUAGE plpgsql AS $$ BEGIN RETURN ''::char(2); END $$
+
+query
+SELECT sql_first() = ' ', plpgsql_first() = ' '
+----
+?column?:bool | ?column?:bool
+t | t
