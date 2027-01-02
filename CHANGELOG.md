@@ -24,6 +24,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- `ON CONFLICT ON CONSTRAINT` with the name of a constraint trigger fails with `42809`, `constraint in ON CONFLICT clause has no associated index` (#935), as in PostgreSQL. It failed with `42704`, as if the table had no such constraint.
 - A view, rule, policy or SQL-standard body that compares a row cast to a composite type with a subquery (`ROW(a, b)::ct IN (SELECT ...)`) no longer depends on the type (#917), as in PostgreSQL: `DROP TYPE ct` works without `CASCADE`. `pg_get_viewdef` shows the row of a subquery or function that is cast to a composite type as its columns: `(a, b) IN (...)` and `ROW(a, b)::ct`, not `(s.*)::ct`. A row of one field compared with a subquery prints without parentheses.
 - Casting a `char(n)[]` to an array of another string type (`text[]`, `varchar[]`, `name[]`, `citext[]`) drops the padding of the elements (#933), as in PostgreSQL and as the cast of a single `char(n)` does: `'{a}'::char(3)[]::text[]` is `{a}`. It was `{"a  "}`, also where the conversion is implicit, as in an `INSERT` into a `text[]` column or the argument of a function.
 - Foreign keys between `bpchar[]` columns ignore the trailing spaces of the elements (#914), as in PostgreSQL: a row with `'{a}'` may reference `'{"a  "}'`. It was refused with `23503`, and the referenced row could be deleted. A deferred foreign key on `bpchar` or `bpchar[]` no longer fails at `COMMIT` when the referenced key was replaced by one that differs only in those spaces.
