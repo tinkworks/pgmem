@@ -330,6 +330,8 @@ pub struct Session {
     pending_notify: Vec<(String, String)>,
     /// Running an extended-protocol implicit transaction, which ends at Sync.
     pipeline: bool,
+    /// Whether that transaction has run a statement (`XACT_FLAGS_PIPELINING`).
+    pipeline_ran: bool,
     /// The statement that just failed left work that must be committed (see
     /// `StatementState::keep_on_error`).
     keep_on_error: bool,
@@ -464,6 +466,7 @@ impl Session {
             pending_listen: Vec::new(),
             pending_notify: Vec::new(),
             pipeline: false,
+            pipeline_ran: false,
             keep_on_error: false,
             txn_read_only: false,
             constraint_modes: ConstraintModes::default(),
@@ -656,6 +659,7 @@ impl Session {
     pub fn begin_pipeline(&mut self) {
         if self.txn.is_none() && !self.pipeline {
             self.pipeline = true;
+            self.pipeline_ran = false;
             self.start_transaction_settings();
         }
     }
@@ -883,6 +887,7 @@ impl Session {
         self.publish_activity(BackendState::Active, Some(self.clock.now_micros()));
         let result = self.execute_statement(stmt, param_types, params);
         self.generic_plan = false;
+        self.pipeline_ran |= self.pipeline && result.is_ok() && !leaves_pipeline_unused(stmt);
         // A batch or pipeline stays active until its implicit transaction ends, and a COPY FROM
         // STDIN until its data is there.
         let copies = result.as_ref().is_ok_and(|r| r.copy_in.is_some());
@@ -942,8 +947,8 @@ impl Session {
             Statement::Listen { channel } => Some(Ok(self.listen(Some((channel.clone(), true))))),
             Statement::Unlisten { channel } => Some(Ok(self.listen(channel.clone().map(|c| (c, false))))),
             Statement::Notify { channel, payload } => Some(self.notify(channel, payload.as_deref())),
-            Statement::Maintenance { tag, tables, in_block_ok, full, analyze } => {
-                Some(self.maintenance(tag, tables, *in_block_ok, (*full, *analyze)))
+            Statement::Maintenance { tag, tables, in_block_ok, full, analyze, skip_locked } => {
+                Some(self.maintenance(tag, tables, *in_block_ok, (*full, *analyze, *skip_locked)))
             }
             _ if self.in_block()
                 && let Some(command) = refused_in_block(stmt) =>
@@ -2011,6 +2016,15 @@ fn returning(cols: Vec<OutCol>) -> Option<Vec<OutCol>> {
 
 #[allow(dead_code)]
 fn unused(_: ConstraintKind) {}
+
+/// Whether a pipeline that ran only `stmt` still takes a `VACUUM`: an empty query runs nothing, and after the
+/// others PostgreSQL commits at once (`XACT_FLAGS_NEEDIMMEDIATECOMMIT`).
+fn leaves_pipeline_unused(stmt: &Statement) -> bool {
+    matches!(
+        stmt,
+        Statement::Empty | Statement::CreateDatabase { .. } | Statement::DropDatabase { .. } | Statement::Discard(ir::DiscardKind::All)
+    )
+}
 
 /// The command a transaction block refuses (Postgres' `PreventInTransactionBlock`): the
 /// `CONCURRENTLY` forms, which commit as they go, and REINDEX of a schema or database.

@@ -193,6 +193,8 @@ pub struct RawReply {
     pub tags: Vec<String>,
     /// Error SQLSTATEs.
     pub errors: Vec<String>,
+    /// The message of each error.
+    pub error_messages: Vec<String>,
     /// The CONTEXT of each error, `None` for one without.
     pub error_contexts: Vec<Option<String>>,
     /// NotificationResponse (channel, payload) pairs.
@@ -292,6 +294,7 @@ impl RawConn {
                         body.split(|b| *b == 0).find_map(|f| f.strip_prefix(&[k][..])).map(|f| String::from_utf8_lossy(f).into_owned())
                     };
                     r.errors.extend(field(b'C'));
+                    r.error_messages.extend(field(b'M'));
                     r.error_contexts.push(field(b'W'));
                 }
                 b'N' => {

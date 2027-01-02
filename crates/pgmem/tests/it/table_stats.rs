@@ -117,3 +117,30 @@ fn maintenance_skips_tables_without_maintain() {
     let rows: Vec<String> = rows.into_iter().flatten().flatten().collect();
     assert_eq!(rows, ["a 0 1 f", "b 2 2 t", "p 0 0", "p1 1 1", "p2 0 0"]);
 }
+
+/// #929: CLUSTER without a table skips the clustered tables the role may not maintain, with a warning.
+#[test]
+fn cluster_skips_tables_without_maintain() {
+    let (db, mut c) = setup();
+    let mut raw = RawConn::connect(&db, &mut c);
+    let r = raw.query(
+        "CREATE ROLE ts_ann;
+         CREATE TABLE a (i int PRIMARY KEY);
+         CREATE TABLE b (i int PRIMARY KEY);
+         ALTER TABLE a CLUSTER ON a_pkey;
+         ALTER TABLE b CLUSTER ON b_pkey;
+         GRANT MAINTAIN ON b TO ts_ann;
+         CREATE TABLE file AS SELECT oid AS rel, relfilenode AS node FROM pg_class WHERE relname IN ('a', 'b');
+         SET ROLE ts_ann",
+    );
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    let r = raw.query("CLUSTER");
+    // A role is global on a server, so it goes before anything can fail.
+    let cleanup = raw.query("RESET ROLE; DROP OWNED BY ts_ann; DROP ROLE ts_ann");
+    assert!(cleanup.errors.is_empty(), "{:?}", cleanup.errors);
+    assert_eq!(r.tags, ["CLUSTER"], "{:?}", r.errors);
+    assert_eq!(r.notices, ["permission denied to cluster \"a\", skipping it"]);
+    let rows = texts(&mut c, "SELECT concat_ws(' ', relname, relfilenode <> node) FROM pg_class JOIN file ON rel = oid ORDER BY relname");
+    let rows: Vec<String> = rows.into_iter().flatten().flatten().collect();
+    assert_eq!(rows, ["a f", "b t"]);
+}

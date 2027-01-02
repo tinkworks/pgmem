@@ -1006,17 +1006,21 @@ impl Session {
         crate::cluster::refused_in_block(&self.catalog_snapshot(), table, index)
     }
 
-    /// VACUUM / ANALYZE / database-wide CLUSTER: checked, and noted in the statistics; `VACUUM (FULL)` gives
-    /// each table new files.
+    /// VACUUM / ANALYZE / database-wide CLUSTER: checked, and noted in the statistics; `VACUUM (FULL)` and
+    /// `CLUSTER` give each table new files.
     pub(super) fn maintenance(
         &mut self,
         tag_name: &str,
         tables: &[ir::ObjectName],
         in_block_ok: bool,
-        (full, analyze): (bool, bool),
+        (full, analyze, skip_locked): (bool, bool, bool),
     ) -> SqlResult<QueryResult> {
         if !in_block_ok && self.in_block() {
             return Err(SqlError::new(code::ACTIVE_SQL_TRANSACTION, format!("{tag_name} cannot run inside a transaction block")));
+        }
+        // It would wait for the locks of the pipeline's own transaction.
+        if !in_block_ok && self.pipeline && self.pipeline_ran {
+            return Err(SqlError::new(code::ACTIVE_SQL_TRANSACTION, format!("{tag_name} cannot be executed within a pipeline")));
         }
         self.check_relations(tables)?;
         // ANALYZE in a transaction block holds SHARE UPDATE EXCLUSIVE on each table and reads
@@ -1044,15 +1048,22 @@ impl Session {
             }
         }
         if matches!(tag_name, "VACUUM" | "ANALYZE") {
-            let notices = self.note_maintenance(tables, (tag_name == "VACUUM", full, analyze))?;
+            let notices = self.note_maintenance(tables, (tag_name == "VACUUM", full, analyze, skip_locked))?;
             return Ok(QueryResult { notices, ..tag(tag_name) });
+        }
+        if tag_name == "CLUSTER" {
+            return Ok(QueryResult { notices: self.cluster_marked()?, ..tag(tag_name) });
         }
         Ok(tag(tag_name))
     }
 
     /// What `VACUUM` and `ANALYZE` of `tables`, or of every table, leave in `pg_stat_all_tables`. Returns a
     /// warning for each table the role may not maintain, which is skipped.
-    fn note_maintenance(&self, tables: &[ir::ObjectName], (vacuum, full, analyze): (bool, bool, bool)) -> SqlResult<Vec<Notice>> {
+    fn note_maintenance(
+        &self,
+        tables: &[ir::ObjectName],
+        (vacuum, full, analyze, skip_locked): (bool, bool, bool, bool),
+    ) -> SqlResult<Vec<Notice>> {
         let _ctx = pgmem_types::context::enter(self.format_context());
         let catalog = self.catalog_snapshot();
         let mut targets: Vec<std::sync::Arc<pgmem_catalog::TableDef>> = Vec::new();
@@ -1086,24 +1097,11 @@ impl Session {
         // A partitioned table has no rows to vacuum.
         let stored = targets.iter().filter(|t| vacuum && !catalog.is_partitioned(t.oid));
         if full {
-            let limits = self.wait_limits();
-            // Each table in a transaction of its own (`vacuum_rel`).
             for t in stored {
-                let mut txn = self.db.begin(pgmem_storage::Isolation::ReadCommitted);
-                txn.set_backend_pid(self.backend_pid);
-                txn.set_now(now);
-                txn.set_wait_limits(limits);
-                txn.begin_statement()?;
-                // The definition changes: another transaction may be changing it too.
-                let changes = t.columns.iter().any(pgmem_catalog::ColumnDef::has_missing);
-                if changes {
-                    txn.lock_relation(t.oid, crate::lock_levels::ACCESS_EXCLUSIVE)?;
-                    txn.begin_statement()?;
+                if !self.copy_when_free(t, skip_locked, |_, _| true)? {
+                    let message = format!("skipping vacuum of \"{}\" --- lock not available", t.name);
+                    notices.push(Notice { severity: "WARNING", code: code::LOCK_NOT_AVAILABLE, message });
                 }
-                // It may have been dropped meanwhile.
-                let Some(t) = txn.catalog().table_by_oid(t.oid).cloned() else { continue };
-                crate::scan_counts::copied(&mut txn, &t, true);
-                txn.commit()?;
             }
         } else {
             stored.for_each(|t| self.db.stats().vacuumed(t.oid, now));
@@ -1112,6 +1110,57 @@ impl Session {
             self.db.stats().analyzed(t.oid, now);
         }
         Ok(notices)
+    }
+
+    /// `CLUSTER` without a table: copies every table that is marked as clustered on an index
+    /// (`get_tables_to_cluster`). Returns a warning for each the role may not maintain, which is skipped.
+    fn cluster_marked(&self) -> SqlResult<Vec<Notice>> {
+        let _ctx = pgmem_types::context::enter(self.format_context());
+        let catalog = self.catalog_snapshot();
+        let env = self.env();
+        let role = crate::roles::current_role(&env);
+        let permitted = |catalog: &Catalog, t: &pgmem_catalog::TableDef| {
+            crate::roles::has_privilege(catalog, &env, &role, &pgmem_catalog::GrantObject::Relation(t.oid), 'm')
+        };
+        let marked = |t: &pgmem_catalog::TableDef| t.indexes.iter().any(|i| i.clustered);
+        let mut notices = Vec::new();
+        for t in catalog.tables().filter(|t| marked(t)) {
+            if permitted(&catalog, t) {
+                // Checked again under the lock.
+                self.copy_when_free(t, false, |catalog, t| marked(t) && permitted(catalog, t))?;
+            } else {
+                let message = format!("permission denied to cluster \"{}\", skipping it", t.name);
+                notices.push(Notice { severity: "WARNING", code: code::WARNING, message });
+            }
+        }
+        Ok(notices)
+    }
+
+    /// Copies `table` in a transaction of its own (`vacuum_rel`, `cluster_rel`), once no other uses it and if it
+    /// is still there and `wanted`. False: `skip_locked`, and another transaction uses it.
+    fn copy_when_free(
+        &self,
+        table: &pgmem_catalog::TableDef,
+        skip_locked: bool,
+        wanted: impl FnOnce(&Catalog, &pgmem_catalog::TableDef) -> bool,
+    ) -> SqlResult<bool> {
+        let mut txn = self.db.begin(pgmem_storage::Isolation::ReadCommitted);
+        txn.set_backend_pid(self.backend_pid);
+        txn.set_now(self.clock.now_micros());
+        txn.set_wait_limits(self.wait_limits());
+        txn.begin_statement()?;
+        match txn.lock_table(table.oid, &table.name, crate::lock_levels::ACCESS_EXCLUSIVE, skip_locked) {
+            Err(e) if skip_locked && e.code == code::LOCK_NOT_AVAILABLE => return Ok(false),
+            locked => locked?,
+        };
+        txn.begin_statement()?;
+        if let Some(t) = txn.catalog().table_by_oid(table.oid).cloned()
+            && wanted(txn.catalog(), &t)
+        {
+            crate::scan_counts::copied(&mut txn, &t, true);
+            txn.commit()?;
+        }
+        Ok(true)
     }
 
     /// `LOCK [TABLE] [ONLY] name [, ...] [IN mode MODE] [NOWAIT]`: each table with its

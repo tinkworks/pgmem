@@ -306,6 +306,8 @@ pub enum Statement {
         /// `VACUUM (FULL)`, and `ANALYZE` alone or as an option of `VACUUM`.
         full: bool,
         analyze: bool,
+        /// `VACUUM (SKIP_LOCKED)`: only `FULL` takes locks here.
+        skip_locked: bool,
     },
     /// `COPY table [(columns)] | (query) {FROM | TO} {STDIN | STDOUT | 'file' | PROGRAM 'cmd'}
     /// [WITH] (options) [WHERE condition]`.

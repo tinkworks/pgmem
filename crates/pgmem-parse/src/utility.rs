@@ -26,6 +26,7 @@ pub(crate) enum Utility {
         in_block_ok: bool,
         full: bool,
         analyze: bool,
+        skip_locked: bool,
     },
     Transaction(TransactionStmt),
     SetConstraints {
@@ -108,12 +109,13 @@ pub(crate) fn lower(u: Utility) -> SqlResult<Statement> {
         Utility::Reindex { kind, concurrently, name } => {
             Statement::Reindex(Box::new(pgmem_ir::Reindex { kind, concurrently, name: name.as_ref().map(object_name).transpose()? }))
         }
-        Utility::Maintenance { tag, tables, in_block_ok, full, analyze } => Statement::Maintenance {
+        Utility::Maintenance { tag, tables, in_block_ok, full, analyze, skip_locked } => Statement::Maintenance {
             tag: tag.to_owned(),
             tables: tables.iter().map(object_name).collect::<SqlResult<Vec<ObjectName>>>()?,
             in_block_ok,
             full,
             analyze,
+            skip_locked,
         },
         Utility::Transaction(t) => Statement::Transaction(t),
         Utility::SetConstraints { names, deferred } => {
@@ -249,7 +251,14 @@ pub(crate) fn try_parse(p: &mut Parser) -> Result<Option<Utility>, ParserError> 
     }
     if word_at(p, 0, "CHECKPOINT") {
         p.next_token();
-        return Ok(Some(Utility::Maintenance { tag: "CHECKPOINT", tables: Vec::new(), in_block_ok: true, full: false, analyze: false }));
+        return Ok(Some(Utility::Maintenance {
+            tag: "CHECKPOINT",
+            tables: Vec::new(),
+            in_block_ok: true,
+            full: false,
+            analyze: false,
+            skip_locked: false,
+        }));
     }
     if word_at(p, 0, "CLUSTER") {
         p.next_token();
@@ -420,7 +429,7 @@ fn table_list(p: &mut Parser) -> Result<Vec<sqlparser::ast::ObjectName>, ParserE
 /// `VACUUM [FULL] [FREEZE] [VERBOSE] [ANALYZE] [(options)] [table [(cols)], ...]` and
 /// `ANALYZE [VERBOSE] [(options)] [table [(cols)], ...]`.
 fn vacuum(p: &mut Parser, tag: &'static str) -> Result<Utility, ParserError> {
-    let (mut full, mut analyze) = (false, tag == "ANALYZE");
+    let (mut full, mut analyze, mut skip_locked) = (false, tag == "ANALYZE", false);
     while ["FULL", "FREEZE", "VERBOSE", "ANALYZE", "ANALYSE"].iter().any(|w| word_at(p, 0, w)) {
         full |= word_at(p, 0, "FULL");
         analyze |= word_at(p, 0, "ANALYZE") || word_at(p, 0, "ANALYSE");
@@ -435,12 +444,13 @@ fn vacuum(p: &mut Parser, tag: &'static str) -> Result<Utility, ParserError> {
                 || matches!(&p.peek_nth_token(n + 1).token, Token::Number(v, _) if v == "0");
             full |= word_at(p, n, "FULL") && !off;
             analyze |= (word_at(p, n, "ANALYZE") || word_at(p, n, "ANALYSE")) && !off;
+            skip_locked |= word_at(p, n, "SKIP_LOCKED") && !off;
             n += 1;
         }
     }
     skip_parens(p)?;
     let tables = table_list(p)?;
-    Ok(Utility::Maintenance { tag, tables, in_block_ok: tag == "ANALYZE", full, analyze })
+    Ok(Utility::Maintenance { tag, tables, in_block_ok: tag == "ANALYZE", full, analyze, skip_locked })
 }
 
 /// `REINDEX [(options)] {INDEX | TABLE | SCHEMA | DATABASE | SYSTEM} [CONCURRENTLY] [name]`.
@@ -494,7 +504,14 @@ fn cluster(p: &mut Parser) -> Result<Utility, ParserError> {
     let _ = eat_word(p, "VERBOSE");
     skip_parens(p)?;
     if !matches!(p.peek_token().token, Token::Word(_)) {
-        return Ok(Utility::Maintenance { tag: "CLUSTER", tables: Vec::new(), in_block_ok: false, full: false, analyze: false });
+        return Ok(Utility::Maintenance {
+            tag: "CLUSTER",
+            tables: Vec::new(),
+            in_block_ok: false,
+            full: false,
+            analyze: false,
+            skip_locked: false,
+        });
     }
     if word_at(p, 1, "ON") {
         let index = p.parse_identifier()?;
