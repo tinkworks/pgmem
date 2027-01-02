@@ -235,7 +235,8 @@ impl Value {
             Value::Json(s) => GroupKey::Text(s.clone()),
             Value::Oid(o) | Value::Reg(_, o, _) => GroupKey::Int(i64::from(*o)),
             Value::Tid(b, i) => GroupKey::Int((i64::from(*b) << 16) | i64::from(*i)),
-            Value::Array(items) | Value::Record(_, items) => GroupKey::Array(items.iter().map(Value::group_key).collect()),
+            Value::Array(items) => GroupKey::Array(items.iter().map(Value::group_key).collect()),
+            Value::Record(t, items) => GroupKey::Array(row_key(items, &padded_fields(&[(*t, items)]))),
             Value::BoundedArray(lb, items) => GroupKey::Array(
                 lb.iter()
                     .map(|b| GroupKey::Int(i64::from(*b)))
@@ -267,6 +268,26 @@ impl Value {
 pub fn row_key(row: &[Value], padded: &[usize]) -> Vec<GroupKey> {
     let key = |(i, v): (usize, &Value)| if padded.contains(&i) { v.group_key().without_padding() } else { v.group_key() };
     row.iter().enumerate().map(key).collect()
+}
+
+/// The places of the fields, in any of `rows` (the type's OID and the fields of each), whose type is one
+/// that [`crate::Type::is_padded`]. A row that ends no string with a space has no padding to ignore, so its
+/// type is not looked up. An anonymous row without a shape has no types to tell.
+fn padded_fields(rows: &[(u32, &[Value])]) -> Vec<usize> {
+    if !rows.iter().any(|(_, fields)| fields.iter().any(ends_with_space)) {
+        return Vec::new();
+    }
+    let shapes: Vec<_> = rows.iter().filter_map(|(oid, _)| crate::usertype::lookup(*oid)).collect();
+    let places = shapes.iter().flat_map(|t| t.fields().iter().enumerate());
+    places.filter(|(_, f)| f.ty.is_padded()).map(|(i, _)| i).collect()
+}
+
+fn ends_with_space(v: &Value) -> bool {
+    match v {
+        Value::Text(s) => s.ends_with(' '),
+        Value::Array(items) | Value::BoundedArray(_, items) => items.iter().any(ends_with_space),
+        _ => false,
+    }
 }
 
 fn range_key(r: &crate::range::Range) -> GroupKey {
@@ -354,12 +375,17 @@ pub fn compare_values(a: &Value, b: &Value) -> SqlResult<Ordering> {
         (Multirange(_, x), Multirange(_, y)) => crate::range::compare_multi(x, y)?,
         // Composite values compare field by field; two NULL fields are equal and NULL sorts
         // above non-NULL (btree record_cmp semantics).
-        (Record(_, x), Record(_, y)) => {
+        (Record(t, x), Record(u, y)) => {
             if x.len() != y.len() {
                 return Err(SqlError::new(crate::code::DATATYPE_MISMATCH, "cannot compare record types with different numbers of columns"));
             }
-            for (l, r) in x.iter().zip(y.iter()) {
-                let o = compare_values(l, r)?;
+            let padded = padded_fields(&[(*t, x), (*u, y)]);
+            for (i, (l, r)) in x.iter().zip(y.iter()).enumerate() {
+                let o = if padded.contains(&i) {
+                    compare_values(&l.clone().without_padding(), &r.clone().without_padding())?
+                } else {
+                    compare_values(l, r)?
+                };
                 if o != Ordering::Equal {
                     return Ok(o);
                 }
@@ -415,6 +441,19 @@ pub fn float_cmp(a: f64, b: f64) -> Ordering {
 }
 
 impl Value {
+    /// A `character(n)` without its padding (Postgres' `rtrim1`, used by bpchar → text); of an array, each
+    /// element's.
+    #[must_use]
+    pub fn without_padding(self) -> Value {
+        let all = |items: Vec<Value>| items.into_iter().map(Value::without_padding).collect();
+        match self {
+            Value::Text(s) => Value::Text(s.trim_end_matches(' ').to_owned()),
+            Value::Array(items) => Value::Array(all(items)),
+            Value::BoundedArray(lower, items) => Value::BoundedArray(lower, all(items)),
+            other => other,
+        }
+    }
+
     /// Returns the type a value naturally has when no static type is known (used for
     /// literals and set-returning helpers).
     pub fn natural_type(&self) -> Type {
@@ -476,6 +515,25 @@ impl Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rows_compare_without_the_padding_of_their_char_fields() {
+        let field = |name: &str, ty| crate::usertype::Field { id: 0, name: name.into(), ty, typmod: -1, collation: None, ndims: 0 };
+        let shape =
+            crate::usertype::bless(vec![field("c", Type::Bpchar), field("t", Type::Text), field("a", Type::array_of(Type::Bpchar))]);
+        let text = |s: &str| Value::Text(s.into());
+        let row = |c: &str, t: &str, a: &str| Value::Record(shape, vec![text(c), text(t), Value::Array(vec![text(a)])]);
+        let same = |x: &Value, y: &Value| {
+            let equal = compare_values(x, y).expect("comparable").is_eq();
+            assert_eq!(x.group_key() == y.group_key(), equal, "{x:?} and {y:?}");
+            equal
+        };
+        assert!(same(&row("a  ", "t", "e "), &row("a", "t", "e")));
+        assert!(!same(&row("a", "t ", "e"), &row("a", "t", "e")));
+        let nest = |v| Value::Record(crate::usertype::RECORD_OID, vec![v]);
+        assert!(same(&nest(row("a  ", "t", "e")), &nest(row("a", "t", "e"))));
+        assert!(!same(&nest(text("a ")), &nest(text("a"))));
+    }
 
     #[test]
     fn cross_width_integer_compare() {
