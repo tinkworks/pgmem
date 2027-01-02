@@ -1,0 +1,352 @@
+# Composite values compare without the trailing spaces of their char(n) fields, as `=` of the fields does (#932).
+
+query
+SELECT x = y, x <> y, x < y, x >= y, x IS DISTINCT FROM y, x IS NOT DISTINCT FROM y FROM (SELECT row('a'::char(3)) x, row('a'::char(5)) y) s
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+t | f | f | t | f | t
+
+query
+SELECT x = y, x IS DISTINCT FROM y, x < y FROM (SELECT row('a'::char(3), 1) x, row('a'::char(5), 2) y) s
+----
+?column?:bool | ?column?:bool | ?column?:bool
+f | t | t
+
+# The fields of other string types count theirs.
+query
+SELECT x = y, x IS DISTINCT FROM y FROM (SELECT row('a  '::text, 'a'::char(3)) x, row('a'::text, 'a'::char(5)) y) s
+----
+?column?:bool | ?column?:bool
+f | t
+
+query
+SELECT x = y, x IS DISTINCT FROM y FROM (SELECT row('a  '::varchar) x, row('a'::varchar) y) s
+----
+?column?:bool | ?column?:bool
+f | t
+
+# Rows in rows, and arrays as fields.
+query
+SELECT x = y, x IS DISTINCT FROM y FROM (SELECT row(row('a'::char(3), 1), 2) x, row(row('a'::char(5), 1), 2) y) s
+----
+?column?:bool | ?column?:bool
+t | f
+
+query
+SELECT x = y, x IS DISTINCT FROM y FROM (SELECT row('{a,b}'::char(3)[]) x, row('{a,b}'::char(5)[]) y) s
+----
+?column?:bool | ?column?:bool
+t | f
+
+query
+SELECT row(x, 1) = row(y, 1), row(x, 1) IS DISTINCT FROM row(y, 1) FROM (SELECT row('a'::char(3)) x, row('a'::char(5)) y) s
+----
+?column?:bool | ?column?:bool
+t | f
+
+query
+SELECT ARRAY[x] = ARRAY[y], ARRAY[x] IS DISTINCT FROM ARRAY[y] FROM (SELECT row('a'::char(3)) x, row('a'::char(5)) y) s
+----
+?column?:bool | ?column?:bool
+t | f
+
+# The value keeps its padding.
+query
+SELECT x, y, x = y FROM (SELECT row('a'::char(3)) x, row('a'::char(5)) y) s
+----
+x:record | y:record | ?column?:bool
+("a  ") | ("a    ") | t
+
+statement ok
+CREATE TYPE ct AS (c bpchar, n int)
+
+statement ok
+CREATE DOMAIN dc AS bpchar
+
+statement ok
+CREATE TYPE outer_ct AS (i ct, d dc, a bpchar[])
+
+statement ok
+CREATE TABLE u (x ct, y ct)
+
+statement ok
+INSERT INTO u VALUES (row('a  ', 1), row('a', 1)), (row('b', 2), row('b ', 3)), (row(NULL, 4), row(NULL, 4))
+
+query
+SELECT x, y, x = y, x <> y, x < y, x <= y, x IS DISTINCT FROM y, x IS NOT DISTINCT FROM y FROM u ORDER BY (x).n
+----
+x:ct | y:ct | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+("a  ",1) | (a,1) | t | f | f | t | f | t
+(b,2) | ("b ",3) | f | t | t | t | t | f
+(,4) | (,4) | t | f | f | t | f | t
+
+query
+SELECT count(*) FROM u p JOIN u q ON p.x = q.y
+----
+count:int8
+2
+
+query
+SELECT (p.x).n, q.y FROM u p LEFT JOIN u q ON p.x = q.y ORDER BY 1
+----
+n:int4 | y:ct
+1 | (a,1)
+2 | NULL
+4 | (,4)
+
+query
+SELECT count(*) FROM u p JOIN u q ON p.x IS NOT DISTINCT FROM q.y
+----
+count:int8
+2
+
+query
+SELECT (x).n, x IN (SELECT y FROM u), x NOT IN (SELECT y FROM u) FROM u ORDER BY 1
+----
+n:int4 | ?column?:bool | ?column?:bool
+1 | t | f
+2 | f | t
+4 | t | f
+
+query
+SELECT (x).n, x = ANY (SELECT y FROM u), x <> ALL (SELECT y FROM u), x = ANY (ARRAY(SELECT y FROM u)) FROM u ORDER BY 1
+----
+n:int4 | ?column?:bool | ?column?:bool | ?column?:bool
+1 | t | f | t
+2 | f | t | f
+4 | t | f | t
+
+query
+SELECT (x).n, x IN (y, row('zz', 0)::ct) FROM u ORDER BY 1
+----
+n:int4 | ?column?:bool
+1 | t
+2 | f
+4 | t
+
+query
+SELECT (x).n, (x, 1) IN (SELECT y, 1 FROM u) FROM u ORDER BY 1
+----
+n:int4 | ?column?:bool
+1 | t
+2 | f
+4 | t
+
+query
+SELECT count(*) FROM u p WHERE EXISTS (SELECT FROM u q WHERE q.y = p.x)
+----
+count:int8
+2
+
+query
+SELECT x::record = y::record, x::record IS DISTINCT FROM y::record FROM u ORDER BY (x).n
+----
+?column?:bool | ?column?:bool
+t | f
+f | t
+t | f
+
+query
+SELECT x = row('a'::bpchar, 1), x IS DISTINCT FROM row('a     '::bpchar, 1) FROM u ORDER BY (x).n
+----
+?column?:bool | ?column?:bool
+t | f
+f | t
+f | t
+
+query
+SELECT row(row('a ', 1), 'd ', '{e ,f}')::outer_ct = row(row('a', 1), 'd', '{e,"f "}')::outer_ct, row(row('a ', 1), 'd ', '{e ,f}')::outer_ct IS DISTINCT FROM row(row('a', 1), 'd', '{e,g}')::outer_ct
+----
+?column?:bool | ?column?:bool
+t | t
+
+# The rows of tables and of subqueries.
+statement ok
+CREATE TABLE t3 (c char(3), n int)
+
+statement ok
+CREATE TABLE t5 (c char(5), n int)
+
+statement ok
+INSERT INTO t3 VALUES ('a', 1), ('b', 2)
+
+statement ok
+INSERT INTO t5 VALUES ('a', 1), ('b', 3)
+
+query
+SELECT t3.n, t5.n, t3::record = t5::record FROM t3, t5 ORDER BY 1, 2
+----
+n:int4 | n:int4 | ?column?:bool
+1 | 1 | t
+1 | 3 | f
+2 | 1 | f
+2 | 3 | f
+
+query
+SELECT count(*) FROM (SELECT c, n FROM t3) p JOIN (SELECT c, n FROM t5) q ON p = q
+----
+count:int8
+1
+
+# Grouping and unique keys find the same rows equal.
+query
+SELECT count(*) FROM (SELECT DISTINCT v FROM (SELECT x v FROM u UNION ALL SELECT y FROM u) s) d
+----
+count:int8
+4
+
+query
+SELECT (v).n, count(*) FROM (SELECT x v FROM u UNION ALL SELECT y FROM u) s GROUP BY v ORDER BY 1
+----
+n:int4 | count:int8
+1 | 2
+2 | 1
+3 | 1
+4 | 2
+
+query
+SELECT count(*) FROM (SELECT x FROM u UNION SELECT y FROM u) s
+----
+count:int8
+4
+
+query
+SELECT count(DISTINCT v) FROM (VALUES (row('a'::char(3))), (row('a'::char(5)))) s(v)
+----
+count:int8
+1
+
+query
+SELECT (v).n, rank() OVER (ORDER BY v) FROM (SELECT x v FROM u UNION ALL SELECT y FROM u) s ORDER BY 2, 1
+----
+n:int4 | rank:int8
+1 | 1
+1 | 1
+2 | 3
+3 | 4
+4 | 5
+4 | 5
+
+query
+SELECT nullif(x, y) FROM u ORDER BY (x).n
+----
+nullif:ct
+NULL
+(b,2)
+NULL
+
+statement ok
+CREATE TABLE k (x ct UNIQUE)
+
+statement ok
+INSERT INTO k VALUES (row('a  ', 1))
+
+statement error 23505 duplicate key value violates unique constraint "k_x_key"
+INSERT INTO k VALUES (row('a', 1))
+
+query
+SELECT * FROM k WHERE x = row('a     ', 1)::ct
+----
+x:ct
+("a  ",1)
+
+# The output arguments of a function.
+statement ok
+CREATE FUNCTION sql_row(OUT c char(3), OUT n int) LANGUAGE sql AS $$ SELECT 'a'::char(3), 1 $$
+
+statement ok
+CREATE FUNCTION plpgsql_row(OUT c char(5), OUT n int) LANGUAGE plpgsql AS $$ BEGIN c := 'a    '; n := 1; END $$
+
+query
+SELECT sql_row() = plpgsql_row(), sql_row() IS DISTINCT FROM plpgsql_row(), sql_row()
+----
+?column?:bool | ?column?:bool | sql_row:record
+t | f | ("a  ",1)
+
+query
+SELECT x = y FROM sql_row() x, plpgsql_row() y
+----
+?column?:bool
+t
+
+# A composite value cast to record keeps its fields' names.
+query
+SELECT row_to_json(x::record) FROM u ORDER BY (x).n
+----
+row_to_json:json
+{"c":"a  ","n":1}
+{"c":"b","n":2}
+{"c":null,"n":4}
+
+# The record of a SQL function without output arguments has the types of its final statement's columns.
+
+statement ok
+CREATE FUNCTION r3() RETURNS record LANGUAGE sql AS $$ SELECT 'a '::bpchar, 1 $$
+
+statement ok
+CREATE FUNCTION r5() RETURNS record LANGUAGE sql AS $$ SELECT 'a'::bpchar, 1 $$
+
+query
+SELECT r3() = r5(), r3() IS DISTINCT FROM r5(), r3(), r5()
+----
+?column?:bool | ?column?:bool | r3:record | r5:record
+t | f | ("a ",1) | (a,1)
+
+query
+SELECT count(DISTINCT v) FROM (SELECT r3() v UNION ALL SELECT r5()) s
+----
+count:int8
+1
+
+query
+SELECT row_to_json(r3())
+----
+row_to_json:json
+{"bpchar":"a ","?column?":1}
+
+statement ok
+CREATE FUNCTION one3() RETURNS record LANGUAGE sql AS $$ SELECT 'a '::bpchar AS c $$
+
+statement ok
+CREATE FUNCTION one5() RETURNS record LANGUAGE sql AS $$ SELECT 'a'::bpchar AS c $$
+
+query
+SELECT one3() = one5(), one3(), row_to_json(one3())
+----
+?column?:bool | one3:record | row_to_json:json
+t | ("a ") | {"c":"a "}
+
+statement ok
+CREATE FUNCTION whole3() RETURNS record LANGUAGE sql AS $$ SELECT row('a '::bpchar, 1) $$
+
+query
+SELECT whole3() = r5(), whole3()
+----
+?column?:bool | whole3:record
+t | ("a ",1)
+
+statement ok
+CREATE FUNCTION items3() RETURNS record LANGUAGE sql AS $$ SELECT ARRAY['a '::bpchar], 1 $$
+
+statement ok
+CREATE FUNCTION items5() RETURNS record LANGUAGE sql AS $$ SELECT ARRAY['a'::bpchar], 1 $$
+
+query
+SELECT items3() = items5(), items3()
+----
+?column?:bool | items3:record
+t | ("{""a ""}",1)
+
+# It is the first row; without one it is NULL.
+
+statement ok
+CREATE FUNCTION first3() RETURNS record LANGUAGE sql AS $$ SELECT * FROM (VALUES ('b '::bpchar, 2), ('a ', 1)) v ORDER BY 2 $$
+
+statement ok
+CREATE FUNCTION none3() RETURNS record LANGUAGE sql AS $$ SELECT 'a '::bpchar, 1 WHERE false $$
+
+query
+SELECT first3() = r5(), first3(), none3() IS NULL
+----
+?column?:bool | first3:record | ?column?:bool
+t | ("a ",1) | t

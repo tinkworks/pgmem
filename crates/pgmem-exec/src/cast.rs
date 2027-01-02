@@ -277,13 +277,7 @@ pub fn is_padded(t: &Type) -> bool {
 
 /// Strips a bpchar value's padding (Postgres' `rtrim1`, used by bpchar → text); in an array, each element's.
 pub fn bpchar_trim(v: Value) -> Value {
-    let all = |items: Vec<Value>| items.into_iter().map(bpchar_trim).collect();
-    match v {
-        Value::Text(s) => Value::Text(s.trim_end_matches(' ').to_owned()),
-        Value::Array(items) => Value::Array(all(items)),
-        Value::BoundedArray(lower, items) => Value::BoundedArray(lower, all(items)),
-        other => other,
-    }
+    v.without_padding()
 }
 
 /// The name of [`bpchar_trim_fn`] where it makes a value to compare, not one of type `text`.
@@ -455,7 +449,8 @@ fn convert(v: Value, to: &Type) -> SqlResult<Value> {
             let elem = to.element().cloned().unwrap_or(Type::Int2);
             V::Array(items.into_iter().map(|i| cast_value(i, &elem, -1)).collect::<SqlResult<Vec<_>>>()?)
         }
-        (V::Record(_, items), Type::Record) => V::Record(pgmem_types::usertype::RECORD_OID, items),
+        // Still the row of its own type, which knows its fields' types (a comparison needs them).
+        (row @ V::Record(..), Type::Record) => row,
         (v, t) => return Err(SqlError::cannot_coerce(&v.natural_type().name(), &t.name())),
     })
 }

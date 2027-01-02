@@ -17,6 +17,7 @@ use crate::transition::TransitionTables;
 use pgmem_catalog::{ArgMode, Catalog, FuncArg, FuncReturn, FunctionDef, INTERNAL_LANGUAGE, Oid, QualName, SqlBody};
 use pgmem_ir as ir;
 use pgmem_storage::{Locker, Txn};
+use pgmem_types::usertype::{self, RECORD_OID};
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
 use std::borrow::Cow;
 use std::rc::Rc;
@@ -1570,7 +1571,30 @@ fn run_sql(def: &FunctionDef, args: &[Value], planned: bool, exec: &mut Exec) ->
             last.rows.iter().map(|row| casts.iter().map(|e| crate::eval::eval(e, row, &ctx)).collect()).collect()
         })?;
     }
+    if let Some(shape) = returned_shape(def, &last.columns) {
+        last.rows.truncate(1);
+        last.rows = last.rows.into_iter().map(|row| vec![Value::Record(shape, row)]).collect();
+    }
     Ok((last.rows, whole))
+}
+
+/// The type of the record that the SQL function `def`, declared `RETURNS record` without output arguments, makes of
+/// the `columns` of its final statement, if the padding of a `char(n)` among them is not to count in a comparison.
+fn returned_shape(def: &FunctionDef, columns: &[crate::plan::OutCol]) -> Option<u32> {
+    let declared = matches!(def.ret, FuncReturn::Scalar(Type::Record));
+    let outs = def.args.iter().any(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut));
+    if !declared || outs || !columns.iter().any(|c| c.ty.is_padded()) {
+        return None;
+    }
+    let field = |c: &crate::plan::OutCol| usertype::Field {
+        id: 0,
+        name: c.name.clone(),
+        ty: c.ty.clone(),
+        typmod: c.typmod,
+        collation: None,
+        ndims: 0,
+    };
+    Some(usertype::bless(columns.iter().map(field).collect()))
 }
 
 fn column_types(columns: &[crate::plan::OutCol]) -> Vec<Type> {
@@ -1712,11 +1736,12 @@ fn run_function_in(def: &FunctionDef, args: &[Value], planned: bool, exec: &mut 
     Ok(match &def.ret {
         FuncReturn::Scalar(Type::Void) => vec![vec![Value::Text(String::new())]],
         FuncReturn::Scalar(Type::Record) => {
-            let outs = def.args.iter().filter(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut)).count();
-            vec![vec![rows.into_iter().next().map_or(Value::Null, |r| match r.as_slice() {
+            let outs: Vec<_> = def.args.iter().filter(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut)).collect();
+            vec![vec![rows.into_iter().next().map_or(Value::Null, |mut r| match r.as_mut_slice() {
+                [Value::Record(RECORD_OID, fields)] => Value::Record(out_shape(&outs), std::mem::take(fields)),
                 [v @ Value::Record(..)] => v.clone(),
-                [Value::Null] if outs > 1 => Value::Null,
-                _ => Value::Record(pgmem_types::usertype::RECORD_OID, r),
+                [Value::Null] if outs.len() > 1 => Value::Null,
+                _ => Value::Record(out_shape(&outs), r),
             })]]
         }
         FuncReturn::Scalar(t) => {
@@ -1742,6 +1767,23 @@ fn run_function_in(def: &FunctionDef, args: &[Value], planned: bool, exec: &mut 
         // A procedure's output arguments, as its CALL returns them.
         FuncReturn::EventTrigger | FuncReturn::None => rows,
     })
+}
+
+/// The type of the record made of the output arguments `outs`: one that has their types if the padding of a
+/// `char(n)` among them is not to count in a comparison.
+fn out_shape(outs: &[&FuncArg]) -> u32 {
+    if !outs.iter().any(|a| a.ty.is_padded()) {
+        return RECORD_OID;
+    }
+    let field = |(i, a): (usize, &&FuncArg)| usertype::Field {
+        id: 0,
+        name: a.name.clone().unwrap_or_else(|| format!("column{}", i + 1)),
+        ty: a.ty.clone(),
+        typmod: -1,
+        collation: None,
+        ndims: 0,
+    };
+    usertype::bless(outs.iter().enumerate().map(field).collect())
 }
 
 /// Whether the only column of a SQL function's final statement, of type `column`, is the value of the result type `t`
