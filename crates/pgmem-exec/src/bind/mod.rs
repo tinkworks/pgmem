@@ -1518,7 +1518,7 @@ pub(crate) fn window_misuse(clause: Clause) -> SqlError {
 }
 
 pub(crate) use expr::uncast;
-pub use expr::{coerce, coerce_assignment, coerce_bound, output_name};
+pub use expr::{assignable, coerce, coerce_assignment, coerce_bound, output_name};
 
 #[allow(dead_code)]
 fn unused(_: &Expr) {}
