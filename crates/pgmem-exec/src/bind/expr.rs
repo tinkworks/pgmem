@@ -220,13 +220,19 @@ fn coerce_inner(b: &Binder, mut e: Expr, from: &Type, to: &Type, typmod: i32, co
     if *to == Type::Record && from.is_composite() {
         return Ok(e);
     }
-    // bpchar → another string type drops the padding (`rtrim1`), as Postgres' cast does.
-    if *from == Type::Bpchar && string && *to != Type::Bpchar {
+    // bpchar → another string type drops the padding (`rtrim1`), as Postgres' cast does; between arrays,
+    // each element's. The cast to "char" of an element takes the first character, also a space.
+    let unpadded = match (from, to) {
+        (Type::Bpchar, _) if string && *to != Type::Bpchar => Some(Type::Text),
+        (Type::Array(a), Type::Array(z)) if z.base() != Type::Char && drops_padding(a, &z.base()) => Some(Type::array_of(Type::Text)),
+        _ => None,
+    };
+    if let Some(unpadded) = unpadded {
         let trimmed = match e {
             Expr::Const(v) => Expr::Const(crate::cast::bpchar_trim(v)),
             other => Expr::Call { func: crate::funcs::strict("rtrim", crate::cast::bpchar_trim_fn), args: vec![other] },
         };
-        return coerce_inner(b, trimmed, &Type::Text, to, typmod, context, explicit);
+        return coerce_inner(b, trimmed, &unpadded, to, typmod, context, explicit);
     }
     // reg* values are resolved against the catalog when the statement runs.
     if resolved_at_run_time(to) {
@@ -2976,12 +2982,7 @@ impl Binder<'_> {
                 let res = resolve(&lt, &elem)?;
                 check(&res)?;
                 let l = coerce(self, l, &lt, &res.args[0], CoercionContext::Implicit)?;
-                let a = if drops_padding(&elem, &res.args[1]) {
-                    let element = coerce(self, Expr::Element, &elem, &res.args[1], CoercionContext::Implicit)?;
-                    Expr::ArrayCoerce(Box::new(crate::plan::ArrayCoercion { expr: a, element }))
-                } else {
-                    coerce(self, a, &at, &Type::array_of(res.args[1].clone()), CoercionContext::Implicit)?
-                };
+                let a = coerce(self, a, &at, &Type::array_of(res.args[1].clone()), CoercionContext::Implicit)?;
                 Ok((Expr::AnyAll { left: Box::new(l), array: Box::new(a), cmp: res.func, all }, Type::Bool))
             }
             ir::AnyAllRight::Subquery(q) => {
@@ -3410,7 +3411,7 @@ fn orders(op: &str) -> bool {
 }
 
 /// Whether `from` is `char(n)`, or a domain over it, and `to` another string type: the conversion then drops
-/// the padding, which only [`coerce`] of a single value does, not the cast of an array or of a plan's column.
+/// the padding, which only [`coerce`] does, not the cast of a plan's column.
 fn drops_padding(from: &Type, to: &Type) -> bool {
     from.base() == Type::Bpchar && *to != Type::Bpchar && (to.is_string() || *to == Type::CiText)
 }

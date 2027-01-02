@@ -548,6 +548,8 @@ const BOUND_AWARE: &[&str] = &[
     crate::funcs::array::ELEMENT,
     "__pgmem_collation_key",
     crate::cast::UNPADDED,
+    // The cast of a char(n)[] to an array of another string type; the SQL function takes no array.
+    "rtrim",
     "array_append",
     "array_cat",
     "array_dims",
