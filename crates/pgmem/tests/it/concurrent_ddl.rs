@@ -6,7 +6,7 @@
 //! regression fails the test instead of hanging it.
 
 use crate::row_lock_waits::spawn_simple as spawn;
-use crate::support::{TestDb, expect_code, setup, text_value};
+use crate::support::{RawConn, TestDb, expect_code, setup, text_value};
 use postgres::Client;
 use std::time::Duration;
 
@@ -4667,4 +4667,100 @@ fn vacuum_full_waits_for_a_change_of_the_definition() {
     assert_eq!(waiter.outcome(), Ok(vec![]));
     assert_eq!(text_value(&mut a, MISSING).as_deref(), Some("f 6"));
     assert_eq!(text_value(&mut a, "SELECT d FROM t").as_deref(), Some("5"));
+}
+
+/// #929: VACUUM FULL waits for who uses the table, so it copies a column that was not committed when it began.
+#[test]
+fn vacuum_full_waits_for_an_uncommitted_column() {
+    let (db, mut a) = setup();
+    a.batch_execute("CREATE TABLE t (id int); INSERT INTO t VALUES (1)").expect("setup");
+    a.batch_execute("BEGIN; ALTER TABLE t ADD COLUMN d int DEFAULT 5").expect("holder");
+    let waiter = spawn(db.connect(), "VACUUM FULL t");
+    waiter.assert_waiting(&db);
+    a.batch_execute("COMMIT").expect("COMMIT");
+    assert_eq!(waiter.outcome(), Ok(vec![]));
+    assert_eq!(text_value(&mut a, MISSING).as_deref(), Some("f 5"));
+    assert_eq!(text_value(&mut a, "SELECT d FROM t").as_deref(), Some("5"));
+}
+
+/// #929: with SKIP_LOCKED it leaves out a table in use, with a warning.
+#[test]
+fn vacuum_full_skip_locked_leaves_out_a_table_in_use() {
+    let (db, mut a) = setup();
+    a.batch_execute("CREATE TABLE t (id int); INSERT INTO t VALUES (1); ALTER TABLE t ADD COLUMN d int DEFAULT 5").expect("setup");
+    let mut raw = RawConn::connect(&db, &mut a);
+    a.batch_execute("BEGIN; SELECT FROM t").expect("holder");
+    let r = raw.query("VACUUM (FULL, SKIP_LOCKED) t");
+    assert_eq!(r.tags, ["VACUUM"], "{:?}", r.errors);
+    assert_eq!(r.notices, ["skipping vacuum of \"t\" --- lock not available"]);
+    assert_eq!(r.notice_codes, ["55P03"]);
+    a.batch_execute("COMMIT").expect("COMMIT");
+    assert_eq!(text_value(&mut a, MISSING).as_deref(), Some("t 5"));
+    let r = raw.query("VACUUM (FULL, SKIP_LOCKED) t");
+    assert!(r.errors.is_empty() && r.notices.is_empty(), "{:?} {:?}", r.errors, r.notices);
+    assert_eq!(text_value(&mut a, MISSING).as_deref(), Some("f 5"));
+}
+
+/// #929: a table left out by SKIP_LOCKED is not analyzed either, and one the statement does not name has no warning.
+#[test]
+fn vacuum_full_skip_locked_does_not_analyze_a_table_it_leaves_out() {
+    const ANALYZED: &str = "SELECT string_agg(relname || ' ' || analyze_count, ', ' ORDER BY relname) FROM pg_stat_user_tables";
+    let (db, mut a) = setup();
+    a.batch_execute(
+        "CREATE TABLE p (i int) PARTITION BY LIST (i); CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1);
+         CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2); CREATE TABLE t (i int)",
+    )
+    .expect("setup");
+    let mut raw = RawConn::connect(&db, &mut a);
+    a.batch_execute("BEGIN; SELECT FROM t; SELECT FROM p1").expect("holder");
+    let named = raw.query("VACUUM (FULL, ANALYZE, SKIP_LOCKED) t, p");
+    let all = raw.query("VACUUM (FULL, ANALYZE, SKIP_LOCKED)");
+    a.batch_execute("COMMIT").expect("COMMIT");
+    assert!(named.errors.is_empty() && all.errors.is_empty(), "{:?} {:?}", named.errors, all.errors);
+    assert_eq!(named.notices, ["skipping vacuum of \"t\" --- lock not available"]);
+    assert!(all.notices.is_empty(), "{:?}", all.notices);
+    assert_eq!(text_value(&mut a, ANALYZED).as_deref(), Some("p 2, p1 0, p2 2, t 0"));
+}
+
+/// #929: CLUSTER without a table copies each table that was clustered before, once nobody uses it.
+#[test]
+fn cluster_without_a_table_copies_the_clustered_ones() {
+    const MISSING_IN: &str = "SELECT string_agg(attrelid::regclass || ' ' || atthasmissing, ', ' ORDER BY attrelid::regclass::text)
+        FROM pg_attribute WHERE attrelid IN ('t'::regclass, 'u'::regclass) AND attname = 'd'";
+    let (db, mut a) = setup();
+    a.batch_execute("CREATE TABLE t (id int PRIMARY KEY); CREATE TABLE u (id int PRIMARY KEY); INSERT INTO t VALUES (1)").expect("setup");
+    a.batch_execute("CLUSTER t USING t_pkey").expect("mark");
+    a.batch_execute("ALTER TABLE t ADD COLUMN d int DEFAULT 5; ALTER TABLE u ADD COLUMN d int DEFAULT 5").expect("add");
+    assert_eq!(text_value(&mut a, MISSING_IN).as_deref(), Some("t true, u true"));
+    a.batch_execute("BEGIN; INSERT INTO t VALUES (2)").expect("holder");
+    let waiter = spawn(db.connect(), "CLUSTER");
+    waiter.assert_waiting(&db);
+    a.batch_execute("COMMIT").expect("COMMIT");
+    assert_eq!(waiter.outcome(), Ok(vec![]));
+    assert_eq!(text_value(&mut a, MISSING_IN).as_deref(), Some("t false, u true"));
+    assert_eq!(text_value(&mut a, "SELECT string_agg(id || ' ' || d, ', ' ORDER BY id) FROM t").as_deref(), Some("1 5, 2 5"));
+    // One that is no longer marked when its turn comes is left alone.
+    a.batch_execute("ALTER TABLE t DROP COLUMN d; ALTER TABLE t ADD COLUMN d int DEFAULT 6").expect("add again");
+    a.batch_execute("BEGIN; ALTER TABLE t SET WITHOUT CLUSTER").expect("holder");
+    let waiter = spawn(db.connect(), "CLUSTER");
+    waiter.assert_waiting(&db);
+    a.batch_execute("COMMIT").expect("COMMIT");
+    assert_eq!(waiter.outcome(), Ok(vec![]));
+    assert_eq!(text_value(&mut a, MISSING_IN).as_deref(), Some("t true, u true"));
+}
+
+/// #929: a dropped column has no missing value, but the rows of an older snapshot still read it.
+#[test]
+fn a_dropped_column_has_no_missing_value() {
+    let (db, mut a) = setup();
+    let mut b = db.connect();
+    a.batch_execute("CREATE TABLE t (id int); INSERT INTO t VALUES (1); ALTER TABLE t ADD COLUMN d int DEFAULT 5").expect("setup");
+    a.batch_execute("ALTER TABLE t ADD COLUMN e int DEFAULT 6").expect("add");
+    b.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1 FROM pg_class").expect("snapshot");
+    a.batch_execute("ALTER TABLE t DROP COLUMN d").expect("drop");
+    let missing = "SELECT string_agg(attisdropped || ' ' || atthasmissing, ', ' ORDER BY attnum)
+        FROM pg_attribute WHERE attrelid = 't'::regclass AND attnum > 1";
+    assert_eq!(text_value(&mut a, missing).as_deref(), Some("true false, false true"));
+    assert_eq!(text_value(&mut a, "SELECT t::text FROM t").as_deref(), Some("(1,6)"));
+    b.batch_execute("COMMIT").expect("COMMIT");
 }

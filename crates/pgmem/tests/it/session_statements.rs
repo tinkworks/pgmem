@@ -241,6 +241,48 @@ fn pipeline_commits_at_sync() {
     assert_eq!(ints(&mut c, "SELECT count(*)::int FROM p"), [2]);
 }
 
+/// #929: a pipeline that has run a statement refuses VACUUM and CLUSTER, which would wait for its own locks.
+#[test]
+fn vacuum_is_refused_in_a_pipeline_that_ran_a_statement() {
+    let (db, mut c) = setup();
+    c.batch_execute("CREATE TABLE t (id int PRIMARY KEY)").expect("CREATE");
+    c.batch_execute("CLUSTER t USING t_pkey").expect("CLUSTER");
+    c.batch_execute("ALTER TABLE t ADD COLUMN d int DEFAULT 5").expect("ADD COLUMN");
+    let mut raw = RawConn::connect(&db, &mut c);
+    for before in ["INSERT INTO t VALUES (1)", "SHOW work_mem", "ANALYZE t", "VACUUM t"] {
+        for (sql, command) in [("VACUUM FULL t", "VACUUM"), ("VACUUM missing_table", "VACUUM"), ("CLUSTER", "CLUSTER")] {
+            let r = raw.pipeline(&[before, sql]);
+            assert_eq!(r.tags.len(), 1, "{before}; {sql}: {:?}", r.tags);
+            assert_eq!(r.errors, ["25001"], "{before}; {sql}");
+            assert_eq!(r.error_messages, [format!("{command} cannot run inside a transaction block")], "{before}; {sql}");
+            assert_eq!(r.status, b'I');
+        }
+    }
+    assert_eq!(ints(&mut c, "SELECT count(*)::int FROM t"), [0]);
+    let r = raw.pipeline(&["BEGIN", "VACUUM t"]);
+    assert_eq!(r.error_messages, ["VACUUM cannot run inside a transaction block"]);
+    raw.simple_query("ROLLBACK");
+    // First in its transaction it runs: at the start, after an empty query or a COMMIT, and after Sync.
+    // A COMMIT or ROLLBACK without a block ends the transaction too.
+    for sqls in [
+        &["VACUUM FULL t", "SELECT 1"][..],
+        &["", "VACUUM FULL t"],
+        &["BEGIN", "SELECT 1", "COMMIT", "CLUSTER"],
+        &["COMMIT", "VACUUM t"],
+        &["ROLLBACK", "VACUUM FULL t"],
+        &["SET work_mem = '8MB'", "COMMIT", "VACUUM t"],
+        &["SELECT 1", "ROLLBACK", "CLUSTER"],
+        &["VACUUM t"],
+    ] {
+        let r = raw.pipeline(sqls);
+        assert!(r.errors.is_empty(), "{sqls:?}: {:?}", r.error_messages);
+    }
+    let r = raw.pipeline(&["COMMIT", "SELECT 1", "VACUUM t"]);
+    assert_eq!(r.error_messages, ["VACUUM cannot run inside a transaction block"]);
+    assert!(raw.pipeline(&["SELECT 1"]).errors.is_empty());
+    assert!(raw.query("VACUUM FULL t").errors.is_empty());
+}
+
 #[test]
 fn discard_resets_session_state() {
     let (_db, mut c) = setup();
