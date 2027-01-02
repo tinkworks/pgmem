@@ -146,3 +146,44 @@ fn bulk_update_and_delete_on_low_cardinality_key_stay_fast() {
     assert_eq!((upd, del), (n as u64, n as u64));
     assert!(took < Duration::from_secs(30), "bulk update + delete of {n} rows took {took:?}");
 }
+
+/// Referential actions look for the referencing rows, and for the keys those get, once per parent row. With a
+/// key that no storage index has (#927), that must cost about what it does with one: not a pass over the table
+/// for each parent row.
+#[test]
+fn referential_actions_do_not_read_the_table_for_each_parent_row() {
+    if skip() {
+        return;
+    }
+    let n = 3_000;
+    // The median time of a DELETE of all `n` parent rows, each referenced by one row.
+    let timed_delete = |parent: &str, child: &str, index: &str| {
+        let times = (0..3)
+            .map(|_| {
+                let (_db, mut c) = setup();
+                c.batch_execute(&format!(
+                    "CREATE TABLE p (id {parent} PRIMARY KEY); INSERT INTO p SELECT 'k' || g FROM generate_series(1, {n}) g;
+                     CREATE TABLE t (n int, a {child} REFERENCES p ON DELETE SET NULL); INSERT INTO t SELECT g, 'k' || g FROM generate_series(1, {n}) g;
+                     CREATE UNIQUE INDEX ON t ({index}) NULLS DISTINCT"
+                ))
+                .expect("setup");
+                let start = Instant::now();
+                assert_eq!(c.execute("DELETE FROM p", &[]).expect("DELETE"), n as u64);
+                let took = start.elapsed();
+                let left: i64 = c.query_one("SELECT count(a) FROM t", &[]).expect("count").get(0);
+                assert_eq!(left, 0);
+                took
+            })
+            .collect();
+        median(times)
+    };
+    let indexed = timed_delete("text", "text", "n, a");
+    for (what, took) in [
+        ("text that references char(n)", timed_delete("char(8)", "text", "n, a")),
+        ("unique expression index", timed_delete("text", "text", "n, coalesce(a, 'none')")),
+    ] {
+        let ratio = took.as_secs_f64() / indexed.as_secs_f64();
+        eprintln!("{what}: {took:?}, with plain keys {indexed:?}, ratio {ratio:.2}");
+        assert!(ratio < MAX_RATIO, "{what}: {n} parent rows took {took:?}, with plain keys {indexed:?} ({ratio:.1}x)");
+    }
+}

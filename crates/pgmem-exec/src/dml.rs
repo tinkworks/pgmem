@@ -27,9 +27,11 @@ pub(crate) mod commit_unique;
 pub(crate) mod defaults;
 mod exclusion;
 mod indexed;
+mod kept_keys;
 mod unique;
 
 use arbiters::{Arbiters, Conflict};
+use kept_keys::{KeptKeys, KeyOf, RowsByKey};
 use unique::Inserter;
 
 use crate::functions::Exec;
@@ -714,6 +716,8 @@ struct Aftermath {
     due: VecDeque<Acted>,
     /// The keys gone from under deferred foreign keys, those of one foreign key together.
     unchecked: Vec<triggers::ReferencedKeys>,
+    /// The rows by the keys that the actions look up without an index.
+    kept: Rc<KeptKeys>,
 }
 
 impl Aftermath {
@@ -804,14 +808,20 @@ impl ActionTriggers<'_> {
     /// Makes the action's `updates` (id, old row, new row): the old and new versions of those that the
     /// BEFORE triggers let through. Their foreign keys and deferrable constraints are left for
     /// [`ActedRows::check`].
-    fn update(&self, txn: &mut Txn, updates: Vec<(RowId, Row, Row)>, rules: &RowRules) -> SqlResult<(Vec<Row>, Vec<Row>)> {
+    fn update(
+        &self,
+        txn: &mut Txn,
+        updates: Vec<(RowId, Row, Row)>,
+        rules: &RowRules,
+        kept: &Rc<KeptKeys>,
+    ) -> SqlResult<(Vec<Row>, Vec<Row>)> {
         let (mut old_versions, mut new_versions) = (Vec::new(), Vec::new());
-        let mut inserter = Inserter::new(rules, false);
+        let mut inserter = Inserter::sharing(rules, false, Rc::clone(kept));
         for (id, old, new) in updates {
             let Some(mut new) = self.before_row(txn, id, &old, Some(new))? else { continue };
             if !self.before_row.is_empty() {
                 // The triggers may have changed rows that the inserter has read or added.
-                inserter = Inserter::new(rules, false);
+                inserter = Inserter::sharing(rules, false, Rc::clone(kept));
             }
             finish_acted_row(&mut inserter, (id, &old), &mut new, txn, self.ck)?;
             let replaced = (!txn.wrote_version(self.child.oid, id)).then(|| old.clone());
@@ -918,6 +928,9 @@ struct Action<'a> {
     set: &'a [usize],
     types: KeyTypes,
     fired: ActionTriggers<'a>,
+    kept: Rc<KeptKeys>,
+    /// The referencing rows by key, for a key that [`KeyTypes::child_probe`] has no value to look up for.
+    by_key: Rc<RowsByKey>,
     /// For an action that updates rows, once it meets one: the rules of their table, and for a CASCADE the
     /// values of `columns`, over the new row of `table`.
     update: std::cell::OnceCell<(RowRules, Vec<Expr>)>,
@@ -931,6 +944,7 @@ impl<'a> Action<'a> {
         is_delete: bool,
         depth: usize,
         ck: Checks<'a>,
+        kept: &Rc<KeptKeys>,
     ) -> SqlResult<Option<Action<'a>>> {
         let ReferencingKey { child, con, owner, declared, .. } = key;
         let ConstraintKind::ForeignKey { columns, ref_columns, on_delete, on_update, delete_set_columns, .. } = &con.kind else {
@@ -956,6 +970,8 @@ impl<'a> Action<'a> {
             set,
             types: KeyTypes::new(&con.name, (child, columns), (table, ref_columns))?,
             fired: ActionTriggers::new(txn, owner, child, event, set_names, depth + 1, ck),
+            kept: Rc::clone(kept),
+            by_key: kept.of(KeyOf::Referencing { child: child.oid, constraint: con.oid, table: table.oid }),
             update: std::cell::OnceCell::new(),
         }))
     }
@@ -967,7 +983,11 @@ impl<'a> Action<'a> {
         let Some(compared) = compared else { return Ok(Vec::new()) };
         let mut rows = match self.types.child_probe(key) {
             Some(probe) => txn.lookup_current(self.child, self.columns, &probe),
-            None => txn.scan_current(self.child.oid),
+            None => {
+                let key = |r: &Row| Ok(self.types.child(key_values(r, self.columns))?.map(|k| row_key(&k, &[])));
+                self.by_key.refresh(self.child, txn, key)?;
+                self.by_key.rows(self.child, txn, &row_key(&compared, &[]))
+            }
         };
         let mut found = Vec::new();
         for (id, mut r) in rows.drain(..) {
@@ -1110,7 +1130,7 @@ impl<'a> Action<'a> {
             }
             updates.push((id, row, new_row));
         }
-        self.fired.update(txn, updates, rules)
+        self.fired.update(txn, updates, rules, &self.kept)
     }
 
     /// See [`Action::update`]. ON UPDATE CASCADE copies the new key by an assignment, which converts to the
@@ -1143,11 +1163,10 @@ fn holds_key(txn: &Txn, table: &TableDef, columns: &[usize], key: &[Value]) -> b
     })
 }
 
-/// Whether two keys of a referenced row are the same to the letter: `1.0` is another `numeric` than `1`, which
-/// ON UPDATE CASCADE passes on (`ri_KeysEqual`).
+/// Whether two keys of a referenced row are the same to the letter: `1.0` is another `numeric` than `1`, and
+/// `-0` another float than `0`, which ON UPDATE CASCADE passes on (`ri_KeysEqual`).
 fn same_values(a: &[Value], b: &[Value]) -> bool {
-    let nan = |v: &Value| matches!(v, Value::Float4(_) | Value::Float8(_)) && v.as_f64().is_some_and(f64::is_nan);
-    a.iter().zip(b).all(|(a, b)| a == b || nan(a) && nan(b))
+    a.iter().zip(b).all(|(a, b)| a.same_image(b))
 }
 
 /// Runs the actions of the foreign keys that reference `table` for its rows `removed`, one row after the
@@ -1176,7 +1195,7 @@ fn act_on_rows(
         tables.map(|t| (t, referencing_keys(txn.catalog(), t))).filter(|(_, keys)| !keys.is_empty()).collect();
     let mut actions: Vec<(&TableDef, Vec<Action>)> = Vec::new();
     for (t, keys) in &keys {
-        let bound = keys.iter().filter_map(|key| Action::new(txn, (t, table), key, is_delete, depth, ck).transpose());
+        let bound = keys.iter().filter_map(|key| Action::new(txn, (t, table), key, is_delete, depth, ck, &after.kept).transpose());
         actions.push((t, bound.collect::<SqlResult<_>>()?));
     }
     for (i, old) in removed.iter().enumerate() {
@@ -1847,9 +1866,13 @@ fn skip_self_modified<T>(targets: Vec<T>, keep: &[bool], returning: &mut Vec<Vec
 }
 
 /// The row lock an UPDATE takes: FOR UPDATE when a unique key changes, else FOR NO KEY
-/// UPDATE (as Postgres' UPDATE).
+/// UPDATE (as Postgres' UPDATE). Keys are compared as stored: `-0` is another key than `0`.
 fn update_lock_mode(rules: &RowRules, old: &Row, new: &Row) -> RowLockMode {
-    let key_changed = rules.uniques.iter().any(|u| u.columns.iter().any(|c| old.get(*c) != new.get(*c)));
+    let same = |c: &usize| match (old.get(*c), new.get(*c)) {
+        (Some(old), Some(new)) => old.same_image(new),
+        (old, new) => old.is_none() && new.is_none(),
+    };
+    let key_changed = rules.uniques.iter().any(|u| !u.columns.iter().all(same));
     if key_changed { RowLockMode::Update } else { RowLockMode::NoKeyUpdate }
 }
 
