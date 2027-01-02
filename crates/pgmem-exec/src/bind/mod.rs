@@ -1486,7 +1486,7 @@ pub(crate) fn output_expr(body: &pgmem_ir::SetExpr, column: usize) -> Option<&pg
 }
 
 /// `e` about expression `column` of row `row` of the VALUES list `rows`.
-pub(crate) fn at_value(e: SqlError, rows: &[Vec<pgmem_ir::Expr>], row: usize, column: usize) -> SqlError {
+pub(crate) fn at_value(e: SqlError, rows: &[Vec<std::borrow::Cow<pgmem_ir::Expr>>], row: usize, column: usize) -> SqlError {
     at_part(e, "value", &(pgmem_types::node_hash(&rows), row, column))
 }
 

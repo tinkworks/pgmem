@@ -254,8 +254,7 @@ impl Binder<'_> {
     }
 
     fn bind_values(&self, rows: &[Vec<ir::Expr>], ctx: &Ctx) -> SqlResult<BoundQuery> {
-        let expanded = self.expand_rows(rows, ctx)?;
-        let rows = expanded.as_deref().unwrap_or(rows);
+        let rows = self.expand_rows(rows, ctx)?;
         let width = rows.first().map_or(0, Vec::len);
         let vctx = ctx.with_clause(Clause::Values);
         let mut bound_rows = Vec::with_capacity(rows.len());
@@ -263,7 +262,7 @@ impl Binder<'_> {
         let mut described = vec![Vec::with_capacity(rows.len()); width];
         for (n, row) in rows.iter().enumerate() {
             if row.len() != width {
-                return Err(super::at_value(SqlError::syntax("VALUES lists must all be the same length"), rows, n, 0));
+                return Err(super::at_value(SqlError::syntax("VALUES lists must all be the same length"), &rows, n, 0));
             }
             let mut bound = Vec::with_capacity(width);
             for ((e, merged), described) in row.iter().zip(&mut collations).zip(&mut described) {
@@ -277,7 +276,7 @@ impl Binder<'_> {
         let mut types = Vec::with_capacity(width);
         for col in 0..width {
             let col_types: Vec<Type> = bound_rows.iter().map(|r| r[col].1.clone()).collect();
-            types.push(super::expr::common_of_idx(&col_types, "VALUES").map_err(|(e, n)| super::at_value(e, rows, n, col))?);
+            types.push(super::expr::common_of_idx(&col_types, "VALUES").map_err(|(e, n)| super::at_value(e, &rows, n, col))?);
         }
         let out_rows = bound_rows
             .into_iter()

@@ -12,6 +12,7 @@ use crate::system_domains::domain_def;
 use pgmem_ir as ir;
 use pgmem_types::usertype::RECORD_OID;
 use pgmem_types::{ErrorRef, Numeric, RegKind, SqlError, SqlResult, Type, Value, code};
+use std::borrow::{Borrow, Cow};
 
 pub type Bound = (Expr, Type);
 
@@ -1095,24 +1096,18 @@ impl Binder<'_> {
         scope.qualified_star(qual).into_iter().map(column).collect()
     }
 
-    /// The rows of `VALUES` with each `(expr).*` written out ([`Self::expand_items`]), if any has one.
-    pub(crate) fn expand_rows(&self, rows: &[Vec<ir::Expr>], ctx: &Ctx) -> SqlResult<Option<Vec<Vec<ir::Expr>>>> {
-        if !rows.iter().flatten().any(|e| field_star(e).is_some()) {
-            return Ok(None);
-        }
-        rows.iter().map(|r| Ok(self.expand_items(r, ctx)?.into_owned())).collect::<SqlResult<_>>().map(Some)
+    /// The rows of `VALUES` with each `(expr).*` written out ([`Self::expand_items`]).
+    pub(crate) fn expand_rows<'e>(&self, rows: &'e [Vec<ir::Expr>], ctx: &Ctx) -> SqlResult<Vec<Vec<Cow<'e, ir::Expr>>>> {
+        rows.iter().map(|r| self.expand_items(r, ctx)).collect()
     }
 
     /// `items`, the elements of a `ROW` or of a list of `VALUES`, with each `(expr).*` written out as
-    /// the fields of that value.
-    fn expand_items<'e>(&self, items: &'e [ir::Expr], ctx: &Ctx) -> SqlResult<std::borrow::Cow<'e, [ir::Expr]>> {
-        if !items.iter().any(|e| field_star(e).is_some()) {
-            return Ok(items.into());
-        }
-        let mut out = Vec::new();
+    /// the fields of that value. The other items are not copied: what the binder notes in them is known by its address.
+    fn expand_items<'e>(&self, items: &'e [ir::Expr], ctx: &Ctx) -> SqlResult<Vec<Cow<'e, ir::Expr>>> {
+        let mut out = Vec::with_capacity(items.len());
         for item in items {
             let Some(whole) = field_star(item) else {
-                out.push(item.clone());
+                out.push(Cow::Borrowed(item));
                 continue;
             };
             let (e, t) = self.bind_expr(whole, ctx)?;
@@ -1121,10 +1116,10 @@ impl Binder<'_> {
                 let cols = fields.iter().map(|(_, name, ty)| super::ScopeCol::new(None, name.clone(), ty.clone()));
                 notes.insert(super::expr_key(whole), cols.collect());
             }
-            let field = |(_, field, _)| ir::Expr::FieldAccess { expr: Box::new(whole.clone()), field };
+            let field = |(_, field, _)| Cow::Owned(ir::Expr::FieldAccess { expr: Box::new(whole.clone()), field });
             out.extend(fields.into_iter().map(field));
         }
-        Ok(out.into())
+        Ok(out)
     }
 
     /// The argument of the SQL function being bound that `parts` names when it is no column
@@ -1977,8 +1972,8 @@ impl Binder<'_> {
     }
 
     /// Binds `items`, the parts of a node, with what they are described as.
-    fn bind_parts(&self, items: &[ir::Expr], ctx: &Ctx) -> SqlResult<(Vec<Bound>, Vec<Described>)> {
-        let part = |i| Ok((self.bind_expr(i, ctx)?, self.described.get()));
+    fn bind_parts(&self, items: &[impl Borrow<ir::Expr>], ctx: &Ctx) -> SqlResult<(Vec<Bound>, Vec<Described>)> {
+        let part = |i: &_| Ok((self.bind_expr(Borrow::borrow(i), ctx)?, self.described.get()));
         Ok(items.iter().map(part).collect::<SqlResult<Vec<_>>>()?.into_iter().unzip())
     }
 

@@ -460,3 +460,77 @@ a:bool | b:bool
 t | t
 NULL | NULL
 NULL | NULL
+
+# also where the comparison stands next to an item (expr).* (#956)
+statement ok
+CREATE TYPE big AS (a bigint)
+
+statement ok
+CREATE TABLE flags (a int, b boolean)
+
+statement ok
+CREATE VIEW flagged AS SELECT a, b FROM flags
+
+statement ok
+CREATE VIEW g1 AS SELECT n, ROW((u).*, ROW(n)::big IN (SELECT 7))::text AS x FROM stars
+
+statement ok
+CREATE VIEW g2 AS SELECT n, j.* FROM stars, LATERAL (VALUES ((u).*, ROW(n)::big IN (SELECT 7)), (n, ROW((u).*)::big IN (SELECT 2))) j
+
+statement ok
+CREATE FUNCTION g3(o one) RETURNS SETOF flags BEGIN ATOMIC INSERT INTO flags VALUES ((o).*, ROW((o).a)::big IN (SELECT 1)) RETURNING *; END
+
+statement ok
+CREATE FUNCTION g4(o one) RETURNS SETOF flagged BEGIN ATOMIC INSERT INTO flagged VALUES ((o).*, ROW((o).a)::big IN (SELECT 1)) RETURNING *; END
+
+statement ok
+CREATE RULE g5 AS ON DELETE TO stars DO ALSO INSERT INTO flags VALUES ((old.u).*, ROW(old.n)::big IN (SELECT 7))
+
+statement ok
+DROP TYPE big
+
+query
+SELECT * FROM g1 ORDER BY n
+----
+n:int4 | x:text
+7 | (1,t)
+8 | (2,f)
+9 | (,f)
+
+query
+SELECT * FROM g2 ORDER BY n, column1, column2
+----
+n:int4 | column1:int4 | column2:bool
+7 | 1 | t
+7 | 7 | f
+8 | 2 | f
+8 | 8 | t
+9 | 9 | NULL
+9 | NULL | f
+
+query
+SELECT * FROM g3(ROW(1))
+----
+a:int4 | b:bool
+1 | t
+
+query
+SELECT * FROM g4(ROW(2))
+----
+a:int4 | b:bool
+2 | f
+
+# A field read next to such an item follows a rename
+statement ok
+CREATE VIEW g6 AS SELECT n, ROW((u).*, (v)."B")::text AS x FROM stars
+
+statement ok
+ALTER TYPE two RENAME ATTRIBUTE "B" TO c
+
+query
+SELECT * FROM g6 ORDER BY n
+----
+n:int4 | x:text
+7 | (1,x)
+8 | (2,yyyyy)
+9 | (,)
