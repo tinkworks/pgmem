@@ -126,6 +126,9 @@ jobs:
         run: |
           rustup toolchain install 1.100.1 --profile minimal
           cargo +1.100.1 check --locked --workspace --target-dir "$RUNNER_TEMP/oldest"
+          # The workspace's own programs turn on features that somebody who uses `pgmem` doesn't get.
+          cargo +1.100.1 check --locked -p pgmem --target-dir "$RUNNER_TEMP/oldest"
+          cargo +1.100.1 check --locked -p pgmem --no-default-features --target-dir "$RUNNER_TEMP/oldest"
 
   # No compiling: dependencies, written rules, Cargo.lock, unused dependencies, workflows, shell, spelling.
   policy:
