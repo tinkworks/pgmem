@@ -154,3 +154,309 @@ SELECT * FROM w
 ----
 a:bool | b:bool
 t | t
+
+# The row of a FROM item shows as its columns
+statement ok
+CREATE TYPE cb AS (p bigint, q numeric(5,2))
+
+statement ok
+CREATE TYPE cn AS (r ct, q int)
+
+statement ok
+CREATE FUNCTION f2(OUT x int, OUT y int) LANGUAGE sql AS 'SELECT 1, 2'
+
+statement ok
+CREATE VIEW i1 AS SELECT s::ct IN (SELECT 1, 2) AS a, s::cb <> ALL (SELECT 1, 2) AS b, s::ct::record = ANY (SELECT 1, 2) AS c, s.*::ct NOT IN (SELECT 1, 2) AS d FROM (SELECT 1 AS a, 2 AS b) s
+
+query
+SELECT pg_get_viewdef('i1'::regclass)
+----
+pg_get_viewdef:text
+ SELECT ((a, b) IN ( SELECT 1,\n            2)) AS a,\n    (((a)::bigint, (b)::numeric(5,2)) <> ALL ( SELECT 1,\n            2)) AS b,\n    ((a, b) IN ( SELECT 1,\n            2)) AS c,\n    (NOT ((a, b) IN ( SELECT 1,\n            2))) AS d\n   FROM ( SELECT 1 AS a,\n            2 AS b) s;
+
+query
+SELECT * FROM i1
+----
+a:bool | b:bool | c:bool | d:bool
+t | f | t | f
+
+statement ok
+CREATE VIEW i2 AS SELECT f::ct IN (SELECT 1, 2) AS a, (SELECT j::ct IN (SELECT 1, 2)) AS b, s::c1 IN (SELECT 1) AS c FROM f2() f, (VALUES (1, 2)) j, (SELECT 1 AS a) s
+
+query
+SELECT pg_get_viewdef('i2'::regclass)
+----
+pg_get_viewdef:text
+ SELECT ((f.x, f.y) IN ( SELECT 1,\n            2)) AS a,\n    ( SELECT ((j.column1, j.column2) IN ( SELECT 1,\n                    2))) AS b,\n    (s.a IN ( SELECT 1)) AS c\n   FROM f2() f(x, y),\n    ( VALUES (1,2)) j,\n    ( SELECT 1 AS a) s;
+
+# Also where two of them have one name
+statement ok
+CREATE VIEW i3 AS SELECT s::ct IN (SELECT 1, 2) AS a FROM (SELECT 1 AS a, 2 AS a) s
+
+query
+SELECT pg_get_viewdef('i3'::regclass)
+----
+pg_get_viewdef:text
+ SELECT ((a, a_1) IN ( SELECT 1,\n            2)) AS a\n   FROM ( SELECT 1 AS a,\n            2 AS a) s(a, a_1);
+
+# and where the row is not compared with a subquery
+statement ok
+CREATE VIEW i4 AS SELECT s::ct AS a, s::cb AS b, ROW(s, 1)::cn AS c, (s::ct).p AS d FROM (SELECT 1 AS a, 2 AS b) s
+
+query
+SELECT pg_get_viewdef('i4'::regclass)
+----
+pg_get_viewdef:text
+ SELECT ROW(a, b)::ct AS a,\n    ROW((a)::bigint, (b)::numeric(5,2))::cb AS b,\n    ROW(ROW(a, b), 1)::cn AS c,\n    (ROW(a, b)::ct).p AS d\n   FROM ( SELECT 1 AS a,\n            2 AS b) s;
+
+query
+SELECT * FROM i4
+----
+a:ct | b:cb | c:cn | d:int4
+(1,2) | (1,2.00) | ("(1,2)",1) | 1
+
+# The casts of the fields are PostgreSQL's own: one under another does not show, one that is written does
+statement ok
+CREATE VIEW i5 AS SELECT ROW(p, q)::cb IN (SELECT 1.5, 2.5) AS a, ROW(p::bigint, q)::cb IN (SELECT 1.5, 2.5) AS b, ROW(p, q)::tt IN (SELECT '1', '2') AS c, ROW(ROW(p, q), q)::cn IN (SELECT ROW(1, 2)::ct, 2) AS d, ROW(NULL, '3')::ct IN (SELECT 1, 2) AS e FROM t
+
+query
+SELECT pg_get_viewdef('i5'::regclass)
+----
+pg_get_viewdef:text
+ SELECT (((p)::numeric, (q)::numeric(5,2)) IN ( SELECT 1.5,\n            2.5)) AS a,\n    ((((p)::bigint)::numeric, (q)::numeric(5,2)) IN ( SELECT 1.5,\n            2.5)) AS b,\n    (((p)::text, (q)::text) IN ( SELECT '1'::text,\n            '2'::text)) AS c,\n    ((ROW(p, q), q) IN ( SELECT ROW(1, 2)::ct AS "row",\n            2)) AS d,\n    ((NULL::integer, 3) IN ( SELECT 1,\n            2)) AS e\n   FROM t;
+
+query
+SELECT * FROM i5 ORDER BY a, b, c, d, e
+----
+a:bool | b:bool | c:bool | d:bool | e:bool
+f | f | f | f | f
+f | f | t | t | f
+f | f | NULL | f | f
+
+# One field is compared as a single value
+statement ok
+CREATE VIEW i6 AS SELECT ROW(p) IN (SELECT 1) AS a, ROW(p)::c1 IN (SELECT 1) AS b, ROW(p + 1) <> ALL (SELECT 1) AS c FROM t
+
+query
+SELECT pg_get_viewdef('i6'::regclass)
+----
+pg_get_viewdef:text
+ SELECT (p IN ( SELECT 1)) AS a,\n    (p IN ( SELECT 1)) AS b,\n    ((p + 1) <> ALL ( SELECT 1)) AS c\n   FROM t;
+
+# A view keeps the fields of the row only, and does not depend on its type
+statement ok
+CREATE TYPE ct2 AS (p bigint, q varchar(1))
+
+statement ok
+CREATE TYPE mood AS ENUM ('sad', 'ok')
+
+statement ok
+CREATE TYPE cm AS (m mood, q int)
+
+statement ok
+CREATE VIEW d1 AS SELECT p, ROW(p, q)::ct2 IN (SELECT 1, '2') AS a, s::ct2 IN (SELECT 1, '4') AS b, ROW((ROW(p, q)::ct2 IN (SELECT 1, '2'))::int, 'xyz')::ct2 = ANY (SELECT 1, 'x') AS c FROM t, (SELECT 1 AS a, 45 AS b) s WHERE ROW(p, q)::ct2 NOT IN (SELECT 3, '4')
+
+statement ok
+CREATE MATERIALIZED VIEW d2 AS SELECT ROW(p, q)::ct2 IN (SELECT 1, '2') AS a FROM t
+
+statement ok
+CREATE FUNCTION d3(a int) RETURNS SETOF boolean LANGUAGE sql BEGIN ATOMIC SELECT ROW(p, a)::ct2 IN (SELECT 1, '2') FROM t; END
+
+statement ok
+CREATE TABLE u (p int, q int)
+
+statement ok
+CREATE RULE d4 AS ON DELETE TO u DO ALSO UPDATE t SET q = 0 WHERE ROW(old.p, t.q)::ct2 IN (SELECT 1, '2')
+
+statement ok
+CREATE POLICY d5 ON u USING (ROW(p, q)::ct2 IN (SELECT 1, '2'))
+
+statement ok
+CREATE VIEW d6 AS SELECT ROW('ok', p)::cm IN (SELECT 'ok'::mood, 1) AS a FROM t
+
+statement ok
+ALTER TYPE ct2 ADD ATTRIBUTE r int
+
+statement ok
+DROP TYPE ct2
+
+statement ok
+DROP TYPE cm
+
+query
+SELECT pg_get_viewdef('d1'::regclass)
+----
+pg_get_viewdef:text
+ SELECT t.p,\n    (((t.p)::bigint, (t.q)::text) IN ( SELECT 1,\n            '2'::text)) AS a,\n    (((s.a)::bigint, (s.b)::text) IN ( SELECT 1,\n            '4'::text)) AS b,\n    (((((((t.p)::bigint, (t.q)::text) IN ( SELECT 1,\n            '2'::text)))::integer)::bigint, ('xyz'::character varying)::text) IN ( SELECT 1,\n            'x'::text)) AS c\n   FROM t,\n    ( SELECT 1 AS a,\n            45 AS b) s\n  WHERE (NOT (((t.p)::bigint, (t.q)::text) IN ( SELECT 3,\n            '4'::text)));
+
+query
+SELECT * FROM d1 ORDER BY p, a
+----
+p:int4 | a:bool | b:bool | c:bool
+1 | t | t | t
+1 | NULL | t | NULL
+
+query
+SELECT pg_get_viewdef('d2'::regclass)
+----
+pg_get_viewdef:text
+ SELECT (((p)::bigint, (q)::text) IN ( SELECT 1,\n            '2'::text)) AS a\n   FROM t;
+
+query
+SELECT pg_get_functiondef('d3'::regproc)
+----
+pg_get_functiondef:text
+CREATE OR REPLACE FUNCTION public.d3(a integer)\n RETURNS SETOF boolean\n LANGUAGE sql\nBEGIN ATOMIC\n SELECT (((t.p)::bigint, (d3.a)::text) IN ( SELECT 1,\n             '2'::text))\n    FROM t;\nEND\n
+
+query
+SELECT * FROM d3(2) AS a ORDER BY a
+----
+a:bool
+f
+t
+t
+
+query
+SELECT pg_get_ruledef(oid) FROM pg_rewrite WHERE rulename = 'd4'
+----
+pg_get_ruledef:text
+CREATE RULE d4 AS\n    ON DELETE TO public.u DO  UPDATE t SET q = 0\n  WHERE (((old.p)::bigint, (t.q)::text) IN ( SELECT 1,\n            '2'::text));
+
+query
+SELECT pg_get_expr(polqual, polrelid) FROM pg_policy WHERE polname = 'd5'
+----
+pg_get_expr:text
+(((p)::bigint, (q)::text) IN ( SELECT 1,\n    '2'::text))
+
+statement ok
+REFRESH MATERIALIZED VIEW d2
+
+# It depends on the types of the fields that are cast
+statement error 2BP01 cannot drop type mood because other objects depend on it
+DROP TYPE mood
+
+query
+SELECT * FROM d6 ORDER BY a
+----
+a:bool
+f
+t
+t
+
+# and on the type of a row that is a field, or is no row constructor
+statement ok
+CREATE TYPE ct3 AS (p int, q int)
+
+statement ok
+CREATE TYPE cn3 AS (r ct3, q int)
+
+statement ok
+CREATE VIEW d7 AS SELECT ROW(ROW(p, q), q)::cn3 IN (SELECT r, 2 FROM (SELECT NULL::ct3 AS r) s) AS a FROM t
+
+statement ok
+DROP TYPE cn3
+
+statement error 2BP01 cannot drop type ct3 because other objects depend on it
+DROP TYPE ct3
+
+# The row's item (expr).* stands for the fields of the value, each of which gets its cast
+statement ok
+CREATE TYPE one AS (a int)
+
+statement ok
+CREATE TYPE two AS (a int, "B" text)
+
+statement ok
+CREATE TYPE big AS (a bigint)
+
+statement ok
+CREATE TYPE big2 AS (a bigint, b varchar(3))
+
+statement ok
+CREATE TYPE big4 AS (a bigint, b text, c bigint, d bigint)
+
+statement ok
+CREATE TABLE stars (n int, u one, v two)
+
+statement ok
+INSERT INTO stars VALUES (7, ROW(1), ROW(1, 'x')), (8, ROW(2), ROW(2, 'yyyyy')), (9, NULL, NULL)
+
+statement ok
+CREATE VIEW e1 AS SELECT n, ROW((u).*)::big IN (SELECT 1) AS a, ROW((v).*)::big2 IN (SELECT 1, 'x') AS b, ROW((v).*, n, (u).*)::big4 = ANY (SELECT 2, 'yyyyy', 8, 2) AS c, ROW((u).*)::one <> ALL (SELECT 1) AS d FROM stars
+
+query
+SELECT * FROM e1 ORDER BY n
+----
+n:int4 | a:bool | b:bool | c:bool | d:bool
+7 | t | t | f | f
+8 | f | f | t | t
+9 | NULL | NULL | f | NULL
+
+query
+SELECT pg_get_viewdef('e1'::regclass)
+----
+pg_get_viewdef:text
+ SELECT n,\n    (((u).a)::bigint IN ( SELECT 1)) AS a,\n    ((((v).a)::bigint, ((v)."B")::text) IN ( SELECT 1,\n            'x'::text)) AS b,\n    ((((v).a)::bigint, (v)."B", (n)::bigint, ((u).a)::bigint) IN ( SELECT 2,\n            'yyyyy'::text,\n            8,\n            2)) AS c,\n    ((u).a <> ALL ( SELECT 1)) AS d\n   FROM stars;
+
+# also where the value has such rows and stars in it
+statement ok
+CREATE VIEW e2 AS SELECT n, ROW((SELECT v FROM (SELECT (v).*) s WHERE ROW((u).*)::big IN (SELECT 1)).*)::big2 IN (SELECT 1, 'x') AS a, ROW((CASE WHEN ROW((u).*)::big IN (SELECT 1) THEN v END).*)::big2 IN (SELECT 1, 'x') AS b FROM stars
+
+query
+SELECT * FROM e2 ORDER BY n
+----
+n:int4 | a:bool | b:bool
+7 | t | t
+8 | NULL | NULL
+9 | NULL | NULL
+
+query
+SELECT pg_get_viewdef('e2'::regclass)
+----
+pg_get_viewdef:text
+ SELECT n,\n    ((((( SELECT stars.v\n           FROM ( SELECT (stars.v).a AS a,\n                    (stars.v)."B" AS "B") s\n          WHERE (((stars.u).a)::bigint IN ( SELECT 1)))).a)::bigint, ((( SELECT stars.v\n           FROM ( SELECT (stars.v).a AS a,\n                    (stars.v)."B" AS "B") s\n          WHERE (((stars.u).a)::bigint IN ( SELECT 1))))."B")::text) IN ( SELECT 1,\n            'x'::text)) AS a,\n    ((((\n        CASE\n            WHEN (((u).a)::bigint IN ( SELECT 1)) THEN v\n            ELSE NULL::two\n        END).a)::bigint, ((\n        CASE\n            WHEN (((u).a)::bigint IN ( SELECT 1)) THEN v\n            ELSE NULL::two\n        END)."B")::text) IN ( SELECT 1,\n            'x'::text)) AS b\n   FROM stars;
+
+statement ok
+CREATE RULE e3 AS ON UPDATE TO stars WHERE ROW((old.u).*)::big IN (SELECT 1) DO ALSO DELETE FROM stars WHERE ROW((new.v).*)::big2 IN (SELECT 1, 'x') AND ROW((u).*)::big IN (SELECT 2)
+
+query
+SELECT pg_get_ruledef(oid) FROM pg_rewrite WHERE rulename = 'e3'
+----
+pg_get_ruledef:text
+CREATE RULE e3 AS\n    ON UPDATE TO public.stars\n   WHERE (((old.u).a)::bigint IN ( SELECT 1)) DO  DELETE FROM stars\n  WHERE (((((new.v).a)::bigint, ((new.v)."B")::text) IN ( SELECT 1,\n            'x'::text)) AND (((stars.u).a)::bigint IN ( SELECT 2)));
+
+statement ok
+CREATE FUNCTION e4() RETURNS SETOF boolean BEGIN ATOMIC SELECT ROW((u).*)::big IN (SELECT 1) FROM stars; END
+
+statement ok
+DROP TYPE big
+
+statement ok
+DROP TYPE big2
+
+statement ok
+DROP TYPE big4
+
+query
+SELECT * FROM e1 ORDER BY n
+----
+n:int4 | a:bool | b:bool | c:bool | d:bool
+7 | t | t | f | f
+8 | f | f | t | t
+9 | NULL | NULL | f | NULL
+
+query
+SELECT * FROM e4() AS a ORDER BY a
+----
+a:bool
+f
+t
+NULL
+
+query
+SELECT a, b FROM e2 ORDER BY n
+----
+a:bool | b:bool
+t | t
+NULL | NULL
+NULL | NULL
